@@ -101,6 +101,9 @@ struct GState {
     tw: f64,
     th: f64,
     tl: f64,
+    /// The text rise (Ts): the baseline moved up this far in text space, unscaled. Part of the
+    /// text state, so it holds across BT/ET and is saved and restored with q/Q.
+    ts: f64,
 }
 
 impl GState {
@@ -113,6 +116,7 @@ impl GState {
             tw: 0.0,
             th: 1.0,
             tl: 0.0,
+            ts: 0.0,
         }
     }
 }
@@ -273,6 +277,7 @@ impl<'d, 'a> Page<'d, 'a> {
                 b"Tw" => gs.tw = num(0).unwrap_or(gs.tw),
                 b"Tz" => gs.th = num(0).map_or(gs.th, |z| z / 100.0),
                 b"TL" => gs.tl = num(0).unwrap_or(gs.tl),
+                b"Ts" => gs.ts = num(0).unwrap_or(gs.ts),
                 b"Td" | b"TD" => {
                     if let (Some(tx), Some(ty)) = (num(0), num(1)) {
                         if op == b"TD" {
@@ -340,7 +345,9 @@ impl<'d, 'a> Page<'d, 'a> {
         let Some(font) = gs.font.clone() else {
             return Ok(());
         };
-        let trm = tm.then(gs.ctm);
+        // the text rise moves the baseline in text space, before the text matrix
+        let rise = M::translate(0.0, gs.ts);
+        let trm = rise.then(*tm).then(gs.ctm);
         let height = gs.size.abs() * trm.c.hypot(trm.d);
         // the gap is measured against the font size as drawn: horizontal scaling (Tz) narrows or
         // widens the advances, so it scales the word gap too
@@ -362,7 +369,7 @@ impl<'d, 'a> Page<'d, 'a> {
         }
         self.place(trm.e, trm.f, height, em);
         self.out.push_str(&text);
-        let end = tm.then(gs.ctm);
+        let end = rise.then(*tm).then(gs.ctm);
         // the text runs along the baseline, or against it when the size times the horizontal
         // scaling is negative (the advances then go the other way)
         let (ux, uy) = baseline(&trm);

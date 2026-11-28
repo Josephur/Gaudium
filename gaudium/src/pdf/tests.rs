@@ -555,6 +555,31 @@ fn horizontal_scaling_scales_the_word_gap() {
 }
 
 #[test]
+fn text_rise_moves_the_baseline() {
+    // Codex repro (#136): the second Td moves the line 12 points up and the -12 rise brings the
+    // baseline back, so "World" starts where "Hello" ends (5 glyphs of 600 units at 12 points)
+    let font = || {
+        let widths = vec!["600"; 91].join(" ");
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 32 /LastChar 122 /Widths [{widths}] >>")
+    };
+    let content: &[u8] = b"BT /F1 12 Tf 72 700 Td (Hello) Tj 36 12 Td -12 Ts (World) Tj ET";
+    assert_eq!(text_in_font(|_| font(), content), vec!["HelloWorld".to_string()]);
+    // without the rise the same moves start a new line
+    let unrisen: &[u8] = b"BT /F1 12 Tf 72 700 Td (Hello) Tj 36 12 Td (World) Tj ET";
+    assert_eq!(text_in_font(|_| font(), unrisen), vec!["Hello\nWorld".to_string()]);
+    // a superscript stays on its line, and the text after it too
+    let sup: &[u8] = b"BT /F1 12 Tf 72 700 Td (E=mc) Tj 5 Ts (2) Tj 0 Ts ( holds) Tj ET";
+    assert_eq!(text_in_font(|_| font(), sup), vec!["E=mc2 holds".to_string()]);
+    // the rise is text state: it holds across BT/ET, and q/Q restore it
+    let kept: &[u8] =
+        b"BT /F1 12 Tf -12 Ts 72 712 Td (Hello) Tj ET BT 108 712 Td (World) Tj ET";
+    assert_eq!(text_in_font(|_| font(), kept), vec!["HelloWorld".to_string()]);
+    let restored: &[u8] =
+        b"BT /F1 12 Tf 72 700 Td (Hello) Tj ET q -12 Ts Q BT 108 712 Td (World) Tj ET";
+    assert_eq!(text_in_font(|_| font(), restored), vec!["Hello\nWorld".to_string()]);
+}
+
+#[test]
 fn an_explicit_zero_width_is_kept() {
     // Codex repro (#136): a glyph whose /Widths entry is 0 took the /MissingWidth advance, so
     // "A" (0 units) "B" (500 units) at 12 points ended 12 points too far right and the "B"
