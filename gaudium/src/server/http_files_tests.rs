@@ -876,9 +876,326 @@ fn file_ids_in_chat_file_parts() {
     let (status, text) = h.post("/v1/chat/completions", &body);
     assert_eq!(status, 200, "{text}");
     assert!(h.last_prompt().contains("From the other shape."));
+    // a PDF named by its id takes the path of an inline PDF
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("paper.pdf"), None, b"%PDF-1.7 not really"),
+        ],
+    );
+    let pdf = s(&f, &["id"]).to_string();
+    let by_id = format!(
+        r#"{{"messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_id":"{pdf}"}}}}]}}]}}"#
+    );
+    let inline = r#"{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"paper.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjcgbm90IHJlYWxseQ=="}}]}]}"#;
+    let (status, by_id) = h.post("/v1/chat/completions", &by_id);
+    let (status_inline, inline) = h.post("/v1/chat/completions", inline);
+    assert_eq!(status, status_inline, "{by_id} / {inline}");
+    if status != 200 {
+        assert_eq!(by_id, inline);
+    }
     let body = r#"{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-0000000fffff000000000000"}}]}]}"#;
     let (status, text) = h.post("/v1/chat/completions", body);
     assert_eq!(status, 400);
     assert!(text.contains("not found"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A one-page PDF without an xref table that shows `text`.
+fn small_pdf(text: &str) -> Vec<u8> {
+    let content = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+    format!(
+        "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
+         4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+         5 0 obj << /Length {} >>\nstream\n{content}\nendstream endobj\n\
+         trailer << /Root 1 0 R >>\n%%EOF\n",
+        content.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn file_ids_are_read_by_their_recorded_media_type() {
+    // Codex (#136): an explicit text type is honoured, also when the text mentions `%PDF-`; only
+    // a file recorded as generic binary is sniffed for a PDF
+    let dir = tmp_dir("media-types");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let st = &h.state;
+    let (_, f) = upload(
+        st,
+        ANTHROPIC,
+        &[(
+            "file",
+            Some("notes.txt"),
+            Some("text/plain"),
+            b"Our files start with %PDF-1.7 and end with %%EOF.",
+        )],
+    );
+    assert_eq!(s(&f, &["mime_type"]), "text/plain", "{}", f.dump());
+    let txt = s(&f, &["id"]).to_string();
+    let mut blob = b"\x00\x01 a header\n".to_vec();
+    blob.extend(small_pdf("Sniffed by id"));
+    let (_, f) = upload(
+        st,
+        ANTHROPIC,
+        &[(
+            "file",
+            Some("blob"),
+            Some("application/octet-stream"),
+            &blob,
+        )],
+    );
+    assert_eq!(
+        s(&f, &["mime_type"]),
+        "application/octet-stream",
+        "{}",
+        f.dump()
+    );
+    let bin = s(&f, &["id"]).to_string();
+    for (id, seen) in [
+        (&txt, "start with %PDF-1.7 and end"),
+        (&bin, "--- Page 1 ---\nSniffed by id"),
+    ] {
+        h.script("Ok.");
+        let chat = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_id":"{id}"}}}}]}}]}}"#
+        );
+        let (status, text) = h.post("/v1/chat/completions", &chat);
+        assert_eq!(status, 200, "{text}");
+        assert!(h.last_prompt().contains(seen), "{}", h.last_prompt());
+        h.script("Ok.");
+        let messages = format!(
+            r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","source":{{"type":"file","file_id":"{id}"}}}}]}}]}}"#
+        );
+        let (status, text) = h.post("/v1/messages", &messages);
+        assert_eq!(status, 200, "{text}");
+        assert!(h.last_prompt().contains(seen), "{}", h.last_prompt());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Base64 of `b` (for inline file data).
+fn b64(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::new();
+    for c in b.chunks(3) {
+        let v = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            o.push(if k <= c.len() {
+                A[(v >> (18 - 6 * k) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    o
+}
+
+#[test]
+fn responses_input_files_are_read_as_in_the_other_apis() {
+    // a Responses `input_file` part takes the path of a chat `file` part: inline data or an
+    // uploaded file, a PDF read as its text layer, a text file as its text
+    let dir = tmp_dir("responses-files");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let st = &h.state;
+    let pdf = small_pdf("Quarterly figures");
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("report.pdf"), Some("application/pdf"), &pdf),
+        ],
+    );
+    let pdf_id = s(&f, &["id"]).to_string();
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("notes.txt"), None, b"Remember the milk."),
+        ],
+    );
+    let txt_id = s(&f, &["id"]).to_string();
+    let data = format!("data:application/pdf;base64,{}", b64(&pdf));
+    for (part, seen) in [
+        (
+            format!(r#"{{"type":"input_file","filename":"report.pdf","file_data":"{data}"}}"#),
+            "report.pdf\n\n--- Page 1 ---\nQuarterly figures",
+        ),
+        (
+            format!(r#"{{"type":"input_file","file_id":"{pdf_id}"}}"#),
+            "report.pdf\n\n--- Page 1 ---\nQuarterly figures",
+        ),
+        (
+            format!(r#"{{"type":"input_file","file_id":"{txt_id}"}}"#),
+            "Remember the milk.",
+        ),
+    ] {
+        h.script("Ok.");
+        let body = format!(
+            r#"{{"input":[{{"role":"user","content":[{part},{{"type":"input_text","text":" Sum up."}}]}}]}}"#
+        );
+        let (status, text) = h.post("/v1/responses", &body);
+        assert_eq!(status, 200, "{part}: {text}");
+        assert!(h.last_prompt().contains(seen), "{}", h.last_prompt());
+        assert!(h.last_prompt().contains(" Sum up."), "{}", h.last_prompt());
+    }
+    // a file url is fetched only through the proxy, which this server runs without
+    let body = r#"{"input":[{"role":"user","content":[{"type":"input_file","file_url":"http://127.0.0.1:9/a.pdf"}]}]}"#;
+    let (status, text) = h.post("/v1/responses", body);
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("input[0].content[0].file_url"), "{text}");
+    assert!(text.contains("--mcp-proxy"), "{text}");
+    // a PDF without a text layer is refused, an unknown id too, a part with nothing is refused
+    for (part, says) in [
+        (
+            format!(
+                r#"{{"type":"input_file","file_data":"data:application/pdf;base64,{}"}}"#,
+                b64(&small_pdf(""))
+            ),
+            "input[0].content[0]",
+        ),
+        (
+            r#"{"type":"input_file","file_id":"file-0000000fffff000000000000"}"#.to_string(),
+            "not found",
+        ),
+        (
+            r#"{"type":"input_file","filename":"x.pdf"}"#.to_string(),
+            "needs file_data",
+        ),
+    ] {
+        let body = format!(r#"{{"input":[{{"role":"user","content":[{part}]}}]}}"#);
+        let (status, text) = h.post("/v1/responses", &body);
+        assert_eq!(status, 400, "{part}: {text}");
+        assert!(text.contains(says), "{part}: {text}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_messages_documents_notes_reach_the_reply() {
+    // the fields a document carries but the server does not apply (citations) are in the reply's
+    // list, beside the translation's own
+    let h = vision_harness(4096, 4096);
+    h.script("Ok.");
+    let body = format!(
+        r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","citations":{{"enabled":true}},"source":{{"type":"base64","media_type":"application/pdf","data":"{}"}}}},{{"type":"text","text":"Sum up."}}]}}]}}"#,
+        b64(&small_pdf("Quarterly figures"))
+    );
+    let (status, text) = h.post("/v1/messages", &body);
+    assert_eq!(status, 200, "{text}");
+    assert!(h.last_prompt().contains("Quarterly figures"), "{}", h.last_prompt());
+    let r = json::parse_json(&text).unwrap();
+    let ignored = at(&r, &["gaudium", "ignored"]).dump();
+    assert!(ignored.contains("citations"), "{ignored}");
+}
+
+/// `h` with the request document limits `limits`.
+fn with_pdf_limits(h: Harness, limits: crate::pdf::Limits) -> Harness {
+    let Harness {
+        state,
+        replies,
+        prompts,
+        images,
+        tier,
+    } = h;
+    let mut st = Arc::try_unwrap(state)
+        .ok()
+        .expect("the harness owns its state");
+    st.cfg.pdf = limits;
+    Harness {
+        state: Arc::new(st),
+        replies,
+        prompts,
+        images,
+        tier,
+    }
+}
+
+#[test]
+fn uploaded_text_files_are_counted_with_the_request_documents() {
+    // Codex sweep (#136, thread 4728998849): a text file named by file_id became text before
+    // the request's documents were counted, so `--pdf-max-docs` and the text budget never saw
+    // it; it now goes to the expansion as inline data, on every API and in count_tokens too
+    let dir = tmp_dir("text-docs-counted");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let h = with_pdf_limits(
+        h,
+        crate::pdf::Limits {
+            max_docs: 1,
+            ..crate::pdf::Limits::default()
+        },
+    );
+    let st = &h.state;
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("a.txt"), Some("text/plain"), b"Alpha text."),
+        ],
+    );
+    let a = s(&f, &["id"]).to_string();
+    let messages = |n: usize| {
+        let block = format!(r#"{{"type":"document","source":{{"type":"file","file_id":"{a}"}}}}"#);
+        format!(
+            r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![block; n].join(",")
+        )
+    };
+    let chat = |n: usize| {
+        let part = format!(r#"{{"type":"file","file":{{"file_id":"{a}"}}}}"#);
+        format!(
+            r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![part; n].join(",")
+        )
+    };
+    let responses = |n: usize| {
+        let part = format!(r#"{{"type":"input_file","file_id":"{a}"}}"#);
+        format!(
+            r#"{{"input":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![part; n].join(",")
+        )
+    };
+    let apis: [(&str, &dyn Fn(usize) -> String); 4] = [
+        ("/v1/messages", &messages),
+        ("/v1/messages/count_tokens", &messages),
+        ("/v1/chat/completions", &chat),
+        ("/v1/responses", &responses),
+    ];
+    for (path, body) in apis {
+        h.script("Ok.");
+        let (status, text) = h.post(path, &body(1));
+        assert_eq!(status, 200, "{path}: {text}");
+        if !path.ends_with("count_tokens") {
+            // the text reads as it did: the file's text alone
+            assert!(h.last_prompt().contains("Alpha text."), "{}", h.last_prompt());
+            assert!(!h.last_prompt().contains("a.txt"), "{}", h.last_prompt());
+        }
+        let (status, text) = h.post(path, &body(2));
+        assert_eq!(status, 400, "{path}: {text}");
+        assert!(text.contains("(--pdf-max-docs)"), "{path}: {text}");
+    }
+    // a text file that is not UTF-8 is refused where it is read
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("b.txt"), Some("text/plain"), b"\xff\xfe bad"),
+        ],
+    );
+    let b = s(&f, &["id"]).to_string();
+    let body = format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_id":"{b}"}}}}]}}]}}"#);
+    let (status, text) = h.post("/v1/chat/completions", &body);
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("text/plain document is not UTF-8 text"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }

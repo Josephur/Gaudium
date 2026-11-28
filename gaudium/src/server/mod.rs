@@ -62,6 +62,7 @@ use crate::vision::VisionSpec;
 
 mod a2ui;
 mod anthropic;
+mod documents;
 mod chat;
 mod chat_fields;
 mod choices;
@@ -174,6 +175,9 @@ pub struct ServerConfig {
     pub prefix_slots: u64,
     /// The MCP proxy (`--mcp-proxy` and its options).
     pub mcp_proxy: ProxyOptions,
+    /// What one PDF in a request may cost (`--pdf-max-mb`, `--pdf-max-pages`,
+    /// `--pdf-max-inflate-mb`, `--pdf-max-forms`, `--pdf-max-work`).
+    pub pdf: crate::pdf::Limits,
     /// PEM certificate chain of the HTTPS listener (`--tls-cert`).
     pub tls_cert: Option<PathBuf>,
     /// PEM private key of the HTTPS listener (`--tls-key`). Only its path is held here.
@@ -2948,10 +2952,14 @@ fn handle_detokenize(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
 
 fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
     let body_str = String::from_utf8_lossy(&req.body);
-    let Ok(val) = json::parse_json(&body_str) else {
+    let Ok(mut val) = json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON");
         return;
     };
+    if let Err(e) = expand_documents(state, req, &mut val, DocShape::Chat) {
+        write_error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
     let prompt = match prepare_prompt(state.cfg.a2ui, m, &val) {
@@ -3681,6 +3689,43 @@ fn tokenize_prompt(
     Ok((ids, Some(media)))
 }
 
+/// Turns a request's binary documents into their text (`documents.rs`): Messages `document`
+/// blocks (`messages`) or chat `file` parts. A document `url` is fetched only through the MCP
+/// proxy's rules (`McpProxy::fetch`), and only when the proxy is on. Returns the fields accepted
+/// but not applied.
+fn expand_documents(
+    state: &AppState,
+    req: &HttpRequest,
+    val: &mut JsonValue,
+    shape: DocShape,
+) -> Result<Vec<String>, String> {
+    // one verdict on the request's key, hosts and site decides a document fetch, as it decides
+    // a page's request through the proxy and a request of the MCP connector: the proxy's gate
+    // (`px_gate`, in `McpProxy::fetch`), which also refuses it when the proxy is off
+    let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
+    let fetch = |url: &str, max: u64| state.proxy.fetch_document(caller, url, max);
+    let ctx = documents::Ctx {
+        limits: state.cfg.pdf,
+        fetch: Some(&fetch),
+    };
+    match shape {
+        DocShape::Messages => documents::expand_messages(val, &ctx),
+        DocShape::Chat => documents::expand_chat(val, &ctx).map(|()| Vec::new()),
+        DocShape::Responses => documents::expand_responses(val, &ctx).map(|()| Vec::new()),
+    }
+}
+
+/// The API shape of a request whose documents are expanded (`expand_documents`).
+#[derive(Clone, Copy)]
+enum DocShape {
+    /// Messages `document` blocks.
+    Messages,
+    /// Chat-completions `file` parts.
+    Chat,
+    /// Responses `input_file` parts.
+    Responses,
+}
+
 fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(mut val) = json::parse_json(&body_str) else {
@@ -3696,7 +3741,13 @@ fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mu
             return;
         }
     };
+    // an uploaded file becomes inline file data first, so a PDF named by `file_id` is read as
+    // its text layer like an inline one
     if let Err(e) = files::resolve_chat(state, req, &mut val) {
+        write_error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
+    if let Err(e) = expand_documents(state, req, &mut val, DocShape::Chat) {
         write_error(stream, 400, "invalid_request_error", &e);
         return;
     }
@@ -3718,10 +3769,18 @@ fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) 
         api.error(stream, 400, "invalid_request_error", &e);
         return;
     }
+    let ignored = match expand_documents(state, req, &mut val, DocShape::Messages) {
+        Ok(i) => i,
+        Err(e) => {
+            api.error(stream, 400, "invalid_request_error", &e);
+            return;
+        }
+    };
     match anthropic::translate(&val) {
         Ok(t) => {
             let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
-            tool_loop::run_messages(state, caller, &val, t, stream);
+            // the documents' notes come first, then the translation's
+            tool_loop::run_messages(state, caller, &val, t, ignored, stream);
         }
         Err(e) => api.error(stream, 400, "invalid_request_error", &e),
     }
@@ -3742,7 +3801,8 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
         return;
     }
     let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
-    let rendered = anthropic::translate(&val)
+    let rendered = expand_documents(state, req, &mut val, DocShape::Messages)
+        .and_then(|_| anthropic::translate(&val))
         .map_err(tool_loop::Refused::from)
         .and_then(|mut t| {
             // the MCP servers' tools are part of the prompt: they are listed for the count too
@@ -3762,10 +3822,18 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
 fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
     let api = Api::Responses;
     let body_str = String::from_utf8_lossy(&req.body);
-    let Ok(val) = json::parse_json(&body_str) else {
+    let Ok(mut val) = json::parse_json(&body_str) else {
         api.error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
+    // `input_file` parts: an uploaded file becomes inline file data first, then a PDF (or a
+    // text file) becomes its text, as in the other APIs; the response store keeps the text
+    let expanded = files::resolve_responses(state, req, &mut val)
+        .and_then(|()| expand_documents(state, req, &mut val, DocShape::Responses));
+    if let Err(e) = expanded {
+        api.error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
     let id = match responses::new_response_id() {
         Ok(id) => id,
         Err(e) => {
@@ -3933,10 +4001,14 @@ fn handle_stored_response(
 /// `POST /apply-template`: the prompt text a chat request renders to.
 fn handle_apply_template(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
     let body_str = String::from_utf8_lossy(&req.body);
-    let Ok(val) = json::parse_json(&body_str) else {
+    let Ok(mut val) = json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON body");
         return;
     };
+    if let Err(e) = expand_documents(state, req, &mut val, DocShape::Chat) {
+        write_error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
     let m = &state.models[state.find_model(val.get("model").and_then(|v| v.as_str()))];
     match prepare_prompt(state.cfg.a2ui, m, &val) {
         Ok(p) => write_json(stream, 200, &format!("{{\"prompt\":{}}}", jq(&p.text))),

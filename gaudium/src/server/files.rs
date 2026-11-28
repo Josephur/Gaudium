@@ -572,7 +572,8 @@ fn base64(data: &[u8]) -> String {
     s
 }
 
-fn is_text(mime: &str) -> bool {
+/// Whether `mime` (an essence, lower case) is a text type: the file is UTF-8 text.
+pub(super) fn is_text(mime: &str) -> bool {
     mime.starts_with("text/")
         || matches!(
             mime,
@@ -631,15 +632,6 @@ impl Resolver<'_> {
         }
     }
 
-    fn text(&self, meta: &FileMeta, bytes: Vec<u8>, path: &str) -> Result<String, String> {
-        String::from_utf8(bytes).map_err(|_| {
-            format!(
-                "{path}: file '{}' ({}) is not UTF-8 text",
-                meta.id, meta.mime_type
-            )
-        })
-    }
-
     /// A Messages `source` object: a `file` source rewritten into the inline source it stands
     /// for; any other source is left as it is.
     fn message_source(&self, src: &mut JsonValue, image: bool, path: &str) -> Result<(), String> {
@@ -664,14 +656,9 @@ impl Resolver<'_> {
                 ("media_type", s(&meta.mime_type)),
                 ("data", JsonValue::Str(base64(&bytes))),
             ])
-        } else if is_text(&meta.mime_type) {
-            let text = self.text(&meta, bytes, path)?;
-            obj(vec![
-                ("type", s("text")),
-                ("media_type", s("text/plain")),
-                ("data", JsonValue::Str(text)),
-            ])
         } else {
+            // a document of any type stays its bytes here: the request's document expansion
+            // reads it (a text file too), counted with the request's other documents
             obj(vec![
                 ("type", s("base64")),
                 ("media_type", s(&meta.mime_type)),
@@ -724,8 +711,13 @@ impl Resolver<'_> {
                 ("image_url", obj(vec![("url", JsonValue::Str(url))])),
             ])
         } else if is_text(&meta.mime_type) {
-            let text = self.text(&meta, bytes, path)?;
-            obj(vec![("type", s("text")), ("text", JsonValue::Str(text))])
+            // read by the request's document expansion, counted with its other documents;
+            // without a filename, so its text reads as the file's text alone
+            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("file")),
+                ("file", obj(vec![("file_data", JsonValue::Str(data))])),
+            ])
         } else {
             let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
             obj(vec![
@@ -737,6 +729,43 @@ impl Resolver<'_> {
                         ("file_data", JsonValue::Str(data)),
                     ]),
                 ),
+            ])
+        };
+        Ok(())
+    }
+
+    /// A Responses `input_file` part that names an uploaded file, in the shape of a part that
+    /// carries it: an image as `input_image`, anything else (a PDF, a text file) as `input_file`
+    /// with its `file_data` (`documents.rs` reads it, a text file without its filename).
+    fn responses_part(&self, part: &mut JsonValue, path: &str) -> Result<(), String> {
+        let Some(id) = part
+            .get("file_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let (meta, bytes) = self.read(&id, path)?;
+        *part = if meta.mime_type.starts_with("image/") {
+            let url = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("input_image")),
+                ("image_url", JsonValue::Str(url)),
+            ])
+        } else if is_text(&meta.mime_type) {
+            // read by the request's document expansion, counted with its other documents;
+            // without a filename, so its text reads as the file's text alone
+            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("input_file")),
+                ("file_data", JsonValue::Str(data)),
+            ])
+        } else {
+            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("input_file")),
+                ("filename", s(&meta.filename)),
+                ("file_data", JsonValue::Str(data)),
             ])
         };
         Ok(())
@@ -784,6 +813,28 @@ pub(super) fn resolve_chat(
             for (j, p) in parts.iter_mut().enumerate() {
                 if p.get("type").and_then(JsonValue::as_str) == Some("file") {
                     r.chat_part(p, &format!("messages.{i}.content.{j}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Responses request body with its `input_file` parts that name uploaded files resolved.
+pub(super) fn resolve_responses(
+    state: &AppState,
+    req: &HttpRequest,
+    body: &mut JsonValue,
+) -> Result<(), String> {
+    let r = resolver(state, req);
+    let Some(JsonValue::Array(items)) = get_mut(body, "input") else {
+        return Ok(());
+    };
+    for (i, item) in items.iter_mut().enumerate() {
+        if let Some(JsonValue::Array(parts)) = get_mut(item, "content") {
+            for (j, p) in parts.iter_mut().enumerate() {
+                if p.get("type").and_then(JsonValue::as_str) == Some("input_file") {
+                    r.responses_part(p, &format!("input[{i}].content[{j}]"))?;
                 }
             }
         }

@@ -317,6 +317,34 @@ fn mcp_servers_run_server_side_and_the_reply_goes_on() {
 }
 
 #[test]
+fn a_documents_notes_reach_a_reply_with_mcp_servers() {
+    // the documents are read once, before the rounds: every round's prompt holds the document's
+    // text, and the fields a document carries but the server does not apply are in the reply
+    let mcp = McpServer::start();
+    let h = harness_with_proxy("127.0.0.1");
+    h.script(ROUND_CALL);
+    h.script(ROUND_END);
+    let before = h.prompts.lock().unwrap().len();
+    let (status, text) = h.post(
+        "/v1/messages",
+        &format!(
+            r#"{{"model":"any","max_tokens":256,{},"messages":[{{"role":"user","content":[{{"type":"document","citations":{{"enabled":true}},"source":{{"type":"text","media_type":"text/plain","data":"The office is in Oslo."}}}},{{"type":"text","text":"What time is it there?"}}]}}]}}"#,
+            servers(&mcp.url())
+        ),
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(at(&r, &["gaudium_tool_loop", "rounds"]).as_u64(), Some(2));
+    let ignored = at(&r, &["gaudium", "ignored"]).dump();
+    assert!(ignored.contains("citations"), "{ignored}");
+    let prompts = h.prompts.lock().unwrap()[before..].to_vec();
+    assert_eq!(prompts.len(), 2);
+    for p in &prompts {
+        assert_eq!(p.matches("The office is in Oslo.").count(), 1, "{p}");
+    }
+}
+
+#[test]
 fn mcp_blocks_stream_in_order() {
     let mcp = McpServer::start();
     let h = harness_with_proxy("127.0.0.1");
