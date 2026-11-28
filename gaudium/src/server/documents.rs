@@ -1,6 +1,7 @@
-//! Binary documents in requests: Messages `document` blocks with a PDF source (`base64` or
+//! Documents in requests: Messages `document` blocks with a PDF or text source (`base64` or
 //! `url`), chat-completions `file` parts and Responses `input_file` parts (`file_data` or
-//! `file_url`) become the text of the document before the request is translated and rendered.
+//! `file_url`) become the text of the document before the request is translated and rendered,
+//! so the translation decodes nothing.
 //!
 //! The media type a document is sent with decides how it is read (`read_as`): a PDF type as a
 //! PDF, a text type as UTF-8 text (even when the text mentions `%PDF-`), and no type or a
@@ -17,12 +18,15 @@
 //! proxy's gate on the verdicts of the request that names it, `verified/mcp_proxy.bend`), and
 //! only when the server was started with the proxy on; otherwise it is refused with a 400 that
 //! says how to send the document instead. Uploaded files (`file` sources, `file_id` parts) are
-//! read from the file store before (`files.rs`), so they arrive here as inline data.
+//! read from the file store before (`files.rs`), so they arrive here as inline data, text files
+//! too.
 //!
 //! The documents of one request are charged together to one [`pdf::Request`] budget (verified
-//! like the budgets of one PDF): each is counted before it is decoded or fetched, its text
-//! before it is kept, and the heap the expansion holds across all of them is checked at every
-//! charge, so many documents that each fit cannot add up past the caps.
+//! like the budgets of one PDF), whatever their type and however they were sent: each is
+//! counted before it is decoded or fetched, its text before it is kept, and the heap the
+//! expansion holds across all of them is checked at every charge, so many documents that each
+//! fit cannot add up past the caps. A Messages document that carries its text (a `text` or
+//! `content` source) is counted too, and its text charged as kept.
 
 use crate::json::JsonValue;
 use crate::pdf;
@@ -61,6 +65,11 @@ fn s(v: &str) -> JsonValue {
 /// Counts one more document of the request, before it is decoded or fetched.
 fn admit(req: &mut pdf::Request, path: &str) -> R<()> {
     req.admit().map_err(|e| format!("{path}: {e}"))
+}
+
+/// Charges `n` bytes of a document's text to the request's text budget, before it is kept.
+fn keep(req: &mut pdf::Request, n: usize, path: &str) -> R<()> {
+    req.keep(n as u64).map_err(|e| format!("{path}: {e}"))
 }
 
 /// How a document is read, by the media type it was sent with.
@@ -122,13 +131,13 @@ fn bytes_text(
             .map(|e| e.text())
             .map_err(|e| format!("{path}: {e}"))?,
         Read::Text => match std::str::from_utf8(bytes) {
-            Ok(t) => t.to_string(),
-            Err(_) => return Err(unsupported(&essence(media), path)),
-        },
+            Ok(t) => t,
+            Err(_) => return Err(not_utf8(&essence(media), path)),
+        }
+        .to_string(),
         Read::Sniff | Read::Other => return Err(unsupported(&essence(media), path)),
     };
-    req.keep(text.len() as u64)
-        .map_err(|e| format!("{path}: {e}"))?;
+    keep(req, text.len(), path)?;
     Ok(text)
 }
 
@@ -139,13 +148,19 @@ fn unsupported(media: &str, path: &str) -> String {
     )
 }
 
+fn not_utf8(media: &str, path: &str) -> String {
+    let what = if media.is_empty() { "the" } else { media };
+    format!("{path}: {what} document is not UTF-8 text; send it as UTF-8")
+}
+
 fn decode_base64(data: &str, path: &str) -> R<Vec<u8>> {
     super::anthropic::base64_decode(data).ok_or_else(|| format!("{path}: invalid base64 data"))
 }
 
-/// Rewrites the Messages request's document blocks whose source is a PDF (`base64` with
-/// `application/pdf`, or a `url`) into text sources. Returns the request fields accepted but
-/// not applied (`citations`).
+/// Rewrites the Messages request's document blocks whose source is a PDF or a text file
+/// (`base64`, or a `url`) into text sources, and counts the documents that carry their text
+/// (`text` and `content` sources) with them, so the translation decodes nothing. Returns the
+/// request fields accepted but not applied (`citations`).
 pub(super) fn expand_messages(body: &mut JsonValue, ctx: &Ctx) -> R<Vec<String>> {
     let mut ignored = Vec::new();
     let req = &mut pdf::Request::new(&ctx.limits);
@@ -201,10 +216,10 @@ fn document(
                 .get("media_type")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            // a PDF, or a generic binary type whose bytes show a PDF; text documents, and the
-            // refusal of other types, stay as they were for the translation
+            // a PDF, a text file, or a generic binary type whose bytes show a PDF; the refusal
+            // of other types stays for the translation, which decodes nothing
             let how = read_as(media);
-            if how != Read::Pdf && how != Read::Sniff {
+            if how == Read::Other {
                 return Ok(());
             }
             let Some(data) = src.get("data").and_then(JsonValue::as_str) else {
@@ -215,7 +230,30 @@ fn document(
             if how == Read::Sniff && !pdf::is_pdf(&bytes) {
                 return Ok(());
             }
-            bytes_text(&bytes, "application/pdf", ctx, req, path)?
+            bytes_text(&bytes, media, ctx, req, path)?
+        }
+        // text the request carries: counted as a document, and its bytes as kept text, like
+        // the text a decoded document yields
+        "text" => {
+            admit(req, path)?;
+            if let Some(t) = src.get("data").and_then(JsonValue::as_str) {
+                keep(req, t.len(), path)?;
+            }
+            return Ok(());
+        }
+        "content" => {
+            admit(req, path)?;
+            let n = match src.get("content") {
+                Some(JsonValue::Str(t)) => t.len(),
+                Some(JsonValue::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(JsonValue::as_str))
+                    .map(str::len)
+                    .sum(),
+                _ => 0,
+            };
+            keep(req, n, path)?;
+            return Ok(());
         }
         "url" => {
             let Some(url) = src.get("url").and_then(JsonValue::as_str) else {
@@ -792,6 +830,165 @@ mod tests {
         let t = fetched(Some("Application/PDF"), pdf("Typed PDF")).unwrap();
         assert!(t.contains("--- Page 1 ---\\nTyped PDF"), "{t}");
         let e = fetched(Some("text/html"), vec![0xff, 0xfe]).unwrap_err();
-        assert!(e.contains("text/html documents are not supported"), "{e}");
+        assert!(e.contains("text/html document is not UTF-8 text"), "{e}");
+    }
+
+    /// Limits that let a request carry `docs` documents with `text` bytes of text together.
+    fn small(docs: u64, text: u64) -> Ctx<'static> {
+        Ctx {
+            limits: pdf::Limits {
+                max_docs: docs,
+                max_decoded: text,
+                ..pdf::Limits::default()
+            },
+            fetch: None,
+        }
+    }
+
+    /// A Messages request whose user turn holds `blocks`.
+    fn messages_blocks(blocks: &[String]) -> JsonValue {
+        parse_json(&format!(
+            "{{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{{\"role\":\"user\",\"content\":[{}]}}]}}",
+            blocks.join(",")
+        ))
+        .unwrap()
+    }
+
+    fn text_b64_block(text: &str) -> String {
+        format!(
+            "{{\"type\":\"document\",\"source\":{{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"{}\"}}}}",
+            b64(text.as_bytes())
+        )
+    }
+
+    #[test]
+    fn text_documents_are_counted_with_the_request_on_every_api() {
+        // Codex repro (#136, thread 4728998849): a Messages base64 text/plain document was
+        // left for the translation, which decoded it after the request's budget was dropped:
+        // `max_docs = 1` let two through, and their text was never charged
+        let one = small(1, 1 << 20);
+        let two = vec![text_b64_block("first"), text_b64_block("second")];
+        expand_messages(&mut messages_blocks(&two[..1]), &one).unwrap();
+        let e = expand_messages(&mut messages_blocks(&two), &one).unwrap_err();
+        assert_eq!(
+            e,
+            "messages.0.content.1: the request's documents are too large together: there are more than 1 documents (--pdf-max-docs)"
+        );
+        // a document that carries its text counts too, whatever its source
+        let inline = "{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"inline\"}}".to_string();
+        let content = "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"parts\"}]}}".to_string();
+        let tool = format!(
+            "{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{}]}}",
+            text_b64_block("in a tool result")
+        );
+        for pair in [
+            [inline.clone(), content.clone()],
+            [content.clone(), two[0].clone()],
+            [two[0].clone(), tool.clone()],
+        ] {
+            let e = expand_messages(&mut messages_blocks(&pair), &one).unwrap_err();
+            assert!(e.ends_with("(--pdf-max-docs)"), "{pair:?}: {e}");
+            for b in pair {
+                expand_messages(&mut messages_blocks(&[b]), &one).unwrap();
+            }
+        }
+        // chat file parts and Responses input_file parts, as text files
+        let data = format!("data:text/plain;base64,{}", b64(b"some text"));
+        expand_chat(&mut chat_files(1, &data), &one).unwrap();
+        let e = expand_chat(&mut chat_files(2, &data), &one).unwrap_err();
+        assert!(
+            e.starts_with("messages[0].content[1].file: ") && e.ends_with("(--pdf-max-docs)"),
+            "{e}"
+        );
+        let responses = |n: usize| {
+            let part = format!("{{\"type\":\"input_file\",\"file_data\":\"{data}\"}}");
+            parse_json(&format!(
+                "{{\"input\":[{{\"role\":\"user\",\"content\":[{}]}}]}}",
+                vec![part; n].join(",")
+            ))
+            .unwrap()
+        };
+        expand_responses(&mut responses(1), &one).unwrap();
+        let e = expand_responses(&mut responses(2), &one).unwrap_err();
+        assert!(
+            e.starts_with("input[0].content[1]: ") && e.ends_with("(--pdf-max-docs)"),
+            "{e}"
+        );
+        assert_eq!(crate::heap_meter::reading(), None);
+    }
+
+    #[test]
+    fn the_text_of_text_documents_is_charged_together() {
+        // two text documents of 600 bytes each: each fits 1,000 bytes, together they do not
+        let c = small(100, 1000);
+        let long = "y".repeat(600);
+        let e = expand_messages(
+            &mut messages_blocks(&[text_b64_block(&long), text_b64_block(&long)]),
+            &c,
+        )
+        .unwrap_err();
+        assert!(
+            e.starts_with("messages.0.content.1: ")
+                && e.ends_with("their text is more than 1000 bytes (--pdf-max-inflate-mb)"),
+            "{e}"
+        );
+        expand_messages(&mut messages_blocks(&[text_b64_block(&long)]), &c).unwrap();
+        // text sources and decoded ones share the budget
+        let inline = format!(
+            "{{\"type\":\"document\",\"source\":{{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"{long}\"}}}}"
+        );
+        let e = expand_messages(&mut messages_blocks(&[inline, text_b64_block(&long)]), &c)
+            .unwrap_err();
+        assert!(e.ends_with("(--pdf-max-inflate-mb)"), "{e}");
+        let data = format!("data:text/plain;base64,{}", b64(long.as_bytes()));
+        let e = expand_chat(&mut chat_files(2, &data), &c).unwrap_err();
+        assert!(e.ends_with("(--pdf-max-inflate-mb)"), "{e}");
+        expand_chat(&mut chat_files(1, &data), &c).unwrap();
+        assert_eq!(crate::heap_meter::reading(), None);
+    }
+
+    #[test]
+    fn a_text_document_renders_as_its_text_source_did() {
+        // a base64 text document now becomes a text source before the translation; what the
+        // model reads is what the translation made of it before (title, context, citations
+        // note, the text itself), the same as a text source with that text
+        let text = "Line one.\nLine two, with \"quotes\" and %PDF-1.7 in it.";
+        let wrap = |source: String| {
+            format!(
+                "{{\"type\":\"document\",\"title\":\"Memo\",\"context\":\"From HR\",\"citations\":{{\"enabled\":true}},\"source\":{source}}}"
+            )
+        };
+        let by_b64 = wrap(format!(
+            "{{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"{}\"}}",
+            b64(text.as_bytes())
+        ));
+        let by_text = wrap(format!(
+            "{{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":{}}}",
+            JsonValue::Str(text.to_string()).dump()
+        ));
+        let render = |block: &str| {
+            let mut body = messages_body(block);
+            let ignored = expand_messages(&mut body, &ctx()).unwrap();
+            (ignored, super::super::anthropic::translate(&body).unwrap().chat.dump())
+        };
+        let (ignored, chat) = render(&by_b64);
+        assert_eq!(
+            ignored,
+            vec!["messages.0.content.0.citations (citations are not served)"]
+        );
+        assert_eq!((ignored, chat.clone()), render(&by_text));
+        assert!(
+            chat.contains(&format!(
+                "Memo\\n\\nFrom HR\\n\\n{}Summarise it.",
+                JsonValue::Str(text.to_string()).dump().trim_matches('"')
+            )),
+            "{chat}"
+        );
+        // the translation decodes nothing: a base64 source it is handed is refused by type
+        let mut body = messages_body(&by_b64);
+        let e = super::super::anthropic::translate(&body).unwrap_err();
+        assert!(e.contains("text/plain documents are not supported"), "{e}");
+        expand_messages(&mut body, &ctx()).unwrap();
+        assert!(super::super::anthropic::translate(&body).is_ok());
     }
 }

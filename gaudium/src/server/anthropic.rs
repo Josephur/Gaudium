@@ -210,7 +210,9 @@ fn system_text(v: &JsonValue, path: &str, ignored: &mut Vec<String>) -> R<String
     }
 }
 
-/// A document block as text (text sources; PDFs were turned into text sources before).
+/// A document block as text. Only `text` and `content` sources are read here: PDF and text
+/// documents (`base64`, `url`, uploaded files) became text sources before, counted with the
+/// request's other documents (`documents.rs`), so nothing is decoded here.
 fn document_text(b: &JsonValue, path: &str) -> R<String> {
     let Some(src) = b.get("source").filter(|x| x.as_object().is_some()) else {
         return bad(format!("{path}.source: Field required"));
@@ -234,18 +236,13 @@ fn document_text(b: &JsonValue, path: &str) -> R<String> {
             _ => return bad(format!("{sp}.content: Field required")),
         },
         "base64" => {
+            // the documents this server reads arrive as text sources; a base64 source left
+            // here is of a type it does not read
             let media = src.get("media_type").and_then(JsonValue::as_str).unwrap_or("");
-            if !media.starts_with("text/") {
-                // PDFs arrive here as text sources (`documents.rs`); other binary types do not
-                let what = if media.is_empty() { "this" } else { media };
-                return bad(format!(
-                    "{path}: {what} documents are not supported by this server (PDF and plain-text documents are); send the text"
-                ));
-            }
-            match base64_decode(text_of(src, "data", &sp)?).and_then(|b| String::from_utf8(b).ok()) {
-                Some(t) => t,
-                None => return bad(format!("{sp}.data: invalid base64 text")),
-            }
+            let what = if media.is_empty() { "this" } else { media };
+            return bad(format!(
+                "{path}: {what} documents are not supported by this server (PDF and plain-text documents are); send the text"
+            ));
         }
         "url" => {
             return bad(format!(

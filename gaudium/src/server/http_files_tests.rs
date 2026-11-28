@@ -1096,3 +1096,106 @@ fn a_messages_documents_notes_reach_the_reply() {
     let ignored = at(&r, &["gaudium", "ignored"]).dump();
     assert!(ignored.contains("citations"), "{ignored}");
 }
+
+/// `h` with the request document limits `limits`.
+fn with_pdf_limits(h: Harness, limits: crate::pdf::Limits) -> Harness {
+    let Harness {
+        state,
+        replies,
+        prompts,
+        images,
+        tier,
+    } = h;
+    let mut st = Arc::try_unwrap(state)
+        .ok()
+        .expect("the harness owns its state");
+    st.cfg.pdf = limits;
+    Harness {
+        state: Arc::new(st),
+        replies,
+        prompts,
+        images,
+        tier,
+    }
+}
+
+#[test]
+fn uploaded_text_files_are_counted_with_the_request_documents() {
+    // Codex sweep (#136, thread 4728998849): a text file named by file_id became text before
+    // the request's documents were counted, so `--pdf-max-docs` and the text budget never saw
+    // it; it now goes to the expansion as inline data, on every API and in count_tokens too
+    let dir = tmp_dir("text-docs-counted");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let h = with_pdf_limits(
+        h,
+        crate::pdf::Limits {
+            max_docs: 1,
+            ..crate::pdf::Limits::default()
+        },
+    );
+    let st = &h.state;
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("a.txt"), Some("text/plain"), b"Alpha text."),
+        ],
+    );
+    let a = s(&f, &["id"]).to_string();
+    let messages = |n: usize| {
+        let block = format!(r#"{{"type":"document","source":{{"type":"file","file_id":"{a}"}}}}"#);
+        format!(
+            r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![block; n].join(",")
+        )
+    };
+    let chat = |n: usize| {
+        let part = format!(r#"{{"type":"file","file":{{"file_id":"{a}"}}}}"#);
+        format!(
+            r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![part; n].join(",")
+        )
+    };
+    let responses = |n: usize| {
+        let part = format!(r#"{{"type":"input_file","file_id":"{a}"}}"#);
+        format!(
+            r#"{{"input":[{{"role":"user","content":[{}]}}]}}"#,
+            vec![part; n].join(",")
+        )
+    };
+    let apis: [(&str, &dyn Fn(usize) -> String); 4] = [
+        ("/v1/messages", &messages),
+        ("/v1/messages/count_tokens", &messages),
+        ("/v1/chat/completions", &chat),
+        ("/v1/responses", &responses),
+    ];
+    for (path, body) in apis {
+        h.script("Ok.");
+        let (status, text) = h.post(path, &body(1));
+        assert_eq!(status, 200, "{path}: {text}");
+        if !path.ends_with("count_tokens") {
+            // the text reads as it did: the file's text alone
+            assert!(h.last_prompt().contains("Alpha text."), "{}", h.last_prompt());
+            assert!(!h.last_prompt().contains("a.txt"), "{}", h.last_prompt());
+        }
+        let (status, text) = h.post(path, &body(2));
+        assert_eq!(status, 400, "{path}: {text}");
+        assert!(text.contains("(--pdf-max-docs)"), "{path}: {text}");
+    }
+    // a text file that is not UTF-8 is refused where it is read
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("b.txt"), Some("text/plain"), b"\xff\xfe bad"),
+        ],
+    );
+    let b = s(&f, &["id"]).to_string();
+    let body = format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"file","file":{{"file_id":"{b}"}}}}]}}]}}"#);
+    let (status, text) = h.post("/v1/chat/completions", &body);
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("text/plain document is not UTF-8 text"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
