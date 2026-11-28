@@ -826,9 +826,10 @@ pub(crate) struct Font {
     cid_text: CidText,
     /// Simple fonts: the text of each code.
     simple: Vec<Option<String>>,
-    /// Simple fonts: first code with a width, and the widths.
+    /// Simple fonts: first code with a width, and the widths (`None`: the entry is not a number,
+    /// so the code takes the default width; an explicit 0 is a width like any other).
     first_char: u32,
-    widths: Vec<f64>,
+    widths: Vec<Option<f64>>,
     /// Composite fonts: width ranges by CID (low, high, width) and the default width.
     cid_widths: Vec<(u32, u32, f64)>,
     default_width: f64,
@@ -936,7 +937,7 @@ impl Font {
                 mem.take(SIMPLE_WIDTH_COST * kept as u64)?;
                 f.widths = w[..kept]
                     .iter()
-                    .map(|o| o.as_f64().unwrap_or(0.0))
+                    .map(Obj::as_f64)
                     .collect();
             }
             f.default_width =
@@ -998,7 +999,7 @@ impl Font {
                 code.checked_sub(self.first_char)
                     .and_then(|k| self.widths.get(k as usize))
                     .copied()
-                    .filter(|w| *w > 0.0)
+                    .flatten()
                     .unwrap_or(self.default_width)
             };
             out(Glyph {

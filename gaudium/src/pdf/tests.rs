@@ -535,6 +535,20 @@ fn text_in_font(font: impl FnOnce(&mut Pdf) -> String, content: &[u8]) -> Vec<St
 }
 
 #[test]
+fn an_explicit_zero_width_is_kept() {
+    // Codex repro (#136): a glyph whose /Widths entry is 0 took the /MissingWidth advance, so
+    // "A" (0 units) "B" (500 units) at 12 points ended 12 points too far right and the "B"
+    // placed 10 points from the line start read as part of the same word
+    let content: &[u8] = b"BT /F1 12 Tf 72 700 Td (AB) Tj 10 0 Td (B) Tj ET";
+    let font = |widths: &str| {
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [{widths}] /FontDescriptor << /MissingWidth 1000 >> >>")
+    };
+    assert_eq!(text_in_font(|_| font("0 500"), content), vec!["AB B".to_string()]);
+    // an entry that is not a number still takes the default
+    assert_eq!(text_in_font(|_| font("/x 500"), content), vec!["ABB".to_string()]);
+}
+
+#[test]
 fn indirect_font_numbers_are_followed() {
     // Codex repro (#136): /Widths entries that are indirect objects counted as 0 units, so
     // "A", 500 units wide at 12 points, then "B" seven points after it, read as two words
