@@ -1855,12 +1855,13 @@ impl McpProxy {
                 return refuse("this server was started without --mcp-proxy".into());
             }
             Gate::PxGateForeign if !caller.hosts_ours => {
-                return refuse(
+                return refuse(format!(
                     "the request that asked for it names a host that is not one of this server's \
                      names: it may come from a page of another site that points its own name at \
-                     this server"
-                        .into(),
-                );
+                     this server. Its names are {}, its addresses, and the names given with \
+                     --server-name",
+                    self.server_names.join(", ")
+                ));
             }
             Gate::PxGateForeign => {
                 return refuse(
@@ -2013,6 +2014,89 @@ impl McpProxy {
                 }
             }
         }
+    }
+
+    /// Fetches a document a request names by URL (a Messages `document` block with a `url`
+    /// source) for `caller`, the request that names it. It is a request of the server's own
+    /// ([`McpProxy::fetch`]): the same gate decides it on the caller's key and site verdicts (a
+    /// page of another site, or a request that names a host that is not one of this server's
+    /// names, gets nothing fetched), the proxy must be on, the target and every address it
+    /// resolves to must be allowed, redirects go through the same checks, and the decision is
+    /// counted and listed with the proxy's others. The request sends no header of the caller's,
+    /// and the body is capped at `max_bytes` (and at `--mcp-proxy-max-mb`). Returns the body and
+    /// its content type.
+    pub fn fetch_document(
+        &self,
+        caller: Caller,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        let headers = [
+            (
+                "accept".to_string(),
+                "application/pdf, text/plain;q=0.9, text/*;q=0.8".to_string(),
+            ),
+            (
+                "user-agent".to_string(),
+                "gaudium-document-fetch".to_string(),
+            ),
+        ];
+        let cap = max_bytes.min(self.limits.max_response);
+        let too_large = || {
+            format!("the document is larger than the limit of {cap} bytes (--pdf-max-mb, --mcp-proxy-max-mb)")
+        };
+        let encoded = |f: &Fetched| {
+            f.header("content-encoding")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"))
+        };
+        let mut body: Vec<u8> = Vec::new();
+        let mut over = false;
+        let fetched = self.fetch(caller, Method::PxGet, url, &headers, None, &mut |f, data| {
+            // an answer that is not the document is not read further
+            if !(200..300).contains(&f.status) || encoded(f) {
+                return false;
+            }
+            let declared = f
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if rule::resp_cut(0, declared, cap)
+                || rule::resp_cut(body.len() as u64, data.len() as u64, cap)
+            {
+                over = true;
+                return false;
+            }
+            body.extend_from_slice(data);
+            true
+        });
+        let fetched = fetched.map_err(|e| {
+            let why = e
+                .strip_prefix("mcp proxy: ")
+                .map(|w| format!("the document url was refused: {w}"));
+            why.unwrap_or_else(|| {
+                format!(
+                    "the document url could not be fetched: {}",
+                    e.strip_prefix("proxy error: ").unwrap_or(&e)
+                )
+            })
+        })?;
+        if !(200..300).contains(&fetched.status) {
+            return Err(format!(
+                "fetching the document url {} answered HTTP {}",
+                shown_url(url),
+                fetched.status
+            ));
+        }
+        if encoded(&fetched) {
+            return Err(format!(
+                "the document url {} answered with an encoded body",
+                shown_url(url)
+            ));
+        }
+        if over {
+            return Err(too_large());
+        }
+        Ok((body, fetched.header("content-type").map(str::to_string)))
     }
 
     /// Passes a target's answer to the page as it arrives.

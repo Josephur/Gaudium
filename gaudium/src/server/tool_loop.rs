@@ -274,7 +274,9 @@ fn discover_server_tools<'a>(
 
 /// `POST /v1/messages` once translated: a request without tool servers runs as one round, as
 /// any chat request; one with them runs the tool loop. `caller`: the verdicts of the HTTP
-/// request.
+/// request. `before`: request fields accepted but not applied that were found before the
+/// translation (the documents' notes, `documents.rs`); they lead the reply's list, in every
+/// round, and are kept when the tool listing translates the request again.
 ///
 /// A refusal of admission (the proxy is off, a page of another site, too many servers) is the
 /// request's HTTP status. A streamed reply then begins, with its keep-alive, before the MCP
@@ -287,14 +289,21 @@ pub(super) fn run_messages(
     caller: Caller,
     body: &JsonValue,
     mut t: Translated,
+    before: Vec<String>,
     stream: &mut Conn,
 ) {
     let api = Api::Messages {
         show_thinking: t.show_thinking,
     };
+    let lead = |t: &mut Translated| {
+        let mut all = before.clone();
+        all.append(&mut t.ignored);
+        t.ignored = all;
+    };
     match admit_server_tools(state, caller, &t) {
         Ok(true) => {}
         Ok(false) => {
+            lead(&mut t);
             run_chat(state, &t.chat, stream, api, t.ignored, None);
             return;
         }
@@ -347,6 +356,8 @@ pub(super) fn run_messages(
             return;
         }
     };
+    // (after the discovery, which may translate the request again)
+    lead(&mut t);
     let builder = anthropic::Builder::new(t.show_thinking).with_server_tools(tools.labels());
     rounds.builder = Some(builder);
     run_loop(state, t, stream, &mut tools, &client, rounds);
