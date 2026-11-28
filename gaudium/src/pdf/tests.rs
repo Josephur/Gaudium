@@ -535,6 +535,26 @@ fn text_in_font(font: impl FnOnce(&mut Pdf) -> String, content: &[u8]) -> Vec<St
 }
 
 #[test]
+fn horizontal_scaling_scales_the_word_gap() {
+    // Codex repro (#136): at 10% horizontal scaling "A" is 0.6 points wide and "B" starts 0.4
+    // points after it, the same gap as 4 points at 100%: both are two words
+    let font = || "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [500 500] >>".to_string();
+    let words = vec!["A B".to_string()];
+    let narrow: &[u8] = b"BT /F1 12 Tf 72 700 Td 10 Tz (A) Tj 1 0 Td (B) Tj ET";
+    let plain: &[u8] = b"BT /F1 12 Tf 72 700 Td 100 Tz (A) Tj 10 0 Td (B) Tj ET";
+    assert_eq!(text_in_font(|_| font(), plain), words);
+    assert_eq!(text_in_font(|_| font(), narrow), words);
+    // touching glyphs stay one word at any scaling
+    let touching: &[u8] = b"BT /F1 12 Tf 72 700 Td 10 Tz (A) Tj 0.6 0 Td (B) Tj ET";
+    assert_eq!(text_in_font(|_| font(), touching), vec!["AB".to_string()]);
+    // negative scaling runs the text against the baseline: the gap is measured that way
+    let mirrored: &[u8] = b"BT /F1 12 Tf 300 700 Td -100 Tz (A) Tj -10 0 Td (B) Tj ET";
+    assert_eq!(text_in_font(|_| font(), mirrored), words);
+    let mirrored_touching: &[u8] = b"BT /F1 12 Tf 300 700 Td -100 Tz (A) Tj -6 0 Td (B) Tj ET";
+    assert_eq!(text_in_font(|_| font(), mirrored_touching), vec!["AB".to_string()]);
+}
+
+#[test]
 fn an_explicit_zero_width_is_kept() {
     // Codex repro (#136): a glyph whose /Widths entry is 0 took the /MissingWidth advance, so
     // "A" (0 units) "B" (500 units) at 12 points ended 12 points too far right and the "B"

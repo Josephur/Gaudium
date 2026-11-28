@@ -342,7 +342,9 @@ impl<'d, 'a> Page<'d, 'a> {
         };
         let trm = tm.then(gs.ctm);
         let height = gs.size.abs() * trm.c.hypot(trm.d);
-        let em = gs.size.abs() * trm.a.hypot(trm.b);
+        // the gap is measured against the font size as drawn: horizontal scaling (Tz) narrows or
+        // widens the advances, so it scales the word gap too
+        let em = gs.size.abs() * gs.th.abs() * trm.a.hypot(trm.b);
         let mut text = String::new();
         let budget = &mut *self.text_budget;
         font.glyphs(s, &mut self.doc.work, |g| {
@@ -361,7 +363,10 @@ impl<'d, 'a> Page<'d, 'a> {
         self.place(trm.e, trm.f, height, em);
         self.out.push_str(&text);
         let end = tm.then(gs.ctm);
+        // the text runs along the baseline, or against it when the size times the horizontal
+        // scaling is negative (the advances then go the other way)
         let (ux, uy) = baseline(&trm);
+        let (ux, uy) = if gs.size * gs.th < 0.0 { (-ux, -uy) } else { (ux, uy) };
         self.last = Some(Last {
             x: end.e,
             y: end.f,
