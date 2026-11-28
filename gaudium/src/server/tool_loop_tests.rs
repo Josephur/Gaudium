@@ -982,10 +982,12 @@ fn the_stream_keeps_alive_while_a_tool_runs() {
 
 /// A reply of several rounds keeps one keep-alive for the whole reply. When a heartbeat finds the
 /// client gone while a round runs (a long prefill writes nothing), the cancel reaches the engine
-/// flag of the round attached then, not only the reply's own flag (Codex on #134).
+/// flags of the round attached then (each of its generations), not only the reply's own flag
+/// (Codex on #134).
 #[test]
 fn a_heartbeat_that_finds_the_client_gone_cancels_the_round_that_runs() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::choices::ChoiceGroup;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let tx = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -993,34 +995,37 @@ fn a_heartbeat_that_finds_the_client_gone_cancels_the_round_that_runs() {
     let entry = CancelEntry::rounds();
     let sink = SseSink::new(tx.into());
     // the first round began the stream and its keep-alive, which cancels through the entry
-    let first = Arc::new(AtomicBool::new(false));
+    let first = Arc::new(ChoiceGroup::new(1));
     entry.attach(&first);
     let _keep_alive = sink.keep_alive(
         ": keep-alive\n\n".into(),
         Duration::from_millis(10),
         entry.clone(),
     );
-    // a later round runs now under its own engine flag; the client leaves during its prefill
-    let round = Arc::new(AtomicBool::new(false));
+    // a later round runs now under engine flags of its own; the client leaves during its prefill
+    let round = Arc::new(ChoiceGroup::new(2));
     entry.attach(&round);
     drop(rx);
     let t = Instant::now();
-    while !round.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+    while !round.cancelled() && t.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        round.load(Ordering::Relaxed),
-        "the running round's engine flag is cancelled"
-    );
+    assert!(round.cancelled(), "the running round is cancelled");
+    for r in 0..2 {
+        assert!(
+            round.flag(r).load(Ordering::Relaxed),
+            "every engine flag of the running round is set"
+        );
+    }
     assert!(entry.cancelled(), "the reply is cancelled too");
     assert!(
-        !first.load(Ordering::Relaxed),
+        !first.flag(0).load(Ordering::Relaxed) && !first.cancelled(),
         "a round that no longer runs is not touched"
     );
     // a round attached after the client left starts cancelled
-    let after = Arc::new(AtomicBool::new(false));
+    let after = Arc::new(ChoiceGroup::new(1));
     entry.attach(&after);
-    assert!(after.load(Ordering::Relaxed));
+    assert!(after.flag(0).load(Ordering::Relaxed));
 }
 
 fn tools_lists(mcp: &McpServer) -> usize {

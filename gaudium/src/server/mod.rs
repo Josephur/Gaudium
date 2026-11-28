@@ -64,6 +64,8 @@ mod a2ui;
 mod anthropic;
 mod chat;
 mod chat_fields;
+mod choices;
+pub use choices::{DEFAULT_MAX_CHOICES, MAX_CHOICES};
 mod completion;
 mod conn;
 pub mod file_store;
@@ -187,6 +189,8 @@ pub struct ServerConfig {
     /// Requests a model runs at once (`--parallel`): lanes of their own, decoded together.
     /// Models whose engine or drafter has no batched steps are served with one lane.
     pub parallel: u64,
+    /// Choices a chat request may ask for (`n`, `--max-choices`).
+    pub max_choices: u64,
     /// Trim the recipe cache to a budget in the background (`--cache-max-gb`); `None` = never.
     pub cache_trim: Option<crate::synapse::recipe_trim::ServerTrim>,
     /// Device-trace windows (`--profile-steps`) of the batched launches of a model served with
@@ -425,7 +429,8 @@ struct AppState {
     slot: Mutex<EngineSlot>,
     /// Serializes device-level load/generate/unload operations without blocking status reads.
     card_op: Mutex<()>,
-    /// What `POST /v1/chat/completions/control` cancels, by reply id.
+    /// What a cancel by reply id reaches (`POST /v1/chat/completions/control`, a DELETE or a
+    /// cancel of a response): every generation the reply runs.
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
     next_req_id: AtomicU64,
     hub: EventHub,
@@ -3408,60 +3413,67 @@ fn handle_chat_control(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
 /// a budgeted request with penalties is refused (`think_penalties_ok`).
 const THINK_RESUME_CARRIES_PENALTIES: bool = false;
 
-/// What a cancel by one reply id reaches: the reply's own flag, and the engine flag of the
-/// generation it runs now. A reply with server-side tools runs one generation per round under the
-/// one id its client saw first (`tool_loop.rs`): a cancel reaches whichever round runs, and the
-/// loop between rounds. A stop the parser asks for (a stop string, the call limit) sets only the
-/// generation's own flag, never the reply's.
+/// Whether a resumed answer (after a thinking budget's forced close) runs for each choice of a
+/// request with `n > 1` on its own. Not yet: such a request is refused (`ch_think_ok`).
+const THINK_RESUME_PER_CHOICE: bool = false;
+
+/// What a cancel by one reply id reaches: the reply's own flag, and the generations it runs now
+/// (a request's [`choices::ChoiceGroup`]: one generation, or one per choice of a chat request with
+/// `n > 1`). A reply with server-side tools runs one generation per round under the one id its
+/// client saw first (`tool_loop.rs`): a cancel reaches whichever round runs, and the loop between
+/// rounds. A stop the parser asks for (a stop string, the call limit) sets only the generation's
+/// own flag, never the reply's.
 pub(super) struct CancelEntry {
-    reply: Arc<AtomicBool>,
-    engine: Mutex<Arc<AtomicBool>>,
+    reply: AtomicBool,
+    engine: Mutex<Option<Arc<choices::ChoiceGroup>>>,
 }
 
 impl CancelEntry {
-    /// A reply of one generation, whose engine flag is the reply's flag.
-    fn single(flag: &Arc<AtomicBool>) -> Arc<CancelEntry> {
+    /// A reply of one request, whose generations are `group`'s.
+    fn single(group: &Arc<choices::ChoiceGroup>) -> Arc<CancelEntry> {
         Arc::new(CancelEntry {
-            reply: Arc::clone(flag),
-            engine: Mutex::new(Arc::clone(flag)),
+            reply: AtomicBool::new(false),
+            engine: Mutex::new(Some(Arc::clone(group))),
         })
     }
 
-    /// A reply of several generations, none running yet.
+    /// A reply of several rounds, none running yet.
     pub(super) fn rounds() -> Arc<CancelEntry> {
         Arc::new(CancelEntry {
-            reply: Arc::new(AtomicBool::new(false)),
-            engine: Mutex::new(Arc::new(AtomicBool::new(false))),
+            reply: AtomicBool::new(false),
+            engine: Mutex::new(None),
         })
     }
 
-    /// Cancels the reply and the generation it runs.
+    /// Cancels the reply and every generation it runs. Idempotent.
     pub(super) fn cancel(&self) {
+        // under the lock, so an `attach` never misses it
+        let e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         self.reply.store(true, Ordering::Relaxed);
-        self.engine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store(true, Ordering::Relaxed);
+        if let Some(g) = e.as_ref() {
+            g.cancel_all();
+        }
     }
 
-    /// The reply was cancelled (or its client went away: the keep-alive found it gone).
+    /// The reply was cancelled (or its client went away: the keep-alive or a write found it
+    /// gone).
     pub(super) fn cancelled(&self) -> bool {
         self.reply.load(Ordering::Relaxed)
     }
 
-    /// `engine` is the generation the reply runs now; a reply already cancelled cancels it at
-    /// once.
-    fn attach(&self, engine: &Arc<AtomicBool>) {
+    /// `group` holds the generations the reply runs now; a reply already cancelled cancels them
+    /// at once.
+    fn attach(&self, group: &Arc<choices::ChoiceGroup>) {
         let mut e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
-        *e = Arc::clone(engine);
+        *e = Some(Arc::clone(group));
         if self.reply.load(Ordering::Relaxed) {
-            engine.store(true, Ordering::Relaxed);
+            group.cancel_all();
         }
     }
 }
 
-/// A heartbeat of the reply's stream that finds the client gone cancels the reply and the
-/// generation it runs then, as a cancel by its id does.
+/// A heartbeat of the reply's stream, or a write to it, that finds the client gone cancels the
+/// reply and every generation it runs then, as a cancel by its id does.
 impl stream_out::Cancel for CancelEntry {
     fn cancel(&self) {
         CancelEntry::cancel(self);
@@ -3983,19 +3995,46 @@ fn set_token_rates(rep: &mut crate::engine::GenReport) {
     };
 }
 
-/// Puts `job` in the model's lane session (starting the session when it is not running) and
-/// waits for its lane: the job's events then come on the returned channel. `job.out` is
-/// replaced by the channel's sender.
+/// The events of a request's lane jobs, each tagged with its generation: first those that came
+/// while the request waited for its first job's lane, then the channel's.
+struct LaneEvents {
+    rx: std::sync::mpsc::Receiver<(usize, LaneOut)>,
+    early: VecDeque<(usize, LaneOut)>,
+}
+
+impl LaneEvents {
+    /// The next event; `None` once every job's sender is gone.
+    fn recv(&mut self) -> Option<(usize, LaneOut)> {
+        self.early.pop_front().or_else(|| self.rx.recv().ok())
+    }
+}
+
+/// Puts `jobs` (generations `0..`, queued together: the first prefills the prompt, the ones that
+/// find a lane beside it copy it from there) in the model's lane session, starting the session
+/// when it is not running, and waits for the first one's lane: the jobs' events then come tagged
+/// by generation. Each job's `out` is replaced by the channel's sender. A session that can not
+/// start ends them all here; with `group` (the jobs are its generations, counted there) the
+/// others are told to stop, and the error comes once each one delivered its end.
 fn join_lanes(
     state: &Arc<AppState>,
     idx: usize,
-    mut job: LaneJob,
-) -> Result<std::sync::mpsc::Receiver<LaneOut>, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    job.out = Box::new(move |ev| {
-        let _ = tx.send(ev);
-    });
-    if state.lanes.submit(idx, job) {
+    jobs: Vec<LaneJob>,
+    group: Option<&choices::ChoiceGroup>,
+) -> Result<LaneEvents, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
+    let jobs: Vec<LaneJob> = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(r, mut job)| {
+            let tx = tx.clone();
+            job.out = Box::new(move |ev| {
+                let _ = tx.send((r, ev));
+            });
+            job
+        })
+        .collect();
+    drop(tx);
+    if state.lanes.submit_all(idx, jobs) {
         let st = Arc::clone(state);
         if let Err(e) = thread::Builder::new()
             .name("gaudium-lanes".into())
@@ -4006,12 +4045,41 @@ fn join_lanes(
                 .fail_waiting(idx, &format!("start the lane session: {e}"));
         }
     }
-    // the request waits for a lane; a session that cannot start ends it here
-    match rx.recv() {
-        Ok(LaneOut::Started { .. }) => Ok(rx),
-        Ok(LaneOut::Done(d)) => Err(d.report.err().unwrap_or_default()),
-        Ok(LaneOut::Token(_)) | Err(_) => Err("the lane session ended".to_string()),
+    // the request waits for its first job's lane; a session that cannot start ends it here
+    let mut early = VecDeque::new();
+    let err = loop {
+        match rx.recv() {
+            Ok((0, LaneOut::Started { .. })) => break None,
+            Ok((0, LaneOut::Done(d))) => {
+                if let Some(g) = group {
+                    g.run_ended();
+                }
+                break Some(d.report.err().unwrap_or_default());
+            }
+            Ok((0, LaneOut::Token(_))) | Err(_) => break Some("the lane session ended".to_string()),
+            Ok(other) => early.push_back(other),
+        }
+    };
+    let Some(e) = err else {
+        return Ok(LaneEvents { rx, early });
+    };
+    if let Some(g) = group {
+        // the other generations are stopped, and the request answers once each has ended
+        g.cancel_all();
+        for (_, ev) in early.drain(..) {
+            if matches!(ev, LaneOut::Done(_)) {
+                g.run_ended();
+            }
+        }
+        while !g.done() {
+            match rx.recv() {
+                Ok((_, LaneOut::Done(_))) => g.run_ended(),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
     }
+    Err(e)
 }
 
 /// A request refused before the engine takes it: a status and an error body, or, for a later round
@@ -4338,7 +4406,8 @@ fn run_prompt(
         Api::Completion { native: false } => completion::logprobs_field(val),
         Api::Completion { native: true } | Api::Messages { .. } | Api::Responses => Ok(None),
     };
-    let logprobs = match lp_asked {
+    // (the `top_logprobs` count; each generation gets a tap of its own below, `taps`)
+    let lp_top = match lp_asked {
         Ok(Some(_)) if !crate::engine::has_logprob_readout(m.spec.family, m.lanes) => {
             api.error(
                 stream,
@@ -4348,7 +4417,7 @@ fn run_prompt(
             );
             return;
         }
-        Ok(t) => t.map(crate::logprobs::LogprobTap::new),
+        Ok(t) => t,
         Err(e) => {
             api.error(stream, 400, "invalid_request_error", &e);
             return;
@@ -4388,6 +4457,19 @@ fn run_prompt(
             return;
         }
     }
+
+    // `n` choices (chat completions; the other APIs have none, and the completion endpoints
+    // refuse n > 1 when they parse the request): a count the server's bound admits
+    let n_choices = match api {
+        Api::Chat => match choices::requested_n(val, state.cfg.max_choices) {
+            Ok(n) => n,
+            Err(e) => {
+                api.error(stream, 400, "invalid_request_error", &e);
+                return;
+            }
+        },
+        Api::Messages { .. } | Api::Completion { .. } | Api::Responses => 1,
+    };
 
     let req_num = state.next_req_id.fetch_add(1, Ordering::Relaxed);
     // a round of a reply with server-side tools goes by the reply's id: the one its client saw
@@ -4462,7 +4544,23 @@ fn run_prompt(
         );
         return;
     }
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    // A budgeted reply is cut and resumed as one second generation: with more than one choice,
+    // each would need a think gate and a resume of its own.
+    if !crate::verified::ch_think_ok(n_choices, think_budget.is_some(), THINK_RESUME_PER_CHOICE) {
+        api.error(
+            stream,
+            400,
+            "invalid_request_error",
+            &format!(
+                "{think_field} can not be combined with n > 1 yet: send n = 1, or leave the budget out"
+            ),
+        );
+        return;
+    }
+    // The request's generations (`ch_runs`: one per sampled choice, one for all the choices of a
+    // greedy request), each with a stop flag of its own; a cancel of the request stops them all.
+    let runs = crate::verified::ch_runs(n_choices, is_greedy) as usize;
+    let group = Arc::new(choices::ChoiceGroup::new(runs));
     // The request can be cancelled from now on (`/v1/chat/completions/control`, a DELETE or a
     // cancel of a response), while it waits for the card too: a cancelled request leaves the
     // queue and never reaches the engine. Its entry goes when this function returns. A round of
@@ -4471,23 +4569,28 @@ fn run_prompt(
     // generation's flag.
     let round_cancel: Option<Arc<CancelEntry>> = rounds.as_deref().map(|r| Arc::clone(&r.cancel));
     let own_cancel = round_cancel.is_none();
-    let _cancel_slot = match &round_cancel {
+    // what a cancel by id, a failed write to the client and its keep-alive reach: every
+    // generation of the request, through the reply's entry
+    let entry: Arc<CancelEntry> = match &round_cancel {
         Some(entry) => {
-            entry.attach(&cancel_flag);
-            None
+            entry.attach(&group);
+            Arc::clone(entry)
         }
         None => {
+            let entry = CancelEntry::single(&group);
             state
                 .cancels
                 .lock()
                 .unwrap()
-                .insert(req_id.clone(), CancelEntry::single(&cancel_flag));
-            Some(CancelSlot {
-                cancels: &state.cancels,
-                id: &req_id,
-            })
+                .insert(req_id.clone(), Arc::clone(&entry));
+            entry
         }
     };
+    let cancel: Arc<dyn stream_out::Cancel> = entry.clone();
+    let _cancel_slot = own_cancel.then(|| CancelSlot {
+        cancels: &state.cancels,
+        id: &req_id,
+    });
     // (an early removal of the request's own entry; a round's is the loop's)
     let release_cancel = || {
         if own_cancel {
@@ -4549,8 +4652,9 @@ fn run_prompt(
             r.keep_alive = s.keep_alive(api.keep_alive_line(), heartbeat, r.cancel.clone());
         }
         (Some(_), _) => {}
+        // a request's own: a heartbeat that finds the client gone stops every generation
         (None, Some(s)) => {
-            _keep_alive = s.keep_alive(api.keep_alive_line(), heartbeat, cancel_flag.clone());
+            _keep_alive = s.keep_alive(api.keep_alive_line(), heartbeat, Arc::clone(&cancel));
         }
         (None, None) => {}
     }
@@ -4602,7 +4706,7 @@ fn run_prompt(
                 idx,
                 || state.ready_model(),
                 || TurnLimits::read(state.cfg.queue_config.as_deref()),
-                || cancel_flag.load(Ordering::Relaxed),
+                || group.cancelled(),
             )
         })
         .flatten();
@@ -4641,7 +4745,7 @@ fn run_prompt(
         }
     };
     // (before any model load: a deleted request never swaps the card's model)
-    if cancel_flag.load(Ordering::Relaxed) {
+    if group.cancelled() {
         drop(turn);
         rguard.cancel();
         debug_assert!(rguard.is_terminal());
@@ -4673,7 +4777,7 @@ fn run_prompt(
 
     // Cancelled while the model loaded (the client gone included: its keep-alive sets the flag):
     // the engine does not take the request.
-    if cancel_flag.load(Ordering::Relaxed) || sink.as_ref().is_some_and(SseSink::failed) {
+    if group.cancelled() || sink.as_ref().is_some_and(SseSink::failed) {
         drop(turn);
         rguard.cancel();
         debug_assert!(rguard.is_terminal());
@@ -4699,36 +4803,44 @@ fn run_prompt(
             .unwrap_or(true),
         penalties,
         grammar,
-        logprobs: logprobs.clone(),
         ..Qwen3GenParams::default()
+    };
+    // Each generation's own log-probability tap (the engine pushes one entry per token it
+    // emits, so a tap follows one stream of tokens): the choices that read generation `r` take
+    // their entries from `taps[r]`. (Lanes have no readout yet, `has_logprob_readout`: a request
+    // that asks runs its generations one after the other on the engine.)
+    let taps: Vec<Option<crate::logprobs::LogprobTap>> = (0..runs)
+        .map(|_| lp_top.map(crate::logprobs::LogprobTap::new))
+        .collect();
+
+    // generation `r` runs with the seed of choice `r` (a greedy request's one generation with the
+    // request's seed)
+    let run_params = |r: usize| Qwen3GenParams {
+        seed: choices::choice_seed(seed, r as u64),
+        logprobs: taps[r].clone(),
+        ..params.clone()
     };
 
     // The engine takes the request: alone (the engine out of the slot for this request), or in
-    // a lane of the model's lane session.
-    let mut images = media.map(|md| md.into_tower_inputs());
-    // a reply resumed after its thinking budget gives the engine the same images again
-    let images_again = if think_budget.is_some() {
-        images.clone()
-    } else {
-        None
-    };
-    let mut lane_rx: Option<std::sync::mpsc::Receiver<LaneOut>> = None;
+    // lanes of the model's lane session (its generations queued together). Every generation, and
+    // a reply resumed after its thinking budget, gives the engine the same images.
+    let tower = media.map(|md| md.into_tower_inputs());
+    let mut lane_feed: Option<LaneEvents> = None;
     let mut _op = None;
     let (mut engine, hbm_bytes) = if lane_mode {
-        let started = join_lanes(
-            state,
-            idx,
-            LaneJob {
+        let jobs: Vec<LaneJob> = (0..runs)
+            .map(|r| LaneJob {
                 id: req_num,
                 prompt: prompt_ids.clone(),
-                params: params.clone(),
-                images: images.take(),
-                cancel: Arc::clone(&cancel_flag),
+                params: run_params(r),
+                images: tower.clone(),
+                cancel: group.flag(r),
                 out: Box::new(|_| {}),
-            },
-        );
-        let (rx, err) = match started {
-            Ok(rx) => (Some(rx), None),
+            })
+            .collect();
+        let started = join_lanes(state, idx, jobs, Some(&group));
+        let (feed, err) = match started {
+            Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
         };
         if let Some(e) = err {
@@ -4758,7 +4870,7 @@ fn run_prompt(
         };
         state.publish_engine_event();
         step_request_guard(&mut rguard, ReqEvent::EvReqStartPrefill, &req_id);
-        lane_rx = rx;
+        lane_feed = feed;
         (None, hbm)
     } else {
         // Acquire card op lock for exclusive Gaudi 2 execution.
@@ -4806,22 +4918,39 @@ fn run_prompt(
     let queued_ms = t_arrival.elapsed().as_secs_f64() * 1e3;
     state.publish_request(req_num, format!("{{{}}}", req_base("prefill", queued_ms)));
 
-    let mut decoder = StreamDecoder::new(&m.tokenizer);
-    // Generated text -> reasoning, content and tool calls (and the request's stop strings).
-    // (a completion's text passes through as generated: its parser looks for no family tags)
-    let mut parser = OutputParser::new(
-        prompt.reasoning_open,
-        split_reasoning,
-        prompt.tools.clone(),
-        stop_seqs,
-        match api {
-            Api::Completion { .. } => outparse::OutputFormat::default(),
-            _ => m.format.clone(),
-        },
-    );
-    if prompt.single_call {
-        parser.set_max_calls(1);
+    // Each generation's text -> reasoning, content and tool calls (and the request's stop
+    // strings); the choices it answers, those that read it (`ch_run_of`: greedy, one generation
+    // for all of them; sampled, its own). (A completion's text passes through as generated: its
+    // parser looks for no family tags.)
+    struct Gen<'t> {
+        decoder: StreamDecoder<'t>,
+        parser: OutputParser,
+        choices: Vec<usize>,
     }
+    let n_out = n_choices as usize;
+    let mut gens: Vec<Gen<'_>> = (0..runs)
+        .map(|r| {
+            let mut parser = OutputParser::new(
+                prompt.reasoning_open,
+                split_reasoning,
+                prompt.tools.clone(),
+                stop_seqs.clone(),
+                match api {
+                    Api::Completion { .. } => outparse::OutputFormat::default(),
+                    _ => m.format.clone(),
+                },
+            );
+            if prompt.single_call {
+                parser.set_max_calls(1);
+            }
+            Gen {
+                decoder: StreamDecoder::new(&m.tokenizer),
+                parser,
+                choices: choices::choices_of(r, runs, n_out),
+            }
+        })
+        .collect();
+    let gen_choices: Vec<Vec<usize>> = gens.iter().map(|g| g.choices.clone()).collect();
     let format = &m.format;
     let mut started_decode = false;
     let tok_ref = Arc::clone(&m.tokenizer);
@@ -4841,35 +4970,45 @@ fn run_prompt(
         .as_ref()
         .and_then(|e| e.live_profile())
         .filter(|h| h.is_live());
-    let out = Arc::new(Mutex::new(StreamOut::new(
-        sink.clone(),
-        &req_id,
-        &model_id,
-        created,
-        timings_per_token,
-        return_progress,
-        n_prompt,
-        live.is_some(),
-        Arc::clone(&cancel_flag),
-        match api {
-            Api::Chat | Api::Messages { .. } | Api::Responses => ChunkForm::Chat,
-            Api::Completion { native: false } => ChunkForm::Text,
-            Api::Completion { native: true } => ChunkForm::Native,
-        },
-    )));
-    out.lock().unwrap().logprobs = logprobs.is_some();
-    {
+    // one writer per choice, all on the request's one stream
+    let outs: Vec<Arc<Mutex<StreamOut>>> = (0..n_out)
+        .map(|c| {
+            Arc::new(Mutex::new(
+                StreamOut::new(
+                    sink.clone(),
+                    &req_id,
+                    &model_id,
+                    created,
+                    timings_per_token,
+                    return_progress,
+                    n_prompt,
+                    live.is_some(),
+                    Arc::clone(&cancel),
+                    match api {
+                        Api::Chat | Api::Messages { .. } | Api::Responses => ChunkForm::Chat,
+                        Api::Completion { native: false } => ChunkForm::Text,
+                        Api::Completion { native: true } => ChunkForm::Native,
+                    },
+                )
+                .with_index(c as u64)
+                .with_logprobs(lp_top.is_some()),
+            ))
+        })
+        .collect();
+    for (c, out) in outs.iter().enumerate() {
         // The chat role chunk goes out now, so a client times its request from the moment the
         // engine took it. (The Messages stream began with `message_start` at admission.)
         let mut o = out.lock().unwrap();
         match api {
             Api::Chat => {
                 let init_chunk = format!(
-                    "data: {{{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n",
+                    "data: {{{},\"choices\":[{{\"index\":{c},\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n",
                     o.chunk_head(),
                 );
                 o.write(&init_chunk);
             }
+            // (one choice: the Messages API has no `n`; a later round of a reply with
+            // server-side tools goes on with the blocks of the rounds before)
             Api::Messages { show_thinking, .. } => {
                 o.anth = Some(
                     rounds
@@ -4883,70 +5022,54 @@ fn run_prompt(
                 let init_chunk = o.text_chunk(None, "");
                 o.write(&init_chunk);
             }
-            // (the Responses stream began with `response.created` at admission)
+            // (the Responses stream began with `response.created` at admission; one choice)
             Api::Responses => o.resp = resp_start.take(),
         }
-        // A forced tool call's opening is already in the prompt: the parser reads it first.
-        if !prompt.forced_prefix.is_empty() {
-            o.add(parser.feed(&prompt.forced_prefix));
-        }
     }
-    if let Some(h) = &live {
-        let sink_out = Arc::clone(&out);
-        h.set_launch_sink(Some(Box::new(move |ev| {
-            sink_out.lock().unwrap().on_event(ev);
-        })));
+    // A forced tool call's opening is already in the prompt: each parser reads it first.
+    if !prompt.forced_prefix.is_empty() {
+        for g in gens.iter_mut() {
+            let d = g.parser.feed(&prompt.forced_prefix);
+            for &c in &g.choices {
+                outs[c].lock().unwrap().add(d.clone());
+            }
+        }
     }
 
     let mut last_live_pub = Instant::now();
     let mut lane_done: Option<Box<LaneDone>> = None;
-    // The thinking budget's gate, which every generated token passes first; the reply's tokens
-    // as kept (a reply resumed after a forced end of thinking is prompted with them); the
-    // request's current cancel flag (a resumed reply runs under a fresh one).
+    // The thinking budget's gate, which every generated token passes first (one choice:
+    // `ch_think_ok`); each generation's tokens as kept (a reply resumed after a forced end of
+    // thinking is prompted with them); whether the client cancelled before a cut.
     let think = RefCell::new(think_budget);
     let think_cut: Cell<Option<ThinkStep>> = Cell::new(None);
     let client_cancelled = Cell::new(false);
-    let kept: RefCell<Vec<i32>> = RefCell::new(Vec::new());
-    let cancel_now = RefCell::new(Arc::clone(&cancel_flag));
-    // characters of output text before the next token (a text completion's `text_offset`)
-    let mut lp_chars: u64 = 0;
-    let report = {
-        let mut on_token = |tok_id: i32| {
-            // The token's log-probability entry: the engine pushed it before the token. It is
-            // taken for every token handed over, kept or dropped, so the tap stays in step.
-            let mut lp_read = logprobs.as_ref().map(|tap| tap.pop());
+    let kept: RefCell<Vec<Vec<i32>>> = RefCell::new(vec![Vec::new(); runs]);
+    // each generation's characters of output text before its next token (a text completion's
+    // `text_offset`)
+    let mut lp_chars: Vec<u64> = vec![0; runs];
+    let reports: Vec<Result<crate::engine::GenReport, String>> = {
+        let mut on_token = |r: usize, tok_id: i32| {
+            let g = &mut gens[r];
+            // The token's log-probability entry: the engine pushed it on this generation's own
+            // tap before the token. It is taken for every token handed over, kept or dropped, so
+            // the tap stays in step.
+            let mut lp_read = taps[r].as_ref().map(|tap| tap.pop());
             let mut forced = false;
             let mut toks: &[i32] = std::slice::from_ref(&tok_id);
-            if let Some(tb) = think.borrow_mut().as_mut().filter(|_| !parser.stopped()) {
+            if let Some(tb) = think.borrow_mut().as_mut().filter(|_| !g.parser.stopped()) {
                 // the rest of the launch after a cut is dropped
                 if think_cut.get().is_some() {
                     return;
                 }
-                match tb.step(parser.in_reasoning()) {
+                match tb.step(g.parser.in_reasoning()) {
                     ThinkStep::Keep => {}
                     step @ (ThinkStep::Close | ThinkStep::End) => {
-                        // The engine stops this generation. A client cancel that came before
-                        // this point is on the old flag; one that comes later finds the new one.
+                        // The engine stops this generation; what runs next runs under a fresh
+                        // flag, which a cancel of the request reaches like the old one.
                         think_cut.set(Some(step));
-                        let fresh = Arc::new(AtomicBool::new(false));
-                        match &round_cancel {
-                            // a round: the reply's entry (and the reply's keep-alive, which
-                            // cancels through it) reaches the resumed generation from now on
-                            Some(entry) => {
-                                entry.attach(&fresh);
-                                out.lock().unwrap().set_cancel(Arc::clone(&fresh), false);
-                            }
-                            None => {
-                                state
-                                    .cancels
-                                    .lock()
-                                    .unwrap()
-                                    .insert(req_id.clone(), CancelEntry::single(&fresh));
-                                out.lock().unwrap().set_cancel(Arc::clone(&fresh), true);
-                            }
-                        }
-                        let old = std::mem::replace(&mut *cancel_now.borrow_mut(), fresh);
-                        client_cancelled.set(old.swap(true, Ordering::Relaxed));
+                        let (_fresh, cancelled) = group.renew(r);
+                        client_cancelled.set(cancelled);
                         if step == ThinkStep::End {
                             return;
                         }
@@ -4958,44 +5081,49 @@ fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                kept.borrow_mut().push(tok_id);
+                kept.borrow_mut()[r].push(tok_id);
                 let piece = if tok_ref.is_special(tok_id) {
                     // a special token is text only when it is part of the family's tags
                     let text = String::from_utf8_lossy(tok_ref.token_bytes(tok_id)).into_owned();
                     if format.is_marker_piece(&text) {
-                        decoder.flush() + &text
+                        g.decoder.flush() + &text
                     } else {
                         String::new()
                     }
                 } else {
-                    decoder.push(tok_id)
+                    g.decoder.push(tok_id)
                 };
                 let delta = if piece.is_empty() {
                     Delta::default()
                 } else {
-                    parser.feed(&piece)
+                    g.parser.feed(&piece)
                 };
-                // a stop string, or the call limit: the generation ends here
-                if parser.stopped() {
-                    cancel_now.borrow().store(true, Ordering::Relaxed);
+                // a stop string, or the call limit: this generation ends here
+                if g.parser.stopped() {
+                    group.flag(r).store(true, Ordering::Relaxed);
                 }
-                let lp_entry = logprobs.as_ref().map(|_| {
+                let lp_entry = taps[r].as_ref().map(|_| {
                     let src = if forced {
                         LpSrc::Forced
                     } else {
                         LpSrc::Read(lp_read.take().flatten())
                     };
-                    logprob_entry(api, &tok_ref, tok_id, src, lp_chars)
+                    logprob_entry(api, &tok_ref, tok_id, src, lp_chars[r])
                 });
-                lp_chars += piece.chars().count() as u64;
-                let (timings, seen) = {
-                    let mut o = out.lock().unwrap();
-                    if let Some(e) = lp_entry {
-                        o.push_logprob(e);
+                lp_chars[r] += piece.chars().count() as u64;
+                let mut timings = None;
+                let mut seen = 0;
+                for &c in &g.choices {
+                    let mut o = outs[c].lock().unwrap();
+                    if let Some(e) = &lp_entry {
+                        o.push_logprob(e.clone());
                     }
-                    o.push_token(delta);
-                    (o.timings(), o.seen_tokens())
-                };
+                    o.push_token(delta.clone());
+                    if timings.is_none() {
+                        timings = Some(o.timings());
+                        seen = o.seen_tokens();
+                    }
+                }
                 if !started_decode {
                     started_decode = true;
                     step_request_guard(&mut rguard, ReqEvent::EvReqPrefillDone, &req_id);
@@ -5004,7 +5132,7 @@ fn run_prompt(
                         format!(
                             "{{{},\"timings\":{}}}",
                             req_base("decode", queued_ms),
-                            timings.json()
+                            timings.unwrap_or_default().json()
                         ),
                     );
                 }
@@ -5026,112 +5154,157 @@ fn run_prompt(
                 }
             }
         };
-        // One generation on the engine (or in a lane: `rx` is the lane already joined, else the
-        // job joins the lane session here), under the request's current cancel flag.
-        let mut generate = |prompt: &[i32],
+        // One generation `r` on the engine, or in a lane (it joins the lane session here),
+        // under the generation's current flag; a lane's end comes with it.
+        let mut generate = |r: usize,
+                            prompt: &[i32],
                             params: &Qwen3GenParams,
                             images: Option<Vec<crate::vision::PreparedImage>>,
-                            rx: Option<std::sync::mpsc::Receiver<LaneOut>>,
-                            on_token: &mut dyn FnMut(i32)|
-         -> Result<crate::engine::GenReport, String> {
-            let flag = cancel_now.borrow().clone();
+                            on_token: &mut dyn FnMut(usize, i32)|
+         -> (
+            Result<crate::engine::GenReport, String>,
+            Option<Box<LaneDone>>,
+        ) {
+            let flag = group.flag(r);
             match engine.as_mut() {
                 Some(engine) => {
+                    // the launch feed goes to the writers of this generation's choices
+                    if let Some(h) = &live {
+                        let sink_outs: Vec<Arc<Mutex<StreamOut>>> =
+                            gen_choices[r].iter().map(|&c| Arc::clone(&outs[c])).collect();
+                        h.set_launch_sink(Some(Box::new(move |ev| {
+                            for o in &sink_outs {
+                                o.lock().unwrap().on_event(ev);
+                            }
+                        })));
+                    }
                     // The request's tower inputs go to the engine first; it runs the tower
                     // inside its prefill.
                     let images_set = match images {
                         Some(v) => engine.set_request_images(v),
                         None => Ok(()),
                     };
-                    images_set.and_then(|()| {
-                        engine.generate_cancellable(prompt, params, Some(&flag), on_token)
-                    })
+                    let rep = images_set.and_then(|()| {
+                        engine.generate_cancellable(prompt, params, Some(&flag), &mut |t| {
+                            on_token(r, t)
+                        })
+                    });
+                    (rep, None)
                 }
                 None => {
                     // a lane: tokens and the end come from the lane session
-                    let rx = match rx {
-                        Some(rx) => rx,
-                        None => join_lanes(
-                            state,
-                            idx,
-                            LaneJob {
-                                id: req_num,
-                                prompt: prompt.to_vec(),
-                                params: params.clone(),
-                                images,
-                                cancel: flag,
-                                out: Box::new(|_| {}),
-                            },
-                        )?,
+                    let job = LaneJob {
+                        id: req_num,
+                        prompt: prompt.to_vec(),
+                        params: params.clone(),
+                        images,
+                        cancel: flag,
+                        out: Box::new(|_| {}),
+                    };
+                    let mut feed = match join_lanes(state, idx, vec![job], None) {
+                        Ok(f) => f,
+                        Err(e) => return (Err(e), None),
                     };
                     loop {
-                        match rx.recv() {
-                            Ok(LaneOut::Token(t)) => on_token(t),
-                            Ok(LaneOut::Started { .. }) => {}
-                            Ok(LaneOut::Done(mut d)) => {
-                                let r = std::mem::replace(&mut d.report, Err(String::new()));
-                                lane_done = Some(d);
-                                break r;
+                        match feed.recv() {
+                            Some((_, LaneOut::Token(t))) => on_token(r, t),
+                            Some((_, LaneOut::Started { .. })) => {}
+                            Some((_, LaneOut::Done(mut d))) => {
+                                let rep = std::mem::replace(&mut d.report, Err(String::new()));
+                                break (rep, Some(d));
                             }
-                            Err(_) => break Err("the lane session ended".to_string()),
+                            None => break (Err("the lane session ended".to_string()), None),
                         }
                     }
                 }
             }
         };
-        let first = generate(
-            &prompt_ids,
-            &params,
-            images.take(),
-            lane_rx.take(),
-            &mut on_token,
-        );
-        // A forced end of thinking with room left: the reply resumes from the prompt, the tokens
-        // kept and the marker, with what is left of its token budget.
-        let resume = match (&first, think_cut.get()) {
-            (Ok(_), Some(ThinkStep::Close)) if !client_cancelled.get() => think
-                .borrow()
-                .as_ref()
-                .map(ThinkBudget::remaining)
-                .filter(|&r| r > 0),
-            _ => None,
-        };
-        let joined = match (first, resume) {
-            (Ok(rep1), Some(room)) => {
-                // (every entry of the first generation was taken with its token)
-                if let Some(tap) = logprobs.as_ref() {
-                    while tap.pop().is_some() {}
+        let mut reports: Vec<Option<Result<crate::engine::GenReport, String>>> =
+            (0..runs).map(|_| None).collect();
+        match lane_feed.take() {
+            // lanes: the generations already joined; their tokens and ends come tagged by
+            // generation, and the request goes on once every one delivered its end
+            Some(mut feed) => {
+                while !group.done() {
+                    match feed.recv() {
+                        Some((r, LaneOut::Token(t))) => on_token(r, t),
+                        Some((_, LaneOut::Started { .. })) => {}
+                        Some((r, LaneOut::Done(mut d))) => {
+                            reports[r] = Some(std::mem::replace(&mut d.report, Err(String::new())));
+                            lane_done = Some(d);
+                            group.run_ended();
+                        }
+                        None => break,
+                    }
                 }
-                let prompt2: Vec<i32> = prompt_ids.iter().chain(kept.borrow().iter()).copied().collect();
-                let params2 = Qwen3GenParams {
-                    max_new: room,
-                    ..params.clone()
-                };
-                think_cut.set(None);
-                generate(
-                    &prompt2,
-                    &params2,
-                    images_again.clone(),
-                    None,
-                    &mut on_token,
-                )
-                .map(|rep2| resumed_report(rep1, rep2))
             }
-            (r, _) => r,
-        };
-        // a reply the thinking budget cut reports the tokens it kept, and ends at its length
-        joined.map(|mut rep| {
-            if think_cut.get().is_some() || resume.is_some() {
-                // the rest of a launch past the cut was dropped: the rates count the kept tokens
-                rep.generated_tokens = kept.borrow().clone();
-                set_token_rates(&mut rep);
+            // one generation after the other in the one lane: each later one resumes from the
+            // position the engine's prefix table kept for the prompt
+            None => {
+                for (r, report) in reports.iter_mut().enumerate() {
+                    let (rep, _) = generate(r, &prompt_ids, &run_params(r), tower.clone(), &mut on_token);
+                    *report = Some(rep);
+                    group.run_ended();
+                }
             }
-            if think_cut.get().is_some() {
-                rep.stopped_by_eos = false;
-                rep.stopped_by_cancel = client_cancelled.get();
-            }
-            rep
-        })
+        }
+        let mut reports: Vec<Result<crate::engine::GenReport, String>> = reports
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("the lane session ended".to_string())))
+            .collect();
+        // A forced end of thinking with room left (one choice, `ch_think_ok`): the reply resumes
+        // from the prompt, the tokens kept and the marker, with what is left of its token budget.
+        if think.borrow().is_some() {
+            let first = std::mem::replace(&mut reports[0], Err(String::new()));
+            let resume = match (&first, think_cut.get()) {
+                (Ok(_), Some(ThinkStep::Close)) if !client_cancelled.get() => think
+                    .borrow()
+                    .as_ref()
+                    .map(ThinkBudget::remaining)
+                    .filter(|&r| r > 0),
+                _ => None,
+            };
+            let joined = match (first, resume) {
+                (Ok(rep1), Some(room)) => {
+                    // (every entry of the first generation was taken with its token)
+                    if let Some(tap) = taps[0].as_ref() {
+                        while tap.pop().is_some() {}
+                    }
+                    let prompt2: Vec<i32> = prompt_ids
+                        .iter()
+                        .chain(kept.borrow()[0].iter())
+                        .copied()
+                        .collect();
+                    let params2 = Qwen3GenParams {
+                        max_new: room,
+                        ..run_params(0)
+                    };
+                    think_cut.set(None);
+                    let (rep2, done2) =
+                        generate(0, &prompt2, &params2, tower.clone(), &mut on_token);
+                    if done2.is_some() {
+                        lane_done = done2;
+                    }
+                    rep2.map(|rep2| resumed_report(rep1, rep2))
+                }
+                (r, _) => r,
+            };
+            // a reply the thinking budget cut reports the tokens it kept, and ends at its length
+            reports[0] = joined.map(|mut rep| {
+                if think_cut.get().is_some() || resume.is_some() {
+                    // the rest of a launch past the cut was dropped: the rates count the kept
+                    // tokens
+                    rep.generated_tokens = kept.borrow()[0].clone();
+                    set_token_rates(&mut rep);
+                }
+                if think_cut.get().is_some() {
+                    rep.stopped_by_eos = false;
+                    rep.stopped_by_cancel = client_cancelled.get();
+                }
+                rep
+            });
+        }
+        reports
     };
     if let Some(h) = &live {
         h.set_launch_sink(None);
@@ -5171,421 +5344,525 @@ fn run_prompt(
     drop(turn);
     release_cancel();
 
-    // Flush the decoder's and the parser's tail, after any output the last launch left unwritten
-    let tail = decoder.flush();
-    let mut tail_delta = parser.feed(&tail);
-    tail_delta.append(parser.finish());
-    let mut out = out.lock().unwrap();
-    out.add(tail_delta);
-    let pending = out.take_pending();
-    let builder = out.anth.take();
-    let mut resp_builder = out.resp.take();
-    let first_token_ms = out.first_token_ms();
+    // Flush each decoder's and parser's tail, after any output the last launch left unwritten
+    for g in gens.iter_mut() {
+        let tail = g.decoder.flush();
+        let mut tail_delta = g.parser.feed(&tail);
+        tail_delta.append(g.parser.finish());
+        for &c in &g.choices {
+            outs[c].lock().unwrap().add(tail_delta.clone());
+        }
+    }
+    let (builder, mut resp_builder, first_token_ms) = {
+        let mut o = outs[0].lock().unwrap();
+        (o.anth.take(), o.resp.take(), o.first_token_ms())
+    };
 
-    match report {
-        Ok(rep) => {
-            // How the generation ended and what the client is told: the verified selection.
-            let has_calls = !parser.tool_calls().is_empty();
-            let stop_string = !parser.matched_stop().is_empty();
+    // How the request ends: a generation that failed fails the request (`ch_end`).
+    let failed: Vec<&String> = reports.iter().filter_map(|r| r.as_ref().err()).collect();
+    if !crate::verified::ch_end_ok(crate::verified::ch_end(failed.len() as u64)) {
+        let e = failed.first().map_or_else(String::new, |e| e.to_string());
+        step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
+        debug_assert!(rguard.is_terminal());
+        state.publish_request(
+            req_num,
+            format!(
+                "{{{},\"message\":{}}}",
+                req_base("error", queued_ms),
+                jq(&e)
+            ),
+        );
+        if stream_mode {
+            // a response that began ends as failed, in its own sequence (after the events
+            // its output already built)
+            let mut out = outs[0].lock().unwrap();
+            let mut events = String::new();
+            if resp_builder.is_some() {
+                events.push_str(&out.take_held());
+            }
+            events.push_str(&stream_fail_events(api, resp_builder.as_mut(), 500, &e));
+            out.write(&events);
+            if let Some(s) = &sink {
+                s.end();
+            }
+        } else {
+            api.error(stream, 500, "server_error", &e);
+        }
+        return;
+    }
+    let reports: Vec<crate::engine::GenReport> =
+        reports.into_iter().map(|r| r.unwrap_or_default()).collect();
+
+    // How each generation ended and what the client is told: the verified selection.
+    let ends: Vec<(GenEnd, bool, bool)> = gens
+        .iter()
+        .zip(&reports)
+        .map(|(g, rep)| {
+            let has_calls = !g.parser.tool_calls().is_empty();
+            let stop_string = !g.parser.matched_stop().is_empty();
             // a call the parser closed at the end (cut by the length limit or a cancel) never
             // counts as the call limit
             let end = generation_end(
                 stop_string,
-                parser.stopped(),
-                parser.repaired(),
+                g.parser.stopped(),
+                g.parser.repaired(),
                 rep.stopped_by_eos,
                 rep.stopped_by_cancel,
             );
-            match end {
-                GenEnd::GeCancelled => {
-                    rguard.cancel();
-                }
-                GenEnd::GeLength => {
-                    step_request_guard(&mut rguard, ReqEvent::EvReqFinishLength, &req_id);
-                }
-                GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit => {
-                    if !started_decode {
-                        step_request_guard(&mut rguard, ReqEvent::EvReqPrefillDone, &req_id);
-                    }
-                    step_request_guard(&mut rguard, ReqEvent::EvReqFinishStop, &req_id);
-                }
-            }
-            debug_assert!(rguard.is_terminal());
-            let finish_reason = finish_reason_name(end, has_calls);
-            // the readout's phases are stop / length / cancelled
-            let phase = if has_calls && end != GenEnd::GeCancelled {
-                "stop"
-            } else {
-                finish_reason
-            };
-            let n_gen = rep.generated_tokens.len() as u64;
-            let summary = live.as_ref().and_then(|h| h.request_summary());
-            // Launches: the engine's report; an engine whose report carries none is taken at its
-            // launch feed; with neither, the count is unknown and left out.
-            let launches = if rep.launches > 0 || n_gen <= 1 {
-                Some(rep.launches)
-            } else {
-                summary.as_ref().map(|s| s.launches)
-            };
-            let timings = Timings {
-                prompt_ms: rep.ttft_ms,
-                predicted_n: n_gen,
-                predicted_ms: rep.decode_ms,
-                launches,
-                draft_n: rep.drafted,
-                draft_n_accepted: rep.draft_accepted,
-                // the prompt as reused + prefilled rows
-                ..Timings::of_prompt(rep.prompt_tokens as u64, rep.reused_tokens)
-            };
-            let timings_json = timings.json();
-
-            let profile = live.as_ref().and_then(|h| h.final_snapshot());
-            let final_live = format!(
-                "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{}}}",
-                readout::live_record_json(
-                    "decode",
-                    &method,
-                    summary.as_ref(),
-                    hbm_bytes,
-                    profile.as_deref(),
-                )
-            );
-            state.slot.lock().unwrap().last_live_json = Some(final_live.clone());
-            state.hub.publish(final_live);
-
-            let usage = format!(
-                "{{\"prompt_tokens\":{},\"completion_tokens\":{n_gen},\"total_tokens\":{},\
-                 \"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
-                rep.prompt_tokens,
-                rep.prompt_tokens as u64 + n_gen,
-                timings.cache_n,
-            );
-            let seed_json = if is_greedy {
-                "null".to_string()
-            } else {
-                seed.to_string()
-            };
-            // The request's details. Times: `queued_ms` request received -> the engine took it
-            // (model load, other requests); `reset_ms` the engine took it -> its prefill began
-            // (per-request state reset); `prefill_ms` the engine's own prefill clock up to the
-            // first token; `ttft_ms` the engine took it -> first token (reset + prefill).
-            let mut details = format!(
-                "{{\"method\":{},\"engine_method\":{},\"prefill_ms\":{:.2},\"decode_loop_ms\":{:.2},\
-                 \"queued_ms\":{queued_ms:.2}",
-                jq(&method),
-                jq(&rep.method),
-                rep.ttft_ms,
-                rep.decode_ms,
-            );
-            if let Some(t) = first_token_ms {
-                details.push_str(&format!(
-                    ",\"ttft_ms\":{t:.2},\"reset_ms\":{:.2}",
-                    (t - rep.ttft_ms).max(0.0)
-                ));
-            }
-            if let Some(l) = launches {
-                details.push_str(&format!(",\"steps\":{l}"));
-                if l > 0 {
-                    details.push_str(&format!(
-                        ",\"ms_per_step\":{:.3},\"tok_per_step\":{:.3},\"decode_tok_s\":{:.2}",
-                        rep.decode_ms / l as f64,
-                        n_gen.saturating_sub(1) as f64 / l as f64,
-                        rep.decode_tok_s,
-                    ));
-                }
-            }
-            if let Some(sum) = summary.as_ref().filter(|s| !s.log.is_empty()) {
-                details.push_str(&format!(",\"aseq\":{}", jq(&readout::aseq(&sum.log))));
-            }
-            if let Some(sec) = readout::spec_section_json(&timings) {
-                details.push_str(&format!(",\"spec\":{sec}"));
-            }
-            if has_calls {
-                details.push_str(&format!(",\"tool_calls\":{}", parser.tool_calls().len()));
-            }
-            // the thinking budget: the reasoning cap, the reasoning tokens kept, and whether the
-            // end of thinking was forced
-            if let Some(tb) = think.borrow().as_ref() {
-                details.push_str(&format!(
-                    ",\"thinking\":{{\"cap\":{},\"reasoning_tokens\":{},\"forced_close\":{}}}",
-                    tb.cap(),
-                    tb.kept(),
-                    tb.forced()
-                ));
-            }
-            // prefix reuse: rows taken over from the previous request, and how many rows of
-            // the prompt equal the one the engine held (a resume point lies below that)
-            if prefix_stats.is_some_and(|p| p.slots > 0) {
-                // `tier`: where the reused rows came from (device, host, or prefilled: none
-                // were reused); `host`: what the host-RAM tier copied for this request
-                details.push_str(&format!(
-                    ",\"prefix\":{{\"hit\":{},\"reused_tokens\":{},\"common_tokens\":{},\"tier\":\"{}\"",
-                    timings.cache_n > 0,
-                    timings.cache_n,
-                    rep.prefix_common,
-                    readout::tier_name(rep.host_tier.as_ref(), timings.cache_n),
-                ));
-                if let Some(t) = rep.host_tier.as_ref() {
-                    details.push_str(&format!(",\"host\":{}", readout::tier_json(t)));
-                }
-                details.push('}');
-            }
-            if n_images > 0 {
-                details.push_str(&format!(
-                    ",\"vision\":{}",
-                    readout::vision_section_json(
-                        &media_counts,
-                        media_host_ms,
-                        vision_report.as_ref(),
-                        rep.ttft_ms,
-                    )
-                ));
-            }
-            // `gaudium_return_tokens`: the generated token ids (exactness checks between runs)
-            if val.get("gaudium_return_tokens").and_then(|v| v.as_bool()) == Some(true) {
-                details.push_str(&format!(",\"tokens\":{}", ids_json(&rep.generated_tokens)));
-            }
-            if !ignored.is_empty() {
-                details.push_str(&format!(
-                    ",\"ignored\":[{}]",
-                    ignored.iter().map(|i| jq(i)).collect::<Vec<_>>().join(",")
-                ));
-            }
-            details.push_str(&format!(
-                ",\"sampling\":{{\"greedy\":{is_greedy},\"temperature\":{temperature:.3},\"top_k\":{top_k},\
-                 \"top_p\":{top_p:.3},\"min_p\":{min_p:.3},\"seed\":{seed_json}}}}}"
-            ));
-            state.publish_request(
-                req_num,
-                format!(
-                    "{{{},\"timings\":{timings_json},\"details\":{details}}}",
-                    req_base(phase, queued_ms)
-                ),
-            );
-
-            if api == Api::Responses {
-                let mut b = resp_builder.unwrap_or_else(|| {
-                    responses::Builder::new(
-                        state.responses.head(&req_id).unwrap_or_default(),
-                        &req_id,
-                        &model_id,
-                        created,
-                        temperature,
-                        top_p,
-                    )
-                });
-                let ending = match end {
-                    GenEnd::GeCancelled => responses::Ending::Cancelled,
-                    GenEnd::GeLength => responses::Ending::Incomplete,
-                    GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit => {
-                        responses::Ending::Completed
-                    }
-                };
-                // reasoning tokens: the reasoning text as the tokenizer counts it
-                let reasoning_tokens = if parser.reasoning().is_empty() {
-                    0
-                } else {
-                    tok_ref.encode(parser.reasoning(), false).len() as u64
-                };
-                let usage = responses::usage_json(
-                    rep.prompt_tokens as u64,
-                    rep.reused_tokens,
-                    n_gen,
-                    reasoning_tokens,
-                );
-                let extra = format!(",\"timings\":{timings_json},\"gaudium\":{details}");
-                let mut events = out.take_held() + &b.feed(&pending);
-                let (end_events, resp) =
-                    end_response(state, &mut b, &req_id, ending, &usage, &extra);
-                events.push_str(&end_events);
-                if stream_mode {
-                    out.write(&events);
-                    if let Some(s) = &sink {
-                        s.end();
-                    }
-                } else {
-                    write_json(stream, 200, &resp);
-                }
-            } else if let Api::Messages { show_thinking, .. } = api {
-                let mut b = builder.unwrap_or_else(|| anthropic::Builder::new(show_thinking));
-                if let Some(r) = rounds {
-                    // one round of several: its blocks so far go out, the loop decides the rest
-                    let events = out.take_held() + &b.feed(&pending);
-                    if stream_mode {
-                        out.write(&events);
-                    }
-                    r.builder = Some(b);
-                    r.end = Some(tool_loop::RoundEnd {
-                        model: model_id.clone(),
-                        end,
-                        calls: parser.tool_calls().to_vec(),
-                        content: parser.content().to_string(),
-                        reasoning: parser.reasoning().to_string(),
-                        stop_sequence: parser.matched_stop().to_string(),
-                        prompt_tokens: rep.prompt_tokens as u64,
-                        reused: rep.reused_tokens,
-                        output_tokens: n_gen,
-                        extra: format!(",\"timings\":{timings_json},\"gaudium\":{details}"),
-                        repaired: parser.repaired(),
-                        write_failed: out.write_failed,
-                    });
-                    return;
-                }
-                let stop = stop_reason_name(end, has_calls);
-                let usage = anthropic::usage_json_cached(
-                    rep.prompt_tokens as u64,
-                    rep.reused_tokens,
-                    n_gen,
-                );
-                let extra = format!(",\"timings\":{timings_json},\"gaudium\":{details}");
-                let events = out.take_held() + &b.feed(&pending);
-                if stream_mode {
-                    out.write(&events);
-                    out.write(&b.finish(stop, parser.matched_stop(), &usage, &extra));
-                    if let Some(s) = &sink {
-                        s.end();
-                    }
-                } else {
-                    b.close();
-                    let msg = b.message(
-                        &req_id,
-                        &model_id,
-                        stop,
-                        parser.matched_stop(),
-                        &usage,
-                        &extra,
-                    );
-                    write_json(stream, 200, &msg);
-                }
-            } else if let Api::Completion { native } = api {
-                // the generated text; in a stream, what the chunks before have not carried
-                let text = if stream_mode {
-                    stream_out::plain_text(&pending)
-                } else {
-                    format!("{}{}", parser.reasoning(), parser.content())
-                };
-                let body = if native {
-                    // the native shape names how the generation ended
-                    let stop_type = match finish_reason {
-                        "length" => "limit",
-                        "cancelled" => "none",
-                        _ if stop_string => "word",
-                        _ => "eos",
-                    };
-                    format!(
-                        "{{\"content\":{},\"id\":{},\"model\":{},\"stop\":true,\"stop_type\":\"{stop_type}\",\
-                         \"stopping_word\":{},\"tokens_predicted\":{n_gen},\"tokens_evaluated\":{},\
-                         \"tokens_cached\":{},\"truncated\":false,\"usage\":{usage},\"timings\":{timings_json},\
-                         \"gaudium\":{details}}}",
-                        jq(&text),
-                        jq(&req_id),
-                        jq(&model_id),
-                        jq(parser.matched_stop()),
-                        rep.prompt_tokens,
-                        timings.cache_n,
-                    )
-                } else {
-                    let head = if stream_mode {
-                        out.chunk_head().to_string()
-                    } else {
-                        format!(
-                            "\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{}",
-                            jq(&req_id),
-                            jq(&model_id)
-                        )
-                    };
-                    let lp = out.take_logprobs_json();
-                    format!(
-                        "{{{head},\"choices\":[{{\"index\":0,\"text\":{},{lp}\"finish_reason\":{}}}],\
-                         \"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}",
-                        jq(&text),
-                        jq(finish_reason),
-                    )
-                };
-                if stream_mode {
-                    // a native stream has no end marker
-                    let end = if native { "" } else { "data: [DONE]\n\n" };
-                    out.write(&format!("data: {body}\n\n{end}"));
-                    if !out.write_failed {
-                        write_sse_end(stream);
-                    }
-                } else {
-                    write_json(stream, 200, &body);
-                }
-            } else if stream_mode {
-                let lp = out.take_logprobs_json();
-                let final_chunk = format!(
-                    "data: {{{},\"choices\":[{{\"index\":0,\"delta\":{},{lp}\"finish_reason\":{}}}],\
-                     \"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}\n\ndata: [DONE]\n\n",
-                    out.chunk_head(),
-                    stream_out::delta_json(&pending),
-                    jq(finish_reason),
-                );
-                out.write(&final_chunk);
-                if let Some(s) = &sink {
-                    s.end();
-                }
-            } else {
-                // a reply that is only tool calls has no content
-                let content = if parser.content().is_empty() && has_calls {
-                    "null".to_string()
-                } else {
-                    jq(parser.content())
-                };
-                let mut msg = format!("{{\"role\":\"assistant\",\"content\":{content}");
-                if !parser.reasoning().is_empty() {
-                    msg.push_str(&format!(
-                        ",\"reasoning_content\":{}",
-                        jq(parser.reasoning())
-                    ));
-                }
-                if has_calls {
-                    msg.push_str(&format!(
-                        ",\"tool_calls\":{}",
-                        chat::tool_calls_json(parser.tool_calls()).dump()
-                    ));
-                }
-                msg.push('}');
-                let lp = out.take_logprobs_json();
-                let resp = format!(
-                    "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\
-                     \"choices\":[{{\"index\":0,\"message\":{msg},{lp}\"finish_reason\":{}}}],\
-                     \"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}",
-                    jq(&req_id),
-                    jq(&model_id),
-                    jq(finish_reason),
-                );
-                write_json(stream, 200, &resp);
-            }
+            (end, has_calls, stop_string)
+        })
+        .collect();
+    // the request's lifecycle follows its first generation
+    let (end, has_calls, stop_string) = ends[0];
+    match end {
+        GenEnd::GeCancelled => {
+            rguard.cancel();
         }
-        Err(e) => {
-            step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
-            debug_assert!(rguard.is_terminal());
-            state.publish_request(
-                req_num,
-                format!(
-                    "{{{},\"message\":{}}}",
-                    req_base("error", queued_ms),
-                    jq(&e)
-                ),
-            );
-            if stream_mode {
-                // a response that began ends as failed, in its own sequence (after the events
-                // its output already built)
-                let mut events = String::new();
-                if resp_builder.is_some() {
-                    events.push_str(&out.take_held());
-                }
-                events.push_str(&stream_fail_events(api, resp_builder.as_mut(), 500, &e));
-                out.write(&events);
-                if let Some(s) = &sink {
-                    s.end();
-                }
-            } else {
-                api.error(stream, 500, "server_error", &e);
+        GenEnd::GeLength => {
+            step_request_guard(&mut rguard, ReqEvent::EvReqFinishLength, &req_id);
+        }
+        GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit => {
+            if !started_decode {
+                step_request_guard(&mut rguard, ReqEvent::EvReqPrefillDone, &req_id);
             }
+            step_request_guard(&mut rguard, ReqEvent::EvReqFinishStop, &req_id);
         }
     }
+    debug_assert!(rguard.is_terminal());
+    let rep = &reports[0];
+    let parser = &gens[0].parser;
+    let finish_reason = finish_reason_name(end, has_calls);
+    // the readout's phases are stop / length / cancelled
+    let phase = if has_calls && end != GenEnd::GeCancelled {
+        "stop"
+    } else {
+        finish_reason
+    };
+    let n_gen = rep.generated_tokens.len() as u64;
+    let summary = live.as_ref().and_then(|h| h.request_summary());
+    // Launches: the engine's report; an engine whose report carries none is taken at its
+    // launch feed; with neither, the count is unknown and left out.
+    let launches = if rep.launches > 0 || n_gen <= 1 {
+        Some(rep.launches)
+    } else {
+        summary.as_ref().map(|s| s.launches)
+    };
+    let timings = Timings {
+        prompt_ms: rep.ttft_ms,
+        predicted_n: n_gen,
+        predicted_ms: rep.decode_ms,
+        launches,
+        draft_n: rep.drafted,
+        draft_n_accepted: rep.draft_accepted,
+        // the prompt as reused + prefilled rows
+        ..Timings::of_prompt(rep.prompt_tokens as u64, rep.reused_tokens)
+    };
+    let timings_json = timings.json();
+
+    let profile = live.as_ref().and_then(|h| h.final_snapshot());
+    let final_live = format!(
+        "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{}}}",
+        readout::live_record_json(
+            "decode",
+            &method,
+            summary.as_ref(),
+            hbm_bytes,
+            profile.as_deref(),
+        )
+    );
+    state.slot.lock().unwrap().last_live_json = Some(final_live.clone());
+    state.hub.publish(final_live);
+
+    // The generation each choice reads, and what it generated (a greedy request's choices are
+    // copies of its one generation, and count as the tokens they return).
+    let gen_of = |c: usize| choices::run_of(c, runs);
+    let per_run: Vec<u64> = reports
+        .iter()
+        .map(|r| r.generated_tokens.len() as u64)
+        .collect();
+    let completion = choices::completion_tokens(&per_run, n_out);
+    // usage: the prompt once, the completions of every choice
+    let usage = format!(
+        "{{\"prompt_tokens\":{},\"completion_tokens\":{completion},\"total_tokens\":{},\
+         \"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+        rep.prompt_tokens,
+        rep.prompt_tokens as u64 + completion,
+        timings.cache_n,
+    );
+    let seed_json = |s: u64| {
+        if is_greedy {
+            "null".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let return_tokens = val.get("gaudium_return_tokens").and_then(|v| v.as_bool()) == Some(true);
+    // The request's details. Times: `queued_ms` request received -> the engine took it
+    // (model load, other requests); `reset_ms` the engine took it -> its prefill began
+    // (per-request state reset); `prefill_ms` the engine's own prefill clock up to the
+    // first token; `ttft_ms` the engine took it -> first token (reset + prefill).
+    let mut details = format!(
+        "{{\"method\":{},\"engine_method\":{},\"prefill_ms\":{:.2},\"decode_loop_ms\":{:.2},\
+         \"queued_ms\":{queued_ms:.2}",
+        jq(&method),
+        jq(&rep.method),
+        rep.ttft_ms,
+        rep.decode_ms,
+    );
+    if let Some(t) = first_token_ms {
+        details.push_str(&format!(
+            ",\"ttft_ms\":{t:.2},\"reset_ms\":{:.2}",
+            (t - rep.ttft_ms).max(0.0)
+        ));
+    }
+    if let Some(l) = launches {
+        details.push_str(&format!(",\"steps\":{l}"));
+        if l > 0 {
+            details.push_str(&format!(
+                ",\"ms_per_step\":{:.3},\"tok_per_step\":{:.3},\"decode_tok_s\":{:.2}",
+                rep.decode_ms / l as f64,
+                n_gen.saturating_sub(1) as f64 / l as f64,
+                rep.decode_tok_s,
+            ));
+        }
+    }
+    if let Some(sum) = summary.as_ref().filter(|s| !s.log.is_empty()) {
+        details.push_str(&format!(",\"aseq\":{}", jq(&readout::aseq(&sum.log))));
+    }
+    if let Some(sec) = readout::spec_section_json(&timings) {
+        details.push_str(&format!(",\"spec\":{sec}"));
+    }
+    if has_calls {
+        details.push_str(&format!(",\"tool_calls\":{}", parser.tool_calls().len()));
+    }
+    // the thinking budget: the reasoning cap, the reasoning tokens kept, and whether the
+    // end of thinking was forced
+    if let Some(tb) = think.borrow().as_ref() {
+        details.push_str(&format!(
+            ",\"thinking\":{{\"cap\":{},\"reasoning_tokens\":{},\"forced_close\":{}}}",
+            tb.cap(),
+            tb.kept(),
+            tb.forced()
+        ));
+    }
+    // prefix reuse: rows taken over from the previous request, and how many rows of
+    // the prompt equal the one the engine held (a resume point lies below that)
+    if prefix_stats.is_some_and(|p| p.slots > 0) {
+        // `tier`: where the reused rows came from (device, host, or prefilled: none
+        // were reused); `host`: what the host-RAM tier copied for this request
+        details.push_str(&format!(
+            ",\"prefix\":{{\"hit\":{},\"reused_tokens\":{},\"common_tokens\":{},\"tier\":\"{}\"",
+            timings.cache_n > 0,
+            timings.cache_n,
+            rep.prefix_common,
+            readout::tier_name(rep.host_tier.as_ref(), timings.cache_n),
+        ));
+        if let Some(t) = rep.host_tier.as_ref() {
+            details.push_str(&format!(",\"host\":{}", readout::tier_json(t)));
+        }
+        details.push('}');
+    }
+    if n_images > 0 {
+        details.push_str(&format!(
+            ",\"vision\":{}",
+            readout::vision_section_json(
+                &media_counts,
+                media_host_ms,
+                vision_report.as_ref(),
+                rep.ttft_ms,
+            )
+        ));
+    }
+    // `gaudium_return_tokens`: the generated token ids (exactness checks between runs)
+    if return_tokens {
+        details.push_str(&format!(",\"tokens\":{}", ids_json(&rep.generated_tokens)));
+    }
+    if n_out > 1 {
+        // every choice: its seed (choice `i` equals the request sent alone with that seed and
+        // n = 1), what it generated and how it ended, and the prompt rows its generation took
+        // over (from the lane that prefilled the prompt, or the position the lane kept)
+        let per: Vec<String> = (0..n_out)
+            .map(|c| {
+                let r = gen_of(c);
+                let (e, calls, _) = ends[r];
+                let g = &reports[r];
+                let mut s = format!(
+                    "{{\"index\":{c},\"seed\":{},\"completion_tokens\":{},\"finish_reason\":{},\
+                     \"prompt_ms\":{:.2},\"reused_tokens\":{},\"decode_tok_s\":{:.2}",
+                    seed_json(choices::choice_seed(seed, r as u64)),
+                    g.generated_tokens.len(),
+                    jq(finish_reason_name(e, calls)),
+                    g.ttft_ms,
+                    g.reused_tokens,
+                    g.decode_tok_s,
+                );
+                if g.drafted > 0 {
+                    s.push_str(&format!(
+                        ",\"draft_n\":{},\"draft_n_accepted\":{}",
+                        g.drafted, g.draft_accepted
+                    ));
+                }
+                if return_tokens {
+                    s.push_str(&format!(",\"tokens\":{}", ids_json(&g.generated_tokens)));
+                }
+                s.push('}');
+                s
+            })
+            .collect();
+        details.push_str(&format!(
+            ",\"n\":{n_out},\"generations\":{runs},\"choices\":[{}]",
+            per.join(",")
+        ));
+    }
+    if !ignored.is_empty() {
+        details.push_str(&format!(
+            ",\"ignored\":[{}]",
+            ignored.iter().map(|i| jq(i)).collect::<Vec<_>>().join(",")
+        ));
+    }
+    details.push_str(&format!(
+        ",\"sampling\":{{\"greedy\":{is_greedy},\"temperature\":{temperature:.3},\"top_k\":{top_k},\
+         \"top_p\":{top_p:.3},\"min_p\":{min_p:.3},\"seed\":{}}}}}",
+        seed_json(seed)
+    ));
+    state.publish_request(
+        req_num,
+        format!(
+            "{{{},\"timings\":{timings_json},\"details\":{details}}}",
+            req_base(phase, queued_ms)
+        ),
+    );
+
+    if api == Api::Responses {
+        // (one choice: the Responses API has no `n`)
+        let mut out = outs[0].lock().unwrap();
+        let pending = out.take_pending();
+        let mut b = resp_builder.unwrap_or_else(|| {
+            responses::Builder::new(
+                state.responses.head(&req_id).unwrap_or_default(),
+                &req_id,
+                &model_id,
+                created,
+                temperature,
+                top_p,
+            )
+        });
+        let ending = match end {
+            GenEnd::GeCancelled => responses::Ending::Cancelled,
+            GenEnd::GeLength => responses::Ending::Incomplete,
+            GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit => {
+                responses::Ending::Completed
+            }
+        };
+        // reasoning tokens: the reasoning text as the tokenizer counts it
+        let reasoning_tokens = if parser.reasoning().is_empty() {
+            0
+        } else {
+            tok_ref.encode(parser.reasoning(), false).len() as u64
+        };
+        let usage = responses::usage_json(
+            rep.prompt_tokens as u64,
+            rep.reused_tokens,
+            n_gen,
+            reasoning_tokens,
+        );
+        let extra = format!(",\"timings\":{timings_json},\"gaudium\":{details}");
+        let mut events = out.take_held() + &b.feed(&pending);
+        let (end_events, resp) = end_response(state, &mut b, &req_id, ending, &usage, &extra);
+        events.push_str(&end_events);
+        if stream_mode {
+            out.write(&events);
+            if let Some(s) = &sink {
+                s.end();
+            }
+        } else {
+            write_json(stream, 200, &resp);
+        }
+    } else if let Api::Messages { show_thinking, .. } = api {
+        // (one choice: the Messages API has no `n`)
+        let mut out = outs[0].lock().unwrap();
+        let pending = out.take_pending();
+        let mut b = builder.unwrap_or_else(|| anthropic::Builder::new(show_thinking));
+        if let Some(r) = rounds {
+            // one round of several: its blocks so far go out, the loop decides the rest
+            let events = out.take_held() + &b.feed(&pending);
+            if stream_mode {
+                out.write(&events);
+            }
+            r.builder = Some(b);
+            r.end = Some(tool_loop::RoundEnd {
+                model: model_id.clone(),
+                end,
+                calls: parser.tool_calls().to_vec(),
+                content: parser.content().to_string(),
+                reasoning: parser.reasoning().to_string(),
+                stop_sequence: parser.matched_stop().to_string(),
+                prompt_tokens: rep.prompt_tokens as u64,
+                reused: rep.reused_tokens,
+                output_tokens: n_gen,
+                extra: format!(",\"timings\":{timings_json},\"gaudium\":{details}"),
+                repaired: parser.repaired(),
+                write_failed: out.write_failed,
+            });
+            return;
+        }
+        let stop = stop_reason_name(end, has_calls);
+        let usage = anthropic::usage_json_cached(rep.prompt_tokens as u64, rep.reused_tokens, n_gen);
+        let extra = format!(",\"timings\":{timings_json},\"gaudium\":{details}");
+        let events = out.take_held() + &b.feed(&pending);
+        if stream_mode {
+            out.write(&events);
+            out.write(&b.finish(stop, parser.matched_stop(), &usage, &extra));
+            if let Some(s) = &sink {
+                s.end();
+            }
+        } else {
+            b.close();
+            let msg = b.message(
+                &req_id,
+                &model_id,
+                stop,
+                parser.matched_stop(),
+                &usage,
+                &extra,
+            );
+            write_json(stream, 200, &msg);
+        }
+    } else if let Api::Completion { native } = api {
+        // (one choice: the completion endpoints refuse n > 1)
+        let mut out = outs[0].lock().unwrap();
+        let pending = out.take_pending();
+        // the generated text; in a stream, what the chunks before have not carried
+        let text = if stream_mode {
+            stream_out::plain_text(&pending)
+        } else {
+            format!("{}{}", parser.reasoning(), parser.content())
+        };
+        let body = if native {
+            // the native shape names how the generation ended
+            let stop_type = match finish_reason {
+                "length" => "limit",
+                "cancelled" => "none",
+                _ if stop_string => "word",
+                _ => "eos",
+            };
+            format!(
+                "{{\"content\":{},\"id\":{},\"model\":{},\"stop\":true,\"stop_type\":\"{stop_type}\",\
+                 \"stopping_word\":{},\"tokens_predicted\":{n_gen},\"tokens_evaluated\":{},\
+                 \"tokens_cached\":{},\"truncated\":false,\"usage\":{usage},\"timings\":{timings_json},\
+                 \"gaudium\":{details}}}",
+                jq(&text),
+                jq(&req_id),
+                jq(&model_id),
+                jq(parser.matched_stop()),
+                rep.prompt_tokens,
+                timings.cache_n,
+            )
+        } else {
+            let head = if stream_mode {
+                out.chunk_head().to_string()
+            } else {
+                format!(
+                    "\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{}",
+                    jq(&req_id),
+                    jq(&model_id)
+                )
+            };
+            let lp = out.take_logprobs_json();
+            format!(
+                "{{{head},\"choices\":[{{\"index\":0,\"text\":{},{lp}\"finish_reason\":{}}}],\
+                 \"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}",
+                jq(&text),
+                jq(finish_reason),
+            )
+        };
+        if stream_mode {
+            // a native stream has no end marker
+            let end = if native { "" } else { "data: [DONE]\n\n" };
+            out.write(&format!("data: {body}\n\n{end}"));
+            if !out.write_failed {
+                write_sse_end(stream);
+            }
+        } else {
+            write_json(stream, 200, &body);
+        }
+    } else if stream_mode {
+        // each choice's last chunk with its finish reason; the last of them carries the
+        // request's usage, timings and details
+        for (c, out) in outs.iter().enumerate() {
+            let mut out = out.lock().unwrap();
+            let pending = out.take_pending();
+            let (e, calls, _) = ends[gen_of(c)];
+            let tail = if c + 1 == n_out {
+                format!(
+                    ",\"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}\n\ndata: [DONE]\n\n"
+                )
+            } else {
+                "}\n\n".to_string()
+            };
+            // (the choice's log-probability entries its chunks have not carried)
+            let lp = out.take_logprobs_json();
+            let chunk = format!(
+                "data: {{{},\"choices\":[{{\"index\":{c},\"delta\":{},{lp}\"finish_reason\":{}}}]{tail}",
+                out.chunk_head(),
+                stream_out::delta_json(&pending),
+                jq(finish_reason_name(e, calls)),
+            );
+            out.write(&chunk);
+        }
+        if let Some(s) = &sink {
+            s.end();
+        }
+    } else {
+        let choices_json: Vec<String> = (0..n_out)
+            .map(|c| {
+                let g = &gens[gen_of(c)];
+                let (e, calls, _) = ends[gen_of(c)];
+                // each choice's own log-probability entries (its generation's tap)
+                let lp = outs[c].lock().unwrap().take_logprobs_json();
+                format!(
+                    "{{\"index\":{c},\"message\":{},{lp}\"finish_reason\":{}}}",
+                    assistant_message_json(&g.parser),
+                    jq(finish_reason_name(e, calls)),
+                )
+            })
+            .collect();
+        let resp = format!(
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\
+             \"choices\":[{}],\"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}",
+            jq(&req_id),
+            jq(&model_id),
+            choices_json.join(","),
+        );
+        write_json(stream, 200, &resp);
+    }
+}
+
+/// The `message` of a non-streaming chat choice: content, reasoning and tool calls as the output
+/// parser read them.
+fn assistant_message_json(parser: &OutputParser) -> String {
+    let has_calls = !parser.tool_calls().is_empty();
+    // a reply that is only tool calls has no content
+    let content = if parser.content().is_empty() && has_calls {
+        "null".to_string()
+    } else {
+        jq(parser.content())
+    };
+    let mut msg = format!("{{\"role\":\"assistant\",\"content\":{content}");
+    if !parser.reasoning().is_empty() {
+        msg.push_str(&format!(
+            ",\"reasoning_content\":{}",
+            jq(parser.reasoning())
+        ));
+    }
+    if has_calls {
+        msg.push_str(&format!(
+            ",\"tool_calls\":{}",
+            chat::tool_calls_json(parser.tool_calls()).dump()
+        ));
+    }
+    msg.push('}');
+    msg
 }
 
 /// The request's `logprobs` / `top_logprobs`: `Some(n)` asks for every token's log-probability

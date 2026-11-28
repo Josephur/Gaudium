@@ -26,8 +26,9 @@ use super::outparse::Delta;
 use super::readout::{jq, Timings};
 use crate::live_report::{LaunchEvent, LaunchKind};
 
-/// What a keep-alive that finds the client gone cancels: a request's cancel flag, or the entry
-/// of a reply that runs several generations (the reply and the generation it runs then).
+/// What a keep-alive or a write that finds the client gone cancels: the request's entry in the
+/// cancel table, which reaches every generation the request runs (each choice of a chat request
+/// with `n > 1`, whichever round of a reply with server-side tools runs then), or a flag.
 pub(super) trait Cancel: Send + Sync {
     fn cancel(&self);
 }
@@ -57,9 +58,8 @@ struct SinkState {
     failed: bool,
     /// The stream ended, or its writer is gone: the keep-alive writes nothing more.
     done: bool,
-    /// What a failed keep-alive cancels: the request's current cancel flag (a resumed
-    /// generation gets a fresh one, `retarget_cancel`), or the entry of a reply of several
-    /// generations.
+    /// What a failed keep-alive cancels: the request's entry in the cancel table (every
+    /// generation it runs, whichever runs now), or, in tests, a flag.
     cancel: Option<Arc<dyn Cancel>>,
 }
 
@@ -120,7 +120,7 @@ impl SseSink {
     }
 
     /// Starts writing `line` whenever `every` passes without a write, until the stream ends or
-    /// the returned guard is dropped. A keep-alive write that fails sets `cancel` (the client
+    /// the returned guard is dropped. A keep-alive write that fails calls `cancel` (the client
     /// went away). `None`: the keep-alive thread could not start (the stream still works).
     pub fn keep_alive(
         &self,
@@ -135,16 +135,6 @@ impl SseSink {
             .spawn(move || sink.keep_alive_loop(line.as_bytes(), every))
             .ok()
             .map(|_| KeepAlive(self.clone()))
-    }
-
-    /// The request's cancel flag changed (a resumed generation): a keep-alive that finds the
-    /// client gone sets this one from now on. A client already gone sets it at once.
-    pub fn retarget_cancel(&self, cancel: Arc<dyn Cancel>) {
-        let mut s = self.state();
-        if s.failed {
-            cancel.cancel();
-        }
-        s.cancel = Some(cancel);
     }
 
     fn keep_alive_loop(&self, line: &[u8], every: Duration) {
@@ -210,7 +200,10 @@ pub(super) struct StreamOut {
     n_prompt: u64,
     /// The engine reports its launches (else: one chunk per token).
     feed: bool,
-    cancel: Arc<AtomicBool>,
+    /// Cancels the request (a write to the client failed).
+    cancel: Arc<dyn Cancel>,
+    /// The choice this writer streams (`choices[].index` of its chunks).
+    index: u64,
     /// Parsed output not written yet.
     pending: Delta,
     /// Block-structured framing (the Messages API) instead of chat-completion chunks. It is fed
@@ -242,6 +235,7 @@ pub(super) struct StreamOut {
 
 /// One generated token's log-probability entry, in the shape of the stream's form (each field
 /// already JSON).
+#[derive(Clone)]
 pub(super) enum LpEntry {
     /// An entry of a chat completion's `logprobs.content`.
     Chat(String),
@@ -266,7 +260,7 @@ impl StreamOut {
         return_progress: bool,
         n_prompt: u64,
         feed: bool,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<dyn Cancel>,
         form: ChunkForm,
     ) -> Self {
         let object = match form {
@@ -286,6 +280,7 @@ impl StreamOut {
             n_prompt,
             feed,
             cancel,
+            index: 0,
             pending: Delta::default(),
             anth: None,
             resp: None,
@@ -302,6 +297,18 @@ impl StreamOut {
             logprobs: false,
             lp_pending: Vec::new(),
         }
+    }
+
+    /// The writer of choice `index` (0 unless set).
+    pub fn with_index(mut self, index: u64) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// A writer whose choices carry `logprobs` (the request asks for them).
+    pub fn with_logprobs(mut self, logprobs: bool) -> Self {
+        self.logprobs = logprobs;
+        self
     }
 
     pub fn chunk_head(&self) -> &str {
@@ -542,13 +549,15 @@ impl StreamOut {
     fn text_chunk_lp(&self, d: Option<&Delta>, lp: &str, extra: &str) -> String {
         match self.form {
             ChunkForm::Chat => format!(
-                "data: {{{},\"choices\":[{{\"index\":0,\"delta\":{},{lp}\"finish_reason\":null}}]{extra}}}\n\n",
+                "data: {{{},\"choices\":[{{\"index\":{},\"delta\":{},{lp}\"finish_reason\":null}}]{extra}}}\n\n",
                 self.chunk_head,
+                self.index,
                 d.map_or_else(|| "{}".to_string(), delta_json),
             ),
             ChunkForm::Text => format!(
-                "data: {{{},\"choices\":[{{\"index\":0,\"text\":{},{}\"finish_reason\":null}}]{extra}}}\n\n",
+                "data: {{{},\"choices\":[{{\"index\":{},\"text\":{},{}\"finish_reason\":null}}]{extra}}}\n\n",
                 self.chunk_head,
+                self.index,
                 jq(&d.map(plain_text).unwrap_or_default()),
                 if lp.is_empty() { "\"logprobs\":null," } else { lp },
             ),
@@ -559,21 +568,6 @@ impl StreamOut {
         }
     }
 
-    /// The request's cancel flag is now `cancel` (a reply resumed after its thinking budget
-    /// runs under a fresh flag); a client already gone (a failed write of this stream or of its
-    /// keep-alive) cancels it too. `keep_alive`: the stream's keep-alive follows the new flag
-    /// (not for a round of a reply of several generations, whose keep-alive cancels the reply's
-    /// entry, which reaches the new flag itself).
-    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>, keep_alive: bool) {
-        if self.write_failed || self.stream.as_ref().is_some_and(SseSink::failed) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        if let Some(s) = self.stream.as_ref().filter(|_| keep_alive) {
-            s.retarget_cancel(cancel.clone());
-        }
-        self.cancel = cancel;
-    }
-
     /// Writes one already-framed SSE payload; a failed write cancels the request.
     pub fn write(&mut self, payload: &str) {
         if self.write_failed {
@@ -582,7 +576,7 @@ impl StreamOut {
         if let Some(s) = self.stream.as_ref() {
             if s.write(payload.as_bytes()).is_err() {
                 self.write_failed = true;
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
             }
         }
     }
@@ -695,6 +689,22 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             ChunkForm::Chat,
         )
+    }
+
+    /// A writer's text chunks carry its choice's index, in the chat and the text-completion
+    /// shapes alike (the native shape has no choices).
+    #[test]
+    fn text_chunks_carry_the_writers_choice_index() {
+        for (form, key) in [(ChunkForm::Chat, "delta"), (ChunkForm::Text, "text")] {
+            let w = StreamOut::new(None, "x", "m", 7, false, false, 5, false, Arc::new(AtomicBool::new(false)), form)
+                .with_index(2);
+            let chunk = w.text_chunk(Some(&text("", "hi")), "");
+            let body = chunk.strip_prefix("data: ").unwrap().trim_end();
+            let j = json::parse_json(body).unwrap();
+            let c = &j.get("choices").and_then(JsonValue::as_array).unwrap()[0];
+            assert_eq!(c.get("index").and_then(JsonValue::as_u64), Some(2), "{chunk}");
+            assert!(c.get(key).is_some(), "{chunk}");
+        }
     }
 
     fn text(reasoning: &str, content: &str) -> Delta {
@@ -956,34 +966,6 @@ mod tests {
         assert!(raw.ends_with("0\r\n\r\n"), "{raw:?}");
         assert!(!raw.contains("late"));
         assert!(!cancel.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn a_keep_alive_cancels_the_flag_it_was_retargeted_to() {
-        let (tx, rx) = pair();
-        let sink = SseSink::new(tx.into());
-        let first = Arc::new(AtomicBool::new(false));
-        let _guard = sink.keep_alive(
-            ": ka\n\n".into(),
-            Duration::from_millis(10),
-            first.clone(),
-        );
-        // a resumed generation's fresh flag, before the client leaves
-        let fresh = Arc::new(AtomicBool::new(false));
-        sink.retarget_cancel(fresh.clone());
-        drop(rx);
-        let t = Instant::now();
-        while !fresh.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            fresh.load(Ordering::Relaxed),
-            "the current flag is cancelled"
-        );
-        // and a flag given after the client left starts cancelled
-        let later = Arc::new(AtomicBool::new(false));
-        sink.retarget_cancel(later.clone());
-        assert!(later.load(Ordering::Relaxed));
     }
 
     #[test]
