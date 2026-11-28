@@ -28,8 +28,11 @@
 //! runs lowers the enclosing count, never the inner one.
 //!
 //! The record of the blocks is a table allocated from the system allocator directly; its own
-//! memory is charged to the task on top when it grows, so a task of many small blocks pays for
-//! the record of them too. It lives while any meter of the thread is on and is released with
+//! memory is charged to the task on top when it grows (`meter_table_grew`), so a task of many
+//! small blocks pays for the record of them too. Every slot it reads or writes through a raw
+//! pointer and every capacity it takes are decided by the verified core (`meter_slot`,
+//! `meter_next`, `meter_shifts`, `meter_room`, `meter_grow`), and a probe makes at most one pass
+//! over the table. It lives while any meter of the thread is on and is released with
 //! the outermost one. A block allocated under the meter and released on another thread leaves
 //! its record behind until the outermost meter ends; were the system allocator to hand that
 //! address back to another thread and the block come back to be released here, its old charge
@@ -78,21 +81,16 @@ struct Slot {
     serial: u64,
 }
 
-const SLOT: Layout = Layout::new::<Slot>();
-
-/// The recorded blocks: open addressing with linear probing, at most three quarters full.
+/// The recorded blocks: open addressing with linear probing. Every slot index and every
+/// capacity comes from the verified core (`verified/heap_meter.bend`): the slot a probe starts at
+/// (`meter_slot`) and the next one (`meter_next`) lie inside the table, a removal moves an entry
+/// back only along its own probe run (`meter_shifts`), the table grows before an insert would
+/// leave no slot empty (`meter_room`), and to a capacity with room for it (`meter_grow`).
 struct Table {
     slots: *mut Slot,
-    /// A power of two, or 0 (no table).
+    /// The slots it holds (0: no table).
     cap: usize,
     len: usize,
-}
-
-struct Local {
-    depth: usize,
-    frames: [Frame; MAX_FRAMES],
-    next_serial: u64,
-    table: Table,
 }
 
 thread_local! {
@@ -112,25 +110,57 @@ thread_local! {
     };
 }
 
+/// The hash of a block's address.
 #[inline]
-fn hash(ptr: usize, cap: usize) -> usize {
-    ((ptr >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize & (cap - 1)
+fn hash(ptr: usize) -> u64 {
+    ((ptr >> 4) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// The bytes of a table of `cap` slots.
+fn table_bytes(cap: usize) -> u64 {
+    Layout::array::<Slot>(cap).map_or(0, |l| l.size() as u64)
+}
+
+struct Local {
+    depth: usize,
+    frames: [Frame; MAX_FRAMES],
+    next_serial: u64,
+    table: Table,
 }
 
 impl Table {
-    /// The slot of `ptr`, or the empty slot where it would go (`cap` must be nonzero).
+    /// The slot a probe for `ptr` starts at (`meter_slot`: inside the table).
+    #[inline]
+    fn home(&self, ptr: usize) -> u64 {
+        v::meter_slot(hash(ptr), self.cap as u64)
+    }
+
+    /// The slot of `ptr`, or the empty slot where it would go; `None` when one pass over the
+    /// table finds neither (`meter_room` keeps a slot empty, so it never happens).
     ///
     /// # Safety
-    /// `slots` holds `cap` initialised slots.
-    unsafe fn find(&self, ptr: usize) -> usize {
-        let mut i = hash(ptr, self.cap);
-        loop {
-            let p = unsafe { (*self.slots.add(i)).ptr };
+    /// `slots` holds `cap` initialised slots, and `cap` is nonzero.
+    unsafe fn find(&self, ptr: usize) -> Option<usize> {
+        let cap = self.cap as u64;
+        let mut i = self.home(ptr);
+        for _ in 0..self.cap {
+            // SAFETY: `i` comes from `meter_slot` or `meter_next`, both below `cap`
+            let p = unsafe { (*self.slots.add(i as usize)).ptr };
             if p == ptr || p == 0 {
-                return i;
+                return Some(i as usize);
             }
-            i = (i + 1) & (self.cap - 1);
+            i = v::meter_next(i, cap);
         }
+        None
+    }
+
+    /// The slots, as a slice.
+    fn slots(&self) -> &[Slot] {
+        if self.cap == 0 {
+            return &[];
+        }
+        // SAFETY: the table holds `cap` initialised slots while `cap` is nonzero
+        unsafe { std::slice::from_raw_parts(self.slots, self.cap) }
     }
 
     /// Takes the record of `ptr` out of the table.
@@ -138,28 +168,27 @@ impl Table {
         if self.cap == 0 {
             return None;
         }
-        // SAFETY: the table holds `cap` initialised slots while `cap` is nonzero
+        let cap = self.cap as u64;
+        // SAFETY: the table holds `cap` initialised slots while `cap` is nonzero, and every
+        // index below comes from `find`, `meter_slot` or `meter_next` (all below `cap`)
         unsafe {
-            let mut i = self.find(ptr);
+            let mut i = self.find(ptr)?;
             let hit = *self.slots.add(i);
             if hit.ptr == 0 {
                 return None;
             }
             self.len -= 1;
             // backward-shift deletion: no tombstones, every probe run stays unbroken
-            let mask = self.cap - 1;
-            let mut j = i;
-            loop {
-                j = (j + 1) & mask;
-                let s = *self.slots.add(j);
+            let mut j = i as u64;
+            for _ in 0..self.cap {
+                j = v::meter_next(j, cap);
+                let s = *self.slots.add(j as usize);
                 if s.ptr == 0 {
                     break;
                 }
-                let home = hash(s.ptr, self.cap);
-                // `s` may move to `i` when `i` lies on its probe path from `home` to `j`
-                if (j.wrapping_sub(home) & mask) >= (j.wrapping_sub(i) & mask) {
+                if v::meter_shifts(self.home(s.ptr), i as u64, j, cap) {
                     *self.slots.add(i) = s;
-                    i = j;
+                    i = j as usize;
                 }
             }
             (*self.slots.add(i)).ptr = 0;
@@ -171,33 +200,38 @@ impl Table {
     /// (the block is then not recorded: its release credits nothing).
     fn insert(&mut self, ptr: usize, charge: u64, serial: u64) -> Option<u64> {
         let mut grown = 0u64;
-        if (self.len + 1) * 4 > self.cap * 3 {
-            let cap = (self.cap * 2).max(64);
+        // `None` (past 64 bits): grow, and the growth is refused below
+        if !v::meter_room(self.len as u64, self.cap as u64).unwrap_or(false) {
+            let cap = usize::try_from(v::meter_grow(self.len as u64, self.cap as u64)?).ok()?;
             let layout = Layout::array::<Slot>(cap).ok()?;
-            // SAFETY: a nonzero layout; the slots are zeroed (every `ptr` 0: empty)
+            // SAFETY: a nonzero layout (`meter_grow` is above the old capacity); the slots are
+            // zeroed (every `ptr` 0: empty)
             let slots = unsafe { System.alloc_zeroed(layout) }.cast::<Slot>();
             if slots.is_null() {
                 return None;
             }
             let old = std::mem::replace(self, Table { slots, cap, len: 0 });
-            for k in 0..old.cap {
-                // SAFETY: the old table holds `old.cap` initialised slots
-                let s = unsafe { *old.slots.add(k) };
+            for &s in old.slots() {
                 if s.ptr != 0 {
                     // SAFETY: the new table holds `cap` slots and has room for every old one
+                    // (`meter_grow_has_room`); `find` gives an index below `cap`
                     unsafe {
-                        let i = self.find(s.ptr);
-                        *self.slots.add(i) = s;
+                        if let Some(i) = self.find(s.ptr) {
+                            *self.slots.add(i) = s;
+                            self.len += 1;
+                        }
                     }
-                    self.len += 1;
                 }
             }
-            grown = ((cap - old.cap) * SLOT.size()) as u64;
+            grown = v::meter_table_grew(table_bytes(old.cap), layout.size() as u64);
             old.free();
         }
-        // SAFETY: the table holds `cap` initialised slots and has room
+        // SAFETY: the table holds `cap` initialised slots, `cap` is nonzero and the table has
+        // room; `find` gives an index below `cap`
         unsafe {
-            let i = self.find(ptr);
+            let Some(i) = self.find(ptr) else {
+                return Some(grown);
+            };
             if (*self.slots.add(i)).ptr == 0 {
                 self.len += 1;
             }
@@ -685,6 +719,65 @@ mod tests {
             let l = unsafe { &mut *l.get() };
             l.frames[l.depth - 1].live = outer_live;
         });
+    }
+
+    #[test]
+    fn the_table_sizes_and_probes_through_the_verified_core() {
+        // today's load bound: a quarter of the table left empty, so 64 slots take 46 blocks
+        // and grow before the 48th
+        assert_eq!(v::meter_need(46), Some(63));
+        assert_eq!(v::meter_room(46, 64), Some(true));
+        assert_eq!(v::meter_room(47, 64), Some(false));
+        assert_eq!(v::meter_room(0, 0), Some(false));
+        // today's growth: double, at least 64, at least the need
+        assert_eq!(v::meter_grow(0, 0), Some(64));
+        assert_eq!(v::meter_grow(47, 64), Some(128));
+        assert_eq!(v::meter_grow(1000, 64), v::meter_need(1000));
+        // past 64 bits the growth is refused, never a panic in the allocator
+        assert_eq!(v::meter_grow(0, u64::MAX), None);
+        assert_eq!(v::meter_room(u64::MAX, 64), None);
+        // the probe: inside the table, wrapping from the last slot to the first
+        assert_eq!(v::meter_slot(130, 64), 2);
+        assert_eq!(v::meter_next(5, 64), 6);
+        assert_eq!(v::meter_next(63, 64), 0);
+        // a removal moves an entry back only along its own probe run, wrapping included
+        assert!(v::meter_shifts(3, 3, 5, 64));
+        assert!(!v::meter_shifts(5, 3, 5, 64));
+        assert!(v::meter_shifts(62, 63, 1, 64));
+        assert!(!v::meter_shifts(0, 63, 1, 64));
+        assert_eq!(v::meter_table_grew(64 * 24, 128 * 24), 64 * 24);
+    }
+
+    #[test]
+    fn a_full_table_of_colliding_blocks_stays_consistent() {
+        // blocks whose probes all start at one slot: the runs wrap past the last slot, and
+        // removals in any order keep every remaining block findable
+        let mut t = Table {
+            slots: std::ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        assert_eq!(t.insert(16, 0, 1), Some(table_bytes(64)));
+        assert_eq!(t.remove(16), Some((0, 1)));
+        // 40 addresses whose probes all start at slot 50 of the 64
+        let ptrs: Vec<usize> = (2..)
+            .map(|n: usize| n << 4)
+            .filter(|&p| t.home(p) == 50)
+            .take(40)
+            .collect();
+        for (k, &p) in ptrs.iter().enumerate() {
+            assert_eq!(t.insert(p, k as u64 + 1, 1), Some(0));
+        }
+        assert_eq!((t.len, t.cap), (ptrs.len(), 64));
+        for (k, &p) in ptrs.iter().enumerate().step_by(3) {
+            assert_eq!(t.remove(p), Some((k as u64 + 1, 1)));
+        }
+        for (k, &p) in ptrs.iter().enumerate() {
+            let want = (k % 3 != 0).then_some((k as u64 + 1, 1));
+            assert_eq!(t.remove(p), want, "block {k}");
+        }
+        assert_eq!(t.len, 0);
+        t.free();
     }
 
     #[test]

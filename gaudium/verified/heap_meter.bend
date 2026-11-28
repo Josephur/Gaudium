@@ -24,9 +24,15 @@
 # refuses, so a hostile document can never panic the allocator. A count at the largest may have
 # overflowed, so it stays there (`meter_hold`): no later release brings it back under a cap.
 #
-# The record itself (the table of blocks, its growth, the thread-local frames) and the peak (only
-# reported) are allocator code in Rust; the decisions it makes on each release and reallocation
-# are these functions.
+# The record of the blocks is a table of slots probed one after another (linear probing), read and
+# written through raw pointers in Rust. Every index it touches and every size it takes are
+# decided here: the slot a probe starts at (`meter_slot`) and the one it visits next
+# (`meter_next`) lie inside the table, a removal moves an entry back only along its own probe run
+# (`meter_shifts`), the table grows before an insert would leave it without an empty slot
+# (`meter_room`), and the capacity it grows to has room for that insert, is larger than the old
+# one and stays within a bound (`meter_grow`). The bytes a grown table is charged are its growth
+# (`meter_table_grew`). The thread-local frames, the probe loop itself (at most one pass over the
+# table) and the peak (only reported) are allocator code in Rust.
 
 import Base
 import lemmas.bend as G
@@ -81,6 +87,62 @@ def meter_hold_at(+below: Bool, live: Nat, next: Nat) -> Nat:
 # have overflowed (the true count is unknown), so it stays there.
 def meter_hold(+top: Nat, +live: Nat, next: Nat) -> Nat:
   meter_hold_at(Nat.is_lt(live, top), live, next)
+
+# The slot a probe for the hash `h` starts at, in a table of `cap` slots.
+def meter_slot(+h: Nat, +cap: Nat) -> Nat:
+  Nat.mod(h, cap)
+
+# `meter_next` once it is known whether the slot after `i` is inside the table.
+def meter_next_at(+more: Bool, i: Nat) -> Nat:
+  match more:
+    case True{}:
+      Nat.add(i, 1n)
+    case False{}:
+      0n
+
+# The slot a probe visits after slot `i` of a table of `cap` slots: the next one, and the first
+# after the last.
+def meter_next(+i: Nat, +cap: Nat) -> Nat:
+  meter_next_at(Nat.is_lt(Nat.add(i, 1n), cap), i)
+
+# `meter_gap` once it is known whether `to` lies at or after `from`.
+def meter_gap_at(+fwd: Bool, +from: Nat, +to: Nat, +cap: Nat) -> Nat:
+  match fwd:
+    case True{}:
+      Nat.sub(to, from)
+    case False{}:
+      Nat.add(Nat.sub(cap, from), to)
+
+# The probe steps from slot `from` to slot `to` of a table of `cap` slots (wrapping past the last).
+def meter_gap(+from: Nat, +to: Nat, +cap: Nat) -> Nat:
+  meter_gap_at(Nat.is_le(from, to), from, to, cap)
+
+# Whether a removal that emptied slot `i` moves the entry found at slot `j` (whose probe starts at
+# `home`) back into it: when `i` lies on the entry's probe run from `home` to `j`.
+def meter_shifts(+home: Nat, +i: Nat, +j: Nat, +cap: Nat) -> Bool:
+  Nat.is_le(meter_gap(i, j, cap), meter_gap(home, j, cap))
+
+# The slots a table needs before it records one more block beside the `len` it holds: those
+# blocks, and a quarter of the table left empty so probe runs stay short. `None` past 64 bits.
+# rusty-bends: total
+def meter_need(+len: Nat) -> Nat:
+  Nat.add(Nat.add(len, 1n), 1n+Nat.div(Nat.add(len, 1n), 3n))
+
+# Whether a table of `cap` slots holding `len` blocks records one more without growing first.
+# `None` past 64 bits (the shell grows, and the growth is refused).
+# rusty-bends: total
+def meter_room(+len: Nat, +cap: Nat) -> Bool:
+  Nat.is_le(meter_need(len), cap)
+
+# The capacity a table of `cap` slots holding `len` blocks grows to: twice as many slots, at
+# least 64, and at least what it needs. `None` past 64 bits (the growth is refused).
+# rusty-bends: total
+def meter_grow(+len: Nat, +cap: Nat) -> Nat:
+  Nat.max(Nat.max(Nat.add(cap, cap), 64n), meter_need(len))
+
+# The bytes a frame is charged when the table of `old` bytes is replaced by one of `new` bytes.
+def meter_table_grew(+old: Nat, +new: Nat) -> Nat:
+  Nat.sub(new, old)
 
 # ============================================================================
 # 2. Helper lemmas (erased before Rust codegen)
@@ -146,6 +208,35 @@ def meter_rebill_cancel(+w: Nat, +l: Nat, +n: Nat) -> {Nat.sub(Nat.add(Nat.add(w
       L.nat_sub_zero_r(Nat.add(l, n))
     case 1n+wp:
       meter_rebill_cancel(wp, l, n)
+
+# The slot after `i` lies inside a table of `1 + c` slots, whichever way the wrap test came out.
+def meter_next_lt(+i: Nat, +c: Nat, b: Bool, eb: {Nat.is_lt(Nat.add(i, 1n), 1n+c) == b : Bool}) -> {Nat.is_lt(meter_next_at(b, i), 1n+c) == True{} : Bool}:
+  match b:
+    case True{}:
+      eb
+    case False{}:
+      {==}
+
+# The slot after `i` is not `i` when it is inside the table.
+def meter_next_moves_at(+i: Nat, b: Bool, eb: {b == True{} : Bool}) -> {Nat.is_eq(meter_next_at(b, i), i) == False{} : Bool}:
+  match b:
+    case True{}:
+      G.g_nat_eq_add_succ_false(i, 0n)
+    case False{}:
+      L.bool_absurd({Nat.is_eq(meter_next_at(False{}, i), i) == False{} : Bool}, eb)
+
+# `x` is below `1 + k + x`.
+def meter_lt_above(+x: Nat, +k: Nat) -> {Nat.is_lt(x, Nat.add(1n+k, x)) == True{} : Bool}:
+  L.nat_lt_le_trans(x, 1n+x, Nat.add(1n+k, x), L.nat_lt_succ_self(x), L.nat_add_le_l(k, x))
+
+# A table whose need fits keeps a slot empty after the insert.
+def meter_room_slot(+l: Nat, +c: Nat, b: Bool, eb: {Nat.is_le(meter_need(l), c) == b : Bool}) -> {Bool.and(b, Nat.is_le(c, Nat.add(l, 1n))) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +lt = L.nat_lt_le_trans(Nat.add(l, 1n), meter_need(l), c, G.g_nat_lt_add_succ(Nat.add(l, 1n), Nat.div(Nat.add(l, 1n), 3n)), eb)
+      L.nat_lt_le_false(Nat.add(l, 1n), c, lt)
 
 # ============================================================================
 # 3. Laws
@@ -355,3 +446,193 @@ law meter_hold_below_top:
 def meter_hold_below_top(l, d, x):
   %Equal.sym(Bool, Nat.is_lt(l, Nat.add(l, 1n+d)), True{}, G.g_nat_lt_add_succ(l, d)) : {meter_hold_at(_, l, x) == x : Nat}
   {==}
+
+# promise: the slot a probe starts at lies inside the table, for every hash and every nonzero capacity.
+# harm: a start slot past the table's end would read and write allocator memory outside it.
+# catches: the slot taken modulo one slot more than the table holds (Nat.mod(h, cap) replaced by Nat.mod(h, Nat.add(cap, 1n)))
+law meter_slot_in_range:
+  for +h: Nat
+  for +c: Nat
+  {Nat.is_lt(meter_slot(h, 1n+c), 1n+c) == True{} : Bool}
+
+def meter_slot_in_range(h, c):
+  L.nat_mod_lt(h, c)
+
+# promise: the slot a probe visits next lies inside the table, from any slot of any nonzero capacity, so every probe run stays inside it.
+# harm: a probe stepping past the last slot would read and write allocator memory outside the table.
+# catches: the wrap one slot late (Nat.is_lt(Nat.add(i, 1n), cap) replaced by Nat.is_le(Nat.add(i, 1n), cap))
+law meter_next_in_range:
+  for +i: Nat
+  for +c: Nat
+  {Nat.is_lt(meter_next(i, 1n+c), 1n+c) == True{} : Bool}
+
+def meter_next_in_range(i, c):
+  meter_next_lt(i, c, Nat.is_lt(Nat.add(i, 1n), 1n+c), {==})
+
+# promise: from any slot before the last, a probe moves on to another slot.
+# catches: the probe stays put (meter_next returning i)
+law meter_next_moves:
+  for +i: Nat
+  for +c: Nat
+  {Nat.is_eq(meter_next(i, Nat.add(Nat.add(i, 1n), 1n+c)), i) == False{} : Bool}
+
+def meter_next_moves(i, c):
+  meter_next_moves_at(i, Nat.is_lt(Nat.add(i, 1n), Nat.add(Nat.add(i, 1n), 1n+c)), G.g_nat_lt_add_succ(Nat.add(i, 1n), c))
+
+# promise: a removal never moves an entry into a slot before the one its probe starts at, when the entry's probe run does not wrap.
+# harm: an entry moved off its probe run is never found again, and its block's release credits nothing.
+# catches: the comparison reversed (Nat.is_le(meter_gap(i, j, cap), meter_gap(home, j, cap)) replaced by Nat.is_le(meter_gap(home, j, cap), meter_gap(i, j, cap)))
+law meter_shifts_keeps_run_start:
+  for +i: Nat
+  for +d: Nat
+  for +e: Nat
+  for +cap: Nat
+  {meter_shifts(Nat.add(i, 1n+d), i, Nat.add(Nat.add(i, 1n+d), e), cap) == False{} : Bool}
+
+def meter_shifts_keeps_run_start(i, d, e, cap):
+  %Equal.sym(Bool, Nat.is_le(i, Nat.add(Nat.add(i, 1n+d), e)), True{}, L.nat_le_add_add(i, 1n+d, e)) : {Nat.is_le(meter_gap_at(_, i, Nat.add(Nat.add(i, 1n+d), e), cap), meter_gap(Nat.add(i, 1n+d), Nat.add(Nat.add(i, 1n+d), e), cap)) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(i, 1n+d), Nat.add(Nat.add(i, 1n+d), e)), True{}, L.nat_add_le_r(Nat.add(i, 1n+d), e)) : {Nat.is_le(Nat.sub(Nat.add(Nat.add(i, 1n+d), e), i), meter_gap_at(_, Nat.add(i, 1n+d), Nat.add(Nat.add(i, 1n+d), e), cap)) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(Nat.add(i, 1n+d), e), Nat.add(i, 1n+d)), e, L.nat_add_sub_cancel_l(Nat.add(i, 1n+d), e)) : {Nat.is_le(Nat.sub(Nat.add(Nat.add(i, 1n+d), e), i), _) == False{} : Bool}
+  %Equal.sym(Nat, Nat.add(Nat.add(i, 1n+d), e), Nat.add(i, Nat.add(1n+d, e)), L.nat_add_assoc(i, 1n+d, e)) : {Nat.is_le(Nat.sub(_, i), e) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(i, Nat.add(1n+d, e)), i), Nat.add(1n+d, e), L.nat_add_sub_cancel_l(i, Nat.add(1n+d, e))) : {Nat.is_le(_, e) == False{} : Bool}
+  L.nat_lt_le_false(e, Nat.add(1n+d, e), meter_lt_above(e, d))
+
+# promise: a removal never moves an entry into a slot past the one it was found at, when the entry's probe run does not wrap.
+# harm: an entry moved off its probe run is never found again, and its block's release credits nothing.
+# catches: the wrapped gap taken without the wrap (Nat.add(Nat.sub(cap, from), to) replaced by Nat.sub(to, from))
+law meter_shifts_keeps_run_end:
+  for +h: Nat
+  for +d: Nat
+  for +e: Nat
+  for +f: Nat
+  {meter_shifts(h, Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, d), Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f)) == False{} : Bool}
+
+def meter_shifts_keeps_run_end(h, d, e, f):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, d)), False{}, G.g_nat_le_add_succ_false(Nat.add(h, d), e)) : {Nat.is_le(meter_gap_at(_, Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, d), Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f)), meter_gap(h, Nat.add(h, d), Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(h, Nat.add(h, d)), True{}, L.nat_add_le_r(h, d)) : {Nat.is_le(Nat.add(Nat.sub(Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f), Nat.add(Nat.add(h, d), 1n+e)), Nat.add(h, d)), meter_gap_at(_, h, Nat.add(h, d), Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f))) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(h, d), h), d, L.nat_add_sub_cancel_l(h, d)) : {Nat.is_le(Nat.add(Nat.sub(Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f), Nat.add(Nat.add(h, d), 1n+e)), Nat.add(h, d)), _) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(Nat.add(Nat.add(h, d), 1n+e), 1n+f), Nat.add(Nat.add(h, d), 1n+e)), 1n+f, L.nat_add_sub_cancel_l(Nat.add(Nat.add(h, d), 1n+e), 1n+f)) : {Nat.is_le(Nat.add(_, Nat.add(h, d)), d) == False{} : Bool}
+  +lt = L.nat_le_lt_trans(d, Nat.add(h, d), Nat.add(1n+f, Nat.add(h, d)), L.nat_add_le_l(h, d), meter_lt_above(Nat.add(h, d), f))
+  L.nat_lt_le_false(d, Nat.add(1n+f, Nat.add(h, d)), lt)
+
+# promise: a removal never moves an entry whose probe run wraps past the table's end into a slot before the one its probe starts at.
+# harm: an entry moved off its probe run is never found again, and its block's release credits nothing.
+# catches: the wrapped gap added instead of measured (Nat.add(Nat.sub(cap, from), to) replaced by Nat.add(Nat.add(cap, from), to))
+law meter_shifts_keeps_wrapped_run:
+  for +j: Nat
+  for +d: Nat
+  for +e: Nat
+  for +f: Nat
+  {meter_shifts(Nat.add(Nat.add(j, 1n+d), 1n+e), Nat.add(j, 1n+d), j, Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f)) == False{} : Bool}
+
+def meter_shifts_keeps_wrapped_run(j, d, e, f):
+  +hj = L.nat_lt_le_false(j, Nat.add(Nat.add(j, 1n+d), 1n+e), L.nat_lt_le_trans(j, Nat.add(j, 1n+d), Nat.add(Nat.add(j, 1n+d), 1n+e), G.g_nat_lt_add_succ(j, d), L.nat_add_le_r(Nat.add(j, 1n+d), 1n+e)))
+  %Equal.sym(Bool, Nat.is_le(Nat.add(j, 1n+d), j), False{}, G.g_nat_le_add_succ_false(j, d)) : {Nat.is_le(meter_gap_at(_, Nat.add(j, 1n+d), j, Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f)), meter_gap(Nat.add(Nat.add(j, 1n+d), 1n+e), j, Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(Nat.add(j, 1n+d), 1n+e), j), False{}, hj) : {Nat.is_le(Nat.add(Nat.sub(Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f), Nat.add(j, 1n+d)), j), meter_gap_at(_, Nat.add(Nat.add(j, 1n+d), 1n+e), j, Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f))) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f), Nat.add(Nat.add(j, 1n+d), 1n+e)), 1n+f, L.nat_add_sub_cancel_l(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f)) : {Nat.is_le(Nat.add(Nat.sub(Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f), Nat.add(j, 1n+d)), j), Nat.add(_, j)) == False{} : Bool}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.add(j, 1n+d), 1n+e), 1n+f), Nat.add(Nat.add(j, 1n+d), Nat.add(1n+e, 1n+f)), L.nat_add_assoc(Nat.add(j, 1n+d), 1n+e, 1n+f)) : {Nat.is_le(Nat.add(Nat.sub(_, Nat.add(j, 1n+d)), j), Nat.add(1n+f, j)) == False{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(Nat.add(j, 1n+d), Nat.add(1n+e, 1n+f)), Nat.add(j, 1n+d)), Nat.add(1n+e, 1n+f), L.nat_add_sub_cancel_l(Nat.add(j, 1n+d), Nat.add(1n+e, 1n+f))) : {Nat.is_le(Nat.add(_, j), Nat.add(1n+f, j)) == False{} : Bool}
+  +lt = L.nat_lt_subst_r(Nat.add(1n+f, j), Nat.add(1n+e, Nat.add(1n+f, j)), Nat.add(Nat.add(1n+e, 1n+f), j), Equal.sym(Nat, Nat.add(Nat.add(1n+e, 1n+f), j), Nat.add(1n+e, Nat.add(1n+f, j)), L.nat_add_assoc(1n+e, 1n+f, j)), meter_lt_above(Nat.add(1n+f, j), e))
+  L.nat_lt_le_false(Nat.add(1n+f, j), Nat.add(Nat.add(1n+e, 1n+f), j), lt)
+
+# promise: a removal moves back an entry whose probe run, not wrapping, passes the slot it emptied.
+# catches: the comparison made strict (Nat.is_le replaced by Nat.is_lt in meter_shifts)
+law meter_shifts_along_run:
+  for +h: Nat
+  for +d: Nat
+  for +e: Nat
+  for +cap: Nat
+  {meter_shifts(h, Nat.add(h, d), Nat.add(Nat.add(h, d), 1n+e), cap) == True{} : Bool}
+
+def meter_shifts_along_run(h, d, e, cap):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(h, d), Nat.add(Nat.add(h, d), 1n+e)), True{}, L.nat_add_le_r(Nat.add(h, d), 1n+e)) : {Nat.is_le(meter_gap_at(_, Nat.add(h, d), Nat.add(Nat.add(h, d), 1n+e), cap), meter_gap(h, Nat.add(Nat.add(h, d), 1n+e), cap)) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(h, Nat.add(Nat.add(h, d), 1n+e)), True{}, L.nat_le_add_add(h, d, 1n+e)) : {Nat.is_le(Nat.sub(Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, d)), meter_gap_at(_, h, Nat.add(Nat.add(h, d), 1n+e), cap)) == True{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, d)), 1n+e, L.nat_add_sub_cancel_l(Nat.add(h, d), 1n+e)) : {Nat.is_le(_, Nat.sub(Nat.add(Nat.add(h, d), 1n+e), h)) == True{} : Bool}
+  %Equal.sym(Nat, Nat.add(Nat.add(h, d), 1n+e), Nat.add(h, Nat.add(d, 1n+e)), L.nat_add_assoc(h, d, 1n+e)) : {Nat.is_le(1n+e, Nat.sub(_, h)) == True{} : Bool}
+  %Equal.sym(Nat, Nat.sub(Nat.add(h, Nat.add(d, 1n+e)), h), Nat.add(d, 1n+e), L.nat_add_sub_cancel_l(h, Nat.add(d, 1n+e))) : {Nat.is_le(1n+e, _) == True{} : Bool}
+  L.nat_add_le_l(d, 1n+e)
+
+# promise: a table with room for one more block keeps at least one slot empty after recording it, so every probe for a missing block ends at an empty slot.
+# harm: a full table would leave a probe for a block it does not hold with no empty slot to stop at.
+# catches: the empty quarter dropped (meter_need returning Nat.add(len, 1n))
+law meter_room_leaves_a_slot:
+  for +l: Nat
+  for +c: Nat
+  {Bool.and(meter_room(l, c), Nat.is_le(c, Nat.add(l, 1n))) == False{} : Bool}
+
+def meter_room_leaves_a_slot(l, c):
+  meter_room_slot(l, c, Nat.is_le(meter_need(l), c), {==})
+
+# promise: a table of at least the slots it needs has room for one more block.
+# catches: room always refused (meter_room returning False{})
+law meter_room_granted:
+  for +l: Nat
+  for +e: Nat
+  {meter_room(l, Nat.add(meter_need(l), e)) == True{} : Bool}
+
+def meter_room_granted(l, e):
+  L.nat_add_le_r(meter_need(l), e)
+
+# promise: a table grown for an insert has room for it.
+# harm: a table grown too little would take the insert with no empty slot left.
+# catches: the need ignored (meter_grow returning Nat.max(Nat.add(cap, cap), 64n))
+law meter_grow_has_room:
+  for +l: Nat
+  for +c: Nat
+  {meter_room(l, meter_grow(l, c)) == True{} : Bool}
+
+def meter_grow_has_room(l, c):
+  L.nat_max_ge_r(Nat.max(Nat.add(c, c), 64n), meter_need(l))
+
+# promise: a table that grows ends with more slots than it had.
+# catches: the old capacity kept (meter_grow returning Nat.max(cap, meter_need(len)))
+law meter_grow_grows:
+  for +l: Nat
+  for +c: Nat
+  {Nat.is_lt(c, meter_grow(l, c)) == True{} : Bool}
+
+def meter_grow_grows(l, c):
+  match c:
+    case 0n:
+      L.nat_lt_le_trans(0n, Nat.max(Nat.add(0n, 0n), 64n), meter_grow(l, 0n), {==}, L.nat_max_ge_l(Nat.max(Nat.add(0n, 0n), 64n), meter_need(l)))
+    case 1n+cp:
+      +le2 = L.nat_le_trans(Nat.add(1n+cp, 1n+cp), Nat.max(Nat.add(1n+cp, 1n+cp), 64n), meter_grow(l, 1n+cp), L.nat_max_ge_l(Nat.add(1n+cp, 1n+cp), 64n), L.nat_max_ge_l(Nat.max(Nat.add(1n+cp, 1n+cp), 64n), meter_need(l)))
+      L.nat_lt_le_trans(1n+cp, Nat.add(1n+cp, 1n+cp), meter_grow(l, 1n+cp), G.g_nat_lt_add_succ(1n+cp, cp), le2)
+
+# promise: a table never grows past twice its old capacity plus what it needs and 64 slots.
+# harm: an unbounded growth would charge a document heap for slots it never uses and refuse it for them.
+# catches: growth by four (Nat.add(cap, cap) replaced by Nat.add(Nat.add(cap, cap), Nat.add(cap, cap)))
+law meter_grow_bounded:
+  for +l: Nat
+  for +c: Nat
+  {Nat.is_le(meter_grow(l, c), Nat.add(Nat.add(Nat.add(c, c), meter_need(l)), 64n)) == True{} : Bool}
+
+def meter_grow_bounded(l, c):
+  +a = Nat.add(c, c)
+  +n = meter_need(l)
+  +s = Nat.add(Nat.add(a, n), 64n)
+  +h1 = G.g_nat_max_le(a, 64n, s, L.nat_le_add_add(a, n, 64n), L.nat_add_le_l(Nat.add(a, n), 64n))
+  +h2 = L.nat_le_trans(n, Nat.add(a, n), s, L.nat_add_le_l(a, n), L.nat_add_le_r(Nat.add(a, n), 64n))
+  G.g_nat_max_le(Nat.max(a, 64n), n, s, h1, h2)
+
+# promise: the bytes charged for a grown table, with what its old table was charged, cover the new table.
+# harm: a table growth charged short would let a document of many small blocks hold heap its count does not show.
+# catches: the growth not charged (meter_table_grew returning 0n)
+law meter_table_grew_covers:
+  for +o: Nat
+  for +n: Nat
+  {Nat.is_lt(Nat.add(o, meter_table_grew(o, n)), n) == False{} : Bool}
+
+def meter_table_grew_covers(o, n):
+  meter_credit_floor(n, o)
+
+# promise: a grown table is charged no more than the bytes it added.
+# harm: a table charged for its whole size on every growth would refuse a document for heap it does not hold.
+# catches: the new table charged whole (meter_table_grew returning new)
+law meter_table_grew_no_overcharge:
+  for +o: Nat
+  for +n: Nat
+  {Nat.is_lt(Nat.sub(n, o), meter_table_grew(o, n)) == False{} : Bool}
+
+def meter_table_grew_no_overcharge(o, n):
+  G.g_nat_lt_irrefl(Nat.sub(n, o))
