@@ -510,7 +510,8 @@ impl<'d, 'a> Page<'d, 'a> {
                 if let Some(b) = d.get(b"BaseEncoding") {
                     e.set(b"BaseEncoding".to_vec(), soft(self.doc.get(b))?);
                 }
-                let diff = soft(self.doc.entry(&d, b"Differences"))?;
+                // its codes and glyph names may be indirect too
+                let diff = soft(self.doc.entry_direct(&d, b"Differences", 1))?;
                 e.set(b"Differences".to_vec(), diff);
                 encoding = Some(Obj::Dict(Rc::new(e)));
             }
@@ -580,7 +581,7 @@ impl<'d, 'a> Page<'d, 'a> {
         let Obj::Stream(s) = soft(self.doc.get(&entry))? else {
             return Ok(());
         };
-        if s.dict.get(b"Subtype").and_then(Obj::as_name) != Some(b"Form") {
+        if soft(self.doc.entry(&s.dict, b"Subtype"))?.as_name() != Some(b"Form") {
             return Ok(());
         }
         self.forms.take(1)?;
@@ -591,12 +592,9 @@ impl<'d, 'a> Page<'d, 'a> {
             Obj::Dict(d) => d,
             _ => resources.clone(),
         };
-        let matrix = s
-            .dict
-            .get(b"Matrix")
-            .and_then(Obj::as_array)
-            .and_then(M::from)
-            .unwrap_or(M::ID);
+        // the matrix, and each of its numbers, may be indirect
+        let matrix = soft(self.doc.entry_direct(&s.dict, b"Matrix", 1))?;
+        let matrix = matrix.as_array().and_then(M::from).unwrap_or(M::ID);
         let start = GState {
             ctm: matrix.then(gs.ctm),
             ..gs.clone()

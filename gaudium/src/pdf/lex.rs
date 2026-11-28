@@ -123,6 +123,9 @@ pub(crate) const OBJ_COST: u64 = (size_of::<Obj>() + 2 * size_of::<usize>()) as 
 /// index slot hold one copy each).
 pub(crate) const ENTRY_COST: u64 = (size_of::<(Vec<u8>, Obj)>() + 4 * size_of::<usize>()) as u64;
 
+/// The accessors read a value as it is: one that may be an indirect reference (any member of
+/// the object model the specification does not require to be direct) is first resolved through
+/// `Doc::get`, `Doc::entry` or `Doc::direct`.
 impl Obj {
     pub fn as_int(&self) -> Option<i64> {
         match self {

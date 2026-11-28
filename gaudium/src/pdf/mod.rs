@@ -22,10 +22,11 @@
 //! Beside those, one budget covers the reader's work on the file's structure, whatever kind of
 //! work it is (`--pdf-max-work`): every step that touches something taken from the file costs at
 //! least one unit (a page-tree node visited, an object resolved, a stream read, a filter stage,
-//! an element of a /Contents, /Filter, /W or /Differences array, an entry a width list or a
-//! CMap expands to, a content-stream operator). Structure the file shares many times over (one
-//! array listed by many nodes, one stream read many times, one width list repeated) is charged
-//! for every use, so a path that misses a specific budget is still bounded by this one.
+//! an element of a /Contents, /Filter, /DecodeParms, /W, /Index or /Differences array, an entry
+//! of a /DecodeParms dictionary, an entry a width list or a CMap expands to, a content-stream
+//! operator). Structure the file shares many times over (one array listed by many nodes, one
+//! stream read many times, one width list repeated) is charged for every use, so a path that
+//! misses a specific budget is still bounded by this one.
 //!
 //! Behind every budget, the heap the reader actually holds is counted by the process allocator
 //! ([`crate::heap_meter`], on only on the reading thread and only while a PDF is read) and
@@ -472,8 +473,9 @@ fn walk(
             }
         }
         _ => {
-            let is_page = d.get(b"Type").and_then(Obj::as_name) == Some(b"Page")
-                || d.get(b"Contents").is_some();
+            // the type may be indirect
+            let is_page =
+                d.get(b"Contents").is_some() || doc.entry(d, b"Type")?.as_name() == Some(b"Page");
             if is_page {
                 if !v::pdf_below(out.len() as u64, max_pages) {
                     return Err(Fail::TooLarge(format!(

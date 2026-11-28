@@ -22,6 +22,16 @@
 //! keyed by the pair. A reference whose generation is not the one recorded (a reference to an
 //! object that was freed and whose number was reused) reads as null, the value of a reference
 //! to a missing object (section 7.3.10), so it never reaches the replacement.
+//!
+//! Any value of the object model may be an indirect reference where the specification does not
+//! say otherwise (section 7.3.10), a number or a name inside an array or a dictionary too. A
+//! reader takes values through [`Doc::get`], [`Doc::entry`] or, for an array or a dictionary
+//! whose members it reads, [`Doc::direct`], never straight from a dictionary it did not resolve.
+//! A chain of references, or a cycle (an object that refers to itself), costs a step per link
+//! and stops at [`MAX_REF_DEPTH`]. The cross-reference data is the exception: its numbers
+//! (`/Prev`, `/XRefStm`, an xref stream's `/W`, `/Index` and `/Size`) must be direct (section
+//! 7.5.8.2), since what would resolve a reference is what is being read, and a reference there
+//! makes the cross-reference data damaged (the file is then rebuilt by a scan).
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -108,6 +118,17 @@ fn non_negative(o: Option<&Obj>) -> Option<u64> {
     o.and_then(Obj::as_int).and_then(|i| u64::try_from(i).ok())
 }
 
+/// A number of the cross-reference data (`what` names it), which must be direct: a reference
+/// is refused as damage rather than read as absent.
+fn xref_uint(o: Option<&Obj>, what: &str) -> Result<Option<u64>, Fail> {
+    match o {
+        Some(Obj::Ref(..)) => Err(Fail::damaged(format!(
+            "the cross-reference data's /{what} is an indirect reference (it must be direct)"
+        ))),
+        o => Ok(non_negative(o)),
+    }
+}
+
 impl<'a> Doc<'a> {
     pub fn open(
         data: &'a [u8],
@@ -180,7 +201,7 @@ impl<'a> Doc<'a> {
                 let t = self.xref_table(&mut lx, &mut free);
                 self.charge(&lx, off as usize, 0)?;
                 let t = t?;
-                if let Some(stm) = non_negative(t.get(b"XRefStm")) {
+                if let Some(stm) = xref_uint(t.get(b"XRefStm"), "XRefStm")? {
                     if v::pdf_below(stm, len as u64) {
                         // a hybrid file: the stream's entries count before the older sections
                         if let Err(e @ Fail::TooLarge(_)) = self.xref_stream_at(stm) {
@@ -201,7 +222,7 @@ impl<'a> Doc<'a> {
             let Some(trailer) = trailer.as_dict() else {
                 break;
             };
-            next = non_negative(trailer.get(b"Prev"));
+            next = xref_uint(trailer.get(b"Prev"), "Prev")?;
             for (k, val) in trailer.iter() {
                 self.work.take(1)?;
                 if self.trailer.get(k).is_none() && k != b"Prev" {
@@ -296,21 +317,43 @@ impl<'a> Doc<'a> {
     fn xref_stream(&mut self, s: &Stream) -> Result<(), Fail> {
         let data = self.decode(s, 0)?;
         let w: Vec<u64> = match s.dict.get(b"W") {
-            Some(Obj::Array(a)) if a.len() == 3 => a
-                .iter()
-                .map(|x| non_negative(Some(x)))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| Fail::damaged("bad /W in an xref stream"))?,
-            _ => return Err(Fail::damaged("bad /W in an xref stream")),
+            Some(Obj::Array(a)) if a.len() == 3 => {
+                let mut w = Vec::with_capacity(3);
+                for x in a.iter() {
+                    w.push(
+                        xref_uint(Some(x), "W")?
+                            .ok_or_else(|| Fail::damaged("bad /W in an xref stream"))?,
+                    );
+                }
+                w
+            }
+            o => {
+                xref_uint(o, "W")?;
+                return Err(Fail::damaged("bad /W in an xref stream"));
+            }
         };
         if !v::pdf_widths_ok(w[0], w[1], w[2], MAX_XREF_FIELD) {
             return Err(Fail::damaged("an xref stream field is wider than 8 bytes"));
         }
         let width = w[0] + w[1] + w[2];
-        let size = non_negative(s.dict.get(b"Size")).unwrap_or(0);
+        let size = xref_uint(s.dict.get(b"Size"), "Size")?.unwrap_or(0);
         let index: Vec<u64> = match s.dict.get(b"Index") {
-            Some(Obj::Array(a)) => a.iter().filter_map(|x| non_negative(Some(x))).collect(),
-            _ => vec![0, size],
+            Some(Obj::Array(a)) => {
+                // every element is a step, and a pair out of place is damage, not skipped
+                self.work.take(a.len() as u64)?;
+                let mut index = Vec::with_capacity(a.len());
+                for x in a.iter() {
+                    index.push(
+                        xref_uint(Some(x), "Index")?
+                            .ok_or_else(|| Fail::damaged("bad /Index in an xref stream"))?,
+                    );
+                }
+                index
+            }
+            o => {
+                xref_uint(o, "Index")?;
+                vec![0, size]
+            }
         };
         let mut rest: &[u8] = &data;
         for pair in index.chunks(2) {
@@ -445,7 +488,12 @@ impl<'a> Doc<'a> {
                     }
                 }
                 if let Some(d) = o.as_dict() {
-                    let ty = d.get(b"Type").and_then(Obj::as_name);
+                    let ty = match self.entry(d, b"Type") {
+                        Ok(t) => t,
+                        Err(e @ Fail::TooLarge(_)) => return Err(e),
+                        Err(_) => Obj::Null,
+                    };
+                    let ty = ty.as_name();
                     if ty == Some(b"XRef")
                         && d.get(b"Root").is_some()
                         && trailer.as_ref().is_none_or(|t| t.get(b"Root").is_none())
@@ -532,7 +580,7 @@ impl<'a> Doc<'a> {
                 self.charge(lx, *from, 0)?;
                 *from = lx.pos;
                 lx.restart(self.objects);
-                non_negative(Some(&self.resolve(n, g, depth + 1)?))
+                non_negative(Some(&self.get_at(&Obj::Ref(n, g), depth + 1)?))
             }
             other => non_negative(other),
         };
@@ -615,13 +663,78 @@ impl<'a> Doc<'a> {
 
     /// `o` with references followed.
     pub fn get(&mut self, o: &Obj) -> Result<Obj, Fail> {
+        self.get_at(o, 0)
+    }
+
+    /// `o` with references followed, the first one at reference depth `depth`. Each link of a
+    /// chain is a step and one level deeper, so a cycle stops at [`MAX_REF_DEPTH`].
+    fn get_at(&mut self, o: &Obj, depth: u64) -> Result<Obj, Fail> {
         let mut cur = o.clone();
-        let mut depth = 0u64;
+        let mut depth = depth;
         while let Obj::Ref(n, g) = cur {
             cur = self.resolve(n, g, depth)?;
             depth += 1;
         }
         Ok(cur)
+    }
+
+    /// `o` with references followed, and the members of its arrays and dictionaries too, down
+    /// `levels` levels: a reader takes every number and name it reads from the result as it is.
+    /// Each member looked at costs a step of work.
+    pub fn direct(&mut self, o: &Obj, levels: u32) -> Result<Obj, Fail> {
+        self.direct_at(o, 0, levels)
+    }
+
+    /// A dictionary entry as [`Doc::direct`] returns it (null when it is absent).
+    pub fn entry_direct(&mut self, d: &Dict, key: &[u8], levels: u32) -> Result<Obj, Fail> {
+        match d.get(key) {
+            Some(o) => self.direct(o, levels),
+            None => Ok(Obj::Null),
+        }
+    }
+
+    fn direct_at(&mut self, o: &Obj, depth: u64, levels: u32) -> Result<Obj, Fail> {
+        let val = self.get_at(o, depth)?;
+        if levels == 0 {
+            return Ok(val);
+        }
+        // a member to rebuild: a reference, or a container whose own members may be one
+        let deeper = |m: &Obj| {
+            matches!(m, Obj::Ref(..)) || (levels > 1 && matches!(m, Obj::Array(_) | Obj::Dict(_)))
+        };
+        match &val {
+            Obj::Array(items) => {
+                self.work.take(items.len() as u64)?;
+                if !items.iter().any(deeper) {
+                    return Ok(val);
+                }
+                let mut out = Vec::with_capacity(items.len());
+                for it in items.iter() {
+                    out.push(self.direct_at(it, depth, levels - 1)?);
+                }
+                Ok(Obj::Array(out.into()))
+            }
+            Obj::Dict(d) => {
+                self.work.take(d.iter().count() as u64)?;
+                if !d.iter().any(|(_, m)| deeper(m)) {
+                    return Ok(val);
+                }
+                let mut out = Dict::default();
+                for (k, m) in d.iter() {
+                    out.set(k.to_vec(), self.direct_at(m, depth, levels - 1)?);
+                }
+                Ok(Obj::Dict(Rc::new(out)))
+            }
+            _ => Ok(val),
+        }
+    }
+
+    /// A non-negative integer entry of a dictionary, references followed from `depth`.
+    fn uint_at(&mut self, d: &Dict, key: &[u8], depth: u64) -> Result<Option<u64>, Fail> {
+        match d.get(key) {
+            Some(o) => Ok(non_negative(Some(&self.get_at(o, depth)?))),
+            None => Ok(None),
+        }
     }
 
     /// A dictionary entry with references followed.
@@ -644,13 +757,17 @@ impl<'a> Doc<'a> {
                 let Obj::Stream(s) = self.resolve(stm, 0, depth + 1)? else {
                     return Ok(Obj::Null);
                 };
-                if s.dict.get(b"Type").and_then(Obj::as_name) != Some(b"ObjStm") {
+                let ty = match s.dict.get(b"Type") {
+                    Some(t) => self.get_at(t, depth + 1)?,
+                    None => Obj::Null,
+                };
+                if ty.as_name() != Some(b"ObjStm") {
                     return Ok(Obj::Null);
                 }
                 let data: Rc<[u8]> = Rc::from(self.decode(&s, depth + 1)?);
                 let dlen = data.len() as u64;
-                let n = non_negative(s.dict.get(b"N")).unwrap_or(0);
-                let first = non_negative(s.dict.get(b"First")).unwrap_or(0);
+                let n = self.uint_at(&s.dict, b"N", depth + 1)?.unwrap_or(0);
+                let first = self.uint_at(&s.dict, b"First", depth + 1)?.unwrap_or(0);
                 if !v::pdf_span_ok(0, first, dlen) {
                     return Err(Fail::damaged(format!(
                         "an object stream's header ({first} bytes) is longer than the stream ({dlen} bytes)"
@@ -699,33 +816,23 @@ impl<'a> Doc<'a> {
     /// step, and each filter and parameter entry another (so each stage run is paid for).
     pub fn decode(&mut self, s: &Stream, depth: u64) -> Result<Vec<u8>, Fail> {
         self.work.take(1)?;
-        // filters and their parameters may be indirect
+        // filters and their parameters may be indirect, each name of a filter list, each
+        // dictionary of a parameter list and each number of a parameter dictionary too: the
+        // filters read them as they are
         let mut dict = Dict::default();
-        for key in [&b"Filter"[..], b"DecodeParms", b"F", b"DP"] {
+        for (key, levels) in [
+            (&b"Filter"[..], 1),
+            (b"DecodeParms", 2),
+            (b"F", 1),
+            (b"DP", 2),
+        ] {
             if let Some(o) = s.dict.get(key) {
-                let mut val = self.get_depth(o, depth)?;
                 self.work.take(1)?;
-                if let Obj::Array(items) = &val {
-                    self.work.take(items.len() as u64)?;
-                    if items.iter().any(|it| matches!(it, Obj::Ref(..))) {
-                        let mut out = Vec::with_capacity(items.len());
-                        for it in items.iter() {
-                            out.push(self.get_depth(it, depth)?);
-                        }
-                        val = Obj::Array(out.into());
-                    }
-                }
+                let val = self.direct_at(o, depth + 1, levels)?;
                 dict.set(key.to_vec(), val);
             }
         }
         let data = self.data.get(s.start..s.end).unwrap_or(&[]);
         super::filter::decode(&dict, data, &mut self.budget)
-    }
-
-    fn get_depth(&mut self, o: &Obj, depth: u64) -> Result<Obj, Fail> {
-        match o {
-            Obj::Ref(n, g) => self.resolve(*n, *g, depth + 1),
-            _ => Ok(o.clone()),
-        }
     }
 }

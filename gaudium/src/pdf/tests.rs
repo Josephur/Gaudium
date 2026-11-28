@@ -148,6 +148,19 @@ impl Pdf {
     /// The file with an xref stream (PNG Up predictor) and the objects in `packed` inside one
     /// object stream.
     fn xref_stream(&self, root: u32, packed: &[u32]) -> Vec<u8> {
+        self.xref_stream_with(root, packed, false, "")
+    }
+
+    /// [`Pdf::xref_stream`], with the object stream's /N and /First as indirect objects (after
+    /// the xref stream) when `indirect_counts`, and `xref_extra` added to the xref stream's
+    /// dictionary.
+    fn xref_stream_with(
+        &self,
+        root: u32,
+        packed: &[u32],
+        indirect_counts: bool,
+        xref_extra: &str,
+    ) -> Vec<u8> {
         let mut out = b"%PDF-1.7\n".to_vec();
         let n = self.objs.len() as u32;
         let stm_num = n + 1;
@@ -175,17 +188,30 @@ impl Pdf {
         }
         entries.push((1, out.len() as u32, 0));
         out.extend_from_slice(format!("{stm_num} 0 obj\n").as_bytes());
+        let (count, first) = if indirect_counts {
+            (format!("{} 0 R", n + 3), format!("{} 0 R", n + 4))
+        } else {
+            (packed.len().to_string(), header.len().to_string())
+        };
         out.extend_from_slice(&stream(
-            &format!(
-                "/Type /ObjStm /N {} /First {} /Filter /FlateDecode",
-                packed.len(),
-                header.len()
-            ),
+            &format!("/Type /ObjStm /N {count} /First {first} /Filter /FlateDecode"),
             &zlib_stored(&stm_data),
         ));
         out.extend_from_slice(b"\nendobj\n");
+        let mut counts = Vec::new();
+        if indirect_counts {
+            for (k, v) in [packed.len(), header.len()].iter().enumerate() {
+                counts.push(out.len() as u32);
+                out.extend_from_slice(
+                    format!("{} 0 obj\n{v}\nendobj\n", n + 3 + k as u32).as_bytes(),
+                );
+            }
+        }
         let xref_at = out.len() as u32;
         entries.push((1, xref_at, 0));
+        for at in counts {
+            entries.push((1, at, 0));
+        }
         // rows of W [1 4 2], each after its PNG Up filter byte
         let mut rows = Vec::new();
         let mut prev = [0u8; 7];
@@ -203,7 +229,7 @@ impl Pdf {
         out.extend_from_slice(format!("{xref_num} 0 obj\n").as_bytes());
         out.extend_from_slice(&stream(
             &format!(
-                "/Type /XRef /Size {} /W [1 4 2] /Root {root} 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >>",
+                "/Type /XRef /Size {} /W [1 4 2] /Root {root} 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> {xref_extra}",
                 entries.len()
             ),
             &zlib_stored(&rows),
@@ -643,6 +669,262 @@ fn xref_stream_object_stream_and_predictor() {
     // the catalog, the page tree and the font live in the object stream
     let bytes = p.xref_stream(root, &[1, 2, 3]);
     assert_eq!(text_of(&bytes).unwrap(), vec!["Packed objects"]);
+}
+
+/// `s` with each `@body` replaced by a reference to a new object holding `body` (`_` for a
+/// space in it). A body that starts with `[` ends at its first `]`, any other at a space or
+/// a `]`.
+fn with_refs(p: &mut Pdf, s: &str) -> String {
+    let mut s = s.to_string();
+    while let Some(at) = s.find('@') {
+        let rest = &s[at + 1..];
+        let end = if rest.starts_with('[') {
+            rest.find(']').map(|e| e + 1)
+        } else {
+            rest.find([' ', ']'])
+        };
+        let end = end.map_or(s.len(), |e| at + 1 + e);
+        let num = p.add(s[at + 1..end].replace('_', " "));
+        s.replace_range(at..end, &format!("{num} 0 R"));
+    }
+    s
+}
+
+/// The text of a one-page document whose content stream is the object `content` writes (with
+/// font F1 = Helvetica in the page's resources).
+fn text_in_content(content: impl FnOnce(&mut Pdf) -> Vec<u8>) -> Vec<String> {
+    read_with_content(content).unwrap()
+}
+
+/// [`text_in_content`], its error kept.
+fn read_with_content(content: impl FnOnce(&mut Pdf) -> Vec<u8>) -> Result<Vec<String>, Fail> {
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let f1 = p.add(HELVETICA);
+    let body = content(&mut p);
+    let content = p.add(body);
+    let page = p.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /Contents {content} 0 R /Resources << /Font << /F1 {f1} 0 R >> >> >>"
+    ));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    text_of(&p.table(catalog, ""))
+}
+
+#[test]
+fn indirect_filter_values_are_followed() {
+    // Codex repro (#136): a /Predictor given as an indirect object was read as absent, so the
+    // PNG-predicted stream decoded to its filter bytes and the page had no text
+    let text: &[u8] = b"BT /F1 12 Tf 72 700 Td (Hello predictor) Tj ET";
+    // one row of PNG Sub (filter byte 1): each byte less the one before it
+    let mut row = vec![1u8];
+    row.extend(
+        text.iter()
+            .enumerate()
+            .map(|(i, &b)| b.wrapping_sub(if i == 0 { 0 } else { text[i - 1] })),
+    );
+    let data = zlib_stored(&row);
+    let cols = text.len();
+    let with = |dict: &str| -> Vec<String> {
+        let data = data.clone();
+        let dict = dict.to_string();
+        text_in_content(move |p| stream(&with_refs(p, &dict), &data))
+    };
+    let want = vec!["Hello predictor".to_string()];
+    let direct = format!("/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns {cols} >>");
+    assert_eq!(with(&direct), want);
+    // each number of the parameters
+    for key in ["Predictor 15", "Colors 1", "BitsPerComponent 8"] {
+        let indirect = direct.replace(key, &key.replace(' ', " @"));
+        assert_eq!(with(&indirect), want, "{indirect}");
+    }
+    assert_eq!(
+        with(&format!(
+            "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns @{cols} >>"
+        )),
+        want
+    );
+    // the parameter list, a dictionary in it and a filter name, each indirect
+    let parms = format!("<<_/Predictor_15_/Columns_{cols}_>>");
+    assert_eq!(
+        with(&format!("/Filter [@/FlateDecode] /DecodeParms [@{parms}]")),
+        want
+    );
+    assert_eq!(
+        with(&format!("/Filter @[/FlateDecode] /DecodeParms @[{parms}]")),
+        want
+    );
+    // a parameter list that holds itself ends (its members are no dictionaries: no predictor)
+    let cyclic = read_with_content(|p| {
+        let me = p.reserve();
+        p.set(me, format!("[{me} 0 R {me} 0 R]"));
+        stream(
+            &format!("/Filter /FlateDecode /DecodeParms {me} 0 R"),
+            &data,
+        )
+    });
+    assert!(matches!(cyclic, Err(Fail::NoText { .. })), "{cyclic:?}");
+    // without the predictor the stream decodes to its filter bytes, and holds no text
+    let mut p = Pdf::new();
+    let catalog = p.reserve();
+    let pages = p.reserve();
+    let content = p.add(stream("/Filter /FlateDecode", &data));
+    let page = p.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /Contents {content} 0 R >>"
+    ));
+    p.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    assert!(matches!(
+        text_of(&p.table(catalog, "")),
+        Err(Fail::NoText { .. })
+    ));
+}
+
+#[test]
+fn indirect_page_tree_values_are_followed() {
+    let build = |indirect: bool| {
+        let mut p = Pdf::new();
+        let catalog = p.reserve();
+        let pages = p.reserve();
+        let f1 = p.add(HELVETICA);
+        let a = p.add(stream("", b"BT /F1 12 Tf 72 700 Td (Tree) Tj ET"));
+        let b = p.add(stream("", b"BT /F1 12 Tf 72 680 Td (walked) Tj ET"));
+        let r = |p: &mut Pdf, body: String| -> String {
+            if indirect {
+                format!("{} 0 R", p.add(body))
+            } else {
+                body
+            }
+        };
+        // (a reference is a value inside an array or a dictionary, never an object's whole
+        // body: `N 0 obj M 0 R endobj` is not PDF syntax, so chains are not built here)
+        let contents = r(&mut p, format!("[{a} 0 R {b} 0 R]"));
+        let ty = r(&mut p, "/Page".into());
+        let page = p.add(format!(
+            "<< /Type {ty} /Parent {pages} 0 R /Contents {contents} >>"
+        ));
+        let kids = r(&mut p, format!("[{page} 0 R]"));
+        let count = r(&mut p, "1".into());
+        // the resources, inherited from the root of the tree, and their font dictionary
+        let fonts = r(&mut p, format!("<< /F1 {f1} 0 R >>"));
+        let res = r(&mut p, format!("<< /Font {fonts} >>"));
+        p.set(
+            pages,
+            format!("<< /Type /Pages /Kids {kids} /Count {count} /Resources {res} >>"),
+        );
+        p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        text_of(&p.table(catalog, "")).unwrap()
+    };
+    assert_eq!(build(false), vec!["Tree\nwalked"]);
+    assert_eq!(build(true), build(false));
+}
+
+#[test]
+fn indirect_encoding_values_are_followed() {
+    let content: &[u8] = b"BT /F1 12 Tf 72 700 Td (\x93AB\x94) Tj ET";
+    let font =
+        |enc: String| format!("<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding {enc} >>");
+    let want = vec!["\u{201C}\u{e9}\u{fb01}\u{201D}".to_string()];
+    assert_eq!(
+        text_in_font(
+            |_| font("<< /BaseEncoding /WinAnsiEncoding /Differences [65 /uni00E9 /fi] >>".into()),
+            content
+        ),
+        want
+    );
+    // a code and a glyph name of /Differences, the array, the base encoding and the whole
+    // encoding dictionary, each an indirect object
+    assert_eq!(
+        text_in_font(
+            |p| {
+                let code = p.add("65");
+                let name = p.add("/uni00E9");
+                let base = p.add("/WinAnsiEncoding");
+                let diff = p.add(format!("[{code} 0 R {name} 0 R /fi]"));
+                let enc = p.add(format!(
+                    "<< /BaseEncoding {base} 0 R /Differences {diff} 0 R >>"
+                ));
+                font(format!("{enc} 0 R"))
+            },
+            content
+        ),
+        want
+    );
+}
+
+#[test]
+fn indirect_form_values_are_followed() {
+    // the form is drawn 100 units below the page's own text by its /Matrix, so it starts a
+    // paragraph of its own; read without its matrix it would join the page's line
+    let build = |subtype: &str, matrix: &str, resources_indirect: bool| {
+        let mut p = Pdf::new();
+        let catalog = p.reserve();
+        let pages = p.reserve();
+        let f1 = p.add(HELVETICA);
+        let subtype = with_refs(&mut p, subtype);
+        let matrix = with_refs(&mut p, matrix);
+        let res = format!("<< /Font << /F1 {f1} 0 R >> >>");
+        let res = if resources_indirect {
+            format!("{} 0 R", p.add(res))
+        } else {
+            res
+        };
+        let form = p.add(stream(
+            &format!("/Type /XObject /Subtype {subtype} /BBox [0 0 500 500] /Matrix {matrix} /Resources {res}"),
+            b"BT /F1 12 Tf 72 700 Td (Form) Tj ET",
+        ));
+        let content = p.add(stream("", b"BT /F1 12 Tf 72 700 Td (Page) Tj ET /X1 Do"));
+        let page = p.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Contents {content} 0 R /Resources << /Font << /F1 {f1} 0 R >> /XObject << /X1 {form} 0 R >> >> >>"
+        ));
+        p.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+        );
+        p.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        text_of(&p.table(catalog, "")).unwrap()
+    };
+    let want = build("/Form", "[1 0 0 1 0 -100]", false);
+    assert_eq!(want, vec!["Page\n\nForm"]);
+    assert_ne!(build("/Form", "[1 0 0 1 0 0]", false), want);
+    assert_eq!(build("@/Form", "[1 0 0 1 0 -100]", false), want);
+    assert_eq!(build("/Form", "[1 0 0 1 0 @-100]", true), want);
+    assert_eq!(build("/Form", "@[1_0_0_1_0_-100]", true), want);
+}
+
+#[test]
+fn indirect_object_stream_counts_are_followed() {
+    let (p, root) = doc(
+        &[b"BT /F1 12 Tf 72 700 Td (Packed counts) Tj ET"],
+        HELVETICA,
+        true,
+    );
+    let bytes = p.xref_stream_with(root, &[1, 2, 3], true, "");
+    assert_eq!(text_of(&bytes).unwrap(), vec!["Packed counts"]);
+}
+
+#[test]
+fn indirect_xref_stream_numbers_are_refused_as_damage() {
+    // an xref stream's /Index must be direct (ISO 32000-1, 7.5.8.2): a reference there makes
+    // the cross-reference data damaged and the file is read by a scan (it was read as an
+    // empty /Index, so no object was found)
+    let (mut p, root) = doc(
+        &[b"BT /F1 12 Tf 72 700 Td (Scanned) Tj ET"],
+        HELVETICA,
+        false,
+    );
+    let rows = p.add("null");
+    // the rows: object 0, the objects, the object stream and the xref stream
+    p.set(rows, (p.objs.len() + 3).to_string());
+    let bytes = p.xref_stream_with(root, &[], false, &format!("/Index [0 {rows} 0 R]"));
+    assert_eq!(text_of(&bytes).unwrap(), vec!["Scanned"]);
 }
 
 #[test]
