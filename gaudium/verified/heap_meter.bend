@@ -21,7 +21,8 @@
 # one. The PDF reader admits or refuses work on that count (`pdf_within`, `pdf_budget_fits`), so
 # the count must hold every byte the frame's blocks were charged. The functions that grow it are
 # total: on a count past 64 bits the shell keeps the largest count (`u64::MAX`), which every cap
-# refuses, so a hostile document can never panic the allocator.
+# refuses, so a hostile document can never panic the allocator. A count at the largest may have
+# overflowed, so it stays there (`meter_hold`): no later release brings it back under a cap.
 #
 # The record itself (the table of blocks, its growth, the thread-local frames) and the peak (only
 # reported) are allocator code in Rust; the decisions it makes on each release and reallocation
@@ -66,6 +67,20 @@ def meter_rebill(+live: Nat, +was: Nat, +now: Nat) -> Nat:
 # rusty-bends: total
 def meter_fold(+outer: Nat, +inner: Nat) -> Nat:
   meter_charge(outer, inner)
+
+# `meter_hold` once it is known whether `live` is below the top.
+def meter_hold_at(+below: Bool, live: Nat, next: Nat) -> Nat:
+  match below:
+    case True{}:
+      next
+    case False{}:
+      live
+
+# The count a frame holds once an update (a charge, a credit, a rebill or a fold) takes it from
+# `live` to `next`, `top` being the largest count the shell holds: a count that reached it may
+# have overflowed (the true count is unknown), so it stays there.
+def meter_hold(+top: Nat, +live: Nat, next: Nat) -> Nat:
+  meter_hold_at(Nat.is_lt(live, top), live, next)
 
 # ============================================================================
 # 2. Helper lemmas (erased before Rust codegen)
@@ -300,4 +315,30 @@ law meter_fold_keeps_sum:
   {meter_fold(o, i) == Nat.add(o, i) : Nat}
 
 def meter_fold_keeps_sum(o, i):
+  {==}
+
+# promise: a count at the largest the shell holds (one that may have overflowed) never falls below it, whatever update follows.
+# harm: a count kept at the largest after an overflow would fall under the cap on later releases while the frame holds more than it shows.
+# catches: the top ignored (meter_hold returning next)
+law meter_hold_keeps_top:
+  for +t: Nat
+  for +d: Nat
+  for x: Nat
+  {Nat.is_lt(meter_hold(t, Nat.add(t, d), x), t) == False{} : Bool}
+
+def meter_hold_keeps_top(t, d, x):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(t, d), t), False{}, G.g_nat_lt_add_r_false(t, d)) : {Nat.is_lt(meter_hold_at(_, Nat.add(t, d), x), t) == False{} : Bool}
+  G.g_nat_lt_add_r_false(t, d)
+
+# promise: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
+# harm: a held count below the top would ignore releases and refuse documents for heap they gave back.
+# catches: the update dropped (meter_hold returning live)
+law meter_hold_below_top:
+  for +l: Nat
+  for +d: Nat
+  for x: Nat
+  {meter_hold(Nat.add(l, 1n+d), l, x) == x : Nat}
+
+def meter_hold_below_top(l, d, x):
+  %Equal.sym(Bool, Nat.is_lt(l, Nat.add(l, 1n+d)), True{}, G.g_nat_lt_add_succ(l, d)) : {meter_hold_at(_, l, x) == x : Nat}
   {==}

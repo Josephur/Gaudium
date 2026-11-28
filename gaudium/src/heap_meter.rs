@@ -15,7 +15,8 @@
 //! allocated before the start is charged only for what it grows by. The count itself changes only
 //! through the verified core too (`meter_charge`, `meter_credit`, `meter_rebill`, `meter_fold`):
 //! a count past 64 bits stays at the largest one, which every cap refuses, rather than panic the
-//! allocator. The task reads the count at
+//! allocator, and a count at the largest stays there (`meter_hold`), so no later release brings
+//! an overflowed count back under a cap. The task reads the count at
 //! its own checkpoints and decides there what to do with it; the allocator never refuses or
 //! fails an allocation.
 //!
@@ -239,20 +240,20 @@ impl Local {
     /// Charges `n` bytes to `frame` (`meter_charge`).
     fn charge(&mut self, frame: usize, n: u64) {
         let f = &mut self.frames[frame];
-        f.live = settle(v::meter_charge(f.live, n));
+        f.live = settle(f.live, v::meter_charge(f.live, n));
         f.peak = f.peak.max(f.live);
     }
 
     /// Credits `frame` with a released block's charge `n` (`meter_credit`).
     fn credit(&mut self, frame: usize, n: u64) {
         let f = &mut self.frames[frame];
-        f.live = v::meter_credit(f.live, n);
+        f.live = settle(f.live, Some(v::meter_credit(f.live, n)));
     }
 
     /// Rebills one of `frame`'s blocks from its charge `was` to `now` (`meter_rebill`).
     fn rebill(&mut self, frame: usize, was: u64, now: u64) {
         let f = &mut self.frames[frame];
-        f.live = settle(v::meter_rebill(f.live, was, now));
+        f.live = settle(f.live, v::meter_rebill(f.live, was, now));
         f.peak = f.peak.max(f.live);
     }
 
@@ -299,11 +300,13 @@ impl Local {
     }
 }
 
-/// A count the verified core grew: past 64 bits (`None`) the largest count, which every cap
-/// refuses. The allocator never panics on a count.
+/// The count a frame holds once the verified core takes it from `live` to `next`: past 64 bits
+/// (`None`) the largest count, which every cap refuses, and a count at the largest stays there
+/// (`meter_hold`): it may have overflowed, so no later release brings it back under a cap. The
+/// allocator never panics on a count.
 #[inline]
-fn settle(count: Option<u64>) -> u64 {
-    count.unwrap_or(u64::MAX)
+fn settle(live: u64, next: Option<u64>) -> u64 {
+    v::meter_hold(u64::MAX, live, next.unwrap_or(u64::MAX))
 }
 
 /// Runs `f` on the thread's meter when it is on.
@@ -416,7 +419,7 @@ impl Drop for Metered {
                 p.peak = p
                     .peak
                     .max(p.live.max(inner.held_at_start).saturating_add(inner.peak));
-                p.live = settle(v::meter_fold(p.live, inner.live));
+                p.live = settle(p.live, v::meter_fold(p.live, inner.live));
                 p.peak = p.peak.max(p.live);
             } else {
                 let t = std::mem::replace(
@@ -630,13 +633,58 @@ mod tests {
         assert_eq!(v::meter_charge(u64::MAX, 1), None);
         assert_eq!(v::meter_fold(u64::MAX - 1, 2), None);
         assert_eq!(v::meter_rebill(u64::MAX, 0, 1), None);
-        assert_eq!(settle(v::meter_charge(u64::MAX, 1)), u64::MAX);
-        assert!(!v::pdf_within(settle(None), u64::MAX - 1));
+        assert_eq!(settle(7, v::meter_charge(u64::MAX, 1)), u64::MAX);
+        assert!(!v::pdf_within(settle(0, None), u64::MAX - 1));
+        // a count at the largest stays there; below it, the update lands
+        assert_eq!(settle(u64::MAX, Some(0)), u64::MAX);
+        assert_eq!(settle(u64::MAX - 1, Some(3)), 3);
         // today's rebill: the growth charged, the shrinkage credited, never below zero
         assert_eq!(v::meter_rebill(100, 10, 30), Some(120));
         assert_eq!(v::meter_rebill(100, 30, 10), Some(80));
         assert_eq!(v::meter_rebill(5, 30, 10), Some(0));
         assert_eq!(v::meter_credit(5, 30), 0);
+    }
+
+    #[test]
+    fn an_overflowed_count_never_comes_back_under_a_cap() {
+        // a count that overflowed is kept at the largest one; the releases and reallocations
+        // that follow must not bring it back down (the true count is past 64 bits)
+        let _m = Metered::start(0);
+        let seen = LOCAL.with(|l| {
+            // SAFETY: as in `on`; nothing here allocates
+            let l = unsafe { &mut *l.get() };
+            let top = l.depth - 1;
+            let live = l.frames[top].live;
+            l.frames[top].live = u64::MAX - 5;
+            l.charge(top, 10);
+            let charged = l.frames[top].live;
+            l.credit(top, 10);
+            let credited = l.frames[top].live;
+            l.rebill(top, 10, 0);
+            let rebilled = l.frames[top].live;
+            l.frames[top].live = live;
+            [charged, credited, rebilled]
+        });
+        assert_eq!(seen, [u64::MAX; 3]);
+        // the fold of an overflowed inner count leaves the enclosing one at the largest too
+        let inner = Metered::start(0);
+        let outer_live = LOCAL.with(|l| {
+            // SAFETY: as above
+            let l = unsafe { &mut *l.get() };
+            let live = l.frames[l.depth - 2].live;
+            l.frames[l.depth - 1].live = u64::MAX;
+            l.frames[l.depth - 2].live = 3;
+            live
+        });
+        drop(inner);
+        assert_eq!(live(), u64::MAX);
+        drop(black_box(Vec::<u8>::with_capacity(1 << 20)));
+        assert_eq!(live(), u64::MAX);
+        LOCAL.with(|l| {
+            // SAFETY: as above
+            let l = unsafe { &mut *l.get() };
+            l.frames[l.depth - 1].live = outer_live;
+        });
     }
 
     #[test]

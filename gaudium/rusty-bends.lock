@@ -1746,6 +1746,26 @@ d9c2a2fe466391df  media_oversized_refused  law media_oversized_refused : for + m
 25c6c5b940cf3cbe  media_remote_follows_setting  law media_remote_follows_setting : for a : Bool { media_source_allowed ( MsRemote { } , a ) == a : Bool }
 ef45a806ccc81bf8  media_zero_height_refused  law media_zero_height_refused : for + w : Nat for m : Nat { media_canvas_ok ( w , 0n , m ) == False { } : Bool }
 61de762b8557772c  media_zero_width_refused  law media_zero_width_refused : for h : Nat for m : Nat { media_canvas_ok ( 0n , h , m ) == False { } : Bool }
+89ced5fe12c9d1e4  meter_charge_counts_all  law meter_charge_counts_all : for + l : Nat for + n : Nat { Nat.is_lt ( meter_charge ( l , n ) , Nat.add ( l , n ) ) == False { } : Bool }
+# promise meter_charge_counts_all: a charge never leaves a frame's count below what it held plus the bytes charged.
+# harm meter_charge_counts_all: an undercounted allocation lets a document hold heap past its cap without being refused.
+677bc89c45248c9f  meter_charge_credit_conserved  law meter_charge_credit_conserved : for + l : Nat for + n : Nat { meter_credit ( meter_charge ( l , n ) , n ) == l : Nat }
+# promise meter_charge_credit_conserved: a charge followed by the credit of the same bytes leaves a frame's count as it was.
+# harm meter_charge_credit_conserved: a count that drifts on every allocate-and-release pair would refuse a document for heap it gave back, or admit one past its cap.
+0cdc26e117636982  meter_credit_at_most_charge  law meter_credit_at_most_charge : for + l : Nat for + n : Nat { Nat.is_lt ( Nat.add ( n , meter_credit ( l , n ) ) , l ) == False { } : Bool }
+# promise meter_credit_at_most_charge: a credit takes no more than the released block's charge off a frame's count.
+# harm meter_credit_at_most_charge: a release that credits more than the block was charged would cancel heap the frame still holds and admit work past its cap.
+fc2c631f3e3a681d  meter_credit_never_raises  law meter_credit_never_raises : for + l : Nat for + n : Nat { Nat.is_lt ( l , meter_credit ( l , n ) ) == False { } : Bool }
+# promise meter_credit_never_raises: a credit never raises a frame's count.
+a5630a711684ff87  meter_fold_keeps_sum  law meter_fold_keeps_sum : for + o : Nat for + i : Nat { meter_fold ( o , i ) == Nat.add ( o , i ) : Nat }
+# promise meter_fold_keeps_sum: when a frame ends, the enclosing frame's count gains the whole count of the frame that ended.
+# harm meter_fold_keeps_sum: the blocks a document read kept would leave the request's count, and the request could hold heap past its cap.
+4ab2a191fa080940  meter_hold_below_top  law meter_hold_below_top : for + l : Nat for + d : Nat for x : Nat { meter_hold ( Nat.add ( l , 1n + d ) , l , x ) == x : Nat }
+# promise meter_hold_below_top: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
+# harm meter_hold_below_top: a held count below the top would ignore releases and refuse documents for heap they gave back.
+ca3972000ebba8a0  meter_hold_keeps_top  law meter_hold_keeps_top : for + t : Nat for + d : Nat for x : Nat { Nat.is_lt ( meter_hold ( t , Nat.add ( t , d ) , x ) , t ) == False { } : Bool }
+# promise meter_hold_keeps_top: a count at the largest the shell holds (one that may have overflowed) never falls below it, whatever update follows.
+# harm meter_hold_keeps_top: a count kept at the largest after an overflow would fall under the cap on later releases while the frame holds more than it shows.
 1e1601cd522a8172  meter_owns_before_next  law meter_owns_before_next : for + s : Nat for + d : Nat for + e : Nat { meter_owns ( s , Nat.add ( s , d ) , True { } , Nat.add ( Nat.add ( s , d ) , 1n + e ) ) == True { } : Bool }
 # promise meter_owns_before_next: a frame with another frame on top of it owns the blocks recorded between its own start and that frame's start.
 e049c14e75e46d17  meter_owns_earlier_refused  law meter_owns_earlier_refused : for + s : Nat for + d : Nat for later : Bool for + next : Nat { meter_owns ( Nat.add ( s , 1n + d ) , s , later , next ) == False { } : Bool }
@@ -1756,6 +1776,9 @@ a295fd1082346b8e  meter_owns_later_refused  law meter_owns_later_refused : for +
 # harm meter_owns_later_refused: a release inside a document read could credit the request's count for the read's own block and let the two counts drift apart.
 900788ee659f28a1  meter_owns_own_block  law meter_owns_own_block : for + s : Nat for + d : Nat for + next : Nat { meter_owns ( s , Nat.add ( s , d ) , False { } , next ) == True { } : Bool }
 # promise meter_owns_own_block: the top frame owns every block recorded since it started.
+3361884774066233  meter_rebill_conserved  law meter_rebill_conserved : for + w : Nat for + l : Nat for + n : Nat { meter_rebill ( Nat.add ( w , l ) , w , n ) == Nat.add ( l , n ) : Nat }
+# promise meter_rebill_conserved: a frame holding a block charged w plus l other bytes holds l plus the block's new charge once the block is rebilled.
+# harm meter_rebill_conserved: a reallocation that does not charge its growth, or credits more than it shrank, lets a document hold heap its count does not show.
 a041942959670dbc  meter_regrow_charges  law meter_regrow_charges : for + c : Nat for + o : Nat for + n : Nat { Bool.and ( Nat.is_le ( c , o ) , Nat.is_lt ( Nat.add ( meter_regrow ( c , o , n ) , Nat.sub ( o , n ) ) , Nat.add ( c , Nat.sub ( n , o ) ) ) ) == False { } : Bool }
 # promise meter_regrow_charges: a reallocation charges every byte it adds and credits no more than the bytes it removes (new charge plus bytes removed is at least old charge plus bytes added).
 # harm meter_regrow_charges: growing a block under the meter without charging the growth, or shrinking it to credit more than it gave back, would let a document hold heap its count does not show.
