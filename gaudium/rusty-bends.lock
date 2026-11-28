@@ -1765,6 +1765,9 @@ a5630a711684ff87  meter_fold_keeps_sum  law meter_fold_keeps_sum : for + o : Nat
 30533ce40bab0e2f  meter_grow_has_room  law meter_grow_has_room : for + l : Nat for + c : Nat { meter_room ( l , meter_grow ( l , c ) ) == True { } : Bool }
 # promise meter_grow_has_room: a table grown for an insert has room for it.
 # harm meter_grow_has_room: a table grown too little would take the insert with no empty slot left.
+a30583ecc5c2e3d7  meter_grow_within  law meter_grow_within : for + l : Nat for + c : Nat { Nat.is_le ( meter_grow ( l , c ) , Nat.add ( Nat.add ( Nat.add ( Nat.add ( c , c ) , Nat.add ( c , c ) ) , Nat.add ( Nat.add ( meter_need ( l ) , meter_need ( l ) ) , Nat.add ( meter_need ( l ) , meter_need ( l ) ) ) ) , 4096n ) ) == True { } : Bool }
+# promise meter_grow_within: a table never grows past four times its old capacity and four times what it needs, plus 4096 slots.
+# harm meter_grow_within: an unbounded growth would charge a document heap for slots it never uses and refuse it for them.
 4ab2a191fa080940  meter_hold_below_top  law meter_hold_below_top : for + l : Nat for + d : Nat for x : Nat { meter_hold ( Nat.add ( l , 1n + d ) , l , x ) == x : Nat }
 # promise meter_hold_below_top: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
 # harm meter_hold_below_top: a held count below the top would ignore releases and refuse documents for heap they gave back.
@@ -1806,6 +1809,9 @@ a041942959670dbc  meter_regrow_charges  law meter_regrow_charges : for + c : Nat
 bd5031bcb1fe21ca  meter_room_leaves_a_slot  law meter_room_leaves_a_slot : for + l : Nat for + c : Nat { Bool.and ( meter_room ( l , c ) , Nat.is_le ( c , Nat.add ( l , 1n ) ) ) == False { } : Bool }
 # promise meter_room_leaves_a_slot: a table with room for one more block keeps at least one slot empty after recording it, so every probe for a missing block ends at an empty slot.
 # harm meter_room_leaves_a_slot: a full table would leave a probe for a block it does not hold with no empty slot to stop at.
+6d7de2a1588657a4  meter_shifts_across_end  law meter_shifts_across_end : for + i : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( Nat.add ( i , 1n + d ) , 1n + e ) , i , Nat.add ( i , 1n + d ) , Nat.add ( Nat.add ( Nat.add ( i , 1n + d ) , 1n + e ) , 1n + f ) ) == True { } : Bool }
+# promise meter_shifts_across_end: a removal moves back an entry whose probe run wraps past the table's end and passes the slot it emptied before the end.
+# harm meter_shifts_across_end: an entry left behind the emptied slot is never found again, and its block's release credits nothing.
 eb82737d28aff885  meter_shifts_along_run  law meter_shifts_along_run : for + h : Nat for + d : Nat for + e : Nat for + cap : Nat { meter_shifts ( h , Nat.add ( h , d ) , Nat.add ( Nat.add ( h , d ) , 1n + e ) , cap ) == True { } : Bool }
 # promise meter_shifts_along_run: a removal moves back an entry whose probe run, not wrapping, passes the slot it emptied.
 fe1be70ad3a13bd5  meter_shifts_keeps_run_end  law meter_shifts_keeps_run_end : for + h : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( h , Nat.add ( Nat.add ( h , d ) , 1n + e ) , Nat.add ( h , d ) , Nat.add ( Nat.add ( Nat.add ( h , d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
@@ -1817,6 +1823,9 @@ fe1be70ad3a13bd5  meter_shifts_keeps_run_end  law meter_shifts_keeps_run_end : f
 337bd44425c9c173  meter_shifts_keeps_wrapped_run  law meter_shifts_keeps_wrapped_run : for + j : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , Nat.add ( j , 1n + d ) , j , Nat.add ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
 # promise meter_shifts_keeps_wrapped_run: a removal never moves an entry whose probe run wraps past the table's end into a slot before the one its probe starts at.
 # harm meter_shifts_keeps_wrapped_run: an entry moved off its probe run is never found again, and its block's release credits nothing.
+f657da6be5d40c1b  meter_shifts_wrapped_along_run  law meter_shifts_wrapped_along_run : for + j : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( j , 1n + d ) , Nat.add ( Nat.add ( j , 1n + d ) , e ) , j , Nat.add ( Nat.add ( Nat.add ( j , 1n + d ) , e ) , 1n + f ) ) == True { } : Bool }
+# promise meter_shifts_wrapped_along_run: a removal moves back an entry found past the table's end whose probe run starts at or before the slot it emptied.
+# harm meter_shifts_wrapped_along_run: an entry left behind the emptied slot is never found again, and its block's release credits nothing.
 93695f4a937c683c  meter_slot_in_range  law meter_slot_in_range : for + h : Nat for + c : Nat { Nat.is_lt ( meter_slot ( h , 1n + c ) , 1n + c ) == True { } : Bool }
 # promise meter_slot_in_range: the slot a probe starts at lies inside the table, for every hash and every nonzero capacity.
 # harm meter_slot_in_range: a start slot past the table's end would read and write allocator memory outside it.
