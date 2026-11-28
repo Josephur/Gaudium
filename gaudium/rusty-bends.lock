@@ -1766,6 +1766,9 @@ a5630a711684ff87  meter_fold_keeps_sum  law meter_fold_keeps_sum : for + o : Nat
 ca3972000ebba8a0  meter_hold_keeps_top  law meter_hold_keeps_top : for + t : Nat for + d : Nat for x : Nat { Nat.is_lt ( meter_hold ( t , Nat.add ( t , d ) , x ) , t ) == False { } : Bool }
 # promise meter_hold_keeps_top: a count at the largest the shell holds (one that may have overflowed) never falls below it, whatever update follows.
 # harm meter_hold_keeps_top: a count kept at the largest after an overflow would fall under the cap on later releases while the frame holds more than it shows.
+65b6e4f6f547ff06  meter_hold_top_never_grows  law meter_hold_top_never_grows : for + t : Nat for + d : Nat for x : Nat { Nat.is_le ( meter_hold ( t , Nat.add ( t , d ) , x ) , Nat.add ( t , d ) ) == True { } : Bool }
+# promise meter_hold_top_never_grows: a count held at the largest the shell holds never grows past it, whatever update follows.
+# harm meter_hold_top_never_grows: a held count that kept growing would overflow inside the allocator's hook and abort the server.
 1e1601cd522a8172  meter_owns_before_next  law meter_owns_before_next : for + s : Nat for + d : Nat for + e : Nat { meter_owns ( s , Nat.add ( s , d ) , True { } , Nat.add ( Nat.add ( s , d ) , 1n + e ) ) == True { } : Bool }
 # promise meter_owns_before_next: a frame with another frame on top of it owns the blocks recorded between its own start and that frame's start.
 e049c14e75e46d17  meter_owns_earlier_refused  law meter_owns_earlier_refused : for + s : Nat for + d : Nat for later : Bool for + next : Nat { meter_owns ( Nat.add ( s , 1n + d ) , s , later , next ) == False { } : Bool }
