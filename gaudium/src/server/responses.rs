@@ -942,10 +942,11 @@ fn user_content(c: &JsonValue, path: &str) -> R<JsonValue> {
                 }
                 None => return refuse(&format!("{pp}.image_url"), format!("{pp}.image_url: a string is required")),
             },
+            // parts with file_data, file_url or file_id became text before (`documents.rs`)
             "input_file" => {
                 return refuse(
                     &pp,
-                    format!("{pp}: input_file parts are not supported by this server; send the file's text as input_text"),
+                    format!("{pp}: an input_file part needs file_data (a base64 data: URL of a PDF or a text file), file_url or file_id"),
                 )
             }
             "input_audio" => return refuse(&pp, format!("{pp}: audio input is not supported by this server")),
@@ -1954,7 +1955,7 @@ mod tests {
                 "input[0].content[0].file_id",
             ),
             (
-                r#"{"input":[{"role":"user","content":[{"type":"input_file","file_data":"x"}]}]}"#,
+                r#"{"input":[{"role":"user","content":[{"type":"input_file","filename":"a.pdf"}]}]}"#,
                 "input[0].content[0]",
             ),
             (

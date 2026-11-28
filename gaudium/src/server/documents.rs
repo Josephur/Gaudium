@@ -1,6 +1,6 @@
 //! Binary documents in requests: Messages `document` blocks with a PDF source (`base64` or
-//! `url`) and chat-completions `file` parts become the text of the document before the request
-//! is translated and rendered.
+//! `url`), chat-completions `file` parts and Responses `input_file` parts (`file_data` or
+//! `file_url`) become the text of the document before the request is translated and rendered.
 //!
 //! The media type a document is sent with decides how it is read (`read_as`): a PDF type as a
 //! PDF, a text type as UTF-8 text (even when the text mentions `%PDF-`), and no type or a
@@ -12,10 +12,12 @@
 //! refused with a 400 that says so. Rendering pages to images for a vision model would plug in
 //! here, beside the text: it is not done yet (it needs a font rasteriser).
 //!
-//! A `url` source is fetched only through the MCP proxy's outbound rules (`proxy.rs`, decided
-//! by `verified/mcp_proxy.bend`), and only when the server was started with the proxy on;
-//! otherwise it is refused with a 400 that says how to send the document instead. `file`
-//! sources (uploaded files) are left to the Messages translation, which refuses them.
+//! A `url` source (and a Responses `file_url`) is fetched only through the MCP proxy's
+//! outbound rules (`McpProxy::fetch_document`, a request of the server's own decided by the
+//! proxy's gate on the verdicts of the request that names it, `verified/mcp_proxy.bend`), and
+//! only when the server was started with the proxy on; otherwise it is refused with a 400 that
+//! says how to send the document instead. Uploaded files (`file` sources, `file_id` parts) are
+//! read from the file store before (`files.rs`), so they arrive here as inline data.
 //!
 //! The documents of one request are charged together to one [`pdf::Request`] budget (verified
 //! like the budgets of one PDF): each is counted before it is decoded or fetched, its text
@@ -265,30 +267,83 @@ pub(super) fn expand_chat(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
             let Some(data) = file.get("file_data").and_then(JsonValue::as_str) else {
                 continue;
             };
-            let (media, b64) = match data.strip_prefix("data:") {
-                Some(rest) => match rest.split_once(',') {
-                    Some((head, b64)) if head.ends_with(";base64") => {
-                        (head.trim_end_matches(";base64").to_string(), b64)
-                    }
-                    _ => {
-                        return Err(format!(
-                            "{path}.file_data: must be a base64 data URL (data:<type>;base64,...)"
-                        ))
-                    }
-                },
-                None => (String::new(), data),
-            };
-            admit(req, &path)?;
-            let bytes = decode_base64(b64, &format!("{path}.file_data"))?;
-            let mut text = bytes_text(&bytes, &media, ctx, req, &path)?;
-            if let Some(name) = file
-                .get("filename")
-                .and_then(JsonValue::as_str)
-                .filter(|n| !n.is_empty())
-            {
-                text = format!("{name}\n\n{text}");
-            }
+            let text = file_data_text(data, ctx, req, &path)?;
+            let text = named(file, text);
             *part = obj(vec![("type", s("text")), ("text", JsonValue::Str(text))]);
+        }
+    }
+    Ok(())
+}
+
+/// The text of a part's `file_data`: a base64 data URL (`data:<type>;base64,...`), or bare
+/// base64 without a type. The document is counted before it is decoded.
+fn file_data_text(data: &str, ctx: &Ctx, req: &mut pdf::Request, path: &str) -> R<String> {
+    let (media, b64) = match data.strip_prefix("data:") {
+        Some(rest) => match rest.split_once(',') {
+            Some((head, b64)) if head.ends_with(";base64") => {
+                (head.trim_end_matches(";base64").to_string(), b64)
+            }
+            _ => {
+                return Err(format!(
+                    "{path}.file_data: must be a base64 data URL (data:<type>;base64,...)"
+                ))
+            }
+        },
+        None => (String::new(), data),
+    };
+    admit(req, path)?;
+    let bytes = decode_base64(b64, &format!("{path}.file_data"))?;
+    bytes_text(&bytes, &media, ctx, req, path)
+}
+
+/// `text` led by the part's `filename`, when it gives one.
+fn named(part: &JsonValue, text: String) -> String {
+    match part
+        .get("filename")
+        .and_then(JsonValue::as_str)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => format!("{name}\n\n{text}"),
+        None => text,
+    }
+}
+
+/// Rewrites the Responses request's `input_file` parts that carry their document (`file_data`,
+/// a base64 data URL, or `file_url`, fetched as a Messages document `url` is) into
+/// `input_text` parts, before the request is translated. A part that names an uploaded file
+/// (`file_id`) was given its `file_data` before (`files::resolve_responses`); one with none of
+/// them is left for the translation, which refuses it.
+pub(super) fn expand_responses(body: &mut JsonValue, ctx: &Ctx) -> R<()> {
+    let Some(JsonValue::Array(items)) = field_mut(body, "input") else {
+        return Ok(()); // a string input holds no parts
+    };
+    let req = &mut pdf::Request::new(&ctx.limits);
+    for (i, item) in items.iter_mut().enumerate() {
+        let Some(JsonValue::Array(parts)) = field_mut(item, "content") else {
+            continue;
+        };
+        for (j, part) in parts.iter_mut().enumerate() {
+            if kind(part) != "input_file" {
+                continue;
+            }
+            let path = format!("input[{i}].content[{j}]");
+            let text = if let Some(data) = part.get("file_data").and_then(JsonValue::as_str) {
+                file_data_text(data, ctx, req, &path)?
+            } else if let Some(url) = part.get("file_url").and_then(JsonValue::as_str) {
+                let Some(fetch) = ctx.fetch else {
+                    return Err(format!(
+                        "{path}.file_url: file urls are fetched through the server's outbound proxy, which is off (start the server with --mcp-proxy and an allow-list that names the host); send file_data"
+                    ));
+                };
+                admit(req, &path)?;
+                let (bytes, ctype) = fetch(url, ctx.limits.max_bytes)
+                    .map_err(|e| format!("{path}.file_url: {e}"))?;
+                bytes_text(&bytes, ctype.as_deref().unwrap_or(""), ctx, req, &path)?
+            } else {
+                continue;
+            };
+            let text = named(part, text);
+            *part = obj(vec![("type", s("input_text")), ("text", JsonValue::Str(text))]);
         }
     }
     Ok(())

@@ -977,3 +977,122 @@ fn file_ids_are_read_by_their_recorded_media_type() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Base64 of `b` (for inline file data).
+fn b64(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::new();
+    for c in b.chunks(3) {
+        let v = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            o.push(if k <= c.len() {
+                A[(v >> (18 - 6 * k) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    o
+}
+
+#[test]
+fn responses_input_files_are_read_as_in_the_other_apis() {
+    // a Responses `input_file` part takes the path of a chat `file` part: inline data or an
+    // uploaded file, a PDF read as its text layer, a text file as its text
+    let dir = tmp_dir("responses-files");
+    let h = with_files(vision_harness(4096, 4096), &dir, 1 << 22, 1 << 21, None);
+    let st = &h.state;
+    let pdf = small_pdf("Quarterly figures");
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("report.pdf"), Some("application/pdf"), &pdf),
+        ],
+    );
+    let pdf_id = s(&f, &["id"]).to_string();
+    let (_, f) = upload(
+        st,
+        "",
+        &[
+            ("purpose", None, None, b"user_data"),
+            ("file", Some("notes.txt"), None, b"Remember the milk."),
+        ],
+    );
+    let txt_id = s(&f, &["id"]).to_string();
+    let data = format!("data:application/pdf;base64,{}", b64(&pdf));
+    for (part, seen) in [
+        (
+            format!(r#"{{"type":"input_file","filename":"report.pdf","file_data":"{data}"}}"#),
+            "report.pdf\n\n--- Page 1 ---\nQuarterly figures",
+        ),
+        (
+            format!(r#"{{"type":"input_file","file_id":"{pdf_id}"}}"#),
+            "report.pdf\n\n--- Page 1 ---\nQuarterly figures",
+        ),
+        (
+            format!(r#"{{"type":"input_file","file_id":"{txt_id}"}}"#),
+            "Remember the milk.",
+        ),
+    ] {
+        h.script("Ok.");
+        let body = format!(
+            r#"{{"input":[{{"role":"user","content":[{part},{{"type":"input_text","text":" Sum up."}}]}}]}}"#
+        );
+        let (status, text) = h.post("/v1/responses", &body);
+        assert_eq!(status, 200, "{part}: {text}");
+        assert!(h.last_prompt().contains(seen), "{}", h.last_prompt());
+        assert!(h.last_prompt().contains(" Sum up."), "{}", h.last_prompt());
+    }
+    // a file url is fetched only through the proxy, which this server runs without
+    let body = r#"{"input":[{"role":"user","content":[{"type":"input_file","file_url":"http://127.0.0.1:9/a.pdf"}]}]}"#;
+    let (status, text) = h.post("/v1/responses", body);
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("input[0].content[0].file_url"), "{text}");
+    assert!(text.contains("--mcp-proxy"), "{text}");
+    // a PDF without a text layer is refused, an unknown id too, a part with nothing is refused
+    for (part, says) in [
+        (
+            format!(
+                r#"{{"type":"input_file","file_data":"data:application/pdf;base64,{}"}}"#,
+                b64(&small_pdf(""))
+            ),
+            "input[0].content[0]",
+        ),
+        (
+            r#"{"type":"input_file","file_id":"file-0000000fffff000000000000"}"#.to_string(),
+            "not found",
+        ),
+        (
+            r#"{"type":"input_file","filename":"x.pdf"}"#.to_string(),
+            "needs file_data",
+        ),
+    ] {
+        let body = format!(r#"{{"input":[{{"role":"user","content":[{part}]}}]}}"#);
+        let (status, text) = h.post("/v1/responses", &body);
+        assert_eq!(status, 400, "{part}: {text}");
+        assert!(text.contains(says), "{part}: {text}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_messages_documents_notes_reach_the_reply() {
+    // the fields a document carries but the server does not apply (citations) are in the reply's
+    // list, beside the translation's own
+    let h = vision_harness(4096, 4096);
+    h.script("Ok.");
+    let body = format!(
+        r#"{{"model":"vl","max_tokens":8,"messages":[{{"role":"user","content":[{{"type":"document","citations":{{"enabled":true}},"source":{{"type":"base64","media_type":"application/pdf","data":"{}"}}}},{{"type":"text","text":"Sum up."}}]}}]}}"#,
+        b64(&small_pdf("Quarterly figures"))
+    );
+    let (status, text) = h.post("/v1/messages", &body);
+    assert_eq!(status, 200, "{text}");
+    assert!(h.last_prompt().contains("Quarterly figures"), "{}", h.last_prompt());
+    let r = json::parse_json(&text).unwrap();
+    let ignored = at(&r, &["gaudium", "ignored"]).dump();
+    assert!(ignored.contains("citations"), "{ignored}");
+}

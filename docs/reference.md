@@ -341,10 +341,13 @@ Serve options:
                         besides the system's (an MCP server with a private certificate)
   --pdf-max-mb <N>      Largest PDF read from a request, in MiB (default: 32). PDFs
                         arrive as Messages document blocks (base64, or a url fetched
-                        through the MCP proxy's rules when --mcp-proxy is on) and as
-                        chat file parts (file_data); the model reads their text layer,
-                        page by page. A PDF without one (scanned pages), an encrypted
-                        one, or one over a limit is refused with a 400 that says why
+                        through the MCP proxy's rules when --mcp-proxy is on), as
+                        chat file parts (file_data) and as Responses input_file parts
+                        (file_data, or a file_url fetched as a document url is), each
+                        also as an uploaded file (file_id); the model reads their text
+                        layer, page by page. A PDF without one (scanned pages), an
+                        encrypted one, or one over a limit is refused with a 400 that
+                        says why
   --pdf-max-pages <N>   Most pages read from one PDF (default: 500)
   --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every
                         read of a stream counted, filtered or not (default: 256).
@@ -365,8 +368,9 @@ Serve options:
                         so memory no budget covers is still refused. The documents of
                         one request hold at most this much together, each read
                         counted with what the request held before it
-  --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks
-                        and chat file parts) one request may carry (default: 100)
+  --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,
+                        chat file parts and Responses input_file parts) one request may
+                        carry (default: 100)
   --verbose             Print server, HBM, and recipe diagnostics
   --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the
                         last 64 chat requests (job, reply id, endpoint, model,
@@ -376,11 +380,11 @@ Serve options:
                         when one is set
   --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,
                         delete) with its files kept in <dir>, also across restarts, and
-                        take file_id sources in chat and Messages requests. A request
-                        with an anthropic-version or anthropic-beta header gets the
-                        Messages-API shape, any other the OpenAI shape. With --api-key a
-                        file belongs to the key that uploaded it. Off by default: the
-                        paths answer 404
+                        take file_id sources in chat, Messages and Responses (input_file)
+                        requests. A request with an anthropic-version or anthropic-beta
+                        header gets the Messages-API shape, any other the OpenAI shape.
+                        With --api-key a file belongs to the key that uploaded it. Off by
+                        default: the paths answer 404
   --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals
                         allowed; default: 16), uploads in progress included. An upload
                         that does not fit is refused; a start whose files already hold

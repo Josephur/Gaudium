@@ -2072,7 +2072,7 @@ impl McpProxy {
         let fetched = fetched.map_err(|e| {
             let why = e
                 .strip_prefix("mcp proxy: ")
-                .map(|w| format!("the document url was refused: {w}"));
+                .map(|w| format!("the document url was refused: {w}; send the document as base64"));
             why.unwrap_or_else(|| {
                 format!(
                     "the document url could not be fetched: {}",

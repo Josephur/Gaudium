@@ -742,6 +742,38 @@ impl Resolver<'_> {
         };
         Ok(())
     }
+
+    /// A Responses `input_file` part that names an uploaded file, in the shape of a part that
+    /// carries it: an image as `input_image`, text as `input_text`, anything else (a PDF) as
+    /// `input_file` with its `file_data` (`documents.rs` reads it).
+    fn responses_part(&self, part: &mut JsonValue, path: &str) -> Result<(), String> {
+        let Some(id) = part
+            .get("file_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let (meta, bytes) = self.read(&id, path)?;
+        *part = if meta.mime_type.starts_with("image/") {
+            let url = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("input_image")),
+                ("image_url", JsonValue::Str(url)),
+            ])
+        } else if is_text(&meta.mime_type) {
+            let text = self.text(&meta, bytes, path)?;
+            obj(vec![("type", s("input_text")), ("text", JsonValue::Str(text))])
+        } else {
+            let data = format!("data:{};base64,{}", meta.mime_type, base64(&bytes));
+            obj(vec![
+                ("type", s("input_file")),
+                ("filename", s(&meta.filename)),
+                ("file_data", JsonValue::Str(data)),
+            ])
+        };
+        Ok(())
+    }
 }
 
 fn resolver<'a>(state: &'a AppState, req: &HttpRequest) -> Resolver<'a> {
@@ -785,6 +817,28 @@ pub(super) fn resolve_chat(
             for (j, p) in parts.iter_mut().enumerate() {
                 if p.get("type").and_then(JsonValue::as_str) == Some("file") {
                     r.chat_part(p, &format!("messages.{i}.content.{j}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Responses request body with its `input_file` parts that name uploaded files resolved.
+pub(super) fn resolve_responses(
+    state: &AppState,
+    req: &HttpRequest,
+    body: &mut JsonValue,
+) -> Result<(), String> {
+    let r = resolver(state, req);
+    let Some(JsonValue::Array(items)) = get_mut(body, "input") else {
+        return Ok(());
+    };
+    for (i, item) in items.iter_mut().enumerate() {
+        if let Some(JsonValue::Array(parts)) = get_mut(item, "content") {
+            for (j, p) in parts.iter_mut().enumerate() {
+                if p.get("type").and_then(JsonValue::as_str) == Some("input_file") {
+                    r.responses_part(p, &format!("input[{i}].content[{j}]"))?;
                 }
             }
         }

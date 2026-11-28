@@ -370,10 +370,13 @@ fn print_usage() {
          \x20                       besides the system's (an MCP server with a private certificate)\n\
          \x20 --pdf-max-mb <N>      Largest PDF read from a request, in MiB (default: 32). PDFs\n\
          \x20                       arrive as Messages document blocks (base64, or a url fetched\n\
-         \x20                       through the MCP proxy's rules when --mcp-proxy is on) and as\n\
-         \x20                       chat file parts (file_data); the model reads their text layer,\n\
-         \x20                       page by page. A PDF without one (scanned pages), an encrypted\n\
-         \x20                       one, or one over a limit is refused with a 400 that says why\n\
+         \x20                       through the MCP proxy's rules when --mcp-proxy is on), as\n\
+         \x20                       chat file parts (file_data) and as Responses input_file parts\n\
+         \x20                       (file_data, or a file_url fetched as a document url is), each\n\
+         \x20                       also as an uploaded file (file_id); the model reads their text\n\
+         \x20                       layer, page by page. A PDF without one (scanned pages), an\n\
+         \x20                       encrypted one, or one over a limit is refused with a 400 that\n\
+         \x20                       says why\n\
          \x20 --pdf-max-pages <N>   Most pages read from one PDF (default: 500)\n\
          \x20 --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every\n\
          \x20                       read of a stream counted, filtered or not (default: 256).\n\
@@ -394,8 +397,9 @@ fn print_usage() {
          \x20                       so memory no budget covers is still refused. The documents of\n\
          \x20                       one request hold at most this much together, each read\n\
          \x20                       counted with what the request held before it\n\
-         \x20 --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks\n\
-         \x20                       and chat file parts) one request may carry (default: 100)\n\
+         \x20 --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,\n\
+         \x20                       chat file parts and Responses input_file parts) one request may\n\
+         \x20                       carry (default: 100)\n\
          \x20 --verbose             Print server, HBM, and recipe diagnostics\n\
          \x20 --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the\n\
          \x20                       last 64 chat requests (job, reply id, endpoint, model,\n\
@@ -405,11 +409,11 @@ fn print_usage() {
          \x20                       when one is set\n\
          \x20 --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,\n\
          \x20                       delete) with its files kept in <dir>, also across restarts, and\n\
-         \x20                       take file_id sources in chat and Messages requests. A request\n\
-         \x20                       with an anthropic-version or anthropic-beta header gets the\n\
-         \x20                       Messages-API shape, any other the OpenAI shape. With --api-key a\n\
-         \x20                       file belongs to the key that uploaded it. Off by default: the\n\
-         \x20                       paths answer 404\n\
+         \x20                       take file_id sources in chat, Messages and Responses (input_file)\n\
+         \x20                       requests. A request with an anthropic-version or anthropic-beta\n\
+         \x20                       header gets the Messages-API shape, any other the OpenAI shape.\n\
+         \x20                       With --api-key a file belongs to the key that uploaded it. Off by\n\
+         \x20                       default: the paths answer 404\n\
          \x20 --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals\n\
          \x20                       allowed; default: 16), uploads in progress included. An upload\n\
          \x20                       that does not fit is refused; a start whose files already hold\n\
