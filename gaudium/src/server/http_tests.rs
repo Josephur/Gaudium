@@ -3240,6 +3240,111 @@ fn n_choices_run_through_the_lane_session() {
     assert_eq!(got, ["40", "41", "42"]);
 }
 
+/// The bytes of a list of `logprobs.content` entries, joined.
+fn logprob_bytes(entries: &[JsonValue]) -> Vec<u8> {
+    entries
+        .iter()
+        .flat_map(|e| {
+            at(e, &["bytes"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as u8)
+                .collect::<Vec<u8>>()
+        })
+        .collect()
+}
+
+/// Sampled `n` choices that ask for logprobs: each choice carries the entries of its own
+/// generation (its own tap), one per token it returns, in order, and none of another choice's.
+#[test]
+fn every_sampled_choice_reports_the_logprobs_of_its_own_tokens() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    h.script("a</think>\n\nFirst {seed}.");
+    h.script("bb</think>\n\nThe second one, {seed}.");
+    let (status, r) = h.chat(r#","n":2,"temperature":0.5,"seed":7,"logprobs":true,"top_logprobs":2"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    for (i, reply) in ["a</think>\n\nFirst 7.", "bb</think>\n\nThe second one, 8."]
+        .iter()
+        .enumerate()
+    {
+        let ids = tok.encode(reply, true);
+        let entries = logprob_entries(&[at(&r, &["choices", &i.to_string()])]);
+        assert_eq!(entries.len(), ids.len(), "choice {i}: {}", r.dump());
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), *reply, "choice {i}");
+        for (k, e) in entries.iter().enumerate() {
+            // the scripted readout counts each generation's tokens from one
+            let lp = at(e, &["logprob"]).as_f64().unwrap();
+            assert!((lp + 0.5 * (k as f64 + 1.0)).abs() < 1e-12, "choice {i} entry {k}");
+            assert_eq!(at(e, &["top_logprobs"]).as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+/// Greedy `n` choices are copies of one generation: each carries that generation's entries.
+#[test]
+fn greedy_choices_carry_the_one_generations_logprobs() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let reply = "hm</think>\n\nSame.";
+    h.script(reply);
+    let (status, r) = h.chat(r#","n":3,"temperature":0,"logprobs":true"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let ids = tok.encode(reply, true);
+    for i in 0..3 {
+        let entries = logprob_entries(&[at(&r, &["choices", &i.to_string()])]);
+        assert_eq!(entries.len(), ids.len(), "choice {i}");
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), reply);
+    }
+}
+
+/// A streamed request with `n` choices and logprobs: every entry goes out in a chunk of its own
+/// choice's index, and each choice's entries spell its own reply.
+#[test]
+fn streamed_choices_carry_their_own_logprobs() {
+    let h = harness();
+    h.script("a</think>\n\nFirst {seed}.");
+    h.script("b</think>\n\nSecond {seed}.");
+    let (status, body) = h.post(
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"n":2,"temperature":0.5,"seed":7,"logprobs":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let chunks: Vec<JsonValue> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    for (i, reply) in ["a</think>\n\nFirst 7.", "b</think>\n\nSecond 8."].iter().enumerate() {
+        let mine: Vec<&JsonValue> = chunks
+            .iter()
+            .map(|c| at(c, &["choices", "0"]))
+            .filter(|c| at(c, &["index"]).as_u64() == Some(i as u64))
+            .collect();
+        let entries = logprob_entries(&mine);
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), *reply, "choice {i}");
+    }
+}
+
+/// Lanes have no log-probability readout yet (`has_logprob_readout`): a request that asks is
+/// refused with one choice and with several alike, before any generation runs.
+#[test]
+fn logprobs_on_a_lane_model_are_refused_whatever_n() {
+    let h = lane_harness(3);
+    let before = h.prompts.lock().unwrap().len();
+    for extra in [
+        r#","logprobs":true"#,
+        r#","n":3,"temperature":0.8,"seed":4,"logprobs":true"#,
+    ] {
+        let (status, r) = h.chat(extra);
+        assert_eq!(status, 400, "{extra}: {}", r.dump());
+        assert!(s(&r, &["error", "message"]).contains("logprobs"), "{}", r.dump());
+    }
+    assert_eq!(h.prompts.lock().unwrap().len(), before, "no generation ran");
+}
+
 // ------------------------------------------------------------------------------------------------
 // Plain HTTP beside HTTPS: the redirect and Strict-Transport-Security
 // ------------------------------------------------------------------------------------------------
