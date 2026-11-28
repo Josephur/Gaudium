@@ -1760,6 +1760,11 @@ fc2c631f3e3a681d  meter_credit_never_raises  law meter_credit_never_raises : for
 a5630a711684ff87  meter_fold_keeps_sum  law meter_fold_keeps_sum : for + o : Nat for + i : Nat { meter_fold ( o , i ) == Nat.add ( o , i ) : Nat }
 # promise meter_fold_keeps_sum: when a frame ends, the enclosing frame's count gains the whole count of the frame that ended.
 # harm meter_fold_keeps_sum: the blocks a document read kept would leave the request's count, and the request could hold heap past its cap.
+1d5a36f541391e11  meter_grow_grows  law meter_grow_grows : for + l : Nat for + c : Nat { Nat.is_lt ( c , meter_grow ( l , c ) ) == True { } : Bool }
+# promise meter_grow_grows: a table that grows ends with more slots than it had.
+30533ce40bab0e2f  meter_grow_has_room  law meter_grow_has_room : for + l : Nat for + c : Nat { meter_room ( l , meter_grow ( l , c ) ) == True { } : Bool }
+# promise meter_grow_has_room: a table grown for an insert has room for it.
+# harm meter_grow_has_room: a table grown too little would take the insert with no empty slot left.
 4ab2a191fa080940  meter_hold_below_top  law meter_hold_below_top : for + l : Nat for + d : Nat for x : Nat { meter_hold ( Nat.add ( l , 1n + d ) , l , x ) == x : Nat }
 # promise meter_hold_below_top: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
 # harm meter_hold_below_top: a held count below the top would ignore releases and refuse documents for heap they gave back.
@@ -1769,6 +1774,11 @@ ca3972000ebba8a0  meter_hold_keeps_top  law meter_hold_keeps_top : for + t : Nat
 65b6e4f6f547ff06  meter_hold_top_never_grows  law meter_hold_top_never_grows : for + t : Nat for + d : Nat for x : Nat { Nat.is_le ( meter_hold ( t , Nat.add ( t , d ) , x ) , Nat.add ( t , d ) ) == True { } : Bool }
 # promise meter_hold_top_never_grows: a count held at the largest the shell holds never grows past it, whatever update follows.
 # harm meter_hold_top_never_grows: a held count that kept growing would overflow inside the allocator's hook and abort the server.
+59f19be1f7720872  meter_next_in_range  law meter_next_in_range : for + i : Nat for + c : Nat { Nat.is_lt ( meter_next ( i , 1n + c ) , 1n + c ) == True { } : Bool }
+# promise meter_next_in_range: the slot a probe visits next lies inside the table, from any slot of any nonzero capacity, so every probe run stays inside it.
+# harm meter_next_in_range: a probe stepping past the last slot would read and write allocator memory outside the table.
+b538541132473858  meter_next_moves  law meter_next_moves : for + i : Nat for + c : Nat { Nat.is_eq ( meter_next ( i , Nat.add ( Nat.add ( i , 1n ) , 1n + c ) ) , i ) == False { } : Bool }
+# promise meter_next_moves: from any slot before the last, a probe moves on to another slot.
 1e1601cd522a8172  meter_owns_before_next  law meter_owns_before_next : for + s : Nat for + d : Nat for + e : Nat { meter_owns ( s , Nat.add ( s , d ) , True { } , Nat.add ( Nat.add ( s , d ) , 1n + e ) ) == True { } : Bool }
 # promise meter_owns_before_next: a frame with another frame on top of it owns the blocks recorded between its own start and that frame's start.
 e049c14e75e46d17  meter_owns_earlier_refused  law meter_owns_earlier_refused : for + s : Nat for + d : Nat for later : Bool for + next : Nat { meter_owns ( Nat.add ( s , 1n + d ) , s , later , next ) == False { } : Bool }
@@ -1791,6 +1801,31 @@ a041942959670dbc  meter_regrow_charges  law meter_regrow_charges : for + c : Nat
 8bebe05ee4c99e35  meter_regrow_no_overcharge  law meter_regrow_no_overcharge : for + c : Nat for + o : Nat for + n : Nat { Nat.is_lt ( Nat.add ( c , Nat.sub ( n , o ) ) , meter_regrow ( c , o , n ) ) == False { } : Bool }
 # promise meter_regrow_no_overcharge: a reallocation never charges more than the block was charged plus the bytes it adds.
 # harm meter_regrow_no_overcharge: a block allocated before the meter would be charged its whole size when it grows, and a request refused for memory it never allocated.
+145bb6ae432a28f8  meter_room_granted  law meter_room_granted : for + l : Nat for + e : Nat { meter_room ( l , Nat.add ( meter_need ( l ) , e ) ) == True { } : Bool }
+# promise meter_room_granted: a table of at least the slots it needs has room for one more block.
+bd5031bcb1fe21ca  meter_room_leaves_a_slot  law meter_room_leaves_a_slot : for + l : Nat for + c : Nat { Bool.and ( meter_room ( l , c ) , Nat.is_le ( c , Nat.add ( l , 1n ) ) ) == False { } : Bool }
+# promise meter_room_leaves_a_slot: a table with room for one more block keeps at least one slot empty after recording it, so every probe for a missing block ends at an empty slot.
+# harm meter_room_leaves_a_slot: a full table would leave a probe for a block it does not hold with no empty slot to stop at.
+eb82737d28aff885  meter_shifts_along_run  law meter_shifts_along_run : for + h : Nat for + d : Nat for + e : Nat for + cap : Nat { meter_shifts ( h , Nat.add ( h , d ) , Nat.add ( Nat.add ( h , d ) , 1n + e ) , cap ) == True { } : Bool }
+# promise meter_shifts_along_run: a removal moves back an entry whose probe run, not wrapping, passes the slot it emptied.
+fe1be70ad3a13bd5  meter_shifts_keeps_run_end  law meter_shifts_keeps_run_end : for + h : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( h , Nat.add ( Nat.add ( h , d ) , 1n + e ) , Nat.add ( h , d ) , Nat.add ( Nat.add ( Nat.add ( h , d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
+# promise meter_shifts_keeps_run_end: a removal never moves an entry into a slot past the one it was found at, when the entry's probe run does not wrap.
+# harm meter_shifts_keeps_run_end: an entry moved off its probe run is never found again, and its block's release credits nothing.
+647ad45b6a0b1ccc  meter_shifts_keeps_run_start  law meter_shifts_keeps_run_start : for + i : Nat for + d : Nat for + e : Nat for + cap : Nat { meter_shifts ( Nat.add ( i , 1n + d ) , i , Nat.add ( Nat.add ( i , 1n + d ) , e ) , cap ) == False { } : Bool }
+# promise meter_shifts_keeps_run_start: a removal never moves an entry into a slot before the one its probe starts at, when the entry's probe run does not wrap.
+# harm meter_shifts_keeps_run_start: an entry moved off its probe run is never found again, and its block's release credits nothing.
+337bd44425c9c173  meter_shifts_keeps_wrapped_run  law meter_shifts_keeps_wrapped_run : for + j : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , Nat.add ( j , 1n + d ) , j , Nat.add ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
+# promise meter_shifts_keeps_wrapped_run: a removal never moves an entry whose probe run wraps past the table's end into a slot before the one its probe starts at.
+# harm meter_shifts_keeps_wrapped_run: an entry moved off its probe run is never found again, and its block's release credits nothing.
+93695f4a937c683c  meter_slot_in_range  law meter_slot_in_range : for + h : Nat for + c : Nat { Nat.is_lt ( meter_slot ( h , 1n + c ) , 1n + c ) == True { } : Bool }
+# promise meter_slot_in_range: the slot a probe starts at lies inside the table, for every hash and every nonzero capacity.
+# harm meter_slot_in_range: a start slot past the table's end would read and write allocator memory outside it.
+68ac2eda60df09fd  meter_table_grew_covers  law meter_table_grew_covers : for + o : Nat for + n : Nat { Nat.is_lt ( Nat.add ( o , meter_table_grew ( o , n ) ) , n ) == False { } : Bool }
+# promise meter_table_grew_covers: the bytes charged for a grown table, with what its old table was charged, cover the new table.
+# harm meter_table_grew_covers: a table growth charged short would let a document of many small blocks hold heap its count does not show.
+4734d5c4d4e1599a  meter_table_grew_no_overcharge  law meter_table_grew_no_overcharge : for + o : Nat for + n : Nat { Nat.is_lt ( Nat.sub ( n , o ) , meter_table_grew ( o , n ) ) == False { } : Bool }
+# promise meter_table_grew_no_overcharge: a grown table is charged no more than the bytes it added.
+# harm meter_table_grew_no_overcharge: a table charged for its whole size on every growth would refuse a document for heap it does not hold.
 a9143821fed967ff  ml_last_page_reaches_end  law ml_last_page_reaches_end : for + n : Nat for + lo : Nat for + hi : Nat for + p : Nat for nm : { ml_more ( n , lo , hi , 1n + p ) == False { } : Bool } { Bool.or ( Nat.is_le ( Nat.min ( hi , n ) , lo ) , ml_on_page ( Nat.sub ( Nat.min ( hi , n ) , 1n ) , n , lo , hi , 1n + p , False { } ) ) == True { } : Bool }
 # promise ml_last_page_reaches_end: a forward page of at least one entry that does not say more entries follow ends at the last entry before the before_id cursor or the list's end
 # harm ml_last_page_reaches_end: a client would stop paging one entry short
