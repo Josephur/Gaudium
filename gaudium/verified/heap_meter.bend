@@ -330,6 +330,19 @@ def meter_hold_keeps_top(t, d, x):
   %Equal.sym(Bool, Nat.is_lt(Nat.add(t, d), t), False{}, G.g_nat_lt_add_r_false(t, d)) : {Nat.is_lt(meter_hold_at(_, Nat.add(t, d), x), t) == False{} : Bool}
   G.g_nat_lt_add_r_false(t, d)
 
+# promise: a count held at the largest the shell holds never grows past it, whatever update follows.
+# harm: a held count that kept growing would overflow inside the allocator's hook and abort the server.
+# catches: a held count still charged (meter_hold returning live + 1 when held)
+law meter_hold_top_never_grows:
+  for +t: Nat
+  for +d: Nat
+  for x: Nat
+  {Nat.is_le(meter_hold(t, Nat.add(t, d), x), Nat.add(t, d)) == True{} : Bool}
+
+def meter_hold_top_never_grows(t, d, x):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(t, d), t), False{}, G.g_nat_lt_add_r_false(t, d)) : {Nat.is_le(meter_hold_at(_, Nat.add(t, d), x), Nat.add(t, d)) == True{} : Bool}
+  L.nat_le_refl(Nat.add(t, d))
+
 # promise: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
 # harm: a held count below the top would ignore releases and refuse documents for heap they gave back.
 # catches: the update dropped (meter_hold returning live)
