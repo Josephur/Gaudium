@@ -421,6 +421,8 @@ pub struct OutputParser {
     content: String,
     reasoning: String,
     calls: Vec<ToolCall>,
+    /// The last call was closed by the end of generation, not by the model ([`Self::repaired`]).
+    repaired: bool,
     /// The verified lifecycle of this reply's tool calls (header before fragments, call limit).
     stream: CallStream,
     // the tool call being parsed
@@ -481,6 +483,7 @@ impl OutputParser {
             content: String::new(),
             reasoning: String::new(),
             calls: Vec::new(),
+            repaired: false,
             stream: CallStream::new(),
             ts: Ts::Open,
             tb: String::new(),
@@ -511,6 +514,12 @@ impl OutputParser {
         self.stopped
     }
 
+    /// The last call was cut by the end of generation and closed by the parser ([`Self::finish`]),
+    /// not finished by the model: its arguments may be incomplete.
+    pub fn repaired(&self) -> bool {
+        self.repaired
+    }
+
     /// The stop string that matched (empty: none did).
     pub fn matched_stop(&self) -> &str {
         &self.matched_stop
@@ -526,6 +535,15 @@ impl OutputParser {
 
     pub fn tool_calls(&self) -> &[ToolCall] {
         &self.calls
+    }
+
+    /// The text routed so far leaves the reply inside its reasoning span (the thinking budget
+    /// counts the tokens generated there). Text held back as a possible tag is not routed yet.
+    pub fn in_reasoning(&self) -> bool {
+        match self.f.style {
+            CallStyle::Blocks => self.mb == MbState::MsThink,
+            _ => self.state == State::Reasoning,
+        }
     }
 
     pub fn feed(&mut self, text: &str) -> Delta {
@@ -856,9 +874,11 @@ impl OutputParser {
                 self.tool_args(d, if self.nparams > 0 { "}" } else { "{}" });
             }
         }
+        let before = self.calls.len();
         if self.push_call(d) {
             self.stopped = true;
         }
+        self.repaired = self.calls.len() > before;
         self.tb.clear();
         self.raw.clear();
         self.ts = Ts::Open;

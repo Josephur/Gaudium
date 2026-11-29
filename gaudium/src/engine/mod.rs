@@ -475,6 +475,17 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
     }
 }
 
+/// Whether the engine of `family`, served with `lanes` lanes, applies a request's sampling
+/// penalties and logit bias (`sampler_penalty`): the Qwen-family engine on its host-picked
+/// `K = 0` path, one request at a time. The server gates requests with
+/// `verified::pen_path_allowed` on this.
+pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
+    matches!(
+        family,
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+    ) && lanes <= 1
+}
+
 /// Loads the engine matching the model family declared in `<model_dir>/config.json`.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_setting_taken;
@@ -518,6 +529,16 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
 pub struct BuildRequest<'a> {
     pub prompt: &'a [i32],
     pub images: &'a [crate::vision::PreparedImage],
+}
+
+/// Engines that read every emitted token's logits row out for per-token log-probabilities
+/// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine, served one request at a time.
+/// (The Gemma 4 and Inkling 2 engines and lane sessions have no readout yet.)
+pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
+    matches!(
+        family,
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+    ) && lanes <= 1
 }
 
 /// Whether `family` has an off-card build (`build_cache`).

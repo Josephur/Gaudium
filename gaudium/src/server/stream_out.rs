@@ -14,9 +14,11 @@
 //! the reported launches cover every token seen. An engine without a launch feed gets one chunk
 //! per token and no launch counts.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::anthropic::Builder;
 use super::conn::Conn;
@@ -24,24 +26,195 @@ use super::outparse::Delta;
 use super::readout::{jq, Timings};
 use crate::live_report::{LaunchEvent, LaunchKind};
 
+/// What a keep-alive or a write that finds the client gone cancels: the request's entry in the
+/// cancel table, which reaches every generation the request runs (each choice of a chat request
+/// with `n > 1`, whichever round of a reply with server-side tools runs then), or a flag.
+pub(super) trait Cancel: Send + Sync {
+    fn cancel(&self);
+}
+
+impl Cancel for AtomicBool {
+    fn cancel(&self) {
+        self.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Least time between two prefill progress chunks.
 const PROGRESS_EVERY_MS: u128 = 100;
 
+/// The connection of one streamed reply, shared by everything that writes to it: the request's
+/// own writer, the engine's launch feed and the keep-alive. Each write takes the lock, so a
+/// keep-alive line never lands inside another chunk, and the time of the last write tells the
+/// keep-alive when the stream has been quiet for a whole heartbeat.
+#[derive(Clone)]
+pub(super) struct SseSink {
+    inner: Arc<(Mutex<SinkState>, Condvar)>,
+}
+
+struct SinkState {
+    conn: Conn,
+    last_write: Instant,
+    /// A write failed (the client went away): every later write fails at once.
+    failed: bool,
+    /// The stream ended, or its writer is gone: the keep-alive writes nothing more.
+    done: bool,
+    /// What a failed keep-alive cancels: the request's entry in the cancel table (every
+    /// generation it runs, whichever runs now), or, in tests, a flag.
+    cancel: Option<Arc<dyn Cancel>>,
+}
+
+impl SseSink {
+    /// A sink on a connection whose response head is already written.
+    pub fn new(conn: Conn) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(SinkState {
+                    conn,
+                    last_write: Instant::now(),
+                    failed: false,
+                    done: false,
+                    cancel: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, SinkState> {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes one already-framed SSE payload as one chunk.
+    pub fn write(&self, payload: &[u8]) -> io::Result<()> {
+        let mut s = self.state();
+        if s.failed || s.done {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match super::write_sse_chunk(&mut s.conn, payload) {
+            Ok(()) => {
+                s.last_write = Instant::now();
+                Ok(())
+            }
+            Err(e) => {
+                s.failed = true;
+                self.inner.1.notify_all();
+                Err(e)
+            }
+        }
+    }
+
+    /// A write failed: the client went away.
+    pub fn failed(&self) -> bool {
+        self.state().failed
+    }
+
+    /// Ends the stream: the terminating chunk, unless a write failed. Nothing is written after
+    /// it, by the keep-alive or anyone else.
+    pub fn end(&self) {
+        let mut s = self.state();
+        if !s.failed && !s.done {
+            super::write_sse_end(&mut s.conn);
+        }
+        s.done = true;
+        self.inner.1.notify_all();
+    }
+
+    /// Starts writing `line` whenever `every` passes without a write, until the stream ends or
+    /// the returned guard is dropped. A keep-alive write that fails calls `cancel` (the client
+    /// went away). `None`: the keep-alive thread could not start (the stream still works).
+    pub fn keep_alive(
+        &self,
+        line: String,
+        every: Duration,
+        cancel: Arc<dyn Cancel>,
+    ) -> Option<KeepAlive> {
+        self.state().cancel = Some(cancel);
+        let sink = self.clone();
+        thread::Builder::new()
+            .name("gaudium-sse-keepalive".into())
+            .spawn(move || sink.keep_alive_loop(line.as_bytes(), every))
+            .ok()
+            .map(|_| KeepAlive(self.clone()))
+    }
+
+    fn keep_alive_loop(&self, line: &[u8], every: Duration) {
+        let every = every.max(Duration::from_millis(1));
+        let mut s = self.state();
+        loop {
+            if s.done || s.failed {
+                return;
+            }
+            let quiet = s.last_write.elapsed();
+            if quiet < every {
+                s = self
+                    .inner
+                    .1
+                    .wait_timeout(s, every - quiet)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            // under the lock: no other chunk is half written
+            if super::write_sse_chunk(&mut s.conn, line).is_err() {
+                s.failed = true;
+                if let Some(c) = &s.cancel {
+                    c.cancel();
+                }
+                return;
+            }
+            s.last_write = Instant::now();
+        }
+    }
+}
+
+/// The keep-alive of a streamed reply; dropping it stops it (the stream itself stays open).
+pub(super) struct KeepAlive(SseSink);
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        let mut s = self.0.state();
+        s.done = true;
+        self.0.inner.1.notify_all();
+    }
+}
+
+/// The shape of the text chunks a stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChunkForm {
+    /// Chat-completion chunks (`choices[].delta`).
+    Chat,
+    /// Text-completion chunks (`choices[].text`).
+    Text,
+    /// The native completion shape (`content`, `stop`).
+    Native,
+}
+
 pub(super) struct StreamOut {
     /// `None`: a non-streaming request (nothing is written; counters still run).
-    stream: Option<Conn>,
-    /// `"id":..,"object":"chat.completion.chunk","created":..,"model":..` of every chunk.
+    stream: Option<SseSink>,
+    /// `"id":..,"object":..,"created":..,"model":..` of every chunk (not of native chunks).
     chunk_head: String,
+    form: ChunkForm,
     timings_per_token: bool,
     return_progress: bool,
     n_prompt: u64,
     /// The engine reports its launches (else: one chunk per token).
     feed: bool,
-    cancel: Arc<AtomicBool>,
+    /// Cancels the request (a write to the client failed).
+    cancel: Arc<dyn Cancel>,
+    /// The choice this writer streams (`choices[].index` of its chunks).
+    index: u64,
     /// Parsed output not written yet.
     pending: Delta,
-    /// Block-structured framing (the Messages API) instead of chat-completion chunks.
+    /// Block-structured framing (the Messages API) instead of chat-completion chunks. It is fed
+    /// every delta as it arrives, streamed or not, so its blocks keep the order of the output.
     pub anth: Option<Builder>,
+    /// Output-item framing (the Responses API) instead of chat-completion chunks; like `anth`,
+    /// it is fed every delta as it arrives.
+    pub resp: Option<super::responses::Builder>,
+    /// Block or item events built but not written yet (they go out when their launch is
+    /// complete).
+    held: String,
     /// Tokens handed over by the token callback.
     seen: u64,
     /// Tokens covered by the launches reported so far.
@@ -54,12 +227,32 @@ pub(super) struct StreamOut {
     pub write_failed: bool,
     /// Text chunks written (the role chunk and progress chunks are not counted).
     pub chunks: u64,
+    /// The request asks for per-token log-probabilities (`choices[].logprobs`).
+    pub logprobs: bool,
+    /// Log-probability entries not written yet (one per token, in order).
+    lp_pending: Vec<LpEntry>,
+}
+
+/// One generated token's log-probability entry, in the shape of the stream's form (each field
+/// already JSON).
+#[derive(Clone)]
+pub(super) enum LpEntry {
+    /// An entry of a chat completion's `logprobs.content`.
+    Chat(String),
+    /// A text completion's token: its `tokens`, `token_logprobs`, `top_logprobs` (an object of
+    /// text to logprob) and `text_offset` values.
+    Text {
+        token: String,
+        logprob: String,
+        top: String,
+        offset: u64,
+    },
 }
 
 impl StreamOut {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        stream: Option<Conn>,
+        stream: Option<SseSink>,
         req_id: &str,
         model_id: &str,
         created: u64,
@@ -67,22 +260,31 @@ impl StreamOut {
         return_progress: bool,
         n_prompt: u64,
         feed: bool,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<dyn Cancel>,
+        form: ChunkForm,
     ) -> Self {
+        let object = match form {
+            ChunkForm::Chat => "chat.completion.chunk",
+            ChunkForm::Text | ChunkForm::Native => "text_completion",
+        };
         Self {
             stream,
             chunk_head: format!(
-                "\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{}",
+                "\"id\":{},\"object\":\"{object}\",\"created\":{created},\"model\":{}",
                 jq(req_id),
                 jq(model_id)
             ),
+            form,
             timings_per_token,
             return_progress,
             n_prompt,
             feed,
             cancel,
+            index: 0,
             pending: Delta::default(),
             anth: None,
+            resp: None,
+            held: String::new(),
             seen: 0,
             covered: 0,
             last: None,
@@ -92,7 +294,21 @@ impl StreamOut {
             last_progress: None,
             write_failed: false,
             chunks: 0,
+            logprobs: false,
+            lp_pending: Vec::new(),
         }
+    }
+
+    /// The writer of choice `index` (0 unless set).
+    pub fn with_index(mut self, index: u64) -> Self {
+        self.index = index;
+        self
+    }
+
+    /// A writer whose choices carry `logprobs` (the request asks for them).
+    pub fn with_logprobs(mut self, logprobs: bool) -> Self {
+        self.logprobs = logprobs;
+        self
     }
 
     pub fn chunk_head(&self) -> &str {
@@ -147,7 +363,81 @@ impl StreamOut {
 
     /// Parsed output that belongs to no generated token (a forced call's opening).
     pub fn add(&mut self, d: Delta) {
-        self.pending.append(d);
+        self.take_in(d);
+    }
+
+    /// One delta in: the block or item builder takes it at once (merged deltas would lose the
+    /// order of text and calls within a launch, #139); chat-completion chunks merge it into
+    /// `pending`.
+    fn take_in(&mut self, d: Delta) {
+        let events = if let Some(b) = self.anth.as_mut() {
+            b.feed(&d)
+        } else if let Some(b) = self.resp.as_mut() {
+            b.feed(&d)
+        } else {
+            self.pending.append(d);
+            return;
+        };
+        if self.stream.is_some() {
+            self.held.push_str(&events);
+        }
+    }
+
+    /// One generated token's log-probability entry (before its [`Self::push_token`]). It goes
+    /// out with the first chunk that carries text from then on (or the final chunk / message).
+    pub fn push_logprob(&mut self, entry: LpEntry) {
+        self.lp_pending.push(entry);
+    }
+
+    /// The `"logprobs":..,` member of a choice with the entries not written yet: a chat
+    /// completion's `{"content": [..]}`, a text completion's `{"tokens": [..],
+    /// "token_logprobs": [..], "top_logprobs": [..], "text_offset": [..]}`. A request that does
+    /// not ask gets no member (chat) or `null` (text); a native completion none.
+    pub fn take_logprobs_json(&mut self) -> String {
+        let entries = std::mem::take(&mut self.lp_pending);
+        match self.form {
+            ChunkForm::Native => String::new(),
+            ChunkForm::Chat if !self.logprobs => String::new(),
+            ChunkForm::Text if !self.logprobs => "\"logprobs\":null,".to_string(),
+            ChunkForm::Chat => {
+                let content: Vec<&str> = entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        LpEntry::Chat(c) => Some(c.as_str()),
+                        LpEntry::Text { .. } => None,
+                    })
+                    .collect();
+                format!(
+                    "\"logprobs\":{{\"content\":[{}],\"refusal\":null}},",
+                    content.join(",")
+                )
+            }
+            ChunkForm::Text => {
+                let (mut tokens, mut lps, mut tops, mut offs) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for e in &entries {
+                    if let LpEntry::Text {
+                        token,
+                        logprob,
+                        top,
+                        offset,
+                    } = e
+                    {
+                        tokens.push(token.as_str());
+                        lps.push(logprob.as_str());
+                        tops.push(top.as_str());
+                        offs.push(offset.to_string());
+                    }
+                }
+                format!(
+                    "\"logprobs\":{{\"tokens\":[{}],\"token_logprobs\":[{}],\"top_logprobs\":[{}],\"text_offset\":[{}]}},",
+                    tokens.join(","),
+                    lps.join(","),
+                    tops.join(","),
+                    offs.join(",")
+                )
+            }
+        }
     }
 
     /// One generated token: what the output parser made of it (it may be empty, e.g. a special
@@ -157,7 +447,7 @@ impl StreamOut {
         self.seen += 1;
         self.first_token_at.get_or_insert(now);
         self.last_token_at = Some(now);
-        self.pending.append(d);
+        self.take_in(d);
         if !self.feed || self.seen <= self.covered {
             self.flush();
         }
@@ -177,7 +467,8 @@ impl StreamOut {
     }
 
     fn progress(&mut self, ev: &LaunchEvent) {
-        if !self.return_progress || self.stream.is_none() {
+        // (prefill progress is a chat-completion chunk; a Responses stream carries none)
+        if !self.return_progress || self.stream.is_none() || self.resp.is_some() {
             return;
         }
         let now = Instant::now();
@@ -189,15 +480,14 @@ impl StreamOut {
             return;
         }
         self.last_progress = Some(now);
-        let chunk = format!(
-            "data: {{{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":null}}],\
-             \"prompt_progress\":{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}}}\n\n",
-            self.chunk_head,
+        let progress = format!(
+            "\"prompt_progress\":{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}",
             self.n_prompt,
             ev.prompt_cached.min(self.n_prompt),
             ev.prefill_pos.min(self.n_prompt),
             ev.request_ms,
         );
+        let chunk = self.text_chunk(None, &format!(",{progress}"));
         self.write(&chunk);
     }
 
@@ -206,36 +496,76 @@ impl StreamOut {
         std::mem::take(&mut self.pending)
     }
 
+    /// Takes the block or item events not written yet (the caller writes them before the final
+    /// ones).
+    pub fn take_held(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+
     fn flush(&mut self) {
         // whole calls are for the final message; the stream carries their fragments
         self.pending.tool_calls.clear();
         let has_text = !self.pending.is_empty();
-        if self.stream.is_none() {
-            return;
-        }
-        if let Some(b) = self.anth.as_mut() {
-            let events = b.feed(&std::mem::take(&mut self.pending));
+        // blocks and items were built as the output came (`take_in`): a launch's events go out
+        if self.anth.is_some() || self.resp.is_some() {
+            let events = std::mem::take(&mut self.held);
             if !events.is_empty() {
                 self.chunks += 1;
                 self.write(&events);
             }
             return;
         }
+        if self.stream.is_none() {
+            return;
+        }
         if !has_text && !self.timings_per_token {
             return;
         }
-        let delta = delta_json(&std::mem::take(&mut self.pending));
+        let pending = std::mem::take(&mut self.pending);
         let timings = if self.timings_per_token {
             format!(",\"timings\":{}", self.timings().json())
         } else {
             String::new()
         };
-        let chunk = format!(
-            "data: {{{},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]{timings}}}\n\n",
-            self.chunk_head
-        );
+        // a chunk without text keeps the entries for the next one that has text
+        let lp = if has_text {
+            self.take_logprobs_json()
+        } else {
+            String::new()
+        };
+        let chunk = self.text_chunk_lp(Some(&pending), &lp, &timings);
         self.chunks += 1;
         self.write(&chunk);
+    }
+
+    /// One framed chunk of this stream's form that has not ended: `d` its text (`None`: no
+    /// text), `extra` further top-level members (each led by a comma).
+    pub fn text_chunk(&self, d: Option<&Delta>, extra: &str) -> String {
+        self.text_chunk_lp(d, "", extra)
+    }
+
+    /// [`Self::text_chunk`] whose choice carries `lp`, a `"logprobs":..,` member (empty: none;
+    /// a text completion's chunk then says `"logprobs":null`).
+    fn text_chunk_lp(&self, d: Option<&Delta>, lp: &str, extra: &str) -> String {
+        match self.form {
+            ChunkForm::Chat => format!(
+                "data: {{{},\"choices\":[{{\"index\":{},\"delta\":{},{lp}\"finish_reason\":null}}]{extra}}}\n\n",
+                self.chunk_head,
+                self.index,
+                d.map_or_else(|| "{}".to_string(), delta_json),
+            ),
+            ChunkForm::Text => format!(
+                "data: {{{},\"choices\":[{{\"index\":{},\"text\":{},{}\"finish_reason\":null}}]{extra}}}\n\n",
+                self.chunk_head,
+                self.index,
+                jq(&d.map(plain_text).unwrap_or_default()),
+                if lp.is_empty() { "\"logprobs\":null," } else { lp },
+            ),
+            ChunkForm::Native => format!(
+                "data: {{\"content\":{},\"stop\":false{extra}}}\n\n",
+                jq(&d.map(plain_text).unwrap_or_default()),
+            ),
+        }
     }
 
     /// Writes one already-framed SSE payload; a failed write cancels the request.
@@ -243,13 +573,21 @@ impl StreamOut {
         if self.write_failed {
             return;
         }
-        if let Some(s) = self.stream.as_mut() {
-            if super::write_sse_chunk(s, payload.as_bytes()).is_err() {
+        if let Some(s) = self.stream.as_ref() {
+            if s.write(payload.as_bytes()).is_err() {
                 self.write_failed = true;
-                self.cancel.store(true, Ordering::Relaxed);
+                self.cancel.cancel();
             }
         }
     }
+}
+
+/// The text of a completion's output: a completion splits off no reasoning and parses no tool
+/// calls, so this is its content (with any reasoning first).
+pub(super) fn plain_text(d: &Delta) -> String {
+    let mut s = d.reasoning.clone();
+    s.push_str(&d.content);
+    s
 }
 
 /// The `delta` object of a chat-completion chunk: reasoning, content and tool-call fragments
@@ -340,7 +678,7 @@ mod tests {
 
     fn writer(tx: TcpStream, feed: bool, progress: bool) -> StreamOut {
         StreamOut::new(
-            Some(tx.into()),
+            Some(SseSink::new(tx.into())),
             "chatcmpl-1",
             "m",
             7,
@@ -349,7 +687,24 @@ mod tests {
             50,
             feed,
             Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
         )
+    }
+
+    /// A writer's text chunks carry its choice's index, in the chat and the text-completion
+    /// shapes alike (the native shape has no choices).
+    #[test]
+    fn text_chunks_carry_the_writers_choice_index() {
+        for (form, key) in [(ChunkForm::Chat, "delta"), (ChunkForm::Text, "text")] {
+            let w = StreamOut::new(None, "x", "m", 7, false, false, 5, false, Arc::new(AtomicBool::new(false)), form)
+                .with_index(2);
+            let chunk = w.text_chunk(Some(&text("", "hi")), "");
+            let body = chunk.strip_prefix("data: ").unwrap().trim_end();
+            let j = json::parse_json(body).unwrap();
+            let c = &j.get("choices").and_then(JsonValue::as_array).unwrap()[0];
+            assert_eq!(c.get("index").and_then(JsonValue::as_u64), Some(2), "{chunk}");
+            assert!(c.get(key).is_some(), "{chunk}");
+        }
     }
 
     fn text(reasoning: &str, content: &str) -> Delta {
@@ -575,5 +930,160 @@ mod tests {
                 .and_then(JsonValue::as_str),
             Some(",")
         );
+    }
+
+    #[test]
+    fn keep_alive_goes_out_only_when_the_stream_is_quiet_and_never_after_its_end() {
+        let (tx, mut rx) = pair();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let sink = SseSink::new(tx.into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let every = Duration::from_millis(60);
+        let guard = sink
+            .keep_alive(": ka\n\n".into(), every, cancel.clone())
+            .expect("the keep-alive thread starts");
+        // writes closer together than the heartbeat: no keep-alive between them
+        for i in 0..10 {
+            sink.write(format!("data: {i}\n\n").as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(15));
+        }
+        // a quiet stream gets one keep-alive per heartbeat
+        thread::sleep(every * 4);
+        sink.end();
+        // nothing is written after the end, by the keep-alive or by the writer
+        thread::sleep(every * 2);
+        assert!(sink.write(b"data: late\n\n").is_err());
+        drop(guard);
+        drop(sink);
+        let mut raw = String::new();
+        rx.read_to_string(&mut raw).unwrap();
+        let first_ka = raw.find(": ka").expect("a keep-alive");
+        let last_data = raw.rfind("data: 9").unwrap();
+        assert!(first_ka > last_data, "{raw:?}");
+        let n = raw.matches(": ka").count();
+        assert!((2..=5).contains(&n), "{n} keep-alives: {raw:?}");
+        assert!(raw.ends_with("0\r\n\r\n"), "{raw:?}");
+        assert!(!raw.contains("late"));
+        assert!(!cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_keep_alive_to_a_client_that_left_cancels_the_request() {
+        let (tx, rx) = pair();
+        drop(rx);
+        let sink = SseSink::new(tx.into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _guard = sink.keep_alive(
+            ": ka\n\n".into(),
+            Duration::from_millis(10),
+            cancel.clone(),
+        );
+        let t = Instant::now();
+        while !cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the failed write cancels the request"
+        );
+        // and the writer's next write fails at once
+        assert!(sink.write(b"data: x\n\n").is_err());
+    }
+
+    /// Block events of one launch keep the order of its tokens: a call that ends and the text
+    /// after it in the same launch stay two blocks, the call with all of its arguments (#139).
+    #[test]
+    fn a_launch_that_ends_a_call_and_starts_text_keeps_both_in_order() {
+        use super::super::outparse::ToolDelta;
+        let call = |index: usize, header: bool, arguments: &str| Delta {
+            tool_deltas: vec![ToolDelta {
+                index,
+                header,
+                id: format!("call_{index}"),
+                name: if header { "f".into() } else { String::new() },
+                arguments: arguments.into(),
+            }],
+            ..Delta::default()
+        };
+        let tokens = [
+            text("", "A."),
+            call(0, true, "{\"x\":"),
+            call(0, false, "1}"),
+            text("", "B."),
+            call(1, true, "{\"x\":2}"),
+        ];
+        // streamed: the first token, then one speculative launch of the other four
+        let (tx, rx) = pair();
+        let mut w = writer(tx, true, false);
+        w.anth = Some(Builder::new(true));
+        w.on_event(&ev(LaunchKind::First, 1, 0, 0, 0, 0.0));
+        for d in tokens.clone() {
+            w.push_token(d);
+        }
+        w.on_event(&ev(LaunchKind::Step, 5, 1, 4, 4, 30.0));
+        assert_eq!(w.chunks, 2);
+        let mut b = w.anth.take().unwrap();
+        let tail = w.take_held() + &b.close();
+        w.write(&tail);
+        drop(w);
+        let events = payloads(rx);
+        let starts: Vec<String> = events
+            .iter()
+            .filter_map(|e| e.get("content_block"))
+            .map(|c| {
+                c.get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(starts, ["text", "tool_use", "text", "tool_use"]);
+        let args: String = events
+            .iter()
+            .filter(|e| e.get("index").and_then(JsonValue::as_u64) == Some(1))
+            .filter_map(|e| e.get("delta").and_then(|d| d.get("partial_json")))
+            .map(|j| j.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(args, "{\"x\":1}");
+        // not streamed: the same blocks, whole
+        let mut w = StreamOut::new(
+            None,
+            "msg-1",
+            "m",
+            7,
+            false,
+            false,
+            50,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
+        );
+        w.anth = Some(Builder::new(true));
+        for d in tokens {
+            w.push_token(d);
+        }
+        w.on_event(&ev(LaunchKind::Step, 5, 1, 4, 4, 30.0));
+        assert!(w.take_held().is_empty() && w.take_pending().is_empty());
+        let mut b = w.anth.take().unwrap();
+        b.close();
+        let msg = json::parse_json(&b.message("msg-1", "m", "tool_use", "", "{}", "")).unwrap();
+        let blocks: Vec<String> = msg
+            .get("content")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(
+                |c| match c.get("type").and_then(JsonValue::as_str).unwrap() {
+                    "text" => c
+                        .get("text")
+                        .and_then(JsonValue::as_str)
+                        .unwrap()
+                        .to_string(),
+                    _ => c.get("input").unwrap().dump(),
+                },
+            )
+            .collect();
+        assert_eq!(blocks, ["A.", "{\"x\":1}", "B.", "{\"x\":2}"]);
     }
 }

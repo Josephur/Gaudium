@@ -62,6 +62,70 @@ bf64e42c2d2741d7  cg_server_kept_without_overwrite  law cg_server_kept_without_o
 9e64dfef12e11303  cg_server_needs_signer  law cg_server_needs_signer : for + a : Bool for + b : Bool for + c : Bool for + d : Bool for + f : Bool { Bool.and ( cg_writes_server ( cg_plan ( a , b , c , d , f ) ) , Bool.not ( Bool.or ( cg_writes_ca ( cg_plan ( a , b , c , d , f ) ) , Bool.and ( a , b ) ) ) ) == False { } : Bool }
 # promise cg_server_needs_signer: a server certificate is only written when its authority is made in the same run or both of the authority's files exist
 # harm cg_server_needs_signer: a server certificate signed by an authority that is not kept, so no device can be told to trust it
+5d84a5758076b21e  ch_cancel_idempotent  law ch_cancel_idempotent : for + r : Nat for + e : Nat for + c : Bool { ch_step ( ch_step ( ChGroup { r , e , c } , ChCancelAll { } ) , ChCancelAll { } ) == ChGroup { r , e , True { } } : ChGroup }
+# promise ch_cancel_idempotent: cancelling a request twice leaves it as cancelling it once: cancelled, with the generations it started and the ends it counted unchanged.
+32d443d9cd21da4c  ch_cancel_keeps_waiting  law ch_cancel_keeps_waiting : for + g : ChGroup { ch_done ( ch_step ( g , ChCancelAll { } ) ) == ch_done ( g ) : Bool }
+# promise ch_cancel_keeps_waiting: a cancel never ends a request by itself: it still waits for the end of every generation it started.
+a60ea3c479bfc8d3  ch_cancel_marks  law ch_cancel_marks : for + g : ChGroup { ch_cancelled ( ch_step ( g , ChCancelAll { } ) ) == True { } : Bool }
+# promise ch_cancel_marks: a cancel always marks the request cancelled.
+b4dd55fc6abb9973  ch_choice_seed_first  law ch_choice_seed_first : for + s : Nat for + t : Nat { ch_choice_seed ( s , 0n , t ) == s : Nat }
+# promise ch_choice_seed_first: choice 0 runs with the request's own seed, so a request with one choice is the request it always was.
+a30e04aa54e869e6  ch_choice_seed_within  law ch_choice_seed_within : for + s : Nat for + i : Nat for + t : Nat for + hs : { Nat.is_le ( s , t ) == True { } : Bool } for hi : { Nat.is_le ( i , t ) == True { } : Bool } { Nat.is_le ( ch_choice_seed ( s , i , t ) , t ) == True { } : Bool }
+# promise ch_choice_seed_within: every choice's seed is a seed the request could have sent: never past the largest one.
+34a30fbc996c95ee  ch_choice_seeds_distinct  law ch_choice_seeds_distinct : for + s : Nat for + a : Nat for + b : Nat for + t : Nat for + hs : { Nat.is_le ( s , t ) == True { } : Bool } for ha : { Nat.is_le ( a , t ) == True { } : Bool } for hb : { Nat.is_le ( b , t ) == True { } : Bool } for e : { ch_choice_seed ( s , a , t ) == ch_choice_seed ( s , b , t ) : Nat } { a == b : Nat }
+# promise ch_choice_seeds_distinct: two choices of one request never run with the same seed, so each sampled choice is a sample of its own.
+abd012dd776c3667  ch_end_counts_each  law ch_end_counts_each : for + e : Nat for + k : Nat for + c : Bool { Nat.is_ge ( ch_ended ( ch_step ( ChGroup { Nat.add ( e , 1n + k ) , e , c } , ChRunEnded { } ) ) , 1n + e ) == True { } : Bool }
+# promise ch_end_counts_each: every end of a generation before the last one counts, so a request whose generations all ended is answered.
+9f8276915eccc755  ch_end_counts_one  law ch_end_counts_one : for + r : Nat for + e : Nat for + c : Bool { Nat.is_le ( ch_ended ( ch_step ( ChGroup { r , e , c } , ChRunEnded { } ) ) , 1n + e ) == True { } : Bool }
+# promise ch_end_counts_one: the end of one generation counts as one end, never more.
+a72636677ae51630  ch_ended_within_runs  law ch_ended_within_runs : for + r : Nat for + e : Nat for + c : Bool for + ev : ChEvent { Bool.or ( Nat.is_gt ( e , r ) , Nat.is_le ( ch_ended ( ch_step ( ChGroup { r , e , c } , ev ) ) , r ) ) == True { } : Bool }
+# promise ch_ended_within_runs: no step counts more ended generations than the request started.
+2944bda5db506c74  ch_failure_never_ok  law ch_failure_never_ok : for + f : Nat { ch_end_ok ( ch_end ( 1n + f ) ) == False { } : Bool }
+# promise ch_failure_never_ok: a request in which a generation failed is never answered as a success.
+ce285024f196985e  ch_last_end_done  law ch_last_end_done : for + e : Nat for + c : Bool { ch_done ( ch_step ( ChGroup { 1n + e , e , c } , ChRunEnded { } ) ) == True { } : Bool }
+# promise ch_last_end_done: the end of the last generation still running ends the request.
+82060ed2d74c9b9b  ch_n_never_zero  law ch_n_never_zero : for + m : Nat { ch_n_ok ( 0n , m ) == False { } : Bool }
+# promise ch_n_never_zero: a request never gets zero choices.
+7e963a64306a8133  ch_n_one_ok  law ch_n_one_ok : for + m : Nat { ch_n_ok ( 1n , 1n + m ) == True { } : Bool }
+# promise ch_n_one_ok: one choice is always allowed when the bound allows any.
+3fa8edba53073f55  ch_n_within_max  law ch_n_within_max : for + m : Nat for + k : Nat { ch_n_ok ( Nat.add ( m , 1n + k ) , m ) == False { } : Bool }
+# promise ch_n_within_max: a request never gets more choices than the server's bound.
+b949c6a324f4c000  ch_never_done_early  law ch_never_done_early : for + r : Nat for + e : Nat for + c : Bool { Bool.and ( ch_done ( ChGroup { r , e , c } ) , Nat.is_lt ( e , r ) ) == False { } : Bool }
+# promise ch_never_done_early: a request is never over while one of its generations has not delivered its end.
+8fcdfa74eda17de9  ch_new_expects_runs  law ch_new_expects_runs : for + r : Nat { ch_expected ( ch_new ( r ) ) == r : Nat }
+# promise ch_new_expects_runs: the group of a request waits for exactly the generations the request started, never a count of its own.
+# harm ch_new_expects_runs: a group that waits for fewer lets the request answer, and drop the rest of its generations' events, while their lanes still run; one that waits for more never answers.
+76d901fd0c91fa8e  ch_new_not_cancelled  law ch_new_not_cancelled : for + r : Nat { ch_cancelled ( ch_new ( r ) ) == False { } : Bool }
+# promise ch_new_not_cancelled: a request is not cancelled before anything cancels it.
+911a2bb23d920e3a  ch_new_not_done  law ch_new_not_done : for + r : Nat { ch_done ( ch_new ( 1n + r ) ) == False { } : Bool }
+# promise ch_new_not_done: a request that started a generation is not over before that generation delivered its end.
+a48ebc35bc083fa3  ch_no_failure_ok  law ch_no_failure_ok : { ch_end_ok ( ch_end ( 0n ) ) == True { } : Bool }
+# promise ch_no_failure_ok: a request whose generations all ended without an error is answered as a success.
+4eb839c6cf8b68f1  ch_run_of_own  law ch_run_of_own : for + d : Nat for + k : Nat { ch_run_of ( d , 1n + Nat.add ( d , k ) ) == d : Nat }
+# promise ch_run_of_own: a choice that has a generation of its own reads that one, so choices with a generation each never share one.
+eddb4f625f96daa0  ch_run_of_started  law ch_run_of_started : for + n : Nat for + g : Bool for + c : Nat { Nat.is_lt ( ch_run_of ( c , ch_runs ( 1n + n , g ) ) , ch_runs ( 1n + n , g ) ) == True { } : Bool }
+# promise ch_run_of_started: every choice of a request with at least one choice reads one of the generations the request starts, greedy or sampled.
+88def66c7615b441  ch_run_of_within  law ch_run_of_within : for + c : Nat for + rp : Nat { Nat.is_lt ( ch_run_of ( c , 1n + rp ) , 1n + rp ) == True { } : Bool }
+# promise ch_run_of_within: every choice reads a generation the request runs.
+7a89ca6547ae7e16  ch_runs_sampled_each  law ch_runs_sampled_each : for + n : Nat { ch_runs ( n , False { } ) == n : Nat }
+# promise ch_runs_sampled_each: every sampled choice is a generation of its own, never a copy of another choice.
+41a18a942c023eca  ch_runs_some  law ch_runs_some : for + n : Nat for + g : Bool { Nat.is_ge ( ch_runs ( 1n + n , g ) , 1n ) == True { } : Bool }
+# promise ch_runs_some: a request with at least one choice runs at least one generation.
+8c580df3826c640c  ch_runs_within_n  law ch_runs_within_n : for + n : Nat for + g : Bool { Nat.is_le ( ch_runs ( n , g ) , n ) == True { } : Bool }
+# promise ch_runs_within_n: the choices never take more generations than there are choices.
+db9679d164c7f9c2  ch_steps_done_after_all  law ch_steps_done_after_all : for + r : Nat for + evs : List < & 2 , ChEvent > { Bool.or ( Nat.is_lt ( ch_ends_in ( evs ) , r ) , ch_done ( ch_steps ( evs , ch_new ( r ) ) ) ) == True { } : Bool }
+# promise ch_steps_done_after_all: a request that started r generations is over, whatever cancels come between, once r of them delivered their end.
+# harm ch_steps_done_after_all: the request would wait forever for a generation it never started.
+77355d1754d4114e  ch_steps_keep_expected  law ch_steps_keep_expected : for + r : Nat for + evs : List < & 2 , ChEvent > { ch_expected ( ch_steps ( evs , ch_new ( r ) ) ) == r : Nat }
+# promise ch_steps_keep_expected: whatever ends and cancels a request's group goes through, it still waits for the generations the request started.
+36c210632948e58d  ch_steps_never_done_early  law ch_steps_never_done_early : for + r : Nat for + evs : List < & 2 , ChEvent > { Bool.and ( ch_done ( ch_steps ( evs , ch_new ( r ) ) ) , Nat.is_lt ( ch_ends_in ( evs ) , r ) ) == False { } : Bool }
+# promise ch_steps_never_done_early: a request that started r generations is never over, whatever cancels come between, before r of them delivered their end.
+# harm ch_steps_never_done_early: the lane-event loop would stop at the early answer and drop the events of generations still running in their lanes.
+8fe97b6e344f540a  ch_think_many_only_per_choice  law ch_think_many_only_per_choice : for + k : Nat for + c : Bool { Bool.and ( ch_think_ok ( 2n + k , True { } , c ) , Bool.not ( c ) ) == False { } : Bool }
+# promise ch_think_many_only_per_choice: a request with more than one choice never runs with a thinking budget unless the resume after a forced end of thinking runs for each choice.
+# harm ch_think_many_only_per_choice: the choices would share one think gate and one resumed generation, so every choice past the first would be cut at the wrong token or answered with another choice's reply.
+7c79b2cc975835af  ch_think_rest_ok  law ch_think_rest_ok : for + n : Nat for + b : Bool for + c : Bool { Bool.and ( ch_think_ok ( 1n , b , c ) , ch_think_ok ( n , False { } , c ) ) == True { } : Bool }
+# promise ch_think_rest_ok: a request with one choice, or without a thinking budget, is never refused by this rule.
 96f409b922e6e3d4  clamp_top_k_within_input  law clamp_top_k_within_input : for + k : Nat for + v : Nat { Nat.is_le ( clamp_top_k ( k , v ) , k ) == True { } : Bool }
 # promise clamp_top_k_within_input: clamp_top_k never exceeds the input top_k
 f63d6f88affafb04  ctx_for_prompt_admits  law ctx_for_prompt_admits : for + p : Nat for + extra : Nat { prompt_admitted ( 1n + p , Nat.add ( ctx_for_prompt ( 1n + p ) , extra ) ) == True { } : Bool }
@@ -110,6 +174,160 @@ f6771bf6b09c4e0c  force_none_when_not_forced  law force_none_when_not_forced : f
 75fd49693051a595  force_placed_only_when_possible  law force_placed_only_when_possible : for + f : Bool for + r : Bool for + c : Bool { Bool.or ( Bool.not ( force_is_placed ( tool_force_place ( f , r , c ) ) ) , Bool.and ( f , Bool.and ( Bool.not ( r ) , c ) ) ) == True { } : Bool }
 # promise force_placed_only_when_possible: a call's opening is put into the prompt only when the call is forced, the prompt is not inside reasoning, and the format can write it
 # harm force_placed_only_when_possible: an opening placed inside reasoning or in a form the model cannot continue would garble the reply
+1774a712933515a9  fs_commit_fits_stored  law fs_commit_fits_stored : for + g : Nat for + x : Nat for + y : Nat for + n : Nat for + z : Nat { fs_is_stored ( fs_commit ( fs_open ( Nat.add ( g , x ) , n ) , Nat.add ( g , y ) , Nat.add ( n , 1n + z ) , FsEntry { g , True { } } , g ) ) == True { } : Bool }
+# promise fs_commit_fits_stored: an upload that fills its reservation exactly, within the cap and the free bytes, with ids left, is stored.
+# harm fs_commit_fits_stored: the store could refuse every upload
+65e6cb435b77447b  fs_commit_ids_rightly  law fs_commit_ids_rightly : for + l : FsLedger for + c : Nat for + m : Nat for + t : FsEntry for + s : Nat { fs_ids_rightly ( fs_next ( l ) , m , fs_commit ( l , c , m , t , s ) ) == True { } : Bool }
+# promise fs_commit_ids_rightly: a commit never hands out an id at or past the id limit, and refuses for want of ids only once the counter has reached it.
+# harm fs_commit_ids_rightly: ids past the limit would not fit their 12 hex digits and could repeat
+3e1516f653c0cf49  fs_commit_is_upload  law fs_commit_is_upload : for + l : FsLedger for + c : Nat for + m : Nat for + t : FsEntry for + s : Nat { fs_when_stored ( fs_commit ( l , c , m , t , s ) , fs_upload ( l , c , s ) ) == fs_commit ( l , c , m , t , s ) : FsUpload }
+# promise fs_commit_is_upload: a commit that stores an upload stores exactly what fs_upload decides for it, so the cap, quota, id and byte laws of fs_upload hold for every stored commit.
+# harm fs_commit_is_upload: a commit could store a file the ledger never admitted, or count other bytes than the file's
+fe5aa25154da3f0c  fs_commit_refused_keeps  law fs_commit_refused_keeps : for + l : FsLedger for + c : Nat for + m : Nat for + t : FsEntry for + s : Nat { fs_kept_if_refused ( fs_commit ( l , c , m , t , s ) , fs_upload_ledger ( l , fs_commit ( l , c , m , t , s ) ) , l ) == fs_upload_ledger ( l , fs_commit ( l , c , m , t , s ) ) : FsLedger }
+# promise fs_commit_refused_keeps: a refused commit, whatever the refusal, leaves the ledger the store keeps after it equal to the ledger it was decided against.
+# harm fs_commit_refused_keeps: a refusal could zero the used bytes and the id counter: the quota would be lost and ids handed out again
+990979b17904da0b  fs_commit_refused_rightly  law fs_commit_refused_rightly : for + l : FsLedger for + c : Nat for + m : Nat for + t : FsEntry for + s : Nat { fs_refused_rightly ( s , c , Nat.min ( fs_free ( l ) , fs_size ( t ) ) , fs_commit ( l , c , m , t , s ) ) == True { } : Bool }
+# promise fs_commit_refused_rightly: a commit is refused as too large only when the upload is larger than the per-file cap, and as over the quota only when it is larger than its reservation or the free bytes.
+# harm fs_commit_refused_rightly: the store could refuse uploads it has room for, or give the client the wrong reason
+45769b0e720185ab  fs_commit_within_hold  law fs_commit_within_hold : for + l : FsLedger for + c : Nat for + m : Nat for + t : FsEntry for + x : Nat { fs_is_stored ( fs_commit ( l , c , m , t , Nat.add ( fs_size ( t ) , 1n + x ) ) ) == False { } : Bool }
+# promise fs_commit_within_hold: an upload larger than its reservation is never stored: its bytes past the reservation were not read.
+# harm fs_commit_within_hold: a truncated file could be stored as if complete
+32baefd9057d2c35  fs_count_fits_within  law fs_count_fits_within : for + n : Nat for + z : Nat { fs_count_fits ( FsCount { n , Nat.add ( n , z ) } ) == True { } : Bool }
+# promise fs_count_fits_within: a store whose files found on disk are within its bound starts.
+# harm fs_count_fits_within: a store holding as many files as its bound would refuse to start
+f15e740f4e1246a0  fs_count_open_empty  law fs_count_open_empty : for + m : Nat { fs_count_open ( m ) == FsCount { 0n , m } : FsCount }
+# promise fs_count_open_empty: an opened count holds no files and keeps the bound it was given.
+# harm fs_count_open_empty: a new store could start full and refuse every upload, or with another bound than configured
+7c5e2130afc5c4a2  fs_count_refuses_overfull  law fs_count_refuses_overfull : for + m : Nat for + x : Nat { fs_count_fits ( FsCount { Nat.add ( m , 1n + x ) , m } ) == False { } : Bool }
+# promise fs_count_refuses_overfull: a store whose files found on disk are more than its bound never starts.
+# harm fs_count_refuses_overfull: a bound lowered below the files kept would not be enforced
+e252eca0a4f957d4  fs_delete_conserved  law fs_delete_conserved : for + l : FsLedger for + e : FsEntry { fs_quota ( fs_delete ( l , e ) ) == fs_quota ( l ) : Nat }
+# promise fs_delete_conserved: a delete leaves used + free equal to the quota.
+41ccad1ef6daece3  fs_delete_frees  law fs_delete_frees : for + u : Nat for + s : Nat for + f : Nat for + n : Nat { fs_used ( fs_delete ( FsLedger { Nat.add ( u , s ) , f , n } , FsEntry { s , True { } } ) ) == u : Nat }
+# promise fs_delete_frees: deleting a live file the ledger counts frees exactly its bytes.
+# harm fs_delete_frees: deleted files would keep holding the quota until the store refuses every upload
+868fa8632a49a34f  fs_delete_keeps_next  law fs_delete_keeps_next : for + l : FsLedger for + e : FsEntry { fs_next ( fs_delete ( l , e ) ) == fs_next ( l ) : Nat }
+# promise fs_delete_keeps_next: a delete never moves the id counter, so a deleted file's id is not handed out again.
+0dfd5dfac43e6f66  fs_delete_killed  law fs_delete_killed : for + l : FsLedger for + e : FsEntry { fs_delete ( l , fs_kill ( e ) ) == l : FsLedger }
+# promise fs_delete_killed: giving back an entry already given back changes nothing, whatever the ledger is by then, so a reservation or a file is released once.
+# harm fs_delete_killed: a ticket given back at commit and again when the upload is dropped would free bytes twice
+5ec607da2b64792c  fs_delete_once  law fs_delete_once : for + l : FsLedger for + e : FsEntry { fs_delete ( fs_delete ( l , e ) , fs_kill ( e ) ) == fs_delete ( l , e ) : FsLedger }
+# promise fs_delete_once: deleting a file a second time changes nothing: its bytes are freed once.
+# harm fs_delete_once: a repeated delete could free bytes another file still uses and let the store pass its quota
+b41f249fe73b82a4  fs_give_once  law fs_give_once : for + c : FsCount { fs_count_give ( c , False { } ) == c : FsCount }
+# promise fs_give_once: giving back a slot that is no longer held changes nothing, so a slot is freed at most once.
+# harm fs_give_once: an upload refused and then dropped could free its slot twice, and the store would take files past its bound
+d11b77117a41d040  fs_give_undoes_restore  law fs_give_undoes_restore : for + c : FsCount { fs_count_give ( fs_count_restore ( c ) , True { } ) == c : FsCount }
+# promise fs_give_undoes_restore: deleting a file found at start frees the slot it was counted with.
+# harm fs_give_undoes_restore: files deleted after a restart would keep their slots, and the store would fill for good
+8661139d46a9725d  fs_give_undoes_take  law fs_give_undoes_take : for + c : FsCount { fs_count_give ( fs_take_count ( c , fs_count_take ( c ) ) , fs_take_ok ( fs_count_take ( c ) ) ) == c : FsCount }
+# promise fs_give_undoes_take: giving back the slot a take gave leaves the count, and the bound, as they were before the take.
+# harm fs_give_undoes_take: deleted files and refused uploads would keep their slots, and the store would fill for good
+6974045981f4249f  fs_hold_conserved  law fs_hold_conserved : for + l : FsLedger for + c : Nat for + w : Nat { fs_quota ( fs_hold_ledger ( fs_hold ( l , c , w ) ) ) == fs_quota ( l ) : Nat }
+# promise fs_hold_conserved: a reservation leaves used + free equal to the quota: its bytes move from free to used.
+# harm fs_hold_conserved: uploads in progress could stage more bytes on disk than the quota has room for
+76d7734ba5a8a5ec  fs_hold_covers_ask  law fs_hold_covers_ask : for + u : Nat for + w : Nat for + x : Nat for + y : Nat for + n : Nat { Nat.is_le ( w , fs_size ( fs_hold_ticket ( fs_hold ( FsLedger { u , Nat.add ( w , x ) , n } , Nat.add ( w , y ) , w ) ) ) ) == True { } : Bool }
+# promise fs_hold_covers_ask: an upload that asks for no more than the per-file cap and the free bytes is reserved all it asked for.
+# harm fs_hold_covers_ask: uploads that fit the cap and the quota could be refused as over the quota
+781158a8e63ae590  fs_hold_free_is_ticket  law fs_hold_free_is_ticket : for + l : FsLedger for + c : Nat for + w : Nat { Nat.add ( fs_free ( fs_hold_ledger ( fs_hold ( l , c , w ) ) ) , fs_size ( fs_hold_ticket ( fs_hold ( l , c , w ) ) ) ) == fs_free ( l ) : Nat }
+# promise fs_hold_free_is_ticket: a reservation takes exactly its ticket's bytes from the free bytes of the ledger the store installs from it.
+# harm fs_hold_free_is_ticket: concurrent uploads could together stage more than the quota
+f485c85b5096b001  fs_hold_released  law fs_hold_released : for + l : FsLedger for + c : Nat for + w : Nat { fs_delete ( fs_hold_ledger ( fs_hold ( l , c , w ) ) , fs_hold_ticket ( fs_hold ( l , c , w ) ) ) == l : FsLedger }
+# promise fs_hold_released: giving a reservation's ticket back returns the ledger to what it was before the reservation.
+# harm fs_hold_released: a dropped upload could keep its reserved bytes, or free more than it held
+8413c24286b06385  fs_hold_used_is_ticket  law fs_hold_used_is_ticket : for + l : FsLedger for + c : Nat for + w : Nat { fs_used ( fs_hold_ledger ( fs_hold ( l , c , w ) ) ) == Nat.add ( fs_used ( l ) , fs_size ( fs_hold_ticket ( fs_hold ( l , c , w ) ) ) ) : Nat }
+# promise fs_hold_used_is_ticket: a reservation counts exactly its ticket's bytes as used in the ledger the store installs from it.
+# harm fs_hold_used_is_ticket: uploads in progress could stage more bytes than the ledger has taken from the quota
+a0da79d20884b173  fs_hold_within_ask  law fs_hold_within_ask : for + l : FsLedger for + c : Nat for + w : Nat { Nat.is_le ( fs_size ( fs_hold_ticket ( fs_hold ( l , c , w ) ) ) , Nat.min ( w , c ) ) == True { } : Bool }
+# promise fs_hold_within_ask: a reservation never takes more than the upload asked for, nor more than the per-file cap.
+# harm fs_hold_within_ask: one upload could hold the room other uploads need
+ba4e59b3d5e41115  fs_hold_within_free  law fs_hold_within_free : for + l : FsLedger for + c : Nat for + w : Nat { Nat.is_le ( fs_size ( fs_hold_ticket ( fs_hold ( l , c , w ) ) ) , fs_free ( l ) ) == True { } : Bool }
+# promise fs_hold_within_free: a reservation never takes more than the free bytes.
+# harm fs_hold_within_free: concurrent uploads could together stage more than the quota
+9d865586b25858fc  fs_kill_retires  law fs_kill_retires : for + e : FsEntry { fs_live ( fs_kill ( e ) ) == False { } : Bool }
+# promise fs_kill_retires: a deleted entry is no longer live, so the file is not served and not freed again.
+0c4c3849646ec0da  fs_open_all_free  law fs_open_all_free : for + q : Nat for + n : Nat { fs_free ( fs_open ( q , n ) ) == q : Nat }
+# promise fs_open_all_free: an open store has every byte of its quota free and none used.
+88b8cb257087725f  fs_open_keeps_next  law fs_open_keeps_next : for + q : Nat for + n : Nat { Nat.is_le ( n , fs_next ( fs_open ( q , n ) ) ) == True { } : Bool }
+# promise fs_open_keeps_next: an open store keeps the id counter it was given, so ids handed out before a restart stay retired.
+# harm fs_open_keeps_next: after a restart a new upload could get the id of a deleted file a client still refers to
+2d4e8aaf68e79c16  fs_open_none_used  law fs_open_none_used : for + q : Nat for + n : Nat { fs_used ( fs_open ( q , n ) ) == 0n : Nat }
+# promise fs_open_none_used: an open store counts no bytes as used.
+394039943a13e3a6  fs_restore_conserved  law fs_restore_conserved : for + l : FsLedger for + i : Nat for + x : Nat { fs_quota ( fs_restore ( l , i , Nat.sub ( fs_free ( l ) , x ) ) ) == fs_quota ( l ) : Nat }
+# promise fs_restore_conserved: counting a file found on disk that fits the free bytes takes its bytes from them: used + free stays the quota.
+# harm fs_restore_conserved: the files kept across a restart would leave the whole quota free for new uploads
+ea9477786b1d0366  fs_restore_counts  law fs_restore_counts : for + u : Nat for + f : Nat for + n : Nat for + i : Nat for + s : Nat { fs_used ( fs_restore ( FsLedger { u , f , n } , i , s ) ) == Nat.add ( u , s ) : Nat }
+# promise fs_restore_counts: a file found on disk at start counts its bytes as used.
+# harm fs_restore_counts: after a restart the store could take uploads past its quota
+e55b58c6137163ce  fs_restore_counts_file  law fs_restore_counts_file : for + c : FsCount { Bool.and ( Nat.is_lt ( fs_count_live ( c ) , fs_count_live ( fs_count_restore ( c ) ) ) , Nat.is_eq ( fs_count_max ( fs_count_restore ( c ) ) , fs_count_max ( c ) ) ) == True { } : Bool }
+# promise fs_restore_counts_file: every file found at start is counted, and the bound is kept.
+# harm fs_restore_counts_file: files kept across a restart would not count against the bound
+c520399852af620c  fs_restore_keeps_next  law fs_restore_keeps_next : for + u : Nat for + f : Nat for + n : Nat for + i : Nat for + s : Nat { Nat.is_le ( n , fs_next ( fs_restore ( FsLedger { u , f , n } , i , s ) ) ) == True { } : Bool }
+# promise fs_restore_keeps_next: counting a file found on disk never moves the id counter back, so the ids of deleted files stay retired.
+# harm fs_restore_keeps_next: after a restart a new upload could get the id of a deleted file a client still refers to
+71ed9481ffc123b9  fs_restore_no_free_gain  law fs_restore_no_free_gain : for + l : FsLedger for + i : Nat for + s : Nat { Nat.is_le ( fs_free ( fs_restore ( l , i , s ) ) , fs_free ( l ) ) == True { } : Bool }
+# promise fs_restore_no_free_gain: counting a file found on disk never adds free bytes.
+# harm fs_restore_no_free_gain: after a restart the store could take uploads past its quota
+cdfec960816c37b4  fs_restore_passes_id  law fs_restore_passes_id : for + l : FsLedger for + i : Nat for + s : Nat { Nat.is_lt ( i , fs_next ( fs_restore ( l , i , s ) ) ) == True { } : Bool }
+# promise fs_restore_passes_id: after counting a file found on disk, the id counter is past that file's id.
+# harm fs_restore_passes_id: a new upload after a restart could get the id of a file still on disk
+d2a798c0d3804e32  fs_start_keeps_next  law fs_start_keeps_next : for + l : FsLedger for + x : Nat { Nat.is_le ( fs_next ( l ) , fs_next ( fs_start_ledger ( fs_start ( l , Nat.add ( fs_used ( l ) , x ) ) ) ) ) == True { } : Bool }
+# promise fs_start_keeps_next: a started store never moves the id counter back.
+# harm fs_start_keeps_next: after a restart a new upload could get the id of a file deleted before it
+7c7635442e42364d  fs_start_keeps_used  law fs_start_keeps_used : for + l : FsLedger for + x : Nat { fs_used ( fs_start_ledger ( fs_start ( l , Nat.add ( fs_used ( l ) , x ) ) ) ) == fs_used ( l ) : Nat }
+# promise fs_start_keeps_used: a started store counts every byte of the files found on disk as used.
+# harm fs_start_keeps_used: files kept across a restart would not count against the quota
+9155e70d38707ecb  fs_start_quota  law fs_start_quota : for + l : FsLedger for + x : Nat { fs_quota ( fs_start_ledger ( fs_start ( l , Nat.add ( fs_used ( l ) , x ) ) ) ) == Nat.add ( fs_used ( l ) , x ) : Nat }
+# promise fs_start_quota: a store whose files fit its quota starts, with used + free equal to the configured quota.
+# harm fs_start_quota: a store started from an over-full ledger keeps a quota larger than configured
+c4fc37515bfd2073  fs_start_refuses_overfull  law fs_start_refuses_overfull : for + l : FsLedger for + q : Nat { Bool.and ( fs_is_ready ( fs_start ( l , q ) ) , Nat.is_lt ( q , fs_used ( l ) ) ) == False { } : Bool }
+# promise fs_start_refuses_overfull: a store whose files on disk hold more than its quota never starts.
+# harm fs_start_refuses_overfull: a quota lowered below the files kept would not be enforced: deletes would free bytes past it
+19872f3a3df46c83  fs_take_below_bound  law fs_take_below_bound : for + n : Nat for + z : Nat { fs_take_ok ( fs_count_take ( FsCount { n , Nat.add ( n , 1n + z ) } ) ) == True { } : Bool }
+# promise fs_take_below_bound: an upload is given its slot whenever the store holds fewer files than its bound.
+# harm fs_take_below_bound: the store could refuse every upload, or the last one its bound allows
+c86dd65765e3fc41  fs_take_count_counts  law fs_take_count_counts : for + c : FsCount { fs_take_counted ( c , fs_count_take ( c ) , fs_take_count ( c , fs_count_take ( c ) ) ) == True { } : Bool }
+# promise fs_take_count_counts: when a take gives an upload its slot, the count the store keeps after it holds more files than before, no more than the bound, and the same bound.
+# harm fs_take_count_counts: an upload could take a slot the count never records, and uploads of no bytes would then pass the bound without end
+df80ae00d54a2f1c  fs_take_raises_count  law fs_take_raises_count : for + c : FsCount { fs_take_raises ( fs_count_live ( c ) , fs_count_take ( c ) ) == True { } : Bool }
+# promise fs_take_raises_count: a take that gives an upload its slot counts it: the store holds more files after it.
+# harm fs_take_raises_count: uploads in progress and stored files would not count against the bound
+a7f217ce7d9d9da2  fs_take_refused_keeps  law fs_take_refused_keeps : for + c : FsCount { fs_take_kept ( fs_count_take ( c ) , fs_take_count ( c , fs_count_take ( c ) ) , c ) == fs_take_count ( c , fs_count_take ( c ) ) : FsCount }
+# promise fs_take_refused_keeps: a refused take leaves the count the store keeps after it equal to the count it was decided against.
+# harm fs_take_refused_keeps: a refusal could zero the count, and the store would then take files past its bound
+cb76d7fd7f1e3683  fs_take_within_bound  law fs_take_within_bound : for + c : FsCount { fs_take_within ( fs_count_max ( c ) , fs_count_take ( c ) ) == True { } : Bool }
+# promise fs_take_within_bound: a slot is given only while one more file stays within the bound, so a take never leaves the store with more files than its bound, and keeps the bound.
+# harm fs_take_within_bound: uploads of no bytes could grow the index and the directory without end
+fdc2051809c02b62  fs_upload_conserved  law fs_upload_conserved : for + u : Nat for + f : Nat for + n : Nat for + c : Nat for + s : Nat { fs_quota ( fs_upload_ledger ( FsLedger { u , f , n } , fs_upload ( FsLedger { u , f , n } , c , s ) ) ) == Nat.add ( u , f ) : Nat }
+# promise fs_upload_conserved: an upload, stored or refused, leaves used + free equal to the quota it started from.
+# harm fs_upload_conserved: the store could hold more than its quota, or lose free bytes it never handed out
+aac3e557865816d7  fs_upload_fits_stored  law fs_upload_fits_stored : for + l : FsLedger for + c : Nat for + s : Nat { fs_refused_rightly ( s , c , fs_free ( l ) , fs_upload ( l , c , s ) ) == True { } : Bool }
+# promise fs_upload_fits_stored: an upload is refused as too large only when it is larger than the per-file cap, and as over the quota only when it is larger than the free bytes.
+# harm fs_upload_fits_stored: the store could refuse files it has room for, or give the client the wrong reason
+5b61c36a320672e0  fs_upload_fresh_id  law fs_upload_fresh_id : for + l : FsLedger for + c : Nat for + s : Nat { fs_id_fresh ( fs_next ( l ) , fs_upload ( l , c , s ) , fs_next ( fs_upload_ledger ( l , fs_upload ( l , c , s ) ) ) ) == True { } : Bool }
+# promise fs_upload_fresh_id: a stored upload's id is at or above the ledger's counter and below the counter of the ledger the store keeps after it, so no id is handed out twice.
+# harm fs_upload_fresh_id: two files could share an id, and a client could read or delete another client's file
+aead311ff1476888  fs_upload_takes_bytes  law fs_upload_takes_bytes : for + l : FsLedger for + c : Nat for + s : Nat { fs_used ( fs_upload_ledger ( l , fs_upload ( l , c , s ) ) ) == Nat.add ( fs_used ( l ) , fs_taken ( fs_upload ( l , c , s ) , s ) ) : Nat }
+# promise fs_upload_takes_bytes: a stored upload counts exactly its bytes as used in the ledger the store keeps after it, and a refused one counts none.
+# harm fs_upload_takes_bytes: the store could hold files past its quota, or lose room it never handed out
+22ddeb68247abf37  fs_upload_within_cap  law fs_upload_within_cap : for + l : FsLedger for + c : Nat for + x : Nat { fs_is_stored ( fs_upload ( l , c , Nat.add ( c , 1n + x ) ) ) == False { } : Bool }
+# promise fs_upload_within_cap: an upload larger than the per-file cap is never stored.
+# harm fs_upload_within_cap: one client could fill the disk with a single file past the configured limit
+4ebcff3ead52712b  fs_upload_within_free  law fs_upload_within_free : for + u : Nat for + f : Nat for + n : Nat for + c : Nat for + x : Nat { fs_is_stored ( fs_upload ( FsLedger { u , f , n } , c , Nat.add ( f , 1n + x ) ) ) == False { } : Bool }
+# promise fs_upload_within_free: an upload larger than the free bytes of the quota is never stored, whatever the cap.
+# harm fs_upload_within_free: uploads could pass the quota and fill the disk the store was given a share of
+48b6aa10625d1544  fs_visible_id_only  law fs_visible_id_only : for + e : FsEntry for + o : Bool { fs_visible ( e , o , False { } ) == False { } : Bool }
+# promise fs_visible_id_only: a request for one file never gets another one.
+# harm fs_visible_id_only: a caller naming one id could be given another file of the same owner
+988aead23e1f893b  fs_visible_live_only  law fs_visible_live_only : for + e : FsEntry for + o : Bool for + i : Bool { fs_visible ( fs_kill ( e ) , o , i ) == False { } : Bool }
+# promise fs_visible_live_only: a deleted file is never shown.
+# harm fs_visible_live_only: a deleted file could still be listed or read
+096d87e021b43802  fs_visible_own_file  law fs_visible_own_file : for + s : Nat { fs_visible ( FsEntry { s , True { } } , True { } , True { } ) == True { } : Bool }
+# promise fs_visible_own_file: the owner who names a live file sees it.
+# harm fs_visible_own_file: owners could lose access to their own files
+0c8ad5dedd1f75e2  fs_visible_owner_only  law fs_visible_owner_only : for + e : FsEntry for + i : Bool { fs_visible ( e , False { } , i ) == False { } : Bool }
+# promise fs_visible_owner_only: a file is never shown to a caller who is not its owner.
+# harm fs_visible_owner_only: one API key could read or delete another key's files
 c74c47153e6fb0be  g4_audio_zero_left_rejected  law g4_audio_zero_left_rejected : for ar : Nat { g4_audio_ctx_valid ( 0n , ar ) == False { } : Bool }
 6bc6fbd345acaeea  g4_heads_zero_dh_rejected  law g4_heads_zero_dh_rejected : for + nh : Nat for + nkv : Nat for + p : Nat { g4_heads_valid ( nh , nkv , 0n , p ) == False { } : Bool }
 d556bde2ff41c207  g4_heads_zero_kv_rejected  law g4_heads_zero_kv_rejected : for + nh : Nat for + dh : Nat for + p : Nat { g4_heads_valid ( nh , 0n , dh , p ) == False { } : Bool }
@@ -324,7 +542,37 @@ dcfddfa5a53ff82e  g4v_whole_token_patches_within  law g4v_whole_token_patches_wi
 13a2fa8783059771  gdn_zero_k_rejected  law gdn_zero_k_rejected : for + vh : Nat for ck : Nat { gdn_dims_valid ( 0n , vh , ck ) == False { } : Bool }
 019bf212458dba00  gdn_zero_v_heads_rejected  law gdn_zero_v_heads_rejected : for + k : Nat for ck : Nat { gdn_dims_valid ( k , 0n , ck ) == False { } : Bool }
 # promise gdn_zero_v_heads_rejected: zero DeltaNet value head count is always rejected
+8cd7b236d4f383f0  ge_call_limit_is_model_end  law ge_call_limit_is_model_end : { ge_model_ended ( GeCallLimit { } ) == True { } : Bool }
+# promise ge_call_limit_is_model_end: a generation the call limit ended after a whole call is one the model ended
+b80f055fe1639c04  ge_cancel_not_model_end  law ge_cancel_not_model_end : { ge_model_ended ( GeCancelled { } ) == False { } : Bool }
+# promise ge_cancel_not_model_end: a cancelled generation is never one the model ended
+681f8b0485127cc5  ge_eos_is_model_end  law ge_eos_is_model_end : { ge_model_ended ( GeEos { } ) == True { } : Bool }
+# promise ge_eos_is_model_end: a generation that ended with an end-of-sequence token is one the model ended
+d24d9517559d3cc5  ge_length_not_model_end  law ge_length_not_model_end : { ge_model_ended ( GeLength { } ) == False { } : Bool }
+# promise ge_length_not_model_end: a generation cut by the length limit is never one the model ended
+# harm ge_length_not_model_end: the half-written call at the cut would be run as a whole one
+95d1b0c1a056e85b  ge_repaired_cut_not_model_end  law ge_repaired_cut_not_model_end : for + ss : Bool for + st : Bool for + c : Bool { ge_model_ended ( gen_end_closed ( ss , st , True { } , False { } , c ) ) == False { } : Bool }
+# promise ge_repaired_cut_not_model_end: a generation cut by the length limit or a cancel inside a call the parser then closed is never one the model ended
+# harm ge_repaired_cut_not_model_end: the half-written call would be run as a whole one, on a remote tool server with arguments the model never finished
+917ffbab6213fcfe  ge_repaired_ends_as_engine  law ge_repaired_ends_as_engine : for + st : Bool for + eos : Bool for + c : Bool { gen_end_closed ( False { } , st , True { } , eos , c ) == gen_end ( False { } , False { } , eos , c ) : GenEnd }
+# promise ge_repaired_ends_as_engine: a generation whose last call the parser closed ends as the engine ended it (an end-of-sequence token, the length limit or a cancel), whether or not the parser's cleanup stopped it
+# harm ge_repaired_ends_as_engine: a cancelled round whose cleanup reached the call limit would report a length cut (or a stop string) instead of the cancel
+e77c6b6c9fea2607  ge_repaired_eos_model_end  law ge_repaired_eos_model_end : for + st : Bool for + c : Bool { ge_model_ended ( gen_end_closed ( False { } , st , True { } , True { } , c ) ) == True { } : Bool }
+# promise ge_repaired_eos_model_end: a generation the model ended with an end-of-sequence token inside a call the parser then closed is one the model ended, also when the parser's cleanup reached the call limit
+# harm ge_repaired_eos_model_end: the round would end the reply without the unfinished call's error result and without the continuation the model asked for
+0f6a720226cb7f9f  ge_stop_string_closed_wins  law ge_stop_string_closed_wins : for + st : Bool for + r : Bool for + eos : Bool for + c : Bool { gen_end_closed ( True { } , st , r , eos , c ) == GeStopString { } : GenEnd }
+# promise ge_stop_string_closed_wins: a generation one of the request's stop strings ended ends as the stop string, whatever the parser stopped or closed
+69ab07579e592380  ge_stop_string_not_model_end  law ge_stop_string_not_model_end : { ge_model_ended ( GeStopString { } ) == False { } : Bool }
+# promise ge_stop_string_not_model_end: a generation ended by one of the request's stop strings is never one the model ended
+2d28ce12fe40f3bd  ge_unstopped_ends_as_engine  law ge_unstopped_ends_as_engine : for + r : Bool for + eos : Bool for + c : Bool { gen_end_closed ( False { } , False { } , r , eos , c ) == gen_end ( False { } , False { } , eos , c ) : GenEnd }
+# promise ge_unstopped_ends_as_engine: a generation the parser did not stop (no stop string, no call limit) ends as the engine ended it, whatever the parser closed at the end
+# harm ge_unstopped_ends_as_engine: a plain length cut or cancel would count as the call limit, and its calls would run
+64d6ee93c1158261  ge_whole_call_limit_stays  law ge_whole_call_limit_stays : for + eos : Bool for + c : Bool { gen_end_closed ( False { } , True { } , False { } , eos , c ) == GeCallLimit { } : GenEnd }
+# promise ge_whole_call_limit_stays: a generation the call limit stopped after a call the model finished still ends as the call limit
 5e31df0d7e1ee34b  gen_end_call_limit_not_cancel  law gen_end_call_limit_not_cancel : for eos : Bool for cancelled : Bool { gen_end ( False { } , True { } , eos , cancelled ) == GeCallLimit { } : GenEnd }
+d240bde322d0f65d  gen_end_cancel_is_cancelled  law gen_end_cancel_is_cancelled : { gen_end ( False { } , False { } , False { } , True { } ) == GeCancelled { } : GenEnd }
+# promise gen_end_cancel_is_cancelled: a generation the client cancelled, that no stop string, call limit or end-of-sequence token ended, reports cancelled
+# harm gen_end_cancel_is_cancelled: a plain client cancel would be reported as max_tokens or a stop sequence, and the lifecycle would record the wrong end
 701a333557e52866  gen_end_no_flag_is_length  law gen_end_no_flag_is_length : { gen_end ( False { } , False { } , False { } , False { } ) == GeLength { } : GenEnd }
 e067e43cfe4436bc  gen_end_stop_string_wins  law gen_end_stop_string_wins : for limit : Bool for eos : Bool for cancelled : Bool { gen_end ( True { } , limit , eos , cancelled ) == GeStopString { } : GenEnd }
 0e08ef76a069f71c  gg_alignment_nonzero  law gg_alignment_nonzero : for + a : Nat for + c : Nat { Bool.and ( gg_alignment_ok ( a , c ) , Nat.is_eq ( a , 0n ) ) == False { } : Bool }
@@ -397,6 +645,84 @@ fc9ae56db70bf935  gg_vhead_src_one_to_one  law gg_vhead_src_one_to_one : for + i
 # promise gg_vhead_src_one_to_one: over a tensor of exactly its leading entries and its value heads (`gg_vhead_len`), no two entries are read from the same place.
 # harm gg_vhead_src_one_to_one: two rows or columns of the checkpoint would carry the same stored values and one would be lost
 53fe9947235719b6  gqa_zero_kv_rejected  law gqa_zero_kv_rejected : for + nh : Nat for + dh : Nat { gqa_dims_valid ( nh , 0n , dh ) == False { } : Bool }
+c89e81c8a9c6f58a  gram_admitted_keeps_bias  law gram_admitted_keeps_bias : for b : PenBias { gram_token_class ( True { } , b ) == b : PenBias }
+# promise gram_admitted_keeps_bias: a token the grammar admits keeps its logit_bias class (a ban stays a ban, a plain token stays emittable)
+bd9ed4acd541dff4  gram_alive_past_cap_refused  law gram_alive_past_cap_refused : for + c : Nat for e : Nat { gram_alive_ok ( 1n + Nat.add ( c , e ) , c ) == False { } : Bool }
+# promise gram_alive_past_cap_refused: the automaton never follows more alternatives than its capacity
+# harm gram_alive_past_cap_refused: an ambiguous schema would make every step's work grow without bound
+affa30b5d1f8bee0  gram_alive_within_cap_ok  law gram_alive_within_cap_ok : for + n : Nat for + e : Nat { gram_alive_ok ( n , Nat.add ( n , e ) ) == True { } : Bool }
+# promise gram_alive_within_cap_ok: the automaton may follow as many alternatives as its capacity
+9ba645c04767ac3d  gram_answer_absorbing  law gram_answer_absorbing : for c : Bool { gram_phase_step ( GpAnswer { } , c ) == GpAnswer { } : GramPhase }
+# promise gram_answer_absorbing: once the answer has begun, the reply never returns to the free reasoning phase
+# harm gram_answer_absorbing: tokens after a second closing tag would escape the constraint
+a8e24d7dc4cd86dc  gram_answer_accepts_when_complete  law gram_answer_accepts_when_complete : for c : Bool { gram_accepting ( GpAnswer { } , c ) == c : Bool }
+# promise gram_answer_accepts_when_complete: in the answer, the reply may end exactly when the grammar accepts it
+a6b44e3308558588  gram_budget_charge_adds  law gram_budget_charge_adds : for + u : Nat for + a : Nat for + e : Nat { gram_budget_charge ( u , a , Nat.add ( u , Nat.add ( a , e ) ) ) == Nat.add ( u , a ) : Nat }
+# promise gram_budget_charge_adds: a charge the budget accepts adds exactly what was charged to the ledger
+# harm gram_budget_charge_adds: an undercounted ledger would let a client's schema spend past its cap
+af4690129887f52f  gram_budget_over_refused  law gram_budget_over_refused : for + c : Nat for + e : Nat for + a : Nat { gram_budget_ok ( 1n + Nat.add ( c , e ) , a , c ) == False { } : Bool }
+# promise gram_budget_over_refused: a ledger already past its budget accepts no charge, not even an empty one
+c2344af25f07a9df  gram_budget_over_stays_over  law gram_budget_over_stays_over : for + c : Nat for + e : Nat for a : Nat for b : Nat { gram_budget_ok ( gram_budget_charge ( 1n + Nat.add ( c , e ) , a , c ) , b , c ) == False { } : Bool }
+# promise gram_budget_over_stays_over: a ledger already past its cap stays past it after any charge
+bce12ad615727581  gram_budget_past_cap_refused  law gram_budget_past_cap_refused : for + u : Nat for + r : Nat for + e : Nat { gram_budget_ok ( u , 1n + Nat.add ( r , e ) , Nat.add ( u , r ) ) == False { } : Bool }
+# promise gram_budget_past_cap_refused: a charge that does not fit in what is left of a budget is refused
+# harm gram_budget_past_cap_refused: a hostile schema would make the compiler, or one mask, take memory or time without bound
+02cf5d14df8914d9  gram_budget_refused_latches  law gram_budget_refused_latches : for + u : Nat for + r : Nat for + e : Nat for b : Nat { gram_budget_ok ( gram_budget_charge ( u , 1n + Nat.add ( r , e ) , Nat.add ( u , r ) ) , b , Nat.add ( u , r ) ) == False { } : Bool }
+# promise gram_budget_refused_latches: after a charge that does not fit, every later charge to the ledger is refused, an empty one included
+# harm gram_budget_refused_latches: a mask cut short by its work cap would pass as complete, and the reply could leave its format
+b1310618752ed7a4  gram_budget_within_cap_ok  law gram_budget_within_cap_ok : for + u : Nat for + a : Nat for + e : Nat { gram_budget_ok ( u , a , Nat.add ( u , Nat.add ( a , e ) ) ) == True { } : Bool }
+# promise gram_budget_within_cap_ok: a charge that fits in what is left of a budget is accepted
+2f710bb17fffd754  gram_cache_clear_empties  law gram_cache_clear_empties : for h : Nat for a : Nat { gram_cache_held ( GcClear { } , h , a ) == 0n : Nat }
+# promise gram_cache_clear_empties: an emptied cache counts no bytes
+c9f61d003d68d297  gram_cache_keep_counts  law gram_cache_keep_counts : for h : Nat for a : Nat { gram_cache_held ( GcKeep { } , h , a ) == Nat.add ( h , a ) : Nat }
+# promise gram_cache_keep_counts: a kept entry's bytes are counted beside what the cache held
+# harm gram_cache_keep_counts: an undercounted ledger would let the cache grow past its cap
+cd64370c2bafe7b8  gram_cache_keeps_what_fits  law gram_cache_keeps_what_fits : for + h : Nat for + a : Nat for + e : Nat { gram_cache_act ( h , a , Nat.add ( h , Nat.add ( a , e ) ) ) == GcKeep { } : GramCacheAct }
+# promise gram_cache_keeps_what_fits: an entry that fits beside what the cache holds is kept
+9ef1362a3e0949dd  gram_cache_within_cap  law gram_cache_within_cap : for + h : Nat for + r : Nat for + a : Nat { Nat.is_le ( gram_cache_held ( gram_cache_act ( h , a , Nat.add ( h , r ) ) , h , a ) , Nat.add ( h , r ) ) == True { } : Bool }
+# promise gram_cache_within_cap: a mask cache within its cap stays within it after any new entry
+# harm gram_cache_within_cap: a schema whose every step is a new state (a counted array) would fill the host's memory with masks
+7078336ccdbe7151  gram_constrained_host_picked  law gram_constrained_host_picked : for p : Bool { gram_host_pick ( p , True { } ) == True { } : Bool }
+# promise gram_constrained_host_picked: a constrained request always has its tokens picked on the host, where the mask applies
+# harm gram_constrained_host_picked: a constrained request on a card-picked path would emit tokens the grammar refuses
+75427ab189613495  gram_content_follows_steps  law gram_content_follows_steps : for a : Bool for s : Bool { gram_admit ( False { } , a , s ) == s : Bool }
+# promise gram_content_follows_steps: any other token is admitted exactly when its bytes keep the grammar alive
+e7a5d8bc0e008f00  gram_control_free_in_think  law gram_control_free_in_think : { gram_control_free ( GpThink { } ) == True { } : Bool }
+# promise gram_control_free_in_think: while the model reasons, a control token stays free
+fa0ba3c046d0f2d7  gram_control_refused_in_answer  law gram_control_refused_in_answer : { gram_control_free ( GpAnswer { } ) == False { } : Bool }
+# promise gram_control_refused_in_answer: a control token is never admitted in the constrained answer
+# harm gram_control_refused_in_answer: a token that adds no text would pass the mask, and the model could end or switch modes outside the format
+256bcea91088e540  gram_empty_mask_refused  law gram_empty_mask_refused : { gram_can_pick ( 0n ) == False { } : Bool }
+# promise gram_empty_mask_refused: a mask that admits no token never leads to a pick
+# harm gram_empty_mask_refused: the sampler would return its fallback token, which the grammar does not admit
+0123ddc4d976d662  gram_end_admitted_complete  law gram_end_admitted_complete : for s : Bool { gram_admit ( True { } , True { } , s ) == True { } : Bool }
+# promise gram_end_admitted_complete: an end-of-sequence token is admitted once the reply is complete
+# harm gram_end_admitted_complete: a complete reply could never stop and would run to its token limit
+2a9b51d2416db68d  gram_end_refused_incomplete  law gram_end_refused_incomplete : for s : Bool { gram_admit ( True { } , False { } , s ) == False { } : Bool }
+# promise gram_end_refused_incomplete: an end-of-sequence token is never admitted while the reply is incomplete
+# harm gram_end_refused_incomplete: the reply would stop with half a JSON value or half a tool call
+48cd78d2b84e8200  gram_nonempty_mask_picks  law gram_nonempty_mask_picks : for n : Nat { gram_can_pick ( 1n + n ) == True { } : Bool }
+# promise gram_nonempty_mask_picks: a mask that admits at least one token leads to a pick
+02168852c436dd34  gram_penalised_host_picked  law gram_penalised_host_picked : for c : Bool { gram_host_pick ( True { } , c ) == True { } : Bool }
+# promise gram_penalised_host_picked: a penalised request always has its tokens picked on the host
+0b89044f99494a99  gram_plain_not_host_picked  law gram_plain_not_host_picked : { gram_host_pick ( False { } , False { } ) == False { } : Bool }
+# promise gram_plain_not_host_picked: a request with neither penalties nor a grammar keeps every decode path
+ae36f20369c21612  gram_push_at_cap_refused  law gram_push_at_cap_refused : for + c : Nat for + e : Nat { gram_push_ok ( Nat.add ( c , e ) , c ) == False { } : Bool }
+# promise gram_push_at_cap_refused: a frame is never pushed onto a stack that already holds the capacity or more
+# harm gram_push_at_cap_refused: a hostile schema or a runaway recursion would grow the automaton's stack without bound
+6ac717ed84ca003f  gram_push_below_cap_ok  law gram_push_below_cap_ok : for + d : Nat for e : Nat { gram_push_ok ( d , 1n + Nat.add ( d , e ) ) == True { } : Bool }
+# promise gram_push_below_cap_ok: a frame may be pushed onto a stack below its capacity
+ba75b21973d16aa8  gram_refused_never_emitted  law gram_refused_never_emitted : for t : Nat for v : Nat for b : PenBias { pen_emit_ok ( t , v , gram_token_class ( False { } , b ) ) == False { } : Bool }
+# promise gram_refused_never_emitted: a token the grammar refuses is never emitted, whatever its id, vocabulary or bias
+# harm gram_refused_never_emitted: the reply would leave its JSON schema or tool schema
+ac5224799a4788a2  gram_think_closes_into_answer  law gram_think_closes_into_answer : { gram_phase_step ( GpThink { } , True { } ) == GpAnswer { } : GramPhase }
+# promise gram_think_closes_into_answer: the reasoning's closing tag starts the constrained answer
+289e5b315f44fe72  gram_think_never_accepts  law gram_think_never_accepts : for c : Bool { gram_accepting ( GpThink { } , c ) == False { } : Bool }
+# promise gram_think_never_accepts: a reply never ends inside the model's reasoning
+# harm gram_think_never_accepts: a constrained request would end with no answer at all
+c99d07ad1584d94b  gram_think_stays_free  law gram_think_stays_free : { gram_phase_step ( GpThink { } , False { } ) == GpThink { } : GramPhase }
+# promise gram_think_stays_free: inside the reasoning, a token that does not close it leaves the reply free
+# harm gram_think_stays_free: the schema would be applied to the model's reasoning
 22d66bf5996db2a1  greedy_request_always_admitted  law greedy_request_always_admitted : for cap : Bool { sampling_request_admitted ( cap , False { } ) == True { } : Bool }
 517d5b7e787fa37f  hbm_fit_partition_exact  law hbm_fit_partition_exact : for + p : Nat for + u : Nat { hbm_fit_reconstruct_lhs ( hbm_check_fit ( p , u ) , p , u ) == hbm_fit_reconstruct_rhs ( hbm_check_fit ( p , u ) , p , u ) : Nat }
 f81a59d79982e9f9  hbm_ledger_add_conserved  law hbm_ledger_add_conserved : for + w : Nat for + kv : Nat for + ck : Nat for + sc : Nat for + ot : Nat for cat : HbmCat for + b : Nat { hbm_ledger_total ( hbm_ledger_add ( HbmLedger { w , kv , ck , sc , ot } , cat , b ) ) == Nat.add ( hbm_ledger_total ( HbmLedger { w , kv , ck , sc , ot } ) , b ) : Nat }
@@ -558,6 +884,76 @@ cfcc46b0912bc3ed  hm_fresh_within_need  law hm_fresh_within_need : for + n : Nat
 80cbb11270a55b9d  hm_never_admits_beyond_available  law hm_never_admits_beyond_available : for + n : Nat for + a : Nat { Bool.and ( hm_admit ( n , a ) , Nat.is_lt ( a , n ) ) == False { } : Bool }
 a47dbeb2f055e0dd  hm_never_covers_beyond_the_leave  law hm_never_covers_beyond_the_leave : for + l : Nat for + b : Nat { Bool.and ( hm_covers ( l , b ) , Nat.is_lt ( l , b ) ) == False { } : Bool }
 9111006def5018cb  hm_taken_and_left_within_the_leave  law hm_taken_and_left_within_the_leave : for + b : Nat for + r : Nat { Nat.is_le ( Nat.add ( b , hm_left ( Nat.add ( b , r ) , b ) ) , Nat.add ( b , r ) ) == True { } : Bool }
+c7b7cd4b8b8c66e2  hn_at_sign_adds_nothing  law hn_at_sign_adds_nothing : for + xs : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { Con { 64n , xs } } , Nil { } , Con { Con { 96n , xs } , ns } ) == hn_request_ours ( HnName { Con { 64n , xs } } , Nil { } , ns ) : Bool }
+# promise hn_at_sign_adds_nothing: @, the byte just below the capitals, never matches the byte 32 above it (the sampled bytes of hn_low_byte_adds_nothing stop short of it)
+dba295b9ab03590f  hn_bad_host_refused  law hn_bad_host_refused : for fs : List < & 2 , HnHost > for ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnBad { } , fs , ns ) == False { } : Bool }
+# promise hn_bad_host_refused: a request whose Host is neither an address nor a name never names this server
+ca38a6a861378394  hn_case_start_rest_adds_nothing  law hn_case_start_rest_adds_nothing : for + i : Nat for ok : { Nat.is_lt ( i , 26n ) == True { } : Bool } for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > for okr : { hn_request_ours ( HnName { xs } , Nil { } , Con { ys , Nil { } } ) == False { } : Bool } { hn_request_ours ( HnName { Con { Nat.add ( 65n , i ) , xs } } , Nil { } , Con { Con { Nat.add ( 97n , i ) , ys } , ns } ) == hn_request_ours ( HnName { Con { Nat.add ( 65n , i ) , xs } } , Nil { } , ns ) : Bool }
+# promise hn_case_start_rest_adds_nothing: a listed name whose first byte is the small letter of the requested name's capital, but whose rest differs from the requested name's rest, never lets the request through
+0e8dae5ad26ecdae  hn_differing_byte_adds_nothing  law hn_differing_byte_adds_nothing : for + p : List < & 2 , Nat > for + q : List < & 2 , Nat > for + a : Nat for + b : Nat for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > for okp : { hn_request_ours ( HnName { p } , Nil { } , Con { q , Nil { } } ) == True { } : Bool } for ok : { Nat.is_eq ( hn_fold ( a ) , hn_fold ( b ) ) == False { } : Bool } { hn_request_ours ( HnName { hn_name_cat ( p , Con { a , xs } ) } , Nil { } , Con { hn_name_cat ( q , Con { b , ys } ) , ns } ) == hn_request_ours ( HnName { hn_name_cat ( p , Con { a , xs } ) } , Nil { } , ns ) : Bool }
+# promise hn_differing_byte_adds_nothing: a listed name whose start compares the same as the requested name's start, but whose next byte differs once case is set aside, never lets the request through, whatever follows
+e67b7e986035c2b4  hn_fit_never_widens  law hn_fit_never_widens : for + f : Bool { hn_hosts_ours ( f , False { } ) == False { } : Bool }
+# promise hn_fit_never_widens: fitting the bounds never lets through a request that does not name this server
+ae9a8cd4bb0c3d51  hn_fit_own_hosts_pass  law hn_fit_own_hosts_pass : { hn_hosts_ours ( True { } , True { } ) == True { } : Bool }
+# promise hn_fit_own_hosts_pass: a request that fits the bounds and names this server names this server
+92316c29d857e50f  hn_fold_capitals  law hn_fold_capitals : for + i : Nat for ok : { Nat.is_lt ( i , 26n ) == True { } : Bool } { hn_fold ( Nat.add ( 65n , i ) ) == Nat.add ( 97n , i ) : Nat }
+# promise hn_fold_capitals: an ASCII capital letter compares as its small letter
+3fe8e2327b98d96f  hn_fold_keeps_high  law hn_fold_keeps_high : for b : Nat { hn_fold ( Nat.add ( 91n , b ) ) == Nat.add ( 91n , b ) : Nat }
+# promise hn_fold_keeps_high: a byte above the capitals is compared as it is
+5036c97bd01978bd  hn_fold_keeps_low  law hn_fold_keeps_low : for + b : Nat for ok : { Nat.is_lt ( b , 65n ) == True { } : Bool } { hn_fold ( b ) == b : Nat }
+# promise hn_fold_keeps_low: a byte below the capitals is compared as it is
+327bcffc217ae93d  hn_fold_last_capital  law hn_fold_last_capital : { hn_fold ( 90n ) == 122n : Nat }
+# promise hn_fold_last_capital: the last capital, Z, compares as z (the sampled capitals of hn_fold_capitals stop short of it)
+a2a50372062a2b07  hn_foreign_forward_refused  law hn_foreign_forward_refused : for + h : HnHost for + f : HnHost for + fs : List < & 2 , HnHost > for + ns : List < & 2 , List < & 2 , Nat > > for ok : { hn_host_ours ( f , ns ) == False { } : Bool } { hn_request_ours ( h , Con { f , fs } , ns ) == False { } : Bool }
+# promise hn_foreign_forward_refused: a request that names, in a front-end header, a host that is not this server is refused
+6df6a6e0fd335d02  hn_foreign_host_refused  law hn_foreign_host_refused : for + h : HnHost for + fs : List < & 2 , HnHost > for + ns : List < & 2 , List < & 2 , Nat > > for ok : { hn_host_ours ( h , ns ) == False { } : Bool } { hn_request_ours ( h , fs , ns ) == False { } : Bool }
+# promise hn_foreign_host_refused: a request whose Host does not name this server is refused whatever the front-end headers name
+0df32ae887109436  hn_high_byte_adds_nothing  law hn_high_byte_adds_nothing : for + p : List < & 2 , Nat > for + b : Nat for + y : Nat for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > for oky : { Nat.is_eq ( Nat.add ( 123n , b ) , y ) == False { } : Bool } { hn_request_ours ( HnName { hn_name_cat ( p , Con { Nat.add ( 123n , b ) , xs } ) } , Nil { } , Con { hn_name_cat ( p , Con { y , ys } ) , ns } ) == hn_request_ours ( HnName { hn_name_cat ( p , Con { Nat.add ( 123n , b ) , xs } ) } , Nil { } , ns ) : Bool }
+# promise hn_high_byte_adds_nothing: a byte above the small letters in the requested name, every non-ASCII byte among them, is never folded into a match with another byte
+ba66c429d8cbd457  hn_last_capital_passes  law hn_last_capital_passes : for + xs : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { Con { 90n , xs } } , Nil { } , Con { Con { 122n , xs } , ns } ) == True { } : Bool }
+# promise hn_last_capital_passes: a requested name starting with Z passes as the listed name starting with z (the sampled capitals of hn_name_case_ignored stop short of it)
+d08567b1488d1085  hn_left_brace_adds_nothing  law hn_left_brace_adds_nothing : for + xs : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { Con { 123n , xs } } , Nil { } , Con { Con { 91n , xs } , ns } ) == hn_request_ours ( HnName { Con { 123n , xs } } , Nil { } , ns ) : Bool }
+# promise hn_left_brace_adds_nothing: {, the first byte above the small letters, never matches [, the byte 32 below it (the sampled bytes of hn_high_byte_adds_nothing stop short of it)
+cc6b1a7435c91cf2  hn_listed_name_passes  law hn_listed_name_passes : for + n : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { n } , Nil { } , Con { n , ns } ) == True { } : Bool }
+# promise hn_listed_name_passes: a request whose Host is one of the server's names, and that names no other host, names this server
+9b5c8cafdf0453a5  hn_longer_host_name_adds_nothing  law hn_longer_host_name_adds_nothing : for + m : List < & 2 , Nat > for + y : Nat for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { hn_name_cat ( m , Con { y , ys } ) } , Nil { } , Con { m , ns } ) == hn_request_ours ( HnName { hn_name_cat ( m , Con { y , ys } ) } , Nil { } , ns ) : Bool }
+# promise hn_longer_host_name_adds_nothing: a requested name that is a listed name with more bytes after it (one of its names as the start of another domain) never passes by that name
+8038448199673b73  hn_longer_listed_name_adds_nothing  law hn_longer_listed_name_adds_nothing : for + n : List < & 2 , Nat > for + y : Nat for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { n } , Nil { } , Con { hn_name_cat ( n , Con { y , ys } ) , ns } ) == hn_request_ours ( HnName { n } , Nil { } , ns ) : Bool }
+# promise hn_longer_listed_name_adds_nothing: a listed name that is the requested name with more bytes after it never lets the request through
+daaa26ad5ab29434  hn_low_byte_adds_nothing  law hn_low_byte_adds_nothing : for + p : List < & 2 , Nat > for + x : Nat for + y : Nat for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > for okx : { Nat.is_lt ( x , 65n ) == True { } : Bool } for oky : { Nat.is_eq ( x , y ) == False { } : Bool } { hn_request_ours ( HnName { hn_name_cat ( p , Con { x , xs } ) } , Nil { } , Con { hn_name_cat ( p , Con { y , ys } ) , ns } ) == hn_request_ours ( HnName { hn_name_cat ( p , Con { x , xs } ) } , Nil { } , ns ) : Bool }
+# promise hn_low_byte_adds_nothing: a byte below the capitals in the requested name is matched only by the same byte in a listed name
+e99d9ddc7763bac4  hn_more_hosts_never_admit  law hn_more_hosts_never_admit : for + h : HnHost for + f : HnHost for + fs : List < & 2 , HnHost > for + ns : List < & 2 , List < & 2 , Nat > > for ok : { hn_request_ours ( h , fs , ns ) == False { } : Bool } { hn_request_ours ( h , Con { f , fs } , ns ) == False { } : Bool }
+# promise hn_more_hosts_never_admit: naming one more host never lets a refused request through
+f521cb4fa13f14d3  hn_name_case_ignored  law hn_name_case_ignored : for + i : Nat for ok : { Nat.is_lt ( i , 26n ) == True { } : Bool } for + xs : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { Con { Nat.add ( 65n , i ) , xs } } , Nil { } , Con { Con { Nat.add ( 97n , i ) , xs } , ns } ) == True { } : Bool }
+# promise hn_name_case_ignored: a name in capitals passes as the same name in small letters
+db446ae36877c579  hn_no_names_no_name  law hn_no_names_no_name : for n : List < & 2 , Nat > for fs : List < & 2 , HnHost > { hn_request_ours ( HnName { n } , fs , Nil { } ) == False { } : Bool }
+# promise hn_no_names_no_name: with no names of its own, no request that names a host by name names this server
+fa5f04b2beb26b9d  hn_non_ascii_adds_nothing  law hn_non_ascii_adds_nothing : for + xs : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > { hn_request_ours ( HnName { Con { 192n , xs } } , Nil { } , Con { Con { 224n , xs } , ns } ) == hn_request_ours ( HnName { Con { 192n , xs } } , Nil { } , ns ) : Bool }
+# promise hn_non_ascii_adds_nothing: a non-ASCII byte is never folded: byte 192 never matches byte 224, 32 above it (the sampled bytes of hn_high_byte_adds_nothing stop short of them)
+2440690d69a2b050  hn_other_name_adds_nothing  law hn_other_name_adds_nothing : for + n : List < & 2 , Nat > for + m : List < & 2 , Nat > for + ns : List < & 2 , List < & 2 , Nat > > for ok : { hn_same ( n , m ) == False { } : Bool } { hn_request_ours ( HnName { n } , Nil { } , Con { m , ns } ) == hn_request_ours ( HnName { n } , Nil { } , ns ) : Bool }
+# promise hn_other_name_adds_nothing: a name of the server's that is not the requested name never lets the request through
+e50b325f753cc368  hn_same_byte_differs  law hn_same_byte_differs : for + x : Nat for + y : Nat for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for ok : { Nat.is_eq ( hn_fold ( x ) , hn_fold ( y ) ) == False { } : Bool } { hn_same ( Con { x , xs } , Con { y , ys } ) == False { } : Bool }
+# promise hn_same_byte_differs: two names whose bytes differ, once case is set aside, are not the same name
+cc7a38515f4d9d28  hn_same_longer  law hn_same_longer : for x : Nat for xs : List < & 2 , Nat > { hn_same ( Con { x , xs } , Nil { } ) == False { } : Bool }
+# promise hn_same_longer: a name never compares the same as a shorter name
+646d125acefd9d53  hn_same_rest_differs  law hn_same_rest_differs : for + x : Nat for + y : Nat for + xs : List < & 2 , Nat > for + ys : List < & 2 , Nat > for ok : { hn_same ( xs , ys ) == False { } : Bool } { hn_same ( Con { x , xs } , Con { y , ys } ) == False { } : Bool }
+# promise hn_same_rest_differs: two names that differ after their first byte are not the same name
+9e8a60775b52c32c  hn_same_shorter  law hn_same_shorter : for y : Nat for ys : List < & 2 , Nat > { hn_same ( Nil { } , Con { y , ys } ) == False { } : Bool }
+# promise hn_same_shorter: a name never compares the same as a longer name
+1ad0301838a50dc5  hn_site_foreign_host_refused  law hn_site_foreign_host_refused : for s : Bool { hn_site_ok ( False { } , s ) == False { } : Bool }
+# promise hn_site_foreign_host_refused: a request that does not name this server never passes the proxy's site rule
+94cb2228860a6367  hn_site_never_widens  law hn_site_never_widens : for + h : Bool { hn_site_ok ( h , False { } ) == False { } : Bool }
+# promise hn_site_never_widens: naming this server never overturns a refusal of the site rule
+5cce5b171a2e8173  hn_site_own_host_passes  law hn_site_own_host_passes : { hn_site_ok ( True { } , True { } ) == True { } : Bool }
+# promise hn_site_own_host_passes: a request that names this server and passes the site rule passes
+74e6fc8611f7de07  hn_too_many_bytes_refused  law hn_too_many_bytes_refused : for + h : Nat for + mh : Nat for + m : Nat for + d : Nat { hn_hosts_fit ( h , Nat.add ( m , 1n + d ) , mh , m ) == False { } : Bool }
+# promise hn_too_many_bytes_refused: a request whose names hold more bytes than the bound never fits
+87c210367b4883a3  hn_too_many_hosts_refused  law hn_too_many_hosts_refused : for + m : Nat for + d : Nat for b : Nat for mb : Nat { hn_hosts_fit ( Nat.add ( m , 1n + d ) , b , m , mb ) == False { } : Bool }
+# promise hn_too_many_hosts_refused: a request whose front-end headers name more hosts than the bound never fits
+d666c7d39844ee0f  hn_unfit_refused  law hn_unfit_refused : for o : Bool { hn_hosts_ours ( False { } , o ) == False { } : Bool }
+# promise hn_unfit_refused: a request that does not fit the bounds never names this server
+5c5dccb47ce7b1c1  hn_within_bounds_fits  law hn_within_bounds_fits : for + h : Nat for + mh : Nat for + b : Nat for + mb : Nat for okh : { Nat.is_le ( h , mh ) == True { } : Bool } for okb : { Nat.is_le ( b , mb ) == True { } : Bool } { hn_hosts_fit ( h , b , mh , mb ) == True { } : Bool }
+# promise hn_within_bounds_fits: a request inside both bounds fits
 d21532af3aa140c6  hold_conserved  law hold_conserved : for + b : Nat for + t : Nat { Nat.add ( hold_max ( b , t ) , hold_release ( b , hold_max ( b , t ) ) ) == b : Nat }
 06a1321d4cd0be64  hold_empty_tag_holds_nothing  law hold_empty_tag_holds_nothing : for b : Nat { hold_max ( b , 0n ) == 0n : Nat }
 c6f5145e48e1bb00  hold_max_keeps_partial_tag  law hold_max_keeps_partial_tag : for + b : Nat for + t : Nat { Nat.is_le ( Nat.min ( b , t ) , hold_max ( b , 1n + t ) ) == True { } : Bool }
@@ -1098,6 +1494,28 @@ ca6c53e6ce7c6290  ln_fail_leaves_batch  law ln_fail_leaves_batch : for s : LaneS
 # promise ln_fail_leaves_batch: a lane whose request failed takes part in no further step.
 5fef5a8c3062d3ac  ln_finish_leaves_batch  law ln_finish_leaves_batch : for s : LaneState { ln_in_batch ( ln_step ( s , EvLnFinish { } ) ) == False { } : Bool }
 # promise ln_finish_leaves_batch: a lane whose request finished takes part in no further step.
+0cae6a548c7abcde  ln_fork_needs_gain  law ln_fork_needs_gain : for + s : LaneState for + h : Nat for + o : Nat { Bool.and ( ln_fork_takes ( s , h , o ) , Nat.is_le ( o , h ) ) == False { } : Bool }
+# promise ln_fork_needs_gain: a request never copies rows from another lane unless that gives it more of its prompt than it takes over already.
+b9070933479e11cd  ln_fork_never_from_prefill  law ln_fork_never_from_prefill : for + h : Nat for + o : Nat { ln_fork_takes ( LnPrefill { } , h , o ) == False { } : Bool }
+# promise ln_fork_never_from_prefill: a lane whose prefill is running is never copied from.
+b126e483f3139e2b  ln_fork_pick_below_min  law ln_fork_pick_below_min : for + f : Bool for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat for + k : Bool for + m : Nat { Bool.and ( ln_fork_pick ( f , s , h , o , t , hl , k , m ) , Nat.is_lt ( ln_fork_tiles ( o , t ) , m ) ) == False { } : Bool }
+# promise ln_fork_pick_below_min: a fork that would copy fewer whole tiles than the shell's minimum is declined.
+3442681d06bca035  ln_fork_pick_some  law ln_fork_pick_some : for + k : Nat for + tp : Nat for + m : Nat { Bool.or ( Nat.is_lt ( 1n + k , m ) , ln_fork_pick ( False { } , LnDecode { } , 0n , Nat.mul ( 1n + k , 1n + tp ) , 1n + tp , Nat.mul ( 1n + k , 1n + tp ) , True { } , m ) ) == True { } : Bool }
+# promise ln_fork_pick_some: a request that holds nothing of its prompt takes an offer of at least one whole tile, and at least the shell's minimum, from another decoding lane that holds those rows and keeps the state there.
+5625294a41c62048  ln_fork_pick_within_source  law ln_fork_pick_within_source : for + f : Bool for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat for + k : Bool for + m : Nat { Bool.and ( ln_fork_pick ( f , s , h , o , t , hl , k , m ) , Bool.not ( ln_fork_source ( f , s , h , o , t , hl , k ) ) ) == False { } : Bool }
+# promise ln_fork_pick_within_source: a lane is chosen as the source only when it may be the source (ln_fork_source), so every safety law of ln_fork_source holds for the choice.
+19622a5b8c3887c8  ln_fork_source_covers  law ln_fork_source_covers : for + f : Bool for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat for + k : Bool { Bool.and ( ln_fork_source ( f , s , h , o , t , hl , k ) , Nat.is_lt ( hl , pc_boundary ( ln_fork_tiles ( o , t ) , t ) ) ) == False { } : Bool }
+# promise ln_fork_source_covers: a source holds the tokens of every row the fork copies from it.
+235d7c65ccb32318  ln_fork_source_kept  law ln_fork_source_kept : for + f : Bool for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat { ln_fork_source ( f , s , h , o , t , hl , False { } ) == False { } : Bool }
+# promise ln_fork_source_kept: a source keeps the recurrent state at the position the fork resumes at.
+e1d1b8645f39996a  ln_fork_source_never_self  law ln_fork_source_never_self : for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat for + k : Bool { ln_fork_source ( True { } , s , h , o , t , hl , k ) == False { } : Bool }
+# promise ln_fork_source_never_self: a request never takes the start of its prompt from its own lane.
+6e2d6d45cf28985a  ln_fork_source_takes  law ln_fork_source_takes : for + f : Bool for + s : LaneState for + h : Nat for + o : Nat for + t : Nat for + hl : Nat for + k : Bool { Bool.and ( ln_fork_source ( f , s , h , o , t , hl , k ) , Bool.not ( ln_fork_takes ( s , h , o ) ) ) == False { } : Bool }
+# promise ln_fork_source_takes: a lane is chosen as the source only when the lane fork rule (ln_fork_takes) takes it.
+0e2ec3f365378cca  ln_fork_tiles_cover  law ln_fork_tiles_cover : for + k : Nat for + tp : Nat { Nat.is_ge ( ln_fork_tiles ( Nat.mul ( k , 1n + tp ) , 1n + tp ) , k ) == True { } : Bool }
+# promise ln_fork_tiles_cover: a fork of a position after whole tiles copies every one of those tiles.
+5dd6c7536c088fb2  ln_fork_tiles_within  law ln_fork_tiles_within : for + r : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( ln_fork_tiles ( r , 1n + tp ) , 1n + tp ) , r ) == True { } : Bool }
+# promise ln_fork_tiles_within: a fork never copies rows past the position it resumes at.
 c4d0890ac614d952  ln_free_lane_routable  law ln_free_lane_routable : for + s : LaneState { Bool.or ( Bool.not ( ln_is_free ( s ) ) , ln_route_eligible ( s ) ) == True { } : Bool }
 # promise ln_free_lane_routable: every free lane is one routing may send a request to.
 be0740605e54f74d  ln_free_left_only_by_admit  law ln_free_left_only_by_admit : for + ev : LaneEvent { Bool.or ( ln_ev_is_admit ( ev ) , ln_is_free ( ln_step ( LnFree { } , ev ) ) ) == True { } : Bool }
@@ -1288,6 +1706,69 @@ ee4d7d07db0e432e  ln_wide_unknown_chunk_narrow  law ln_wide_unknown_chunk_narrow
 # promise ln_wide_unknown_chunk_narrow: a lane never goes wide into K/V chunks whose cost the model has not measured.
 f8533147dc62d652  ln_younger_waiter_never_blocks  law ln_younger_waiter_never_blocks : for + d : Bool for + r : Nat for + e : Nat { ln_admission_blocked ( d , Nat.add ( r , e ) , r ) == False { } : Bool }
 # promise ln_younger_waiter_never_blocks: a waiter that arrived after a session's next request never blocks its admission.
+98e7966f5fd1649a  lp_copy_fits_narrower  law lp_copy_fits_narrower : for t : Nat for d : Nat { lp_copy_fits ( t , Nat.add ( t , d ) ) == True { } : Bool }
+# promise lp_copy_fits_narrower: a slot takes every copy no wider than the rows it was sized for
+# harm lp_copy_fits_narrower: logprob requests on narrower verify widths are refused
+2cf79df877248ca4  lp_copy_in_ring  law lp_copy_in_ring : for p : Nat for t : Nat for cap : Nat for rb : Nat { Bool.or ( Bool.not ( lp_slot_ok ( p , t , cap ) ) , Nat.is_le ( Nat.add ( lp_slot_start ( p , cap , rb ) , lp_copy_bytes ( t , rb ) ) , lp_ring_bytes ( cap , rb ) ) ) == True { } : Bool }
+# promise lp_copy_in_ring: a copy the readout accepts for a slot never writes past the end of the host ring
+# harm lp_copy_in_ring: the device writes logits rows over host memory that is not the ring
+c25dae80e3af1eb3  lp_copy_in_slot  law lp_copy_in_slot : for t : Nat for cap : Nat for rb : Nat { Bool.or ( Bool.not ( lp_copy_fits ( t , cap ) ) , Nat.is_le ( lp_copy_bytes ( t , rb ) , lp_slot_bytes ( cap , rb ) ) ) == True { } : Bool }
+# promise lp_copy_in_slot: a copy the readout accepts never writes past the host slot it goes into
+# harm lp_copy_in_slot: the device writes logits rows over host memory that is not the slot
+de612aa8edaa376c  lp_path_needs_readout  law lp_path_needs_readout : for w : Bool { lp_path_keeps ( True { } , False { } ) == False { } : Bool }
+# promise lp_path_needs_readout: a request that asks for log-probabilities never runs a path that cannot read them out
+# harm lp_path_needs_readout: tokens are emitted with no log-probabilities although the client asked for them
+8b0cd7f90a30a037  lp_path_readout_keeps  law lp_path_readout_keeps : for w : Bool { lp_path_keeps ( True { } , True { } ) == True { } : Bool }
+# promise lp_path_readout_keeps: a request that asks for log-probabilities keeps a path that reads them out
+# harm lp_path_readout_keeps: every logprob request falls back to the slow path
+05208bf44588dbac  lp_path_unasked_keeps  law lp_path_unasked_keeps : for r : Bool { lp_path_keeps ( False { } , r ) == True { } : Bool }
+# promise lp_path_unasked_keeps: a request that does not ask for log-probabilities keeps its decode path, so it pays nothing for the readout
+# harm lp_path_unasked_keeps: requests without logprobs are moved off the speculative path and slow down
+245c976e3cc77a97  lp_ring_bytes_tight  law lp_ring_bytes_tight : for cap : Nat for rb : Nat { Nat.is_le ( Nat.sub ( Nat.sub ( Nat.sub ( lp_ring_bytes ( cap , rb ) , Nat.mul ( cap , rb ) ) , Nat.mul ( cap , rb ) ) , rb ) , rb ) == True { } : Bool }
+# promise lp_ring_bytes_tight: the host ring pins at most two slots of the rows it was sized for, plus one row of padding per slot
+# harm lp_ring_bytes_tight: every model load pins host memory that no copy ever writes, and a hostile size pins far more
+57f3ebc8aa48191d  lp_ring_rows_cover  law lp_ring_rows_cover : for b : Nat { Bool.and ( lp_copy_fits ( 1n , lp_ring_rows ( b ) ) , lp_copy_fits ( b , lp_ring_rows ( b ) ) ) == True { } : Bool }
+# promise lp_ring_rows_cover: every slot of the ring takes a one-row step and the widest verify launch it was sized for
+# harm lp_ring_rows_cover: a logprob request on a loaded engine is refused, or its copy overruns the slot
+c275fb163ff25306  lp_ring_rows_tight  law lp_ring_rows_tight : for b : Nat { Nat.is_le ( Nat.sub ( lp_ring_rows ( b ) , 1n ) , b ) == True { } : Bool }
+# promise lp_ring_rows_tight: each slot of the ring holds at most one row more than the widest launch it was sized for
+# harm lp_ring_rows_tight: every model load pins host memory that no launch ever writes
+f7eb2df0add925b5  lp_row_in_copy  law lp_row_in_copy : for i : Nat for d : Nat for rb : Nat { Nat.is_le ( Nat.add ( lp_row_start ( i , rb ) , rb ) , lp_copy_bytes ( Nat.add ( 1n + i , d ) , rb ) ) == True { } : Bool }
+# promise lp_row_in_copy: every row of a t-row readout copy, i < t, ends inside the copy
+# harm lp_row_in_copy: a token's log-probabilities are read from the next row or past the copied bytes
+b0750fcc85066c8a  lp_rows_disjoint  law lp_rows_disjoint : for i : Nat for rb : Nat { Nat.is_le ( Nat.add ( lp_row_start ( i , rb ) , rb ) , lp_row_start ( 1n + i , rb ) ) == True { } : Bool }
+# promise lp_rows_disjoint: row i+1 of a readout copy starts where row i ends or later, so no two rows share a byte
+# harm lp_rows_disjoint: every token reads its log-probabilities from the same row
+4eaf0092600f460a  lp_slot_ok_parities  law lp_slot_ok_parities : for t : Nat for d : Nat { Bool.and ( lp_slot_ok ( 0n , t , Nat.add ( t , d ) ) , lp_slot_ok ( 1n , t , Nat.add ( t , d ) ) ) == True { } : Bool }
+# promise lp_slot_ok_parities: both launch parities take every copy no wider than the slots
+# harm lp_slot_ok_parities: logprob requests are refused on one parity, so every other step fails
+dca8f8022395f9ae  lp_slots_disjoint  law lp_slots_disjoint : for t : Nat for cap : Nat for rb : Nat { Bool.or ( Bool.not ( lp_slot_ok ( 0n , t , cap ) ) , Nat.is_le ( Nat.add ( lp_slot_start ( 0n , cap , rb ) , lp_copy_bytes ( t , rb ) ) , lp_slot_start ( 1n , cap , rb ) ) ) == True { } : Bool }
+# promise lp_slots_disjoint: a copy the readout accepts for slot 0 ends before slot 1 starts, so the two launches in flight never share a host byte
+# harm lp_slots_disjoint: the launch queued behind overwrites the rows the host is still reading
+f57615995194301b  lp_src_fits_narrower  law lp_src_fits_narrower : for t : Nat for rb : Nat for d : Nat { lp_src_fits ( t , rb , Nat.add ( lp_copy_bytes ( t , rb ) , d ) ) == True { } : Bool }
+# promise lp_src_fits_narrower: a buffer takes every copy no larger than it
+# harm lp_src_fits_narrower: logprob requests are refused although the launch's rows are all in the buffer
+cf4c7c25da6bbee4  lp_src_in_buffer  law lp_src_in_buffer : for t : Nat for rb : Nat for s : Nat { Bool.or ( Bool.not ( lp_src_fits ( t , rb , s ) ) , Nat.is_le ( lp_copy_bytes ( t , rb ) , s ) ) == True { } : Bool }
+# promise lp_src_in_buffer: a copy the readout accepts never reads past the end of the device logits buffer it copies from
+# harm lp_src_in_buffer: rows of another tensor, or past the buffer, are read back as a token's logits
+dbd2d67a3183ab93  lp_step_rows_cover  law lp_step_rows_cover : for u : Nat for t : Nat { Bool.or ( Bool.not ( Nat.is_le ( u , t ) ) , Nat.is_eq ( lp_step_rows ( u , t ) , u ) ) == True { } : Bool }
+# promise lp_step_rows_cover: every emitted token of a step gets its own row read when the step computed it
+# harm lp_step_rows_cover: a token is reported without its log-probability
+6be6ae8bb4d4909e  lp_step_rows_le_rows  law lp_step_rows_le_rows : for u : Nat for t : Nat { Nat.is_le ( lp_step_rows ( u , t ) , t ) == True { } : Bool }
+# promise lp_step_rows_le_rows: a step never has more of its rows read than it computed
+# harm lp_step_rows_le_rows: tokens get log-probabilities from rows the step never wrote
+cdbd91d97c1ad4c2  lp_top_count_covers  law lp_top_count_covers : for r : Nat for s : Nat { Bool.or ( Bool.not ( lp_top_ok ( r ) ) , Nat.is_le ( Nat.min ( r , s ) , lp_top_count ( r , s ) ) ) == True { } : Bool }
+# promise lp_top_count_covers: an accepted request gets every alternative it asked for, or every token of the draw when the draw holds fewer
+# harm lp_top_count_covers: a client asking for alternatives silently gets fewer than the distribution holds
+810c15acbae81dbb  lp_top_count_le_cap  law lp_top_count_le_cap : for r : Nat for s : Nat { Nat.is_le ( lp_top_count ( r , s ) , lp_top_cap ( ) ) == True { } : Bool }
+# promise lp_top_count_le_cap: a token never reports more alternatives than the readout's cap, whatever was asked
+# harm lp_top_count_le_cap: the readout's fixed-size top list is indexed past its end
+e5e59f0c1fc8a4c7  lp_top_count_le_req  law lp_top_count_le_req : for r : Nat for s : Nat { Nat.is_le ( lp_top_count ( r , s ) , r ) == True { } : Bool }
+# promise lp_top_count_le_req: a token never reports more alternatives than the request asked for
+# harm lp_top_count_le_req: a client reads entries it never asked for
+f0a3f600b5f7e441  lp_top_count_le_support  law lp_top_count_le_support : for r : Nat for s : Nat { Nat.is_le ( lp_top_count ( r , s ) , s ) == True { } : Bool }
+# promise lp_top_count_le_support: a token never reports more alternatives than the distribution it was drawn from holds
+# harm lp_top_count_le_support: tokens outside the sampled support are reported as alternatives of the draw
 1d7a0b64d1763db8  ls_hello_byte_recognised  law ls_hello_byte_recognised : { ls_is_hello ( 22n ) == True { } : Bool }
 e0bc2b3a6b6233d4  ls_hello_never_plain  law ls_hello_never_plain : for + t : Bool { ls_proto_is_plain ( ls_proto ( True { } , t ) ) == False { } : Bool }
 bf93288fe2d92a34  ls_hsts_on_tls  law ls_hsts_on_tls : { ls_sends_hsts ( LsTls { } ) == True { } : Bool }
@@ -1382,6 +1863,133 @@ d9c2a2fe466391df  media_oversized_refused  law media_oversized_refused : for + m
 25c6c5b940cf3cbe  media_remote_follows_setting  law media_remote_follows_setting : for a : Bool { media_source_allowed ( MsRemote { } , a ) == a : Bool }
 ef45a806ccc81bf8  media_zero_height_refused  law media_zero_height_refused : for + w : Nat for m : Nat { media_canvas_ok ( w , 0n , m ) == False { } : Bool }
 61de762b8557772c  media_zero_width_refused  law media_zero_width_refused : for h : Nat for m : Nat { media_canvas_ok ( 0n , h , m ) == False { } : Bool }
+89ced5fe12c9d1e4  meter_charge_counts_all  law meter_charge_counts_all : for + l : Nat for + n : Nat { Nat.is_lt ( meter_charge ( l , n ) , Nat.add ( l , n ) ) == False { } : Bool }
+# promise meter_charge_counts_all: a charge never leaves a frame's count below what it held plus the bytes charged.
+# harm meter_charge_counts_all: an undercounted allocation lets a document hold heap past its cap without being refused.
+677bc89c45248c9f  meter_charge_credit_conserved  law meter_charge_credit_conserved : for + l : Nat for + n : Nat { meter_credit ( meter_charge ( l , n ) , n ) == l : Nat }
+# promise meter_charge_credit_conserved: a charge followed by the credit of the same bytes leaves a frame's count as it was.
+# harm meter_charge_credit_conserved: a count that drifts on every allocate-and-release pair would refuse a document for heap it gave back, or admit one past its cap.
+0cdc26e117636982  meter_credit_at_most_charge  law meter_credit_at_most_charge : for + l : Nat for + n : Nat { Nat.is_lt ( Nat.add ( n , meter_credit ( l , n ) ) , l ) == False { } : Bool }
+# promise meter_credit_at_most_charge: a credit takes no more than the released block's charge off a frame's count.
+# harm meter_credit_at_most_charge: a release that credits more than the block was charged would cancel heap the frame still holds and admit work past its cap.
+fc2c631f3e3a681d  meter_credit_never_raises  law meter_credit_never_raises : for + l : Nat for + n : Nat { Nat.is_lt ( l , meter_credit ( l , n ) ) == False { } : Bool }
+# promise meter_credit_never_raises: a credit never raises a frame's count.
+a5630a711684ff87  meter_fold_keeps_sum  law meter_fold_keeps_sum : for + o : Nat for + i : Nat { meter_fold ( o , i ) == Nat.add ( o , i ) : Nat }
+# promise meter_fold_keeps_sum: when a frame ends, the enclosing frame's count gains the whole count of the frame that ended.
+# harm meter_fold_keeps_sum: the blocks a document read kept would leave the request's count, and the request could hold heap past its cap.
+1d5a36f541391e11  meter_grow_grows  law meter_grow_grows : for + l : Nat for + c : Nat { Nat.is_lt ( c , meter_grow ( l , c ) ) == True { } : Bool }
+# promise meter_grow_grows: a table that grows ends with more slots than it had.
+30533ce40bab0e2f  meter_grow_has_room  law meter_grow_has_room : for + l : Nat for + c : Nat { meter_room ( l , meter_grow ( l , c ) ) == True { } : Bool }
+# promise meter_grow_has_room: a table grown for an insert has room for it.
+# harm meter_grow_has_room: a table grown too little would take the insert with no empty slot left.
+a30583ecc5c2e3d7  meter_grow_within  law meter_grow_within : for + l : Nat for + c : Nat { Nat.is_le ( meter_grow ( l , c ) , Nat.add ( Nat.add ( Nat.add ( Nat.add ( c , c ) , Nat.add ( c , c ) ) , Nat.add ( Nat.add ( meter_need ( l ) , meter_need ( l ) ) , Nat.add ( meter_need ( l ) , meter_need ( l ) ) ) ) , 4096n ) ) == True { } : Bool }
+# promise meter_grow_within: a table never grows past four times its old capacity and four times what it needs, plus 4096 slots.
+# harm meter_grow_within: an unbounded growth would charge a document heap for slots it never uses and refuse it for them.
+4ab2a191fa080940  meter_hold_below_top  law meter_hold_below_top : for + l : Nat for + d : Nat for x : Nat { meter_hold ( Nat.add ( l , 1n + d ) , l , x ) == x : Nat }
+# promise meter_hold_below_top: below the largest count the shell holds, an update lands as the charge, credit, rebill or fold computed it.
+# harm meter_hold_below_top: a held count below the top would ignore releases and refuse documents for heap they gave back.
+ca3972000ebba8a0  meter_hold_keeps_top  law meter_hold_keeps_top : for + t : Nat for + d : Nat for x : Nat { Nat.is_lt ( meter_hold ( t , Nat.add ( t , d ) , x ) , t ) == False { } : Bool }
+# promise meter_hold_keeps_top: a count at the largest the shell holds (one that may have overflowed) never falls below it, whatever update follows.
+# harm meter_hold_keeps_top: a count kept at the largest after an overflow would fall under the cap on later releases while the frame holds more than it shows.
+65b6e4f6f547ff06  meter_hold_top_never_grows  law meter_hold_top_never_grows : for + t : Nat for + d : Nat for x : Nat { Nat.is_le ( meter_hold ( t , Nat.add ( t , d ) , x ) , Nat.add ( t , d ) ) == True { } : Bool }
+# promise meter_hold_top_never_grows: a count held at the largest the shell holds never grows past it, whatever update follows.
+# harm meter_hold_top_never_grows: a held count that kept growing would overflow inside the allocator's hook and abort the server.
+969b8b6a905a3f7c  meter_need_within  law meter_need_within : for + l : Nat { Nat.is_le ( meter_need ( l ) , Nat.add ( Nat.add ( Nat.add ( l , 1n ) , Nat.add ( l , 1n ) ) , Nat.add ( Nat.add ( l , 1n ) , Nat.add ( l , 1n ) ) ) ) == True { } : Bool }
+# promise meter_need_within: the slots a table needs for one more block are at most four times the blocks it holds plus one (4 * (l + 1), written as adds as in meter_grow_within)
+# harm meter_need_within: a need that grew with the square of the blocks would charge a document for slots it never uses and refuse it long before its heap cap
+59f19be1f7720872  meter_next_in_range  law meter_next_in_range : for + i : Nat for + c : Nat { Nat.is_lt ( meter_next ( i , 1n + c ) , 1n + c ) == True { } : Bool }
+# promise meter_next_in_range: the slot a probe visits next lies inside the table, from any slot of any nonzero capacity, so every probe run stays inside it.
+# harm meter_next_in_range: a probe stepping past the last slot would read and write allocator memory outside the table.
+b538541132473858  meter_next_moves  law meter_next_moves : for + i : Nat for + c : Nat { Nat.is_eq ( meter_next ( i , Nat.add ( Nat.add ( i , 1n ) , 1n + c ) ) , i ) == False { } : Bool }
+# promise meter_next_moves: from any slot before the last, a probe moves on to another slot.
+eee816c52d664ba4  meter_next_one_step  law meter_next_one_step : for + i : Nat for + c : Nat { Nat.is_le ( meter_gap ( i , meter_next ( i , 1n + c ) , 1n + c ) , 1n ) == True { } : Bool }
+# promise meter_next_one_step: a probe steps one slot at a time: the gap from any slot to the slot it visits next is at most one
+# harm meter_next_one_step: a probe that skipped a slot could pass the empty slot a removal relies on, and the backward shift would leave an entry off its probe run
+1e1601cd522a8172  meter_owns_before_next  law meter_owns_before_next : for + s : Nat for + d : Nat for + e : Nat { meter_owns ( s , Nat.add ( s , d ) , True { } , Nat.add ( Nat.add ( s , d ) , 1n + e ) ) == True { } : Bool }
+# promise meter_owns_before_next: a frame with another frame on top of it owns the blocks recorded between its own start and that frame's start.
+e049c14e75e46d17  meter_owns_earlier_refused  law meter_owns_earlier_refused : for + s : Nat for + d : Nat for later : Bool for + next : Nat { meter_owns ( Nat.add ( s , 1n + d ) , s , later , next ) == False { } : Bool }
+# promise meter_owns_earlier_refused: a frame never owns a block recorded before it started, so releasing memory allocated before the meter (or by an enclosing frame) never lowers its count.
+# harm meter_owns_earlier_refused: a request could free its own body's buffers to cancel the heap its documents hold and keep more than its cap.
+a295fd1082346b8e  meter_owns_later_refused  law meter_owns_later_refused : for + start : Nat for + next : Nat for + d : Nat { meter_owns ( start , Nat.add ( next , d ) , True { } , next ) == False { } : Bool }
+# promise meter_owns_later_refused: while a frame started inside another is on, the outer frame never owns a block recorded by the inner one.
+# harm meter_owns_later_refused: a release inside a document read could credit the request's count for the read's own block and let the two counts drift apart.
+900788ee659f28a1  meter_owns_own_block  law meter_owns_own_block : for + s : Nat for + d : Nat for + next : Nat { meter_owns ( s , Nat.add ( s , d ) , False { } , next ) == True { } : Bool }
+# promise meter_owns_own_block: the top frame owns every block recorded since it started.
+3361884774066233  meter_rebill_conserved  law meter_rebill_conserved : for + w : Nat for + l : Nat for + n : Nat { meter_rebill ( Nat.add ( w , l ) , w , n ) == Nat.add ( l , n ) : Nat }
+# promise meter_rebill_conserved: a frame holding a block charged w plus l other bytes holds l plus the block's new charge once the block is rebilled.
+# harm meter_rebill_conserved: a reallocation that does not charge its growth, or credits more than it shrank, lets a document hold heap its count does not show.
+a041942959670dbc  meter_regrow_charges  law meter_regrow_charges : for + c : Nat for + o : Nat for + n : Nat { Bool.and ( Nat.is_le ( c , o ) , Nat.is_lt ( Nat.add ( meter_regrow ( c , o , n ) , Nat.sub ( o , n ) ) , Nat.add ( c , Nat.sub ( n , o ) ) ) ) == False { } : Bool }
+# promise meter_regrow_charges: a reallocation charges every byte it adds and credits no more than the bytes it removes (new charge plus bytes removed is at least old charge plus bytes added).
+# harm meter_regrow_charges: growing a block under the meter without charging the growth, or shrinking it to credit more than it gave back, would let a document hold heap its count does not show.
+063c48175a2d6f02  meter_regrow_inside  law meter_regrow_inside : for + c : Nat for + o : Nat for + n : Nat { Bool.and ( Nat.is_le ( c , o ) , Nat.is_lt ( n , meter_regrow ( c , o , n ) ) ) == False { } : Bool }
+# promise meter_regrow_inside: a reallocated block is never charged for more bytes than its new size, when it was charged no more than its old size.
+# harm meter_regrow_inside: a charge above the block's size would later be credited against blocks the frame still holds.
+8bebe05ee4c99e35  meter_regrow_no_overcharge  law meter_regrow_no_overcharge : for + c : Nat for + o : Nat for + n : Nat { Nat.is_lt ( Nat.add ( c , Nat.sub ( n , o ) ) , meter_regrow ( c , o , n ) ) == False { } : Bool }
+# promise meter_regrow_no_overcharge: a reallocation never charges more than the block was charged plus the bytes it adds.
+# harm meter_regrow_no_overcharge: a block allocated before the meter would be charged its whole size when it grows, and a request refused for memory it never allocated.
+145bb6ae432a28f8  meter_room_granted  law meter_room_granted : for + l : Nat for + e : Nat { meter_room ( l , Nat.add ( meter_need ( l ) , e ) ) == True { } : Bool }
+# promise meter_room_granted: a table of at least the slots it needs has room for one more block.
+bd5031bcb1fe21ca  meter_room_leaves_a_slot  law meter_room_leaves_a_slot : for + l : Nat for + c : Nat { Bool.and ( meter_room ( l , c ) , Nat.is_le ( c , Nat.add ( l , 1n ) ) ) == False { } : Bool }
+# promise meter_room_leaves_a_slot: a table with room for one more block keeps at least one slot empty after recording it, so every probe for a missing block ends at an empty slot.
+# harm meter_room_leaves_a_slot: a full table would leave a probe for a block it does not hold with no empty slot to stop at.
+6d7de2a1588657a4  meter_shifts_across_end  law meter_shifts_across_end : for + i : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( Nat.add ( i , 1n + d ) , 1n + e ) , i , Nat.add ( i , 1n + d ) , Nat.add ( Nat.add ( Nat.add ( i , 1n + d ) , 1n + e ) , 1n + f ) ) == True { } : Bool }
+# promise meter_shifts_across_end: a removal moves back an entry whose probe run wraps past the table's end and passes the slot it emptied before the end.
+# harm meter_shifts_across_end: an entry left behind the emptied slot is never found again, and its block's release credits nothing.
+eb82737d28aff885  meter_shifts_along_run  law meter_shifts_along_run : for + h : Nat for + d : Nat for + e : Nat for + cap : Nat { meter_shifts ( h , Nat.add ( h , d ) , Nat.add ( Nat.add ( h , d ) , 1n + e ) , cap ) == True { } : Bool }
+# promise meter_shifts_along_run: a removal moves back an entry whose probe run, not wrapping, passes the slot it emptied.
+fe1be70ad3a13bd5  meter_shifts_keeps_run_end  law meter_shifts_keeps_run_end : for + h : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( h , Nat.add ( Nat.add ( h , d ) , 1n + e ) , Nat.add ( h , d ) , Nat.add ( Nat.add ( Nat.add ( h , d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
+# promise meter_shifts_keeps_run_end: a removal never moves an entry into a slot past the one it was found at, when the entry's probe run does not wrap.
+# harm meter_shifts_keeps_run_end: an entry moved off its probe run is never found again, and its block's release credits nothing.
+647ad45b6a0b1ccc  meter_shifts_keeps_run_start  law meter_shifts_keeps_run_start : for + i : Nat for + d : Nat for + e : Nat for + cap : Nat { meter_shifts ( Nat.add ( i , 1n + d ) , i , Nat.add ( Nat.add ( i , 1n + d ) , e ) , cap ) == False { } : Bool }
+# promise meter_shifts_keeps_run_start: a removal never moves an entry into a slot before the one its probe starts at, when the entry's probe run does not wrap.
+# harm meter_shifts_keeps_run_start: an entry moved off its probe run is never found again, and its block's release credits nothing.
+337bd44425c9c173  meter_shifts_keeps_wrapped_run  law meter_shifts_keeps_wrapped_run : for + j : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , Nat.add ( j , 1n + d ) , j , Nat.add ( Nat.add ( Nat.add ( j , 1n + d ) , 1n + e ) , 1n + f ) ) == False { } : Bool }
+# promise meter_shifts_keeps_wrapped_run: a removal never moves an entry whose probe run wraps past the table's end into a slot before the one its probe starts at.
+# harm meter_shifts_keeps_wrapped_run: an entry moved off its probe run is never found again, and its block's release credits nothing.
+f657da6be5d40c1b  meter_shifts_wrapped_along_run  law meter_shifts_wrapped_along_run : for + j : Nat for + d : Nat for + e : Nat for + f : Nat { meter_shifts ( Nat.add ( j , 1n + d ) , Nat.add ( Nat.add ( j , 1n + d ) , e ) , j , Nat.add ( Nat.add ( Nat.add ( j , 1n + d ) , e ) , 1n + f ) ) == True { } : Bool }
+# promise meter_shifts_wrapped_along_run: a removal moves back an entry found past the table's end whose probe run starts at or before the slot it emptied.
+# harm meter_shifts_wrapped_along_run: an entry left behind the emptied slot is never found again, and its block's release credits nothing.
+93695f4a937c683c  meter_slot_in_range  law meter_slot_in_range : for + h : Nat for + c : Nat { Nat.is_lt ( meter_slot ( h , 1n + c ) , 1n + c ) == True { } : Bool }
+# promise meter_slot_in_range: the slot a probe starts at lies inside the table, for every hash and every nonzero capacity.
+# harm meter_slot_in_range: a start slot past the table's end would read and write allocator memory outside it.
+68ac2eda60df09fd  meter_table_grew_covers  law meter_table_grew_covers : for + o : Nat for + n : Nat { Nat.is_lt ( Nat.add ( o , meter_table_grew ( o , n ) ) , n ) == False { } : Bool }
+# promise meter_table_grew_covers: the bytes charged for a grown table, with what its old table was charged, cover the new table.
+# harm meter_table_grew_covers: a table growth charged short would let a document of many small blocks hold heap its count does not show.
+4734d5c4d4e1599a  meter_table_grew_no_overcharge  law meter_table_grew_no_overcharge : for + o : Nat for + n : Nat { Nat.is_lt ( Nat.sub ( n , o ) , meter_table_grew ( o , n ) ) == False { } : Bool }
+# promise meter_table_grew_no_overcharge: a grown table is charged no more than the bytes it added.
+# harm meter_table_grew_no_overcharge: a table charged for its whole size on every growth would refuse a document for heap it does not hold.
+a9143821fed967ff  ml_last_page_reaches_end  law ml_last_page_reaches_end : for + n : Nat for + lo : Nat for + hi : Nat for + p : Nat for nm : { ml_more ( n , lo , hi , 1n + p ) == False { } : Bool } { Bool.or ( Nat.is_le ( Nat.min ( hi , n ) , lo ) , ml_on_page ( Nat.sub ( Nat.min ( hi , n ) , 1n ) , n , lo , hi , 1n + p , False { } ) ) == True { } : Bool }
+# promise ml_last_page_reaches_end: a forward page of at least one entry that does not say more entries follow ends at the last entry before the before_id cursor or the list's end
+# harm ml_last_page_reaches_end: a client would stop paging one entry short
+85056aed05220a10  ml_more_back_nonempty  law ml_more_back_nonempty : for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + ok : { ml_more ( n , lo , hi , limit ) == True { } : Bool } { ml_on_page ( Nat.sub ( Nat.min ( hi , n ) , 1n ) , n , lo , hi , limit , True { } ) == True { } : Bool }
+# promise ml_more_back_nonempty: a page read from its end that says more entries follow is not empty, so a client paging back with its first id always moves
+# harm ml_more_back_nonempty: a client would ask for the same empty page forever
+4dbfde0f6472932c  ml_more_forward_nonempty  law ml_more_forward_nonempty : for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + ok : { ml_more ( n , lo , hi , limit ) == True { } : Bool } { ml_on_page ( lo , n , lo , hi , limit , False { } ) == True { } : Bool }
+# promise ml_more_forward_nonempty: a forward page that says more entries follow is not empty, so a client paging on with its last id always moves
+# harm ml_more_forward_nonempty: a client would ask for the same empty page forever
+358c11ebfd4658ce  ml_more_only_past_limit  law ml_more_only_past_limit : for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for ok : { ml_more ( n , lo , hi , limit ) == True { } : Bool } { Nat.is_lt ( Nat.add ( lo , limit ) , Nat.min ( hi , n ) ) == True { } : Bool }
+# promise ml_more_only_past_limit: has_more is said only when the window holds an entry past the page's `limit` entries
+# harm ml_more_only_past_limit: a client would page on to an empty page
+4573699dfe2d5a9a  ml_page_after_cursor  law ml_page_after_cursor : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + back : Bool for ok : { ml_on_page ( i , n , lo , hi , limit , back ) == True { } : Bool } { Nat.is_le ( lo , i ) == True { } : Bool }
+# promise ml_page_after_cursor: a page never holds the after_id entry or any entry before it
+fcadc1a65913f213  ml_page_back_suffix  law ml_page_back_suffix : for + lo : Nat for + j : Nat for + i : Nat for + limit : Nat for + n : Nat for + hi : Nat for + hji : { Nat.is_le ( j , i ) == True { } : Bool } for + hend : { Nat.is_lt ( i , Nat.min ( hi , n ) ) == True { } : Bool } for + ok : { ml_on_page ( j , n , lo , hi , limit , True { } ) == True { } : Bool } { ml_on_page ( i , n , lo , hi , limit , True { } ) == True { } : Bool }
+# promise ml_page_back_suffix: a page read from its end has no holes: every position from a position on the page up to the window's end is on the page
+# harm ml_page_back_suffix: a client paging back with the first id would never see an entry the page skipped
+a39dfe5616bdfc17  ml_page_back_within_limit  law ml_page_back_within_limit : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for ok : { ml_on_page ( i , n , lo , hi , limit , True { } ) == True { } : Bool } { Nat.is_le ( Nat.sub ( Nat.min ( hi , n ) , i ) , limit ) == True { } : Bool }
+# promise ml_page_back_within_limit: a page read from its end lies within `limit` positions of the window's end, so it holds at most `limit` entries
+d10a60bf342e9814  ml_page_before_cursor  law ml_page_before_cursor : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + back : Bool for ok : { ml_on_page ( i , n , lo , hi , limit , back ) == True { } : Bool } { Nat.is_lt ( i , hi ) == True { } : Bool }
+# promise ml_page_before_cursor: a page never holds the before_id entry or any entry after it
+89103f355cf77f03  ml_page_complete_without_more  law ml_page_complete_without_more : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + p : Nat for + back : Bool for nm : { ml_more ( n , lo , hi , 1n + p ) == False { } : Bool } for + hw : { Bool.and ( Nat.is_le ( lo , i ) , Nat.is_lt ( i , Nat.min ( hi , n ) ) ) == True { } : Bool } { ml_on_page ( i , n , lo , hi , 1n + p , back ) == True { } : Bool }
+# promise ml_page_complete_without_more: a page of at least one entry that does not say more entries follow holds every entry between the cursors
+# harm ml_page_complete_without_more: a client would stop paging with entries it never saw
+b965cccd9d78d0e1  ml_page_forward_prefix  law ml_page_forward_prefix : for + lo : Nat for + i : Nat for + j : Nat for + limit : Nat for + n : Nat for + hi : Nat for + hlo : { Nat.is_le ( lo , i ) == True { } : Bool } for + hij : { Nat.is_le ( i , j ) == True { } : Bool } for + ok : { ml_on_page ( j , n , lo , hi , limit , False { } ) == True { } : Bool } { ml_on_page ( i , n , lo , hi , limit , False { } ) == True { } : Bool }
+# promise ml_page_forward_prefix: a page read forward has no holes: every position from the after_id cursor up to a position on the page is on the page
+# harm ml_page_forward_prefix: a client paging on with the last id would never see an entry the page skipped
+5dd3ffc0be61bdf7  ml_page_forward_within_limit  law ml_page_forward_within_limit : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for ok : { ml_on_page ( i , n , lo , hi , limit , False { } ) == True { } : Bool } { Nat.is_lt ( Nat.sub ( i , lo ) , limit ) == True { } : Bool }
+# promise ml_page_forward_within_limit: a page read forward lies within `limit` positions of the after_id cursor, so it holds at most `limit` entries
+6782363c84f9831b  ml_page_in_list  law ml_page_in_list : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + back : Bool for ok : { ml_on_page ( i , n , lo , hi , limit , back ) == True { } : Bool } { Nat.is_lt ( i , n ) == True { } : Bool }
+# promise ml_page_in_list: every position on a page is a position of the model list
+# harm ml_page_in_list: the shell would index past the end of the list
 0afeee2dd389f4cb  mmp_choice_is_candidate  law mmp_choice_is_candidate : for ok : Bool for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( mmp_step ( ok , best , i , rank ) , best , i ) == True { } : Bool }
 # promise mmp_choice_is_candidate: the chosen projector file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm mmp_choice_is_candidate: an index past the candidate list would name no file or another one
@@ -1525,6 +2133,8 @@ a6e42a07de382d3e  mtpf_long_never_fits  law mtpf_long_never_fits : for + need : 
 # promise orient_mirror_involution: orient_mirror applied twice recovers any in-range index i < n
 1b6bb5e0fe9aa632  oversized_prompt_rejected  law oversized_prompt_rejected : for + lmax : Nat for + extra : Nat { prompt_admitted ( Nat.add ( served_ctx ( lmax ) , extra ) , lmax ) == False { } : Bool }
 b90e1722fbf1d3b6  pc_abort_leaves_nothing  law pc_abort_leaves_nothing : for + s : PcSlot for + t : Nat { pc_abort ( pc_begin_write ( s , t ) ) == PcEmpty { } : PcSlot }
+8c061de8c4252c71  pc_boundary_exact  law pc_boundary_exact : for + t : Nat for + tp : Nat { pc_boundary ( t , 1n + tp ) == Nat.mul ( t , 1n + tp ) : Nat }
+# promise pc_boundary_exact: pc_boundary(t, 1+tp) equals t times 1+tp for every t and tp
 fe5efcbe8ae4fb26  pc_cap_within_images  law pc_cap_within_images : for + l : Nat for + i : Nat { Nat.is_le ( pc_cap ( l , i ) , i ) == True { } : Bool }
 1cb6ba807eff1a5f  pc_cap_within_tokens  law pc_cap_within_tokens : for + l : Nat for + i : Nat { Nat.is_le ( pc_cap ( l , i ) , l ) == True { } : Bool }
 032ca2cd68121469  pc_capture_before_prompt_end  law pc_capture_before_prompt_end : for + k : Nat for + r : Nat for + p : Nat for + tile : Nat { Bool.and ( pc_capture_ok ( k , r , p , tile ) , Nat.is_le ( p , pc_boundary ( k , tile ) ) ) == False { } : Bool }
@@ -1573,6 +2183,140 @@ a4f605578c25a7c8  pc_writing_not_readable  law pc_writing_not_readable : for + s
 1fe2bf0db086bfba  pc_writing_slot_not_usable  law pc_writing_slot_not_usable : for + t : Nat for + r : Bool for + m : Bool { pc_class_usable ( pc_victim_class ( PcWriting { t } , r , m ) ) == False { } : Bool }
 d34f2537e2e6aec8  pc_zeroed_rows_never_reused  law pc_zeroed_rows_never_reused : for + w : Bool for + s : Bool { pc_request_may_reuse ( w , True { } , s ) == False { } : Bool }
 1bca3abfb4f4fd87  pc_zeroed_table_is_void  law pc_zeroed_table_is_void : for + s : Bool { pc_table_void ( True { } , s ) == True { } : Bool }
+543ab574ece21582  pdf_below_inside_accepted  law pdf_below_inside_accepted : for + x : Nat for + r : Nat { pdf_below ( x , Nat.add ( x , 1n + r ) ) == True { } : Bool }
+# promise pdf_below_inside_accepted: a depth or count below the limit may always grow by one more.
+d697aad72e376926  pdf_below_within  law pdf_below_within : for + x : Nat for + m : Nat { Bool.and ( pdf_below ( x , m ) , Nat.is_le ( m , x ) ) == False { } : Bool }
+# promise pdf_below_within: a depth or count the limit check lets grow is always below the limit.
+# harm pdf_below_within: hostile nesting could recurse past the stack, or a page tree could yield more pages than configured.
+28724d9a130c7b38  pdf_budget_charge_counts_accepted  law pdf_budget_charge_counts_accepted : for + u : Nat for + n : Nat for + r : Nat { pdf_budget_charge ( u , n , Nat.add ( Nat.add ( u , n ) , r ) ) == pdf_budget_take ( u , n ) : Nat }
+# promise pdf_budget_charge_counts_accepted: a charge that fits is counted in full.
+# harm pdf_budget_charge_counts_accepted: a charge that fits but is not counted would let many small steps run past the cap.
+4361f8a6d0cb020b  pdf_budget_charge_refused_keeps  law pdf_budget_charge_refused_keeps : for + u : Nat for + n : Nat for + m : Nat { Bool.pick ( Nat , pdf_budget_fits ( u , n , m ) , u , pdf_budget_charge ( u , n , m ) ) == u : Nat }
+# promise pdf_budget_charge_refused_keeps: a charge the budget refuses leaves its spend as it was.
+# harm pdf_budget_charge_refused_keeps: a refused charge that filled or reset the budget would refuse the rest of a good document, or let a later charge past the cap.
+124dea063532290f  pdf_budget_charge_within  law pdf_budget_charge_within : for + u : Nat for + d : Nat for + n : Nat { Nat.is_le ( pdf_budget_charge ( u , n , Nat.add ( u , d ) ) , Nat.add ( u , d ) ) == True { } : Bool }
+# promise pdf_budget_charge_within: while a budget is not overspent, no charge, counted or refused, takes its spend past the budget.
+# harm pdf_budget_charge_within: hostile input could make the reader take more steps, or hold more memory, than configured.
+3b94f5a6c2b91292  pdf_budget_inside_accepted  law pdf_budget_inside_accepted : for + u : Nat for + n : Nat for + r : Nat { pdf_budget_fits ( u , n , Nat.add ( Nat.add ( u , n ) , r ) ) == True { } : Bool }
+# promise pdf_budget_inside_accepted: every charge that fits in the bytes the budget has left is accepted.
+572fc7558c1c3f2f  pdf_budget_room_covers  law pdf_budget_room_covers : for + u : Nat for + d : Nat { Nat.is_le ( d , pdf_budget_room ( u , Nat.add ( u , d ) ) ) == True { } : Bool }
+# promise pdf_budget_room_covers: the room a budget leaves covers everything it has left.
+# harm pdf_budget_room_covers: a room smaller than what is left would refuse decodes the budget still holds (every compressed PDF, with a room of one byte).
+e1c1ab8c97071c81  pdf_budget_room_fits  law pdf_budget_room_fits : for + u : Nat for + d : Nat for + r : Nat { pdf_budget_fits ( u , Nat.sub ( pdf_budget_room ( u , Nat.add ( u , d ) ) , r ) , Nat.add ( u , d ) ) == True { } : Bool }
+# promise pdf_budget_room_fits: while the budget is not overspent, every decode no larger than the room it leaves is accepted.
+7dd59611a763685d  pdf_budget_spent_counts  law pdf_budget_spent_counts : for + f : Nat for + d : Nat { pdf_budget_spent ( f , Nat.add ( f , d ) ) == d : Nat }
+# promise pdf_budget_spent_counts: what a lexer charged since it started is exactly what its budget spent since then.
+# harm pdf_budget_spent_counts: an undercount would let the objects of a parse go uncharged; an overcount would charge the earlier spend again and refuse good files.
+7928f2e7f0dd417f  pdf_budget_take_counts_all  law pdf_budget_take_counts_all : for + u : Nat for + n : Nat { Nat.sub ( pdf_budget_take ( u , n ) , u ) == n : Nat }
+# promise pdf_budget_take_counts_all: a decode adds exactly its bytes to the bytes spent, no fewer.
+# harm pdf_budget_take_counts_all: an undercounted spend would let many streams together decode past the budget (a zip bomb split over streams).
+336cd157e19ca00f  pdf_budget_take_keeps_spent  law pdf_budget_take_keeps_spent : for + u : Nat for + n : Nat { Nat.is_le ( u , pdf_budget_take ( u , n ) ) == True { } : Bool }
+# promise pdf_budget_take_keeps_spent: a charge never lowers what a budget has spent, a charge of nothing included.
+# harm pdf_budget_take_keeps_spent: a zero charge (an empty stream, an empty stage) that reset the spend would reopen a bomb split over streams.
+eb66daee20514a73  pdf_budget_within  law pdf_budget_within : for + u : Nat for + n : Nat for + m : Nat { Bool.and ( pdf_budget_fits ( u , n , m ) , Nat.is_lt ( m , pdf_budget_take ( u , n ) ) ) == False { } : Bool }
+# promise pdf_budget_within: a decode the budget accepts never takes the bytes spent past the budget.
+# harm pdf_budget_within: a zip bomb could make the reader hold more decompressed bytes than configured.
+ec84a8f722ea0fdd  pdf_count_inside_accepted  law pdf_count_inside_accepted : for + n : Nat for + ep : Nat for + r : Nat { pdf_count_fits ( n , 1n + ep , Nat.add ( Nat.mul ( n , 1n + ep ) , r ) ) == True { } : Bool }
+# promise pdf_count_inside_accepted: n entries of a nonzero size are accepted whenever the available bytes hold them all.
+8b4887549c503f5e  pdf_count_within  law pdf_count_within : for + n : Nat for + e : Nat for + a : Nat { Bool.and ( pdf_count_fits ( n , e , a ) , Nat.is_lt ( a , Nat.mul ( n , e ) ) ) == False { } : Bool }
+# promise pdf_count_within: n entries of e bytes that the count check accepts never need more than the available bytes.
+# harm pdf_count_within: a hostile entry count could make the reader allocate or walk past the decoded data.
+92417eb484472e06  pdf_objstm_inside_accepted  law pdf_objstm_inside_accepted : for + f : Nat for + o : Nat for + r : Nat { pdf_objstm_ok ( f , o , Nat.add ( Nat.add ( f , o ) , 1n + r ) ) == True { } : Bool }
+# promise pdf_objstm_inside_accepted: every object that starts inside the decoded data after the header is accepted.
+d862d8ded703a7ef  pdf_objstm_pos_first  law pdf_objstm_pos_first : for + f : Nat { pdf_objstm_pos ( f , 0n ) == f : Nat }
+# promise pdf_objstm_pos_first: the object at offset zero of an object stream starts right after its header (the file format's layout).
+95bb44865538dc8b  pdf_objstm_pos_step  law pdf_objstm_pos_step : for + f : Nat for + o : Nat { pdf_objstm_pos ( f , 1n + o ) == 1n + pdf_objstm_pos ( f , o ) : Nat }
+# promise pdf_objstm_pos_step: an object's place in an object stream moves byte for byte with its offset (the file format's layout).
+ff41de95af8dc5f4  pdf_objstm_within  law pdf_objstm_within : for + f : Nat for + o : Nat for + d : Nat { Bool.and ( pdf_objstm_ok ( f , o , d ) , Nat.is_le ( d , pdf_objstm_pos ( f , o ) ) ) == False { } : Bool }
+# promise pdf_objstm_within: an object the reader takes from an object stream always starts inside the stream's decoded data.
+# harm pdf_objstm_within: a hostile /First or object offset could index past the decoded data.
+1f5013bb29b625f1  pdf_predict_inside_accepted  law pdf_predict_inside_accepted : for + l : Nat for + rp : Nat for + x : Nat { pdf_predict_fits ( l , 1n + rp , Nat.add ( Nat.mul ( pdf_predict_rows ( l , 1n + rp ) , 1n + rp ) , x ) ) == True { } : Bool }
+# promise pdf_predict_inside_accepted: a predictor over rows of a nonzero width is accepted whenever the room holds its work.
+d8ac337535d8be04  pdf_predict_rows_cover  law pdf_predict_rows_cover : for + l : Nat for + r : Nat { Nat.is_le ( l , Nat.mul ( pdf_predict_rows ( l , r ) , 1n + r ) ) == True { } : Bool }
+# promise pdf_predict_rows_cover: the rows a PNG predictor walks cover every byte of its data.
+# harm pdf_predict_rows_cover: bytes past the last row would be dropped from a decoded xref stream or content stream.
+333ce7a06d8c247c  pdf_predict_rows_tight  law pdf_predict_rows_tight : for + l : Nat for + r : Nat { Nat.is_le ( Nat.mul ( pdf_predict_rows ( l , r ) , 1n + r ) , Nat.add ( l , r ) ) == True { } : Bool }
+# promise pdf_predict_rows_tight: a PNG predictor walks no row that starts past the end of its data.
+# harm pdf_predict_rows_tight: an extra row would be walked (and charged) for bytes the stream does not have.
+061c26314f7e7124  pdf_predict_within  law pdf_predict_within : for + l : Nat for + r : Nat for + m : Nat { Bool.and ( pdf_predict_fits ( l , r , m ) , Nat.is_lt ( m , Nat.mul ( pdf_predict_rows ( l , r ) , r ) ) ) == False { } : Bool }
+# promise pdf_predict_within: the work a PNG predictor is allowed (its rows times the row width) never exceeds the room it was checked against.
+# harm pdf_predict_within: a tiny stream declaring huge rows could make the reader walk megabytes per decode.
+f2bc7146d9de08e2  pdf_row_first_at_start  law pdf_row_first_at_start : for + w : Nat { pdf_row_offset ( 0n , w ) == 0n : Nat }
+# promise pdf_row_first_at_start: the first row of an xref stream starts at its first byte (the file format's layout).
+eb388bc3438a9558  pdf_row_next_adjacent  law pdf_row_next_adjacent : for + k : Nat for + w : Nat { pdf_row_offset ( 1n + k , w ) == Nat.add ( w , pdf_row_offset ( k , w ) ) : Nat }
+# promise pdf_row_next_adjacent: each row of an xref stream starts right after the row before it (the file format's layout).
+ba7fea311669dfc4  pdf_row_within  law pdf_row_within : for + n : Nat for + w : Nat for + a : Nat for + k : Nat { Bool.and ( Bool.and ( pdf_count_fits ( n , w , a ) , Nat.is_lt ( k , n ) ) , Nat.is_lt ( a , Nat.add ( w , pdf_row_offset ( k , w ) ) ) ) == False { } : Bool }
+# promise pdf_row_within: every row below the accepted row count ends inside the available bytes.
+# harm pdf_row_within: an xref stream row could be read past the end of the decoded stream.
+7400cf530f60dc92  pdf_span_inside_accepted  law pdf_span_inside_accepted : for + o : Nat for + l : Nat for + r : Nat { pdf_span_ok ( o , l , Nat.add ( Nat.add ( o , l ) , r ) ) == True { } : Bool }
+# promise pdf_span_inside_accepted: every span that ends inside a buffer is accepted.
+d5786c1f960f5fc3  pdf_span_within  law pdf_span_within : for + o : Nat for + l : Nat for + s : Nat { Bool.and ( pdf_span_ok ( o , l , s ) , Nat.is_lt ( s , Nat.add ( o , l ) ) ) == False { } : Bool }
+# promise pdf_span_within: a span of a buffer the reader accepts never ends past the end of that buffer.
+# harm pdf_span_within: a stream /Length or an object-stream header from the file could make the reader slice past the buffer.
+f27de79156b8f975  pdf_widths_inside_accepted  law pdf_widths_inside_accepted : for + a : Nat for + b : Nat for + c : Nat for + r : Nat { pdf_widths_ok ( a , b , c , Nat.add ( Nat.max ( a , Nat.max ( b , c ) ) , r ) ) == True { } : Bool }
+# promise pdf_widths_inside_accepted: field widths that are each within the limit are always accepted.
+1e5b03e6f1b31514  pdf_widths_within  law pdf_widths_within : for + a : Nat for + b : Nat for + c : Nat for + m : Nat { Bool.and ( pdf_widths_ok ( a , b , c , m ) , Bool.or ( Bool.or ( Nat.is_lt ( m , a ) , Nat.is_lt ( m , b ) ) , Nat.is_lt ( m , c ) ) ) == False { } : Bool }
+# promise pdf_widths_within: xref field widths the reader accepts are never wider than the limit they were checked against.
+# harm pdf_widths_within: a wider field would overflow the integer the reader assembles it into.
+4905646a1034de2a  pdf_within_inside_accepted  law pdf_within_inside_accepted : for + x : Nat for + r : Nat { pdf_within ( x , Nat.add ( x , r ) ) == True { } : Bool }
+# promise pdf_within_inside_accepted: every size up to the limit is accepted.
+3e84111971e66c33  pdf_within_limit  law pdf_within_limit : for + x : Nat for + m : Nat { Bool.and ( pdf_within ( x , m ) , Nat.is_lt ( m , x ) ) == False { } : Bool }
+# promise pdf_within_limit: a size the limit check accepts never exceeds the limit.
+# harm pdf_within_limit: a document larger than configured could be read into memory.
+4b28276029305698  pen_applied_path_allowed  law pen_applied_path_allowed : { pen_path_allowed ( True { } , True { } ) == True { } : Bool }
+# promise pen_applied_path_allowed: a penalised request may take a decode path that applies its penalties
+4c77590153cf6984  pen_banned_never_emitted  law pen_banned_never_emitted : for t : Nat for v : Nat { pen_emit_ok ( t , v , PbBan { } ) == False { } : Bool }
+# promise pen_banned_never_emitted: a token the request bans is never emitted, whatever its id
+# harm pen_banned_never_emitted: a logit_bias of -100 would not ban the token
+9c5388e1d1495068  pen_bans_covering_vocab_refused  law pen_bans_covering_vocab_refused : for v : Nat for e : Nat { pen_bans_leave_tokens ( Nat.add ( v , e ) , v ) == False { } : Bool }
+# promise pen_bans_covering_vocab_refused: bans that cover the whole vocabulary are refused
+# harm pen_bans_covering_vocab_refused: the request could only ever emit a banned token
+0b4ea4674a51b49b  pen_bans_leaving_tokens_accepted  law pen_bans_leaving_tokens_accepted : for + b : Nat for e : Nat { pen_bans_leave_tokens ( b , 1n + Nat.add ( b , e ) ) == True { } : Bool }
+# promise pen_bans_leaving_tokens_accepted: a request that bans fewer tokens than the vocabulary holds is accepted
+d93e61da6c603bdb  pen_count_emitted_up_one  law pen_count_emitted_up_one : for c : Nat for + t : Nat { pen_count_add ( c , t , t ) == 1n + c : Nat }
+# promise pen_count_emitted_up_one: emitting a token raises that token's count by exactly one
+# harm pen_count_emitted_up_one: a dropped or doubled count would penalise the token too little or too much
+cb0d1e697cf9bafa  pen_count_higher_unchanged  law pen_count_higher_unchanged : for c : Nat for + t : Nat for d : Nat { pen_count_add ( c , 1n + Nat.add ( t , d ) , t ) == c : Nat }
+# promise pen_count_higher_unchanged: emitting a token leaves the count of every larger token id unchanged
+# harm pen_count_higher_unchanged: a token that was not emitted would be penalised
+63a396170e38e956  pen_count_lower_unchanged  law pen_count_lower_unchanged : for c : Nat for + t : Nat for d : Nat { pen_count_add ( c , t , 1n + Nat.add ( t , d ) ) == c : Nat }
+# promise pen_count_lower_unchanged: emitting a token leaves the count of every smaller token id unchanged
+# harm pen_count_lower_unchanged: a token that was not emitted would be penalised
+e680407ec8b49178  pen_counts_extra_refused  law pen_counts_extra_refused : for + t : Nat for + d : Nat for + p : Nat { pen_counts_match ( 1n + Nat.add ( t , d ) , Nat.add ( p , t ) , p ) == False { } : Bool }
+# promise pen_counts_extra_refused: a ledger holding more tokens than were generated before a position never penalises it
+# harm pen_counts_extra_refused: the position would be penalised for a token it has not seen (its own, or a rejected one)
+54f5a3ba41e7a95d  pen_counts_match_exact  law pen_counts_match_exact : for + t : Nat for + p : Nat { pen_counts_match ( t , Nat.add ( p , t ) , p ) == True { } : Bool }
+# promise pen_counts_match_exact: a ledger holding exactly the generated tokens before a position may penalise it
+9fb1ff5d52ad791e  pen_counts_prompt_row_refused  law pen_counts_prompt_row_refused : for t : Nat for + p : Nat for d : Nat { pen_counts_match ( t , p , 1n + Nat.add ( p , d ) ) == False { } : Bool }
+# promise pen_counts_prompt_row_refused: a position inside the prompt is never penalised as a generated one
+ff03c1188990a47c  pen_counts_short_refused  law pen_counts_short_refused : for + t : Nat for + d : Nat for + p : Nat { pen_counts_match ( t , 1n + Nat.add ( Nat.add ( p , t ) , d ) , p ) == False { } : Bool }
+# promise pen_counts_short_refused: a ledger holding fewer tokens than were generated before a position never penalises it
+# harm pen_counts_short_refused: a generated token would escape its penalty
+2d7ab8c10884687e  pen_emit_past_vocab_refused  law pen_emit_past_vocab_refused : for v : Nat for e : Nat for b : PenBias { pen_emit_ok ( Nat.add ( v , e ) , v , b ) == False { } : Bool }
+# promise pen_emit_past_vocab_refused: a token id at or past the vocabulary size is never emitted, biased or not
+60c12f9450f88cd0  pen_emit_vocab_covers_shared  law pen_emit_vocab_covers_shared : for + v : Nat for e : Nat for f : Nat { Nat.is_le ( v , pen_emit_vocab ( Nat.add ( v , e ) , Nat.add ( v , f ) ) ) == True { } : Bool }
+# promise pen_emit_vocab_covers_shared: every id both the logits row and the tokenizer hold may be emitted
+1242280c467040f3  pen_emit_vocab_within_row  law pen_emit_vocab_within_row : for r : Nat for k : Nat { Nat.is_le ( pen_emit_vocab ( r , k ) , r ) == True { } : Bool }
+# promise pen_emit_vocab_within_row: the ids a request may emit stay inside the logits row
+# harm pen_emit_vocab_within_row: a token id past the row would index outside the logits
+fdf8da391d7df38e  pen_emit_vocab_within_tokens  law pen_emit_vocab_within_tokens : for r : Nat for k : Nat { Nat.is_le ( pen_emit_vocab ( r , k ) , k ) == True { } : Bool }
+# promise pen_emit_vocab_within_tokens: the ids a request may emit stay inside the tokenizer's tokens (never a padding row)
+# harm pen_emit_vocab_within_tokens: banning every real token would be accepted and a padding id could be emitted
+a3f305756235e39d  pen_token_in_vocab_accepted  law pen_token_in_vocab_accepted : for + i : Nat for e : Nat { pen_token_in_vocab ( i , 1n + Nat.add ( i , e ) ) == True { } : Bool }
+# promise pen_token_in_vocab_accepted: every token id below the vocabulary size is accepted
+42a98a963f322c6a  pen_token_past_vocab_refused  law pen_token_past_vocab_refused : for v : Nat for e : Nat { pen_token_in_vocab ( Nat.add ( v , e ) , v ) == False { } : Bool }
+# promise pen_token_past_vocab_refused: a token id at or past the vocabulary size is never accepted as a token id
+# harm pen_token_past_vocab_refused: a logit_bias key or a count past the vocabulary would index outside the logits row
+c06ca620ed737dd2  pen_total_up_one  law pen_total_up_one : for t : Nat { pen_total_add ( t ) == 1n + t : Nat }
+# promise pen_total_up_one: emitting a token raises the ledger's total by exactly one
+# harm pen_total_up_one: the ledger check against the sequence position would refuse or pass the wrong ledger
+cc8caf58f9ab1c93  pen_unapplied_path_refused  law pen_unapplied_path_refused : { pen_path_allowed ( True { } , False { } ) == False { } : Bool }
+# promise pen_unapplied_path_refused: a penalised request never takes a decode path that picks tokens without its penalties
+# harm pen_unapplied_path_refused: the request's tokens would leave its own reference stream (AGENTS.md section 7)
+e9af2a88e37c02bf  pen_unbanned_token_emitted  law pen_unbanned_token_emitted : for + t : Nat for + e : Nat { Bool.and ( pen_emit_ok ( t , 1n + Nat.add ( t , e ) , PbNone { } ) , pen_emit_ok ( t , 1n + Nat.add ( t , e ) , PbAdd { } ) ) == True { } : Bool }
+# promise pen_unbanned_token_emitted: an unbanned token inside the vocabulary is emitted, with or without a bias
+dc96ff08b9992ca5  pen_unpenalised_path_allowed  law pen_unpenalised_path_allowed : for a : Bool { pen_path_allowed ( False { } , a ) == True { } : Bool }
+# promise pen_unpenalised_path_allowed: a request without penalties may take every decode path
 84e37afe4c2e2159  pfx_reuse_at_prompt_end_false  law pfx_reuse_at_prompt_end_false : for + p : Nat for lcp : Nat for + tile : Nat for nm : Bool for mu : Nat for nd : Bool for du : Nat { pfx_reuse_valid ( p , lcp , p , tile , nm , mu , nd , du ) == False { } : Bool }
 04510828d65fcb37  pfx_reuse_before_prompt_end  law pfx_reuse_before_prompt_end : for + pos : Nat for + lcp : Nat for + p : Nat for + tile : Nat for + nm : Bool for + mu : Nat for + nd : Bool for + du : Nat { Bool.and ( pfx_reuse_valid ( pos , lcp , p , tile , nm , mu , nd , du ) , Nat.is_le ( p , pos ) ) == False { } : Bool }
 3033d0beb3c8c14f  pfx_reuse_on_tile_boundary  law pfx_reuse_on_tile_boundary : for + pos : Nat for + lcp : Nat for + p : Nat for + tile : Nat for + nm : Bool for + mu : Nat for + nd : Bool for + du : Nat { Bool.and ( pfx_reuse_valid ( pos , lcp , p , tile , nm , mu , nd , du ) , Bool.not ( Nat.is_eq ( Nat.mod ( pos , tile ) , 0n ) ) ) == False { } : Bool }
@@ -1593,6 +2337,14 @@ b30c6bd81672818b  pool_free_conserved  law pool_free_conserved : for + a : Nat f
 f37e1ea922e84f0b  pool_init_conserved  law pool_init_conserved : for cap : Nat { pool_total ( pool_init ( cap ) ) == cap : Nat }
 59241ade773e071d  pool_oom_alloc_noop  law pool_oom_alloc_noop : for + a : Nat for + f : Nat for + extra : Nat { pool_alloc ( PoolAcct { a , f } , Nat.add ( f , 1n + extra ) ) == PoolAcct { a , f } : PoolAcct }
 e7c4808878bc6e78  pool_pinned_never_evicted  law pool_pinned_never_evicted : for p : Nat for busy : Bool { pool_can_evict ( 1n + p , busy ) == False { } : Bool }
+6e7ecfc69aba4cc1  prompt_token_first_ok  law prompt_token_first_ok : for + r : Nat for + n : Nat { prompt_token_ok ( 0n , 1n + r , 1n + n ) == True { } : Bool }
+# promise prompt_token_first_ok: the first token of a model with any embedding rows and tokens is accepted.
+58caa2d2bcdccc1d  prompt_token_within_names  law prompt_token_within_names : for + id : Nat for + rows : Nat for + names : Nat { Bool.and ( prompt_token_ok ( id , rows , names ) , Nat.is_le ( names , id ) ) == False { } : Bool }
+# promise prompt_token_within_names: a prompt token id at or past the tokenizer's last entry is never accepted.
+# harm prompt_token_within_names: the engine would run an embedding row the tokenizer cannot name (a padding row), and the reply could not be read back as text.
+b478e6ba7ed37511  prompt_token_within_rows  law prompt_token_within_rows : for + id : Nat for + rows : Nat for + names : Nat { Bool.and ( prompt_token_ok ( id , rows , names ) , Nat.is_le ( rows , id ) ) == False { } : Bool }
+# promise prompt_token_within_rows: a prompt token id at or past the embedding's last row is never accepted.
+# harm prompt_token_within_rows: the engine would read the embedding table past its end for that prompt row.
 35e4862c66780f18  px_bound_header_stays_with_origin  law px_bound_header_stays_with_origin : for + p : Bool { px_req_header_goes ( p , PxRhBound { } , False { } ) == False { } : Bool }
 aaaae8ab4ff087df  px_cap_over_max_refused  law px_cap_over_max_refused : for + most : Nat for + extra : Nat { px_cap_ok ( Nat.add ( most , 1n + extra ) , most ) == False { } : Bool }
 # promise px_cap_over_max_refused: px_cap_ok rejects every value strictly greater than most
@@ -1675,10 +2427,34 @@ ccedb8b0ed563ee0  recipe_shared_ws_oversize_fails  law recipe_shared_ws_oversize
 bcdbb0965633fbf5  recipe_shared_ws_uncompiled_cannot_launch  law recipe_shared_ws_uncompiled_cannot_launch : for + ws_need : Nat for + pool_size : Nat { Bool.and ( Bool.not ( recipe_can_launch ( recipe_bind_shared_ws ( RecBuilding { } , ws_need , pool_size ) ) ) , Bool.and ( Bool.not ( recipe_can_launch ( recipe_bind_shared_ws ( RecWsFailed { } , ws_need , pool_size ) ) ) , Bool.not ( recipe_can_launch ( recipe_bind_shared_ws ( RecDestroyed { } , ws_need , pool_size ) ) ) ) ) == True { } : Bool }
 # promise recipe_shared_ws_uncompiled_cannot_launch: binding shared workspace on RecBuilding, RecWsFailed, or RecDestroyed never enables launch
 a1e1d13137bf7fec  recipe_ws_fail_never_launches  law recipe_ws_fail_never_launches : { recipe_can_launch ( RecWsFailed { } ) == False { } : Bool }
+306e82b6aaa853d8  remaining_budget_exact  law remaining_budget_exact : for + s : Nat for + e : Nat { remaining_budget ( s , Nat.add ( s , e ) ) == e : Nat }
+# promise remaining_budget_exact: after sent tokens of a max_new of sent + e, the remaining budget is exactly e (all that is left, never more)
+# harm remaining_budget_exact: an answer that resumes after a forced end of thinking would run past max_tokens, or lose tokens it was owed
 4e29b494852f35ad  remaining_monotone_step  law remaining_monotone_step : for + sent : Nat for + m : Nat { Nat.is_le ( remaining_budget ( 1n + sent , m ) , remaining_budget ( sent , m ) ) == True { } : Bool }
 1f4af7eeefaac3d0  remaining_zero_at_limit  law remaining_zero_at_limit : for + m : Nat for + over : Nat { remaining_budget ( Nat.add ( m , over ) , m ) == 0n : Nat }
 50e5c88a1ed73b76  req_cancel_idempotent  law req_cancel_idempotent : for s : ReqState { req_cancel ( req_cancel ( s ) ) == req_cancel ( s ) : ReqState }
 4156536946afa0e3  req_terminal_absorbing  law req_terminal_absorbing : for + s : ReqState for ev : ReqEvent { Bool.or ( Bool.not ( req_is_terminal ( s ) ) , req_eq ( req_step ( s , ev ) , s ) ) == True { } : Bool }
+aae570f6c15475ea  route_admin_needs_key  law route_admin_needs_key : for a : Bool for r : Bool { route_admit ( RouteAdmin { } , a , r , True { } , False { } ) == False { } : Bool }
+# promise route_admin_needs_key: with an API key configured, a route that operates the server is never answered without it
+# harm route_admin_needs_key: anyone who can reach the port could unload the model, park the engine, stop other clients' replies or use the server to reach MCP servers
+29b7c4b2e4d3353a  route_inference_needs_key  law route_inference_needs_key : for a : Bool for r : Bool { route_admit ( RouteInference { } , a , r , True { } , False { } ) == False { } : Bool }
+# promise route_inference_needs_key: with an API key configured, an inference route is never answered without it
+# harm route_inference_needs_key: anyone who can reach the port could run prompts on the card and read what it writes
+672e00e38da03626  route_no_key_configured_admits  law route_no_key_configured_admits : for k : RouteKind for a : Bool for r : Bool for v : Bool { route_admit ( k , a , r , False { } , v ) == True { } : Bool }
+# promise route_no_key_configured_admits: a server started without an API key answers every request, whatever route it reaches and whatever the request carries
+# harm route_no_key_configured_admits: a server run without a key would refuse its own Web UI and every client
+36c6cc82931d768c  route_status_needs_key  law route_status_needs_key : for a : Bool for r : Bool { route_admit ( RouteStatus { } , a , r , True { } , False { } ) == False { } : Bool }
+# promise route_status_needs_key: with an API key configured, a route that reads server state is never answered without it
+# harm route_status_needs_key: recent requests, model names and engine state would be visible to anyone who can reach the port
+1b261810df7e0456  route_unlisted_api_path_needs_key  law route_unlisted_api_path_needs_key : for r : Bool { route_admit ( RouteUnlisted { } , True { } , r , True { } , False { } ) == False { } : Bool }
+# promise route_unlisted_api_path_needs_key: with an API key configured, a request on a path the API owns that the route table does not list is never answered without it
+# harm route_unlisted_api_path_needs_key: a route added to the router and forgotten in the route table would be served without the key
+51dec3eba0ae5995  route_unlisted_write_needs_key  law route_unlisted_write_needs_key : for + a : Bool { route_admit ( RouteUnlisted { } , a , False { } , True { } , False { } ) == False { } : Bool }
+# promise route_unlisted_write_needs_key: with an API key configured, a request that is not a read and that the route table does not list is never answered without it, whatever its path
+# harm route_unlisted_write_needs_key: a new POST route under a path outside the API's namespaces, forgotten in the route table, would run without the key
+0f8948560d8cf402  route_valid_key_admits  law route_valid_key_admits : for k : RouteKind for a : Bool for r : Bool { route_admit ( k , a , r , True { } , True { } ) == True { } : Bool }
+# promise route_valid_key_admits: a request that carries the configured API key is never refused by the key gate, whatever route it reaches
+# harm route_valid_key_admits: clients holding the key would be locked out of the routes the key exists to open
 83030691075e6413  router_no_switch_while_active  law router_no_switch_while_active : for act : Nat for st : BackendState { router_can_switch ( 1n + act , st ) == False { } : Bool }
 c2cbe6cec354675c  router_no_switch_while_loading  law router_no_switch_while_loading : for act : Nat { router_can_switch ( act , BeLoading { } ) == False { } : Bool }
 b4a7e0b48da9b054  router_no_switch_while_ready  law router_no_switch_while_ready : for act : Nat { router_can_switch ( act , BeReady { } ) == False { } : Bool }
@@ -1739,6 +2515,57 @@ f9641cbf76dadef6  rr_hw_le_max_ctx  law rr_hw_le_max_ctx : for + prompt : Nat fo
 # promise rr_state_mode_preserved: rr_begin preserves the reset mode read back by rr_state_mode
 91e8dd285b1b7bfe  rr_zero_dirty_clears_nothing  law rr_zero_dirty_clears_nothing : for + cb : Nat for + chunks : Nat for + rows : Nat for + cr : Nat for + rb : Nat { Bool.and ( Nat.is_eq ( rr_chunk_dirty_bytes ( cb , chunks , 0n , cr ) , 0n ) , Nat.is_eq ( rr_head_dirty_rows ( rows , 0n , rb ) , 0n ) ) == True { } : Bool }
 # promise rr_zero_dirty_clears_nothing: zero dirty rows requires zero KV bytes to clear
+3ebeb3f0a2532ebf  rs_admit_fitting  law rs_admit_fitting : for + n : Nat for + b : Nat for + s : Nat for + x : Nat { rs_admit ( RsAcct { n , b } , Nat.add ( b , Nat.add ( s , x ) ) , s ) == True { } : Bool }
+# promise rs_admit_fitting: a request context that fits beside what the in-flight account holds is admitted.
+# harm rs_admit_fitting: an account that admits nothing would pass the bound law and refuse every Responses request
+ef45c1cf735f9be9  rs_admit_within_bytes  law rs_admit_within_bytes : for + a : RsAcct for + mb : Nat for + s : Nat { Bool.or ( Bool.not ( rs_admit ( a , mb , s ) ) , Nat.is_le ( rs_bytes ( rs_add ( a , s ) ) , mb ) ) == True { } : Bool }
+# promise rs_admit_within_bytes: a request context the in-flight account admits leaves it holding no more bytes than its bound.
+# harm rs_admit_within_bytes: concurrent requests chaining a large stored conversation would each hold a copy of it with no bound on their sum
+4d9de29f9d4b5e4f  rs_bytes_reads  law rs_bytes_reads : for + n : Nat for + b : Nat { rs_bytes ( RsAcct { n , b } ) == b : Nat }
+# promise rs_bytes_reads: rs_bytes reads the number of bytes the account holds.
+# harm rs_bytes_reads: the byte bound law would be stated about a number that is not what the store holds
+315665fc53922ea3  rs_count_reads  law rs_count_reads : for + n : Nat for + b : Nat { rs_count ( RsAcct { n , b } ) == n : Nat }
+# promise rs_count_reads: rs_count reads the number of entries the account holds.
+# harm rs_count_reads: rs_put would decide on a wrong count: never evict from a full store, or evict from an empty one
+434fe931bc345d08  rs_keep_deleted_dropped  law rs_keep_deleted_dropped : for + w : Bool { rs_keep ( w , True { } ) == False { } : Bool }
+# promise rs_keep_deleted_dropped: a response deleted while it was being generated is never offered to the store.
+# harm rs_keep_deleted_dropped: a DELETE answered with deleted: true would be undone when the response finished, and the conversation kept
+f348ec5241dd6e82  rs_keep_needs_want  law rs_keep_needs_want : for d : Bool { rs_keep ( False { } , d ) == False { } : Bool }
+# promise rs_keep_needs_want: a response whose request asked for it not to be kept (store: false) is never offered to the store.
+# harm rs_keep_needs_want: a client that sent store: false would find its conversation readable by its id afterwards
+dc1a9765341fd961  rs_keep_undeleted_as_asked  law rs_keep_undeleted_as_asked : for + w : Bool { rs_keep ( w , False { } ) == w : Bool }
+# promise rs_keep_undeleted_as_asked: a response that was not deleted while it ran is offered to the store exactly when its request asked for it.
+# harm rs_keep_undeleted_as_asked: a store that is never offered anything would pass the other keep laws and make previous_response_id useless
+dd91bacf930859c1  rs_put_empty_takes  law rs_put_empty_takes : for + k : Nat for + s : Nat for + x : Nat { rs_put ( rs_empty ( ) , 1n + k , Nat.add ( s , x ) , s ) == RsPutStore { } : RsPut }
+# promise rs_put_empty_takes: an empty store with room for one entry takes an entry within its byte bound.
+# harm rs_put_empty_takes: a store that refuses everything would pass every other law and make previous_response_id useless
+8daf50c0d8697f60  rs_put_evict_has_entry  law rs_put_evict_has_entry : for + a : RsAcct for + mn : Nat for + mb : Nat for + s : Nat { Bool.or ( Bool.not ( rs_put_evicts ( rs_put ( a , mn , mb , s ) ) ) , Nat.is_lt ( 0n , rs_count ( a ) ) ) == True { } : Bool }
+# promise rs_put_evict_has_entry: an eviction is asked for only while the store holds an entry, so a put ends after at most as many evictions as there are entries.
+# harm rs_put_evict_has_entry: the shell would be told to evict from an empty store and loop or give up on an entry that fits
+60275593dbca7702  rs_put_fitting_taken  law rs_put_fitting_taken : for + n : Nat for + b : Nat for + k : Nat for + s : Nat for + x : Nat { rs_put ( RsAcct { n , b } , Nat.add ( n , 1n + k ) , Nat.add ( b , Nat.add ( s , x ) ) , s ) == RsPutStore { } : RsPut }
+# promise rs_put_fitting_taken: an entry that fits beside what the store holds is taken now, so no entry is evicted that need not leave.
+# harm rs_put_fitting_taken: the store would forget older responses on every put and previous_response_id would work only for the latest one
+e7659d051526b950  rs_put_off_refuses  law rs_put_off_refuses : for + a : RsAcct for + mb : Nat for + s : Nat { rs_put ( a , 0n , mb , s ) == RsPutRefuse { } : RsPut }
+# promise rs_put_off_refuses: a store whose entry bound is zero (the store is off) keeps nothing.
+# harm rs_put_off_refuses: `--response-store 0` would still keep responses
+6648fae2123414bc  rs_put_oversize_refused  law rs_put_oversize_refused : for + a : RsAcct for + mn : Nat for + mb : Nat for + x : Nat { rs_put ( a , mn , mb , Nat.add ( mb , 1n + x ) ) == RsPutRefuse { } : RsPut }
+# promise rs_put_oversize_refused: an entry larger than the byte bound is refused whatever the store holds, so nothing is evicted for it.
+# harm rs_put_oversize_refused: one oversized response would empty the store of every other response and still not be kept
+2ab7dda000e4a16b  rs_put_store_within_bytes  law rs_put_store_within_bytes : for + a : RsAcct for + mn : Nat for + mb : Nat for + s : Nat { Bool.or ( Bool.not ( rs_put_stores ( rs_put ( a , mn , mb , s ) ) ) , Nat.is_le ( rs_bytes ( rs_add ( a , s ) ) , mb ) ) == True { } : Bool }
+# promise rs_put_store_within_bytes: an entry the store takes leaves it holding no more bytes than its bound.
+# harm rs_put_store_within_bytes: large responses could pile up past the byte bound and exhaust host memory
+b3c11e609f4bba73  rs_put_store_within_count  law rs_put_store_within_count : for + a : RsAcct for + mn : Nat for + mb : Nat for + s : Nat { Bool.or ( Bool.not ( rs_put_stores ( rs_put ( a , mn , mb , s ) ) ) , Nat.is_le ( rs_count ( rs_add ( a , s ) ) , mn ) ) == True { } : Bool }
+# promise rs_put_store_within_count: an entry the store takes leaves it holding no more entries than its bound.
+# harm rs_put_store_within_count: the store would grow one entry past its bound on every full put and its memory with it
+db05c4cfd0479606  rs_remove_add_inverse  law rs_remove_add_inverse : for + a : RsAcct for + s : Nat { rs_remove ( rs_add ( a , s ) , s ) == a : RsAcct }
+# promise rs_remove_add_inverse: taking an entry and then removing it leaves the account exactly as it was: entries and bytes are conserved.
+# harm rs_remove_add_inverse: the account would drift from what the store holds and the bounds would stop meaning anything
+64668677848ab4ea  rs_remove_empty_unchanged  law rs_remove_empty_unchanged : for + b : Nat for + s : Nat { rs_remove ( RsAcct { 0n , b } , s ) == RsAcct { 0n , b } : RsAcct }
+# promise rs_remove_empty_unchanged: removing from a store that holds no entry changes nothing, so its bytes never go below what entries hold.
+# harm rs_remove_empty_unchanged: a stray removal would lower the byte count and let the store take more than its bound
+0ce185c0433d8a2e  rs_remove_oversize_unchanged  law rs_remove_oversize_unchanged : for + n : Nat for + b : Nat for + x : Nat { rs_remove ( RsAcct { 1n + n , b } , Nat.add ( b , 1n + x ) ) == RsAcct { 1n + n , b } : RsAcct }
+# promise rs_remove_oversize_unchanged: removing more bytes than the store holds changes nothing, so the byte count never drops below what the remaining entries hold.
+# harm rs_remove_oversize_unchanged: a removal with a wrong size would zero the byte count and let the store take far more than its bound
 4d991163fc1faf9c  rt_after_never_grows  law rt_after_never_grows : for + h : Nat for + b : Nat { Nat.is_le ( rt_after ( h , b ) , h ) == True { } : Bool }
 # promise rt_after_never_grows: the count of held bytes never grows during a trim.
 a42b6a942341612b  rt_ahead_within_window_protected  law rt_ahead_within_window_protected : for + n : Nat for + e : Nat for + k : Nat for + f : Bool { rt_protected ( Nat.add ( n , e ) , n , 1n + Nat.add ( e , k ) , f ) == True { } : Bool }
@@ -1871,6 +2698,152 @@ a7ddf0cb7323bd51  slot_unbound_never_quiesces  law slot_unbound_never_quiesces :
 d2f1459314d3bf87  stop_length_is_max_tokens  law stop_length_is_max_tokens : for c : Bool { stop_reason ( GeLength { } , c ) == SrMaxTokens { } : StopReason }
 e06afa1753839470  stop_sequence_needs_stop_string  law stop_sequence_needs_stop_string : for + e : GenEnd for c : Bool { Bool.or ( Bool.not ( sr_is_stop_sequence ( stop_reason ( e , c ) ) ) , ge_is_stop_string ( e ) ) == True { } : Bool }
 02fd1bd807dd2f14  stop_tool_use_needs_calls  law stop_tool_use_needs_calls : for e : GenEnd { sr_is_tool_use ( stop_reason ( e , False { } ) ) == False { } : Bool }
+48f3abe118aed3f6  sv_asked_never_dropped  law sv_asked_never_dropped : for + n : Nat for + p : Bool for + s : Bool for + m : Nat { sv_admit_is_none ( sv_admit ( 1n + n , p , s , m ) ) == False { } : Bool }
+# promise sv_asked_never_dropped: a request that names at least one tool server is never treated as naming none
+22fe4a2e6ba11201  sv_both_names_clash  law sv_both_names_clash : { sv_route_clash ( sv_route ( True { } , True { } ) ) == True { } : Bool }
+# promise sv_both_names_clash: a tool name that is both a client tool and a server-side tool is a clash
+8d1056c6e2afaf70  sv_call_past_take_never_runs  law sv_call_past_take_never_runs : for + w : Bool for + c : Bool for + t : Nat for + d : Nat { sv_call_runs ( w , c , Nat.add ( t , d ) , t ) == False { } : Bool }
+# promise sv_call_past_take_never_runs: a call at or past the number of calls the round may run is never sent
+# harm sv_call_past_take_never_runs: a round could exceed the per-request call limit by one call
+1f242a8f682b9030  sv_cancelled_call_never_runs  law sv_cancelled_call_never_runs : for + w : Bool for + i : Nat for + t : Nat { sv_call_runs ( w , True { } , i , t ) == False { } : Bool }
+# promise sv_cancelled_call_never_runs: once the reply is cancelled (or its client is gone), no further call is sent to any server
+# harm sv_cancelled_call_never_runs: a cancelled request would go on causing side effects on remote tool servers
+5a6240c9af5853ec  sv_cancelled_never_goes_on  law sv_cancelled_never_goes_on : for + n : SvNext for + b : Bool for + l : Nat { sv_goes_on_live ( True { } , n , b , l ) == False { } : Bool }
+# promise sv_cancelled_never_goes_on: once the reply is cancelled (or its client is gone), the loop never generates another round
+# harm sv_cancelled_never_goes_on: a cancel sent with the reply's id would be ignored after the first round, and the card would keep generating for nobody
+78049a43fd4f30d5  sv_client_call_stops  law sv_client_call_stops : for + e : Bool for + s : Nat for + c : Nat for + n : Nat for + m : Nat { sv_goes_on ( sv_next ( e , s , 1n + c , n , m ) ) == False { } : Bool }
+# promise sv_client_call_stops: a round in which the model called a client tool never generates another round
+a996f4fa860f42d5  sv_client_calls_wait  law sv_client_calls_wait : for + s : Nat for + c : Nat for + n : Nat for + m : Nat { sv_waits_client ( sv_next ( True { } , 1n + s , 1n + c , n , m ) ) == True { } : Bool }
+# promise sv_client_calls_wait: a round the model ended with client calls stops waiting for the client, also when it ran server-side calls
+# harm sv_client_calls_wait: the client would be told to resume a turn whose own tool calls it never answered
+121e107ba5173c3d  sv_client_tool_never_server  law sv_client_tool_never_server : for + s : Bool { sv_route_server ( sv_route ( s , True { } ) ) == False { } : Bool }
+# promise sv_client_tool_never_server: a call whose name is one of the client's tools is never run server-side
+# harm sv_client_tool_never_server: the client's call (and its arguments) would go to a remote tool server
+c2f67c24de81fae5  sv_cut_round_never_runs  law sv_cut_round_never_runs : for + s : Nat for + c : Nat for + n : Nat for + m : Nat { sv_runs ( sv_next ( False { } , s , c , n , m ) ) == False { } : Bool }
+# promise sv_cut_round_never_runs: a round cut by the length limit, a stop string or a cancel never runs its calls
+# harm sv_cut_round_never_runs: a half-written call, or one the client cancelled, would reach a remote tool server
+cda40479ac87dadc  sv_foreign_never_runs  law sv_foreign_never_runs : for + n : Nat for + p : Bool for + m : Nat { sv_admit_runs ( sv_admit ( n , p , False { } , m ) ) == False { } : Bool }
+# promise sv_foreign_never_runs: a request that names tool servers and comes from a page of another site never runs them
+# harm sv_foreign_never_runs: any web page open in a browser that can reach the server could make it call allow-listed
+e767e42e69ca25e2  sv_left_covers_unspent  law sv_left_covers_unspent : for + m : Nat for + u : Nat { Nat.is_le ( Nat.sub ( m , u ) , sv_tokens_left ( m , u ) ) == True { } : Bool }
+# promise sv_left_covers_unspent: the next round is given at least every output token left of the request's limit
+# harm sv_left_covers_unspent: a round given less is cut by its own length limit, and the reply ends with max_tokens while the client's limit is far from spent
+49a485d9c2c0caef  sv_left_goes_on  law sv_left_goes_on : for + b : Bool for + l : Nat { sv_round_goes_on ( SvRunGoOn { } , b , 1n + l ) == True { } : Bool }
+# promise sv_left_goes_on: a round the round's decision continues generates again while output tokens are left of the limit
+14be5742b0290b9b  sv_left_within_limit  law sv_left_within_limit : for + m : Nat for + u : Nat { Nat.is_le ( sv_tokens_left ( m , u ) , Nat.sub ( m , u ) ) == True { } : Bool }
+# promise sv_left_within_limit: a round is never given more output tokens than are left of the request's limit after the rounds before
+# harm sv_left_within_limit: one reply could generate many times the max_tokens its client asked for
+ad7b60e79797d231  sv_list_ends_without_cursor  law sv_list_ends_without_cursor : for + p : Nat for + m : Nat { sv_list_more ( False { } , p , m ) == False { } : Bool }
+# promise sv_list_ends_without_cursor: a tool-list page without a cursor is the last one asked for
+798d61bec2261893  sv_list_follows_cursor  law sv_list_follows_cursor : for + n : Nat for + d : Nat { sv_list_more ( True { } , n , Nat.add ( n , 1n + d ) ) == True { } : Bool }
+# promise sv_list_follows_cursor: a tool list with a cursor is read on while pages are left
+491519d44ff55632  sv_list_within_pages  law sv_list_within_pages : for + c : Bool for + m : Nat for + d : Nat { sv_list_more ( c , Nat.add ( m , d ) , m ) == False { } : Bool }
+# promise sv_list_within_pages: once `most` pages of a tool list were read, no further page is asked for
+# harm sv_list_within_pages: a server that always answers with a cursor would hold the request forever
+0da8a1aef6c22213  sv_live_round_goes_on  law sv_live_round_goes_on : for + l : Nat { Bool.and ( sv_goes_on_live ( False { } , SvRunGoOn { } , False { } , l ) , sv_goes_on_live ( False { } , SvRunGoOn { } , True { } , 1n + l ) ) == True { } : Bool }
+# promise sv_live_round_goes_on: a reply not cancelled, whose round decision goes on, generates another round when it has no output limit (whatever is counted as left) or has output tokens left of its limit
+# harm sv_live_round_goes_on: a tool loop would stop with pause_turn after its first round, for every request that sets max_tokens or for every request
+e72d1bedb1489661  sv_live_within_rules  law sv_live_within_rules : for + c : Bool for + n : SvNext for + b : Bool for + l : Nat { Bool.and ( sv_goes_on_live ( c , n , b , l ) , Bool.not ( sv_round_goes_on ( n , b , l ) ) ) == False { } : Bool }
+# promise sv_live_within_rules: the loop never generates a round that the round's own decision or the output limit refuses, cancelled or not
+# harm sv_live_within_rules: a reply would run past its round bound or its max_tokens while nobody cancelled it
+0b0636ad5c37a4d8  sv_never_past_rounds  law sv_never_past_rounds : for + e : Bool for + s : Nat for + c : Nat for + m : Nat for + d : Nat { sv_goes_on ( sv_next ( e , s , c , Nat.add ( m , d ) , m ) ) == False { } : Bool }
+# promise sv_never_past_rounds: once `most` rounds were generated, the loop never generates another
+# harm sv_never_past_rounds: a model that keeps calling tools would hold the request (and the card's turns) forever
+42bcad226d94b15d  sv_no_clash_without_client  law sv_no_clash_without_client : for + s : Bool { sv_route_clash ( sv_route ( s , False { } ) ) == False { } : Bool }
+# promise sv_no_clash_without_client: a name that is not one of the client's tools is never a clash
+# harm sv_no_clash_without_client: every request with tool servers would be refused as a clash
+4b208d45d28fe2d5  sv_no_client_never_waits  law sv_no_client_never_waits : for + e : Bool for + s : Nat for + n : Nat for + m : Nat { sv_waits_client ( sv_next ( e , s , 0n , n , m ) ) == False { } : Bool }
+# promise sv_no_client_never_waits: a round without client calls never stops as if client calls were waiting
+# harm sv_no_client_never_waits: the client would be asked for results of calls that are not in the reply
+e23256c94ca420e2  sv_no_server_call_never_runs  law sv_no_server_call_never_runs : for + e : Bool for + c : Nat for + n : Nat for + m : Nat { sv_runs ( sv_next ( e , 0n , c , n , m ) ) == False { } : Bool }
+# promise sv_no_server_call_never_runs: a round in which the model called no server-side tool neither runs tools nor generates again
+32edef01c8e98ddd  sv_over_limit_never_runs  law sv_over_limit_never_runs : for + m : Nat for + d : Nat for + p : Bool for + s : Bool { sv_admit_runs ( sv_admit ( Nat.add ( m , 1n + d ) , p , s , m ) ) == False { } : Bool }
+# promise sv_over_limit_never_runs: a request naming more than `most` tool servers is never run
+# harm sv_over_limit_never_runs: one request could fan out to any number of outbound connections
+0b46f28fd6c7abde  sv_proxy_off_never_runs  law sv_proxy_off_never_runs : for + n : Nat for + s : Bool for + m : Nat { sv_admit_runs ( sv_admit ( n , False { } , s , m ) ) == False { } : Bool }
+# promise sv_proxy_off_never_runs: a request that names tool servers on a server without the MCP proxy never runs them
+# harm sv_proxy_off_never_runs: the server would connect to client-named addresses with none of the proxy's allow rules
+6c22de97892e2716  sv_repaired_call_never_runs  law sv_repaired_call_never_runs : for + c : Bool for + i : Nat for + t : Nat { sv_call_runs ( False { } , c , i , t ) == False { } : Bool }
+# promise sv_repaired_call_never_runs: a call the parser closed at the end of generation (not finished by the model) is never sent to its server
+# harm sv_repaired_call_never_runs: a call whose arguments were cut mid-value would run remotely with the partial value
+0cea56bb4c59517b  sv_result_fits_whole  law sv_result_fits_whole : for + l : Nat for + d : Nat { sv_result_keep ( l , Nat.add ( l , d ) ) == l : Nat }
+# promise sv_result_fits_whole: a tool result no longer than the cap is kept whole
+d9a093e3018be72a  sv_result_within_cap  law sv_result_within_cap : for + l : Nat for + c : Nat { Nat.is_le ( sv_result_keep ( l , c ) , c ) == True { } : Bool }
+# promise sv_result_within_cap: the bytes of a tool result kept for the prompt never exceed the cap
+# harm sv_result_within_cap: a large tool answer would fill the context, or the host's memory
+026463831796631e  sv_result_within_len  law sv_result_within_len : for + l : Nat for + c : Nat { Nat.is_le ( sv_result_keep ( l , c ) , l ) == True { } : Bool }
+# promise sv_result_within_len: the bytes kept of a tool result never exceed its length
+e1f117208c43e228  sv_room_goes_on  law sv_room_goes_on : for + s : Nat for + n : Nat for + d : Nat { sv_goes_on ( sv_next ( True { } , 1n + s , 0n , n , Nat.add ( n , 1n + d ) ) ) == True { } : Bool }
+# promise sv_room_goes_on: a round the model ended with server-side calls and no client call generates again while rounds are left
+4e7eb3740cce8ede  sv_round_within_rules  law sv_round_within_rules : for + n : SvNext for + b : Bool for + l : Nat { Bool.and ( sv_round_goes_on ( n , b , l ) , Bool.not ( sv_goes_on ( n ) ) ) == False { } : Bool }
+# promise sv_round_within_rules: the loop never generates a round that the round's own decision stops, whatever is left of the limit
+29f2777aa254ad27  sv_server_calls_always_run  law sv_server_calls_always_run : for + s : Nat for + c : Nat for + n : Nat for + m : Nat { sv_runs ( sv_next ( True { } , 1n + s , c , n , m ) ) == True { } : Bool }
+# promise sv_server_calls_always_run: in a round the model ended, its server-side calls are run whether or not the loop goes on
+53d1276b0b8ecaaf  sv_server_tool_runs  law sv_server_tool_runs : { sv_route_server ( sv_route ( True { } , False { } ) ) == True { } : Bool }
+# promise sv_server_tool_runs: a call of a server-side tool that is not a client tool is run server-side
+3d2dc320c2fba9ac  sv_spent_keeps_stop_reason  law sv_spent_keeps_stop_reason : for + n : SvNext for + b : Bool for + l : Nat { Bool.and ( sv_budget_spent ( n , b , l ) , Bool.not ( sv_goes_on ( n ) ) ) == False { } : Bool }
+# promise sv_spent_keeps_stop_reason: a round whose own decision stops (client calls waiting, no round left, nothing to run) never stops for the output limit instead
+c44fcc1a939a35da  sv_spent_never_goes_on  law sv_spent_never_goes_on : for + n : SvNext { sv_round_goes_on ( n , True { } , 0n ) == False { } : Bool }
+# promise sv_spent_never_goes_on: once the request's output-token limit is spent, the loop never generates another round
+# harm sv_spent_never_goes_on: a round given no limit (0 means none to the chat path) would generate to the end of the context
+5b888579a90058f1  sv_spent_only_when_spent  law sv_spent_only_when_spent : for + n : SvNext for + b : Bool for + l : Nat { Bool.and ( sv_budget_spent ( n , b , l ) , Bool.or ( Bool.not ( b ) , Nat.is_gt ( l , 0n ) ) ) == False { } : Bool }
+# promise sv_spent_only_when_spent: the reply stops for the output limit only when the request set one and none of it is left
+a3ba3d17fbb186b5  sv_spent_says_so  law sv_spent_says_so : { sv_budget_spent ( SvRunGoOn { } , True { } , 0n ) == True { } : Bool }
+# promise sv_spent_says_so: a reply whose round decision goes on but whose output limit is spent stops for the limit
+ca25adadd6fde54c  sv_take_all_that_fit  law sv_take_all_that_fit : for + d : Nat for + a : Nat for + r : Nat { sv_calls_take ( d , a , Nat.add ( d , Nat.add ( a , r ) ) ) == a : Nat }
+# promise sv_take_all_that_fit: when the round's calls fit in what is left of the limit, every one of them runs
+56a9cee52acc00e5  sv_take_within_asked  law sv_take_within_asked : for + d : Nat for + a : Nat for + m : Nat { Nat.is_le ( sv_calls_take ( d , a , m ) , a ) == True { } : Bool }
+# promise sv_take_within_asked: the calls run in a round never exceed the calls the model made in it
+4e4bee79a47409d6  sv_take_within_room  law sv_take_within_room : for + d : Nat for + a : Nat for + m : Nat { Nat.is_le ( sv_calls_take ( d , a , m ) , Nat.sub ( m , d ) ) == True { } : Bool }
+# promise sv_take_within_room: the calls run in a round never exceed what is left of the per-request call limit
+# harm sv_take_within_room: one request could make any number of outbound calls
+96832aa42ee914d3  sv_unasked_runs_as_before  law sv_unasked_runs_as_before : for + p : Bool for + s : Bool for + m : Nat { sv_admit_is_none ( sv_admit ( 0n , p , s , m ) ) == True { } : Bool }
+# promise sv_unasked_runs_as_before: a request naming no tool server runs as any other request, whatever the proxy setting and wherever it comes from
+# harm sv_unasked_runs_as_before: every request without tool servers would be refused
+ad28bec100b98ac0  sv_unknown_never_server  law sv_unknown_never_server : for + c : Bool { sv_route_server ( sv_route ( False { } , c ) ) == False { } : Bool }
+# promise sv_unknown_never_server: a call whose name is not one of the request's server-side tools is never run server-side
+f8b122d170b0a30a  sv_unlimited_goes_on  law sv_unlimited_goes_on : for + l : Nat { sv_round_goes_on ( SvRunGoOn { } , False { } , l ) == True { } : Bool }
+# promise sv_unlimited_goes_on: a request without an output limit generates its rounds as the round decision says, without a token bound
+425291a5e0a9400e  sv_whole_live_call_runs  law sv_whole_live_call_runs : for + i : Nat for + d : Nat { sv_call_runs ( True { } , False { } , i , Nat.add ( i , 1n + d ) ) == True { } : Bool }
+# promise sv_whole_live_call_runs: a call the model finished, inside the round's take, of a reply not cancelled, is run
+a378964733894e9d  sv_within_limit_runs  law sv_within_limit_runs : for + n : Nat for + d : Nat { sv_admit_runs ( sv_admit ( 1n + n , True { } , True { } , Nat.add ( 1n + n , d ) ) ) == True { } : Bool }
+# promise sv_within_limit_runs: with the MCP proxy on, a request that passes the site rule and names between one and `most` servers runs them
+46ab38ee952ff713  think_answer_kept  law think_answer_kept : for + n : Nat for + cap : Nat for + c : Nat for + room : Nat for + forced : Bool { think_act ( False { } , n , cap , c , room , forced ) == TaFeed { n } : ThinkAct }
+# promise think_answer_kept: a token of the answer is always kept by the thinking budget and leaves the reasoning count unchanged
+0d36fc68c1187832  think_below_cap_counted  law think_below_cap_counted : for + n : Nat for + d : Nat for + c : Nat for + room : Nat { think_kept ( think_act ( True { } , n , Nat.add ( n , 1n + d ) , c , Nat.add ( c , 1n + room ) , False { } ) , n ) == 1n + n : Nat }
+# promise think_below_cap_counted: a reasoning token below the cap, with room for it and the marker after it and no forced close yet, is kept and counted once
+1cabbffc63617615  think_budget_penalised_only_carried  law think_budget_penalised_only_carried : for + c : Bool { Bool.and ( think_penalties_ok ( True { } , True { } , c ) , Bool.not ( c ) ) == False { } : Bool }
+# promise think_budget_penalised_only_carried: a request whose thinking budget is applied never runs with sampling penalties or a logit bias unless their state carries over to the resumed answer.
+# harm think_budget_penalised_only_carried: after the forced close the answer would be sampled without the reasoning's penalty counts, and a banned end-of-thinking marker would still be written.
+3306d4cdb18a3f15  think_cap_full_budget  law think_cap_full_budget : for + b : Nat for + c : Nat for + e : Nat { think_cap ( b , Nat.add ( c , Nat.add ( b , 1n + e ) ) , c ) == b : Nat }
+# promise think_cap_full_budget: when the budget, the marker and at least one answer token fit in max_new, the reply may reason for its whole budget
+95cf652ef263c27a  think_cap_leaves_close  law think_cap_leaves_close : for + b : Nat for + c : Nat for + e : Nat { Nat.is_le ( Nat.add ( c , think_cap ( b , Nat.add ( c , e ) , c ) ) , Nat.add ( c , e ) ) == True { } : Bool }
+# promise think_cap_leaves_close: the reasoning cap leaves room for the whole end-of-thinking marker inside max_new whenever the marker fits at all
+# harm think_cap_leaves_close: a reply would reason up to a cap where the marker no longer fits and end without its answer
+08655338a10f28b3  think_cap_reserves_one  law think_cap_reserves_one : for + b : Nat for + c : Nat for + k : Nat for + e : Nat { Nat.is_le ( Nat.min ( b , k ) , think_cap ( b , Nat.add ( c , Nat.add ( k , 1n + e ) ) , c ) ) == True { } : Bool }
+# promise think_cap_reserves_one: when max_new holds the marker and k + 1 more tokens, the reply may reason for k tokens or its whole budget, whichever is less
+# harm think_cap_reserves_one: a max_tokens just above budget_tokens would leave the reply no reasoning at all
+4b3f1edc36a09961  think_cap_within_budget  law think_cap_within_budget : for + b : Nat for + m : Nat for + c : Nat { Nat.is_le ( think_cap ( b , m , c ) , b ) == True { } : Bool }
+# promise think_cap_within_budget: the reasoning cap never exceeds the budget the request gave
+# harm think_cap_within_budget: a reply would reason past the client's budget_tokens and spend its answer tokens on it
+f800bf772db39ae6  think_close_at_cap  law think_close_at_cap : for + n : Nat for + c : Nat for + e : Nat { think_is_close ( think_act ( True { } , n , n , c , Nat.add ( c , e ) , False { } ) ) == True { } : Bool }
+# promise think_close_at_cap: a reply that reaches the cap inside its reasoning, with room for the marker and not yet forced, gets the marker
+76a58b050de2d329  think_close_fits  law think_close_fits : for + t : Bool for + n : Nat for + cap : Nat for + room : Nat for + d : Nat for + forced : Bool { think_is_close ( think_act ( t , n , cap , Nat.add ( room , 1n + d ) , room , forced ) ) == False { } : Bool }
+# promise think_close_fits: the end-of-thinking marker is forced only where all of it fits in what the reply may still generate
+# harm think_close_fits: the forced marker would push the reply past its max_new and the context it was admitted with
+7e3760e002e23fa8  think_close_once  law think_close_once : for + t : Bool for + n : Nat for + cap : Nat for + c : Nat for + room : Nat { think_is_close ( think_act ( t , n , cap , c , room , True { } ) ) == False { } : Bool }
+# promise think_close_once: the end-of-thinking marker is forced at most once in a reply
+39e7f02320ebb493  think_never_past_cap  law think_never_past_cap : for + cap : Nat for + e : Nat for + c : Nat for + room : Nat for + forced : Bool { think_is_feed ( think_act ( True { } , Nat.add ( cap , e ) , cap , c , room , forced ) ) == False { } : Bool }
+# promise think_never_past_cap: a reasoning token at or past the cap is never kept
+# harm think_never_past_cap: the reasoning span would outgrow the budget
+8f87e6a5e636f3c8  think_penalties_rest_ok  law think_penalties_rest_ok : for + b : Bool for + c : Bool { Bool.and ( think_penalties_ok ( False { } , b , c ) , think_penalties_ok ( b , False { } , c ) ) == True { } : Bool }
+# promise think_penalties_rest_ok: a request without a thinking budget, or without penalties, is never refused by this rule.
+bbfe8a0c9fa2eaeb  think_sent_counts_written  law think_sent_counts_written : for + a : ThinkAct for + s : Nat for + c : Nat { think_sent ( a , s , c ) == Nat.add ( think_written ( a , c ) , s ) : Nat }
+# promise think_sent_counts_written: the reply's written-token count after a step is the count before it plus exactly the tokens the step wrote: one for a token kept, the whole marker for a forced close, none for an end
+# harm think_sent_counts_written: a miscounted marker would let the resumed answer run past max_tokens, or cut it short
+7cb96959a8b9c326  think_sent_within_room  law think_sent_within_room : for + t : Bool for + n : Nat for + cap : Nat for + c : Nat for + r : Nat for + s : Nat for + f : Bool { Nat.is_le ( think_sent ( think_act ( t , n , cap , c , 1n + r , f ) , s , c ) , Nat.add ( 1n + r , s ) ) == True { } : Bool }
+# promise think_sent_within_room: a step taken while the reply may still generate a token never counts the reply past what it may generate
+# harm think_sent_within_room: the resumed answer would be given room past max_tokens and the context it was admitted with
 4fe24103e68cc08f  tool_auto_never_forces  law tool_auto_never_forces : for g : Bool { tool_choice_forces ( TcAuto { } , g ) == False { } : Bool }
 9a9a069d38d51c47  tool_choice_named_needs_tools  law tool_choice_named_needs_tools : { tool_choice_valid ( TcNamed { } , False { } ) == False { } : Bool }
 # promise tool_choice_named_needs_tools: forcing a named tool when no tools are provided is always refused
