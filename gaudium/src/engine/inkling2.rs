@@ -133,6 +133,8 @@ fn inkling2_spec_draft_k(routed: bool, block: u64, draft_k: &[u64]) -> u64 {
 pub const IK_CHUNK: u64 = 4096;
 /// Largest prefill tile planned into the activation scratch.
 pub const IK_MAX_PREFILL_TILE: u64 = 256;
+/// Largest prefill tile the routed mixture-of-experts form is planned for.
+const IK_ROUTED_MAX_PREFILL_TILE: u64 = 128;
 /// Smallest prefill tile the memory planner falls back to before refusing a configuration.
 const IK_MIN_PREFILL_TILE: u64 = 8;
 /// Shared recipe workspace floor, so lazily compiled recipes never need a device allocation.
@@ -1389,7 +1391,19 @@ fn try_load_ledger(
 /// Refuses a teacher-forced reference stream holding an id the model cannot emit (negative, or at
 /// or past `vocab_out`) before anything is generated: each forced id is emitted in place of the
 /// engine's token and fed back to the embedding gather.
-fn check_forced_tokens(force: Option<&[i32]>, vocab_out: u64) -> Result<(), String> {
+///
+/// A sampled request is refused as well: the forks and the top-1 agreement teacher forcing
+/// reports compare the reference stream with the greedy token, which a sampled pick is not.
+fn check_forced_tokens(
+    force: Option<&[i32]>,
+    vocab_out: u64,
+    temperature: f32,
+) -> Result<(), String> {
+    if force.is_some() && temperature > 0.0 {
+        return Err(format!(
+            "teacher forcing compares the reference stream with the greedy token: it needs temperature 0, got {temperature}"
+        ));
+    }
     match force
         .into_iter()
         .flatten()
@@ -1661,7 +1675,12 @@ impl IkPlan {
 /// on top). Exactly what `Inkling2Engine::load` allocates for the same inputs.
 pub fn hbm_plan_bytes(spec: &ModelSpec, max_ctx: u64, prefill_tile: u64) -> Result<[u64; 4], String> {
     let max_ctx = align_up(max_ctx.max(IK_CHUNK), IK_CHUNK);
-    let tile = prefill_tile.clamp(1, IK_MAX_PREFILL_TILE);
+    let tile = crate::verified::ikr_prefill_tile(
+        prefill_tile,
+        false,
+        IK_ROUTED_MAX_PREFILL_TILE,
+        IK_MAX_PREFILL_TILE,
+    );
     let d = IkDims::from_spec(spec, tile)?;
     let p = IkPlan::try_build(&d, max_ctx, max_ctx / IK_CHUNK, tile, 1)?;
     let (w, kv, rings, acts, _) = p.ledger().breakdown();
@@ -2033,8 +2052,12 @@ impl Inkling2Engine {
         let reuse_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
 
         // ---- Plan: the largest prefill tile whose exact plan fits the card ----
-        let max_tile = if routed { 128 } else { IK_MAX_PREFILL_TILE };
-        let mut tile = cfg.prefill_tile.clamp(1, max_tile);
+        let mut tile = crate::verified::ikr_prefill_tile(
+            cfg.prefill_tile,
+            routed,
+            IK_ROUTED_MAX_PREFILL_TILE,
+            IK_MAX_PREFILL_TILE,
+        );
         let (dims, plan, mtp_geo, mtp_plan) = loop {
             // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
             let mut d = IkDims::from_spec(&spec, tile.max(step_rows))?
@@ -3169,7 +3192,11 @@ impl Inkling2Engine {
                 self.dims.vocab_in
             ));
         }
-        check_forced_tokens(params.force_tokens.as_deref(), self.dims.vocab_out)?;
+        check_forced_tokens(
+            params.force_tokens.as_deref(),
+            self.dims.vocab_out,
+            params.temperature,
+        )?;
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
                 .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
@@ -4020,14 +4047,29 @@ mod tests {
 
     #[test]
     fn forced_tokens_outside_the_vocabulary_are_refused() {
-        assert!(check_forced_tokens(None, 10).is_ok());
-        assert!(check_forced_tokens(Some(&[]), 10).is_ok());
-        assert!(check_forced_tokens(Some(&[0, 5, 9]), 10).is_ok());
-        let e = check_forced_tokens(Some(&[1, -1, 2]), 10).unwrap_err();
+        assert!(check_forced_tokens(None, 10, 0.0).is_ok());
+        assert!(check_forced_tokens(Some(&[]), 10, 0.0).is_ok());
+        assert!(check_forced_tokens(Some(&[0, 5, 9]), 10, 0.0).is_ok());
+        let e = check_forced_tokens(Some(&[1, -1, 2]), 10, 0.0).unwrap_err();
         assert!(e.contains("-1") && e.contains("position 1"), "{e}");
-        let e = check_forced_tokens(Some(&[1, 2, 10]), 10).unwrap_err();
+        let e = check_forced_tokens(Some(&[1, 2, 10]), 10, 0.0).unwrap_err();
         assert!(e.contains("10 at position 2") && e.contains("(0..10)"), "{e}");
-        assert!(check_forced_tokens(Some(&[i32::MAX]), 10).is_err());
+        assert!(check_forced_tokens(Some(&[i32::MAX]), 10, 0.0).is_err());
+        // a sampled request is refused, an unforced one is not
+        let e = check_forced_tokens(Some(&[1, 2]), 10, 0.7).unwrap_err();
+        assert!(e.contains("temperature 0"), "{e}");
+        assert!(check_forced_tokens(None, 10, 0.7).is_ok());
+    }
+
+    #[test]
+    fn prefill_tile_start_today() {
+        use crate::verified::ikr_prefill_tile as tile;
+        // today's limits (the laws only bound the result)
+        assert_eq!(tile(256, false, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 256);
+        assert_eq!(tile(1000, false, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 256);
+        assert_eq!(tile(256, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 128);
+        assert_eq!(tile(64, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 64);
+        assert_eq!(tile(0, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 1);
     }
 
     #[test]

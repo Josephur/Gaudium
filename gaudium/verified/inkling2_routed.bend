@@ -1999,3 +1999,102 @@ def ikr_mtp_width_progress(routed, bpp):
       match bpp:
         case 0n: {==}
         case 1n+_: {==}
+
+# ============================================================================
+# 7. Prefill tile the plan search starts from
+# ============================================================================
+
+# Widest prefill tile a form may use: the engine's own limit `max_tile`, and for the routed form
+# also `routed_max` (its expert plan is laid out for tiles up to that many rows).
+def ikr_prefill_tile_cap(routed: Bool, routed_max: Nat, max_tile: Nat) -> Nat:
+  match routed:
+    case True{}:
+      Nat.min(routed_max, max_tile)
+    case False{}:
+      max_tile
+
+# Prefill tile the device-memory plan search starts from: the requested rows, at least one, at
+# most what the form may use. Rings and activations are sized from it.
+def ikr_prefill_tile(req: Nat, routed: Bool, routed_max: Nat, max_tile: Nat) -> Nat:
+  Nat.max(1n, Nat.min(req, ikr_prefill_tile_cap(routed, routed_max, max_tile)))
+
+def ikrp_min_add(+a: Nat, e: Nat) -> {Nat.min(a, Nat.add(a, e)) == a : Nat}:
+  match a:
+    case 0n: {==}
+    case 1n+ap:
+      %Equal.sym(Nat, Nat.min(ap, Nat.add(ap, e)), ap, ikrp_min_add(ap, e)) : {1n+_ == 1n+ap : Nat}
+      {==}
+
+def ikrp_cap_le_max(routed: Bool, +rm: Nat, +mx: Nat) -> {Nat.is_le(ikr_prefill_tile_cap(routed, rm, mx), mx) == True{} : Bool}:
+  match routed:
+    case True{}:
+      L.nat_min_le_r(rm, mx)
+    case False{}:
+      L.nat_le_refl(mx)
+
+# promise: the prefill tile always has at least one row.
+# harm: a zero-row tile would size the rings and activations of the plan at nothing.
+# catches: the one-row floor dropped (Nat.min(req, cap) returned as is)
+law ikr_prefill_tile_some:
+  for +req: Nat
+  for +routed: Bool
+  for +rm: Nat
+  for +mx: Nat
+  {Nat.is_le(1n, ikr_prefill_tile(req, routed, rm, mx)) == True{} : Bool}
+
+def ikr_prefill_tile_some(req, routed, rm, mx):
+  L.nat_max_ge_l(1n, Nat.min(req, ikr_prefill_tile_cap(routed, rm, mx)))
+
+# promise: the prefill tile never exceeds the engine's tile limit, in either form.
+# harm: the plan would size buffers for a tile wider than the prefill recipes are built for.
+# catches: the cap ignored (Nat.max(1n, req) returned)
+law ikr_prefill_tile_within:
+  for +req: Nat
+  for +routed: Bool
+  for +rm: Nat
+  for +m: Nat
+  {Nat.is_le(ikr_prefill_tile(req, routed, rm, 1n+m), 1n+m) == True{} : Bool}
+
+def ikr_prefill_tile_within(req, routed, rm, m):
+  +cap = ikr_prefill_tile_cap(routed, rm, 1n+m)
+  G.g_nat_max_le(1n, Nat.min(req, cap), 1n+m, L.nat_le_zero(m), L.nat_le_trans(Nat.min(req, cap), cap, 1n+m, L.nat_min_le_r(req, cap), ikrp_cap_le_max(routed, rm, 1n+m)))
+
+# promise: the routed form's prefill tile never exceeds the routed tile limit.
+# harm: routed experts would be planned for more rows than their layout holds.
+# catches: the routed limit ignored (the routed cap set to max_tile)
+law ikr_prefill_tile_routed_within:
+  for +req: Nat
+  for +r: Nat
+  for +mx: Nat
+  {Nat.is_le(ikr_prefill_tile(req, True{}, 1n+r, mx), 1n+r) == True{} : Bool}
+
+def ikr_prefill_tile_routed_within(req, r, mx):
+  +cap = Nat.min(1n+r, mx)
+  G.g_nat_max_le(1n, Nat.min(req, cap), 1n+r, L.nat_le_zero(r), L.nat_le_trans(Nat.min(req, cap), cap, 1n+r, L.nat_min_le_r(req, cap), L.nat_min_le_l(1n+r, mx)))
+
+# promise: the prefill tile is never wider than the rows asked for (one row at least).
+# harm: the plan would take more device memory than the operator's tile setting allows.
+# catches: the request ignored (the cap returned whatever was asked)
+law ikr_prefill_tile_never_widens:
+  for +req: Nat
+  for +routed: Bool
+  for +rm: Nat
+  for +mx: Nat
+  {Nat.is_le(ikr_prefill_tile(req, routed, rm, mx), Nat.max(1n, req)) == True{} : Bool}
+
+def ikr_prefill_tile_never_widens(req, routed, rm, mx):
+  +cap = ikr_prefill_tile_cap(routed, rm, mx)
+  G.g_nat_max_le(1n, Nat.min(req, cap), Nat.max(1n, req), L.nat_max_ge_l(1n, req), L.nat_le_trans(Nat.min(req, cap), req, Nat.max(1n, req), L.nat_min_le_l(req, cap), L.nat_max_ge_r(1n, req)))
+
+# promise: in the dense form, a tile request the engine's limit allows is used as asked.
+# harm: prefill would run in narrower tiles than asked for, with more launches per prompt.
+# catches: the dense form held to the routed limit as well
+law ikr_prefill_tile_dense_as_asked:
+  for +r: Nat
+  for +rm: Nat
+  for +e: Nat
+  {ikr_prefill_tile(1n+r, False{}, rm, Nat.add(1n+r, e)) == 1n+r : Nat}
+
+def ikr_prefill_tile_dense_as_asked(r, rm, e):
+  %Equal.sym(Nat, Nat.min(1n+r, Nat.add(1n+r, e)), 1n+r, ikrp_min_add(1n+r, e)) : {Nat.max(1n, _) == 1n+r : Nat}
+  G.g_nat_max_one_succ(r)
