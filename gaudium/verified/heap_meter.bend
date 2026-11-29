@@ -229,6 +229,51 @@ def meter_next_moves_at(+i: Nat, b: Bool, eb: {b == True{} : Bool}) -> {Nat.is_e
 def meter_lt_above(+x: Nat, +k: Nat) -> {Nat.is_lt(x, Nat.add(1n+k, x)) == True{} : Bool}:
   L.nat_lt_le_trans(x, 1n+x, Nat.add(1n+k, x), L.nat_lt_succ_self(x), L.nat_add_le_l(k, x))
 
+def meter_le_succ_one(+cp: Nat, h: {Nat.is_le(1n+cp, 1n) == True{} : Bool}) -> {Nat.is_le(1n+cp, 1n) == True{} : Bool}:
+  match cp:
+    case 0n: {==}
+    case 1n+cpp:
+      L.bool_absurd({Nat.is_le(1n+1n+cpp, 1n) == True{} : Bool}, h)
+
+# `cap - i` is at most one slot when the table ends at or before the slot after `i`.
+def meter_sub_succ_le(+cap: Nat, +i: Nat, h: {Nat.is_le(cap, Nat.add(i, 1n)) == True{} : Bool}) -> {Nat.is_le(Nat.sub(cap, i), 1n) == True{} : Bool}:
+  match cap i:
+    case 0n _:
+      {==}
+    case 1n+cp 0n:
+      meter_le_succ_one(cp, h)
+    case 1n+cp 1n+ip:
+      meter_sub_succ_le(cp, ip, h)
+
+def meter_gap_next_wrap(+i: Nat, +c: Nat, hle: {Nat.is_le(1n+c, Nat.add(i, 1n)) == True{} : Bool}) -> {Nat.is_le(meter_gap(i, 0n, 1n+c), 1n) == True{} : Bool}:
+  match i:
+    case 0n: {==}
+    case 1n+ip:
+      %Equal.sym(Nat, Nat.add(Nat.sub(1n+c, 1n+ip), 0n), Nat.sub(1n+c, 1n+ip), L.nat_add_zero_r(Nat.sub(1n+c, 1n+ip))) : {Nat.is_le(_, 1n) == True{} : Bool}
+      meter_sub_succ_le(1n+c, 1n+ip, hle)
+
+# The gap from slot `i` to the slot a probe visits next is at most one slot, whichever way
+# the wrap test came out: the next slot along, or the first slot after the last.
+def meter_gap_next_at(+i: Nat, +c: Nat, b: Bool, eb: {Nat.is_lt(Nat.add(i, 1n), 1n+c) == b : Bool}) -> {Nat.is_le(meter_gap(i, meter_next_at(b, i), 1n+c), 1n) == True{} : Bool}:
+  match b:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(i, Nat.add(i, 1n)), True{}, L.nat_add_le_r(i, 1n)) : {Nat.is_le(meter_gap_at(_, i, Nat.add(i, 1n), 1n+c), 1n) == True{} : Bool}
+      %Equal.sym(Nat, Nat.sub(Nat.add(i, 1n), i), 1n, L.nat_add_sub_cancel_l(i, 1n)) : {Nat.is_le(_, 1n) == True{} : Bool}
+      L.nat_le_refl(1n)
+    case False{}:
+      meter_gap_next_wrap(i, c, L.nat_not_lt_imp_le(Nat.add(i, 1n), 1n+c, eb))
+
+
+# A need of `a + (1 + d)` slots with `d <= a` and `1 <= a` is at most four times `a`:
+# the blocks, and the empty quarter, and room to spare.
+def meter_need_le_a(+a: Nat, +d: Nat, hd: {Nat.is_le(d, a) == True{} : Bool}, h1: {Nat.is_le(1n, a) == True{} : Bool}) -> {Nat.is_le(Nat.add(a, Nat.add(1n, d)), Nat.add(Nat.add(a, a), Nat.add(a, a))) == True{} : Bool}:
+  +hs = L.nat_add_le_mono(1n, 1n, d, a, L.nat_le_refl(1n), hd)
+  +hn = L.nat_add_le_mono(a, a, Nat.add(1n, d), Nat.add(1n, a), L.nat_le_refl(a), hs)
+  +hn2 = L.nat_le_subst_r(Nat.add(a, Nat.add(1n, d)), Nat.add(a, Nat.add(1n, a)), 1n+Nat.add(a, a), Equal.sym(Nat, 1n+Nat.add(a, a), Nat.add(a, Nat.add(1n, a)), Equal.sym(Nat, Nat.add(a, Nat.add(1n, a)), 1n+Nat.add(a, a), L.nat_add_succ_r(a, a))), hn)
+  +h1s = L.nat_le_trans(1n, a, Nat.add(a, a), h1, L.nat_add_le_r(a, a))
+  +hf = L.nat_add_le_mono(1n, Nat.add(a, a), Nat.add(a, a), Nat.add(a, a), h1s, L.nat_le_refl(Nat.add(a, a)))
+  L.nat_le_trans(Nat.add(a, Nat.add(1n, d)), 1n+Nat.add(a, a), Nat.add(Nat.add(a, a), Nat.add(a, a)), hn2, hf)
+
 # A table whose need fits keeps a slot empty after the insert.
 def meter_room_slot(+l: Nat, +c: Nat, b: Bool, eb: {Nat.is_le(meter_need(l), c) == b : Bool}) -> {Bool.and(b, Nat.is_le(c, Nat.add(l, 1n))) == False{} : Bool}:
   match b:
@@ -479,6 +524,17 @@ law meter_next_moves:
 def meter_next_moves(i, c):
   meter_next_moves_at(i, Nat.is_lt(Nat.add(i, 1n), Nat.add(Nat.add(i, 1n), 1n+c)), G.g_nat_lt_add_succ(Nat.add(i, 1n), c))
 
+# promise: a probe steps one slot at a time: the gap from any slot to the slot it visits next is at most one
+# harm: a probe that skipped a slot could pass the empty slot a removal relies on, and the backward shift would leave an entry off its probe run
+# catches: the probe steps two slots (meter_next_at returning Nat.add(i, 2n) inside the table)
+law meter_next_one_step:
+  for +i: Nat
+  for +c: Nat
+  {Nat.is_le(meter_gap(i, meter_next(i, 1n+c), 1n+c), 1n) == True{} : Bool}
+
+def meter_next_one_step(i, c):
+  meter_gap_next_at(i, c, Nat.is_lt(Nat.add(i, 1n), 1n+c), {==})
+
 # promise: a removal never moves an entry into a slot before the one its probe starts at, when the entry's probe run does not wrap.
 # harm: an entry moved off its probe run is never found again, and its block's release credits nothing.
 # catches: the comparison reversed (Nat.is_le(meter_gap(i, j, cap), meter_gap(home, j, cap)) replaced by Nat.is_le(meter_gap(home, j, cap), meter_gap(i, j, cap)))
@@ -609,6 +665,20 @@ law meter_room_granted:
 
 def meter_room_granted(l, e):
   L.nat_add_le_r(meter_need(l), e)
+
+# promise: the slots a table needs for one more block are at most four times the blocks it holds plus one (4 * (l + 1), written as adds as in meter_grow_within)
+# harm: a need that grew with the square of the blocks would charge a document for slots it never uses and refuse it long before its heap cap
+# catches: meter_need returning Nat.mul(Nat.add(len, 1n), Nat.add(len, 1n)) (the need squared)
+law meter_need_within:
+  for +l: Nat
+  {Nat.is_le(meter_need(l), Nat.add(Nat.add(Nat.add(l, 1n), Nat.add(l, 1n)), Nat.add(Nat.add(l, 1n), Nat.add(l, 1n)))) == True{} : Bool}
+
+def meter_need_within(l):
+  match l:
+    case 0n:
+      meter_need_le_a(Nat.add(0n, 1n), Nat.div(Nat.add(0n, 1n), 3n), G.g_nat_div_le(Nat.add(0n, 1n), 2n), {==})
+    case 1n+lp:
+      meter_need_le_a(Nat.add(1n+lp, 1n), Nat.div(Nat.add(1n+lp, 1n), 3n), G.g_nat_div_le(Nat.add(1n+lp, 1n), 2n), L.nat_le_zero(Nat.add(lp, 1n)))
 
 # promise: a table grown for an insert has room for it.
 # harm: a table grown too little would take the insert with no empty slot left.
