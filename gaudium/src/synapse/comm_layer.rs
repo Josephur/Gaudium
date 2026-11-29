@@ -1,0 +1,130 @@
+//! `--no-comm-layer`: start the SynapseAI runtime without its collective-communication layer.
+//!
+//! The runtime initialises its collective-communication (multi-card) layer at every device
+//! acquire, and that layer holds device memory for its own use. Gaudium calls no function of it,
+//! so the flag switches it off: before the runtime is loaded, the process environment gets
+//! `ENABLE_EXPERIMENTAL_FLAGS=true` and `INIT_HCCL_ON_ACQUIRE=false` (the runtime refuses the
+//! second setting without the first). The flag is opt-in and off by default.
+//!
+//! Without the flag the environment is not touched. With it, the flag wins over values already in
+//! the environment, and the start log names each value it replaced.
+
+/// The command-line flag.
+pub const FLAG: &str = "--no-comm-layer";
+
+/// The runtime settings the flag puts in the environment, in the order they are set.
+pub const SETTINGS: [(&str, &str); 2] = [
+    ("ENABLE_EXPERIMENTAL_FLAGS", "true"),
+    ("INIT_HCCL_ON_ACQUIRE", "false"),
+];
+
+/// Removes every occurrence of [`FLAG`] from `args` (wherever it stands, so every mode's own
+/// parser sees the arguments it knows) and returns whether there was one. `args[0]` (the program)
+/// is kept as it is.
+pub fn take_flag(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    let mut i = 0usize;
+    args.retain(|a| {
+        let keep = i == 0 || a != FLAG;
+        i += 1;
+        keep
+    });
+    args.len() != before
+}
+
+/// The start-log lines for switching the layer off, given the value each of [`SETTINGS`] had
+/// in the environment before (`None`: unset).
+pub fn log_lines(previous: &[Option<String>; 2]) -> Vec<String> {
+    let set: Vec<String> = SETTINGS.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut out = vec![format!(
+        "[gaudium] communication layer off ({FLAG}): {}",
+        set.join(" ")
+    )];
+    for ((name, value), prev) in SETTINGS.iter().zip(previous) {
+        if let Some(p) = prev {
+            if p != value {
+                out.push(format!(
+                    "[gaudium] {FLAG}: {name} was '{p}' in the environment, replaced by '{value}'"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Puts [`SETTINGS`] into the process environment and prints the start-log lines to stderr.
+///
+/// Must run before the SynapseAI library is loaded, while the process is single-threaded.
+pub fn switch_off() {
+    let previous =
+        SETTINGS.map(|(k, _)| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()));
+    for (k, v) in SETTINGS {
+        // SAFETY: called first thing in `main`, before any other thread exists and before the
+        // runtime library is loaded.
+        unsafe { std::env::set_var(k, v) };
+    }
+    for line in log_lines(&previous) {
+        eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn take_flag_removes_every_occurrence() {
+        let mut a = v(&["gaudium", "--serve", FLAG, "--port", "1", FLAG]);
+        assert!(take_flag(&mut a));
+        assert_eq!(a, v(&["gaudium", "--serve", "--port", "1"]));
+    }
+
+    #[test]
+    fn take_flag_leaves_other_args_alone() {
+        let mut a = v(&["gaudium", "--hpu-smoke"]);
+        assert!(!take_flag(&mut a));
+        assert_eq!(a, v(&["gaudium", "--hpu-smoke"]));
+        // a mode that matches on the argument count still sees its own count
+        let mut b = v(&["gaudium", FLAG, "--hpu-smoke"]);
+        assert!(take_flag(&mut b));
+        assert_eq!(b, v(&["gaudium", "--hpu-smoke"]));
+    }
+
+    #[test]
+    fn take_flag_keeps_the_program_name() {
+        let mut a = v(&[FLAG]);
+        assert!(!take_flag(&mut a));
+        assert_eq!(a, v(&[FLAG]));
+    }
+
+    #[test]
+    fn settings_enable_experimental_first() {
+        assert_eq!(
+            SETTINGS,
+            [
+                ("ENABLE_EXPERIMENTAL_FLAGS", "true"),
+                ("INIT_HCCL_ON_ACQUIRE", "false")
+            ]
+        );
+    }
+
+    #[test]
+    fn log_names_replaced_values_only() {
+        let l = log_lines(&[None, None]);
+        assert_eq!(l.len(), 1);
+        assert!(l[0].contains("communication layer off"));
+        assert!(l[0].contains("ENABLE_EXPERIMENTAL_FLAGS=true INIT_HCCL_ON_ACQUIRE=false"));
+
+        let same = log_lines(&[Some("true".into()), Some("false".into())]);
+        assert_eq!(same.len(), 1);
+
+        let l = log_lines(&[Some("false".into()), Some("true".into())]);
+        assert_eq!(l.len(), 3);
+        assert!(l[1].contains("ENABLE_EXPERIMENTAL_FLAGS was 'false'"));
+        assert!(l[2].contains("INIT_HCCL_ON_ACQUIRE was 'true'"));
+    }
+}

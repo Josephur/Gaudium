@@ -99,6 +99,17 @@ fn print_usage() {
          \x20 gaudium --help | -h                       Print this text\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
          \n\
+         Option for every mode (may stand anywhere on the command line):\n\
+         \x20 --no-comm-layer       Start the SynapseAI runtime without its collective-communication\n\
+         \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
+         \x20                       memory that layer holds is free for the model. Sets\n\
+         \x20                       ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in\n\
+         \x20                       the process environment before the runtime is loaded and says so\n\
+         \x20                       in the start log; values already there are replaced and the log\n\
+         \x20                       names them. Opt-in (default: the layer starts and the environment\n\
+         \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
+         \x20                       rows) inherit the setting\n\
+         \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
          \x20 --port <N>            Bind port (or GAUDIUM_SERVE_PORT; default: 8090)\n\
@@ -462,6 +473,11 @@ fn print_usage() {
          \x20                       those exist\n\
          \x20 HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when\n\
          \x20                       this is unset\n\
+         SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\
+         without it):\n\
+         \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
+         \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
+         \x20                       device acquire\n\
          Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
          fingerprints it touches):\n\
          \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
@@ -3152,7 +3168,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
+    // taken out before any mode parses its arguments, so it works with every mode
+    let comm_layer_off = gaudium::synapse::comm_layer::take_flag(&mut args);
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return;
@@ -3160,6 +3178,10 @@ fn main() {
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("{}", version_line());
         return;
+    }
+    if comm_layer_off {
+        // before any mode loads the runtime library, while the process is single-threaded
+        gaudium::synapse::comm_layer::switch_off();
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

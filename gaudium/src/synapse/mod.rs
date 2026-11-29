@@ -1,6 +1,7 @@
 //! Intel Gaudi 2 SynapseAI runtime, HBM allocator (`AllocGuard`), centralized graph builder,
 //! compiled-recipe cache, and checked launcher.
 
+pub mod comm_layer;
 pub mod device;
 pub mod ffi;
 pub mod graph;
