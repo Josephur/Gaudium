@@ -165,6 +165,14 @@ def ikf_kv_shape_ok_blk(+head_dim: Nat, +ring: Nat, +chunk: Nat, +max_slots: Nat
 def ikf_kv_shape_ok(+head_dim: Nat, +ring: Nat, +chunk: Nat, +max_slots: Nat, kv_fp8: Bool) -> Bool:
   ikf_kv_shape_ok_blk(head_dim, ring, chunk, max_slots, Bool.pick(Nat, kv_fp8, 256n, 128n))
 
+# Power of two `2^e`, used to parameterize power-of-two ring sizes without upper cap.
+def ikf_pow2(e: Nat) -> Nat:
+  match e:
+    case 0n:
+      1n
+    case 1n+ep:
+      Nat.mul(2n, ikf_pow2(ep))
+
 # Packing row for logical channel `c` of a V projection (per 128-channel head block):
 # under BF16 KV it matches `lane128`; under FP8 KV it composes `kv8_vpos128(lane128(c))`
 # so `PACK8_128` + `v_convert_f32_to_f8_all_b` places channels in split byte order `lane128`.
@@ -288,6 +296,44 @@ def ikf_lane128_add_base(+h: Nat, +vr: Nat, +lt: {Nat.is_lt(vr, 128n) == True{} 
   %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(h, 128n), vr), 128n), vr, hm) : {T.lane128(vr) == T.lane128_if(Nat.div(_, 2n), Nat.is_eq(Nat.mod(_, 2n), 0n)) : Nat}
   %Equal.sym(Nat, Nat.mod(vr, 128n), vr, hs) : {T.lane128_if(Nat.div(_, 2n), Nat.is_eq(Nat.mod(_, 2n), 0n)) == T.lane128_if(Nat.div(vr, 2n), Nat.is_eq(Nat.mod(vr, 2n), 0n)) : Nat}
   {==}
+
+def ikf_and2(+a: Bool, +b: Bool, ha: {a == True{} : Bool}, hb: {b == True{} : Bool}) -> {Bool.and(a, b) == True{} : Bool}:
+  %Equal.sym(Bool, a, True{}, ha) : {Bool.and(_, b) == True{} : Bool}
+  hb
+
+def ikf_eq_zero(+x: Nat, h: {x == 0n : Nat}) -> {Nat.is_eq(x, 0n) == True{} : Bool}:
+  %Equal.sym(Nat, x, 0n, h) : {Nat.is_eq(_, 0n) == True{} : Bool}
+  {==}
+
+def ikf_pow2_pos(+e: Nat) -> {Nat.is_le(1n, ikf_pow2(e)) == True{} : Bool}:
+  match e:
+    case 0n: {==}
+    case 1n+ep:
+      +p = ikf_pow2(ep)
+      L.nat_le_trans(1n, p, Nat.add(p, Nat.add(p, 0n)), ikf_pow2_pos(ep), T.tn_le_add_r(p, Nat.add(p, 0n)))
+
+def ikf_le_mul_pos(+k: Nat, +b: Nat, hk: {Nat.is_le(1n, k) == True{} : Bool}) -> {Nat.is_le(b, Nat.mul(k, b)) == True{} : Bool}:
+  +hm = L.nat_mul_le_mono_r(1n, k, b, hk)
+  %L.nat_add_zero_r(b) : {Nat.is_le(_, Nat.mul(k, b)) == True{} : Bool}
+  hm
+
+def ikf_shape_accepts_blk(+e: Nat, +cp: Nat, +extra: Nat, +bp: Nat) -> {ikf_kv_shape_ok_blk(128n, Nat.mul(ikf_pow2(e), 1n+bp), Nat.mul(1n+cp, 1n+bp), Nat.add(Nat.max(Nat.mul(ikf_pow2(e), 1n+bp), Nat.mul(1n+cp, 1n+bp)), extra), 1n+bp) == True{} : Bool}:
+  +blk = {1n+bp : Nat}
+  +r = Nat.mul(ikf_pow2(e), blk)
+  +c = Nat.mul({1n+cp : Nat}, blk)
+  +mx = Nat.add(Nat.max(r, c), extra)
+  +hr_lo = ikf_le_mul_pos(ikf_pow2(e), blk, ikf_pow2_pos(e))
+  +hr_hi = L.nat_le_trans(r, Nat.max(r, c), mx, ikf_max_ge_l(r, c), T.tn_le_add_r(Nat.max(r, c), extra))
+  +hr_mod = ikf_eq_zero(Nat.mod(r, blk), L.nat_mod_mul(ikf_pow2(e), bp))
+  +hc_lo = T.tn_le_add_r(blk, Nat.mul(cp, blk))
+  +hc_hi = L.nat_le_trans(c, Nat.max(r, c), mx, ikf_max_ge_r(r, c), T.tn_le_add_r(Nat.max(r, c), extra))
+  +hc_mod = ikf_eq_zero(Nat.mod(c, blk), L.nat_mod_mul(1n+cp, bp))
+  ikf_and2(
+    Bool.and(Nat.is_le(blk, r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, blk), 0n))),
+    Bool.and(Nat.is_le(blk, c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, blk), 0n))),
+    ikf_and2(Nat.is_le(blk, r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, blk), 0n)), hr_lo, ikf_and2(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, blk), 0n), hr_hi, hr_mod)),
+    ikf_and2(Nat.is_le(blk, c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, blk), 0n)), hc_lo, ikf_and2(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, blk), 0n), hc_hi, hc_mod))
+  )
 
 # ============================================================================
 # 4. Verified Laws (29 total)
@@ -577,7 +623,7 @@ def ikf_kv_ring_min_upper_bound(base, kv):
         case True{}: L.nat_le_refl(Nat.max(1n+p, 256n))
         case False{}: L.nat_le_refl(1n+p)
 
-# promise: KV kernels reject any head dimension other than 128 channels
+# promise: the KV shape guard rejects any head dimension other than 128 channels
 # catches: head_dim == 128 check dropped from ikf_kv_shape_ok
 law ikf_kv_shape_rejects_bad_dh:
   for +dh: Nat
@@ -609,21 +655,25 @@ law ikf_kv_shape_enforces_bounds:
 def ikf_kv_shape_enforces_bounds(r, c, mx, kv, h):
   h
 
-# promise: every head_dim=128 geometry whose ring slots and chunk size are multiples of the block size (256 FP8 / 128 BF16) within max_slots is accepted
+# promise: every head_dim=128 geometry with power-of-two ring slots (blk * 2^e) and positive block-multiple chunk size within max_slots is accepted
 # catches: ring upper bound uses strict < instead of <= in ikf_kv_shape_ok_blk
 law ikf_kv_shape_accepts_valid:
-  for +r: Nat
-  for +c: Nat
-  for +mx: Nat
+  for +e: Nat
+  for +cp: Nat
+  for +extra: Nat
   for kv: Bool
-  for +h: {Bool.and(
-     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, Bool.pick(Nat, kv, 256n, 128n)), 0n))),
-     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, Bool.pick(Nat, kv, 256n, 128n)), 0n)))
+  {ikf_kv_shape_ok(
+     128n,
+     Nat.mul(ikf_pow2(e), Bool.pick(Nat, kv, 256n, 128n)),
+     Nat.mul(1n+cp, Bool.pick(Nat, kv, 256n, 128n)),
+     Nat.add(Nat.max(Nat.mul(ikf_pow2(e), Bool.pick(Nat, kv, 256n, 128n)), Nat.mul(1n+cp, Bool.pick(Nat, kv, 256n, 128n))), extra),
+     kv
    ) == True{} : Bool}
-  {ikf_kv_shape_ok(128n, r, c, mx, kv) == True{} : Bool}
 
-def ikf_kv_shape_accepts_valid(r, c, mx, kv, h):
-  h
+def ikf_kv_shape_accepts_valid(e, cp, extra, kv):
+  match kv:
+    case True{}: ikf_shape_accepts_blk(e, cp, extra, 255n)
+    case False{}: ikf_shape_accepts_blk(e, cp, extra, 127n)
 
 # --- V-projection row permutation & split-table laws (all heads `c: Nat`) ---
 
