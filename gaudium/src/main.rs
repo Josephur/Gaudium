@@ -99,7 +99,7 @@ fn print_usage() {
          \x20 gaudium --help | -h                       Print this text\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
          \n\
-         Option for every mode (may stand anywhere on the command line):\n\
+         Option for every mode (first, before the mode: gaudium --no-comm-layer --serve ...):\n\
          \x20 --no-comm-layer       Start the SynapseAI runtime without its collective-communication\n\
          \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
          \x20                       memory that layer holds is free for the model. Sets\n\
@@ -3220,7 +3220,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let mut args: Vec<String> = env::args().collect();
-    // taken out before any mode parses its arguments, so it works with every mode
+    // taken from the front (before the mode) so every mode works with it and no later
+    // argument, such as a prompt that reads like the flag, is ever taken for it
     let comm_layer_off = gaudium::synapse::comm_layer::take_flag(&mut args);
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();

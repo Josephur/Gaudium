@@ -18,18 +18,14 @@ pub const SETTINGS: [(&str, &str); 2] = [
     ("INIT_HCCL_ON_ACQUIRE", "false"),
 ];
 
-/// Removes every occurrence of [`FLAG`] from `args` (wherever it stands, so every mode's own
-/// parser sees the arguments it knows) and returns whether there was one. `args[0]` (the program)
-/// is kept as it is.
+/// Takes [`FLAG`] from the front of `args`, right after the program name and before the mode
+/// (`gaudium --no-comm-layer --serve ...`), and returns whether it was there. Repeats there are
+/// taken too. Every later argument is left alone, so a prompt, a file name or an option value
+/// that happens to read `--no-comm-layer` stays the data it is. `args[0]` (the program) is kept.
 pub fn take_flag(args: &mut Vec<String>) -> bool {
-    let before = args.len();
-    let mut i = 0usize;
-    args.retain(|a| {
-        let keep = i == 0 || a != FLAG;
-        i += 1;
-        keep
-    });
-    args.len() != before
+    let n = args.iter().skip(1).take_while(|a| *a == FLAG).count();
+    args.drain(1..1 + n);
+    n > 0
 }
 
 /// The start-log lines for switching the layer off, given the value each of [`SETTINGS`] had
@@ -77,8 +73,8 @@ mod tests {
     }
 
     #[test]
-    fn take_flag_removes_every_occurrence() {
-        let mut a = v(&["gaudium", "--serve", FLAG, "--port", "1", FLAG]);
+    fn take_flag_takes_it_before_the_mode() {
+        let mut a = v(&["gaudium", FLAG, FLAG, "--serve", "--port", "1"]);
         assert!(take_flag(&mut a));
         assert_eq!(a, v(&["gaudium", "--serve", "--port", "1"]));
     }
@@ -92,6 +88,17 @@ mod tests {
         let mut b = v(&["gaudium", FLAG, "--hpu-smoke"]);
         assert!(take_flag(&mut b));
         assert_eq!(b, v(&["gaudium", "--hpu-smoke"]));
+    }
+
+    #[test]
+    fn take_flag_keeps_values_that_read_like_it() {
+        // a positional text and an option value are data, not the flag
+        let mut a = v(&["gaudium", "--tokenize", "model", FLAG]);
+        assert!(!take_flag(&mut a));
+        assert_eq!(a, v(&["gaudium", "--tokenize", "model", FLAG]));
+        let mut b = v(&["gaudium", FLAG, "--generate", "--prompt", FLAG]);
+        assert!(take_flag(&mut b));
+        assert_eq!(b, v(&["gaudium", "--generate", "--prompt", FLAG]));
     }
 
     #[test]

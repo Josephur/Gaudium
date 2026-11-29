@@ -70,7 +70,7 @@ Usage:
   gaudium --help | -h                       Print this text
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
-Option for every mode (may stand anywhere on the command line):
+Option for every mode (first, before the mode: gaudium --no-comm-layer --serve ...):
   --no-comm-layer       Start the SynapseAI runtime without its collective-communication
                         (multi-card) layer, which Gaudium does not use, so the device
                         memory that layer holds is free for the model. Sets
