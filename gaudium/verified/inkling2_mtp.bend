@@ -439,7 +439,7 @@ law mtp_w_mlp_closes_residual:
 def mtp_w_mlp_closes_residual(hid, nh, nkv, ff):
   {==}
 
-# promise: the key / value projection and the MLP read the same width as the query projection and the attention output.
+# promise: the key / value projection reads the same width as the query projection.
 # catches: the columns of MtpWkv taken from the stacked key / value rows (Nat.mul(nkv, 256n))
 law mtp_w_kv_reads_q_input:
   for hid: Nat
@@ -498,3 +498,39 @@ law mtp_w_kv_rows_whole_heads:
 
 def mtp_w_kv_rows_whole_heads(hid, nh, nkv, ff):
   L.nat_mod_mul(nkv, 255n)
+
+# promise: the query projection reads the residual stream at its full width.
+# catches: the columns of MtpWq taken from the attention width (Nat.mul(nh, 128n))
+law mtp_w_q_reads_residual:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_cols(MtpWq{}, hid, nh, nkv, ff) == hid : Nat}
+
+def mtp_w_q_reads_residual(hid, nh, nkv, ff):
+  {==}
+
+# promise: the stacked gate / up projection reads the same width as the query projection.
+# catches: the columns of MtpWgu taken from the MLP width (ff)
+law mtp_w_mlp_reads_residual:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_cols(MtpWgu{}, hid, nh, nkv, ff) == mtp_w_cols(MtpWq{}, hid, nh, nkv, ff) : Nat}
+
+def mtp_w_mlp_reads_residual(hid, nh, nkv, ff):
+  {==}
+
+# promise: the down projection reads the MLP at its full width.
+# catches: the columns of MtpWd taken from the residual width (hid)
+law mtp_w_d_reads_ff:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_cols(MtpWd{}, hid, nh, nkv, ff) == ff : Nat}
+
+def mtp_w_d_reads_ff(hid, nh, nkv, ff):
+  {==}

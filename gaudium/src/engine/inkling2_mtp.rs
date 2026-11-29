@@ -581,7 +581,11 @@ fn append_layer(
         t,
         &format!("{p}gu"),
     );
-    let act = gb.add_persistent_tensor(format!("{p}act"), bf, &[c.ff, t]);
+    let act = gb.add_persistent_tensor(
+        format!("{p}act"),
+        bf,
+        &[g.w_shape(MtpW::MtpWd).1, t],
+    );
     gb.add_node(
         "gaudium_ik_dswiglu",
         format!("{p}swiglu"),
