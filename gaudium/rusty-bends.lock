@@ -1155,6 +1155,36 @@ da69cdb15b833784  ikf_weights_fp8_ready_runs_fp8  law ikf_weights_fp8_ready_runs
 # promise ikf_weights_fp8_ready_runs_fp8: explicit FP8 non-expert weights run in FP8 whenever not calibrating and a scale table exists
 9368f531d110bc4d  ikf_weights_no_table_never_fp8  law ikf_weights_no_table_never_fp8 : for req : IkPrecReq for cal : Bool { ikf_is_fp8_run ( ikf_decide_weights ( req , cal , False { } ) ) == False { } : Bool }
 # promise ikf_weights_no_table_never_fp8: Inkling 2 FP8 non-expert weights never run without an activation-scale table
+6551bfd9b79876b5  ikh_buf_bytes_aligned  law ikh_buf_bytes_aligned : for + n : Nat { Nat.mod ( ikh_buf_bytes ( n ) , ikh_buf_unit ( ) ) == 0n : Nat }
+# promise ikh_buf_bytes_aligned: every buffer the plan gives is a whole number of arena units, so the buffers after it stay aligned.
+# harm ikh_buf_bytes_aligned: a buffer after an odd-sized one would start off the arena's alignment.
+fed86ef0397807c0  ikh_buf_bytes_holds  law ikh_buf_bytes_holds : for + n : Nat { Nat.is_le ( n , ikh_buf_bytes ( n ) ) == True { } : Bool }
+# promise ikh_buf_bytes_holds: the plan gives every buffer at least the bytes it needs.
+# harm ikh_buf_bytes_holds: a tensor would be bound to a buffer shorter than itself, and its last bytes would land in the next buffer.
+95b52b8a6fef7aae  ikh_buf_bytes_nonzero  law ikh_buf_bytes_nonzero : for + n : Nat { Nat.is_lt ( 0n , ikh_buf_bytes ( n ) ) == True { } : Bool }
+# promise ikh_buf_bytes_nonzero: every buffer the plan gives has at least one byte, even for an empty tensor.
+# harm ikh_buf_bytes_nonzero: an empty tensor would get no bytes and share its address with the next buffer, and a launch binding both would be refused.
+9a5435159399c928  ikh_buf_bytes_within  law ikh_buf_bytes_within : for + n : Nat { Nat.is_lt ( ikh_buf_bytes ( n ) , Nat.add ( Nat.add ( n , ikh_buf_unit ( ) ) , ikh_buf_unit ( ) ) ) == True { } : Bool }
+# promise ikh_buf_bytes_within: a buffer the plan gives wastes less than two arena units beyond the bytes it needs.
+# harm ikh_buf_bytes_within: every buffer would carry dead bytes and the plan would refuse configurations that fit.
+b4486f55b714bca7  ikh_bytes_add_holds  law ikh_bytes_add_holds : for + a : Nat for + b : Nat { Nat.is_le ( Nat.add ( a , b ) , ikh_bytes_add ( a , b ) ) == True { } : Bool }
+# promise ikh_bytes_add_holds: a load's running total counts everything so far and the whole of the next part.
+# harm ikh_bytes_add_holds: the load's overflow check would pass a total the ledger cannot hold, and the ledger would overflow.
+53b2578e8b738abc  ikh_bytes_add_within  law ikh_bytes_add_within : for + a : Nat for + b : Nat { Nat.is_le ( ikh_bytes_add ( a , b ) , Nat.add ( a , b ) ) == True { } : Bool }
+# promise ikh_bytes_add_within: a load's running total grows by no more than the next part.
+# harm ikh_bytes_add_within: the load would be refused for an overflow its ledger does not have.
+441d4fbecefff89e  ikh_plan_add_holds  law ikh_plan_add_holds : for + a : Nat for + n : Nat { Nat.is_le ( Nat.add ( a , ikh_buf_bytes ( n ) ) , ikh_plan_add ( a , n ) ) == True { } : Bool }
+# promise ikh_plan_add_holds: the plan's running total counts everything so far and the whole of the next buffer as the plan allocates it.
+# harm ikh_plan_add_holds: the plan would pass a total smaller than the ledger it records, and the ledger would overflow or the card run out.
+a9713a05e03efa41  ikh_plan_add_within  law ikh_plan_add_within : for + a : Nat for + n : Nat { Nat.is_le ( ikh_plan_add ( a , n ) , Nat.add ( a , ikh_buf_bytes ( n ) ) ) == True { } : Bool }
+# promise ikh_plan_add_within: the plan's running total grows by no more than the next buffer as the plan allocates it.
+# harm ikh_plan_add_within: the plan would refuse configurations that fit, or report more HBM than it allocates.
+c7992a0ce4e7322d  ikh_stack_holds_each  law ikh_stack_holds_each : for + i : Nat for + k : Nat for + e : Nat { Nat.is_le ( Nat.mul ( 1n + i , e ) , ikh_stack ( e , Nat.add ( 1n + i , k ) ) ) == True { } : Bool }
+# promise ikh_stack_holds_each: every block of a dense layout, the last one included, ends inside the layout's extent.
+# harm ikh_stack_holds_each: a kernel or an upload writing the last slice of a tensor would run past its buffer into the next one.
+4fc36bbdee8e7214  ikh_stack_within  law ikh_stack_within : for + c : Nat for + e : Nat { Nat.is_le ( ikh_stack ( e , c ) , Nat.mul ( c , e ) ) == True { } : Bool }
+# promise ikh_stack_within: a dense layout's extent never exceeds its blocks laid end to end.
+# harm ikh_stack_within: the plan would take more HBM than the tensor needs and refuse a configuration that fits.
 1a9a9953675fea84  ikr_auto_non_inkling2_dense  law ikr_auto_non_inkling2_dense : for dims_ok : Bool { ikr_use_routed ( False { } , IkMoeAuto { } , dims_ok ) == False { } : Bool }
 # promise ikr_auto_non_inkling2_dense: automatic MoE selection never enables Inkling 2 routed execution for a non-Inkling 2 model.
 # harm ikr_auto_non_inkling2_dense: `--moe-form auto` on another MoE model family would try to dispatch Inkling 2 routed kernels.
