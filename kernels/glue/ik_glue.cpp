@@ -199,12 +199,13 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         return put_elf(out, mlp ? "GAUDIUM_IKCONVM_ELF" : "GAUDIUM_IKCONVA_ELF");
     }
     if (g == "gaudium_ik_qprep") {
-        // qx bf16 {QW, T}, qsc f32 {128, NH}, rsc f32 {128, NH / 8}, tau f32 {L}, cursor i32 {1} -> qb bf16 {128, GQ T, NKV nch}, rs bf16 {128, (NH / 8) T}
-        // node params: coff, NKV, roff, logscale, thr_q (f32 bits), thr_r (f32 bits)
+        // qx bf16 {QW, T}, qsc f32 {128, NH}, rsc f32 {128, NH / 8}, tau f32 {L}, cursor i32 {1} -> qb bf16/fp8 {128, GQ T, NKV nch}, rs bf16 {128, (NH / 8) T}
+        // node params: coff, NKV, roff, logscale, thr_q (f32 bits), thr_r (f32 bits)[, qmul (f32 bits) for kv8]
         NIN(5) NOUT(2)
-        const TensorDataType in[5] = {DATA_BF16, DATA_F32, DATA_F32, DATA_F32, DATA_I32}, ot[2] = {DATA_BF16, DATA_BF16};
+        const bool kv8 = OUT(0).geometry.dataType == DATA_F8_143;
+        const TensorDataType in[5] = {DATA_BF16, DATA_F32, DATA_F32, DATA_F32, DATA_I32}, ot[2] = {kv8 ? DATA_F8_143 : DATA_BF16, DATA_BF16};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
-        if (!has_params(p, 6)) return GLUE_FAILED;
+        if (!has_params(p, kv8 ? 7 : 6)) return GLUE_FAILED;
         const uint64_t T = dim(IN(0), 1), NH = dim(IN(1), 1), NKV = node_u32(p, 1), roff = node_u32(p, 2);
         if (IN(0).geometry.dims != 2 || IN(1).geometry.dims != 2 || IN(2).geometry.dims != 2 || dim(IN(1), 0) != 128 || dim(IN(2), 0) != 128) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (NKV == 0 || NH == 0 || NH % NKV || NH % 8 || dim(IN(2), 1) != NH / 8 || roff < 128 * NH || dim(IN(0), 0) < roff + 16 * NH) return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -213,19 +214,21 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (OUT(1).geometry.dims != 2 || dim(OUT(1), 0) != 128 || dim(OUT(1), 1) != (NH / 8) * T) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = NH + NH / 8;
         all_whole(p, out);
-        out->kernel.paramsNr = 9;
+        out->kernel.paramsNr = kv8 ? 10 : 9;
         out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = node_u32(p, 0); out->kernel.scalarParams[2] = (uint32_t)(dim(OUT(0), 2) / NKV);
         out->kernel.scalarParams[3] = (uint32_t)NKV; out->kernel.scalarParams[4] = (uint32_t)GQ; out->kernel.scalarParams[5] = (uint32_t)roff;
         out->kernel.scalarParams[6] = node_u32(p, 3) ? 1u : 0u; out->kernel.scalarParams[7] = node_u32(p, 4); out->kernel.scalarParams[8] = node_u32(p, 5);
-        return put_elf(out, "GAUDIUM_IKQPREP_ELF");
+        if (kv8) out->kernel.scalarParams[9] = node_u32(p, 6);
+        return put_elf(out, kv8 ? "GAUDIUM_IKQPREP8_ELF" : "GAUDIUM_IKQPREP_ELF");
     }
     if (g == "gaudium_ik_kvprep") {
-        // kraw, vraw bf16 {128 NKV, RC}, kx, vx bf16 {KW_, T}, kcw, vcw f32 {128 NKV, KW}, cursor i32 {1} -> kcache, vcache bf16 {128, C, NKV nch}
-        // node params: coff, ring, dyn, doff, isd (f32 bits), thr (f32 bits)
+        // kraw, vraw bf16 {128 NKV, RC}, kx, vx bf16 {KW_, T}, kcw, vcw f32 {128 NKV, KW}, cursor i32 {1} -> kcache, vcache bf16/fp8 {128, C, NKV nch}
+        // node params: coff, ring, dyn, doff, isd (f32 bits), thr (f32 bits)[, kmul (f32 bits), vmul (f32 bits) for kv8]
         NIN(7) NOUT(2)
-        const TensorDataType in[7] = {DATA_BF16, DATA_BF16, DATA_BF16, DATA_BF16, DATA_F32, DATA_F32, DATA_I32}, ot[2] = {DATA_BF16, DATA_BF16};
+        const bool kv8 = OUT(0).geometry.dataType == DATA_F8_143;
+        const TensorDataType in[7] = {DATA_BF16, DATA_BF16, DATA_BF16, DATA_BF16, DATA_F32, DATA_F32, DATA_I32}, ot[2] = {kv8 ? DATA_F8_143 : DATA_BF16, kv8 ? DATA_F8_143 : DATA_BF16};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
-        if (!has_params(p, 6)) return GLUE_FAILED;
+        if (!has_params(p, kv8 ? 8 : 6)) return GLUE_FAILED;
         const uint64_t KC = dim(IN(0), 0), RC = dim(IN(0), 1), T = dim(IN(2), 1), KW = dim(IN(4), 1), C = dim(OUT(0), 1);
         const uint32_t ring = node_u32(p, 1), dyn = node_u32(p, 2), doff = node_u32(p, 3);
         if (KC == 0 || KC % 128 || (RC & (RC - 1)) || RC + 1 < T + KW || KW == 0 || KW > 16) return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -234,26 +237,30 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (int i = 2; i < 4; ++i) if (IN(i).geometry.dims != 2 || dim(IN(i), 1) != T || (dyn && dim(IN(i), 0) < doff + KW * NKV)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         for (int i = 4; i < 6; ++i) if (IN(i).geometry.dims != 2 || dim(IN(i), 0) != KC || dim(IN(i), 1) != KW) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         for (int i = 0; i < 2; ++i) if (OUT(i).geometry.dims != 3 || dim(OUT(i), 0) != 128 || dim(OUT(i), 1) != C || dim(OUT(i), 2) == 0 || dim(OUT(i), 2) % NKV || dim(OUT(i), 2) != dim(OUT(0), 2)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-        if (C % 128 || (ring && (dim(OUT(0), 2) != NKV || (C & (C - 1))))) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        const uint64_t c_blk = kv8 ? 256 : 128;
+        if (C % c_blk || (ring && (dim(OUT(0), 2) != NKV || (C & (C - 1))))) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 2 * NKV;
         all_whole(p, out);
-        out->kernel.paramsNr = 9;
+        out->kernel.paramsNr = kv8 ? 11 : 9;
         out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = node_u32(p, 0); out->kernel.scalarParams[2] = (uint32_t)C;
         out->kernel.scalarParams[3] = (uint32_t)NKV; out->kernel.scalarParams[4] = ring ? 1u : 0u; out->kernel.scalarParams[5] = dyn ? 1u : 0u;
         out->kernel.scalarParams[6] = doff; out->kernel.scalarParams[7] = node_u32(p, 4); out->kernel.scalarParams[8] = node_u32(p, 5);
-        return put_elf(out, "GAUDIUM_IKKVPREP_ELF");
+        if (kv8) { out->kernel.scalarParams[9] = node_u32(p, 6); out->kernel.scalarParams[10] = node_u32(p, 7); }
+        return put_elf(out, kv8 ? "GAUDIUM_IKKVPREP8_ELF" : "GAUDIUM_IKKVPREP_ELF");
     }
     if (g == "gaudium_ik_softmax") {
-        // scores f32 {C, R, B}, bias f32 {8 BW, (NH / 8) T}, cursor i32 {1} -> P bf16 {C, R, B}, stats f32 {64, 2, R, B}
-        // node params: T, coff, W, ring, nch, GQ, BOFF, scale (f32 bits)
+        // scores f32 {C, R, B}, bias f32 {8 BW, (NH / 8) T}, cursor i32 {1} -> P bf16/fp8 {C, R, B}, stats f32 {64, 2, R, B}
+        // node params: T, coff, W, ring, nch, GQ, BOFF, scale (f32 bits)[, pmul (f32 bits) for kv8]
         NIN(3) NOUT(2)
-        const TensorDataType in[3] = {DATA_F32, DATA_F32, DATA_I32}, ot[2] = {DATA_BF16, DATA_F32};
+        const bool kv8 = OUT(0).geometry.dataType == DATA_F8_143;
+        const TensorDataType in[3] = {DATA_F32, DATA_F32, DATA_I32}, ot[2] = {kv8 ? DATA_F8_143 : DATA_BF16, DATA_F32};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
-        if (!has_params(p, 8)) return GLUE_FAILED;
+        if (!has_params(p, kv8 ? 9 : 8)) return GLUE_FAILED;
         const Tensor& sc = IN(0); const Tensor& P = OUT(0); const Tensor& st = OUT(1);
         const uint64_t C = dim(sc, 0), R = dim(sc, 1), B = dim(sc, 2);
         const uint32_t T = node_u32(p, 0), W = node_u32(p, 2), ring = node_u32(p, 3), nch = node_u32(p, 4), GQ = node_u32(p, 5), BOFF = node_u32(p, 6);
-        if (sc.geometry.dims != 3 || C == 0 || C % 128 || C > 4096 || T == 0 || GQ == 0 || R != (uint64_t)GQ * T || nch == 0 || B % nch) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint64_t c_blk = kv8 ? 256 : 128;
+        if (sc.geometry.dims != 3 || C == 0 || C % c_blk || C > 4096 || T == 0 || GQ == 0 || R != (uint64_t)GQ * T || nch == 0 || B % nch) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (ring && (nch != 1 || (C & (C - 1)) || W == 0 || C + 1 < (uint64_t)W + T || C < (uint64_t)W + 64)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         const uint64_t NH = (B / nch) * GQ;
         if (NH % 8 || IN(1).geometry.dims != 2 || dim(IN(1), 0) != 8ull * (BOFF + 65) || dim(IN(1), 1) != (NH / 8) * T) return GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -261,12 +268,15 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (st.geometry.dims != 4 || dim(st, 0) != 64 || dim(st, 1) != 2 || dim(st, 2) != R || dim(st, 3) != B) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = R * B;
         all_whole(p, out);
-        out->kernel.paramsNr = 8; for (int i = 0; i < 8; ++i) out->kernel.scalarParams[i] = node_u32(p, i);
-        return put_elf(out, "GAUDIUM_IKSOFT_ELF");
+        out->kernel.paramsNr = kv8 ? 9 : 8;
+        for (int i = 0; i < 8; ++i) out->kernel.scalarParams[i] = node_u32(p, i);
+        if (kv8) out->kernel.scalarParams[8] = node_u32(p, 8);
+        return put_elf(out, kv8 ? "GAUDIUM_IKSOFT8_ELF" : "GAUDIUM_IKSOFT_ELF");
     }
     if (g == "gaudium_ik_combine") {
-        // ao_part f32 {128, R, B}, stats f32 {64, 2, R, B}, qx bf16 {QW, T}, sink bf16 {NH, T} -> core bf16 {128 NH, T}; node params: nch, goff
+        // ao_part f32 {128, R, B}, stats f32 {64, 2, R, B}, qx bf16 {QW, T}, sink bf16 {NH, T} -> core bf16 {128 NH, T}; node params: nch, goff[, spv (f32 bits) for kv8]
         NIN(4) NOUT(1)
+        const bool kv8 = has_params(p, 3);
         const TensorDataType in[4] = {DATA_F32, DATA_F32, DATA_BF16, DATA_BF16}, ot[1] = {DATA_BF16};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
         if (!has_params(p, 2)) return GLUE_FAILED;
@@ -280,8 +290,10 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (O.geometry.dims != 2 || dim(O, 0) != 128 * NH) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = NH;
         all_whole(p, out);
-        out->kernel.paramsNr = 4; out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = nch; out->kernel.scalarParams[2] = (uint32_t)GQ; out->kernel.scalarParams[3] = goff;
-        return put_elf(out, "GAUDIUM_IKCOMB_ELF");
+        out->kernel.paramsNr = kv8 ? 5 : 4;
+        out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = nch; out->kernel.scalarParams[2] = (uint32_t)GQ; out->kernel.scalarParams[3] = goff;
+        if (kv8) out->kernel.scalarParams[4] = node_u32(p, 2);
+        return put_elf(out, kv8 ? "GAUDIUM_IKCOMB8_ELF" : "GAUDIUM_IKCOMB_ELF");
     }
     if (g == "gaudium_ik_route") {   // logits bf16 {E, T}, rb f32 {E} -> wd2 f32 {E / 2, 2, T}; node params: K, route_scale (f32 bits)
         NIN(2) NOUT(1)

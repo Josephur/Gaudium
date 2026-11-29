@@ -46,7 +46,10 @@ void main(tensor sc, tensor sb, tensor ctl, tensor Pc, tensor Pb, tensor stats, 
         if (nv <= 0) {
             float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
             const bfloat128 zb = v_convert_f32_to_bf16_all_b(zz);
-            for (int j = 0; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; if (blk) v_bf16_st_tnsr(oc, Pb, zb); else v_bf16_st_tnsr(oc, Pc, zb); }
+            // blk rows always have nv = T > 0 (enforced by glue), so nv <= 0 only runs for context chunks (Pc).
+            // Removing the dead predicated Pb store matches ik_softmax (unpredicated st_tnsr + trailing NOPs)
+            // and eliminates the Gaudi 2 TPC corruption triggered when empty chunks ran the dual predicated-store loop.
+            for (int j = 0; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, Pc, zb); }
             float64 mneg = NEG, zero = 0.f;
             v_f32_st_tnsr(stc, stats, mneg); stc[1] = 1; v_f32_st_tnsr(stc, stats, zero);
             continue;

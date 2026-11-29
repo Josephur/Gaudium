@@ -84,6 +84,9 @@ mod reuse;
 // The block drafter of the checkpoint's `mtp.safetensors` (speculative decoding).
 #[path = "inkling2_mtp.rs"]
 pub mod mtp;
+// FP8 weight quantization & activation calibration helpers.
+#[path = "inkling2_fp8.rs"]
+pub mod fp8;
 // readout: the drafter facts and the byte model of the launches for the live profile
 #[path = "inkling2_readout.rs"]
 mod readout;
@@ -176,6 +179,14 @@ const INKLING2_ROUTED_ELFS: &[&str] = &[
     "GAUDIUM_IKW4COMB_ELF",
 ];
 
+/// Additional kernel ELFs used when Inkling 2 executes FP8 attention & KV cache (`--kv-cache fp8`).
+const INKLING2_KV8_ELFS: &[&str] = &[
+    "GAUDIUM_IKQPREP8_ELF",
+    "GAUDIUM_IKKVPREP8_ELF",
+    "GAUDIUM_IKSOFT8_ELF",
+    "GAUDIUM_IKCOMB8_ELF",
+];
+
 /// Geometry of one Inkling 2 configuration: the model's shapes and the sizes that depend on the
 /// widest pass (`rows`).
 #[derive(Debug, Clone)]
@@ -222,6 +233,15 @@ pub struct IkDims {
     /// Routed expert execution (`verified::ikr_use_routed`) and per-layer weight format.
     pub routed: bool,
     pub layer_fmt: Vec<packer::IkExpertFmt>,
+    /// FP8 non-expert attention projections (`fp8_143`, `--precision fp8`).
+    pub fp8: bool,
+    /// FP8 K / V caches, Q blocks, and attention weights `P` (`fp8_143`, `--kv-cache fp8`).
+    pub kv_fp8: bool,
+    pub kv_q_mul_s: f32,
+    pub kv_q_mul_g: f32,
+    pub kv_k_mul: f32,
+    pub kv_v_mul: f32,
+    pub kv_p_mul: f32,
     /// Applications a debug run builds (all of them unless cut short).
     pub n_apps: usize,
     /// Sources a prefill tile keeps in their buffers until it ends (the drafter's taps).
@@ -278,6 +298,13 @@ impl IkDims {
             fg_f32: true,
             routed: spec.moe_routed,
             layer_fmt: vec![packer::IkExpertFmt::W8; spec.n_layers as usize],
+            fp8: false,
+            kv_fp8: false,
+            kv_q_mul_s: 1.0,
+            kv_q_mul_g: 1.0,
+            kv_k_mul: 1.0,
+            kv_v_mul: 1.0,
+            kv_p_mul: 1.0,
             n_apps,
             keep_srcs: Vec::new(),
         })
@@ -291,18 +318,50 @@ impl IkDims {
         self
     }
 
-    /// Suffix in decode-step recipe names distinguishing dense vs routed layer-format masks.
+    pub fn with_fp8(mut self, fp8: bool) -> Self {
+        self.fp8 = fp8;
+        self
+    }
+
+    pub fn with_kv_fp8(mut self, kv_fp8: bool, max_ctx: u64) -> Result<Self, String> {
+        self.kv_fp8 = kv_fp8;
+        self.ring = crate::verified::ikf_kv_ring_min(self.ring, kv_fp8);
+        if !crate::verified::ikf_kv_shape_ok(128, self.ring, IK_CHUNK, kv_fp8) {
+            return Err(format!(
+                "Inkling 2 KV geometry (ring={}, chunk={}, kv_fp8={kv_fp8}) fails ikf_kv_shape_ok",
+                self.ring, IK_CHUNK
+            ));
+        }
+        if kv_fp8 {
+            let (qs, qg, k, v, p) = fp8::kv8_multipliers(&self, max_ctx)?;
+            self.kv_q_mul_s = qs;
+            self.kv_q_mul_g = qg;
+            self.kv_k_mul = k;
+            self.kv_v_mul = v;
+            self.kv_p_mul = p;
+        }
+        Ok(self)
+    }
+
+    /// Suffix in decode-step recipe names distinguishing routed, FP8-weight, and KV8 variants.
     pub fn step_tag(&self) -> String {
-        if !self.routed {
-            return String::new();
-        }
-        let mut mask = 0u64;
-        for (l, fmt) in self.layer_fmt.iter().enumerate() {
-            if l < 64 && matches!(fmt, packer::IkExpertFmt::W4) {
-                mask |= 1u64 << l;
+        let mut tag = String::new();
+        if self.routed {
+            let mut mask = 0u64;
+            for (l, fmt) in self.layer_fmt.iter().enumerate() {
+                if l < 64 && matches!(fmt, packer::IkExpertFmt::W4) {
+                    mask |= 1u64 << l;
+                }
             }
+            tag.push_str(&format!("_R{mask:x}"));
         }
-        format!("_R{mask:x}")
+        if self.fp8 {
+            tag.push_str("_F8");
+        }
+        if self.kv_fp8 {
+            tag.push_str("_KV8");
+        }
+        tag
     }
 
     /// Channels of a layer's key / value projection (the global layers add the convolution taps).
@@ -397,6 +456,23 @@ fn f32_bits(v: f32) -> u32 {
     v.to_bits()
 }
 
+/// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
+fn ik_attn_linear(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    if gb.fp8_weights() {
+        crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
+    } else {
+        ik_linear(gb, x, w_name, k, n, t, y_name)
+    }
+}
+
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear(
     gb: &mut GraphBuilder,
@@ -453,6 +529,13 @@ fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
 fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let mut gb = GraphBuilder::new(name);
     record_elfs(&mut gb, elf_hashes);
+    gb
+}
+
+fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    let mut gb = ik_graph(name, elf_hashes);
+    gb.set_fp8_weights(d.fp8);
+    gb.set_noreuse(d.fp8);
     gb
 }
 
@@ -622,10 +705,10 @@ fn append_ik_app(
 
     // projections
     let kxw = d.kxw(sliding);
-    let qx = ik_linear(gb, xin[0], &format!("{l}W_qx"), hid, d.qw, t, &format!("{a}qx"));
+    let qx = ik_attn_linear(gb, xin[0], &format!("{l}W_qx"), hid, d.qw, t, &format!("{a}qx"));
     let sink = ik_linear(gb, xin[0], &format!("{l}W_sink"), hid, d.nh, t, &format!("{a}sink"));
-    let kx = ik_linear(gb, xin[1], &format!("{l}W_kx"), hid, kxw, t, &format!("{a}kx"));
-    let vx = ik_linear(gb, xin[2], &format!("{l}W_vx"), hid, kxw, t, &format!("{a}vx"));
+    let kx = ik_attn_linear(gb, xin[1], &format!("{l}W_kx"), hid, kxw, t, &format!("{a}kx"));
+    let vx = ik_attn_linear(gb, xin[2], &format!("{l}W_vx"), hid, kxw, t, &format!("{a}vx"));
 
     // the projected rows by position, for the short convolutions
     let kvw = 128 * d.nkv;
@@ -635,33 +718,38 @@ fn append_ik_app(
     gb.add_node("gaudium_ik_save", format!("{a}save_v"), &[vx, io.cursor], &[vraw], &u32_params(&[0]));
 
     // queries and relative states
+    let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
     let (c, nchx) = if sliding { (d.ring, 1) } else { (IK_CHUNK, nch) };
     let b = d.nkv * nchx;
     let r = d.gq * t;
     let ng = d.nh / 8;
     let qsc = gb.get_or_add_persistent_tensor(format!("{l}qsc"), f32t, &[128, d.nh]);
     let rsc = gb.get_or_add_persistent_tensor(format!("{l}rsc"), f32t, &[128, ng]);
-    let qb = gb.add_persistent_tensor(format!("{a}qb"), bf, &[128, r, b]);
+    let qb = gb.add_persistent_tensor(format!("{a}qb"), kv_dt, &[128, r, b]);
     let rs = gb.add_persistent_tensor(format!("{a}rs"), bf, &[128, ng * t]);
+    let mut qprep_params = vec![
+        0,
+        d.nkv as u32,
+        ik_rel_off(d.nh) as u32,
+        u32::from(!sliding),
+        f32_bits(d.qk_clip),
+        f32_bits(d.rel_clip),
+    ];
+    if d.kv_fp8 {
+        qprep_params.push(f32_bits(if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g }));
+    }
     gb.add_node(
         "gaudium_ik_qprep",
         format!("{a}qprep"),
         &[qx, qsc, rsc, io.tau, io.cursor],
         &[qb, rs],
-        &u32_params(&[
-            0,
-            d.nkv as u32,
-            ik_rel_off(d.nh) as u32,
-            u32::from(!sliding),
-            f32_bits(d.qk_clip),
-            f32_bits(d.rel_clip),
-        ]),
+        &u32_params(&qprep_params),
     );
 
     // keys and values into the ring / cache
     let (kk, vk) = if sliding { ("kring", "vring") } else { ("kcache", "vcache") };
-    let kc = gb.get_or_add_persistent_tensor(format!("{a}{kk}"), bf, &[128, c, b]);
-    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), bf, &[128, c, b]);
+    let kc = gb.get_or_add_persistent_tensor(format!("{a}{kk}"), kv_dt, &[128, c, b]);
+    let vc = gb.get_or_add_persistent_tensor(format!("{a}{vk}"), kv_dt, &[128, c, b]);
     let kcw = gb.get_or_add_persistent_tensor(format!("{l}kcw"), f32t, &[kvw, d.taps]);
     let vcw = gb.get_or_add_persistent_tensor(format!("{l}vcw"), f32t, &[kvw, d.taps]);
     let isd_kv = if sliding {
@@ -669,19 +757,24 @@ fn append_ik_app(
     } else {
         ((2 * d.taps + 1) as f32).powf(-0.5)
     };
+    let mut kvprep_params = vec![
+        0,
+        u32::from(sliding),
+        u32::from(!sliding),
+        kvw as u32,
+        f32_bits(isd_kv),
+        f32_bits(d.qk_clip),
+    ];
+    if d.kv_fp8 {
+        kvprep_params.push(f32_bits(d.kv_k_mul));
+        kvprep_params.push(f32_bits(d.kv_v_mul));
+    }
     gb.add_node(
         "gaudium_ik_kvprep",
         format!("{a}kvprep"),
         &[kraw, vraw, kx, vx, kcw, vcw, io.cursor],
         &[kc, vc],
-        &u32_params(&[
-            0,
-            u32::from(sliding),
-            u32::from(!sliding),
-            kvw as u32,
-            f32_bits(isd_kv),
-            f32_bits(d.qk_clip),
-        ]),
+        &u32_params(&kvprep_params),
     );
 
     // relative-position bias of every head against the backward distance (reversed, padded)
@@ -694,35 +787,49 @@ fn append_ik_app(
     // scores, softmax numerator, values
     let scores = gb.add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
     gb.op_batch_gemm(format!("{a}qk"), qb, kc, scores, false, true);
-    let pm = gb.add_persistent_tensor(format!("{a}P"), bf, &[c, r, b]);
+    let pm = gb.add_persistent_tensor(format!("{a}P"), kv_dt, &[c, r, b]);
     let stats = gb.add_persistent_tensor(format!("{a}stats"), f32t, &[64, 2, r, b]);
+    let score_scale = if d.kv_fp8 {
+        let qmul = if sliding { d.kv_q_mul_s } else { d.kv_q_mul_g };
+        128f32.powf(-0.5) / (qmul * d.kv_k_mul)
+    } else {
+        128f32.powf(-0.5)
+    };
+    let mut soft_params = vec![
+        t as u32,
+        0,
+        if sliding { d.window as u32 } else { 0 },
+        u32::from(sliding),
+        nchx as u32,
+        d.gq as u32,
+        d.boff as u32,
+        f32_bits(score_scale),
+    ];
+    if d.kv_fp8 {
+        soft_params.push(f32_bits(d.kv_p_mul));
+    }
     gb.add_node(
         "gaudium_ik_softmax",
         format!("{a}softmax"),
         &[scores, bias, io.cursor],
         &[pm, stats],
-        &u32_params(&[
-            t as u32,
-            0,
-            if sliding { d.window as u32 } else { 0 },
-            u32::from(sliding),
-            nchx as u32,
-            d.gq as u32,
-            d.boff as u32,
-            f32_bits(128f32.powf(-0.5)),
-        ]),
+        &u32_params(&soft_params),
     );
     let ao_part = gb.add_persistent_tensor(format!("{a}ao_part"), f32t, &[128, r, b]);
     gb.op_batch_gemm(format!("{a}pv"), pm, vc, ao_part, false, false);
     let core = gb.add_persistent_tensor(format!("{a}core"), bf, &[ik_heads_width(d.nh), t]);
+    let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
+    if d.kv_fp8 {
+        comb_params.push(f32_bits(1.0 / (d.kv_p_mul * d.kv_v_mul)));
+    }
     gb.add_node(
         "gaudium_ik_combine",
         format!("{a}combine"),
         &[ao_part, stats, qx, sink],
         &[core],
-        &u32_params(&[nchx as u32, ik_gate_off(d.nh) as u32]),
+        &u32_params(&comb_params),
     );
-    let attn = ik_linear(gb, core, &format!("{l}W_o"), ik_heads_width(d.nh), hid, t, &format!("{a}attn"));
+    let attn = ik_attn_linear(gb, core, &format!("{l}W_o"), ik_heads_width(d.nh), hid, t, &format!("{a}attn"));
 
     // convolution over the attention output, and the f32 residual stream
     let isd = ((d.taps + 1) as f32).powf(-0.5);
@@ -1089,7 +1196,8 @@ fn try_build_step_graph_inner(
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> Result<GraphBuilder, String> {
-    let mut gb = ik_graph(
+    let mut gb = ik_graph_for(
+        d,
         format!(
             "g_ik_{}{}_T{t}_C{nch}_A{}",
             if sampled { "sstep" } else { "step" },
@@ -1170,12 +1278,18 @@ pub fn try_build_app_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    let name = if kind.sliding {
+    let mut name = if kind.sliding {
         format!("g_ik_{}_T{t}", kind.tag())
     } else {
         format!("g_ik_{}_T{t}_C{nch}", kind.tag())
     };
-    let mut gb = ik_graph(name, elf_hashes);
+    if d.fp8 {
+        name.push_str("_F8");
+    }
+    if d.kv_fp8 {
+        name.push_str("_KV8");
+    }
+    let mut gb = ik_graph_for(d, name, elf_hashes);
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
@@ -1292,8 +1406,14 @@ fn split_name(name: &str) -> Option<(char, Option<usize>, &str)> {
 }
 
 fn is_weight_name(name: &str) -> bool {
-    GLOBAL_WEIGHTS.contains(&name)
-        || matches!(split_name(name), Some(('L', _, _)) | Some(('A', _, "ctl")))
+    if GLOBAL_WEIGHTS.contains(&name) {
+        return true;
+    }
+    match split_name(name) {
+        Some(('L', _, _)) => true,
+        Some(('A', _, what)) => what == "ctl" || what.ends_with("_cs") || what.ends_with("_sa"),
+        _ => false,
+    }
 }
 
 fn is_kv_name(name: &str) -> bool {
@@ -1768,6 +1888,8 @@ pub struct Inkling2Engine {
     pf_prepared: Vec<Option<(u64, u64, PreparedLaunch)>>,
     /// The block drafter of `mtp.safetensors` (its recipes; must drop before `dev`).
     mtp: Option<mtp::MtpState>,
+    /// FP8 activation-scale calibrator (`--fp8-calibrate`, BF16 graphs only).
+    cal: Option<crate::engine::fp8_graph::ActCalibrator>,
 
     // Reusable pinned host staging buffer (must drop before `dev`)
     stage_io: PinnedBuf,
@@ -1870,12 +1992,36 @@ impl Inkling2Engine {
         } else {
             Vec::new()
         };
-        if cfg.precision == crate::engine::fp8_graph::WeightPrecision::Fp8 {
+        let kv_fp8 = crate::verified::kv_is_fp8(cfg.kv_dtype);
+        if cfg.kv_calibrate {
             return Err(
-                "Inkling 2 runs its checkpoint's own precision in BF16; FP8 weights are not available for this family yet"
+                "Inkling 2 computes FP8 KV multipliers analytically from model metadata and needs no --kv-calibrate pass"
                     .into(),
             );
         }
+        let act_path = crate::engine::fp8_pack::act_path_of(cfg);
+        let has_trunk_table = act_path.is_file();
+        let use_fp8 = match crate::verified::ikf_decide_weights(
+            fp8::trunk_prec_req(cfg.precision),
+            cfg.fp8_calibrate,
+            has_trunk_table,
+        ) {
+            crate::verified::IkFp8Decision::IkRunBf16 => false,
+            crate::verified::IkFp8Decision::IkRunFp8 => true,
+            crate::verified::IkFp8Decision::IkRefuseNoTable => {
+                return Err(format!(
+                    "Inkling 2 --precision fp8 requires an activation-scale table at {}; calibrate with `gaudium --fp8-calibrate --model {} ...` or pass `--fp8-act <file>`",
+                    act_path.display(),
+                    cfg.model_dir.display()
+                ));
+            }
+        };
+        let trunk_act = if use_fp8 {
+            crate::fp8::load_act_scales(&act_path)
+                .map_err(|e| format!("Inkling 2 FP8 table {}: {e}", act_path.display()))?
+        } else {
+            BTreeMap::new()
+        };
         // Speculative decoding: the rows of a verify pass are the last token and its drafts.
         let spec_cfg = cfg.spec.clone();
         // the checkpoint's own block drafter (`--spec mtp`, `--draft-model <id>=mtp`)
@@ -1891,6 +2037,53 @@ impl Inkling2Engine {
                 }
             }
             _ => None,
+        };
+        let cal_mtp = cfg.step.draft_fp8_calibrate.is_some();
+        let mtp_table_path = mtp::mtp_act_table_path(&cfg.model_dir, &cfg.step);
+        let has_mtp_table = mtp_table_path.is_file();
+        let mtp_layers_fp8 = if mtp_cfg.is_some() {
+            match crate::verified::ikf_decide_mtp_layers(
+                cfg.step.draft_fp8.is_some(),
+                cfg.step.draft_fp8.unwrap_or(false),
+                cal_mtp,
+                has_mtp_table,
+            ) {
+                crate::verified::IkFp8Decision::IkRunBf16 => false,
+                crate::verified::IkFp8Decision::IkRunFp8 => true,
+                crate::verified::IkFp8Decision::IkRefuseNoTable => {
+                    return Err(format!(
+                        "Inkling 2 --draft-fp8 requires an activation-scale table at {}; calibrate with `--draft-fp8-calibrate {}` or pass `--draft-fp8-act <file>`",
+                        mtp_table_path.display(),
+                        mtp_table_path.display()
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+        let mtp_head_fp8 = if mtp_cfg.is_some() {
+            match crate::verified::ikf_decide_mtp_head(
+                mtp_layers_fp8,
+                cal_mtp,
+                mtp::mtp_head_prec_req(cfg.step.draft_head_fp8),
+            ) {
+                crate::verified::IkHeadDecision::IkHeadBf16 => false,
+                crate::verified::IkHeadDecision::IkHeadFp8 => true,
+                crate::verified::IkHeadDecision::IkHeadRefuseNoLayers => {
+                    return Err(
+                        "Inkling 2 --draft-head fp8 requires FP8 drafter layers (--draft-fp8 or a calibrated drafter table)"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            false
+        };
+        let mtp_act = if mtp_layers_fp8 {
+            crate::fp8::load_act_scales(&mtp_table_path)
+                .map_err(|e| format!("Inkling 2 drafter FP8 table {}: {e}", mtp_table_path.display()))?
+        } else {
+            BTreeMap::new()
         };
         let spec_rows = match &spec_cfg {
             Some(sc) => {
@@ -1969,6 +2162,9 @@ impl Inkling2Engine {
         if routed {
             elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_ROUTED_ELFS)?);
         }
+        if kv_fp8 {
+            elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_KV8_ELFS)?);
+        }
         elf_hashes.push(kenv.glue_hash(INKLING2_GLUE)?);
         let vocab_out = spec.inkling2.as_ref().map_or(0, |ik| ik.unpadded_vocab);
         let vocab_pad = align_up(vocab_out, 128);
@@ -2040,7 +2236,9 @@ impl Inkling2Engine {
         let (dims, plan, mtp_geo, mtp_plan) = loop {
             // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
             let mut d = IkDims::from_spec(&spec, tile.max(step_rows))?
-                .with_routed(routed, layer_fmt.clone());
+                .with_routed(routed, layer_fmt.clone())
+                .with_fp8(use_fp8)
+                .with_kv_fp8(kv_fp8, max_ctx)?;
             if let Some(n) = apps_cut {
                 d.n_apps = n.clamp(1, d.apps.len());
             }
@@ -2055,7 +2253,11 @@ impl Inkling2Engine {
                             mtp::MtpTap::Final => None,
                         })
                         .collect();
-                    Some((mtp::MtpGeom::new(c.clone(), &d, max_ctx, tile.max(step_rows))?, taps))
+                    Some((
+                        mtp::MtpGeom::new(c.clone(), &d, max_ctx, tile.max(step_rows))?
+                            .with_fp8(mtp_layers_fp8, mtp_head_fp8),
+                        taps,
+                    ))
                 }
                 None => None,
             };
@@ -2099,6 +2301,14 @@ impl Inkling2Engine {
             }
         };
         let prefill_tile = tile;
+        if use_fp8 {
+            fp8::check_trunk_act_table(&dims, &trunk_act, &act_path)?;
+        }
+        if let Some((ref g, _)) = mtp_geo {
+            if mtp_layers_fp8 {
+                mtp::check_mtp_act_table(g, &mtp_act, &mtp_table_path)?;
+            }
+        }
 
         if cfg.verbose {
             let moe_desc = if dims.routed {
@@ -2113,12 +2323,14 @@ impl Inkling2Engine {
                 "dense".to_string()
             };
             eprintln!(
-                "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Inkling2 moe={} on_card_sampler={} weights=BF16 layers={} applications={} (global={}, sliding={}) hidden={} heads={}q/{}kv experts={} (top {}) x {} window={} ring={} hist={} max_ctx={} ({} chunks) tile={}",
+                "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Inkling2 moe={} on_card_sampler={} weights={} kv={} layers={} applications={} (global={}, sliding={}) hidden={} heads={}q/{}kv experts={} (top {}) x {} window={} ring={} hist={} max_ctx={} ({} chunks) tile={}",
                 driver_version,
                 gib(free_hbm),
                 gib(total_hbm),
                 moe_desc,
                 samp_ready,
+                if dims.fp8 { "FP8" } else { "BF16" },
+                if dims.kv_fp8 { "FP8" } else { "BF16" },
                 dims.n_layers,
                 dims.n_apps,
                 dims.run_apps().iter().filter(|a| !a.sliding).count(),
@@ -2349,13 +2561,20 @@ impl Inkling2Engine {
         // ---- Upload weights and tables from the mmap'd checkpoint ----
         let t_up = Instant::now();
         let packer = packer::IkPacker::new(source, &dims, max_ctx);
+        let cache_dir = crate::engine::fp8_pack::cache_dir_of(cfg);
+        let fp8_packer = dims
+            .fp8
+            .then(|| fp8::IkFp8Packer::new(&packer, &dims, trunk_act, cache_dir.clone()));
         let mut stage_upload = dev
             .alloc_pinned(STAGE_BUF_BYTES)
             .map_err(|e| format!("alloc pinned upload stage: {e}"))?;
         let mut uploaded_bytes = 0u64;
         for (name, &addr) in &weights_addr {
             let expected = plan.weights[name];
-            let data = packer.pack(name)?;
+            let data = match &fp8_packer {
+                Some(fp) => fp.pack(name)?,
+                None => packer.pack(name)?,
+            };
             if data.len() as u64 != expected {
                 return Err(format!(
                     "weight '{name}' packed size {} != graph tensor size {expected}",
@@ -2365,6 +2584,18 @@ impl Inkling2Engine {
             dev.upload_h2d_chunked(&data, addr, &mut stage_upload)
                 .map_err(|e| format!("upload weight '{name}': {e}"))?;
             uploaded_bytes += expected;
+        }
+        if let Some(fp) = &fp8_packer {
+            if cfg.verbose {
+                let st = fp.stats();
+                eprintln!(
+                    "[gaudium] inkling2 FP8 weights: {} matrices ({} from cache), {:.2}M codes in {:.2}s",
+                    st.matrices,
+                    st.from_cache,
+                    st.codes as f64 / 1e6,
+                    st.seconds
+                );
+            }
         }
         // vision: the tower's weights (the checkpoint's safetensors, or the projector file)
         if let Some(v) = vision.as_mut() {
@@ -2436,6 +2667,9 @@ impl Inkling2Engine {
             app_recipes: HashMap::new(),
             pf_prepared: (0..n_apps).map(|_| None).collect(),
             mtp: mtp_state,
+            cal: cfg
+                .fp8_calibrate
+                .then(crate::engine::fp8_graph::ActCalibrator::new),
             stage_io,
             vision,
             weights_addr,
@@ -2460,9 +2694,26 @@ impl Inkling2Engine {
                 0,
             )?;
         }
+        if let (Some(st), Some(cal_path)) = (
+            engine.mtp.as_mut(),
+            cfg.step.draft_fp8_calibrate.as_ref(),
+        ) {
+            st.calib = Some((
+                cal_path.clone(),
+                crate::engine::fp8_graph::ActCalibrator::new(),
+            ));
+        }
         if engine.mtp.is_some() {
             let t_m = Instant::now();
-            engine.mtp_init(&cfg.model_dir, &mut stage_keep)?;
+            let dims_for_mtp = engine.dims.clone();
+            let trunk_head = packer::IkPacker::new(source, &dims_for_mtp, engine.max_ctx);
+            engine.mtp_init(
+                &cfg.model_dir,
+                &mut stage_keep,
+                mtp_act,
+                cache_dir.as_deref(),
+                Some(&trunk_head),
+            )?;
             if cfg.verbose {
                 eprintln!(
                     "[gaudium] inkling2 drafter weights uploaded and folded in {:.2}s",
@@ -2473,6 +2724,10 @@ impl Inkling2Engine {
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
         Ok(engine)
+    }
+
+    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
+        self.cal.as_ref().map(|c| c.table())
     }
 
     pub fn spec(&self) -> &ModelSpec {
@@ -2668,7 +2923,13 @@ impl Inkling2Engine {
                 pool.insert("ik_nvfp4_lut".into(), addr);
             }
             let ap = format!("A{a}_");
-            pool.insert("A_ctl".into(), self.weights_addr[&format!("{ap}ctl")]);
+            for (name, &addr) in self
+                .weights_addr
+                .range(ap.clone()..)
+                .take_while(|(name, _)| name.starts_with(&ap))
+            {
+                pool.insert(format!("A_{}", &name[ap.len()..]), addr);
+            }
             for (name, &(addr, _)) in self
                 .kv_addr
                 .range(ap.clone()..)
@@ -3124,6 +3385,9 @@ impl Inkling2Engine {
             // step, and its time with them)
             if use_mtp {
                 self.sync_compute("drafter context")?;
+                if self.mtp_ref().calib.is_some() {
+                    self.mtp_calibrate_ctx(rows as u64)?;
+                }
             }
             self.live.step(emitted, n_drafts as u64, accepted as u64);
             if out.stopped_by_eos {
@@ -3131,6 +3395,9 @@ impl Inkling2Engine {
             }
         }
         out.decode_ms = (t0.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
+        if use_mtp {
+            self.mtp_calibrate_store()?;
+        }
         if use_mtp && self.verbose {
             eprintln!("[gaudium] inkling2 drafter: {}", self.mtp_summary());
         }
@@ -3270,6 +3537,21 @@ impl Inkling2Engine {
             }
             for a in 0..n_apps {
                 self.launch_prefill_app(a, t, nch)?;
+                if self.cal.is_some() {
+                    self.sync_compute("fp8 calibrate")?;
+                    let app = &self.dims.apps[a];
+                    let cal = self.cal.as_mut().expect("checked");
+                    fp8::calibrate_ik_app(
+                        cal,
+                        &self.dev,
+                        &self.dims,
+                        &self.pf_scratch,
+                        a,
+                        app.sliding,
+                        app.msgs,
+                        tv,
+                    )?;
+                }
             }
             if self.mtp.is_some() {
                 // the drafter's context of the tile's rows, while its taps are in the tile's buffers
@@ -3280,6 +3562,9 @@ impl Inkling2Engine {
                 recipe_ms += self.mtp_ctx(t, false)?;
             }
             self.sync_compute("prefill tile")?;
+            if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
+                self.mtp_calibrate_ctx(tv)?;
+            }
             pos += tv as usize;
             self.reuse.rows_in(pos);
             // readout: the tile's launches (the last one also carries the prompt's readout)
@@ -3547,8 +3832,9 @@ impl Inkling2Engine {
                 launches: out.launches,
                 tokens_per_launch: decode_tokens as f64 / (out.launches.max(1) as f64),
                 method: format!(
-                    "{} K={k} BF16 {}",
+                    "{} K={k} {} {}",
                     self.draft.as_ref().map_or("", |s| s.method_name()),
+                    readout::precision_label(self.dims.fp8, self.dims.kv_fp8),
                     if params.temperature > 0.0 { "sampled" } else { "greedy" }
                 ),
                 drafted: out.drafted,
@@ -4063,5 +4349,91 @@ mod tests {
         let p_vocab = IkPlan::try_build(&d_vocab, 8192, 2, 64, 1).unwrap();
         assert!(try_load_ledger(&p_vocab, MIN_SHARED_WORKSPACE_BYTES, None, None, true).is_err());
         assert!(try_load_ledger(&p_vocab, MIN_SHARED_WORKSPACE_BYTES, None, None, false).is_err());
+    }
+
+    #[test]
+    fn fp8_and_kv8_modes_plan_and_build_valid_graphs() {
+        let p_bf = IkPlan::try_build(
+            &IkDims::from_spec(&mini(), 8).unwrap(),
+            8192,
+            2,
+            8,
+            8,
+        )
+        .unwrap();
+        for fp8 in [false, true] {
+            for kv_fp8 in [false, true] {
+                let mut spec = mini();
+                spec.inkling2.as_mut().unwrap().window = 64; // smaller than 256 so ikf_kv_ring_min triggers under kv_fp8
+                spec.inkling2.as_mut().unwrap().rel_extent = 64;
+                let d = IkDims::from_spec(&spec, 8)
+                    .unwrap()
+                    .with_fp8(fp8)
+                    .with_kv_fp8(kv_fp8, 8192)
+                    .unwrap();
+                if kv_fp8 {
+                    assert!(d.ring >= 256 && d.ring % 256 == 0);
+                }
+                let mut step = try_build_step_graph(&d, 8192, 2, 8, &[]).unwrap();
+                assert_eq!(step.fp8_weights(), fp8);
+                let step_fp = step.fingerprint("d");
+                step.set_noreuse(false);
+                assert_eq!(step.fingerprint("d") != step_fp, fp8);
+                let specs: BTreeMap<String, SynDataType> = step
+                    .persistent_tensor_specs()
+                    .into_iter()
+                    .map(|(n, dt, _, _)| (n, dt))
+                    .collect();
+                let expect_w = if fp8 {
+                    SynDataType::Fp8_143
+                } else {
+                    SynDataType::Bf16
+                };
+                let expect_kv = if kv_fp8 {
+                    SynDataType::Fp8_143
+                } else {
+                    SynDataType::Bf16
+                };
+                assert_eq!(specs["L0_W_qx"], expect_w);
+                assert_eq!(specs["L0_W_o"], expect_w);
+                assert_eq!(specs["A0_kring"], expect_kv);
+                assert_eq!(specs["A5_kcache"], expect_kv);
+                assert_eq!(specs["A5_P"], expect_kv);
+                assert_eq!(specs["A0_qb"], expect_kv);
+                assert_eq!(specs.contains_key("A0_xq_cs"), fp8);
+                assert_eq!(specs.contains_key("L0_W_qx_scale"), fp8);
+                assert!(is_weight_name("A0_xq_cs"));
+                assert!(is_weight_name("A_xq_sa"));
+
+                let mut app = try_build_app_graph(
+                    &d,
+                    IkKind {
+                        sliding: false,
+                        msgs: false,
+                        expert_fmt: None,
+                    },
+                    64,
+                    8192,
+                    2,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(app.fp8_weights(), fp8);
+                let app_fp = app.fingerprint("d");
+                app.set_noreuse(false);
+                assert_eq!(app.fingerprint("d") != app_fp, fp8);
+            }
+        }
+        let d_fp8 = IkDims::from_spec(&mini(), 8).unwrap().with_fp8(true);
+        let p_fp8 = IkPlan::try_build(&d_fp8, 8192, 2, 8, 8).unwrap();
+        assert!(p_fp8.weights_bytes() < p_bf.weights_bytes());
+
+        let d_kv8 = IkDims::from_spec(&mini(), 8)
+            .unwrap()
+            .with_kv_fp8(true, 8192)
+            .unwrap();
+        let p_kv8 = IkPlan::try_build(&d_kv8, 8192, 2, 8, 8).unwrap();
+        assert!(p_kv8.kv_bytes() < p_bf.kv_bytes());
+        assert!(p_kv8.ring_bytes() < p_bf.ring_bytes());
     }
 }

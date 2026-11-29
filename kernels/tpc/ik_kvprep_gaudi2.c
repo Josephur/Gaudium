@@ -17,13 +17,21 @@
 //  scalars: T, coff, C, NKV, ring, dyn, doff, isd (f32 bits), thr (f32 bits)
 #include "ik_common.h"
 
+#ifdef KV8
+void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw, tensor cursor, tensor kcache, tensor vcache,
+          int T, int coff, int C, int NKV, int ring, int dyn, int doff, int isd_bits, int thr_bits, int kmul_bits, int vmul_bits)
+#else
 void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw, tensor cursor, tensor kcache, tensor vcache,
           int T, int coff, int C, int NKV, int ring, int dyn, int doff, int isd_bits, int thr_bits)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     IK_PATS
     const float isd = *(float*)&isd_bits, thr = *(float*)&thr_bits;
+#ifdef KV8
+    const float64 kmul = *(float*)&kmul_bits, vmul = *(float*)&vmul_bits;
+#endif
     const int M1 = get_dim_size(kraw, 1) - 1, KW = get_dim_size(kcw, 1);
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
@@ -61,12 +69,21 @@ void main(tensor kraw, tensor vraw, tensor kx, tensor vx, tensor kcw, tensor vcw
                 const float64 f = CLIPF(n2, thr);
                 o.v1 = c.v1 * f; o.v2 = c.v2 * f;
                 int5 oc = {0, pin, batch, 0, 0};
+#ifdef KV8
+                v_f8_st_tnsr(oc, kcache, PACK8_128(o.v1 * kmul, o.v2 * kmul));
+#else
                 v_bf16_st_tnsr(oc, kcache, v_convert_f32_to_bf16_all_b(o));
+#endif
             } else {
                 const float64 r = v_rsqrt_f32(n2 * (1.0f / 128.0f) + 1.0e-6f);
                 o.v1 = c.v1 * r; o.v2 = c.v2 * r;
+#ifdef KV8
+                int5 oc = {0, VPERM8(pin), batch, 0, 0};
+                v_f8_st_tnsr(oc, vcache, PACK8_128(o.v1 * vmul, o.v2 * vmul));
+#else
                 int5 oc = {0, VPERM(pin), batch, 0, 0};
                 v_bf16_st_tnsr(oc, vcache, v_convert_f32_to_bf16_all_b(o));
+#endif
             }
         }
     }

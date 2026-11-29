@@ -25,9 +25,9 @@ use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 use crate::verified::{
     ik_bias_src, ik_f8_row_ok, ik_f8_row_scales, ik_nib_row_bytes, ik_nib_row_scales, ik_row_admit,
-    ik_row_at, ik_stacked_bytes, ikr_dn_tiles, ikr_gu_tiles, ikr_scale_bytes, ikr_scale_lane_pos,
-    ikr_scale_vec_off, ikr_src_row, ikr_w4_code_bytes, ikr_w4_col_off, ikr_w8_code_bytes,
-    ikr_w8_col_off,
+    ik_row_at, ik_stacked_bytes, ikf_kv_v_row, ikf_kv_vcw_lane, ikr_dn_tiles, ikr_gu_tiles,
+    ikr_scale_bytes, ikr_scale_lane_pos, ikr_scale_vec_off, ikr_src_row, ikr_w4_code_bytes,
+    ikr_w4_col_off, ikr_w8_code_bytes, ikr_w8_col_off,
 };
 
 /// Values of the sixteen 4-bit codes (sign, two exponent bits, one mantissa bit). Code 8 is a
@@ -959,6 +959,17 @@ pub fn split_table(natural: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Value-projection split f32 channel table `{128 * n}`: places natural channel `c` at
+/// [`ikf_kv_vcw_lane`]`(c, kv_fp8)` inside each 128-channel block.
+pub fn split_table_v(natural: &[f32], kv_fp8: bool) -> Vec<f32> {
+    assert_eq!(natural.len() % 128, 0, "a channel table is whole blocks of 128");
+    let mut out = vec![0f32; natural.len()];
+    for (c, &v) in natural.iter().enumerate() {
+        out[ikf_kv_vcw_lane(c as u64, kv_fp8) as usize] = v;
+    }
+    out
+}
+
 /// The same for a BF16 tensor whose rows are in lane order: after the converting load, lane
 /// `j` of vector `h` holds the channel at position `2 j + h` of the lane-ordered block.
 pub fn split_table_lane(natural: &[f32]) -> Vec<f32> {
@@ -974,17 +985,23 @@ pub fn split_table_lane(natural: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Rows of `row_bytes` bytes in lane order inside each block of 128 rows.
-pub fn lane_rows(src: &[u8], row_bytes: usize) -> Vec<u8> {
+/// Rows of `row_bytes` bytes in value-projection order inside each block of 128 rows
+/// ([`ikf_kv_v_row`]): lane order for BF16 KV, `kv8_vpos128(lane128(c))` for FP8 KV.
+pub fn v_rows(src: &[u8], row_bytes: usize, kv_fp8: bool) -> Vec<u8> {
     let rows = src.len() / row_bytes;
     assert_eq!(rows % 128, 0, "lane order needs whole blocks of 128 rows");
     let mut out = vec![0u8; src.len()];
     for r in 0..rows {
-        let dst = (r / 128) * 128 + lane_in_block((r % 128) as u64) as usize;
+        let dst = ikf_kv_v_row(r as u64, kv_fp8) as usize;
         out[dst * row_bytes..(dst + 1) * row_bytes]
             .copy_from_slice(&src[r * row_bytes..(r + 1) * row_bytes]);
     }
     out
+}
+
+/// Rows of `row_bytes` bytes in lane order inside each block of 128 rows.
+pub fn lane_rows(src: &[u8], row_bytes: usize) -> Vec<u8> {
+    v_rows(src, row_bytes, false)
 }
 
 /// The position scale of the global layers' queries and relative states, in f32 as the
@@ -1105,7 +1122,11 @@ impl<'a> IkPacker<'a> {
                     }
                 })
                 .collect();
-            out.extend(if lane { split_table_lane(&nat) } else { split_table(&nat) });
+            out.extend(if lane {
+                split_table_v(&nat, self.d.kv_fp8)
+            } else {
+                split_table(&nat)
+            });
         }
         Ok(f32s_to_bytes(&out))
     }
@@ -1247,7 +1268,7 @@ impl<'a> IkPacker<'a> {
                 let kv = if is_v { "v" } else { "k" };
                 let w = self.raw(&format!("{at}w{kv}_dv.weight"), bf, &[kvw, hid])?;
                 let main: Cow<'a, [u8]> = if is_v {
-                    Cow::Owned(lane_rows(&w, (hid * 2) as usize))
+                    Cow::Owned(v_rows(&w, (hid * 2) as usize, d.kv_fp8))
                 } else {
                     w
                 };
@@ -1731,6 +1752,36 @@ mod tests {
                 }
                 assert_eq!(seen.len(), 256);
             }
+        }
+    }
+
+    #[test]
+    fn v_rows_and_split_table_v_match_bf16_and_kv8_layouts() {
+        let mut raw = vec![0u8; 256 * 2];
+        for r in 0..256u16 {
+            raw[r as usize * 2..r as usize * 2 + 2].copy_from_slice(&r.to_le_bytes());
+        }
+        assert_eq!(v_rows(&raw, 2, false), lane_rows(&raw, 2));
+
+        let packed_kv8 = v_rows(&raw, 2, true);
+        for c in 0..256usize {
+            let dst = ikf_kv_v_row(c as u64, true) as usize;
+            let got = u16::from_le_bytes([packed_kv8[dst * 2], packed_kv8[dst * 2 + 1]]) as usize;
+            assert_eq!(got, c, "c={c} dst={dst}");
+            // Verified PACK8_128 store destination within each 128-row head equals lane128(c)
+            let lane = lane_in_block((c % 128) as u64);
+            assert_eq!(crate::verified::ikf_st8_dst((dst % 128) as u64), lane);
+        }
+
+        let nat: Vec<f32> = (0..256).map(|i| i as f32).collect();
+        assert_eq!(split_table_v(&nat, false), split_table_lane(&nat));
+        let sp8 = split_table_v(&nat, true);
+        for c in 0..256usize {
+            let vr = ikf_kv_v_row(c as u64, true);
+            let lane = crate::verified::ikf_kv_vcw_lane(c as u64, true) as usize;
+            assert_eq!(sp8[lane], nat[c], "vcw mismatch at c={c}");
+            assert_eq!((lane / 128) as u64, (c / 128) as u64);
+            assert_eq!((lane % 128) as u64, lane_in_block(vr % 128));
         }
     }
 }

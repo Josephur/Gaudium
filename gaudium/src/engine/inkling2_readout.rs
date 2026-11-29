@@ -33,7 +33,11 @@ fn kind_of_name(name: &str) -> Kind {
     } else if is_hist_name(name) {
         // the short convolutions' history rings
         Kind::State
-    } else if is_weight_name(name) || name.starts_with("mtw_") {
+    } else if is_weight_name(name)
+        || name.starts_with("mtw_")
+        || name.ends_with("_cs")
+        || name.ends_with("_sa")
+    {
         Kind::Weight
     } else {
         Kind::Act
@@ -260,9 +264,19 @@ fn spec_info_of(sc: &SpecConfig, spec_rows: u64, drafter_matrix: Option<SynDataT
     }
 }
 
+/// Engine precision label displayed in `method:` strings and live records.
+pub(super) fn precision_label(fp8: bool, kv_fp8: bool) -> &'static str {
+    match (fp8, kv_fp8) {
+        (false, false) => "BF16",
+        (true, false) => "FP8",
+        (false, true) => "BF16/KV8",
+        (true, true) => "FP8/KV8",
+    }
+}
+
 /// The live record's method label of a request that runs the drafter `sc` (`None`: `K = 0`),
 /// in the label form the other engines use: `<method> K=<drafts> <precision> <sampling>`.
-fn live_label_of(sc: Option<&SpecConfig>, spec_rows: u64, temperature: f32) -> String {
+fn live_label_of(sc: Option<&SpecConfig>, spec_rows: u64, prec: &str, temperature: f32) -> String {
     let sampling = if temperature > 0.0 {
         format!("T={temperature:.2}")
     } else {
@@ -270,11 +284,11 @@ fn live_label_of(sc: Option<&SpecConfig>, spec_rows: u64, temperature: f32) -> S
     };
     match sc {
         Some(sc) => format!(
-            "{} K={} BF16 {sampling}",
+            "{} K={} {prec} {sampling}",
             sc.method_name(),
             spec_rows.saturating_sub(1)
         ),
-        None => format!("K=0 BF16 {sampling}"),
+        None => format!("K=0 {prec} {sampling}"),
     }
 }
 
@@ -293,7 +307,8 @@ impl Inkling2Engine {
         let runs =
             crate::verified::ik_decode_runs_drafter(self.draft.is_some(), params.non_speculative);
         let sc = self.draft.as_ref().filter(|_| runs);
-        live_label_of(sc, self.spec_rows, params.temperature)
+        let prec = precision_label(self.dims.fp8, self.dims.kv_fp8);
+        live_label_of(sc, self.spec_rows, prec, params.temperature)
     }
 }
 
@@ -520,16 +535,41 @@ mod tests {
         let info = spec_info_of(&sc, 8, Some(SynDataType::Bf16));
         assert_eq!((info.method, info.draft_k.as_slice()), ("mtp", &[7u64][..]));
         assert!(info.samples && info.tree.is_none());
-        assert_eq!(live_label_of(Some(&sc), 8, 0.0), "mtp K=7 BF16 greedy");
-        assert_eq!(live_label_of(Some(&sc), 8, 0.7), "mtp K=7 BF16 T=0.70");
-        assert_eq!(live_label_of(None, 8, 0.0), "K=0 BF16 greedy");
-        assert_eq!(live_label_of(None, 1, 1.0), "K=0 BF16 T=1.00");
+        assert_eq!(live_label_of(Some(&sc), 8, "BF16", 0.0), "mtp K=7 BF16 greedy");
+        assert_eq!(live_label_of(Some(&sc), 8, "BF16", 0.7), "mtp K=7 BF16 T=0.70");
+        assert_eq!(live_label_of(None, 8, "BF16", 0.0), "K=0 BF16 greedy");
+        assert_eq!(live_label_of(None, 1, "BF16", 1.0), "K=0 BF16 T=1.00");
+        assert_eq!(precision_label(false, false), "BF16");
+        assert_eq!(precision_label(true, false), "FP8");
+        assert_eq!(precision_label(false, true), "BF16/KV8");
+        assert_eq!(precision_label(true, true), "FP8/KV8");
+        assert_eq!(live_label_of(Some(&sc), 8, "FP8", 0.0), "mtp K=7 FP8 greedy");
+        assert_eq!(live_label_of(None, 8, "BF16/KV8", 0.0), "K=0 BF16/KV8 greedy");
+        assert_eq!(live_label_of(Some(&sc), 8, "FP8/KV8", 0.7), "mtp K=7 FP8/KV8 T=0.70");
     }
 
     #[test]
     fn the_drafter_matrices_are_bf16() {
         let d = dims(8);
         assert_eq!(drafter_matrix(&geom(&d)), Some(SynDataType::Bf16));
+    }
+
+    #[test]
+    fn fp8_and_kv8_report_expected_dtype_and_lower_traffic() {
+        let d_bf = dims(8);
+        let d_f8 = d_bf.clone().with_fp8(true).with_kv_fp8(true, CTX).unwrap();
+        assert!(
+            verify(&d_f8, CTX, 8, 4).by_kind(W) < verify(&d_bf, CTX, 8, 4).by_kind(W)
+        );
+
+        let g_bf = geom(&d_bf);
+        let g_l = geom(&d_bf).with_fp8(true, false);
+        let g_lh = geom(&d_bf).with_fp8(true, true);
+        assert_eq!(drafter_matrix(&g_l), Some(SynDataType::Fp8_143));
+        assert!(draft_block(&g_l, 1).by_kind(W) < draft_block(&g_bf, 1).by_kind(W));
+        assert!(draft_block(&g_lh, 1).by_kind(W) < draft_block(&g_l, 1).by_kind(W));
+        assert_eq!(kind_of_name("A0_xq_cs"), Kind::Weight);
+        assert_eq!(kind_of_name("mt_L0_a_sa"), Kind::Weight);
     }
 
     #[test]
