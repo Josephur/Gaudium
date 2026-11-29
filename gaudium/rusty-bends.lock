@@ -2010,6 +2010,8 @@ a6e42a07de382d3e  mtpf_long_never_fits  law mtpf_long_never_fits : for + need : 
 # promise orient_mirror_involution: orient_mirror applied twice recovers any in-range index i < n
 1b6bb5e0fe9aa632  oversized_prompt_rejected  law oversized_prompt_rejected : for + lmax : Nat for + extra : Nat { prompt_admitted ( Nat.add ( served_ctx ( lmax ) , extra ) , lmax ) == False { } : Bool }
 b90e1722fbf1d3b6  pc_abort_leaves_nothing  law pc_abort_leaves_nothing : for + s : PcSlot for + t : Nat { pc_abort ( pc_begin_write ( s , t ) ) == PcEmpty { } : PcSlot }
+8c061de8c4252c71  pc_boundary_exact  law pc_boundary_exact : for + t : Nat for + tp : Nat { pc_boundary ( t , 1n + tp ) == Nat.mul ( t , 1n + tp ) : Nat }
+# promise pc_boundary_exact: pc_boundary(t, 1+tp) equals t times 1+tp for every t and tp
 fe5efcbe8ae4fb26  pc_cap_within_images  law pc_cap_within_images : for + l : Nat for + i : Nat { Nat.is_le ( pc_cap ( l , i ) , i ) == True { } : Bool }
 1cb6ba807eff1a5f  pc_cap_within_tokens  law pc_cap_within_tokens : for + l : Nat for + i : Nat { Nat.is_le ( pc_cap ( l , i ) , l ) == True { } : Bool }
 032ca2cd68121469  pc_capture_before_prompt_end  law pc_capture_before_prompt_end : for + k : Nat for + r : Nat for + p : Nat for + tile : Nat { Bool.and ( pc_capture_ok ( k , r , p , tile ) , Nat.is_le ( p , pc_boundary ( k , tile ) ) ) == False { } : Bool }
