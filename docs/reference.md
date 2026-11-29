@@ -70,6 +70,17 @@ Usage:
   gaudium --help | -h                       Print this text
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
+Option for every mode (first, before the mode: gaudium --no-comm-layer --serve ...):
+  --no-comm-layer       Start the SynapseAI runtime without its collective-communication
+                        (multi-card) layer, which Gaudium does not use, so the device
+                        memory that layer holds is free for the model. Sets
+                        ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in
+                        the process environment before the runtime is loaded and says so
+                        in the start log; values already there are replaced and the log
+                        names them. Opt-in (default: the layer starts and the environment
+                        is left as it is). Processes the engine starts (--vision-suite
+                        rows) inherit the setting
+
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
   --port <N>            Bind port (or GAUDIUM_SERVE_PORT; default: 8090)
@@ -435,6 +446,11 @@ SDK environment variables the engine reads and completes:
                         those exist
   HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when
                         this is unset
+SDK environment variables the engine sets only with --no-comm-layer (left as they are
+without it):
+  ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
+  INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
+                        device acquire
 Measurement switches of the graph compiler (not for serving; each is part of the recipe
 fingerprints it touches):
   GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
