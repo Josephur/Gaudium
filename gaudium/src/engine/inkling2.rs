@@ -192,6 +192,7 @@ const INKLING2_KV8_ELFS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct IkDims {
     pub hid: u64,
+    pub head_dim: u64,
     pub nh: u64,
     pub nkv: u64,
     pub gq: u64,
@@ -262,6 +263,7 @@ impl IkDims {
         let n_apps = apps.len();
         Ok(Self {
             hid: spec.hidden,
+            head_dim: spec.head_dim,
             nh: spec.n_heads,
             nkv: spec.n_kv_heads,
             gq: spec.n_heads / spec.n_kv_heads,
@@ -326,10 +328,19 @@ impl IkDims {
     pub fn with_kv_fp8(mut self, kv_fp8: bool, max_ctx: u64) -> Result<Self, String> {
         self.kv_fp8 = kv_fp8;
         self.ring = crate::verified::ikf_kv_ring_min(self.ring, kv_fp8);
-        if !crate::verified::ikf_kv_shape_ok(128, self.ring, IK_CHUNK, kv_fp8) {
+        if !crate::verified::ikf_kv_shape_ok(
+            self.head_dim,
+            self.ring,
+            IK_CHUNK,
+            crate::core::inkling2::IK_MAX_RING_SLOTS,
+            kv_fp8,
+        ) {
             return Err(format!(
-                "Inkling 2 KV geometry (ring={}, chunk={}, kv_fp8={kv_fp8}) fails ikf_kv_shape_ok",
-                self.ring, IK_CHUNK
+                "Inkling 2 KV geometry (head_dim={}, ring={}, chunk={}, max_slots={}, kv_fp8={kv_fp8}) fails ikf_kv_shape_ok",
+                self.head_dim,
+                self.ring,
+                IK_CHUNK,
+                crate::core::inkling2::IK_MAX_RING_SLOTS,
             ));
         }
         if kv_fp8 {

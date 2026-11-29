@@ -55,6 +55,24 @@ def ikf_is_head_fp8(d: IkHeadDecision) -> Bool:
     case IkHeadRefuseNoLayers{}:
       False{}
 
+def ikf_is_fp8_refuse(d: IkFp8Decision) -> Bool:
+  match d:
+    case IkRunBf16{}:
+      False{}
+    case IkRunFp8{}:
+      False{}
+    case IkRefuseNoTable{}:
+      True{}
+
+def ikf_is_head_refuse(d: IkHeadDecision) -> Bool:
+  match d:
+    case IkHeadBf16{}:
+      False{}
+    case IkHeadFp8{}:
+      False{}
+    case IkHeadRefuseNoLayers{}:
+      True{}
+
 # Decides whether Inkling 2 non-expert attention projections run in FP8 (`fp8_143`).
 # Calibration runs always execute BF16 graphs; explicit FP8 without a table refuses load.
 def ikf_decide_weights(req: IkPrecReq, cal: Bool, has_table: Bool) -> IkFp8Decision:
@@ -133,19 +151,19 @@ def ikf_kv_ring_min(+base_ring: Nat, kv_fp8: Bool) -> Nat:
     case 1n+p:
       Bool.pick(Nat, kv_fp8, Nat.max(1n+p, 256n), 1n+p)
 
-def ikf_kv_shape_ok_blk(+head_dim: Nat, +ring: Nat, +chunk: Nat, +blk: Nat) -> Bool:
+def ikf_kv_shape_ok_blk(+head_dim: Nat, +ring: Nat, +chunk: Nat, +max_slots: Nat, +blk: Nat) -> Bool:
   Bool.and(
     Nat.is_eq(head_dim, 128n),
     Bool.and(
-      Bool.and(Nat.is_le(blk, ring), Bool.and(Nat.is_le(ring, 4096n), Nat.is_eq(Nat.mod(ring, blk), 0n))),
-      Bool.and(Nat.is_le(blk, chunk), Bool.and(Nat.is_le(chunk, 4096n), Nat.is_eq(Nat.mod(chunk, blk), 0n)))
+      Bool.and(Nat.is_le(blk, ring), Bool.and(Nat.is_le(ring, max_slots), Nat.is_eq(Nat.mod(ring, blk), 0n))),
+      Bool.and(Nat.is_le(blk, chunk), Bool.and(Nat.is_le(chunk, max_slots), Nat.is_eq(Nat.mod(chunk, blk), 0n)))
     )
   )
 
 # Validates head dimension, ring slots, and chunk size for BF16 or FP8 KV attention
-# (matches `gaudium_ik_softmax` / `gaudium_ik_kvprep` bounds <= 4096 and multiple of 128/256).
-def ikf_kv_shape_ok(+head_dim: Nat, +ring: Nat, +chunk: Nat, kv_fp8: Bool) -> Bool:
-  ikf_kv_shape_ok_blk(head_dim, ring, chunk, Bool.pick(Nat, kv_fp8, 256n, 128n))
+# within caller's `max_slots` capacity and block alignment (128 BF16 / 256 FP8).
+def ikf_kv_shape_ok(+head_dim: Nat, +ring: Nat, +chunk: Nat, +max_slots: Nat, kv_fp8: Bool) -> Bool:
+  ikf_kv_shape_ok_blk(head_dim, ring, chunk, max_slots, Bool.pick(Nat, kv_fp8, 256n, 128n))
 
 # Packing row for logical channel `c` of a V projection (per 128-channel head block):
 # under BF16 KV it matches `lane128`; under FP8 KV it composes `kv8_vpos128(lane128(c))`
@@ -164,9 +182,9 @@ def ikf_kv_vcw_lane(+c: Nat, kv_fp8: Bool) -> Nat:
   Nat.add(base, T.lane128(vr))
 
 # Reference byte index produced by `PACK8_128(v1, v2)` + `v_convert_f32_to_f8_all_b`
-# on a single 128-channel row (`row < 128`): even channels (`row < 64`) go to `v1, v3`
-# (bytes `4 * (row / 2) + (row % 2)`), odd channels (`row >= 64`) to `v2, v4`
-# (bytes `4 * ((row - 64) / 2) + 2 + ((row - 64) % 2)`).
+# on a single 128-channel row (`row < 128`): rows `< 64` land in `v1, v2`
+# (bytes `4 * (row / 2) + (row % 2)`, low two bytes of each 4-byte quad), rows `>= 64`
+# land in `v3, v4` (bytes `4 * ((row - 64) / 2) + 2 + ((row - 64) % 2)`, high two bytes).
 def ikf_st8_dst_if(+row: Nat, low: Bool) -> Nat:
   match low:
     case True{}:
@@ -210,81 +228,6 @@ def ikf_add_not_lt_false(+b: Nat, +x: Nat) -> {Nat.is_lt(Nat.add(b, x), b) == Fa
         case 0n: {==}
         case 1n+_: {==}
     case 1n+bp: ikf_add_not_lt_false(bp, x)
-
-def ikf_shape_mod_4096(kv: Bool) -> {Nat.is_eq(Nat.mod(4096n, Bool.pick(Nat, kv, 256n, 128n)), 0n) == True{} : Bool}:
-  match kv:
-    case True{}:
-      %L.nat_mod_mul(16n, 255n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-    case False{}:
-      %L.nat_mod_mul(32n, 127n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-
-def ikf_shape_mod_2048(kv: Bool) -> {Nat.is_eq(Nat.mod(2048n, Bool.pick(Nat, kv, 256n, 128n)), 0n) == True{} : Bool}:
-  match kv:
-    case True{}:
-      %L.nat_mod_mul(8n, 255n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-    case False{}:
-      %L.nat_mod_mul(16n, 127n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-
-def ikf_shape_mod_256(kv: Bool) -> {Nat.is_eq(Nat.mod(256n, Bool.pick(Nat, kv, 256n, 128n)), 0n) == True{} : Bool}:
-  match kv:
-    case True{}:
-      %L.nat_mod_mul(1n, 255n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-    case False{}:
-      %L.nat_mod_mul(2n, 127n) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-
-def ikf_shape_4096_ok(kv: Bool) -> {ikf_kv_shape_ok(128n, 4096n, 4096n, kv) == True{} : Bool}:
-  match kv:
-    case True{}:
-      +hm = ikf_shape_mod_4096(True{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 256n), 0n), True{}, hm) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-    case False{}:
-      +hm = ikf_shape_mod_4096(False{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 128n), 0n), True{}, hm) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-
-def ikf_shape_2048_ok(kv: Bool) -> {ikf_kv_shape_ok(128n, 2048n, 4096n, kv) == True{} : Bool}:
-  match kv:
-    case True{}:
-      +hmc = ikf_shape_mod_4096(True{})
-      +hmr = ikf_shape_mod_2048(True{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(2048n, 256n), 0n), True{}, hmr) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, Nat.is_eq(Nat.mod(4096n, 256n), 0n))))) == True{} : Bool}
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 256n), 0n), True{}, hmc) : {Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-    case False{}:
-      +hmc = ikf_shape_mod_4096(False{})
-      +hmr = ikf_shape_mod_2048(False{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(2048n, 128n), 0n), True{}, hmr) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, Nat.is_eq(Nat.mod(4096n, 128n), 0n))))) == True{} : Bool}
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 128n), 0n), True{}, hmc) : {Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-
-def ikf_shape_256_ok(kv: Bool) -> {ikf_kv_shape_ok(128n, 256n, 4096n, kv) == True{} : Bool}:
-  match kv:
-    case True{}:
-      +hmc = ikf_shape_mod_4096(True{})
-      +hmr = ikf_shape_mod_256(True{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(256n, 256n), 0n), True{}, hmr) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, Nat.is_eq(Nat.mod(4096n, 256n), 0n))))) == True{} : Bool}
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 256n), 0n), True{}, hmc) : {Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-    case False{}:
-      +hmc = ikf_shape_mod_4096(False{})
-      +hmr = ikf_shape_mod_256(False{})
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(256n, 128n), 0n), True{}, hmr) : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, _)), Bool.and(True{}, Bool.and(True{}, Nat.is_eq(Nat.mod(4096n, 128n), 0n))))) == True{} : Bool}
-      %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 128n), 0n), True{}, hmc) : {Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-      {==}
-
-def ikf_shape_128_bf16_ok() -> {ikf_kv_shape_ok(128n, 128n, 4096n, False{}) == True{} : Bool}:
-  +hmc = ikf_shape_mod_4096(False{})
-  +hmr = L.nat_mod_mul(1n, 127n)
-  %hmr : {Bool.and(True{}, Bool.and(Bool.and(True{}, Bool.and(True{}, Nat.is_eq(_, 0n))), Bool.and(True{}, Bool.and(True{}, Nat.is_eq(Nat.mod(4096n, 128n), 0n))))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_eq(Nat.mod(4096n, 128n), 0n), True{}, hmc) : {Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
-  {==}
 
 def ikf_st8_low_proof(+i: Nat, +j: Nat, +li: {Nat.is_lt(i, 32n) == True{} : Bool}, +lj: {Nat.is_lt(j, 2n) == True{} : Bool}) -> {ikf_st8_dst(Nat.add(Nat.mul(2n, i), j)) == Nat.add(Nat.mul(i, 4n), j) : Nat}:
   +row = Nat.add(Nat.mul(2n, i), j)
@@ -347,7 +290,7 @@ def ikf_lane128_add_base(+h: Nat, +vr: Nat, +lt: {Nat.is_lt(vr, 128n) == True{} 
   {==}
 
 # ============================================================================
-# 4. Verified Laws (26 total)
+# 4. Verified Laws (29 total)
 # ============================================================================
 
 # --- Weight precision decision laws (`ikf_decide_weights`) ---
@@ -405,6 +348,16 @@ law ikf_weights_fp8_ready_runs_fp8:
   {ikf_decide_weights(IkPrecFp8{}, False{}, True{}) == IkRunFp8{} : IkFp8Decision}
 
 def ikf_weights_fp8_ready_runs_fp8():
+  {==}
+
+# promise: automatic weight precision never refuses loading regardless of calibration or scale table availability
+# catches: IkPrecAuto returns IkRefuseNoTable when has_table is False
+law ikf_weights_auto_never_refuses:
+  for cal: Bool
+  for has: Bool
+  {ikf_is_fp8_refuse(ikf_decide_weights(IkPrecAuto{}, cal, has)) == False{} : Bool}
+
+def ikf_weights_auto_never_refuses(cal, has):
   {==}
 
 # --- MTP drafter layer precision laws (`ikf_decide_mtp_layers`) ---
@@ -473,6 +426,22 @@ law ikf_mtp_explicit_on_ready_runs_fp8:
 def ikf_mtp_explicit_on_ready_runs_fp8():
   {==}
 
+# promise: automatic drafter layer precision never refuses loading regardless of calibration or table availability
+# catches: auto branch returns IkRefuseNoTable when has_table is False
+law ikf_mtp_auto_never_refuses:
+  for on: Bool
+  for cal: Bool
+  for has: Bool
+  {ikf_is_fp8_refuse(ikf_decide_mtp_layers(False{}, on, cal, has)) == False{} : Bool}
+
+def ikf_mtp_auto_never_refuses(on, cal, has):
+  match cal:
+    case True{}: {==}
+    case False{}:
+      match has:
+        case True{}: {==}
+        case False{}: {==}
+
 # --- MTP drafter vocabulary head precision laws (`ikf_decide_mtp_head`) ---
 
 # promise: calibration loads always keep the MTP drafter vocabulary head in BF16
@@ -537,6 +506,24 @@ law ikf_head_fp8_ready_runs_fp8:
 def ikf_head_fp8_ready_runs_fp8():
   {==}
 
+# promise: automatic drafter head precision never refuses loading even when drafter layers run in BF16
+# catches: IkMtpHeadAuto returns IkHeadRefuseNoLayers when layers_fp8 is False
+law ikf_head_auto_never_refuses:
+  for l: Bool
+  for cal: Bool
+  {ikf_is_head_refuse(ikf_decide_mtp_head(l, cal, IkMtpHeadAuto{})) == False{} : Bool}
+
+def ikf_head_auto_never_refuses(l, cal):
+  match l:
+    case True{}:
+      match cal:
+        case True{}: {==}
+        case False{}: {==}
+    case False{}:
+      match cal:
+        case True{}: {==}
+        case False{}: {==}
+
 # --- KV8 ring floor & shape validation laws ---
 
 # promise: a zero sliding-ring requirement stays zero under both BF16 and FP8 KV
@@ -596,67 +583,47 @@ law ikf_kv_shape_rejects_bad_dh:
   for +dh: Nat
   for +r: Nat
   for +c: Nat
+  for +mx: Nat
   for kv: Bool
   for h: {Nat.is_eq(dh, 128n) == False{} : Bool}
-  {ikf_kv_shape_ok(dh, r, c, kv) == False{} : Bool}
+  {ikf_kv_shape_ok(dh, r, c, mx, kv) == False{} : Bool}
 
-def ikf_kv_shape_rejects_bad_dh(dh, r, c, kv, h):
+def ikf_kv_shape_rejects_bad_dh(dh, r, c, mx, kv, h):
   +blk = Bool.pick(Nat, kv, 256n, 128n)
-  %Equal.sym(Bool, Nat.is_eq(dh, 128n), False{}, h) : {Bool.and(_, Bool.and(Bool.and(Nat.is_le(blk, r), Bool.and(Nat.is_le(r, 4096n), Nat.is_eq(Nat.mod(r, blk), 0n))), Bool.and(Nat.is_le(blk, c), Bool.and(Nat.is_le(c, 4096n), Nat.is_eq(Nat.mod(c, blk), 0n))))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_eq(dh, 128n), False{}, h) : {Bool.and(_, Bool.and(Bool.and(Nat.is_le(blk, r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, blk), 0n))), Bool.and(Nat.is_le(blk, c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, blk), 0n))))) == False{} : Bool}
   {==}
 
-# promise: accepted KV shapes guarantee lower (256 FP8 / 128 BF16), upper (4096), and divisibility bounds on ring slots and chunk size
-# catches: ring upper bound <= 4096 or FP8 256-slot block requirement weakened in ikf_kv_shape_ok_blk
+# promise: accepted KV shapes guarantee lower (256 FP8 / 128 BF16), upper (max_slots), and divisibility bounds on ring slots and chunk size
+# catches: ring upper bound <= max_slots dropped from ikf_kv_shape_ok_blk
 law ikf_kv_shape_enforces_bounds:
   for +r: Nat
   for +c: Nat
+  for +mx: Nat
   for kv: Bool
-  for +h: {ikf_kv_shape_ok(128n, r, c, kv) == True{} : Bool}
+  for +h: {ikf_kv_shape_ok(128n, r, c, mx, kv) == True{} : Bool}
   {Bool.and(
-     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), r), Bool.and(Nat.is_le(r, 4096n), Nat.is_eq(Nat.mod(r, Bool.pick(Nat, kv, 256n, 128n)), 0n))),
-     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), c), Bool.and(Nat.is_le(c, 4096n), Nat.is_eq(Nat.mod(c, Bool.pick(Nat, kv, 256n, 128n)), 0n)))
+     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, Bool.pick(Nat, kv, 256n, 128n)), 0n))),
+     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, Bool.pick(Nat, kv, 256n, 128n)), 0n)))
    ) == True{} : Bool}
 
-def ikf_kv_shape_enforces_bounds(r, c, kv, h):
+def ikf_kv_shape_enforces_bounds(r, c, mx, kv, h):
   h
 
-# promise: valid power-of-two KV geometries within 4096 (rings 256, 2048, 4096 under FP8 KV plus 128 under BF16 KV) are accepted
-# catches: ikf_kv_shape_ok rejects ring = 4096 or returns False unconditionally
+# promise: every head_dim=128 geometry whose ring slots and chunk size are multiples of the block size (256 FP8 / 128 BF16) within max_slots is accepted
+# catches: ring upper bound uses strict < instead of <= in ikf_kv_shape_ok_blk
 law ikf_kv_shape_accepts_valid:
+  for +r: Nat
+  for +c: Nat
+  for +mx: Nat
   for kv: Bool
-  {Bool.and(
-     ikf_kv_shape_ok(128n, 256n, 4096n, kv),
-     Bool.and(
-       ikf_kv_shape_ok(128n, 2048n, 4096n, kv),
-       Bool.and(
-         ikf_kv_shape_ok(128n, 4096n, 4096n, kv),
-         ikf_kv_shape_ok(128n, 128n, 4096n, False{})
-       )
-     )
+  for +h: {Bool.and(
+     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), r), Bool.and(Nat.is_le(r, mx), Nat.is_eq(Nat.mod(r, Bool.pick(Nat, kv, 256n, 128n)), 0n))),
+     Bool.and(Nat.is_le(Bool.pick(Nat, kv, 256n, 128n), c), Bool.and(Nat.is_le(c, mx), Nat.is_eq(Nat.mod(c, Bool.pick(Nat, kv, 256n, 128n)), 0n)))
    ) == True{} : Bool}
+  {ikf_kv_shape_ok(128n, r, c, mx, kv) == True{} : Bool}
 
-def ikf_kv_shape_accepts_valid(kv):
-  match kv:
-    case True{}:
-      +h256 = ikf_shape_256_ok(True{})
-      +h2048 = ikf_shape_2048_ok(True{})
-      +h4096 = ikf_shape_4096_ok(True{})
-      +h128 = ikf_shape_128_bf16_ok()
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 128n, 4096n, False{}), True{}, h128) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, True{}), Bool.and(ikf_kv_shape_ok(128n, 2048n, 4096n, True{}), Bool.and(ikf_kv_shape_ok(128n, 4096n, 4096n, True{}), _))) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 4096n, 4096n, True{}), True{}, h4096) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, True{}), Bool.and(ikf_kv_shape_ok(128n, 2048n, 4096n, True{}), Bool.and(_, True{}))) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 2048n, 4096n, True{}), True{}, h2048) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, True{}), Bool.and(_, True{})) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 256n, 4096n, True{}), True{}, h256) : {Bool.and(_, True{}) == True{} : Bool}
-      {==}
-    case False{}:
-      +h256 = ikf_shape_256_ok(False{})
-      +h2048 = ikf_shape_2048_ok(False{})
-      +h4096 = ikf_shape_4096_ok(False{})
-      +h128 = ikf_shape_128_bf16_ok()
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 128n, 4096n, False{}), True{}, h128) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, False{}), Bool.and(ikf_kv_shape_ok(128n, 2048n, 4096n, False{}), Bool.and(ikf_kv_shape_ok(128n, 4096n, 4096n, False{}), _))) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 4096n, 4096n, False{}), True{}, h4096) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, False{}), Bool.and(ikf_kv_shape_ok(128n, 2048n, 4096n, False{}), Bool.and(_, True{}))) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 2048n, 4096n, False{}), True{}, h2048) : {Bool.and(ikf_kv_shape_ok(128n, 256n, 4096n, False{}), Bool.and(_, True{})) == True{} : Bool}
-      %Equal.sym(Bool, ikf_kv_shape_ok(128n, 256n, 4096n, False{}), True{}, h256) : {Bool.and(_, True{}) == True{} : Bool}
-      {==}
+def ikf_kv_shape_accepts_valid(r, c, mx, kv, h):
+  h
 
 # --- V-projection row permutation & split-table laws (all heads `c: Nat`) ---
 
