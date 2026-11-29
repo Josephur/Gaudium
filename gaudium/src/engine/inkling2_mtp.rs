@@ -39,7 +39,7 @@ use crate::engine::fp8_graph::{site_of_cast_scale, ActCalibrator};
 use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
 use crate::verified::{
     ikf_decide_mtp_head, mtp_ctx_chunks, mtp_ctx_seen, mtp_draft_count, mtp_frnn_row, mtp_ring_ok,
-    mtp_ring_slots, IkHeadDecision, IkMtpHeadPrec,
+    mtp_ring_slots, mtp_w_cols, mtp_w_rows, IkHeadDecision, IkMtpHeadPrec, MtpW,
 };
 
 /// The drafter checkpoint beside the main model's files.
@@ -309,8 +309,13 @@ impl MtpGeom {
         self
     }
 
-    fn kvw(&self) -> u64 {
-        2 * DH * self.c.nkv
+    /// `(rows, cols)` of a layer's linear weight `w` (verified: `mtp_w_rows`, `mtp_w_cols`).
+    fn w_shape(&self, w: MtpW) -> (u64, u64) {
+        let c = &self.c;
+        (
+            mtp_w_rows(w, c.hid, c.nh, c.nkv, c.ff),
+            mtp_w_cols(w, c.hid, c.nh, c.nkv, c.ff),
+        )
     }
 
     fn gq(&self) -> u64 {
@@ -389,6 +394,20 @@ fn mtp_linear(
     }
 }
 
+/// The linear of a layer's weight `w` over `t` rows, in the drafter layers' precision.
+fn layer_linear(
+    gb: &mut GraphBuilder,
+    g: &MtpGeom,
+    x: TensorId,
+    w_name: &str,
+    w: MtpW,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    let (n, k) = g.w_shape(w);
+    mtp_linear(gb, g.fp8_layers, x, w_name, k, n, t, y_name)
+}
+
 /// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
 /// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
 pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
@@ -423,13 +442,12 @@ pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> 
     );
     let (hi, lo) = rope(&mut gb, g);
     for l in 0..c.local.len() {
-        let kv = mtp_linear(
+        let kv = layer_linear(
             &mut gb,
-            g.fp8_layers,
+            g,
             mixes[l.min(2)],
             &format!("mtw_L{l}_Wkvc"),
-            c.hid,
-            g.kvw(),
+            MtpW::MtpWkv,
             t,
             &format!("mt_ckv{l}"),
         );
@@ -469,23 +487,21 @@ fn append_layer(
         t,
         c.eps,
     );
-    let q = mtp_linear(
+    let q = layer_linear(
         gb,
-        g.fp8_layers,
+        g,
         a,
         &format!("mtw_L{l}_Wq"),
-        c.hid,
-        DH * c.nh,
+        MtpW::MtpWq,
         t,
         &format!("{p}q"),
     );
-    let kv = mtp_linear(
+    let kv = layer_linear(
         gb,
-        g.fp8_layers,
+        g,
         a,
         &format!("mtw_L{l}_Wkv"),
-        c.hid,
-        g.kvw(),
+        MtpW::MtpWkv,
         t,
         &format!("{p}kv"),
     );
@@ -528,7 +544,7 @@ fn append_layer(
     gb.op_batch_gemm(format!("{p}pv_ctx"), pc, vs, aoc, false, false);
     let aob = gb.add_persistent_tensor(format!("{p}aob"), f32t, &[DH, r, c.nkv]);
     gb.op_batch_gemm(format!("{p}pv_blk"), pb, vb, aob, false, false);
-    let core = gb.add_persistent_tensor(format!("{p}core"), bf, &[DH * c.nh, t]);
+    let core = gb.add_persistent_tensor(format!("{p}core"), bf, &[g.w_shape(MtpW::MtpWo).1, t]);
     gb.add_node(
         "gaudium_ik_dcomb",
         format!("{p}comb"),
@@ -536,13 +552,12 @@ fn append_layer(
         &[core],
         &u32_params(&[t as u32]),
     );
-    let o = mtp_linear(
+    let o = layer_linear(
         gb,
-        g.fp8_layers,
+        g,
         core,
         &format!("mtw_L{l}_Wo"),
-        DH * c.nh,
-        c.hid,
+        MtpW::MtpWo,
         t,
         &format!("{p}o"),
     );
@@ -557,13 +572,12 @@ fn append_layer(
         t,
         c.eps,
     );
-    let gu = mtp_linear(
+    let gu = layer_linear(
         gb,
-        g.fp8_layers,
+        g,
         b,
         &format!("mtw_L{l}_Wgu"),
-        c.hid,
-        2 * c.ff,
+        MtpW::MtpWgu,
         t,
         &format!("{p}gu"),
     );
@@ -575,13 +589,12 @@ fn append_layer(
         &[act],
         &[],
     );
-    let m = mtp_linear(
+    let m = layer_linear(
         gb,
-        g.fp8_layers,
+        g,
         act,
         &format!("mtw_L{l}_Wd"),
-        c.ff,
-        c.hid,
+        MtpW::MtpWd,
         t,
         &format!("{p}m"),
     );
@@ -1109,15 +1122,16 @@ impl<'a> MtpPacker<'a> {
     }
 
     fn layer_shape(&self, what: &str) -> Option<(usize, usize)> {
-        let c = &self.g.c;
-        match what {
-            "Wkvc" | "Wkv" => Some((self.g.kvw() as usize, c.hid as usize)),
-            "Wq" => Some(((DH * c.nh) as usize, c.hid as usize)),
-            "Wo" => Some((c.hid as usize, (DH * c.nh) as usize)),
-            "Wgu" => Some(((2 * c.ff) as usize, c.hid as usize)),
-            "Wd" => Some((c.hid as usize, c.ff as usize)),
-            _ => None,
-        }
+        let w = match what {
+            "Wkvc" | "Wkv" => MtpW::MtpWkv,
+            "Wq" => MtpW::MtpWq,
+            "Wo" => MtpW::MtpWo,
+            "Wgu" => MtpW::MtpWgu,
+            "Wd" => MtpW::MtpWd,
+            _ => return None,
+        };
+        let (n, k) = self.g.w_shape(w);
+        Some((n as usize, k as usize))
     }
 
     fn quantise_matrix(

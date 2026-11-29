@@ -348,3 +348,153 @@ def mtp_ctx_chunks_covers_prompt(p, cm1):
   +q = Nat.div(Nat.add(p, cm1), 1n+cm1)
   L.nat_le_trans(p, Nat.mul(q, 1n+cm1), Nat.mul(Nat.max(1n, q), 1n+cm1), G.g_nat_ceil_div_covers(p, cm1), L.nat_mul_le_mono_r(q, Nat.max(1n, q), 1n+cm1, L.nat_max_ge_r(1n, q)))
 
+
+# ============================================================================
+# 5. Shapes of a drafter layer's linear weights
+# ============================================================================
+
+# The weight matrices of one drafter layer that run as a linear over the block rows. `MtpWkv` is the stacked key / value
+# projection (the context one and the block one have the same shape), `MtpWgu` the stacked gate / up projection.
+type MtpW is Data:
+  MtpWkv{}
+  MtpWq{}
+  MtpWo{}
+  MtpWgu{}
+  MtpWd{}
+
+# Output rows of weight `w`: what the graph declares, and the rows an FP8 image is scaled by. Heads are 128 channels in the
+# drafter kernels; `hid` is the residual width, `nh` / `nkv` the query and key / value head counts, `ff` the MLP width.
+def mtp_w_rows(w: MtpW, hid: Nat, nh: Nat, nkv: Nat, ff: Nat) -> Nat:
+  match w:
+    case MtpWkv{}:
+      Nat.mul(nkv, 256n)
+    case MtpWq{}:
+      Nat.mul(nh, 128n)
+    case MtpWo{}:
+      hid
+    case MtpWgu{}:
+      Nat.mul(2n, ff)
+    case MtpWd{}:
+      hid
+
+# Input columns of weight `w`.
+def mtp_w_cols(w: MtpW, hid: Nat, nh: Nat, nkv: Nat, ff: Nat) -> Nat:
+  match w:
+    case MtpWkv{}:
+      hid
+    case MtpWq{}:
+      hid
+    case MtpWo{}:
+      Nat.mul(nh, 128n)
+    case MtpWgu{}:
+      hid
+    case MtpWd{}:
+      ff
+
+# promise: the output projection reads exactly the rows the query projection writes, one 128-channel block per head.
+# catches: the columns of MtpWo taken from the key / value head count (Nat.mul(nkv, 128n))
+law mtp_w_o_reads_q_rows:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_cols(MtpWo{}, hid, nh, nkv, ff) == mtp_w_rows(MtpWq{}, hid, nh, nkv, ff) : Nat}
+
+def mtp_w_o_reads_q_rows(hid, nh, nkv, ff):
+  {==}
+
+# promise: the stacked gate / up projection writes two rows for every column the down projection reads.
+# catches: the rows of MtpWgu left at one MLP width (ff)
+law mtp_w_gu_feeds_d_twice:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_rows(MtpWgu{}, hid, nh, nkv, ff) == Nat.mul(2n, mtp_w_cols(MtpWd{}, hid, nh, nkv, ff)) : Nat}
+
+def mtp_w_gu_feeds_d_twice(hid, nh, nkv, ff):
+  {==}
+
+# promise: the attention branch returns to the width it read, so its output adds onto the residual stream.
+# catches: the rows of MtpWo set to the attention width (Nat.mul(nh, 128n))
+law mtp_w_attn_closes_residual:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_rows(MtpWo{}, hid, nh, nkv, ff) == mtp_w_cols(MtpWq{}, hid, nh, nkv, ff) : Nat}
+
+def mtp_w_attn_closes_residual(hid, nh, nkv, ff):
+  {==}
+
+# promise: the MLP branch returns to the width it read, so its output adds onto the residual stream.
+# catches: the rows of MtpWd set to the MLP width (ff)
+law mtp_w_mlp_closes_residual:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_rows(MtpWd{}, hid, nh, nkv, ff) == mtp_w_cols(MtpWgu{}, hid, nh, nkv, ff) : Nat}
+
+def mtp_w_mlp_closes_residual(hid, nh, nkv, ff):
+  {==}
+
+# promise: the key / value projection and the MLP read the same width as the query projection and the attention output.
+# catches: the columns of MtpWkv taken from the stacked key / value rows (Nat.mul(nkv, 256n))
+law mtp_w_kv_reads_q_input:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {mtp_w_cols(MtpWkv{}, hid, nh, nkv, ff) == mtp_w_cols(MtpWq{}, hid, nh, nkv, ff) : Nat}
+
+def mtp_w_kv_reads_q_input(hid, nh, nkv, ff):
+  {==}
+
+# promise: the query projection has a 128-row block for every query head, no more and no fewer.
+# catches: the rows of MtpWq taken from the key / value head count (Nat.mul(nkv, 128n))
+law mtp_w_q_rows_per_head:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {Nat.div(mtp_w_rows(MtpWq{}, hid, nh, nkv, ff), 128n) == nh : Nat}
+
+def mtp_w_q_rows_per_head(hid, nh, nkv, ff):
+  L.nat_div_mul(nh, 127n)
+
+# promise: the rows of the query projection are whole 128-channel heads.
+# catches: one extra row added to MtpWq (Nat.add(Nat.mul(nh, 128n), 1n))
+law mtp_w_q_rows_whole_heads:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {Nat.mod(mtp_w_rows(MtpWq{}, hid, nh, nkv, ff), 128n) == 0n : Nat}
+
+def mtp_w_q_rows_whole_heads(hid, nh, nkv, ff):
+  L.nat_mod_mul(nh, 127n)
+
+# promise: the stacked key / value projection has a 128-row key block and a 128-row value block for every key / value head.
+# catches: the rows of MtpWkv left at the key half alone (Nat.mul(nkv, 128n))
+law mtp_w_kv_rows_per_head:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {Nat.div(mtp_w_rows(MtpWkv{}, hid, nh, nkv, ff), 256n) == nkv : Nat}
+
+def mtp_w_kv_rows_per_head(hid, nh, nkv, ff):
+  L.nat_div_mul(nkv, 255n)
+
+# promise: the rows of the stacked key / value projection are whole key-and-value head pairs.
+# catches: one extra row added to MtpWkv (Nat.add(Nat.mul(nkv, 256n), 1n))
+law mtp_w_kv_rows_whole_heads:
+  for hid: Nat
+  for nh: Nat
+  for nkv: Nat
+  for ff: Nat
+  {Nat.mod(mtp_w_rows(MtpWkv{}, hid, nh, nkv, ff), 256n) == 0n : Nat}
+
+def mtp_w_kv_rows_whole_heads(hid, nh, nkv, ff):
+  L.nat_mod_mul(nkv, 255n)
