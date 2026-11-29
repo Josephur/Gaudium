@@ -1196,6 +1196,21 @@ d98052df8b0e3e62  ikr_plan_len_covers  law ikr_plan_len_covers : for + k : Nat f
 7c6b249b36ea92ee  ikr_plan_len_within  law ikr_plan_len_within : for + k : Nat for + t : Nat { Nat.is_le ( ikr_plan_len ( k , t ) , Nat.add ( 1n , Nat.mul ( 5n , Nat.mul ( k , t ) ) ) ) == True { } : Bool }
 # promise ikr_plan_len_within: the dispatch plan element count never exceeds `1 + 5 * k * t`.
 # harm ikr_plan_len_within: step graph allocation would over-allocate `plan` vs what `gaudium_ik_w4_plan` expects.
+08324c42d7696aca  ikr_prefill_tile_dense_as_asked  law ikr_prefill_tile_dense_as_asked : for + r : Nat for + rm : Nat for + e : Nat { ikr_prefill_tile ( 1n + r , False { } , rm , Nat.add ( 1n + r , e ) ) == 1n + r : Nat }
+# promise ikr_prefill_tile_dense_as_asked: in the dense form, a tile request the engine's limit allows is used as asked.
+# harm ikr_prefill_tile_dense_as_asked: prefill would run in narrower tiles than asked for, with more launches per prompt.
+ca55ce9e19840ea6  ikr_prefill_tile_never_widens  law ikr_prefill_tile_never_widens : for + req : Nat for + routed : Bool for + rm : Nat for + mx : Nat { Nat.is_le ( ikr_prefill_tile ( req , routed , rm , mx ) , Nat.max ( 1n , req ) ) == True { } : Bool }
+# promise ikr_prefill_tile_never_widens: the prefill tile is never wider than the rows asked for (one row at least).
+# harm ikr_prefill_tile_never_widens: the plan would take more device memory than the operator's tile setting allows.
+409b56ca99063f97  ikr_prefill_tile_routed_within  law ikr_prefill_tile_routed_within : for + req : Nat for + r : Nat for + mx : Nat { Nat.is_le ( ikr_prefill_tile ( req , True { } , 1n + r , mx ) , 1n + r ) == True { } : Bool }
+# promise ikr_prefill_tile_routed_within: the routed form's prefill tile never exceeds the routed tile limit.
+# harm ikr_prefill_tile_routed_within: routed experts would be planned for more rows than their layout holds.
+7fbdd43821356e8f  ikr_prefill_tile_some  law ikr_prefill_tile_some : for + req : Nat for + routed : Bool for + rm : Nat for + mx : Nat { Nat.is_le ( 1n , ikr_prefill_tile ( req , routed , rm , mx ) ) == True { } : Bool }
+# promise ikr_prefill_tile_some: the prefill tile always has at least one row.
+# harm ikr_prefill_tile_some: a zero-row tile would size the rings and activations of the plan at nothing.
+237b77e5a72e7262  ikr_prefill_tile_within  law ikr_prefill_tile_within : for + req : Nat for + routed : Bool for + rm : Nat for + m : Nat { Nat.is_le ( ikr_prefill_tile ( req , routed , rm , 1n + m ) , 1n + m ) == True { } : Bool }
+# promise ikr_prefill_tile_within: the prefill tile never exceeds the engine's tile limit, in either form.
+# harm ikr_prefill_tile_within: the plan would size buffers for a tile wider than the prefill recipes are built for.
 574f791928b3e938  ikr_routed_requires_dims  law ikr_routed_requires_dims : for is_inkling2 : Bool for form : IkMoeForm { ikr_use_routed ( is_inkling2 , form , False { } ) == False { } : Bool }
 # promise ikr_routed_requires_dims: routed MoE execution is never enabled when the model geometry fails the routed guard.
 # harm ikr_routed_requires_dims: routed TPC kernels would read misaligned tiles or exceed router/expert table bounds.
