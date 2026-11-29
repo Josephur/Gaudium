@@ -1122,14 +1122,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 let path = next_val(&mut i, "--force-tokens-file")?;
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| format!("read --force-tokens-file {path}: {e}"))?;
-                let ids = text
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        s.parse::<i32>()
-                            .map_err(|_| format!("invalid forced token id '{s}'"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let ids = parse_force_tokens(&text)
+                    .map_err(|e| format!("--force-tokens-file {path}: {e}"))?;
                 params.force_tokens = Some(ids);
             }
             "--verbose" | "-v" => verbose = true,
@@ -1797,6 +1791,23 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         gaudium::signals::term_flag(),
     )?;
     Ok(())
+}
+
+/// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
+/// too large for a token id, refuses the file; the engine refuses an id past the model's
+/// vocabulary before it generates anything.
+fn parse_force_tokens(text: &str) -> Result<Vec<i32>, String> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u32>()
+                .ok()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    format!("invalid forced token id '{s}' (expected 0..={})", i32::MAX)
+                })
+        })
+        .collect()
 }
 
 fn parse_switch(v: &str, flag: &str) -> Result<bool, String> {
@@ -3117,4 +3128,18 @@ fn main() {
         advertised_served_ctx(262_144),
         budget.remaining()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_force_tokens;
+
+    #[test]
+    fn force_tokens_file_refuses_negative_and_oversized_ids() {
+        assert_eq!(parse_force_tokens("1, 2\n3\t4,,"), Ok(vec![1, 2, 3, 4]));
+        assert_eq!(parse_force_tokens(""), Ok(vec![]));
+        assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
+        assert!(parse_force_tokens("2147483648").is_err());
+        assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
+    }
 }
