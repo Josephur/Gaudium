@@ -247,3 +247,9 @@ def g_div_mul_add_ge.dec(+n: Nat, +bp: Nat, +r: Nat, b: Bool, eb: {b == Nat.is_l
 # `n * (1 + bp) + r` divided by `1 + bp` is at least `n`: a quotient keeps every whole count.
 def g_div_mul_add_ge(+n: Nat, +bp: Nat, +r: Nat) -> {Nat.is_le(n, Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp)) == True{} : Bool}:
   g_div_mul_add_ge.dec(n, bp, r, Nat.is_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n), {==})
+
+# A quotient never exceeds its dividend: `Nat.div(a, 1 + bp) <= a`.
+def g_nat_div_le(+a: Nat, +bp: Nat) -> {Nat.is_le(Nat.div(a, 1n+bp), a) == True{} : Bool}:
+  +q = Nat.div(a, 1n+bp)
+  +hq = L.nat_le_subst_r(q, Nat.add(q, Nat.mul(q, bp)), Nat.mul(q, 1n+bp), Equal.sym(Nat, Nat.mul(q, 1n+bp), Nat.add(q, Nat.mul(q, bp)), L.nat_mul_succ_r(q, bp)), L.nat_add_le_r(q, Nat.mul(q, bp)))
+  L.nat_le_trans(q, Nat.mul(q, 1n+bp), a, hq, L.nat_align_down_le(a, bp))

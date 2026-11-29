@@ -570,6 +570,9 @@ e77c6b6c9fea2607  ge_repaired_eos_model_end  law ge_repaired_eos_model_end : for
 64d6ee93c1158261  ge_whole_call_limit_stays  law ge_whole_call_limit_stays : for + eos : Bool for + c : Bool { gen_end_closed ( False { } , True { } , False { } , eos , c ) == GeCallLimit { } : GenEnd }
 # promise ge_whole_call_limit_stays: a generation the call limit stopped after a call the model finished still ends as the call limit
 5e31df0d7e1ee34b  gen_end_call_limit_not_cancel  law gen_end_call_limit_not_cancel : for eos : Bool for cancelled : Bool { gen_end ( False { } , True { } , eos , cancelled ) == GeCallLimit { } : GenEnd }
+d240bde322d0f65d  gen_end_cancel_is_cancelled  law gen_end_cancel_is_cancelled : { gen_end ( False { } , False { } , False { } , True { } ) == GeCancelled { } : GenEnd }
+# promise gen_end_cancel_is_cancelled: a generation the client cancelled, that no stop string, call limit or end-of-sequence token ended, reports cancelled
+# harm gen_end_cancel_is_cancelled: a plain client cancel would be reported as max_tokens or a stop sequence, and the lifecycle would record the wrong end
 701a333557e52866  gen_end_no_flag_is_length  law gen_end_no_flag_is_length : { gen_end ( False { } , False { } , False { } , False { } ) == GeLength { } : GenEnd }
 e067e43cfe4436bc  gen_end_stop_string_wins  law gen_end_stop_string_wins : for limit : Bool for eos : Bool for cancelled : Bool { gen_end ( True { } , limit , eos , cancelled ) == GeStopString { } : GenEnd }
 0e08ef76a069f71c  gg_alignment_nonzero  law gg_alignment_nonzero : for + a : Nat for + c : Nat { Bool.and ( gg_alignment_ok ( a , c ) , Nat.is_eq ( a , 0n ) ) == False { } : Bool }
@@ -1777,11 +1780,17 @@ ca3972000ebba8a0  meter_hold_keeps_top  law meter_hold_keeps_top : for + t : Nat
 65b6e4f6f547ff06  meter_hold_top_never_grows  law meter_hold_top_never_grows : for + t : Nat for + d : Nat for x : Nat { Nat.is_le ( meter_hold ( t , Nat.add ( t , d ) , x ) , Nat.add ( t , d ) ) == True { } : Bool }
 # promise meter_hold_top_never_grows: a count held at the largest the shell holds never grows past it, whatever update follows.
 # harm meter_hold_top_never_grows: a held count that kept growing would overflow inside the allocator's hook and abort the server.
+969b8b6a905a3f7c  meter_need_within  law meter_need_within : for + l : Nat { Nat.is_le ( meter_need ( l ) , Nat.add ( Nat.add ( Nat.add ( l , 1n ) , Nat.add ( l , 1n ) ) , Nat.add ( Nat.add ( l , 1n ) , Nat.add ( l , 1n ) ) ) ) == True { } : Bool }
+# promise meter_need_within: the slots a table needs for one more block are at most four times the blocks it holds plus one (4 * (l + 1), written as adds as in meter_grow_within)
+# harm meter_need_within: a need that grew with the square of the blocks would charge a document for slots it never uses and refuse it long before its heap cap
 59f19be1f7720872  meter_next_in_range  law meter_next_in_range : for + i : Nat for + c : Nat { Nat.is_lt ( meter_next ( i , 1n + c ) , 1n + c ) == True { } : Bool }
 # promise meter_next_in_range: the slot a probe visits next lies inside the table, from any slot of any nonzero capacity, so every probe run stays inside it.
 # harm meter_next_in_range: a probe stepping past the last slot would read and write allocator memory outside the table.
 b538541132473858  meter_next_moves  law meter_next_moves : for + i : Nat for + c : Nat { Nat.is_eq ( meter_next ( i , Nat.add ( Nat.add ( i , 1n ) , 1n + c ) ) , i ) == False { } : Bool }
 # promise meter_next_moves: from any slot before the last, a probe moves on to another slot.
+eee816c52d664ba4  meter_next_one_step  law meter_next_one_step : for + i : Nat for + c : Nat { Nat.is_le ( meter_gap ( i , meter_next ( i , 1n + c ) , 1n + c ) , 1n ) == True { } : Bool }
+# promise meter_next_one_step: a probe steps one slot at a time: the gap from any slot to the slot it visits next is at most one
+# harm meter_next_one_step: a probe that skipped a slot could pass the empty slot a removal relies on, and the backward shift would leave an entry off its probe run
 1e1601cd522a8172  meter_owns_before_next  law meter_owns_before_next : for + s : Nat for + d : Nat for + e : Nat { meter_owns ( s , Nat.add ( s , d ) , True { } , Nat.add ( Nat.add ( s , d ) , 1n + e ) ) == True { } : Bool }
 # promise meter_owns_before_next: a frame with another frame on top of it owns the blocks recorded between its own start and that frame's start.
 e049c14e75e46d17  meter_owns_earlier_refused  law meter_owns_earlier_refused : for + s : Nat for + d : Nat for later : Bool for + next : Nat { meter_owns ( Nat.add ( s , 1n + d ) , s , later , next ) == False { } : Bool }

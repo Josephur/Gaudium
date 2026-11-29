@@ -709,6 +709,15 @@ law gen_end_no_flag_is_length:
 def gen_end_no_flag_is_length():
   {==}
 
+# promise: a generation the client cancelled, that no stop string, call limit or end-of-sequence token ended, reports cancelled
+# harm: a plain client cancel would be reported as max_tokens or a stop sequence, and the lifecycle would record the wrong end
+# catches: the cancel arm of gen_end returns GeLength (a plain cancel reported as max_tokens)
+law gen_end_cancel_is_cancelled:
+  {gen_end(False{}, False{}, False{}, True{}) == GeCancelled{} : GenEnd}
+
+def gen_end_cancel_is_cancelled():
+  {==}
+
 # LAW 4.4: A cancelled request reports cancelled, with or without calls.
 law finish_cancel_absorbs:
   for c: Bool
