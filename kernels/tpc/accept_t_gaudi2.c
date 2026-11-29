@@ -7,13 +7,22 @@
 //  out1 cursor_out {1} = cursor + accepted depth + 1   out2 emitted {N}: accepted draft ids in path order, tokens[a], then -1 (entry N - 1 = -2 when a leaf was accepted)
 //  out3 fix {2} = (cursor + leaf row, cursor + leaf depth) when a leaf was accepted, else (-1, -1): the next step's attention
 //       prep and context kernels move that KV row to its chain slot before writing new rows.
+#ifdef NV
+// -DNV (gaudium_accept_tn, a chain step whose recurrent rows are gated): in5 a_in int32 {>= 2} = [previous a, valid rows nv, ..]. Rows
+// >= nv were not computed, so at most nv - 1 drafts are accepted (the bonus token comes from row a < nv) and no leaf is tried.
+void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth, tensor a_in, tensor a_out, tensor cursor_out, tensor emitted, tensor fix)
+#else
 void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth, tensor a_out, tensor cursor_out, tensor emitted, tensor fix)
+#endif
 {
     int5 c = {0, 0, 0, 0, 0}, ct = {0, 0, 0, 0, 0};
     const int N = get_dim_size(ids, 0);
     const int cur = s_i32_ld_g(gen_addr(c, cursor));
     int S = 0;   // chain length = number of rows t >= 1 with parent[t] == t - 1 in sequence
     for (int t = 1; t < N; ++t) { c[0] = t; if (s_i32_ld_g(gen_addr(c, parent)) == t - 1) S = t; else break; }
+#ifdef NV
+    { int5 c1 = {1, 0, 0, 0, 0}; int nv = s_i32_ld_g(gen_addr(c1, a_in)); if (nv < 1) nv = 1; if (nv - 1 < S) S = nv - 1; }
+#endif
     int d = 0, last = 0, ok = 1;
     for (int j = 1; j <= S; ++j) {
         ct[1] = j - 1; c[0] = j;
@@ -21,6 +30,7 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth,
         if (ok) { d = j; last = j; }
     }
     int fsrc = -1, fdst = -1;
+#ifndef NV
     if (d < S) {   // chain broke at depth d + 1: try the leaves of that depth
         ct[1] = d; const int want = s_i32_ld_g(gen_addr(ct, tokens));
         for (int t = S + 1; t < N; ++t) {
@@ -30,6 +40,7 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth,
             }
         }
     }
+#endif
     for (int i = 0; i < N; ++i) {
         int v = -1;
         if (i < d) { c[0] = (i + 1 <= S && i + 1 < d) ? i + 1 : ((i + 1 == d) ? last : i + 1); v = s_i32_ld_g(gen_addr(c, ids)); }

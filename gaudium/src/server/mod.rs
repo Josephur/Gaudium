@@ -163,6 +163,9 @@ pub struct ServerConfig {
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
+    /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
+    /// model takes those it can (`StepOpts::apply_draft_options`).
+    pub draft_step: crate::engine::step_opts::StepOpts,
     /// Load the vision tower of models that have one (image and video input).
     pub vision: bool,
     /// Largest image the vision tower is planned for, in patches (its device buffers grow with
@@ -1540,6 +1543,7 @@ fn engine_config_of(
     max_ctx: u64,
 ) -> (Qwen3Config, Option<PathBuf>) {
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
+    let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;
@@ -1599,6 +1603,13 @@ fn engine_config_of(
             (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
             (_, None) => return None,
         };
+        if matches!(method, SpecMethod::DSpine { .. }) {
+            let hybrid = ModelText::open(dir_of_model)
+                .and_then(|t| t.spec())
+                .is_ok_and(|spec| spec.n_linear_layers() > 0);
+            cfg.draft_step
+                .apply_draft_options(&mut qcfg.step, hybrid, qcfg.lanes <= 1);
+        }
         qcfg.spec = Some(SpecConfig { method, draft_k });
         dir
     });

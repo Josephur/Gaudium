@@ -1689,6 +1689,12 @@ impl Qwen3Engine {
             max_ws = max_ws.max(sd.max_ws());
         }
         // [lanes] the batched step recipes and their buffers
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
+            return Err(
+                "--draft-full-rows: the lanes' batched steps have no row limit by context length; use it with one stream"
+                    .into(),
+            );
+        }
         let lane_plan = if n_lanes > 1 {
             let (family, sampler) = match specdec.as_ref() {
                 Some(sd) => (
@@ -1823,6 +1829,12 @@ impl Qwen3Engine {
             + vis_act_bytes
             + lane_act_bytes;
         let spec_bytes = specdec.as_ref().map_or([0u64; 3], |sd| sd.planned_bytes());
+        // [share] step buffers that live in the prefill scratch region: the region holds the
+        // larger of the two needs
+        let spec_shared = specdec.as_ref().map_or(0, |sd| sd.shared_bytes());
+        if spec_shared > 0 && n_lanes > 1 {
+            return Err("--draft-share-scratch: one stream only (a lane may prefill while another decodes)".into());
+        }
         let headroom = 512 * 1024 * 1024;
 
         // [prefill] the widest tile whose recipe scratch fits beside the rest of this plan, and
@@ -1837,7 +1849,12 @@ impl Qwen3Engine {
                 match &dev_opt {
                     Some(dev) => dev
                         .check_plan_fits(
-                            other.saturating_add(align256(scratch)).saturating_add(ws),
+                            other
+                                .saturating_add(align256(crate::verified::ds_shared_scratch(
+                                    scratch,
+                                    spec_shared,
+                                )))
+                                .saturating_add(ws),
                             headroom,
                         )
                         .is_ok(),
@@ -1862,7 +1879,8 @@ impl Qwen3Engine {
                 &fits,
             )?
         };
-        let pf_scratch_bytes = align256(pf_scratch_bytes);
+        let pf_scratch_bytes =
+            align256(crate::verified::ds_shared_scratch(pf_scratch_bytes, spec_shared));
         let prefill_tile = pf.tile();
         max_ws = max_ws.max(pf_ws);
 
@@ -2136,7 +2154,12 @@ impl Qwen3Engine {
             r.set_source(
                 "arena",
                 format!(
-                    "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe"
+                    "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe{}",
+                    if spec_shared > 0 {
+                        " and by the speculative steps' verify scores and P"
+                    } else {
+                        ""
+                    }
                 ),
             );
             r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
@@ -2187,9 +2210,16 @@ impl Qwen3Engine {
             if let Some(sd) = specdec.as_ref() {
                 r.set_source(
                     "verify",
-                    format!(
-                        "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
-                    ),
+                    if spec_shared > 0 {
+                        format!(
+                            "verify rows of the speculative step at {max_ctx} tokens; the scores and P of every attention layer ({:.2} GiB) are in the prefill scratch region",
+                            spec_shared as f64 / (1u64 << 30) as f64
+                        )
+                    } else {
+                        format!(
+                            "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
+                        )
+                    },
                 );
                 let [w, kv, acts] = sd.planned_maps();
                 r.add_map(HbmCat::CatWeights, w, |_| "drafter");
@@ -2431,7 +2461,7 @@ impl Qwen3Engine {
         }
 
         if let Some(sd) = &mut specdec {
-            sd.allocate(&mut dev)?;
+            sd.allocate(&mut dev, (pf_scratch_base, pf_scratch_bytes))?;
             if cfg.verbose {
                 eprintln!(
                     "[gaudium] spec HBM plan: weights={:.2} GiB, drafter kv={:.2} MiB, acts={:.2} MiB, state rings={} slots ({:.2} GiB)",
