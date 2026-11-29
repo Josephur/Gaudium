@@ -411,6 +411,9 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
         inkling2::Inkling2Engine::spec_info(self)
     }
+    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+        inkling2::Inkling2Engine::fp8_calibration(self)
+    }
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         inkling2::Inkling2Engine::vision_spec(self)
     }
@@ -494,7 +497,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
-            check_setting_taken(false, cfg.kv_dtype, "Inkling 2")?;
+            check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
         }
         return Err(format!(
@@ -514,7 +517,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
             Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
         }
         ModelFamily::Inkling2 => {
-            check_setting_taken(false, cfg.kv_dtype, "Inkling 2")?;
+            check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
             Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
         }
         other => Err(format!(

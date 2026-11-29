@@ -221,7 +221,8 @@ Serve options:
                         ends in -assistant (4 drafts), otherwise DSpine. <id>=mtp
                         drafts with the model's own MTP head (no checkpoint; 4 drafts,
                         3 in the routed mixture-of-experts form; an Inkling 2 model:
-                        its block drafter, 7 drafts, as --spec mtp finds it).
+                        its block drafter, 1 draft in its routed form, 7 dense, as
+                        --spec mtp finds it).
                         A request with presence / frequency / repetition penalties
                         or logit_bias decodes at K=0 (its tokens are picked on the
                         host from the read-back logits, over every generated token,
@@ -231,8 +232,9 @@ Serve options:
                         tools, Responses text.format and strict function tools): each
                         answer token is masked to what the schema admits;
                         the reasoning stays free
-  --moe-form <id=f>     Mixture-of-experts model <id>: dense (default) or routed (faster
-                        decode, more device memory, its own token stream)
+  --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
+                        Inkling 2 when supported, dense otherwise), dense or routed
+                        (faster decode, its own token stream)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -611,9 +613,12 @@ Generate options:
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
-  --draft-fp8 <0|1>     DSpine drafter layers as FP8 weight GEMMs (default, or
-                        GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale table
-                        exists). The verify stays as it is: the output is unchanged
+  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (DSpine / Inkling 2 MTP; default,
+                        or GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale
+                        table exists). The verify stays as it is: the output is unchanged
+  --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
+                        bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or
+                        GAUDIUM_DRAFT_HEAD_FP8)
   --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;
                         default <draft dir>-gaudium-pc/act_scales_ds.txt)
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
@@ -678,10 +683,10 @@ Generate options:
                         its prefill runs 256-row tiles)
   --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:
                         <model_dir>-gaudium-pc/kv_scales.txt)
-  --moe-form <f>        MoE expert execution: dense (default: one masked wide MLP per layer)
-                        or routed (stacked BF16 experts, only the routed ones are read;
-                        faster decode, more device memory, its own token stream: the
-                        two forms round differently)
+  --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 when
+                        geometry fits, else dense), dense (one masked wide MLP per
+                        layer) or routed (only the selected experts are read; its own
+                        token stream)
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

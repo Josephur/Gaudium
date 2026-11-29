@@ -35,8 +35,11 @@ use std::borrow::Cow;
 // The drafter of a GGUF model: its own GGUF file beside the model (`mtp::gguf`).
 #[path = "inkling2_mtp_gguf.rs"]
 pub mod gguf;
+use crate::engine::fp8_graph::{site_of_cast_scale, ActCalibrator};
+use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
 use crate::verified::{
-    mtp_ctx_chunks, mtp_ctx_seen, mtp_draft_count, mtp_frnn_row, mtp_ring_ok, mtp_ring_slots,
+    ikf_decide_mtp_head, mtp_ctx_chunks, mtp_ctx_seen, mtp_draft_count, mtp_frnn_row, mtp_ring_ok,
+    mtp_ring_slots, mtp_w_cols, mtp_w_rows, IkHeadDecision, IkMtpHeadPrec, MtpW,
 };
 
 /// The drafter checkpoint beside the main model's files.
@@ -54,6 +57,9 @@ pub(super) const MTP_ELFS: &[&str] = &[
     "GAUDIUM_IKMARGMAX_ELF",
     "GAUDIUM_GARMSNORM_ELF",
 ];
+
+/// Additional kernel ELFs used by the coupled sampled block drafter graph.
+pub(super) const MTP_SAMP_ELFS: &[&str] = &["GAUDIUM_IKMCAP_ELF"];
 
 /// Channels of a head (fixed in the drafter kernels).
 const DH: u64 = 128;
@@ -253,6 +259,11 @@ pub struct MtpGeom {
     pub vocab_in: u64,
     pub vocab_out: u64,
     pub vocab_pad: u64,
+    pub logit_softcap: f32,
+    /// Quantize drafter attention/MLP weights (`mtw_L*_*`) in `fp8_143` (`--draft-fp8`).
+    pub fp8_layers: bool,
+    /// Quantize drafter vocabulary head in `fp8_143` (`mtw_W_head`) instead of sharing BF16 `W_head`.
+    pub fp8_head: bool,
 }
 
 impl MtpGeom {
@@ -277,12 +288,34 @@ impl MtpGeom {
             vocab_in: d.vocab_in,
             vocab_out: d.vocab_out,
             vocab_pad: d.vocab_pad,
+            logit_softcap: d.logit_softcap,
+            fp8_layers: false,
+            fp8_head: false,
             c,
         })
     }
 
-    fn kvw(&self) -> u64 {
-        2 * DH * self.c.nkv
+    pub fn with_fp8(mut self, layers: bool, head: bool) -> Self {
+        self.fp8_layers = layers;
+        let head_req = if head {
+            IkMtpHeadPrec::IkMtpHeadFp8
+        } else {
+            IkMtpHeadPrec::IkMtpHeadBf16
+        };
+        self.fp8_head = matches!(
+            ikf_decide_mtp_head(layers, false, head_req),
+            IkHeadDecision::IkHeadFp8
+        );
+        self
+    }
+
+    /// `(rows, cols)` of a layer's linear weight `w` (verified: `mtp_w_rows`, `mtp_w_cols`).
+    fn w_shape(&self, w: MtpW) -> (u64, u64) {
+        let c = &self.c;
+        (
+            mtp_w_rows(w, c.hid, c.nh, c.nkv, c.ff),
+            mtp_w_cols(w, c.hid, c.nh, c.nkv, c.ff),
+        )
     }
 
     fn gq(&self) -> u64 {
@@ -344,15 +377,53 @@ fn rms(
     out
 }
 
+fn mtp_linear(
+    gb: &mut GraphBuilder,
+    use_fp8: bool,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    if use_fp8 {
+        crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
+    } else {
+        ik_linear(gb, x, w_name, k, n, t, y_name)
+    }
+}
+
+/// The linear of a layer's weight `w` over `t` rows, in the drafter layers' precision.
+fn layer_linear(
+    gb: &mut GraphBuilder,
+    g: &MtpGeom,
+    x: TensorId,
+    w_name: &str,
+    w: MtpW,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    let (n, k) = g.w_shape(w);
+    mtp_linear(gb, g.fp8_layers, x, w_name, k, n, t, y_name)
+}
+
 /// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
 /// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
 pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let c = &g.c;
     let bf = SynDataType::Bf16;
     let mut gb = ik_graph(
-        format!("g_ikd_ctx_T{t}_C{}_R{}", g.max_chunks, g.ring),
+        format!(
+            "g_ikd_ctx{}_T{t}_C{}_R{}",
+            if g.fp8_layers { "_F8" } else { "" },
+            g.max_chunks,
+            g.ring
+        ),
         elf_hashes,
     );
+    gb.set_fp8_weights(g.fp8_layers);
+    gb.set_noreuse(g.fp8_layers);
     let taps: Vec<TensorId> = (0..4)
         .map(|j| gb.add_persistent_tensor(format!("mti_tap{j}"), bf, &[c.hid, t]))
         .collect();
@@ -371,12 +442,12 @@ pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> 
     );
     let (hi, lo) = rope(&mut gb, g);
     for l in 0..c.local.len() {
-        let kv = ik_linear(
+        let kv = layer_linear(
             &mut gb,
+            g,
             mixes[l.min(2)],
             &format!("mtw_L{l}_Wkvc"),
-            c.hid,
-            g.kvw(),
+            MtpW::MtpWkv,
             t,
             &format!("mt_ckv{l}"),
         );
@@ -416,21 +487,21 @@ fn append_layer(
         t,
         c.eps,
     );
-    let q = ik_linear(
+    let q = layer_linear(
         gb,
+        g,
         a,
         &format!("mtw_L{l}_Wq"),
-        c.hid,
-        DH * c.nh,
+        MtpW::MtpWq,
         t,
         &format!("{p}q"),
     );
-    let kv = ik_linear(
+    let kv = layer_linear(
         gb,
+        g,
         a,
         &format!("mtw_L{l}_Wkv"),
-        c.hid,
-        g.kvw(),
+        MtpW::MtpWkv,
         t,
         &format!("{p}kv"),
     );
@@ -473,7 +544,7 @@ fn append_layer(
     gb.op_batch_gemm(format!("{p}pv_ctx"), pc, vs, aoc, false, false);
     let aob = gb.add_persistent_tensor(format!("{p}aob"), f32t, &[DH, r, c.nkv]);
     gb.op_batch_gemm(format!("{p}pv_blk"), pb, vb, aob, false, false);
-    let core = gb.add_persistent_tensor(format!("{p}core"), bf, &[DH * c.nh, t]);
+    let core = gb.add_persistent_tensor(format!("{p}core"), bf, &[g.w_shape(MtpW::MtpWo).1, t]);
     gb.add_node(
         "gaudium_ik_dcomb",
         format!("{p}comb"),
@@ -481,12 +552,12 @@ fn append_layer(
         &[core],
         &u32_params(&[t as u32]),
     );
-    let o = ik_linear(
+    let o = layer_linear(
         gb,
+        g,
         core,
         &format!("mtw_L{l}_Wo"),
-        DH * c.nh,
-        c.hid,
+        MtpW::MtpWo,
         t,
         &format!("{p}o"),
     );
@@ -501,16 +572,20 @@ fn append_layer(
         t,
         c.eps,
     );
-    let gu = ik_linear(
+    let gu = layer_linear(
         gb,
+        g,
         b,
         &format!("mtw_L{l}_Wgu"),
-        c.hid,
-        2 * c.ff,
+        MtpW::MtpWgu,
         t,
         &format!("{p}gu"),
     );
-    let act = gb.add_persistent_tensor(format!("{p}act"), bf, &[c.ff, t]);
+    let act = gb.add_persistent_tensor(
+        format!("{p}act"),
+        bf,
+        &[g.w_shape(MtpW::MtpWd).1, t],
+    );
     gb.add_node(
         "gaudium_ik_dswiglu",
         format!("{p}swiglu"),
@@ -518,12 +593,12 @@ fn append_layer(
         &[act],
         &[],
     );
-    let m = ik_linear(
+    let m = layer_linear(
         gb,
+        g,
         act,
         &format!("mtw_L{l}_Wd"),
-        c.ff,
-        c.hid,
+        MtpW::MtpWd,
         t,
         &format!("{p}m"),
     );
@@ -532,18 +607,51 @@ fn append_layer(
     out
 }
 
-/// Block recipe `g_ikd_blk_C{nch}`: the anchor `mt_anchor` at position `mt_ctl[0]`, the first
-/// numbers of context positions the layers see in `mt_ctl[1]` (global) and `mt_ctl[2]` (windowed) (the global
-/// layer reads `nch` chunks of its cache), the Markov context from column `mt_fidx` of `mt_c3`
-/// -> `mt_drafts {1, block - 1}`.
+/// Block recipe `g_ikd_blk_B{block}_C{nch}_R{ring}_X{ctx_rows}`: the anchor `mt_anchor` at
+/// position `mt_ctl[0]`, the numbers of context positions the layers see in `mt_ctl[1]`
+/// (global) and `mt_ctl[2]` (windowed) (the global layer reads `nch` chunks of its cache), the
+/// Markov context from column `mt_fidx` of `mt_c3` -> `mt_drafts {1, block - 1}`.
 pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_block_graph_inner(g, nch, elf_hashes, false)
+}
+
+/// Coupled sampled variant `g_ikd_sblk_B{block}_...`: adds the head bias and softcap on card and
+/// draws each draft with the shared sampler parameters (`samp_f`/`samp_i`/`samp_rsel`) at
+/// position `mt_ctl[0] + (i - 1)` with `role = 1`.
+pub fn build_block_graph_samp(
+    g: &MtpGeom,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    build_block_graph_inner(g, nch, elf_hashes, true)
+}
+
+fn build_block_graph_inner(
+    g: &MtpGeom,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+    sampled: bool,
+) -> GraphBuilder {
     let c = &g.c;
     let (bf, i32t) = (SynDataType::Bf16, SynDataType::Int32);
     let b = c.block;
     let mut gb = ik_graph(
-        format!("g_ikd_blk_B{b}_C{nch}_R{}_X{}", g.ring, g.ctx_rows),
+        format!(
+            "g_ikd_{}{}_B{b}_C{nch}_R{}_X{}",
+            if sampled { "sblk" } else { "blk" },
+            match (g.fp8_layers, g.fp8_head) {
+                (true, true) => "_F8LH",
+                (true, false) => "_F8L",
+                _ => "",
+            },
+            g.ring,
+            g.ctx_rows
+        ),
         elf_hashes,
     );
+    let any_fp8 = g.fp8_layers || g.fp8_head;
+    gb.set_fp8_weights(any_fp8);
+    gb.set_noreuse(any_fp8);
     let anchor = gb.add_persistent_tensor("mt_anchor", i32t, &[1]);
     let fidx = gb.add_persistent_tensor("mt_fidx", i32t, &[b]);
     let ctl = gb.add_persistent_tensor("mt_ctl", i32t, &[8]);
@@ -559,7 +667,16 @@ pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)])
         x = append_layer(&mut gb, g, x, l, nch, ctl);
     }
     let z = rms(&mut gb, x, "mtw_norm", "mt_z", c.hid, b, c.eps);
-    let logits = ik_linear(&mut gb, z, "W_head", c.hid, g.vocab_pad, b, "mt_logits");
+    let logits = mtp_linear(
+        &mut gb,
+        g.fp8_head,
+        z,
+        if g.fp8_head { "mtw_W_head" } else { "W_head" },
+        c.hid,
+        g.vocab_pad,
+        b,
+        "mt_logits",
+    );
     // the Markov head's context row, beside every block row
     let c3 = gb.get_or_add_persistent_tensor("mt_c3", bf, &[c.hid, g.ctx_rows]);
     let fb = gb.add_persistent_tensor("mt_fb", bf, &[c.hid, b]);
@@ -607,13 +724,40 @@ pub fn build_block_graph(g: &MtpGeom, nch: u64, elf_hashes: &[(String, String)])
             &format!("mt_bias{i}"),
         );
         let di = gb.add_persistent_tensor(format!("mt_d{i}"), i32t, &[1, 1]);
-        gb.add_node(
-            "gaudium_ik_margmax",
-            format!("mt_argmax{i}"),
-            &[logits, bias, bfold],
-            &[di],
-            &u32_params(&[i as u32, g.vocab_out as u32]),
-        );
+        if sampled {
+            let cap_l = gb.add_intermediate(format!("mt_cap{i}"), bf, &[g.vocab_pad, 1]);
+            gb.add_node(
+                "gaudium_ik_mcap",
+                format!("mt_mcap{i}"),
+                &[logits, bias, bfold],
+                &[cap_l],
+                &u32_params(&[i as u32, g.vocab_out as u32, f32_bits(g.logit_softcap)]),
+            );
+            let at = crate::engine::sampler::SamplerAt {
+                base: ctl,
+                off: (i - 1) as u32,
+                role: 1,
+            };
+            let _ = crate::engine::sampler::append_sampler_as(
+                &mut gb,
+                cap_l,
+                g.vocab_pad,
+                1,
+                &at,
+                &format!("mt_ds{i}"),
+                crate::engine::sampler::SAMP_F,
+                crate::engine::sampler::SAMP_I,
+                Some(di),
+            );
+        } else {
+            gb.add_node(
+                "gaudium_ik_margmax",
+                format!("mt_argmax{i}"),
+                &[logits, bias, bfold],
+                &[di],
+                &u32_params(&[i as u32, g.vocab_out as u32]),
+            );
+        }
         prev = ik_view(&mut gb, di, &format!("mt_dv{i}"), i32t, &[1]);
         s = sn;
         drafts.push(di);
@@ -657,11 +801,14 @@ enum Role {
 }
 
 fn role(name: &str) -> Role {
-    if name.starts_with("mtw_") {
+    if name.starts_with("mtw_") || name.ends_with("_cs") || name.ends_with("_sa") {
         Role::Weight
     } else if name.starts_with("mts_") {
         Role::State
-    } else if name.starts_with("mti_") || MAIN_SHARED.contains(&name) {
+    } else if name.starts_with("mti_")
+        || MAIN_SHARED.contains(&name)
+        || crate::engine::sampler::is_sampler_param(name)
+    {
         Role::External
     } else {
         Role::Act
@@ -857,15 +1004,189 @@ impl MtpSource for StMtp<'_> {
     }
 }
 
+/// File name of the Inkling 2 drafter's activation-scale table inside its FP8 directory.
+pub const MTP_ACT_TABLE_FILE: &str = "act_scales_ik_mtp.txt";
+
+/// Converts CLI/config `--draft-head` to the verified Bend enum [`IkMtpHeadPrec`].
+pub fn mtp_head_prec_req(head: Option<bool>) -> IkMtpHeadPrec {
+    match head {
+        None => IkMtpHeadPrec::IkMtpHeadAuto,
+        Some(false) => IkMtpHeadPrec::IkMtpHeadBf16,
+        Some(true) => IkMtpHeadPrec::IkMtpHeadFp8,
+    }
+}
+
+/// Path of the Inkling 2 drafter's activation-scale table: `--draft-fp8-act`, else
+/// `GAUDIUM_DRAFT_FP8_ACT`, else `<model_dir>-gaudium-pc/act_scales_ik_mtp.txt`.
+pub fn mtp_act_table_path(
+    model_dir: &std::path::Path,
+    opts: &crate::engine::step_opts::StepOpts,
+) -> std::path::PathBuf {
+    opts.draft_fp8_act
+        .clone()
+        .or_else(|| {
+            std::env::var_os("GAUDIUM_DRAFT_FP8_ACT")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            crate::engine::fp8_pack::default_fp8_dir(model_dir).join(MTP_ACT_TABLE_FILE)
+        })
+}
+
+/// Every activation site name required in the drafter's calibration table for `g`.
+pub fn required_mtp_sites(g: &MtpGeom) -> Vec<String> {
+    let mut sites = Vec::new();
+    for c in 0..g.c.local.len().min(3) {
+        sites.push(format!("mt_c{c}"));
+    }
+    for l in 0..g.c.local.len() {
+        for s in ["a", "core", "b", "act"] {
+            sites.push(format!("mt_L{l}_{s}"));
+        }
+    }
+    if g.fp8_head {
+        sites.push("mt_z".to_owned());
+    }
+    sites
+}
+
+/// Validates that `act` contains every drafter site required by `g`.
+pub fn check_mtp_act_table(
+    g: &MtpGeom,
+    act: &BTreeMap<String, ActScale>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let missing: Vec<String> = required_mtp_sites(g)
+        .into_iter()
+        .filter(|s| !act.contains_key(s))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Inkling 2 drafter FP8 table {} is missing {} site(s) (first: '{}'); calibrate with `--draft-fp8-calibrate {}`",
+            path.display(),
+            missing.len(),
+            missing[0],
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only access to the trunk's packed `W_head` BF16 image (`[vocab_pad, hid]`) when
+/// `--draft-head fp8` quantizes a drafter-private FP8 head copy.
+pub(super) trait TrunkHead {
+    fn head_bf16(&self) -> Result<Vec<u8>, String>;
+}
+
+impl TrunkHead for super::packer::IkPacker<'_> {
+    fn head_bf16(&self) -> Result<Vec<u8>, String> {
+        self.pack("W_head").map(Cow::into_owned)
+    }
+}
+
 /// Packs the drafter's weights from a [`MtpSource`].
 pub(super) struct MtpPacker<'a> {
     src: &'a dyn MtpSource,
     g: &'a MtpGeom,
+    act: BTreeMap<String, ActScale>,
+    cache_dir: Option<std::path::PathBuf>,
+    trunk: Option<&'a dyn TrunkHead>,
+    threads: usize,
+    memo: std::cell::RefCell<Option<(String, Vec<f32>)>>,
 }
 
 impl<'a> MtpPacker<'a> {
     pub fn new(src: &'a dyn MtpSource, g: &'a MtpGeom) -> Self {
-        Self { src, g }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        Self {
+            src,
+            g,
+            act: BTreeMap::new(),
+            cache_dir: None,
+            trunk: None,
+            threads,
+            memo: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub fn with_fp8(
+        mut self,
+        act: BTreeMap<String, ActScale>,
+        cache_dir: Option<std::path::PathBuf>,
+        trunk: Option<&'a dyn TrunkHead>,
+    ) -> Self {
+        self.act = act;
+        self.cache_dir = cache_dir;
+        self.trunk = trunk;
+        self
+    }
+
+    fn layer_shape(&self, what: &str) -> Option<(usize, usize)> {
+        let w = match what {
+            "Wkvc" | "Wkv" => MtpW::MtpWkv,
+            "Wq" => MtpW::MtpWq,
+            "Wo" => MtpW::MtpWo,
+            "Wgu" => MtpW::MtpWgu,
+            "Wd" => MtpW::MtpWd,
+            _ => return None,
+        };
+        let (n, k) = self.g.w_shape(w);
+        Some((n as usize, k as usize))
+    }
+
+    fn quantise_matrix(
+        &self,
+        ckey: &str,
+        n: usize,
+        k: usize,
+        load_bf16: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<(Vec<u8>, Vec<f32>), String> {
+        if let Some(dir) = &self.cache_dir {
+            if let Some(hit) = cache_load_fp8(dir, ckey, n, k)
+                .map_err(|e| format!("read drafter FP8 cache {}: {e}", dir.display()))?
+            {
+                return Ok(hit);
+            }
+        }
+        let bf = load_bf16()?;
+        if bf.len() != n * k * 2 {
+            return Err(format!(
+                "drafter weight '{ckey}' has {} bytes, expected BF16 {n} x {k}",
+                bf.len()
+            ));
+        }
+        let vals: Vec<u16> = bf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        drop(bf);
+        let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads);
+        if let Some(dir) = &self.cache_dir {
+            cache_store_fp8(dir, ckey, &w8, &scale)
+                .map_err(|e| format!("write drafter FP8 cache {}: {e}", dir.display()))?;
+        }
+        Ok((w8, scale))
+    }
+
+    fn take_or_quantise_scale(
+        &self,
+        wname: &str,
+        n: usize,
+        k: usize,
+        load_bf16: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let memo = self.memo.borrow_mut().take();
+        let scale = match memo {
+            Some((m, s)) if m == wname => s,
+            _ => self.quantise_matrix(wname, n, k, load_bf16)?.1,
+        };
+        Ok(f32_bytes(&scale))
     }
 
     fn raw(&self, name: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
@@ -899,6 +1220,66 @@ impl<'a> MtpPacker<'a> {
     /// The device image of weight `name` (`None`: computed on the card at load, or an input of
     /// that computation the source makes unnecessary).
     pub fn pack(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        if (self.g.fp8_layers || self.g.fp8_head)
+            && name.starts_with("mt_")
+            && (name.ends_with("_cs") || name.ends_with("_sa"))
+        {
+            let (site, is_cs) = site_of_cast_scale(name)
+                .ok_or_else(|| format!("unexpected drafter cast scale tensor '{name}'"))?;
+            let a = self.act.get(site).ok_or_else(|| {
+                format!("Inkling 2 drafter FP8 table has no site '{site}' (tensor '{name}')")
+            })?;
+            let v = if is_cs { a.cs() } else { a.sa() };
+            return Ok(Some(v.to_le_bytes().to_vec()));
+        }
+        if self.g.fp8_head && (name == "mtw_W_head" || name == "mtw_W_head_scale") {
+            let (n, k) = (self.g.vocab_pad as usize, self.g.c.hid as usize);
+            let load = || {
+                self.trunk
+                    .ok_or_else(|| "Inkling 2 drafter FP8 head requires trunk unembedding".to_string())?
+                    .head_bf16()
+            };
+            if name == "mtw_W_head_scale" {
+                return Ok(Some(self.take_or_quantise_scale("mtw_W_head", n, k, load)?));
+            }
+            let (w8, scale) = self.quantise_matrix("mtw_W_head", n, k, load)?;
+            *self.memo.borrow_mut() = Some(("mtw_W_head".to_owned(), scale));
+            return Ok(Some(w8));
+        }
+        if self.g.fp8_layers {
+            if let Some((l, what)) = name
+                .strip_prefix("mtw_L")
+                .and_then(|r| r.split_once('_'))
+                .and_then(|(l, w)| l.parse::<usize>().ok().map(|l| (l, w)))
+                .filter(|&(l, _)| l < self.g.c.local.len())
+            {
+                let _ = l;
+                if let Some(base) = what.strip_suffix("_scale") {
+                    if let Some((n, k)) = self.layer_shape(base) {
+                        let wname = &name[..name.len() - "_scale".len()];
+                        let s = self.take_or_quantise_scale(wname, n, k, || {
+                            self.pack_bf16(wname)?.ok_or_else(|| {
+                                format!("missing BF16 image for drafter weight '{wname}'")
+                            })
+                        })?;
+                        return Ok(Some(s));
+                    }
+                }
+                if let Some((n, k)) = self.layer_shape(what) {
+                    let (w8, scale) = self.quantise_matrix(name, n, k, || {
+                        self.pack_bf16(name)?.ok_or_else(|| {
+                            format!("missing BF16 image for drafter weight '{name}'")
+                        })
+                    })?;
+                    *self.memo.borrow_mut() = Some((name.to_owned(), scale));
+                    return Ok(Some(w8));
+                }
+            }
+        }
+        self.pack_bf16(name)
+    }
+
+    fn pack_bf16(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         if let Some(v) = self.src.stored(name, self.g)? {
             return Ok(Some(v));
         }
@@ -1038,6 +1419,7 @@ pub(super) struct MtpState {
     pub g: MtpGeom,
     pub taps: [MtpTap; 4],
     elf_hashes: Vec<(String, String)>,
+    samp_elf_hashes: Vec<(String, String)>,
     pub plan: MtpPlan,
     addr: BTreeMap<String, u64>,
     ctx_recipes: HashMap<u64, CompiledRecipe>,
@@ -1045,11 +1427,14 @@ pub(super) struct MtpState {
     /// prefill launch the tile's row buffers).
     ctx_prepared: HashMap<(u64, bool), PreparedLaunch>,
     blk: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
+    blk_samp: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
     /// Column of `mt_c3` that holds the Markov context of the next block (the last committed
     /// position before its anchor).
     pub fidx: u64,
     pub stats: MtpStats,
     pub dump_dir: Option<std::path::PathBuf>,
+    /// FP8 activation-scale calibration (`--draft-fp8-calibrate`), BF16 drafter only.
+    pub calib: Option<(std::path::PathBuf, ActCalibrator)>,
 }
 
 impl MtpState {
@@ -1057,20 +1442,24 @@ impl MtpState {
         g: MtpGeom,
         taps: [MtpTap; 4],
         elf_hashes: Vec<(String, String)>,
+        samp_elf_hashes: Vec<(String, String)>,
         plan: MtpPlan,
     ) -> Self {
         Self {
             g,
             taps,
             elf_hashes,
+            samp_elf_hashes,
             plan,
             addr: BTreeMap::new(),
             ctx_recipes: HashMap::new(),
             ctx_prepared: HashMap::new(),
             blk: BTreeMap::new(),
+            blk_samp: BTreeMap::new(),
             fidx: 0,
             stats: MtpStats::default(),
             dump_dir: std::env::var_os("GAUDIUM_IK_MTP_DUMP").map(std::path::PathBuf::from),
+            calib: None,
         }
     }
 
@@ -1109,6 +1498,17 @@ impl Inkling2Engine {
         for n in MAIN_SHARED {
             pool.insert((*n).to_string(), self.weights_addr[*n]);
         }
+        if self.samp_ready {
+            for name in [
+                crate::engine::sampler::SAMP_F,
+                crate::engine::sampler::SAMP_I,
+                crate::engine::sampler::SAMP_RSEL,
+            ] {
+                if let Some(&(addr, _)) = self.step_act_addr.get(name) {
+                    pool.insert(name.to_string(), addr);
+                }
+            }
+        }
         pool
     }
 
@@ -1118,6 +1518,9 @@ impl Inkling2Engine {
         &mut self,
         model_dir: &std::path::Path,
         stage: &mut PinnedBuf,
+        act: BTreeMap<String, ActScale>,
+        fp8_cache: Option<&std::path::Path>,
+        trunk: Option<&dyn TrunkHead>,
     ) -> Result<(), String> {
         let store;
         let st_src;
@@ -1141,8 +1544,14 @@ impl Inkling2Engine {
                 MtpWeights::Checkpoint => model_dir.join(MTP_FILE),
                 MtpWeights::Gguf(p) => p.clone(),
             };
+            let st = self.mtp_ref();
+            let prec = match (st.g.fp8_layers, st.g.fp8_head) {
+                (true, true) => "FP8 layers + FP8 head",
+                (true, false) => "FP8 layers + BF16 head",
+                (false, _) => "BF16",
+            };
             eprintln!(
-                "[gaudium] inkling2 drafter weights from {} ({})",
+                "[gaudium] inkling2 drafter weights from {} ({prec}, {})",
                 file.display(),
                 if folds {
                     "head folded through the unembedding on the card"
@@ -1152,7 +1561,11 @@ impl Inkling2Engine {
             );
         }
         let st = self.mtp_ref();
-        let packer = MtpPacker::new(src, &st.g);
+        let packer = MtpPacker::new(src, &st.g).with_fp8(
+            act,
+            fp8_cache.map(std::path::Path::to_path_buf),
+            trunk,
+        );
         let mut uploads = Vec::new();
         for (name, &bytes) in &st.plan.weights {
             if let Some(data) = packer.pack(name)? {
@@ -1248,11 +1661,26 @@ impl Inkling2Engine {
         self.mtp_mut().fidx = mtp_frnn_row(row, rows);
     }
 
-    fn mtp_ensure_block(&mut self, nch: u64) -> Result<(), String> {
-        if self.mtp_ref().blk.contains_key(&nch) {
+    fn mtp_ensure_block(&mut self, nch: u64, sampled: bool) -> Result<(), String> {
+        let st = self.mtp_ref();
+        let use_samp = sampled && self.samp_ready && !st.samp_elf_hashes.is_empty();
+        if use_samp {
+            if st.blk_samp.contains_key(&nch) {
+                return Ok(());
+            }
+            let gb = build_block_graph_samp(&st.g, nch, &st.samp_elf_hashes);
+            let r = self.compile(&gb, &format!("drafter sampled block ({nch} chunks)"))?;
+            let exact = select_exact_bindings(&r, &self.mtp_pool())?;
+            let prepared = r
+                .prepare_launch(&exact)
+                .map_err(|e| format!("prepare drafter sampled block: {e}"))?;
+            self.mtp_mut().blk_samp.insert(nch, (r, prepared));
             return Ok(());
         }
-        let gb = build_block_graph(&self.mtp_ref().g, nch, &self.mtp_ref().elf_hashes);
+        if st.blk.contains_key(&nch) {
+            return Ok(());
+        }
+        let gb = build_block_graph(&st.g, nch, &st.elf_hashes);
         let r = self.compile(&gb, &format!("drafter block ({nch} chunks)"))?;
         let exact = select_exact_bindings(&r, &self.mtp_pool())?;
         let prepared = r
@@ -1269,21 +1697,31 @@ impl Inkling2Engine {
 
     /// Compiles the block recipe a block at anchor position `p` needs (first use is not decode
     /// time). Returns the milliseconds spent.
-    pub(super) fn mtp_prepare_block(&mut self, p: u64) -> Result<f64, String> {
+    pub(super) fn mtp_prepare_block(&mut self, p: u64, sampled: bool) -> Result<f64, String> {
         let t0 = Instant::now();
         let nch = self.mtp_bucket(p);
-        self.mtp_ensure_block(nch)?;
+        self.mtp_ensure_block(nch, sampled)?;
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// Drafts the block anchored on `anchor` at position `p` (the context must hold every
     /// position before `p`): returns the `block - 1` drafted tokens.
-    pub(super) fn mtp_draft(&mut self, anchor: i32, p: u64) -> Result<Vec<i32>, String> {
+    pub(super) fn mtp_draft(
+        &mut self,
+        anchor: i32,
+        p: u64,
+        sampled: bool,
+    ) -> Result<Vec<i32>, String> {
         let nch = self.mtp_bucket(p);
-        self.mtp_ensure_block(nch)?;
-        let (b, window, fidx) = {
+        self.mtp_ensure_block(nch, sampled)?;
+        let (b, window, fidx, use_samp) = {
             let st = self.mtp_ref();
-            (st.g.c.block as usize, st.g.c.window, st.fidx)
+            (
+                st.g.c.block as usize,
+                st.g.c.window,
+                st.fidx,
+                sampled && self.samp_ready && !st.samp_elf_hashes.is_empty(),
+            )
         };
         let seen_w = mtp_ctx_seen(p, window, true);
         let seen_g = mtp_ctx_seen(p, window, false);
@@ -1314,13 +1752,20 @@ impl Inkling2Engine {
             .map_err(|e| format!("write drafter inputs H2D: {e}"))?;
         {
             let st = self.mtp_ref();
-            let (r, prepared) = &st.blk[&nch];
+            let (r, prepared) = if use_samp {
+                &st.blk_samp[&nch]
+            } else {
+                &st.blk[&nch]
+            };
             r.launch_prepared(&self.dev, prepared)
                 .map_err(|e| format!("launch drafter block (p={p}): {e}"))?;
         }
         // readout: the first launch call of the decode step's group returned
         self.live.launch_submitted();
         self.sync_compute("drafter block")?;
+        if self.mtp_ref().calib.is_some() {
+            self.mtp_calibrate_block()?;
+        }
         let n = b - 1;
         self.dev
             .copy_d2h_pinned_sync(a_out, &mut self.stage_io, n * 4)
@@ -1335,6 +1780,82 @@ impl Inkling2Engine {
             self.mtp_dump(&dir)?;
         }
         Ok(drafts)
+    }
+
+    /// Reads the drafter's context-projection input mixes (`mt_c0..2`, `valid_rows` valid columns)
+    /// into the drafter calibration table. The caller has synchronised the compute stream.
+    pub(super) fn mtp_calibrate_ctx(&mut self, valid_rows: u64) -> Result<(), String> {
+        if valid_rows == 0 {
+            return Ok(());
+        }
+        let hid = self.mtp_ref().g.c.hid;
+        let nc = self.mtp_ref().g.c.local.len().min(3);
+        let addrs: Vec<(String, u64)> = (0..nc)
+            .map(|c| {
+                let s = format!("mt_c{c}");
+                let a = self.mtp_ref().addr(&s);
+                (s, a)
+            })
+            .collect();
+        let st = self.mtp.as_mut().expect("drafter configured");
+        if let Some((_, cal)) = st.calib.as_mut() {
+            for (site, addr) in addrs {
+                cal.observe(&self.dev, &site, addr, hid, valid_rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads all block-drafter GEMM input sites (`mt_L{l}_{a,core,b,act}` and `mt_z`) into the
+    /// drafter calibration table. The caller has synchronised the compute stream.
+    fn mtp_calibrate_block(&mut self) -> Result<(), String> {
+        let (nl, hid, nh, ff, b) = {
+            let c = &self.mtp_ref().g.c;
+            (c.local.len(), c.hid, c.nh, c.ff, c.block)
+        };
+        let mut obs = Vec::with_capacity(nl * 4 + 1);
+        for l in 0..nl {
+            for (suffix, feat) in [
+                ("a", hid),
+                ("core", DH * nh),
+                ("b", hid),
+                ("act", ff),
+            ] {
+                let s = format!("mt_L{l}_{suffix}");
+                let a = self.mtp_ref().addr(&s);
+                obs.push((s, a, feat));
+            }
+        }
+        obs.push(("mt_z".to_owned(), self.mtp_ref().addr("mt_z"), hid));
+        let st = self.mtp.as_mut().expect("drafter configured");
+        if let Some((_, cal)) = st.calib.as_mut() {
+            for (site, addr, feat) in obs {
+                cal.observe(&self.dev, &site, addr, feat, b)?;
+            }
+            cal.add_rows(b);
+        }
+        Ok(())
+    }
+
+    /// Writes the drafter calibration table gathered so far to the configured path.
+    pub(super) fn mtp_calibrate_store(&self) -> Result<(), String> {
+        let Some((path, cal)) = self.mtp_ref().calib.as_ref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        crate::fp8::store_act_scales(path, &cal.table())
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        if self.verbose {
+            eprintln!(
+                "[gaudium] inkling2 drafter FP8 calibration: {} sites over {} block rows -> {}",
+                cal.table().len(),
+                cal.rows_seen(),
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Debug (`GAUDIUM_IK_MTP_DUMP`): writes every drafter activation of the last block, the
@@ -1570,5 +2091,107 @@ mod tests {
             - hi[h * 256 + 128 + lane] * lo[l * 256 + 128 + lane];
         let f = 1.0e6f64.powf(-(2.0 * 11.0) / 128.0);
         assert!((c as f64 - (pos as f64 * f).cos()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sampled_block_graph_aligns_positions_and_keeps_plan_unchanged() {
+        let c = MtpConfig::from_config_json(MTP_JSON).unwrap();
+        let d = mini_dims(256);
+        let g = MtpGeom::new(c, &d, 8192, 256).unwrap();
+        let greedy = build_block_graph(&g, 1, &[]);
+        let samp = build_block_graph_samp(&g, 1, &[]);
+        assert_ne!(greedy.fingerprint("x"), samp.fingerprint("x"));
+
+        let g_names: Vec<String> = greedy.persistent_tensor_specs().into_iter().map(|t| t.0).collect();
+        let s_names: Vec<String> = samp.persistent_tensor_specs().into_iter().map(|t| t.0).collect();
+        let mut extra: Vec<&str> = s_names
+            .iter()
+            .filter(|n| !g_names.contains(n))
+            .map(String::as_str)
+            .collect();
+        extra.sort_unstable();
+        assert_eq!(extra, ["samp_f", "samp_i", "samp_rsel"]);
+
+        let views = samp.node_io_views();
+        assert!(views.iter().any(|n| n.guid == "gaudium_ik_mcap"));
+        assert!(!views.iter().any(|n| n.guid == "gaudium_ik_margmax"));
+        let gums: Vec<_> = views
+            .iter()
+            .filter(|n| n.guid == "gaudium_samp_gumbel")
+            .collect();
+        assert_eq!(gums.len(), (g.c.block - 1) as usize);
+        for gum in gums {
+            assert_eq!(gum.inputs[2].name, "mt_ctl");
+        }
+    }
+
+    #[test]
+    fn fp8_layers_and_head_graphs_and_site_validation() {
+        let c = MtpConfig::from_config_json(MTP_JSON).unwrap();
+        let d = mini_dims(256);
+        let g_bf = MtpGeom::new(c.clone(), &d, 8192, 256).unwrap();
+        let g_layers = MtpGeom::new(c.clone(), &d, 8192, 256)
+            .unwrap()
+            .with_fp8(true, false);
+        let g_both = MtpGeom::new(c, &d, 8192, 256)
+            .unwrap()
+            .with_fp8(true, true);
+
+        let p_bf = MtpPlan::build(&g_bf);
+        let p_layers = MtpPlan::build(&g_layers);
+        let p_both = MtpPlan::build(&g_both);
+
+        assert!(p_layers.weights_bytes() < p_bf.weights_bytes());
+        assert!(!p_layers.weights.contains_key("mtw_W_head"));
+        assert!(p_layers.weights.contains_key("mtw_L0_Wq_scale"));
+        assert!(p_layers.weights.contains_key("mt_c0_cs"));
+        assert!(p_layers.weights.contains_key("mt_L0_a_cs"));
+        assert!(p_both.weights.contains_key("mtw_W_head"));
+        assert!(p_both.weights.contains_key("mtw_W_head_scale"));
+        assert!(p_both.weights.contains_key("mt_z_cs"));
+        assert!(p_both.weights.contains_key("mt_z_sa"));
+
+        let ctx_gb = build_ctx_graph(&g_layers, 8, &[]);
+        let mut ctx_flip = build_ctx_graph(&g_layers, 8, &[]);
+        ctx_flip.set_noreuse(false);
+        assert!(ctx_gb.fp8_weights() && ctx_gb.fingerprint("d") != ctx_flip.fingerprint("d"));
+        let blk_h16 = build_block_graph(&g_layers, 1, &[]);
+        let mut blk_flip = build_block_graph(&g_layers, 1, &[]);
+        blk_flip.set_noreuse(false);
+        assert!(blk_h16.fp8_weights() && blk_h16.fingerprint("d") != blk_flip.fingerprint("d"));
+        let specs_h16: BTreeMap<String, SynDataType> = blk_h16
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, dt, _, _)| (n, dt))
+            .collect();
+        assert_eq!(specs_h16["mtw_L0_Wq"], SynDataType::Fp8_143);
+        assert_eq!(specs_h16["W_head"], SynDataType::Bf16);
+        assert!(!specs_h16.contains_key("mtw_W_head"));
+
+        let blk_h8 = build_block_graph(&g_both, 1, &[]);
+        let specs_h8: BTreeMap<String, SynDataType> = blk_h8
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, dt, _, _)| (n, dt))
+            .collect();
+        assert_eq!(specs_h8["mtw_W_head"], SynDataType::Fp8_143);
+
+        let mut act = BTreeMap::new();
+        for s in required_mtp_sites(&g_both) {
+            act.insert(
+                s,
+                ActScale {
+                    k: 1,
+                    amax: 1.0,
+                    rms: 0.2,
+                },
+            );
+        }
+        assert!(!required_mtp_sites(&g_layers).contains(&"mt_z".to_string()));
+        assert!(required_mtp_sites(&g_both).contains(&"mt_z".to_string()));
+        check_mtp_act_table(&g_both, &act, std::path::Path::new("/tmp/mtp.txt")).unwrap();
+        act.remove("mt_z");
+        check_mtp_act_table(&g_layers, &act, std::path::Path::new("/tmp/mtp.txt")).unwrap();
+        assert!(check_mtp_act_table(&g_both, &act, std::path::Path::new("/tmp/mtp.txt")).is_err());
     }
 }

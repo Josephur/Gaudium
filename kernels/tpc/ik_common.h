@@ -51,3 +51,9 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 // row `pin` of a block of 128 key rows as the V caches hold it: the softmax kernels' converting store of P pairs key m of the first
 // 64 with key 64 + m, so the value rows are stored in that interleaved order
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
+#ifdef KV8
+#define VPERM8(j) (((j) & ~255) + 4 * ((j) & 63) + (((j) >> 6) & 3))
+#define PACK8_128(v1_, v2_) ({ float256 _f; _f.v1 = (v1_); _f.v2 = (v2_); \
+    _f.v3 = MOVDG_ALL((v1_), 2, 3, 0, 1, (v1_)); _f.v4 = MOVDG_ALL((v2_), 2, 3, 0, 1, (v2_)); \
+    v_convert_f32_to_f8_all_b(_f, SW_RHNE | SW_CLIP_FP); })
+#endif
