@@ -1069,3 +1069,16 @@ law pc_image_different_grid_refused:
 
 def pc_image_different_grid_refused(s, p):
   pc_img_and_false_mid(s, p)
+
+# LAW PC.48: the boundary of t whole tiles is exactly t tiles of rows. Every law above
+# that uses pc_boundary states its bound through pc_boundary itself, so on its own none
+# of them can see a smaller boundary; this law fixes the value against the plain product.
+# promise: pc_boundary(t, 1+tp) equals t times 1+tp for every t and tp
+# catches: pc_boundary returns tiles instead of tiles * tile
+law pc_boundary_exact:
+  for +t: Nat
+  for +tp: Nat
+  {pc_boundary(t, 1n+tp) == Nat.mul(t, 1n+tp) : Nat}
+
+def pc_boundary_exact(t, tp):
+  {==}

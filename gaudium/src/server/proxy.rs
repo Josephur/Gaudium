@@ -12,6 +12,12 @@
 //! redirects, headers, and the size and time caps. This file is the shell around those
 //! decisions: text parsing, name lookup, sockets, TLS and the HTTP exchange with the target.
 //!
+//! A request must also name this server (`verified/server_names.bend`, through
+//! `core::server_names`): its `Host`, and every host a front end names for it, is an address or
+//! one of the server's own names (`localhost`, `--server-name`, the names of the HTTPS
+//! certificate). A page of another site that points its own name at this server's address (DNS
+//! rebinding) sends an origin and a `Host` that agree, but its `Host` is its own name.
+//!
 //! The wire contract with the page (`ui/js/lib/mcp.js`):
 //! - `url` is the absolute `http://` or `https://` URL of the target;
 //! - only request headers named `x-gaudium-proxy-header-<name>` go to the target, as `<name>`;
@@ -21,7 +27,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -33,6 +39,7 @@ use crate::core::proxy::{
     self as rule, AddrClass, AddrVerdict, Gate, ListMatch, Method, ReqHeader, RespHeader, Scheme,
     Site, Start, UrlVerdict,
 };
+use crate::core::server_names::{self as names, NamedHost, OwnNames};
 use crate::tls::{TlsClient, TlsStream};
 
 /// Request headers with this prefix are forwarded to the target without it.
@@ -77,6 +84,8 @@ pub struct ProxyOptions {
     pub idle_timeout_s: u64,
     /// `--mcp-proxy-ca`: certificate authorities trusted for HTTPS targets besides the system's.
     pub ca_file: Option<PathBuf>,
+    /// `--server-name`: names this server is opened by, besides `localhost` and addresses.
+    pub server_names: Vec<String>,
 }
 
 impl Default for ProxyOptions {
@@ -88,6 +97,7 @@ impl Default for ProxyOptions {
             max_response_mb: DEFAULT_MAX_RESPONSE_MB,
             idle_timeout_s: DEFAULT_IDLE_TIMEOUT_S,
             ca_file: None,
+            server_names: Vec::new(),
         }
     }
 }
@@ -644,6 +654,36 @@ fn forwarded_headers(req: &HttpRequest, same_origin: bool) -> Vec<(String, Strin
     out
 }
 
+/// The verdicts of the request a proxied exchange is made for: the route's own request, or the
+/// Messages request whose `mcp_servers` the server reaches for the client. Every exchange,
+/// through the route or of the server's own, is decided by the same verified gate on these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Caller {
+    /// The request carries the server's API key, or the server has none.
+    pub key_ok: bool,
+    /// Every host the request names is an address or one of the server's own names
+    /// (`hn_request_ours`): it was not sent to a name another site points at this server.
+    pub hosts_ours: bool,
+    /// The request names this server and passes the site rule (`hn_site_ok` of `hosts_ours` and
+    /// `px_site_ok`): it was not sent by a page of another site.
+    pub site_ok: bool,
+}
+
+impl Caller {
+    /// The verdicts of `req` for a server whose own names are `own`. `key_ok`: it carries the
+    /// server's API key, or there is none.
+    fn of(req: &HttpRequest, key_ok: bool, own: &OwnNames) -> Caller {
+        let (site, has_origin, origin_is_host) = request_site(req);
+        let (host, forwarded) = request_hosts(req);
+        let hosts_ours = names::request_ours(&host, &forwarded, own);
+        Caller {
+            key_ok,
+            hosts_ours,
+            site_ok: names::site_ok(hosts_ours, rule::site_ok(site, has_origin, origin_is_host)),
+        }
+    }
+}
+
 /// What the request's own headers say about where it comes from.
 fn request_site(req: &HttpRequest) -> (Site, bool, bool) {
     let site = match req.headers.get("sec-fetch-site").map(|s| s.trim()) {
@@ -658,8 +698,8 @@ fn request_site(req: &HttpRequest) -> (Site, bool, bool) {
 }
 
 /// The origin names the host this request was sent to: the request's own `Host`, or the host a
-/// front end says it received the request for (`X-Forwarded-Host`, `Forwarded: host=`). Only the
-/// request is looked at; the server has no name of its own to compare with.
+/// front end says it received the request for (`X-Forwarded-Host`, `Forwarded: host=`). Those
+/// hosts are themselves checked against the server's own names (`request_hosts`).
 fn origin_is_request_host(origin: &str, req: &HttpRequest) -> bool {
     let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
@@ -697,6 +737,84 @@ fn origin_is_request_host(origin: &str, req: &HttpRequest) -> bool {
         }
     }
     named.iter().any(|n| *n == want)
+}
+
+/// One host as a header names it: `name`, `name:port`, an IPv4 address with or without a port,
+/// or a bracketed IPv6 address with or without one. A `Forwarded` value may be quoted. The name's
+/// bytes are kept as sent, without its port and root dot; the verified core compares them.
+fn named_host(raw: &str) -> NamedHost {
+    let v = raw.trim();
+    let v = v
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(v);
+    let port_ok = |p: &str| parse_port(p).is_some();
+    if let Some(rest) = v.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return NamedHost::Bad;
+        };
+        let port_fits = after.is_empty() || after.strip_prefix(':').is_some_and(port_ok);
+        return if inside.parse::<Ipv6Addr>().is_ok() && port_fits {
+            NamedHost::Addr
+        } else {
+            NamedHost::Bad
+        };
+    }
+    let host = match v.rsplit_once(':') {
+        Some((h, p)) if port_ok(p) => h,
+        Some(_) => return NamedHost::Bad,
+        None => v,
+    };
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return NamedHost::Addr;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if host_name_ok(name) {
+        NamedHost::Name(name.as_bytes().to_vec())
+    } else {
+        NamedHost::Bad
+    }
+}
+
+/// The hosts a request names: its `Host` header, and those a front end says it received the
+/// request for (`X-Forwarded-Host`, `Forwarded: host=`). A missing `Host` is unreadable.
+fn request_hosts(req: &HttpRequest) -> (NamedHost, Vec<NamedHost>) {
+    let host = req
+        .headers
+        .get("host")
+        .map_or(NamedHost::Bad, |h| named_host(h));
+    let mut forwarded = Vec::new();
+    if let Some(h) = req.headers.get("x-forwarded-host") {
+        forwarded.extend(h.split(',').map(named_host));
+    }
+    if let Some(f) = req.headers.get("forwarded") {
+        for part in f.split([',', ';']) {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("host") {
+                    forwarded.push(named_host(v));
+                }
+            }
+        }
+    }
+    (host, forwarded)
+}
+
+/// `--server-name` values (comma-separated lists, repeatable): the DNS names, lower case. An
+/// address is accepted and needs no entry (every address passes).
+fn parse_server_names(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for list in raw {
+        let parsed =
+            crate::tls_cert::parse_names(list).map_err(|e| format!("--server-name {e}"))?;
+        for n in parsed {
+            if let crate::tls_cert::CertName::Dns(d) = n {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ================================================================================================
@@ -982,6 +1100,10 @@ pub(super) struct McpProxy {
     /// The TLS client for HTTPS targets, or what is missing on this machine.
     tls: Result<TlsClient, String>,
     resolver: Resolver,
+    /// The server's own names a request's hosts are compared with (`localhost` first), as shown
+    /// and as the verified core compares them.
+    server_names: Vec<String>,
+    own_names: OwnNames,
     proxied: AtomicU64,
     refused: AtomicU64,
     failed: AtomicU64,
@@ -1002,6 +1124,12 @@ impl McpProxy {
     pub fn new(opts: &ProxyOptions, keyed: bool) -> Result<McpProxy, String> {
         let allow = parse_entries("--mcp-proxy-allow", &opts.allow)?;
         let allow_private = parse_entries("--mcp-proxy-allow-private", &opts.allow_private)?;
+        let mut server_names = vec!["localhost".to_string()];
+        for n in parse_server_names(&opts.server_names)? {
+            if !server_names.contains(&n) {
+                server_names.push(n);
+            }
+        }
         if allow_private.iter().any(Entry::is_open) {
             return Err(
                 "--mcp-proxy-allow-private with '*' or a /0 range: name the private targets (hosts, addresses or ranges); every private address at once is not accepted"
@@ -1063,12 +1191,33 @@ impl McpProxy {
             },
             tls,
             resolver: Box::new(system_resolver),
+            own_names: OwnNames::new(&server_names),
+            server_names,
             proxied: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             stalled: AtomicU64::new(0),
             recent: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Adds names the server is also opened by (the DNS names of its HTTPS certificate). A
+    /// wildcard or malformed name is skipped: it is listed with `--server-name` if wanted.
+    pub fn add_server_names(&mut self, extra: &[String]) {
+        for raw in extra {
+            if let Ok(crate::tls_cert::CertName::Dns(d)) = crate::tls_cert::parse_name(raw) {
+                if !self.server_names.contains(&d) {
+                    self.server_names.push(d);
+                }
+            }
+        }
+        self.own_names = OwnNames::new(&self.server_names);
+    }
+
+    /// The verdicts of `req` (`Caller`), its hosts compared with this server's own names.
+    /// `key_ok`: it carries the server's API key, or there is none.
+    pub(super) fn caller(&self, req: &HttpRequest, key_ok: bool) -> Caller {
+        Caller::of(req, key_ok, &self.own_names)
     }
 
     /// The proxy is offered (`/props` reports this).
@@ -1080,7 +1229,7 @@ impl McpProxy {
     pub fn summary(&self, keyed: bool) -> Option<String> {
         self.enabled().then(|| {
             format!(
-                "MCP proxy on: {} target entr{}, {} of them private; https targets: {}{}",
+                "MCP proxy on: {} target entr{}, {} of them private; https targets: {}; requests must name this server by an address or by {} (--server-name adds names){}",
                 self.allow.len() + self.allow_private.len(),
                 if self.allow.len() + self.allow_private.len() == 1 {
                     "y"
@@ -1092,6 +1241,7 @@ impl McpProxy {
                     Ok(_) => "yes".to_string(),
                     Err(e) => format!("no ({e})"),
                 },
+                self.server_names.join(", "),
                 if keyed {
                     ""
                 } else {
@@ -1132,13 +1282,18 @@ impl McpProxy {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"enabled\":{},\"allow\":[{}],\"allow_private\":[{}],\"https_targets\":{},\
+            "{{\"enabled\":{},\"allow\":[{}],\"allow_private\":[{}],\"server_names\":[{}],\"https_targets\":{},\
              \"limits\":{{\"max_request_bytes\":{},\"max_response_bytes\":{},\"connect_timeout_ms\":{},\
              \"idle_timeout_ms\":{},\"total_timeout_ms\":{},\"keepalive_ms\":{},\"max_redirects\":{}}},\
              \"counts\":{{\"proxied\":{},\"refused\":{},\"failed\":{},\"stalled\":{}}},\"recent\":[{}]}}",
             self.enabled(),
             list(&self.allow),
             list(&self.allow_private),
+            self.server_names
+                .iter()
+                .map(|n| jq(n))
+                .collect::<Vec<_>>()
+                .join(","),
             self.tls.is_ok(),
             self.limits.max_request,
             self.limits.max_response,
@@ -1376,8 +1531,7 @@ impl McpProxy {
             "DELETE" => Some(Method::PxDelete),
             _ => None,
         };
-        let (site, has_origin, origin_is_host) = request_site(req);
-        let site_ok = rule::site_ok(site, has_origin, origin_is_host);
+        let caller = self.caller(req, key_ok);
         let url = req.query.get("url").map(String::as_str).unwrap_or("");
         let refuse = |stream: &mut Conn, status: u16, kind: &str, why: String| {
             self.note(
@@ -1393,7 +1547,12 @@ impl McpProxy {
             write_proxy_error(stream, status, kind, &format!("mcp proxy: {why}"));
         };
         let method = match (
-            rule::gate(key_ok, self.enabled(), site_ok, method.is_some()),
+            rule::gate(
+                caller.key_ok,
+                self.enabled(),
+                caller.site_ok,
+                method.is_some(),
+            ),
             method,
         ) {
             (Gate::PxGateRun, Some(m)) => m,
@@ -1414,6 +1573,42 @@ impl McpProxy {
                     "mcp proxy: this server was started without --mcp-proxy",
                 );
                 return;
+            }
+            (Gate::PxGateForeign, _) if !caller.hosts_ours => {
+                let (host, forwarded) = request_hosts(req);
+                let shown = |h: Option<&String>| {
+                    shown_url(h.map_or("none", String::as_str))
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                };
+                let named = if !names::hosts_fit(&host, &forwarded) {
+                    format!(
+                        "the request names more than {} hosts in front-end headers, or more than {} bytes of names",
+                        names::MAX_FORWARDED_HOSTS,
+                        names::MAX_NAME_BYTES
+                    )
+                } else if names::request_ours(&host, &[], &self.own_names) {
+                    format!(
+                        "a front-end header names a host that is not one of this server's names (X-Forwarded-Host: {}, Forwarded: {})",
+                        shown(req.headers.get("x-forwarded-host")),
+                        shown(req.headers.get("forwarded"))
+                    )
+                } else {
+                    format!(
+                        "the request names the host {}, which is not one of this server's names",
+                        shown(req.headers.get("host"))
+                    )
+                };
+                return refuse(
+                    stream,
+                    403,
+                    "permission_error",
+                    format!(
+                        "{named}: it may come from a page of another site that points its own name at this server. Its names are {}, its addresses, and the names given with --server-name",
+                        self.server_names.join(", ")
+                    ),
+                );
             }
             (Gate::PxGateForeign, _) => {
                 let origin = req
@@ -1451,7 +1646,7 @@ impl McpProxy {
             );
         }
         let tls_state = self.tls.as_ref().map(|_| ()).map_err(String::as_str);
-        let mut target = match parse_target(url, tls_state) {
+        let target = match parse_target(url, tls_state) {
             Ok(t) => t,
             Err(why) => return refuse(stream, 400, "invalid_request_error", why),
         };
@@ -1468,13 +1663,51 @@ impl McpProxy {
             );
         }
 
+        let body: Option<&[u8]> = (!req.body.is_empty()).then_some(req.body.as_slice());
+        let headers = |same_origin: bool| forwarded_headers(req, same_origin);
+        let opened = match self.open_exchange(target, method, body, &headers, Instant::now()) {
+            Ok(o) => o,
+            Err(Stopped::Refused(status, why)) => {
+                return refuse(stream, status, "permission_error", why);
+            }
+            Err(Stopped::Unreachable(why)) => {
+                write_proxy_error(
+                    stream,
+                    502,
+                    "upstream_error",
+                    &format!("proxy error: {why}"),
+                );
+                return;
+            }
+        };
+        let Opened {
+            up,
+            buf,
+            head,
+            target,
+            started,
+        } = opened;
+        self.relay(stream, up, buf, &head, &target, started);
+    }
+
+    /// Opens an exchange with a target: every address it resolves to checked, the request sent,
+    /// and redirects followed as far as the rules allow. `headers(same_origin)` gives the
+    /// headers of a hop (once a redirect left the origin first named, `same_origin` is false and
+    /// the headers bound to that origin stay behind). An answer is counted as proxied, a target
+    /// that could not be reached as failed; a refusal is left to the caller to count.
+    fn open_exchange(
+        &self,
+        mut target: Target,
+        mut method: Method,
+        mut body: Option<&[u8]>,
+        headers: &dyn Fn(bool) -> Vec<(String, String)>,
+        started: Instant,
+    ) -> Result<Opened, Stopped> {
+        let tls_state = self.tls.as_ref().map(|_| ()).map_err(String::as_str);
         let named_origin = target.origin();
         let mut same_origin = true;
-        let mut method = method;
-        let mut body: Option<&[u8]> = (!req.body.is_empty()).then_some(req.body.as_slice());
         let mut redirects_left = self.limits.redirects;
         let mut hop = 0u32;
-        let started = Instant::now();
         loop {
             let prefix = if hop == 0 {
                 String::new()
@@ -1484,15 +1717,21 @@ impl McpProxy {
             let step = self.checked_addresses(&target).and_then(|addrs| {
                 let mut up = self.connect(&target, &addrs)?;
                 let mut buf = Vec::new();
-                let headers = forwarded_headers(req, same_origin);
-                let head =
-                    self.exchange(&mut up, &target, method, &headers, body, &mut buf, started)?;
+                let head = self.exchange(
+                    &mut up,
+                    &target,
+                    method,
+                    &headers(same_origin),
+                    body,
+                    &mut buf,
+                    started,
+                )?;
                 Ok((up, buf, head))
             });
             let (up, buf, head) = match step {
                 Ok(x) => x,
                 Err(Failure::Refused(status, why)) => {
-                    return refuse(stream, status, "permission_error", format!("{prefix}{why}"));
+                    return Err(Stopped::Refused(status, format!("{prefix}{why}")));
                 }
                 Err(Failure::Unreachable(why)) => {
                     self.note(
@@ -1505,13 +1744,7 @@ impl McpProxy {
                             jq(&why)
                         ),
                     );
-                    write_proxy_error(
-                        stream,
-                        502,
-                        "upstream_error",
-                        &format!("proxy error: {why}"),
-                    );
-                    return;
+                    return Err(Stopped::Unreachable(why));
                 }
             };
 
@@ -1520,23 +1753,19 @@ impl McpProxy {
             if let (true, Some(location)) = (rule::redirect_follows(kind), location) {
                 drop(up);
                 if !rule::redirect_may(redirects_left) {
-                    return refuse(
-                        stream,
+                    return Err(Stopped::Refused(
                         403,
-                        "permission_error",
                         format!("too many redirects (more than {})", self.limits.redirects),
-                    );
+                    ));
                 }
                 redirects_left = rule::redirect_left(redirects_left);
                 let next = match parse_target(&resolve_location(&target, location), tls_state) {
                     Ok(t) => t,
                     Err(why) => {
-                        return refuse(
-                            stream,
+                        return Err(Stopped::Refused(
                             403,
-                            "permission_error",
                             format!("redirect from {}: {why}", target.shown()),
-                        )
+                        ))
                     }
                 };
                 eprintln!(
@@ -1571,9 +1800,303 @@ impl McpProxy {
                     head.status
                 ),
             );
-            self.relay(stream, up, buf, &head, &target, started);
-            return;
+            return Ok(Opened {
+                up,
+                buf,
+                head,
+                target,
+                started,
+            });
         }
+    }
+
+    /// A request of the server's own (the Messages MCP connector), made for `caller`, the request
+    /// that asked for it. It is made under every rule a page's request through the route is made
+    /// under: the same gate decides it on the caller's key and site verdicts (a page of another
+    /// site cannot reach a target through it either), the proxy must be on, the target URL and
+    /// each address it resolves to must pass the allow-lists, a header goes to the target only
+    /// as the header rules say (one bound to the origin, such as `authorization` or
+    /// `mcp-session-id`, never follows a redirect to another origin), redirects are followed
+    /// alike, and the answer is read within the same size and time caps. The decisions are
+    /// counted and listed with the route's (`GET /gaudium/proxy`).
+    ///
+    /// The body goes to `sink` as it arrives; `sink` answers `false` to stop reading (what it
+    /// needed is complete). The error is the reason: `mcp proxy: ...` for a refusal, `proxy
+    /// error: ...` for a target that could not be reached or did not answer properly.
+    pub fn fetch(
+        &self,
+        caller: Caller,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        sink: &mut dyn FnMut(&Fetched, &[u8]) -> bool,
+    ) -> Result<Fetched, String> {
+        let refuse = |why: String| {
+            self.note(
+                &self.refused,
+                format!("refused {} {} (server): {why}", method_name(method), shown_url(url)),
+                format!(
+                    "\"result\":\"refused\",\"method\":{},\"url\":{},\"by\":\"server\",\"reason\":{}",
+                    jq(method_name(method)),
+                    jq(&shown_url(url)),
+                    jq(&why)
+                ),
+            );
+            Err(format!("mcp proxy: {why}"))
+        };
+        // the method is one the proxy forwards: `Method` holds no other
+        match rule::gate(caller.key_ok, self.enabled(), caller.site_ok, true) {
+            Gate::PxGateRun => {}
+            Gate::PxGateNoKey => {
+                return refuse("the request that asked for it carries no valid API key".into());
+            }
+            Gate::PxGateDisabled => {
+                return refuse("this server was started without --mcp-proxy".into());
+            }
+            Gate::PxGateForeign if !caller.hosts_ours => {
+                return refuse(format!(
+                    "the request that asked for it names a host that is not one of this server's \
+                     names: it may come from a page of another site that points its own name at \
+                     this server. Its names are {}, its addresses, and the names given with \
+                     --server-name",
+                    self.server_names.join(", ")
+                ));
+            }
+            Gate::PxGateForeign => {
+                return refuse(
+                    "the request that asked for it comes from a page of another site, not from \
+                     this server's own page"
+                        .into(),
+                );
+            }
+            Gate::PxGateMethod => return refuse("the method is not forwarded".into()),
+        }
+        let tls_state = self.tls.as_ref().map(|_| ()).map_err(String::as_str);
+        let target = match parse_target(url, tls_state) {
+            Ok(t) => t,
+            Err(why) => return refuse(why),
+        };
+        let len = body.map_or(0, <[u8]>::len) as u64;
+        if !rule::body_fits(len, self.limits.max_request) {
+            return refuse(format!(
+                "the request body of {len} bytes exceeds the limit of {} bytes",
+                self.limits.max_request
+            ));
+        }
+        let hop_headers = |same_origin: bool| {
+            let mut out: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .filter(|(k, v)| {
+                    rule::req_header_goes(
+                        header_name_ok(k) && header_value_ok(v),
+                        req_header_kind(k),
+                        same_origin,
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let Opened {
+            up,
+            buf,
+            head,
+            target,
+            started,
+        } = match self.open_exchange(target, method, body, &hop_headers, Instant::now()) {
+            Ok(o) => o,
+            Err(Stopped::Refused(_, why)) => return refuse(why),
+            Err(Stopped::Unreachable(why)) => return Err(format!("proxy error: {why}")),
+        };
+        let fetched = Fetched {
+            status: head.status,
+            headers: head
+                .headers
+                .iter()
+                .map(|(lower, _, v)| (lower.clone(), v.clone()))
+                .collect(),
+        };
+        self.read_body(up, buf, &head, started, &fetched, sink)
+            .map_err(|why| {
+                eprintln!("[mcp-proxy] {} (server): answer cut: {why}", target.shown());
+                format!("proxy error: {}: {why}", target.authority())
+            })?;
+        Ok(fetched)
+    }
+
+    /// Reads an answer's body for the server itself (see [`McpProxy::fetch`]), within the
+    /// response cap and the idle and total limits.
+    fn read_body(
+        &self,
+        mut up: Upstream,
+        mut buf: Vec<u8>,
+        head: &Head,
+        started: Instant,
+        fetched: &Fetched,
+        sink: &mut dyn FnMut(&Fetched, &[u8]) -> bool,
+    ) -> Result<(), String> {
+        let chunked = head
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let mut framing = if matches!(head.status, 100..=199 | 204 | 304) {
+            Framing::Empty
+        } else if chunked {
+            Framing::Chunked(ChunkState::Size)
+        } else {
+            match head.get("content-length").map(|v| v.parse::<u64>()) {
+                Some(Ok(n)) => Framing::Length(n),
+                Some(Err(_)) => return Err("the target sent an invalid Content-Length".into()),
+                None => Framing::ToClose,
+            }
+        };
+        let too_large = || {
+            format!(
+                "the response exceeds the limit of {} bytes (--mcp-proxy-max-mb)",
+                self.limits.max_response
+            )
+        };
+        if let Framing::Length(n) = framing {
+            if rule::resp_cut(0, n, self.limits.max_response) {
+                return Err(too_large());
+            }
+        }
+        let mut sent: u64 = 0;
+        let mut last_from_target = Instant::now();
+        loop {
+            match body_step(&mut framing, &mut buf) {
+                Step::End => return Ok(()),
+                Step::Bad(why) => return Err(why.to_string()),
+                Step::Data(n) => {
+                    let take = rule::resp_take(sent, n as u64, self.limits.max_response) as usize;
+                    let go_on = take == 0 || sink(fetched, &buf[..take]);
+                    if rule::resp_cut(sent, n as u64, self.limits.max_response) {
+                        return Err(too_large());
+                    }
+                    if !go_on {
+                        return Ok(());
+                    }
+                    sent += take as u64;
+                    buf.drain(..n);
+                    last_from_target = Instant::now();
+                }
+                Step::More => {
+                    let idle = ms_since(last_from_target);
+                    let total = ms_since(started);
+                    if rule::expired(idle, self.limits.idle_ms) {
+                        return Err(format!("the target was silent for {} s", idle / 1000));
+                    }
+                    if rule::expired(total, self.limits.total_ms) {
+                        return Err(format!("the exchange lasted {} s", total / 1000));
+                    }
+                    up.set_read_timeout(rule::read_wait(
+                        rule::time_left(idle, self.limits.idle_ms),
+                        rule::time_left(total, self.limits.total_ms),
+                        self.limits.idle_ms,
+                    ));
+                    let mut chunk = [0u8; 16 * 1024];
+                    match up.read(&mut chunk) {
+                        Ok(0) if framing == Framing::ToClose => return Ok(()),
+                        Ok(0) => {
+                            return Err(
+                                "the target closed the connection in the middle of its answer"
+                                    .into(),
+                            )
+                        }
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            last_from_target = Instant::now();
+                        }
+                        Err(e) if timed_out(&e) || e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(format!("reading from the target failed: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetches a document a request names by URL (a Messages `document` block with a `url`
+    /// source) for `caller`, the request that names it. It is a request of the server's own
+    /// ([`McpProxy::fetch`]): the same gate decides it on the caller's key and site verdicts (a
+    /// page of another site, or a request that names a host that is not one of this server's
+    /// names, gets nothing fetched), the proxy must be on, the target and every address it
+    /// resolves to must be allowed, redirects go through the same checks, and the decision is
+    /// counted and listed with the proxy's others. The request sends no header of the caller's,
+    /// and the body is capped at `max_bytes` (and at `--mcp-proxy-max-mb`). Returns the body and
+    /// its content type.
+    pub fn fetch_document(
+        &self,
+        caller: Caller,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        let headers = [
+            (
+                "accept".to_string(),
+                "application/pdf, text/plain;q=0.9, text/*;q=0.8".to_string(),
+            ),
+            (
+                "user-agent".to_string(),
+                "gaudium-document-fetch".to_string(),
+            ),
+        ];
+        let cap = max_bytes.min(self.limits.max_response);
+        let too_large = || {
+            format!("the document is larger than the limit of {cap} bytes (--pdf-max-mb, --mcp-proxy-max-mb)")
+        };
+        let encoded = |f: &Fetched| {
+            f.header("content-encoding")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"))
+        };
+        let mut body: Vec<u8> = Vec::new();
+        let mut over = false;
+        let fetched = self.fetch(caller, Method::PxGet, url, &headers, None, &mut |f, data| {
+            // an answer that is not the document is not read further
+            if !(200..300).contains(&f.status) || encoded(f) {
+                return false;
+            }
+            let declared = f
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if rule::resp_cut(0, declared, cap)
+                || rule::resp_cut(body.len() as u64, data.len() as u64, cap)
+            {
+                over = true;
+                return false;
+            }
+            body.extend_from_slice(data);
+            true
+        });
+        let fetched = fetched.map_err(|e| {
+            let why = e
+                .strip_prefix("mcp proxy: ")
+                .map(|w| format!("the document url was refused: {w}; send the document as base64"));
+            why.unwrap_or_else(|| {
+                format!(
+                    "the document url could not be fetched: {}",
+                    e.strip_prefix("proxy error: ").unwrap_or(&e)
+                )
+            })
+        })?;
+        if !(200..300).contains(&fetched.status) {
+            return Err(format!(
+                "fetching the document url {} answered HTTP {}",
+                shown_url(url),
+                fetched.status
+            ));
+        }
+        if encoded(&fetched) {
+            return Err(format!(
+                "the document url {} answered with an encoded body",
+                shown_url(url)
+            ));
+        }
+        if over {
+            return Err(too_large());
+        }
+        Ok((body, fetched.header("content-type").map(str::to_string)))
     }
 
     /// Passes a target's answer to the page as it arrives.
@@ -1820,6 +2343,42 @@ impl McpProxy {
             ),
         );
     }
+}
+
+/// The answer to a request of the server's own ([`McpProxy::fetch`]): its status and headers
+/// (names in lower case).
+#[derive(Debug, Clone)]
+pub(super) struct Fetched {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Fetched {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|h| h.0 == name)
+            .map(|h| h.1.as_str())
+    }
+}
+
+/// An exchange with a target that has its answer's head.
+struct Opened {
+    up: Upstream,
+    /// What was read past the head.
+    buf: Vec<u8>,
+    head: Head,
+    /// The target that answered (after any redirects).
+    target: Target,
+    started: Instant,
+}
+
+/// Why an exchange got no answer.
+enum Stopped {
+    /// The rules refused it (status, reason).
+    Refused(u16, String),
+    /// The target could not be reached or did not answer properly.
+    Unreachable(String),
 }
 
 /// How a write to the page ended without completing.

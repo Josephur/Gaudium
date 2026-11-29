@@ -160,3 +160,96 @@ def g_nat_eq_of_is_eq(+a: Nat, +b: Nat, +h: {Nat.is_eq(a, b) == True{} : Bool}) 
     case 1n+ap 1n+bp:
       %g_nat_eq_of_is_eq(ap, bp, h) : {1n+ap == 1n+_ : Nat}
       {==}
+
+# `a + e < a` never holds.
+def g_nat_lt_add_r_false(+a: Nat, e: Nat) -> {Nat.is_lt(Nat.add(a, e), a) == False{} : Bool}:
+  match a:
+    case 0n:
+      match e:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+ap:
+      g_nat_lt_add_r_false(ap, e)
+
+# `n < n + 1 + d` always holds.
+def g_nat_lt_add_succ(+n: Nat, d: Nat) -> {Nat.is_lt(n, Nat.add(n, 1n+d)) == True{} : Bool}:
+  match n:
+    case 0n: {==}
+    case 1n+np:
+      g_nat_lt_add_succ(np, d)
+
+# `n < n` never holds.
+def g_nat_lt_irrefl(+n: Nat) -> {Nat.is_lt(n, n) == False{} : Bool}:
+  match n:
+    case 0n: {==}
+    case 1n+np:
+      g_nat_lt_irrefl(np)
+
+# `min(b, k) <= min(b, k + j)`: the smaller of b and k grows with k.
+def g_nat_min_le_mono_r(+b: Nat, +k: Nat, j: Nat) -> {Nat.is_le(Nat.min(b, k), Nat.min(b, Nat.add(k, j))) == True{} : Bool}:
+  match b k:
+    case 0n _:
+      L.nat_le_zero(0n)
+    case 1n+bp 0n:
+      L.nat_le_zero(Nat.min(1n+bp, j))
+    case 1n+bp 1n+kp:
+      g_nat_min_le_mono_r(bp, kp, j)
+
+# `off <= size` and `len <= size - off` keep `off + len` within `size` (a span check).
+def g_span_fit(+o: Nat, +l: Nat, +s: Nat, b1: Bool, e1: {Nat.is_le(o, s) == b1 : Bool}, b2: Bool, e2: {Nat.is_le(l, Nat.sub(s, o)) == b2 : Bool}) -> {Bool.and(Bool.and(b1, b2), Nat.is_lt(s, Nat.add(o, l))) == False{} : Bool}:
+  match b1:
+    case False{}:
+      {==}
+    case True{}:
+      match b2:
+        case False{}:
+          {==}
+        case True{}:
+          L.nat_le_lt_false(s, Nat.add(o, l), L.nat_le_subst_r(Nat.add(o, l), Nat.add(o, Nat.sub(s, o)), s, Equal.trans(Nat, Nat.add(o, Nat.sub(s, o)), Nat.add(Nat.sub(s, o), o), s, L.nat_add_comm(o, Nat.sub(s, o)), L.nat_sub_add_cancel(s, o, e1)), L.nat_add_le_mono(o, o, l, Nat.sub(s, o), L.nat_le_refl(o), e2)))
+
+# `n <= a / (1 + ep)` keeps `n * (1 + ep)` within `a` (a count check against a quotient).
+def g_fit_within(+n: Nat, +ep: Nat, +a: Nat, b: Bool, e: {Nat.is_le(n, Nat.div(a, 1n+ep)) == b : Bool}) -> {Bool.and(b, Nat.is_lt(a, Nat.mul(n, 1n+ep))) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_le_lt_false(a, Nat.mul(n, 1n+ep), L.nat_le_trans(Nat.mul(n, 1n+ep), Nat.mul(Nat.div(a, 1n+ep), 1n+ep), a, L.nat_mul_le_mono_r(n, Nat.div(a, 1n+ep), 1n+ep, e), L.nat_le_subst_r(Nat.mul(Nat.div(a, 1n+ep), 1n+ep), Nat.add(Nat.mul(Nat.div(a, 1n+ep), 1n+ep), Nat.mod(a, 1n+ep)), a, L.nat_div_mod_r(a, ep), L.nat_add_le_r(Nat.mul(Nat.div(a, 1n+ep), 1n+ep), Nat.mod(a, 1n+ep)))))
+
+# Two true conditions make a true conjunction.
+def g_bool_and_tt(a: Bool, -b: Bool, ea: {a == True{} : Bool}, eb: {b == True{} : Bool}) -> {Bool.and(a, b) == True{} : Bool}:
+  match a:
+    case True{}:
+      eb
+    case False{}:
+      L.bool_absurd({Bool.and(False{}, b) == True{} : Bool}, ea)
+
+# `k < n` gives `k + 1 <= n`, with the successor written as a constructor.
+def g_nat_lt_succ_le(+k: Nat, +n: Nat, h: {Nat.is_lt(k, n) == True{} : Bool}) -> {Nat.is_le(1n+k, n) == True{} : Bool}:
+  match k n:
+    case 0n 0n:
+      L.bool_absurd({Nat.is_le(1n, 0n) == True{} : Bool}, h)
+    case 0n 1n+np:
+      L.nat_le_zero(np)
+    case 1n+kp 0n:
+      L.bool_absurd({Nat.is_le(1n+1n+kp, 0n) == True{} : Bool}, h)
+    case 1n+kp 1n+np:
+      g_nat_lt_succ_le(kp, np, h)
+
+def g_div_mul_add_ge.dec(+n: Nat, +bp: Nat, +r: Nat, b: Bool, eb: {b == Nat.is_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n) : Bool}) -> {Nat.is_le(n, Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp)) == True{} : Bool}:
+  match b:
+    case False{}:
+      L.nat_not_lt_imp_le(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n, Equal.sym(Bool, False{}, Nat.is_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n), eb))
+    case True{}:
+      +lt = L.nat_split_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), Nat.mod(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n, bp, Equal.sym(Bool, True{}, Nat.is_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n), eb), L.nat_mod_lt(Nat.add(Nat.mul(n, 1n+bp), r), bp))
+      +lt2 = L.nat_lt_subst_l(Nat.add(Nat.mul(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), 1n+bp), Nat.mod(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp)), Nat.add(Nat.mul(n, 1n+bp), r), Nat.mul(n, 1n+bp), L.nat_div_mod_r(Nat.add(Nat.mul(n, 1n+bp), r), bp), lt)
+      Empty.absurd({Nat.is_le(n, Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp)) == True{} : Bool}, L.nat_lt_not_le(Nat.add(Nat.mul(n, 1n+bp), r), Nat.mul(n, 1n+bp), lt2, L.nat_add_le_r(Nat.mul(n, 1n+bp), r)))
+
+# `n * (1 + bp) + r` divided by `1 + bp` is at least `n`: a quotient keeps every whole count.
+def g_div_mul_add_ge(+n: Nat, +bp: Nat, +r: Nat) -> {Nat.is_le(n, Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp)) == True{} : Bool}:
+  g_div_mul_add_ge.dec(n, bp, r, Nat.is_lt(Nat.div(Nat.add(Nat.mul(n, 1n+bp), r), 1n+bp), n), {==})
+
+# A quotient never exceeds its dividend: `Nat.div(a, 1 + bp) <= a`.
+def g_nat_div_le(+a: Nat, +bp: Nat) -> {Nat.is_le(Nat.div(a, 1n+bp), a) == True{} : Bool}:
+  +q = Nat.div(a, 1n+bp)
+  +hq = L.nat_le_subst_r(q, Nat.add(q, Nat.mul(q, bp)), Nat.mul(q, 1n+bp), Equal.sym(Nat, Nat.mul(q, 1n+bp), Nat.add(q, Nat.mul(q, bp)), L.nat_mul_succ_r(q, bp)), L.nat_add_le_r(q, Nat.mul(q, bp)))
+  L.nat_le_trans(q, Nat.mul(q, 1n+bp), a, hq, L.nat_align_down_le(a, bp))

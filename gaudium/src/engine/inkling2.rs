@@ -1006,9 +1006,7 @@ fn append_ik_app(
         );
         mo
     } else {
-        let wide = d
-            .ne
-            .checked_mul(d.ef)
+        let wide = crate::verified::ikh_stack(d.ef, d.ne)
             .ok_or_else(|| format!("dense expert width {} * {} overflows u64", d.ne, d.ef))?;
         let wd2 = gb.add_persistent_tensor(format!("{a}wd2"), f32t, &[d.ne / 2, 2, t]);
         gb.add_node(
@@ -1445,8 +1443,12 @@ fn is_prefill_special(name: &str) -> bool {
         && name.as_bytes()[1].is_ascii_digit())
 }
 
+/// The buffer the plan gives `n` bytes (`verified::ikh_buf_bytes`: at least one 256-byte unit,
+/// rounded up to whole units). `IkPlan::try_build` counts every buffer of its plan through the
+/// same verified function first, so recording that plan cannot overflow; any other size that
+/// overflows here stops the load, as the ledger's own sums do.
 fn align256(n: u64) -> u64 {
-    align_up(n.max(256), 256)
+    crate::verified::ikh_buf_bytes(n).expect("buffer size checked by the Inkling 2 HBM plan")
 }
 
 /// Records every buffer of `m` (each sub-allocated 256-aligned, at least 256 bytes) under `cat`
@@ -1469,26 +1471,29 @@ fn try_load_ledger(
     drafter: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
     ring_copy: bool,
 ) -> Result<HbmLedgerGuard, String> {
+    // the load's total, part by part, refused by the verified core on u64 overflow before any
+    // part is recorded in the (panicking) ledger
+    use crate::verified::ikh_bytes_add;
     let over = || "Inkling 2 load HBM ledger total overflows u64".to_string();
     let base = p.ledger();
-    let mut total = base.total_bytes().checked_add(ws).ok_or_else(over)?;
+    let mut total = ikh_bytes_add(base.total_bytes(), ws).ok_or_else(over)?;
     if let Some(v) = vision {
         let mut vl = HbmLedgerGuard::new();
         v.record_plan(&mut vl);
-        total = total.checked_add(vl.total_bytes()).ok_or_else(over)?;
+        total = ikh_bytes_add(total, vl.total_bytes()).ok_or_else(over)?;
     }
     if let Some((mp, _)) = drafter {
-        total = total.checked_add(mp.total()).ok_or_else(over)?;
+        total = ikh_bytes_add(total, mp.total()).ok_or_else(over)?;
     }
     if ring_copy {
-        total = total.checked_add(p.ring_bytes()).ok_or_else(over)?;
+        total = ikh_bytes_add(total, p.ring_bytes()).ok_or_else(over)?;
         if let Some((mp, g)) = drafter {
             for (_, b) in mp.rings(g) {
-                total = total.checked_add(b).ok_or_else(over)?;
+                total = ikh_bytes_add(total, b).ok_or_else(over)?;
             }
         }
     }
-    total.checked_add(HBM_HEADROOM_BYTES).ok_or_else(over)?;
+    ikh_bytes_add(total, HBM_HEADROOM_BYTES).ok_or_else(over)?;
 
     let mut l = p.ledger();
     l.record(HbmCat::CatOther, ws);
@@ -1506,6 +1511,23 @@ fn try_load_ledger(
         }
     }
     Ok(l)
+}
+
+/// Refuses a teacher-forced reference stream holding an id the model cannot emit (negative, or at
+/// or past `vocab_out`) before anything is generated: each forced id is emitted in place of the
+/// engine's token and fed back to the embedding gather.
+fn check_forced_tokens(force: Option<&[i32]>, vocab_out: u64) -> Result<(), String> {
+    match force
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find(|&(_, &id)| id < 0 || id as u64 >= vocab_out)
+    {
+        Some((pos, &bad)) => Err(format!(
+            "forced token id {bad} at position {pos} is outside the model's output vocabulary (0..{vocab_out})"
+        )),
+        None => Ok(()),
+    }
 }
 
 fn gib(b: u64) -> f64 {
@@ -1547,29 +1569,18 @@ struct IkPlan {
     pf_ids_bytes: u64,
 }
 
-fn checked_tensor_bytes(name: &str, dt: SynDataType, dims: &[u64]) -> Result<u64, String> {
-    let mut elems = 1u64;
-    for &dim in dims {
-        elems = elems.checked_mul(dim).ok_or_else(|| {
-            format!("tensor '{name}' element count overflows u64: {dims:?}")
-        })?;
-    }
-    let bytes = elems.checked_mul(dt.byte_size()).ok_or_else(|| {
-        format!("tensor '{name}' byte size overflows u64: {dims:?}")
-    })?;
-    if bytes > u64::MAX - 255 {
-        return Err(format!(
-            "tensor '{name}' aligned byte size overflows u64: {bytes}"
-        ));
-    }
-    Ok(bytes)
+/// Bytes of a dense tensor of `elem_bytes`-byte elements: its extent one dimension at a time
+/// (`verified::ikh_stack`, `None` on u64 overflow). Its buffer is counted by `IkPlan::try_build`.
+fn checked_tensor_bytes(name: &str, elem_bytes: u64, dims: &[u64]) -> Result<u64, String> {
+    dims.iter()
+        .try_fold(elem_bytes, |acc, &dim| crate::verified::ikh_stack(acc, dim))
+        .ok_or_else(|| format!("tensor '{name}' byte size overflows u64: {dims:?}"))
 }
 
+/// The buffer the plan gives `n` bytes (`verified::ikh_buf_bytes`), refused on u64 overflow.
 fn checked_align256(n: u64) -> Result<u64, String> {
-    if n > u64::MAX - 255 {
-        return Err(format!("buffer size {n} aligned to 256 overflows u64"));
-    }
-    Ok(align256(n))
+    crate::verified::ikh_buf_bytes(n)
+        .ok_or_else(|| format!("buffer size {n} aligned to 256 overflows u64"))
 }
 
 impl IkPlan {
@@ -1589,7 +1600,7 @@ impl IkPlan {
         for t in widths {
             let step = try_build_step_graph(d, max_ctx, max_chunks, t, &[])?;
             for (name, dt, dims, _bytes) in step.persistent_tensor_specs() {
-                let bytes = checked_tensor_bytes(&name, dt, &dims)?;
+                let bytes = checked_tensor_bytes(&name, dt.byte_size(), &dims)?;
                 let (map, size) = if is_weight_name(&name) {
                     let verified_bytes = if d.routed {
                         match split_name(&name) {
@@ -1677,36 +1688,28 @@ impl IkPlan {
                 {
                     continue;
                 }
-                let bytes = checked_tensor_bytes(&name, dt, &dims)?;
+                let bytes = checked_tensor_bytes(&name, dt.byte_size(), &dims)?;
                 let e = p.pf_scratch.entry(name).or_insert(0);
                 *e = (*e).max(bytes);
             }
         }
         let (_, n) = source_buffers_keep(&d.wires[..d.n_apps], d.fin_states(), &d.keep_srcs);
         p.pf_bufs = n;
-        p.pf_x_bytes = d
-            .hid
-            .checked_mul(tile)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or_else(|| "prefill row buffer byte size overflows u64".to_string())?;
-        let pf_x_aligned = checked_align256(p.pf_x_bytes)?;
-        p.pf_ids_bytes = tile
-            .checked_mul(4)
-            .ok_or_else(|| "prefill ids byte size overflows u64".to_string())?;
-        let pf_ids_aligned = checked_align256(p.pf_ids_bytes)?;
+        // a prefill row buffer is BF16 `{hid, tile}`, the prefill ids are i32 `{tile}`
+        p.pf_x_bytes = checked_tensor_bytes("x", 2, &[d.hid, tile])?;
+        p.pf_ids_bytes = checked_tensor_bytes("ids", 4, &[tile])?;
         if crate::verified::ikr_sampler_vocab_ok(d.vocab_out, d.vocab_pad) {
             for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
                 p.step_acts.insert(name.to_string(), bytes);
             }
         }
+        // Every buffer `record` puts in the ledger (and the rings once more, for the copy prefix
+        // reuse keeps), counted as the plan allocates it: the verified core refuses a plan whose
+        // total overflows u64, so recording it later cannot.
+        let over = || "Inkling 2 HBM plan total overflows u64".to_string();
         let mut total = 0u64;
-        let mut add_entry = |b: u64| -> Result<(), String> {
-            let aligned = checked_align256(b)?;
-            total = total
-                .checked_add(aligned)
-                .ok_or_else(|| "Inkling 2 HBM plan total overflows u64".to_string())?;
-            Ok(())
-        };
+        let pf_rows = std::iter::repeat_n(&p.pf_x_bytes, p.pf_bufs + PF_DUMMIES + 1);
+        let cursor = 256u64;
         for &b in p
             .weights
             .values()
@@ -1715,20 +1718,11 @@ impl IkPlan {
             .chain(p.rings.values())
             .chain(p.step_acts.values())
             .chain(p.pf_scratch.values())
+            .chain(pf_rows)
+            .chain([&p.pf_ids_bytes, &cursor])
         {
-            add_entry(b)?;
+            total = crate::verified::ikh_plan_add(total, b).ok_or_else(over)?;
         }
-        let pf_buf_count = u64::try_from(p.pf_bufs + PF_DUMMIES + 1)
-            .map_err(|_| "prefill buffer count overflows u64".to_string())?;
-        let pf_buf_total = pf_buf_count
-            .checked_mul(pf_x_aligned)
-            .ok_or_else(|| "Inkling 2 prefill buffer total overflows u64".to_string())?;
-        total = total
-            .checked_add(pf_buf_total)
-            .and_then(|v| v.checked_add(pf_ids_aligned))
-            .and_then(|v| v.checked_add(256))
-            .ok_or_else(|| "Inkling 2 HBM plan total overflows u64".to_string())?;
-        let _ = total;
         Ok(p)
     }
 
@@ -2442,9 +2436,11 @@ impl Inkling2Engine {
             .alloc_arena(act_bytes, HbmCat::CatScratch, "ik_act_arena")
             .map_err(|e| format!("alloc act arena: {e}"))?;
 
+        // each buffer as the plan counted it (`verified::ikh_buf_bytes`, in the same unit)
+        let unit = crate::verified::ikh_buf_unit();
         let suballoc = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
             let (addr, _off) = arena
-                .suballoc(bytes.max(256), 256)
+                .suballoc(bytes.max(unit), unit)
                 .map_err(|e| format!("arena suballoc: {e}"))?;
             Ok(addr)
         };
@@ -3432,6 +3428,10 @@ impl Inkling2Engine {
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
+        // this engine picks its tokens without the penalties (`sampler_penalty`)
+        if !crate::verified::pen_path_allowed(params.host_picked(), false) {
+            return Err("sampling penalties, logit_bias and structured output are not applied by the Inkling 2 engine yet".into());
+        }
         if let Some(&bad) = prompt_ids
             .iter()
             .find(|&&id| id < 0 || (id as u64) >= self.dims.vocab_in)
@@ -3441,6 +3441,7 @@ impl Inkling2Engine {
                 self.dims.vocab_in
             ));
         }
+        check_forced_tokens(params.force_tokens.as_deref(), self.dims.vocab_out)?;
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
                 .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
@@ -4306,6 +4307,45 @@ mod tests {
         assert_eq!(p.weights.get("L0_W13_s"), Some(&gu_w4.scale_bytes));
         assert_eq!(p.weights.get("L20_W2_c"), Some(&dn_w8.code_bytes));
         assert_eq!(p.weights.get("L20_W2_s"), Some(&dn_w8.scale_bytes));
+    }
+
+    #[test]
+    fn forced_tokens_outside_the_vocabulary_are_refused() {
+        assert!(check_forced_tokens(None, 10).is_ok());
+        assert!(check_forced_tokens(Some(&[]), 10).is_ok());
+        assert!(check_forced_tokens(Some(&[0, 5, 9]), 10).is_ok());
+        let e = check_forced_tokens(Some(&[1, -1, 2]), 10).unwrap_err();
+        assert!(e.contains("-1") && e.contains("position 1"), "{e}");
+        let e = check_forced_tokens(Some(&[1, 2, 10]), 10).unwrap_err();
+        assert!(e.contains("10 at position 2") && e.contains("(0..10)"), "{e}");
+        assert!(check_forced_tokens(Some(&[i32::MAX]), 10).is_err());
+    }
+
+    #[test]
+    fn plan_sizing_goes_through_the_verified_core() {
+        use crate::verified::{ikh_buf_bytes, ikh_buf_unit, ikh_bytes_add, ikh_plan_add, ikh_stack};
+        // today's arena unit and rounding (the laws only bound them)
+        assert_eq!(ikh_buf_unit(), 256);
+        assert_eq!(ikh_buf_bytes(0), Some(256));
+        assert_eq!(ikh_buf_bytes(1), Some(256));
+        assert_eq!(ikh_buf_bytes(256), Some(256));
+        assert_eq!(ikh_buf_bytes(257), Some(512));
+        assert_eq!(ikh_buf_bytes(u64::MAX - 255), Some(u64::MAX - 255));
+        assert_eq!(ikh_buf_bytes(u64::MAX - 254), None);
+        assert_eq!(align256(1000), 1024);
+        assert_eq!(checked_align256(u64::MAX).ok(), None);
+        // dense extents
+        assert_eq!(ikh_stack(2, 3), Some(6));
+        assert_eq!(ikh_stack(1 << 33, 1 << 31), None);
+        assert_eq!(checked_tensor_bytes("t", 2, &[4, 8, 3]), Ok(192));
+        assert_eq!(checked_tensor_bytes("t", 4, &[]), Ok(4));
+        assert!(checked_tensor_bytes("t", 2, &[1 << 32, 1 << 32]).is_err());
+        // running totals
+        assert_eq!(ikh_plan_add(512, 1), Some(768));
+        assert_eq!(ikh_plan_add(u64::MAX - 256, 1), Some(u64::MAX));
+        assert_eq!(ikh_plan_add(u64::MAX - 255, 1), None);
+        assert_eq!(ikh_bytes_add(7, 9), Some(16));
+        assert_eq!(ikh_bytes_add(u64::MAX, 1), None);
     }
 
     #[test]

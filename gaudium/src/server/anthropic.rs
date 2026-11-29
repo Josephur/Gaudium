@@ -10,6 +10,7 @@
 //! Which block is open, when a new one starts and when a stop event is owed follow the verified
 //! block lifecycle (`core::tool_calls::BlockTrack`).
 
+use super::mcp_client::{model_name, ServerSpec, ToolFilter};
 use super::outparse::Delta;
 use super::readout::jq;
 use crate::core::tool_calls::{BlockKind, BlockTrack};
@@ -49,6 +50,9 @@ fn kind(o: &JsonValue) -> &str {
     o.get("type").and_then(JsonValue::as_str).unwrap_or("")
 }
 
+/// The smallest `thinking.budget_tokens` the Messages API accepts.
+const MIN_THINKING_BUDGET: u64 = 1024;
+
 fn present(o: &JsonValue, key: &str) -> Option<JsonValue> {
     o.get(key)
         .filter(|v| !matches!(v, JsonValue::Null))
@@ -79,7 +83,7 @@ fn base64_encode(input: &[u8]) -> String {
     o
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
     let mut acc = 0u32;
     let mut bits = 0u32;
@@ -114,6 +118,14 @@ pub fn signature_reasoning(signature: &str) -> Option<String> {
 /// `call_X` -> `toolu_X`.
 pub fn tool_use_id(call_id: &str) -> String {
     format!("toolu_{}", call_id.strip_prefix("call_").unwrap_or(call_id))
+}
+
+/// `call_X` -> `mcptoolu_X`: the id of a call the server runs itself (an MCP tool).
+pub fn server_tool_use_id(call_id: &str) -> String {
+    format!(
+        "mcptoolu_{}",
+        call_id.strip_prefix("call_").unwrap_or(call_id)
+    )
 }
 
 /// The error type of an HTTP status.
@@ -154,10 +166,18 @@ pub fn usage_json(input_tokens: u64, output_tokens: u64) -> String {
 /// request before it (prefix reuse): those are reported as read from the cache, the rest as
 /// input.
 pub fn usage_json_cached(prompt_tokens: u64, reused: u64, output_tokens: u64) -> String {
-    format!(
-        "{{\"input_tokens\":{},\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":{},\"output_tokens\":{output_tokens}}}",
+    usage_json_parts(
         crate::verified::pc_prefill_rows(prompt_tokens, reused),
         crate::verified::pc_reused_rows(prompt_tokens, reused),
+        output_tokens,
+    )
+}
+
+/// The usage of the given input (prefilled), cache-read (reused) and output token counts (a
+/// reply over several generation rounds reports the sums of its rounds).
+pub fn usage_json_parts(input_tokens: u64, cache_read: u64, output_tokens: u64) -> String {
+    format!(
+        "{{\"input_tokens\":{input_tokens},\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":{cache_read},\"output_tokens\":{output_tokens}}}"
     )
 }
 
@@ -190,7 +210,9 @@ fn system_text(v: &JsonValue, path: &str, ignored: &mut Vec<String>) -> R<String
     }
 }
 
-/// A document block as text (plain-text sources only).
+/// A document block as text. Only `text` and `content` sources are read here: PDF and text
+/// documents (`base64`, `url`, uploaded files) became text sources before, counted with the
+/// request's other documents (`documents.rs`), so nothing is decoded here.
 fn document_text(b: &JsonValue, path: &str) -> R<String> {
     let Some(src) = b.get("source").filter(|x| x.as_object().is_some()) else {
         return bad(format!("{path}.source: Field required"));
@@ -214,25 +236,34 @@ fn document_text(b: &JsonValue, path: &str) -> R<String> {
             _ => return bad(format!("{sp}.content: Field required")),
         },
         "base64" => {
+            // the documents this server reads arrive as text sources; a base64 source left
+            // here is of a type it does not read
             let media = src.get("media_type").and_then(JsonValue::as_str).unwrap_or("");
-            if !media.starts_with("text/") {
-                let what = if media.is_empty() { "this" } else { media };
-                return bad(format!(
-                    "{path}: {what} documents are not supported by this server (binary documents need a renderer); send the text"
-                ));
-            }
-            match base64_decode(text_of(src, "data", &sp)?).and_then(|b| String::from_utf8(b).ok()) {
-                Some(t) => t,
-                None => return bad(format!("{sp}.data: invalid base64 text")),
-            }
-        }
-        k @ ("url" | "file") => {
+            let what = if media.is_empty() { "this" } else { media };
             return bad(format!(
-                "{sp}: document {k} sources are not supported by this server; send the text (source type \"text\")"
+                "{path}: {what} documents are not supported by this server (PDF and plain-text documents are); send the text"
+            ));
+        }
+        "url" => {
+            return bad(format!(
+                "{sp}: document url sources are fetched through the server's outbound proxy, which is off; send the document as base64"
+            ))
+        }
+        "file" => {
+            return bad(format!(
+                "{sp}: document file sources are not supported by this server; send the document as base64 or as text"
             ))
         }
         k => return bad(format!("{sp}.type: unknown document source type '{k}'")),
     };
+    // `context`: what the client says about the document, read before it
+    if let Some(context) = b
+        .get("context")
+        .and_then(JsonValue::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        text = format!("{context}\n\n{text}");
+    }
     if let Some(title) = b
         .get("title")
         .and_then(JsonValue::as_str)
@@ -352,6 +383,65 @@ fn tool_result_content(b: &JsonValue, path: &str, all_tools: &[JsonValue]) -> R<
     Ok(text.into_content())
 }
 
+/// The text a server-side tool's result puts into the prompt: its parts joined by a newline,
+/// after `Error: ` when the tool reported an error. The live loop (`ToolOutput::prompt_text`) and
+/// a history sent back (`mcp_tool_result` blocks) both use it, so the model sees the same result
+/// either way.
+pub(super) fn mcp_result_text<T: AsRef<str>>(is_error: bool, texts: &[T]) -> String {
+    let text = texts.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
+    if is_error {
+        format!("Error: {text}")
+    } else {
+        text
+    }
+}
+
+/// The prompt text of an `mcp_tool_result` block in the history: its text parts as the live loop
+/// put them into the prompt ([`mcp_result_text`]).
+fn mcp_result_content(b: &JsonValue, path: &str) -> R<JsonValue> {
+    let is_error = b.get("is_error").and_then(JsonValue::as_bool) == Some(true);
+    let mut texts: Vec<&str> = Vec::new();
+    match b.get("content") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Str(t)) => texts.push(t),
+        Some(JsonValue::Array(parts)) => {
+            for (i, x) in parts.iter().enumerate() {
+                let p = at(&format!("{path}.content"), i);
+                if x.as_object().is_none() {
+                    return bad(format!("{p}: must be an object"));
+                }
+                match kind(x) {
+                    "text" => texts.push(text_of(x, "text", &p)?),
+                    k => {
+                        return bad(format!(
+                            "{p}.type: '{k}' blocks are not supported in an mcp_tool_result by this server (text only)"
+                        ))
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return bad(format!(
+                "{path}.content: must be a string or an array of text blocks"
+            ))
+        }
+    }
+    Ok(JsonValue::Str(mcp_result_text(is_error, &texts)))
+}
+
+/// The request's history holds a `tool_reference` block (a tool search result) in a tool result.
+pub(super) fn has_tool_reference(body: &JsonValue) -> bool {
+    body.get("messages")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("content").and_then(JsonValue::as_array))
+        .flatten()
+        .filter_map(|b| b.get("content").and_then(JsonValue::as_array))
+        .flatten()
+        .any(|x| kind(x) == "tool_reference")
+}
+
 fn convert_user(
     content: &JsonValue,
     path: &str,
@@ -415,26 +505,73 @@ fn convert_user(
     Ok(())
 }
 
-/// Adds the assistant message; returns its text (for the prefill check).
+/// The `input` of a `tool_use` / `mcp_tool_use` block as a JSON object.
+fn call_input(b: &JsonValue, p: &str) -> R<JsonValue> {
+    let input = match b.get("input") {
+        None | Some(JsonValue::Null) => JsonValue::Object(Vec::new()),
+        Some(JsonValue::Str(t)) => match parse_json(t) {
+            Ok(v) => v,
+            Err(_) => return bad(format!("{p}.input: not valid JSON")),
+        },
+        Some(v) => v.clone(),
+    };
+    if input.as_object().is_none() {
+        return bad(format!("{p}.input: must be an object"));
+    }
+    Ok(input)
+}
+
+/// One assistant message under construction.
+#[derive(Default)]
+struct Turn {
+    text: String,
+    reasoning: String,
+    calls: Vec<JsonValue>,
+}
+
+impl Turn {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.reasoning.is_empty() && self.calls.is_empty()
+    }
+
+    fn push_to(self, msgs: &mut Vec<JsonValue>) {
+        let mut m = vec![
+            ("role", s("assistant")),
+            ("content", JsonValue::Str(self.text)),
+        ];
+        if !self.reasoning.is_empty() {
+            m.push(("reasoning_content", JsonValue::Str(self.reasoning)));
+        }
+        if !self.calls.is_empty() {
+            m.push(("tool_calls", JsonValue::Array(self.calls)));
+        }
+        msgs.push(obj(m));
+    }
+}
+
+/// Adds the assistant message; returns the text of its last part (for the prefill check). An
+/// `mcp_tool_result` block (a call the server ran itself) ends the assistant message it follows:
+/// the result becomes a tool message, and the blocks after it a new assistant message.
 fn convert_assistant(
     content: &JsonValue,
     path: &str,
     msgs: &mut Vec<JsonValue>,
     ignored: &mut Vec<String>,
 ) -> R<String> {
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut calls = Vec::new();
+    let mut turn = Turn::default();
+    // the message ends with a tool result: no assistant part follows it
+    let mut after_result = false;
     match content {
-        JsonValue::Str(t) => text.push_str(t),
+        JsonValue::Str(t) => turn.text.push_str(t),
         JsonValue::Array(blocks) => {
             for (i, b) in blocks.iter().enumerate() {
                 let p = at(&format!("{path}.content"), i);
                 if b.as_object().is_none() {
                     return bad(format!("{p}: must be an object"));
                 }
+                after_result = false;
                 match kind(b) {
-                    "text" => text.push_str(text_of(b, "text", &p)?),
+                    "text" => turn.text.push_str(text_of(b, "text", &p)?),
                     "thinking" => {
                         let mut r = b.get("thinking").and_then(JsonValue::as_str).unwrap_or("").to_string();
                         if r.is_empty() {
@@ -445,30 +582,44 @@ fn convert_assistant(
                                 .unwrap_or_default();
                         }
                         if !r.is_empty() {
-                            if !reasoning.is_empty() {
-                                reasoning.push_str("\n\n");
+                            if !turn.reasoning.is_empty() {
+                                turn.reasoning.push_str("\n\n");
                             }
-                            reasoning.push_str(&r);
+                            turn.reasoning.push_str(&r);
                         }
                     }
                     "redacted_thinking" => ignored.push(format!("{p} redacted_thinking (dropped)")),
                     "tool_use" => {
-                        let input = match b.get("input") {
-                            None | Some(JsonValue::Null) => JsonValue::Object(Vec::new()),
-                            Some(JsonValue::Str(t)) => match parse_json(t) {
-                                Ok(v) => v,
-                                Err(_) => return bad(format!("{p}.input: not valid JSON")),
-                            },
-                            Some(v) => v.clone(),
-                        };
-                        if input.as_object().is_none() {
-                            return bad(format!("{p}.input: must be an object"));
-                        }
-                        calls.push(obj(vec![
+                        let input = call_input(b, &p)?;
+                        turn.calls.push(obj(vec![
                             ("id", s(text_of(b, "id", &p)?)),
                             ("type", s("function")),
                             ("function", obj(vec![("name", s(text_of(b, "name", &p)?)), ("arguments", input)])),
                         ]));
+                    }
+                    // a call the server ran itself, under the name the model saw
+                    "mcp_tool_use" => {
+                        let input = call_input(b, &p)?;
+                        let name = model_name(text_of(b, "server_name", &p)?, text_of(b, "name", &p)?);
+                        turn.calls.push(obj(vec![
+                            ("id", s(text_of(b, "id", &p)?)),
+                            ("type", s("function")),
+                            ("function", obj(vec![("name", s(&name)), ("arguments", input)])),
+                        ]));
+                    }
+                    "mcp_tool_result" => {
+                        let id = text_of(b, "tool_use_id", &p)?.to_string();
+                        // results that follow each other answer one assistant turn: only a turn
+                        // with something in it ends here
+                        if !turn.is_empty() {
+                            std::mem::take(&mut turn).push_to(msgs);
+                        }
+                        msgs.push(obj(vec![
+                            ("role", s("tool")),
+                            ("tool_call_id", s(&id)),
+                            ("content", mcp_result_content(b, &p)?),
+                        ]));
+                        after_result = true;
                     }
                     k => return bad(format!("{p}.type: '{k}' blocks are not supported in assistant messages by this server")),
                 }
@@ -480,18 +631,123 @@ fn convert_assistant(
             ))
         }
     }
-    let mut m = vec![
-        ("role", s("assistant")),
-        ("content", JsonValue::Str(text.clone())),
-    ];
-    if !reasoning.is_empty() {
-        m.push(("reasoning_content", JsonValue::Str(reasoning)));
+    let text = turn.text.clone();
+    if !(after_result && turn.is_empty()) {
+        turn.push_to(msgs);
     }
-    if !calls.is_empty() {
-        m.push(("tool_calls", JsonValue::Array(calls)));
-    }
-    msgs.push(obj(m));
     Ok(text)
+}
+
+/// A request's `mcp_servers` (the MCP connector): the servers and, from the older form, which of
+/// their tools are offered (`tool_configuration`).
+fn mcp_servers(body: &JsonValue) -> R<Vec<ServerSpec>> {
+    let list = match body.get("mcp_servers") {
+        None | Some(JsonValue::Null) => return Ok(Vec::new()),
+        Some(JsonValue::Array(a)) => a,
+        Some(_) => return bad("mcp_servers: must be an array"),
+    };
+    let mut out: Vec<ServerSpec> = Vec::new();
+    for (i, x) in list.iter().enumerate() {
+        let p = at("mcp_servers", i);
+        if x.as_object().is_none() {
+            return bad(format!("{p}: must be an object"));
+        }
+        match x.get("type").and_then(JsonValue::as_str) {
+            Some("url") => {}
+            Some(t) => return bad(format!("{p}.type: '{t}' is not supported (only \"url\" is)")),
+            None => return bad(format!("{p}.type: Field required (\"url\")")),
+        }
+        let url = text_of(x, "url", &p)?.to_string();
+        let name = text_of(x, "name", &p)?.to_string();
+        if name.is_empty() {
+            return bad(format!("{p}.name: must not be empty"));
+        }
+        if out.iter().any(|o| o.name == name) {
+            return bad(format!("{p}.name: '{name}' names another server too (names must be unique)"));
+        }
+        let token = match present(x, "authorization_token") {
+            None => None,
+            Some(JsonValue::Str(t)) => Some(t),
+            Some(_) => return bad(format!("{p}.authorization_token: must be a string")),
+        };
+        let mut filter = ToolFilter::default();
+        if let Some(tc) = present(x, "tool_configuration") {
+            let tp = format!("{p}.tool_configuration");
+            if tc.as_object().is_none() {
+                return bad(format!("{tp}: must be an object"));
+            }
+            if let Some(e) = present(&tc, "enabled") {
+                filter.enabled = e
+                    .as_bool()
+                    .ok_or_else(|| format!("{tp}.enabled: must be a boolean"))?;
+            }
+            if let Some(list) = present(&tc, "allowed_tools") {
+                let Some(names) = list.as_array().filter(|a| a.iter().all(|n| n.as_str().is_some())) else {
+                    return bad(format!("{tp}.allowed_tools: must be an array of tool names"));
+                };
+                // an allow-list offers the tools it names only
+                let on = filter.enabled;
+                filter.enabled = false;
+                filter.configs = names
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(|n| (n.to_string(), Some(on), None))
+                    .collect();
+            }
+        }
+        out.push(ServerSpec {
+            name,
+            url,
+            token,
+            filter,
+        });
+    }
+    Ok(out)
+}
+
+/// One per-tool setting object of an `mcp_toolset` (`enabled`, `defer_loading`).
+fn tool_setting(v: &JsonValue, p: &str) -> R<(Option<bool>, Option<bool>)> {
+    if v.as_object().is_none() {
+        return bad(format!("{p}: must be an object"));
+    }
+    let flag = |k: &str| -> R<Option<bool>> {
+        match present(v, k) {
+            None => Ok(None),
+            Some(JsonValue::Bool(b)) => Ok(Some(b)),
+            Some(_) => bad(format!("{p}.{k}: must be a boolean")),
+        }
+    };
+    Ok((flag("enabled")?, flag("defer_loading")?))
+}
+
+/// An `mcp_toolset` tool: which tools of the server it names are offered, and which are held
+/// back for a tool search. It replaces the server's `tool_configuration`.
+fn apply_toolset(x: &JsonValue, p: &str, servers: &mut [ServerSpec], seen: &mut Vec<String>) -> R<()> {
+    let name = text_of(x, "mcp_server_name", p)?;
+    let Some(server) = servers.iter_mut().find(|s| s.name == name) else {
+        return bad(format!("{p}.mcp_server_name: '{name}' is not in mcp_servers"));
+    };
+    if seen.iter().any(|n| n == name) {
+        return bad(format!("{p}: the server '{name}' has another mcp_toolset too (one per server)"));
+    }
+    seen.push(name.to_string());
+    let mut filter = ToolFilter::default();
+    if let Some(d) = present(x, "default_config") {
+        let (e, l) = tool_setting(&d, &format!("{p}.default_config"))?;
+        filter.enabled = e.unwrap_or(true);
+        filter.defer = l.unwrap_or(false);
+    }
+    if let Some(c) = present(x, "configs") {
+        let Some(entries) = c.as_object() else {
+            return bad(format!("{p}.configs: must be an object of tool names"));
+        };
+        for (tool, v) in entries {
+            let (e, l) = tool_setting(v, &format!("{p}.configs.{tool}"))?;
+            filter.configs.push((tool.clone(), e, l));
+        }
+    }
+    server.filter = filter;
+    Ok(())
 }
 
 /// A Messages request as the chat pipeline takes it.
@@ -503,11 +759,46 @@ pub struct Translated {
     pub show_thinking: bool,
     /// Accepted, not applied.
     pub ignored: Vec<String>,
+    /// The MCP servers whose tools the server runs itself (`mcp_servers`); their tools join the
+    /// chat body once they are listed.
+    pub mcp: Vec<ServerSpec>,
 }
 
 /// Messages request -> chat body. `Err`: what this server cannot serve (unknown block types,
 /// server tools, images, binary documents, ...).
+/// `output_config.format` `{"type": "json_schema", "schema": {...}}` as a chat
+/// `response_format` (the text block's JSON follows the schema).
+fn output_format(fmt: &JsonValue, at: &str) -> R<JsonValue> {
+    if fmt.as_object().is_none() {
+        return bad(format!("{at}: must be an object {{\"type\": \"json_schema\", \"schema\": {{...}}}}"));
+    }
+    if kind(fmt) != "json_schema" {
+        return bad(format!("{at}.type: must be \"json_schema\""));
+    }
+    let Some(schema) = fmt.get("schema").filter(|x| x.as_object().is_some()) else {
+        return bad(format!("{at}.schema: must be a JSON schema object"));
+    };
+    Ok(obj(vec![
+        ("type", s("json_schema")),
+        (
+            "json_schema",
+            obj(vec![
+                ("name", s("output")),
+                ("schema", schema.clone()),
+                ("strict", JsonValue::Bool(true)),
+            ]),
+        ),
+    ]))
+}
+
 pub fn translate(body: &JsonValue) -> R<Translated> {
+    translate_with(body, &[])
+}
+
+/// [`translate`], with `known` tool definitions (chat `tools` form) that `tool_reference` blocks
+/// in the history may name besides the request's own tools: the tools of its MCP servers, once
+/// they are listed.
+pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
     if body.as_object().is_none() {
         return bad("the request body must be a JSON object");
     }
@@ -523,6 +814,8 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
     }
 
     // tools first: tool_reference blocks in the history look their definitions up
+    let mut mcp = mcp_servers(body)?;
+    let mut toolsets: Vec<String> = Vec::new();
     let (mut tools, mut hidden, mut all) = (Vec::new(), Vec::new(), Vec::new());
     match body.get("tools") {
         None | Some(JsonValue::Null) => {}
@@ -536,6 +829,10 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
                     .get("type")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("custom");
+                if ty == "mcp_toolset" {
+                    apply_toolset(x, &p, &mut mcp, &mut toolsets)?;
+                    continue;
+                }
                 if ty != "custom" {
                     let name = x
                         .get("name")
@@ -563,6 +860,12 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
                         }
                     },
                 ));
+                // strict: a call's input follows input_schema (constrained decoding)
+                match x.get("strict") {
+                    None | Some(JsonValue::Null) => {}
+                    Some(JsonValue::Bool(b)) => f.push(("strict", JsonValue::Bool(*b))),
+                    Some(_) => return bad(format!("{p}.strict: must be a boolean")),
+                }
                 let tool = obj(vec![("type", s("function")), ("function", obj(f))]);
                 all.push(tool.clone());
                 if x.get("defer_loading").and_then(JsonValue::as_bool) == Some(true) {
@@ -574,6 +877,7 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
         }
         Some(_) => return bad("tools: must be an array"),
     }
+    all.extend(known.iter().cloned());
 
     // a leading system-role message joins the system prompt; a later one becomes a user turn
     let mut msgs = Vec::new();
@@ -615,7 +919,9 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
         last_role = role_of(m);
         match last_role.as_str() {
             "user" => convert_user(content, &p, &mut msgs, &all)?,
-            "assistant" => last_text = convert_assistant(content, &p, &mut msgs, &mut ignored)?,
+            "assistant" => {
+                last_text = convert_assistant(content, &p, &mut msgs, &mut ignored)?
+            }
             "system" => {
                 let t = system_text(content, &format!("{p}.content"), &mut ignored)?;
                 msgs.push(obj(vec![
@@ -634,10 +940,11 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
     if last_role == "assistant" {
         if !last_text.is_empty() {
             prefill = true;
-        } else if msgs
-            .last()
-            .is_some_and(|m| m.get("tool_calls").is_none() && m.get("reasoning_content").is_none())
-        {
+        } else if msgs.last().is_some_and(|m| {
+            m.get("role").and_then(JsonValue::as_str) == Some("assistant")
+                && m.get("tool_calls").is_none()
+                && m.get("reasoning_content").is_none()
+        }) {
             msgs.pop(); // empty: nothing to continue
         }
     }
@@ -672,7 +979,8 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
             "auto" => chat.push(("tool_choice", s("auto"))),
             "none" => chat.push(("tool_choice", s("none"))),
             ty @ ("any" | "tool") => {
-                if !have_tools {
+                // the MCP servers' tools are listed later: they count for "any"
+                if !have_tools && (ty == "tool" || mcp.is_empty()) {
                     return bad(format!(
                         "tool_choice: type '{ty}' needs a non-empty 'tools' list"
                     ));
@@ -719,11 +1027,32 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
             "disabled" => kwargs.push(("enable_thinking".into(), JsonValue::Bool(false))),
             _ => return bad("thinking.type: must be \"enabled\", \"adaptive\" or \"disabled\""),
         }
-        if let Some(b) = th.get("budget_tokens").filter(|b| b.as_f64().is_some()) {
-            ignored.push(format!(
-                "thinking.budget_tokens={} (not enforced)",
-                b.dump()
-            ));
+        // `enabled` takes a budget of at least 1024 tokens, below `max_tokens`; the reasoning
+        // is closed when it reaches the budget (`run_chat`). `adaptive` has no budget.
+        if let Some(b) = present(&th, "budget_tokens") {
+            if kind(&th) == "enabled" {
+                let Some(n) = b.as_u64().filter(|_| !matches!(b, JsonValue::Float(_))) else {
+                    return bad("thinking.budget_tokens: must be an integer");
+                };
+                if n < MIN_THINKING_BUDGET {
+                    return bad(format!(
+                        "thinking.budget_tokens: must be at least {MIN_THINKING_BUDGET}"
+                    ));
+                }
+                if let Some(mt) = body.get("max_tokens").and_then(JsonValue::as_u64) {
+                    if n >= mt {
+                        return bad(format!(
+                            "thinking.budget_tokens: must be less than max_tokens ({n} >= {mt})"
+                        ));
+                    }
+                }
+                chat.push(("thinking_budget_tokens", JsonValue::Int(n as i64)));
+            } else {
+                ignored.push(format!(
+                    "thinking.budget_tokens (only thinking.type \"enabled\" takes a budget, not \"{}\")",
+                    kind(&th)
+                ));
+            }
         }
         if th.get("display").and_then(JsonValue::as_str) == Some("omitted") {
             show_thinking = false;
@@ -739,9 +1068,13 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
             }
             chat.push(("reasoning_effort", s(e)));
         }
-        if present(oc, "format").is_some() {
-            ignored.push("output_config.format (constrained decoding is not available)".into());
+        if let Some(fmt) = present(oc, "format") {
+            chat.push(("response_format", output_format(&fmt, "output_config.format")?));
         }
+    }
+    // the deprecated name of output_config.format
+    if let Some(fmt) = present(body, "output_format") {
+        chat.push(("response_format", output_format(&fmt, "output_format")?));
     }
     // extension: explicit template arguments win
     if let Some(extra) = body
@@ -793,13 +1126,6 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
         }
         chat.push(("stream", st.clone()));
     }
-    if body
-        .get("mcp_servers")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return bad("mcp_servers: server-side MCP is not supported by this server; run MCP tools in the client");
-    }
     for k in [
         "service_tier",
         "context_management",
@@ -817,6 +1143,8 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
         "min_p",
         "gaudium_method",
         "gaudium_a2ui",
+        // the generated token ids in the reply's details (exactness checks between runs)
+        "gaudium_return_tokens",
         "reasoning_effort",
         "coupled",
         "draft_trunc",
@@ -833,6 +1161,7 @@ pub fn translate(body: &JsonValue) -> R<Translated> {
         chat: obj(chat),
         show_thinking,
         ignored,
+        mcp,
     })
 }
 
@@ -846,6 +1175,15 @@ enum Block {
         id: String,
         name: String,
         input: String,
+        /// The MCP server of a call the server runs itself (`mcp_tool_use`).
+        server: Option<String>,
+    },
+    /// The result of a call the server ran itself (`mcp_tool_result`); `content`: its text
+    /// blocks as JSON.
+    ToolResult {
+        id: String,
+        is_error: bool,
+        content: String,
     },
 }
 
@@ -858,10 +1196,34 @@ impl Block {
                 jq(signature)
             ),
             Block::Text(t) => format!("{{\"type\":\"text\",\"text\":{}}}", jq(t)),
-            Block::Tool { id, name, input } => format!(
+            Block::Tool {
+                id,
+                name,
+                input,
+                server: None,
+            } => format!(
                 "{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{input}}}",
                 jq(id),
                 jq(name)
+            ),
+            Block::Tool {
+                id,
+                name,
+                input,
+                server: Some(server),
+            } => format!(
+                "{{\"type\":\"mcp_tool_use\",\"id\":{},\"name\":{},\"server_name\":{},\"input\":{input}}}",
+                jq(id),
+                jq(name),
+                jq(server)
+            ),
+            Block::ToolResult {
+                id,
+                is_error,
+                content,
+            } => format!(
+                "{{\"type\":\"mcp_tool_result\",\"tool_use_id\":{},\"is_error\":{is_error},\"content\":{content}}}",
+                jq(id)
             ),
         }
     }
@@ -876,6 +1238,8 @@ pub struct Builder {
     track: BlockTrack,
     /// The open thinking or text block's text; the open tool block's input JSON text.
     buf: String,
+    /// The tools the server runs itself: `(name the model sees, server name, tool name)`.
+    server_tools: Vec<(String, String, String)>,
 }
 
 impl Builder {
@@ -885,7 +1249,46 @@ impl Builder {
             blocks: Vec::new(),
             track: BlockTrack::new(),
             buf: String::new(),
+            server_tools: Vec::new(),
         }
+    }
+
+    /// A builder whose calls of these tools (`(name the model sees, server name, tool name)`)
+    /// are `mcp_tool_use` blocks.
+    pub fn with_server_tools(mut self, labels: Vec<(String, String, String)>) -> Self {
+        self.server_tools = labels;
+        self
+    }
+
+    /// The block id of a call (what a later request sends back as its `tool_use_id`).
+    pub fn call_block_id(&self, call_id: &str, name: &str) -> String {
+        if self.server_tools.iter().any(|l| l.0 == name) {
+            server_tool_use_id(call_id)
+        } else {
+            tool_use_id(call_id)
+        }
+    }
+
+    /// Adds the result of a call the server ran (`mcp_tool_result`, after its use block);
+    /// returns its events.
+    pub fn push_result(&mut self, tool_use_id: &str, is_error: bool, texts: &[String]) -> String {
+        let content = JsonValue::Array(
+            texts
+                .iter()
+                .map(|t| obj(vec![("type", s("text")), ("text", s(t))]))
+                .collect(),
+        )
+        .dump();
+        let mut out = self.open(
+            BlockKind::BkTool,
+            Block::ToolResult {
+                id: tool_use_id.to_string(),
+                is_error,
+                content,
+            },
+        );
+        out.push_str(&self.close());
+        out
     }
 
     pub fn message_start(id: &str, model: &str, input_tokens: u64) -> String {
@@ -957,6 +1360,7 @@ impl Builder {
                 ));
             }
             Some(Block::Text(text)) => *text = buf,
+            Some(Block::ToolResult { .. }) => {}
             Some(Block::Tool { input, .. }) => {
                 // the streamed text is the call's arguments: a JSON object, or nothing
                 *input = match parse_json(&buf) {
@@ -1006,14 +1410,14 @@ impl Builder {
         for td in &d.tool_deltas {
             // a header starts the call's own block
             if td.header && self.track.must_open(BlockKind::BkTool) {
-                out.push_str(&self.open(
-                    BlockKind::BkTool,
-                    Block::Tool {
-                        id: tool_use_id(&td.id),
-                        name: td.name.clone(),
-                        input: "{}".into(),
-                    },
-                ));
+                let label = self.server_tools.iter().find(|l| l.0 == td.name);
+                let block = Block::Tool {
+                    id: self.call_block_id(&td.id, &td.name),
+                    name: label.map_or_else(|| td.name.clone(), |l| l.2.clone()),
+                    input: "{}".into(),
+                    server: label.map(|l| l.1.clone()),
+                };
+                out.push_str(&self.open(BlockKind::BkTool, block));
             }
             if self.track.open() != BlockKind::BkTool || td.arguments.is_empty() {
                 continue;
@@ -1092,7 +1496,7 @@ mod tests {
     #[test]
     fn a_messages_request_becomes_a_chat_request() {
         let t = translate_str(
-            r#"{"model":"m","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: abc"},{"type":"text","text":"Be brief."}],
+            r#"{"model":"m","max_tokens":4096,"system":[{"type":"text","text":"x-anthropic-billing-header: abc"},{"type":"text","text":"Be brief."}],
                 "tools":[{"name":"get_weather","description":"Weather.","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}},
                          {"name":"later","defer_loading":true}],
                 "tool_choice":{"type":"tool","name":"get_weather","disable_parallel_tool_use":true},
@@ -1107,7 +1511,7 @@ mod tests {
         )
         .unwrap();
         assert!(!t.show_thinking);
-        assert_eq!(t.ignored.len(), 2, "{:?}", t.ignored);
+        assert_eq!(t.ignored.len(), 1, "{:?}", t.ignored);
         let c = &t.chat;
         let msgs = c.get("messages").and_then(JsonValue::as_array).unwrap();
         let roles: Vec<&str> = msgs
@@ -1163,7 +1567,11 @@ mod tests {
             r#"{"enable_thinking":true}"#
         );
         assert_eq!(c.get("stop").unwrap().dump(), r#"["END"]"#);
-        assert_eq!(c.get("max_tokens").and_then(JsonValue::as_u64), Some(64));
+        assert_eq!(c.get("max_tokens").and_then(JsonValue::as_u64), Some(4096));
+        assert_eq!(
+            c.get("thinking_budget_tokens").and_then(JsonValue::as_u64),
+            Some(2000)
+        );
         assert_eq!(c.get("stream").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(c.get("model").and_then(JsonValue::as_str), Some("m"));
     }
@@ -1231,12 +1639,220 @@ mod tests {
             ),
             (
                 r#"{"mcp_servers":[{"url":"u"}],"messages":[{"role":"user","content":"x"}]}"#,
-                "MCP",
+                "mcp_servers.0.type",
+            ),
+            (
+                r#"{"mcp_servers":[{"type":"url","url":"u","name":"a"},{"type":"url","url":"v","name":"a"}],"messages":[{"role":"user","content":"x"}]}"#,
+                "unique",
+            ),
+            (
+                r#"{"mcp_servers":[{"type":"url","url":"u","name":"a"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"b"}],"messages":[{"role":"user","content":"x"}]}"#,
+                "not in mcp_servers",
+            ),
+            (
+                r#"{"mcp_servers":[{"type":"url","url":"u","name":"a"}],"tools":[{"type":"mcp_toolset","mcp_server_name":"a"},{"type":"mcp_toolset","mcp_server_name":"a"}],"messages":[{"role":"user","content":"x"}]}"#,
+                "one per server",
+            ),
+            (
+                r#"{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1023},"messages":[{"role":"user","content":"x"}]}"#,
+                "at least 1024",
+            ),
+            (
+                r#"{"max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"x"}]}"#,
+                "less than max_tokens",
+            ),
+            (
+                r#"{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1500.5},"messages":[{"role":"user","content":"x"}]}"#,
+                "must be an integer",
             ),
         ] {
             let err = translate_str(body).unwrap_err();
             assert!(err.contains(want), "{body}: {err}");
         }
+    }
+
+    #[test]
+    fn only_enabled_thinking_takes_a_budget() {
+        let t = translate_str(
+            r#"{"model":"m","max_tokens":4096,"thinking":{"type":"adaptive","budget_tokens":2000},
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert!(t.chat.get("thinking_budget_tokens").is_none());
+        assert!(
+            t.ignored.iter().any(|i| i.contains("budget_tokens")),
+            "{:?}",
+            t.ignored
+        );
+        let t = translate_str(
+            r#"{"model":"m","max_tokens":1025,"thinking":{"type":"enabled","budget_tokens":1024},
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            t.chat.get("thinking_budget_tokens").and_then(JsonValue::as_u64),
+            Some(1024)
+        );
+        assert!(t.ignored.is_empty(), "{:?}", t.ignored);
+    }
+
+    #[test]
+    fn mcp_servers_and_their_blocks_in_the_history() {
+        let t = translate_str(
+            r#"{"mcp_servers":[{"type":"url","url":"https://mcp.example.com/mcp","name":"docs","authorization_token":"T",
+                                "tool_configuration":{"allowed_tools":["search"]}},
+                               {"type":"url","url":"https://b.example.com/mcp","name":"b"}],
+                "tools":[{"type":"mcp_toolset","mcp_server_name":"b","default_config":{"defer_loading":true},"configs":{"x":{"enabled":false}}}],
+                "tool_choice":{"type":"any"},
+                "messages":[{"role":"user","content":"Find it"},
+                  {"role":"assistant","content":[{"type":"text","text":"Searching."},
+                     {"type":"mcp_tool_use","id":"mcptoolu_1","name":"search","server_name":"docs","input":{"q":"it"}},
+                     {"type":"mcp_tool_result","tool_use_id":"mcptoolu_1","is_error":false,"content":[{"type":"text","text":"found"}]},
+                     {"type":"text","text":"Here it is."}]},
+                  {"role":"user","content":"Again"},
+                  {"role":"assistant","content":[{"type":"mcp_tool_use","id":"mcptoolu_2","name":"search","server_name":"docs","input":{}},
+                     {"type":"mcp_tool_result","tool_use_id":"mcptoolu_2","is_error":true,"content":"down"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(t.mcp.len(), 2);
+        let docs = &t.mcp[0];
+        assert_eq!((docs.name.as_str(), docs.token.as_deref()), ("docs", Some("T")));
+        assert!(docs.filter.offers("search") && !docs.filter.offers("other"));
+        let b = &t.mcp[1];
+        assert!(b.filter.offers("y") && b.filter.defers("y") && !b.filter.offers("x"));
+        // the toolsets are not client tools; "any" counts the servers' tools
+        assert!(t.chat.get("tools").is_none());
+        assert_eq!(t.chat.get("tool_choice").and_then(JsonValue::as_str), Some("required"));
+        let msgs = t.chat.get("messages").and_then(JsonValue::as_array).unwrap();
+        let roles: Vec<&str> = msgs
+            .iter()
+            .map(|m| m.get("role").and_then(JsonValue::as_str).unwrap())
+            .collect();
+        // a result splits the assistant turn; a turn that ends with a result is generated on
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "assistant", "user", "assistant", "tool"]
+        );
+        assert_eq!(
+            msgs[1].get("tool_calls").unwrap().dump(),
+            r#"[{"id":"mcptoolu_1","type":"function","function":{"name":"mcp__docs__search","arguments":{"q":"it"}}}]"#
+        );
+        assert_eq!(msgs[2].get("content").and_then(JsonValue::as_str), Some("found"));
+        assert_eq!(msgs[3].get("content").and_then(JsonValue::as_str), Some("Here it is."));
+        assert_eq!(msgs[6].get("content").and_then(JsonValue::as_str), Some("Error: down"));
+        assert!(t.chat.get("continue_final_message").is_none());
+        // the token is kept for the server, never in the chat body
+        assert!(!t.chat.dump().contains("\"T\""));
+    }
+
+    #[test]
+    fn mcp_results_replay_as_the_live_loop_put_them() {
+        // two calls, then their two results: one assistant turn, then both tool messages, as the
+        // live loop has them
+        let t = translate_str(
+            r#"{"messages":[{"role":"user","content":"Two"},
+                  {"role":"assistant","content":[
+                     {"type":"mcp_tool_use","id":"mcptoolu_1","name":"a","server_name":"s","input":{}},
+                     {"type":"mcp_tool_use","id":"mcptoolu_2","name":"b","server_name":"s","input":{}},
+                     {"type":"mcp_tool_result","tool_use_id":"mcptoolu_1","content":[{"type":"text","text":"12"},{"type":"text","text":"34"}]},
+                     {"type":"mcp_tool_result","tool_use_id":"mcptoolu_2","is_error":true,"content":[{"type":"text","text":"x"},{"type":"text","text":"y"}]},
+                     {"type":"text","text":"Done."}]}]}"#,
+        )
+        .unwrap();
+        let msgs = t.chat.get("messages").and_then(JsonValue::as_array).unwrap();
+        let roles: Vec<&str> = msgs
+            .iter()
+            .map(|m| m.get("role").and_then(JsonValue::as_str).unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant"]);
+        assert_eq!(msgs[1].get("tool_calls").and_then(JsonValue::as_array).map(<[JsonValue]>::len), Some(2));
+        // the parts are joined as the live loop joins them (`ToolOutput::prompt_text`)
+        let live = crate::server::tool_loop::ToolOutput {
+            is_error: false,
+            texts: vec!["12".into(), "34".into()],
+        };
+        assert_eq!(msgs[2].get("content").and_then(JsonValue::as_str), Some(&*live.prompt_text()));
+        assert_eq!(msgs[2].get("content").and_then(JsonValue::as_str), Some("12\n34"));
+        assert_eq!(msgs[3].get("content").and_then(JsonValue::as_str), Some("Error: x\ny"));
+        assert_eq!(msgs[4].get("content").and_then(JsonValue::as_str), Some("Done."));
+        // only text parts come back in a server-side result
+        let e = translate_str(
+            r#"{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":[
+                {"type":"mcp_tool_use","id":"m","name":"a","server_name":"s","input":{}},
+                {"type":"mcp_tool_result","tool_use_id":"m","content":[{"type":"image","source":{}}]}]}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("mcp_tool_result"), "{e}");
+    }
+
+    #[test]
+    fn tool_references_find_the_known_definitions() {
+        let body = parse_json(
+            r#"{"messages":[{"role":"user","content":"Find a tool"},
+                  {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"search","input":{}}]},
+                  {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"mcp__clock__get_time"}]}]}]}"#,
+        )
+        .unwrap();
+        assert!(has_tool_reference(&body));
+        let tool_text = |t: &Translated| {
+            t.chat.get("messages").and_then(JsonValue::as_array).unwrap()[2]
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(tool_text(&translate(&body).unwrap()), "Tool mcp__clock__get_time is not available.");
+        let def = parse_json(r#"{"type":"function","function":{"name":"mcp__clock__get_time","parameters":{"type":"object"}}}"#).unwrap();
+        let t = translate_with(&body, &[def]).unwrap();
+        let text = tool_text(&t);
+        assert!(text.starts_with("Tool mcp__clock__get_time is now available:"), "{text}");
+        assert!(!has_tool_reference(&parse_json(r#"{"messages":[{"role":"user","content":"x"}]}"#).unwrap()));
+    }
+
+    #[test]
+    fn mcp_blocks_of_the_builder() {
+        let header = ToolDelta {
+            index: 0,
+            header: true,
+            id: "call_A".into(),
+            name: "mcp__docs__search".into(),
+            arguments: "{\"q\":1}".into(),
+        };
+        let mut b = Builder::new(true).with_server_tools(vec![(
+            "mcp__docs__search".into(),
+            "docs".into(),
+            "search".into(),
+        )]);
+        let mut ev = b.feed(&Delta {
+            tool_deltas: vec![header],
+            ..Delta::default()
+        });
+        assert_eq!(b.call_block_id("call_A", "mcp__docs__search"), "mcptoolu_A");
+        assert_eq!(b.call_block_id("call_B", "client_tool"), "toolu_B");
+        ev.push_str(&b.push_result("mcptoolu_A", false, &["hit".to_string()]));
+        ev.push_str(&b.finish("end_turn", "", &usage_json(1, 2), ""));
+        let names: Vec<String> = events(&ev).into_iter().map(|e| e.0).collect();
+        assert_eq!(
+            names,
+            [
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let msg = parse_json(&b.message("m", "m", "end_turn", "", &usage_json(1, 2), "")).unwrap();
+        assert_eq!(
+            msg.get("content").unwrap().dump(),
+            r#"[{"type":"mcp_tool_use","id":"mcptoolu_A","name":"search","server_name":"docs","input":{"q":1}},{"type":"mcp_tool_result","tool_use_id":"mcptoolu_A","is_error":false,"content":[{"type":"text","text":"hit"}]}]"#
+        );
+        assert_eq!(
+            usage_json_parts(3, 4, 5),
+            r#"{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":4,"output_tokens":5}"#
+        );
     }
 
     #[test]

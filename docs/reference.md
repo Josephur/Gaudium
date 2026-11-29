@@ -124,7 +124,9 @@ Serve options:
                         reuse), the decoding lanes stepped together in one launch that
                         reads the weights once. Every stream is token-identical to the
                         same request run alone. Further requests wait in arrival order;
-                        a request with images runs alone. Each lane holds the full
+                        a request with images runs alone; one with sampling penalties,
+                        logit_bias or structured output is refused (they apply one
+                        request at a time, at K = 0). Each lane holds the full
                         context (--max-ctx / --model-ctx): a load that cannot plan N
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
@@ -142,6 +144,18 @@ Serve options:
                         and /slots show the lanes. With --cache-ram every lane saves
                         to and restores from the one host-RAM store (an entry one
                         lane saved is restored into any lane)
+  --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at
+                        most 64); a larger n is refused with a 400. A greedy request
+                        runs once and returns that stream as every choice; sampled
+                        choice i runs with seed + i (mod 2^64) and is token-identical
+                        to the request sent alone with that seed and n = 1. With
+                        --parallel the choices run in lanes beside each other, each
+                        later one copying the prompt's rows up to the last whole
+                        prefill tile from the lane that prefilled it; with one lane
+                        they run one after another, each later one resuming from
+                        the position the lane kept. usage counts the prompt once.
+                        n > 1 with thinking_budget_tokens is refused (400), and the
+                        completion endpoints take n = 1 only
   --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a
                         conversation: after another conversation, another model, or
                         the idle release (--idle-park). What a request could resume
@@ -165,6 +179,22 @@ Serve options:
                         cache. Needs
                         --prefix-cache > 0; about 64 KiB per token and 0.15 GiB per
                         kept position for a 16-attention-layer, 48-DeltaNet-layer model
+  --response-store <N>  Responses POST /v1/responses keeps in host memory for GET
+                        /v1/responses/{id}, its input_items and previous_response_id
+                        (default 1024; 0 = off: a request with
+                        previous_response_id is refused). A request with store: false
+                        is never kept, nor one deleted while it is generated (the
+                        DELETE cancels it). When the store is full the oldest responses
+                        leave first; a response larger than the whole store is not kept.
+                        Response ids carry 128 random bits
+  --response-store-mb <MiB>
+                        Bytes the response store may hold, in MiB (default
+                        256). Each response is held as serialised JSON (its
+                        response object and its conversation's input items) and
+                        counts those bytes, its id three times and 256 bytes of
+                        overhead. The request contexts of the responses being
+                        generated are counted apart and bounded to this size plus the
+                        256 MiB request limit; a request past that bound gets a 503
   --queue-config <file> Card-queue settings, re-read on every turn (or GAUDIUM_QUEUE_CONFIG;
                         default: queue.conf in the parent of GAUDI_LIVE_DIR, the card-lock
                         state dir). Keys: group_max_wait_min (default 45), group_max_skips
@@ -181,7 +211,16 @@ Serve options:
                         drafts with the model's own MTP head (no checkpoint; 4 drafts,
                         3 in the routed mixture-of-experts form; an Inkling 2 model:
                         its block drafter, 1 draft in its routed form, 7 dense, as
-                        --spec mtp finds it)
+                        --spec mtp finds it).
+                        A request with presence / frequency / repetition penalties
+                        or logit_bias decodes at K=0 (its tokens are picked on the
+                        host from the read-back logits, over every generated token,
+                        reasoning included). So does structured output (chat
+                        response_format json_object / json_schema, function tools
+                        with "strict": true, Messages output_config.format and strict
+                        tools, Responses text.format and strict function tools): each
+                        answer token is masked to what the schema admits;
+                        the reasoning stays free
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
@@ -226,6 +265,7 @@ Serve options:
   --kv-scales <id=file> K/V calibration of model <id> (default:
                         <model_dir>-gaudium-pc/kv_scales.txt)
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
+                        Only the Web UI's files, GET /health and OPTIONS go without it
   --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that
                         declares its renderer in the field gaudium_a2ui (true, or an
                         object with supportedCatalogIds) gets the instructions that teach
@@ -270,8 +310,12 @@ Serve options:
                         reaches, and plain-http servers used from an https page). Off
                         by default. It needs the targets it may reach (the two options
                         below); requests need the API key when one is set; a page of
-                        another site cannot drive it. GET /gaudium/proxy shows its
-                        settings and last decisions
+                        another site cannot drive it, and a request must name this
+                        server (see --server-name). GET /gaudium/proxy shows its
+                        settings and last decisions. The Messages API's mcp_servers
+                        (the MCP connector: the server runs those tools itself) go
+                        through it too, under the same site rule, lists and limits;
+                        without --mcp-proxy a request with mcp_servers is refused
   --mcp-proxy-allow <list>  Targets the proxy may reach, comma separated (repeatable):
                         host, host:port, *.domain, an address, an address range
                         (192.0.2.0/24), or * for any target (* needs --api-key). Each
@@ -282,6 +326,14 @@ Serve options:
                         (localhost:8931, 127.0.0.1, 192.168.0.0/16). An entry here
                         also allows the target, so an MCP server on this machine
                         needs this option only
+  --server-name <list>  Names this server is opened by, comma separated (repeatable),
+                        for the MCP proxy: its requests must name the server (Host and
+                        any X-Forwarded-Host or Forwarded host) by an address,
+                        localhost, a name given here, or a DNS name of the HTTPS
+                        certificate; any other name is refused, so a page of another
+                        site cannot point its own name at this server (DNS rebinding).
+                        Give the name the Web UI is opened by, and a front end's
+                        public name
   --mcp-proxy-max-mb <N>  Largest response the proxy passes on, in MiB (default: 64)
   --mcp-proxy-timeout <secs>  Longest silence of a target, or wait on a page that
                         stopped reading, before the proxy gives up (default: 600).
@@ -289,6 +341,38 @@ Serve options:
                         that a front end does not cut it
   --mcp-proxy-ca <file>  PEM certificate authorities the proxy trusts for https targets
                         besides the system's (an MCP server with a private certificate)
+  --pdf-max-mb <N>      Largest PDF read from a request, in MiB (default: 32). PDFs
+                        arrive as Messages document blocks (base64, or a url fetched
+                        through the MCP proxy's rules when --mcp-proxy is on), as
+                        chat file parts (file_data) and as Responses input_file parts
+                        (file_data, or a file_url fetched as a document url is), each
+                        also as an uploaded file (file_id); the model reads their text
+                        layer, page by page. A PDF without one (scanned pages), an
+                        encrypted one, or one over a limit is refused with a 400 that
+                        says why
+  --pdf-max-pages <N>   Most pages read from one PDF (default: 500)
+  --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every
+                        read of a stream counted, filtered or not (default: 256).
+                        Also, each on its own: the most bytes its object parses may
+                        read and their objects take, and the most text it may yield;
+                        the text all the documents of one request keep together is
+                        capped at the same number
+  --pdf-max-forms <N>   Most form XObjects one PDF may draw, all pages together, a
+                        form drawn again counted again (default: 100000)
+  --pdf-max-work <N>    Most steps of work the reader may take over one PDF's
+                        structure, whatever the kind (default: 20000000): each
+                        page-tree node visited, object resolved, stream read, filter
+                        stage, array element, width or CMap entry and content-stream
+                        operator is a step, counted again each time it is reached
+  --pdf-max-heap-mb <N>  Most heap the reader may hold while it reads one PDF, in
+                        MiB, as the allocator counts it on the reading thread
+                        (default: 1024): checked at every charge of the budgets above,
+                        so memory no budget covers is still refused. The documents of
+                        one request hold at most this much together, each read
+                        counted with what the request held before it
+  --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,
+                        chat file parts and Responses input_file parts) one request may
+                        carry (default: 100)
   --verbose             Print server, HBM, and recipe diagnostics
   --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the
                         last 64 chat requests (job, reply id, endpoint, model,
@@ -296,6 +380,21 @@ Serve options:
                         event: phase, timings, token counts; never prompt or reply
                         text). Off by default: the path answers 404. Needs the API key
                         when one is set
+  --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,
+                        delete) with its files kept in <dir>, also across restarts, and
+                        take file_id sources in chat, Messages and Responses (input_file)
+                        requests. A request with an anthropic-version or anthropic-beta
+                        header gets the Messages-API shape, any other the OpenAI shape.
+                        With --api-key a file belongs to the key that uploaded it. Off by
+                        default: the paths answer 404
+  --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals
+                        allowed; default: 16), uploads in progress included. An upload
+                        that does not fit is refused; a start whose files already hold
+                        more is refused (docs/files-api.md)
+  --files-max-mb <N>    With --files-dir: largest single file in MiB (default: 512)
+  --files-max-count <N> With --files-dir: most files the store holds, whatever their
+                        size (default: 10000), uploads in progress included. An upload
+                        past it is refused; a start with more files is refused
 
 Live status environment variables:
   GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).

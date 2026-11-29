@@ -208,6 +208,23 @@ pub struct Qwen3GenParams {
     /// The request may resume its prefill from state the engine holds for a prefix of its prompt
     /// (`false`: a cold prefill from position 0, the reference a resumed one is identical to).
     pub cache_prompt: bool,
+    /// Presence / frequency / repetition penalties and the logit bias (`sampler_penalty`). An
+    /// active set runs the request on the host-picked `K = 0` path (`pen_path_allowed`).
+    pub penalties: crate::sampler_penalty::Penalties,
+    /// The reply's grammar (`response_format`, strict tools: `crate::grammar`). A constrained
+    /// request runs on the host-picked `K = 0` path too (`gram_host_pick`), each position masked
+    /// to the tokens the grammar admits.
+    pub grammar: Option<std::sync::Arc<crate::grammar::constraint::Plan>>,
+    /// Per-token log-probabilities: every emitted token's entry goes to this tap before the
+    /// token goes to `on_token` (`None`: the request does not ask; nothing is read back).
+    pub logprobs: Option<crate::logprobs::LogprobTap>,
+}
+
+impl Qwen3GenParams {
+    /// The request's tokens are picked on the host, where its penalties and its grammar apply.
+    pub fn host_picked(&self) -> bool {
+        crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
+    }
 }
 
 impl Default for Qwen3GenParams {
@@ -230,6 +247,9 @@ impl Default for Qwen3GenParams {
             force_draft_k: None,
             k0_plain: false,
             cache_prompt: true,
+            penalties: crate::sampler_penalty::Penalties::default(),
+            grammar: None,
+            logprobs: None,
         }
     }
 }
@@ -278,6 +298,22 @@ pub struct Qwen3GenReport {
     pub host_tier: Option<host_tier::TierReport>,
 }
 
+/// Method label of a request decoded on the `K = 0` path, e.g. `K=0 FP8 T=0.70` or
+/// `K=0 BF16 greedy penalised`.
+fn k0_method_label(wprec: &str, params: &Qwen3GenParams) -> String {
+    let base = if params.temperature > 0.0 {
+        format!("K=0 {wprec} T={:.2}", params.temperature)
+    } else {
+        format!("K=0 {wprec} greedy")
+    };
+    match (params.penalties.active(), params.grammar.is_some()) {
+        (false, false) => base,
+        (true, false) => format!("{base} penalised"),
+        (false, true) => format!("{base} constrained"),
+        (true, true) => format!("{base} penalised constrained"),
+    }
+}
+
 /// One greedy-vs-reference disagreement observed under teacher forcing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForkRecord {
@@ -316,6 +352,9 @@ pub(super) struct PrefillFirst {
 
 #[path = "qwen3_samp.rs"]
 mod samp_rt;
+// per-token log-probabilities (`Qwen3GenParams::logprobs`)
+#[path = "qwen3_logprobs.rs"]
+mod lp_rt;
 #[path = "spec.rs"]
 pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
@@ -1204,6 +1243,8 @@ pub struct Qwen3Engine {
 
     // Reusable pinned host staging buffers (must drop before `dev`)
     stage_io: PinnedBuf, // small scalar + logits D2H/H2D
+    /// Host ring of the log-probability readout (allocated at load, sized for the widest launch).
+    lp_ring: lp_rt::LpRing,
 
     // HBM address maps (all sub-allocated from sealed arenas owned by `dev`)
     weights_addr: BTreeMap<String, u64>,
@@ -1229,6 +1270,8 @@ pub struct Qwen3Engine {
     step_cursor: u64,
     step_tokens: u64,
     step_logits: u64,
+    /// Bytes of the step recipes' `logits` buffer.
+    step_logits_bytes: u64,
     hbm_bytes: [u64; 5],
     /// Per-request reset bookkeeping (mode, KV high-water mark, last reset time).
     reset: request_reset::ResetState,
@@ -1266,6 +1309,14 @@ pub struct Qwen3Engine {
     /// [lanes] the lanes of an engine loaded with `--parallel N > 1` (owns recipes: must drop
     /// before `dev`); `None`: one request at a time.
     lanes: Option<lanes_rt::LaneRt>,
+    /// Count ledger of the running request's penalties (`sampler_penalty`).
+    pen: crate::sampler_penalty::PenaltyState,
+    /// The running request's grammar state (`crate::grammar`), when it has one.
+    gram: Option<crate::grammar::constraint::Constraint>,
+    /// The row the host pick of the current token sampled from (penalised, and masked to the
+    /// grammar's tokens), kept for the log-probability readout of that token (`pick_penalised`;
+    /// taken by `lp_rt::row_now`).
+    lp_pen_row: Option<Vec<u16>>,
 
     // Device handle (dropped LAST!)
     dev: HpuDevice,
@@ -2653,6 +2704,20 @@ impl Qwen3Engine {
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
+        // the readout ring: every launch of this engine fits a slot (one row without a drafter)
+        let lp_ring = lp_rt::LpRing::alloc(
+            &dev,
+            specdec.as_ref().map_or(0, |sd| sd.verify_rows()),
+            spec.vocab * 2,
+        )?;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] pinned host buffers: io stage {:.2} MiB, logprob ring {:.2} MiB (2 slots of {} rows)",
+                stage_io_bytes as f64 / (1024.0 * 1024.0),
+                lp_ring.bytes() as f64 / (1024.0 * 1024.0),
+                lp_ring.cap_rows()
+            );
+        }
 
         if cfg.verbose {
             let dt = t_up.elapsed().as_secs_f64();
@@ -2725,6 +2790,7 @@ impl Qwen3Engine {
         let step_cursor = *step_act_addr.get("cursor").ok_or("missing step 'cursor'")?;
         let step_tokens = *step_act_addr.get("tokens").ok_or("missing step 'tokens'")?;
         let step_logits = *step_act_addr.get("logits").ok_or("missing step 'logits'")?;
+        let step_logits_bytes = step_act_specs["logits"];
         // [step] enqueue-ahead bindings of the same step recipes (`engine/qwen3_k0pipe.rs`)
         let step_cursor_b = step_act_addr["cursor_b"];
         let mut step_fb_launches = Vec::new();
@@ -2785,6 +2851,7 @@ impl Qwen3Engine {
             wave_recipes,
             moe_rx,
             stage_io,
+            lp_ring,
             weights_addr,
             kv_addr,
             gdn_state,
@@ -2802,6 +2869,7 @@ impl Qwen3Engine {
             step_cursor,
             step_tokens,
             step_logits,
+            step_logits_bytes,
             hbm_bytes,
             reset: request_reset::ResetState::new(reset_mode, cfg.verbose),
             prefix: prefix_cache::PrefixCache::new(
@@ -2833,6 +2901,9 @@ impl Qwen3Engine {
                 .map_or_else(|| "none".to_string(), |(c, _)| c.id()),
             prof: prof.map(prof_rt::ProfRt::new),
             lanes: lane_rt,
+            pen: crate::sampler_penalty::PenaltyState::default(),
+            gram: None,
+            lp_pen_row: None,
             dev,
         };
         eng.warm_prefill_tiles(cfg.prefill_warm_rows, cfg.verbose)?;
@@ -3111,6 +3182,52 @@ impl Qwen3Engine {
         Ok(res.token as i32)
     }
 
+    /// Records the token a host-picked request continues with: in the penalty ledger, and in the
+    /// grammar (which refuses a token it does not admit, a forced one included).
+    fn commit_host_picked(&mut self, params: &Qwen3GenParams, tok: i32) -> Result<(), String> {
+        self.pen.commit(&params.penalties, tok)?;
+        if let Some(g) = self.gram.as_mut() {
+            g.commit(tok)?;
+        }
+        Ok(())
+    }
+
+    /// The token of a penalised request at sequence index `n`: the readout row's logits read
+    /// back, the request's penalties applied with its count ledger, then the sampler's host twin
+    /// (greedy or sampled with the position's noise).
+    fn pick_penalised(
+        &mut self,
+        logits_hbm: u64,
+        params: &Qwen3GenParams,
+        n: u32,
+    ) -> Result<i32, String> {
+        let vocab = self.spec.vocab as usize;
+        let bytes = vocab * 2;
+        self.dev
+            .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
+            .map_err(|e| format!("read logits D2H: {e}"))?;
+        let mut bf16: Vec<u16> = self.stage_io.as_slice()[..bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let dev_sp = samp_rt::dev_params(params, self.spec.vocab);
+        let mask = self.gram.as_mut().map(|g| g.mask()).transpose()?;
+        let tok = crate::sampler_penalty::pick_masked(
+            &params.penalties,
+            &self.pen,
+            &mut bf16,
+            &dev_sp,
+            n,
+            mask.as_deref(),
+        );
+        // the readout reports the distribution the token was drawn from: `pick_masked` leaves
+        // the row penalised and masked (a token the grammar refuses at -inf), as it sampled it
+        self.lp_pen_row = lp_rt::wanted(params).then_some(bf16);
+        tok
+    }
+
     /// The token of a readout row: read from the card (greedy argmax, or the on-card sampler of
     /// a sampled request, which `sample_check` compares with the host twin), or sampled on the
     /// host when the engine has no on-card sampler. `n` = sequence index of the token.
@@ -3121,6 +3238,9 @@ impl Qwen3Engine {
         logits_hbm: u64,
         n: u32,
     ) -> Result<i32, String> {
+        if params.host_picked() {
+            return self.pick_penalised(logits_hbm, params, n);
+        }
         if params.temperature > 0.0 && self.samp.is_none() {
             return self.sample_from_logits(logits_hbm, params, n);
         }
@@ -3167,9 +3287,17 @@ impl Qwen3Engine {
         }
         let is_eos = |tok: i32| eos_ids.contains(&tok);
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let penalised = params.host_picked();
+        self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
+        self.gram = params
+            .grammar
+            .clone()
+            .map(crate::grammar::constraint::Constraint::begin);
 
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
-        let method_label = if let Some(sd) = &self.specdec {
+        let method_label = if penalised {
+            k0_method_label(wprec, params)
+        } else if let Some(sd) = &self.specdec {
             sd.method_label(params.temperature).replace(
                 " BF16 ",
                 if self.spec.fp8_weights {
@@ -3242,7 +3370,10 @@ impl Qwen3Engine {
         prof_rt::begin_request(self);
         let mut gdn_parity: usize = 0;
         // A sampled request runs the sampled recipe families; its parameters go to the card now.
-        let samp_on = params.temperature > 0.0 && self.samp.is_some();
+        // (a penalised request picks its tokens on the host: the on-card sampler applies none)
+        let samp_on = params.temperature > 0.0
+            && self.samp.is_some()
+            && crate::verified::pen_path_allowed(params.host_picked(), false);
         if let Some(s) = self.samp.as_mut() {
             s.reset_checks();
         }
@@ -3269,11 +3400,18 @@ impl Qwen3Engine {
         // that is faster than prefilling them (`engine/host_tier.rs`); the plan then finds them
         // as if they had never left.
         let restored = host_tier::begin_request(self, prompt_ids, reuse_wanted, rows_zeroed)?;
+        // [lanes] then another lane's copy of the prompt's start, when it gives more (its rows
+        // were written after this request's reset: none of them was zeroed)
+        let (restored, plan_zeroed) =
+            match lanes_rt::fork_prompt(self, prompt_ids, reuse_wanted, rows_zeroed)? {
+                Some(shared) => (Some(shared), false),
+                None => (restored, rows_zeroed),
+            };
         self.prefix_plan = self.prefix.plan_from(
             prompt_ids,
             &self.prefix_images,
             reuse_wanted,
-            rows_zeroed,
+            plan_zeroed,
             restored,
         );
         let resume = self.prefix_plan.resume as usize;
@@ -3768,10 +3906,17 @@ impl Qwen3Engine {
         let mut forks: Vec<ForkRecord> = Vec::new();
         let first_tok = self.apply_force(params, 0, first_tok, first_logits_hbm, &mut forks)?;
 
+        let penalised = params.host_picked();
         if budget.remaining() > 0 && !is_cancelled() {
+            // the token generation continues with (a forced one too) passes the emission check
+            if penalised {
+                self.commit_host_picked(params, first_tok)?;
+            }
             budget.record_emitted(1);
             generated.push(first_tok);
             self.live.first_token(Some(ttft_ms), 1);
+            let lp = lp_rt::row_now(self, first_logits_hbm, first_tok, params)?;
+            lp_rt::push(params, lp);
             on_token(first_tok);
             if params.stop_on_eos && is_eos(first_tok) {
                 stopped_by_eos = true;
@@ -3786,6 +3931,13 @@ impl Qwen3Engine {
             .as_ref()
             .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled())
             && !params.non_speculative
+            // the verify picks its tokens on the card, without the penalties
+            && crate::verified::pen_path_allowed(penalised, false)
+            // a path without a readout is never taken by a request that asks for logprobs
+            && crate::verified::lp_path_keeps(
+                lp_rt::wanted(params),
+                self.specdec.as_ref().is_some_and(|sd| sd.has_logprob_readout()),
+            )
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
@@ -3875,6 +4027,8 @@ impl Qwen3Engine {
         let mut piped_ms: Option<f64> = None;
         if !samp_on
             && k0pipe::usable(self, params)
+            // (the token is fed back on the card, without the penalties)
+            && crate::verified::pen_path_allowed(penalised, false)
             && !stopped_by_eos
             && !stopped_by_cancel
             && budget.remaining() > 0
@@ -3949,10 +4103,16 @@ impl Qwen3Engine {
                 &mut forks,
             )?;
 
+            let step_logits = self.step_logits;
+            let lp = lp_rt::row_now(self, step_logits, next_tok, params)?;
             decode_steps += 1;
+            if penalised {
+                self.commit_host_picked(params, next_tok)?;
+            }
             budget.record_emitted(1);
             generated.push(next_tok);
             self.live.step(1, 0, 0);
+            lp_rt::push(params, lp);
             on_token(next_tok);
             cur_tok = next_tok;
 
@@ -3962,6 +4122,20 @@ impl Qwen3Engine {
         }
 
         let decode_ms = piped_ms.unwrap_or_else(|| t_decode.elapsed().as_secs_f64() * 1000.0);
+        if let Some(g) = self.gram.take() {
+            eprintln!(
+                "[grammar] {}: {} masks built in {:.1} ms (at most {} steps each), {} served from the cache ({} KiB held, emptied {} times), {} decode steps in {:.1} ms",
+                g.label(),
+                g.stats.masks_built,
+                g.stats.mask_ms,
+                g.stats.mask_work_max,
+                g.stats.cache_hits,
+                g.cache_bytes() >> 10,
+                g.stats.cache_clears,
+                decode_steps,
+                decode_ms
+            );
+        }
         if piped_ms.is_none() {
             prof_rt::end_request(self, decode_steps as u64)?;
         }
@@ -3989,14 +4163,10 @@ impl Qwen3Engine {
             forks,
             launches: decode_steps as u64,
             tokens_per_launch: if decode_steps > 0 { 1.0 } else { 0.0 },
-            method: {
-                let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" };
-                if params.temperature > 0.0 {
-                    format!("K=0 {wprec} T={:.2}", params.temperature)
-                } else {
-                    format!("K=0 {wprec} greedy")
-                }
-            },
+            method: k0_method_label(
+                if self.spec.fp8_weights { "FP8" } else { "BF16" },
+                params,
+            ),
             accept_per_pos: Vec::new(),
             sample_check_rows: self.samp.as_ref().map_or(0, |s| s.check_rows),
             sample_check_mismatches: self.samp.as_ref().map_or(0, |s| s.check_bad),

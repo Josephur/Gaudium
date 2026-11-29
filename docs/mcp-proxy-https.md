@@ -14,7 +14,8 @@ For these, the Gaudium server offers a proxy: the page sends the request to its 
 HTTPS listener that lets the Web UI be opened over `https://`.
 
 Sources: `gaudium/src/server/proxy.rs`, `gaudium/src/server/conn.rs`, `gaudium/src/tls.rs`;
-the decisions are in `gaudium/verified/mcp_proxy.bend` and `gaudium/verified/tls_listener.bend`.
+the decisions are in `gaudium/verified/mcp_proxy.bend`, `gaudium/verified/server_names.bend` and
+`gaudium/verified/tls_listener.bend`.
 
 ## Turning it on
 
@@ -73,6 +74,85 @@ Streamable HTTP, DELETE ends a session).
   and shown without their query and fragment, which may hold a credential, and without a user
   part (`user:password@`), also when the URL is refused or malformed.
 
+### Documents named by URL
+
+A Messages request may name a document by URL (a `document` block with a `url` source). The
+server fetches it only while the proxy is on, through the same rules as a proxied request: the
+allow-lists, the check of every address the name resolves to, redirects through the same
+checks, and the refusal of a request sent by a page of another site or naming a host that is
+not one of this server's names: the same gate, on the same key and site verdicts of the
+request, decides a document fetch, a page's request and a connector's request. It sends a
+`GET` with no header of the request, reads at most `--pdf-max-mb` (and `--mcp-proxy-max-mb`)
+bytes, and lists the fetch among the proxy's decisions (`"by":"server"` on a refusal). With the proxy off, such a request is answered
+with a 400 that asks for the document as base64.
+
+## The Messages MCP connector (`mcp_servers`)
+
+A `POST /v1/messages` request may name MCP servers (`mcp_servers`) whose tools the server runs
+itself: it lists their tools to the model, runs the calls the model makes, and answers with
+`mcp_tool_use` / `mcp_tool_result` content blocks before it goes on generating. Its requests to
+those servers are made under the proxy's rules, exactly as a page's request through
+`/cors-proxy`: the same allow-lists and address checks, the same redirect and header rules (the
+server's `authorization_token` goes as a bearer header and never follows a redirect to another
+origin), and the same size and time limits. They are counted and listed with the page's
+(`GET /gaudium/proxy`, `"by":"server"` on a refusal). A server started without `--mcp-proxy`
+refuses a request with `mcp_servers`, and a server whose address the lists do not allow refuses
+the request before generation starts. What is decided before any server is reached (the proxy is
+off, too many servers, a page of another site) is the request's HTTP status, streamed or not. A
+streamed reply then begins, with its keep-alive, before the servers' handshakes and tool lists,
+which may take longer than a front end's idle timeout: a failure from there on (a server that
+cannot be reached or is not allowed, a name clash) is an `error` event that ends the stream, and
+a client that goes away meanwhile stops the discovery (no further server or page is asked). A
+reply that is not streamed gets every failure as its status.
+
+The site rule of `/cors-proxy` holds here too: a `POST /v1/messages` or
+`POST /v1/messages/count_tokens` request with `mcp_servers` sent by a page of another site (its
+`Sec-Fetch-Site` is not `same-origin` or `none`, or without one, its `Origin` is not the host the
+request names) is refused with 403 `permission_error` before any MCP server is contacted.
+Otherwise any web page open in a browser that can reach the server could make it call the
+allow-listed servers, private ones included, and read the results. Each request the server makes
+for the connector is decided again by the proxy's gate on the key and site verdicts of the
+request that asked for it. A request without `mcp_servers` is not affected, and clients that are
+not browsers (no `Origin`, no `Sec-Fetch-Site`) are not either.
+
+- Accepted: `mcp_servers` entries `{"type": "url", "url", "name", "authorization_token"}`, with
+  either `tool_configuration` (`enabled`, `allowed_tools`) or an `mcp_toolset` entry in `tools`
+  (`mcp_server_name`, `default_config` and per-tool `configs` with `enabled` and
+  `defer_loading`). Tools reach the model as `mcp__<server>__<tool>`; a client tool of the same
+  name refuses the request. A `tool_reference` in the history (a tool search result) may name a
+  server's tool, deferred ones included: its definition is put in its place once the servers'
+  tools are listed.
+- Transport: Streamable HTTP (`initialize`, `tools/list` with its pages, `tools/call`; answers as
+  JSON or as an event stream; the session id the server assigns). Tool results are passed on as
+  text (an image or audio part becomes a note).
+- The loop: after each generation round the server runs the round's calls of MCP tools and
+  generates again, until the model ends its turn (`end_turn`), calls a client tool (the calls of
+  MCP tools in that round are still run; the reply stops with `tool_use`), or the round limit is
+  reached (`pause_turn`: send the reply back as the assistant turn to go on). A round cut by
+  `max_tokens`, a stop sequence or a cancel runs none of its calls, also when the parser closed
+  the call that was cut (with `disable_parallel_tool_use` too). A call the model left unfinished
+  in a round it ended (an end-of-sequence token inside the call, also inside the one call
+  `disable_parallel_tool_use` allows) is never sent: it gets an error
+  result, and the next round goes on from it. A forced `tool_choice`
+  applies to the first round. `max_tokens` holds for the whole reply: each round gets what the
+  rounds before left of it, and a reply that spends it stops with `max_tokens` (after the calls
+  of that round ran). Once the client's connection is gone, no further call is sent.
+- One id for the whole reply: the id in `message_start` (or of the message) is the one every
+  round goes by. `POST /v1/chat/completions/control` with `{"id": ...}` cancels the reply in any
+  round: the round that runs stops, a call that waits for its server is the last one sent (the
+  calls after it get an error result), and no round follows. A streamed reply gets its keep-alive
+  (`event: ping`, every 10 s without a write) from before its MCP servers are reached to its end,
+  also while the server waits for its MCP calls; pings may come before `message_start`.
+- Limits per request: 8 servers, 10 generation rounds, 64 calls of MCP tools (later calls get an
+  error result), 128 KiB of each result in the prompt (its parts as the prompt joins them, one
+  newline between two; the rest is cut, with a note), 16 pages of
+  a server's tool list. Usage sums every round; `gaudium_tool_loop` gives the rounds and calls.
+- The decisions (admission, where a call goes, whether a round's calls run, whether each call
+  runs and whether another round follows, the output limit over the rounds, and the bounds) are
+  in `gaudium/verified/server_tools.bend`, how a generation ended (a call the parser closed never
+  counts as the call limit) in `gaudium/verified/tool_calls.bend`; the loop is
+  `gaudium/src/server/tool_loop.rs`, the client `gaudium/src/server/mcp_client.rs`.
+
 ## Threat model and guards
 
 A route that fetches a URL named by the request is a forwarder inside the operator's network.
@@ -87,6 +167,7 @@ resolves to a public address when it is checked and to `127.0.0.1` when it is co
 | Targets are named | no list: the server does not start with `--mcp-proxy`. A list that allows any target (`*`, a `/0` range) needs `--api-key` |
 | API key | when the server has one, the route needs it like every API route |
 | Not for other sites' pages | a request another site's page sent is refused (see below) |
+| Names this server | the request's `Host`, and every host a front end names for it, is an address, `localhost`, a `--server-name` or a DNS name of the HTTPS certificate (see below) |
 | URL form | `http` and `https` only; no user name or password in the URL; a valid host and port; no control characters |
 | Addresses checked after lookup | every address of the target is classed: public, loopback, private (RFC 1918, shared address space, unique-local, documentation and benchmarking ranges), link-local (with the metadata endpoints), or never (unspecified, multicast, reserved). Non-public needs `--mcp-proxy-allow-private`; "never" is refused even when listed. An IPv6 address that carries an IPv4 one (IPv4-mapped, the `64:ff9b::/96` translation prefix, 6to4) is classed by that IPv4 address |
 | One refused address refuses the name | a name with a public and a private address is refused as a whole |
@@ -97,14 +178,39 @@ resolves to a public address when it is checked and to `127.0.0.1` when it is co
 | HTTPS targets | verified against the system's trust store (plus `--mcp-proxy-ca <file>`), with the host name checked; without the TLS library they are refused, never fetched in the clear |
 
 **Another site's page.** A page of any site, open in the same browser as the Gaudium Web UI,
-can make the browser send requests to the Gaudium server. The proxy refuses them without
-knowing its own public name: it looks only at the request. A browser states where a request
+can make the browser send requests to the Gaudium server. A browser states where a request
 comes from in `Sec-Fetch-Site` (page script cannot set it): `same-origin` and `none` (typed by
 the person) pass, every other value is refused. Browsers send this header to HTTPS pages'
 servers and to `localhost`. Without it, the request's `Origin`, when there is one, must name the
 host the request was sent to: its own `Host`, or the host a front end names in
 `X-Forwarded-Host` / `Forwarded: host=`. A client that is not a browser sends neither header
-and is not affected.
+and passes this rule.
+
+**A page that points its own name at the server (DNS rebinding).** A page on any domain can
+make its own name resolve to the Gaudium server's address. Its requests then carry an `Origin`
+and a `Host` that agree, and the browser calls them `same-origin`, so the rule above lets them
+pass. Their `Host` still names the page's domain, so every proxy request must also name this
+server: its `Host`, and every host in `X-Forwarded-Host` and `Forwarded: host=`, must be
+
+- an IPv4 address or a bracketed IPv6 address (a browser sends one only to the machine that
+  holds it, so it cannot be rebound);
+- `localhost`;
+- a name given with `--server-name` (comma separated, repeatable);
+- a DNS name of the HTTPS certificate, when the server serves HTTPS (wildcard names are not
+  taken: give each name with `--server-name`).
+
+Names are compared without regard to case, without the port and without a final dot. When a
+chain of front ends adds several `X-Forwarded-Host` or `Forwarded` lines, every line counts, in
+the order received, so an outer front end's host cannot be hidden behind an inner one's. A
+request whose front-end headers name more than 16 hosts, or whose names hold more than 4096
+bytes between them, is refused without being read. Any other
+host gets 403 `permission_error`, and the message names the host and `--server-name`. Opening
+the Web UI by a machine name (`http://gaudium.lan:8080/`) or through a front end that keeps its
+public name therefore needs that name: `--server-name gaudium.lan` or
+`--server-name chat.example.com`. The start-up line lists the names taken, and
+`GET /gaudium/proxy` shows them as `server_names`. This holds for clients that are not
+browsers too. When the server listens beyond loopback without `--api-key`, the start-up output
+warns that the proxy is reachable without authentication.
 
 **Not covered.** An allowed MCP server that is itself hostile (its tools run in the user's
 browser, with the page's permission prompts); whoever holds the API key; and, on a server
@@ -276,10 +382,19 @@ browser does not let an HTTPS page call it directly.
 ### Behind a front end that ends TLS
 
 A reverse proxy, a tunnel or a forwarded router port may end TLS and pass plain HTTP on. Give
-neither TLS option then. Nothing in the server is configured with the public name: the Web UI
-uses relative paths only, without the TLS options the server builds no URL from a name (the
-redirect above is the one that does), no check pins `Host`, and the
-proxy's site rule compares the request with itself (above).
+neither TLS option then. The Web UI uses relative paths only, and without the TLS options the
+server builds no URL from a name (the redirect above is the one that does). The MCP proxy needs
+the public name: give it with `--server-name` (above), and have the front end pass it on, either
+by keeping it in `Host` or by naming it in `X-Forwarded-Host` or `Forwarded: host=`.
+
+**A plain-HTTP front end must pass the public host on, or refuse hosts it does not serve.** A
+front end that rewrites `Host` to an address or to `localhost` (`Host: 127.0.0.1:8080`) and adds
+no forwarded header gives the server only that host, and an address or `localhost` always passes. A page that points
+its own name at the front end's address (DNS rebinding) then reaches the proxy, and the server
+cannot tell: nothing it receives names the page's domain. Keep `Host`, add one of the two
+headers, or make the front end itself answer only for the names it serves (a list of those
+names, with a default that refuses the rest). A front end that serves HTTPS is protected by the
+browser: a rebound name does not match its certificate.
 
 A front end usually cuts a connection that carries nothing for a while (60 to 100 s are common
 limits). The server's own event stream sends a comment line every 10 s; the proxy sends one

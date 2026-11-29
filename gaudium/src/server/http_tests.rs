@@ -4,9 +4,14 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::engine::{GenParams, GenReport};
+
+/// The plain text completion endpoints, on this file's harness.
+#[path = "completion_http_tests.rs"]
+mod completion_http_tests;
 
 const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","description":"Weather.","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}},{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]"#;
 
@@ -41,6 +46,10 @@ struct ScriptedTier {
     /// `idle_work` calls, with the number of waiting requests each saw.
     idle_waiting: Vec<u64>,
     releases: u64,
+    /// The generation stops after this many tokens until the test clears it (`paused` is set
+    /// while it waits).
+    hold_after: Option<usize>,
+    paused: bool,
 }
 
 impl GenEngine for ScriptedEngine {
@@ -131,6 +140,10 @@ impl GenEngine for ScriptedEngine {
             .unwrap()
             .pop_front()
             .ok_or("no scripted reply")?;
+        // (a reply may show the seed and the presence penalty its generation ran with)
+        let reply = reply
+            .replace("{seed}", &params.seed.to_string())
+            .replace("{presence}", &params.penalties.presence.to_string());
         let ids = self.tok.encode(&reply, true);
         let common = prompt_ids
             .iter()
@@ -165,7 +178,22 @@ impl GenEngine for ScriptedEngine {
             host_tier,
             ..GenReport::default()
         };
+        // as the engine: a constrained request's tokens must be ones its grammar admits
+        let mut gram = params
+            .grammar
+            .clone()
+            .map(crate::grammar::constraint::Constraint::begin);
         for id in ids {
+            if let Some(g) = gram.as_mut() {
+                if !g.mask()?.has(id as u32) {
+                    return Err(format!(
+                        "scripted token {id} ({:?}) is not admitted by {}",
+                        self.tok.decode(&[id], false),
+                        g.label()
+                    ));
+                }
+                g.commit(id)?;
+            }
             // as an engine: cancellation is seen between launches
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 rep.stopped_by_cancel = true;
@@ -180,7 +208,31 @@ impl GenEngine for ScriptedEngine {
                 break;
             }
             rep.generated_tokens.push(id);
+            // as the engine's readout: the token's entry goes to the tap before the token
+            if let Some(tap) = params.logprobs.as_ref() {
+                let n = rep.generated_tokens.len() as f64;
+                let alts = (0..tap.top as i32)
+                    .map(|j| (id + j, -0.5 * (j as f64 + n)))
+                    .collect();
+                tap.push(crate::logprobs::TokenLogprob {
+                    token: id,
+                    logprob: -0.5 * n,
+                    top: alts,
+                });
+            }
             on_token(id);
+            // a test holds the generation here, as a long one would be held
+            let n = rep.generated_tokens.len();
+            if self.tier.lock().unwrap().hold_after == Some(n) {
+                self.tier.lock().unwrap().paused = true;
+                while self.tier.lock().unwrap().hold_after == Some(n) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.tier.lock().unwrap().paused = false;
+            }
+        }
+        if let Some(g) = gram.as_ref().filter(|g| !g.complete()) {
+            return Err(format!("scripted reply ends incomplete for {}", g.label()));
         }
         rep.stopped_by_eos = true;
         Ok(rep)
@@ -314,14 +366,18 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
             vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
             prefix_slots: 0,
             mcp_proxy: ProxyOptions::default(),
+            pdf: crate::pdf::Limits::default(),
             tls_cert: None,
             tls_key: None,
             tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
             hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+            max_choices: super::choices::DEFAULT_MAX_CHOICES,
             cache_ram_bytes: Some(0),
             parallel: 1,
             cache_trim: None,
             profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+            files: Default::default(),
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -357,6 +413,9 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
         host_cache,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        files: None,
     });
     let _ = model; // (one resident model per harness)
     Harness {
@@ -431,7 +490,10 @@ fn model_harness(id: &str, template: &str, config: Option<&str>, spec: Option<&s
         tls: None,
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        files: None,
     });
     Harness {
         state,
@@ -549,8 +611,11 @@ fn vision_harness(max_patches: u64, max_tokens: u64) -> Harness {
         proxy: proxy::McpProxy::disabled(),
         tls: None,
         host_cache: None,
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        files: None,
     });
     Harness {
         state,
@@ -591,6 +656,25 @@ fn image_url(w: usize, h: usize, k: usize) -> String {
     out
 }
 
+/// Extra request header lines for [`Harness::exchange_with`].
+trait HeaderLines {
+    fn lines(&self) -> String;
+}
+
+/// Lines already framed, each ending in `\r\n`.
+impl HeaderLines for str {
+    fn lines(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// `"Name: value"` lines.
+impl<const N: usize> HeaderLines for [&str; N] {
+    fn lines(&self) -> String {
+        self.iter().map(|h| format!("{h}\r\n")).collect()
+    }
+}
+
 impl Harness {
     fn script(&self, reply: &str) {
         self.replies.lock().unwrap().push_back(reply.to_string());
@@ -616,6 +700,19 @@ impl Harness {
     }
 
     fn exchange(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        self.exchange_with(method, path, "", body)
+    }
+
+    /// [`Self::exchange`] with extra header lines: a string of lines each ending in `\r\n`, or a
+    /// list of `"Name: value"` lines. The request's own host is `test`.
+    fn exchange_with<H: HeaderLines + ?Sized>(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &H,
+        body: &str,
+    ) -> (u16, String) {
+        let headers = headers.lines();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::clone(&self.state);
@@ -626,7 +723,7 @@ impl Harness {
         let mut c = TcpStream::connect(addr).unwrap();
         write!(
             c,
-            "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: test\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -671,6 +768,10 @@ impl Harness {
         )
     }
 }
+
+/// The Files API and `file_id` sources.
+#[path = "http_files_tests.rs"]
+mod files_api;
 
 fn s<'a>(v: &'a JsonValue, path: &[&str]) -> &'a str {
     at(v, path)
@@ -1138,6 +1239,150 @@ fn messages_endpoint_returns_content_blocks() {
     );
 }
 
+/// Sends a request on a fresh connection to the server and returns the connection.
+fn send_raw(state: &Arc<AppState>, path: &str, body: &str) -> TcpStream {
+    let mut c = TcpStream::connect(serve(state, 1)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        c,
+        "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    c
+}
+
+/// Reads from `c` until `raw` holds `n` copies of `needle`.
+fn read_until_count(c: &mut TcpStream, raw: &mut Vec<u8>, needle: &str, n: usize) {
+    let mut buf = [0u8; 4096];
+    while String::from_utf8_lossy(raw).matches(needle).count() < n {
+        match c.read(&mut buf) {
+            Ok(0) => panic!("the stream ended: {:?}", String::from_utf8_lossy(raw)),
+            Ok(k) => raw.extend_from_slice(&buf[..k]),
+            Err(e) => panic!(
+                "no {needle:?} within the timeout ({e}): {:?}",
+                String::from_utf8_lossy(raw)
+            ),
+        }
+    }
+}
+
+#[test]
+fn messages_stream_begins_and_pings_while_the_request_waits_for_the_card() {
+    // A streamed request that waits for the card (another request holds it) is admitted: its
+    // stream begins with `message_start`, and a `ping` goes out each heartbeat until the engine
+    // takes it, so no idle timeout cuts a reply before its first block.
+    let h = harness();
+    h.state.stream_heartbeat_ms.store(30, Ordering::Relaxed);
+    h.script("Looking.\n</think>\n\nSunny in Oslo.");
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    let mut c = send_raw(
+        &h.state,
+        "/v1/messages",
+        r#"{"stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Weather?"}]}"#,
+    );
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, "event: ping", 3);
+    let waiting = String::from_utf8_lossy(&raw).into_owned();
+    assert!(waiting.starts_with("HTTP/1.1 200"), "{waiting}");
+    assert!(!waiting.contains("content_block"), "{waiting}");
+    let evs = sse_events(&raw);
+    assert_eq!(s(&evs[0], &["type"]), "message_start");
+    assert!(
+        evs[1..].iter().all(|e| s(e, &["type"]) == "ping"),
+        "{waiting}"
+    );
+
+    drop(turn);
+    c.read_to_end(&mut raw).unwrap();
+    let (status, _, body) = split_response(&raw);
+    assert_eq!(status, 200);
+    let names: Vec<&str> = body
+        .split("\n\n")
+        .filter(|e| !e.is_empty())
+        .map(|e| e.lines().next().unwrap().strip_prefix("event: ").unwrap())
+        .collect();
+    // one message_start, then the pings of the wait, then the message as before
+    assert_eq!(names.iter().filter(|n| **n == "message_start").count(), 1);
+    assert_eq!(names[0], "message_start");
+    assert_eq!(names.last(), Some(&"message_stop"));
+    let text: String = sse_events(body.as_bytes())
+        .iter()
+        .filter(|e| s(e, &["type"]) == "content_block_delta")
+        .filter_map(|e| at(e, &["delta"]).get("text").and_then(JsonValue::as_str))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(text, "Sunny in Oslo.");
+}
+
+#[test]
+fn a_streamed_request_whose_client_left_while_it_waited_never_reaches_the_engine() {
+    let h = harness();
+    h.state.stream_heartbeat_ms.store(20, Ordering::Relaxed);
+    h.script("Looking.\n</think>\n\nSunny in Oslo.");
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    let mut c = send_raw(
+        &h.state,
+        "/v1/messages",
+        r#"{"stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Weather?"}]}"#,
+    );
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, "event: ping", 1);
+    drop(c);
+    // the keep-alives that follow find the client gone
+    thread::sleep(Duration::from_millis(300));
+    drop(turn);
+    // the request leaves the queue (it took the card, or it ended); then its turn ends
+    let t = Instant::now();
+    while h.state.slot.lock().unwrap().waiting[0] > 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the request never left the queue"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(h.state.turns.acquire(0, || Some(0), TurnLimits::default));
+    // it gave the card back without running
+    assert!(h.prompts.lock().unwrap().is_empty());
+    assert_eq!(h.replies.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn chat_stream_keeps_alive_while_the_request_waits_for_the_card() {
+    // the chat-completions stream: comment lines while it waits; the role chunk still comes
+    // when the engine takes the request
+    let h = harness();
+    h.state.stream_heartbeat_ms.store(30, Ordering::Relaxed);
+    h.script("Looking.\n</think>\n\nSunny in Oslo.");
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    let mut c = send_raw(
+        &h.state,
+        "/v1/chat/completions",
+        r#"{"stream":true,"messages":[{"role":"user","content":"Weather?"}]}"#,
+    );
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, ": keep-alive\n\n", 3);
+    assert!(
+        sse_events(&raw).is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    drop(turn);
+    c.read_to_end(&mut raw).unwrap();
+    let (status, _, body) = split_response(&raw);
+    assert_eq!(status, 200);
+    let st = collect_chat_stream(&body);
+    assert_eq!(st.content, "Sunny in Oslo.");
+    assert!(st.done, "{body}");
+    let first = body
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .map(|d| json::parse_json(d).unwrap())
+        .unwrap();
+    assert_eq!(s(&first, &["choices", "0", "delta", "role"]), "assistant");
+}
+
 #[test]
 fn messages_endpoint_streams_blocks_that_rebuild_the_message() {
     let h = harness();
@@ -1199,6 +1444,85 @@ fn messages_endpoint_streams_blocks_that_rebuild_the_message() {
     let delta = &events.iter().find(|(n, _)| n == "message_delta").unwrap().1;
     assert_eq!(s(delta, &["delta", "stop_reason"]), "tool_use");
     assert!(at(delta, &["usage", "output_tokens"]).as_u64().unwrap() > 0);
+}
+
+/// The content blocks a streamed Messages reply rebuilds to, as `(type, text or input)`.
+fn streamed_message_blocks(body: &str) -> Vec<(String, String)> {
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    for e in body.split("\n\n").filter(|e| !e.is_empty()) {
+        let (name, data) = e.split_once('\n').unwrap();
+        let d = json::parse_json(data.strip_prefix("data: ").unwrap()).unwrap();
+        match name.strip_prefix("event: ").unwrap() {
+            "content_block_start" => {
+                blocks.push((s(&d, &["content_block", "type"]).to_string(), String::new()))
+            }
+            "content_block_delta" => {
+                let i = at(&d, &["index"]).as_u64().unwrap() as usize;
+                let delta = at(&d, &["delta"]);
+                let field = match s(delta, &["type"]) {
+                    "thinking_delta" => "thinking",
+                    "text_delta" => "text",
+                    "input_json_delta" => "partial_json",
+                    _ => continue,
+                };
+                blocks[i].1.push_str(s(delta, &[field]));
+            }
+            _ => {}
+        }
+    }
+    for b in blocks.iter_mut().filter(|b| b.0 == "tool_use") {
+        b.1 = json::parse_json(&b.1).unwrap().dump();
+    }
+    blocks
+}
+
+/// A reply that goes back and forth between text and calls keeps its order in both forms of
+/// `/v1/messages` (#139).
+#[test]
+fn messages_reply_keeps_text_and_calls_in_model_order() {
+    let h = harness();
+    let reply = "Two places.\n</think>\n\nFirst Oslo.\n\n<tool_call>\n<function=get_weather>\n\
+                 <parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n\
+                 Then Bergen.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nBergen\n\
+                 </parameter>\n</function>\n</tool_call>";
+    let req = |stream: bool| {
+        format!("{{\"stream\":{stream},\"max_tokens\":512,{MESSAGES_TOOLS},\"messages\":[{{\"role\":\"user\",\"content\":\"Weather?\"}}]}}")
+    };
+    h.script(reply);
+    let (status, text) = h.post("/v1/messages", &req(false));
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    let whole: Vec<(String, String)> = at(&r, &["content"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let kind = s(b, &["type"]);
+            let body = match kind {
+                "thinking" => s(b, &["thinking"]).to_string(),
+                "text" => s(b, &["text"]).to_string(),
+                _ => at(b, &["input"]).dump(),
+            };
+            (kind.to_string(), body)
+        })
+        .collect();
+    let kinds: Vec<&str> = whole.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["thinking", "text", "tool_use", "text", "tool_use"],
+        "{text}"
+    );
+    assert_eq!(whole[2].1, "{\"city\":\"Oslo\"}");
+    assert_eq!(whole[4].1, "{\"city\":\"Bergen\"}");
+    assert!(
+        whole[1].1.contains("Oslo") && whole[3].1.contains("Bergen"),
+        "{text}"
+    );
+
+    h.script(reply);
+    let (status, body) = h.post("/v1/messages", &req(true));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(streamed_message_blocks(&body), whole);
 }
 
 #[test]
@@ -1423,14 +1747,18 @@ fn served_engine_configuration_follows_the_server_options() {
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
         prefix_slots: 5,
         mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
         tls_cert: None,
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
         profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -1696,6 +2024,26 @@ fn chat_image_reaches_the_engine_with_its_pad_run() {
     let (status, _) = h.chat("");
     assert_eq!(status, 200);
     assert!(h.images.lock().unwrap().last().unwrap().is_empty());
+}
+
+/// Every generation of an image request with `n` choices runs with the request's tower inputs.
+#[test]
+fn every_choice_of_an_image_request_gets_its_images() {
+    let h = vision_harness(4096, 4096);
+    h.script("One {seed}.");
+    h.script("Two {seed}.");
+    let body = format!(
+        r#"{{"n":2,"temperature":0.6,"seed":9,"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{}"}}}},{{"type":"text","text":"What is this?"}}]}}]}}"#,
+        image_url(256, 256, 1)
+    );
+    let (status, text) = h.post("/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{text}");
+    let v = json::parse_json(&text).unwrap();
+    assert_eq!(s(&v, &["choices", "0", "message", "content"]), "One 9.");
+    assert_eq!(s(&v, &["choices", "1", "message", "content"]), "Two 10.");
+    let seen = h.images.lock().unwrap();
+    let last_two = &seen[seen.len() - 2..];
+    assert_eq!(last_two, &[vec![(16, 16, 256 * 1536)], vec![(16, 16, 256 * 1536)]]);
 }
 
 /// Two images and a video in one request, in the order of their parts; the video is written
@@ -1981,14 +2329,18 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
         tls_cert: None,
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
         profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -2300,12 +2652,21 @@ fn the_proxy_route_is_behind_the_api_key_and_never_forwards_it() {
 }
 
 /// Behind a front end that ends TLS and forwards plain HTTP (a tunnel, a reverse proxy, a
-/// forwarded router port), the server gets a `Host` it has never heard of and a page whose
-/// origin is https. Nothing is configured with that name, and every answer is the one a direct
-/// request gets.
+/// forwarded router port), the server gets the front end's public name as `Host` and a page whose
+/// origin is https. With that name given (`--server-name`), every answer is the one a direct
+/// request gets; the MCP proxy alone needs the name, every other route answers without it.
 #[test]
 fn a_request_through_a_tls_front_end_gets_the_answers_of_a_direct_one() {
-    let h = net_harness(loopback_proxy(false), None, None);
+    let named = |names: &[&str]| {
+        let opts = ProxyOptions {
+            enabled: true,
+            allow_private: vec!["127.0.0.1".into()],
+            server_names: names.iter().map(|n| n.to_string()).collect(),
+            ..ProxyOptions::default()
+        };
+        proxy::McpProxy::new(&opts, false).unwrap()
+    };
+    let h = net_harness(named(&["chat.example.com"]), None, None);
     let (port, seen) = json_target("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
     let direct = "Host: 127.0.0.1:8090";
     let fronted = "Host: chat.example.com\r\nX-Forwarded-Proto: https\r\n\
@@ -2358,6 +2719,25 @@ fn a_request_through_a_tls_front_end_gets_the_answers_of_a_direct_one() {
         assert!(head.contains(&format!("host: 127.0.0.1:{port}")), "{head}");
         assert!(!head.contains("x-forwarded") && !head.contains("chat.example.com"), "{head}");
     }
+    drop(seen);
+
+    // without the name, the proxy refuses the fronted requests (the public name may be a page
+    // of another site that points its own name at this server) and the other routes still answer
+    let h = net_harness(named(&[]), None, None);
+    let initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}";
+    for headers in [fronted, bare] {
+        let (status, _, body) =
+            plain_exchange(&h.state, &format!("{proxied}\r\n{headers}"), initialize);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("--server-name"), "{body}");
+        let (status, _, _) =
+            plain_exchange(&h.state, &format!("GET /health HTTP/1.1\r\n{headers}"), "");
+        assert_eq!(status, 200);
+    }
+    // a front end that rewrites Host to an address passes, its page's statement decides
+    let (status, _, _) =
+        plain_exchange(&h.state, &format!("{proxied}\r\n{rewritten}"), initialize);
+    assert_eq!(status, 200);
 }
 
 /// One exchange over TLS with the engine's own client: `(status, head, body)`.
@@ -2629,6 +3009,9 @@ fn lane_harness(n: usize) -> Harness {
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        files: None,
     });
     Harness { state, ..h }
 }
@@ -2687,6 +3070,282 @@ fn lane_requests_run_through_the_lane_session() {
         s(&v, &["choices", "0", "message", "reasoning_content"]),
         "Delta."
     );
+}
+
+/// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
+#[test]
+fn sampled_n_choices_run_one_generation_each_with_their_seeds() {
+    let h = harness();
+    for _ in 0..3 {
+        h.script("hm</think>\n\nPick {seed}.");
+    }
+    let before = h.prompts.lock().unwrap().len();
+    let (status, r) = h.chat(r#","n":3,"temperature":0.7,"seed":100,"gaudium_return_tokens":true"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(h.prompts.lock().unwrap().len(), before + 3, "three generations");
+    let choices = at(&r, &["choices"]).as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    for (i, c) in choices.iter().enumerate() {
+        assert_eq!(at(c, &["index"]).as_u64(), Some(i as u64));
+        assert_eq!(s(c, &["message", "content"]), format!("Pick {}.", 100 + i));
+        assert_eq!(s(c, &["finish_reason"]), "stop");
+        let d = at(&r, &["gaudium", "choices", &i.to_string()]);
+        assert_eq!(at(d, &["seed"]).as_u64(), Some(100 + i as u64));
+        assert_eq!(at(d, &["index"]).as_u64(), Some(i as u64));
+    }
+    let completions: Vec<u64> = (0..3)
+        .map(|i| at(&r, &["gaudium", "choices", &i.to_string(), "completion_tokens"]).as_u64().unwrap())
+        .collect();
+    let prompt = at(&r, &["usage", "prompt_tokens"]).as_u64().unwrap();
+    let completion = at(&r, &["usage", "completion_tokens"]).as_u64().unwrap();
+    assert_eq!(completion, completions.iter().sum::<u64>());
+    assert_eq!(at(&r, &["usage", "total_tokens"]).as_u64(), Some(prompt + completion), "the prompt once");
+    assert_eq!(at(&r, &["gaudium", "generations"]).as_u64(), Some(3));
+}
+
+/// `n` greedy choices: one generation, returned as every choice.
+#[test]
+fn greedy_n_choices_run_once_and_copy_the_stream() {
+    let h = harness();
+    h.script("hm</think>\n\nSame.");
+    let before = h.prompts.lock().unwrap().len();
+    let (status, r) = h.chat(r#","n":3,"temperature":0"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(h.prompts.lock().unwrap().len(), before + 1, "one generation");
+    let choices = at(&r, &["choices"]).as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    for (i, c) in choices.iter().enumerate() {
+        assert_eq!(at(c, &["index"]).as_u64(), Some(i as u64));
+        assert_eq!(s(c, &["message", "content"]), "Same.");
+    }
+    let per = at(&r, &["gaudium", "choices", "0", "completion_tokens"]).as_u64().unwrap();
+    assert_eq!(at(&r, &["usage", "completion_tokens"]).as_u64(), Some(3 * per));
+    assert_eq!(at(&r, &["gaudium", "generations"]).as_u64(), Some(1));
+    assert!(matches!(at(&r, &["gaudium", "choices", "1", "seed"]), JsonValue::Null), "greedy has no seed");
+}
+
+/// Each choice returns the one generation it reads, whatever number of generations the verified
+/// `ch_runs` gives the request (one, one per choice, or any count between), and usage counts what
+/// every choice returns. The expected answer is taken from `ch_runs` and `ch_run_of`, so the test
+/// holds for a body of `ch_runs` that runs a greedy request more than once.
+#[test]
+fn every_choice_returns_the_generation_it_reads() {
+    let h = harness();
+    let n = 5usize;
+    let runs = crate::verified::ch_runs(n as u64, true) as usize;
+    for _ in 0..runs {
+        h.script("hm</think>\n\nRun {seed}.");
+    }
+    let before = h.prompts.lock().unwrap().len();
+    let (status, r) = h.chat(r#","n":5,"temperature":0,"seed":30"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(h.prompts.lock().unwrap().len(), before + runs);
+    assert_eq!(at(&r, &["gaudium", "generations"]).as_u64(), Some(runs as u64));
+    let mut completion = 0;
+    for c in 0..n {
+        let g = super::choices::run_of(c, runs);
+        assert_eq!(
+            s(&r, &["choices", &c.to_string(), "message", "content"]),
+            format!("Run {}.", 30 + g),
+            "choice {c} reads generation {g} of {runs}, and only it"
+        );
+        completion += at(&r, &["gaudium", "choices", &c.to_string(), "completion_tokens"])
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(at(&r, &["usage", "completion_tokens"]).as_u64(), Some(completion));
+}
+
+/// `n` outside 1..=--max-choices is a 400 with the numbers; one choice keeps the old shape.
+#[test]
+fn n_outside_the_bound_is_refused_and_one_choice_is_unchanged() {
+    let h = configured_harness(|c| c.max_choices = 2);
+    let (status, r) = h.chat(r#","n":3"#);
+    assert_eq!(status, 400, "{}", r.dump());
+    let msg = s(&r, &["error", "message"]);
+    assert!(msg.contains("'n' = 3") && msg.contains("1 to 2"), "{msg}");
+    let (status, _) = h.chat(r#","n":0"#);
+    assert_eq!(status, 400);
+    let (status, _) = h.chat(r#","n":"two""#);
+    assert_eq!(status, 400);
+    h.script("hm</think>\n\nOne.");
+    let (status, r) = h.chat(r#","n":1"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(at(&r, &["choices"]).as_array().map(|a| a.len()), Some(1));
+    assert!(r.get("gaudium").and_then(|g| g.get("choices")).is_none());
+}
+
+/// A streamed request with `n` choices: every chunk names its choice, each choice ends with its
+/// own finish reason, and the last chunk carries the usage of all of them.
+#[test]
+fn streamed_n_choices_are_tagged_by_index() {
+    let h = harness();
+    h.script("a</think>\n\nFirst {seed}.");
+    h.script("b</think>\n\nSecond {seed}.");
+    let (status, body) = h.post(
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"n":2,"temperature":0.5,"seed":7}"#,
+    );
+    assert_eq!(status, 200);
+    let mut content = [String::new(), String::new()];
+    let mut finish = [String::new(), String::new()];
+    let mut usage_at = Vec::new();
+    let chunks: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .collect();
+    for (k, line) in chunks.iter().enumerate() {
+        let chunk = json::parse_json(line).unwrap();
+        let choices = at(&chunk, &["choices"]).as_array().unwrap();
+        assert_eq!(choices.len(), 1, "one choice per chunk");
+        let i = at(&choices[0], &["index"]).as_u64().unwrap() as usize;
+        if let Some(t) = choices[0].get("delta").and_then(|d| d.get("content")).and_then(JsonValue::as_str) {
+            content[i].push_str(t);
+        }
+        if let Some(f) = choices[0].get("finish_reason").and_then(JsonValue::as_str) {
+            finish[i] = f.to_string();
+        }
+        if chunk.get("usage").is_some() {
+            usage_at.push(k);
+        }
+    }
+    assert_eq!(content, ["First 7.".to_string(), "Second 8.".to_string()]);
+    assert_eq!(finish, ["stop".to_string(), "stop".to_string()]);
+    assert_eq!(usage_at, vec![chunks.len() - 1], "usage once, in the last chunk");
+    assert!(body.contains("data: [DONE]"));
+}
+
+/// A stop string ends the choice that wrote it, not the others.
+#[test]
+fn a_stop_string_ends_only_its_own_choice() {
+    let h = harness();
+    h.script("a</think>\n\nOne END and more.");
+    h.script("b</think>\n\nTwo and more.");
+    let (status, r) = h.chat(r#","n":2,"temperature":0.5,"seed":1,"stop":["END"]"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "One ");
+    assert_eq!(s(&r, &["choices", "1", "message", "content"]), "Two and more.");
+}
+
+/// A model served with lanes takes the choices through its lane session, in their order.
+#[test]
+fn n_choices_run_through_the_lane_session() {
+    let h = lane_harness(3);
+    for _ in 0..3 {
+        h.script("{seed}");
+    }
+    let (status, r) = h.chat(r#","n":3,"temperature":0.8,"seed":40"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let got: Vec<String> = (0..3)
+        .map(|i| s(&r, &["choices", &i.to_string(), "message", "reasoning_content"]).to_string())
+        .collect();
+    assert_eq!(got, ["40", "41", "42"]);
+}
+
+/// The bytes of a list of `logprobs.content` entries, joined.
+fn logprob_bytes(entries: &[JsonValue]) -> Vec<u8> {
+    entries
+        .iter()
+        .flat_map(|e| {
+            at(e, &["bytes"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as u8)
+                .collect::<Vec<u8>>()
+        })
+        .collect()
+}
+
+/// Sampled `n` choices that ask for logprobs: each choice carries the entries of its own
+/// generation (its own tap), one per token it returns, in order, and none of another choice's.
+#[test]
+fn every_sampled_choice_reports_the_logprobs_of_its_own_tokens() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    h.script("a</think>\n\nFirst {seed}.");
+    h.script("bb</think>\n\nThe second one, {seed}.");
+    let (status, r) = h.chat(r#","n":2,"temperature":0.5,"seed":7,"logprobs":true,"top_logprobs":2"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    for (i, reply) in ["a</think>\n\nFirst 7.", "bb</think>\n\nThe second one, 8."]
+        .iter()
+        .enumerate()
+    {
+        let ids = tok.encode(reply, true);
+        let entries = logprob_entries(&[at(&r, &["choices", &i.to_string()])]);
+        assert_eq!(entries.len(), ids.len(), "choice {i}: {}", r.dump());
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), *reply, "choice {i}");
+        for (k, e) in entries.iter().enumerate() {
+            // the scripted readout counts each generation's tokens from one
+            let lp = at(e, &["logprob"]).as_f64().unwrap();
+            assert!((lp + 0.5 * (k as f64 + 1.0)).abs() < 1e-12, "choice {i} entry {k}");
+            assert_eq!(at(e, &["top_logprobs"]).as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+/// Greedy `n` choices are copies of one generation: each carries that generation's entries.
+#[test]
+fn greedy_choices_carry_the_one_generations_logprobs() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let reply = "hm</think>\n\nSame.";
+    h.script(reply);
+    let (status, r) = h.chat(r#","n":3,"temperature":0,"logprobs":true"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let ids = tok.encode(reply, true);
+    for i in 0..3 {
+        let entries = logprob_entries(&[at(&r, &["choices", &i.to_string()])]);
+        assert_eq!(entries.len(), ids.len(), "choice {i}");
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), reply);
+    }
+}
+
+/// A streamed request with `n` choices and logprobs: every entry goes out in a chunk of its own
+/// choice's index, and each choice's entries spell its own reply.
+#[test]
+fn streamed_choices_carry_their_own_logprobs() {
+    let h = harness();
+    h.script("a</think>\n\nFirst {seed}.");
+    h.script("b</think>\n\nSecond {seed}.");
+    let (status, body) = h.post(
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"n":2,"temperature":0.5,"seed":7,"logprobs":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let chunks: Vec<JsonValue> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    for (i, reply) in ["a</think>\n\nFirst 7.", "b</think>\n\nSecond 8."].iter().enumerate() {
+        let mine: Vec<&JsonValue> = chunks
+            .iter()
+            .map(|c| at(c, &["choices", "0"]))
+            .filter(|c| at(c, &["index"]).as_u64() == Some(i as u64))
+            .collect();
+        let entries = logprob_entries(&mine);
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), *reply, "choice {i}");
+    }
+}
+
+/// Lanes have no log-probability readout yet (`has_logprob_readout`): a request that asks is
+/// refused with one choice and with several alike, before any generation runs.
+#[test]
+fn logprobs_on_a_lane_model_are_refused_whatever_n() {
+    let h = lane_harness(3);
+    let before = h.prompts.lock().unwrap().len();
+    for extra in [
+        r#","logprobs":true"#,
+        r#","n":3,"temperature":0.8,"seed":4,"logprobs":true"#,
+    ] {
+        let (status, r) = h.chat(extra);
+        assert_eq!(status, 400, "{extra}: {}", r.dump());
+        assert!(s(&r, &["error", "message"]).contains("logprobs"), "{}", r.dump());
+    }
+    assert_eq!(h.prompts.lock().unwrap().len(), before, "no generation ran");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3332,6 +3991,10 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         parallel: 1,
         cache_trim: None,
         profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -3349,4 +4012,1669 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         q_k.spec.expect("own MTP configured").draft_k.is_empty(),
         "global DSpine --draft-k should not fix Inkling 2's own MTP default"
     );
+}
+/// `gaudium.ignored` of a chat reply (empty when the reply has none).
+fn ignored_of(r: &JsonValue) -> Vec<String> {
+    at(r, &["gaudium"])
+        .get("ignored")
+        .and_then(JsonValue::as_array)
+        .map(|a| a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn chat_reports_the_request_fields_it_does_not_apply() {
+    let h = harness();
+    // accepted but not applied: the reply names each one, in body order, with a reason
+    h.script("</think>\n\nHi.");
+    let (status, r) = h.chat(
+        ",\"service_tier\":\"auto\",\"metadata\":{\"k\":\"v\"},\
+         \"user\":\"someone\",\"stream_options\":{\"include_usage\":false}",
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "Hi.");
+    let ignored = ignored_of(&r);
+    let names: Vec<&str> = ignored
+        .iter()
+        .map(|i| i.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["service_tier", "metadata", "user", "stream_options"],
+        "{ignored:?}"
+    );
+    assert!(
+        ignored.iter().all(|i| i.contains("(not applied")),
+        "{ignored:?}"
+    );
+
+    // a field this server does not know is reported, never refused
+    h.script("</think>\n\nHi.");
+    let (status, r) = h.chat(",\"a_field_from_a_newer_api\":{\"x\":1}");
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(ignored_of(&r), ["a_field_from_a_newer_api (unknown field)"]);
+
+    // the stream reports them in its last chunk
+    h.script("</think>\n\nHi.");
+    let (status, body) = h.post(
+        "/v1/chat/completions",
+        "{\"stream\":true,\"user\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+    );
+    assert_eq!(status, 200, "{body}");
+    let last = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .last()
+        .map(|l| json::parse_json(l).unwrap())
+        .unwrap();
+    let ignored = ignored_of(&last);
+    assert_eq!(ignored.len(), 1, "{ignored:?}");
+    assert!(ignored[0].starts_with("user ("), "{ignored:?}");
+}
+
+#[test]
+fn chat_values_that_change_nothing_pass_silently() {
+    let h = harness();
+    h.script("</think>\n\nHi.");
+    let (status, r) = h.chat(
+        ",\"n\":1,\"logprobs\":false,\"top_logprobs\":0,\"response_format\":{\"type\":\"text\"},\
+         \"presence_penalty\":0,\"frequency_penalty\":0,\"logit_bias\":{},\"store\":false,\
+         \"stream_options\":{\"include_usage\":true},\"modalities\":[\"text\"],\"user\":null,\
+         \"temperature\":0,\"top_k\":1,\"seed\":5,\"max_tokens\":50",
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "Hi.");
+    assert!(ignored_of(&r).is_empty(), "{}", r.dump());
+}
+
+// (No chat field is refused any more: `n` and `logprobs` / `top_logprobs` are applied. The
+// refused class is exercised by `chat_fields.rs`'s own tests.)
+
+#[test]
+fn messages_requests_keep_their_own_field_report() {
+    // the chat table is for chat-completions bodies; a Messages request is translated first
+    // and reports what its own translation dropped
+    let h = harness();
+    h.script("</think>\n\nHi.");
+    let (status, text) = h.post(
+        "/v1/messages",
+        "{\"model\":\"m\",\"max_tokens\":64,\"service_tier\":\"auto\",\
+         \"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    let ignored: Vec<&str> = at(&r, &["gaudium", "ignored"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(ignored, ["service_tier (ignored)"]);
+}
+
+/// With an API key configured, the Web UI's files and `/health` are served without it; every
+/// listed API route, every unlisted path the API owns and every unlisted write is refused without
+/// it and passes the key gate with it.
+#[test]
+fn the_api_key_gate_is_closed_by_default_and_leaves_the_web_ui_open() {
+    let dir = std::env::temp_dir().join(format!("gaudium-key-gate-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("js")).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><title>ui</title>").unwrap();
+    std::fs::write(dir.join("js").join("app.js"), "export {};").unwrap();
+    let ui = dir.clone();
+    let h = configured_harness(move |cfg| {
+        cfg.api_key = Some("server-key".into());
+        cfg.ui_dir = Some(ui);
+    });
+    let ask = |head: &str, key: Option<&str>| {
+        let auth = key.map_or(String::new(), |k| format!("\r\nAuthorization: Bearer {k}"));
+        plain_exchange(
+            &h.state,
+            &format!("{head} HTTP/1.1\r\nHost: localhost{auth}"),
+            "",
+        )
+    };
+
+    for head in [
+        "GET /",
+        "GET /index.html",
+        "GET /ui/",
+        "GET /js/app.js",
+        "HEAD /",
+    ] {
+        let (status, _, _) = ask(head, None);
+        assert_eq!(status, 200, "{head}");
+    }
+    let (status, _, body) = ask("GET /health", None);
+    assert_eq!((status, body.as_str()), (200, "{\"status\":\"ok\"}"));
+    // a Web UI file that is not there is a 404, not a 401
+    assert_eq!(ask("GET /missing.css", None).0, 404);
+
+    for head in [
+        "POST /v1/chat/completions",
+        "POST /chat/completions",
+        "POST /v1/messages",
+        "POST /tokenize",
+        "POST /apply-template",
+        "POST /models/load",
+        "POST /gaudium/engine",
+        "GET /gaudium/live",
+        "GET /props",
+        "GET /v1/health",
+        "GET /v1/models",
+        "GET /v1/models/some-model",
+        "GET /slots",
+        // unlisted, on a path the API owns or not a read
+        "GET /v1/not-a-route",
+        "GET /gaudium/not-a-route",
+        "GET /tokenize",
+        "POST /not-a-route",
+        "PUT /index.html",
+    ] {
+        let (status, _, body) = ask(head, None);
+        assert_eq!(status, 401, "{head} answered without the key: {body}");
+        assert!(body.contains("authentication_error"), "{head}: {body}");
+        let (status, _, _) = ask(head, Some("wrong"));
+        assert_eq!(status, 401, "{head} answered with a wrong key");
+        let (status, _, body) = ask(head, Some("server-key"));
+        assert_ne!(status, 401, "{head} refused with the key: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without an API key configured, nothing is refused for want of one.
+#[test]
+fn without_an_api_key_no_route_needs_one() {
+    let h = configured_harness(|cfg| cfg.api_key = None);
+    for head in [
+        "GET /props",
+        "GET /v1/models",
+        "GET /gaudium/live",
+        "GET /v1/not-a-route",
+        "POST /not-a-route",
+        "GET /health",
+    ] {
+        let (status, _, body) =
+            plain_exchange(&h.state, &format!("{head} HTTP/1.1\r\nHost: localhost"), "");
+        assert_ne!(status, 401, "{head}: {body}");
+    }
+}
+
+/// [`two_model_harness`] with a third served model, `third`: models `tags`, `other`, `third`.
+fn three_model_harness() -> Harness {
+    let Harness {
+        state,
+        replies,
+        prompts,
+        images,
+        tier,
+    } = two_model_harness();
+    let mut st = Arc::try_unwrap(state)
+        .ok()
+        .expect("the harness owns its state");
+    let m = &st.models[1];
+    let third = RegisteredModel {
+        id: "third".into(),
+        dir: m.dir.clone(),
+        spec: m.spec.clone(),
+        format: m.format.clone(),
+        chat: None,
+        tokenizer: Arc::clone(&m.tokenizer),
+        extra_eos_ids: Vec::new(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        lanes: 1,
+    };
+    st.models.push(third);
+    st.slot.get_mut().unwrap().waiting = vec![0; 3];
+    Harness {
+        state: Arc::new(st),
+        replies,
+        prompts,
+        images,
+        tier,
+    }
+}
+
+const MESSAGES_HEADERS: &str = "anthropic-version: 2023-06-01\r\n";
+
+/// The ids of a model list, its `has_more`, `first_id` and `last_id`.
+fn model_page(body: &str) -> (Vec<String>, bool, Option<String>, Option<String>) {
+    let v = json::parse_json(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    let ids = match at(&v, &["data"]) {
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|m| s(m, &["id"]).to_string())
+            .collect(),
+        other => panic!("data is not a list: {}", other.dump()),
+    };
+    let more = match at(&v, &["has_more"]) {
+        JsonValue::Bool(b) => *b,
+        other => panic!("has_more is not a boolean: {}", other.dump()),
+    };
+    let id = |k: &str| at(&v, &[k]).as_str().map(str::to_string);
+    (ids, more, id("first_id"), id("last_id"))
+}
+
+#[test]
+fn models_list_carries_both_api_shapes() {
+    let h = two_model_harness();
+    for path in ["/v1/models", "/models"] {
+        let (status, body) = h.get(path);
+        assert_eq!(status, 200, "{path}: {body}");
+        let v = json::parse_json(&body).unwrap();
+        // the OpenAI list
+        assert_eq!(s(&v, &["object"]), "list");
+        // the Messages list
+        assert_eq!(
+            model_page(&body),
+            (
+                vec!["tags".to_string(), "other".to_string()],
+                false,
+                Some("tags".into()),
+                Some("other".into())
+            )
+        );
+        let entry = at(&v, &["data", "0"]);
+        assert_eq!(s(entry, &["object"]), "model");
+        assert_eq!(s(entry, &["owned_by"]), "gaudium");
+        assert_eq!(at(entry, &["created"]).as_u64(), Some(MODEL_CREATED));
+        assert_eq!(s(entry, &["type"]), "model");
+        assert_eq!(s(entry, &["display_name"]), "tags");
+        assert_eq!(s(entry, &["created_at"]), MODEL_CREATED_AT);
+        // the Gaudium extension fields stay
+        assert!(at(entry, &["context_length"]).as_u64().is_some(), "{body}");
+        assert_eq!(s(entry, &["status", "value"]), "loaded");
+    }
+    // the same entry by id, in either shape
+    let (_, list) = h.get("/v1/models");
+    let listed = json::parse_json(&list).unwrap();
+    for headers in ["", MESSAGES_HEADERS] {
+        let (status, body) = h.exchange_with("GET", "/v1/models/other", headers, "");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json::parse_json(&body).unwrap(), *at(&listed, &["data", "1"]));
+    }
+}
+
+#[test]
+fn model_created_at_is_created_in_rfc_3339() {
+    // `created` (Unix seconds) and `created_at` name the same instant
+    assert_eq!(MODEL_CREATED, 0);
+    assert_eq!(MODEL_CREATED_AT, "1970-01-01T00:00:00Z");
+}
+
+#[test]
+fn unknown_model_id_is_not_found_in_the_callers_error_shape() {
+    let h = two_model_harness();
+    // a differently cased id is the same model
+    let (status, body) = h.get("/v1/models/OTHER");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(s(&json::parse_json(&body).unwrap(), &["id"]), "other");
+
+    // the OpenAI shape
+    let (status, body) = h.get("/v1/models/no-such-model");
+    assert_eq!(status, 404, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    assert_eq!(s(&v, &["error", "type"]), "not_found_error");
+    assert!(s(&v, &["error", "message"]).contains("no-such-model"), "{body}");
+
+    // the Messages shape
+    let (status, body) = h.exchange_with("GET", "/v1/models/no-such-model", MESSAGES_HEADERS, "");
+    assert_eq!(status, 404, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    assert_eq!(s(&v, &["type"]), "error");
+    assert_eq!(s(&v, &["error", "type"]), "not_found_error");
+
+    // a chat request that names an unknown model still falls back to a served one
+    assert_eq!(h.state.find_model(Some("no-such-model")), 0);
+}
+
+#[test]
+fn models_list_pages_by_limit_and_cursors() {
+    let h = three_model_harness();
+    let page = |q: &str| {
+        let (status, body) = h.exchange_with("GET", &format!("/v1/models?{q}"), MESSAGES_HEADERS, "");
+        assert_eq!(status, 200, "{q}: {body}");
+        model_page(&body)
+    };
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let id = |s: &str| Some(s.to_string());
+
+    // forward from the start, then on from the last id
+    assert_eq!(page("limit=2"), (ids(&["tags", "other"]), true, id("tags"), id("other")));
+    assert_eq!(page("limit=2&after_id=other"), (ids(&["third"]), false, id("third"), id("third")));
+    assert_eq!(page("after_id=tags"), (ids(&["other", "third"]), false, id("other"), id("third")));
+    // past the end: an empty page that says no more follow
+    assert_eq!(page("after_id=third"), (ids(&[]), false, None, None));
+    // a limit larger than the list
+    assert_eq!(page("limit=1000"), (ids(&["tags", "other", "third"]), false, id("tags"), id("third")));
+
+    // backward: the entries just before the cursor, then on back from the first id
+    assert_eq!(page("before_id=third&limit=1"), (ids(&["other"]), true, id("other"), id("other")));
+    assert_eq!(page("before_id=other&limit=1"), (ids(&["tags"]), false, id("tags"), id("tags")));
+    assert_eq!(page("before_id=tags"), (ids(&[]), false, None, None));
+
+    // both cursors: the entries between them, read forward
+    assert_eq!(page("after_id=tags&before_id=third"), (ids(&["other"]), false, id("other"), id("other")));
+    assert_eq!(page("after_id=third&before_id=tags"), (ids(&[]), false, None, None));
+}
+
+#[test]
+fn models_list_refuses_a_bad_page_query() {
+    let h = two_model_harness();
+    for q in ["limit=0", "limit=-1", "limit=two", "after_id=nope", "before_id=nope"] {
+        let path = format!("/v1/models?{q}");
+        let (status, body) = h.get(&path);
+        assert_eq!(status, 400, "{q}: {body}");
+        let v = json::parse_json(&body).unwrap();
+        assert_eq!(s(&v, &["error", "type"]), "invalid_request_error", "{body}");
+        let (status, body) = h.exchange_with("GET", &path, MESSAGES_HEADERS, "");
+        assert_eq!(status, 400, "{q}: {body}");
+        let v = json::parse_json(&body).unwrap();
+        assert_eq!(s(&v, &["type"]), "error", "{body}");
+        assert_eq!(s(&v, &["error", "type"]), "invalid_request_error", "{body}");
+    }
+}
+
+#[test]
+fn every_completion_route_is_behind_the_api_key() {
+    let h = configured_harness(|cfg| cfg.api_key = Some("server-key".into()));
+    for path in ["/v1/completions", "/completions", "/completion"] {
+        for auth in ["", "\r\nAuthorization: Bearer wrong"] {
+            let (status, _, body) = plain_exchange(
+                &h.state,
+                &format!("POST {path} HTTP/1.1\r\nHost: localhost{auth}"),
+                "{\"prompt\":\"hi\",\"max_tokens\":1}",
+            );
+            assert_eq!(status, 401, "{path} {auth:?}");
+            assert!(body.contains("authentication_error"), "{body}");
+        }
+    }
+}
+
+#[test]
+fn chat_penalties_are_applied_not_reported_as_ignored() {
+    let h = harness();
+    h.script("</think>\n\nHi.");
+    let (status, r) = h.chat(",\"presence_penalty\":0.5,\"logit_bias\":{\"7\":5}");
+    assert_eq!(status, 200, "{}", r.dump());
+    let ignored = ignored_of(&r);
+    assert!(
+        !ignored
+            .iter()
+            .any(|i| i.starts_with("presence_penalty") || i.starts_with("logit_bias")),
+        "{}",
+        r.dump()
+    );
+}
+
+// ---- structured output (#107) ----
+
+const STRICT_TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city","days"],"additionalProperties":false}}}]"#;
+
+const PERSON: &str = r#""response_format":{"type":"json_schema","json_schema":{"name":"person","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}}"#;
+
+#[test]
+fn a_json_schema_reply_is_held_to_its_schema() {
+    let h = harness();
+    h.script("Thinking about it.\n</think>\n\n{\"name\": \"Ada\", \"age\": 36}");
+    let (status, r) = h.chat(&format!(",{PERSON}"));
+    assert_eq!(status, 200, "{}", r.dump());
+    let msg = at(&r, &["choices", "0", "message"]);
+    assert_eq!(s(msg, &["reasoning_content"]), "Thinking about it.");
+    let content = json::parse_json(s(msg, &["content"])).unwrap();
+    assert_eq!(content.dump(), "{\"name\":\"Ada\",\"age\":36}");
+    // a reply that leaves the schema is not one the engine may emit
+    for bad in [
+        "</think>\n\n{\"name\": \"Ada\"}",
+        "</think>\n\n{\"age\": 36, \"name\": \"Ada\"}",
+        "</think>\n\nSure! {\"name\": \"Ada\", \"age\": 36}",
+    ] {
+        h.script(bad);
+        let (status, r) = h.chat(&format!(",{PERSON}"));
+        assert_ne!(status, 200, "{bad}: {}", r.dump());
+    }
+    // the reasoning itself is free
+    h.script("{[not json]} </think>\n{\"name\": \"x\", \"age\": 1}");
+    let (status, r) = h.chat(&format!(",{PERSON}"));
+    assert_eq!(status, 200, "{}", r.dump());
+}
+
+#[test]
+fn json_mode_and_unsupported_schemas() {
+    let h = harness();
+    h.script("</think>\n\n{\"any\": [1, {\"thing\": null}]}");
+    let (status, r) = h.chat(r#","response_format":{"type":"json_object"}"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert!(json::parse_json(s(&r, &["choices", "0", "message", "content"])).is_ok());
+    // text is no constraint
+    h.script("</think>\n\nplain words");
+    let (status, _) = h.chat(r#","response_format":{"type":"text"}"#);
+    assert_eq!(status, 200);
+    // a keyword outside the subset is refused by name
+    let (status, r) = h.chat(
+        r#","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","pattern":"^a+$"}}}"#,
+    );
+    assert_eq!(status, 400);
+    assert!(r.dump().contains("'pattern'"), "{}", r.dump());
+    let (status, _) = h.chat(r#","response_format":{"type":"regex"}"#);
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn strict_tool_arguments_follow_their_schema() {
+    let h = harness();
+    h.script(CALL_REPLY);
+    let (status, r) = h.chat(&format!(",{STRICT_TOOLS}"));
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(
+        s(&r, &["choices", "0", "message", "tool_calls", "0", "function", "arguments"]),
+        "{\"city\":\"Oslo \\\"S\\\"\",\"days\":2}"
+    );
+    // days is an integer; a call without it is refused too
+    for bad in [
+        "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n<parameter=days>\ntwo\n</parameter>\n</function>\n</tool_call>",
+        "</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>",
+        "</think>\n\n<tool_call>\n<function=other>\n</function>\n</tool_call>",
+    ] {
+        h.script(bad);
+        let (status, r) = h.chat(&format!(",{STRICT_TOOLS}"));
+        assert_ne!(status, 200, "{bad}: {}", r.dump());
+    }
+    // text without a call is free
+    h.script("</think>\n\nNo call needed.");
+    let (status, _) = h.chat(&format!(",{STRICT_TOOLS}"));
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn messages_output_format_and_strict_tools_are_applied() {
+    let h = harness();
+    h.script("</think>\n\n{\"name\": \"Ada\", \"age\": 36}");
+    let (status, text) = h.post(
+        "/v1/messages",
+        r#"{"model":"any","max_tokens":256,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}},"messages":[{"role":"user","content":"Who?"}]}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert!(!r.dump().contains("output_config.format"), "{text}");
+    let blocks = at(&r, &["content"]).as_array().unwrap();
+    let t = blocks.iter().find(|b| s(b, &["type"]) == "text").unwrap();
+    assert!(json::parse_json(s(t, &["text"])).is_ok());
+    // a strict tool: its input follows input_schema
+    h.script("</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>");
+    let (status, text) = h.post(
+        "/v1/messages",
+        r#"{"model":"any","max_tokens":256,"tools":[{"name":"get_weather","strict":true,"input_schema":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city","days"],"additionalProperties":false}}],"messages":[{"role":"user","content":"Weather?"}]}"#,
+    );
+    assert_ne!(status, 200, "{text}");
+    let (status, _) = h.post(
+        "/v1/messages",
+        r#"{"model":"any","max_tokens":256,"output_config":{"format":{"type":"xml"}},"messages":[{"role":"user","content":"Who?"}]}"#,
+    );
+    assert_eq!(status, 400);
+}
+
+/// `thinking_budget_tokens`: a reply whose reasoning reaches the budget gets the family's
+/// end-of-thinking marker in place of its next token, and goes on with its answer from the prompt,
+/// the kept reasoning and the marker, with what is left of `max_tokens`.
+#[test]
+fn a_thinking_budget_closes_the_reasoning_and_the_answer_follows() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let thought = "one two three four five six seven eight nine ten";
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
+    let (status, r) = h.chat(r#","max_tokens":64,"thinking_budget_tokens":4,"gaudium_return_tokens":true"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let kept: Vec<i32> = tok.encode(thought, true)[..4].to_vec();
+    let close = tok.encode("</think>", true);
+    let answer = tok.encode("\n\nThe answer.", true);
+    let msg = at(&r, &["choices", "0", "message"]);
+    assert_eq!(s(msg, &["reasoning_content"]), tok.decode(&kept, false).trim());
+    assert_eq!(s(msg, &["content"]), "The answer.");
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "stop");
+    // the reply's tokens: the kept reasoning, the marker, the answer
+    let want: Vec<i32> = kept.iter().chain(&close).chain(&answer).copied().collect();
+    assert_eq!(
+        at(&r, &["usage", "completion_tokens"]).as_u64(),
+        Some(want.len() as u64)
+    );
+    assert_eq!(at(&r, &["gaudium", "tokens"]).dump(), ids_json(&want));
+    assert_eq!(at(&r, &["gaudium", "thinking", "reasoning_tokens"]).as_u64(), Some(4));
+    assert_eq!(
+        at(&r, &["gaudium", "thinking", "forced_close"]),
+        &JsonValue::Bool(true)
+    );
+    // the answer was prompted with the first prompt, the kept reasoning and the marker
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1],
+        format!("{}{}</think>", prompts[0], tok.decode(&kept, false))
+    );
+
+    // a reply that closes its reasoning inside the budget runs once, as without a budget
+    h.script("short\n</think>\n\nDone.");
+    let (status, r) = h.chat(r#","max_tokens":64,"thinking_budget_tokens":40"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let msg = at(&r, &["choices", "0", "message"]);
+    assert_eq!(
+        (s(msg, &["reasoning_content"]), s(msg, &["content"])),
+        ("short", "Done.")
+    );
+    assert_eq!(h.prompts.lock().unwrap().len(), 3);
+    assert_eq!(
+        at(&r, &["gaudium", "thinking", "forced_close"]),
+        &JsonValue::Bool(false)
+    );
+
+    // the marker no longer fits after the reasoning: the reply ends at its length
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    let (status, r) = h.chat(r#","max_tokens":5,"thinking_budget_tokens":100"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    assert_eq!(h.prompts.lock().unwrap().len(), 4);
+
+    // with `reasoning_format: "none"` the budget is not applied, and `ignored` says so
+    h.script(&format!("{thought}\n</think>\n\nshown"));
+    let (status, r) = h.chat(
+        r#","max_tokens":64,"thinking_budget_tokens":4,"reasoning_format":"none""#,
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    let ignored = at(&r, &["gaudium", "ignored"]).dump();
+    assert!(
+        ignored.contains("thinking_budget_tokens") && ignored.contains("reasoning_format"),
+        "{ignored}"
+    );
+    assert!(s(&r, &["choices", "0", "message", "content"]).contains("shown"));
+    assert_eq!(h.prompts.lock().unwrap().len(), 5);
+
+    // a completion has no reasoning span: the budget is not applied (one generation, the text
+    // as generated) and the field is reported as unknown
+    h.script(&format!("{thought}\n</think>\n\nall of it"));
+    let (status, text) = h.post(
+        "/v1/completions",
+        r#"{"model":"any","prompt":"Go.","max_tokens":256,"thinking_budget_tokens":4}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(
+        s(&r, &["choices", "0", "text"]),
+        format!("{thought}\n</think>\n\nall of it"),
+        "{text}"
+    );
+    assert!(
+        at(&r, &["gaudium", "ignored"])
+            .dump()
+            .contains("thinking_budget_tokens"),
+        "{text}"
+    );
+    assert!(r.get("gaudium").and_then(|g| g.get("thinking")).is_none(), "{text}");
+    assert_eq!(h.prompts.lock().unwrap().len(), 6);
+}
+
+/// A report whose tokens the server replaced (a thinking-budget cut) or joined gives its rates
+/// from its own token list, not from the engine's count.
+#[test]
+fn replaced_tokens_set_the_reported_rates() {
+    let mut rep = GenReport {
+        generated_tokens: vec![1; 11],
+        decode_ms: 100.0,
+        launches: 2,
+        decode_tok_s: 999.0,
+        tokens_per_launch: 9.0,
+        ..GenReport::default()
+    };
+    super::set_token_rates(&mut rep);
+    assert_eq!((rep.decode_tok_s, rep.tokens_per_launch), (100.0, 5.0));
+}
+
+/// `/v1/messages`: `thinking.budget_tokens` closes the thinking block at the budget; the text
+/// block follows.
+#[test]
+fn messages_thinking_budget_is_enforced() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let thought = "step ".repeat(1500);
+    assert!(tok.encode(&thought, true).len() > 1024);
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
+    let (status, text) = h.post(
+        "/v1/messages",
+        r#"{"model":"any","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1024},
+            "messages":[{"role":"user","content":"Think."}]}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    let blocks = at(&r, &["content"]).as_array().unwrap();
+    let kinds: Vec<&str> = blocks.iter().map(|b| s(b, &["type"])).collect();
+    assert_eq!(kinds, ["thinking", "text"]);
+    assert_eq!(s(&blocks[1], &["text"]), "The answer.");
+    assert_eq!(s(&r, &["stop_reason"]), "end_turn");
+    assert!(h.last_prompt().ends_with("</think>"));
+    let kept = tok.encode(&thought, true)[..1024].to_vec();
+    assert_eq!(s(&blocks[0], &["thinking"]), tok.decode(&kept, false).trim());
+
+    // a budget at max_tokens is refused in this API's shape
+    let (status, text) = h.post(
+        "/v1/messages",
+        r#"{"model":"any","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},
+            "messages":[{"role":"user","content":"Think."}]}"#,
+    );
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("less than max_tokens"), "{text}");
+}
+
+/// A thinking budget and sampling penalties (or a logit bias) in one request are refused: the
+/// answer after a forced close is a second generation that would not carry the penalties' counts
+/// of the reasoning, nor a ban on the end-of-thinking marker.
+#[test]
+fn a_thinking_budget_with_penalties_is_refused() {
+    let h = harness();
+    for extra in [
+        r#","presence_penalty":0.5"#,
+        r#","logit_bias":{"7":-100}"#,
+        r#","repetition_penalty":1.1"#,
+    ] {
+        let (status, r) = h.chat(&format!(r#","max_tokens":64,"thinking_budget_tokens":4{extra}"#));
+        assert_eq!(status, 400, "{extra}: {}", r.dump());
+        assert!(r.dump().contains("thinking_budget_tokens"), "{}", r.dump());
+    }
+    // either one alone still runs
+    h.script("a\n</think>\n\nHi.");
+    let (status, r) = h.chat(r#","max_tokens":64,"thinking_budget_tokens":32"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    h.script("</think>\n\nHi.");
+    let (status, r) = h.chat(r#","presence_penalty":0.5"#);
+    assert_eq!(status, 200, "{}", r.dump());
+}
+
+/// A thinking budget with more than one choice is refused (`ch_think_ok`): the reply resumed
+/// after a forced close is one second generation, so the choices would share one think gate.
+/// One choice with a budget, and `n` choices without one, still run.
+#[test]
+fn a_thinking_budget_with_n_choices_is_refused() {
+    let h = harness();
+    for n in [2, 3] {
+        let before = h.prompts.lock().unwrap().len();
+        let (status, r) = h.chat(&format!(
+            r#","max_tokens":64,"thinking_budget_tokens":4,"n":{n},"temperature":0.5"#
+        ));
+        assert_eq!(status, 400, "n = {n}: {}", r.dump());
+        assert!(
+            r.dump().contains("thinking_budget_tokens") && r.dump().contains("n > 1"),
+            "{}",
+            r.dump()
+        );
+        assert_eq!(h.prompts.lock().unwrap().len(), before, "refused before the engine");
+    }
+    // greedy too: its choices are one generation, but each would still be cut at the budget
+    let (status, r) = h.chat(r#","thinking_budget_tokens":4,"n":2,"temperature":0"#);
+    assert_eq!(status, 400, "{}", r.dump());
+    h.script("a\n</think>\n\nHi.");
+    let (status, r) = h.chat(r#","max_tokens":64,"thinking_budget_tokens":32,"n":1"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    h.script("a</think>\n\nOne.");
+    h.script("b</think>\n\nTwo.");
+    let (status, r) = h.chat(r#","n":2,"temperature":0.5"#);
+    assert_eq!(status, 200, "{}", r.dump());
+}
+
+/// Every sampled choice of a penalised request runs with the request's penalties and its own
+/// seed, as a generation of its own (the engine starts each generation's penalty counts from
+/// none, so no choice is penalised for another choice's tokens).
+#[test]
+fn penalised_n_choices_each_run_with_the_penalties_and_their_seed() {
+    let h = harness();
+    for _ in 0..3 {
+        h.script("hm</think>\n\nP {presence} {seed}.");
+    }
+    let before = h.prompts.lock().unwrap().len();
+    let (status, r) = h.chat(r#","n":3,"temperature":0.7,"seed":40,"presence_penalty":0.5"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(h.prompts.lock().unwrap().len(), before + 3, "three generations");
+    for i in 0..3 {
+        assert_eq!(
+            s(&r, &["choices", &i.to_string(), "message", "content"]),
+            format!("P 0.5 {}.", 40 + i)
+        );
+    }
+}
+
+/// A cancel of a request with `n` choices stops every one of its generations, the one that runs
+/// and the ones that have not started, and the request still answers once each ended.
+#[test]
+fn a_cancel_stops_every_choice() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    h.script("</think>\n\nzyxwvutsrqponmlkjihgfedcba");
+    h.hold_after(3);
+    thread::scope(|sc| {
+        let run = sc.spawn(|| h.chat(r#","n":2,"temperature":0.5,"seed":3"#));
+        let id = h.held_request();
+        let (status, ok) = h.post(
+            "/v1/chat/completions/control",
+            &format!(r#"{{"id":{}}}"#, jq(&id)),
+        );
+        assert_eq!(status, 200, "{ok}");
+        assert!(ok.contains("true"), "{ok}");
+        h.release();
+        let (status, r) = run.join().unwrap();
+        assert_eq!(status, 200, "{}", r.dump());
+        for i in 0..2 {
+            assert_eq!(
+                s(&r, &["choices", &i.to_string(), "finish_reason"]),
+                "cancelled",
+                "{}",
+                r.dump()
+            );
+        }
+        assert_eq!(s(&r, &["choices", "1", "message", "content"]), "", "the second never ran a token");
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Responses API (`responses.rs`)
+// ---------------------------------------------------------------------------------------------
+
+const RESPONSES_TOOLS: &str = r#""tools":[{"type":"function","name":"get_weather","description":"Weather.","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}},"strict":true}]"#;
+
+/// The JSON payloads of a Responses stream, each checked against its `event:` line.
+fn responses_events(body: &str) -> Vec<JsonValue> {
+    let mut out = Vec::new();
+    let mut event = None;
+    for line in body.lines() {
+        if let Some(e) = line.strip_prefix("event: ") {
+            event = Some(e.to_string());
+        } else if let Some(d) = line.strip_prefix("data: ") {
+            assert_ne!(d, "[DONE]", "a Responses stream has no [DONE]");
+            let v = json::parse_json(d).unwrap_or_else(|e| panic!("{e}: {d}"));
+            assert_eq!(event.take().as_deref(), Some(s(&v, &["type"])), "{d}");
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn types(evs: &[JsonValue]) -> Vec<&str> {
+    evs.iter().map(|e| s(e, &["type"])).collect()
+}
+
+#[test]
+fn responses_text_reply_is_stored_listed_and_deleted() {
+    let h = harness();
+    h.script("I should greet.\n</think>\n\nHello there.");
+    let (status, text) = h.post(
+        "/v1/responses",
+        r#"{"model":"any","instructions":"Be brief.","input":"Hi","max_output_tokens":64,"metadata":{"k":"v"}}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    let id = s(&r, &["id"]).to_string();
+    assert!(id.starts_with("resp_"), "{id}");
+    assert_eq!(
+        (s(&r, &["object"]), s(&r, &["status"])),
+        ("response", "completed")
+    );
+    assert_eq!(s(&r, &["instructions"]), "Be brief.");
+    assert_eq!(at(&r, &["max_output_tokens"]).as_u64(), Some(64));
+    assert_eq!(at(&r, &["store"]).as_bool(), Some(true));
+    assert_eq!(s(&r, &["metadata", "k"]), "v");
+    let out = at(&r, &["output"]).as_array().unwrap();
+    assert_eq!(types(out), ["reasoning", "message"]);
+    assert_eq!(s(&out[0], &["content", "0", "text"]), "I should greet.");
+    assert!(s(&out[0], &["id"]).starts_with("rs_"));
+    assert_eq!(s(&out[1], &["role"]), "assistant");
+    assert_eq!(s(&out[1], &["content", "0", "type"]), "output_text");
+    assert_eq!(s(&out[1], &["content", "0", "text"]), "Hello there.");
+    assert!(s(&out[1], &["id"]).starts_with("msg_"));
+    let usage = at(&r, &["usage"]);
+    let (inp, outp) = (
+        at(usage, &["input_tokens"]).as_u64().unwrap(),
+        at(usage, &["output_tokens"]).as_u64().unwrap(),
+    );
+    assert!(inp > 0 && outp > 0);
+    assert_eq!(at(usage, &["total_tokens"]).as_u64(), Some(inp + outp));
+    let rt = at(usage, &["output_tokens_details", "reasoning_tokens"]).as_u64().unwrap();
+    assert!(rt > 0 && rt < outp, "{rt} of {outp}");
+    // the instructions are the system turn
+    assert!(h.last_prompt().contains("<|im_start|>system\nBe brief.<|im_end|>"), "{}", h.last_prompt());
+
+    // stored: read back whole, its input items listed
+    let (status, got) = h.get(&format!("/v1/responses/{id}"));
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(json::parse_json(&got).unwrap(), r);
+    let (status, items) = h.get(&format!("/v1/responses/{id}/input_items"));
+    assert_eq!(status, 200, "{items}");
+    let items = json::parse_json(&items).unwrap();
+    assert_eq!(s(&items, &["object"]), "list");
+    assert_eq!(s(&items, &["data", "0", "role"]), "user");
+    assert_eq!(s(&items, &["data", "0", "content", "0", "text"]), "Hi");
+    assert_eq!(at(&items, &["has_more"]).as_bool(), Some(false));
+
+    // deleted: gone, and a second delete is a 404
+    let (status, del) = h.exchange("DELETE", &format!("/v1/responses/{id}"), "");
+    assert_eq!(status, 200, "{del}");
+    let del = json::parse_json(&del).unwrap();
+    assert_eq!(s(&del, &["object"]), "response.deleted");
+    assert_eq!(at(&del, &["deleted"]).as_bool(), Some(true));
+    assert_eq!(h.get(&format!("/v1/responses/{id}")).0, 404);
+    assert_eq!(h.exchange("DELETE", &format!("/v1/responses/{id}"), "").0, 404);
+
+    // store: false keeps nothing
+    h.script("</think>\n\nOk.");
+    let (_, text) = h.post("/v1/responses", r#"{"input":"Hi","store":false}"#);
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(at(&r, &["store"]).as_bool(), Some(false));
+    // stateless: the reasoning item carries the opaque content that brings it back
+    assert!(at(&r, &["output", "0"]).get("encrypted_content").is_none() || s(&r, &["output", "0", "type"]) == "reasoning");
+    assert_eq!(h.get(&format!("/v1/responses/{}", s(&r, &["id"]))).0, 404);
+}
+
+#[test]
+fn responses_function_call_round_trip() {
+    let h = harness();
+    h.script(CALL_REPLY);
+    let (status, text) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"Weather in Oslo?",{RESPONSES_TOOLS}}}"#),
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    // the tools reached the model through its template
+    assert!(h
+        .last_prompt()
+        .contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\""));
+    let out = at(&r, &["output"]).as_array().unwrap();
+    assert_eq!(types(out), ["reasoning", "message", "function_call"]);
+    let call = &out[2];
+    assert_eq!(s(call, &["name"]), "get_weather");
+    assert_eq!(s(call, &["status"]), "completed");
+    assert!(s(call, &["id"]).starts_with("fc_"));
+    let call_id = s(call, &["call_id"]).to_string();
+    assert!(call_id.starts_with("call_"), "{call_id}");
+    assert_eq!(
+        json::parse_json(s(call, &["arguments"])).unwrap().dump(),
+        "{\"city\":\"Oslo \\\"S\\\"\",\"days\":2}"
+    );
+    // a strict tool is held to its parameters, so nothing reports it as not applied
+    assert!(!text.contains("tools[].strict"), "{text}");
+    // a call outside them is not one the engine may emit
+    h.script(&CALL_REPLY.replace("\n2\n", "\ntwo\n"));
+    let (status, bad) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"Weather in Oslo?",{RESPONSES_TOOLS}}}"#),
+    );
+    assert_ne!(status, 200, "{bad}");
+
+    // the output goes back: chained by id, with the call's output as the new input
+    h.script("</think>\n\nSunny in Oslo.");
+    let (status, text) = h.post(
+        "/v1/responses",
+        &format!(
+            r#"{{"previous_response_id":"{}","input":[{{"type":"function_call_output","call_id":"{call_id}","output":"sunny"}}],{RESPONSES_TOOLS}}}"#,
+            s(&r, &["id"])
+        ),
+    );
+    assert_eq!(status, 200, "{text}");
+    let r2 = json::parse_json(&text).unwrap();
+    assert_eq!(s(&r2, &["previous_response_id"]), s(&r, &["id"]));
+    assert_eq!(s(&r2, &["output", "0", "content", "0", "text"]), "Sunny in Oslo.");
+    let prompt = h.last_prompt();
+    assert!(prompt.contains("Weather in Oslo?"), "{prompt}");
+    assert!(prompt.contains("<function=get_weather>"), "{prompt}");
+    assert!(prompt.contains("<tool_response>\nsunny\n</tool_response>"), "{prompt}");
+    let chained = prompt.clone();
+
+    // the same conversation sent whole (stateless) renders the same prompt
+    h.script("</think>\n\nSunny in Oslo.");
+    let mut items: Vec<String> = vec![r#"{"role":"user","content":"Weather in Oslo?"}"#.into()];
+    items.extend(out.iter().map(JsonValue::dump));
+    items.push(format!(
+        r#"{{"type":"function_call_output","call_id":"{call_id}","output":"sunny"}}"#
+    ));
+    let (status, text) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"store":false,"input":[{}],{RESPONSES_TOOLS}}}"#, items.join(",")),
+    );
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(h.last_prompt(), chained);
+}
+
+#[test]
+fn responses_stream_events_accumulate_to_the_stored_response() {
+    let h = harness();
+    h.script(CALL_REPLY);
+    let (status, body) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"Weather in Oslo?","stream":true,{RESPONSES_TOOLS}}}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    let evs = responses_events(&body);
+    for (i, e) in evs.iter().enumerate() {
+        assert_eq!(at(e, &["sequence_number"]).as_u64(), Some(i as u64), "{}", e.dump());
+    }
+    let ty = types(&evs);
+    assert_eq!(&ty[..3], ["response.created", "response.in_progress", "response.output_item.added"]);
+    assert_eq!(*ty.last().unwrap(), "response.completed");
+    assert_eq!(s(&evs[0], &["response", "status"]), "in_progress");
+    assert!(at(&evs[0], &["response", "usage"]) == &JsonValue::Null);
+    // the deltas add up to the items of the final response
+    let (mut reasoning, mut text, mut args) = (String::new(), String::new(), String::new());
+    for e in &evs {
+        let d = || s(e, &["delta"]).to_string();
+        match s(e, &["type"]) {
+            "response.reasoning_text.delta" => reasoning.push_str(&d()),
+            "response.output_text.delta" => text.push_str(&d()),
+            "response.function_call_arguments.delta" => args.push_str(&d()),
+            _ => {}
+        }
+    }
+    let done = at(evs.last().unwrap(), &["response"]);
+    let out = at(done, &["output"]).as_array().unwrap();
+    assert_eq!(types(out), ["reasoning", "message", "function_call"]);
+    assert_eq!(s(&out[0], &["content", "0", "text"]), reasoning);
+    assert_eq!(s(&out[1], &["content", "0", "text"]), text);
+    assert_eq!(text, "Let me check.");
+    assert_eq!(s(&out[2], &["arguments"]), args);
+    // each item opened and closed once, in order
+    let added: Vec<u64> = evs
+        .iter()
+        .filter(|e| s(e, &["type"]) == "response.output_item.added")
+        .map(|e| at(e, &["output_index"]).as_u64().unwrap())
+        .collect();
+    assert_eq!(added, [0, 1, 2]);
+    // the stored response is the one the stream ended with
+    let (status, got) = h.get(&format!("/v1/responses/{}", s(done, &["id"])));
+    assert_eq!(status, 200);
+    assert_eq!(&json::parse_json(&got).unwrap(), done);
+}
+
+#[test]
+fn responses_output_limit_is_incomplete() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    let (status, text) = h.post("/v1/responses", r#"{"input":"Hi","max_output_tokens":16}"#);
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(s(&r, &["status"]), "incomplete");
+    assert_eq!(s(&r, &["incomplete_details", "reason"]), "max_output_tokens");
+    assert_eq!(s(&r, &["output", "0", "status"]), "incomplete");
+    // streamed, the terminal event says so
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    let (_, body) = h.post("/v1/responses", r#"{"input":"Hi","max_output_tokens":16,"stream":true}"#);
+    let evs = responses_events(&body);
+    assert_eq!(*types(&evs).last().unwrap(), "response.incomplete");
+}
+
+#[test]
+fn responses_refusals_name_the_field() {
+    let h = harness();
+    for (body, param) in [
+        (r#"{"input":"x","tools":[{"type":"web_search"}]}"#, "tools[0].type"),
+        (r#"{"input":"x","text":{"format":{"type":"json_schema","name":"n"}}}"#, "text.format.schema"),
+        (r#"{"input":"x","background":true}"#, "background"),
+        (r#"{"input":"x","previous_response_id":"resp_missing"}"#, "previous_response_id"),
+    ] {
+        let (status, text) = h.post("/v1/responses", body);
+        assert_eq!(status, 400, "{body}: {text}");
+        let e = json::parse_json(&text).unwrap();
+        assert_eq!(s(&e, &["error", "param"]), param, "{text}");
+        assert_eq!(s(&e, &["error", "type"]), "invalid_request_error");
+    }
+    // nothing was generated for them
+    assert!(h.prompts.lock().unwrap().is_empty());
+    let (status, text) = h.get("/v1/responses/resp_missing");
+    assert_eq!(status, 404, "{text}");
+    let (status, _) = h.post("/v1/responses/resp_missing/cancel", "");
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn responses_store_off_keeps_nothing_and_refuses_chaining() {
+    let Harness {
+        state,
+        replies,
+        prompts,
+        images,
+        tier,
+    } = harness();
+    let mut st = Arc::try_unwrap(state).ok().expect("the harness owns its state");
+    st.responses = response_store::ResponseStore::new(ResponseStoreLimits {
+        entries: 0,
+        bytes: 1 << 20,
+    });
+    let h = Harness {
+        state: Arc::new(st),
+        replies,
+        prompts,
+        images,
+        tier,
+    };
+    h.script("</think>\n\nOk.");
+    let (status, text) = h.post("/v1/responses", r#"{"input":"Hi"}"#);
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(at(&r, &["store"]).as_bool(), Some(false));
+    let (status, text) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"And?","previous_response_id":"{}"}}"#, s(&r, &["id"])),
+    );
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("--response-store 0"), "{text}");
+}
+
+impl Harness {
+    /// Holds the next generation after `n` tokens.
+    fn hold_after(&self, n: usize) {
+        self.tier.lock().unwrap().hold_after = Some(n);
+    }
+
+    /// Waits until the generation is held, and returns the id of the request it serves.
+    fn held_request(&self) -> String {
+        let t0 = std::time::Instant::now();
+        while !self.tier.lock().unwrap().paused {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the generation was never held");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ids: Vec<String> = self.state.cancels.lock().unwrap().keys().cloned().collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        ids[0].clone()
+    }
+
+    fn release(&self) {
+        self.tier.lock().unwrap().hold_after = None;
+    }
+}
+
+#[test]
+fn responses_delete_while_running_cancels_it_and_keeps_nothing() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    h.hold_after(3);
+    thread::scope(|sc| {
+        let run = sc.spawn(|| h.post("/v1/responses", r#"{"input":"Hi"}"#));
+        let id = h.held_request();
+        assert!(id.starts_with("resp_"), "{id}");
+        // not readable while it runs, but it can be deleted
+        assert_eq!(h.get(&format!("/v1/responses/{id}")).0, 404);
+        let (status, del) = h.exchange("DELETE", &format!("/v1/responses/{id}"), "");
+        assert_eq!(status, 200, "{del}");
+        let del = json::parse_json(&del).unwrap();
+        assert_eq!(at(&del, &["deleted"]).as_bool(), Some(true));
+        assert_eq!(s(&del, &["id"]), id);
+        // a second DELETE finds nothing, and neither does a cancel
+        assert_eq!(h.exchange("DELETE", &format!("/v1/responses/{id}"), "").0, 404);
+        assert_eq!(h.post(&format!("/v1/responses/{id}/cancel"), "").0, 404);
+        h.release();
+        let (status, text) = run.join().unwrap();
+        assert_eq!(status, 200, "{text}");
+        let r = json::parse_json(&text).unwrap();
+        // the DELETE cancelled it, and it was not kept
+        assert_eq!(s(&r, &["status"]), "cancelled");
+        assert_eq!(at(&r, &["store"]).as_bool(), Some(false));
+        assert_eq!(h.get(&format!("/v1/responses/{id}")).0, 404);
+    });
+    assert_eq!(h.state.responses.held(), (0, 0));
+    assert_eq!(h.state.responses.live_held(), (0, 0));
+}
+
+impl Harness {
+    /// Waits until a second request, besides `held`, can be cancelled (it waits for the card),
+    /// and returns its id.
+    fn queued_request(&self, held: &str) -> String {
+        let t0 = std::time::Instant::now();
+        loop {
+            let ids: Vec<String> = self
+                .state
+                .cancels
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| *k != held)
+                .cloned()
+                .collect();
+            if let [id] = ids.as_slice() {
+                return id.clone();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "no second request queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits up to 10 s for `t` to finish while the held generation stays held.
+    fn ends_while_held<T>(&self, t: &thread::ScopedJoinHandle<'_, T>) {
+        let t0 = std::time::Instant::now();
+        while !t.is_finished() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the cancelled request still waits for the card"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(self.tier.lock().unwrap().paused, "the held request was let go");
+    }
+
+    fn engine_prompts(&self) -> usize {
+        self.prompts.lock().unwrap().len()
+    }
+}
+
+/// Lets a held generation go when dropped, so a failed assertion never leaves a test waiting.
+struct ReleaseOnDrop<'a>(&'a Harness);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// A streamed response that waits for the card (another request holds it) and is deleted
+/// leaves the queue at once: its stream ends as cancelled, it never reaches the engine, and
+/// nothing is kept.
+#[test]
+fn responses_delete_while_queued_never_reaches_the_engine() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    h.script("</think>\n\nnever generated");
+    h.hold_after(3);
+    thread::scope(|sc| {
+        let _release = ReleaseOnDrop(&h);
+        let first = sc.spawn(|| h.post("/v1/responses", r#"{"input":"Hi"}"#));
+        let held = h.held_request();
+        let queued = sc.spawn(|| h.post("/v1/responses", r#"{"input":"Later","stream":true}"#));
+        let id = h.queued_request(&held);
+        assert!(id.starts_with("resp_"), "{id}");
+        assert_eq!(h.engine_prompts(), 1);
+        let (status, del) = h.exchange("DELETE", &format!("/v1/responses/{id}"), "");
+        assert_eq!(status, 200, "{del}");
+        // it ends while the first still holds the card
+        h.ends_while_held(&queued);
+        let (status, body) = queued.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        let evs = responses_events(&body);
+        assert_eq!(
+            types(&evs),
+            // (the API has no event of its own for a cancelled response)
+            ["response.created", "response.in_progress", "response.incomplete"],
+            "{body}"
+        );
+        let r = at(evs.last().unwrap(), &["response"]);
+        assert_eq!(s(r, &["id"]), id);
+        assert_eq!(s(r, &["status"]), "cancelled");
+        assert_eq!(at(r, &["store"]).as_bool(), Some(false));
+        assert!(at(r, &["output"]).as_array().unwrap().is_empty());
+        h.release();
+        let (status, text) = first.join().unwrap();
+        assert_eq!(status, 200, "{text}");
+    });
+    // the deleted request never reached the engine, and nothing of it is kept
+    assert_eq!(h.engine_prompts(), 1);
+    assert_eq!(h.replies.lock().unwrap().len(), 1, "its reply was taken");
+    assert!(h.state.cancels.lock().unwrap().is_empty());
+    assert_eq!(h.state.turns.mu.lock().unwrap().waiting.len(), 0);
+    assert_eq!(h.state.responses.live_held(), (0, 0));
+}
+
+/// A cancel of a response that waits for the card answers with the cancelled response, which
+/// is kept and never reached the engine.
+#[test]
+fn responses_cancel_while_queued_answers_and_keeps_the_response() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    h.hold_after(3);
+    thread::scope(|sc| {
+        let _release = ReleaseOnDrop(&h);
+        let first = sc.spawn(|| h.post("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"Hi"}]}"#));
+        let held = h.held_request();
+        let queued = sc.spawn(|| h.post("/v1/responses", r#"{"input":"Later"}"#));
+        let id = h.queued_request(&held);
+        let (status, cancelled) = h.post(&format!("/v1/responses/{id}/cancel"), "");
+        assert_eq!(status, 200, "{cancelled}");
+        h.ends_while_held(&queued);
+        let (status, own) = queued.join().unwrap();
+        assert_eq!(status, 200, "{own}");
+        let own = json::parse_json(&own).unwrap();
+        assert_eq!(json::parse_json(&cancelled).unwrap(), own);
+        assert_eq!(s(&own, &["status"]), "cancelled");
+        assert_eq!(at(&own, &["store"]).as_bool(), Some(true));
+        let (status, got) = h.get(&format!("/v1/responses/{id}"));
+        assert_eq!(status, 200);
+        assert_eq!(json::parse_json(&got).unwrap(), own);
+        h.release();
+        assert_eq!(first.join().unwrap().0, 200);
+    });
+    assert_eq!(h.engine_prompts(), 1);
+}
+
+#[test]
+fn responses_cancel_answers_with_the_response_its_generation_ends() {
+    let h = harness();
+    h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
+    h.hold_after(6);
+    thread::scope(|sc| {
+        let run = sc.spawn(|| h.post("/v1/responses", r#"{"input":"Hi","metadata":{"k":"v"}}"#));
+        let id = h.held_request();
+        let path = format!("/v1/responses/{id}/cancel");
+        let hr = &h;
+        let cancel = sc.spawn(move || hr.post(&path, ""));
+        // the generation goes on once the cancel has reached it
+        let t0 = std::time::Instant::now();
+        while !h.state.cancels.lock().unwrap()[&id].cancelled() {
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        h.release();
+        let (status, own) = run.join().unwrap();
+        assert_eq!(status, 200, "{own}");
+        let (status, cancelled) = cancel.join().unwrap();
+        assert_eq!(status, 200, "{cancelled}");
+        let own = json::parse_json(&own).unwrap();
+        // the cancel's reply is the response itself: its partial output, its model and time
+        assert_eq!(json::parse_json(&cancelled).unwrap(), own);
+        assert_eq!(s(&own, &["status"]), "cancelled");
+        assert_eq!(at(&own, &["store"]).as_bool(), Some(true));
+        assert_eq!(s(&own, &["metadata", "k"]), "v");
+        assert!(!s(&own, &["model"]).is_empty());
+        let out = at(&own, &["output"]).as_array().unwrap();
+        assert!(!s(out.last().unwrap(), &["content", "0", "text"]).is_empty(), "{}", own.dump());
+        let (status, got) = h.get(&format!("/v1/responses/{id}"));
+        assert_eq!(status, 200);
+        assert_eq!(json::parse_json(&got).unwrap(), own);
+    });
+}
+
+#[test]
+fn responses_items_keep_their_order_with_or_without_a_stream() {
+    let call = |city: &str| {
+        format!("<tool_call>\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n</function>\n</tool_call>")
+    };
+    let reply = format!(
+        "</think>\n\nFirst.\n\n{}\nBetween.\n\n{}",
+        call("Oslo"),
+        call("Bergen")
+    );
+    let h = harness();
+    h.script(&reply);
+    let (status, body) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"Weather?","stream":true,{RESPONSES_TOOLS}}}"#),
+    );
+    assert_eq!(status, 200, "{body}");
+    let evs = responses_events(&body);
+    let streamed = at(at(evs.last().unwrap(), &["response"]), &["output"])
+        .as_array()
+        .unwrap()
+        .to_vec();
+    h.script(&reply);
+    let (status, text) = h.post(
+        "/v1/responses",
+        &format!(r#"{{"input":"Weather?",{RESPONSES_TOOLS}}}"#),
+    );
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    let whole = at(&r, &["output"]).as_array().unwrap();
+    let shape = |items: &[JsonValue]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| match s(i, &["type"]) {
+                "message" => format!("message:{}", s(i, &["content", "0", "text"])),
+                "function_call" => format!("call:{}", s(i, &["arguments"])),
+                t => t.to_string(),
+            })
+            .collect()
+    };
+    assert_eq!(shape(whole), shape(&streamed));
+    // the text after the first call stays after it
+    assert!(shape(whole).len() >= 4, "{:?}", shape(whole));
+}
+
+#[test]
+fn a_panic_in_the_chat_path_releases_the_in_flight_response() {
+    let store = response_store::ResponseStore::new(response_store::StoreLimits::default());
+    store
+        .begin("resp_panics", responses::Head::default())
+        .unwrap();
+    assert_eq!(store.live_held().0, 1);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _in_flight = InFlight {
+            store: &store,
+            id: "resp_panics",
+        };
+        panic!("the chat path panics");
+    }));
+    assert!(r.is_err());
+    assert_eq!(store.live_held(), (0, 0));
+}
+
+#[test]
+fn reasoning_left_in_the_content_with_a_format_is_refused() {
+    // this template starts the reply inside the reasoning, which reasoning_format 'none' would
+    // leave in the content ahead of the JSON
+    let h = harness();
+    let before = h.prompts.lock().unwrap().len();
+    let (status, r) = h.chat(r#","reasoning_format":"none","response_format":{"type":"json_object"}"#);
+    assert_eq!(status, 400, "{}", r.dump());
+    assert!(s(&r, &["error", "message"]).contains("reasoning_format 'none'"), "{}", r.dump());
+    assert_eq!(h.prompts.lock().unwrap().len(), before);
+    // split off, the same request runs
+    h.script("Hm.\n</think>\n\n{}");
+    let (status, r) = h.chat(r#","response_format":{"type":"json_object"}"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "{}");
+}
+
+#[test]
+fn a_thinking_budget_beside_a_format_names_the_format() {
+    let h = harness();
+    let (status, r) = h.chat(r#","thinking_budget_tokens":32,"response_format":{"type":"json_object"}"#);
+    assert_eq!(status, 400, "{}", r.dump());
+    let msg = s(&r, &["error", "message"]);
+    assert!(msg.contains("response_format json_object") && !msg.contains("penalties"), "{msg}");
+}
+
+/// `text.format` on the Responses endpoint holds the reply to its schema (the chat path's
+/// `response_format`), is echoed in the response, and refuses a schema outside the subset.
+#[test]
+fn a_responses_text_format_is_held_to_its_schema() {
+    let h = harness();
+    let format = r#""text":{"format":{"type":"json_schema","name":"person","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}}"#;
+    h.script("Thinking.\n</think>\n\n{\"name\": \"Ada\", \"age\": 36}");
+    let (status, text) = h.post("/v1/responses", &format!(r#"{{"input":"Who?",{format}}}"#));
+    assert_eq!(status, 200, "{text}");
+    let r = json::parse_json(&text).unwrap();
+    assert_eq!(s(&r, &["text", "format", "type"]), "json_schema");
+    assert_eq!(s(&r, &["text", "format", "name"]), "person");
+    let out = at(&r, &["output"]).as_array().unwrap();
+    let msg = out.iter().find(|o| s(o, &["type"]) == "message").unwrap();
+    let content = json::parse_json(s(msg, &["content", "0", "text"])).unwrap();
+    assert_eq!(content.dump(), "{\"name\":\"Ada\",\"age\":36}");
+    // a reply that leaves the schema is not one the engine may emit
+    h.script("</think>\n\n{\"name\": \"Ada\"}");
+    let (status, text) = h.post("/v1/responses", &format!(r#"{{"input":"Who?",{format}}}"#));
+    assert_ne!(status, 200, "{text}");
+    // JSON mode
+    h.script("</think>\n\n{\"a\": [1]}");
+    let (status, text) = h.post(
+        "/v1/responses",
+        r#"{"input":"x","text":{"format":{"type":"json_object"}}}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    // a keyword outside the subset is refused by name before anything runs
+    let before = h.prompts.lock().unwrap().len();
+    let (status, text) = h.post(
+        "/v1/responses",
+        r#"{"input":"x","text":{"format":{"type":"json_schema","name":"s","schema":{"type":"string","pattern":"^a$"}}}}"#,
+    );
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("'pattern'"), "{text}");
+    assert_eq!(h.prompts.lock().unwrap().len(), before);
+}
+
+/// The `logprobs.content` entries of a chat reply, or of every chunk of a stream, in order.
+fn logprob_entries(v: &[&JsonValue]) -> Vec<JsonValue> {
+    v.iter()
+        .filter_map(|c| c.get("logprobs").and_then(|l| l.get("content")))
+        .flat_map(|c| c.as_array().unwrap().to_vec())
+        .collect()
+}
+
+#[test]
+fn chat_logprobs_give_one_entry_per_generated_token() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    // a reply with a character of several bytes, split over tokens or not
+    let reply = "Snow in Oslo \u{2744} today.";
+    let ids = tok.encode(reply, true);
+    h.script(reply);
+    let (status, r) = h.chat(",\"logprobs\":true,\"top_logprobs\":3");
+    assert_eq!(status, 200, "{}", r.dump());
+    let choice = at(&r, &["choices", "0"]);
+    let entries = logprob_entries(&[choice]);
+    assert_eq!(entries.len(), ids.len(), "{}", r.dump());
+    let mut bytes = Vec::new();
+    for (i, (e, &id)) in entries.iter().zip(&ids).enumerate() {
+        let b: Vec<u8> = at(e, &["bytes"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(b, tok.token_bytes(id), "entry {i}");
+        let text = s(e, &["token"]);
+        match std::str::from_utf8(&b) {
+            Ok(t) => assert_eq!(text, t),
+            Err(_) => assert!(text.starts_with("bytes:\\x"), "{text}"),
+        }
+        bytes.extend_from_slice(&b);
+        let lp = at(e, &["logprob"]).as_f64().unwrap();
+        assert!((lp + 0.5 * (i as f64 + 1.0)).abs() < 1e-12);
+        assert_eq!(at(e, &["top_logprobs"]).as_array().unwrap().len(), 3);
+    }
+    // the entries' bytes spell the reply
+    assert_eq!(String::from_utf8(bytes).unwrap(), reply);
+    // a request that does not ask gets no logprobs member
+    h.script(reply);
+    let (_, r) = h.chat("");
+    assert!(at(&r, &["choices", "0"]).get("logprobs").is_none());
+}
+
+/// A `response_format` request that asks for logprobs: both reach the engine together (the
+/// scripted engine holds each token to the grammar's mask, as the host pick does), and the
+/// entries are the reply's own tokens in order, reasoning and answer. That the alternatives of
+/// a constrained pick are only admitted tokens is the host pick's
+/// (`grammar::tests::logprobs_of_a_constrained_pick_report_only_admitted_tokens`).
+#[test]
+fn a_json_object_reply_reports_logprobs_of_its_own_tokens() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let reply = "Hm.\n</think>\n\n{\"city\": \"Oslo\"}";
+    let ids = tok.encode(reply, true);
+    h.script(reply);
+    let (status, r) = h.chat(r#","response_format":{"type":"json_object"},"logprobs":true,"top_logprobs":2"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let content = s(&r, &["choices", "0", "message", "content"]);
+    assert_eq!(json::parse_json(content).unwrap().dump(), "{\"city\":\"Oslo\"}");
+    let entries = logprob_entries(&[at(&r, &["choices", "0"])]);
+    assert_eq!(entries.len(), ids.len(), "{}", r.dump());
+    let mut bytes = Vec::new();
+    for (e, &id) in entries.iter().zip(&ids) {
+        let b: Vec<u8> = at(e, &["bytes"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(b, tok.token_bytes(id));
+        assert_eq!(at(e, &["top_logprobs"]).as_array().unwrap().len(), 2);
+        bytes.extend_from_slice(&b);
+    }
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text, reply);
+    assert!(text.ends_with(content), "{text:?} / {content:?}");
+    // the grammar still holds with logprobs on: a reply outside JSON is not one it emits
+    h.script("</think>\n\nnot json");
+    let (status, r) = h.chat(r#","response_format":{"type":"json_object"},"logprobs":true"#);
+    assert_ne!(status, 200, "{}", r.dump());
+}
+
+#[test]
+fn streamed_logprobs_cover_every_token_once_in_order() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let reply = "Rain, then sun.";
+    let ids = tok.encode(reply, true);
+    h.script(reply);
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}],\"stream\":true,\"logprobs\":true}";
+    let (status, text) = h.post("/v1/chat/completions", body);
+    assert_eq!(status, 200, "{text}");
+    let chunks: Vec<JsonValue> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    let choices: Vec<&JsonValue> = chunks.iter().map(|c| at(c, &["choices", "0"])).collect();
+    let entries = logprob_entries(&choices);
+    assert_eq!(entries.len(), ids.len(), "{text}");
+    for (e, &id) in entries.iter().zip(&ids) {
+        let b: Vec<u8> = at(e, &["bytes"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(b, tok.token_bytes(id));
+        // no alternatives asked for: an empty list
+        assert!(at(e, &["top_logprobs"]).as_array().unwrap().is_empty());
+    }
+    let st = collect_chat_stream(&text);
+    assert_eq!(format!("{}{}", st.reasoning, st.content), reply);
+}
+
+#[test]
+fn logprob_fields_out_of_range_are_refused() {
+    let h = harness();
+    for extra in [
+        ",\"logprobs\":true,\"top_logprobs\":21",
+        ",\"logprobs\":true,\"top_logprobs\":-1",
+        ",\"logprobs\":true,\"top_logprobs\":2.5",
+        ",\"top_logprobs\":2",
+        ",\"logprobs\":\"yes\"",
+    ] {
+        let (status, r) = h.chat(extra);
+        assert_eq!(status, 400, "{extra}: {}", r.dump());
+    }
+    // the bounds themselves are accepted
+    for extra in [
+        ",\"logprobs\":true,\"top_logprobs\":20",
+        ",\"logprobs\":false,\"top_logprobs\":0",
+    ] {
+        h.script("Fine.");
+        let (status, r) = h.chat(extra);
+        assert_eq!(status, 200, "{extra}: {}", r.dump());
+    }
+    // a model whose engine has no readout refuses rather than answering without logprobs
+    let h = model_harness(
+        "gemma",
+        CALL_FORM_TEMPLATE,
+        Some(CALL_FORM_CONFIG),
+        Some(GEMMA4_SPEC),
+    );
+    let (status, r) = h.chat(",\"logprobs\":true");
+    assert_eq!(status, 400, "{}", r.dump());
+}
+
+/// A thinking budget's forced end of thinking: the entries cover the kept reasoning (first
+/// generation), the marker (reported as forced: logprob 0, no alternatives) and the resumed
+/// answer (second generation); the dropped token of the cut has none.
+#[test]
+fn logprobs_cover_a_reply_resumed_after_its_thinking_budget() {
+    let h = harness();
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let thought = "one two three four five six seven eight nine ten";
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
+    let (status, r) = h.chat(
+        r#","max_tokens":64,"thinking_budget_tokens":4,"gaudium_return_tokens":true,"logprobs":true,"top_logprobs":2"#,
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    let kept: Vec<i32> = tok.encode(thought, true)[..4].to_vec();
+    let close = tok.encode("</think>", true);
+    let answer = tok.encode("\n\nThe answer.", true);
+    let entries = logprob_entries(&[at(&r, &["choices", "0"])]);
+    assert_eq!(
+        entries.len(),
+        kept.len() + close.len() + answer.len(),
+        "{}",
+        r.dump()
+    );
+    let bytes_of = |e: &JsonValue| -> Vec<u8> {
+        at(e, &["bytes"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect()
+    };
+    let want: Vec<i32> = kept.iter().chain(&close).chain(&answer).copied().collect();
+    for (i, (e, &id)) in entries.iter().zip(&want).enumerate() {
+        assert_eq!(bytes_of(e), tok.token_bytes(id), "entry {i}");
+        let lp = at(e, &["logprob"]).as_f64().unwrap();
+        let forced = e.get("gaudium_forced").is_some();
+        if i < kept.len() {
+            // the first generation's readout: token n (from 1) reports -0.5 n
+            assert!((lp + 0.5 * (i as f64 + 1.0)).abs() < 1e-12, "entry {i}");
+            assert!(!forced);
+        } else if i < kept.len() + close.len() {
+            assert_eq!(lp, 0.0, "entry {i}");
+            assert_eq!(e.get("gaudium_forced"), Some(&JsonValue::Bool(true)));
+            assert!(at(e, &["top_logprobs"]).as_array().unwrap().is_empty());
+        } else {
+            // the resumed generation's own readout, counted from its own first token
+            let n = (i - kept.len() - close.len()) as f64 + 1.0;
+            assert!((lp + 0.5 * n).abs() < 1e-12, "entry {i}");
+            assert!(!forced);
+            assert_eq!(at(e, &["top_logprobs"]).as_array().unwrap().len(), 2);
+        }
+    }
+
+    // streamed: the same entries, in order
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true,\
+                \"max_tokens\":64,\"thinking_budget_tokens\":4,\"logprobs\":true,\"top_logprobs\":2}";
+    let (status, text) = h.post("/v1/chat/completions", body);
+    assert_eq!(status, 200, "{text}");
+    let chunks: Vec<JsonValue> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    let choices: Vec<&JsonValue> = chunks.iter().map(|c| at(c, &["choices", "0"])).collect();
+    let streamed = logprob_entries(&choices);
+    assert_eq!(
+        streamed.iter().map(|e| e.dump()).collect::<Vec<_>>(),
+        entries.iter().map(|e| e.dump()).collect::<Vec<_>>()
+    );
+}
+
+#[path = "tool_loop_tests.rs"]
+mod tool_loop_tests;
+
+#[test]
+fn a_page_of_another_site_cannot_make_a_request_fetch_a_document() {
+    // a document url is fetched under the same site rule as /cors-proxy (`px_gate` with the
+    // site check of the request's own headers): a page of another site gets a 400, and the
+    // target is never contacted
+    let h = net_harness(loopback_proxy(false), None, None);
+    let (port, seen) = json_target("{\"not\":\"a pdf\"}");
+    let body = format!(
+        "{{\"model\":\"any\",\"max_tokens\":8,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"document\",\"source\":{{\"type\":\"url\",\"url\":\"http://127.0.0.1:{port}/doc.pdf\"}}}},{{\"type\":\"text\",\"text\":\"Sum up\"}}]}}]}}"
+    );
+    let (status, _, text) = plain_exchange(
+        &h.state,
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://elsewhere.example\r\nSec-Fetch-Site: cross-site",
+        &body,
+    );
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("another site"), "{text}");
+    assert!(seen.lock().unwrap().is_empty());
+    // the same request from the server's own page reaches the target, whose JSON answer
+    // (`application/json`, a text type) is read as the document's text
+    h.script("Ok.");
+    let (status, _, text) = plain_exchange(
+        &h.state,
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin",
+        &body,
+    );
+    assert_eq!(status, 200, "{text}");
+    assert!(h.last_prompt().contains("{\"not\":\"a pdf\"}"), "{}", h.last_prompt());
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }

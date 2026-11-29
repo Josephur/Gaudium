@@ -48,6 +48,8 @@ fn version_line() -> String {
 }
 
 fn print_usage() {
+    let store_n = gaudium::server::DEFAULT_RESPONSE_STORE_ENTRIES;
+    let store_mb = gaudium::server::DEFAULT_RESPONSE_STORE_MIB;
     println!(
         "Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1)\n\
          \n\
@@ -151,7 +153,9 @@ fn print_usage() {
          \x20                       reuse), the decoding lanes stepped together in one launch that\n\
          \x20                       reads the weights once. Every stream is token-identical to the\n\
          \x20                       same request run alone. Further requests wait in arrival order;\n\
-         \x20                       a request with images runs alone. Each lane holds the full\n\
+         \x20                       a request with images runs alone; one with sampling penalties,\n\
+         \x20                       logit_bias or structured output is refused (they apply one\n\
+         \x20                       request at a time, at K = 0). Each lane holds the full\n\
          \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
@@ -169,6 +173,18 @@ fn print_usage() {
          \x20                       and /slots show the lanes. With --cache-ram every lane saves\n\
          \x20                       to and restores from the one host-RAM store (an entry one\n\
          \x20                       lane saved is restored into any lane)\n\
+         \x20 --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at\n\
+         \x20                       most 64); a larger n is refused with a 400. A greedy request\n\
+         \x20                       runs once and returns that stream as every choice; sampled\n\
+         \x20                       choice i runs with seed + i (mod 2^64) and is token-identical\n\
+         \x20                       to the request sent alone with that seed and n = 1. With\n\
+         \x20                       --parallel the choices run in lanes beside each other, each\n\
+         \x20                       later one copying the prompt's rows up to the last whole\n\
+         \x20                       prefill tile from the lane that prefilled it; with one lane\n\
+         \x20                       they run one after another, each later one resuming from\n\
+         \x20                       the position the lane kept. usage counts the prompt once.\n\
+         \x20                       n > 1 with thinking_budget_tokens is refused (400), and the\n\
+         \x20                       completion endpoints take n = 1 only\n\
          \x20 --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a\n\
          \x20                       conversation: after another conversation, another model, or\n\
          \x20                       the idle release (--idle-park). What a request could resume\n\
@@ -192,6 +208,22 @@ fn print_usage() {
          \x20                       cache. Needs\n\
          \x20                       --prefix-cache > 0; about 64 KiB per token and 0.15 GiB per\n\
          \x20                       kept position for a 16-attention-layer, 48-DeltaNet-layer model\n\
+         \x20 --response-store <N>  Responses POST /v1/responses keeps in host memory for GET\n\
+         \x20                       /v1/responses/{{id}}, its input_items and previous_response_id\n\
+         \x20                       (default {store_n}; 0 = off: a request with\n\
+         \x20                       previous_response_id is refused). A request with store: false\n\
+         \x20                       is never kept, nor one deleted while it is generated (the\n\
+         \x20                       DELETE cancels it). When the store is full the oldest responses\n\
+         \x20                       leave first; a response larger than the whole store is not kept.\n\
+         \x20                       Response ids carry 128 random bits\n\
+         \x20 --response-store-mb <MiB>\n\
+         \x20                       Bytes the response store may hold, in MiB (default\n\
+         \x20                       {store_mb}). Each response is held as serialised JSON (its\n\
+         \x20                       response object and its conversation's input items) and\n\
+         \x20                       counts those bytes, its id three times and 256 bytes of\n\
+         \x20                       overhead. The request contexts of the responses being\n\
+         \x20                       generated are counted apart and bounded to this size plus the\n\
+         \x20                       256 MiB request limit; a request past that bound gets a 503\n\
          \x20 --queue-config <file> Card-queue settings, re-read on every turn (or GAUDIUM_QUEUE_CONFIG;\n\
          \x20                       default: queue.conf in the parent of GAUDI_LIVE_DIR, the card-lock\n\
          \x20                       state dir). Keys: group_max_wait_min (default 45), group_max_skips\n\
@@ -208,7 +240,16 @@ fn print_usage() {
          \x20                       drafts with the model's own MTP head (no checkpoint; 4 drafts,\n\
          \x20                       3 in the routed mixture-of-experts form; an Inkling 2 model:\n\
          \x20                       its block drafter, 1 draft in its routed form, 7 dense, as\n\
-         \x20                       --spec mtp finds it)\n\
+         \x20                       --spec mtp finds it).\n\
+         \x20                       A request with presence / frequency / repetition penalties\n\
+         \x20                       or logit_bias decodes at K=0 (its tokens are picked on the\n\
+         \x20                       host from the read-back logits, over every generated token,\n\
+         \x20                       reasoning included). So does structured output (chat\n\
+         \x20                       response_format json_object / json_schema, function tools\n\
+         \x20                       with \"strict\": true, Messages output_config.format and strict\n\
+         \x20                       tools, Responses text.format and strict function tools): each\n\
+         \x20                       answer token is masked to what the schema admits;\n\
+         \x20                       the reasoning stays free\n\
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
          \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
          \x20                       (faster decode, its own token stream)\n\
@@ -253,6 +294,7 @@ fn print_usage() {
          \x20 --kv-scales <id=file> K/V calibration of model <id> (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\
+         \x20                       Only the Web UI's files, GET /health and OPTIONS go without it\n\
          \x20 --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that\n\
          \x20                       declares its renderer in the field gaudium_a2ui (true, or an\n\
          \x20                       object with supportedCatalogIds) gets the instructions that teach\n\
@@ -297,8 +339,12 @@ fn print_usage() {
          \x20                       reaches, and plain-http servers used from an https page). Off\n\
          \x20                       by default. It needs the targets it may reach (the two options\n\
          \x20                       below); requests need the API key when one is set; a page of\n\
-         \x20                       another site cannot drive it. GET /gaudium/proxy shows its\n\
-         \x20                       settings and last decisions\n\
+         \x20                       another site cannot drive it, and a request must name this\n\
+         \x20                       server (see --server-name). GET /gaudium/proxy shows its\n\
+         \x20                       settings and last decisions. The Messages API's mcp_servers\n\
+         \x20                       (the MCP connector: the server runs those tools itself) go\n\
+         \x20                       through it too, under the same site rule, lists and limits;\n\
+         \x20                       without --mcp-proxy a request with mcp_servers is refused\n\
          \x20 --mcp-proxy-allow <list>  Targets the proxy may reach, comma separated (repeatable):\n\
          \x20                       host, host:port, *.domain, an address, an address range\n\
          \x20                       (192.0.2.0/24), or * for any target (* needs --api-key). Each\n\
@@ -309,6 +355,14 @@ fn print_usage() {
          \x20                       (localhost:8931, 127.0.0.1, 192.168.0.0/16). An entry here\n\
          \x20                       also allows the target, so an MCP server on this machine\n\
          \x20                       needs this option only\n\
+         \x20 --server-name <list>  Names this server is opened by, comma separated (repeatable),\n\
+         \x20                       for the MCP proxy: its requests must name the server (Host and\n\
+         \x20                       any X-Forwarded-Host or Forwarded host) by an address,\n\
+         \x20                       localhost, a name given here, or a DNS name of the HTTPS\n\
+         \x20                       certificate; any other name is refused, so a page of another\n\
+         \x20                       site cannot point its own name at this server (DNS rebinding).\n\
+         \x20                       Give the name the Web UI is opened by, and a front end's\n\
+         \x20                       public name\n\
          \x20 --mcp-proxy-max-mb <N>  Largest response the proxy passes on, in MiB (default: 64)\n\
          \x20 --mcp-proxy-timeout <secs>  Longest silence of a target, or wait on a page that\n\
          \x20                       stopped reading, before the proxy gives up (default: 600).\n\
@@ -316,6 +370,38 @@ fn print_usage() {
          \x20                       that a front end does not cut it\n\
          \x20 --mcp-proxy-ca <file>  PEM certificate authorities the proxy trusts for https targets\n\
          \x20                       besides the system's (an MCP server with a private certificate)\n\
+         \x20 --pdf-max-mb <N>      Largest PDF read from a request, in MiB (default: 32). PDFs\n\
+         \x20                       arrive as Messages document blocks (base64, or a url fetched\n\
+         \x20                       through the MCP proxy's rules when --mcp-proxy is on), as\n\
+         \x20                       chat file parts (file_data) and as Responses input_file parts\n\
+         \x20                       (file_data, or a file_url fetched as a document url is), each\n\
+         \x20                       also as an uploaded file (file_id); the model reads their text\n\
+         \x20                       layer, page by page. A PDF without one (scanned pages), an\n\
+         \x20                       encrypted one, or one over a limit is refused with a 400 that\n\
+         \x20                       says why\n\
+         \x20 --pdf-max-pages <N>   Most pages read from one PDF (default: 500)\n\
+         \x20 --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every\n\
+         \x20                       read of a stream counted, filtered or not (default: 256).\n\
+         \x20                       Also, each on its own: the most bytes its object parses may\n\
+         \x20                       read and their objects take, and the most text it may yield;\n\
+         \x20                       the text all the documents of one request keep together is\n\
+         \x20                       capped at the same number\n\
+         \x20 --pdf-max-forms <N>   Most form XObjects one PDF may draw, all pages together, a\n\
+         \x20                       form drawn again counted again (default: 100000)\n\
+         \x20 --pdf-max-work <N>    Most steps of work the reader may take over one PDF's\n\
+         \x20                       structure, whatever the kind (default: 20000000): each\n\
+         \x20                       page-tree node visited, object resolved, stream read, filter\n\
+         \x20                       stage, array element, width or CMap entry and content-stream\n\
+         \x20                       operator is a step, counted again each time it is reached\n\
+         \x20 --pdf-max-heap-mb <N>  Most heap the reader may hold while it reads one PDF, in\n\
+         \x20                       MiB, as the allocator counts it on the reading thread\n\
+         \x20                       (default: 1024): checked at every charge of the budgets above,\n\
+         \x20                       so memory no budget covers is still refused. The documents of\n\
+         \x20                       one request hold at most this much together, each read\n\
+         \x20                       counted with what the request held before it\n\
+         \x20 --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,\n\
+         \x20                       chat file parts and Responses input_file parts) one request may\n\
+         \x20                       carry (default: 100)\n\
          \x20 --verbose             Print server, HBM, and recipe diagnostics\n\
          \x20 --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the\n\
          \x20                       last 64 chat requests (job, reply id, endpoint, model,\n\
@@ -323,6 +409,21 @@ fn print_usage() {
          \x20                       event: phase, timings, token counts; never prompt or reply\n\
          \x20                       text). Off by default: the path answers 404. Needs the API key\n\
          \x20                       when one is set\n\
+         \x20 --files-dir <dir>     Serve the Files API (/v1/files: upload, list, get, content,\n\
+         \x20                       delete) with its files kept in <dir>, also across restarts, and\n\
+         \x20                       take file_id sources in chat, Messages and Responses (input_file)\n\
+         \x20                       requests. A request with an anthropic-version or anthropic-beta\n\
+         \x20                       header gets the Messages-API shape, any other the OpenAI shape.\n\
+         \x20                       With --api-key a file belongs to the key that uploaded it. Off by\n\
+         \x20                       default: the paths answer 404\n\
+         \x20 --files-quota-gb <N>  With --files-dir: GiB all files may hold together (decimals\n\
+         \x20                       allowed; default: 16), uploads in progress included. An upload\n\
+         \x20                       that does not fit is refused; a start whose files already hold\n\
+         \x20                       more is refused (docs/files-api.md)\n\
+         \x20 --files-max-mb <N>    With --files-dir: largest single file in MiB (default: 512)\n\
+         \x20 --files-max-count <N> With --files-dir: most files the store holds, whatever their\n\
+         \x20                       size (default: 10000), uploads in progress included. An upload\n\
+         \x20                       past it is refused; a start with more files is refused\n\
          \n\
          Live status environment variables:\n\
          \x20 GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).\n\
@@ -1138,14 +1239,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 let path = next_val(&mut i, "--force-tokens-file")?;
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| format!("read --force-tokens-file {path}: {e}"))?;
-                let ids = text
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        s.parse::<i32>()
-                            .map_err(|_| format!("invalid forced token id '{s}'"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let ids = parse_force_tokens(&text)
+                    .map_err(|e| format!("--force-tokens-file {path}: {e}"))?;
                 params.force_tokens = Some(ids);
             }
             "--verbose" | "-v" => verbose = true,
@@ -1816,6 +1911,23 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         gaudium::signals::term_flag(),
     )?;
     Ok(())
+}
+
+/// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one
+/// too large for a token id, refuses the file; the engine refuses an id past the model's
+/// vocabulary before it generates anything.
+fn parse_force_tokens(text: &str) -> Result<Vec<i32>, String> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u32>()
+                .ok()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    format!("invalid forced token id '{s}' (expected 0..={})", i32::MAX)
+                })
+        })
+        .collect()
 }
 
 fn parse_switch(v: &str, flag: &str) -> Result<bool, String> {
@@ -2544,7 +2656,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from);
     let mut verbose = false;
     let mut debug_endpoints = false;
+    let mut files_dir: Option<PathBuf> = None;
+    let mut files_quota_gb: Option<f64> = None;
+    let mut files_max_mb: Option<f64> = None;
+    let mut files_max_count: Option<u64> = None;
     let mut mcp_proxy = ProxyOptions::default();
+    let mut pdf = gaudium::pdf::Limits::default();
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
     let mut tls_http = gaudium::core::listener::PlainHttpMode::LsHttpRedirect;
@@ -2558,7 +2675,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut cache_ram_bytes: Option<u64> = None;
+    let mut response_store = gaudium::server::ResponseStoreLimits::default();
     let mut parallel = 1u64;
+    let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut cache_max_gb: Option<f64> = None;
     let mut cache_keep_days: Option<f64> = None;
     let mut cache_trim_every: Option<u64> = None;
@@ -2782,6 +2901,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                         )
                     })?;
             }
+            "--max-choices" => {
+                let s = next_val(&mut i, "--max-choices")?;
+                max_choices = s
+                    .parse()
+                    .ok()
+                    .filter(|&n| gaudium::verified::ch_n_ok(n, gaudium::server::MAX_CHOICES))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --max-choices '{s}' (1 to {} choices)",
+                            gaudium::server::MAX_CHOICES
+                        )
+                    })?;
+            }
             "--cache-ram" => {
                 // GiB, whole or decimal ("8", "0.5"); 0 turns the host tier off
                 let s = next_val(&mut i, "--cache-ram")?;
@@ -2791,6 +2923,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .filter(|g: &f64| g.is_finite() && *g >= 0.0)
                     .ok_or_else(|| format!("invalid --cache-ram '{s}' (GiB, 0 = off)"))?;
                 cache_ram_bytes = Some((gib * (1u64 << 30) as f64) as u64);
+            }
+            "--response-store" => {
+                let s = next_val(&mut i, "--response-store")?;
+                response_store.entries = s
+                    .parse()
+                    .map_err(|_| format!("invalid --response-store '{s}' (responses, 0 = off)"))?;
+            }
+            "--response-store-mb" => {
+                let s = next_val(&mut i, "--response-store-mb")?;
+                response_store.bytes = s
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|mb| mb.checked_mul(1 << 20))
+                    .ok_or_else(|| format!("invalid --response-store-mb '{s}' (MiB)"))?;
             }
             "--queue-config" => {
                 queue_config = Some(PathBuf::from(next_val(&mut i, "--queue-config")?))
@@ -2834,6 +2980,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--mcp-proxy-allow-private" => mcp_proxy
                 .allow_private
                 .push(next_val(&mut i, "--mcp-proxy-allow-private")?),
+            "--server-name" => mcp_proxy
+                .server_names
+                .push(next_val(&mut i, "--server-name")?),
             "--mcp-proxy-max-mb" => {
                 let s = next_val(&mut i, "--mcp-proxy-max-mb")?;
                 mcp_proxy.max_response_mb = s
@@ -2849,8 +2998,91 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--mcp-proxy-ca" => {
                 mcp_proxy.ca_file = Some(PathBuf::from(next_val(&mut i, "--mcp-proxy-ca")?))
             }
+            "--pdf-max-mb" => {
+                let s = next_val(&mut i, "--pdf-max-mb")?;
+                pdf.max_bytes = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=4096).contains(&n))
+                    .ok_or_else(|| format!("invalid --pdf-max-mb '{s}' (MiB, 1 to 4096)"))?
+                    << 20;
+            }
+            "--pdf-max-pages" => {
+                let s = next_val(&mut i, "--pdf-max-pages")?;
+                pdf.max_pages = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=1_000_000).contains(&n))
+                    .ok_or_else(|| format!("invalid --pdf-max-pages '{s}' (1 to 1000000)"))?;
+            }
+            "--pdf-max-inflate-mb" => {
+                let s = next_val(&mut i, "--pdf-max-inflate-mb")?;
+                pdf.max_decoded = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=65_536).contains(&n))
+                    .ok_or_else(|| {
+                        format!("invalid --pdf-max-inflate-mb '{s}' (MiB, 1 to 65536)")
+                    })?
+                    << 20;
+            }
+            "--pdf-max-heap-mb" => {
+                let s = next_val(&mut i, "--pdf-max-heap-mb")?;
+                pdf.max_heap = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=1_048_576).contains(&n))
+                    .ok_or_else(|| {
+                        format!("invalid --pdf-max-heap-mb '{s}' (MiB, 1 to 1048576)")
+                    })?
+                    << 20;
+            }
+            "--pdf-max-docs" => {
+                let s = next_val(&mut i, "--pdf-max-docs")?;
+                pdf.max_docs = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=100_000).contains(&n))
+                    .ok_or_else(|| format!("invalid --pdf-max-docs '{s}' (1 to 100000)"))?;
+            }
+            "--pdf-max-forms" => {
+                let s = next_val(&mut i, "--pdf-max-forms")?;
+                pdf.max_forms = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=100_000_000).contains(&n))
+                    .ok_or_else(|| format!("invalid --pdf-max-forms '{s}' (1 to 100000000)"))?;
+            }
+            "--pdf-max-work" => {
+                let s = next_val(&mut i, "--pdf-max-work")?;
+                pdf.max_work = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| (1..=10_000_000_000).contains(&n))
+                    .ok_or_else(|| format!("invalid --pdf-max-work '{s}' (1 to 10000000000)"))?;
+            }
             "--verbose" => verbose = true,
             "--debug-endpoints" => debug_endpoints = true,
+            "--files-dir" => files_dir = Some(PathBuf::from(next_val(&mut i, "--files-dir")?)),
+            "--files-quota-gb" => {
+                files_quota_gb = Some(parse_amount(
+                    &next_val(&mut i, "--files-quota-gb")?,
+                    "--files-quota-gb",
+                )?)
+            }
+            "--files-max-mb" => {
+                files_max_mb = Some(parse_amount(
+                    &next_val(&mut i, "--files-max-mb")?,
+                    "--files-max-mb",
+                )?)
+            }
+            "--files-max-count" => {
+                let s = next_val(&mut i, "--files-max-count")?;
+                files_max_count = Some(
+                    s.parse()
+                        .map_err(|_| format!("invalid --files-max-count '{s}'"))?,
+                );
+            }
             other => return Err(format!("unknown --serve flag '{other}'")),
         }
         i += 1;
@@ -2903,6 +3135,24 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
+    if files_dir.is_none()
+        && (files_quota_gb.is_some() || files_max_mb.is_some() || files_max_count.is_some())
+    {
+        return Err("--files-quota-gb, --files-max-mb and --files-max-count need --files-dir".into());
+    }
+    let files = gaudium::server::file_store::FileStoreOptions {
+        dir: files_dir,
+        quota_bytes: files_quota_gb.map_or(
+            gaudium::server::file_store::DEFAULT_QUOTA_BYTES,
+            |g| (g * (1u64 << 30) as f64) as u64,
+        ),
+        max_file_bytes: files_max_mb.map_or(
+            gaudium::server::file_store::DEFAULT_MAX_FILE_BYTES,
+            |m| (m * (1u64 << 20) as f64) as u64,
+        ),
+        max_files: files_max_count.unwrap_or(gaudium::server::file_store::DEFAULT_MAX_FILES),
+    };
+
     if !profile.is_empty() {
         // as for --generate: the template before the device opens (the batched lane recipes
         // compile in the process, the others load from the recipe cache)
@@ -2932,14 +3182,18 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         vision_max_tokens,
         prefix_slots,
         mcp_proxy,
+        pdf,
         tls_cert,
         tls_key,
         tls_http,
         hsts_max_age,
         cache_ram_bytes,
         parallel,
+        max_choices,
         cache_trim,
         profile,
+        response_store,
+        files,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
@@ -3136,4 +3390,18 @@ fn main() {
         advertised_served_ctx(262_144),
         budget.remaining()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_force_tokens;
+
+    #[test]
+    fn force_tokens_file_refuses_negative_and_oversized_ids() {
+        assert_eq!(parse_force_tokens("1, 2\n3\t4,,"), Ok(vec![1, 2, 3, 4]));
+        assert_eq!(parse_force_tokens(""), Ok(vec![]));
+        assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
+        assert!(parse_force_tokens("2147483648").is_err());
+        assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
+    }
 }
