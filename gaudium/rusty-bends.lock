@@ -1097,6 +1097,64 @@ c1b79be3fde2096a  ik_tile_within_plan  law ik_tile_within_plan : for + rows : Na
 # promise ik_vocab_within_embedding: a vocabulary the guard accepts emits only tokens that are rows of the embedding.
 978d3dbd32f776f1  ik_width_whole_blocks  law ik_width_whole_blocks : for + x : Nat { Bool.and ( ik_width_whole ( x ) , Bool.not ( Bool.and ( Nat.is_gt ( x , 0n ) , Nat.is_eq ( Nat.mod ( x , 128n ) , 0n ) ) ) ) == False { } : Bool }
 # promise ik_width_whole_blocks: a width the shape guard accepts is a non-zero whole number of 128-channel blocks.
+a97ada64ce24bf75  ikf_head_auto_never_refuses  law ikf_head_auto_never_refuses : for l : Bool for cal : Bool { ikf_is_head_refuse ( ikf_decide_mtp_head ( l , cal , IkMtpHeadAuto { } ) ) == False { } : Bool }
+# promise ikf_head_auto_never_refuses: automatic drafter head precision never refuses loading even when drafter layers run in BF16
+4c9adc3817f93522  ikf_head_bf16_always_bf16  law ikf_head_bf16_always_bf16 : for l : Bool for cal : Bool { ikf_decide_mtp_head ( l , cal , IkMtpHeadBf16 { } ) == IkHeadBf16 { } : IkHeadDecision }
+# promise ikf_head_bf16_always_bf16: requesting a 16-bit BF16 drafter head always keeps W_head in BF16 even when drafter layers use FP8
+b08349d68fa1c2db  ikf_head_cal_is_bf16  law ikf_head_cal_is_bf16 : for l : Bool for req : IkMtpHeadPrec { ikf_decide_mtp_head ( l , True { } , req ) == IkHeadBf16 { } : IkHeadDecision }
+# promise ikf_head_cal_is_bf16: calibration loads always keep the MTP drafter vocabulary head in BF16
+e260f1a6f5170cc8  ikf_head_fp8_ready_runs_fp8  law ikf_head_fp8_ready_runs_fp8 : { ikf_decide_mtp_head ( True { } , False { } , IkMtpHeadFp8 { } ) == IkHeadFp8 { } : IkHeadDecision }
+# promise ikf_head_fp8_ready_runs_fp8: requesting an FP8 drafter head activates mtw_W_head when drafter layers run in FP8 outside calibration
+08c3634ddb50af1e  ikf_head_fp8_without_layers_refuses  law ikf_head_fp8_without_layers_refuses : { ikf_decide_mtp_head ( False { } , False { } , IkMtpHeadFp8 { } ) == IkHeadRefuseNoLayers { } : IkHeadDecision }
+# promise ikf_head_fp8_without_layers_refuses: requesting an FP8 drafter head without FP8 drafter layers outside calibration refuses loading
+ffbed5cb0b5ffd6d  ikf_head_no_layers_never_fp8  law ikf_head_no_layers_never_fp8 : for cal : Bool for req : IkMtpHeadPrec { ikf_is_head_fp8 ( ikf_decide_mtp_head ( False { } , cal , req ) ) == False { } : Bool }
+# promise ikf_head_no_layers_never_fp8: when MTP drafter layers are BF16 the drafter head never runs in FP8
+17c4bd6310643d56  ikf_kv_ring_min_fp8_floor  law ikf_kv_ring_min_fp8_floor : for + p : Nat { Nat.is_le ( 256n , ikf_kv_ring_min ( 1n + p , True { } ) ) == True { } : Bool }
+# promise ikf_kv_ring_min_fp8_floor: every positive FP8 KV ring has at least 256 slots (one FP8 softmax P vector block)
+e992d23da6084654  ikf_kv_ring_min_ge_base  law ikf_kv_ring_min_ge_base : for + base : Nat for kv : Bool { Nat.is_le ( base , ikf_kv_ring_min ( base , kv ) ) == True { } : Bool }
+# promise ikf_kv_ring_min_ge_base: the minimum KV ring size is never smaller than the caller's base ring requirement
+0db6c0f85ceb8575  ikf_kv_ring_min_upper_bound  law ikf_kv_ring_min_upper_bound : for + base : Nat for kv : Bool { Nat.is_le ( ikf_kv_ring_min ( base , kv ) , Bool.pick ( Nat , kv , Nat.max ( base , 256n ) , base ) ) == True { } : Bool }
+# promise ikf_kv_ring_min_upper_bound: ikf_kv_ring_min never inflates a ring beyond max(base_ring, 256) under FP8 KV or base_ring under BF16 KV
+a0d34b7ad16c9731  ikf_kv_ring_min_zero  law ikf_kv_ring_min_zero : for kv : Bool { ikf_kv_ring_min ( 0n , kv ) == 0n : Nat }
+# promise ikf_kv_ring_min_zero: a zero sliding-ring requirement stays zero under both BF16 and FP8 KV
+2545f07b9d7fba48  ikf_kv_shape_accepts_valid  law ikf_kv_shape_accepts_valid : for + e : Nat for + cp : Nat for + extra : Nat for kv : Bool { ikf_kv_shape_ok ( 128n , Nat.mul ( ikf_pow2 ( e ) , Bool.pick ( Nat , kv , 256n , 128n ) ) , Nat.mul ( 1n + cp , Bool.pick ( Nat , kv , 256n , 128n ) ) , Nat.add ( Nat.max ( Nat.mul ( ikf_pow2 ( e ) , Bool.pick ( Nat , kv , 256n , 128n ) ) , Nat.mul ( 1n + cp , Bool.pick ( Nat , kv , 256n , 128n ) ) ) , extra ) , kv ) == True { } : Bool }
+# promise ikf_kv_shape_accepts_valid: every head_dim=128 geometry with power-of-two ring slots (blk * 2^e) and positive block-multiple chunk size within max_slots is accepted
+7fe2c29b787e3ec3  ikf_kv_shape_enforces_bounds  law ikf_kv_shape_enforces_bounds : for + r : Nat for + c : Nat for + mx : Nat for kv : Bool for + h : { ikf_kv_shape_ok ( 128n , r , c , mx , kv ) == True { } : Bool } { Bool.and ( Bool.and ( Nat.is_le ( Bool.pick ( Nat , kv , 256n , 128n ) , r ) , Bool.and ( Nat.is_le ( r , mx ) , Nat.is_eq ( Nat.mod ( r , Bool.pick ( Nat , kv , 256n , 128n ) ) , 0n ) ) ) , Bool.and ( Nat.is_le ( Bool.pick ( Nat , kv , 256n , 128n ) , c ) , Bool.and ( Nat.is_le ( c , mx ) , Nat.is_eq ( Nat.mod ( c , Bool.pick ( Nat , kv , 256n , 128n ) ) , 0n ) ) ) ) == True { } : Bool }
+# promise ikf_kv_shape_enforces_bounds: accepted KV shapes guarantee lower (256 FP8 / 128 BF16), upper (max_slots), and divisibility bounds on ring slots and chunk size
+a89070a565add6e3  ikf_kv_shape_rejects_bad_dh  law ikf_kv_shape_rejects_bad_dh : for + dh : Nat for + r : Nat for + c : Nat for + mx : Nat for kv : Bool for h : { Nat.is_eq ( dh , 128n ) == False { } : Bool } { ikf_kv_shape_ok ( dh , r , c , mx , kv ) == False { } : Bool }
+# promise ikf_kv_shape_rejects_bad_dh: the KV shape guard rejects any head dimension other than 128 channels
+a2de50e7c75b1eb8  ikf_kv_st8_recovers_split  law ikf_kv_st8_recovers_split : for + c : Nat { ikf_st8_dst ( Nat.mod ( ikf_kv_v_row ( c , True { } ) , 128n ) ) == lane128 ( c ) : Nat }
+# promise ikf_kv_st8_recovers_split: under FP8 KV, packing any channel c via ikf_kv_v_row(_, True{}) and storing with PACK8_128 recovers split lane order lane128(c)
+a488e3790044b5f4  ikf_kv_v_row_bf16_lane  law ikf_kv_v_row_bf16_lane : for + c : Nat { ikf_kv_v_row ( c , False { } ) == Nat.add ( Nat.mul ( Nat.div ( c , 128n ) , 128n ) , lane128 ( c ) ) : Nat }
+# promise ikf_kv_v_row_bf16_lane: under BF16 KV, every channel c lands at its head's lane128(c) row
+5604c8c8385b9e17  ikf_kv_v_row_same_head  law ikf_kv_v_row_same_head : for + c : Nat for + kv : Bool { Nat.div ( ikf_kv_v_row ( c , kv ) , 128n ) == Nat.div ( c , 128n ) : Nat }
+# promise ikf_kv_v_row_same_head: V-projection row permutation preserves every channel's 128-channel head index (never crosses head boundaries)
+ff55b66364e16c72  ikf_kv_vcw_lane_matches_v_row  law ikf_kv_vcw_lane_matches_v_row : for + c : Nat for + kv : Bool { ikf_kv_vcw_lane ( c , kv ) == Nat.add ( Nat.mul ( Nat.div ( c , 128n ) , 128n ) , lane128 ( ikf_kv_v_row ( c , kv ) ) ) : Nat }
+# promise ikf_kv_vcw_lane_matches_v_row: split f32 convolution tap indices stay in the channel's head block and apply lane128 to ikf_kv_v_row(c, kv_fp8)
+f98bd88a65d3c776  ikf_mtp_auto_never_refuses  law ikf_mtp_auto_never_refuses : for on : Bool for cal : Bool for has : Bool { ikf_is_fp8_refuse ( ikf_decide_mtp_layers ( False { } , on , cal , has ) ) == False { } : Bool }
+# promise ikf_mtp_auto_never_refuses: automatic drafter layer precision never refuses loading regardless of calibration or table availability
+1de59dad62495d07  ikf_mtp_cal_is_bf16  law ikf_mtp_cal_is_bf16 : for s : Bool for on : Bool for has : Bool { ikf_decide_mtp_layers ( s , on , True { } , has ) == IkRunBf16 { } : IkFp8Decision }
+# promise ikf_mtp_cal_is_bf16: calibration loads always keep MTP drafter layers in BF16
+bd904f4a531da705  ikf_mtp_explicit_off_is_bf16  law ikf_mtp_explicit_off_is_bf16 : for cal : Bool for has : Bool { ikf_decide_mtp_layers ( True { } , False { } , cal , has ) == IkRunBf16 { } : IkFp8Decision }
+# promise ikf_mtp_explicit_off_is_bf16: explicitly disabling drafter FP8 always keeps MTP drafter layers in BF16 even when an MTP table exists
+16c5561ba68ab465  ikf_mtp_explicit_on_no_table_refuses  law ikf_mtp_explicit_on_no_table_refuses : { ikf_decide_mtp_layers ( True { } , True { } , False { } , False { } ) == IkRefuseNoTable { } : IkFp8Decision }
+# promise ikf_mtp_explicit_on_no_table_refuses: explicitly requesting FP8 MTP layers without calibrating or an activation-scale table refuses loading
+6a2a0c3187856e7d  ikf_mtp_explicit_on_ready_runs_fp8  law ikf_mtp_explicit_on_ready_runs_fp8 : { ikf_decide_mtp_layers ( True { } , True { } , False { } , True { } ) == IkRunFp8 { } : IkFp8Decision }
+# promise ikf_mtp_explicit_on_ready_runs_fp8: explicitly enabling drafter FP8 runs FP8 MTP layers whenever not calibrating and a scale table exists
+152e75cfd755e38d  ikf_mtp_no_table_never_fp8  law ikf_mtp_no_table_never_fp8 : for s : Bool for on : Bool for cal : Bool { ikf_is_fp8_run ( ikf_decide_mtp_layers ( s , on , cal , False { } ) ) == False { } : Bool }
+# promise ikf_mtp_no_table_never_fp8: MTP drafter layers never run in FP8 without an activation-scale table
+b977ecf562f8e0c6  ikf_weights_auto_never_refuses  law ikf_weights_auto_never_refuses : for cal : Bool for has : Bool { ikf_is_fp8_refuse ( ikf_decide_weights ( IkPrecAuto { } , cal , has ) ) == False { } : Bool }
+# promise ikf_weights_auto_never_refuses: automatic weight precision never refuses loading regardless of calibration or scale table availability
+174a20ba21e29089  ikf_weights_bf16_runs_bf16  law ikf_weights_bf16_runs_bf16 : for cal : Bool for has : Bool { ikf_decide_weights ( IkPrecBf16 { } , cal , has ) == IkRunBf16 { } : IkFp8Decision }
+# promise ikf_weights_bf16_runs_bf16: explicit BF16 precision always keeps Inkling 2 non-expert weights in BF16 regardless of scale tables
+fa280647f048e977  ikf_weights_cal_is_bf16  law ikf_weights_cal_is_bf16 : for req : IkPrecReq for has : Bool { ikf_decide_weights ( req , True { } , has ) == IkRunBf16 { } : IkFp8Decision }
+# promise ikf_weights_cal_is_bf16: calibration loads always choose BF16 execution for Inkling 2 non-expert weights
+28e5586d17dfb58e  ikf_weights_fp8_no_table_refuses  law ikf_weights_fp8_no_table_refuses : { ikf_decide_weights ( IkPrecFp8 { } , False { } , False { } ) == IkRefuseNoTable { } : IkFp8Decision }
+# promise ikf_weights_fp8_no_table_refuses: explicit FP8 non-expert weights without calibration or an activation-scale table refuse loading
+da69cdb15b833784  ikf_weights_fp8_ready_runs_fp8  law ikf_weights_fp8_ready_runs_fp8 : { ikf_decide_weights ( IkPrecFp8 { } , False { } , True { } ) == IkRunFp8 { } : IkFp8Decision }
+# promise ikf_weights_fp8_ready_runs_fp8: explicit FP8 non-expert weights run in FP8 whenever not calibrating and a scale table exists
+9368f531d110bc4d  ikf_weights_no_table_never_fp8  law ikf_weights_no_table_never_fp8 : for req : IkPrecReq for cal : Bool { ikf_is_fp8_run ( ikf_decide_weights ( req , cal , False { } ) ) == False { } : Bool }
+# promise ikf_weights_no_table_never_fp8: Inkling 2 FP8 non-expert weights never run without an activation-scale table
 6551bfd9b79876b5  ikh_buf_bytes_aligned  law ikh_buf_bytes_aligned : for + n : Nat { Nat.mod ( ikh_buf_bytes ( n ) , ikh_buf_unit ( ) ) == 0n : Nat }
 # promise ikh_buf_bytes_aligned: every buffer the plan gives is a whole number of arena units, so the buffers after it stay aligned.
 # harm ikh_buf_bytes_aligned: a buffer after an odd-sized one would start off the arena's alignment.
@@ -2134,6 +2192,30 @@ b5f19ec53334e77f  mtp_ring_slots_found  law mtp_ring_slots_found : for + w : Nat
 8946684f62e3ef8c  mtp_ring_slots_pow2  law mtp_ring_slots_pow2 : for + w : Nat for + a : Nat { Bool.and ( Nat.is_ne ( mtp_ring_slots ( w , a ) , 0n ) , Bool.not ( ik_is_pow2 ( mtp_ring_slots ( w , a ) ) ) ) == False { } : Bool }
 # promise mtp_ring_slots_pow2: a ring the sizing returns (non-zero) has a power-of-two number of slots, so a position's slot is the position modulo the ring.
 # harm mtp_ring_slots_pow2: the context kernel's slot mask would send two live positions to one slot.
+ba9910a26ffcd5a1  mtp_w_attn_closes_residual  law mtp_w_attn_closes_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWo { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_attn_closes_residual: the attention branch returns to the width it read, so its output adds onto the residual stream.
+0ebe7816c82c1791  mtp_w_d_reads_ff  law mtp_w_d_reads_ff : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWd { } , hid , nh , nkv , ff ) == ff : Nat }
+# promise mtp_w_d_reads_ff: the down projection reads the MLP at its full width.
+3a40781a83503acc  mtp_w_gu_feeds_d_twice  law mtp_w_gu_feeds_d_twice : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWgu { } , hid , nh , nkv , ff ) == Nat.mul ( 2n , mtp_w_cols ( MtpWd { } , hid , nh , nkv , ff ) ) : Nat }
+# promise mtp_w_gu_feeds_d_twice: the stacked gate / up projection writes two rows for every column the down projection reads.
+0058d9830797e842  mtp_w_kv_reads_q_input  law mtp_w_kv_reads_q_input : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWkv { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_kv_reads_q_input: the key / value projection reads the same width as the query projection.
+d0c510962efbd5ec  mtp_w_kv_rows_per_head  law mtp_w_kv_rows_per_head : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.div ( mtp_w_rows ( MtpWkv { } , hid , nh , nkv , ff ) , 256n ) == nkv : Nat }
+# promise mtp_w_kv_rows_per_head: the stacked key / value projection has a 128-row key block and a 128-row value block for every key / value head.
+293ee220367c58e3  mtp_w_kv_rows_whole_heads  law mtp_w_kv_rows_whole_heads : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.mod ( mtp_w_rows ( MtpWkv { } , hid , nh , nkv , ff ) , 256n ) == 0n : Nat }
+# promise mtp_w_kv_rows_whole_heads: the rows of the stacked key / value projection are whole key-and-value head pairs.
+64754020c927bfa1  mtp_w_mlp_closes_residual  law mtp_w_mlp_closes_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWd { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWgu { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_mlp_closes_residual: the MLP branch returns to the width it read, so its output adds onto the residual stream.
+827a28cb7eb4d5ee  mtp_w_mlp_reads_residual  law mtp_w_mlp_reads_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWgu { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_mlp_reads_residual: the stacked gate / up projection reads the same width as the query projection.
+0dfb9f52f79cace5  mtp_w_o_reads_q_rows  law mtp_w_o_reads_q_rows : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWo { } , hid , nh , nkv , ff ) == mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_o_reads_q_rows: the output projection reads exactly the rows the query projection writes, one 128-channel block per head.
+428c2883271fcdf1  mtp_w_q_reads_residual  law mtp_w_q_reads_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) == hid : Nat }
+# promise mtp_w_q_reads_residual: the query projection reads the residual stream at its full width.
+9e2db27a9c8d8507  mtp_w_q_rows_per_head  law mtp_w_q_rows_per_head : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.div ( mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) , 128n ) == nh : Nat }
+# promise mtp_w_q_rows_per_head: the query projection has a 128-row block for every query head, no more and no fewer.
+fabfd8ff83d8e553  mtp_w_q_rows_whole_heads  law mtp_w_q_rows_whole_heads : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.mod ( mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) , 128n ) == 0n : Nat }
+# promise mtp_w_q_rows_whole_heads: the rows of the query projection are whole 128-channel heads.
 86e2fe57525a5ec7  mtpf_choice_is_candidate  law mtpf_choice_is_candidate : for drafter : Bool for + hid : Nat for + model_hid : Nat for + vocab : Nat for + model_vocab : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( mtpf_step ( drafter , hid , model_hid , vocab , model_vocab , best , i , rank ) , best , i ) == True { } : Bool }
 # promise mtpf_choice_is_candidate: the chosen drafter file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm mtpf_choice_is_candidate: an index past the candidate list would name no file or another one

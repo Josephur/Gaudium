@@ -12,11 +12,18 @@
 //  index space {NH}.   scalars: T, nch, GQ, goff
 #include "ik_common.h"
 
+#ifdef KV8
+void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int T, int nch, int GQ, int goff, int spv_bits)
+#else
 void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int T, int nch, int GQ, int goff)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const int G = get_dim_size(ao_part, 2) / nch;
+#ifdef KV8
+    const float64 spv = *(float*)&spv_bits;
+#endif
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
         const int g = h / GQ, hl = h - g * GQ;
         for (int t = 0; t < T; ++t) {
@@ -38,7 +45,11 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
                 o0 = o0 + w * v_f32_ld_tnsr_b(ac, ao_part); ac[0] = 64;
                 o1 = o1 + w * v_f32_ld_tnsr_b(ac, ao_part);
             }
+#ifdef KV8
+            const float64 inv = RECIP(S) * spv;
+#else
             const float64 inv = RECIP(S);
+#endif
             int5 gc = {goff + 128 * h, t, 0, 0, 0};
             const float128 gg = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(gc, qx));
             float128 o; o.v1 = o0 * inv * v_sigmoid_f32(gg.v1); o.v2 = o1 * inv * v_sigmoid_f32(gg.v2);

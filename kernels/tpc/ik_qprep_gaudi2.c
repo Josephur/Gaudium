@@ -14,14 +14,22 @@
 //  scalars: T, coff, nch, NKV, GQ, roff, logscale (1: multiply by tau), thr_q (f32 bits), thr_r (f32 bits)
 #include "ik_common.h"
 
+#ifdef KV8
+void main(tensor qx, tensor qsc, tensor rsc, tensor tau, tensor cursor, tensor qb, tensor rs,
+          int T, int coff, int nch, int NKV, int GQ, int roff, int logscale, int thrq_bits, int thrr_bits, int qmul_bits)
+#else
 void main(tensor qx, tensor qsc, tensor rsc, tensor tau, tensor cursor, tensor qb, tensor rs,
           int T, int coff, int nch, int NKV, int GQ, int roff, int logscale, int thrq_bits, int thrr_bits)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     IK_PATS
     const int NH = NKV * GQ;
     const float thrq = *(float*)&thrq_bits, thrr = *(float*)&thrr_bits;
+#ifdef KV8
+    const float64 qmul = *(float*)&qmul_bits;
+#endif
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
@@ -45,6 +53,18 @@ void main(tensor qx, tensor qsc, tensor rsc, tensor tau, tensor cursor, tensor q
                 const float64 tv = s_f32_ld_g(gen_addr(tc, tau));
                 o.v1 = o.v1 * tv; o.v2 = o.v2 * tv;
             }
+#ifdef KV8
+            if (is_q) {
+                const minifloat256 ob8 = PACK8_128(o.v1 * qmul, o.v2 * qmul);
+                for (int ch = 0; ch < nch; ++ch) {
+                    int5 oc = {0, (h % GQ) * T + t, ch * NKV + (h / GQ), 0, 0};
+                    v_f8_st_tnsr(oc, qb, ob8);
+                }
+            } else {
+                int5 oc = {0, h * T + t, 0, 0, 0};
+                v_bf16_st_tnsr(oc, rs, v_convert_f32_to_bf16_all_b(o));
+            }
+#else
             const bfloat128 ob = v_convert_f32_to_bf16_all_b(o);
             if (is_q) {
                 for (int ch = 0; ch < nch; ++ch) {
@@ -55,6 +75,7 @@ void main(tensor qx, tensor qsc, tensor rsc, tensor tau, tensor cursor, tensor q
                 int5 oc = {0, h * T + t, 0, 0, 0};
                 v_bf16_st_tnsr(oc, rs, ob);
             }
+#endif
         }
     }
 }

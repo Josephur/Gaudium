@@ -597,9 +597,12 @@ Generate options:
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
-  --draft-fp8 <0|1>     DSpine drafter layers as FP8 weight GEMMs (default, or
-                        GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale table
-                        exists). The verify stays as it is: the output is unchanged
+  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (DSpine / Inkling 2 MTP; default,
+                        or GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale
+                        table exists). The verify stays as it is: the output is unchanged
+  --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
+                        bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or
+                        GAUDIUM_DRAFT_HEAD_FP8)
   --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;
                         default <draft dir>-gaudium-pc/act_scales_ds.txt)
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one

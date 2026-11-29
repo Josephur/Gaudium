@@ -58,9 +58,12 @@ pub struct StepOpts {
     /// Rows of the block drafter's readout (DSpine, DFlash2): `None` = [`DEFAULT_DRAFT_VOCAB`]
     /// when the vocabulary is larger, `Some(0)` = the full vocabulary.
     pub draft_vocab: Option<u64>,
-    /// FP8 weight GEMMs in the DSpine drafter's layers: `None` = on when the drafter's
-    /// activation-scale table exists, `Some(false)` = BF16.
+    /// FP8 weight GEMMs in the DSpine / Inkling 2 MTP drafter's layers: `None` = on when the
+    /// drafter's activation-scale table exists, `Some(false)` = BF16.
     pub draft_fp8: Option<bool>,
+    /// FP8 vs 16-bit BF16 readout head (`W_head`) when the Inkling 2 MTP drafter runs in FP8:
+    /// `None` = default (`bf16`), `Some(false)` = 16-bit BF16 `W_head`, `Some(true)` = FP8 `mtw_W_head`.
+    pub draft_head_fp8: Option<bool>,
     /// The drafter's activation-scale table (default `<draft dir>-gaudium-pc/act_scales_ds.txt`).
     pub draft_fp8_act: Option<PathBuf>,
     /// Calibration run: the drafter stays BF16, its GEMM input sites are read back after every
@@ -90,6 +93,7 @@ impl Default for StepOpts {
             profile: Vec::new(),
             draft_vocab: None,
             draft_fp8: None,
+            draft_head_fp8: None,
             draft_fp8_act: None,
             draft_fp8_calibrate: None,
             draft_ring: None,
@@ -123,6 +127,7 @@ impl StepOpts {
                 "1" => Some(true),
                 _ => None,
             }),
+            draft_head_fp8: var("GAUDIUM_DRAFT_HEAD_FP8").and_then(|v| parse_draft_head_fp8(&v)),
             draft_fp8_act: var("GAUDIUM_DRAFT_FP8_ACT").map(PathBuf::from),
             draft_fp8_calibrate: None,
             draft_ring: switch("GAUDIUM_DRAFT_RING"),
@@ -155,9 +160,29 @@ impl StepOpts {
     }
 }
 
+fn parse_draft_head_fp8(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "bf16" => Some(false),
+        "1" | "true" | "on" | "fp8" => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_head_fp8_parses_modes() {
+        for v in ["0", "false", "off", "bf16", " BF16 "] {
+            assert_eq!(parse_draft_head_fp8(v), Some(false), "{v}");
+        }
+        for v in ["1", "true", "on", "fp8", " FP8 "] {
+            assert_eq!(parse_draft_head_fp8(v), Some(true), "{v}");
+        }
+        assert_eq!(parse_draft_head_fp8("int8"), None);
+        assert_eq!(parse_draft_head_fp8(""), None);
+    }
 
     #[test]
     fn draft_rows_default_and_bounds() {

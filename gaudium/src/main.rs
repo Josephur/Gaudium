@@ -626,9 +626,12 @@ fn print_usage() {
          \x20                       share of the tokens outside English text and code); the subset\n\
          \x20                       reads fewer bytes per block. Drafts are guesses: the output is\n\
          \x20                       unchanged, only acceptance and the step time can move\n\
-         \x20 --draft-fp8 <0|1>     DSpine drafter layers as FP8 weight GEMMs (default, or\n\
-         \x20                       GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale table\n\
-         \x20                       exists). The verify stays as it is: the output is unchanged\n\
+         \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (DSpine / Inkling 2 MTP; default,\n\
+         \x20                       or GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale\n\
+         \x20                       table exists). The verify stays as it is: the output is unchanged\n\
+         \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
+         \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
+         \x20                       GAUDIUM_DRAFT_HEAD_FP8)\n\
          \x20 --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;\n\
          \x20                       default <draft dir>-gaudium-pc/act_scales_ds.txt)\n\
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\
@@ -955,6 +958,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
+    let mut draft_head_fp8: Option<bool> = None;
     let mut draft_fp8_act: Option<PathBuf> = None;
     let mut draft_fp8_calibrate: Option<PathBuf> = None;
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
@@ -1111,6 +1115,18 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     &next_val(&mut i, "--draft-fp8")?,
                     "--draft-fp8",
                 )?)
+            }
+            "--draft-head" => {
+                let s = next_val(&mut i, "--draft-head")?;
+                draft_head_fp8 = Some(match s.trim().to_ascii_lowercase().as_str() {
+                    "bf16" | "0" | "false" | "off" => false,
+                    "fp8" | "1" | "true" | "on" => true,
+                    other => {
+                        return Err(format!(
+                            "invalid --draft-head '{other}' (expected bf16 or fp8)"
+                        ));
+                    }
+                });
             }
             "--draft-fp8-act" => {
                 draft_fp8_act = Some(PathBuf::from(next_val(&mut i, "--draft-fp8-act")?))
@@ -1377,6 +1393,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.prefix_slots = prefix_slots;
     if let Some(v) = draft_fp8 {
         cfg.step.draft_fp8 = Some(v);
+    }
+    if let Some(v) = draft_head_fp8 {
+        cfg.step.draft_head_fp8 = Some(v);
     }
     if draft_fp8_act.is_some() {
         cfg.step.draft_fp8_act = draft_fp8_act;

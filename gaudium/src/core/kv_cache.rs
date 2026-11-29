@@ -358,6 +358,14 @@ fn pow2_of(e: u64) -> Result<f32, String> {
     Ok(f32::from_bits((e as u32) << 23))
 }
 
+/// Safe power-of-two FP8 multiplier (`<= 2^24`) fitting values bounded by `max_abs` into
+/// `fp8_143` (exact `max_abs = 2^k` uses `MARGIN_EXACT`, general bounds use `MARGIN_BOUND`).
+pub(crate) fn ik_kv8_fit_mul(max_abs: f32, exact: bool) -> Result<f32, String> {
+    let margin = if exact { MARGIN_EXACT } else { MARGIN_BOUND };
+    let e = kv8_fit(field_of(max_abs)?, FP8_TOP, margin, CAP_FIELD);
+    pow2_of(e)
+}
+
 /// Multipliers of one layer (the table's distinct values).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Kv8Layer {
