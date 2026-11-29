@@ -1312,6 +1312,10 @@ fn is_prefill_special(name: &str) -> bool {
         && name.as_bytes()[1].is_ascii_digit())
 }
 
+/// Bytes of the prefill cursor tensor (`Int32 {1}`); the plan, the ledger and the arena size its
+/// buffer from this one value.
+const CURSOR_BYTES: u64 = 4;
+
 /// The buffer the plan gives `n` bytes (`verified::ikh_buf_bytes`: at least one 256-byte unit,
 /// rounded up to whole units). `IkPlan::try_build` counts every buffer of its plan through the
 /// same verified function first, so recording that plan cannot overflow; any other size that
@@ -1578,7 +1582,7 @@ impl IkPlan {
         let over = || "Inkling 2 HBM plan total overflows u64".to_string();
         let mut total = 0u64;
         let pf_rows = std::iter::repeat_n(&p.pf_x_bytes, p.pf_bufs + PF_DUMMIES + 1);
-        let cursor = 256u64;
+        let cursor = CURSOR_BYTES;
         for &b in p
             .weights
             .values()
@@ -1621,7 +1625,7 @@ impl IkPlan {
             l.record(HbmCat::CatScratch, align256(self.pf_x_bytes));
         }
         l.record(HbmCat::CatScratch, align256(self.pf_ids_bytes));
-        l.record(HbmCat::CatScratch, 256);
+        l.record(HbmCat::CatScratch, align256(CURSOR_BYTES));
     }
 
     /// The copy of the bounded rings prefix reuse keeps (`CatCheckpoints`).
@@ -2216,8 +2220,10 @@ impl Inkling2Engine {
         // each buffer as the plan counted it (`verified::ikh_buf_bytes`, in the same unit)
         let unit = crate::verified::ikh_buf_unit();
         let suballoc = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
+            let planned = crate::verified::ikh_buf_bytes(bytes)
+                .ok_or_else(|| format!("arena suballoc: {bytes} bytes overflow u64 when rounded"))?;
             let (addr, _off) = arena
-                .suballoc(bytes.max(unit), unit)
+                .suballoc(planned, unit)
                 .map_err(|e| format!("arena suballoc: {e}"))?;
             Ok(addr)
         };
@@ -2268,7 +2274,7 @@ impl Inkling2Engine {
         }
         let pf_hfin = suballoc(&mut act_arena, plan.pf_x_bytes)?;
         let pf_ids = suballoc(&mut act_arena, plan.pf_ids_bytes)?;
-        let pf_cursor = suballoc(&mut act_arena, 256)?;
+        let pf_cursor = suballoc(&mut act_arena, CURSOR_BYTES)?;
         let (buf_of_src, _) =
             source_buffers_keep(&dims.wires[..dims.n_apps], dims.fin_states(), &dims.keep_srcs);
 
