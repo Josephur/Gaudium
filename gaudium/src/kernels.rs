@@ -138,6 +138,11 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_DSBASE_ELF", "ds_base_gaudi2.o"),
     ("GAUDIUM_DSSCORE_ELF", "ds_score_gaudi2.o"),
     ("GAUDIUM_DSCWALK_ELF", "ds_cwalk_gaudi2.o"),
+    ("GAUDIUM_DSGWALK_ELF", "ds_gwalk_gaudi2.o"),
+    ("GAUDIUM_ACCEPTTN_ELF", "accept_tn_gaudi2.o"),
+    ("GAUDIUM_PLDSCANX_ELF", "pld_scanx_gaudi2.o"),
+    ("GAUDIUM_PLDTAILX_ELF", "pld_tailx_gaudi2.o"),
+    ("GAUDIUM_PLDTAILXG_ELF", "pld_tailxg_gaudi2.o"),
     // MoE kernels (dense-masked, W4L/W8 TPC, MME prefill, hybrid miss gate)
     ("GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"),
     ("GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"),

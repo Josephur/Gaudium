@@ -30,7 +30,11 @@ use super::super::*;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::synapse::recipe_cache::Sha256;
-use crate::verified::{ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, lane256};
+use crate::verified::{
+    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_lookup_cut, ds_lookup_extends,
+    ds_lookup_used, ds_lookup_valid, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, ds_walk_whole,
+    lane256, LookupMode,
+};
 
 #[path = "packer_dspine.rs"]
 mod packer_dspine;
@@ -58,6 +62,170 @@ pub const DSPINE_ELFS: &[&str] = &[
 /// Kernel ELFs of the ring form of the context caches ([`DSpineCfg::ring`]), served by the step
 /// glue library.
 pub const DSPINE_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DSSOFTR_ELF"];
+
+/// Kernel ELFs of the prompt-lookup rows ([`DSpineCfg::lookup`]) without the gate.
+pub const DSPINE_LOOKUP_ELFS: &[&str] = &["GAUDIUM_PLDSCAN_ELF", "GAUDIUM_PLDTAIL_ELF"];
+/// Kernel ELFs of the lookup rows with a longer match or a branch ([`DSpineCfg::lookup_x`]),
+/// served by the step glue library, and of their gated tail.
+pub const DSPINE_LOOKUPX_ELFS: &[&str] = &["GAUDIUM_PLDSCANX_ELF", "GAUDIUM_PLDTAILX_ELF"];
+pub const DSPINE_LOOKUPX_GATE_ELF: &str = "GAUDIUM_PLDTAILXG_ELF";
+
+/// Tokens of the longest match the classic search counts, and the most the `x` search can.
+pub const LOOKUP_MATCH_CLASSIC: u64 = 4;
+pub const LOOKUP_MATCH_MAX: u64 = 16;
+/// Tokens a match needs after a whole block: any match without the gate (as
+/// `gaudium_pld_tail`), two with it.
+pub const LOOKUP_NMIN: u64 = 1;
+pub const LOOKUP_NMIN_GATED: u64 = 2;
+/// Default of [`DSpineCfg::lookup_branch_min`]: measured on the card at 131K, a branch for a
+/// 4-token match costs prose 12 % (short matches are common there and their rows are rarely
+/// accepted), for an 8-token match 3 %, for a 16-token match under 1 %; the copy task keeps
+/// +62 % of its +80 % (at 261K +42 % of +54 %), and nothing changes at 16K and below.
+pub const LOOKUP_BRANCH_MIN: u64 = 16;
+
+/// The kernels' scalar for a lookup mode.
+pub fn lookup_mode_code(mode: LookupMode) -> u32 {
+    match mode {
+        LookupMode::LookTail => 0,
+        LookupMode::LookCut => 1,
+        LookupMode::LookRoot => 2,
+    }
+}
+
+/// Members of the history scan: the search range is split into this many slices, one per
+/// index-space point, so the card's cores share it. The classic kernels keep 16; the `x`
+/// kernels take one per TPC of a Gaudi 2 (the compiler's dump of a step shows
+/// `tpc_working_engines` = the member count for both).
+const LOOKUP_MEMBERS: u64 = 16;
+const LOOKUP_MEMBERS_X: u64 = 24;
+
+/// The gated walk's own report when lookup rows follow (the lookup tail then writes the step's
+/// `a_out`).
+pub const GATE_WALK: &str = "gate_a";
+
+/// Entries of a gated step's `a_in` / `a_out`: `[accepted row (the state slot), valid rows, rows
+/// the walk trusts, lookup rows laid out]`. The recurrent kernels and the accept read the first
+/// two; the lookup tail reads the third; the host's width policy reads all of them.
+pub const GATE_WORDS: u64 = 4;
+
+/// The gated walk's thresholds on the card, `[pskip, pcut, smin, 0]` (f32): read by the walk
+/// kernel at run time, so one set of step recipes serves every setting.
+pub const GATE_CFG: &str = "ds_gate_cfg";
+
+/// Default of [`DSpineCfg::gate_cut`]: the chain probability above which the walk trusts a draft.
+/// Measured on the card with the lookup rows at the verified token: a stricter cut gives the
+/// lookup rows the step more often where the block's own drafts are poor (long contexts).
+pub const GATE_CUT: f32 = 0.5;
+
+/// Kernel ELFs of the gated steps ([`DSpineCfg::gate`]), served by the step glue library.
+pub const DSPINE_GATE_ELFS: &[&str] = &["GAUDIUM_DSGWALK_ELF", "GAUDIUM_ACCEPTTN_ELF"];
+
+/// What the `x` lookup kernels lay out for the next step ([`lookup_twin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupTwin {
+    /// The next step's ids, `w` of them.
+    pub ids: Vec<i32>,
+    /// Its valid rows (what a gated tail writes; without the gate every row runs).
+    pub valid: u64,
+    /// Tokens of the match (0 = none) and where it ended (-1 = none).
+    pub n: u64,
+    pub p: i64,
+    /// The lookup rows were laid out.
+    pub used: bool,
+}
+
+/// Host twin of `gaudium_pld_scanx` + `gaudium_pld_tailx`: the next step's ids and valid rows.
+/// `seq` = the request's tokens up to and including the next step's root (image positions of the
+/// prompt as -1), `chain` = the root and the block's drafts, `vw` = the valid rows the walk gave
+/// its chain and `cf` = the rows it trusts (without the gate: the whole block for both), `w` =
+/// ids of a step. Every decision is the verified core's; this function only walks the tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_twin(
+    seq: &[i32],
+    chain: &[i32],
+    vw: u64,
+    cf: u64,
+    w: usize,
+    mode: LookupMode,
+    ncap: u64,
+    nmin_t: u64,
+    nmin_b: u64,
+    lcap: u64,
+) -> LookupTwin {
+    let k = chain.len() as u64 - 1;
+    let c = ds_lookup_cut(mode, k, cf) as usize;
+    let whole = ds_walk_whole(cf, k);
+    let s: Vec<i32> = seq.iter().chain(&chain[1..=c]).copied().collect();
+    let e = s.len() - 1;
+    // the longest suffix of `s` (at most `ncap` tokens) that also ends earlier, most recent first
+    let (mut n, mut p) = (0u64, -1i64);
+    if s[e] >= 0 {
+        for q in (1..e).rev() {
+            if s[q] != s[e] {
+                continue;
+            }
+            let mut m = 1usize;
+            while (m as u64) < ncap && q >= m && ds_lookup_extends(s[e - m] < 0, s[q - m] == s[e - m]) {
+                m += 1;
+            }
+            if m as u64 > n {
+                n = m as u64;
+                p = q as i64;
+                if n >= ncap {
+                    break;
+                }
+            }
+        }
+    }
+    // token `i` after the match (periodic beyond the end: a repeat continues itself)
+    let cont = |i: usize| -> i32 {
+        let pu = p as usize;
+        let mut q = pu + 1 + i;
+        while q > e {
+            q -= e - pu;
+        }
+        s[q]
+    };
+    let rows = w - 1 - c;
+    let r = if !whole && lcap > 0 { rows.min(lcap as usize) } else { rows };
+    let first_ok = p >= 0 && r > 0 && cont(0) >= 0;
+    let used = ds_lookup_used(mode, whole, n, nmin_t, nmin_b, first_ok);
+    let mut ids: Vec<i32>;
+    let mut g = 0u64;
+    if used {
+        ids = chain[..=c].to_vec();
+        let mut last = chain[c];
+        let mut cut = false;
+        for i in 0..rows {
+            if !cut && i < r {
+                let v = cont(i);
+                if v < 0 {
+                    cut = true;
+                } else {
+                    last = v;
+                    g = i as u64 + 1;
+                }
+            }
+            ids.push(last);
+        }
+    } else {
+        ids = chain.to_vec();
+        ids.resize(w, chain[k as usize]);
+    }
+    LookupTwin {
+        ids,
+        valid: ds_lookup_valid(used, c as u64, g, vw, k, w as u64),
+        n,
+        p,
+        used,
+    }
+}
+
+/// The accept's own output in a gated step (the walk hands it on as entry 0 of `a_out`).
+pub const GATE_ACCEPTED: &str = "acc_a";
+
+/// Valid rows the host writes for a request's first step: more than any step has.
+pub const GATE_ALL_ROWS: i32 = 64;
 
 /// Slots a context ring keeps beyond a window and the rows of one context pass: the softmax
 /// kernel sweeps 128-aligned slot ranges, and the two ranges of a wrapped window must not meet.
@@ -115,9 +283,71 @@ pub struct DSpineCfg {
     /// Run option: the draft-vocabulary readout is an FP8 GEMM too (`ds_W_lmd_f8`, the cast of
     /// the final hidden rows as site `D<nl>_xin`). Needs `nvd > 0`, `fp8` and that site's scale.
     pub fp8_head: bool,
+    /// Run option (experiment): `(pskip, smin)` of the gated walk (`gaudium_ds_gwalk`): the
+    /// drafts whose chain the walk believes right with probability above `pskip`, at least
+    /// `smin`, are the next step's valid rows (the others are not computed by the recurrent
+    /// layers and never accepted). `None`: every row of a step runs.
+    pub gate: Option<(f32, u32)>,
+    /// With `gate`: the chain probability above which the walk trusts a draft. The rows it
+    /// trusts decide where lookup rows start (`lookup_branch`) and are what the width policy
+    /// learns from; they are never fewer rows computed.
+    pub gate_cut: f32,
+    /// Run option (experiment): with `gate` and several verify widths, the width policy keeps
+    /// its acceptance per kind of report the walk and the lookup tail last gave
+    /// (`spec::SignalPolicy`).
+    pub gate_width: bool,
+    /// Run option (experiment): prompt-lookup rows a step appends to the next block's ids
+    /// (`next_ids` = the block's `block` ids, then `lookup` tokens that followed the most recent
+    /// earlier occurrence of the block's last tokens in the token history). 0 = none.
+    pub lookup: u64,
+    /// Run option (experiment): tokens of the longest match the lookup counts. 0 = the classic
+    /// search (`gaudium_pld_scan`, 4 tokens); 2..=16 = `gaudium_pld_scanx` with that cap.
+    pub lookup_match: u64,
+    /// Run option (experiment): where the lookup rows start when the gated walk cut its chain
+    /// (`LookTail`: only after a whole block).
+    pub lookup_branch: LookupMode,
+    /// Tokens a match needs before lookup rows replace the drafts of a cut chain.
+    pub lookup_branch_min: u64,
+    /// Most lookup rows at a cut chain (0 = as many as the step has rows).
+    pub lookup_branch_rows: u64,
+    /// Run option (experiment): a gated step is launched after the step before it completed
+    /// (its width follows that step's own valid rows).
+    pub gate_fresh: bool,
+    /// Debug: the host recomputes every step's lookup rows ([`lookup_twin`]).
+    pub lookup_check: bool,
 }
 
 impl DSpineCfg {
+    /// Ids a step hands to the next one: the block's, then the lookup rows.
+    pub fn step_ids(&self) -> u64 {
+        self.block + self.lookup
+    }
+
+    /// The lookup rows come from the `x` kernels (a longer match, a branch, or a gated step,
+    /// whose tail reads the walk's report).
+    pub fn lookup_x(&self) -> bool {
+        self.lookup > 0 && (self.lookup_match > 0 || self.gate.is_some())
+    }
+
+    /// Tokens of the longest match the `x` search counts (the classic four when none was named:
+    /// the `x` kernels then lay out the classic rows).
+    pub fn lookup_cap(&self) -> u64 {
+        if self.lookup_match > 0 {
+            self.lookup_match
+        } else {
+            LOOKUP_MATCH_CLASSIC
+        }
+    }
+
+    /// Tokens a match needs after a whole block.
+    pub fn lookup_nmin(&self, gated: bool) -> u64 {
+        if gated {
+            LOOKUP_NMIN_GATED
+        } else {
+            LOOKUP_NMIN
+        }
+    }
+
     pub fn from_json(text: &str) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("dspine config: {e}"))?;
         let fail = |m: &str| format!("dspine config: {m}");
@@ -233,6 +463,16 @@ impl DSpineCfg {
             ring: 0,
             fp8: false,
             fp8_head: false,
+            gate: None,
+            gate_cut: GATE_CUT,
+            gate_width: false,
+            lookup: 0,
+            lookup_match: 0,
+            lookup_branch: LookupMode::LookTail,
+            lookup_branch_min: LOOKUP_BRANCH_MIN,
+            lookup_branch_rows: 0,
+            gate_fresh: false,
+            lookup_check: false,
         };
         if !(2..=32).contains(&cfg.block) {
             return Err(fail("block_size outside 2..=32"));
@@ -629,6 +869,9 @@ pub struct BlkSlot {
     pub cur_blk: TensorId,
     pub fix: TensorId,
     pub samp: (String, String),
+    /// A gated step ([`DSpineCfg::gate`]): the accepted row of the step this block is drafted
+    /// in, which the gated walk hands on beside the valid rows it decides. `None`: the plain walk.
+    pub gate: Option<TensorId>,
 }
 
 /// One drafter layer plus its code bridge over the blocks of `slots`, side by side (`block`
@@ -1001,6 +1244,7 @@ pub fn append_block_pass_p(
         cur_blk,
         fix,
         samp: (samp.0.to_string(), samp.1.to_string()),
+        gate: None,
     };
     append_block_pass_slots(gb, pfx, spec, dc, &[slot], rope_c, rope_s, lmax, coupled)
         .pop()
@@ -1148,6 +1392,21 @@ pub fn append_block_pass_slots(
                 &[scores, cand, st.rms, spf, spi, cur_blk],
                 &[drafts, alts, alts2, cs],
                 &u32_params(&[CWALK_ALPHA.to_bits()]),
+            );
+        } else if let (Some(_), Some(acc)) = (dc.gate, sl.gate) {
+            // the same walk, which also writes the next step's `[accepted row, valid rows, rows
+            // it trusts, 0]` (the chain's; with lookup rows the lookup tail decides the step's
+            // from it). Its thresholds are a tensor: the recipe does not depend on them.
+            let a_name = if dc.lookup > 0 { GATE_WALK } else { "a_out" };
+            let a_next =
+                gb.add_persistent_tensor(format!("{pfx}{a_name}"), SynDataType::Int32, &[GATE_WORDS]);
+            let gcfg = gb.get_or_add_persistent_tensor(GATE_CFG, SynDataType::Float, &[4]);
+            gb.add_node(
+                "gaudium_ds_gwalk",
+                format!("{pfx}blk_gwalk"),
+                &[scores, cand, st.rms, acc, gcfg],
+                &[drafts, alts, alts2, a_next],
+                &[],
             );
         } else {
             gb.add_node(
@@ -1322,12 +1581,16 @@ pub fn append_step_drafter_slots(
             cur_blk: sl.cursor_out,
             fix,
             samp: sl.samp.clone(),
+            // (greedy single-stream steps: the sampled family and the lanes keep the plain walk)
+            gate: (dc.gate.is_some() && !coupled && slots.len() == 1).then_some(sl.a_out),
         });
     }
     let outs = append_block_pass_slots(gb, bpfx, spec, dc, &blk, rc, rs, lmax, coupled);
     for (sl, out) in slots.iter().zip(outs) {
         let pfx = &sl.pfx;
-        let next_ids = gb.add_persistent_tensor(format!("{pfx}next_ids"), SynDataType::Int32, &[dc.block]);
+        // with prompt-lookup rows the block's ids are the chain `append_lookup_tail` extends
+        let next_name = if dc.lookup > 0 { LOOKUP_CHAIN } else { "next_ids" };
+        let next_ids = gb.add_persistent_tensor(format!("{pfx}{next_name}"), SynDataType::Int32, &[dc.block]);
         gb.add_node(
             "gaudium_df_next",
             format!("{pfx}next_ids"),
@@ -1336,6 +1599,104 @@ pub fn append_step_drafter_slots(
             &u32_params(&[(dc.block - 1) as u32]),
         );
     }
+}
+
+/// The block's ids before the lookup rows are appended (single stream, [`DSpineCfg::lookup`]).
+const LOOKUP_CHAIN: &str = "next_chain";
+/// The token history of the request on the card, read / written by the lookup kernels: the two
+/// alternate by step parity like the step's other state.
+pub const LOOKUP_HIST_IN: &str = "pl_hist_in";
+pub const LOOKUP_HIST_OUT: &str = "pl_hist_out";
+
+/// Prompt-lookup rows after the block (single stream; after [`append_step_drafter`]): the scan
+/// finds, per n-gram length 1..4, the most recent earlier position where the last tokens of the
+/// sequence (history, this step's accepted drafts, the next block's ids) occurred; the tail kernel
+/// takes the longest and appends the `lookup` tokens that followed to the block's ids as
+/// `next_ids`, and advances the history by the tokens this step accepted. `ids` / `cursor` / `a_out`
+/// are the step's verify ids, its cursor and its accepted draft count. `gated`: the walk left
+/// the chain's valid rows in [`GATE_WALK`], and the tail writes the step's `a_out` = the accepted
+/// row and the valid rows with the lookup rows counted when the chain is whole and a match exists.
+pub fn append_lookup_tail(
+    gb: &mut GraphBuilder,
+    dc: &DSpineCfg,
+    ids: TensorId,
+    cursor: TensorId,
+    a_out: TensorId,
+    lmax: u64,
+    gated: bool,
+) {
+    let chain = gb
+        .find_persistent_tensor(LOOKUP_CHAIN)
+        .expect("the drafter section built the block's ids");
+    let hist_in = gb.add_persistent_tensor(LOOKUP_HIST_IN, SynDataType::Int32, &[lmax]);
+    let hist_out = gb.add_persistent_tensor(LOOKUP_HIST_OUT, SynDataType::Int32, &[lmax]);
+    if dc.lookup_x() {
+        // the `x` kernels: a match of up to `lookup_match` tokens, and with the gate the rows may
+        // start where the walk cut its chain (`lookup_branch`)
+        let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[dc.step_ids()]);
+        let part = gb.add_persistent_tensor("pl_part", SynDataType::Int32, &[2, LOOKUP_MEMBERS_X]);
+        let mode = lookup_mode_code(if gated { dc.lookup_branch } else { LookupMode::LookTail });
+        let tail_params = u32_params(&[
+            mode,
+            dc.lookup_nmin(gated) as u32,
+            dc.lookup_branch_min as u32,
+            dc.lookup_branch_rows as u32,
+        ]);
+        let scan_params = u32_params(&[dc.lookup_cap() as u32, mode]);
+        if gated {
+            let walk = gb
+                .find_persistent_tensor(GATE_WALK)
+                .expect("the gated walk wrote the chain's valid rows");
+            gb.add_node(
+                "gaudium_pld_scanx",
+                "pl_scan",
+                &[hist_in, cursor, walk, ids, chain],
+                &[part],
+                &scan_params,
+            );
+            let a_next = gb.add_persistent_tensor("a_out", SynDataType::Int32, &[GATE_WORDS]);
+            gb.add_node(
+                "gaudium_pld_tailx",
+                "pl_tail",
+                &[part, hist_in, cursor, walk, ids, chain],
+                &[hist_out, next_ids, a_next],
+                &tail_params,
+            );
+        } else {
+            gb.add_node(
+                "gaudium_pld_scanx",
+                "pl_scan",
+                &[hist_in, cursor, a_out, ids, chain],
+                &[part],
+                &scan_params,
+            );
+            gb.add_node(
+                "gaudium_pld_tailx",
+                "pl_tail",
+                &[part, hist_in, cursor, a_out, ids, chain],
+                &[hist_out, next_ids],
+                &tail_params,
+            );
+        }
+        return;
+    }
+    let part = gb.add_persistent_tensor("pl_part", SynDataType::Int32, &[4, LOOKUP_MEMBERS]);
+    gb.add_node(
+        "gaudium_pld_scan",
+        "pl_scan",
+        &[hist_in, cursor, a_out, ids, chain],
+        &[part],
+        &[],
+    );
+    let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[dc.step_ids()]);
+    assert!(!gated, "a gated step's lookup rows come from the x kernels (DSpineCfg::lookup_x)");
+    gb.add_node(
+        "gaudium_pld_tail",
+        "pl_tail",
+        &[part, hist_in, cursor, a_out, ids, chain],
+        &[hist_out, next_ids],
+        &[],
+    );
 }
 
 /// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
@@ -1498,10 +1859,111 @@ impl DSpine {
         if let Some(out) = &opts.draft_fp8_calibrate {
             self.calib = Some((out.clone(), crate::engine::fp8_graph::ActCalibrator::new()));
         }
+        // Experiment: the walk gates the next step's rows.
+        self.cfg.gate = opts
+            .draft_gate
+            .map(|p| (p, opts.draft_gate_min.unwrap_or(1) as u32));
+        // (the walk trusts no row it would not compute)
+        self.cfg.gate_cut = opts
+            .draft_gate_cut
+            .unwrap_or(GATE_CUT)
+            .max(self.cfg.gate.map_or(0.0, |g| g.0));
+        if opts.draft_gate_cut.is_some() && self.cfg.gate.is_none() {
+            return Err("--draft-gate-cut: needs --draft-gate".into());
+        }
+        self.cfg.gate_width = self.cfg.gate.is_some() && opts.draft_gate_width.unwrap_or(true);
+        // Experiment: another block length than the checkpoint's (the command line refused
+        // values outside 2..=32, the range the block kernels take).
+        let trained = self.cfg.block;
+        if let Some(b) = opts.draft_block {
+            self.cfg.block = b;
+        }
+        // Experiment: prompt-lookup rows after the block.
+        self.cfg.lookup = opts.draft_lookup.unwrap_or(0);
+        if !ds_step_rows_fit(
+            self.cfg.block,
+            self.cfg.lookup,
+            crate::engine::qwen3::spec::SPEC_MAX_ROWS,
+        ) {
+            return Err(format!(
+                "--draft-lookup {}: the block's {} rows and the lookup rows exceed the {} rows of a step",
+                self.cfg.lookup,
+                self.cfg.block,
+                crate::engine::qwen3::spec::SPEC_MAX_ROWS
+            ));
+        }
+        // Experiment: a longer lookup match, and lookup rows that start inside the block.
+        let branch = opts.draft_lookup_branch.unwrap_or(LookupMode::LookTail);
+        if branch != LookupMode::LookTail && (self.cfg.lookup == 0 || self.cfg.gate.is_none()) {
+            return Err(
+                "--draft-lookup-branch: needs --draft-lookup and --draft-gate (the gated walk says where its chain is cut)"
+                    .into(),
+            );
+        }
+        if self.cfg.lookup == 0 && (opts.draft_lookup_match.is_some() || opts.draft_lookup_check) {
+            return Err("--draft-lookup-match / --draft-lookup-check: need --draft-lookup".into());
+        }
+        self.cfg.lookup_branch = branch;
+        self.cfg.lookup_match = match (opts.draft_lookup_match, branch) {
+            (Some(n), _) => n,
+            (None, LookupMode::LookTail) => 0,
+            (None, _) => LOOKUP_MATCH_CLASSIC,
+        };
+        self.cfg.lookup_branch_min = opts.draft_lookup_branch_min.unwrap_or(LOOKUP_BRANCH_MIN);
+        self.cfg.lookup_branch_rows = opts.draft_lookup_branch_rows.unwrap_or(0);
+        self.cfg.gate_fresh = self.cfg.gate_width && opts.draft_gate_fresh.unwrap_or(false);
+        if opts.draft_lookup_check && !self.cfg.lookup_x() {
+            return Err(
+                "--draft-lookup-check: the host twin follows the kernels of --draft-lookup-match / --draft-lookup-branch"
+                    .into(),
+            );
+        }
+        self.cfg.lookup_check = opts.draft_lookup_check;
         let vocab = if ds_draft_mapped(self.cfg.nvd, spec.vocab) {
             format!("draft vocabulary {} of {} rows", self.cfg.nvd, spec.vocab)
         } else {
             "full-vocabulary readout".to_string()
+        };
+        let vocab = match self.cfg.gate {
+            Some((p, m)) => format!(
+                "{vocab}, verify rows gated at chain probability {p} (at least {m} drafts), drafts trusted above {}",
+                self.cfg.gate_cut
+            ),
+            None => vocab,
+        };
+        let vocab = if self.cfg.block != trained {
+            format!("{vocab}, block of {} rows (checkpoint: {trained})", self.cfg.block)
+        } else {
+            vocab
+        };
+        let vocab = if self.cfg.lookup > 0 {
+            let how = if self.cfg.lookup_x() {
+                format!(
+                    " (match up to {} tokens{})",
+                    self.cfg.lookup_cap(),
+                    match self.cfg.lookup_branch {
+                        LookupMode::LookTail => String::new(),
+                        LookupMode::LookCut => format!(
+                            "; at a cut chain they start after the kept drafts when {} tokens match",
+                            self.cfg.lookup_branch_min
+                        ),
+                        LookupMode::LookRoot => format!(
+                            "; at a cut chain they start at the verified token when {} tokens match",
+                            self.cfg.lookup_branch_min
+                        ),
+                    }
+                )
+            } else {
+                String::new()
+            };
+            format!("{vocab}, {} prompt-lookup rows after the block{how}", self.cfg.lookup)
+        } else {
+            vocab
+        };
+        let vocab = if self.cfg.gate_fresh {
+            format!("{vocab}, gated steps launched one at a time")
+        } else {
+            vocab
         };
         Ok(if self.cfg.fp8 {
             format!(
@@ -1650,6 +2112,15 @@ impl DSpine {
             "ds_nw" => return self.lane_f32("norm.weight", hid).map(Cow::Owned),
             "ds_cb" => return raw(&format!("{b}codebook"), &[vocab, cs]),
             "ds_gb" => return self.lane_f32(&format!("{b}gate.bias"), r).map(Cow::Owned),
+            GATE_CFG => {
+                let (pskip, smin) = c.gate.unwrap_or((0.0, 0));
+                return Ok(Cow::Owned(
+                    [pskip, c.gate_cut, smin as f32, 0.0]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect(),
+                ));
+            }
             n if n.starts_with("ds_D") && (n.ends_with("_cs") || n.ends_with("_sa")) => {
                 let site = &n[3..n.len() - 3];
                 let a = self
@@ -2591,6 +3062,282 @@ pub(crate) mod tests {
             default_fp8_dir(Path::new("/m/Drafter-b16")),
             Path::new("/m/Drafter-b16-gaudium-pc")
         );
+    }
+
+    #[test]
+    fn gated_step_graph_hands_the_valid_rows_from_the_walk_to_the_next_step() {
+        let spec = target_27b();
+        let mut dc = DSpineCfg::from_json(CFG_27B).unwrap();
+        let plain = super::super::build_spec_step_graph(&spec, 4096, 1, 16, 16, Some(&dc), &[]);
+        let plain_s =
+            super::super::build_spec_step_graph_as(&spec, 4096, 1, 16, 16, Some(&dc), &[], true);
+        dc.gate = Some((0.05, 1));
+        let gb = super::super::build_spec_step_graph(&spec, 4096, 1, 16, 16, Some(&dc), &[]);
+        let nodes = gb.node_io_views();
+        let count = |g: &str| nodes.iter().filter(|n| n.guid == g).count();
+        assert_eq!((count("gaudium_ds_gwalk"), count("gaudium_df_walk")), (1, 0));
+        assert_eq!((count("gaudium_accept_tn"), count("gaudium_accept_t")), (1, 0));
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        // `a_in` / `a_out` = [state slot, valid rows, rows the walk trusts, lookup rows]; the
+        // accept's own row is a tensor of its own
+        assert_eq!(dims("a_in"), Some(vec![GATE_WORDS]));
+        assert_eq!(dims("a_out"), Some(vec![GATE_WORDS]));
+        assert_eq!(dims(GATE_ACCEPTED), Some(vec![1]));
+        let walk = nodes.iter().find(|n| n.guid == "gaudium_ds_gwalk").unwrap();
+        assert_eq!(walk.inputs[2].name, "D4_brms");
+        assert_eq!(walk.inputs[3].name, GATE_ACCEPTED);
+        // the thresholds are a tensor the drafter uploads, not part of the recipe
+        assert_eq!(walk.inputs[4].name, GATE_CFG);
+        assert_eq!(dims(GATE_CFG), Some(vec![4]));
+        assert!(is_drafter_weight(GATE_CFG));
+        assert_eq!(walk.outputs[3].name, "a_out");
+        let mut other = dc.clone();
+        other.gate = Some((0.3, 2));
+        other.gate_cut = 0.9;
+        let go = super::super::build_spec_step_graph(&spec, 4096, 1, 16, 16, Some(&other), &[]);
+        assert_eq!(go.fingerprint("x"), gb.fingerprint("x"));
+        let accept = nodes.iter().find(|n| n.guid == "gaudium_accept_tn").unwrap();
+        assert_eq!(accept.inputs[5].name, "a_in");
+        assert_eq!(accept.outputs[0].name, GATE_ACCEPTED);
+        // every recurrent row kernel of the trunk reads the two-entry slot
+        for n in nodes.iter().filter(|n| n.guid == "gaudium_gdn_f32" || n.guid == "gaudium_gdn_prep") {
+            assert!(n.inputs.iter().any(|t| t.name == "a_in"), "{}", n.guid);
+        }
+        // the drafter's block and next ids still follow the accept's row
+        let ids = nodes.iter().find(|n| n.guid == "gaudium_df_ids").unwrap();
+        assert_eq!(ids.inputs[1].name, GATE_ACCEPTED);
+        assert_ne!(gb.fingerprint("x"), plain.fingerprint("x"));
+        // the sampled family keeps the plain accept and the coupled walk
+        let gs =
+            super::super::build_spec_step_graph_as(&spec, 4096, 1, 16, 16, Some(&dc), &[], true);
+        assert_eq!(gs.fingerprint("x"), plain_s.fingerprint("x"));
+    }
+
+    #[test]
+    fn a_longer_block_than_the_checkpoints_drafts_more_rows() {
+        let spec = target_27b();
+        let mut dc = DSpineCfg::from_json(CFG_27B).unwrap();
+        assert_eq!(dc.block, 16);
+        dc.block = 32;
+        let gb = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        assert_eq!(dims("next_ids"), Some(vec![32]));
+        assert_eq!(dims("blk_drafts"), Some(vec![31]));
+        assert_eq!(dims("blk_scores"), Some(vec![16, 16, 31]));
+        assert_eq!(dims("df_ids_blk"), Some(vec![32]));
+        assert_eq!(dims("D0_qb"), Some(vec![128, 128, 8]));
+        assert_eq!(dims("D0_kblk"), Some(vec![128, 128, 8]));
+    }
+
+    #[test]
+    fn lookup_rows_extend_the_block_ids_and_advance_the_history() {
+        let spec = target_27b();
+        let mut dc = DSpineCfg::from_json(CFG_27B).unwrap();
+        let plain = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        dc.lookup = 16;
+        assert_eq!(dc.step_ids(), 32);
+        let gb = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        let nodes = gb.node_io_views();
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        assert_eq!(dims(LOOKUP_CHAIN), Some(vec![16]));
+        assert_eq!(dims("next_ids"), Some(vec![32]));
+        assert_eq!(dims(LOOKUP_HIST_IN), Some(vec![4096]));
+        assert_eq!(dims(LOOKUP_HIST_OUT), Some(vec![4096]));
+        let names = |v: &[crate::synapse::graph::TensorView]| -> Vec<String> {
+            v.iter().map(|t| t.name.to_string()).collect()
+        };
+        let scan = nodes.iter().find(|n| n.guid == "gaudium_pld_scan").unwrap();
+        assert_eq!(names(&scan.inputs), [LOOKUP_HIST_IN, "cursor", "a_out", "ids", LOOKUP_CHAIN]);
+        let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tail").unwrap();
+        assert_eq!(
+            names(&tail.inputs),
+            ["pl_part", LOOKUP_HIST_IN, "cursor", "a_out", "ids", LOOKUP_CHAIN]
+        );
+        assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids"]);
+        assert_ne!(gb.fingerprint("x"), plain.fingerprint("x"));
+
+        // gated: the walk leaves the chain's valid rows, the tail decides the step's
+        dc.gate = Some((0.05, 1));
+        let gg = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        let nodes = gg.node_io_views();
+        let specs = gg.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        assert_eq!(dims(GATE_WALK), Some(vec![GATE_WORDS]));
+        assert_eq!(dims("a_out"), Some(vec![GATE_WORDS]));
+        assert_eq!(dims("a_in"), Some(vec![GATE_WORDS]));
+        let walk = nodes.iter().find(|n| n.guid == "gaudium_ds_gwalk").unwrap();
+        assert_eq!(walk.outputs[3].name, GATE_WALK);
+        // (a gated step's lookup rows come from the x kernels, here with the classic cap)
+        assert!(dc.lookup_x());
+        assert_eq!(dc.lookup_cap(), LOOKUP_MATCH_CLASSIC);
+        let scan = nodes.iter().find(|n| n.guid == "gaudium_pld_scanx").unwrap();
+        assert_eq!(scan.inputs[2].name, GATE_WALK);
+        let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
+        assert_eq!(
+            names(&tail.inputs),
+            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN]
+        );
+        assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids", "a_out"]);
+        assert!(!nodes.iter().any(|n| n.guid == "gaudium_pld_tail"));
+    }
+
+    #[test]
+    fn a_longer_match_or_a_branch_takes_the_x_lookup_kernels() {
+        let spec = target_27b();
+        let mut dc = DSpineCfg::from_json(CFG_27B).unwrap();
+        dc.lookup = 16;
+        let classic = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        dc.lookup_match = 16;
+        assert!(dc.lookup_x());
+        let gb = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        let nodes = gb.node_io_views();
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        let names = |v: &[crate::synapse::graph::TensorView]| -> Vec<String> {
+            v.iter().map(|t| t.name.to_string()).collect()
+        };
+        assert_eq!(dims("pl_part"), Some(vec![2, 24]));
+        assert_eq!(dims("next_ids"), Some(vec![32]));
+        let scan = nodes.iter().find(|n| n.guid == "gaudium_pld_scanx").unwrap();
+        assert_eq!(names(&scan.inputs), [LOOKUP_HIST_IN, "cursor", "a_out", "ids", LOOKUP_CHAIN]);
+        let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
+        assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids"]);
+        assert!(!nodes.iter().any(|n| n.guid == "gaudium_pld_scan" || n.guid == "gaudium_pld_tail"));
+        assert_ne!(gb.fingerprint("x"), classic.fingerprint("x"));
+        // another match length is another recipe (the cap is a kernel scalar)
+        let mut d8 = dc.clone();
+        d8.lookup_match = 8;
+        let g8 = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&d8), &[]);
+        assert_ne!(g8.fingerprint("x"), gb.fingerprint("x"));
+
+        // gated, with a branch: scan and tail both read the walk's valid rows
+        dc.gate = Some((0.25, 1));
+        dc.lookup_branch = LookupMode::LookCut;
+        let gg = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
+        let nodes = gg.node_io_views();
+        let scan = nodes.iter().find(|n| n.guid == "gaudium_pld_scanx").unwrap();
+        assert_eq!(names(&scan.inputs), [LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN]);
+        let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
+        assert_eq!(
+            names(&tail.inputs),
+            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN]
+        );
+        assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids", "a_out"]);
+        let mut dr = dc.clone();
+        dr.lookup_branch = LookupMode::LookRoot;
+        let gr = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dr), &[]);
+        assert_ne!(gr.fingerprint("x"), gg.fingerprint("x"));
+        // the sampled family has no gate: its lookup rows follow the whole block
+        let gs = super::super::build_spec_step_graph_as(&spec, 4096, 1, 32, 32, Some(&dc), &[], true);
+        let nodes = gs.node_io_views();
+        let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
+        assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids"]);
+    }
+
+    /// `lookup_twin` of a gated step with a branch threshold of 4 tokens.
+    fn twin(seq: &[i32], chain: &[i32], vw: u64, w: usize, mode: LookupMode, ncap: u64) -> LookupTwin {
+        lookup_twin(seq, chain, vw, vw, w, mode, ncap, LOOKUP_NMIN_GATED, 4, 0)
+    }
+
+    #[test]
+    fn the_lookup_twin_appends_what_followed_the_longest_match() {
+        // 1 2 3 4 5 6 7 8 | 9 9 | 2 3 4 5 [6]: the block continues the copy
+        let seq = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 2, 3, 4];
+        let chain = [4, 5, 6]; // root 4, drafts 5 6
+        let t = twin(&seq, &chain, 3, 7, LookupMode::LookTail, 4);
+        assert_eq!((t.n, t.p, t.used), (4, 5, true));
+        assert_eq!(t.ids, [4, 5, 6, 7, 8, 9, 9]);
+        assert_eq!(t.valid, 7);
+        // no earlier occurrence: the block's own layout, the last draft repeated
+        let t = twin(&[1, 2, 3, 4], &[4, 50, 60], 3, 6, LookupMode::LookTail, 4);
+        assert_eq!((t.n, t.p, t.used), (0, -1, false));
+        assert_eq!(t.ids, [4, 50, 60, 60, 60, 60]);
+        assert_eq!(t.valid, 3);
+        // a one-token match is not enough after a gated walk, and is without the gate
+        let t = twin(&[0, 7, 1, 2, 3, 9, 4], &[4, 5, 7], 3, 5, LookupMode::LookTail, 4);
+        assert_eq!((t.n, t.used, t.valid), (1, false, 3));
+        let t = lookup_twin(&[0, 7, 1, 2, 3, 9, 4], &[4, 5, 7], 3, 3, 5, LookupMode::LookTail, 4, LOOKUP_NMIN, 4, 0);
+        assert_eq!((t.n, t.used), (1, true));
+        assert_eq!(t.ids, [4, 5, 7, 1, 2]);
+    }
+
+    #[test]
+    fn a_longer_match_beats_a_more_recent_short_one() {
+        // "1 2 3 4 5 6 -> 70 71" far back, "3 4 5 6 -> 80 81" recently: the key ends 1 2 3 4 5 6
+        let mut seq = vec![9, 1, 2, 3, 4, 5, 6, 70, 71, 72, 9, 9, 3, 4, 5, 6, 80, 81, 82, 9, 1, 2, 3];
+        let chain = [3, 4, 5, 6];
+        let short = twin(&seq, &chain, 4, 7, LookupMode::LookTail, 4);
+        assert_eq!((short.n, short.p), (4, 15));
+        assert_eq!(&short.ids[4..], [80, 81, 82]);
+        let long = twin(&seq, &chain, 4, 7, LookupMode::LookTail, 16);
+        // (seven tokens: the 9 before "1 2 3 4 5 6" matches too)
+        assert_eq!((long.n, long.p), (7, 6));
+        assert_eq!(&long.ids[4..], [70, 71, 72]);
+        // a repeat continues itself past the end of the sequence
+        seq = vec![5, 6, 7, 5, 6, 7, 5];
+        let t = twin(&seq, &[5, 6], 2, 8, LookupMode::LookTail, 16);
+        assert_eq!(t.ids, [5, 6, 7, 5, 6, 7, 5, 6]);
+    }
+
+    #[test]
+    fn at_a_cut_chain_the_lookup_rows_start_where_the_mode_says() {
+        // the copy source, then the copy so far; the block's drafts go wrong after the first
+        let seq = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 99, 10, 11, 12, 13, 14];
+        let chain = [14, 15, 77, 78, 79]; // root, one right draft, three wrong ones
+        // the walk kept the root and one draft (2 valid rows of 5)
+        let tail = twin(&seq, &chain, 2, 9, LookupMode::LookTail, 16);
+        assert!(!tail.used);
+        assert_eq!(tail.ids, [14, 15, 77, 78, 79, 79, 79, 79, 79]);
+        assert_eq!(tail.valid, 2);
+        let cut = twin(&seq, &chain, 2, 9, LookupMode::LookCut, 16);
+        assert_eq!((cut.n, cut.p, cut.used), (6, 5, true));
+        assert_eq!(cut.ids, [14, 15, 16, 17, 18, 19, 20, 99, 10]);
+        assert_eq!(cut.valid, 9);
+        let root = twin(&seq, &chain, 2, 9, LookupMode::LookRoot, 16);
+        assert_eq!((root.n, root.p, root.used), (5, 4, true));
+        assert_eq!(root.ids, [14, 15, 16, 17, 18, 19, 20, 99, 10]);
+        assert_eq!(root.valid, 9);
+        // a whole block: every mode lays the rows after it (the key includes the wrong drafts,
+        // which occur nowhere: no rows)
+        for mode in [LookupMode::LookTail, LookupMode::LookCut, LookupMode::LookRoot] {
+            let t = twin(&seq, &chain, 5, 9, mode, 16);
+            assert!(!t.used);
+            assert_eq!(t.valid, 5);
+        }
+        // a short match at a cut chain is not enough (branch minimum 4): the walk's count stands
+        let t = twin(&[1, 2, 3, 14, 30, 2, 3, 14], &chain, 1, 9, LookupMode::LookRoot, 16);
+        assert_eq!((t.n, t.used, t.valid), (3, false, 1));
+        // the rows at a cut chain may be capped
+        let t = lookup_twin(&seq, &chain, 2, 2, 9, LookupMode::LookCut, 16, 2, 4, 3);
+        assert_eq!(t.ids, [14, 15, 16, 17, 18, 18, 18, 18, 18]);
+        assert_eq!(t.valid, 5);
+        // the first step's "every row" count is a whole block
+        let t = twin(&seq, &chain, GATE_ALL_ROWS as u64, 9, LookupMode::LookRoot, 16);
+        assert_eq!(t.valid, 5);
+    }
+
+    #[test]
+    fn the_lookup_twin_never_matches_or_proposes_an_image_position() {
+        // two image spans (-1) followed by the same text: the key may not match across a span
+        let seq = [1, -1, -1, 5, 6, 40, 2, -1, -1, 5, 6];
+        let t = twin(&seq, &[6, 7], 1, 6, LookupMode::LookRoot, 16);
+        // "5 6" matches (2 tokens), never "-1 -1 5 6"
+        assert_eq!((t.n, t.p), (2, 4));
+        assert!(!t.used); // below the branch minimum
+        let t = lookup_twin(&seq, &[6, 7], 1, 1, 6, LookupMode::LookRoot, 16, 2, 2, 0);
+        assert!(t.used);
+        // what followed: 40 2, then an image position: the rows stop there
+        assert_eq!(t.ids, [6, 40, 2, 2, 2, 2]);
+        assert_eq!(t.valid, 3);
+        // a continuation that starts with an image position is not laid out at all
+        let seq = [3, 4, 5, 6, -1, -1, 8, 3, 4, 5, 6];
+        let t = lookup_twin(&seq, &[6, 7], 1, 1, 5, LookupMode::LookRoot, 16, 2, 2, 0);
+        assert_eq!((t.n, t.used), (4, false));
+        assert_eq!(t.ids, [6, 7, 7, 7, 7]);
+        assert_eq!(t.valid, 1);
     }
 
         #[test]

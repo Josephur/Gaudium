@@ -245,6 +245,14 @@ Serve options:
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
+  --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
+  --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
+  --draft-lookup-branch-min <N> / --draft-full-rows <R> / --draft-share-scratch <0|1>
+                        Experiments, as under --generate, for every model with a
+                        DSpine drafter. A model takes the options it can: the gate
+                        and the lookup branch need a hybrid model, the row limit and
+                        the shared scratch one stream (no --parallel); the others are
+                        dropped for that model. The output is unchanged
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
@@ -630,6 +638,73 @@ Generate options:
                         GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue
                         library are in the kernels directory). Drafts only: the output
                         is unchanged
+  --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are
+                        worth computing: those whose chain it believes right with
+                        probability above p (0 < p < 1; from its own candidate scores).
+                        The next step skips the recurrent rows past them and accepts
+                        no draft from a skipped row. A skipped row saves only the
+                        recurrent layers' share of its cost, so p is meant to be low.
+                        Greedy requests of a hybrid model with checkpointed verify
+                        rows. The output is unchanged
+  --draft-gate-min <N>  Drafts --draft-gate always keeps (default 1)
+  --draft-gate-cut <p>  With --draft-gate: the chain probability above which the walk
+                        trusts a draft (0 < p < 1, default 0.5, never below
+                        --draft-gate). The rows it trusts decide where lookup rows
+                        start (--draft-lookup-branch) and what the width policy learns
+                        from; every row above --draft-gate is still computed
+  --draft-gate-width <0|1>  With --draft-gate and several --draft-k widths: the
+                        width policy keeps its acceptance per kind of report the card
+                        last gave (how far the walk trusts its block, whether lookup
+                        rows were laid out) and chooses each step's width from the
+                        kind's record and the measured step times (default 1); 0 =
+                        one record for the whole request
+  --draft-share-scratch <0|1>  Experiment: the attention scores and probabilities of
+                        the verify rows live in the prefill scratch region instead of
+                        buffers of their own (default 0). A step and a prefill tile
+                        never run at the same time on one stream and keep nothing
+                        there between launches, so the plan holds the larger of the
+                        two needs, not their sum. DSpine chains, one stream
+  --draft-full-rows <R> Rows of the widest verify step that runs at every context
+                        length (default: the widest --draft-k step). A wider listed
+                        step runs while its rows x 4096-token chunks of context stay
+                        within R x the chunks of --max-ctx, so the plan holds the
+                        verify rows' attention buffers for R rows at the full context
+                        and the wide steps serve the shorter prompts. DSpine chains
+  --draft-block <N>     Experiment: run the DSpine block with N rows (the anchor and
+                        N - 1 drafts, 2..32) instead of the checkpoint's block_size, so
+                        --draft-k may list widths up to N - 1. Rows past the trained
+                        length are extrapolation. Drafts only: the output is unchanged
+  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block
+                        (block rows + L <= 32). The card finds the most recent earlier
+                        place where the block's last tokens (up to 4) occurred in the
+                        prompt or the output so far and proposes the L tokens that
+                        followed; --draft-k may then list widths up to block - 1 + L.
+                        With --draft-gate the lookup rows run only when the walk
+                        trusts its whole block and a match of two or more tokens
+                        exists.
+                        Image positions are never matched or proposed. Drafts only:
+                        the output is unchanged
+  --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a
+                        match of up to N tokens (2..16) instead of 4, so the longest
+                        earlier occurrence wins over a more recent short one
+  --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and
+                        --draft-gate: when the walk does not trust its whole block,
+                        the lookup rows take the rows after the drafts it trusts (cut) or after the
+                        verified token (root) instead of being left out, when a
+                        match of --draft-lookup-branch-min tokens exists there
+                        (default off: lookup rows only after a whole block)
+  --draft-lookup-branch-min <N>  Match tokens --draft-lookup-branch needs (1..16,
+                        default 8)
+  --draft-lookup-branch-rows <L>  Most lookup rows --draft-lookup-branch lays out at
+                        a cut chain (default 0: as many as the step has rows)
+  --draft-gate-fresh <0|1>  Experiment, with --draft-gate-width: launch a step only
+                        after the step before it completed, so its width follows
+                        that step's own report (default 0: two launches in flight,
+                        the width follows the report one step older)
+  --draft-lookup-check  Debug, with --draft-lookup-match or --draft-lookup-branch:
+                        after every step the host recomputes the lookup rows and
+                        the valid rows from the request's tokens and fails the
+                        request when the card's differ (one launch in flight)
   --width-sweep         Measurement: every request runs once per fixed verify width of
                         --draft-k, then once with the width policy (compare the
                         policy against the best fixed width per prompt)

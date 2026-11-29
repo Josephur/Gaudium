@@ -169,6 +169,10 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                     ));
                 }
                 for &key in &keys {
+                    // (a wide step under --draft-full-rows does not run at this chunk count)
+                    if !rt.step_runs_at(key, nch) {
+                        continue;
+                    }
                     one(rt.lazy_step_graph(&spec, nch, key, false))?;
                     if sampled_family {
                         one(rt.lazy_step_graph(&spec, nch, key, true))?;
