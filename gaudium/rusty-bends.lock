@@ -1539,6 +1539,30 @@ b5f19ec53334e77f  mtp_ring_slots_found  law mtp_ring_slots_found : for + w : Nat
 8946684f62e3ef8c  mtp_ring_slots_pow2  law mtp_ring_slots_pow2 : for + w : Nat for + a : Nat { Bool.and ( Nat.is_ne ( mtp_ring_slots ( w , a ) , 0n ) , Bool.not ( ik_is_pow2 ( mtp_ring_slots ( w , a ) ) ) ) == False { } : Bool }
 # promise mtp_ring_slots_pow2: a ring the sizing returns (non-zero) has a power-of-two number of slots, so a position's slot is the position modulo the ring.
 # harm mtp_ring_slots_pow2: the context kernel's slot mask would send two live positions to one slot.
+ba9910a26ffcd5a1  mtp_w_attn_closes_residual  law mtp_w_attn_closes_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWo { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_attn_closes_residual: the attention branch returns to the width it read, so its output adds onto the residual stream.
+0ebe7816c82c1791  mtp_w_d_reads_ff  law mtp_w_d_reads_ff : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWd { } , hid , nh , nkv , ff ) == ff : Nat }
+# promise mtp_w_d_reads_ff: the down projection reads the MLP at its full width.
+3a40781a83503acc  mtp_w_gu_feeds_d_twice  law mtp_w_gu_feeds_d_twice : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWgu { } , hid , nh , nkv , ff ) == Nat.mul ( 2n , mtp_w_cols ( MtpWd { } , hid , nh , nkv , ff ) ) : Nat }
+# promise mtp_w_gu_feeds_d_twice: the stacked gate / up projection writes two rows for every column the down projection reads.
+0058d9830797e842  mtp_w_kv_reads_q_input  law mtp_w_kv_reads_q_input : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWkv { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_kv_reads_q_input: the key / value projection reads the same width as the query projection.
+d0c510962efbd5ec  mtp_w_kv_rows_per_head  law mtp_w_kv_rows_per_head : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.div ( mtp_w_rows ( MtpWkv { } , hid , nh , nkv , ff ) , 256n ) == nkv : Nat }
+# promise mtp_w_kv_rows_per_head: the stacked key / value projection has a 128-row key block and a 128-row value block for every key / value head.
+293ee220367c58e3  mtp_w_kv_rows_whole_heads  law mtp_w_kv_rows_whole_heads : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.mod ( mtp_w_rows ( MtpWkv { } , hid , nh , nkv , ff ) , 256n ) == 0n : Nat }
+# promise mtp_w_kv_rows_whole_heads: the rows of the stacked key / value projection are whole key-and-value head pairs.
+64754020c927bfa1  mtp_w_mlp_closes_residual  law mtp_w_mlp_closes_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_rows ( MtpWd { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWgu { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_mlp_closes_residual: the MLP branch returns to the width it read, so its output adds onto the residual stream.
+827a28cb7eb4d5ee  mtp_w_mlp_reads_residual  law mtp_w_mlp_reads_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWgu { } , hid , nh , nkv , ff ) == mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_mlp_reads_residual: the stacked gate / up projection reads the same width as the query projection.
+0dfb9f52f79cace5  mtp_w_o_reads_q_rows  law mtp_w_o_reads_q_rows : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWo { } , hid , nh , nkv , ff ) == mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) : Nat }
+# promise mtp_w_o_reads_q_rows: the output projection reads exactly the rows the query projection writes, one 128-channel block per head.
+428c2883271fcdf1  mtp_w_q_reads_residual  law mtp_w_q_reads_residual : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { mtp_w_cols ( MtpWq { } , hid , nh , nkv , ff ) == hid : Nat }
+# promise mtp_w_q_reads_residual: the query projection reads the residual stream at its full width.
+9e2db27a9c8d8507  mtp_w_q_rows_per_head  law mtp_w_q_rows_per_head : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.div ( mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) , 128n ) == nh : Nat }
+# promise mtp_w_q_rows_per_head: the query projection has a 128-row block for every query head, no more and no fewer.
+fabfd8ff83d8e553  mtp_w_q_rows_whole_heads  law mtp_w_q_rows_whole_heads : for hid : Nat for nh : Nat for nkv : Nat for ff : Nat { Nat.mod ( mtp_w_rows ( MtpWq { } , hid , nh , nkv , ff ) , 128n ) == 0n : Nat }
+# promise mtp_w_q_rows_whole_heads: the rows of the query projection are whole 128-channel heads.
 86e2fe57525a5ec7  mtpf_choice_is_candidate  law mtpf_choice_is_candidate : for drafter : Bool for + hid : Nat for + model_hid : Nat for + vocab : Nat for + model_vocab : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( mtpf_step ( drafter , hid , model_hid , vocab , model_vocab , best , i , rank ) , best , i ) == True { } : Bool }
 # promise mtpf_choice_is_candidate: the chosen drafter file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm mtpf_choice_is_candidate: an index past the candidate list would name no file or another one
