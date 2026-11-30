@@ -1,0 +1,6 @@
+{"prompt": "code", "roots": 255, "repeats": 20, "seed_median_us": 1.608, "query_median_us": 0.601, "query_p95_us": 0.652}
+{"prompt": "story", "roots": 255, "repeats": 20, "seed_median_us": 1.5025, "query_median_us": 0.591, "query_p95_us": 0.631}
+{"prompt": "edit", "roots": 255, "repeats": 20, "seed_median_us": 4.734, "query_median_us": 0.781, "query_p95_us": 0.912}
+{"prompt": "manifest", "roots": 255, "repeats": 20, "seed_median_us": 4.674, "query_median_us": 1.162, "query_p95_us": 2.555}
+{"prompt": "long_prose", "roots": 255, "repeats": 20, "seed_median_us": 41.6695, "query_median_us": 1.392, "query_p95_us": 1.523}
+{"prompt": "long_copy", "roots": 255, "repeats": 20, "seed_median_us": 34.23, "query_median_us": 1.382, "query_p95_us": 2.034}

@@ -1,0 +1,44 @@
+{
+  "arm": "shorter",
+  "text_checks": {
+    "code": "(greedy): identical, 256 tokens",
+    "story": "(greedy): identical, 256 tokens",
+    "long_prose": "(greedy): identical, 256 tokens",
+    "edit": "(greedy): identical, 256 tokens",
+    "manifest": "(greedy): identical, 256 tokens",
+    "long_copy": "(greedy): identical, 256 tokens"
+  },
+  "vision": {
+    "model": "qwen3.8-27b-fp8",
+    "method": "dspine",
+    "pass": true,
+    "exit": 0,
+    "identity_ok": true,
+    "identity": [
+      8,
+      8
+    ],
+    "forks": [],
+    "semantic": [
+      8,
+      8
+    ],
+    "wrong_answers": [],
+    "after_ok": true,
+    "drafts": [
+      86,
+      222
+    ],
+    "tokens_per_launch": [
+      7.0,
+      7.0,
+      4.333,
+      4.333,
+      4.0,
+      4.0,
+      6.0,
+      6.0
+    ],
+    "seconds": 32.5
+  }
+}
