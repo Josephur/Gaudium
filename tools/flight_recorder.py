@@ -134,13 +134,15 @@ def describe(hdr, recs):
     marks = collections.defaultdict(list)
     for t, sm, o, v in recs:
         if sm & KIND_MARK:
-            marks[o].append(v)
-    if marks.get(0) and marks.get(3):
-        # windows are about 10 ms each
-        busy = sum(marks[3]) / 1e9
+            marks[o].append((t, v))
+    if len(marks.get(0, [])) > 1 and len(marks.get(3, [])) > 1:
+        # each mark covers the time since the one before
+        span = marks[3][-1][0] - marks[3][0][0]
+        busy = sum(v for t, v in marks[3][1:])
+        hot = [v for t, v in marks.get(2, [])] or [0]
         print("per mark window (%d windows): passes median %d; reading took %.1f %% of the time; hot objects median %d, max %d" % (
-            len(marks[0]), statistics.median(marks[0]), 100 * busy / max(1e-9, len(marks[3]) * 0.01),
-            statistics.median(marks.get(2) or [0]), max(marks.get(2) or [0])))
+            len(marks[0]), statistics.median(v for t, v in marks[0]), 100 * busy / max(1, span),
+            statistics.median(hot), max(hot)))
     sessions = [(t, v) for t, sm, o, v in recs if sm & KIND_MARK and o == 4]
     if sessions:
         print("device sessions in the kept records: %s" % ", ".join("%d at %.3f s" % (v, t / 1e9) for t, v in sessions))
