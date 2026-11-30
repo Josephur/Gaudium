@@ -1679,9 +1679,15 @@ impl SpecRuntime {
     }
 
     /// `[weights, kv, scratch]` bytes this module adds to the device plan.
-    /// [share] Bytes of the step buffers placed in the prefill scratch region (0: none).
+    /// [share] Bytes of the step buffers placed in the prefill scratch region (0: none): the
+    /// verified layout (`ds_shared_at` / `ds_shared_end`) folded over them.
     pub fn shared_bytes(&self) -> u64 {
-        self.shared_specs.values().map(|&b| align256(b)).sum()
+        use crate::verified::{ds_shared_at, ds_shared_end};
+        ds_shared_at(
+            self.shared_specs
+                .values()
+                .fold(0, |end, &b| ds_shared_end(ds_shared_at(end), b)),
+        )
     }
 
     pub fn planned_bytes(&self) -> [u64; 3] {
@@ -2423,18 +2429,21 @@ impl SpecRuntime {
             "spec_act_arena",
             &mut addr,
         )?;
-        // [share] the shared buffers, one after the other from the region's base
-        if self.shared_bytes() > shared.1 {
+        // [share] the shared buffers, one after the other from the region's base: where each
+        // starts and ends, and whether they fit, are the verified core's (`ds_shared_at`,
+        // `ds_shared_end`, `ds_shared_fits`)
+        if !crate::verified::ds_shared_fits(self.shared_bytes(), shared.1) {
             return Err(format!(
                 "the shared verify buffers need {} bytes, the prefill scratch region has {}",
                 self.shared_bytes(),
                 shared.1
             ));
         }
-        let mut off = 0u64;
+        let mut end = 0u64;
         for (name, &b) in &self.shared_specs {
-            addr.insert(name.clone(), shared.0 + off);
-            off += align256(b);
+            let at = crate::verified::ds_shared_at(end);
+            addr.insert(name.clone(), shared.0 + at);
+            end = crate::verified::ds_shared_end(at, b);
         }
         self.kv_addr = self.kv_specs.iter().map(|(n, &b)| (addr[n], b)).collect();
         self.addr = addr;
@@ -4252,6 +4261,13 @@ mod tests {
         }
         assert_eq!(crate::verified::ds_shared_scratch(5, 9), 9);
         assert_eq!(crate::verified::ds_shared_scratch(9, 5), 9);
+        // the layout inside the region: unit-aligned starts, at least one unit each
+        use crate::verified::{ds_shared_at, ds_shared_end, ds_shared_fits};
+        let (a0, e0) = (ds_shared_at(0), ds_shared_end(ds_shared_at(0), 100));
+        let a1 = ds_shared_at(e0);
+        let e1 = ds_shared_end(a1, 300);
+        assert_eq!((a0, e0, a1, e1, ds_shared_at(e1)), (0, 256, 256, 556, 768));
+        assert!(ds_shared_fits(768, 768) && !ds_shared_fits(769, 768));
     }
 
     #[test]

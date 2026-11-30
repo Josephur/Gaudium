@@ -567,6 +567,74 @@ law ds_shared_scratch_holds_verify:
 def ds_shared_scratch_holds_verify(p, v):
   L.nat_max_ge_r(p, v)
 
+# Layout of the step buffers inside the shared region, in the scheme of the engine's arenas: a
+# buffer starts at the previous buffer's end rounded up to the allocation unit (256 bytes), and
+# takes at least one unit. `ds_shared_at`: where the buffer after one that ended at `prev_end`
+# starts (0 for the first). `ds_shared_end`: where a buffer of `bytes` at `at` ends. The Rust
+# shell folds the two over the shared buffers, both where it sums the region's need for the plan
+# and where it gives each buffer its address; the need is the last end, rounded up.
+def ds_shared_at(prev_end: Nat) -> Nat:
+  T.align_up(prev_end, 256n)
+
+def ds_shared_end(at: Nat, bytes: Nat) -> Nat:
+  Nat.add(at, Nat.max(bytes, 256n))
+
+# May the shared buffers (`need` bytes, the fold above) be laid out in a region of `region` bytes?
+def ds_shared_fits(need: Nat, region: Nat) -> Bool:
+  Nat.is_le(need, region)
+
+# promise: every shared buffer starts on a multiple of the allocation unit.
+# harm: the kernels' vector loads and the arenas' bookkeeping assume unit-aligned buffer addresses.
+# catches: ds_shared_at returns the previous end unchanged (a buffer starts wherever the last one stopped)
+law ds_shared_at_aligned:
+  for +e: Nat
+  {Nat.mod(ds_shared_at(e), 256n) == 0n : Nat}
+
+def ds_shared_at_aligned(e):
+  T.align_up_is_multiple(e, 255n)
+
+# promise: a shared buffer never starts before the end of the one laid out before it.
+# harm: two verify buffers of one step would overlap, and a layer's scores would be read as another's.
+# catches: ds_shared_at rounds the previous end DOWN to the unit (the next buffer starts inside the last one)
+law ds_shared_at_clears_previous:
+  for +e: Nat
+  {Nat.is_le(e, ds_shared_at(e)) == True{} : Bool}
+
+def ds_shared_at_clears_previous(e):
+  T.align_up_never_shrinks(e, 256n)
+
+# promise: the end recorded for a shared buffer lies at or past its last byte.
+# harm: the next buffer, and the region's planned need, would stop short of a buffer's bytes.
+# catches: ds_shared_end adds one allocation unit whatever the buffer's size (Nat.add(at, 256n))
+law ds_shared_end_holds_buffer:
+  for +at: Nat
+  for +b: Nat
+  {Nat.is_le(Nat.add(at, b), ds_shared_end(at, b)) == True{} : Bool}
+
+def ds_shared_end_holds_buffer(at, b):
+  L.nat_add_le_mono(at, at, b, Nat.max(b, 256n), L.nat_le_refl(at), L.nat_max_ge_l(b, 256n))
+
+# promise: the region the plan sizes for a need always takes that need.
+# catches: ds_shared_fits returns False{} for every need (a load with shared buffers never allocates)
+law ds_shared_fits_planned_region:
+  for +p: Nat
+  for +v: Nat
+  {ds_shared_fits(v, ds_shared_scratch(p, v)) == True{} : Bool}
+
+def ds_shared_fits_planned_region(p, v):
+  L.nat_max_ge_r(p, v)
+
+# promise: shared buffers that need more than the region has are refused.
+# harm: the last buffers would be laid out past the region, over the next allocation of the arena.
+# catches: ds_shared_fits returns True{} for every need (the region's size ignored)
+law ds_shared_fits_refuses_over:
+  for +r: Nat
+  for +x: Nat
+  {ds_shared_fits(Nat.add(r, 1n+x), r) == False{} : Bool}
+
+def ds_shared_fits_refuses_over(r, x):
+  Equal.sym(Bool, False{}, Nat.is_le(Nat.add(r, 1n+x), r), T.tn_le_add_succ_false(r, x))
+
 # promise: a step inside the verify area never has more rows x chunks than the area.
 # harm: the plan holds the verify rows' attention buffers for the area; a step past it writes past them.
 # catches: the chunk count compared with the area itself instead of the area divided by the rows (Nat.is_le(nch, area))

@@ -220,12 +220,18 @@ impl StepOpts {
     }
 
     /// Copies the DSpine draft options of a server's command line (`self`) into one model's
-    /// options, leaving out what that model cannot take: the gate and the lookup rows it places
-    /// need a hybrid model (`hybrid`: the valid rows go to the recurrent kernels), and the row
-    /// limit by context length and the shared scratch region need one stream (`single`). A
-    /// server loads several models with one command line, so an option a model cannot take is
-    /// dropped for that model instead of refusing its load.
-    pub fn apply_draft_options(&self, to: &mut StepOpts, hybrid: bool, single: bool) {
+    /// options, leaving out what that model cannot take. A model served on several lanes
+    /// (`single` false) takes none of them: its batched steps keep the plain walk and the
+    /// checkpoint's block, and the gate does not run in the verify form the lanes use. The gate
+    /// and the lookup rows it places need a hybrid model (`hybrid`: the valid rows go to the
+    /// recurrent kernels). A server loads several models with one command line, so an option a
+    /// model cannot take is dropped for that model instead of refusing its load. Returns
+    /// whether the options were applied (`false`: the model keeps plain DSpine steps, whose
+    /// widths must stay within the checkpoint's block).
+    pub fn apply_draft_options(&self, to: &mut StepOpts, hybrid: bool, single: bool) -> bool {
+        if !single {
+            return false;
+        }
         to.draft_block = self.draft_block;
         to.draft_lookup = self.draft_lookup;
         to.draft_lookup_match = self.draft_lookup_match;
@@ -236,10 +242,9 @@ impl StepOpts {
             to.draft_lookup_branch_min = self.draft_lookup_branch_min;
             to.draft_lookup_branch_low = self.draft_lookup_branch_low;
         }
-        if single {
-            to.draft_full_rows = self.draft_full_rows;
-            to.draft_share_scratch = self.draft_share_scratch;
-        }
+        to.draft_full_rows = self.draft_full_rows;
+        to.draft_share_scratch = self.draft_share_scratch;
+        true
     }
 
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
@@ -398,11 +403,13 @@ mod tests {
         assert_eq!((plain.draft_lookup, plain.draft_lookup_match), (Some(16), Some(16)));
         assert_eq!((plain.draft_gate, plain.draft_gate_cut), (None, None));
         assert_eq!((plain.draft_lookup_branch, plain.draft_lookup_branch_min), (None, None));
-        // lanes: no row limit by context length, no shared scratch
+        // lanes: none of the options (the batched steps keep the plain walk and block, and the
+        // gate does not run in the verify form the lanes use)
         let mut lanes = StepOpts::default();
-        o.apply_draft_options(&mut lanes, true, false);
+        assert!(!o.apply_draft_options(&mut lanes, true, false));
         assert_eq!((lanes.draft_full_rows, lanes.draft_share_scratch), (None, None));
-        assert_eq!(lanes.draft_gate, Some(0.05));
+        assert_eq!((lanes.draft_gate, lanes.draft_lookup, lanes.draft_lookup_branch), (None, None, None));
+        assert!(o.apply_draft_options(&mut StepOpts::default(), true, true));
     }
 
     #[test]
