@@ -53,7 +53,7 @@ def main():
     img = base64.b64encode(args.image.read_bytes()).decode()
     workloads = {
         "text": ("Explain why a triangle has three sides in two sentences.", 128),
-        "vision": ([{"type": "text", "text": "Describe the colored shapes in this image."},
+        "vision": ([{"type": "text", "text": "Name the color and shape of each object in exactly one short sentence."},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,"+img}}], 128),
         "long": ("Write a detailed 2000-word story about a botanist on a remote island.", 384),
     }
@@ -71,6 +71,8 @@ def main():
                 row = dict(workload=label, repeat=repeat, warmup=repeat==0, prior=a, successor=successor)
                 out.write(json.dumps(row)+"\n")
                 out.flush()
+                if label in ("text", "vision") and a["reason"] != "stop":
+                    raise RuntimeError(f"{label} predecessor did not reach EOS")
                 if successor["start_ns"] >= a["last_ns"] or successor["engine"]["queued_ms"] <= 1:
                     raise RuntimeError("successor did not queue behind a generating request")
 
