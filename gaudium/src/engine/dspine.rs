@@ -88,6 +88,17 @@ pub const LOOKUP_BRANCH_MIN: u64 = 16;
 /// gave up the whole gain there (148 tok/s against 226 with 8 at 261K).
 pub const LOOKUP_BRANCH_LOW: u64 = 8;
 
+/// Tokens of the longest match the lookup counts when the command line names none: the classic
+/// search (0) for rows after the block, and the longest the `x` search can count for a branch,
+/// whose threshold it must be able to reach.
+pub fn default_lookup_match(asked: Option<u64>, branch: LookupMode) -> u64 {
+    match (asked, branch) {
+        (Some(n), _) => n,
+        (None, LookupMode::LookTail) => 0,
+        (None, _) => LOOKUP_MATCH_MAX,
+    }
+}
+
 /// The kernels' scalar for a lookup mode.
 pub fn lookup_mode_code(mode: LookupMode) -> u32 {
     match mode {
@@ -1924,12 +1935,17 @@ impl DSpine {
             return Err("--draft-lookup-match / --draft-lookup-check: need --draft-lookup".into());
         }
         self.cfg.lookup_branch = branch;
-        self.cfg.lookup_match = match (opts.draft_lookup_match, branch) {
-            (Some(n), _) => n,
-            (None, LookupMode::LookTail) => 0,
-            (None, _) => LOOKUP_MATCH_CLASSIC,
-        };
+        self.cfg.lookup_match = default_lookup_match(opts.draft_lookup_match, branch);
         self.cfg.lookup_branch_min = opts.draft_lookup_branch_min.unwrap_or(LOOKUP_BRANCH_MIN);
+        // (a request starts with the strict threshold: a search that cannot count that far
+        // would never lay the branch out, whatever the text)
+        if branch != LookupMode::LookTail && self.cfg.lookup_cap() < self.cfg.lookup_branch_min {
+            return Err(format!(
+                "--draft-lookup-branch: the search counts a match of at most {} tokens (--draft-lookup-match) but the branch needs {} (--draft-lookup-branch-min); raise the one or lower the other",
+                self.cfg.lookup_cap(),
+                self.cfg.lookup_branch_min
+            ));
+        }
         self.cfg.lookup_branch_low = opts
             .draft_lookup_branch_low
             .unwrap_or(LOOKUP_BRANCH_LOW)
@@ -3206,6 +3222,18 @@ pub(crate) mod tests {
         );
         assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids", "a_out"]);
         assert!(!nodes.iter().any(|n| n.guid == "gaudium_pld_tail"));
+    }
+
+    #[test]
+    fn a_branch_without_a_named_match_searches_as_far_as_its_threshold() {
+        assert_eq!(default_lookup_match(None, LookupMode::LookTail), 0);
+        assert_eq!(default_lookup_match(Some(6), LookupMode::LookTail), 6);
+        for mode in [LookupMode::LookCut, LookupMode::LookRoot] {
+            let cap = default_lookup_match(None, mode);
+            assert_eq!(cap, LOOKUP_MATCH_MAX);
+            assert!(cap >= LOOKUP_BRANCH_MIN, "the default search reaches the default threshold");
+            assert_eq!(default_lookup_match(Some(4), mode), 4);
+        }
     }
 
     #[test]
