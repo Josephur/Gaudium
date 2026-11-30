@@ -3129,15 +3129,14 @@ pub(super) fn decode(
         ids.resize(blk, last);
         ids
     };
-    // prompt-lookup rows: the request's token history up to the first step's root, on the card.
-    // Both step parities get it: a step's lookup tail then only adds what the last two steps
-    // appended to the buffer it writes, instead of copying the whole history every step.
-    let hist_addrs: Vec<u64> = (0..2)
-        .filter_map(|q| {
-            eng.specdec
-                .as_ref()
-                .and_then(|rt| rt.addr.get(&format!("sp_hist{q}")).copied())
-        })
+    // prompt-lookup rows: the request's token history up to the first step's root, on the card
+    // (the buffer the first step reads; every step's lookup tail rewrites the whole history
+    // into the other one, so the host writes it once)
+    let hist_addrs: Vec<u64> = eng
+        .specdec
+        .as_ref()
+        .and_then(|rt| rt.addr.get(&format!("sp_hist{p}")).copied())
+        .into_iter()
         .collect();
     if !hist_addrs.is_empty() {
         let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().prompt.clone();
@@ -3768,8 +3767,47 @@ fn check_lookup_rows(
     if want.ids != got
         || got_valid.is_some_and(|(v, g)| v as i64 != want.valid as i64 || g as i64 != want_laid as i64)
     {
+        // what the scan's members reported, and where the card's two history buffers differ
+        // from the request's tokens (the one this step wrote holds all of them, the one it read
+        // everything but the last steps' tokens; before the second step one of them is unwritten)
+        let mut seen = String::new();
+        let (part_addr, hist_addrs) = {
+            let rt = eng.specdec.as_ref().expect("spec runtime");
+            (
+                rt.addr.get("pl_part").copied(),
+                [rt.addr.get("sp_hist0").copied(), rt.addr.get("sp_hist1").copied()],
+            )
+        };
+        if let Some(pa) = part_addr {
+            let part = read_i32s(eng, pa, 48)?;
+            let best: Vec<(i32, i32)> = part.chunks(2).map(|c| (c[0], c[1])).collect();
+            seen += &format!("; scan members (tokens, end): {best:?}");
+        }
+        let settled = seq.len().saturating_sub(80);
+        let per = (eng.stage_io.as_slice().len() / 4).max(1);
+        for (b, addr) in hist_addrs.iter().enumerate() {
+            let Some(addr) = *addr else { continue };
+            let (mut bad, mut first, mut last) = (0usize, None, 0usize);
+            let mut at = 0usize;
+            while at < settled {
+                let n = per.min(settled - at);
+                let got = read_i32s(eng, addr + (at * 4) as u64, n)?;
+                for (i, (g, w)) in got.iter().zip(&seq[at..at + n]).enumerate() {
+                    if g != w {
+                        bad += 1;
+                        first.get_or_insert(at + i);
+                        last = at + i;
+                    }
+                }
+                at += n;
+            }
+            seen += &format!(
+                "; history buffer {b}: {bad} of its first {settled} positions differ from the request's tokens{}",
+                first.map_or(String::new(), |f| format!(" (first {f}, last {last})"))
+            );
+        }
         return Err(format!(
-            "lookup check at token {}: the card laid out {got:?} (valid rows, lookup rows {got_valid:?}), the host twin {:?} (valid rows {}, lookup rows {want_laid}; match of {} tokens ending at {}, walk rows {vw}, trusted {cf}, chain {chain:?})",
+            "lookup check at token {}: the card laid out {got:?} (valid rows, lookup rows {got_valid:?}), the host twin {:?} (valid rows {}, lookup rows {want_laid}; match of {} tokens ending at {}, walk rows {vw}, trusted {cf}, chain {chain:?}){seen}",
             seq.len(),
             want.ids,
             want.valid,
