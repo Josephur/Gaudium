@@ -6,6 +6,7 @@ tc=$(realpath "${1:?ARC compiler bin directory}")
 boot=$(realpath "${2:?hbmwin startup directory}")
 stock=$(realpath "${3:?reference image}")
 out=$(realpath -m "${4:?output directory}")
+source_file=${5:-$(dirname "$0")/firmware.c}
 src=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 flags=(-mcpu=hs4x -mcode-density -mno-ll64 -mdiv-rem -mswap -mnorm -mmpy-option=2
@@ -16,7 +17,7 @@ flags=(-mcpu=hs4x -mcode-density -mno-ll64 -mdiv-rem -mswap -mnorm -mmpy-option=
        -Wall -Wextra -Werror -g)
 cc=$tc/arc-elf32-gcc
 "$cc" "${flags[@]}" -c "$boot/crt0.S" -o "$out/crt0.o"
-"$cc" "${flags[@]}" -I"$boot" -c "$src/firmware.c" -o "$out/index.o"
+"$cc" "${flags[@]}" -I"$boot" -I"$src" -c "$source_file" -o "$out/index.o"
 "$cc" "${flags[@]}" -T "$boot/link.ld" -Wl,--no-warn-rwx-segments \
     "$out/crt0.o" "$out/index.o" -o "$out/eng_arcprobe.elf"
 "$tc/arc-elf32-objcopy" -O binary -j .ivt -j .fwtag -j .text -j .rodata \

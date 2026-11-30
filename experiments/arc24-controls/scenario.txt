@@ -1,0 +1,29 @@
+aux 0x80000114 48
+aux 0x80000300 0xf4a0a2a0
+aux 0x80000304 0x52002600
+aux 0x80000308 0xfc
+mem 0xf4a0a2a0 0
+boot
+expectblk 0x04 224
+expectmem 0xf4a0a2a0 1
+stores 1
+mem 0x80002000 1
+mem 0x80002004 2
+mem 0x80002008 3
+mem 0x8000200c 4
+mem 0x80002010 19
+mem 0x80002014 1
+mem 0x80002018 2
+mem 0x8000201c 3
+mem 0x80002020 4
+reqw 12 9 7 900 6 0
+expectmem 0x80002200 7
+expectmem 0x80002204 909
+expectmem 0x80002208 904
+expectmem 0x8000220c 6
+expectmem 0x80002210 19
+expectmem 0x80002290 1
+expectmem 0x80002294 4
+reqw 13 1 8 909 3 4
+reqw 13 129 7 909 3 1
+stores 1

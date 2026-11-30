@@ -33,7 +33,7 @@ def extract(path, names):
         record["launches_by_k"] = {k: int(v) for k, v in re.findall(r"(\d+): (\d+)", widths)}
         if sum(record["launches_by_k"].values()) != record["launches"]:
             raise ValueError(f"{path.name}/{name}: inconsistent launch counts")
-        history = re.search(r"\[gaudium\] history producer=([^ ]+) queries=(\d+) hits=(\d+) proposed=(\d+) accepted=(\d+) rejected=(\d+) seed_ms=([\d.]+) query_ms=([\d.]+)", log)
+        history = re.search(r"\[gaudium\] history producer=([^ ]+) queries=(\d+) hits=(\d+) proposed=(\d+) accepted=(\d+) rejected=(\d+)(?: consumed=\d+ matched=\d+)? seed_ms=([\d.]+) query_ms=([\d.]+)", log)
         if history:
             record["history"] = dict(zip(("producer", "queries", "hit_launches", "proposed", "accepted", "rejected", "seed_ms", "query_ms"),
                                          (f(v) for f, v in zip((str, int, int, int, int, int, float, float), history.groups()))))

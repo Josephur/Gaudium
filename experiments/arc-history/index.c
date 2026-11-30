@@ -25,7 +25,12 @@ static int equal_text_key(const struct history_index *s, uint32_t a, uint32_t b)
     return 1;
 }
 
-int gaudium_history_process(struct history_index *s, uint32_t kind, uint32_t epoch,
+#ifdef ARC_SHARDED
+static int process_lane(uint32_t lane, volatile struct shard_progress *shard,
+#else
+int gaudium_history_process(
+#endif
+                           struct history_index *s, uint32_t kind, uint32_t epoch,
                            uint32_t begin, uint32_t count, uint32_t want,
                            const volatile int32_t *input, volatile struct history_reply *reply) {
     if (!epoch || count > HISTORY_BATCH || want > HISTORY_ROWS || count > UINT32_MAX - begin)
@@ -34,14 +39,25 @@ int gaudium_history_process(struct history_index *s, uint32_t kind, uint32_t epo
         for (unsigned i = 0; i < HISTORY_BUCKETS; ++i) s->head[i] = 0;
         s->epoch = epoch;
         s->begin = s->end = begin;
+#ifdef ARC_SHARDED
+        shard->next_lane = 0;
+#endif
     } else if (kind != HISTORY_APPEND || epoch != s->epoch || begin != s->end) {
         return 4;
     }
     for (uint32_t i = 0; i < count; ++i) {
+#ifdef ARC_SHARDED
+        uint32_t owner = shard->next_lane;
+        shard->next_lane = owner + 1 == LANES ? 0 : owner + 1;
+#endif
         uint32_t pos = s->end++;
         s->ring[pos % HISTORY_WINDOW] = input[i];
         if (s->end - s->begin > HISTORY_WINDOW) ++s->begin;
-        if (s->end - s->begin >= HISTORY_KEY) {
+        if (s->end - s->begin >= HISTORY_KEY
+#ifdef ARC_SHARDED
+            && owner == lane
+#endif
+        ) {
             uint32_t slot = bucket(s, s->end);
             s->previous[pos % HISTORY_WINDOW] = s->head[slot];
             s->head[slot] = s->end;
@@ -51,9 +67,35 @@ int gaudium_history_process(struct history_index *s, uint32_t kind, uint32_t epo
     reply->end = s->end;
     reply->source = reply->count = 0;
     if (!want || s->end - s->begin <= HISTORY_KEY) return 0;
+#ifdef ARC_SHARDED
+    uint32_t best = 0;
+    uint32_t q = s->head[bucket(s, s->end)];
+#else
     uint32_t q = s->previous[(s->end - 1) % HISTORY_WINDOW];
+#endif
     while (q >= s->begin + HISTORY_KEY) {
+#ifdef ARC_SHARDED
+        if (q == s->end) {
+            q = s->previous[(q - 1) % HISTORY_WINDOW];
+            continue;
+        }
+        shard->examined++;
+#endif
         if (equal_text_key(s, q, s->end)) {
+#ifdef ARC_SHARDED
+            uint32_t length = HISTORY_KEY;
+            while (length < 64 && length < q - s->begin) {
+                int32_t t = token(s, q - length - 1);
+                if (t < 0 || t != token(s, s->end - length - 1)) break;
+                ++length;
+            }
+            if (length <= best || token(s, q) < 0) {
+                q = s->previous[(q - 1) % HISTORY_WINDOW];
+                continue;
+            }
+            best = length;
+            shard->match_length = best;
+#endif
             /* Periodic extension is identical to the existing lookup twin. */
             uint32_t p = q;
             reply->source = q;
@@ -64,7 +106,9 @@ int gaudium_history_process(struct history_index *s, uint32_t kind, uint32_t epo
                 reply->count = i + 1;
                 if (p == s->end) p = q;
             }
+#ifndef ARC_SHARDED
             break;
+#endif
         }
         q = s->previous[(q - 1) % HISTORY_WINDOW];
     }

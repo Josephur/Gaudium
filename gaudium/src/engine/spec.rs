@@ -3240,7 +3240,10 @@ pub(super) fn decode(
     if let Some(h) = &mut history {
         h.confirmed(&[first_tok]);
     }
-    let single_flight = history.is_some() || oracle.is_some() || check || calibrating;
+    let single_flight = history.as_ref().is_some_and(|h| !h.pipeline())
+        || oracle.is_some()
+        || check
+        || calibrating;
     let depth: usize = if single_flight || gate_fresh || lookup_check {
         1
     } else {
@@ -3266,6 +3269,8 @@ pub(super) fn decode(
         p: usize,
         launched: Instant,
         history_rows: usize,
+        hint: Option<history::Hint>,
+        original_drafts: Vec<i32>,
         /// [gate] the kind of report its width was chosen under
         class: Option<usize>,
         /// [branch] the lookup branch's threshold on the card when it was launched
@@ -3334,12 +3339,24 @@ pub(super) fn decode(
         };
     }
 
+    let mut alternate_rows = Vec::<i32>::new();
     loop {
         // ---- enqueue ----
         while flights.len() < depth {
             if is_cancelled() {
                 stopped_by_cancel = true;
                 break;
+            }
+            // The outstanding primary is already running. Search its confirmed
+            // root during compute. A candidate reserves the next launch until
+            // this primary reveals its bonus. Misses permit ordinary lookahead.
+            if let (Some(f), Some(h)) = (flights.front_mut(), history.as_mut()) {
+                if h.pipeline() {
+                    f.hint = tryd!(h.hint());
+                    if f.hint.is_some() {
+                        break;
+                    }
+                }
             }
             // Do not enqueue ahead of a step that may already complete the request's budget:
             // the extra launch would run for nothing and hold the card after the last token.
@@ -3404,15 +3421,29 @@ pub(super) fn decode(
             // History producers run after the previous completion. Only draft inputs of
             // the already-selected verify width and valid rows are replaced.
             let mut history_rows = 0;
+            let mut original_drafts = Vec::new();
             if let Some(h) = &mut history {
                 let capacity = if gate_on {
                     crate::verified::ds_accept_cap(gate_rows, t)
                 } else {
                     k
                 };
-                let rows = tryd!(h.propose(capacity as usize));
+                let rows = if h.alternate() {
+                    let mut rows = std::mem::take(&mut alternate_rows);
+                    rows.truncate(capacity as usize + 1);
+                    rows
+                } else {
+                    tryd!(h.propose(capacity as usize))
+                };
                 if !rows.is_empty() {
                     let addr = eng.specdec.as_ref().unwrap().addr[&format!("sp_ids{p}")];
+                    if h.audit() {
+                        let primary = tryd!(read_i32s(eng, addr, rows.len()));
+                        if primary.first() != rows.first() {
+                            tryd!(Err::<(), _>("ARC audit: confirmed root differs from device root".into()));
+                        }
+                        original_drafts.extend_from_slice(&primary[1..]);
+                    }
                     tryd!(write_i32s(eng, &[(addr, &rows)]));
                     history_rows = rows.len() - 1;
                 }
@@ -3447,18 +3478,25 @@ pub(super) fn decode(
             if let Some(b) = branch.as_mut() {
                 b.at_low += u64::from(b.now < b.strict);
             }
+            if !flights.is_empty() {
+                if let Some(h) = &mut history {
+                    h.enqueued_ahead();
+                }
+            }
             flights.push_back(Flight {
                 k,
                 p,
                 launched: t_launch,
                 history_rows,
+                hint: None,
+                original_drafts,
                 class,
                 bmin: branch.as_ref().map_or(0, |b| b.now),
             });
             mtp_avail = drafts_next; // what the step just enqueued leaves for the next one
             p ^= 1;
         }
-        let Some(f) = flights.pop_front() else {
+        let Some(mut f) = flights.pop_front() else {
             break;
         };
         if stopped_by_cancel {
@@ -3468,6 +3506,11 @@ pub(super) fn decode(
 
         // ---- collect the oldest step ----
         let (k, t) = (f.k, f.k + 1);
+        if let Some(h) = history.as_mut() {
+            if h.alternate() && depth == 1 {
+                f.hint = tryd!(h.hint());
+            }
+        }
         let t_wait = Instant::now();
         match &events {
             Some(ev) => tryd!(ev[f.p]
@@ -3489,6 +3532,15 @@ pub(super) fn decode(
         let a = n_emit - 1;
         if let Some(h) = &mut history {
             h.accepted(f.history_rows, a);
+            h.audit_acceptance(&f.original_drafts, &emitted[..n_emit], f.history_rows);
+            if let Some(hint) = f.hint {
+                let cap = if gate_on {
+                    crate::verified::ds_accept_cap(gate_rows, t)
+                } else {
+                    k
+                };
+                alternate_rows = h.follow(hint, &emitted[..n_emit], a as u64, cap);
+            }
             h.confirmed(&emitted[..n_emit]);
         }
         if oracle.is_some() {

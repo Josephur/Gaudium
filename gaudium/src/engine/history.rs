@@ -40,12 +40,12 @@ struct Port {
 }
 
 impl Port {
-    fn open() -> Result<Self, String> {
+    fn open(symbol: &std::ffi::CStr) -> Result<Self, String> {
         unsafe extern "C" {
             fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
         }
         // The benchmark loads the matching versioned ABI before starting the engine.
-        let ptr = unsafe { dlsym(std::ptr::null_mut(), c"gaudium_history_port_v1".as_ptr()) };
+        let ptr = unsafe { dlsym(std::ptr::null_mut(), symbol.as_ptr()) };
         let api = unsafe { ptr.cast::<PortApi>().as_ref() }.ok_or("history port v1 missing")?;
         let entries = std::fs::read_dir("/proc/self/fd").map_err(|e| e.to_string())?;
         for fd in entries.flatten() {
@@ -63,7 +63,10 @@ impl Port {
                 return Ok(Self { api, map });
             }
         }
-        Err("history port could not map the running index firmware on NIC0".into())
+        Err(
+            "history port could not map the running index firmware on the selected NIC cores"
+                .into(),
+        )
     }
 
     fn exchange(
@@ -102,6 +105,12 @@ impl Drop for Port {
     }
 }
 
+pub(super) struct Hint {
+    epoch: u32,
+    end: usize,
+    rows: Vec<i32>,
+}
+
 pub(super) struct History {
     mode: String,
     port: Option<Port>,
@@ -115,6 +124,10 @@ pub(super) struct History {
     offered: usize,
     hit_steps: usize,
     accepted: usize,
+    consumed: usize,
+    matched: usize,
+    ahead: usize,
+    distinct_accepted: usize,
     seed_ms: f64,
     query_ms: f64,
 }
@@ -125,7 +138,10 @@ impl History {
         let start = Instant::now();
         let port = match mode.as_str() {
             "scan" => None,
-            "arc" | "arc-check" | "arc-stale" => Some(Port::open()?),
+            "arc" | "arc-check" | "arc-stale" => Some(Port::open(c"gaudium_history_port_v1")?),
+            "arc24" | "arc24-audit" | "arc24-off" | "arc24-sync" | "arc24-sync-off" => {
+                Some(Port::open(c"gaudium_history_port_24_v1")?)
+            }
             _ => return Err(format!("unknown experimental history producer {mode}")),
         };
         let epoch = NEXT
@@ -145,6 +161,10 @@ impl History {
             offered: 0,
             hit_steps: 0,
             accepted: 0,
+            consumed: 0,
+            matched: 0,
+            ahead: 0,
+            distinct_accepted: 0,
             seed_ms: 0.,
             query_ms: 0.,
         };
@@ -157,6 +177,72 @@ impl History {
         }
         h.seed_ms = start.elapsed().as_secs_f64() * 1000.;
         Ok(h)
+    }
+
+    pub fn alternate(&self) -> bool {
+        self.mode.starts_with("arc24")
+    }
+
+    pub fn pipeline(&self) -> bool {
+        matches!(self.mode.as_str(), "arc24" | "arc24-off" | "arc24-audit")
+    }
+
+    pub fn audit(&self) -> bool {
+        self.mode == "arc24-audit"
+    }
+
+    pub fn enqueued_ahead(&mut self) {
+        self.ahead += 1;
+    }
+
+    pub fn audit_acceptance(&mut self, primary: &[i32], emitted: &[i32], used: usize) {
+        // A difference at accepted row i would have stopped the original chain
+        // at i. Compare only the ARC-supplied rows the target actually accepted.
+        let accepted = used.min(emitted.len().saturating_sub(1));
+        if let Some(first) = primary
+            .iter()
+            .zip(&emitted[..accepted])
+            .position(|(a, b)| a != b)
+        {
+            self.distinct_accepted += accepted - first;
+        }
+    }
+
+    pub fn hint(&mut self) -> Result<Option<Hint>, String> {
+        let rows = self.propose(ROWS)?;
+        Ok((rows.len() > 2).then(|| Hint {
+            epoch: self.epoch,
+            end: self.offset + self.tokens.len(),
+            rows,
+        }))
+    }
+
+    // Called before recording this launch's emitted IDs. Its final ID (the
+    // target bonus) becomes the root for the unconsumed suffix.
+    pub fn follow(&mut self, hint: Hint, emitted: &[i32], accepted: u64, cap: u64) -> Vec<i32> {
+        let Some((root, drafts)) = hint.rows.split_first() else {
+            return Vec::new();
+        };
+        let Some(bonus) = emitted.last() else {
+            return Vec::new();
+        };
+        let suffix = drafts.strip_prefix(emitted).unwrap_or_default();
+        let bound = ds_history_reply(
+            self.epoch.into(),
+            hint.epoch.into(),
+            (self.offset + self.tokens.len()) as u64,
+            hint.end as u64,
+            Some(root) == self.tokens.last(),
+        );
+        let eligible = |enabled| {
+            crate::verified::ds_history_follow(bound, !suffix.is_empty(), accepted, cap, enabled)
+        };
+        self.matched += usize::from(eligible(true));
+        if eligible(!self.mode.ends_with("-off")) {
+            std::iter::once(bonus).chain(suffix).copied().collect()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn confirmed(&mut self, ids: &[i32]) {
@@ -243,12 +329,21 @@ impl History {
     }
 
     pub fn accepted(&mut self, used: usize, accepted: usize) {
+        self.consumed += used;
         self.accepted += used.min(accepted);
     }
 
     pub fn report(&self) {
-        eprintln!("[gaudium] history producer={} queries={} hits={} proposed={} accepted={} rejected={} seed_ms={:.3} query_ms={:.3}",
-                  self.mode, self.queries, self.hit_steps, self.offered, self.accepted, self.rejected,
+        if self.alternate() {
+            eprintln!(
+                "[gaudium] arc24 ahead={} audit={} accepted_after_primary_difference={}",
+                self.ahead,
+                self.audit(),
+                self.distinct_accepted
+            );
+        }
+        eprintln!("[gaudium] history producer={} queries={} hits={} proposed={} accepted={} rejected={} consumed={} matched={} seed_ms={:.3} query_ms={:.3}",
+                  self.mode, self.queries, self.hit_steps, self.offered, self.accepted, self.rejected, self.consumed, self.matched,
                   self.seed_ms, self.query_ms);
     }
 }
@@ -277,4 +372,42 @@ fn scan_reply(recent: &[i32], root: i32, want: usize, epoch: u32, end: u32) -> R
         r.ids[..r.count as usize].copy_from_slice(&twin.ids[1..twin.valid as usize]);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternate_uses_the_confirmed_bonus_as_its_new_root() {
+        let mut h = History::start("scan".into(), &[10, 20]).unwrap();
+        h.mode = "arc24".into();
+        let hint = || Hint {
+            epoch: 42,
+            end: 2,
+            rows: vec![20, 31, 32, 33, 34],
+        };
+        h.epoch = 42;
+        assert_eq!(h.follow(hint(), &[31, 32], 0, 1), [32, 33, 34]);
+        assert!(h.follow(hint(), &[31, 99], 0, 1).is_empty());
+        assert!(h.follow(hint(), &[31, 32, 33, 34], 0, 1).is_empty());
+        assert!(h.follow(hint(), &[31], 1, 1).is_empty());
+        assert!(h.follow(Hint { end: 1, ..hint() }, &[31], 0, 1).is_empty());
+        assert!(h
+            .follow(
+                Hint {
+                    epoch: 41,
+                    ..hint()
+                },
+                &[31],
+                0,
+                1
+            )
+            .is_empty());
+        h.mode = "arc24-off".into();
+        assert!(h.follow(hint(), &[31], 0, 1).is_empty());
+        h.mode = "arc24".into();
+        h.tokens[1] = 21;
+        assert!(h.follow(hint(), &[31], 0, 1).is_empty());
+    }
 }

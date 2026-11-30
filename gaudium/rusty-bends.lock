@@ -138,6 +138,16 @@ ebbddef48543f39e  dev_drain_blocks_all  law dev_drain_blocks_all : for + s : Dev
 33b5711274c7c96f  ds_ctx_rows_linear_without_ring  law ds_ctx_rows_linear_without_ring : for l : Nat { ds_ctx_rows ( 0n , l ) == l : Nat }
 89f184e7cd33ee14  ds_ctx_rows_never_exceed_linear  law ds_ctx_rows_never_exceed_linear : for + ring : Nat for + l : Nat { Nat.is_le ( ds_ctx_rows ( ring , l ) , l ) == True { } : Bool }
 b48c8a581f14cf08  ds_draft_rows_inside_vocab  law ds_draft_rows_inside_vocab : for + a : Nat for + v : Nat for h : Bool { Nat.is_le ( ds_draft_rows ( Nat.min ( a , v ) , v , h ) , v ) == True { } : Bool }
+731a69321a6a8119  ds_history_follow_bound  law ds_history_follow_bound : for p : Bool for a : Nat for c : Nat for e : Bool { ds_history_follow ( False { } , p , a , c , e ) == False { } : Bool }
+# promise ds_history_follow_bound: an alternate whose root no longer matches cannot supply rows.
+9b1413c44a1b1dbf  ds_history_follow_disabled  law ds_history_follow_disabled : for b : Bool for p : Bool for a : Nat for c : Nat { ds_history_follow ( b , p , a , c , False { } ) == False { } : Bool }
+# promise ds_history_follow_disabled: disabling consumption prevents an alternate from supplying rows.
+f47c05b36d43f244  ds_history_follow_live  law ds_history_follow_live : for + a : Nat for x : Nat { ds_history_follow ( True { } , True { } , a , Nat.add ( a , 1n + x ) , True { } ) == True { } : Bool }
+# promise ds_history_follow_live: a confirmed alternative can continue after a missed primary draft.
+47eda838f4c7ceed  ds_history_follow_prefix  law ds_history_follow_prefix : for b : Bool for a : Nat for c : Nat for e : Bool { ds_history_follow ( b , False { } , a , c , e ) == False { } : Bool }
+# promise ds_history_follow_prefix: a reply whose proposed prefix disagrees with emitted tokens cannot continue.
+3ad5a8a8e8be29fe  ds_history_follow_primary  law ds_history_follow_primary : for b : Bool for + p : Bool for + c : Nat for x : Nat for + e : Bool { ds_history_follow ( b , p , Nat.add ( c , x ) , c , e ) == False { } : Bool }
+# promise ds_history_follow_primary: accepting every available primary draft keeps its continuation.
 59a4caed82357976  ds_no_draft_rows_no_map  law ds_no_draft_rows_no_map : for v : Nat { ds_draft_mapped ( 0n , v ) == False { } : Bool }
 e5ac6739516742cc  ds_ring_holds_window_and_pass  law ds_ring_holds_window_and_pass : for w : Nat for p : Nat for g : Nat { Nat.is_le ( Nat.add ( Nat.add ( w , p ) , g ) , ds_ring_rows ( w , p , g ) ) == True { } : Bool }
 a0a0a67e1d6ae93a  ds_ring_needs_its_kernels  law ds_ring_needs_its_kernels : for w : Nat for + l : Nat for + r : Nat { ds_ring_pick ( False { } , w , l , r ) == 0n : Nat }
