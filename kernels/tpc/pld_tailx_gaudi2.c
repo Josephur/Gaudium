@@ -19,6 +19,8 @@
 //          the root, the c drafts kept and the lookup rows laid out (all >= 0) when the lookup rows are used, else the walk's own
 //          valid rows. Never above W, never below 1. The walk cut its chain when it trusts fewer rows than the block has (the
 //          valid rows are a longer prefix: a row the walk does not trust is still computed until it is almost surely wrong).
+//  -DGATE: in6 cfg f32 {4} (the gated walk's thresholds, ds_gwalk_gaudi2.c): entry 3 > 0 replaces nmin_b. The host moves it
+//          between a strict and a low value as the lookup rows at a cut chain are accepted or not; any value is only a proposal.
 //  scalars: mode (as in pld_scanx_gaudi2.c), nmin_t (match tokens needed after a whole block), nmin_b (needed at a cut chain),
 //           lcap (most lookup rows at a cut chain; 0 = as many as the step has rows)
 #define LDH(i) s_i32_ld_g(gen_addr(((int5){(i), 0, 0, 0, 0}), hist_in))
@@ -26,7 +28,7 @@
                                                        : s_i32_ld_g(gen_addr(((int5){(i) - cur - a - 1, 0, 0, 0, 0}), chain))))
 #define HWIN 64   // history positions copied per step: twice the most a step appends
 #ifdef GATE
-void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, tensor chain, tensor hist_out, tensor next_ids, tensor a_next,
+void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, tensor chain, tensor cfg, tensor hist_out, tensor next_ids, tensor a_next,
           int mode, int nmin_t, int nmin_b, int lcap)
 #else
 void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, tensor chain, tensor hist_out, tensor next_ids,
@@ -40,7 +42,9 @@ void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, t
     const int W = get_dim_size(next_ids, 0);
     const int NM = get_dim_size(part, 1);
     int vw = K + 1, cf = K + 1;   // valid rows of the chain; rows the walk trusts
+    int nb = nmin_b;              // match tokens needed at a cut chain
 #ifdef GATE
+    { int5 o = {3, 0, 0, 0, 0}; const int v = (int)s_f32_ld_g(gen_addr(o, cfg)); if (v > 0) nb = v; }
     { int5 o = {1, 0, 0, 0, 0}; vw = s_i32_ld_g(gen_addr(o, a_in)); if (vw < 1) vw = 1; if (vw > K + 1) vw = K + 1; }
     { int5 o = {2, 0, 0, 0, 0}; cf = s_i32_ld_g(gen_addr(o, a_in)); if (cf < 1) cf = 1; if (cf > K + 1) cf = K + 1; }
 #endif
@@ -57,7 +61,7 @@ void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, t
     }
     int R = W - 1 - c;                                        // rows after the kept chain
     if (!whole && lcap > 0 && R > lcap) R = lcap;
-    int use = (whole || mode != 0) && p >= 0 && n >= (whole ? nmin_t : nmin_b) && R > 0;
+    int use = (whole || mode != 0) && p >= 0 && n >= (whole ? nmin_t : nb) && R > 0;
     if (use) { int q = p + 1; while (q > E) q -= E - p; if (SEQ(q) < 0) use = 0; }
     int5 cc = {0, 0, 0, 0, 0};
     int valid = vw, laid = 0;
