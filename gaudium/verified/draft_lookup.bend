@@ -78,6 +78,19 @@ def ds_step_rows_over_refused(b, m, x):
   %Equal.sym(Bool, Bool.and(Nat.is_le(b, m), False{}), False{}, T.tn_bool_and_false_r(Nat.is_le(b, m))) : {Bool.and(Nat.is_le(2n, b), _) == False{} : Bool}
   T.tn_bool_and_false_r(Nat.is_le(2n, b))
 
+# promise: a block with more rows than a step has is refused, with or without lookup rows.
+# harm: the block's rows past the step are written outside the step's ids, state rings and emitted record.
+# catches: the block's upper bound dropped (Nat.is_le(block, max_rows) removed: with no lookup rows the saturating count of rows left lets any block through)
+law ds_step_rows_block_over_refused:
+  for +m: Nat
+  for +x: Nat
+  for l: Nat
+  {ds_step_rows_fit(Nat.add(m, 1n+x), l, m) == False{} : Bool}
+
+def ds_step_rows_block_over_refused(m, x, l):
+  %T.tn_le_add_succ_false(m, x) : {Bool.and(Nat.is_le(2n, Nat.add(m, 1n+x)), Bool.and(_, Nat.is_le(l, Nat.sub(m, Nat.add(m, 1n+x))))) == False{} : Bool}
+  T.tn_bool_and_false_r(Nat.is_le(2n, Nat.add(m, 1n+x)))
+
 # promise: a block of two or more rows with no lookup rows fits a step that has exactly its rows.
 # catches: ds_step_rows_fit returns False{} for every request (no drafter configuration loads)
 law ds_step_rows_block_alone_fits:
