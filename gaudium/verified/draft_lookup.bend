@@ -178,6 +178,73 @@ def ds_width_in_step_takes_all_ids(b, l):
   %Equal.sym(Nat, Nat.sub(Nat.add(b, l), b), l, L.nat_add_sub_cancel_l(b, l)) : {Nat.is_le(_, l) == True{} : Bool}
   L.nat_le_refl(l)
 
+# Rows a step may have at a cursor: `room` = the context's positions from the cursor on (the
+# context's positions minus the cursor), `history` = the step keeps the request's token history
+# (it has lookup rows). The history has one element per context position, and the step's tail
+# writes the tokens the step confirmed into it: the accepted drafts, then the target's own token
+# after the last accepted one, which lies at the cursor plus the step's rows when every draft is
+# accepted. So a step with a history leaves one position free. The Rust shell calls this where a
+# request chooses the width of the step it launches.
+def ds_step_room(room: Nat, history: Bool) -> Nat:
+  match history:
+    case True{}:
+      Nat.sub(room, 1n)
+    case False{}:
+      room
+
+def dl_room_slot(+tp: Nat, +room: Nat, ok: {Nat.is_le(1n+tp, Nat.sub(room, 1n)) == True{} : Bool}) -> {Nat.is_lt(1n+tp, room) == True{} : Bool}:
+  match room:
+    case 0n:
+      L.bool_absurd({Nat.is_lt(1n+tp, 0n) == True{} : Bool}, ok)
+    case 1n+rp:
+      match rp:
+        case 0n:
+          L.bool_absurd({Nat.is_lt(1n+tp, 1n) == True{} : Bool}, ok)
+        case 1n+rpp:
+          %Equal.sym(Bool, Nat.is_lt(tp, 1n+rpp), Nat.is_le(tp, rpp), L.nat_lt_succ_eq_le(tp, rpp)) : {_ == True{} : Bool}
+          ok
+
+# promise: a step is never offered more rows than the context has positions left from its cursor.
+# harm: rows past the context write K / V rows past the caches.
+# catches: the room of a step without a history grown by one (Nat.add(room, 1n))
+law ds_step_room_within:
+  for +room: Nat
+  for h: Bool
+  {Nat.is_le(ds_step_room(room, h), room) == True{} : Bool}
+
+def ds_step_room_within(room, h):
+  match h:
+    case True{}:
+      G.g_nat_sub_le_self(room, 1n)
+    case False{}:
+      L.nat_le_refl(room)
+
+# promise: a step that keeps the token history has fewer rows than the context has positions left from its cursor.
+# harm: the lookup tail writes the token after the step's last row into the history, at the cursor plus the step's rows; with no position left that is one element past the history tensor.
+# catches: the history ignored (ds_step_room returns room in both cases): a step that ends at the context boundary and accepts every draft writes past the history
+law ds_step_room_keeps_history_slot:
+  for +tp: Nat
+  for +room: Nat
+  for ok: {Nat.is_le(1n+tp, ds_step_room(room, True{})) == True{} : Bool}
+  {Nat.is_lt(1n+tp, room) == True{} : Bool}
+
+def ds_step_room_keeps_history_slot(tp, room, ok):
+  dl_room_slot(tp, room, ok)
+
+# promise: a step is offered every position of the room but one, with or without a history.
+# catches: no room with a history (ds_step_room returns 0n there): a step with lookup rows is never launched
+law ds_step_room_keeps_the_rest:
+  for +room: Nat
+  for h: Bool
+  {Nat.is_le(Nat.sub(room, 1n), ds_step_room(room, h)) == True{} : Bool}
+
+def ds_step_room_keeps_the_rest(room, h):
+  match h:
+    case True{}:
+      L.nat_le_refl(Nat.sub(room, 1n))
+    case False{}:
+      G.g_nat_sub_le_self(room, 1n)
+
 # ============================================================================
 # 2. Where the lookup rows start
 # ============================================================================

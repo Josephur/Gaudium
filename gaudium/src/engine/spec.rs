@@ -3282,6 +3282,13 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|rt| rt.drafter.as_ref())
         .map_or((false, 0), |d| (gate_on && d.cfg.gate_width, d.cfg.block - 1));
+    // [lookup] the steps keep the request's token history (they have lookup rows): their tail
+    // writes one history element past the step's last row
+    let keeps_history = eng
+        .specdec
+        .as_ref()
+        .and_then(|rt| rt.drafter.as_ref())
+        .is_some_and(|d| d.cfg.lookup > 0);
     // (with reports to choose from, a wide step is not launched just to be timed)
     policy.lazy_wide = gate_by_rows;
     let mut gate_rows: u64 = dspine::GATE_ALL_ROWS as u64;
@@ -3353,7 +3360,13 @@ pub(super) fn decode(
             // the cursor of the step to launch lies in [cur_lo, cur_hi] until the flights land
             let cur_lo = cursor + flights.len() as u64;
             let cur_hi = cursor + flights.iter().map(|f| f.k + 1).sum::<u64>();
-            let room = eng.max_ctx.saturating_sub(cur_hi);
+            // the rows a step may have from that cursor on: the context's positions left, less
+            // the one the history's last token takes when the steps keep a history
+            // (`ds_step_room`)
+            let room = crate::verified::ds_step_room(
+                eng.max_ctx.saturating_sub(cur_hi),
+                keeps_history,
+            );
             if room == 0 {
                 break;
             }
@@ -4330,6 +4343,15 @@ mod tests {
         use crate::verified::ds_share_allowed;
         assert!(ds_share_allowed(1, true));
         assert!(!ds_share_allowed(2, true) && !ds_share_allowed(1, false));
+    }
+
+    #[test]
+    fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
+        use crate::verified::ds_step_room;
+        // without lookup rows a step may end at the context's last position
+        assert_eq!((ds_step_room(32, false), ds_step_room(1, false), ds_step_room(0, false)), (32, 1, 0));
+        // with them the history takes one more element than the step has rows
+        assert_eq!((ds_step_room(32, true), ds_step_room(1, true), ds_step_room(0, true)), (31, 0, 0));
     }
 
     #[test]
