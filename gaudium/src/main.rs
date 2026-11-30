@@ -129,7 +129,9 @@ fn print_usage() {
          \x20                       busy; at most 1000000)\n\
          \x20 --flight-recorder-mib <N>\n\
          \x20                       Size of the record ring in MiB, 16 bytes per record (default:\n\
-         \x20                       256; from 1 to 16384); the oldest records are overwritten\n\
+         \x20                       256; from 1 to 16384); the oldest records are overwritten. The\n\
+         \x20                       file's whole size is reserved on disk at the start; without the\n\
+         \x20                       room the recorder stays off and the engine runs on\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\

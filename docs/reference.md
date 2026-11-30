@@ -100,7 +100,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         busy; at most 1000000)
   --flight-recorder-mib <N>
                         Size of the record ring in MiB, 16 bytes per record (default:
-                        256; from 1 to 16384); the oldest records are overwritten
+                        256; from 1 to 16384); the oldest records are overwritten. The
+                        file's whole size is reserved on disk at the start; without the
+                        room the recorder stays off and the engine runs on
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)

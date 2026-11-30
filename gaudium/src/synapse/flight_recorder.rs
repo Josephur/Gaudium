@@ -313,6 +313,20 @@ impl RecordFile {
             .open(path)
             .map_err(|e| format!("create {}: {e}", path.display()))?;
         f.set_len(bytes).map_err(|e| format!("size {}: {e}", path.display()))?;
+        // Reserve the storage now: a store into a sparse page the filesystem cannot back would
+        // kill the process with SIGBUS (with launches possibly queued) instead of failing here.
+        // SAFETY: a valid descriptor of the file just sized.
+        let rc = unsafe { posix_fallocate(f.as_raw_fd(), 0, bytes as i64) };
+        if rc != 0 {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+            return Err(format!(
+                "reserve {} bytes for {}: {}",
+                bytes,
+                path.display(),
+                std::io::Error::from_raw_os_error(rc)
+            ));
+        }
         // SAFETY: a new shared mapping of a file just sized to `bytes`.
         let p = unsafe {
             mmap(
@@ -858,6 +872,7 @@ unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
+    fn posix_fallocate(fd: c_int, offset: i64, len: i64) -> c_int;
     fn sigfillset(set: *mut c_void) -> c_int;
     fn pthread_sigmask(how: c_int, set: *const c_void, old: *mut c_void) -> c_int;
     fn prctl(option: c_int, ...) -> c_int;

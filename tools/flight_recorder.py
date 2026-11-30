@@ -41,14 +41,32 @@ POOLS = ((1024, 1408, "completion queue slots"), (1408, 1920, "long objects"),
          (2048, 4096, "signal sets"), (4096, 4111, "watchdog objects"))
 
 
+def _snapshot(f):
+    """Reads the header and the ring once; returns (header bytes, file bytes, count before, count after)."""
+    f.seek(0)
+    head = f.read(HDR.size)
+    f.seek(0)
+    b = f.read()
+    f.seek(0)
+    tail = f.read(HDR.size)
+    return head, b, HDR.unpack_from(head, 0)[6], HDR.unpack_from(tail, 0)[6]
+
+
 def load(path):
+    """The header and the records kept, oldest first. A file still being written is read again until
+    the copy is consistent: records whose slot the writer reused while the copy was made are dropped."""
     with open(path, "rb") as f:
-        b = f.read()
-    if len(b) < HDR.size or b[:8] != MAGIC:
-        sys.exit("%s: not a flight-recorder file" % path)
+        head = f.read(HDR.size)
+        if len(head) < HDR.size or head[:8] != MAGIC:
+            sys.exit("%s: not a flight-recorder file" % path)
+        for _ in range(5):
+            head, b, c_before, c_after = _snapshot(f)
+            capacity = HDR.unpack_from(head, 0)[5]
+            if c_after - c_before < capacity:
+                break
     (magic, version, hdr_bytes, rec_bytes, state, capacity, count, t0_unix, t_hb, t_end, passes, reads,
      cpu_ns, max_read_ns, pid, session, sleep_us, hot_ms, cold, objects, block_addr, block_bytes, sm,
-     note) = HDR.unpack_from(b, 0)
+     note) = HDR.unpack_from(head, 0)
     if version != 1 or rec_bytes != REC.size:
         sys.exit("%s: format version %d with %d-byte records is not known here" % (path, version, rec_bytes))
     hdr = dict(version=version, state=state, capacity=capacity, count=count, t0_unix_ns=t0_unix,
@@ -56,8 +74,9 @@ def load(path):
                max_read_ns=max_read_ns, pid=pid, session=session, sleep_us=sleep_us, hot_ms=hot_ms,
                cold_quota=cold, objects=objects, block_addr=block_addr, block_bytes=block_bytes,
                sync_manager=sm, note=note.split(b"\0")[0].decode(errors="replace"))
-    kept = min(count, capacity)
-    first = count - kept
+    # records n < c_after - capacity may have been overwritten during the copy; n >= count were not
+    # published when the header was read
+    first = max(count - min(count, capacity), c_after - capacity, 0)
     recs = []
     for n in range(first, count):
         off = hdr_bytes + (n % capacity) * rec_bytes
@@ -65,6 +84,7 @@ def load(path):
             break
         recs.append(REC.unpack_from(b, off))
     hdr["overwritten"] = first
+    hdr["dropped_while_reading"] = first - (count - min(count, capacity))
     return hdr, recs
 
 
@@ -86,8 +106,10 @@ def launches(recs):
         s, slot = divmod(obj - SETS_LO, SET_SIZE)
         ms = t / 1e6
         L = cur.get(s)
-        if L is not None and L["reset"] is not None and val != 0:
-            out.append(L)  # counters were set back and move again: a new launch on this set
+        # a new launch on this set: its counters were set back and move again, or a counter is lower
+        # than it was (the reset fell between two samples)
+        if L is not None and val != 0 and (L["reset"] is not None or (L["samp"].get(slot) and val < L["samp"][slot][-1][1])):
+            out.append(L)
             L = cur[s] = None
         if L is None:
             if val == 0:
@@ -126,6 +148,8 @@ def describe(hdr, recs):
         hdr["pid"], hdr["session"], hdr["sync_manager"], hdr["block_addr"], hdr["block_bytes"], hdr["objects"]))
     print("records: %d written, %d kept (ring of %d), %d overwritten" % (
         hdr["count"], len(recs), hdr["capacity"], hdr["overwritten"]))
+    if hdr["dropped_while_reading"]:
+        print("  (the file was being written: %d records overwritten while it was read were left out)" % hdr["dropped_while_reading"])
     if end:
         secs = end / 1e9
         print("ran %.3f s: %d passes (%.1f us apart), %d reads; sleep %d us between passes; longest read pass %.1f us" % (

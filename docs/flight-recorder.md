@@ -18,7 +18,7 @@ The options come first, before the mode, in any order with `--no-comm-layer`:
 | :--- | :--- |
 | `--flight-recorder <file>` | Turn the recorder on and write to `<file>` (created or truncated). |
 | `--flight-recorder-sleep-us <N>` | Sleep between polling passes, microseconds (default 200; 0 = no pause, one host core busy). |
-| `--flight-recorder-mib <N>` | Size of the record ring in MiB (default 256, 16 bytes per record). |
+| `--flight-recorder-mib <N>` | Size of the record ring in MiB (default 256, 16 bytes per record). The whole file is reserved on disk at the start; when it does not fit, the recorder stays off and the engine runs on. |
 
 ## What it does
 
@@ -96,6 +96,8 @@ launch in the file then shows how far it got.
   timeline of the step (for a 64-layer model one sixteenth is four layers); and when the TPC and
   EDMA counters move;
 - the last launch seen, and whether it completed.
+
+The file can be read while the engine still writes it: a copy that the writer overtook is read again, and records overwritten during the copy are left out. A launch is split from the next one on its set when the counters are seen at zero, or when a counter is seen lower than before (the reset fell between two samples).
 
 `--list N` prints the first N launches, `--from MS` skips the first MS milliseconds, `--csv out.csv`
 writes every record as a row.
