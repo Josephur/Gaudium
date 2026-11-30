@@ -490,6 +490,7 @@ fn print_usage() {
          \x20                       or full (see --request-reset under Generate options)\n\
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
+         \x20 GAUDIUM_PREFIX_EDMA  Experimental one-rank HCCL prefix copies (requires communication layer)\n\
          \x20 GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\

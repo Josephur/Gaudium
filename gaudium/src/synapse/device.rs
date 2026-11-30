@@ -84,6 +84,7 @@ pub struct HpuDevice {
     compute2: SynStreamHandle,
     h2d: SynStreamHandle,
     d2h: SynStreamHandle,
+    prefix_comm: Option<super::ffi::PrefixComm>,
     ledger: HbmLedgerGuard,
     allocs: Vec<HbmAllocRecord>,
     shared_ws_addr: u64,
@@ -91,7 +92,8 @@ pub struct HpuDevice {
     /// True from the open until the streams have been drained for the last time in `Drop`.
     /// What holds host memory mapped for this device reads it before it unmaps
     /// (`synapse/xfer.rs`).
-    open: Arc<AtomicBool>,    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
+    open: Arc<AtomicBool>,
+    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
     /// joined in `Drop` after the drain and before any device memory is freed.
     flight: Option<super::flight_recorder::FlightRecorder>,
 }
@@ -167,7 +169,7 @@ impl HpuDevice {
         // after the runtime made its own mappings of the device; off unless the flag was given
         let flight = super::flight_recorder::start_for_device();
 
-        Ok(Self {
+        let mut device = Self {
             api,
             guard,
             dev_id,
@@ -181,13 +183,54 @@ impl HpuDevice {
             shared_ws_size: 0,
             open: Arc::new(AtomicBool::new(true)),
             flight,
-        })
+            prefix_comm: None,
+        };
+        if std::env::var("GAUDIUM_PREFIX_EDMA").as_deref() == Ok("1") {
+            device.prefix_comm = Some(super::ffi::PrefixComm::open(&device.api)?);
+        }
+        Ok(device)
     }
 
     /// Whether this device is still open, for a holder of host memory that is mapped for it
     /// and may be dropped before or after it.
     pub fn open_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.open)
+    }
+
+    pub(crate) fn copy_prefix_ranges(
+        &self,
+        ranges: &[(u64, u64, u64)],
+        verbose: bool,
+    ) -> Result<(), SynapseError> {
+        self.guard
+            .check_dma()
+            .map_err(|e| SynapseError::Guard(format!("prefix copy refused: {e:?}")))?;
+        self.sync_all()?;
+        let start = std::time::Instant::now();
+        let (stream, path) = if self.prefix_comm.is_some() {
+            (self.compute2, "hccl")
+        } else {
+            (self.compute, "d2d")
+        };
+        let submitted = ranges
+            .iter()
+            .try_for_each(|&(src, dst, n)| match &self.prefix_comm {
+                Some(comm) => comm.copy(src, n, dst, stream),
+                None => self.copy_d2d_compute(src, n, dst),
+            });
+        let submit = start.elapsed();
+        // Earlier ranges may be queued even if a later submission failed.
+        let drained = unsafe { self.sync_stream(stream) };
+        if verbose {
+            eprintln!(
+                "prefix transport={path} ranges={} submit_us={} wait_us={} bytes={}",
+                ranges.len(),
+                submit.as_micros(),
+                (start.elapsed() - submit).as_micros(),
+                ranges.iter().map(|&(_, _, bytes)| bytes).sum::<u64>()
+            );
+        }
+        submitted.and(drained)
     }
 
     pub fn api(&self) -> &Arc<SynapseApi> {
@@ -815,6 +858,7 @@ impl Drop for HpuDevice {
     fn drop(&mut self) {
         // CRITICAL: Drain EVERY stream before freeing HBM or destroying streams/device!
         self.drain_all();
+        drop(self.prefix_comm.take());
         // nothing is queued: the recorder's read-only mapping goes before anything is freed and
         // before the device is released
         if let Some(f) = self.flight.take() {

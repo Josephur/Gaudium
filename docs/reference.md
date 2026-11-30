@@ -461,6 +461,7 @@ Engine environment variables:
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
+  GAUDIUM_PREFIX_EDMA  Experimental one-rank HCCL prefix copies (requires communication layer)
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path

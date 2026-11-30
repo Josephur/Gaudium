@@ -447,6 +447,112 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, Synaps
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
+#[repr(C)]
+struct CollectiveId {
+    bytes: [u8; 1024],
+    length: usize,
+}
+
+pub(super) struct PrefixComm {
+    comm: *mut c_void,
+    reduce: unsafe extern "C" fn(
+        *const c_void,
+        *mut c_void,
+        usize,
+        c_int,
+        c_int,
+        *mut c_void,
+        SynStreamHandle,
+    ) -> c_int,
+    destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+fn hccl_check(op: &str, status: c_int) -> Result<(), SynapseError> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(SynapseError::Guard(format!(
+            "{op} returned HCCL status {status}"
+        )))
+    }
+}
+
+impl PrefixComm {
+    pub(super) fn open(api: &SynapseApi) -> Result<Self, SynapseError> {
+        unsafe {
+            let unique: unsafe extern "C" fn(*mut CollectiveId) -> c_int =
+                load_sym(api.handle, "hcclGetUniqueId")?;
+            let init: unsafe extern "C" fn(*mut *mut c_void, c_int, CollectiveId, c_int) -> c_int =
+                load_sym(api.handle, "hcclCommInitRank")?;
+            let count: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int =
+                load_sym(api.handle, "hcclCommCount")?;
+            let rank: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int =
+                load_sym(api.handle, "hcclCommUserRank")?;
+            let reduce = load_sym(api.handle, "hcclAllReduce")?;
+            let destroy = load_sym(api.handle, "hcclCommDestroy")?;
+            let mut id = CollectiveId {
+                bytes: [0; 1024],
+                length: 0,
+            };
+            hccl_check("hcclGetUniqueId", unique(&mut id))?;
+            let mut comm = std::ptr::null_mut();
+            hccl_check("hcclCommInitRank", init(&mut comm, 1, id, 0))?;
+            let result = Self {
+                comm,
+                reduce,
+                destroy,
+            };
+            // HCCL binds to the sole acquired device of the process. This
+            // communicator and its streams live inside that device's owner.
+            let (mut size, mut index) = (-1, -1);
+            hccl_check("hcclCommCount", count(comm, &mut size))?;
+            hccl_check("hcclCommUserRank", rank(comm, &mut index))?;
+            if size != 1 || index != 0 {
+                return Err(SynapseError::Guard(format!(
+                    "expected prefix rank 0 of 1, got {index} of {size}"
+                )));
+            }
+            Ok(result)
+        }
+    }
+
+    pub(super) fn copy(
+        &self,
+        source: u64,
+        bytes: u64,
+        dest: u64,
+        stream: SynStreamHandle,
+    ) -> Result<(), SynapseError> {
+        // The one-rank implementation issues a byte-preserving self-copy.
+        // Gaudi 2 HCCL accepts BF16 carrier elements for this collective.
+        if bytes % 2 != 0 {
+            return Err(SynapseError::Guard(format!(
+                "HCCL prefix range of {bytes} bytes has a partial BF16 element"
+            )));
+        }
+        hccl_check("hcclAllReduce(prefix)", unsafe {
+            (self.reduce)(
+                source as *const _,
+                dest as *mut _,
+                (bytes / 2) as usize,
+                9,
+                0,
+                self.comm,
+                stream,
+            )
+        })
+    }
+}
+
+impl Drop for PrefixComm {
+    fn drop(&mut self) {
+        let status = unsafe { (self.destroy)(self.comm) };
+        if status != 0 {
+            eprintln!("hcclCommDestroy(prefix) returned {status}");
+        }
+    }
+}
+
 impl SynapseApi {
     /// Loads `libSynapse.so` from `GAUDIUM_SYNAPSE_LIB`, `/usr/lib/habanalabs/libSynapse.so`, or `LD_LIBRARY_PATH`.
     pub fn load_default() -> Result<Self, SynapseError> {

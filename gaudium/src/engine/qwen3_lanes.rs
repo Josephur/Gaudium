@@ -1186,16 +1186,9 @@ pub(super) fn fork_prompt(
                 _ => merged.push(p),
             }
         }
-        let mut bytes = 0u64;
-        for &(a, d, n) in &merged {
-            eng.dev
-                .copy_d2d_compute(a, n, d)
-                .map_err(|e| format!("lane fork: copy {n} bytes from lane {j}: {e}"))?;
-            bytes += n;
-        }
-        // the prefill that follows reads these rows; a copy that failed shows here
-        unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-            .map_err(|e| format!("lane fork: sync after the copy: {e}"))?;
+        eng.dev.copy_prefix_ranges(&merged, eng.verbose)
+            .map_err(|e| format!("lane fork: restore from lane {j}: {e}"))?;
+        let bytes = merged.iter().map(|&(_, _, n)| n).sum();
         Ok(bytes)
     })();
     match copied {

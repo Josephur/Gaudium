@@ -1,8 +1,8 @@
 //! `--no-comm-layer`: start the SynapseAI runtime without its collective-communication layer.
 //!
 //! The runtime initialises its collective-communication (multi-card) layer at every device
-//! acquire, and that layer holds device memory for its own use. Gaudium calls no function of it,
-//! so the flag switches it off: before the runtime is loaded, the process environment gets
+//! acquire, and that layer holds device memory for its own use. The default transports do not require it.
+//! The flag switches it off: before the runtime is loaded, the process environment gets
 //! `ENABLE_EXPERIMENTAL_FLAGS=true` and `INIT_HCCL_ON_ACQUIRE=false` (the runtime refuses the
 //! second setting without the first). The flag is opt-in and off by default.
 //!
