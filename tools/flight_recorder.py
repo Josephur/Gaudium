@@ -121,7 +121,9 @@ def launches(recs):
                 continue
             L = cur[s] = dict(set=s, t0=ms, reset=None, samp=collections.defaultdict(list))
         if val == 0:
-            if L["reset"] is None:
+            # only a slot that counted in this launch can show its reset; a zero from a slot that has
+            # not moved yet is the previous launch's reset read late in the polling order
+            if L["reset"] is None and slot in L["samp"]:
                 L["reset"] = ms
             continue
         L["samp"][slot].append((ms, val))
