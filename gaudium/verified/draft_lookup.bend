@@ -147,6 +147,62 @@ def ds_step_rows_block_needs_a_draft(b, l, m):
         case 0n: {==}
         case 1n+_: {==}
 
+# Ids a step hands to the next one: the block's (the root and its drafts), then the lookup rows.
+# The Rust shell sizes the step's `next_ids` tensor and the id buffers of the step parities with
+# it.
+def ds_step_ids(block: Nat, lookup: Nat) -> Nat:
+  Nat.add(block, lookup)
+
+def dl_and_l(+a: Bool, +b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {a == True{} : Bool}:
+  match a:
+    case True{}:
+      {==}
+    case False{}:
+      h
+
+def dl_and_r(+a: Bool, +b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {b == True{} : Bool}:
+  match a:
+    case True{}:
+      h
+    case False{}:
+      L.bool_absurd({b == True{} : Bool}, h)
+
+def dl_ids_fit(+b: Nat, +m: Nat, l: Nat, hb: {Nat.is_le(b, m) == True{} : Bool}, hl: {Nat.is_le(l, Nat.sub(m, b)) == True{} : Bool}) -> {Nat.is_le(Nat.add(b, l), m) == True{} : Bool}:
+  match b m:
+    case 0n 0n:
+      hl
+    case 0n 1n+mp:
+      hl
+    case 1n+bp 0n:
+      L.bool_absurd({Nat.is_le(Nat.add(1n+bp, l), 0n) == True{} : Bool}, hb)
+    case 1n+bp 1n+mp:
+      dl_ids_fit(bp, mp, l, hb, hl)
+
+# promise: the ids of a step hold the block and every lookup row after it.
+# harm: the lookup tail lays its rows out behind the block's ids; a shorter tensor takes them past its end.
+# catches: the lookup rows left out (ds_step_ids returns block)
+law ds_step_ids_holds_rows:
+  for +b: Nat
+  for +l: Nat
+  {Nat.is_le(Nat.add(b, l), ds_step_ids(b, l)) == True{} : Bool}
+
+def ds_step_ids_holds_rows(b, l):
+  L.nat_le_refl(Nat.add(b, l))
+
+# promise: for an admitted configuration, the ids of a step never exceed the rows of the widest step.
+# harm: the verify ids, the state rings and the emitted record are sized for the widest step; ids past it name rows no step has.
+# catches: the lookup rows counted twice (Nat.add(block, Nat.add(lookup, lookup)))
+law ds_step_ids_within_step:
+  for +b: Nat
+  for +l: Nat
+  for +m: Nat
+  for ok: {ds_step_rows_fit(b, l, m) == True{} : Bool}
+  {Nat.is_le(ds_step_ids(b, l), m) == True{} : Bool}
+
+def ds_step_ids_within_step(b, l, m, ok):
+  +inner = dl_and_r(Nat.is_le(2n, b), Bool.and(Nat.is_le(b, m), Nat.is_le(l, Nat.sub(m, b))), ok)
+  dl_ids_fit(b, m, l, dl_and_l(Nat.is_le(b, m), Nat.is_le(l, Nat.sub(m, b)), inner), dl_and_r(Nat.is_le(b, m), Nat.is_le(l, Nat.sub(m, b)), inner))
+
 # May a step of `t` rows be listed for a drafter whose step hands `block` block ids and `lookup`
 # lookup ids to the next one? (A step of `t` rows reads `t` ids. Written with a difference, so no
 # sum is built from the request.) The Rust shell calls this where a load checks its widest step,

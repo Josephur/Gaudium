@@ -683,8 +683,9 @@ Generate options:
                         With --draft-gate the lookup rows run only when the walk
                         trusts its whole block and a match of two or more tokens
                         exists.
-                        Image positions are never matched or proposed. Drafts only:
-                        the output is unchanged
+                        Image positions are never matched or proposed. One stream
+                        (refused with several lanes). Drafts only: the output is
+                        unchanged
   --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a
                         match of up to N tokens (2..16) instead of 4, so the longest
                         earlier occurrence wins over a more recent short one

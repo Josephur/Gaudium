@@ -344,7 +344,7 @@ pub struct DSpineCfg {
 impl DSpineCfg {
     /// Ids a step hands to the next one: the block's, then the lookup rows.
     pub fn step_ids(&self) -> u64 {
-        self.block + self.lookup
+        crate::verified::ds_step_ids(self.block, self.lookup)
     }
 
     /// The lookup rows come from the `x` kernels (a longer match, a branch, or a gated step,
