@@ -64,6 +64,25 @@ pub fn switch_off() {
     }
 }
 
+/// Resolve the experimental transport before opening a communicator. The CLI
+/// switch also writes this SDK setting, so service environment and CLI use the
+/// same fallback.
+pub fn prefix_edma_enabled() -> bool {
+    let requested = std::env::var("GAUDIUM_PREFIX_EDMA").as_deref() == Ok("1");
+    let comm_disabled = std::env::var("INIT_HCCL_ON_ACQUIRE")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("false"));
+    if requested && comm_disabled {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!(
+                "[gaudium] warning: GAUDIUM_PREFIX_EDMA=1 ignored because communication is disabled; using ordinary HBM D2D for lane prefix copies"
+            );
+        });
+        return false;
+    }
+    requested
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

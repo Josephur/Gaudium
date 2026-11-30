@@ -185,7 +185,7 @@ impl HpuDevice {
             flight,
             prefix_comm: None,
         };
-        if std::env::var("GAUDIUM_PREFIX_EDMA").as_deref() == Ok("1") {
+        if super::comm_layer::prefix_edma_enabled() {
             device.prefix_comm = Some(super::ffi::PrefixComm::open(&device.api)?);
         }
         Ok(device)
