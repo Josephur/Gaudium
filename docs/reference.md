@@ -461,6 +461,8 @@ fingerprints it touches):
                         nodes, `,`-separated; a leading `~` orders only the named nodes
   GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the
                         prompt must have filled them)
+  GAUDIUM_DSPINE_HISTORY Experimental single-flight history producer: scan, arc, arc-check (twin), or arc-stale
+                        (stale-reply control). ARC modes require the history port and image.
   GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with
                         f32 and with BF16 operands
 Qwen prefill environment variables:

@@ -490,6 +490,8 @@ fn print_usage() {
          \x20                       nodes, `,`-separated; a leading `~` orders only the named nodes\n\
          \x20 GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the\n\
          \x20                       prompt must have filled them)\n\
+         \x20 GAUDIUM_DSPINE_HISTORY Experimental single-flight history producer: scan, arc, arc-check (twin), or arc-stale\n\
+         \x20                       (stale-reply control). ARC modes require the history port and image.\n\
          \x20 GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with\n\
          \x20                       f32 and with BF16 operands\n\
          Qwen prefill environment variables:\n\

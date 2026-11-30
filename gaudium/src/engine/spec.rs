@@ -40,6 +40,8 @@ use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 pub mod dflash2;
 #[path = "dspine.rs"]
 pub mod dspine;
+#[path = "history.rs"]
+mod history;
 // --- mtptree: the MTP drafter and tree verify ---
 #[path = "mtp.rs"]
 pub mod mtp;
@@ -2838,7 +2840,9 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
         if rt.mtp.is_some() {
             rt.prompt.clear();
             rt.prompt.extend_from_slice(prompt_ids);
-        } else if rt.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
+        } else if rt.drafter.as_ref().is_some_and(|d| {
+            d.cfg.lookup > 0 || history::configured().is_some()
+        }) {
             rt.prompt.clear();
             rt.prompt.extend(
                 prompt_ids
@@ -3225,7 +3229,19 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|rt| rt.drafter.as_ref())
         .map_or((false, false), |d| (d.cfg.gate_fresh && !sampled, d.cfg.lookup_check));
-    let depth: usize = if oracle.is_some() || check || calibrating || gate_fresh || lookup_check {
+    let rt = eng.specdec.as_ref().unwrap();
+    let mut history = if rt.drafter.is_some() {
+        history::configured()
+            .map(|mode| history::History::start(mode, &rt.prompt))
+            .transpose()?
+    } else {
+        None
+    };
+    if let Some(h) = &mut history {
+        h.confirmed(&[first_tok]);
+    }
+    let single_flight = history.is_some() || oracle.is_some() || check || calibrating;
+    let depth: usize = if single_flight || gate_fresh || lookup_check {
         1
     } else {
         2
@@ -3249,6 +3265,7 @@ pub(super) fn decode(
         k: u64,
         p: usize,
         launched: Instant,
+        history_rows: usize,
         /// [gate] the kind of report its width was chosen under
         class: Option<usize>,
         /// [branch] the lookup branch's threshold on the card when it was launched
@@ -3384,6 +3401,22 @@ pub(super) fn decode(
                 break;
             }
             tryd!(ensure_step_as(eng, sampled, tk, nch));
+            // History producers run after the previous completion. Only draft inputs of
+            // the already-selected verify width and valid rows are replaced.
+            let mut history_rows = 0;
+            if let Some(h) = &mut history {
+                let capacity = if gate_on {
+                    crate::verified::ds_accept_cap(gate_rows, t)
+                } else {
+                    k
+                };
+                let rows = tryd!(h.propose(capacity as usize));
+                if !rows.is_empty() {
+                    let addr = eng.specdec.as_ref().unwrap().addr[&format!("sp_ids{p}")];
+                    tryd!(write_i32s(eng, &[(addr, &rows)]));
+                    history_rows = rows.len() - 1;
+                }
+            }
             let t_launch = Instant::now();
             {
                 let rt = eng.specdec.as_ref().unwrap();
@@ -3418,6 +3451,7 @@ pub(super) fn decode(
                 k,
                 p,
                 launched: t_launch,
+                history_rows,
                 class,
                 bmin: branch.as_ref().map_or(0, |b| b.now),
             });
@@ -3453,6 +3487,10 @@ pub(super) fn decode(
             ));
         }
         let a = n_emit - 1;
+        if let Some(h) = &mut history {
+            h.accepted(f.history_rows, a);
+            h.confirmed(&emitted[..n_emit]);
+        }
         if oracle.is_some() {
             // test mode: the device accept must equal the host twin on the verify argmaxes
             let tokens = tryd!(read_i32s(eng, addr_tokens, t as usize));
@@ -3602,6 +3640,9 @@ pub(super) fn decode(
         }
     }
 
+    if let Some(h) = &history {
+        h.report();
+    }
     let decode_tokens = generated.len() - n0;
     if eng.specdec.as_ref().unwrap().verbose && stats.launches > 0 {
         let n = stats.launches as f64;

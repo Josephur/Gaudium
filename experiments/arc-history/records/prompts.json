@@ -1,0 +1,103 @@
+{
+  "code": {
+    "format": "raw_tokens",
+    "ids": [
+      7734,
+      264,
+      12654,
+      709,
+      421,
+      68434,
+      449,
+      21264,
+      220,
+      23,
+      21,
+      15,
+      16,
+      2321,
+      886,
+      321,
+      4523,
+      279,
+      1324,
+      314,
+      2756,
+      2980,
+      421,
+      2321,
+      11,
+      440,
+      1879,
+      10206,
+      321,
+      264,
+      4479,
+      889,
+      13,
+      4844,
+      1420,
+      2250,
+      3010,
+      6526,
+      13
+    ],
+    "source_sha256": "5e5cb4319e69926cd83a3231450195bfc99ff2002114c13426cd371e9acf1d88"
+  },
+  "story": {
+    "format": "raw_tokens",
+    "ids": [
+      7734,
+      264,
+      2716,
+      3255,
+      883,
+      264,
+      324,
+      55965,
+      51624,
+      852,
+      49296,
+      421,
+      279,
+      3000,
+      682,
+      3727,
+      11293,
+      6397,
+      314,
+      1141,
+      1765,
+      13,
+      18037,
+      440,
+      279,
+      1118,
+      3603,
+      424,
+      6716,
+      13
+    ],
+    "source_sha256": "3c01d78b22a863e5536bf0a170fa14e8ba85007c6e33000246c77825508ea36f"
+  },
+  "edit": {
+    "format": "chat_no_think",
+    "text": "Below is a Python module. Rename the method `remove_item` to `discard_item` everywhere, add a `currency: str = \"USD\"` field to `Item`, and include the currency in `Item.describe`. Reply with the complete updated module in one code block and nothing else.\n\n```python\n\"\"\"Small in-memory inventory with stock movements and a text report.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass, field\nfrom datetime import datetime\nfrom typing import Dict, Iterable, List, Optional\n\n\nclass InventoryError(Exception):\n    \"\"\"Raised when an operation cannot be applied to the inventory.\"\"\"\n\n\n@dataclass\nclass Item:\n    sku: str\n    name: str\n    unit_price: float\n    quantity: int = 0\n    tags: List[str] = field(default_factory=list)\n\n    def describe(self) -> str:\n        tag_text = \", \".join(sorted(self.tags)) if self.tags else \"no tags\"\n        return f\"{self.sku}: {self.name} x{self.quantity} @ {self.unit_price:.2f} ({tag_text})\"\n\n    def total_value(self) -> float:\n        return round(self.unit_price * self.quantity, 2)\n\n\n@dataclass\nclass Movement:\n    sku: str\n    delta: int\n    reason: str\n    timestamp: datetime = field(default_factory=datetime.utcnow)\n\n\nclass Inventory:\n    def __init__(self) -> None:\n        self._items: Dict[str, Item] = {}\n        self._history: List[Movement] = []\n\n    def add_item(self, item: Item) -> None:\n        if item.sku in self._items:\n            raise InventoryError(f\"duplicate sku: {item.sku}\")\n        if item.unit_price < 0:\n            raise InventoryError(f\"negative price for {item.sku}\")\n        self._items[item.sku] = item\n        self._history.append(Movement(item.sku, item.quantity, \"initial stock\"))\n\n    def remove_item(self, sku: str) -> Item:\n        item = self._items.pop(sku, None)\n        if item is None:\n            raise InventoryError(f\"unknown sku: {sku}\")\n        self._history.append(Movement(sku, -item.quantity, \"removed from catalogue\"))\n        return item\n\n    def get(self, sku: str) -> Optional[Item]:\n        return self._items.get(sku)\n\n    def receive(self, sku: str, amount: int, reason: str = \"delivery\") -> int:\n        if amount <= 0:\n            raise InventoryError(\"received amount must be positive\")\n        item = self._require(sku)\n        item.quantity += amount\n        self._history.append(Movement(sku, amount, reason))\n        return item.quantity\n\n    def ship(self, sku: str, amount: int, reason: str = \"order\") -> int:\n        if amount <= 0:\n            raise InventoryError(\"shipped amount must be positive\")\n        item = self._require(sku)\n        if amount > item.quantity:\n            raise InventoryError(\n                f\"cannot ship {amount} of {sku}: only {item.quantity} in stock\"\n            )\n        item.quantity -= amount\n        self._history.append(Movement(sku, -amount, reason))\n        return item.quantity\n\n    def find_by_tag(self, tag: str) -> List[Item]:\n        return sorted(\n            (item for item in self._items.values() if tag in item.tags),\n            key=lambda item: item.sku,\n        )\n\n    def low_stock(self, threshold: int = 5) -> List[Item]:\n        return sorted(\n            (item for item in self._items.values() if item.quantity <= threshold),\n            key=lambda item: (item.quantity, item.sku),\n        )\n\n    def total_value(self) -> float:\n        return round(sum(item.total_value() for item in self._items.values()), 2)\n\n    def history_for(self, sku: str) -> List[Movement]:\n        return [movement for movement in self._history if movement.sku == sku]\n\n    def report(self, items: Optional[Iterable[Item]] = None) -> str:\n        chosen = list(items) if items is not None else sorted(\n            self._items.values(), key=lambda item: item.sku\n        )\n        lines = [item.describe() for item in chosen]\n        lines.append(f\"total value: {sum(item.total_value() for item in chosen):.2f}\")\n        return \"\\n\".join(lines)\n\n    def _require(self, sku: str) -> Item:\n        item = self._items.get(sku)\n        if item is None:\n            raise InventoryError(f\"unknown sku: {sku}\")\n        return item\n\n\ndef restock_all(inventory: Inventory, skus: Iterable[str], amount: int) -> Dict[str, int]:\n    levels: Dict[str, int] = {}\n    for sku in skus:\n        levels[sku] = inventory.receive(sku, amount, reason=\"bulk restock\")\n    return levels\n\n\ndef clear_discontinued(inventory: Inventory, skus: Iterable[str]) -> List[Item]:\n    removed: List[Item] = []\n    for sku in skus:\n        if inventory.get(sku) is not None:\n            removed.append(inventory.remove_item(sku))\n    return removed\n```\n",
+    "source_sha256": "ee3a418218afcbb64873545d3829b887b67348fc5d4379e08ba7a480e4424def"
+  },
+  "manifest": {
+    "format": "chat_no_think",
+    "text": "Copy the following manifest exactly. Start with the first line and preserve every word, number and line break. Return only the manifest.\n\nCrate 001: amber glass, round stamp, shelf 1.\nCrate 002: cobalt glass, square stamp, shelf 2.\nCrate 003: green glass, oval stamp, shelf 3.\nCrate 004: red glass, star stamp, shelf 4.\nCrate 005: amber glass, round stamp, shelf 5.\nCrate 006: cobalt glass, square stamp, shelf 6.\nCrate 007: green glass, oval stamp, shelf 0.\nCrate 008: red glass, star stamp, shelf 1.\nCrate 009: amber glass, round stamp, shelf 2.\nCrate 010: cobalt glass, square stamp, shelf 3.\nCrate 011: green glass, oval stamp, shelf 4.\nCrate 012: red glass, star stamp, shelf 5.\nCrate 013: amber glass, round stamp, shelf 6.\nCrate 014: cobalt glass, square stamp, shelf 0.\nCrate 015: green glass, oval stamp, shelf 1.\nCrate 016: red glass, star stamp, shelf 2.\nCrate 017: amber glass, round stamp, shelf 3.\nCrate 018: cobalt glass, square stamp, shelf 4.\nCrate 019: green glass, oval stamp, shelf 5.\nCrate 020: red glass, star stamp, shelf 6.\nCrate 021: amber glass, round stamp, shelf 0.\nCrate 022: cobalt glass, square stamp, shelf 1.\nCrate 023: green glass, oval stamp, shelf 2.\nCrate 024: red glass, star stamp, shelf 3.\nCrate 025: amber glass, round stamp, shelf 4.\nCrate 026: cobalt glass, square stamp, shelf 5.\nCrate 027: green glass, oval stamp, shelf 6.\nCrate 028: red glass, star stamp, shelf 0.\nCrate 029: amber glass, round stamp, shelf 1.\nCrate 030: cobalt glass, square stamp, shelf 2.\nCrate 031: green glass, oval stamp, shelf 3.\nCrate 032: red glass, star stamp, shelf 4.\nCrate 033: amber glass, round stamp, shelf 5.\nCrate 034: cobalt glass, square stamp, shelf 6.\nCrate 035: green glass, oval stamp, shelf 0.\nCrate 036: red glass, star stamp, shelf 1.\nCrate 037: amber glass, round stamp, shelf 2.\nCrate 038: cobalt glass, square stamp, shelf 3.\nCrate 039: green glass, oval stamp, shelf 4.\nCrate 040: red glass, star stamp, shelf 5.\nCrate 041: amber glass, round stamp, shelf 6.\nCrate 042: cobalt glass, square stamp, shelf 0.\nCrate 043: green glass, oval stamp, shelf 1.\nCrate 044: red glass, star stamp, shelf 2.\nCrate 045: amber glass, round stamp, shelf 3.\nCrate 046: cobalt glass, square stamp, shelf 4.\nCrate 047: green glass, oval stamp, shelf 5.\nCrate 048: red glass, star stamp, shelf 6.\nCrate 049: amber glass, round stamp, shelf 0.\nCrate 050: cobalt glass, square stamp, shelf 1.\nCrate 051: green glass, oval stamp, shelf 2.\nCrate 052: red glass, star stamp, shelf 3.\nCrate 053: amber glass, round stamp, shelf 4.\nCrate 054: cobalt glass, square stamp, shelf 5.\nCrate 055: green glass, oval stamp, shelf 6.\nCrate 056: red glass, star stamp, shelf 0.\nCrate 057: amber glass, round stamp, shelf 1.\nCrate 058: cobalt glass, square stamp, shelf 2.\nCrate 059: green glass, oval stamp, shelf 3.\nCrate 060: red glass, star stamp, shelf 4.\nCrate 061: amber glass, round stamp, shelf 5.\nCrate 062: cobalt glass, square stamp, shelf 6.\nCrate 063: green glass, oval stamp, shelf 0.\nCrate 064: red glass, star stamp, shelf 1.\n",
+    "source_sha256": "1bd1d9e657b53d90beae6138d5153e88f135b86784c7199ea031f63bd8d46c48"
+  },
+  "long_prose": {
+    "description": "Existing 16,384-token prose fixture, comma-separated token IDs.",
+    "format": "raw_tokens",
+    "source_sha256": "5968d3fc690190f84f55f4ce302503288ce6cc1dba84c14539c6c7b21ffd0af0"
+  },
+  "long_copy": {
+    "description": "Existing long edit fixture. The prompt supplies Rust source and asks for three functions with one identifier replacement.",
+    "format": "chat_no_think",
+    "source_sha256": "2c89e4c6ac8370f302675079cfee623ba91659dbc3664e5f28d12a0d1ba55a7e"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "about": "A semantic image read followed by a verbatim copy that supplies real confirmed-history drafts after an image.",
+  "args": ["--chat", "--no-think", "--max-new", "128"],
+  "samplings": ["0", "0.7:20:0.95:0:7"],
+  "text": {
+    "prompt": "What is the capital of France? Answer in one short sentence.",
+    "expect": [["paris"]]
+  },
+  "cases": [
+    {
+      "name": "read-and-copy",
+      "images": ["../../gaudium/tests/vision_suite/number.png"],
+      "prompt": "Write the four-digit number visible in the image on the first line. On the next line, copy this passage verbatim from its first word to its last word. Add no explanation.\n\nThe amber lantern stood beside the bronze compass. The silver notebook rested beneath the green telescope. The violet ribbon lay beside the copper astrolabe. The yellow envelope waited behind the blue hourglass. The wooden ruler leaned against the purple inkstand. The brass magnifier sat above the red handkerchief.",
+      "expect": [["4271"], ["amber lantern"], ["bronze compass"], ["red handkerchief"]]
+    }
+  ],
+  "models": [
+    {
+      "name": "qwen3.8-27b-fp8",
+      "model": "Qwen3.8-27B",
+      "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt", "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc"],
+      "methods": [
+        {"name": "dspine", "args": ["--spec", "dspine", "--draft-model", "{models}/Qwen3.8-27B-DSpine-b16", "--draft-k", "7,15"]}
+      ]
+    }
+  ]
+}
