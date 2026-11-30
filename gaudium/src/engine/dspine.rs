@@ -177,7 +177,9 @@ pub fn lookup_twin(
     let e = s.len() - 1;
     // the longest suffix of `s` (at most `ncap` tokens) that also ends earlier, most recent first
     let (mut n, mut p) = (0u64, -1i64);
-    if s[e] >= 0 {
+    // (a key whose last token is an image position matches nothing: the rule of every other
+    // token of the key, asked for the first)
+    if ds_lookup_extends(s[e] < 0, true) {
         for q in (1..e).rev() {
             if s[q] != s[e] {
                 continue;

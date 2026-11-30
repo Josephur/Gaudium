@@ -16,6 +16,7 @@ import Base
 import nat_lemmas.bend as L
 import tensor_bounds.bend as T
 import lemmas.bend as G
+import lanes.bend as LN
 
 # ============================================================================
 # Proof helpers (erased before Rust codegen)
@@ -54,6 +55,32 @@ def dl_or_true_r(b: Bool) -> {Bool.or(b, True{}) == True{} : Bool}:
   match b:
     case True{}: {==}
     case False{}: {==}
+
+def dl_sub_le_add(+t: Nat, +b: Nat, l: Nat, h: {Nat.is_le(Nat.sub(t, b), l) == True{} : Bool}) -> {Nat.is_le(t, Nat.add(b, l)) == True{} : Bool}:
+  match t b:
+    case 0n 0n:
+      L.nat_le_zero(Nat.add(0n, l))
+    case 0n 1n+bp:
+      L.nat_le_zero(Nat.add(1n+bp, l))
+    case 1n+tp 0n:
+      h
+    case 1n+tp 1n+bp:
+      dl_sub_le_add(tp, bp, l, h)
+
+def dl_gt_add_succ(+k: Nat, x: Nat) -> {True{} == Nat.is_gt(Nat.add(k, 1n+x), k) : Bool}:
+  match k:
+    case 0n: {==}
+    case 1n+p:
+      dl_gt_add_succ(p, x)
+
+def dl_gt_add_false(+v: Nat, +x: Nat) -> {False{} == Nat.is_gt(v, Nat.add(v, x)) : Bool}:
+  match v:
+    case 0n:
+      match x:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+p:
+      dl_gt_add_false(p, x)
 
 # ============================================================================
 # 1. Rows of a step
@@ -120,6 +147,37 @@ def ds_step_rows_block_needs_a_draft(b, l, m):
         case 0n: {==}
         case 1n+_: {==}
 
+# May a step of `t` rows be listed for a drafter whose step hands `block` block ids and `lookup`
+# lookup ids to the next one? (A step of `t` rows reads `t` ids. Written with a difference, so no
+# sum is built from the request.) The Rust shell calls this where a load checks its widest step,
+# and where the server keeps the widths of a model that takes no lookup rows inside its block.
+def ds_width_in_step(+t: Nat, +block: Nat, lookup: Nat) -> Bool:
+  Nat.is_le(Nat.sub(t, block), lookup)
+
+# promise: a listed step never has more rows than the ids a step hands on.
+# harm: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
+# catches: one row too many let through (Nat.is_le(Nat.sub(Nat.sub(t, 1n), block), lookup))
+law ds_width_in_step_bound:
+  for +t: Nat
+  for +b: Nat
+  for +l: Nat
+  for ok: {ds_width_in_step(t, b, l) == True{} : Bool}
+  {Nat.is_le(t, Nat.add(b, l)) == True{} : Bool}
+
+def ds_width_in_step_bound(t, b, l, ok):
+  dl_sub_le_add(t, b, l, ok)
+
+# promise: a step with exactly the rows of the block and its lookup rows is listed.
+# catches: the lookup ids left out (Nat.is_le(t, block)): the step that carries the lookup rows is refused
+law ds_width_in_step_takes_all_ids:
+  for +b: Nat
+  for +l: Nat
+  {ds_width_in_step(Nat.add(b, l), b, l) == True{} : Bool}
+
+def ds_width_in_step_takes_all_ids(b, l):
+  %Equal.sym(Nat, Nat.sub(Nat.add(b, l), b), l, L.nat_add_sub_cancel_l(b, l)) : {Nat.is_le(_, l) == True{} : Bool}
+  L.nat_le_refl(l)
+
 # ============================================================================
 # 2. Where the lookup rows start
 # ============================================================================
@@ -135,6 +193,26 @@ type LookupMode is Data:
 # `ds_lookup_valid`.)
 def ds_walk_whole(+vw: Nat, +k: Nat) -> Bool:
   Nat.is_gt(vw, k)
+
+# promise: a walk that trusts no more rows than the block has drafts does not trust its whole block.
+# catches: the root not counted (Nat.is_ge(vw, k)): a block whose last draft the walk did not trust is taken as whole
+law ds_walk_whole_needs_every_draft:
+  for +v: Nat
+  for +x: Nat
+  {ds_walk_whole(v, Nat.add(v, x)) == False{} : Bool}
+
+def ds_walk_whole_needs_every_draft(v, x):
+  Equal.sym(Bool, False{}, Nat.is_gt(v, Nat.add(v, x)), dl_gt_add_false(v, x))
+
+# promise: a walk that trusts the root and every draft trusts its whole block.
+# catches: ds_walk_whole returns False{} for every count (no block is ever whole: the lookup rows after a block are never laid out)
+law ds_walk_whole_takes_full_block:
+  for +k: Nat
+  for x: Nat
+  {ds_walk_whole(Nat.add(k, 1n+x), k) == True{} : Bool}
+
+def ds_walk_whole_takes_full_block(k, x):
+  Equal.sym(Bool, True{}, Nat.is_gt(Nat.add(k, 1n+x), k), dl_gt_add_succ(k, x))
 
 def ds_lookup_root_if(k: Nat, whole: Bool) -> Nat:
   match whole:
@@ -192,6 +270,17 @@ def ds_lookup_cut_within_kept(k, v):
   %L.nat_sub_zero_r(v) : {Nat.is_le(Nat.min(Nat.sub(v, 0n), k), _) == True{} : Bool}
   L.nat_min_le_l(Nat.sub(v, 0n), k)
 
+# promise: the cut mode keeps every draft the walk trusts, when the block has them.
+# catches: the cut and root arms of ds_lookup_cut swapped (a cut chain's lookup rows start at the verified token and its trusted drafts are dropped)
+law ds_lookup_cut_keeps_trusted:
+  for +v: Nat
+  for +x: Nat
+  {ds_lookup_cut(LookCut{}, Nat.add(v, x), 1n+v) == v : Nat}
+
+def ds_lookup_cut_keeps_trusted(v, x):
+  %Equal.sym(Nat, Nat.sub(v, 0n), v, L.nat_sub_zero_r(v)) : {Nat.min(_, Nat.add(v, x)) == v : Nat}
+  dl_min_add(v, x)
+
 # promise: with the lookup rows after the block (every run that does not ask for a branch) the key includes every draft, whatever the walk reports.
 # catches: LookTail cuts like LookCut (Nat.min(Nat.sub(vw, 1n), k)), moving the rows of runs that never asked for it
 law ds_lookup_tail_keeps_block:
@@ -202,16 +291,27 @@ law ds_lookup_tail_keeps_block:
 def ds_lookup_tail_keeps_block(k, vw):
   {==}
 
-# promise: when the walk kept nothing but the root, the root mode starts the lookup rows at the verified token.
-# catches: LookRoot returns k for every count (the rows never move to the verified token)
+# promise: when the walk does not trust its whole block, the root mode starts the lookup rows at the verified token.
+# catches: LookRoot keeps the block once the walk trusts one draft (ds_lookup_root_if(k, Nat.is_gt(vw, 1n))): the rows stay behind drafts the walk did not trust
 law ds_lookup_root_starts_at_root:
-  for +k: Nat
-  {ds_lookup_cut(LookRoot{}, 1n+k, 1n) == 0n : Nat}
+  for +v: Nat
+  for +x: Nat
+  {ds_lookup_cut(LookRoot{}, Nat.add(v, x), v) == 0n : Nat}
 
-def ds_lookup_root_starts_at_root(k):
-  match k:
-    case 0n: {==}
-    case 1n+_: {==}
+def ds_lookup_root_starts_at_root(v, x):
+  %dl_gt_add_false(v, x) : {ds_lookup_root_if(Nat.add(v, x), _) == 0n : Nat}
+  {==}
+
+# promise: when the walk trusts its whole block, the root mode keeps every draft in front of the lookup rows.
+# catches: LookRoot returns 0n for every count (the lookup rows replace a block the walk trusted)
+law ds_lookup_root_keeps_whole_block:
+  for +k: Nat
+  for x: Nat
+  {ds_lookup_cut(LookRoot{}, k, Nat.add(k, 1n+x)) == k : Nat}
+
+def ds_lookup_root_keeps_whole_block(k, x):
+  %dl_gt_add_succ(k, x) : {ds_lookup_root_if(k, _) == k : Nat}
+  {==}
 
 def ds_lookup_may(mode: LookupMode, whole: Bool) -> Bool:
   match mode:
@@ -493,6 +593,35 @@ law ds_lookup_valid_within_walk:
 def ds_lookup_valid_within_walk(c, g, v, k, w):
   L.nat_le_trans(Nat.min(1n+Nat.min(Nat.sub(v, 0n), k), w), 1n+Nat.min(Nat.sub(v, 0n), k), 1n+v, L.nat_min_le_l(1n+Nat.min(Nat.sub(v, 0n), k), w), dl_min_sub_le(v, k))
 
+# promise: without lookup rows, the valid rows never exceed the rows of the block.
+# catches: the bound of the block's drafts dropped (Nat.min(1n+Nat.sub(vw, 1n), w)): a walk count above the block, as the first step's "every row", marks rows past the block valid
+law ds_lookup_valid_inside_block:
+  for +c: Nat
+  for g: Nat
+  for +vw: Nat
+  for +k: Nat
+  for +w: Nat
+  {Nat.is_le(ds_lookup_valid(False{}, c, g, vw, k, w), 1n+k) == True{} : Bool}
+
+def ds_lookup_valid_inside_block(c, g, vw, k, w):
+  L.nat_le_trans(Nat.min(1n+Nat.min(Nat.sub(vw, 1n), k), w), 1n+Nat.min(Nat.sub(vw, 1n), k), 1n+k, L.nat_min_le_l(1n+Nat.min(Nat.sub(vw, 1n), k), w), L.nat_min_le_r(Nat.sub(vw, 1n), k))
+
+# promise: without lookup rows, every row the walk gave inside the block is a valid row when the step has the rows.
+# catches: the root alone returned (Nat.min(1n, w)): no draft of a step without lookup rows is ever computed
+law ds_lookup_valid_keeps_walk:
+  for +c: Nat
+  for g: Nat
+  for +v: Nat
+  for +x: Nat
+  for +y: Nat
+  {ds_lookup_valid(False{}, c, g, 1n+v, Nat.add(v, x), Nat.add(1n+v, y)) == 1n+v : Nat}
+
+def ds_lookup_valid_keeps_walk(c, g, v, x, y):
+  %Equal.sym(Nat, Nat.sub(v, 0n), v, L.nat_sub_zero_r(v)) : {1n+Nat.min(Nat.min(_, Nat.add(v, x)), Nat.add(v, y)) == 1n+v : Nat}
+  %Equal.sym(Nat, Nat.min(v, Nat.add(v, x)), v, dl_min_add(v, x)) : {1n+Nat.min(_, Nat.add(v, y)) == 1n+v : Nat}
+  %dl_min_add(v, y) : {1n+Nat.min(v, Nat.add(v, y)) == 1n+_ : Nat}
+  {==}
+
 # Most drafts a step of `t` rows may accept when `valid` of its rows were computed.
 def ds_accept_cap(+valid: Nat, +t: Nat) -> Nat:
   Nat.min(Nat.sub(valid, 1n), Nat.sub(t, 1n))
@@ -529,6 +658,19 @@ law ds_accept_cap_allows_valid:
 def ds_accept_cap_allows_valid(a, x):
   %Equal.sym(Nat, Nat.sub(a, 0n), a, L.nat_sub_zero_r(a)) : {Nat.min(_, Nat.sub(Nat.add(a, x), 0n)) == a : Nat}
   %Equal.sym(Nat, Nat.sub(Nat.add(a, x), 0n), Nat.add(a, x), L.nat_sub_zero_r(Nat.add(a, x))) : {Nat.min(a, _) == a : Nat}
+  dl_min_add(a, x)
+
+# promise: with at least as many rows computed as the step has, a step may accept all of its drafts.
+# catches: ds_accept_cap returns 0n when more rows are reported than the step has (Bool.pick(Nat, Nat.is_gt(valid, t), 0n, ...)): the "every row" count of a gated request's first step lets no draft through
+law ds_accept_cap_allows_step:
+  for +a: Nat
+  for +x: Nat
+  {ds_accept_cap(Nat.add(1n+a, x), 1n+a) == a : Nat}
+
+def ds_accept_cap_allows_step(a, x):
+  %Equal.sym(Nat, Nat.sub(Nat.add(a, x), 0n), Nat.add(a, x), L.nat_sub_zero_r(Nat.add(a, x))) : {Nat.min(_, Nat.sub(a, 0n)) == a : Nat}
+  %Equal.sym(Nat, Nat.sub(a, 0n), a, L.nat_sub_zero_r(a)) : {Nat.min(Nat.add(a, x), _) == a : Nat}
+  %L.nat_min_comm(a, Nat.add(a, x)) : {_ == a : Nat}
   dl_min_add(a, x)
 
 # ============================================================================
@@ -581,17 +723,29 @@ law ds_shared_scratch_holds_verify:
 def ds_shared_scratch_holds_verify(p, v):
   L.nat_max_ge_r(p, v)
 
+# promise: the shared scratch region is no larger than the larger of its two needs.
+# harm: a region sized for both at once gives back the memory the sharing saves, and a context that fits is refused.
+# catches: sum replaced max (Nat.add(prefill, verify)): the region sized as if the prefill and the steps ran at the same time
+law ds_shared_scratch_no_larger:
+  for +p: Nat
+  for +v: Nat
+  {Nat.is_le(ds_shared_scratch(p, v), Nat.max(p, v)) == True{} : Bool}
+
+def ds_shared_scratch_no_larger(p, v):
+  L.nat_le_refl(Nat.max(p, v))
+
 # Layout of the step buffers inside the shared region, in the scheme of the engine's arenas: a
-# buffer starts at the previous buffer's end rounded up to the allocation unit (256 bytes), and
-# takes at least one unit. `ds_shared_at`: where the buffer after one that ended at `prev_end`
-# starts (0 for the first). `ds_shared_end`: where a buffer of `bytes` at `at` ends. The Rust
-# shell folds the two over the shared buffers, both where it sums the region's need for the plan
-# and where it gives each buffer its address; the need is the last end, rounded up.
+# buffer starts at the previous buffer's end rounded up to the activation arena's allocation unit
+# (`ln_arena_unit`, the unit the region itself is allocated with), and takes at least one unit.
+# `ds_shared_at`: where the buffer after one that ended at `prev_end` starts (0 for the first).
+# `ds_shared_end`: where a buffer of `bytes` at `at` ends. The Rust shell folds the two over the
+# shared buffers once (`SpecRuntime::shared_layout`): the plan's need and every buffer's address
+# come from that one fold; the need is the last end, rounded up.
 def ds_shared_at(prev_end: Nat) -> Nat:
-  T.align_up(prev_end, 256n)
+  T.align_up(prev_end, LN.ln_arena_unit())
 
 def ds_shared_end(at: Nat, bytes: Nat) -> Nat:
-  Nat.add(at, Nat.max(bytes, 256n))
+  Nat.add(at, Nat.max(bytes, LN.ln_arena_unit()))
 
 # May the shared buffers (`need` bytes, the fold above) be laid out in a region of `region` bytes?
 def ds_shared_fits(need: Nat, region: Nat) -> Bool:
@@ -602,7 +756,7 @@ def ds_shared_fits(need: Nat, region: Nat) -> Bool:
 # catches: ds_shared_at returns the previous end unchanged (a buffer starts wherever the last one stopped)
 law ds_shared_at_aligned:
   for +e: Nat
-  {Nat.mod(ds_shared_at(e), 256n) == 0n : Nat}
+  {Nat.mod(ds_shared_at(e), LN.ln_arena_unit()) == 0n : Nat}
 
 def ds_shared_at_aligned(e):
   T.align_up_is_multiple(e, 255n)
@@ -617,6 +771,16 @@ law ds_shared_at_clears_previous:
 def ds_shared_at_clears_previous(e):
   T.align_up_never_shrinks(e, 256n)
 
+# promise: a shared buffer starts less than one allocation unit past the end of the one before it.
+# harm: a wider gap between the buffers grows the region for nothing, and the plan with it.
+# catches: one more unit added after the rounding (Nat.add(T.align_up(prev_end, LN.ln_arena_unit()), LN.ln_arena_unit()))
+law ds_shared_at_within_unit:
+  for +e: Nat
+  {Nat.is_lt(ds_shared_at(e), Nat.add(e, LN.ln_arena_unit())) == True{} : Bool}
+
+def ds_shared_at_within_unit(e):
+  T.align_up_tight(e, 255n)
+
 # promise: the end recorded for a shared buffer lies at or past its last byte.
 # harm: the next buffer, and the region's planned need, would stop short of a buffer's bytes.
 # catches: ds_shared_end adds one allocation unit whatever the buffer's size (Nat.add(at, 256n))
@@ -628,6 +792,32 @@ law ds_shared_end_holds_buffer:
 def ds_shared_end_holds_buffer(at, b):
   L.nat_add_le_mono(at, at, b, Nat.max(b, 256n), L.nat_le_refl(at), L.nat_max_ge_l(b, 256n))
 
+# promise: a shared buffer ends after its own start, also when it has no bytes.
+# harm: a buffer of no bytes would get the address of the next one, and a launch refuses two tensors at one address.
+# catches: the minimum of one unit dropped (ds_shared_end returns Nat.add(at, bytes))
+law ds_shared_end_past_start:
+  for +at: Nat
+  for +b: Nat
+  {Nat.is_lt(at, ds_shared_end(at, b)) == True{} : Bool}
+
+def ds_shared_end_past_start(at, b):
+  match b:
+    case 0n:
+      G.g_nat_lt_add_succ(at, 255n)
+    case 1n+bp:
+      G.g_nat_lt_add_succ(at, Nat.max(bp, 255n))
+
+# promise: the end recorded for a shared buffer lies at most one allocation unit past its last byte.
+# harm: a longer span per buffer grows the region for nothing, and the plan with it.
+# catches: one more unit added to every buffer (Nat.add(at, Nat.add(Nat.max(bytes, LN.ln_arena_unit()), LN.ln_arena_unit())))
+law ds_shared_end_within_unit:
+  for +at: Nat
+  for +b: Nat
+  {Nat.is_le(ds_shared_end(at, b), Nat.add(at, Nat.add(b, LN.ln_arena_unit()))) == True{} : Bool}
+
+def ds_shared_end_within_unit(at, b):
+  L.nat_add_le_mono(at, at, Nat.max(b, 256n), Nat.add(b, 256n), L.nat_le_refl(at), G.g_nat_max_le(b, 256n, Nat.add(b, 256n), L.nat_add_le_r(b, 256n), L.nat_add_le_l(b, 256n)))
+
 # promise: the region the plan sizes for a need always takes that need.
 # catches: ds_shared_fits returns False{} for every need (a load with shared buffers never allocates)
 law ds_shared_fits_planned_region:
@@ -637,6 +827,49 @@ law ds_shared_fits_planned_region:
 
 def ds_shared_fits_planned_region(p, v):
   L.nat_max_ge_r(p, v)
+
+# May a load keep step buffers in the prefill scratch region? `streams` = the streams the load
+# serves from that region; `transient` = its steps are of a form whose shared buffers hold nothing
+# a later launch reads (today: the chain steps of a block drafter, whose verify rows write their
+# scores and probabilities before they read them). The Rust shell asks before it moves a buffer
+# into the region.
+def ds_share_allowed(streams: Nat, transient: Bool) -> Bool:
+  Bool.and(transient, Nat.is_le(streams, 1n))
+
+# promise: a region shared by the prefill and the steps serves one stream only.
+# harm: with two streams a prefill tile of one runs while a step of the other is in flight, and writes its scratch over that step's verify scores.
+# catches: the stream count ignored (ds_share_allowed returns transient)
+law ds_share_refused_with_streams:
+  for +x: Nat
+  for t: Bool
+  {ds_share_allowed(2n+x, t) == False{} : Bool}
+
+def ds_share_refused_with_streams(x, t):
+  T.tn_bool_and_false_r(t)
+
+# promise: buffers that a later launch may read never share the region.
+# harm: a prefill tile that runs between two steps writes over a value the second step reads.
+# catches: the step form ignored (ds_share_allowed returns Nat.is_le(streams, 1n))
+law ds_share_refused_not_transient:
+  for s: Nat
+  {ds_share_allowed(s, False{}) == False{} : Bool}
+
+def ds_share_refused_not_transient(s):
+  {==}
+
+# promise: a load that serves one stream with transient step buffers may share the region.
+# catches: ds_share_allowed returns False{} for every load (the option can never be used)
+law ds_share_single_stream_allowed:
+  for +s: Nat
+  {ds_share_allowed(Nat.min(s, 1n), True{}) == True{} : Bool}
+
+def ds_share_single_stream_allowed(s):
+  match s:
+    case 0n: {==}
+    case 1n+p:
+      match p:
+        case 0n: {==}
+        case 1n+_: {==}
 
 # promise: shared buffers that need more than the region has are refused.
 # harm: the last buffers would be laid out past the region, over the next allocation of the arena.
@@ -672,6 +905,17 @@ law ds_step_in_area_full_rows:
 def ds_step_in_area_full_rows(rp, m):
   %Equal.sym(Nat, Nat.div(Nat.mul(m, 1n+rp), 1n+rp), m, L.nat_div_mul(m, rp)) : {Nat.is_le(m, _) == True{} : Bool}
   L.nat_le_refl(m)
+
+# promise: the verify area never exceeds the rows x chunks of the full-rows step over the whole context.
+# harm: the plan holds the verify rows' attention buffers for the area; a larger one plans memory the row limit was set to save.
+# catches: the area doubled (Nat.mul(max_chunks, Nat.add(full_rows, full_rows))): the row limit lets twice the rows through
+law ds_verify_area_within:
+  for +r: Nat
+  for +m: Nat
+  {Nat.is_le(ds_verify_area(r, m), Nat.mul(m, r)) == True{} : Bool}
+
+def ds_verify_area_within(r, m):
+  L.nat_le_refl(Nat.mul(m, r))
 
 # promise: a step that runs over some chunk count runs over every smaller one.
 # harm: a width's buffers are sized at its largest chunk count; a gap below it would leave a cursor with no step of that width although its buffers exist, and a recipe list with holes.

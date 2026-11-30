@@ -1541,7 +1541,11 @@ fn vision_serve_of(
 /// or the block is not known here (the load then reports what it refuses).
 fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
     let within: Vec<u64> = match block {
-        Some(b) => ks.iter().copied().filter(|&k| k < b).collect(),
+        Some(b) => ks
+            .iter()
+            .copied()
+            .filter(|&k| crate::verified::ds_width_in_step(k.saturating_add(1), b, 0))
+            .collect(),
         None => Vec::new(),
     };
     if within.is_empty() {
