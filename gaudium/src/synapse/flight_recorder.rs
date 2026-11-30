@@ -146,6 +146,10 @@ pub struct Record {
 const _: () = assert!(std::mem::size_of::<Header>() as u64 <= HEADER_BYTES);
 const _: () = assert!(std::mem::size_of::<Record>() as u64 == RECORD_BYTES);
 const _: () = assert!(std::mem::align_of::<Record>() as u64 <= RECORD_BYTES);
+// `fr_rec_aligned` keeps records aligned only when the header is a whole number of records
+const _: () = assert!(HEADER_BYTES % RECORD_BYTES == 0);
+// `plan_offsets` checks `OBJ_WORD` bytes per object; `DeviceBlock::read` reads a `u32`
+const _: () = assert!(OBJ_WORD == std::mem::size_of::<u32>() as u64);
 
 /// What the flags asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]

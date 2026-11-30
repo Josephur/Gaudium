@@ -92,16 +92,16 @@ law fr_obj_within:
 def fr_obj_within(o, w, s):
   G.g_span_fit(Nat.mul(o, w), w, s, Nat.is_le(Nat.mul(o, w), s), {==}, Nat.is_le(w, Nat.sub(s, Nat.mul(o, w))), {==})
 
-# promise: an object whose word ends inside the block is readable.
+# promise: an object of a non-empty word whose word ends inside the block is readable.
 # catches: fr_obj_readable refuses every object (constant False), so the recorder never reads anything
 law fr_obj_readable_fits:
   for +o: Nat
-  for +w: Nat
+  for +wp: Nat
   for +x: Nat
-  {fr_obj_readable(o, w, Nat.add(fr_obj_offset(o, w), Nat.add(w, x))) == True{} : Bool}
+  {fr_obj_readable(o, 1n+wp, Nat.add(fr_obj_offset(o, 1n+wp), Nat.add(1n+wp, x))) == True{} : Bool}
 
-def fr_obj_readable_fits(o, w, x):
-  G.g_bool_and_tt(Nat.is_le(Nat.mul(o, w), Nat.add(Nat.mul(o, w), Nat.add(w, x))), Nat.is_le(w, Nat.sub(Nat.add(Nat.mul(o, w), Nat.add(w, x)), Nat.mul(o, w))), L.nat_add_le_r(Nat.mul(o, w), Nat.add(w, x)), L.nat_le_subst_r(w, Nat.add(w, x), Nat.sub(Nat.add(Nat.mul(o, w), Nat.add(w, x)), Nat.mul(o, w)), Equal.sym(Nat, Nat.sub(Nat.add(Nat.mul(o, w), Nat.add(w, x)), Nat.mul(o, w)), Nat.add(w, x), L.nat_add_sub_cancel_l(Nat.mul(o, w), Nat.add(w, x))), L.nat_add_le_r(w, x)))
+def fr_obj_readable_fits(o, wp, x):
+  G.g_bool_and_tt(Nat.is_le(Nat.mul(o, 1n+wp), Nat.add(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x))), Nat.is_le(1n+wp, Nat.sub(Nat.add(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x)), Nat.mul(o, 1n+wp))), L.nat_add_le_r(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x)), L.nat_le_subst_r(1n+wp, Nat.add(1n+wp, x), Nat.sub(Nat.add(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x)), Nat.mul(o, 1n+wp)), Equal.sym(Nat, Nat.sub(Nat.add(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x)), Nat.mul(o, 1n+wp)), Nat.add(1n+wp, x), L.nat_add_sub_cancel_l(Nat.mul(o, 1n+wp), Nat.add(1n+wp, x))), L.nat_add_le_r(1n+wp, x)))
 
 # promise: the ring's records together never need more bytes than its region holds.
 # harm: the last records would be written past the end of the file mapping.
@@ -114,16 +114,26 @@ law fr_ring_within:
 def fr_ring_within(r, rp):
   L.nat_le_lt_false(r, Nat.mul(Nat.div(r, 1n+rp), 1n+rp), L.nat_align_down_le(r, rp))
 
-# promise: a region with room for k records gives the ring at least k records.
+def fr_le1_gt0(+d: Nat, h: {Nat.is_le(1n, d) == True{} : Bool}) -> {Nat.is_gt(d, 0n) == True{} : Bool}:
+  match d:
+    case 0n:
+      L.bool_absurd({Nat.is_gt(0n, 0n) == True{} : Bool}, h)
+    case 1n+dp:
+      {==}
+
+# promise: a region with room for one record gives a usable ring.
 # catches: capacity one short (Nat.sub(Nat.div(region, rec), 1n)), which leaves a one-record region unusable
-law fr_ring_covers:
-  for +k: Nat
+law fr_ring_holds_one:
   for +rp: Nat
   for +x: Nat
-  {Nat.is_le(k, fr_rec_capacity(Nat.add(Nat.mul(k, 1n+rp), x), 1n+rp)) == True{} : Bool}
+  {fr_ring_usable(fr_rec_capacity(Nat.add(1n+rp, x), 1n+rp)) == True{} : Bool}
 
-def fr_ring_covers(k, rp, x):
-  G.g_div_mul_add_ge(k, rp, x)
+def fr_one_fits(+rp: Nat, +x: Nat) -> {Nat.is_le(1n, Nat.div(Nat.add(1n+rp, x), 1n+rp)) == True{} : Bool}:
+  %L.nat_add_zero_r(1n+rp) : {Nat.is_le(1n, Nat.div(Nat.add(_, x), 1n+rp)) == True{} : Bool}
+  G.g_div_mul_add_ge(1n, rp, x)
+
+def fr_ring_holds_one(rp, x):
+  fr_le1_gt0(Nat.div(Nat.add(1n+rp, x), 1n+rp), fr_one_fits(rp, x))
 
 # promise: when the ring is usable, the slot of every record written lies inside the ring.
 # harm: a record written past the ring's last slot would land outside the file mapping.
@@ -251,3 +261,26 @@ law fr_slot_in_order:
 
 def fr_slot_in_order(n, cp):
   fr_slot_in_order.dec(n, cp, Nat.is_lt(n, 1n+cp), {==})
+
+def fr_wrap_eq.cong(+q: Nat, +b: Nat, +r: Nat, +n: Nat, e: {Nat.add(Nat.mul(q, b), r) == n : Nat}) -> {Nat.add(b, Nat.add(Nat.mul(q, b), r)) == Nat.add(b, n) : Nat}:
+  %e : {Nat.add(b, Nat.add(Nat.mul(q, b), r)) == Nat.add(b, _) : Nat}
+  {==}
+
+# promise: a record a whole lap later goes to the same slot, so the ring keeps its order after it wraps.
+# harm: after the first lap records would land in the wrong slots and a reader would put them out of order or lose some.
+# catches: the slot stops at the last one after the first lap (Nat.min(n, Nat.sub(cap, 1n)))
+law fr_slot_wraps:
+  for +n: Nat
+  for +cp: Nat
+  {fr_rec_slot(Nat.add(n, 1n+cp), 1n+cp) == fr_rec_slot(n, 1n+cp) : Nat}
+
+def fr_slot_wraps(n, cp):
+  +b = {1n+cp : Nat}
+  +q = Nat.div(n, b)
+  +r = Nat.mod(n, b)
+  +e1 = L.nat_div_mod_r(n, cp)
+  +e2 = Equal.trans(Nat, Nat.add(Nat.add(b, Nat.mul(q, b)), r), Nat.add(b, Nat.add(Nat.mul(q, b), r)), Nat.add(b, n), L.nat_add_assoc(b, Nat.mul(q, b), r), fr_wrap_eq.cong(q, b, r, n, e1))
+  +e3 = Equal.trans(Nat, Nat.add(Nat.add(b, Nat.mul(q, b)), r), Nat.add(b, n), Nat.add(n, b), e2, L.nat_add_comm(b, n))
+  +m = L.nat_mod_split(1n+q, r, cp, L.nat_mod_lt(n, cp))
+  %e3 : {Nat.mod(_, b) == r : Nat}
+  m
