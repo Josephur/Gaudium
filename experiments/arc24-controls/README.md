@@ -1,6 +1,10 @@
-# DSpine controls and complementary history replay
+# DSpine controls and NIC ARC experiments
 
-These experiments use the 27B model, prompts and first 256 output tokens from the [NIC0 study](../arc-history/RESULTS.md). The on-card controls run the unmodified `de4921b` engine. The 24-shard C predictor cross-compiles for ARC HS4x. Its candidate search runs on the host against recorded histories. Physical controller work, mailbox latency, utilization and accepted controller proposals are unmeasured.
+The [24-core physical experiment](PHYSICAL.md) runs a sharded confirmed-history predictor alongside the target on one card. Its records include gated controls, consumed and accepted rows, per-core work and the original-primary readback audit.
+
+## Earlier stock-firmware controls and host replay
+
+These experiments use the 27B model, prompts and first 256 output tokens from the [NIC0 study](../arc-history/RESULTS.md). The on-card controls run the unmodified `de4921b` engine. The 24-shard C predictor cross-compiles for ARC HS4x. Its candidate search runs on the host against recorded histories. These earlier records contain host-search and stock-firmware timings.
 
 Intel documents 24 Gaudi 2 RDMA NICs. The Gaudi Grimoire's tier B hl-thunk source identifies the engine ARC IDs. The engine's existing graph lookup uses 24 **TPC** scan partitions. The physical control numbers measure model generation with that graph or ordinary DSpine. [Intel architecture](https://docs.habana.ai/en/latest/Gaudi_Overview/Gaudi_Architecture.html) · [Intel engine definitions](https://github.com/HabanaAI/hl-thunk-open/blob/2a0673214b7ac03fefac5639b53d63fc3206ec49/tests/engines-arc/include/gaudi2/gaudi2_arc_common_packets.h) · [Graph implementation](../../gaudium/src/engine/dspine.rs)
 
@@ -19,7 +23,7 @@ Across 96 timed requests each output matched its 256-token K=0 trace. The additi
 
 In the first lease the ordinary adaptive root graph cut the module edit from 18 to 10 launches and the manifest from 16 to 10. At fixed K=15 the graph and base both took 17 launches on the edit and 16 on the manifest. In the second lease the shorter root threshold cost one launch on code and two on long prose, in both adaptive and fixed-width tests. It saved no launches on the other four prompts. These results give no reason to lower the default threshold across requests.
 
-At the 16-token root threshold, replay found an alternate that beat a competing primary at 13 of 255 manifest roots and five long-edit roots. At 29 manifest roots and 32 long-edit roots the primary beat an available alternate. On the other four fixtures the alternate won only when the strict root lookup had no proposal. The ordinary DSpine block may already cover such positions. Useful speculative acceptance for the shard predictor remains unmeasured.
+At the 16-token root threshold, replay found an alternate that beat a competing primary at 13 of 255 manifest roots and five long-edit roots. At 29 manifest roots and 32 long-edit roots the primary beat an available alternate. On the other four fixtures the alternate won only when the strict root lookup had no proposal. The ordinary DSpine block may already cover such positions. These replay counts describe candidate availability. The separate physical experiment measures acceptance at the launch boundaries actually visited.
 
 The [per-request records](requests.jsonl) include prefill, decode, launches, widths, acceptance, host timings and token hashes. The [chart data](chart.csv) retain each comparison suite and the fixed-width controls.
 
