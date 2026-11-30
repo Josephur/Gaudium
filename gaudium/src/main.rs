@@ -99,7 +99,8 @@ fn print_usage() {
          \x20 gaudium --help | -h                       Print this text\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
          \n\
-         Option for every mode (first, before the mode: gaudium --no-comm-layer --serve ...):\n\
+         Options for every mode (first, before the mode, in any order:\n\
+         gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\
          \x20 --no-comm-layer       Start the SynapseAI runtime without its collective-communication\n\
          \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
          \x20                       memory that layer holds is free for the model. Sets\n\
@@ -109,6 +110,25 @@ fn print_usage() {
          \x20                       names them. Opt-in (default: the layer starts and the environment\n\
          \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
          \x20                       rows) inherit the setting\n\
+         \x20 --flight-recorder <file>\n\
+         \x20                       Diagnostic, opt-in (default: off). While the card is open, one\n\
+         \x20                       engine thread maps the compute sync manager's objects read-only\n\
+         \x20                       and writes every change of the runtime's launch counters (the\n\
+         \x20                       per-engine signals of each launch, completion slots, launch\n\
+         \x20                       counters) to a ring in <file>, a file-backed mapping that\n\
+         \x20                       survives a kill, a crash or a hang. It never writes to the\n\
+         \x20                       device and makes no runtime call; tokens and speed stay as they\n\
+         \x20                       are. The header says whether it stopped in order. A second\n\
+         \x20                       device open in the same process writes <file>.1, and so on.\n\
+         \x20                       Read the file with tools/flight_recorder.py (see\n\
+         \x20                       docs/flight-recorder.md)\n\
+         \x20 --flight-recorder-sleep-us <N>\n\
+         \x20                       Microseconds the recorder sleeps between polling passes\n\
+         \x20                       (default: 200; 0 polls without a pause and keeps one host core\n\
+         \x20                       busy; at most 1000000)\n\
+         \x20 --flight-recorder-mib <N>\n\
+         \x20                       Size of the record ring in MiB, 16 bytes per record (default:\n\
+         \x20                       256; from 1 to 16384); the oldest records are overwritten\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -3503,7 +3523,30 @@ fn main() {
     let mut args: Vec<String> = env::args().collect();
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
-    let comm_layer_off = gaudium::synapse::comm_layer::take_flag(&mut args);
+    // `--no-comm-layer` and the `--flight-recorder` options, in any order
+    let mut comm_layer_off = false;
+    let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
+    loop {
+        if gaudium::synapse::comm_layer::take_flag(&mut args) {
+            comm_layer_off = true;
+            continue;
+        }
+        match flight.take_one(&mut args) {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+    }
+    let flight = match flight.finish() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    };
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return;
@@ -3515,6 +3558,9 @@ fn main() {
     if comm_layer_off {
         // before any mode loads the runtime library, while the process is single-threaded
         gaudium::synapse::comm_layer::switch_off();
+    }
+    if let Some(cfg) = flight {
+        gaudium::synapse::flight_recorder::configure(cfg);
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

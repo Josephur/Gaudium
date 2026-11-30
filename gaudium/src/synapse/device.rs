@@ -91,7 +91,9 @@ pub struct HpuDevice {
     /// True from the open until the streams have been drained for the last time in `Drop`.
     /// What holds host memory mapped for this device reads it before it unmaps
     /// (`synapse/xfer.rs`).
-    open: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
+    /// joined in `Drop` after the drain and before any device memory is freed.
+    flight: Option<super::flight_recorder::FlightRecorder>,
 }
 
 impl HpuDevice {
@@ -162,6 +164,9 @@ impl HpuDevice {
         // engine stop between synced launches. Put the engine's stop-request handler back.
         crate::signals::reassert();
 
+        // after the runtime made its own mappings of the device; off unless the flag was given
+        let flight = super::flight_recorder::start_for_device();
+
         Ok(Self {
             api,
             guard,
@@ -175,6 +180,7 @@ impl HpuDevice {
             shared_ws_addr: 0,
             shared_ws_size: 0,
             open: Arc::new(AtomicBool::new(true)),
+            flight,
         })
     }
 
@@ -809,6 +815,11 @@ impl Drop for HpuDevice {
     fn drop(&mut self) {
         // CRITICAL: Drain EVERY stream before freeing HBM or destroying streams/device!
         self.drain_all();
+        // nothing is queued: the recorder's read-only mapping goes before anything is freed and
+        // before the device is released
+        if let Some(f) = self.flight.take() {
+            f.stop();
+        }
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
         for alloc in self.allocs.drain(..) {

@@ -4,6 +4,7 @@
 pub mod comm_layer;
 pub mod device;
 pub mod ffi;
+pub mod flight_recorder;
 pub mod graph;
 pub mod ops;
 pub mod profiler;
