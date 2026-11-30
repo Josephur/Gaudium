@@ -264,6 +264,14 @@ f8941d98ee90ea8b  ds_step_in_area_bound  law ds_step_in_area_bound : for + tp : 
 7d25cbe384796f38  ds_step_in_area_prefix  law ds_step_in_area_prefix : for + tp : Nat for + nch : Nat for + x : Nat for + area : Nat for ok : { ds_step_in_area ( 1n + tp , Nat.add ( nch , x ) , area ) == True { } : Bool } { ds_step_in_area ( 1n + tp , nch , area ) == True { } : Bool }
 # promise ds_step_in_area_prefix: a step that runs over some chunk count runs over every smaller one.
 # harm ds_step_in_area_prefix: a width's buffers are sized at its largest chunk count; a gap below it would leave a cursor with no step of that width although its buffers exist, and a recipe list with holes.
+c98cf34a8444d336  ds_step_room_keeps_history_slot  law ds_step_room_keeps_history_slot : for + tp : Nat for + room : Nat for ok : { Nat.is_le ( 1n + tp , ds_step_room ( room , True { } ) ) == True { } : Bool } { Nat.is_lt ( 1n + tp , room ) == True { } : Bool }
+# promise ds_step_room_keeps_history_slot: a step that keeps the token history has fewer rows than the context has positions left from its cursor.
+# harm ds_step_room_keeps_history_slot: the lookup tail writes the token after the step's last row into the history, at the cursor plus the step's rows; with no position left that is one element past the history tensor.
+f58b48fb867f3462  ds_step_room_keeps_the_rest  law ds_step_room_keeps_the_rest : for + room : Nat for h : Bool { Nat.is_le ( Nat.sub ( room , 1n ) , ds_step_room ( room , h ) ) == True { } : Bool }
+# promise ds_step_room_keeps_the_rest: a step is offered every position of the room but one, with or without a history.
+86d23633ca9ee7ef  ds_step_room_within  law ds_step_room_within : for + room : Nat for h : Bool { Nat.is_le ( ds_step_room ( room , h ) , room ) == True { } : Bool }
+# promise ds_step_room_within: a step is never offered more rows than the context has positions left from its cursor.
+# harm ds_step_room_within: rows past the context write K / V rows past the caches.
 0206a7159366b864  ds_step_rows_block_alone_fits  law ds_step_rows_block_alone_fits : for + b : Nat { ds_step_rows_fit ( 2n + b , 0n , 2n + b ) == True { } : Bool }
 # promise ds_step_rows_block_alone_fits: a block of two or more rows with no lookup rows fits a step that has exactly its rows.
 4c4062dca7420d6c  ds_step_rows_block_needs_a_draft  law ds_step_rows_block_needs_a_draft : for + b : Nat for l : Nat for + m : Nat { ds_step_rows_fit ( Nat.min ( b , 1n ) , l , m ) == False { } : Bool }

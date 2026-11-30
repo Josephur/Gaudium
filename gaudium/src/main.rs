@@ -712,8 +712,9 @@ fn print_usage() {
          \x20                       With --draft-gate the lookup rows run only when the walk\n\
          \x20                       trusts its whole block and a match of two or more tokens\n\
          \x20                       exists.\n\
-         \x20                       Image positions are never matched or proposed. Drafts only:\n\
-         \x20                       the output is unchanged\n\
+         \x20                       Image positions are never matched or proposed. One stream\n\
+         \x20                       (refused with several lanes). Drafts only: the output is\n\
+         \x20                       unchanged\n\
          \x20 --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a\n\
          \x20                       match of up to N tokens (2..16) instead of 4, so the longest\n\
          \x20                       earlier occurrence wins over a more recent short one\n\

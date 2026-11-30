@@ -1695,6 +1695,13 @@ impl Qwen3Engine {
             max_ws = max_ws.max(sd.max_ws());
         }
         // [lanes] the batched step recipes and their buffers
+        // (lookup rows are one stream's: the token history is the request's, and the launch
+        // rule that keeps its last element inside the history is the single stream's loop)
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.keeps_history()) {
+            return Err(
+                "--draft-lookup: the lanes' steps keep no token history; use it with one stream".into(),
+            );
+        }
         if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
             return Err(
                 "--draft-full-rows: the lanes' batched steps have no row limit by context length; use it with one stream"

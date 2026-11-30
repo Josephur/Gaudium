@@ -1650,6 +1650,13 @@ impl SpecRuntime {
             || crate::verified::ds_step_in_area(key, nch, self.row_area)
     }
 
+    /// [lookup] Do the steps keep the request's token history (they have lookup rows)? Their
+    /// tail writes one history element past the step's last row, and the history is one
+    /// stream's.
+    pub fn keeps_history(&self) -> bool {
+        self.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0)
+    }
+
     /// [area] Do the widest steps stop before the full context (`--draft-full-rows`)?
     pub fn rows_limited(&self) -> bool {
         !self.step_runs_at(self.widths[0], self.lmax.div_ceil(KV_CHUNK).max(1))
@@ -3284,11 +3291,7 @@ pub(super) fn decode(
         .map_or((false, 0), |d| (gate_on && d.cfg.gate_width, d.cfg.block - 1));
     // [lookup] the steps keep the request's token history (they have lookup rows): their tail
     // writes one history element past the step's last row
-    let keeps_history = eng
-        .specdec
-        .as_ref()
-        .and_then(|rt| rt.drafter.as_ref())
-        .is_some_and(|d| d.cfg.lookup > 0);
+    let keeps_history = eng.specdec.as_ref().is_some_and(|rt| rt.keeps_history());
     // (with reports to choose from, a wide step is not launched just to be timed)
     policy.lazy_wide = gate_by_rows;
     let mut gate_rows: u64 = dspine::GATE_ALL_ROWS as u64;
