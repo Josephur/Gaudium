@@ -360,6 +360,26 @@ pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;
+/// [lanes] The lanes a load of `cfg` serves: the lanes asked for when this engine and its drafter
+/// have batched steps for them (the verified choice the server makes too), else one. A
+/// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
+/// (The batched speculative steps are DSpine's with the checkpoint form of the verify rows.)
+/// The load and the off-card cache build both ask here, so they plan for the same streams.
+fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
+    let lane_drafter = crate::engine::lane_drafter(
+        cfg.spec
+            .as_ref()
+            .map(|sc| matches!(sc.method, spec::SpecMethod::DSpine { .. })),
+        crate::engine::lane_verify(&cfg.step, cfg.lanes),
+    );
+    let lanes_ok = crate::verified::ln_lanes_ok(
+        crate::engine::lanes_supported(spec),
+        lane_drafter,
+        cfg.fp8_calibrate || cfg.kv_calibrate,
+    );
+    crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_ok)
+}
+
 // [moe hook] recipe pre-compilation without the card
 #[path = "qwen3_build_cache.rs"]
 mod build_cache_rt;
@@ -1409,23 +1429,8 @@ impl Qwen3Engine {
 
         let has_gdn = spec.n_linear_layers() > 0;
         let reset_mode = request_reset::ResetMode::from_config(cfg.request_reset.as_deref())?;
-        // [lanes] several requests at once: lanes need batched steps for this engine and its
-        // drafter (the verified choice the server makes too); a calibration load has one lane
-        // (the batched speculative steps are DSpine's with the checkpoint form of the verify rows)
-        let lane_drafter = crate::engine::lane_drafter(
-            cfg.spec
-                .as_ref()
-                .map(|sc| matches!(sc.method, spec::SpecMethod::DSpine { .. })),
-            crate::engine::lane_verify(&cfg.step, cfg.lanes),
-        );
-        // (a calibration load: of the FP8 weights' activation sites, or of the K/V caches)
-        let lanes_ok = crate::verified::ln_lanes_ok(
-            crate::engine::lanes_supported(&spec),
-            lane_drafter,
-            cfg.fp8_calibrate || cfg.kv_calibrate,
-        );
-        let n_lanes =
-            crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_ok) as usize;
+        // [lanes] several requests at once
+        let n_lanes = served_lanes(cfg, &spec) as usize;
         // [lanes] the verify form of the speculative steps (several lanes: the replay form unless
         // a form was named)
         let step_opts = {
