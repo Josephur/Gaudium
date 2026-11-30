@@ -677,7 +677,10 @@ Generate options:
                         the lookup rows take the rows after the drafts it trusts (cut) or after the
                         verified token (root) instead of being left out, when a
                         match of --draft-lookup-branch-min tokens exists there
-                        (default off: lookup rows only after a whole block)
+                        (default off: lookup rows only after a whole block). Without
+                        --draft-lookup-match the search then counts up to 16 tokens,
+                        so it can reach the branch's threshold; a match length below
+                        --draft-lookup-branch-min is refused
   --draft-lookup-branch-min <N>  Match tokens --draft-lookup-branch needs (1..16,
                         default 16): what a request starts with
   --draft-lookup-branch-low <N>  Match tokens --draft-lookup-branch needs while the

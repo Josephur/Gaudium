@@ -15,6 +15,7 @@
 import Base
 import nat_lemmas.bend as L
 import tensor_bounds.bend as T
+import lemmas.bend as G
 
 # ============================================================================
 # Proof helpers (erased before Rust codegen)
@@ -696,3 +697,18 @@ law ds_area_chunks_in_area:
 
 def ds_area_chunks_in_area(tp, area, max_chunks):
   L.nat_min_le_r(max_chunks, Nat.div(area, 1n+tp))
+
+# promise: every chunk count of the context that a width runs at is at most the chunk count the width is sized at.
+# harm: a step admitted over more chunks than its width was sized at binds buffers planned for a smaller step.
+# catches: ds_area_chunks returns Nat.min(1n, Nat.min(max_chunks, Nat.div(area, t))) (every width sized at one chunk although it runs over many)
+law ds_area_chunks_covers_admitted:
+  for +tp: Nat
+  for +nch: Nat
+  for +area: Nat
+  for +max_chunks: Nat
+  for inctx: {Nat.is_le(nch, max_chunks) == True{} : Bool}
+  for ok: {ds_step_in_area(1n+tp, nch, area) == True{} : Bool}
+  {Nat.is_le(nch, ds_area_chunks(1n+tp, area, max_chunks)) == True{} : Bool}
+
+def ds_area_chunks_covers_admitted(tp, nch, area, max_chunks, inctx, ok):
+  G.g_nat_le_min(max_chunks, Nat.div(area, 1n+tp), nch, inctx, ok)
