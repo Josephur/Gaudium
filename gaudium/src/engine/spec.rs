@@ -379,7 +379,7 @@ impl BranchThreshold {
     /// A step whose rows the report `rows` described accepted `accepted` drafts, for a block
     /// of `k` drafts. Returns the new threshold when it changes.
     pub fn observe(&mut self, rows: &GateReport, k: u64, accepted: usize) -> Option<u64> {
-        if rows.lookup == 0 || rows.trusted > k {
+        if rows.lookup == 0 || crate::verified::ds_walk_whole(rows.trusted, k) {
             return None; // not a branch step (no lookup rows, or they followed a whole block)
         }
         let a = accepted as f64;
@@ -407,7 +407,7 @@ pub const SIGNAL_CLASSES: usize = 7;
 /// 0..=3: up to 1, 3, 7 drafts, more; 4: the whole block), or that lookup rows were laid out
 /// (5: at a cut chain, 6: after a whole block).
 pub fn signal_class(r: &GateReport, k: u64) -> usize {
-    let whole = r.trusted > k;
+    let whole = crate::verified::ds_walk_whole(r.trusted, k);
     match (r.lookup > 0, whole, r.trusted.saturating_sub(1)) {
         (true, false, _) => 5,
         (true, true, _) => 6,
@@ -1679,15 +1679,25 @@ impl SpecRuntime {
     }
 
     /// `[weights, kv, scratch]` bytes this module adds to the device plan.
-    /// [share] Bytes of the step buffers placed in the prefill scratch region (0: none): the
-    /// verified layout (`ds_shared_at` / `ds_shared_end`) folded over them.
-    pub fn shared_bytes(&self) -> u64 {
+    /// [share] Where each step buffer placed in the prefill scratch region starts (offsets from
+    /// the region's base, in the order of `shared_specs`) and the bytes the buffers need: the
+    /// verified layout (`ds_shared_at` / `ds_shared_end`) folded over them. The plan's need and
+    /// the addresses [`Self::allocate`] gives both come from this one fold.
+    fn shared_layout(&self) -> (Vec<u64>, u64) {
         use crate::verified::{ds_shared_at, ds_shared_end};
-        ds_shared_at(
-            self.shared_specs
-                .values()
-                .fold(0, |end, &b| ds_shared_end(ds_shared_at(end), b)),
-        )
+        let mut at = Vec::with_capacity(self.shared_specs.len());
+        let mut end = 0u64;
+        for &b in self.shared_specs.values() {
+            let a = ds_shared_at(end);
+            at.push(a);
+            end = ds_shared_end(a, b);
+        }
+        (at, ds_shared_at(end))
+    }
+
+    /// [share] Bytes of the step buffers placed in the prefill scratch region (0: none).
+    pub fn shared_bytes(&self) -> u64 {
+        self.shared_layout().1
     }
 
     pub fn planned_bytes(&self) -> [u64; 3] {
@@ -1717,6 +1727,7 @@ impl SpecRuntime {
         sampler_on: bool,
         compile_all: bool,
         opts: &crate::engine::step_opts::StepOpts,
+        streams: u64,
     ) -> Result<Self, String> {
         if cfg.draft_k.is_empty() {
             return Err("--draft-k needs at least one width".into());
@@ -1775,7 +1786,7 @@ impl SpecRuntime {
                         d.cfg.nvd, spec.vocab
                     );
                 }
-                if t_max > d.cfg.block {
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, 0) {
                     return Err(format!(
                         "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block",
                         t_max - 1,
@@ -1815,7 +1826,7 @@ impl SpecRuntime {
                         );
                     }
                 }
-                if t_max > d.cfg.step_ids() {
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, d.cfg.lookup) {
                     return Err(format!(
                         "--draft-k {}: the DSpine checkpoint drafts {} tokens per block{}",
                         t_max - 1,
@@ -2296,10 +2307,18 @@ impl SpecRuntime {
         }
         rt.drafter = drafter;
         // [share] the verify rows' scores and probabilities leave the step arena for the
-        // prefill scratch region (single stream, chain steps of a DSpine drafter)
+        // prefill scratch region. Whether a load may share is the verified core's
+        // (`ds_share_allowed`): one stream, and steps whose shared buffers hold nothing between
+        // launches, which is shown for the chain steps of a DSpine drafter.
         if opts.draft_share_scratch == Some(true) {
-            if rt.drafter.is_none() || rt.tree.is_some() || rt.mtp.is_some() {
-                return Err("--draft-share-scratch: only the DSpine chain steps share the prefill scratch".into());
+            let chain = rt.drafter.is_some() && rt.tree.is_none() && rt.mtp.is_none();
+            if !crate::verified::ds_share_allowed(streams, chain) {
+                return Err(if chain {
+                    "--draft-share-scratch: one stream only (a lane may prefill while another decodes)"
+                } else {
+                    "--draft-share-scratch: only the DSpine chain steps share the prefill scratch"
+                }
+                .into());
             }
             let names: Vec<String> = rt
                 .act_specs
@@ -2431,19 +2450,17 @@ impl SpecRuntime {
         )?;
         // [share] the shared buffers, one after the other from the region's base: where each
         // starts and ends, and whether they fit, are the verified core's (`ds_shared_at`,
-        // `ds_shared_end`, `ds_shared_fits`)
-        if !crate::verified::ds_shared_fits(self.shared_bytes(), shared.1) {
+        // `ds_shared_end`, `ds_shared_fits`). The need that is checked is the end of the same
+        // layout the addresses are taken from.
+        let (shared_at, shared_need) = self.shared_layout();
+        if !crate::verified::ds_shared_fits(shared_need, shared.1) {
             return Err(format!(
                 "the shared verify buffers need {} bytes, the prefill scratch region has {}",
-                self.shared_bytes(),
-                shared.1
+                shared_need, shared.1
             ));
         }
-        let mut end = 0u64;
-        for (name, &b) in &self.shared_specs {
-            let at = crate::verified::ds_shared_at(end);
+        for (name, at) in self.shared_specs.keys().zip(shared_at) {
             addr.insert(name.clone(), shared.0 + at);
-            end = crate::verified::ds_shared_end(at, b);
         }
         self.kv_addr = self.kv_specs.iter().map(|(n, &b)| (addr[n], b)).collect();
         self.addr = addr;
@@ -4268,6 +4285,21 @@ mod tests {
         let e1 = ds_shared_end(a1, 300);
         assert_eq!((a0, e0, a1, e1, ds_shared_at(e1)), (0, 256, 256, 556, 768));
         assert!(ds_shared_fits(768, 768) && !ds_shared_fits(769, 768));
+        // a buffer of no bytes still takes a unit (no two buffers at one address)
+        assert_eq!(ds_shared_end(256, 0), 512);
+        // who may share: one stream, steps whose shared buffers hold nothing between launches
+        use crate::verified::ds_share_allowed;
+        assert!(ds_share_allowed(1, true));
+        assert!(!ds_share_allowed(2, true) && !ds_share_allowed(1, false));
+    }
+
+    #[test]
+    fn a_listed_step_has_an_id_for_every_row() {
+        use crate::verified::ds_width_in_step;
+        // a block of 16 rows alone, and with 16 lookup rows after it
+        assert!(ds_width_in_step(16, 16, 0) && !ds_width_in_step(17, 16, 0));
+        assert!(ds_width_in_step(32, 16, 16) && !ds_width_in_step(33, 16, 16));
+        assert!(ds_width_in_step(8, 16, 0));
     }
 
     #[test]

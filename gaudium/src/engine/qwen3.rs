@@ -1682,6 +1682,7 @@ impl Qwen3Engine {
                 samp.is_some(),
                 plan_only,
                 &step_opts,
+                n_lanes as u64,
             )?),
             None => None,
         };
@@ -1832,9 +1833,6 @@ impl Qwen3Engine {
         // [share] step buffers that live in the prefill scratch region: the region holds the
         // larger of the two needs
         let spec_shared = specdec.as_ref().map_or(0, |sd| sd.shared_bytes());
-        if spec_shared > 0 && n_lanes > 1 {
-            return Err("--draft-share-scratch: one stream only (a lane may prefill while another decodes)".into());
-        }
         let headroom = 512 * 1024 * 1024;
 
         // [prefill] the widest tile whose recipe scratch fits beside the rest of this plan, and

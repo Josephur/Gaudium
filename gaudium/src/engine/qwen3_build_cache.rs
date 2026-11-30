@@ -151,6 +151,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 // the chunk counts between the first and the last are chosen below
                 false,
                 &step_opts,
+                cfg.lanes.max(1),
             )?;
             // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
             // with the image forms when the load plans a vision tower
