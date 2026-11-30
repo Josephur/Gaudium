@@ -723,7 +723,7 @@ fn poll(
     block_signals();
     // a short timer slack, so a sleep between passes lasts about what was asked
     // SAFETY: PR_SET_TIMERSLACK for the calling thread only.
-    unsafe { prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0) };
+    unsafe { prctl(PR_SET_TIMERSLACK, 1000 as std::ffi::c_ulong) };
     let now = || t0.elapsed().as_nanos() as u64;
     let sm = SYNC_MANAGER;
     let n = objs.len();
@@ -860,7 +860,7 @@ unsafe extern "C" {
     fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
     fn sigfillset(set: *mut c_void) -> c_int;
     fn pthread_sigmask(how: c_int, set: *const c_void, old: *mut c_void) -> c_int;
-    fn prctl(option: c_int, a2: u64, a3: u64, a4: u64, a5: u64) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
     fn clock_gettime(clk: c_int, ts: *mut c_void) -> c_int;
 }
 
@@ -957,6 +957,28 @@ mod tests {
         // slot 0 holds record number cap (the ring wrapped), slot 5 the oldest one kept
         assert_eq!(u64_at(4096), cap);
         assert_eq!(u64_at(4096 + 5 * 16), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_later_session_continues_the_file() {
+        let dir = std::env::temp_dir().join(format!("gdm-fr-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.bin");
+        let mut rf = RecordFile::create(&path, 1, 200).unwrap();
+        rf.begin_session(0);
+        rf.put(5, KIND_MARK, MARK_SESSION, 0);
+        rf.set_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).t_end_ns) }, 9);
+        rf.set_state(STATE_STOPPED);
+        rf.begin_session(1);
+        rf.put(10, KIND_MARK, MARK_SESSION, 1);
+        // SAFETY: header of the mapping just made
+        let (state, session, t_end, count) = unsafe {
+            let h = rf.header();
+            ((*h).state, (*h).session, (*h).t_end_ns, (*h).count)
+        };
+        assert_eq!((state, session, t_end, count), (STATE_STARTING, 1, 0, 2));
+        drop(rf);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
