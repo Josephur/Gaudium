@@ -492,6 +492,7 @@ Live status environment variables:
   GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)
 
 Engine environment variables:
+  GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next
   GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:

@@ -3393,9 +3393,12 @@ pub(super) fn decode(
         };
     }
 
+    let defer = std::env::var("GAUDIUM_SPEC_DEFER").as_deref() == Ok("1");
     loop {
         // ---- enqueue ----
-        while flights.len() < depth {
+        while flights.len() < depth
+            && crate::verified::spec_submit_ready(defer, !flights.is_empty())
+        {
             if is_cancelled() {
                 stopped_by_cancel = true;
                 break;
