@@ -10,10 +10,12 @@
 //  in0 part int32 {2, NM}   in1 hist_in {Lmax}   in2 cursor {1}   in3 a_in {1} = [a] (-DGATE: {4} = [a, valid rows, the rows the
 //      walk trusts, 0], ds_gwalk_gaudi2.c)
 //  in4 ids {Tv}   in5 chain {K+1}
-//  out0 hist_out int32 {Lmax}: the history up to cursor' = S[0..cur+a+1]. hist_in and hist_out alternate by step parity, and the
-//       host writes the request's history to both before the first step, so hist_out already holds everything up to the cursor
-//       of the step before this one: only the last HWIN positions up to cur are copied (a step appends at most 32 tokens), then
-//       S[cur+1..cur+a+1] (the accepted drafts and tokens[a]) is appended. The cost does not grow with the history.
+//  out0 hist_out int32 {Lmax}: hist_in[0..cur], then S[cur+1..cur+a+1] (= accepted drafts and tokens[a] at cursor').
+//       The WHOLE history is rewritten every step, although hist_out already held most of it two steps ago: hist_out is an
+//       output-only persistent tensor, and the graph compiler may use the buffer of such a tensor for its own intermediates
+//       before the node that writes it runs (measured at context 262144: a 557,056-byte intermediate of a 16-row step
+//       landed in the first half of the 1 MiB history, and a tail that copied only the last positions lost every match
+//       there). The copy is 64 tokens per vector instruction: under 0.1 ms for a full context.
 //  out1 next_ids int32 {W}, W > K + 1
 //  -DGATE: out2 a_next int32 {4} = [a, valid rows of the next step, the rows the walk trusts, lookup rows laid out]. Valid rows:
 //          the root, the c drafts kept and the lookup rows laid out (all >= 0) when the lookup rows are used, else the walk's own
@@ -26,7 +28,6 @@
 #define LDH(i) s_i32_ld_g(gen_addr(((int5){(i), 0, 0, 0, 0}), hist_in))
 #define SEQ(i) ((i) <= cur ? LDH(i) : ((i) <= cur + a ? s_i32_ld_g(gen_addr(((int5){(i) - cur, 0, 0, 0, 0}), ids)) \
                                                        : s_i32_ld_g(gen_addr(((int5){(i) - cur - a - 1, 0, 0, 0, 0}), chain))))
-#define HWIN 64   // history positions copied per step: twice the most a step appends
 #ifdef GATE
 void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, tensor chain, tensor cfg, tensor hist_out, tensor next_ids, tensor a_next,
           int mode, int nmin_t, int nmin_b, int lcap)
@@ -89,9 +90,10 @@ void main(tensor part, tensor hist_in, tensor cursor, tensor a_in, tensor ids, t
     { int5 o = {0, 0, 0, 0, 0}; s_i32_st_g(gen_addr(o, a_next), a); o[0] = 1; s_i32_st_g(gen_addr(o, a_next), valid);
       o[0] = 2; s_i32_st_g(gen_addr(o, a_next), cf); o[0] = 3; s_i32_st_g(gen_addr(o, a_next), laid); }
 #endif
-    // history: the last HWIN positions up to cur (what the step before this one appended to hist_in), then the new tokens
-    int w0 = cur + 1 - HWIN; if (w0 < 0) w0 = 0;
-    for (int i = w0; i <= cur; ++i) { cc[0] = i; s_i32_st_g(gen_addr(cc, hist_out), LDH(i)); }
+    // history: vector copy of the full 64-element blocks below cur+1, scalar copy of the rest, then the new tokens
+    const int B = ((cur + 1) / 64) * 64;
+    for (int i = 0; i < B; i += 64) { int5 vc = {i, 0, 0, 0, 0}; int64 v = v_i32_ld_tnsr_b(vc, hist_in); v_i32_st_tnsr(vc, hist_out, v); }
+    for (int i = B; i <= cur; ++i) { cc[0] = i; s_i32_st_g(gen_addr(cc, hist_out), LDH(i)); }
     // (c >= 0, so E >= cur + a + 1: the tokens the step confirmed are in S whatever the key's end)
     for (int i = cur + 1; i <= cur + a + 1; ++i) { cc[0] = i; s_i32_st_g(gen_addr(cc, hist_out), SEQ(i)); }
 }
