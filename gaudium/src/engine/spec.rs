@@ -349,9 +349,12 @@ pub struct GateReport {
 pub struct BranchThreshold {
     strict: u64,
     low: u64,
+    /// Where the branch's lookup rows start (`--draft-lookup-branch`): how many of the block's
+    /// drafts stay in front of them.
+    mode: crate::verified::LookupMode,
     /// The threshold in force.
     pub now: u64,
-    /// Recent accepted drafts of the steps whose lookup rows started at a cut chain.
+    /// Recent accepted lookup rows of the steps whose lookup rows started at a cut chain.
     ema: Option<f64>,
     /// Launches under the low threshold, and changes of threshold (report only).
     pub at_low: u64,
@@ -359,16 +362,17 @@ pub struct BranchThreshold {
 }
 
 impl BranchThreshold {
-    /// Accepted drafts per branch step above which the low threshold is taken, and below
+    /// Accepted lookup rows per branch step above which the low threshold is taken, and below
     /// which the strict one returns (between the two the threshold stays).
     const GOOD: f64 = 6.0;
     const BAD: f64 = 3.0;
     const ALPHA: f64 = 0.3;
 
-    pub fn new(strict: u64, low: u64) -> Self {
+    pub fn new(strict: u64, low: u64, mode: crate::verified::LookupMode) -> Self {
         Self {
             strict,
             low: low.min(strict),
+            mode,
             now: strict,
             ema: None,
             at_low: 0,
@@ -378,11 +382,16 @@ impl BranchThreshold {
 
     /// A step whose rows the report `rows` described accepted `accepted` drafts, for a block
     /// of `k` drafts. Returns the new threshold when it changes.
+    ///
+    /// Only accepted lookup rows count. The drafts in front of them (the ones the walk trusts,
+    /// in the cut mode: `ds_lookup_cut`) are the block's own and would have been accepted
+    /// without a lookup row, so they say nothing about the match.
     pub fn observe(&mut self, rows: &GateReport, k: u64, accepted: usize) -> Option<u64> {
         if rows.lookup == 0 || crate::verified::ds_walk_whole(rows.trusted, k) {
             return None; // not a branch step (no lookup rows, or they followed a whole block)
         }
-        let a = accepted as f64;
+        let kept = crate::verified::ds_lookup_cut(self.mode, k, rows.trusted);
+        let a = (accepted as u64).saturating_sub(kept) as f64;
         let e = self.ema.map_or(a, |e| e + Self::ALPHA * (a - e));
         self.ema = Some(e);
         let want = if e >= Self::GOOD {
@@ -3280,7 +3289,7 @@ pub(super) fn decode(
     });
     let mut branch = branch_cfg
         .as_ref()
-        .map(|(dc, ..)| BranchThreshold::new(dc.lookup_branch_min, dc.lookup_branch_low));
+        .map(|(dc, ..)| BranchThreshold::new(dc.lookup_branch_min, dc.lookup_branch_low, dc.lookup_branch));
     let write_branch = |eng: &mut Qwen3Engine, bmin: u64| -> Result<(), String> {
         let Some((dc, pskip, smin, addr)) = &branch_cfg else {
             return Ok(());
@@ -4135,7 +4144,8 @@ mod tests {
             trusted,
             lookup,
         };
-        let mut b = BranchThreshold::new(16, 8);
+        use crate::verified::LookupMode::{LookCut, LookRoot};
+        let mut b = BranchThreshold::new(16, 8, LookRoot);
         assert_eq!(b.now, 16);
         // steps without lookup rows, or with lookup rows after a whole block, say nothing
         assert_eq!(b.observe(&rows(3, 0), 15, 15), None);
@@ -4153,15 +4163,25 @@ mod tests {
         }
         assert_eq!((back, b.now, b.changes), (Some(16), 16, 2));
         // prose: a branch whose rows miss from the start never leaves the strict threshold
-        let mut p = BranchThreshold::new(16, 8);
+        let mut p = BranchThreshold::new(16, 8, LookRoot);
         for _ in 0..10 {
             assert_eq!(p.observe(&rows(2, 15), 15, 2), None);
         }
         assert_eq!((p.now, p.changes), (16, 0));
         // a low threshold at or above the strict one is one fixed threshold
-        let mut f = BranchThreshold::new(8, 16);
+        let mut f = BranchThreshold::new(8, 16, LookRoot);
         assert_eq!(f.observe(&rows(2, 15), 15, 15), None);
         assert_eq!(f.now, 8);
+        // the cut mode keeps the drafts the walk trusts in front of the lookup rows: a step that
+        // accepts those seven and no lookup row says the match failed, however many it accepted
+        let mut c = BranchThreshold::new(16, 8, LookCut);
+        for _ in 0..10 {
+            assert_eq!(c.observe(&rows(8, 8), 15, 7), None);
+        }
+        assert_eq!((c.now, c.changes), (16, 0));
+        // and lookup rows accepted behind them count as in the root mode
+        let mut c = BranchThreshold::new(16, 8, LookCut);
+        assert_eq!(c.observe(&rows(8, 8), 15, 15), Some(8));
     }
 
     #[test]
