@@ -91,7 +91,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         device and makes no runtime call; tokens and speed stay as they
                         are. The header says whether it stopped in order. A later
                         device open in the same process (a server loading again)
-                        continues the same file and ring.
+                        continues the same file and ring. With --vision-suite each
+                        row's process records to flight-recorder.bin in its row
+                        directory instead.
                         Read the file with tools/flight_recorder.py (see
                         docs/flight-recorder.md)
   --flight-recorder-sleep-us <N>

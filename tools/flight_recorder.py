@@ -100,6 +100,11 @@ def launches(recs):
     slot [(ms, value)], final count per engine class."""
     out, cur = [], {}
     for t, sm, obj, raw in recs:
+        if sm & KIND_MARK and obj == 4:
+            # a new device session: what was counting before is over (its end was not seen)
+            out += [L for L in cur.values() if L is not None]
+            cur = {}
+            continue
         if sm & (KIND_INITIAL | KIND_MARK) or not SETS_LO <= obj < SETS_HI:
             continue
         val = raw & 0x7FFF

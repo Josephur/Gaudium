@@ -240,6 +240,22 @@ pub fn configure(cfg: Config) {
     let _ = CONFIG.set(cfg);
 }
 
+/// The front options that give a child engine process (a `--vision-suite` row) the recorder this
+/// process was configured with, writing to `path`; empty when the recorder is off.
+pub fn child_options(path: &Path) -> Vec<String> {
+    match CONFIG.get() {
+        None => Vec::new(),
+        Some(c) => vec![
+            FLAG.into(),
+            path.display().to_string(),
+            SLEEP_FLAG.into(),
+            c.sleep_us.to_string(),
+            MIB_FLAG.into(),
+            c.mib.to_string(),
+        ],
+    }
+}
+
 /// The objects followed, in poll order.
 pub fn pool_objects() -> Vec<u16> {
     POOLS.iter().flat_map(|&(lo, hi)| lo..hi).collect()

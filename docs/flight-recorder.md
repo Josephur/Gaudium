@@ -40,7 +40,8 @@ It starts when the device is opened and is stopped and joined when the device is
 the streams are drained and before any device memory is freed or the device released. A process
 that opens the device more than once (a server that parks and loads again, or switches models)
 keeps one file: each later session continues the same ring and clock, and starts with a session
-mark. The start log names the file; each stop line gives the record count and the session's
+mark. `--vision-suite` passes the recorder on to each row's process, which writes
+`flight-recorder.bin` in its row directory. The start log names the file; each stop line gives the record count and the session's
 thread CPU time.
 
 What it cannot see: anything finer than one polling pass (a few hundred microseconds with the
