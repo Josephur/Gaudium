@@ -771,8 +771,15 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
                 .map_err(|e| format!("write prompt: {e}"))?;
         }
         let mut args = child_args(&suite, opts, row, method, &row_dir)?;
+        // `child_args` puts the model after `--generate --model`; taken before any option is
+        // put in front of the mode
+        let model_path = args[2].clone();
         if opts.build_cache {
             args[0] = "--build-cache".into();
+        } else {
+            // `--flight-recorder` given to the suite: each row's process records to its own file
+            let fr = crate::synapse::flight_recorder::child_options(&row_dir.join("flight-recorder.bin"));
+            args.splice(0..0, fr);
         }
         eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
         let t0 = Instant::now();
@@ -797,7 +804,6 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         let stderr = std::fs::read_to_string(row_dir.join("stderr.txt")).unwrap_or_default();
         let rep = parse_child_stderr(&stderr);
         // the model's own tokenizer for the answers
-        let model_path = args[2].clone();
         let tok = crate::model_text::ModelText::open(Path::new(&model_path))
             .and_then(|t| t.tokenizer());
         let decode = |ids: &[i32]| -> String {

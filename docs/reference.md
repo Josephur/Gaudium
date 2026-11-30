@@ -70,7 +70,8 @@ Usage:
   gaudium --help | -h                       Print this text
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
-Option for every mode (first, before the mode: gaudium --no-comm-layer --serve ...):
+Options for every mode (first, before the mode, in any order:
+gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --no-comm-layer       Start the SynapseAI runtime without its collective-communication
                         (multi-card) layer, which Gaudium does not use, so the device
                         memory that layer holds is free for the model. Sets
@@ -80,6 +81,30 @@ Option for every mode (first, before the mode: gaudium --no-comm-layer --serve .
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
+  --flight-recorder <file>
+                        Diagnostic, opt-in (default: off). While the card is open, one
+                        engine thread maps the compute sync manager's objects read-only
+                        and writes every change of the runtime's launch counters (the
+                        per-engine signals of each launch, completion slots, launch
+                        counters) to a ring in <file>, a file-backed mapping that
+                        survives a kill, a crash or a hang. It never writes to the
+                        device and makes no runtime call; tokens and speed stay as they
+                        are. The header says whether it stopped in order. A later
+                        device open in the same process (a server loading again)
+                        continues the same file and ring. With --vision-suite each
+                        row's process records to flight-recorder.bin in its row
+                        directory instead.
+                        Read the file with tools/flight_recorder.py (see
+                        docs/flight-recorder.md)
+  --flight-recorder-sleep-us <N>
+                        Microseconds the recorder sleeps between polling passes
+                        (default: 200; 0 polls without a pause and keeps one host core
+                        busy; at most 1000000)
+  --flight-recorder-mib <N>
+                        Size of the record ring in MiB, 16 bytes per record (default:
+                        256; from 1 to 16384); the oldest records are overwritten. The
+                        file's whole size is reserved on disk at the start; without the
+                        room the recorder stays off and the engine runs on
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
