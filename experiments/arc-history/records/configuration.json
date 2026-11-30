@@ -1,0 +1,51 @@
+{
+  "card": "Intel Gaudi 2 HL-225, single device",
+  "base_commit": "de4921b84422d59420e3d0c167b83cd0269e8734",
+  "experimental_commit": "00c33abe901db9b012baecf163329e049a918ee5",
+  "sha256": {
+    "unmodified_binary": "f4da5f8e2ae28b0003cfe482c5ce0f67ee9d855b6089ec5666e1f7ba7e875a61",
+    "experiment_binary": "a91645eb795de3204f2f7279f5be2fdc915fc17617e4354ffb589ec09d2b5b3d",
+    "firmware_image": "4fd15c3d624a0c6a1f80b53637be2fc5a43669cf4243acb19f2a31185ad40875",
+    "port_library": "5bcaeb1e46095f83193fc543a71085af4e74ea2dd92fea29e500b7cb712827d0"
+  },
+  "text_model": "Qwen3.8-27B-FP8, per-output-channel FP8 trunk, BF16 KV, F32 recurrent state, normal target verify",
+  "drafter": "Qwen3.8-27B-DSpine-b16, FP8 layers and full-vocabulary FP8 draft readout",
+  "sampler": "greedy, seed 2026",
+  "max_new": 256,
+  "text_context": 8192,
+  "long_context": 20480,
+  "main_adaptive_k": [
+    7,
+    15
+  ],
+  "graph_k": [
+    7,
+    15,
+    31
+  ],
+  "graph_options": "--draft-lookup 16 --draft-lookup-match 16 --draft-lookup-branch root --draft-gate 0.05 --draft-share-scratch 1 --draft-full-rows 22",
+  "producer": {
+    "key_tokens": 4,
+    "history_tokens": 2048,
+    "mailbox_batch_tokens": 128,
+    "active_index_cores": 1,
+    "verify_submission_depth": 1
+  },
+  "run_order": {
+    "unmodified_short_baselines": "base1 and base2 bracket two host-scan and two ARC processes in the first lease. graph ran later in that lease.",
+    "final_binary": "check, arc1, scan1, longbase, longscan, longarc, longcheck, scan2, arc2, stale, graphscan, grapharc, standard vision. The image-plus-copy validation used the same binary and image."
+  },
+  "text_k0": "Each reference uses the same engine, prompt and seed. The token digest is SHA-256 over all emitted signed int32 IDs in little-endian order, including the first token from prefill.",
+  "acceptance": "The last verify may compute rows beyond max_new. The engine and producer acceptance counters describe verified rows before output clipping.",
+  "host_index_footprint": "No host search runs in arc mode. The host keeps a mirror of masked confirmed IDs for provenance checks. The scan and arc-check controls run the existing lookup_twin.",
+  "image_audits": {
+    "qemu": "SIMCHECK PASS",
+    "ghidra": "FWCHECK PASS",
+    "reproduced_image": "byte-identical to image used on card",
+    "sanitized_native_index": "10000 queries, 5729 nonempty, all matched exhaustive scan; AddressSanitizer and UndefinedBehaviorSanitizer enabled."
+  },
+  "driver": "1.24.2.79e284b",
+  "deployment": "Stock communication layer disabled for every arm. All arms use the same trimmed firmware pool and recipe ring. The experimental SCAL override selects the audited image for the NIC scale-up cluster. Only NIC0 receives token messages.",
+  "vision_model": "Qwen3.8-27B BF16 checkpoint quantized into the existing FP8 cache, BF16 KV, F32 state, same DSpine-b16 drafter; greedy plus top-k 20, top-p 0.95, temperature 0.7, seed 7.",
+  "fixed_width_control": "K=15 for every launch. Matched scan, ARC, ARC, matched scan in separate processes, same four short prompts and output budgets."
+}

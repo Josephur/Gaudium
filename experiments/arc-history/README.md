@@ -1,5 +1,7 @@
 # Confirmed-history drafts on a Gaudi 2 NIC ARC
 
+[Physical-card measurements and raw records](RESULTS.md)
+
 The experimental DSpine producer searches recent confirmed text immediately before a verify launch. A single NIC core maintains a 2,048-token circular buffer, hash bucket heads and collision links in its private DCCM. It finds the most recent earlier four-token suffix, compares all four tokens, and sends the following tokens back to the engine. Overlapping copies extend periodically. Image and video positions have the engine's existing mask and terminate a continuation.
 
 The load uses the lab's checked engine startup, the communication layer disabled and the existing process's driver-mapped NIC0 mailbox. The port exchanges incremental token batches and bounded replies. The core supplies the match position and every proposed ID. The host checks the cited suffix and continuation against the request's own masked text. It writes eligible drafts into the existing step-input buffer and launches the normal DSpine target verifier. Request ID, confirmed cursor and payload validity govern eligibility in the verified core. A discarded reply leaves the device drafter's inputs in place. The width policy still chooses K. The experiment uses one step in flight because host draft writes depend on the previous completion.

@@ -1,0 +1,198 @@
+{
+  "standard": {
+    "model": "qwen3.8-27b-fp8",
+    "method": "dspine",
+    "pass": true,
+    "exit": 0,
+    "identity_ok": true,
+    "identity": [
+      8,
+      8
+    ],
+    "forks": [],
+    "semantic": [
+      8,
+      8
+    ],
+    "wrong_answers": [],
+    "after_ok": true,
+    "drafts": [
+      84,
+      206
+    ],
+    "tokens_per_launch": [
+      7.0,
+      7.0,
+      4.333,
+      4.333,
+      4.0,
+      4.0,
+      6.0,
+      6.0
+    ],
+    "seconds": 24.3,
+    "producer_counters": [
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 3,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 3,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 4,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 4,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      }
+    ],
+    "answers": [
+      "The capital of France is Paris.",
+      "The capital of France is Paris.",
+      "There is a red square and a blue circle in this picture.",
+      "There is a red square and a blue circle in this picture.",
+      "4271",
+      "4271",
+      "The circle in the first picture is blue, and the number written in the second picture is 4271.",
+      "The circle in the first picture is blue, and the number written in the second picture is 4271."
+    ]
+  },
+  "read_and_copy": {
+    "model": "qwen3.8-27b-fp8",
+    "method": "dspine",
+    "pass": true,
+    "exit": 0,
+    "identity_ok": true,
+    "identity": [
+      4,
+      4
+    ],
+    "forks": [],
+    "semantic": [
+      4,
+      4
+    ],
+    "wrong_answers": [],
+    "after_ok": true,
+    "drafts": [
+      138,
+      162
+    ],
+    "tokens_per_launch": [
+      7.0,
+      7.0,
+      11.0,
+      11.0
+    ],
+    "seconds": 24.3,
+    "producer_counters": [
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 6,
+        "hits": 5,
+        "proposed": 51,
+        "accepted": 48,
+        "rejected": 0
+      },
+      {
+        "queries": 6,
+        "hits": 5,
+        "proposed": 51,
+        "accepted": 48,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      },
+      {
+        "queries": 1,
+        "hits": 0,
+        "proposed": 0,
+        "accepted": 0,
+        "rejected": 0
+      }
+    ],
+    "answers": [
+      "The capital of France is Paris.",
+      "The capital of France is Paris.",
+      "4271",
+      "The amber lantern stood beside the bronze compass. The silver notebook rested beneath the green telescope. The violet ribbon lay beside the copper astrolabe. The yellow envelope waited behind the blue hourglass. The wooden ruler leaned against the purple inkstand. The brass magnifier sat above the red handkerchief.",
+      "4271",
+      "The amber lantern stood beside the bronze compass. The silver notebook rested beneath the green telescope. The violet ribbon lay beside the copper astrolabe. The yellow envelope waited behind the blue hourglass. The wooden ruler leaned against the purple inkstand. The brass magnifier sat above the red handkerchief."
+    ]
+  }
+}

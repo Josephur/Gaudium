@@ -1,0 +1,69 @@
+[E_LAW_FALSE] law ds_history_other_request is FALSE for this code (evaluated with emitted Rust):
+  r = 0, s = 1, e = 0, f = 0, p = true
+  lhs Bool.and(ds_history_reply(0, 1, 0, 0, true), Bool.not(Nat.is_eq(0, 1))) = true
+  rhs False{}                                                                 = false
+
+[E_LAW_FALSE] law ds_history_other_end is FALSE for this code (evaluated with emitted Rust):
+  r = 0, s = 0, e = 0, f = 1, p = true
+  lhs Bool.and(ds_history_reply(0, 0, 0, 1, true), Bool.not(Nat.is_eq(0, 1))) = true
+  rhs False{}                                                                 = false
+
+[E_LAW_FALSE] law ds_history_bad_payload is FALSE for this code (evaluated with emitted Rust):
+  r = 0, s = 0, e = 0, f = 0
+  lhs ds_history_reply(0, 0, 0, 0, False{}) = true
+  rhs False{}                               = false
+
+[E_LAW_FALSE] law ds_history_current_reply is FALSE for this code (evaluated with emitted Rust):
+  r = 0, e = 0
+  lhs ds_history_reply(0, 0, 0, 0, True{}) = false
+  rhs True{}                               = true
+
+RustyBends mutate [ds_history_other_request]: 4/11 caught, 7 survived
+  caught   ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith] (r=0, s=1, e=0, f=0, p=true: lhs=true, rhs=false)
+  survived ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith]
+  survived ds_history_reply: Bool.and dropped right operand [DropBoolOperand]
+  caught   ds_history_reply: Bool.and dropped left operand [DropBoolOperand] (r=0, s=1, e=0, f=0, p=true: lhs=true, rhs=false)
+  survived ds_history_reply: Bool.and dropped right operand [DropBoolOperand]
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  caught   ds_history_reply: return parameter 'payload_ok' unchanged [ReturnUnchanged] (r=0, s=1, e=0, f=0, p=true: lhs=true, rhs=false)
+  survived ds_history_reply: Bool variable 'payload_ok' -> True{} [BoolConst]
+  survived ds_history_reply: Bool variable 'payload_ok' -> False{} [BoolConst]
+  caught   ds_history_reply: Bool.and -> Bool.or [BoolOps] (r=0, s=1, e=0, f=0, p=true: lhs=true, rhs=false)
+  survived ds_history_reply: Bool.and -> Bool.or [BoolOps]
+RustyBends mutate [ds_history_other_end]: 6/11 caught, 5 survived
+  survived ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith]
+  caught   ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith] (r=0, s=0, e=0, f=1, p=true: lhs=true, rhs=false)
+  caught   ds_history_reply: Bool.and dropped right operand [DropBoolOperand] (r=0, s=0, e=0, f=1, p=false: lhs=true, rhs=false)
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  survived ds_history_reply: Bool.and dropped right operand [DropBoolOperand]
+  caught   ds_history_reply: Bool.and dropped left operand [DropBoolOperand] (r=0, s=0, e=0, f=1, p=true: lhs=true, rhs=false)
+  caught   ds_history_reply: return parameter 'payload_ok' unchanged [ReturnUnchanged] (r=0, s=0, e=0, f=1, p=true: lhs=true, rhs=false)
+  survived ds_history_reply: Bool variable 'payload_ok' -> True{} [BoolConst]
+  survived ds_history_reply: Bool variable 'payload_ok' -> False{} [BoolConst]
+  caught   ds_history_reply: Bool.and -> Bool.or [BoolOps] (r=0, s=0, e=0, f=1, p=false: lhs=true, rhs=false)
+  caught   ds_history_reply: Bool.and -> Bool.or [BoolOps] (r=0, s=0, e=0, f=1, p=true: lhs=true, rhs=false)
+RustyBends mutate [ds_history_bad_payload]: 5/11 caught, 6 survived
+  survived ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith]
+  survived ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith]
+  caught   ds_history_reply: Bool.and dropped right operand [DropBoolOperand] (r=0, s=0, e=0, f=0: lhs=true, rhs=false)
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  caught   ds_history_reply: Bool.and dropped right operand [DropBoolOperand] (r=0, s=0, e=0, f=0: lhs=true, rhs=false)
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  survived ds_history_reply: return parameter 'payload_ok' unchanged [ReturnUnchanged]
+  caught   ds_history_reply: Bool variable 'payload_ok' -> True{} [BoolConst] (r=0, s=0, e=0, f=0: lhs=true, rhs=false)
+  survived ds_history_reply: Bool variable 'payload_ok' -> False{} [BoolConst]
+  caught   ds_history_reply: Bool.and -> Bool.or [BoolOps] (r=0, s=0, e=0, f=0: lhs=true, rhs=false)
+  caught   ds_history_reply: Bool.and -> Bool.or [BoolOps] (r=0, s=0, e=0, f=0: lhs=true, rhs=false)
+RustyBends mutate [ds_history_current_reply]: 3/11 caught, 8 survived
+  caught   ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith] (r=0, e=0: lhs=false, rhs=true)
+  caught   ds_history_reply: Nat.is_eq -> Nat.is_ne [NatCmpArith] (r=0, e=0: lhs=false, rhs=true)
+  survived ds_history_reply: Bool.and dropped right operand [DropBoolOperand]
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  survived ds_history_reply: Bool.and dropped right operand [DropBoolOperand]
+  survived ds_history_reply: Bool.and dropped left operand [DropBoolOperand]
+  survived ds_history_reply: return parameter 'payload_ok' unchanged [ReturnUnchanged]
+  survived ds_history_reply: Bool variable 'payload_ok' -> True{} [BoolConst]
+  caught   ds_history_reply: Bool variable 'payload_ok' -> False{} [BoolConst] (r=0, e=0: lhs=false, rhs=true)
+  survived ds_history_reply: Bool.and -> Bool.or [BoolOps]
+  survived ds_history_reply: Bool.and -> Bool.or [BoolOps]
+Summary: 4 law(s), 4 caught, 0 survived, 0 skipped
