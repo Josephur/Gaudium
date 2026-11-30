@@ -240,13 +240,15 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         return put_elf(out, "GAUDIUM_PLDSCANX_ELF");
     }
     if (g == "gaudium_pld_tailx") {
-        // part i32 {2, NM}; hist_in i32 {Lmax}; cursor i32 {1}; a_in i32 {1} (gated: {4}); ids i32 {Tv}; chain i32 {K+1}
-        // -> hist_out i32 {Lmax}; next_ids i32 {W > K+1}; gated: a_next i32 {4}. node params: mode, nmin_t, nmin_b, lcap
-        if (p->inputTensorNr != 6) { p->inputTensorNr = 6; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        // part i32 {2, NM}; hist_in i32 {Lmax}; cursor i32 {1}; a_in i32 {1} (gated: {4}); ids i32 {Tv}; chain i32 {K+1};
+        // gated: cfg f32 {4} -> hist_out i32 {Lmax}; next_ids i32 {W > K+1}; gated: a_next i32 {4}.
+        // node params: mode, nmin_t, nmin_b, lcap
         const bool gate = p->outputTensorNr == 3;
         if (p->outputTensorNr != 2 && p->outputTensorNr != 3) { p->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
-        const TensorDataType in[6] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32}, ot[3] = {DATA_I32, DATA_I32, DATA_I32};
+        if (p->inputTensorNr != (gate ? 7u : 6u)) { p->inputTensorNr = gate ? 7 : 6; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        const TensorDataType in[7] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_F32}, ot[3] = {DATA_I32, DATA_I32, DATA_I32};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        if (gate && p->inputTensors[6].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (p->inputTensors[0].geometry.dims != 2 || p->inputTensors[0].geometry.maxSizes[0] != 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (p->inputTensors[3].geometry.maxSizes[0] != (gate ? 4u : 1u)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (gate && p->outputTensors[2].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
@@ -254,7 +256,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (p->outputTensors[0].geometry.maxSizes[0] != p->inputTensors[1].geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         if (node_u32(p, 0) > 2) return GLUE_FAILED;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;   // one core
-        for (uint32_t i = 0; i < 6; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < p->outputTensorNr; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->kernel.paramsNr = 4;
         for (int i = 0; i < 4; ++i) out->kernel.scalarParams[i] = node_u32(p, i);

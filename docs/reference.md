@@ -247,7 +247,8 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
-  --draft-lookup-branch-min <N> / --draft-full-rows <R> / --draft-share-scratch <0|1>
+  --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
+  --draft-full-rows <R> / --draft-share-scratch <0|1>
                         Experiments, as under --generate, for every model with a
                         DSpine drafter. A model takes the options it can: the gate
                         and the lookup branch need a hybrid model, the row limit and
@@ -694,7 +695,12 @@ Generate options:
                         match of --draft-lookup-branch-min tokens exists there
                         (default off: lookup rows only after a whole block)
   --draft-lookup-branch-min <N>  Match tokens --draft-lookup-branch needs (1..16,
-                        default 8)
+                        default 16): what a request starts with
+  --draft-lookup-branch-low <N>  Match tokens --draft-lookup-branch needs while the
+                        rows it lays out are being accepted (1..16, default 8, never
+                        above --draft-lookup-branch-min). A request whose output
+                        copies its prompt moves to this threshold; one whose lookup
+                        rows fail goes back to the strict one
   --draft-lookup-branch-rows <L>  Most lookup rows --draft-lookup-branch lays out at
                         a cut chain (default 0: as many as the step has rows)
   --draft-gate-fresh <0|1>  Experiment, with --draft-gate-width: launch a step only

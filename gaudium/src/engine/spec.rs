@@ -337,6 +337,69 @@ pub struct GateReport {
     pub lookup: u64,
 }
 
+/// The match the lookup branch needs, moved during a request by how the rows it lays out fare.
+///
+/// Lookup rows at a cut chain replace the block's own drafts, so a false match costs tokens
+/// (prose repeats short phrases) while a true copy gains many. Nothing in a single match tells
+/// the two apart, but the request does: a request starts with the strict threshold, moves to
+/// the low one once the branch's rows are accepted, and returns when they fail. The threshold
+/// in force is entry 3 of the card's thresholds tensor ([`dspine::GATE_CFG`]); any value only
+/// changes which rows are proposed.
+#[derive(Debug, Clone)]
+pub struct BranchThreshold {
+    strict: u64,
+    low: u64,
+    /// The threshold in force.
+    pub now: u64,
+    /// Recent accepted drafts of the steps whose lookup rows started at a cut chain.
+    ema: Option<f64>,
+    /// Launches under the low threshold, and changes of threshold (report only).
+    pub at_low: u64,
+    pub changes: u64,
+}
+
+impl BranchThreshold {
+    /// Accepted drafts per branch step above which the low threshold is taken, and below
+    /// which the strict one returns (between the two the threshold stays).
+    const GOOD: f64 = 6.0;
+    const BAD: f64 = 3.0;
+    const ALPHA: f64 = 0.3;
+
+    pub fn new(strict: u64, low: u64) -> Self {
+        Self {
+            strict,
+            low: low.min(strict),
+            now: strict,
+            ema: None,
+            at_low: 0,
+            changes: 0,
+        }
+    }
+
+    /// A step whose rows the report `rows` described accepted `accepted` drafts, for a block
+    /// of `k` drafts. Returns the new threshold when it changes.
+    pub fn observe(&mut self, rows: &GateReport, k: u64, accepted: usize) -> Option<u64> {
+        if rows.lookup == 0 || rows.trusted > k {
+            return None; // not a branch step (no lookup rows, or they followed a whole block)
+        }
+        let a = accepted as f64;
+        let e = self.ema.map_or(a, |e| e + Self::ALPHA * (a - e));
+        self.ema = Some(e);
+        let want = if e >= Self::GOOD {
+            self.low
+        } else if e <= Self::BAD {
+            self.strict
+        } else {
+            self.now
+        };
+        (want != self.now).then(|| {
+            self.now = want;
+            self.changes += 1;
+            want
+        })
+    }
+}
+
 /// Kinds of report [`SignalPolicy`] keeps an acceptance record for.
 pub const SIGNAL_CLASSES: usize = 7;
 
@@ -3163,6 +3226,8 @@ pub(super) fn decode(
         launched: Instant,
         /// [gate] the kind of report its width was chosen under
         class: Option<usize>,
+        /// [branch] the lookup branch's threshold on the card when it was launched
+        bmin: u64,
     }
     // [gate] valid rows of the step to collect next (each step's walk decides the next one's),
     // and per valid-row count: launches, their time, the drafts they accepted
@@ -3177,6 +3242,34 @@ pub(super) fn decode(
     // the last report read (it describes the rows of the step collected next; the width chosen
     // from it is the step's after that)
     let mut report: Option<GateReport> = None;
+    // [branch] the lookup branch's match threshold: reset on the card for this request, then
+    // moved as its rows are accepted or not
+    let branch_cfg = eng.specdec.as_ref().and_then(|rt| {
+        let d = rt.drafter.as_ref()?;
+        let (pskip, smin) = d.cfg.gate?;
+        let on = gate_on
+            && d.cfg.lookup > 0
+            && d.cfg.lookup_branch != crate::verified::LookupMode::LookTail;
+        let addr = rt.addr.get(dspine::GATE_CFG).copied()?;
+        on.then(|| (d.cfg.clone(), pskip, smin, addr))
+    });
+    let mut branch = branch_cfg
+        .as_ref()
+        .map(|(dc, ..)| BranchThreshold::new(dc.lookup_branch_min, dc.lookup_branch_low));
+    let write_branch = |eng: &mut Qwen3Engine, bmin: u64| -> Result<(), String> {
+        let Some((dc, pskip, smin, addr)) = &branch_cfg else {
+            return Ok(());
+        };
+        let words: Vec<i32> = dc
+            .gate_cfg_words(*pskip, *smin, bmin)
+            .iter()
+            .map(|v| v.to_bits() as i32)
+            .collect();
+        write_i32s(eng, &[(*addr, &words)])
+    };
+    if let Some(b) = &branch {
+        write_branch(eng, b.now)?;
+    }
     let mut gate_stat: BTreeMap<u64, (u64, f64, u64)> = BTreeMap::new();
     let gate_addr = {
         let rt = eng.specdec.as_ref().unwrap();
@@ -3293,11 +3386,15 @@ pub(super) fn decode(
                     .map_err(|e| format!("record step event: {e}")));
             }
             stats.host_ms[0] += t_launch.elapsed().as_secs_f64() * 1000.0;
+            if let Some(b) = branch.as_mut() {
+                b.at_low += u64::from(b.now < b.strict);
+            }
             flights.push_back(Flight {
                 k,
                 p,
                 launched: t_launch,
                 class,
+                bmin: branch.as_ref().map_or(0, |b| b.now),
             });
             mtp_avail = drafts_next; // what the step just enqueued leaves for the next one
             p ^= 1;
@@ -3386,6 +3483,12 @@ pub(super) fn decode(
             ));
         }
         let valid = cap + 1;
+        // [branch] this step's rows were described by the report read one step ago
+        if let (Some(b), Some(rows)) = (branch.as_mut(), report.as_ref()) {
+            if let Some(bmin) = b.observe(rows, kblk, a) {
+                tryd!(write_branch(eng, bmin));
+            }
+        }
         if gate_on {
             let next = tryd!(read_i32s(eng, gate_addr[f.p ^ 1], dspine::GATE_WORDS as usize));
             gate_rows = (next[1].max(1)) as u64;
@@ -3446,6 +3549,7 @@ pub(super) fn decode(
                 f.p ^ 1,
                 &generated[n0 - 1..],
                 gate_on,
+                f.bmin,
                 &mut lookup_stat
             ));
         }
@@ -3521,6 +3625,12 @@ pub(super) fn decode(
                     )
                 })
                 .collect();
+            if let Some(b) = &branch {
+                eprintln!(
+                    "[gaudium] spec lookup branch: match threshold {} / {}: {} of {} launches under {}, {} changes",
+                    b.strict, b.low, b.at_low, stats.launches, b.low, b.changes
+                );
+            }
             eprintln!(
                 "[gaudium] spec width by report (kind: launches, drafts verified/launch, accepted/launch; kinds 0-3 = the walk trusts up to 1 / 3 / 7 / more drafts, 4 = its whole block, 5 = lookup rows at a cut chain, 6 = lookup rows after the block): {}",
                 per.join(", ")
@@ -3583,6 +3693,7 @@ fn check_lookup_rows(
     q: usize,
     gen: &[i32],
     gated: bool,
+    branch_min: u64,
     stat: &mut LookupCheckStat,
 ) -> Result<(), String> {
     let (dc, ids_addr, a_addr, chain_addr, walk_addr, mut seq) = {
@@ -3645,7 +3756,8 @@ fn check_lookup_rows(
         mode,
         dc.lookup_cap(),
         dc.lookup_nmin(gated),
-        dc.lookup_branch_min,
+        // (the threshold on the card when the step that laid these rows out was launched)
+        if branch_min > 0 { branch_min } else { dc.lookup_branch_min },
         dc.lookup_branch_rows,
     );
     let want_laid = if want.used {
@@ -3950,6 +4062,42 @@ mod tests {
         // the counts the report line prints
         assert_eq!(p.seen[0].0, 60);
         assert_eq!(p.seen[5].2, p.seen[5].1);
+    }
+
+    #[test]
+    fn the_branch_threshold_follows_how_the_branchs_rows_fare() {
+        let rows = |trusted, lookup| GateReport {
+            valid: 16,
+            trusted,
+            lookup,
+        };
+        let mut b = BranchThreshold::new(16, 8);
+        assert_eq!(b.now, 16);
+        // steps without lookup rows, or with lookup rows after a whole block, say nothing
+        assert_eq!(b.observe(&rows(3, 0), 15, 15), None);
+        assert_eq!(b.observe(&rows(16, 16), 15, 31), None);
+        assert_eq!(b.now, 16);
+        // a copy: the branch's rows are accepted, the low threshold is taken at once
+        assert_eq!(b.observe(&rows(2, 15), 15, 12), Some(8));
+        assert_eq!(b.observe(&rows(2, 15), 15, 15), None);
+        // one miss among hits changes nothing; a run of misses returns to the strict one
+        assert_eq!(b.observe(&rows(2, 15), 15, 0), None);
+        assert_eq!(b.now, 8);
+        let mut back = None;
+        for _ in 0..6 {
+            back = back.or(b.observe(&rows(1, 15), 15, 1));
+        }
+        assert_eq!((back, b.now, b.changes), (Some(16), 16, 2));
+        // prose: a branch whose rows miss from the start never leaves the strict threshold
+        let mut p = BranchThreshold::new(16, 8);
+        for _ in 0..10 {
+            assert_eq!(p.observe(&rows(2, 15), 15, 2), None);
+        }
+        assert_eq!((p.now, p.changes), (16, 0));
+        // a low threshold at or above the strict one is one fixed threshold
+        let mut f = BranchThreshold::new(8, 16);
+        assert_eq!(f.observe(&rows(2, 15), 15, 15), None);
+        assert_eq!(f.now, 8);
     }
 
     #[test]

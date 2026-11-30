@@ -112,6 +112,9 @@ pub struct StepOpts {
     pub draft_lookup_branch_min: Option<u64>,
     /// Most lookup rows laid out at a cut chain (0 / `None` = as many as the step has rows).
     pub draft_lookup_branch_rows: Option<u64>,
+    /// The lookup branch's threshold while its rows are being accepted
+    /// (`--draft-lookup-branch-low`; default `dspine::LOOKUP_BRANCH_LOW`).
+    pub draft_lookup_branch_low: Option<u64>,
     /// Experiment: with gate-driven widths, a step is launched only after the step before it
     /// completed, so its width follows that step's own valid rows instead of the count one step
     /// older. `None` = off (two launches in flight).
@@ -155,6 +158,7 @@ impl Default for StepOpts {
             draft_lookup_branch: None,
             draft_lookup_branch_min: None,
             draft_lookup_branch_rows: None,
+            draft_lookup_branch_low: None,
             draft_gate_fresh: None,
             draft_lookup_check: false,
             gdn_verify: GdnVerify::default(),
@@ -189,6 +193,9 @@ impl StepOpts {
             "--draft-lookup-match" => self.draft_lookup_match = Some(within(num()?, 2, 16)?),
             "--draft-lookup-branch-min" => {
                 self.draft_lookup_branch_min = Some(within(num()?, 1, 16)?)
+            }
+            "--draft-lookup-branch-low" => {
+                self.draft_lookup_branch_low = Some(within(num()?, 1, 16)?)
             }
             "--draft-lookup-branch" => {
                 use crate::verified::LookupMode;
@@ -227,6 +234,7 @@ impl StepOpts {
             to.draft_gate_cut = self.draft_gate_cut;
             to.draft_lookup_branch = self.draft_lookup_branch;
             to.draft_lookup_branch_min = self.draft_lookup_branch_min;
+            to.draft_lookup_branch_low = self.draft_lookup_branch_low;
         }
         if single {
             to.draft_full_rows = self.draft_full_rows;
@@ -271,6 +279,7 @@ impl StepOpts {
             draft_lookup_branch: None,
             draft_lookup_branch_min: None,
             draft_lookup_branch_rows: None,
+            draft_lookup_branch_low: None,
             draft_gate_fresh: None,
             draft_lookup_check: false,
             gdn_verify: var("GAUDIUM_GDN_VERIFY")

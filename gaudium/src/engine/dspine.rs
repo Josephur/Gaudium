@@ -82,6 +82,11 @@ pub const LOOKUP_NMIN_GATED: u64 = 2;
 /// accepted), for an 8-token match 3 %, for a 16-token match under 1 %; the copy task keeps
 /// +62 % of its +80 % (at 261K +42 % of +54 %), and nothing changes at 16K and below.
 pub const LOOKUP_BRANCH_MIN: u64 = 16;
+/// Default of [`DSpineCfg::lookup_branch_low`]: the threshold while the branch's rows are being
+/// accepted. Measured on the card: with 16-row steps a copy that renames a variable every 20 to
+/// 30 tokens rarely has a 16-token match right after a rename, and the strict threshold alone
+/// gave up the whole gain there (148 tok/s against 226 with 8 at 261K).
+pub const LOOKUP_BRANCH_LOW: u64 = 8;
 
 /// The kernels' scalar for a lookup mode.
 pub fn lookup_mode_code(mode: LookupMode) -> u32 {
@@ -109,7 +114,9 @@ pub const GATE_WALK: &str = "gate_a";
 pub const GATE_WORDS: u64 = 4;
 
 /// The gated walk's thresholds on the card, `[pskip, pcut, smin, 0]` (f32): read by the walk
-/// kernel at run time, so one set of step recipes serves every setting.
+/// kernel at run time, so one set of step recipes serves every setting. Entry 3 (read by the
+/// gated lookup tail) is the lookup branch's match threshold, which the host moves during a
+/// request (`spec::BranchThreshold`).
 pub const GATE_CFG: &str = "ds_gate_cfg";
 
 /// Default of [`DSpineCfg::gate_cut`]: the chain probability above which the walk trusts a draft.
@@ -306,8 +313,12 @@ pub struct DSpineCfg {
     /// Run option (experiment): where the lookup rows start when the gated walk cut its chain
     /// (`LookTail`: only after a whole block).
     pub lookup_branch: LookupMode,
-    /// Tokens a match needs before lookup rows replace the drafts of a cut chain.
+    /// Tokens a match needs before lookup rows replace the drafts of a cut chain (the strict
+    /// threshold: what a request starts with and returns to when the branch's rows fail).
     pub lookup_branch_min: u64,
+    /// The threshold while the branch's rows are being accepted (`spec::BranchThreshold`); at
+    /// or above `lookup_branch_min`: one fixed threshold.
+    pub lookup_branch_low: u64,
     /// Most lookup rows at a cut chain (0 = as many as the step has rows).
     pub lookup_branch_rows: u64,
     /// Run option (experiment): a gated step is launched after the step before it completed
@@ -327,6 +338,12 @@ impl DSpineCfg {
     /// whose tail reads the walk's report).
     pub fn lookup_x(&self) -> bool {
         self.lookup > 0 && (self.lookup_match > 0 || self.gate.is_some())
+    }
+
+    /// The words of the thresholds tensor ([`GATE_CFG`]) with `branch_min` as the lookup
+    /// branch's threshold in force: `[pskip, pcut, smin, branch_min]`.
+    pub fn gate_cfg_words(&self, pskip: f32, smin: u32, branch_min: u64) -> [f32; 4] {
+        [pskip, self.gate_cut, smin as f32, branch_min as f32]
     }
 
     /// Tokens of the longest match the `x` search counts (the classic four when none was named:
@@ -470,6 +487,7 @@ impl DSpineCfg {
             lookup_match: 0,
             lookup_branch: LookupMode::LookTail,
             lookup_branch_min: LOOKUP_BRANCH_MIN,
+            lookup_branch_low: LOOKUP_BRANCH_LOW,
             lookup_branch_rows: 0,
             gate_fresh: false,
             lookup_check: false,
@@ -1655,10 +1673,12 @@ pub fn append_lookup_tail(
                 &scan_params,
             );
             let a_next = gb.add_persistent_tensor("a_out", SynDataType::Int32, &[GATE_WORDS]);
+            // (the thresholds tensor: its entry 3 is the branch threshold in force)
+            let gcfg = gb.get_or_add_persistent_tensor(GATE_CFG, SynDataType::Float, &[4]);
             gb.add_node(
                 "gaudium_pld_tailx",
                 "pl_tail",
-                &[part, hist_in, cursor, walk, ids, chain],
+                &[part, hist_in, cursor, walk, ids, chain, gcfg],
                 &[hist_out, next_ids, a_next],
                 &tail_params,
             );
@@ -1910,6 +1930,10 @@ impl DSpine {
             (None, _) => LOOKUP_MATCH_CLASSIC,
         };
         self.cfg.lookup_branch_min = opts.draft_lookup_branch_min.unwrap_or(LOOKUP_BRANCH_MIN);
+        self.cfg.lookup_branch_low = opts
+            .draft_lookup_branch_low
+            .unwrap_or(LOOKUP_BRANCH_LOW)
+            .min(self.cfg.lookup_branch_min);
         self.cfg.lookup_branch_rows = opts.draft_lookup_branch_rows.unwrap_or(0);
         self.cfg.gate_fresh = self.cfg.gate_width && opts.draft_gate_fresh.unwrap_or(false);
         if opts.draft_lookup_check && !self.cfg.lookup_x() {
@@ -1944,12 +1968,12 @@ impl DSpine {
                     match self.cfg.lookup_branch {
                         LookupMode::LookTail => String::new(),
                         LookupMode::LookCut => format!(
-                            "; at a cut chain they start after the kept drafts when {} tokens match",
-                            self.cfg.lookup_branch_min
+                            "; at a cut chain they start after the kept drafts when {} tokens match ({} while such rows are accepted)",
+                            self.cfg.lookup_branch_min, self.cfg.lookup_branch_low
                         ),
                         LookupMode::LookRoot => format!(
-                            "; at a cut chain they start at the verified token when {} tokens match",
-                            self.cfg.lookup_branch_min
+                            "; at a cut chain they start at the verified token when {} tokens match ({} while such rows are accepted)",
+                            self.cfg.lookup_branch_min, self.cfg.lookup_branch_low
                         ),
                     }
                 )
@@ -2115,7 +2139,7 @@ impl DSpine {
             GATE_CFG => {
                 let (pskip, smin) = c.gate.unwrap_or((0.0, 0));
                 return Ok(Cow::Owned(
-                    [pskip, c.gate_cut, smin as f32, 0.0]
+                    c.gate_cfg_words(pskip, smin, c.lookup_branch_min)
                         .iter()
                         .flat_map(|v| v.to_le_bytes())
                         .collect(),
@@ -3178,7 +3202,7 @@ pub(crate) mod tests {
         let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
         assert_eq!(
             names(&tail.inputs),
-            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN]
+            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN, GATE_CFG]
         );
         assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids", "a_out"]);
         assert!(!nodes.iter().any(|n| n.guid == "gaudium_pld_tail"));
@@ -3223,7 +3247,7 @@ pub(crate) mod tests {
         let tail = nodes.iter().find(|n| n.guid == "gaudium_pld_tailx").unwrap();
         assert_eq!(
             names(&tail.inputs),
-            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN]
+            ["pl_part", LOOKUP_HIST_IN, "cursor", GATE_WALK, "ids", LOOKUP_CHAIN, GATE_CFG]
         );
         assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids", "a_out"]);
         let mut dr = dc.clone();

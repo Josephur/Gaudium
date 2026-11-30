@@ -276,7 +276,8 @@ fn print_usage() {
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
-         \x20 --draft-lookup-branch-min <N> / --draft-full-rows <R> / --draft-share-scratch <0|1>\n\
+         \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\
+         \x20 --draft-full-rows <R> / --draft-share-scratch <0|1>\n\
          \x20                       Experiments, as under --generate, for every model with a\n\
          \x20                       DSpine drafter. A model takes the options it can: the gate\n\
          \x20                       and the lookup branch need a hybrid model, the row limit and\n\
@@ -723,7 +724,12 @@ fn print_usage() {
          \x20                       match of --draft-lookup-branch-min tokens exists there\n\
          \x20                       (default off: lookup rows only after a whole block)\n\
          \x20 --draft-lookup-branch-min <N>  Match tokens --draft-lookup-branch needs (1..16,\n\
-         \x20                       default 8)\n\
+         \x20                       default 16): what a request starts with\n\
+         \x20 --draft-lookup-branch-low <N>  Match tokens --draft-lookup-branch needs while the\n\
+         \x20                       rows it lays out are being accepted (1..16, default 8, never\n\
+         \x20                       above --draft-lookup-branch-min). A request whose output\n\
+         \x20                       copies its prompt moves to this threshold; one whose lookup\n\
+         \x20                       rows fail goes back to the strict one\n\
          \x20 --draft-lookup-branch-rows <L>  Most lookup rows --draft-lookup-branch lays out at\n\
          \x20                       a cut chain (default 0: as many as the step has rows)\n\
          \x20 --draft-gate-fresh <0|1>  Experiment, with --draft-gate-width: launch a step only\n\
@@ -1068,6 +1074,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut draft_lookup_branch: Option<gaudium::verified::LookupMode> = None;
     let mut draft_lookup_branch_min: Option<u64> = None;
     let mut draft_lookup_branch_rows: Option<u64> = None;
+    let mut draft_lookup_branch_low: Option<u64> = None;
     let mut draft_gate_fresh: Option<bool> = None;
     let mut draft_lookup_check = false;
     let mut width_sweep = false;
@@ -1290,6 +1297,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     return Err("--draft-lookup-branch-min: 1..=16 tokens".into());
                 }
                 draft_lookup_branch_min = Some(n);
+            }
+            "--draft-lookup-branch-low" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-low")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-low".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("--draft-lookup-branch-low: 1..=16 tokens".into());
+                }
+                draft_lookup_branch_low = Some(n);
             }
             "--draft-lookup-branch-rows" => {
                 let n: u64 = next_val(&mut i, "--draft-lookup-branch-rows")?
@@ -1665,6 +1681,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     if draft_lookup_branch_rows.is_some() {
         cfg.step.draft_lookup_branch_rows = draft_lookup_branch_rows;
+    }
+    if draft_lookup_branch_low.is_some() {
+        cfg.step.draft_lookup_branch_low = draft_lookup_branch_low;
     }
     if draft_gate_fresh.is_some() {
         cfg.step.draft_gate_fresh = draft_gate_fresh;
@@ -3094,6 +3113,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             | "--draft-lookup-match"
             | "--draft-lookup-branch"
             | "--draft-lookup-branch-min"
+            | "--draft-lookup-branch-low"
             | "--draft-full-rows"
             | "--draft-share-scratch") => {
                 let v = next_val(&mut i, f)?;
