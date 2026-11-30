@@ -11,8 +11,9 @@
 //!
 //! It starts when the device is opened (`HpuDevice::open_gaudi2`) and is stopped and joined when
 //! the device is closed, after the streams are drained and before any device memory is freed or
-//! the device released. A process that opens the device more than once writes the first session
-//! to `<file>`, the next ones to `<file>.1`, `<file>.2`, ...
+//! the device released. A process that opens the device more than once (a server that parks and
+//! loads again, or switches models) keeps one file: each later session continues the same ring
+//! and its clock, and starts with a [`MARK_SESSION`] record.
 //!
 //! File format (little-endian; `tools/flight_recorder.py` reads it, `docs/flight-recorder.md`
 //! describes it): a [`HEADER_BYTES`]-byte header ([`Header`]), then a ring of 16-byte records
@@ -29,7 +30,7 @@ use std::fs::OpenOptions;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,8 @@ pub const MARK_PASSES: u16 = 0;
 pub const MARK_LONGEST_READ_NS: u16 = 1;
 pub const MARK_HOT: u16 = 2;
 pub const MARK_READ_NS: u16 = 3;
+/// Written once at the start of every device session; `val` is the session number (0 first).
+pub const MARK_SESSION: u16 = 4;
 
 /// The compute sync manager's object block (vendor register map: `mmDCORE3_SYNC_MNGR_OBJS_BASE`).
 pub const SYNC_MANAGER: u16 = 3;
@@ -118,6 +121,7 @@ pub struct Header {
     /// Longest reading part of one pass (sleep excluded).
     pub max_read_ns: u64,
     pub pid: u32,
+    /// The current (or last) device session, 0 for the first.
     pub session: u32,
     pub sleep_us: u32,
     pub hot_ms: u32,
@@ -222,6 +226,8 @@ impl FrontOptions {
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static SESSIONS: AtomicU32 = AtomicU32::new(0);
+/// The record file and its clock between two device sessions (a later session continues it).
+static PARKED: Mutex<Option<(RecordFile, Instant)>> = Mutex::new(None);
 
 /// Turns the recorder on for every device this process opens. Called once from `main`.
 pub fn configure(cfg: Config) {
@@ -232,17 +238,6 @@ pub fn configure(cfg: Config) {
         cfg.sleep_us
     );
     let _ = CONFIG.set(cfg);
-}
-
-/// The file of the n-th device session of this process.
-pub fn session_path(base: &Path, session: u32) -> PathBuf {
-    if session == 0 {
-        base.to_path_buf()
-    } else {
-        let mut s = base.as_os_str().to_owned();
-        s.push(format!(".{session}"));
-        PathBuf::from(s)
-    }
 }
 
 /// The objects followed, in poll order.
@@ -303,7 +298,7 @@ struct RecordFile {
 unsafe impl Send for RecordFile {}
 
 impl RecordFile {
-    fn create(path: &Path, mib: u64, session: u32, sleep_us: u32) -> Result<Self, String> {
+    fn create(path: &Path, mib: u64, sleep_us: u32) -> Result<Self, String> {
         let region = mib << 20;
         let capacity = v::fr_rec_capacity(region, RECORD_BYTES);
         if !v::fr_ring_usable(capacity) {
@@ -351,7 +346,6 @@ impl RecordFile {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
             (*h).pid = std::process::id();
-            (*h).session = session;
             (*h).sleep_us = sleep_us;
             (*h).hot_ms = (HOT_NS / 1_000_000) as u32;
             (*h).cold_quota = COLD_QUOTA;
@@ -373,6 +367,27 @@ impl RecordFile {
     fn set_u64(&self, field: impl FnOnce(*mut Header) -> *mut u64, x: u64) {
         // SAFETY: `field` projects to a field of the header inside the mapping.
         unsafe { field(self.header()).write_volatile(x) }
+    }
+
+    /// Opens device session `session`: not stopped any more, and a session mark.
+    fn begin_session(&self, session: u32) {
+        // SAFETY: header fields inside the mapping.
+        unsafe {
+            std::ptr::addr_of_mut!((*self.header()).session).write_volatile(session);
+            std::ptr::addr_of_mut!((*self.header()).t_end_ns).write_volatile(0);
+        }
+        self.note("");
+        self.set_state(STATE_STARTING);
+    }
+
+    fn get_u64(&self, field: impl FnOnce(*mut Header) -> *mut u64) -> u64 {
+        // SAFETY: `field` projects to a field of the header inside the mapping.
+        unsafe { field(self.header()).read_volatile() }
+    }
+
+    fn sync(&self) {
+        // SAFETY: the mapping made in `create`.
+        unsafe { msync(self.base as *mut c_void, self.bytes, MS_ASYNC) };
     }
 
     fn note(&self, text: &str) {
@@ -496,8 +511,18 @@ pub struct FlightRecorder {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<(RecordFile, DeviceBlock, Stats)>>,
     path: PathBuf,
+    t0: Instant,
+    session: u32,
 }
 
+/// Keeps the record file for the next device session of this process.
+fn park(rf: RecordFile, t0: Instant) {
+    if let Ok(mut p) = PARKED.lock() {
+        *p = Some((rf, t0));
+    }
+}
+
+/// Totals over every session of the file (as in its header), and this session's share.
 #[derive(Default, Clone, Copy)]
 struct Stats {
     passes: u64,
@@ -505,6 +530,10 @@ struct Stats {
     max_read_ns: u64,
     cpu_ns: u64,
     t_end_ns: u64,
+    session_passes: u64,
+    session_reads: u64,
+    session_cpu_ns: u64,
+    session_ns: u64,
 }
 
 /// Starts the recorder for a device just opened, when `--flight-recorder` was given. Runs on the
@@ -513,18 +542,24 @@ struct Stats {
 pub fn start_for_device() -> Option<FlightRecorder> {
     let cfg = CONFIG.get()?;
     let session = SESSIONS.fetch_add(1, Ordering::Relaxed);
-    let path = session_path(&cfg.path, session);
-    let rf = match RecordFile::create(&path, cfg.mib, session, cfg.sleep_us) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("[gaudium] flight recorder off: {e}");
-            return None;
-        }
+    let path = cfg.path.clone();
+    let parked = PARKED.lock().ok().and_then(|mut p| p.take());
+    let (rf, t0) = match parked {
+        Some(p) => p,
+        None => match RecordFile::create(&path, cfg.mib, cfg.sleep_us) {
+            Ok(f) => (f, Instant::now()),
+            Err(e) => {
+                eprintln!("[gaudium] flight recorder off: {e}");
+                return None;
+            }
+        },
     };
+    rf.begin_session(session);
     let give_up = |rf: RecordFile, why: String| {
         rf.note(&format!("gave up: {why}"));
         rf.set_state(STATE_GAVE_UP);
         eprintln!("[gaudium] flight recorder gave up: {why} ({})", path.display());
+        park(rf, t0);
         None
     };
     let Some(fd) = find_device_fd() else {
@@ -555,7 +590,7 @@ pub fn start_for_device() -> Option<FlightRecorder> {
     let sleep = Duration::from_micros(cfg.sleep_us as u64);
     let spawned = std::thread::Builder::new()
         .name("gdm-flightrec".into())
-        .spawn(move || poll(rf, block, objs, offsets, sleep, stop2));
+        .spawn(move || poll(rf, block, objs, offsets, sleep, stop2, t0, session));
     match spawned {
         Ok(t) => {
             eprintln!(
@@ -567,6 +602,8 @@ pub fn start_for_device() -> Option<FlightRecorder> {
                 stop,
                 thread: Some(t),
                 path,
+                t0,
+                session,
             })
         }
         Err(e) => {
@@ -592,17 +629,20 @@ impl FlightRecorder {
                 rf.set_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).t_end_ns) }, st.t_end_ns.max(1));
                 rf.note("stopped in order at the device close");
                 rf.set_state(STATE_STOPPED);
-                let secs = st.t_end_ns as f64 / 1e9;
+                rf.sync();
+                let secs = st.session_ns as f64 / 1e9;
                 eprintln!(
-                    "[gaudium] flight recorder stopped: {} records ({} overwritten) in {secs:.1} s, {} passes, {} reads; thread CPU {:.2} s ({:.1} % of a core) -> {}",
+                    "[gaudium] flight recorder stopped (session {}): {} records in the file ({} overwritten); this session {secs:.1} s, {} passes, {} reads, thread CPU {:.2} s ({:.1} % of a core) -> {}",
+                    self.session,
                     rf.count,
                     rf.count.saturating_sub(rf.capacity),
-                    st.passes,
-                    st.reads,
-                    st.cpu_ns as f64 / 1e9,
-                    if secs > 0.0 { 100.0 * st.cpu_ns as f64 / 1e9 / secs } else { 0.0 },
+                    st.session_passes,
+                    st.session_reads,
+                    st.session_cpu_ns as f64 / 1e9,
+                    if secs > 0.0 { 100.0 * st.session_cpu_ns as f64 / 1e9 / secs } else { 0.0 },
                     self.path.display()
                 );
+                park(rf, self.t0);
             }
             Err(_) => eprintln!("[gaudium] flight recorder thread panicked"),
         }
@@ -677,26 +717,36 @@ fn poll(
     offsets: Vec<usize>,
     sleep: Duration,
     stop: Arc<AtomicBool>,
+    t0: Instant,
+    session: u32,
 ) -> (RecordFile, DeviceBlock, Stats) {
     block_signals();
     // a short timer slack, so a sleep between passes lasts about what was asked
     // SAFETY: PR_SET_TIMERSLACK for the calling thread only.
     unsafe { prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0) };
-    let t0 = Instant::now();
     let now = || t0.elapsed().as_nanos() as u64;
     let sm = SYNC_MANAGER;
     let n = objs.len();
+    let t_start = now();
+    rf.put(t_start, KIND_MARK, MARK_SESSION, session);
     let mut last = vec![0u32; n];
     for i in 0..n {
         last[i] = block.read(offsets[i]);
         if last[i] != 0 {
-            rf.put(0, KIND_INITIAL | sm, objs[i], last[i]);
+            rf.put(t_start, KIND_INITIAL | sm, objs[i], last[i]);
         }
     }
     rf.set_state(STATE_POLLING);
     let mut sched = Schedule::new(n);
     let mut cold: Vec<usize> = Vec::with_capacity(COLD_QUOTA as usize);
-    let mut st = Stats::default();
+    // totals carry on from the sessions before; the thread CPU clock starts at this thread
+    let mut st = Stats {
+        passes: rf.get_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).passes) }),
+        reads: rf.get_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).reads) }),
+        max_read_ns: rf.get_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).max_read_ns) }),
+        ..Stats::default()
+    };
+    let cpu_before = rf.get_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).cpu_ns) });
     let (mut t_house, mut t_mark) = (0u64, 0u64);
     let (mut mark_passes, mut mark_longest, mut mark_read) = (0u64, 0u64, 0u64);
     let check = |i: usize, rf: &mut RecordFile, sched: &mut Schedule, last: &mut [u32]| {
@@ -727,6 +777,8 @@ fn poll(
         let read_ns = tb - ta;
         st.passes += 1;
         st.reads += reads;
+        st.session_passes += 1;
+        st.session_reads += reads;
         st.max_read_ns = st.max_read_ns.max(read_ns);
         mark_passes += 1;
         mark_longest = mark_longest.max(read_ns);
@@ -734,7 +786,8 @@ fn poll(
         if tb - t_house >= HOUSEKEEP_NS {
             t_house = tb;
             sched.cool(tb);
-            st.cpu_ns = thread_cpu_ns();
+            st.session_cpu_ns = thread_cpu_ns();
+            st.cpu_ns = cpu_before + st.session_cpu_ns;
             rf.set_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).t_heartbeat_ns) }, tb);
             rf.set_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).passes) }, st.passes);
             rf.set_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).reads) }, st.reads);
@@ -757,8 +810,10 @@ fn poll(
             std::thread::sleep(sleep);
         }
     }
-    st.cpu_ns = thread_cpu_ns();
+    st.session_cpu_ns = thread_cpu_ns();
+    st.cpu_ns = cpu_before + st.session_cpu_ns;
     st.t_end_ns = now();
+    st.session_ns = st.t_end_ns - t_start;
     (rf, block, st)
 }
 
@@ -859,12 +914,6 @@ mod tests {
     }
 
     #[test]
-    fn session_files() {
-        assert_eq!(session_path(Path::new("/a/fr.bin"), 0), PathBuf::from("/a/fr.bin"));
-        assert_eq!(session_path(Path::new("/a/fr.bin"), 2), PathBuf::from("/a/fr.bin.2"));
-    }
-
-    #[test]
     fn device_file_names() {
         assert!(is_accel_device("/dev/accel/accel0"));
         assert!(is_accel_device("/dev/accel/accel12"));
@@ -891,7 +940,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gdm-fr-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ring.bin");
-        let mut rf = RecordFile::create(&path, 1, 0, 0).unwrap();
+        let mut rf = RecordFile::create(&path, 1, 0).unwrap();
         let cap = rf.capacity;
         assert_eq!(cap, (1 << 20) / 16);
         for i in 0..cap + 5 {

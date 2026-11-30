@@ -89,8 +89,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         counters) to a ring in <file>, a file-backed mapping that
                         survives a kill, a crash or a hang. It never writes to the
                         device and makes no runtime call; tokens and speed stay as they
-                        are. The header says whether it stopped in order. A second
-                        device open in the same process writes <file>.1, and so on.
+                        are. The header says whether it stopped in order. A later
+                        device open in the same process (a server loading again)
+                        continues the same file and ring.
                         Read the file with tools/flight_recorder.py (see
                         docs/flight-recorder.md)
   --flight-recorder-sleep-us <N>

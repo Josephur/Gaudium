@@ -38,9 +38,10 @@ While the card is open, one engine thread (`gdm-flightrec`):
 
 It starts when the device is opened and is stopped and joined when the device is closed, after
 the streams are drained and before any device memory is freed or the device released. A process
-that opens the device more than once (a server switching models) writes the first session to
-`<file>`, the next to `<file>.1`, `<file>.2`, and so on. The start log names the file; the stop
-line gives the record count and the thread's CPU time.
+that opens the device more than once (a server that parks and loads again, or switches models)
+keeps one file: each later session continues the same ring and clock, and starts with a session
+mark. The start log names the file; each stop line gives the record count and the session's
+thread CPU time.
 
 What it cannot see: anything finer than one polling pass (a few hundred microseconds with the
 default sleep; a launch shorter than that may be missed or seen only in part), and anything the
@@ -64,8 +65,8 @@ Header (offsets in bytes):
 | 40 | `t0_unix_ns` | wall-clock time of the start; every other time is nanoseconds after it |
 | 48 | `t_heartbeat_ns` | refreshed about every millisecond while polling |
 | 56 | `t_end_ns` | 0 until the recorder stopped in order |
-| 64 | `passes`, `reads`, `cpu_ns`, `max_read_ns` | totals; the thread's CPU time; the longest reading part of a pass |
-| 96 | `pid`, `session`, `sleep_us`, `hot_ms`, `cold_quota`, `objects` | 32-bit each |
+| 64 | `passes`, `reads`, `cpu_ns`, `max_read_ns` | totals over all sessions; the thread's CPU time; the longest reading part of a pass |
+| 96 | `pid`, `session`, `sleep_us`, `hot_ms`, `cold_quota`, `objects` | 32-bit each; `session` is the current or last device session (0 first) |
 | 120 | `block_addr`, `block_bytes`, `sync_manager` | the device block mapped |
 | 136 | `note` | 256 bytes, NUL-terminated text |
 
@@ -73,7 +74,7 @@ A record is `t_ns: u64, sm: u16, obj: u16, val: u32`. The low byte of `sm` is th
 its upper bits give the kind: `0x0000` a change (`val` is the object's new raw value; the count
 is bits 14:0), `0x8000` a non-zero value seen at the start, `0x4000` a mark (about every 10 ms;
 `obj` 0 = passes in the window, 1 = longest reading pass in ns, 2 = objects hot, 3 = time spent
-reading in ns).
+reading in ns; and `obj` 4 once at the start of every device session, `val` = the session number).
 
 **Stopped in order or not.** `state` 3 with a non-zero `t_end_ns` means the device was closed
 normally. `state` 2 with `t_end_ns` 0 after the process is gone means it was killed or crashed

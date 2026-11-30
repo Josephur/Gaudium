@@ -118,8 +118,9 @@ fn print_usage() {
          \x20                       counters) to a ring in <file>, a file-backed mapping that\n\
          \x20                       survives a kill, a crash or a hang. It never writes to the\n\
          \x20                       device and makes no runtime call; tokens and speed stay as they\n\
-         \x20                       are. The header says whether it stopped in order. A second\n\
-         \x20                       device open in the same process writes <file>.1, and so on.\n\
+         \x20                       are. The header says whether it stopped in order. A later\n\
+         \x20                       device open in the same process (a server loading again)\n\
+         \x20                       continues the same file and ring.\n\
          \x20                       Read the file with tools/flight_recorder.py (see\n\
          \x20                       docs/flight-recorder.md)\n\
          \x20 --flight-recorder-sleep-us <N>\n\
