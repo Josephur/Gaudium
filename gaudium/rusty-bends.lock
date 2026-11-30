@@ -334,6 +334,43 @@ f6771bf6b09c4e0c  force_none_when_not_forced  law force_none_when_not_forced : f
 75fd49693051a595  force_placed_only_when_possible  law force_placed_only_when_possible : for + f : Bool for + r : Bool for + c : Bool { Bool.or ( Bool.not ( force_is_placed ( tool_force_place ( f , r , c ) ) ) , Bool.and ( f , Bool.and ( Bool.not ( r ) , c ) ) ) == True { } : Bool }
 # promise force_placed_only_when_possible: a call's opening is put into the prompt only when the call is forced, the prompt is not inside reasoning, and the format can write it
 # harm force_placed_only_when_possible: an opening placed inside reasoning or in a form the model cannot continue would garble the reply
+23635059b5bc1b13  fr_obj_aligned  law fr_obj_aligned : for + o : Nat for + wp : Nat { Nat.mod ( fr_obj_offset ( o , 1n + wp ) , 1n + wp ) == 0n : Nat }
+# promise fr_obj_aligned: the byte offset of an object is a whole number of words into the block.
+# harm fr_obj_aligned: an unaligned word read of a device register could fault or read two objects at once.
+73686a9f3bd670d4  fr_obj_disjoint  law fr_obj_disjoint : for + o : Nat for + w : Nat { Nat.is_le ( Nat.add ( fr_obj_offset ( o , w ) , w ) , fr_obj_offset ( 1n + o , w ) ) == True { } : Bool }
+# promise fr_obj_disjoint: the words of two consecutive objects never overlap.
+02b2cae9d7a2baf4  fr_obj_readable_fits  law fr_obj_readable_fits : for + o : Nat for + wp : Nat for + x : Nat { fr_obj_readable ( o , 1n + wp , Nat.add ( fr_obj_offset ( o , 1n + wp ) , Nat.add ( 1n + wp , x ) ) ) == True { } : Bool }
+# promise fr_obj_readable_fits: an object of a non-empty word whose word ends inside the block is readable.
+49a63586f28d30e2  fr_obj_within  law fr_obj_within : for + o : Nat for + w : Nat for + s : Nat { Bool.and ( fr_obj_readable ( o , w , s ) , Nat.is_lt ( s , Nat.add ( fr_obj_offset ( o , w ) , w ) ) ) == False { } : Bool }
+# promise fr_obj_within: an object the recorder may read never has a byte of its word past the end of the mapped block.
+# harm fr_obj_within: a read past the driver's block could fault the process or read another device block.
+c96924ea0cb6278e  fr_rec_after_header  law fr_rec_after_header : for + h : Nat for + s : Nat for + r : Nat { Nat.is_le ( h , fr_rec_offset ( h , s , r ) ) == True { } : Bool }
+# promise fr_rec_after_header: a record never starts inside the file's header.
+# harm fr_rec_after_header: records written over the header would destroy the state, count and capacity a reader needs.
+07635b5826a67aa1  fr_rec_aligned  law fr_rec_aligned : for + k : Nat for + s : Nat for + rp : Nat { Nat.mod ( fr_rec_offset ( Nat.mul ( k , 1n + rp ) , s , 1n + rp ) , 1n + rp ) == 0n : Nat }
+# promise fr_rec_aligned: with a header that is a whole number of records, every record starts on a record boundary.
+# harm fr_rec_aligned: a record written at an unaligned offset is an unaligned store of its 8-byte time.
+a16c241d09e5365c  fr_rec_disjoint  law fr_rec_disjoint : for + h : Nat for + s : Nat for + r : Nat { Nat.is_le ( Nat.add ( fr_rec_offset ( h , s , r ) , r ) , fr_rec_offset ( h , 1n + s , r ) ) == True { } : Bool }
+# promise fr_rec_disjoint: the records of two consecutive slots never overlap.
+5d716019f4af2d5d  fr_rec_inside  law fr_rec_inside : for + s : Nat for + r : Nat for + h : Nat for + rp : Nat { Bool.and ( Nat.is_lt ( s , fr_rec_capacity ( r , 1n + rp ) ) , Nat.is_lt ( fr_file_bytes ( h , r ) , Nat.add ( fr_rec_offset ( h , s , 1n + rp ) , 1n + rp ) ) ) == False { } : Bool }
+# promise fr_rec_inside: a slot inside the ring's capacity has every byte of its record inside the record file.
+# harm fr_rec_inside: a record written at a slot's offset could run past the end of the file mapping.
+d582763f89113edb  fr_ring_holds_one  law fr_ring_holds_one : for + rp : Nat for + x : Nat { fr_ring_usable ( fr_rec_capacity ( Nat.add ( 1n + rp , x ) , 1n + rp ) ) == True { } : Bool }
+# promise fr_ring_holds_one: a region with room for one record gives a usable ring.
+87468640f8664930  fr_ring_usable_some  law fr_ring_usable_some : for + c : Nat { fr_ring_usable ( 1n + c ) == True { } : Bool }
+# promise fr_ring_usable_some: a ring with at least one record is usable.
+3207e75f771b40f5  fr_ring_within  law fr_ring_within : for + r : Nat for + rp : Nat { Nat.is_lt ( r , Nat.mul ( fr_rec_capacity ( r , 1n + rp ) , 1n + rp ) ) == False { } : Bool }
+# promise fr_ring_within: the ring's records together never need more bytes than its region holds.
+# harm fr_ring_within: the last records would be written past the end of the file mapping.
+3a7be6058b8e206d  fr_slot_in_order  law fr_slot_in_order : for + n : Nat for + cp : Nat { Bool.and ( Nat.is_lt ( n , 1n + cp ) , Nat.is_ne ( fr_rec_slot ( n , 1n + cp ) , n ) ) == False { } : Bool }
+# promise fr_slot_in_order: until the ring is full, the n-th record goes to slot n, so the ring keeps records in the order they were written.
+# harm fr_slot_in_order: a reader would put the records of a launch out of order, or lose some to a slot used twice.
+a08181de4eafb2c7  fr_slot_within  law fr_slot_within : for + n : Nat for + c : Nat { Bool.and ( fr_ring_usable ( c ) , Nat.is_le ( c , fr_rec_slot ( n , c ) ) ) == False { } : Bool }
+# promise fr_slot_within: when the ring is usable, the slot of every record written lies inside the ring.
+# harm fr_slot_within: a record written past the ring's last slot would land outside the file mapping.
+f07a3a8378b72094  fr_slot_wraps  law fr_slot_wraps : for + n : Nat for + cp : Nat { fr_rec_slot ( Nat.add ( n , 1n + cp ) , 1n + cp ) == fr_rec_slot ( n , 1n + cp ) : Nat }
+# promise fr_slot_wraps: a record a whole lap later goes to the same slot, so the ring keeps its order after it wraps.
+# harm fr_slot_wraps: after the first lap records would land in the wrong slots and a reader would put them out of order or lose some.
 1774a712933515a9  fs_commit_fits_stored  law fs_commit_fits_stored : for + g : Nat for + x : Nat for + y : Nat for + n : Nat for + z : Nat { fs_is_stored ( fs_commit ( fs_open ( Nat.add ( g , x ) , n ) , Nat.add ( g , y ) , Nat.add ( n , 1n + z ) , FsEntry { g , True { } } , g ) ) == True { } : Bool }
 # promise fs_commit_fits_stored: an upload that fills its reservation exactly, within the cap and the free bytes, with ids left, is stored.
 # harm fs_commit_fits_stored: the store could refuse every upload
