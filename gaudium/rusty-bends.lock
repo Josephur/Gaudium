@@ -256,6 +256,12 @@ f03315dccbf8aad4  ds_shared_end_past_start  law ds_shared_end_past_start : for +
 01d37ea3d537ba3a  ds_shared_scratch_no_larger  law ds_shared_scratch_no_larger : for + p : Nat for + v : Nat { Nat.is_le ( ds_shared_scratch ( p , v ) , Nat.max ( p , v ) ) == True { } : Bool }
 # promise ds_shared_scratch_no_larger: the shared scratch region is no larger than the larger of its two needs.
 # harm ds_shared_scratch_no_larger: a region sized for both at once gives back the memory the sharing saves, and a context that fits is refused.
+29dacce151d07d50  ds_step_ids_holds_rows  law ds_step_ids_holds_rows : for + b : Nat for + l : Nat { Nat.is_le ( Nat.add ( b , l ) , ds_step_ids ( b , l ) ) == True { } : Bool }
+# promise ds_step_ids_holds_rows: the ids of a step hold the block and every lookup row after it.
+# harm ds_step_ids_holds_rows: the tail fills the ids tensor to the tensor's own size; with fewer elements than the block and its lookup rows, a step as wide as both verifies ids no step wrote.
+c5dd87ae6a38d929  ds_step_ids_within_step  law ds_step_ids_within_step : for + b : Nat for + l : Nat for + m : Nat for ok : { ds_step_rows_fit ( b , l , m ) == True { } : Bool } { Nat.is_le ( ds_step_ids ( b , l ) , m ) == True { } : Bool }
+# promise ds_step_ids_within_step: for an admitted configuration, the ids of a step never exceed the rows of the widest step.
+# harm ds_step_ids_within_step: the state rings and the emitted record are sized for the widest step; ids past it name rows no step has.
 f8941d98ee90ea8b  ds_step_in_area_bound  law ds_step_in_area_bound : for + tp : Nat for + nch : Nat for + area : Nat for ok : { ds_step_in_area ( 1n + tp , nch , area ) == True { } : Bool } { Nat.is_le ( Nat.mul ( nch , 1n + tp ) , area ) == True { } : Bool }
 # promise ds_step_in_area_bound: a step inside the verify area never has more rows x chunks than the area.
 # harm ds_step_in_area_bound: the plan holds the verify rows' attention buffers for the area; a step past it writes past them.

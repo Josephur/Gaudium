@@ -179,7 +179,7 @@ def dl_ids_fit(+b: Nat, +m: Nat, l: Nat, hb: {Nat.is_le(b, m) == True{} : Bool},
       dl_ids_fit(bp, mp, l, hb, hl)
 
 # promise: the ids of a step hold the block and every lookup row after it.
-# harm: the lookup tail lays its rows out behind the block's ids; a shorter tensor takes them past its end.
+# harm: the tail fills the ids tensor to the tensor's own size; with fewer elements than the block and its lookup rows, a step as wide as both verifies ids no step wrote.
 # catches: the lookup rows left out (ds_step_ids returns block)
 law ds_step_ids_holds_rows:
   for +b: Nat
@@ -190,7 +190,7 @@ def ds_step_ids_holds_rows(b, l):
   L.nat_le_refl(Nat.add(b, l))
 
 # promise: for an admitted configuration, the ids of a step never exceed the rows of the widest step.
-# harm: the verify ids, the state rings and the emitted record are sized for the widest step; ids past it name rows no step has.
+# harm: the state rings and the emitted record are sized for the widest step; ids past it name rows no step has.
 # catches: the lookup rows counted twice (Nat.add(block, Nat.add(lookup, lookup)))
 law ds_step_ids_within_step:
   for +b: Nat
