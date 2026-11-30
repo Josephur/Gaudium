@@ -8,6 +8,11 @@
 //   gaudium_ds_ctxr    context K / V rows of a block drafter's layer into rings of any length (ds_ctxr_gaudi2.c)       ELF: GAUDIUM_DSCTXR_ELF
 //   gaudium_ds_softr   block softmax over a context ring and the causal block, sweeping only the slots a row can see
 //                      (ds_softr_gaudi2.c)                                                                          ELF: GAUDIUM_DSSOFTR_ELF
+//   gaudium_ds_gwalk   DSpine's greedy walk that also says how sure it is of its drafts (ds_gwalk_gaudi2.c)            ELF: GAUDIUM_DSGWALK_ELF
+//   gaudium_accept_tn  chain accept of a step whose recurrent rows are gated (accept_t_gaudi2.c -DNV)                  ELF: GAUDIUM_ACCEPTTN_ELF
+//   gaudium_pld_scanx  prompt-lookup search with a match of up to 16 tokens and a movable key end (pld_scanx_gaudi2.c)       ELF: GAUDIUM_PLDSCANX_ELF
+//   gaudium_pld_tailx  its tail: lookup rows after the block, at the walk's cut or at the verified token (pld_tailx_gaudi2.c;
+//                      three outputs = the gated build, -DGATE)                                   ELF: GAUDIUM_PLDTAILX_ELF / GAUDIUM_PLDTAILXG_ELF
 // The graph compiler needs the GetShapeInference and GetLibVersion entry points or it skips the library.
 #include "tpc_kernel_lib_interface.h"
 #include <cstdio>
@@ -69,7 +74,7 @@ extern "C" {
 uint64_t GetLibVersion() { return 78813002322618477ULL; }   // the interface version libgaudium_tpc.so reports
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
-static const char* GUIDS[] = {"gaudium_gdn_f32r", "gaudium_gdn_f32v", "gaudium_ds_ctxr", "gaudium_ds_softr"};
+static const char* GUIDS[] = {"gaudium_gdn_f32r", "gaudium_gdn_f32v", "gaudium_ds_ctxr", "gaudium_ds_softr", "gaudium_ds_gwalk", "gaudium_accept_tn", "gaudium_pld_scanx", "gaudium_pld_tailx"};
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -183,6 +188,79 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < 2; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->kernel.paramsNr = 3; out->kernel.scalarParams[0] = T; out->kernel.scalarParams[1] = (uint32_t)RG; out->kernel.scalarParams[2] = W;
         return put_elf(out, "GAUDIUM_DSSOFTR_ELF");
+    }
+    if (g == "gaudium_ds_gwalk") {
+        // scores f32 {16, 16, S}; cand i32 {16, T}; rms f32 {64, T}; a i32 {1}; cfg f32 {4} = [pskip, pcut, smin, 0]
+        // -> drafts, alts, alts2 i32 {S}; a_next i32 {4} = [a, valid rows, rows the walk trusts, 0]
+        if (p->inputTensorNr != 5) { p->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 4) { p->outputTensorNr = 4; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[5] = {DATA_F32, DATA_I32, DATA_F32, DATA_I32, DATA_F32}, ot[4] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& sc = p->inputTensors[0]; const Tensor& an = p->outputTensors[3];
+        if (sc.geometry.dims != 3 || sc.geometry.maxSizes[0] != 16 || sc.geometry.maxSizes[1] != 16) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[2].geometry.maxSizes[1] != sc.geometry.maxSizes[2] + 1) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[4].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (an.geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;   // one core
+        for (uint32_t i = 0; i < 5; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < 4; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, "GAUDIUM_DSGWALK_ELF");
+    }
+    if (g == "gaudium_accept_tn") {
+        // ids i32 {N}; tokens i32 {1, N}; cursor i32 {1}; parent, depth i32 {>= N}; a_in i32 {>= 2} = [a, valid rows, ..]
+        // -> a {1}, cursor_out {1}, emitted {N}, fix {2}
+        if (p->inputTensorNr != 6) { p->inputTensorNr = 6; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 4) { p->outputTensorNr = 4; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[6] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32}, ot[4] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        if (p->inputTensors[5].geometry.maxSizes[0] < 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;   // one core
+        for (uint32_t i = 0; i < 6; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < 4; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, "GAUDIUM_ACCEPTTN_ELF");
+    }
+    if (g == "gaudium_pld_scanx") {
+        // hist_in i32 {Lmax}; cursor i32 {1}; a_in i32 {1} or {4} (the gated walk's); ids i32 {Tv}; chain i32 {K+1} -> part i32 {2, NM}
+        // node params: ncap (1..16), mode (0..2). One index point per member; every tensor whole.
+        if (p->inputTensorNr != 5) { p->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[5] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32}, ot[1] = {DATA_I32};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& pt = p->outputTensors[0];
+        if (pt.geometry.dims != 2 || pt.geometry.maxSizes[0] != 2) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (p->inputTensors[2].geometry.maxSizes[0] != 1 && p->inputTensors[2].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint32_t ncap = node_u32(p, 0), mode = node_u32(p, 1);
+        if (ncap < 1 || ncap > 16 || mode > 2) return GLUE_FAILED;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = pt.geometry.maxSizes[1];
+        for (uint32_t i = 0; i < 5; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], pt, -1);
+        out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = ncap; out->kernel.scalarParams[1] = mode;
+        return put_elf(out, "GAUDIUM_PLDSCANX_ELF");
+    }
+    if (g == "gaudium_pld_tailx") {
+        // part i32 {2, NM}; hist_in i32 {Lmax}; cursor i32 {1}; a_in i32 {1} (gated: {4}); ids i32 {Tv}; chain i32 {K+1};
+        // gated: cfg f32 {4} -> hist_out i32 {Lmax}; next_ids i32 {W > K+1}; gated: a_next i32 {4}.
+        // node params: mode, nmin_t, nmin_b, lcap
+        const bool gate = p->outputTensorNr == 3;
+        if (p->outputTensorNr != 2 && p->outputTensorNr != 3) { p->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        if (p->inputTensorNr != (gate ? 7u : 6u)) { p->inputTensorNr = gate ? 7 : 6; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        const TensorDataType in[7] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_I32, DATA_F32}, ot[3] = {DATA_I32, DATA_I32, DATA_I32};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        if (gate && p->inputTensors[6].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[0].geometry.dims != 2 || p->inputTensors[0].geometry.maxSizes[0] != 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[3].geometry.maxSizes[0] != (gate ? 4u : 1u)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (gate && p->outputTensors[2].geometry.maxSizes[0] != 4) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (p->outputTensors[1].geometry.maxSizes[0] <= p->inputTensors[5].geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (p->outputTensors[0].geometry.maxSizes[0] != p->inputTensors[1].geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (node_u32(p, 0) > 2) return GLUE_FAILED;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;   // one core
+        for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < p->outputTensorNr; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        out->kernel.paramsNr = 4;
+        for (int i = 0; i < 4; ++i) out->kernel.scalarParams[i] = node_u32(p, i);
+        return put_elf(out, gate ? "GAUDIUM_PLDTAILXG_ELF" : "GAUDIUM_PLDTAILX_ELF");
     }
     return GLUE_NODE_NOT_FOUND;
 }

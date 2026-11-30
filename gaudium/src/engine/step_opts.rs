@@ -73,6 +73,55 @@ pub struct StepOpts {
     /// of one row per context position (drafts only; the step then costs the same at every
     /// context size). `None`: when the ring kernels and their glue library are installed.
     pub draft_ring: Option<bool>,
+    /// Experiment: the DSpine walk also says how many of its drafts are worth a verify row
+    /// (those whose chain it believes right with more than this probability), and the next
+    /// step skips the recurrent rows past them. `None` = every row of the step's width runs.
+    /// Greedy requests of a hybrid model in the checkpoint verify form. Drafts only.
+    pub draft_gate: Option<f32>,
+    /// Drafts the gate always keeps (default 1).
+    pub draft_gate_min: Option<u64>,
+    /// With `draft_gate`: the chain probability above which the walk trusts a draft
+    /// (`--draft-gate-cut`; default `dspine::GATE_CUT`).
+    pub draft_gate_cut: Option<f32>,
+    /// Rows of the widest verify step that runs at every chunk count of the context
+    /// (`--draft-full-rows`); wider `--draft-k` steps run while rows x chunks stay within it.
+    pub draft_full_rows: Option<u64>,
+    /// The verify rows' attention scores and probabilities live in the prefill scratch region
+    /// (`--draft-share-scratch`).
+    pub draft_share_scratch: Option<bool>,
+    /// With `draft_gate` and several `--draft-k` widths: the step's width follows the valid
+    /// rows the walk last reported (the narrowest listed width that verifies them) instead of
+    /// the acceptance statistics of the width policy. `None` = on.
+    pub draft_gate_width: Option<bool>,
+    /// Experiment: rows of a DSpine block (the anchor plus the drafts) instead of the
+    /// checkpoint's `block_size`. The block pass is the same per row at any length, so a
+    /// checkpoint can be run past the length it was trained with. Drafts only.
+    pub draft_block: Option<u64>,
+    /// Experiment: prompt-lookup rows after a DSpine block. Every step searches the token
+    /// history on the card for the most recent earlier occurrence of the block's last tokens and
+    /// appends the tokens that followed it as this many further drafts (0 / `None` = off).
+    pub draft_lookup: Option<u64>,
+    /// Experiment: tokens of the longest match the lookup counts (2..=16; the classic search
+    /// counts 4). `None` = the classic search, unless a branch is asked for.
+    pub draft_lookup_match: Option<u64>,
+    /// Experiment: where the lookup rows start when the gated walk cut its chain: after the
+    /// drafts it kept (`LookCut`) or at the verified token (`LookRoot`). `None` / `LookTail` =
+    /// only after a whole block.
+    pub draft_lookup_branch: Option<crate::verified::LookupMode>,
+    /// Tokens a match needs before lookup rows replace the drafts of a cut chain (default 4).
+    pub draft_lookup_branch_min: Option<u64>,
+    /// Most lookup rows laid out at a cut chain (0 / `None` = as many as the step has rows).
+    pub draft_lookup_branch_rows: Option<u64>,
+    /// The lookup branch's threshold while its rows are being accepted
+    /// (`--draft-lookup-branch-low`; default `dspine::LOOKUP_BRANCH_LOW`).
+    pub draft_lookup_branch_low: Option<u64>,
+    /// Experiment: with gate-driven widths, a step is launched only after the step before it
+    /// completed, so its width follows that step's own valid rows instead of the count one step
+    /// older. `None` = off (two launches in flight).
+    pub draft_gate_fresh: Option<bool>,
+    /// Debug: after every step the host recomputes the lookup rows and the valid rows from the
+    /// request's tokens and fails the request when the card's differ.
+    pub draft_lookup_check: bool,
     /// DeltaNet state handling of the verify rows.
     pub gdn_verify: GdnVerify,
     /// `gdn_verify` was named (`--gdn-verify`, `GAUDIUM_GDN_VERIFY`); otherwise a load of several
@@ -97,6 +146,21 @@ impl Default for StepOpts {
             draft_fp8_act: None,
             draft_fp8_calibrate: None,
             draft_ring: None,
+            draft_gate: None,
+            draft_gate_min: None,
+            draft_gate_cut: None,
+            draft_full_rows: None,
+            draft_share_scratch: None,
+            draft_gate_width: None,
+            draft_block: None,
+            draft_lookup: None,
+            draft_lookup_match: None,
+            draft_lookup_branch: None,
+            draft_lookup_branch_min: None,
+            draft_lookup_branch_rows: None,
+            draft_lookup_branch_low: None,
+            draft_gate_fresh: None,
+            draft_lookup_check: false,
             gdn_verify: GdnVerify::default(),
             gdn_verify_asked: false,
             gdn_fast_rows: None,
@@ -106,6 +170,83 @@ impl Default for StepOpts {
 }
 
 impl StepOpts {
+    /// Sets the DSpine draft option a server's command line names (`flag`, its value `v`), with
+    /// the range checks of the one-shot command line; `Ok(false)` for any other flag.
+    pub fn set_draft_option(&mut self, flag: &str, v: &str) -> Result<bool, String> {
+        let num = || v.parse::<u64>().map_err(|_| format!("invalid {flag} '{v}'"));
+        let prob = || match v.parse::<f32>() {
+            Ok(p) if p > 0.0 && p < 1.0 => Ok(p),
+            _ => Err(format!("{flag}: a probability above 0 and below 1")),
+        };
+        let within = |n: u64, lo: u64, hi: u64| {
+            if (lo..=hi).contains(&n) {
+                Ok(n)
+            } else {
+                Err(format!("{flag} {n}: {lo}..={hi}"))
+            }
+        };
+        match flag {
+            "--draft-gate" => self.draft_gate = Some(prob()?),
+            "--draft-gate-cut" => self.draft_gate_cut = Some(prob()?),
+            "--draft-block" => self.draft_block = Some(within(num()?, 2, 32)?),
+            "--draft-lookup" => self.draft_lookup = Some(within(num()?, 0, 30)?),
+            "--draft-lookup-match" => self.draft_lookup_match = Some(within(num()?, 2, 16)?),
+            "--draft-lookup-branch-min" => {
+                self.draft_lookup_branch_min = Some(within(num()?, 1, 16)?)
+            }
+            "--draft-lookup-branch-low" => {
+                self.draft_lookup_branch_low = Some(within(num()?, 1, 16)?)
+            }
+            "--draft-lookup-branch" => {
+                use crate::verified::LookupMode;
+                self.draft_lookup_branch = Some(match v {
+                    "off" => LookupMode::LookTail,
+                    "cut" => LookupMode::LookCut,
+                    "root" => LookupMode::LookRoot,
+                    _ => return Err(format!("{flag}: off, cut or root")),
+                })
+            }
+            "--draft-full-rows" => self.draft_full_rows = Some(within(num()?, 1, 32)?),
+            "--draft-share-scratch" => {
+                self.draft_share_scratch = Some(match v {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("{flag}: 0 or 1")),
+                })
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Copies the DSpine draft options of a server's command line (`self`) into one model's
+    /// options, leaving out what that model cannot take. A model served on several lanes
+    /// (`single` false) takes none of them: its batched steps keep the plain walk and the
+    /// checkpoint's block, and the gate does not run in the verify form the lanes use. The gate
+    /// and the lookup rows it places need a hybrid model (`hybrid`: the valid rows go to the
+    /// recurrent kernels). A server loads several models with one command line, so an option a
+    /// model cannot take is dropped for that model instead of refusing its load. Returns
+    /// whether the options were applied (`false`: the model keeps plain DSpine steps, whose
+    /// widths must stay within the checkpoint's block).
+    pub fn apply_draft_options(&self, to: &mut StepOpts, hybrid: bool, single: bool) -> bool {
+        if !single {
+            return false;
+        }
+        to.draft_block = self.draft_block;
+        to.draft_lookup = self.draft_lookup;
+        to.draft_lookup_match = self.draft_lookup_match;
+        if hybrid && self.draft_gate.is_some() {
+            to.draft_gate = self.draft_gate;
+            to.draft_gate_cut = self.draft_gate_cut;
+            to.draft_lookup_branch = self.draft_lookup_branch;
+            to.draft_lookup_branch_min = self.draft_lookup_branch_min;
+            to.draft_lookup_branch_low = self.draft_lookup_branch_low;
+        }
+        to.draft_full_rows = self.draft_full_rows;
+        to.draft_share_scratch = self.draft_share_scratch;
+        true
+    }
+
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
     /// `GAUDIUM_DRAFT_FP8` (0 / 1), `GAUDIUM_DRAFT_FP8_ACT` (table path), `GAUDIUM_DRAFT_RING`
     /// (0 / 1), `GAUDIUM_GDN_VERIFY` (`checkpoint` / `replay` / `mme`), `GAUDIUM_GDN_FAST_ROWS`
@@ -131,6 +272,21 @@ impl StepOpts {
             draft_fp8_act: var("GAUDIUM_DRAFT_FP8_ACT").map(PathBuf::from),
             draft_fp8_calibrate: None,
             draft_ring: switch("GAUDIUM_DRAFT_RING"),
+            draft_gate: None,
+            draft_gate_min: None,
+            draft_gate_cut: None,
+            draft_full_rows: None,
+            draft_share_scratch: None,
+            draft_gate_width: None,
+            draft_block: None,
+            draft_lookup: None,
+            draft_lookup_match: None,
+            draft_lookup_branch: None,
+            draft_lookup_branch_min: None,
+            draft_lookup_branch_rows: None,
+            draft_lookup_branch_low: None,
+            draft_gate_fresh: None,
+            draft_lookup_check: false,
             gdn_verify: var("GAUDIUM_GDN_VERIFY")
                 .and_then(|v| GdnVerify::parse(v.trim()))
                 .unwrap_or_default(),
@@ -205,6 +361,55 @@ mod tests {
             ..StepOpts::default()
         };
         assert_eq!(small.draft_rows(248_320, 33), Ok(65_536));
+    }
+
+    #[test]
+    fn a_servers_draft_options_are_checked_and_given_to_the_models_that_can_take_them() {
+        let mut o = StepOpts::default();
+        for (f, v) in [
+            ("--draft-gate", "0.05"),
+            ("--draft-gate-cut", "0.5"),
+            ("--draft-lookup", "16"),
+            ("--draft-lookup-match", "16"),
+            ("--draft-lookup-branch", "root"),
+            ("--draft-lookup-branch-min", "8"),
+            ("--draft-full-rows", "22"),
+            ("--draft-share-scratch", "1"),
+        ] {
+            assert_eq!(o.set_draft_option(f, v), Ok(true), "{f}");
+        }
+        assert_eq!(o.set_draft_option("--draft-k", "7"), Ok(false));
+        for (f, v) in [
+            ("--draft-gate", "1"),
+            ("--draft-gate-cut", "0"),
+            ("--draft-lookup", "31"),
+            ("--draft-lookup-match", "1"),
+            ("--draft-lookup-branch", "leaf"),
+            ("--draft-full-rows", "0"),
+            ("--draft-share-scratch", "yes"),
+            ("--draft-block", "33"),
+        ] {
+            assert!(o.set_draft_option(f, v).is_err(), "{f} {v}");
+        }
+        // a hybrid model on one stream takes everything
+        let mut all = StepOpts::default();
+        o.apply_draft_options(&mut all, true, true);
+        assert_eq!(all.draft_gate, Some(0.05));
+        assert_eq!(all.draft_lookup_branch, Some(crate::verified::LookupMode::LookRoot));
+        assert_eq!((all.draft_full_rows, all.draft_share_scratch), (Some(22), Some(true)));
+        // an attention-only model: the lookup rows without the gate and what needs it
+        let mut plain = StepOpts::default();
+        o.apply_draft_options(&mut plain, false, true);
+        assert_eq!((plain.draft_lookup, plain.draft_lookup_match), (Some(16), Some(16)));
+        assert_eq!((plain.draft_gate, plain.draft_gate_cut), (None, None));
+        assert_eq!((plain.draft_lookup_branch, plain.draft_lookup_branch_min), (None, None));
+        // lanes: none of the options (the batched steps keep the plain walk and block, and the
+        // gate does not run in the verify form the lanes use)
+        let mut lanes = StepOpts::default();
+        assert!(!o.apply_draft_options(&mut lanes, true, false));
+        assert_eq!((lanes.draft_full_rows, lanes.draft_share_scratch), (None, None));
+        assert_eq!((lanes.draft_gate, lanes.draft_lookup, lanes.draft_lookup_branch), (None, None, None));
+        assert!(o.apply_draft_options(&mut StepOpts::default(), true, true));
     }
 
     #[test]

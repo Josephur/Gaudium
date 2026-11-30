@@ -151,6 +151,8 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 // the chunk counts between the first and the last are chosen below
                 false,
                 &step_opts,
+                // (the streams the load of these options serves)
+                served_lanes(cfg, &spec),
             )?;
             // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
             // with the image forms when the load plans a vision tower
@@ -169,6 +171,10 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                     ));
                 }
                 for &key in &keys {
+                    // (a wide step under --draft-full-rows does not run at this chunk count)
+                    if !rt.step_runs_at(key, nch) {
+                        continue;
+                    }
                     one(rt.lazy_step_graph(&spec, nch, key, false))?;
                     if sampled_family {
                         one(rt.lazy_step_graph(&spec, nch, key, true))?;

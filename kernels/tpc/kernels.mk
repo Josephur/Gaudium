@@ -573,6 +573,24 @@ KERNEL_OBJS += $(KDIR)/ds_ctxr_gaudi2.o
 $(KDIR)/ds_softr_gaudi2.o: $(TPC_SRC)/ds_softr_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/ds_softr_gaudi2.o
+# ds_gwalk / accept_tn: the DSpine walk that says how sure it is of its drafts, and the chain accept that stops at the rows computed
+$(KDIR)/ds_gwalk_gaudi2.o: $(TPC_SRC)/ds_gwalk_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/ds_gwalk_gaudi2.o
+$(KDIR)/accept_tn_gaudi2.o: $(TPC_SRC)/accept_t_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DNV -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/accept_tn_gaudi2.o
+# pld_scanx / pld_tailx(g): prompt lookup with a match of up to 16 tokens and lookup rows that may start inside the block (at the
+# walk's cut or at the verified token); -DGATE: the tail also writes the next step's valid rows
+$(KDIR)/pld_scanx_gaudi2.o: $(TPC_SRC)/pld_scanx_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/pld_scanx_gaudi2.o
+$(KDIR)/pld_tailx_gaudi2.o: $(TPC_SRC)/pld_tailx_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/pld_tailx_gaudi2.o
+$(KDIR)/pld_tailxg_gaudi2.o: $(TPC_SRC)/pld_tailx_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGATE -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/pld_tailxg_gaudi2.o
 $(KDIR)/libgaudium_st.so: $(GLUE_SRC)/st_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 

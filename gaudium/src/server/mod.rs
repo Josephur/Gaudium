@@ -163,6 +163,9 @@ pub struct ServerConfig {
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
+    /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
+    /// model takes those it can (`StepOpts::apply_draft_options`).
+    pub draft_step: crate::engine::step_opts::StepOpts,
     /// Load the vision tower of models that have one (image and video input).
     pub vision: bool,
     /// Largest image the vision tower is planned for, in patches (its device buffers grow with
@@ -1533,6 +1536,25 @@ fn vision_serve_of(
 /// The one place that turns the server's options into an engine configuration: a model load and
 /// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
 /// other looks up.
+/// The widths of `ks` (drafts per launch) a plain DSpine drafter of block `block` (rows: the
+/// anchor and its drafts) takes: those with a row for every draft. All of `ks` when none is left
+/// or the block is not known here (the load then reports what it refuses).
+fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
+    let within: Vec<u64> = match block {
+        Some(b) => ks
+            .iter()
+            .copied()
+            .filter(|&k| crate::verified::ds_width_in_step(k.saturating_add(1), b, 0))
+            .collect(),
+        None => Vec::new(),
+    };
+    if within.is_empty() {
+        ks.to_vec()
+    } else {
+        within
+    }
+}
+
 fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -1540,6 +1562,7 @@ fn engine_config_of(
     max_ctx: u64,
 ) -> (Qwen3Config, Option<PathBuf>) {
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
+    let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;
@@ -1599,6 +1622,26 @@ fn engine_config_of(
             (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
             (_, None) => return None,
         };
+        let mut draft_k = draft_k;
+        if let SpecMethod::DSpine { draft_model } = &method {
+            let hybrid = ModelText::open(dir_of_model)
+                .and_then(|t| t.spec())
+                .is_ok_and(|spec| spec.n_linear_layers() > 0);
+            let applied =
+                cfg.draft_step
+                    .apply_draft_options(&mut qcfg.step, hybrid, qcfg.lanes <= 1);
+            if !applied {
+                // (a width past the checkpoint's block needs the lookup rows or the longer
+                // block of the draft options, which this model does not take)
+                let block = std::fs::read_to_string(draft_model.join("config.json"))
+                    .ok()
+                    .and_then(|t| {
+                        crate::engine::qwen3::spec::dspine::DSpineCfg::from_json(&t).ok()
+                    })
+                    .map(|c| c.block);
+                draft_k = widths_within_block(&draft_k, block);
+            }
+        }
         qcfg.spec = Some(SpecConfig { method, draft_k });
         dir
     });
@@ -6463,6 +6506,17 @@ mod http_tests;
 #[cfg(test)]
 mod tests {
     use super::{next_turn, TurnLimits, TurnWaiter};
+
+    #[test]
+    fn a_model_that_takes_no_draft_options_keeps_widths_within_its_block() {
+        use super::widths_within_block;
+        // a 16-row block drafts 15 tokens: the 31-wide step needs the options' lookup rows
+        assert_eq!(widths_within_block(&[7, 15, 31], Some(16)), [7, 15]);
+        assert_eq!(widths_within_block(&[7, 15], Some(16)), [7, 15]);
+        // nothing left, or the block not known here: the list as given (the load reports it)
+        assert_eq!(widths_within_block(&[31], Some(16)), [31]);
+        assert_eq!(widths_within_block(&[7, 31], None), [7, 31]);
+    }
     use std::time::{Duration, Instant};
 
     #[test]

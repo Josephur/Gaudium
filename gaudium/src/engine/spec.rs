@@ -202,14 +202,64 @@ impl WidthPolicy {
     /// as timed already: with enqueue-ahead a width would otherwise be launched once more per
     /// launch in flight than its timing needs.
     pub fn choose_with_pending(&self, room: u64, pending: &[u64]) -> u64 {
+        self.choose_from(&self.stats, &self.age, room, pending, &|_| true, false)
+    }
+
+    /// The launch times with a straight line through the two widest timed widths standing in
+    /// for the widths not timed yet (a step's time grows with its rows): what `lazy` choices
+    /// compare instead of launching a wide step only to time it.
+    fn cost_extrapolated(&self) -> TreeCost {
+        let mut cost = self.cost.clone();
+        let mut timed: Vec<(f64, f64)> = (0..self.shapes.len())
+            .filter(|&i| self.timed(i) >= Self::MIN_TIMED)
+            .map(|i| (self.shapes[i].n_nodes() as f64, self.cost.measured[&self.keys[i]].0))
+            .collect();
+        timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let [.., a, b] = timed[..] {
+            let per_row = ((b.1 - a.1) / (b.0 - a.0)).max(0.0);
+            for i in 0..self.shapes.len() {
+                if self.timed(i) < Self::MIN_TIMED {
+                    let ms = b.1 + (self.shapes[i].n_nodes() as f64 - b.0) * per_row;
+                    cost.measured
+                        .insert(self.keys[i].clone(), (ms.max(a.1.min(b.1)), Self::MIN_TIMED));
+                }
+            }
+        }
+        cost
+    }
+
+    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`: a signal
+    /// class's, [`SignalPolicy`]) and with the widths limited to those `ok` allows; the launch
+    /// times are this policy's. `lazy`: only the two narrowest widths are launched to be timed;
+    /// a wider one is compared at the time the line through the timed ones gives it
+    /// ([`Self::cost_extrapolated`]) until its own launches have timed it. Where a row is
+    /// expensive (a long context) a wide step launched only for its timing costs more than it
+    /// tells.
+    fn choose_from(
+        &self,
+        stats: &TreeStats,
+        age: &[usize],
+        room: u64,
+        pending: &[u64],
+        ok: &dyn Fn(u64) -> bool,
+        lazy: bool,
+    ) -> u64 {
         let fits: Vec<usize> = (0..self.shapes.len())
-            .filter(|&i| self.shapes[i].n_nodes() as u64 <= room)
+            .filter(|&i| {
+                self.shapes[i].n_nodes() as u64 <= room && ok(self.shapes[i].spine() as u64)
+            })
             .collect();
         let in_flight = |i: usize| {
             let k = self.shapes[i].spine() as u64;
             pending.iter().filter(|&&p| p == k).count()
         };
-        if let Some(&i) = fits
+        // (the shapes are listed widest first)
+        let to_time = if lazy {
+            &fits[fits.len().saturating_sub(2)..]
+        } else {
+            &fits[..]
+        };
+        if let Some(&i) = to_time
             .iter()
             .find(|&&i| self.timed(i) + in_flight(i) < Self::MIN_TIMED)
         {
@@ -218,13 +268,20 @@ impl WidthPolicy {
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
-        let mut stats = self.stats.clone();
-        for (j, &age) in self.age.iter().enumerate().skip(2) {
+        let mut stats = stats.clone();
+        for (j, &age) in age.iter().enumerate().skip(2) {
             if age > Self::MAX_AGE && j < stats.cn.len() {
                 stats.cn[j] = 0;
             }
         }
-        choose_shape(&stats, &cands, &self.cost, None, &keys).map_or(0, |c| cands[c].spine() as u64)
+        let extrapolated;
+        let cost = if lazy {
+            extrapolated = self.cost_extrapolated();
+            &extrapolated
+        } else {
+            &self.cost
+        };
+        choose_shape(&stats, &cands, cost, None, &keys).map_or(0, |c| cands[c].spine() as u64)
     }
 
     /// [lanes] Expected tokens of a step that verifies `k` drafts (its accepted drafts and the
@@ -254,6 +311,242 @@ impl WidthPolicy {
                 *age = if j <= tested { 0 } else { *age + 1 };
             }
         }
+    }
+
+    /// The acceptance side of [`Self::observe`] on another record (a signal class's).
+    fn observe_into(&self, stats: &mut TreeStats, age: &mut [usize], k: u64, accepted: usize) {
+        if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
+            stats.observe(&self.shapes[i], accepted, accepted);
+            let tested = (k as usize).min(accepted + 1);
+            for (j, age) in age.iter_mut().enumerate().skip(1) {
+                *age = if j <= tested { 0 } else { *age + 1 };
+            }
+        }
+    }
+}
+
+/// What a gated step's walk and lookup tail said about the rows they laid out for the next step
+/// (entries 1..=3 of its `a_out`, [`dspine::GATE_WORDS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateReport {
+    /// Rows the next step computes (the root and its acceptable drafts).
+    pub valid: u64,
+    /// Rows the walk trusts (the root and the drafts above its cut probability).
+    pub trusted: u64,
+    /// Prompt-lookup rows laid out (0: none).
+    pub lookup: u64,
+}
+
+/// The match the lookup branch needs, moved during a request by how the rows it lays out fare.
+///
+/// Lookup rows at a cut chain replace the block's own drafts, so a false match costs tokens
+/// (prose repeats short phrases) while a true copy gains many. Nothing in a single match tells
+/// the two apart, but the request does: a request starts with the strict threshold, moves to
+/// the low one once the branch's rows are accepted, and returns when they fail. The threshold
+/// in force is entry 3 of the card's thresholds tensor ([`dspine::GATE_CFG`]); any value only
+/// changes which rows are proposed.
+#[derive(Debug, Clone)]
+pub struct BranchThreshold {
+    strict: u64,
+    low: u64,
+    /// Where the branch's lookup rows start (`--draft-lookup-branch`): how many of the block's
+    /// drafts stay in front of them.
+    mode: crate::verified::LookupMode,
+    /// The threshold in force.
+    pub now: u64,
+    /// Recent accepted lookup rows of the steps whose lookup rows started at a cut chain.
+    ema: Option<f64>,
+    /// Launches under the low threshold, and changes of threshold (report only).
+    pub at_low: u64,
+    pub changes: u64,
+}
+
+impl BranchThreshold {
+    /// Accepted lookup rows per branch step above which the low threshold is taken, and below
+    /// which the strict one returns (between the two the threshold stays).
+    const GOOD: f64 = 6.0;
+    const BAD: f64 = 3.0;
+    const ALPHA: f64 = 0.3;
+
+    pub fn new(strict: u64, low: u64, mode: crate::verified::LookupMode) -> Self {
+        Self {
+            strict,
+            low: low.min(strict),
+            mode,
+            now: strict,
+            ema: None,
+            at_low: 0,
+            changes: 0,
+        }
+    }
+
+    /// A step of `launched` drafts whose rows the report `rows` described accepted `accepted`
+    /// drafts, for a block of `k` drafts. Returns the new threshold when it changes.
+    ///
+    /// Only accepted lookup rows count. The drafts in front of them (the ones the walk trusts,
+    /// in the cut mode: `ds_lookup_cut`) are the block's own and would have been accepted
+    /// without a lookup row, so they say nothing about the match. A step that tested no lookup
+    /// row says nothing either: a narrow step that ends before the lookup rows begin, or one
+    /// whose chain broke at a draft in front of them.
+    pub fn observe(
+        &mut self,
+        rows: &GateReport,
+        k: u64,
+        launched: u64,
+        accepted: usize,
+    ) -> Option<u64> {
+        if rows.lookup == 0 || crate::verified::ds_walk_whole(rows.trusted, k) {
+            return None; // not a branch step (no lookup rows, or they followed a whole block)
+        }
+        let kept = crate::verified::ds_lookup_cut(self.mode, k, rows.trusted);
+        let accepted = accepted as u64;
+        if launched <= kept || accepted < kept {
+            return None; // the first lookup row was never reached
+        }
+        let a = (accepted - kept) as f64;
+        let e = self.ema.map_or(a, |e| e + Self::ALPHA * (a - e));
+        self.ema = Some(e);
+        let want = if e >= Self::GOOD {
+            self.low
+        } else if e <= Self::BAD {
+            self.strict
+        } else {
+            self.now
+        };
+        (want != self.now).then(|| {
+            self.now = want;
+            self.changes += 1;
+            want
+        })
+    }
+}
+
+/// Kinds of report [`SignalPolicy`] keeps an acceptance record for.
+pub const SIGNAL_CLASSES: usize = 7;
+
+/// The kind of a report for a block of `k` drafts: how far the walk trusts its block (classes
+/// 0..=3: up to 1, 3, 7 drafts, more; 4: the whole block), or that lookup rows were laid out
+/// (5: at a cut chain, 6: after a whole block).
+pub fn signal_class(r: &GateReport, k: u64) -> usize {
+    let whole = crate::verified::ds_walk_whole(r.trusted, k);
+    match (r.lookup > 0, whole, r.trusted.saturating_sub(1)) {
+        (true, false, _) => 5,
+        (true, true, _) => 6,
+        (false, true, _) => 4,
+        (false, false, 0..=1) => 0,
+        (false, false, 2..=3) => 1,
+        (false, false, 4..=7) => 2,
+        (false, false, _) => 3,
+    }
+}
+
+/// The width policy of a gated chain drafter: [`WidthPolicy`] with one acceptance record per
+/// kind of report the card gave when a step's width was chosen ([`signal_class`]).
+///
+/// The walk says how far it trusts its drafts and the lookup tail whether it found a match, one
+/// step before the rows they describe are verified. Neither is calibrated, and with two launches
+/// in flight the report a width is chosen from is one step old. So nothing is assumed about what
+/// a report means: each kind has its own per-position acceptance, learned from the steps whose
+/// width was chosen under it, and the choice is the one of [`WidthPolicy`] (expected tokens per
+/// measured millisecond) on that record. A kind that says nothing about acceptance converges to
+/// the pooled record and the choice to the plain policy's; a kind that does (lookup rows on
+/// copied text) gets the wide steps while the others keep the narrow ones. The launch times are
+/// shared: a width costs the same whatever was reported.
+#[derive(Debug, Clone)]
+pub struct SignalPolicy {
+    base: WidthPolicy,
+    per: Vec<Option<(TreeStats, Vec<usize>)>>,
+    /// Per class: launches, drafts verified, drafts accepted (report only).
+    pub seen: [(u64, u64, u64); SIGNAL_CLASSES],
+    /// Time only the two narrowest widths by launching them (`WidthPolicy::choose_from`).
+    pub lazy_wide: bool,
+}
+
+impl SignalPolicy {
+    /// Prior conditional acceptance of lookup rows (classes 5 and 6), first and later positions:
+    /// where a long match exists the copy usually continues, so the first such step is worth
+    /// its widest form where rows are cheap (the measured step times decide); a wrong guess is
+    /// unlearned within a few steps.
+    const LOOKUP_PRIOR: (f64, f64) = (0.9, 0.95);
+
+    pub fn new(base: WidthPolicy) -> Self {
+        Self {
+            base,
+            per: vec![None; SIGNAL_CLASSES],
+            seen: [(0, 0, 0); SIGNAL_CLASSES],
+            lazy_wide: false,
+        }
+    }
+
+    pub fn into_cost(self) -> TreeCost {
+        self.base.into_cost()
+    }
+
+    /// The record a class starts from: the lookup classes from their prior, the others from
+    /// what the request has shown so far.
+    fn fresh(&self, class: usize) -> (TreeStats, Vec<usize>) {
+        if class >= 5 {
+            let s = &self.base.stats;
+            (
+                TreeStats::with_priors(
+                    s.dmax,
+                    s.kt,
+                    Self::LOOKUP_PRIOR.0,
+                    Self::LOOKUP_PRIOR.1,
+                    0.35,
+                    s.alpha,
+                ),
+                vec![0; self.base.age.len()],
+            )
+        } else {
+            (self.base.stats.clone(), self.base.age.clone())
+        }
+    }
+
+    /// The `K` to verify next among the widths that fit in `room` and that `ok` allows, given
+    /// the kind of the last report (`None`: no report yet).
+    pub fn choose(
+        &self,
+        class: Option<usize>,
+        room: u64,
+        pending: &[u64],
+        ok: &dyn Fn(u64) -> bool,
+    ) -> u64 {
+        match class {
+            None => self.base.choose_from(
+                &self.base.stats,
+                &self.base.age,
+                room,
+                pending,
+                ok,
+                self.lazy_wide,
+            ),
+            Some(c) => {
+                let fresh;
+                let (stats, age) = match &self.per[c] {
+                    Some(r) => (&r.0, &r.1),
+                    None => {
+                        fresh = self.fresh(c);
+                        (&fresh.0, &fresh.1)
+                    }
+                };
+                self.base
+                    .choose_from(stats, age, room, pending, ok, self.lazy_wide)
+            }
+        }
+    }
+
+    /// A step whose width was chosen under `class` verified `k` drafts, accepted the first
+    /// `accepted` and took `ms`.
+    pub fn observe(&mut self, class: Option<usize>, k: u64, accepted: usize, ms: f64) {
+        if let Some(c) = class {
+            let mut rec = self.per[c].take().unwrap_or_else(|| self.fresh(c));
+            self.base.observe_into(&mut rec.0, &mut rec.1, k, accepted);
+            self.per[c] = Some(rec);
+            let e = &mut self.seen[c];
+            *e = (e.0 + 1, e.1 + k, e.2 + accepted as u64);
+        }
+        self.base.observe(k, accepted, ms);
     }
 }
 
@@ -653,8 +946,16 @@ pub fn build_spec_step_graph_as(
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
     let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    // [gate] a gated step (greedy family of a DSpine drafter with `gate`): `a_in` = [the state
+    // slot, the valid rows, ..] (`dspine::GATE_WORDS`), and the recurrent kernels skip the rows
+    // past the valid ones
+    let gate = !sampled && drafter.is_some_and(|d| d.gate.is_some());
     let slot = if spec.n_linear_layers() > 0 {
-        Some(gb.add_persistent_tensor("a_in", SynDataType::Int32, &[1]))
+        Some(gb.add_persistent_tensor(
+            "a_in",
+            SynDataType::Int32,
+            &[if gate { dspine::GATE_WORDS } else { 1 }],
+        ))
     } else {
         None
     };
@@ -745,17 +1046,34 @@ pub fn build_spec_step_graph_as(
     // chain tables: parent[t] = t - 1, depth[t] = t (bound to the shared iota buffers)
     let parent = gb.get_or_add_persistent_tensor("sp_parent", SynDataType::Int32, &[t]);
     let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
-    let a_out = gb.add_persistent_tensor("a_out", SynDataType::Int32, &[1]);
+    // [gate] the accept of a gated step takes no draft from a row that was not computed, and
+    // its accepted row goes to the drafter's walk, which writes `a_out` = [it, the valid rows]
+    let a_out = gb.add_persistent_tensor(
+        if gate { dspine::GATE_ACCEPTED } else { "a_out" },
+        SynDataType::Int32,
+        &[1],
+    );
     let cursor_out = gb.add_persistent_tensor("cursor_out", SynDataType::Int32, &[1]);
     let emitted = gb.add_persistent_tensor("emitted", SynDataType::Int32, &[t]);
     let fix_out = gb.add_persistent_tensor("fix_out", SynDataType::Int32, &[2]);
-    gb.add_node(
-        "gaudium_accept_t",
-        "accept",
-        &[ids, tokens, cursor, parent, depth],
-        &[a_out, cursor_out, emitted, fix_out],
-        &[],
-    );
+    if gate {
+        let a_in = slot.expect("a gated step is a hybrid model's");
+        gb.add_node(
+            "gaudium_accept_tn",
+            "accept",
+            &[ids, tokens, cursor, parent, depth, a_in],
+            &[a_out, cursor_out, emitted, fix_out],
+            &[],
+        );
+    } else {
+        gb.add_node(
+            "gaudium_accept_t",
+            "accept",
+            &[ids, tokens, cursor, parent, depth],
+            &[a_out, cursor_out, emitted, fix_out],
+            &[],
+        );
+    }
     // [step] MME verify rows: the step's one state update per DeltaNet layer
     if gdn_mme {
         vmme::append_commits(&mut gb, spec, &vm_layers, a_out, t);
@@ -766,6 +1084,9 @@ pub fn build_spec_step_graph_as(
         dspine::append_step_drafter(
             &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax, sampled,
         );
+        if dc.lookup > 0 {
+            dspine::append_lookup_tail(&mut gb, dc, ids, cursor, a_out, lmax, gate);
+        }
     }
     gb
 }
@@ -857,6 +1178,12 @@ pub struct SpecRuntime {
     weight_specs: BTreeMap<String, u64>,
     kv_specs: BTreeMap<String, u64>,
     act_specs: BTreeMap<String, u64>,
+    /// [share] Step buffers that live in the prefill scratch region instead of the step arena
+    /// (`--draft-share-scratch`): the attention scores and probabilities of the verify rows,
+    /// written and read inside one step launch. A step launch and a prefill tile launch never
+    /// run at the same time on the one compute stream, and neither keeps anything in these
+    /// buffers from one launch to the next.
+    shared_specs: BTreeMap<String, u64>,
     addr: BTreeMap<String, u64>,
     kv_addr: Vec<(u64, u64)>,
     max_ws: u64,
@@ -875,6 +1202,10 @@ pub struct SpecRuntime {
     /// [step] Launch times of the verify widths measured so far, `[greedy, sampled]` family:
     /// what a request's width policy starts from.
     width_cost: [TreeCost; 2],
+    /// [area] The largest rows x KV chunks of a verify step: the plan holds the steps' buffers
+    /// for it (`ds_step_in_area`). Without `--draft-full-rows`: the widest step at the full
+    /// context, so every listed width runs at every chunk count.
+    row_area: u64,
 }
 
 fn align256(n: u64) -> u64 {
@@ -922,11 +1253,24 @@ fn mtp_key_parts(key: u64) -> (u64, u64) {
 }
 
 /// Step tensors bound by step parity or to engine-owned buffers rather than by their own name.
+/// [share] Is `name` a step buffer that nothing reads after the launch that wrote it, large
+/// enough to be worth sharing: the scores or the probabilities of a trunk attention layer's
+/// verify rows (`L<layer>_scores`, `L<layer>_P`)?
+fn is_step_transient(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('L') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && matches!(&rest[digits..], "_scores" | "_P")
+}
+
 fn is_parity_tensor(name: &str) -> bool {
     matches!(
         name,
         "ids" | "next_ids" | "cursor" | "cursor_out" | "a_in" | "a_out" | "emitted"
-    ) || name.ends_with("_S_in")
+    ) || name == dspine::LOOKUP_HIST_IN
+        || name == dspine::LOOKUP_HIST_OUT
+        || name.ends_with("_S_in")
         || name.ends_with("_S_ckpt")
         || name.ends_with("_cs_in")
         || name.ends_with("_cs_ckpt")
@@ -1076,12 +1420,23 @@ impl SpecRuntime {
             ns: self.ns,
             narrow: self.lane_rows().0,
             wide: self.lane_rows().1,
-            dc: self
-                .drafter
-                .as_ref()
-                .expect("lanes need a DSpine drafter")
-                .cfg
-                .clone(),
+            // (gated rows are single-stream: the lanes' steps keep the plain walk)
+            dc: dspine::DSpineCfg {
+                gate: None,
+                gate_cut: dspine::GATE_CUT,
+                gate_width: false,
+                lookup: 0,
+                lookup_match: 0,
+                lookup_branch: crate::verified::LookupMode::LookTail,
+                gate_fresh: false,
+                lookup_check: false,
+                ..self
+                    .drafter
+                    .as_ref()
+                    .expect("lanes need a DSpine drafter")
+                    .cfg
+                    .clone()
+            },
             hashes: self.elf_hashes.clone(),
             samp_hashes: self.samp_elf_hashes.clone(),
         }
@@ -1286,6 +1641,27 @@ impl SpecRuntime {
 
     /// Keys of the step recipes a load compiled (greedy family) and whether the sampled family
     /// exists.
+    /// [area] Does the step of key `key` run over `nch` KV chunks? A chain step's key is its
+    /// rows, which stay inside the verify area the plan holds buffers for; the MTP and tree steps
+    /// have no row limit by context length.
+    pub(super) fn step_runs_at(&self, key: u64, nch: u64) -> bool {
+        self.tree.is_some()
+            || self.mtp.is_some()
+            || crate::verified::ds_step_in_area(key, nch, self.row_area)
+    }
+
+    /// [lookup] Do the steps keep the request's token history (they have lookup rows)? Their
+    /// tail writes one history element past the step's last row, and the history is one
+    /// stream's.
+    pub fn keeps_history(&self) -> bool {
+        self.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0)
+    }
+
+    /// [area] Do the widest steps stop before the full context (`--draft-full-rows`)?
+    pub fn rows_limited(&self) -> bool {
+        !self.step_runs_at(self.widths[0], self.lmax.div_ceil(KV_CHUNK).max(1))
+    }
+
     pub(super) fn loaded_step_keys(&self) -> (Vec<u64>, bool) {
         let mut keys: Vec<u64> = self.pending_steps.keys().map(|k| k.0).collect();
         keys.sort_unstable();
@@ -1331,6 +1707,27 @@ impl SpecRuntime {
     }
 
     /// `[weights, kv, scratch]` bytes this module adds to the device plan.
+    /// [share] Where each step buffer placed in the prefill scratch region starts (offsets from
+    /// the region's base, in the order of `shared_specs`) and the bytes the buffers need: the
+    /// verified layout (`ds_shared_at` / `ds_shared_end`) folded over them. The plan's need and
+    /// the addresses [`Self::allocate`] gives both come from this one fold.
+    fn shared_layout(&self) -> (Vec<u64>, u64) {
+        use crate::verified::{ds_shared_at, ds_shared_end};
+        let mut at = Vec::with_capacity(self.shared_specs.len());
+        let mut end = 0u64;
+        for &b in self.shared_specs.values() {
+            let a = ds_shared_at(end);
+            at.push(a);
+            end = ds_shared_end(a, b);
+        }
+        (at, ds_shared_at(end))
+    }
+
+    /// [share] Bytes of the step buffers placed in the prefill scratch region (0: none).
+    pub fn shared_bytes(&self) -> u64 {
+        self.shared_layout().1
+    }
+
     pub fn planned_bytes(&self) -> [u64; 3] {
         let sum = |m: &BTreeMap<String, u64>| m.values().map(|&b| align256(b)).sum::<u64>();
         [
@@ -1358,6 +1755,7 @@ impl SpecRuntime {
         sampler_on: bool,
         compile_all: bool,
         opts: &crate::engine::step_opts::StepOpts,
+        streams: u64,
     ) -> Result<Self, String> {
         if cfg.draft_k.is_empty() {
             return Err("--draft-k needs at least one width".into());
@@ -1377,6 +1775,31 @@ impl SpecRuntime {
         widths.sort_unstable_by(|a, b| b.cmp(a));
         widths.push(1);
         let t_max = widths[0];
+        // [area] `--draft-full-rows R`: only steps of up to R rows run at every chunk count of
+        // the context; a wider one runs while its rows x chunks stay within R x the context's
+        // chunks, so the attention buffers of the verify rows (rows x context positions per
+        // layer) are planned for R rows at the full context instead of the widest step's.
+        // (a limit at or above the widest listed step is no limit)
+        let full_rows = opts.draft_full_rows.unwrap_or(t_max).min(t_max);
+        if full_rows == 0 {
+            return Err("--draft-full-rows 0: at least one row".into());
+        }
+        let row_area = crate::verified::ds_verify_area(full_rows, max_chunks);
+        // (a listed width that fits no chunk count under the limit is never launched: a short
+        // context, where one command line serves several models, is not a refused load)
+        if verbose {
+            for &t in widths
+                .iter()
+                .filter(|&&t| crate::verified::ds_area_chunks(t, row_area, max_chunks) == 0)
+            {
+                eprintln!(
+                    "[gaudium] spec: --draft-full-rows {full_rows}: a step of {t} rows runs at no chunk count of this context ({max_chunks} chunks) and is left out"
+                );
+            }
+        }
+        if full_rows < t_max && !matches!(cfg.method, SpecMethod::DSpine { .. }) {
+            return Err("--draft-full-rows: only the DSpine chain steps take a row limit by context length".into());
+        }
 
         let mut extra: Vec<&str> = SPEC_VERIFY_ELFS.to_vec();
         let mut df2: Option<dflash2::DFlash2> = None;
@@ -1391,7 +1814,7 @@ impl SpecRuntime {
                         d.cfg.nvd, spec.vocab
                     );
                 }
-                if t_max > d.cfg.block {
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, 0) {
                     return Err(format!(
                         "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block",
                         t_max - 1,
@@ -1431,14 +1854,24 @@ impl SpecRuntime {
                         );
                     }
                 }
-                if t_max > d.cfg.block {
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, d.cfg.lookup) {
                     return Err(format!(
-                        "--draft-k {}: the DSpine checkpoint drafts {} tokens per block",
+                        "--draft-k {}: the DSpine checkpoint drafts {} tokens per block{}",
                         t_max - 1,
-                        d.cfg.block - 1
+                        d.cfg.block - 1,
+                        if d.cfg.lookup > 0 {
+                            format!(" and {} lookup rows follow", d.cfg.lookup)
+                        } else {
+                            String::new()
+                        }
                     ));
                 }
                 extra.extend_from_slice(dspine::DSPINE_ELFS);
+                if d.cfg.lookup_x() {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
+                } else if d.cfg.lookup > 0 {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUP_ELFS);
+                }
                 if d.cfg.ring > 0 {
                     extra.extend_from_slice(dspine::DSPINE_RING_ELFS);
                 }
@@ -1506,12 +1939,29 @@ impl SpecRuntime {
         if gdn_fast {
             extra.push(GDNV_ELF);
         }
+        // [gate] gated verify rows: the recurrent kernels of the checkpoint form take the valid
+        // rows beside the state slot
+        let gate_on = drafter.as_ref().is_some_and(|d| d.cfg.gate.is_some());
+        if gate_on {
+            if spec.n_linear_layers() == 0 || gdn_replay || gdn_mme {
+                return Err(
+                    "--draft-gate: needs a hybrid model with checkpointed verify rows (not --gdn-verify replay / mme)"
+                        .into(),
+                );
+            }
+            extra.extend_from_slice(dspine::DSPINE_GATE_ELFS);
+            if drafter.as_ref().is_some_and(|d| d.cfg.lookup_x()) {
+                extra.push(dspine::DSPINE_LOOKUPX_GATE_ELF);
+            }
+        }
+        // the `x` lookup kernels are the step glue library's too
+        let lookup_x = drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
         let mut elf_hashes = trunk_elf_hashes.to_vec();
         let ring_ctx = drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
-        if gdn_replay || gdn_fast || ring_ctx {
+        if gdn_replay || gdn_fast || ring_ctx || gate_on || lookup_x {
             elf_hashes.push(kenv.step_glue_hash().ok_or_else(|| {
                 format!(
-                    "--gdn-verify replay / --gdn-fast-rows 1 / --draft-ring 1: the step glue library {} is missing from the kernels directory",
+                    "--gdn-verify replay / --gdn-fast-rows 1 / --draft-ring 1 / --draft-gate / --draft-lookup-match: the step glue library {} is missing from the kernels directory",
                     crate::kernels::STEP_GLUE
                 )
             })??);
@@ -1572,6 +2022,7 @@ impl SpecRuntime {
             weight_specs: BTreeMap::new(),
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
+            shared_specs: BTreeMap::new(),
             addr: BTreeMap::new(),
             kv_addr: Vec::new(),
             max_ws: 0,
@@ -1584,6 +2035,7 @@ impl SpecRuntime {
             gdn_replay,
             vmconv: None,
             width_cost: [TreeCost::default(), TreeCost::default()],
+            row_area,
         };
         if gdn_mme {
             let r = vmme::build_conv_graph(spec, &rt.elf_hashes)
@@ -1617,12 +2069,36 @@ impl SpecRuntime {
         }
 
         // Exact byte needs from the widest graphs (every dimension grows with T and nch).
-        let sizing = rt.family_step_graph(spec, max_chunks, t_max, dcfg, df2cfg, false);
-        rt.absorb_specs(&sizing);
-        // The sampled family binds the same buffers; what it adds (the coupled walk's row
-        // scales) is planned from its own widest graph.
-        if rt.sampled_steps {
-            rt.absorb_specs(&rt.family_step_graph(spec, max_chunks, t_max, dcfg, df2cfg, true));
+        // [area] With a row limit by context length the widest step does not run at the last
+        // chunk count: every listed width is sized at the largest chunk count it runs at (a
+        // buffer's size is the largest any of them needs, `absorb_specs`).
+        let sized: Vec<(u64, u64)> = if full_rows < t_max {
+            rt.widths
+                .iter()
+                .map(|&t| (t, crate::verified::ds_area_chunks(t, row_area, max_chunks)))
+                .filter(|&(_, nch)| nch > 0)
+                .collect()
+        } else {
+            vec![(t_max, max_chunks)]
+        };
+        for &(t, nch) in &sized {
+            let sizing = rt.family_step_graph(spec, nch, t, dcfg, df2cfg, false);
+            rt.absorb_specs(&sizing);
+            // The sampled family binds the same buffers; what it adds (the coupled walk's row
+            // scales) is planned from its own widest graph.
+            if rt.sampled_steps {
+                rt.absorb_specs(&rt.family_step_graph(spec, nch, t, dcfg, df2cfg, true));
+            }
+        }
+        if verbose && full_rows < t_max {
+            eprintln!(
+                "[gaudium] spec: verify rows by context length (rows up to tokens): {}",
+                sized
+                    .iter()
+                    .map(|(t, nch)| format!("{t} up to {}", nch * KV_CHUNK))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
         if let Some(d) = &df2 {
             rt.absorb_specs(&dflash2::build_ctx_graph(
@@ -1680,13 +2156,25 @@ impl SpecRuntime {
             }
         }
         // step-parity pairs, the chain tables, and the host-written first block
-        let blk = drafter.as_ref().map_or(t_max, |d| d.cfg.block).max(t_max);
+        let blk = drafter.as_ref().map_or(t_max, |d| d.cfg.step_ids()).max(t_max);
         let blk = df2.as_ref().map_or(blk, |d| d.cfg.block.max(blk));
         for name in ["sp_ids0", "sp_ids1"] {
             rt.act_specs.insert(name.into(), blk * 4);
         }
+        // prompt-lookup rows: the request's token history, one buffer per step parity
+        if drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
+            for name in ["sp_hist0", "sp_hist1"] {
+                rt.act_specs.insert(name.into(), max_ctx * 4);
+            }
+        }
         for name in ["sp_a0", "sp_a1", "sp_cur0", "sp_cur1"] {
             rt.act_specs.insert(name.into(), 4);
+        }
+        // [gate] `a_in` / `a_out` = [state slot, valid rows, trusted rows, lookup rows]
+        if gate_on {
+            for name in ["sp_a0", "sp_a1"] {
+                rt.act_specs.insert(name.into(), dspine::GATE_WORDS * 4);
+            }
         }
         for name in ["sp_emit0", "sp_emit1"] {
             rt.act_specs.insert(name.into(), SPEC_MAX_ROWS * 4);
@@ -1726,10 +2214,19 @@ impl SpecRuntime {
                 }
             }
         }
+        // [area] a chain step's key is its rows: the chunk counts it runs at
+        let chain_keys = rt.tree.is_none() && rt.mtp.is_none();
+        let top_chunks = |t: u64| {
+            if chain_keys {
+                crate::verified::ds_area_chunks(t, row_area, max_chunks)
+            } else {
+                max_chunks
+            }
+        };
         let mut jobs: Vec<(u64, u64, bool)> = Vec::new();
         for &sampled in families {
             for &t in &step_keys {
-                jobs.extend((1..=max_chunks).map(|nch| (t, nch, sampled)));
+                jobs.extend((1..=top_chunks(t)).map(|nch| (t, nch, sampled)));
             }
         }
         // Cached recipes first, on several threads (the chain graphs are plain data; the MTP and
@@ -1766,8 +2263,10 @@ impl SpecRuntime {
             jobs.iter().map(|_| None).collect()
         };
         for (i, &(t, nch, sampled)) in jobs.iter().enumerate() {
-            let must =
-                compile_all || max_chunks <= EAGER_ALL_CHUNKS || nch == 1 || nch == max_chunks;
+            let must = compile_all
+                || max_chunks <= EAGER_ALL_CHUNKS
+                || nch == 1
+                || nch == top_chunks(t);
             let t0 = Instant::now();
             let r = match cached[i].take() {
                 Some(r) => Some(r),
@@ -1794,7 +2293,7 @@ impl SpecRuntime {
             } else {
                 built += 1;
             }
-            if verbose && (!r.from_cache || nch == 1 || nch == max_chunks) {
+            if verbose && (!r.from_cache || nch == 1 || nch == top_chunks(t)) {
                 eprintln!(
                     "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
                     r.name,
@@ -1835,6 +2334,39 @@ impl SpecRuntime {
             rt.max_ws = rt.max_ws.max(ws);
         }
         rt.drafter = drafter;
+        // [share] the verify rows' scores and probabilities leave the step arena for the
+        // prefill scratch region. Whether a load may share is the verified core's
+        // (`ds_share_allowed`): one stream, and steps whose shared buffers hold nothing between
+        // launches, which is shown for the chain steps of a DSpine drafter.
+        if opts.draft_share_scratch == Some(true) {
+            let chain = rt.drafter.is_some() && rt.tree.is_none() && rt.mtp.is_none();
+            if !crate::verified::ds_share_allowed(streams, chain) {
+                return Err(if chain {
+                    "--draft-share-scratch: one stream only (a lane may prefill while another decodes)"
+                } else {
+                    "--draft-share-scratch: only the DSpine chain steps share the prefill scratch"
+                }
+                .into());
+            }
+            let names: Vec<String> = rt
+                .act_specs
+                .keys()
+                .filter(|n| is_step_transient(n))
+                .cloned()
+                .collect();
+            for n in names {
+                if let Some(b) = rt.act_specs.remove(&n) {
+                    rt.shared_specs.insert(n, b);
+                }
+            }
+            if verbose {
+                eprintln!(
+                    "[gaudium] spec: {} verify buffers ({:.2} GiB: attention scores and probabilities) share the prefill scratch region",
+                    rt.shared_specs.len(),
+                    rt.shared_bytes() as f64 / (1u64 << 30) as f64
+                );
+            }
+        }
         if let Some(d) = &mut df2 {
             let ws = d.compile_eager(
                 spec,
@@ -1898,7 +2430,9 @@ impl SpecRuntime {
     }
 
     /// Phase 2 (before the allocation seal): allocates exactly the planned arenas.
-    pub(super) fn allocate(&mut self, dev: &mut HpuDevice) -> Result<(), String> {
+    /// `shared` = the base and size of the prefill scratch region, where the shared step
+    /// buffers ([`Self::shared_bytes`]) are laid out.
+    pub(super) fn allocate(&mut self, dev: &mut HpuDevice, shared: (u64, u64)) -> Result<(), String> {
         let [wb, kb, ab] = self.planned_bytes();
         let mut place = |specs: &BTreeMap<String, u64>,
                          bytes: u64,
@@ -1942,6 +2476,20 @@ impl SpecRuntime {
             "spec_act_arena",
             &mut addr,
         )?;
+        // [share] the shared buffers, one after the other from the region's base: where each
+        // starts and ends, and whether they fit, are the verified core's (`ds_shared_at`,
+        // `ds_shared_end`, `ds_shared_fits`). The need that is checked is the end of the same
+        // layout the addresses are taken from.
+        let (shared_at, shared_need) = self.shared_layout();
+        if !crate::verified::ds_shared_fits(shared_need, shared.1) {
+            return Err(format!(
+                "the shared verify buffers need {} bytes, the prefill scratch region has {}",
+                shared_need, shared.1
+            ));
+        }
+        for (name, at) in self.shared_specs.keys().zip(shared_at) {
+            addr.insert(name.clone(), shared.0 + at);
+        }
         self.kv_addr = self.kv_specs.iter().map(|(n, &b)| (addr[n], b)).collect();
         self.addr = addr;
         Ok(())
@@ -1970,6 +2518,14 @@ impl SpecRuntime {
         pool.insert("a_in".into(), self.addr[&format!("sp_a{p}")]);
         pool.insert("a_out".into(), self.addr[&format!("sp_a{q}")]);
         pool.insert("emitted".into(), self.addr[&format!("sp_emit{p}")]);
+        // prompt-lookup rows: the token history alternates like the other step state
+        if let (Some(&hi), Some(&ho)) = (
+            self.addr.get(&format!("sp_hist{p}")),
+            self.addr.get(&format!("sp_hist{q}")),
+        ) {
+            pool.insert(dspine::LOOKUP_HIST_IN.into(), hi);
+            pool.insert(dspine::LOOKUP_HIST_OUT.into(), ho);
+        }
         // --- mtptree: the tree steps' pending path move alternates like the other step state ---
         if let (Some(&fi), Some(&fo)) = (
             self.addr.get(&format!("sp_fix{p}")),
@@ -2292,10 +2848,31 @@ pub(super) fn prefill_tile_hook_set1(
 
 /// Start of a request: the prompt, for drafters whose prefill needs more than the tile's rows.
 pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
+    // prompt-lookup rows: image and video positions carry -1 in the history, so no n-gram
+    // matches inside an image span and none is ever proposed (the kernels cut a tail there)
+    // (which prompt tokens are hidden is the verified core's rule, `ds_lookup_masks`; an id
+    // below 0 in the tower's description means "this model has none" and equals no token)
+    let pads: Option<(u64, u64)> = eng.vision.as_ref().map(|v| {
+        let id = |t: i32| u64::try_from(t).unwrap_or(u64::MAX);
+        (id(v.spec().image_token_id), id(v.spec().video_token_id))
+    });
+    let hidden = |t: i32| -> bool {
+        match (pads, u64::try_from(t)) {
+            (Some((image, video)), Ok(tok)) => crate::verified::ds_lookup_masks(tok, image, video),
+            _ => false,
+        }
+    };
     if let Some(rt) = eng.specdec.as_mut() {
         if rt.mtp.is_some() {
             rt.prompt.clear();
             rt.prompt.extend_from_slice(prompt_ids);
+        } else if rt.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
+            rt.prompt.clear();
+            rt.prompt.extend(
+                prompt_ids
+                    .iter()
+                    .map(|&t| if hidden(t) { -1 } else { t }),
+            );
         }
     }
 }
@@ -2339,6 +2916,14 @@ fn ensure_step_as(eng: &mut Qwen3Engine, sampled: bool, t: u64, nch: u64) -> Res
     let have = if sampled { &rt.ssteps } else { &rt.steps };
     if have.contains_key(&(t, nch)) {
         return Ok(());
+    }
+    // [area] the plan holds no buffers for a chain step outside the verify area
+    if !rt.step_runs_at(t, nch) {
+        return Err(format!(
+            "spec step T={t} C={nch}: {} rows x chunks exceed the {} the plan holds verify buffers for",
+            t * nch,
+            rt.row_area
+        ));
     }
     let t0 = Instant::now();
     let dcfg = rt.drafter.as_ref().map(|d| &d.cfg);
@@ -2525,10 +3110,12 @@ pub(super) fn decode(
         ks = vec![k];
     }
     // launch times of the widths measured by earlier requests of this engine (per step family)
-    let mut policy = WidthPolicy::with_cost(
+    let mut policy = SignalPolicy::new(WidthPolicy::with_cost(
         &ks,
         eng.specdec.as_ref().unwrap().width_cost[usize::from(sampled)].clone(),
-    );
+    ));
+    // [area] rows x KV chunks a step may have
+    let (row_area, max_chunks) = (eng.specdec.as_ref().unwrap().row_area, eng.max_chunks);
     let kmax = ks.iter().copied().max().unwrap_or(0) as usize;
     // a request may pin one of the engine's widths (measurement runs)
     let force_k = params.spec_k.filter(|k| ks.contains(k));
@@ -2590,17 +3177,57 @@ pub(super) fn decode(
         calibrate_drafter(eng)?;
         let mut ids = vec![first_tok];
         ids.extend_from_slice(&drafts);
-        ids.resize(blk, 0);
+        // (rows past the block: the last draft again, as the lookup kernel fills them when it
+        // finds no match)
+        let last = *ids.last().expect("the anchor");
+        ids.resize(blk, last);
         ids
     };
+    // prompt-lookup rows: the request's token history up to the first step's root, on the card
+    // (the buffer the first step reads; every step's lookup tail rewrites the whole history
+    // into the other one, so the host writes it once)
+    let hist_addrs: Vec<u64> = eng
+        .specdec
+        .as_ref()
+        .and_then(|rt| rt.addr.get(&format!("sp_hist{p}")).copied())
+        .into_iter()
+        .collect();
+    if !hist_addrs.is_empty() {
+        let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().prompt.clone();
+        if hist.len() != prompt_len {
+            return Err(format!(
+                "prompt lookup: the history holds {} tokens for a prompt of {prompt_len}",
+                hist.len()
+            ));
+        }
+        hist.push(first_tok);
+        let per = (eng.stage_io.as_slice().len() / 4).max(1);
+        for &hist_addr in &hist_addrs {
+            for (c, part) in hist.chunks(per).enumerate() {
+                write_i32s(eng, &[(hist_addr + (c * per * 4) as u64, part)])?;
+            }
+        }
+    }
     // [step] replay form: the first step replays nothing (its cursor equals `sp_rp_first`)
     let cur0_addr = eng
         .specdec
         .as_ref()
         .and_then(|rt| rt.addr.get("sp_rp_first").copied());
     let cur0 = [cursor as i32];
+    // [gate] the first step runs every row: its block came from the ungated first-block recipe
+    let gate_on = !sampled
+        && eng
+            .specdec
+            .as_ref()
+            .and_then(|rt| rt.drafter.as_ref())
+            .is_some_and(|d| d.cfg.gate.is_some());
+    let a0: &[i32] = if gate_on {
+        &[0, dspine::GATE_ALL_ROWS, dspine::GATE_ALL_ROWS, 0]
+    } else {
+        &[0]
+    };
     let mut first_writes: Vec<(u64, &[i32])> =
-        vec![(a_addr, &[0]), (cur_addr, &cur0), (ids_addr, &first_ids)];
+        vec![(a_addr, a0), (cur_addr, &cur0), (ids_addr, &first_ids)];
     if let Some(a) = cur0_addr {
         first_writes.push((a, &cur0));
     }
@@ -2618,11 +3245,20 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|rt| rt.drafter.as_ref())
         .is_some_and(|d| d.calibrating());
-    let depth: usize = if oracle.is_some() || check || calibrating {
+    // [gate] `gate_fresh`: a gated step is launched after the step before it completed, so the
+    // host reads that step's valid rows before it picks the width. The lookup check reads every
+    // step's rows back before the next step overwrites what they were made from.
+    let (gate_fresh, lookup_check) = eng
+        .specdec
+        .as_ref()
+        .and_then(|rt| rt.drafter.as_ref())
+        .map_or((false, false), |d| (d.cfg.gate_fresh && !sampled, d.cfg.lookup_check));
+    let depth: usize = if oracle.is_some() || check || calibrating || gate_fresh || lookup_check {
         1
     } else {
         2
     };
+    let mut lookup_stat = LookupCheckStat::default();
     let emit_addr = {
         let rt = eng.specdec.as_ref().unwrap();
         [rt.addr["sp_emit0"], rt.addr["sp_emit1"]]
@@ -2641,7 +3277,60 @@ pub(super) fn decode(
         k: u64,
         p: usize,
         launched: Instant,
+        /// [gate] the kind of report its width was chosen under
+        class: Option<usize>,
+        /// [branch] the lookup branch's threshold on the card when it was launched
+        bmin: u64,
     }
+    // [gate] valid rows of the step to collect next (each step's walk decides the next one's),
+    // and per valid-row count: launches, their time, the drafts they accepted
+    let (gate_by_rows, kblk) = eng
+        .specdec
+        .as_ref()
+        .and_then(|rt| rt.drafter.as_ref())
+        .map_or((false, 0), |d| (gate_on && d.cfg.gate_width, d.cfg.block - 1));
+    // [lookup] the steps keep the request's token history (they have lookup rows): their tail
+    // writes one history element past the step's last row
+    let keeps_history = eng.specdec.as_ref().is_some_and(|rt| rt.keeps_history());
+    // (with reports to choose from, a wide step is not launched just to be timed)
+    policy.lazy_wide = gate_by_rows;
+    let mut gate_rows: u64 = dspine::GATE_ALL_ROWS as u64;
+    // the last report read (it describes the rows of the step collected next; the width chosen
+    // from it is the step's after that)
+    let mut report: Option<GateReport> = None;
+    // [branch] the lookup branch's match threshold: reset on the card for this request, then
+    // moved as its rows are accepted or not
+    let branch_cfg = eng.specdec.as_ref().and_then(|rt| {
+        let d = rt.drafter.as_ref()?;
+        let (pskip, smin) = d.cfg.gate?;
+        let on = gate_on
+            && d.cfg.lookup > 0
+            && d.cfg.lookup_branch != crate::verified::LookupMode::LookTail;
+        let addr = rt.addr.get(dspine::GATE_CFG).copied()?;
+        on.then(|| (d.cfg.clone(), pskip, smin, addr))
+    });
+    let mut branch = branch_cfg
+        .as_ref()
+        .map(|(dc, ..)| BranchThreshold::new(dc.lookup_branch_min, dc.lookup_branch_low, dc.lookup_branch));
+    let write_branch = |eng: &mut Qwen3Engine, bmin: u64| -> Result<(), String> {
+        let Some((dc, pskip, smin, addr)) = &branch_cfg else {
+            return Ok(());
+        };
+        let words: Vec<i32> = dc
+            .gate_cfg_words(*pskip, *smin, bmin)
+            .iter()
+            .map(|v| v.to_bits() as i32)
+            .collect();
+        write_i32s(eng, &[(*addr, &words)])
+    };
+    if let Some(b) = &branch {
+        write_branch(eng, b.now)?;
+    }
+    let mut gate_stat: BTreeMap<u64, (u64, f64, u64)> = BTreeMap::new();
+    let gate_addr = {
+        let rt = eng.specdec.as_ref().unwrap();
+        [rt.addr["sp_a0"], rt.addr["sp_a1"]]
+    };
     let mut flights: std::collections::VecDeque<Flight> = std::collections::VecDeque::new();
     let mut last_done = Instant::now();
     // [step] completion-interval sums per verify width (verbose report)
@@ -2674,7 +3363,13 @@ pub(super) fn decode(
             // the cursor of the step to launch lies in [cur_lo, cur_hi] until the flights land
             let cur_lo = cursor + flights.len() as u64;
             let cur_hi = cursor + flights.iter().map(|f| f.k + 1).sum::<u64>();
-            let room = eng.max_ctx.saturating_sub(cur_hi);
+            // the rows a step may have from that cursor on: the context's positions left, less
+            // the one the history's last token takes when the steps keep a history
+            // (`ds_step_room`)
+            let room = crate::verified::ds_step_room(
+                eng.max_ctx.saturating_sub(cur_hi),
+                keeps_history,
+            );
             if room == 0 {
                 break;
             }
@@ -2686,14 +3381,25 @@ pub(super) fn decode(
             )) {
                 break;
             }
+            // [area] the widths whose rows x chunks the plan holds buffers for at this cursor
+            let in_area = |k: u64| {
+                let nch = (cur_hi + k + 1).div_ceil(KV_CHUNK).clamp(1, max_chunks);
+                crate::verified::ds_step_in_area(k + 1, nch, row_area)
+            };
+            // [gate] the kind of the last report selects the acceptance record the policy uses
+            let class = if gate_by_rows && force_k.is_none() && ks.len() > 1 {
+                report.map(|r| signal_class(&r, kblk))
+            } else {
+                None
+            };
             let want = match force_k {
-                Some(fk) if fk < room => fk,
+                Some(fk) if fk < room && in_area(fk) => fk,
                 Some(_) => 0,
                 None if ks.len() > 1 => {
                     let pending: Vec<u64> = flights.iter().map(|f| f.k).collect();
-                    policy.choose_with_pending(room, &pending)
+                    policy.choose(class, room, &pending, &in_area)
                 }
-                None if ks[0] < room => ks[0],
+                None if ks[0] < room && in_area(ks[0]) => ks[0],
                 None => 0,
             };
             // `tk` = the step recipe's key: its rows, or an MTP step's rows and draft count
@@ -2708,7 +3414,7 @@ pub(super) fn decode(
                 (want, want + 1, want)
             };
             let t = k + 1;
-            let chunks = |cur: u64| (cur + t).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+            let chunks = |cur: u64| (cur + t).div_ceil(KV_CHUNK).clamp(1, max_chunks);
             let nch = chunks(cur_hi);
             if chunks(cur_lo) != nch {
                 // the chunk count this step needs depends on a result still in flight
@@ -2742,10 +3448,15 @@ pub(super) fn decode(
                     .map_err(|e| format!("record step event: {e}")));
             }
             stats.host_ms[0] += t_launch.elapsed().as_secs_f64() * 1000.0;
+            if let Some(b) = branch.as_mut() {
+                b.at_low += u64::from(b.now < b.strict);
+            }
             flights.push_back(Flight {
                 k,
                 p,
                 launched: t_launch,
+                class,
+                bmin: branch.as_ref().map_or(0, |b| b.now),
             });
             mtp_avail = drafts_next; // what the step just enqueued leaves for the next one
             p ^= 1;
@@ -2819,16 +3530,52 @@ pub(super) fn decode(
 
         stats.launches += 1;
         stats.accept_hist[a] += 1;
-        for i in 0..k as usize {
+        // [gate] this step verified only its valid rows; its walk wrote the next step's. The
+        // drafts it may have accepted are bounded by the verified core (`ds_accept_cap`): a
+        // draft from a row that was not computed would not be the target's token.
+        let cap = if gate_on {
+            crate::verified::ds_accept_cap(gate_rows, t)
+        } else {
+            k
+        };
+        if a as u64 > cap {
+            let _ = eng.dev.sync_all();
+            return Err(format!(
+                "spec step at cursor {cursor}: the card accepted {a} drafts in a step of {t} rows with {gate_rows} valid rows (at most {cap})"
+            ));
+        }
+        let valid = cap + 1;
+        // [branch] this step's rows were described by the report read one step ago
+        if let (Some(b), Some(rows)) = (branch.as_mut(), report.as_ref()) {
+            if let Some(bmin) = b.observe(rows, kblk, k, a) {
+                tryd!(write_branch(eng, bmin));
+            }
+        }
+        if gate_on {
+            let next = tryd!(read_i32s(eng, gate_addr[f.p ^ 1], dspine::GATE_WORDS as usize));
+            gate_rows = (next[1].max(1)) as u64;
+            report = Some(GateReport {
+                valid: gate_rows,
+                trusted: next[2].max(1) as u64,
+                lookup: next[3].max(0) as u64,
+            });
+        }
+        for i in 0..cap as usize {
             stats.verified[i] += 1;
         }
         *stats.widths.entry(k).or_insert(0) += 1;
-        policy.observe(k, a, step_ms);
+        policy.observe(f.class, k, a, step_ms);
         // the first launches of a request start on an idle card and are not steady-state steps
         if stats.launches > 2 {
             let e = width_ms.entry(k).or_insert((0.0, 0));
             e.0 += step_ms;
             e.1 += 1;
+            if gate_on {
+                let g = gate_stat.entry(valid).or_insert((0, 0.0, 0));
+                g.0 += 1;
+                g.1 += step_ms;
+                g.2 += a as u64;
+            }
         }
 
         // row `i` of the verify gave emitted token `i` (the accepted drafts, then the bonus)
@@ -2856,6 +3603,18 @@ pub(super) fn decode(
         }
 
         cursor += n_emit as u64;
+        if lookup_check {
+            // debug: the lookup rows and valid rows this step left for the next one, against the
+            // host twin on the request's own tokens
+            tryd!(check_lookup_rows(
+                eng,
+                f.p ^ 1,
+                &generated[n0 - 1..],
+                gate_on,
+                f.bmin,
+                &mut lookup_stat
+            ));
+        }
         if let Some(o) = &oracle {
             // the next step's row 0 is the bonus token; its drafts are the known continuation
             cur_ids = oracle_ids(o, generated);
@@ -2899,6 +3658,59 @@ pub(super) fn decode(
             "[gaudium] spec step time by verify width (completion interval, first 2 launches excluded): {}",
             per.join(", ")
         );
+        if gate_on {
+            let per: Vec<String> = gate_stat
+                .iter()
+                .map(|(v, (n, ms, acc))| {
+                    format!("{v}: x{n} {:.2} ms a={:.2}", ms / *n as f64, *acc as f64 / *n as f64)
+                })
+                .collect();
+            let (n, rows): (u64, u64) = gate_stat
+                .iter()
+                .fold((0, 0), |(n, r), (v, g)| (n + g.0, r + v * g.0));
+            eprintln!(
+                "[gaudium] spec gate: mean valid rows {:.2} | by valid rows (launches, ms/launch, accepted drafts/launch): {}",
+                rows as f64 / n.max(1) as f64,
+                per.join(", ")
+            );
+            let per: Vec<String> = policy
+                .seen
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.0 > 0)
+                .map(|(c, e)| {
+                    format!(
+                        "{c}: x{} K={:.1} a={:.2}",
+                        e.0,
+                        e.1 as f64 / e.0 as f64,
+                        e.2 as f64 / e.0 as f64
+                    )
+                })
+                .collect();
+            if let Some(b) = &branch {
+                eprintln!(
+                    "[gaudium] spec lookup branch: match threshold {} / {}: {} of {} launches under {}, {} changes",
+                    b.strict, b.low, b.at_low, stats.launches, b.low, b.changes
+                );
+            }
+            eprintln!(
+                "[gaudium] spec width by report (kind: launches, drafts verified/launch, accepted/launch; kinds 0-3 = the walk trusts up to 1 / 3 / 7 / more drafts, 4 = its whole block, 5 = lookup rows at a cut chain, 6 = lookup rows after the block): {}",
+                per.join(", ")
+            );
+        }
+    }
+    if lookup_check && eng.specdec.as_ref().unwrap().verbose {
+        eprintln!(
+            "[gaudium] spec lookup check: {} steps equal to the host twin | lookup rows laid out in {} | match tokens (steps): {}",
+            lookup_stat.steps,
+            lookup_stat.used,
+            lookup_stat
+                .by_n
+                .iter()
+                .map(|(n, c)| format!("{n}: x{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     eng.specdec.as_mut().unwrap().last_stats = stats.clone();
     eng.specdec.as_mut().unwrap().width_cost[usize::from(sampled)] = policy.into_cost();
@@ -2927,6 +3739,151 @@ fn calibrate_drafter(eng: &mut Qwen3Engine) -> Result<(), String> {
 /// `sample_check` of a coupled DSpine block: walks the block again on the host from the card's
 /// own scores, candidates and row scales (the CPU twin of `gaudium_ds_cwalk`) and compares the
 /// drafts. `base` = the block anchor's sequence index. No-op for other drafters.
+/// What the lookup check saw over a request.
+#[derive(Debug, Default)]
+struct LookupCheckStat {
+    steps: u64,
+    used: u64,
+    by_n: BTreeMap<u64, u64>,
+}
+
+/// Debug (`--draft-lookup-check`): the ids and valid rows a step left for the next one (step
+/// parity `q`) against [`dspine::lookup_twin`] on the request's tokens. `gen` = the generated
+/// tokens from the first one (the first step's root) to the next step's root.
+fn check_lookup_rows(
+    eng: &mut Qwen3Engine,
+    q: usize,
+    gen: &[i32],
+    gated: bool,
+    branch_min: u64,
+    stat: &mut LookupCheckStat,
+) -> Result<(), String> {
+    let (dc, ids_addr, a_addr, chain_addr, walk_addr, mut seq) = {
+        let rt = eng.specdec.as_ref().expect("spec runtime");
+        let d = rt.drafter.as_ref().expect("the lookup rows are a DSpine drafter's");
+        let chain = rt
+            .addr
+            .get("next_chain")
+            .copied()
+            .ok_or("lookup check: the step has no next_chain tensor")?;
+        (
+            d.cfg.clone(),
+            rt.addr[&format!("sp_ids{q}")],
+            rt.addr[&format!("sp_a{q}")],
+            chain,
+            rt.addr.get(dspine::GATE_WALK).copied(),
+            rt.prompt.clone(),
+        )
+    };
+    seq.extend_from_slice(gen);
+    let w = dc.step_ids() as usize;
+    let chain = read_i32s(eng, chain_addr, dc.block as usize)?;
+    let got = read_i32s(eng, ids_addr, w)?;
+    let (vw, cf, got_valid) = match (gated, walk_addr) {
+        (true, Some(wa)) => {
+            let walk = read_i32s(eng, wa, dspine::GATE_WORDS as usize)?;
+            let next = read_i32s(eng, a_addr, dspine::GATE_WORDS as usize)?;
+            if next[2] != walk[2] {
+                return Err(format!(
+                    "lookup check at token {}: the tail handed on {} trusted rows, the walk wrote {}",
+                    seq.len() + gen.len(),
+                    next[2],
+                    walk[2]
+                ));
+            }
+            (walk[1].max(0) as u64, walk[2].max(0) as u64, Some((next[1], next[3])))
+        }
+        (true, None) => return Err("lookup check: the gated step has no walk tensor".into()),
+        (false, _) => (dc.block, dc.block, None),
+    };
+    if seq.last() != chain.first() {
+        return Err(format!(
+            "lookup check at token {}: the block's root {:?} is not the last verified token {:?}",
+            seq.len(),
+            chain.first(),
+            seq.last()
+        ));
+    }
+    let mode = if gated {
+        dc.lookup_branch
+    } else {
+        crate::verified::LookupMode::LookTail
+    };
+    let want = dspine::lookup_twin(
+        &seq,
+        &chain,
+        vw,
+        cf,
+        w,
+        mode,
+        dc.lookup_cap(),
+        dc.lookup_nmin(gated),
+        // (the threshold on the card when the step that laid these rows out was launched)
+        if branch_min > 0 { branch_min } else { dc.lookup_branch_min },
+        dc.lookup_branch_rows,
+    );
+    let want_laid = if want.used {
+        want.valid.saturating_sub(1 + crate::verified::ds_lookup_cut(mode, dc.block - 1, cf))
+    } else {
+        0
+    };
+    if want.ids != got
+        || got_valid.is_some_and(|(v, g)| v as i64 != want.valid as i64 || g as i64 != want_laid as i64)
+    {
+        // what the scan's members reported, and where the card's two history buffers differ
+        // from the request's tokens (the one this step wrote holds all of them, the one it read
+        // everything but the last steps' tokens; before the second step one of them is unwritten)
+        let mut seen = String::new();
+        let (part_addr, hist_addrs) = {
+            let rt = eng.specdec.as_ref().expect("spec runtime");
+            (
+                rt.addr.get("pl_part").copied(),
+                [rt.addr.get("sp_hist0").copied(), rt.addr.get("sp_hist1").copied()],
+            )
+        };
+        if let Some(pa) = part_addr {
+            let part = read_i32s(eng, pa, 48)?;
+            let best: Vec<(i32, i32)> = part.chunks(2).map(|c| (c[0], c[1])).collect();
+            seen += &format!("; scan members (tokens, end): {best:?}");
+        }
+        let settled = seq.len().saturating_sub(80);
+        let per = (eng.stage_io.as_slice().len() / 4).max(1);
+        for (b, addr) in hist_addrs.iter().enumerate() {
+            let Some(addr) = *addr else { continue };
+            let (mut bad, mut first, mut last) = (0usize, None, 0usize);
+            let mut at = 0usize;
+            while at < settled {
+                let n = per.min(settled - at);
+                let got = read_i32s(eng, addr + (at * 4) as u64, n)?;
+                for (i, (g, w)) in got.iter().zip(&seq[at..at + n]).enumerate() {
+                    if g != w {
+                        bad += 1;
+                        first.get_or_insert(at + i);
+                        last = at + i;
+                    }
+                }
+                at += n;
+            }
+            seen += &format!(
+                "; history buffer {b}: {bad} of its first {settled} positions differ from the request's tokens{}",
+                first.map_or(String::new(), |f| format!(" (first {f}, last {last})"))
+            );
+        }
+        return Err(format!(
+            "lookup check at token {}: the card laid out {got:?} (valid rows, lookup rows {got_valid:?}), the host twin {:?} (valid rows {}, lookup rows {want_laid}; match of {} tokens ending at {}, walk rows {vw}, trusted {cf}, chain {chain:?}){seen}",
+            seq.len(),
+            want.ids,
+            want.valid,
+            want.n,
+            want.p
+        ));
+    }
+    stat.steps += 1;
+    stat.used += u64::from(want.used);
+    *stat.by_n.entry(want.n).or_insert(0) += 1;
+    Ok(())
+}
+
 fn check_coupled_walk(eng: &mut Qwen3Engine, base: u32) -> Result<(), String> {
     let Some(rt) = eng.specdec.as_ref() else {
         return Ok(());
@@ -3143,6 +4100,270 @@ mod tests {
         // near the end of the context only widths that fit are offered
         assert_eq!(p.choose(8), 7);
         assert_eq!(p.choose(3), 0);
+    }
+
+    #[test]
+    fn a_report_is_classed_by_the_walks_trust_and_the_lookup_rows() {
+        let r = |trusted, lookup| GateReport {
+            valid: 16,
+            trusted,
+            lookup,
+        };
+        // a block of 15 drafts: the root alone .. the whole block
+        assert_eq!(signal_class(&r(1, 0), 15), 0);
+        assert_eq!(signal_class(&r(2, 0), 15), 0);
+        assert_eq!(signal_class(&r(3, 0), 15), 1);
+        assert_eq!(signal_class(&r(4, 0), 15), 1);
+        assert_eq!(signal_class(&r(5, 0), 15), 2);
+        assert_eq!(signal_class(&r(8, 0), 15), 2);
+        assert_eq!(signal_class(&r(9, 0), 15), 3);
+        assert_eq!(signal_class(&r(15, 0), 15), 3);
+        assert_eq!(signal_class(&r(16, 0), 15), 4);
+        // lookup rows: at a cut chain, or after the whole block
+        assert_eq!(signal_class(&r(1, 15), 15), 5);
+        assert_eq!(signal_class(&r(9, 3), 15), 5);
+        assert_eq!(signal_class(&r(16, 16), 15), 6);
+        // the first step's "every row" report
+        assert_eq!(signal_class(&r(64, 0), 15), 4);
+        for t in 0..40 {
+            for l in 0..3 {
+                assert!(signal_class(&r(t, l), 15) < SIGNAL_CLASSES);
+            }
+        }
+    }
+
+    #[test]
+    fn the_signal_policy_learns_each_kind_of_report_on_its_own() {
+        let all = |_: u64| true;
+        let mut base = WidthPolicy::new(&[7, 15, 31]);
+        for &(k, ms) in &[(31u64, 25.0), (15, 20.6), (7, 18.9)] {
+            for _ in 0..WidthPolicy::MIN_TIMED {
+                base.observe(k, 2, ms);
+            }
+        }
+        let mut p = SignalPolicy::new(base);
+        // prose: the walk trusts little and two drafts hold; copied text: lookup rows hold
+        for _ in 0..60 {
+            let k = p.choose(Some(0), 4096, &[], &all);
+            p.observe(Some(0), k, 2.min(k as usize), [18.9, 20.6, 25.0][(k as usize) / 15]);
+            let k = p.choose(Some(5), 4096, &[], &all);
+            p.observe(Some(5), k, k as usize, [18.9, 20.6, 25.0][(k as usize) / 15]);
+        }
+        assert_eq!(p.choose(Some(0), 4096, &[], &all), 7);
+        assert_eq!(p.choose(Some(5), 4096, &[], &all), 31);
+        // a kind not seen yet: the lookup kinds start from their prior (wide), the walk's kinds
+        // from what the request has shown
+        assert_eq!(p.choose(Some(6), 4096, &[], &all), 31);
+        let seen = p.choose(None, 4096, &[], &all);
+        assert_eq!(p.choose(Some(2), 4096, &[], &all), seen);
+        // room and the verify area still bound the choice
+        assert_eq!(p.choose(Some(5), 20, &[], &all), 15);
+        assert_eq!(p.choose(Some(5), 4096, &[], &|k| k < 31), 15);
+        assert_eq!(p.choose(Some(5), 4096, &[], &|_| false), 0);
+        // the counts the report line prints
+        assert_eq!(p.seen[0].0, 60);
+        assert_eq!(p.seen[5].2, p.seen[5].1);
+    }
+
+    #[test]
+    fn the_branch_threshold_follows_how_the_branchs_rows_fare() {
+        let rows = |trusted, lookup| GateReport {
+            valid: 16,
+            trusted,
+            lookup,
+        };
+        use crate::verified::LookupMode::{LookCut, LookRoot};
+        let mut b = BranchThreshold::new(16, 8, LookRoot);
+        assert_eq!(b.now, 16);
+        // steps without lookup rows, or with lookup rows after a whole block, say nothing
+        assert_eq!(b.observe(&rows(3, 0), 15, 31, 15), None);
+        assert_eq!(b.observe(&rows(16, 16), 15, 31, 31), None);
+        assert_eq!(b.now, 16);
+        // a copy: the branch's rows are accepted, the low threshold is taken at once
+        assert_eq!(b.observe(&rows(2, 15), 15, 31, 12), Some(8));
+        assert_eq!(b.observe(&rows(2, 15), 15, 31, 15), None);
+        // one miss among hits changes nothing; a run of misses returns to the strict one
+        assert_eq!(b.observe(&rows(2, 15), 15, 31, 0), None);
+        assert_eq!(b.now, 8);
+        let mut back = None;
+        for _ in 0..6 {
+            back = back.or(b.observe(&rows(1, 15), 15, 31, 1));
+        }
+        assert_eq!((back, b.now, b.changes), (Some(16), 16, 2));
+        // prose: a branch whose rows miss from the start never leaves the strict threshold
+        let mut p = BranchThreshold::new(16, 8, LookRoot);
+        for _ in 0..10 {
+            assert_eq!(p.observe(&rows(2, 15), 15, 31, 2), None);
+        }
+        assert_eq!((p.now, p.changes), (16, 0));
+        // a low threshold at or above the strict one is one fixed threshold
+        let mut f = BranchThreshold::new(8, 16, LookRoot);
+        assert_eq!(f.observe(&rows(2, 15), 15, 31, 15), None);
+        assert_eq!(f.now, 8);
+        // the cut mode keeps the drafts the walk trusts in front of the lookup rows: a step that
+        // accepts those seven and no lookup row says the match failed, however many it accepted
+        let mut c = BranchThreshold::new(16, 8, LookCut);
+        for _ in 0..10 {
+            assert_eq!(c.observe(&rows(8, 8), 15, 31, 7), None);
+        }
+        assert_eq!((c.now, c.changes), (16, 0));
+        // and lookup rows accepted behind them count as in the root mode
+        let mut c = BranchThreshold::new(16, 8, LookCut);
+        assert_eq!(c.observe(&rows(8, 8), 15, 31, 15), Some(8));
+        // a step that tested no lookup row says nothing: a 7-draft step ends where the lookup
+        // rows begin, and a chain that broke at the third kept draft never reached them
+        for _ in 0..10 {
+            assert_eq!(c.observe(&rows(8, 8), 15, 7, 7), None);
+            assert_eq!(c.observe(&rows(8, 8), 15, 31, 2), None);
+        }
+        assert_eq!((c.now, c.changes), (8, 1));
+    }
+
+    #[test]
+    fn a_lazy_policy_times_the_two_narrowest_widths_and_draws_a_line_for_the_wider() {
+        let all = |_: u64| true;
+        let mut p = SignalPolicy::new(WidthPolicy::new(&[7, 15, 31]));
+        p.lazy_wide = true;
+        // a long context: 27 ms and 1.6 ms per row; two drafts hold
+        let ms = |k: u64| 27.0 + 1.6 * (k + 1) as f64;
+        let mut launched = Vec::new();
+        for _ in 0..12 {
+            let k = p.choose(None, 4096, &[], &all);
+            launched.push(k);
+            p.observe(None, k, 2.min(k as usize), ms(k));
+        }
+        // the 15-wide and the 7-wide step are timed three times each; the 31-wide never runs
+        assert_eq!(launched[..6], [15, 15, 15, 7, 7, 7]);
+        assert!(!launched.contains(&31), "{launched:?}");
+        let line = p.base.cost_extrapolated();
+        let t31 = line.measured["chain31"].0;
+        assert!((t31 - ms(31)).abs() < 0.01, "{t31}");
+        // a report under which the drafts hold still reaches the wide step (at this row cost
+        // by way of the 15-wide one), and its own time then replaces the line's
+        let mut ks = Vec::new();
+        for _ in 0..12 {
+            let k = p.choose(Some(6), 4096, &[], &all);
+            ks.push(k);
+            p.observe(Some(6), k, k as usize, if k == 31 { 70.0 } else { ms(k) });
+        }
+        assert_eq!(ks[0], 15, "{ks:?}");
+        assert!(ks[6..].iter().all(|&k| k == 31), "{ks:?}");
+        assert!((p.base.cost_extrapolated().measured["chain31"].0 - 70.0).abs() < 0.01);
+        // the plain policy still times every width, widest first
+        let q = SignalPolicy::new(WidthPolicy::new(&[7, 15, 31]));
+        assert_eq!(q.choose(None, 4096, &[], &all), 31);
+    }
+
+    #[test]
+    fn where_lookup_rows_miss_the_signal_policy_stops_launching_wide() {
+        let all = |_: u64| true;
+        let mut base = WidthPolicy::new(&[7, 15, 31]);
+        // a long context: a row costs 1.6 ms
+        let ms = |k: u64| 27.0 + 1.6 * (k + 1) as f64;
+        for &k in &[31u64, 15, 7] {
+            for _ in 0..WidthPolicy::MIN_TIMED {
+                base.observe(k, 3, ms(k));
+            }
+        }
+        let mut p = SignalPolicy::new(base);
+        let mut wide = 0;
+        for i in 0..40 {
+            let k = p.choose(Some(5), 4096, &[], &all);
+            if i >= 20 && k == 31 {
+                wide += 1;
+            }
+            p.observe(Some(5), k, 1, ms(k));
+        }
+        assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn wide_steps_run_while_their_rows_times_chunks_stay_in_the_area() {
+        use crate::verified::{ds_area_chunks, ds_step_in_area, ds_verify_area};
+        // 12 rows at the full context of 64 chunks (262144 tokens)
+        let area = ds_verify_area(12, 64);
+        assert_eq!(ds_area_chunks(32, area, 64), 24);
+        assert_eq!(ds_area_chunks(16, area, 64), 48);
+        assert_eq!(ds_area_chunks(12, area, 64), 64);
+        assert_eq!(ds_area_chunks(8, area, 64), 64);
+        assert_eq!(ds_area_chunks(1, area, 64), 64);
+        assert!(ds_step_in_area(32, 24, area) && !ds_step_in_area(32, 25, area));
+        assert!(ds_step_in_area(16, 48, area) && !ds_step_in_area(16, 49, area));
+        // without a limit (the widest step's own area) every width runs everywhere
+        let full = ds_verify_area(32, 64);
+        for t in [1, 8, 16, 32] {
+            assert_eq!(ds_area_chunks(t, full, 64), 64);
+        }
+        // a context too short for a width at all
+        assert_eq!(ds_area_chunks(32, ds_verify_area(12, 2), 2), 0);
+    }
+
+    #[test]
+    fn only_the_verify_scores_and_probabilities_share_the_prefill_scratch() {
+        for n in ["L3_scores", "L11_P", "L63_scores"] {
+            assert!(is_step_transient(n), "{n}");
+        }
+        // what a later launch or the host reads stays in the step arena, and so do the lanes'
+        // and the drafter's buffers
+        for n in [
+            "L3_kcache", "L3_stats", "L3_qb", "L3_ao_part", "L_scores", "Lx_P", "logits", "tokens",
+            "blk_scores", "D0_scores", "s1_L3_scores", "sp_ids0", "L3_Px", "scores",
+        ] {
+            assert!(!is_step_transient(n), "{n}");
+        }
+        // the step graph's own names
+        let spec = qwen38_27b_spec();
+        let gb = build_spec_step_graph(&spec, 8192, 2, 16, 16, None, &[]);
+        let shared: Vec<String> = gb
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|t| t.0)
+            .filter(|n| is_step_transient(n))
+            .collect();
+        let attn = spec.n_layers as usize - spec.n_linear_layers();
+        assert_eq!(shared.len(), 2 * attn, "{shared:?}");
+        // each is written by one node and read by one node of the same graph
+        for n in &shared {
+            let (mut w, mut r) = (0, 0);
+            for node in gb.node_io_views() {
+                w += node.outputs.iter().filter(|t| t.name == n.as_str()).count();
+                r += node.inputs.iter().filter(|t| t.name == n.as_str()).count();
+            }
+            assert_eq!((w, r), (1, 1), "{n}");
+        }
+        assert_eq!(crate::verified::ds_shared_scratch(5, 9), 9);
+        assert_eq!(crate::verified::ds_shared_scratch(9, 5), 9);
+        // the layout inside the region: unit-aligned starts, at least one unit each
+        use crate::verified::{ds_shared_at, ds_shared_end, ds_shared_fits};
+        let (a0, e0) = (ds_shared_at(0), ds_shared_end(ds_shared_at(0), 100));
+        let a1 = ds_shared_at(e0);
+        let e1 = ds_shared_end(a1, 300);
+        assert_eq!((a0, e0, a1, e1, ds_shared_at(e1)), (0, 256, 256, 556, 768));
+        assert!(ds_shared_fits(768, 768) && !ds_shared_fits(769, 768));
+        // a buffer of no bytes still takes a unit (no two buffers at one address)
+        assert_eq!(ds_shared_end(256, 0), 512);
+        // who may share: one stream, steps whose shared buffers hold nothing between launches
+        use crate::verified::ds_share_allowed;
+        assert!(ds_share_allowed(1, true));
+        assert!(!ds_share_allowed(2, true) && !ds_share_allowed(1, false));
+    }
+
+    #[test]
+    fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
+        use crate::verified::ds_step_room;
+        // without lookup rows a step may end at the context's last position
+        assert_eq!((ds_step_room(32, false), ds_step_room(1, false), ds_step_room(0, false)), (32, 1, 0));
+        // with them the history takes one more element than the step has rows
+        assert_eq!((ds_step_room(32, true), ds_step_room(1, true), ds_step_room(0, true)), (31, 0, 0));
+    }
+
+    #[test]
+    fn a_listed_step_has_an_id_for_every_row() {
+        use crate::verified::ds_width_in_step;
+        // a block of 16 rows alone, and with 16 lookup rows after it
+        assert!(ds_width_in_step(16, 16, 0) && !ds_width_in_step(17, 16, 0));
+        assert!(ds_width_in_step(32, 16, 16) && !ds_width_in_step(33, 16, 16));
+        assert!(ds_width_in_step(8, 16, 0));
     }
 
     #[test]

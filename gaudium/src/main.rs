@@ -274,6 +274,15 @@ fn print_usage() {
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
          \x20                       its activation-scale table with --fp8-act)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
+         \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
+         \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
+         \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\
+         \x20 --draft-full-rows <R> / --draft-share-scratch <0|1>\n\
+         \x20                       Experiments, as under --generate, for every model with a\n\
+         \x20                       DSpine drafter. A model takes the options it can: the gate\n\
+         \x20                       and the lookup branch need a hybrid model, the row limit and\n\
+         \x20                       the shared scratch one stream (no --parallel); the others are\n\
+         \x20                       dropped for that model. The output is unchanged\n\
          \x20 --no-vision           Load no vision tower: every model is served text only. By default\n\
          \x20                       a model whose checkpoint has a vision tower takes images (JPEG,\n\
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
@@ -659,6 +668,82 @@ fn print_usage() {
          \x20                       GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue\n\
          \x20                       library are in the kernels directory). Drafts only: the output\n\
          \x20                       is unchanged\n\
+         \x20 --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are\n\
+         \x20                       worth computing: those whose chain it believes right with\n\
+         \x20                       probability above p (0 < p < 1; from its own candidate scores).\n\
+         \x20                       The next step skips the recurrent rows past them and accepts\n\
+         \x20                       no draft from a skipped row. A skipped row saves only the\n\
+         \x20                       recurrent layers' share of its cost, so p is meant to be low.\n\
+         \x20                       Greedy requests of a hybrid model with checkpointed verify\n\
+         \x20                       rows. The output is unchanged\n\
+         \x20 --draft-gate-min <N>  Drafts --draft-gate always keeps (default 1)\n\
+         \x20 --draft-gate-cut <p>  With --draft-gate: the chain probability above which the walk\n\
+         \x20                       trusts a draft (0 < p < 1, default 0.5, never below\n\
+         \x20                       --draft-gate). The rows it trusts decide where lookup rows\n\
+         \x20                       start (--draft-lookup-branch) and what the width policy learns\n\
+         \x20                       from; every row above --draft-gate is still computed\n\
+         \x20 --draft-gate-width <0|1>  With --draft-gate and several --draft-k widths: the\n\
+         \x20                       width policy keeps its acceptance per kind of report the card\n\
+         \x20                       last gave (how far the walk trusts its block, whether lookup\n\
+         \x20                       rows were laid out) and chooses each step's width from the\n\
+         \x20                       kind's record and the measured step times (default 1); 0 =\n\
+         \x20                       one record for the whole request\n\
+         \x20 --draft-share-scratch <0|1>  Experiment: the attention scores and probabilities of\n\
+         \x20                       the verify rows live in the prefill scratch region instead of\n\
+         \x20                       buffers of their own (default 0). A step and a prefill tile\n\
+         \x20                       never run at the same time on one stream and keep nothing\n\
+         \x20                       there between launches, so the plan holds the larger of the\n\
+         \x20                       two needs, not their sum. DSpine chains, one stream\n\
+         \x20 --draft-full-rows <R> Rows of the widest verify step that runs at every context\n\
+         \x20                       length (default: the widest --draft-k step). A wider listed\n\
+         \x20                       step runs while its rows x 4096-token chunks of context stay\n\
+         \x20                       within R x the chunks of --max-ctx, so the plan holds the\n\
+         \x20                       verify rows' attention buffers for R rows at the full context\n\
+         \x20                       and the wide steps serve the shorter prompts. DSpine chains\n\
+         \x20 --draft-block <N>     Experiment: run the DSpine block with N rows (the anchor and\n\
+         \x20                       N - 1 drafts, 2..32) instead of the checkpoint's block_size, so\n\
+         \x20                       --draft-k may list widths up to N - 1. Rows past the trained\n\
+         \x20                       length are extrapolation. Drafts only: the output is unchanged\n\
+         \x20 --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block\n\
+         \x20                       (block rows + L <= 32). The card finds the most recent earlier\n\
+         \x20                       place where the block's last tokens (up to 4) occurred in the\n\
+         \x20                       prompt or the output so far and proposes the L tokens that\n\
+         \x20                       followed; --draft-k may then list widths up to block - 1 + L.\n\
+         \x20                       With --draft-gate the lookup rows run only when the walk\n\
+         \x20                       trusts its whole block and a match of two or more tokens\n\
+         \x20                       exists.\n\
+         \x20                       Image positions are never matched or proposed. One stream\n\
+         \x20                       (refused with several lanes). Drafts only: the output is\n\
+         \x20                       unchanged\n\
+         \x20 --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a\n\
+         \x20                       match of up to N tokens (2..16) instead of 4, so the longest\n\
+         \x20                       earlier occurrence wins over a more recent short one\n\
+         \x20 --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and\n\
+         \x20                       --draft-gate: when the walk does not trust its whole block,\n\
+         \x20                       the lookup rows take the rows after the drafts it trusts (cut) or after the\n\
+         \x20                       verified token (root) instead of being left out, when a\n\
+         \x20                       match of --draft-lookup-branch-min tokens exists there\n\
+         \x20                       (default off: lookup rows only after a whole block). Without\n\
+         \x20                       --draft-lookup-match the search then counts up to 16 tokens,\n\
+         \x20                       so it can reach the branch's threshold; a match length below\n\
+         \x20                       --draft-lookup-branch-min is refused\n\
+         \x20 --draft-lookup-branch-min <N>  Match tokens --draft-lookup-branch needs (1..16,\n\
+         \x20                       default 16): what a request starts with\n\
+         \x20 --draft-lookup-branch-low <N>  Match tokens --draft-lookup-branch needs while the\n\
+         \x20                       rows it lays out are being accepted (1..16, default 8, never\n\
+         \x20                       above --draft-lookup-branch-min). A request whose output\n\
+         \x20                       copies its prompt moves to this threshold; one whose lookup\n\
+         \x20                       rows fail goes back to the strict one\n\
+         \x20 --draft-lookup-branch-rows <L>  Most lookup rows --draft-lookup-branch lays out at\n\
+         \x20                       a cut chain (default 0: as many as the step has rows)\n\
+         \x20 --draft-gate-fresh <0|1>  Experiment, with --draft-gate-width: launch a step only\n\
+         \x20                       after the step before it completed, so its width follows\n\
+         \x20                       that step's own report (default 0: two launches in flight,\n\
+         \x20                       the width follows the report one step older)\n\
+         \x20 --draft-lookup-check  Debug, with --draft-lookup-match or --draft-lookup-branch:\n\
+         \x20                       after every step the host recomputes the lookup rows and\n\
+         \x20                       the valid rows from the request's tokens and fails the\n\
+         \x20                       request when the card's differ (one launch in flight)\n\
          \x20 --width-sweep         Measurement: every request runs once per fixed verify width of\n\
          \x20                       --draft-k, then once with the width policy (compare the\n\
          \x20                       policy against the best fixed width per prompt)\n\
@@ -981,6 +1066,21 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut k0_pipeline: Option<bool> = None;
     let mut gdn_fast_rows: Option<bool> = None;
     let mut draft_ring: Option<bool> = None;
+    let mut draft_gate: Option<f32> = None;
+    let mut draft_gate_min: Option<u64> = None;
+    let mut draft_gate_cut: Option<f32> = None;
+    let mut draft_full_rows: Option<u64> = None;
+    let mut draft_share_scratch: Option<bool> = None;
+    let mut draft_gate_width: Option<bool> = None;
+    let mut draft_block: Option<u64> = None;
+    let mut draft_lookup: Option<u64> = None;
+    let mut draft_lookup_match: Option<u64> = None;
+    let mut draft_lookup_branch: Option<gaudium::verified::LookupMode> = None;
+    let mut draft_lookup_branch_min: Option<u64> = None;
+    let mut draft_lookup_branch_rows: Option<u64> = None;
+    let mut draft_lookup_branch_low: Option<u64> = None;
+    let mut draft_gate_fresh: Option<bool> = None;
+    let mut draft_lookup_check = false;
     let mut width_sweep = false;
 
     let mut i = 0usize;
@@ -1163,6 +1263,126 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     &next_val(&mut i, "--draft-ring")?,
                     "--draft-ring",
                 )?)
+            }
+            "--draft-lookup" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup".to_string())?;
+                if n > 30 {
+                    return Err("--draft-lookup: at most 30 rows".into());
+                }
+                draft_lookup = Some(n);
+            }
+            "--draft-lookup-match" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-match")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-match".to_string())?;
+                if !(2..=16).contains(&n) {
+                    return Err("--draft-lookup-match: 2..=16 tokens".into());
+                }
+                draft_lookup_match = Some(n);
+            }
+            "--draft-lookup-branch" => {
+                use gaudium::verified::LookupMode as M;
+                draft_lookup_branch = Some(
+                    match next_val(&mut i, "--draft-lookup-branch")?.as_str() {
+                        "off" => M::LookTail,
+                        "cut" => M::LookCut,
+                        "root" => M::LookRoot,
+                        _ => return Err("--draft-lookup-branch: off, cut or root".into()),
+                    },
+                );
+            }
+            "--draft-lookup-branch-min" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-min")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-min".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("--draft-lookup-branch-min: 1..=16 tokens".into());
+                }
+                draft_lookup_branch_min = Some(n);
+            }
+            "--draft-lookup-branch-low" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-low")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-low".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("--draft-lookup-branch-low: 1..=16 tokens".into());
+                }
+                draft_lookup_branch_low = Some(n);
+            }
+            "--draft-lookup-branch-rows" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-rows")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-rows".to_string())?;
+                if n > 31 {
+                    return Err("--draft-lookup-branch-rows: at most 31 rows".into());
+                }
+                draft_lookup_branch_rows = Some(n);
+            }
+            "--draft-gate-fresh" => {
+                draft_gate_fresh = Some(parse_switch(
+                    &next_val(&mut i, "--draft-gate-fresh")?,
+                    "--draft-gate-fresh",
+                )?)
+            }
+            "--draft-lookup-check" => draft_lookup_check = true,
+            "--draft-block" => {
+                let n: u64 = next_val(&mut i, "--draft-block")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-block".to_string())?;
+                if !(2..=32).contains(&n) {
+                    return Err("--draft-block: a block has 2..=32 rows".into());
+                }
+                draft_block = Some(n);
+            }
+            "--draft-gate" => {
+                let p: f32 = next_val(&mut i, "--draft-gate")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate".to_string())?;
+                if !(p > 0.0 && p < 1.0) {
+                    return Err("--draft-gate: a probability above 0 and below 1".into());
+                }
+                draft_gate = Some(p);
+            }
+            "--draft-gate-width" => {
+                draft_gate_width = Some(parse_switch(
+                    &next_val(&mut i, "--draft-gate-width")?,
+                    "--draft-gate-width",
+                )?)
+            }
+            "--draft-gate-cut" => {
+                let p: f32 = next_val(&mut i, "--draft-gate-cut")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate-cut".to_string())?;
+                if !(p > 0.0 && p < 1.0) {
+                    return Err("--draft-gate-cut: a probability above 0 and below 1".into());
+                }
+                draft_gate_cut = Some(p);
+            }
+            "--draft-share-scratch" => {
+                draft_share_scratch = Some(parse_switch(
+                    &next_val(&mut i, "--draft-share-scratch")?,
+                    "--draft-share-scratch",
+                )?)
+            }
+            "--draft-full-rows" => {
+                let n: u64 = next_val(&mut i, "--draft-full-rows")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-full-rows".to_string())?;
+                if n == 0 || n > 32 {
+                    return Err("--draft-full-rows: 1..=32 rows".into());
+                }
+                draft_full_rows = Some(n);
+            }
+            "--draft-gate-min" => {
+                let n: u64 = next_val(&mut i, "--draft-gate-min")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate-min".to_string())?;
+                if n > 31 {
+                    return Err("--draft-gate-min: at most 31 drafts".into());
+                }
+                draft_gate_min = Some(n);
             }
             "--k0-pipeline" => {
                 k0_pipeline = Some(parse_switch(
@@ -1429,6 +1649,51 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     if draft_ring.is_some() {
         cfg.step.draft_ring = draft_ring;
+    }
+    if draft_gate.is_some() {
+        cfg.step.draft_gate = draft_gate;
+    }
+    if draft_gate_min.is_some() {
+        cfg.step.draft_gate_min = draft_gate_min;
+    }
+    if draft_gate_cut.is_some() {
+        cfg.step.draft_gate_cut = draft_gate_cut;
+    }
+    if draft_full_rows.is_some() {
+        cfg.step.draft_full_rows = draft_full_rows;
+    }
+    if draft_share_scratch.is_some() {
+        cfg.step.draft_share_scratch = draft_share_scratch;
+    }
+    if draft_gate_width.is_some() {
+        cfg.step.draft_gate_width = draft_gate_width;
+    }
+    if draft_block.is_some() {
+        cfg.step.draft_block = draft_block;
+    }
+    if draft_lookup.is_some() {
+        cfg.step.draft_lookup = draft_lookup;
+    }
+    if draft_lookup_match.is_some() {
+        cfg.step.draft_lookup_match = draft_lookup_match;
+    }
+    if draft_lookup_branch.is_some() {
+        cfg.step.draft_lookup_branch = draft_lookup_branch;
+    }
+    if draft_lookup_branch_min.is_some() {
+        cfg.step.draft_lookup_branch_min = draft_lookup_branch_min;
+    }
+    if draft_lookup_branch_rows.is_some() {
+        cfg.step.draft_lookup_branch_rows = draft_lookup_branch_rows;
+    }
+    if draft_lookup_branch_low.is_some() {
+        cfg.step.draft_lookup_branch_low = draft_lookup_branch_low;
+    }
+    if draft_gate_fresh.is_some() {
+        cfg.step.draft_gate_fresh = draft_gate_fresh;
+    }
+    if draft_lookup_check {
+        cfg.step.draft_lookup_check = true;
     }
     if draft_vocab_set && matches!(spec_method.as_deref(), Some("dspine" | "dflash2")) {
         // the block drafters' readout rows (the MTP head takes its own below)
@@ -2690,6 +2955,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
+    let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut cache_ram_bytes: Option<u64> = None;
     let mut response_store = gaudium::server::ResponseStoreLimits::default();
     let mut parallel = 1u64;
@@ -2842,6 +3108,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            // the DSpine draft options (experiments): every DSpine model takes those it can
+            f @ ("--draft-gate"
+            | "--draft-gate-cut"
+            | "--draft-block"
+            | "--draft-lookup"
+            | "--draft-lookup-match"
+            | "--draft-lookup-branch"
+            | "--draft-lookup-branch-min"
+            | "--draft-lookup-branch-low"
+            | "--draft-full-rows"
+            | "--draft-share-scratch") => {
+                let v = next_val(&mut i, f)?;
+                draft_step.set_draft_option(f, &v)?;
             }
             "--host" => host = next_val(&mut i, "--host")?,
             "--port" => {
@@ -3193,6 +3473,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         debug_endpoints,
         per_model,
         draft_k,
+        draft_step,
         vision,
         vision_max_patches,
         vision_max_tokens,

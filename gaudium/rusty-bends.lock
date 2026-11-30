@@ -135,12 +135,172 @@ cc2d96177d64bd71  dev_alloc_launch_disjoint  law dev_alloc_launch_disjoint : for
 66013e0cb837f25a  dev_closed_absorbing  law dev_closed_absorbing : for ev : DevEvent { dev_step ( DevClosed { } , ev ) == DevClosed { } : DevState }
 ebbddef48543f39e  dev_drain_blocks_all  law dev_drain_blocks_all : for + s : DevState { Bool.or ( dev_can_alloc ( dev_drain ( s ) ) , Bool.or ( dev_can_dma ( dev_drain ( s ) ) , dev_can_launch ( dev_drain ( s ) ) ) ) == False { } : Bool }
 55d549147ef088a6  dev_drain_idempotent  law dev_drain_idempotent : for s : DevState { dev_drain ( dev_drain ( s ) ) == dev_drain ( s ) : DevState }
+4e0fa0958ec42b66  ds_accept_cap_allows_step  law ds_accept_cap_allows_step : for + a : Nat for + x : Nat { ds_accept_cap ( Nat.add ( 1n + a , x ) , 1n + a ) == a : Nat }
+# promise ds_accept_cap_allows_step: with at least as many rows computed as the step has, a step may accept all of its drafts.
+af5576dd610efe10  ds_accept_cap_allows_valid  law ds_accept_cap_allows_valid : for + a : Nat for + x : Nat { ds_accept_cap ( 1n + a , Nat.add ( 1n + a , x ) ) == a : Nat }
+# promise ds_accept_cap_allows_valid: with every row computed, a step that has the rows may accept all of its valid drafts.
+d4693a8dd7591b7b  ds_accept_cap_inside_step  law ds_accept_cap_inside_step : for + valid : Nat for + t : Nat { Nat.is_le ( ds_accept_cap ( valid , t ) , Nat.sub ( t , 1n ) ) == True { } : Bool }
+# promise ds_accept_cap_inside_step: a step never accepts more drafts than it has draft rows.
+# harm ds_accept_cap_inside_step: the host reads one emitted token per accepted draft from a record sized for the step.
+761ce0a57108a225  ds_accept_cap_inside_valid  law ds_accept_cap_inside_valid : for + valid : Nat for + t : Nat { Nat.is_le ( ds_accept_cap ( valid , t ) , Nat.sub ( valid , 1n ) ) == True { } : Bool }
+# promise ds_accept_cap_inside_valid: a step never accepts a draft from a row that was not computed.
+# harm ds_accept_cap_inside_valid: a row past the valid rows holds no verify result; a draft accepted there is not the target's token.
+88c0a7e9e50d81af  ds_area_chunks_covers_admitted  law ds_area_chunks_covers_admitted : for + tp : Nat for + nch : Nat for + area : Nat for + max_chunks : Nat for inctx : { Nat.is_le ( nch , max_chunks ) == True { } : Bool } for ok : { ds_step_in_area ( 1n + tp , nch , area ) == True { } : Bool } { Nat.is_le ( nch , ds_area_chunks ( 1n + tp , area , max_chunks ) ) == True { } : Bool }
+# promise ds_area_chunks_covers_admitted: every chunk count of the context that a width runs at is at most the chunk count the width is sized at.
+# harm ds_area_chunks_covers_admitted: a step admitted over more chunks than its width was sized at binds buffers planned for a smaller step.
+610ca6d7f0d9906b  ds_area_chunks_in_area  law ds_area_chunks_in_area : for + tp : Nat for + area : Nat for + max_chunks : Nat { ds_step_in_area ( 1n + tp , ds_area_chunks ( 1n + tp , area , max_chunks ) , area ) == True { } : Bool }
+# promise ds_area_chunks_in_area: the chunk count a width is sized at is one the width runs at.
+# harm ds_area_chunks_in_area: buffers sized from a step outside the area are larger than the plan's fit check assumed.
+46b9f5bc99d7fc08  ds_area_chunks_in_context  law ds_area_chunks_in_context : for + t : Nat for + area : Nat for + max_chunks : Nat { Nat.is_le ( ds_area_chunks ( t , area , max_chunks ) , max_chunks ) == True { } : Bool }
+# promise ds_area_chunks_in_context: the chunk count a width is sized at is one of the context's.
+# harm ds_area_chunks_in_context: a step graph over more chunks than the context has names K / V cache chunks that do not exist.
 33b5711274c7c96f  ds_ctx_rows_linear_without_ring  law ds_ctx_rows_linear_without_ring : for l : Nat { ds_ctx_rows ( 0n , l ) == l : Nat }
 89f184e7cd33ee14  ds_ctx_rows_never_exceed_linear  law ds_ctx_rows_never_exceed_linear : for + ring : Nat for + l : Nat { Nat.is_le ( ds_ctx_rows ( ring , l ) , l ) == True { } : Bool }
 b48c8a581f14cf08  ds_draft_rows_inside_vocab  law ds_draft_rows_inside_vocab : for + a : Nat for + v : Nat for h : Bool { Nat.is_le ( ds_draft_rows ( Nat.min ( a , v ) , v , h ) , v ) == True { } : Bool }
+50795fe31a232890  ds_lookup_cut_inside_block  law ds_lookup_cut_inside_block : for mode : LookupMode for + k : Nat for + vw : Nat { Nat.is_le ( ds_lookup_cut ( mode , k , vw ) , k ) == True { } : Bool }
+# promise ds_lookup_cut_inside_block: the lookup key never includes more drafts than the block has.
+# harm ds_lookup_cut_inside_block: the kernels index the block's ids with this count; one more reads past the tensor.
+18666384880df898  ds_lookup_cut_keeps_trusted  law ds_lookup_cut_keeps_trusted : for + v : Nat for + x : Nat { ds_lookup_cut ( LookCut { } , Nat.add ( v , x ) , 1n + v ) == v : Nat }
+# promise ds_lookup_cut_keeps_trusted: the cut mode keeps every draft the walk trusts, when the block has them.
+69e07fb5ac77f78f  ds_lookup_cut_match_used  law ds_lookup_cut_match_used : for t : Nat for + b : Nat for x : Nat { ds_lookup_used ( LookCut { } , False { } , Nat.add ( 1n + b , x ) , t , 1n + b , True { } ) == True { } : Bool }
+# promise ds_lookup_cut_match_used: at a cut chain, the cut mode lays out a match of at least the tokens asked for whose continuation is a real token.
+0edbf3acb7e83d8e  ds_lookup_cut_within_kept  law ds_lookup_cut_within_kept : for + k : Nat for + v : Nat { Nat.is_le ( ds_lookup_cut ( LookCut { } , k , 1n + v ) , v ) == True { } : Bool }
+# promise ds_lookup_cut_within_kept: the cut mode never keeps a draft the walk did not keep.
+cfdf277099b8e6ea  ds_lookup_image_never_proposed  law ds_lookup_image_never_proposed : for mode : LookupMode for whole : Bool for + n : Nat for t : Nat for b : Nat { ds_lookup_used ( mode , whole , n , t , b , False { } ) == False { } : Bool }
+# promise ds_lookup_image_never_proposed: lookup rows whose first token would be an image position are never laid out.
+# harm ds_lookup_image_never_proposed: an image position proposed as a draft is gathered as a token embedding and verified as text.
+dd16a5b04db6157a  ds_lookup_keeps_text  law ds_lookup_keeps_text : for i : Nat for v : Nat { ds_lookup_masks ( 0n , 1n + i , 1n + v ) == False { } : Bool }
+# promise ds_lookup_keeps_text: a text token is not hidden when neither pad id equals it (shown for token 0).
+dd9a0e2567bbeec1  ds_lookup_long_match_used  law ds_lookup_long_match_used : for mode : LookupMode for + t : Nat for x : Nat for b : Nat { ds_lookup_used ( mode , True { } , Nat.add ( 1n + t , x ) , 1n + t , b , True { } ) == True { } : Bool }
+# promise ds_lookup_long_match_used: after a whole block, a match of at least the tokens asked for whose continuation is a real token is used, in every mode.
+a045a1fd2e3cac40  ds_lookup_masks_image  law ds_lookup_masks_image : for + i : Nat for v : Nat { ds_lookup_masks ( i , i , v ) == True { } : Bool }
+# promise ds_lookup_masks_image: an image position is hidden from the lookup history.
+41668b82ddfefc81  ds_lookup_masks_video  law ds_lookup_masks_video : for i : Nat for + v : Nat { ds_lookup_masks ( v , i , v ) == True { } : Bool }
+# promise ds_lookup_masks_video: a video position is hidden from the lookup history.
+1ac07ccb38f301b4  ds_lookup_match_over_text  law ds_lookup_match_over_text : for s : Bool { ds_lookup_extends ( False { } , s ) == s : Bool }
+# promise ds_lookup_match_over_text: over real tokens a match grows exactly when the tokens are equal.
+0c9134aadbeb2380  ds_lookup_no_match_no_rows  law ds_lookup_no_match_no_rows : for mode : LookupMode for + whole : Bool for t : Nat for b : Nat for ok : Bool { ds_lookup_used ( mode , whole , 0n , t , b , ok ) == False { } : Bool }
+# promise ds_lookup_no_match_no_rows: without a match no lookup rows are laid out.
+# harm ds_lookup_no_match_no_rows: the rows would be copied from in front of the history, not from after an earlier occurrence.
+28fb76564bcd45b5  ds_lookup_no_match_over_image  law ds_lookup_no_match_over_image : for s : Bool { ds_lookup_extends ( True { } , s ) == False { } : Bool }
+# promise ds_lookup_no_match_over_image: a match never grows over an image position of the key.
+# harm ds_lookup_no_match_over_image: two image spans hold the same pad id; matching them would propose what followed another image.
+950e5555b107b2cd  ds_lookup_root_keeps_whole_block  law ds_lookup_root_keeps_whole_block : for + k : Nat for x : Nat { ds_lookup_cut ( LookRoot { } , k , Nat.add ( k , 1n + x ) ) == k : Nat }
+# promise ds_lookup_root_keeps_whole_block: when the walk trusts its whole block, the root mode keeps every draft in front of the lookup rows.
+482f8c77d02e7da5  ds_lookup_root_match_used  law ds_lookup_root_match_used : for t : Nat for + b : Nat for x : Nat { ds_lookup_used ( LookRoot { } , False { } , Nat.add ( 1n + b , x ) , t , 1n + b , True { } ) == True { } : Bool }
+# promise ds_lookup_root_match_used: at a cut chain, the root mode lays out a match of at least the tokens asked for whose continuation is a real token.
+f4d15f85297b3878  ds_lookup_root_starts_at_root  law ds_lookup_root_starts_at_root : for + v : Nat for + x : Nat { ds_lookup_cut ( LookRoot { } , Nat.add ( v , x ) , v ) == 0n : Nat }
+# promise ds_lookup_root_starts_at_root: when the walk does not trust its whole block, the root mode starts the lookup rows at the verified token.
+1ebb6b1902a5e0ce  ds_lookup_short_branch_refused  law ds_lookup_short_branch_refused : for mode : LookupMode for + n : Nat for x : Nat for t : Nat for ok : Bool { ds_lookup_used ( mode , False { } , n , t , Nat.add ( n , 1n + x ) , ok ) == False { } : Bool }
+# promise ds_lookup_short_branch_refused: at a cut chain, a match shorter than the tokens a branch asks for is never used.
+a37c03b7b6d78ffa  ds_lookup_short_match_refused  law ds_lookup_short_match_refused : for mode : LookupMode for + n : Nat for x : Nat for b : Nat for ok : Bool { ds_lookup_used ( mode , True { } , n , Nat.add ( n , 1n + x ) , b , ok ) == False { } : Bool }
+# promise ds_lookup_short_match_refused: after a whole block, a match shorter than the tokens asked for is never used.
+822f993fe1c07b14  ds_lookup_tail_keeps_block  law ds_lookup_tail_keeps_block : for + k : Nat for + vw : Nat { ds_lookup_cut ( LookTail { } , k , vw ) == k : Nat }
+# promise ds_lookup_tail_keeps_block: with the lookup rows after the block (every run that does not ask for a branch) the key includes every draft, whatever the walk reports.
+367705b1459bef0f  ds_lookup_tail_respects_cut  law ds_lookup_tail_respects_cut : for + n : Nat for t : Nat for b : Nat for ok : Bool { ds_lookup_used ( LookTail { } , False { } , n , t , b , ok ) == False { } : Bool }
+# promise ds_lookup_tail_respects_cut: after a cut chain, a run that did not ask for a branch lays out no lookup rows.
+a40f6d91f22adb30  ds_lookup_valid_counts_rows  law ds_lookup_valid_counts_rows : for + c : Nat for g : Nat for + vw : Nat for + k : Nat for x : Nat { ds_lookup_valid ( True { } , c , g , vw , k , Nat.add ( 1n + Nat.add ( c , g ) , x ) ) == 1n + Nat.add ( c , g ) : Nat }
+# promise ds_lookup_valid_counts_rows: every lookup row laid out is a valid row when the step has the rows.
+a3fc36f840b86306  ds_lookup_valid_has_root  law ds_lookup_valid_has_root : for used : Bool for + c : Nat for g : Nat for + vw : Nat for + k : Nat for + w : Nat { Nat.is_le ( 1n , ds_lookup_valid ( used , c , g , vw , k , 1n + w ) ) == True { } : Bool }
+# promise ds_lookup_valid_has_root: the root is always a valid row of a step that has a row.
+# harm ds_lookup_valid_has_root: with no valid row the step computes nothing and the accept has no token to emit.
+f43456bb1637c8b9  ds_lookup_valid_inside_block  law ds_lookup_valid_inside_block : for + c : Nat for g : Nat for + vw : Nat for + k : Nat for + w : Nat { Nat.is_le ( ds_lookup_valid ( False { } , c , g , vw , k , w ) , 1n + k ) == True { } : Bool }
+# promise ds_lookup_valid_inside_block: without lookup rows, the valid rows never exceed the rows of the block.
+a8221b3864841f04  ds_lookup_valid_inside_step  law ds_lookup_valid_inside_step : for used : Bool for + c : Nat for g : Nat for + vw : Nat for + k : Nat for + w : Nat { Nat.is_le ( ds_lookup_valid ( used , c , g , vw , k , w ) , w ) == True { } : Bool }
+# promise ds_lookup_valid_inside_step: the valid rows never exceed the rows of the step.
+# harm ds_lookup_valid_inside_step: the accept would take drafts from rows no step buffer holds.
+17b47d6bc5c6cf4d  ds_lookup_valid_keeps_walk  law ds_lookup_valid_keeps_walk : for + c : Nat for g : Nat for + v : Nat for + x : Nat for + y : Nat { ds_lookup_valid ( False { } , c , g , 1n + v , Nat.add ( v , x ) , Nat.add ( 1n + v , y ) ) == 1n + v : Nat }
+# promise ds_lookup_valid_keeps_walk: without lookup rows, every row the walk gave inside the block is a valid row when the step has the rows.
+4d307957faae7723  ds_lookup_valid_within_walk  law ds_lookup_valid_within_walk : for + c : Nat for g : Nat for + v : Nat for + k : Nat for + w : Nat { Nat.is_le ( ds_lookup_valid ( False { } , c , g , 1n + v , k , w ) , 1n + v ) == True { } : Bool }
+# promise ds_lookup_valid_within_walk: without lookup rows, the valid rows never exceed the count the walk gave.
 59a4caed82357976  ds_no_draft_rows_no_map  law ds_no_draft_rows_no_map : for v : Nat { ds_draft_mapped ( 0n , v ) == False { } : Bool }
 e5ac6739516742cc  ds_ring_holds_window_and_pass  law ds_ring_holds_window_and_pass : for w : Nat for p : Nat for g : Nat { Nat.is_le ( Nat.add ( Nat.add ( w , p ) , g ) , ds_ring_rows ( w , p , g ) ) == True { } : Bool }
 a0a0a67e1d6ae93a  ds_ring_needs_its_kernels  law ds_ring_needs_its_kernels : for w : Nat for + l : Nat for + r : Nat { ds_ring_pick ( False { } , w , l , r ) == 0n : Nat }
+8e926d08a2de6635  ds_share_refused_not_transient  law ds_share_refused_not_transient : for s : Nat { ds_share_allowed ( s , False { } ) == False { } : Bool }
+# promise ds_share_refused_not_transient: buffers that a later launch may read never share the region.
+# harm ds_share_refused_not_transient: a prefill tile that runs between two steps writes over a value the second step reads.
+5c09dd945baf9703  ds_share_refused_with_streams  law ds_share_refused_with_streams : for + x : Nat for t : Bool { ds_share_allowed ( 2n + x , t ) == False { } : Bool }
+# promise ds_share_refused_with_streams: a region shared by the prefill and the steps serves one stream only.
+# harm ds_share_refused_with_streams: with two streams a prefill tile of one runs while a step of the other is in flight, and writes its scratch over that step's verify scores.
+22120468f0b6a344  ds_share_single_stream_allowed  law ds_share_single_stream_allowed : for + s : Nat { ds_share_allowed ( Nat.min ( s , 1n ) , True { } ) == True { } : Bool }
+# promise ds_share_single_stream_allowed: a load that serves one stream with transient step buffers may share the region.
+8b79f56ddf2ea43d  ds_shared_at_aligned  law ds_shared_at_aligned : for + e : Nat { Nat.mod ( ds_shared_at ( e ) , ln_arena_unit ( ) ) == 0n : Nat }
+# promise ds_shared_at_aligned: every shared buffer starts on a multiple of the allocation unit.
+# harm ds_shared_at_aligned: the kernels' vector loads and the arenas' bookkeeping assume unit-aligned buffer addresses.
+e35c50887fbd93b5  ds_shared_at_clears_previous  law ds_shared_at_clears_previous : for + e : Nat { Nat.is_le ( e , ds_shared_at ( e ) ) == True { } : Bool }
+# promise ds_shared_at_clears_previous: a shared buffer never starts before the end of the one laid out before it.
+# harm ds_shared_at_clears_previous: two verify buffers of one step would overlap, and a layer's scores would be read as another's.
+657527c6e165c675  ds_shared_at_within_unit  law ds_shared_at_within_unit : for + e : Nat { Nat.is_lt ( ds_shared_at ( e ) , Nat.add ( e , ln_arena_unit ( ) ) ) == True { } : Bool }
+# promise ds_shared_at_within_unit: a shared buffer starts less than one allocation unit past the end of the one before it.
+# harm ds_shared_at_within_unit: a wider gap between the buffers grows the region for nothing, and the plan with it.
+cf78b6ed38bc41c0  ds_shared_end_holds_buffer  law ds_shared_end_holds_buffer : for + at : Nat for + b : Nat { Nat.is_le ( Nat.add ( at , b ) , ds_shared_end ( at , b ) ) == True { } : Bool }
+# promise ds_shared_end_holds_buffer: the end recorded for a shared buffer lies at or past its last byte.
+# harm ds_shared_end_holds_buffer: the next buffer, and the region's planned need, would stop short of a buffer's bytes.
+f03315dccbf8aad4  ds_shared_end_past_start  law ds_shared_end_past_start : for + at : Nat for + b : Nat { Nat.is_lt ( at , ds_shared_end ( at , b ) ) == True { } : Bool }
+# promise ds_shared_end_past_start: a shared buffer ends after its own start, also when it has no bytes.
+# harm ds_shared_end_past_start: a buffer of no bytes would get the address of the next one, and a launch refuses two tensors at one address.
+0cb5815edc215ece  ds_shared_end_within_unit  law ds_shared_end_within_unit : for + at : Nat for + b : Nat { Nat.is_le ( ds_shared_end ( at , b ) , Nat.add ( at , Nat.add ( b , ln_arena_unit ( ) ) ) ) == True { } : Bool }
+# promise ds_shared_end_within_unit: the end recorded for a shared buffer lies at most one allocation unit past its last byte.
+# harm ds_shared_end_within_unit: a longer span per buffer grows the region for nothing, and the plan with it.
+1909a8fdbbf87dc3  ds_shared_fits_planned_region  law ds_shared_fits_planned_region : for + p : Nat for + v : Nat { ds_shared_fits ( v , ds_shared_scratch ( p , v ) ) == True { } : Bool }
+# promise ds_shared_fits_planned_region: the region the plan sizes for a need always takes that need.
+2b4f004d5ae5c253  ds_shared_fits_refuses_over  law ds_shared_fits_refuses_over : for + r : Nat for + x : Nat { ds_shared_fits ( Nat.add ( r , 1n + x ) , r ) == False { } : Bool }
+# promise ds_shared_fits_refuses_over: shared buffers that need more than the region has are refused.
+# harm ds_shared_fits_refuses_over: the last buffers would be laid out past the region, over the next allocation of the arena.
+03672f7e14ea95d6  ds_shared_scratch_holds_prefill  law ds_shared_scratch_holds_prefill : for + p : Nat for + v : Nat { Nat.is_le ( p , ds_shared_scratch ( p , v ) ) == True { } : Bool }
+# promise ds_shared_scratch_holds_prefill: the shared scratch region holds what the prefill tile recipes lay out in it.
+# harm ds_shared_scratch_holds_prefill: a tile recipe's scratch tensors past the region are written over the next buffer of the arena.
+4b2c9a06887021fd  ds_shared_scratch_holds_verify  law ds_shared_scratch_holds_verify : for + p : Nat for + v : Nat { Nat.is_le ( v , ds_shared_scratch ( p , v ) ) == True { } : Bool }
+# promise ds_shared_scratch_holds_verify: the shared scratch region holds the step buffers placed in it.
+# harm ds_shared_scratch_holds_verify: a verify row's scores past the region are written over the next buffer of the arena.
+01d37ea3d537ba3a  ds_shared_scratch_no_larger  law ds_shared_scratch_no_larger : for + p : Nat for + v : Nat { Nat.is_le ( ds_shared_scratch ( p , v ) , Nat.max ( p , v ) ) == True { } : Bool }
+# promise ds_shared_scratch_no_larger: the shared scratch region is no larger than the larger of its two needs.
+# harm ds_shared_scratch_no_larger: a region sized for both at once gives back the memory the sharing saves, and a context that fits is refused.
+29dacce151d07d50  ds_step_ids_holds_rows  law ds_step_ids_holds_rows : for + b : Nat for + l : Nat { Nat.is_le ( Nat.add ( b , l ) , ds_step_ids ( b , l ) ) == True { } : Bool }
+# promise ds_step_ids_holds_rows: the ids of a step hold the block and every lookup row after it.
+# harm ds_step_ids_holds_rows: the tail fills the ids tensor to the tensor's own size; with fewer elements than the block and its lookup rows, a step as wide as both verifies ids no step wrote.
+c5dd87ae6a38d929  ds_step_ids_within_step  law ds_step_ids_within_step : for + b : Nat for + l : Nat for + m : Nat for ok : { ds_step_rows_fit ( b , l , m ) == True { } : Bool } { Nat.is_le ( ds_step_ids ( b , l ) , m ) == True { } : Bool }
+# promise ds_step_ids_within_step: for an admitted configuration, the ids of a step never exceed the rows of the widest step.
+# harm ds_step_ids_within_step: the state rings and the emitted record are sized for the widest step; ids past it name rows no step has.
+f8941d98ee90ea8b  ds_step_in_area_bound  law ds_step_in_area_bound : for + tp : Nat for + nch : Nat for + area : Nat for ok : { ds_step_in_area ( 1n + tp , nch , area ) == True { } : Bool } { Nat.is_le ( Nat.mul ( nch , 1n + tp ) , area ) == True { } : Bool }
+# promise ds_step_in_area_bound: a step inside the verify area never has more rows x chunks than the area.
+# harm ds_step_in_area_bound: the plan holds the verify rows' attention buffers for the area; a step past it writes past them.
+109a768dbc1a2ddf  ds_step_in_area_full_rows  law ds_step_in_area_full_rows : for + rp : Nat for + m : Nat { ds_step_in_area ( 1n + rp , m , ds_verify_area ( 1n + rp , m ) ) == True { } : Bool }
+# promise ds_step_in_area_full_rows: the step of the full-rows width runs over the whole context.
+7d25cbe384796f38  ds_step_in_area_prefix  law ds_step_in_area_prefix : for + tp : Nat for + nch : Nat for + x : Nat for + area : Nat for ok : { ds_step_in_area ( 1n + tp , Nat.add ( nch , x ) , area ) == True { } : Bool } { ds_step_in_area ( 1n + tp , nch , area ) == True { } : Bool }
+# promise ds_step_in_area_prefix: a step that runs over some chunk count runs over every smaller one.
+# harm ds_step_in_area_prefix: a width's buffers are sized at its largest chunk count; a gap below it would leave a cursor with no step of that width although its buffers exist, and a recipe list with holes.
+c98cf34a8444d336  ds_step_room_keeps_history_slot  law ds_step_room_keeps_history_slot : for + tp : Nat for + room : Nat for ok : { Nat.is_le ( 1n + tp , ds_step_room ( room , True { } ) ) == True { } : Bool } { Nat.is_lt ( 1n + tp , room ) == True { } : Bool }
+# promise ds_step_room_keeps_history_slot: a step that keeps the token history has fewer rows than the context has positions left from its cursor.
+# harm ds_step_room_keeps_history_slot: the lookup tail writes the token after the step's last row into the history, at the cursor plus the step's rows; with no position left that is one element past the history tensor.
+f58b48fb867f3462  ds_step_room_keeps_the_rest  law ds_step_room_keeps_the_rest : for + room : Nat for h : Bool { Nat.is_le ( Nat.sub ( room , 1n ) , ds_step_room ( room , h ) ) == True { } : Bool }
+# promise ds_step_room_keeps_the_rest: a step is offered every position of the room but one, with or without a history.
+86d23633ca9ee7ef  ds_step_room_within  law ds_step_room_within : for + room : Nat for h : Bool { Nat.is_le ( ds_step_room ( room , h ) , room ) == True { } : Bool }
+# promise ds_step_room_within: a step is never offered more rows than the context has positions left from its cursor.
+# harm ds_step_room_within: rows past the context write K / V rows past the caches.
+0206a7159366b864  ds_step_rows_block_alone_fits  law ds_step_rows_block_alone_fits : for + b : Nat { ds_step_rows_fit ( 2n + b , 0n , 2n + b ) == True { } : Bool }
+# promise ds_step_rows_block_alone_fits: a block of two or more rows with no lookup rows fits a step that has exactly its rows.
+4c4062dca7420d6c  ds_step_rows_block_needs_a_draft  law ds_step_rows_block_needs_a_draft : for + b : Nat for l : Nat for + m : Nat { ds_step_rows_fit ( Nat.min ( b , 1n ) , l , m ) == False { } : Bool }
+# promise ds_step_rows_block_needs_a_draft: a block without a draft (fewer than two rows) is refused.
+# harm ds_step_rows_block_needs_a_draft: the drafter's kernels are built for a root and at least one draft; a shorter block has no chain to verify.
+9bceb9ce79dba379  ds_step_rows_block_over_refused  law ds_step_rows_block_over_refused : for + m : Nat for + x : Nat for l : Nat { ds_step_rows_fit ( Nat.add ( m , 1n + x ) , l , m ) == False { } : Bool }
+# promise ds_step_rows_block_over_refused: a block with more rows than a step has is refused, with or without lookup rows.
+# harm ds_step_rows_block_over_refused: the block's rows past the step are written outside the step's ids, state rings and emitted record.
+b56aa367e2891bbd  ds_step_rows_over_refused  law ds_step_rows_over_refused : for + b : Nat for + m : Nat for x : Nat { ds_step_rows_fit ( b , Nat.add ( Nat.sub ( m , b ) , 1n + x ) , m ) == False { } : Bool }
+# promise ds_step_rows_over_refused: lookup rows beyond the rows a step has left after its block are refused.
+# harm ds_step_rows_over_refused: the step's ids, the state rings and the emitted record are sized for the widest step; a row past them is written outside its buffer.
+664ff5c5ab609771  ds_verify_area_within  law ds_verify_area_within : for + r : Nat for + m : Nat { Nat.is_le ( ds_verify_area ( r , m ) , Nat.mul ( m , r ) ) == True { } : Bool }
+# promise ds_verify_area_within: the verify area never exceeds the rows x chunks of the full-rows step over the whole context.
+# harm ds_verify_area_within: the plan holds the verify rows' attention buffers for the area; a larger one plans memory the row limit was set to save.
+be2981460ec880a2  ds_walk_whole_needs_every_draft  law ds_walk_whole_needs_every_draft : for + v : Nat for + x : Nat { ds_walk_whole ( v , Nat.add ( v , x ) ) == False { } : Bool }
+# promise ds_walk_whole_needs_every_draft: a walk that trusts no more rows than the block has drafts does not trust its whole block.
+41e8e1da0005ed28  ds_walk_whole_takes_full_block  law ds_walk_whole_takes_full_block : for + k : Nat for x : Nat { ds_walk_whole ( Nat.add ( k , 1n + x ) , k ) == True { } : Bool }
+# promise ds_walk_whole_takes_full_block: a walk that trusts the root and every draft trusts its whole block.
+c56db214000114fc  ds_width_in_step_bound  law ds_width_in_step_bound : for + t : Nat for + b : Nat for + l : Nat for ok : { ds_width_in_step ( t , b , l ) == True { } : Bool } { Nat.is_le ( t , Nat.add ( b , l ) ) == True { } : Bool }
+# promise ds_width_in_step_bound: a listed step never has more rows than the ids a step hands on.
+# harm ds_width_in_step_bound: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
+cd93126fa37e0813  ds_width_in_step_takes_all_ids  law ds_width_in_step_takes_all_ids : for + b : Nat for + l : Nat { ds_width_in_step ( Nat.add ( b , l ) , b , l ) == True { } : Bool }
+# promise ds_width_in_step_takes_all_ids: a step with exactly the rows of the block and its lookup rows is listed.
 a09474b00bc19d2b  effective_max_new_le_room  law effective_max_new_le_room : for unb : Bool for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( unb , req , p , lmax ) , prompt_room ( p , lmax ) ) == True { } : Bool }
 8295eac7f6a6dfeb  effective_max_new_respects_req  law effective_max_new_respects_req : for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( False { } , req , p , lmax ) , req ) == True { } : Bool }
 # promise effective_max_new_respects_req: effective_max_new with req_unbounded=False never exceeds req_max_new

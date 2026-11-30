@@ -360,6 +360,26 @@ pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;
+/// [lanes] The lanes a load of `cfg` serves: the lanes asked for when this engine and its drafter
+/// have batched steps for them (the verified choice the server makes too), else one. A
+/// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
+/// (The batched speculative steps are DSpine's with the checkpoint form of the verify rows.)
+/// The load and the off-card cache build both ask here, so they plan for the same streams.
+fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
+    let lane_drafter = crate::engine::lane_drafter(
+        cfg.spec
+            .as_ref()
+            .map(|sc| matches!(sc.method, spec::SpecMethod::DSpine { .. })),
+        crate::engine::lane_verify(&cfg.step, cfg.lanes),
+    );
+    let lanes_ok = crate::verified::ln_lanes_ok(
+        crate::engine::lanes_supported(spec),
+        lane_drafter,
+        cfg.fp8_calibrate || cfg.kv_calibrate,
+    );
+    crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_ok)
+}
+
 // [moe hook] recipe pre-compilation without the card
 #[path = "qwen3_build_cache.rs"]
 mod build_cache_rt;
@@ -1409,23 +1429,8 @@ impl Qwen3Engine {
 
         let has_gdn = spec.n_linear_layers() > 0;
         let reset_mode = request_reset::ResetMode::from_config(cfg.request_reset.as_deref())?;
-        // [lanes] several requests at once: lanes need batched steps for this engine and its
-        // drafter (the verified choice the server makes too); a calibration load has one lane
-        // (the batched speculative steps are DSpine's with the checkpoint form of the verify rows)
-        let lane_drafter = crate::engine::lane_drafter(
-            cfg.spec
-                .as_ref()
-                .map(|sc| matches!(sc.method, spec::SpecMethod::DSpine { .. })),
-            crate::engine::lane_verify(&cfg.step, cfg.lanes),
-        );
-        // (a calibration load: of the FP8 weights' activation sites, or of the K/V caches)
-        let lanes_ok = crate::verified::ln_lanes_ok(
-            crate::engine::lanes_supported(&spec),
-            lane_drafter,
-            cfg.fp8_calibrate || cfg.kv_calibrate,
-        );
-        let n_lanes =
-            crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_ok) as usize;
+        // [lanes] several requests at once
+        let n_lanes = served_lanes(cfg, &spec) as usize;
         // [lanes] the verify form of the speculative steps (several lanes: the replay form unless
         // a form was named)
         let step_opts = {
@@ -1682,6 +1687,7 @@ impl Qwen3Engine {
                 samp.is_some(),
                 plan_only,
                 &step_opts,
+                n_lanes as u64,
             )?),
             None => None,
         };
@@ -1689,6 +1695,19 @@ impl Qwen3Engine {
             max_ws = max_ws.max(sd.max_ws());
         }
         // [lanes] the batched step recipes and their buffers
+        // (lookup rows are one stream's: the token history is the request's, and the launch
+        // rule that keeps its last element inside the history is the single stream's loop)
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.keeps_history()) {
+            return Err(
+                "--draft-lookup: the lanes' steps keep no token history; use it with one stream".into(),
+            );
+        }
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
+            return Err(
+                "--draft-full-rows: the lanes' batched steps have no row limit by context length; use it with one stream"
+                    .into(),
+            );
+        }
         let lane_plan = if n_lanes > 1 {
             let (family, sampler) = match specdec.as_ref() {
                 Some(sd) => (
@@ -1823,6 +1842,9 @@ impl Qwen3Engine {
             + vis_act_bytes
             + lane_act_bytes;
         let spec_bytes = specdec.as_ref().map_or([0u64; 3], |sd| sd.planned_bytes());
+        // [share] step buffers that live in the prefill scratch region: the region holds the
+        // larger of the two needs
+        let spec_shared = specdec.as_ref().map_or(0, |sd| sd.shared_bytes());
         let headroom = 512 * 1024 * 1024;
 
         // [prefill] the widest tile whose recipe scratch fits beside the rest of this plan, and
@@ -1837,7 +1859,12 @@ impl Qwen3Engine {
                 match &dev_opt {
                     Some(dev) => dev
                         .check_plan_fits(
-                            other.saturating_add(align256(scratch)).saturating_add(ws),
+                            other
+                                .saturating_add(align256(crate::verified::ds_shared_scratch(
+                                    scratch,
+                                    spec_shared,
+                                )))
+                                .saturating_add(ws),
                             headroom,
                         )
                         .is_ok(),
@@ -1862,7 +1889,8 @@ impl Qwen3Engine {
                 &fits,
             )?
         };
-        let pf_scratch_bytes = align256(pf_scratch_bytes);
+        let pf_scratch_bytes =
+            align256(crate::verified::ds_shared_scratch(pf_scratch_bytes, spec_shared));
         let prefill_tile = pf.tile();
         max_ws = max_ws.max(pf_ws);
 
@@ -2136,7 +2164,12 @@ impl Qwen3Engine {
             r.set_source(
                 "arena",
                 format!(
-                    "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe"
+                    "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe{}",
+                    if spec_shared > 0 {
+                        " and by the speculative steps' verify scores and P"
+                    } else {
+                        ""
+                    }
                 ),
             );
             r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
@@ -2187,9 +2220,16 @@ impl Qwen3Engine {
             if let Some(sd) = specdec.as_ref() {
                 r.set_source(
                     "verify",
-                    format!(
-                        "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
-                    ),
+                    if spec_shared > 0 {
+                        format!(
+                            "verify rows of the speculative step at {max_ctx} tokens; the scores and P of every attention layer ({:.2} GiB) are in the prefill scratch region",
+                            spec_shared as f64 / (1u64 << 30) as f64
+                        )
+                    } else {
+                        format!(
+                            "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
+                        )
+                    },
                 );
                 let [w, kv, acts] = sd.planned_maps();
                 r.add_map(HbmCat::CatWeights, w, |_| "drafter");
@@ -2431,7 +2471,7 @@ impl Qwen3Engine {
         }
 
         if let Some(sd) = &mut specdec {
-            sd.allocate(&mut dev)?;
+            sd.allocate(&mut dev, (pf_scratch_base, pf_scratch_bytes))?;
             if cfg.verbose {
                 eprintln!(
                     "[gaudium] spec HBM plan: weights={:.2} GiB, drafter kv={:.2} MiB, acts={:.2} MiB, state rings={} slots ({:.2} GiB)",

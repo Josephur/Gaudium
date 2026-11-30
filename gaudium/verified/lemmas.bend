@@ -140,6 +140,20 @@ def g_nat_max_one_succ(+x: Nat) -> {Nat.max(1n, 1n+x) == 1n+x : Nat}:
     case 0n: {==}
     case 1n+_: {==}
 
+# `Nat.min(a, b)` is at least any `c` that both `a` and `b` are at least (greatest lower bound).
+def g_nat_le_min(+a: Nat, +b: Nat, +c: Nat, ha: {Nat.is_le(c, a) == True{} : Bool}, hb: {Nat.is_le(c, b) == True{} : Bool}) -> {Nat.is_le(c, Nat.min(a, b)) == True{} : Bool}:
+  match a b:
+    case 0n _:
+      ha
+    case 1n+ap 0n:
+      hb
+    case 1n+ap 1n+bp:
+      match c:
+        case 0n:
+          {==}
+        case 1n+cp:
+          g_nat_le_min(ap, bp, cp, ha, hb)
+
 # A proof of `m < 0` proves anything.
 def g_nat_lt_zero_absurd(-A: Type, +m: Nat, +h: {Nat.is_lt(m, 0n) == True{} : Bool}) -> A:
   match m:
