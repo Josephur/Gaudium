@@ -1,4 +1,4 @@
-// Server-sent events and the chat-completion chunk reducer. Pure (no DOM): unit-tested in src/ui/test/.
+// Server-sent events and the chat-completion chunk reducer. Pure (no DOM): unit-tested in ui/test/.
 //
 // The wire format is OpenAI-compatible SSE: `data: <json>\n\n` lines ending in `data: [DONE]`, keep-alive
 // comments `:\n\n`, an error after the stream started as `data: {"error": ...}`. Gaudium adds `gaudium` (the engine's
