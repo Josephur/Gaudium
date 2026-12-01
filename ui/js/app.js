@@ -852,8 +852,6 @@ export function App() {
         <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
-        ${insightShown ? html`<button class="icon-btn insight-toggle" title=${s.insightOpen ? 'Hide readouts' : 'Show readouts'} aria-label=${s.insightOpen ? 'Hide readouts' : 'Show readouts'}
-          aria-expanded=${s.insightOpen} onClick=${() => set({ insightOpen: !s.insightOpen })}><${Icon} name="sidebar" /></button>` : null}
       </header>
       <div class="chat-body">
       <div class="scroller" ref=${scroller} onScroll=${onScroll}>
@@ -875,8 +873,14 @@ export function App() {
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
       </div>
     </main>
-      ${insightShown && s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+      ${insightShown ? html`<div class="readouts-rail">
+        <button class="btn readouts-handle" aria-expanded=${s.insightOpen}
+          onClick=${() => set({ insightOpen: !s.insightOpen })}>
+          <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide model insights' : 'Show model insights'}
+        </button>
+        ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
+      </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
         greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}

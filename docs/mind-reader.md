@@ -137,7 +137,7 @@ Nothing changes for a client that does not ask, also on a server with the mind r
   numbers its tokens through; the values a step computed for tokens the budget cut off are not sent, and the
   closing marker the server puts in has none.
 
-The Web UI asks when `/props` offers the readouts (Settings: "NIC-core readouts"). The panel lists the probes
+The Web UI asks when `/props` offers the readouts (Settings: "Enable model insights"). The panel lists the probes
 with the share of the reply each says yes to and its held-out accuracy against the baseline; choosing a probe
 colours the reply's tokens by its value. A saved reply keeps the definitions of the probes its values are
 of, and is shown with those: a server started later with another probes file does not rename its columns.
