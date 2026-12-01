@@ -138,6 +138,9 @@ jobs:
         working-directory: ui
         run: node --test test/
 
+      - name: Tool tests (the bench harness against a fake server and a fake engine)
+        run: python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
+
       - name: Release binary
         working-directory: gaudium
         run: |

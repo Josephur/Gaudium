@@ -1,0 +1,25 @@
+{
+ "_about": "The four standard bench prompts (docs/bench.md): one per prompt type. Text only; each request renders it with the served model's own chat template.",
+ "prompts": [
+  {
+   "name": "code",
+   "type": "code",
+   "prompt": "Write a Python function that parses an ISO 8601 date string and returns the number of days until that date, with input validation and a docstring. Then show three example calls."
+  },
+  {
+   "name": "story",
+   "type": "story",
+   "prompt": "Write a short story about a lighthouse keeper who discovers that the light has started sending messages of its own. Begin with the first night it happened."
+  },
+  {
+   "name": "list",
+   "type": "list",
+   "prompt": "Give a numbered list of ten practical tips for reducing the latency of a large language model inference server, with one sentence of justification each."
+  },
+  {
+   "name": "explain",
+   "type": "explain",
+   "prompt": "The Intel Gaudi 2 accelerator has 24 tensor processor cores and 96 GB of HBM2E memory. In one or two sentences, explain what a matrix multiplication engine is used for in a neural network."
+  }
+ ]
+}
