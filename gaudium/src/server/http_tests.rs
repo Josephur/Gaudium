@@ -5736,3 +5736,28 @@ fn the_launch_waterfall_is_served() {
     let (_, _, text) = plain_exchange(&h.state, "GET /gaudium/live HTTP/1.1\r\nHost: localhost", "");
     assert_eq!(at(&json::parse_json(&text).unwrap(), &["hello", "api", "waterfall"]).as_str(), Some("/gaudium/waterfall"));
 }
+
+#[test]
+fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
+    let h = harness();
+    let (status_live, _, live_text) =
+        plain_exchange(&h.state, "GET /gaudium/live HTTP/1.1\r\nHost: localhost", "");
+    assert_eq!(status_live, 200, "{live_text}");
+    let live_v = json::parse_json(&live_text).unwrap();
+    assert_eq!(at(&live_v, &["hello", "logprobs"]).as_bool(), Some(true));
+
+    h.script(" capital.");
+    let body = r#"{"messages":[{"role":"user","content":"Where?"},{"role":"assistant","content":"Paris is the"}],"continue_final_message":true,"add_generation_prompt":false,"stream":true,"max_tokens":16,"logprobs":true,"top_logprobs":3}"#;
+    let (status, text) = h.post("/v1/chat/completions", body);
+    assert_eq!(status, 200, "{text}");
+    let chunks: Vec<JsonValue> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    let choices: Vec<&JsonValue> = chunks.iter().map(|c| at(c, &["choices", "0"])).collect();
+    let entries = logprob_entries(&choices);
+    assert!(!entries.is_empty(), "expected streamed logprobs entries: {text}");
+    assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 3);
+}

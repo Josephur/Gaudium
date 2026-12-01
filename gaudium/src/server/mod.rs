@@ -678,7 +678,7 @@ impl AppState {
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
-             \"speculative\":{},\"precision\":{},\
+             \"speculative\":{},\"logprobs\":{},\"precision\":{},\
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
@@ -689,6 +689,7 @@ impl AppState {
             m.max_ctx,
             facts.vision,
             facts.drafter.is_some(),
+            crate::engine::has_logprob_readout(m.spec.family, m.lanes),
             jq(readout::precision_word(&facts)),
             jq(&greedy),
             jq(&sampled),

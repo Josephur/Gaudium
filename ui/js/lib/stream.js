@@ -3,6 +3,7 @@
 // The wire format is OpenAI-compatible SSE: `data: <json>\n\n` lines ending in `data: [DONE]`, keep-alive
 // comments `:\n\n`, an error after the stream started as `data: {"error": ...}`. Gaudium adds `gaudium` (the engine's
 // per-request details: method, steps, accept sequence, switch step, prefix reuse) to the final chunk; nothing else changes.
+import { tokenTextOf } from './xray.js';
 
 import { applyGhost } from './ghost.js';
 import { applyInsight } from './insight.js';
@@ -43,7 +44,7 @@ export function createSSEParser(onEvent) {
 // A fresh accumulator for one streamed completion (one "segment" of an assistant turn).
 export function newSegment() {
   return {
-    reasoning: '', content: '', toolCalls: [], finish: null, timings: null, gaudium: null, usage: null,
+    reasoning: '', content: '', toolCalls: [], tokens: [], finish: null, timings: null, gaudium: null, usage: null,
     error: null, id: null, progress: null, samples: [], firstTokenAt: null, sentAt: null, startedAt: null, done: false,
     insight: null,   // readouts of the NIC-core features (lib/insight.js), when the request asked for them
     ghost: null,   // ghost drafts (lib/ghost.js), when the request asked for them
@@ -79,6 +80,19 @@ export function applyChunk(seg, data, now = 0) {
         }
       }
       changed = true;
+    }
+    if (ch.logprobs && Array.isArray(ch.logprobs.content)) {
+      const channel = (typeof d.reasoning_content === 'string' && d.reasoning_content && !(typeof d.content === 'string' && d.content))
+        ? 'reasoning' : 'content';
+      for (const lpEntry of ch.logprobs.content) {
+        if (!lpEntry || typeof lpEntry !== 'object') continue;
+        const top = Array.isArray(lpEntry.top_logprobs)
+          ? lpEntry.top_logprobs
+            .map((a) => ({ t: tokenTextOf(a), lp: Number(a && a.logprob) }))
+            .filter((a) => Number.isFinite(a.lp))
+          : [];
+        seg.tokens.push({ t: tokenTextOf(lpEntry), lp: Number(lpEntry.logprob), ch: channel, top });
+      }
     }
     if (ch.finish_reason) seg.finish = ch.finish_reason;
   }

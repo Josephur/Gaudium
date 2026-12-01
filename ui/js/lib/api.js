@@ -36,7 +36,7 @@ export const tokenize = (content) => getJson('/tokenize', { method: 'POST', head
 export const skipReasoning = (id) => getJson('/v1/chat/completions/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reasoning_end', id }) });
 
 // Build the request body from the UI settings, including Gaudium's optional gaudium_method selector.
-export function buildBody(messages, s, tools) {
+export function buildBody(messages, s, tools, opts = {}) {
   const b = {
     messages, stream: true, timings_per_token: true, return_progress: true,
     reasoning_format: 'auto', cache_prompt: true,
@@ -52,13 +52,15 @@ export function buildBody(messages, s, tools) {
   if (s.a2ui) b.gaudium_a2ui = { supportedCatalogIds: [BASIC_CATALOG] };   // this page draws A2UI surfaces: the server adds the model's instructions
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
   if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
+  if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = 5; }
+  if (opts.continueFinal) { b.continue_final_message = true; b.add_generation_prompt = false; }
   if (s.custom && s.custom.trim()) { try { Object.assign(b, JSON.parse(s.custom)); } catch { /* shown as invalid in settings */ } }
   return b;
 }
 
 // Stream one completion. onUpdate(seg, info) after every chunk; resolves with the finished segment.
-export async function streamChat(body, { signal, onUpdate, onOpen } = {}) {
-  const seg = newSegment();
+export async function streamChat(body, { signal, onUpdate, onOpen, initialSeg = null } = {}) {
+  const seg = initialSeg || newSegment();
   seg.sentAt = performance.now();
   const r = await fetch('/v1/chat/completions', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), signal });
   if (!r.ok) {

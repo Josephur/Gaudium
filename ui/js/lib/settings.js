@@ -24,6 +24,7 @@ export const DEFAULTS = {
                               // TESTING DEFAULT: on while A2UI is being tried out; set back to false before a release (AGENTS.md 10)
   insight: true,              // the panels of the NIC-core features, on a server that offers them (lib/insight.js)
   ghost: true,                // ghost drafts: the drafts of each speculative step in grey ahead of the reply, on a server that offers them (lib/ghost.js)
+  xray: false,                // Brain Scan X-Ray mode: request top_logprobs, shade tokens by Shannon entropy, hover branches, click-to-fork, MoE routing overlay
   custom: '',                 // extra request JSON (merged last)
   mcpServers: [],             // [{id, name, url, headers, proxy, enabled, disabledTools: []}]
   allowedTools: [],           // tools that run without asking ("server/tool")

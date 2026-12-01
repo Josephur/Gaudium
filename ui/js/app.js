@@ -13,8 +13,9 @@ import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
 import * as db from './lib/db.js';
 import { McpClient, toOpenAiTools, BUILTIN, isNetworkError, connectFailureText } from './lib/mcp.js';
-import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, titleFrom, toApiMessages, uid,
+import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, forkAssistant, titleFrom, toApiMessages, uid,
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
+import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, greedyOnly, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit } from './lib/model.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
@@ -249,14 +250,15 @@ function finishSegment(seg, live, mindInfo) {
 
 // One streamed completion into `targetId` (an assistant turn, or a compaction node): appends the finished segment.
 // kind 'compaction': a summary (marked on the segment; the prefill the request continued from is put back in front of it).
-async function streamPass(st, convId, targetId, body, { kind = null, compacted = 0, canCompact = true } = {}) {
+async function streamPass(st, convId, targetId, body, { kind = null, compacted = 0, canCompact = true, initialSeg = null } = {}) {
   const signal = st.abort.signal;
   const mark = (g) => { if (g && kind) { g.kind = kind; g.prefill = SUMMARY_PREFILL; g.compacted = compacted; } return g; };
-  st.seg = mark(newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.phase = 'sending'; st.kind = kind; bump();
+  st.seg = mark(initialSeg || newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.phase = 'sending'; st.kind = kind; bump();
   let seg = null, err = null;
   try {
     seg = await api.streamChat(body, {
       signal,
+      initialSeg: st.seg,
       onUpdate: (g, res) => {
         mark(g); st.seg = g; st.started = true;
         const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
@@ -320,11 +322,31 @@ async function run(convId, aid, { compactFirst = false } = {}) {
       st.msgId = aid;
       if (room === 'aborted' || ctl.signal.aborted) { markStopped(convId, aid); break; }
       const { messages } = getConv(convId);
-      const path = pathTo(messages, aid);
+      const curNode = messages[aid];
+      const fork = turn === 0 && curNode && curNode.fork ? curNode.fork : null;
+      const path = fork ? pathTo(messages, curNode.parent) : pathTo(messages, aid);
       const tools = collectTools();
-      const body = api.buildBody(toApiMessages(path, apiOpts()), sendSettings(), tools.defs);
-      const can = canCompactFor(convId, aid);
-      const r = await streamPass(st, convId, aid, body, { canCompact: can });
+      let apiMsgs = toApiMessages(path, apiOpts());
+      let initialSeg = null;
+      const supportsLp = !(S().hello && S().hello.logprobs === false);
+      if (fork) {
+        if ((curNode.segments || []).length) {
+          apiMsgs = [...apiMsgs, ...toApiMessages([{ role: 'assistant', segments: curNode.segments }], { sendReasoning: s.sendReasoning })];
+        }
+        apiMsgs = [...apiMsgs, { role: 'assistant', content: fork.prefixContent }];
+        initialSeg = {
+          ...newSegment(),
+          content: fork.prefixContent,
+          reasoning: fork.prefixReasoning || '',
+          tokens: Array.isArray(fork.prefixTokens) ? [...fork.prefixTokens] : [],
+        };
+      }
+      const body = api.buildBody(apiMsgs, sendSettings(), tools.defs, {
+        supportsLogprobs: supportsLp,
+        continueFinal: !!fork,
+      });
+      const can = !fork && canCompactFor(convId, aid);
+      const r = await streamPass(st, convId, aid, body, { canCompact: can, initialSeg });
       if (r.overflow && !r.aborted && !retried && can && S().settings.autoCompact) {   // the server said there is no room: compact once, send again
         retried = true; compactFirst = true;
         if (r.hasAny) mutate(convId, (c, m) => ({ messages: update(m, aid, (n) => ({ segments: n.segments.filter((_, i) => i !== r.segIndex) })) }));
@@ -410,7 +432,7 @@ async function summarize(st, convId, targetId, srcPath, { focus = '', compacted 
   const cont = { continue_final_message: true, add_generation_prompt: false };
   const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal);
   if (st.abort.signal.aborted) { markStopped(convId, targetId); return { aborted: true }; }
-  const body = api.buildBody(msgs, sendSettings(), tools.defs);
+  const body = api.buildBody(msgs, sendSettings(), tools.defs, { logprobs: false });
   Object.assign(body, cont, { max_tokens: maxT, gaudium_turn_prefill: false });   // its own turn is never reused: no background prefill
   return streamPass(st, convId, targetId, body, { kind: 'compaction', compacted, canCompact: false });
 }
@@ -563,6 +585,18 @@ const act = {
     if (S().streaming) return;
     const { conv, messages } = current(); const n = messages[aid]; if (!n) return;
     const a = newAssistant(); commit(conv, addChild(messages, n.parent, a)); run(conv.id, a.id);
+  },
+  forkToken: (aid, segIndex, tokIdx, alt) => {
+    if (S().streaming) return;
+    const { conv, messages } = current();
+    const n = messages[aid];
+    const seg = n && n.segments && n.segments[segIndex];
+    if (!n || !seg || !Array.isArray(seg.tokens)) return;
+    const fp = forkPrefixForToken(seg.tokens, tokIdx, alt);
+    if (!fp.forkable) { toast(fp.reason || 'Cannot fork from this token.'); return; }
+    const res = forkAssistant(messages, aid, { ...fp, segIndex, request: requestSnapshot() });
+    commit(conv, res.messages);
+    run(conv.id, res.id);
   },
   editUser: (id, text) => {
     if (S().streaming) return;
@@ -806,6 +840,7 @@ export function App() {
       <header class="topbar">
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
         <div class="title">${s.saved ? s.conv.title : 'New chat'}<small>${s.hello ? s.hello.model : ''}</small></div>
+        <button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE routing)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>
         <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
