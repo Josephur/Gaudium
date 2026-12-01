@@ -25,6 +25,7 @@ import argparse
 import datetime
 import json
 import os
+import random
 import re
 import shlex
 import signal
@@ -78,6 +79,23 @@ def parse_log(text):
     return reqs
 
 
+def prompt_text(p):
+    """A prompt's text: given, or a long synthetic record of `synthetic_words` words (seeded, the same on every host) with
+    the question `tail` after it, for rows that must cross the K/V chunk boundary."""
+    if "prompt" in p:
+        return p["prompt"]
+    rng = random.Random(p.get("seed", 1))
+    places = "harbour mill ford bridge market chapel quarry orchard warehouse tannery".split()
+    goods = "salt rope barley wool timber cloth iron candles cheese nails".split()
+    words, out = 0, []
+    while words < p["synthetic_words"]:
+        s = (f"On day {rng.randint(1, 365)} the {rng.choice(places)} recorded {rng.randint(2, 900)} loads of "
+             f"{rng.choice(goods)} and sent {rng.randint(1, 90)} of them to the {rng.choice(places)}.")
+        out.append(s)
+        words += len(s.split())
+    return " ".join(out) + "\n\n" + p["tail"]
+
+
 def sub_models(args, models):
     return [a.replace("{models}", models) for a in args]
 
@@ -121,7 +139,7 @@ class Gate:
     def __init__(self, a, cfg, ties):
         self.a, self.cfg = a, cfg
         self.ties = {(t["row"], t["prompt"], t["sampling"], int(t["index"])): t for t in ties}
-        self.prompts = {p["name"]: p["prompt"] for p in cfg["prompts"]}
+        self.prompts = {p["name"]: prompt_text(p) for p in cfg["prompts"]}
         self.common = ["--kernels", a.kernels] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
         self.golden_changed = {}
         self.goldens = {}            # golden key -> its streams, loaded once: rows sharing a key see each other's writes
@@ -176,6 +194,7 @@ class Gate:
         if len(reqs) != len(plan):
             failures.append(f"{len(reqs)} reports in the log for {len(plan)} runs")
         golden = self.goldens.setdefault(row["golden"], load_golden(row["golden"]))
+        pending = []   # (stream key, tokens) to write once the whole row passed
         runs = []
         for (n, s), r in zip(plan, reqs):
             key = f"{n}|{s}"
@@ -202,6 +221,9 @@ class Gate:
                 elif int(m.group(2)) or not int(m.group(1)):
                     failures.append(f"{key}: sample-check: {r['sample_check']}")
             toks = r["tokens"]
+            if toks is not None and len(toks) >= 16 and len(set(toks)) == 1:
+                # identity alone cannot catch a broken K=0 (NaN logits give token 0 forever, in both runs alike)
+                failures.append(f"{key}: the stream is one token ({toks[0]}) repeated {len(toks)} times: a broken K=0, not a reply")
             if toks is None:
                 failures.append(f"{key}: no TOKENS line (the row needs --dump-tokens)")
             elif self.a.write_golden:
@@ -212,10 +234,10 @@ class Gate:
                         failures.append(f"{key}: differs from the stream another row of golden key {row['golden']} wrote in this "
                                         f"run, at index {first_diff(old, toks)}: K=0 is not the same in both processes")
                     elif old != toks:
-                        golden["streams"][key] = toks
-                        self.golden_changed[row["golden"]] = golden
+                        pending.append((key, toks))
                         run["golden"] = "written" if old is None else f"rewritten (was different from index {first_diff(old, toks)})"
-                    self.written.add((row["golden"], key))   # confirmed or written: later rows of this key must agree
+                    else:
+                        self.written.add((row["golden"], key))
                 else:
                     failures.append(f"{key}: not written to the golden file: the run was not identical to K=0")
             else:
@@ -229,8 +251,17 @@ class Gate:
                         failures.append(f"{key}: the K=0 stream changed: differs from the golden stream at index {d} "
                                         f"({toks[d] if d < len(toks) else 'end'} vs {want[d] if d < len(want) else 'end'})")
             runs.append(run)
-        if self.a.write_golden and row["golden"] in self.golden_changed:
-            self.golden_changed[row["golden"]]["engine"] = engine_version(self.a.gaudium)
+        # golden streams are written only from a row whose every run passed: one bad run makes the whole row suspect
+        if pending and failures:
+            failures.append(f"no golden stream of this row was written ({len(pending)} held back): the row has failures")
+            for run in runs:
+                run.pop("golden", None)
+        elif pending:
+            for key, toks in pending:
+                golden["streams"][key] = toks
+                self.written.add((row["golden"], key))   # later rows of this key must agree
+            self.golden_changed[row["golden"]] = golden
+            golden["engine"] = engine_version(self.a.gaudium)
         return {"status": "fail" if failures else "pass", "failures": failures, "notes": notes, "runs": runs}
 
     # --------------------------------------------------------------------------- vision rows

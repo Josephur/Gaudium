@@ -35,7 +35,10 @@ for f, s in runs:
     h = hashlib.sha256((open(f).read() + "|" + s + ("drift" if mode == "drift" else "")).encode()).digest()
     toks = [b for b in h[:8]]
     out = list(toks)
-    if mode == "diverge":
+    if mode == "zeros":
+        toks = out = [0] * 20
+    first = (f, s) == runs[0]
+    if mode == "diverge" or (mode == "diverge_first" and first):
         out[2] += 1
     print("[gaudium] K=0 reference: 0 | prefill 1.0 ms | decode: 7 tok in 7.0 ms (1000.00 tok/s, 1.00 ms/step)", file=sys.stderr)
     print("TOKENS: [" + ", ".join(map(str, out)) + "]", file=sys.stderr)
@@ -43,7 +46,7 @@ for f, s in runs:
     print("[gaudium] method: ds-a | launches: 3 | tokens/launch: 2.333 | ms/launch: 2.33", file=sys.stderr)
     if "--sample-check" in a and s != "0":
         print("[gaudium] sample-check: 12 rows sampled again on the host, %d mismatches" % (1 if mode == "badcheck" else 0), file=sys.stderr)
-    if mode == "diverge":
+    if mode == "diverge" or (mode == "diverge_first" and first):
         print("[gaudium] IDENTITY vs K=0 (greedy): FIRST DIVERGENCE at generated index 2: K=0 %d vs speculative %d (of 8 / 8 tokens)" % (toks[2], out[2]), file=sys.stderr)
         print("[gaudium] FORK TRACE at generated index 2: K=0 token %d logit 9.0000 vs the run's token %d logit 9.0000 (margin 0.0000 BF16 logits)" % (toks[2], out[2]), file=sys.stderr)
     else:
@@ -188,6 +191,17 @@ class GateTests(unittest.TestCase):
         rc, out = self.run_gate("--write-golden")
         self.assertEqual(rc, 1, out)
         self.assertIn("K=0 is not the same in both processes", out)
+
+    def test_a_broken_k0_fails_even_when_identical_and_one_bad_run_blocks_the_rows_goldens(self):
+        rc, out = self.run_gate("--write-golden", mode="zeros")
+        self.assertEqual(rc, 1)
+        self.assertIn("is one token (0) repeated 20 times", out)
+        self.assertIn("no golden stream of this row was written", out)
+        self.assertFalse(os.path.exists(os.path.join(self.golden_dir, "m-bf16.json")))
+        rc, out = self.run_gate("--write-golden", mode="diverge_first")
+        self.assertEqual(rc, 1)
+        self.assertIn("3 held back", out)
+        self.assertFalse(os.path.exists(os.path.join(self.golden_dir, "m-bf16.json")))
 
     def test_dry_run_runs_nothing(self):
         rc, out = self.run_gate("--dry-run", "--full")
