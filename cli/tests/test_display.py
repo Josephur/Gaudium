@@ -41,6 +41,53 @@ class DisplayTests(unittest.TestCase):
         self.assertTrue(out.getvalue().endswith("\x1b[K\n"))
         self.assertNotIn("kept", out.getvalue())
 
+    @patch.dict(os.environ, {"TERM": "xterm"}, clear=True)
+    def test_ghosts_follow_visible_content_channel(self):
+        out = Tty()
+        display = Display(out)
+        ghost = {"draft": {"tokens": ["hidden draft"]}}
+        display.chunk({"choices": [], "gaudium_ghost": ghost})
+        display.chunk({"choices": [{"delta": {"reasoning_content": "thinking"}}], "gaudium_ghost": ghost})
+        display.chunk({"choices": [], "gaudium_ghost": ghost})
+        self.assertEqual(out.getvalue(), "")
+        display.chunk(chunk("Here", {"settle": {"solid": 0, "faded": 1}, "draft": {"tokens": [" is"]}}))
+        self.assertIn("Here", out.getvalue())
+        self.assertIn("\x1b[2m is", out.getvalue())
+        display.chunk(chunk(" is an answer", {"settle": {"solid": 1, "faded": 0}}))
+        display.finish()
+        self.assertIn("1 kept", out.getvalue())
+        self.assertIn("1 faded", out.getvalue())
+
+    @patch.dict(os.environ, {"TERM": "xterm"}, clear=True)
+    def test_resize_does_not_erase_a_settled_line(self):
+        out = Tty()
+        out.columns = 20
+        out.layout_revision = 1
+        display = Display(out)
+        display.chunk(chunk("a" * 15, {"draft": {"tokens": ["soon"]}}))
+        before = out.tell()
+        out.columns = 12
+        out.layout_revision += 1
+        display.chunk(chunk("next", {"settle": {"solid": 0, "faded": 1}}))
+        self.assertEqual(out.getvalue()[before:], "next")
+        self.assertEqual(display.cells, 4)
+
+    @patch.dict(os.environ, {"TERM": "xterm"}, clear=True)
+    def test_managed_draft_never_enters_transcript(self):
+        out = Tty()
+        drafts = []
+        def set_draft(value):
+            drafts.append(value)
+            return True
+        out.set_draft = set_draft
+        display = Display(out)
+        display.chunk(chunk("Confirmed", {"draft": {"tokens": ["guess"]}}))
+        display.chunk(chunk(" answer", {"settle": {"solid": 0, "faded": 1}}))
+        display.finish()
+        self.assertEqual(drafts, ["guess", "", ""])
+        self.assertTrue(out.getvalue().startswith("Confirmed answer"))
+        self.assertNotIn("guess", out.getvalue())
+
     def test_unsafe_controls_across_chunks_and_pipe(self):
         out = io.StringIO()
         d = Display(out, graphics="kitty", reasoning=True)

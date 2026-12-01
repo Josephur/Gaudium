@@ -7,6 +7,7 @@ from pathlib import Path
 
 from prompt_toolkit.document import Document
 
+from .activity import ActivityDisplay
 from .composer import Drop, composer
 from .display import Display, preview_image, safe_text
 from .extensions import McpRegistry, default_skill_roots, discover_skills
@@ -168,8 +169,15 @@ class Chat:
         if self.panel:
             self.panel.refresh()
 
+    def prompt(self, label, **options):
+        if self.panel:
+            return self.panel.prompt(self.editor, label, **options)
+        return self.editor.prompt(label, **options)
+
     def ask(self, prompt):
-        value = self.editor.prompt(prompt) if self.editor else input(prompt)
+        value = self.prompt(prompt) if self.editor else input(prompt)
+        if self.panel and self.panel.pinned and isinstance(value, str):
+            self.notice(prompt + value)
         return value if isinstance(value, str) else ""
 
     def panel_rows(self):
@@ -222,6 +230,15 @@ class Chat:
         }
 
     def send(self, text, *, resume=False, interactive=False):
+        if self.panel:
+            self.panel.set_activity("Preparing request…")
+        try:
+            self._send(text, resume, interactive)
+        finally:
+            if self.panel:
+                self.panel.set_activity("")
+
+    def _send(self, text, resume, interactive):
         history = self.branches[self.branch]
         if resume:
             if not history or history[-1]["role"] not in ("tool", "user"):
@@ -252,7 +269,10 @@ class Chat:
 
         def display():
             target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning, props=self.props)
-            return UsageDisplay(target, self.usage, self.branch)
+            usage = UsageDisplay(target, self.usage, self.branch)
+            if self.panel and self.panel.pinned:
+                return ActivityDisplay(usage, self.panel.set_activity, reasoning=a.show_reasoning)
+            return usage
 
         def checkpoint():
             if self.session:
@@ -334,8 +354,8 @@ class Chat:
         return True
 
     def repl(self):
-        if not self.args.no_panel:
-            self.panel = Sidebar(self.panel_rows)
+        if sys.stdout.isatty():
+            self.panel = Sidebar(self.panel_rows, show_sidebar=not self.args.no_panel)
             self.panel.start()
         editor = self.editor = composer()
         if self.panel:
@@ -352,12 +372,15 @@ class Chat:
             try:
                 self.refresh()
                 queued = f" +{len(self.images)} image" if self.images else ""
-                line = editor.prompt(f"{safe_text(self.branch)}{queued} › ", default=draft)
+                label = f"{safe_text(self.branch)}{queued} › "
+                line = self.prompt(label, default=draft)
                 draft = Document()
                 if isinstance(line, Drop):
                     draft = line.draft
                     self.attach(line.paths)
                     continue
+                if self.panel and self.panel.pinned and (line.strip() or self.images):
+                    self.notice(label + line)
                 paths = drop_paths(line)
                 if paths:
                     self.attach(paths)
