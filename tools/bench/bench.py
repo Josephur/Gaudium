@@ -11,7 +11,7 @@ Two ways to drive the engine:
             context, drafter) is read from the server's model description (`/props`).
 
               tools/bench/bench.py server --base http://localhost:8090 --model <id> \\
-                  --methods 0,ds-a --sampling greedy --sampling 1.0:20:0.95:0:7 \\
+                  --methods 0,ds-ap --sampling greedy --sampling 1.0:20:0.95:0:7 \\
                   --repeats 3 --out results.jsonl --note "nothing else on the card"
 
   generate  one `gaudium --generate` process per call (the engine with no server around it):
@@ -534,7 +534,7 @@ def main(argv=None):
     s.add_argument("--base", default="http://localhost:8090")
     s.add_argument("--model", help="served model id (default: the server's default model)")
     s.add_argument("--api-key", help="API key (default: GAUDIUM_API_KEY from the environment)")
-    s.add_argument("--methods", default="", help="comma-separated gaudium_method values (e.g. 0,ds-a); default: the model's default")
+    s.add_argument("--methods", default="", help="comma-separated gaudium_method values (e.g. 0,ds-ap); default: the model's default")
     s.add_argument("--ref-method", default="0", help="the method every other run is compared with (default: 0, the K=0 loop)")
     s.add_argument("--sampling", action="append", type=parse_sampling,
                    help="greedy, or T:top_k:top_p:min_p:seed (repeatable; default greedy)")

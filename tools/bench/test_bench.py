@@ -28,7 +28,7 @@ PROPS = {
 
 
 def fake_tokens(body):
-    """K=0 and ds-a give the same stream; 'ds-bad' forks at index 3; sampled streams depend on the seed."""
+    """K=0 and ds-ap give the same stream; 'ds-bad' forks at index 3; sampled streams depend on the seed."""
     base = [10, 11, 12, 13, 14, 15, 16, 17]
     if body.get("temperature", 0) > 0:
         base = [t + body.get("seed", 0) for t in base]
@@ -62,7 +62,7 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("gaudium_method") == "boom":
             return self._json(500, {"error": {"message": "engine failed"}})
         toks = fake_tokens(body)
-        method = body.get("gaudium_method") or "ds-a"
+        method = body.get("gaudium_method") or "ds-ap"
         spec = method != "0"
         timings = {"cache_n": 0, "prompt_n": 40, "prompt_ms": 20.0, "predicted_n": len(toks), "predicted_ms": 70.0,
                    "launches": 3 if spec else 7, "draft_n": 21 if spec else 0, "draft_n_accepted": 4 if spec else 0}
@@ -114,7 +114,7 @@ class ServerMode(unittest.TestCase):
 
     def test_records_carry_the_configuration_and_separate_prefill_from_decode(self):
         with FakeServer() as base:
-            rc, out, err = run(["server", "--base", base, "--methods", "ds-a,0", "--only", "code,list", "--repeats", "2",
+            rc, out, err = run(["server", "--base", base, "--methods", "ds-ap,0", "--only", "code,list", "--repeats", "2",
                                 "--sampling", "greedy", "--sampling", "1.0:20:0.95:0:7", "--out", self.out, "--label", "main"])
         self.assertEqual(rc, 0, err)
         recs = read_jsonl(self.out)
@@ -131,7 +131,7 @@ class ServerMode(unittest.TestCase):
         self.assertEqual(r["decode_tok_s"], 100.0)                  # 7 tokens after the first in 70 ms
         self.assertIsNotNone(r["ttft_client_ms"])
         self.assertEqual(r["label"], "main")
-        spec = [x for x in recs if x["requested_method"] == "ds-a"][0]
+        spec = [x for x in recs if x["requested_method"] == "ds-ap"][0]
         self.assertEqual(spec["tok_per_launch"], round(7 / 3, 3))
         self.assertEqual(spec["acceptance"], round(4 / 21, 4))
         self.assertEqual(spec["agreement"], {"reference": "method '0' in the same server, same sampling", "identical": True,
@@ -142,7 +142,7 @@ class ServerMode(unittest.TestCase):
         b = Handler.seen[-1]
         self.assertIs(b["cache_prompt"], False)
         self.assertIs(b["gaudium_return_tokens"], True)
-        self.assertIn(b["gaudium_method"], ("0", "ds-a"))
+        self.assertIn(b["gaudium_method"], ("0", "ds-ap"))
         self.assertEqual((b["temperature"], b["top_k"], b["top_p"], b["seed"]), (1.0, 20, 0.95, 7))
 
     def test_a_divergence_fails_unless_allowed_and_names_the_index(self):
@@ -180,11 +180,11 @@ GEN_LOG = """[gaudium] loading
 TOKENS: [1, 2, 3, 4]
 [gaudium] prefill: 31 tok in 120.5 ms (257.3 tok/s) | decode: 3 tok in 30.0 ms (100.00 tok/s, 10.00 ms/step) | eos=false
 [gaudium] prefill includes 95.0 ms loading / compiling recipes used for the first time in this process
-[gaudium] method: ds-a | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%) | accept/pos: 0.50 0.00
+[gaudium] method: ds-ap | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%) | accept/pos: 0.50 0.00
 [gaudium] K=0 reference: 0 | prefill 50.0 ms | decode: 3 tok in 40.0 ms (75.00 tok/s, 13.33 ms/step)
 TOKENS: [5, 6, 7, 8]
 [gaudium] prefill: 40 tok in 20.0 ms (2000.0 tok/s) | decode: 3 tok in 30.0 ms (100.00 tok/s, 10.00 ms/step) | eos=true
-[gaudium] method: ds-a | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%)
+[gaudium] method: ds-ap | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%)
 [gaudium] IDENTITY vs K=0 (greedy): FIRST DIVERGENCE at generated index 2: K=0 7 vs speculative 9 (of 4 / 4 tokens)
 """
 
@@ -196,7 +196,7 @@ class GenerateMode(unittest.TestCase):
         a, b = reqs
         self.assertEqual((a["context_tokens"], a["prefill_ms"], a["decode_tokens"], a["decode_ms"]), (31, 120.5, 3, 30.0))
         self.assertEqual(a["recipe_ms"], 95.0)
-        self.assertEqual((a["method"], a["launches"], a["drafted"], a["accepted"]), ("ds-a", 2, 30, 1))
+        self.assertEqual((a["method"], a["launches"], a["drafted"], a["accepted"]), ("ds-ap", 2, 30, 1))
         self.assertEqual(a["accept_per_pos"], [0.5, 0.0])
         self.assertEqual(a["tokens"], [1, 2, 3, 4])
         self.assertNotIn("identity", a)
@@ -210,7 +210,7 @@ class GenerateMode(unittest.TestCase):
             eng = os.path.join(tmp, "gaudium")
             # one report per request: 1 warm-up + 2 prompts x 2 repeats, each identical to K=0
             line = ("[gaudium] prefill: 30 tok in 10.0 ms (3000.0 tok/s) | decode: 9 tok in 90.0 ms (100.00 tok/s, 10.00 ms/step)"
-                    " | eos=false\\n[gaudium] method: ds-a | launches: 3 | tokens/launch: 3.000 | ms/launch: 30.00\\n"
+                    " | eos=false\\n[gaudium] method: ds-ap | launches: 3 | tokens/launch: 3.000 | ms/launch: 30.00\\n"
                     "[gaudium] IDENTITY vs K=0 (greedy): identical, 10 tokens\\n")
             with open(eng, "w") as f:
                 f.write("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nfor i in 1 2 3 4 5; do printf '" + line + "' >&2; done\n")
@@ -223,7 +223,7 @@ class GenerateMode(unittest.TestCase):
             self.assertEqual([r["prompt_name"] for r in recs], ["code", "list", "code", "list"])
             self.assertEqual([r["repeat"] for r in recs], [1, 1, 2, 2])
             r = recs[0]
-            self.assertEqual((r["model"], r["drafter"], r["n_ctx"], r["method"]), ("Qwen-X", "dspine", 8192, "ds-a"))
+            self.assertEqual((r["model"], r["drafter"], r["n_ctx"], r["method"]), ("Qwen-X", "dspine", 8192, "ds-ap"))
             self.assertEqual(r["gen_tokens"], 10)
             self.assertEqual(r["decode_tok_s"], 100.0)
             self.assertTrue(r["agreement"]["identical"])
@@ -243,7 +243,7 @@ class GenerateMode(unittest.TestCase):
 class Compare(unittest.TestCase):
     def rec(self, **kw):
         r = {"model": "m", "precision": "BF16", "kv_cache_precision": "BF16", "n_ctx": 4096, "variant": "server", "prompt_type": "code",
-             "prompt_name": "code", "sampling": "greedy", "method": "ds-a", "prefill_ms": 20.0, "prefill_tok_s": 2000.0,
+             "prompt_name": "code", "sampling": "greedy", "method": "ds-ap", "prefill_ms": 20.0, "prefill_tok_s": 2000.0,
              "decode_tok_s": 100.0, "tok_per_launch": 2.0, "agreement": {"identical": True}, "gen_tokens": 10, "context_tokens": 40}
         r.update(kw)
         return r
@@ -261,7 +261,7 @@ class Compare(unittest.TestCase):
                            self.rec(method="ds-bad", agreement={"identical": False, "first_divergence": 5}), {"error": "x"}])
             s = compare.summarise(compare.load(a))
             self.assertEqual(len(s), 5)
-            code = [v for (c, row), v in s.items() if row == ("code", "code", "greedy", "ds-a") and dict(c)["precision"] == '"BF16"'][0]
+            code = [v for (c, row), v in s.items() if row == ("code", "code", "greedy", "ds-ap") and dict(c)["precision"] == '"BF16"'][0]
             self.assertEqual((code["runs"], code["decode_tok_s"]), (2, 100.0))
             bad = [v for (c, row), v in s.items() if row[3] == "ds-bad"][0]
             self.assertEqual(bad["identity"], "DIFFERS at 5")

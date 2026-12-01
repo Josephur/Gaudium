@@ -36,7 +36,7 @@ turns the thinking block off). `--prompts <file>` takes another file of the same
 
 ```bash
 tools/bench/bench.py server --base http://localhost:8090 --model <id> \
-    --methods 0,ds-a --sampling greedy --sampling 1.0:20:0.95:0:7 \
+    --methods 0,ds-ap --sampling greedy --sampling 1.0:20:0.95:0:7 \
     --repeats 3 --max-tokens 256 --out results.jsonl --label <branch> --note "nothing else on the card"
 ```
 
