@@ -54,7 +54,7 @@ Use `--method` to require a particular active decoding method, `--thinking` or `
 
 ## Tasks, files and diagnostics
 
-The agent can add tasks, list them, mark them complete and reopen them. You can use the same checklist directly with `/todos`, `/todo add TEXT`, `/todo check ID` and `/todo reopen ID`. Tasks, skills and the workspace are shared across conversation branches. Use `/fork NAME` to try a different approach from the current history, `/switch NAME` to return, and `/branches` to list them.
+When checklist tools are available, the CLI instructs the agent to plan multi-step work in the shared list, reuse existing items and check each one off after verifying the result. On resumed work the agent is prompted to read the current list, including manual edits made on another branch. Simple questions can be answered directly. You can use the same checklist directly with `/todos`, `/todo add TEXT`, `/todo check ID` and `/todo reopen ID`. Tasks, skills and the workspace are shared across conversation branches. Use `/fork NAME` to try a different approach from the current history, `/switch NAME` to return, and `/branches` to list them.
 
 Starting with `--workspace DIR` lets the model list directories, read UTF-8 files, propose an exact replacement, or create a file in an existing directory. File reads can enter the prompt sent to the configured model. Before each write, the client displays its unified diff and asks for confirmation. It checks that the original file still matches the proposal before applying it. Use `/diff` to see tracked Git changes and the most recent proposal. One-shot sessions can read an explicit workspace and decline writes automatically.
 

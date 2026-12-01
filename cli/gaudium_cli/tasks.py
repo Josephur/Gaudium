@@ -39,6 +39,25 @@ class TaskList:
             tasks.items.append(_Item(item["title"], item["done"]))
         return tasks
 
+    def instructions(self):
+        guidance = (
+            "Use the shared task list for work with multiple steps. Before starting the work, "
+            "call todo_add for each missing step. You can add independent items in one round. "
+            "Reuse existing tasks and follow the user's latest request. As you finish each step, "
+            "call todo_check with its ID after verifying the result. Leave blocked or unfinished "
+            "steps open and tell the user what remains. Use todo_reopen if a completed step needs "
+            "more work. Only checklist tool calls update the sidebar. Answer simple questions directly."
+        )
+        if self.items:
+            guidance += (
+                " This session already had tasks at the start of this turn. Before continuing checklist "
+                "work, call todo_list once to read the current titles, IDs and completion states. "
+                "The user may have edited them or switched branches."
+            )
+        else:
+            guidance += " Use todo_list when you need the current task IDs or status."
+        return guidance
+
     def tools(self):
         tools = []
         for action, description in _ACTIONS.items():

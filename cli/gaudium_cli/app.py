@@ -262,10 +262,11 @@ class Chat:
             "insight": (terminal and (features["radar"] or features["mind reader"]))
                        if a.insight is None else a.insight,
         }
-        prefix = [{"role": "system", "content": "\n\n".join(self.active.values())}] if self.active else []
-        messages = prefix + history
-
         toolbox = Toolbox(self, interactive)
+        instructions = [self.tasks.instructions()] if toolbox.checklist_enabled else []
+        instructions.extend(self.active.values())
+        prefix = [{"role": "system", "content": "\n\n".join(instructions)}] if instructions else []
+        messages = prefix + history
 
         def display():
             target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning, props=self.props)
