@@ -2584,9 +2584,32 @@ adc20394e0c60fb0  nc_count_fits_some  law nc_count_fits_some : for + n : Nat for
 851417b1ac38fd91  nc_failed_stays_out  law nc_failed_stays_out : for e : NcEvent { nc_core_step ( NcFailed { } , e ) == NcFailed { } : NcCore }
 # promise nc_failed_stays_out: a core that refused, answered wrongly or faulted stays out of use: no event leads out of that state.
 # harm nc_failed_stays_out: a core whose state is unknown would be handed device addresses again.
+2962314e878ef704  nc_feature_needs_cores  law nc_feature_needs_cores : for + s : Bool for + e : Bool { nc_feature_on ( nc_feature ( False { } , s , e ) ) == False { } : Bool }
+# promise nc_feature_needs_cores: a feature never runs without the firmware answering on its core.
+02a7d984663566b6  nc_feature_needs_engine  law nc_feature_needs_engine : for + c : Bool for + s : Bool { nc_feature_on ( nc_feature ( c , s , False { } ) ) == False { } : Bool }
+# promise nc_feature_needs_engine: a feature never runs with a decode loop that does not report its steps.
+00300ce727001703  nc_feature_needs_one_stream  law nc_feature_needs_one_stream : for + c : Bool for + e : Bool { nc_feature_on ( nc_feature ( c , False { } , e ) ) == False { } : Bool }
+# promise nc_feature_needs_one_stream: a feature never runs on an engine that decodes several requests at once.
+# harm nc_feature_needs_one_stream: a core would read one lane's buffers and the readout would be shown beside another lane's reply.
+45abfc91088e56b9  nc_feature_runs  law nc_feature_runs : { nc_feature ( True { } , True { } , True { } ) == NfOn { } : NcFeature }
+# promise nc_feature_runs: with the firmware answering, one stream and a reporting decode loop, the feature runs.
+adbd90d3387938f7  nc_fresh_bounded  law nc_fresh_bounded : for + s : Nat for + l : Nat for + r : Nat { Bool.and ( nc_fresh ( s , l , r ) , Nat.is_lt ( Nat.add ( s , r ) , l ) ) == False { } : Bool }
+# promise nc_fresh_bounded: a launch's buffer is never taken for fresh once the launch that writes it again has been made.
+# harm nc_fresh_bounded: a readout computed from a buffer a later step was already writing would be shown as this step's.
+cd4c6907ff9123fb  nc_fresh_just_launched  law nc_fresh_just_launched : for + s : Nat for + r : Nat { nc_fresh ( s , 1n + s , 1n + r ) == True { } : Bool }
+# promise nc_fresh_just_launched: a launch's buffer is fresh while no launch after its own was made, with a ring of one buffer or more.
 e87720bb007066bb  nc_in_use_not_quiet  law nc_in_use_not_quiet : for s : NcCore for k : NcAsk { Bool.and ( nc_admits ( s , k ) , nc_quiet ( s ) ) == False { } : Bool }
 # promise nc_in_use_not_quiet: a core that may still be sent a request is never counted as quiet.
 # harm nc_in_use_not_quiet: device memory would be freed under a core that was not stopped and still has its windows on it.
+b8d8ac9dedb4e728  nc_in_window_within_span  law nc_in_window_within_span : for + a : Nat for + l : Nat for + sp : Nat { Bool.and ( nc_in_window ( a , l , 1n + sp ) , Nat.is_lt ( 1n + sp , Nat.add ( Nat.mod ( a , 1n + sp ) , l ) ) ) == False { } : Bool }
+# promise nc_in_window_within_span: a range taken as lying in one window does not reach past the window's end from its offset in it.
+# harm nc_in_window_within_span: a core would be handed a buffer its firmware refuses, and the feature would stay silent after a load that said it was on.
+4e8c1612a2f3ecaf  nc_launch_ahead_alternates  law nc_launch_ahead_alternates : for t : NcTurn { Bool.xor ( nc_launch_second ( True { } , nc_turn_next ( nc_turn_next ( t ) ) ) , nc_launch_second ( True { } , t ) ) == True { } : Bool }
+# promise nc_launch_ahead_alternates: in a loop that launches ahead, the launch two after another is bound to the other pair of buffers.
+# harm nc_launch_ahead_alternates: the loop would cycle through two buffers while its freshness ring counts four, and a stale query block or hidden state would be scored as fresh.
+7acfd9934bd7a8d0  nc_launch_second_only_ahead  law nc_launch_second_only_ahead : for t : NcTurn { nc_launch_second ( False { } , t ) == False { } : Bool }
+# promise nc_launch_second_only_ahead: a launch of a loop that launches nothing ahead is never bound to the second pair's buffers.
+# harm nc_launch_second_only_ahead: the plain loop's steps would write buffers its ring of two does not count, and a reader would be told a stale one is fresh.
 a2dec60a822035d4  nc_lost_stays_out  law nc_lost_stays_out : for e : NcEvent { nc_core_step ( NcLost { } , e ) == NcLost { } : NcCore }
 # promise nc_lost_stays_out: a core that missed an answer stays in that state under every event: only the look at its answer (nc_settle) leads out of it.
 # harm nc_lost_stays_out: a second request would be written over the one the core may still be working on, or the core would count as quiet with its request unanswered.
@@ -2647,13 +2670,56 @@ f7913c029c5f0d66  nc_start_runs  law nc_start_runs : { nc_start ( True { } , Tru
 # promise nc_stop_ends: a core that has just been stopped is sent nothing until it is verified again.
 900cd12462f3b8de  nc_stopped_is_quiet  law nc_stopped_is_quiet : { nc_quiet ( nc_core_step ( NcConfigured { } , NcStop { } ) ) == True { } : Bool }
 # promise nc_stopped_is_quiet: a configured core that acknowledged its stop counts as quiet.
+0ffb88789ae33189  nc_tap_ring_ahead_is_largest  law nc_tap_ring_ahead_is_largest : for + a : Bool { Nat.is_le ( nc_tap_ring ( a ) , nc_tap_ring ( True { } ) ) == True { } : Bool }
+# promise nc_tap_ring_ahead_is_largest: no loop's ring is larger than the ring of the loops that launch ahead.
+# harm nc_tap_ring_ahead_is_largest: the engine puts every outstanding readout out of date by counting that many launches; a larger ring would leave some in date.
+63d097f9c48f3357  nc_tap_ring_ahead_within_cycle  law nc_tap_ring_ahead_within_cycle : for + s : Nat { nc_fresh ( s , Nat.add ( s , 5n ) , nc_tap_ring ( True { } ) ) == False { } : Bool }
+# promise nc_tap_ring_ahead_within_cycle: where launches are made ahead, a buffer is never taken for fresh once the launch four after its own, the next with the same parity and pair, has been made.
+# harm nc_tap_ring_ahead_within_cycle: a readout computed from a buffer the launch four later was already writing would be shown as this step's.
+084d80df62ab5753  nc_tap_ring_plain_within_cycle  law nc_tap_ring_plain_within_cycle : for + s : Nat { nc_fresh ( s , Nat.add ( s , 3n ) , nc_tap_ring ( False { } ) ) == False { } : Bool }
+# promise nc_tap_ring_plain_within_cycle: where nothing is launched ahead, a buffer is never taken for fresh once the launch two after its own, which writes it again, has been made.
+# harm nc_tap_ring_plain_within_cycle: a readout computed from a buffer the step two later was already writing would be shown as this step's.
+ba4101e822764b85  nc_tap_slot_pair_apart  law nc_tap_slot_pair_apart : for + o : Bool { Nat.is_eq ( nc_tap_slot ( o , False { } ) , nc_tap_slot ( o , True { } ) ) == False { } : Bool }
+# promise nc_tap_slot_pair_apart: launches of the same parity in different pairs never write the same tap buffer.
+# harm nc_tap_slot_pair_apart: with launches made ahead, the launch two after a step would overwrite the buffer a core is reading for that step.
+18b68a3b76267c79  nc_tap_slot_parity_apart  law nc_tap_slot_parity_apart : for + a : Bool for + b : Bool { Nat.is_eq ( nc_tap_slot ( False { } , a ) , nc_tap_slot ( True { } , b ) ) == False { } : Bool }
+# promise nc_tap_slot_parity_apart: launches of different parity never write the same tap buffer.
+# harm nc_tap_slot_parity_apart: the launch after a step would overwrite the buffer a core is reading for that step.
+8dd5a935b9658b1d  nc_tap_slot_plain_within  law nc_tap_slot_plain_within : for + o : Bool { Nat.is_lt ( nc_tap_slot ( o , False { } ) , nc_tap_ring ( False { } ) ) == True { } : Bool }
+# promise nc_tap_slot_plain_within: where nothing is launched ahead, a launch's tap buffer is one of that loop's ring.
+a87c76e8b4e56f92  nc_tap_slot_within  law nc_tap_slot_within : for + o : Bool for + sec : Bool { Nat.is_lt ( nc_tap_slot ( o , sec ) , nc_tap_ring ( True { } ) ) == True { } : Bool }
+# promise nc_tap_slot_within: a launch's tap buffer is one of its loop's ring.
+# harm nc_tap_slot_within: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.
 f625123b8a17831e  nc_trouble_ends_work  law nc_trouble_ends_work : for s : NcCore for k : NcAsk { nc_admits ( nc_core_step ( s , NcTrouble { } ) , k ) == False { } : Bool }
 # promise nc_trouble_ends_work: trouble in any state takes the core out of use.
+c304633fdf83d688  nc_turn_two_on_other_pair  law nc_turn_two_on_other_pair : for t : NcTurn { Bool.xor ( nc_turn_second ( nc_turn_next ( nc_turn_next ( t ) ) ) , nc_turn_second ( t ) ) == True { } : Bool }
+# promise nc_turn_two_on_other_pair: the launch two after another is in the other pair of the four.
+# harm nc_turn_two_on_other_pair: two launches of the same parity that follow each other would share a tap buffer.
 d33fe4e6a8885762  nc_unverified_never_works  law nc_unverified_never_works : for e : NcEvent { nc_admits ( nc_core_step ( NcOff { } , e ) , NcAskWork { } ) == False { } : Bool }
 # promise nc_unverified_never_works: a core that was never verified is not sent work by any single event.
 # harm nc_unverified_never_works: work would go to a core running the stock firmware, or none.
 9b3200583a25e480  nc_unverified_takes_nothing  law nc_unverified_takes_nothing : for k : NcAsk { nc_admits ( NcOff { } , k ) == False { } : Bool }
 # promise nc_unverified_takes_nothing: a core that was not verified is sent no request of any kind.
+3d6e3fb2314bae13  nc_use_one_model_never_off  law nc_use_one_model_never_off : for f : NcFeature for + s : Bool { nc_use_off ( nc_feature_use ( f , s , False { } ) ) == False { } : Bool }
+# promise nc_use_one_model_never_off: a process that serves one model never serves it without a feature it was asked for: the load runs the feature or fails.
+# harm nc_use_one_model_never_off: an operator who asked for the readouts of the one model would get a server that has none.
+e9ad20ec2f5883bd  nc_use_runs_exactly_when_fit  law nc_use_runs_exactly_when_fit : for f : NcFeature for + s : Bool for + v : Bool { nc_use_runs ( nc_feature_use ( f , s , v ) ) == Bool.and ( nc_feature_on ( f ) , s ) : Bool }
+# promise nc_use_runs_exactly_when_fit: a feature asked for runs on a load exactly when its cores, its lanes, its decode loop and the model's shape all fit.
+# harm nc_use_runs_exactly_when_fit: a core would read buffers the model does not have (or another lane's), or a model that can take the feature would be served without it.
+696feecbc03bbd19  nc_use_several_keeps_the_model  law nc_use_several_keeps_the_model : for + s : Bool { Bool.and ( nc_use_off ( nc_feature_use ( NfEngine { } , s , True { } ) ) , Bool.and ( nc_use_off ( nc_feature_use ( NfLanes { } , s , True { } ) ) , nc_use_off ( nc_feature_use ( NfOn { } , False { } , True { } ) ) ) ) == True { } : Bool }
+# promise nc_use_several_keeps_the_model: on a server of several models, a model that cannot take a feature (its lanes, its decode loop or its shape) still loads, with the feature off.
+# harm nc_use_several_keeps_the_model: one flag meant for some models would keep every other model of the server from loading.
+6de0136f3b6d8169  nc_window_place_half_fits  law nc_window_place_half_fits : for + a : Nat for + l : Nat for + sp : Nat { Bool.and ( Nat.is_le ( Nat.add ( l , l ) , 1n + sp ) , Bool.not ( nc_in_window ( nc_window_place ( a , l , 1n + sp ) , l , 1n + sp ) ) ) == False { } : Bool }
+# promise nc_window_place_half_fits: a buffer no longer than half a window is placed where it lies in one window.
+# harm nc_window_place_half_fits: the load would fail by where the allocator put the room, although the doubled room always has a place for it.
+48d0874614d64208  nc_window_place_keeps_a_fit  law nc_window_place_keeps_a_fit : for + a : Nat for + l : Nat for + s : Nat { Bool.and ( nc_in_window ( a , l , s ) , Bool.not ( Nat.is_eq ( nc_window_place ( a , l , s ) , a ) ) ) == False { } : Bool }
+# promise nc_window_place_keeps_a_fit: a buffer that lies in one window at the start of its room is placed there.
+1e01401f64f9a316  nc_window_place_not_before  law nc_window_place_not_before : for + a : Nat for + l : Nat for + s : Nat { Nat.is_le ( a , nc_window_place ( a , l , s ) ) == True { } : Bool }
+# promise nc_window_place_not_before: a buffer is never placed before the start of its room.
+# harm nc_window_place_not_before: the buffer would overlap the allocation before it.
+cfed11ec0c93eb21  nc_window_place_within_room  law nc_window_place_within_room : for + a : Nat for + l : Nat for + s : Nat { Nat.is_le ( Nat.add ( nc_window_place ( a , l , s ) , l ) , Nat.add ( a , nc_window_room ( l ) ) ) == True { } : Bool }
+# promise nc_window_place_within_room: a placed buffer ends inside its room.
+# harm nc_window_place_within_room: the buffer would overlap the allocation after it: a step would write a tapped tensor over another buffer.
 7d7f156c04961994  orient_mirror_in_range  law orient_mirror_in_range : for + i : Nat for + p : Nat { Nat.is_le ( orient_mirror ( i , 1n + p ) , p ) == True { } : Bool }
 3177c87c82d1102e  orient_mirror_involution  law orient_mirror_involution : for + i : Nat for + d : Nat { orient_mirror ( orient_mirror ( i , Nat.add ( 1n + i , d ) ) , Nat.add ( 1n + i , d ) ) == i : Nat }
 # promise orient_mirror_involution: orient_mirror applied twice recovers any in-range index i < n
@@ -2981,12 +3047,64 @@ af7bd1923a5ed7a0  qgm_own_has_head  law qgm_own_has_head : for pick : MmpPick { 
 1147cd4eff157a69  qgm_wider_keeps  law qgm_wider_keeps : for head : Bool for arch : Bool for + model_hid : Nat for + e : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , Nat.add ( 1n + model_hid , e ) , model_hid , layers , model_layers , best , i , rank ) == best : MmpPick }
 # promise qgm_wider_keeps: a file wider than the model's hidden size leaves the choice exactly as it was, so it is never chosen as the head
 # harm qgm_wider_keeps: the head would read the model's hidden states with the wrong width
+52d35ce82cf4abbc  rd_cap_fills_capacity  law rd_cap_fills_capacity : for + c : Nat for + x : Nat { rd_cap ( Nat.add ( c , x ) , c ) == c : Nat }
+# promise rd_cap_fills_capacity: when more chunks are ready than the summary buffer holds, the buffer is filled.
+# harm rd_cap_fills_capacity: the summaries past some point would never be made, and the minimap would stay dark there.
+f73a9929a11dd1b9  rd_cap_takes_ready  law rd_cap_takes_ready : for + r : Nat for + x : Nat { rd_cap ( r , Nat.add ( r , x ) ) == r : Nat }
+# promise rd_cap_takes_ready: every ready chunk is handed to the core while the summary buffer has room for it.
+# harm rd_cap_takes_ready: the radar would say it is on and summarise nothing (or less than is ready), and the minimap would stay dark.
+e96b3d92a73236fe  rd_cap_within  law rd_cap_within : for + r : Nat for + c : Nat { Bool.and ( Nat.is_le ( rd_cap ( r , c ) , c ) , Nat.is_le ( rd_cap ( r , c ) , r ) ) == True { } : Bool }
+# promise rd_cap_within: the chunks handed to the core for summing are no more than the summary buffer holds, and no more than are ready.
+# harm rd_cap_within: a summary would be written past the summary buffer, or made of positions that are not written yet.
+5e4047869a76baf7  rd_chunk_ok_not_empty  law rd_chunk_ok_not_empty : for + m : Nat for + c : Nat for + k : Nat for + p : Nat { rd_chunk_ok ( 0n , m , c , k , p ) == False { } : Bool }
+# promise rd_chunk_ok_not_empty: a chunk size that is not empty is never accepted as empty, and an empty one never is.
+22bd2d0b9f4b4e77  rd_chunk_ok_some  law rd_chunk_ok_some : for + tp : Nat for + m : Nat for + j : Nat for + x : Nat for + y : Nat { rd_chunk_ok ( 1n + tp , m , Nat.add ( rd_chunks_for ( m , 1n + tp ) , x ) , Nat.mul ( j , 1n + tp ) , Nat.add ( 1n + tp , y ) ) == True { } : Bool }
+# promise rd_chunk_ok_some: a chunk size that divides the cache chunk, fits a summary and needs no more summaries than there are is accepted.
+ff8ba36a4989e283  rd_chunk_ok_whole_chunks  law rd_chunk_ok_whole_chunks : for + tp : Nat for + m : Nat for + c : Nat for + k : Nat for + p : Nat { Bool.and ( rd_chunk_ok ( 1n + tp , m , c , k , p ) , Bool.not ( Nat.is_eq ( Nat.mul ( rd_per ( k , 1n + tp ) , 1n + tp ) , k ) ) ) == False { } : Bool }
+# promise rd_chunk_ok_whole_chunks: an accepted chunk size divides the cache chunk exactly: its chunks in one cache chunk, times the size, are the cache chunk.
+# harm rd_chunk_ok_whole_chunks: radar chunks would be laid across cache chunks, and a chunk's run of rows would be read from another kv head's batch.
+e04c76d9642b7510  rd_chunk_ok_within_capacity  law rd_chunk_ok_within_capacity : for + t : Nat for + m : Nat for + c : Nat for + k : Nat for + p : Nat { Bool.and ( rd_chunk_ok ( t , m , c , k , p ) , Nat.is_lt ( c , rd_chunks_for ( m , t ) ) ) == False { } : Bool }
+# promise rd_chunk_ok_within_capacity: with an accepted chunk size the whole context needs no more summaries than the core keeps.
+# harm rd_chunk_ok_within_capacity: chunks past the capacity would have nowhere to go; the end of a long context would never light up.
+a7b3b8ec049f7a32  rd_chunk_ok_within_summary  law rd_chunk_ok_within_summary : for + t : Nat for + m : Nat for + c : Nat for + k : Nat for + p : Nat { Bool.and ( rd_chunk_ok ( t , m , c , k , p ) , Nat.is_lt ( p , t ) ) == False { } : Bool }
+# promise rd_chunk_ok_within_summary: an accepted chunk size never asks one summary to sum more positions than it holds.
+# harm rd_chunk_ok_within_summary: the core's sums would overflow, or it would refuse every chunk.
+7fb05152b62528ab  rd_chunk_position_exact  law rd_chunk_position_exact : for + c : Nat for + pp : Nat for + t : Nat { Nat.add ( Nat.mul ( rd_kv_chunk ( c , 1n + pp ) , Nat.mul ( 1n + pp , t ) ) , rd_row0 ( c , 1n + pp , t ) ) == Nat.mul ( c , t ) : Nat }
+# promise rd_chunk_position_exact: a radar chunk's cache chunk and first row give back its first position.
+# harm rd_chunk_position_exact: a summary would be made of other positions than the ones the minimap shows it for.
+ab1126f381168550  rd_chunks_cover  law rd_chunks_cover : for + n : Nat for + tp : Nat { Nat.is_le ( n , Nat.mul ( rd_chunks_for ( n , 1n + tp ) , 1n + tp ) ) == True { } : Bool }
+# promise rd_chunks_cover: the chunks counted for a run of positions cover every position of it.
+# harm rd_chunks_cover: the last positions of the context would have no summary slot and their chunk number would lie past the summary buffer.
+deb8b98a05ebaa9a  rd_chunks_exact_on_multiples  law rd_chunks_exact_on_multiples : for + k : Nat for + tp : Nat { rd_chunks_for ( Nat.mul ( k , 1n + tp ) , 1n + tp ) == k : Nat }
+# promise rd_chunks_exact_on_multiples: a run that is a whole number of chunks is counted as exactly that many.
+ba40ea797232e587  rd_chunks_no_more_than_cover  law rd_chunks_no_more_than_cover : for + n : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( rd_chunks_for ( n , 1n + tp ) , 1n + tp ) , Nat.add ( n , tp ) ) == True { } : Bool }
+# promise rd_chunks_no_more_than_cover: the chunks counted for a run of positions are no more than cover it: the count times the chunk size stays below the run plus one chunk.
+# harm rd_chunks_no_more_than_cover: the summary buffer would be planned larger than the context needs, or a chunk size that fits would be refused.
+8222aed0cd6f9f8e  rd_keep_all_when_unchanged  law rd_keep_all_when_unchanged : for + d : Nat for + tp : Nat for + x : Nat for + y : Nat { rd_keep ( Nat.add ( Nat.mul ( d , 1n + tp ) , x ) , Nat.add ( Nat.mul ( d , 1n + tp ) , y ) , d , 1n + tp ) == d : Nat }
+# promise rd_keep_all_when_unchanged: when the whole summarised context is unchanged and no image lies in it (the first image position is at or past its end, or there is none), every summary is kept.
+24788ba3cc7637c7  rd_keep_before_images  law rd_keep_before_images : for + l : Nat for + f : Nat for + d : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( rd_keep ( l , f , d , 1n + tp ) , 1n + tp ) , f ) == True { } : Bool }
+# promise rd_keep_before_images: no kept summary covers an image position.
+# harm rd_keep_before_images: two images share their placeholder tokens: a summary of the old image's keys would be shown for the new one.
+c7caa4325e8e56d9  rd_keep_within_done  law rd_keep_within_done : for + l : Nat for + f : Nat for + d : Nat for + t : Nat { Nat.is_le ( rd_keep ( l , f , d , t ) , d ) == True { } : Bool }
+# promise rd_keep_within_done: no more summaries are kept than were made.
+# harm rd_keep_within_done: a chunk never summarised would be scored from whatever its row of the buffer holds.
+c78b24d389258447  rd_keep_within_prefix  law rd_keep_within_prefix : for + l : Nat for + f : Nat for + d : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( rd_keep ( l , f , d , 1n + tp ) , 1n + tp ) , l ) == True { } : Bool }
+# promise rd_keep_within_prefix: every kept summary's positions hold the same tokens as when it was made.
+# harm rd_keep_within_prefix: the minimap would light up for text that is no longer in the context.
 08877fc8be227b1a  rd_q_row_within  law rd_q_row_within : for + g : Nat for + hl : Nat for + t : Nat for + nkv : Nat for + gp : Nat for + tp : Nat for hg : { Nat.is_lt ( g , nkv ) == True { } : Bool } for hh : { Nat.is_lt ( hl , 1n + gp ) == True { } : Bool } for ht : { Nat.is_lt ( t , 1n + tp ) == True { } : Bool } { Nat.is_lt ( rd_q_row ( g , hl , t , 1n + gp , 1n + tp ) , Nat.mul ( Nat.mul ( nkv , 1n + gp ) , 1n + tp ) ) == True { } : Bool }
 # promise rd_q_row_within: the query row of a kv head, a query head and a step row inside their counts lies inside the rows of the query block.
 # harm rd_q_row_within: a query would be read from past the step's query block.
+9e9837e1b1331f07  rd_ready_complete  law rd_ready_complete : for + v : Nat for + tp : Nat { Nat.is_lt ( v , Nat.mul ( 1n + rd_ready ( v , 1n + tp ) , 1n + tp ) ) == True { } : Bool }
+# promise rd_ready_complete: no whole chunk inside the valid positions is left out of the ready count.
+ef64f72780a256d4  rd_ready_within  law rd_ready_within : for + v : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( rd_ready ( v , 1n + tp ) , 1n + tp ) , v ) == True { } : Bool }
+# promise rd_ready_within: every chunk counted as ready lies whole inside the valid positions.
+# harm rd_ready_within: a core would sum key rows the model has not written yet, or rows a rejected draft left behind.
 01ed7d85e162b791  rd_row_holds_pad  law rd_row_holds_pad : for + n : Nat for + d : Nat for + p : Nat { Nat.sub ( rd_row_bytes ( n , d , p ) , Nat.mul ( n , d ) ) == p : Nat }
 # promise rd_row_holds_pad: a summary row is its heads' bytes followed by exactly the exponent bytes.
 # harm rd_row_holds_pad: the engine would plan a summary buffer whose rows the firmware writes at other offsets.
+624f2e75874ce683  rd_rows_within  law rd_rows_within : for + c : Nat for + k : Nat for + tp : Nat { Bool.and ( Nat.is_gt ( rd_per ( k , 1n + tp ) , 0n ) , Nat.is_lt ( k , Nat.add ( rd_row0 ( c , rd_per ( k , 1n + tp ) , 1n + tp ) , 1n + tp ) ) ) == False { } : Bool }
+# promise rd_rows_within: the rows of a radar chunk lie inside the cache chunk that holds it.
+# harm rd_rows_within: a chunk's run of rows would continue into the next kv head's batch, and its summary would mix two heads.
 f1cbe1206fb49073  recipe_destroy_idempotent  law recipe_destroy_idempotent : for s : RecipeState { recipe_step ( recipe_step ( s , EvRecDestroy { } ) , EvRecDestroy { } ) == recipe_step ( s , EvRecDestroy { } ) : RecipeState }
 836167e72b5b07af  recipe_destroyed_absorbing  law recipe_destroyed_absorbing : for ev : RecipeEvent { recipe_step ( RecDestroyed { } , ev ) == RecDestroyed { } : RecipeState }
 49ef901098934384  recipe_sealed_ws_overflow_fails  law recipe_sealed_ws_overflow_fails : { recipe_bind_ws ( RecCompiled { } , False { } , True { } ) == RecWsFailed { } : RecipeState }
