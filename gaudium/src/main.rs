@@ -59,6 +59,14 @@ fn print_usage() {
          \x20                                           model (a .gguf file, any shard of a split one,\n\
          \x20                                           or a directory of them without config.json):\n\
          \x20                                           metadata, tensors and weights per type\n\
+         \x20 gaudium --compare-weights <A> <B> [<part>...]\n\
+         \x20                                           Compare two weight sources of one model tensor by\n\
+         \x20                                           tensor (a checkpoint directory; a GGUF file, under\n\
+         \x20                                           the checkpoint's names for Qwen3.5 / 3.8): values\n\
+         \x20                                           that differ, max and relative RMS difference (B\n\
+         \x20                                           the reference), and tensors one side lacks.\n\
+         \x20                                           <part>: compare only the tensors whose names\n\
+         \x20                                           contain it. Exit 0 identical, 2 different. Host only\n\
          \x20 gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json\n\
          \x20                                           (or a GGUF model's tokenizer metadata)\n\
          \x20 gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test\n\
@@ -1004,6 +1012,25 @@ fn run_vision_suite(args: &[String]) -> Result<bool, String> {
         std::env::temp_dir().join(format!("gaudium-vision-suite-{}", process::id()))
     });
     run(&o)
+}
+
+/// `--compare-weights`: prints the report; `Ok(true)` when the two sources are identical.
+fn compare_weights(a: &Path, b: &Path, parts: &[String]) -> Result<bool, String> {
+    use gaudium::weight_compare as wc;
+    let t0 = std::time::Instant::now();
+    let sa = wc::open_source(a)?;
+    let sb = wc::open_source(b)?;
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(16);
+    let r = wc::compare(&sa, &sb, parts, threads)?;
+    println!(
+        "{}",
+        r.render(&a.display().to_string(), &b.display().to_string(), 40)
+    );
+    eprintln!(
+        "[gaudium] compare-weights: {:.1} s on {threads} threads",
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(r.identical())
 }
 
 fn inspect_model(dir: &Path) -> Result<(), String> {
@@ -3667,6 +3694,16 @@ fn main() {
             process::exit(1);
         }
         return;
+    }
+    if args.len() >= 4 && args[1] == "--compare-weights" {
+        match compare_weights(Path::new(&args[2]), Path::new(&args[3]), &args[4..]) {
+            Ok(true) => return,
+            Ok(false) => process::exit(2),
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(1);
+            }
+        }
     }
     if args.len() == 4 && args[1] == "--tokenize" {
         if let Err(e) = run_tokenize(Path::new(&args[2]), &args[3]) {
