@@ -1,11 +1,15 @@
 import copy
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from unittest.mock import Mock
 
 from gaudium_cli.extensions import McpError
+from gaudium_cli.tasks import TaskList
 from gaudium_cli.toolbox import Toolbox
 from gaudium_cli.transport import TransportError
 from gaudium_cli.turn import TurnError, run_turn
+from gaudium_cli.workspace import Workspace
 
 
 def chunk(*, finish=None, **delta):
@@ -60,9 +64,9 @@ class TurnTest(unittest.TestCase):
         self.display = Display()
         self.tools = None
 
-    def chat(self, client, confirm=lambda *args: True):
+    def chat(self, client, confirm=lambda *args: True, **kwargs):
         return run_turn(client, self.messages, {"ghost": True}, self.tools,
-                        confirm, lambda: self.display)
+                        confirm, lambda: self.display, **kwargs)
 
     def test_two_calls_with_interleaved_fragments_and_continuation(self):
         self.tools = Tools("first result", "second result")
@@ -125,14 +129,104 @@ class TurnTest(unittest.TestCase):
                 self.assertFalse(self.tools.called)
                 self.assertFalse(self.display.completed)
 
-    @patch("gaudium_cli.turn._MAX_TOOL_ROUNDS", 1)
     def test_round_limit_preserves_prior_tool_result(self):
         self.tools = Tools("ok")
         calls = [chunk(tool_calls=[header(0)], finish="tool_calls")]
-        with self.assertRaisesRegex(TurnError, "Stopped after 1 tool rounds"):
-            self.chat(FakeClient(calls, calls))
+        with self.assertRaisesRegex(TurnError, "Paused after 1 tool round"):
+            self.chat(FakeClient(calls), max_tool_rounds=1)
         self.assertEqual(self.tools.called, [("get", {})])
         self.assertEqual(self.messages[-1], {"role": "tool", "content": "ok", "tool_call_id": "call0"})
+
+    def test_checklist_progress_checkpoints_and_resumes_restricted_final_review(self):
+        for finish_manually in (False, True):
+            with self.subTest(finish_manually=finish_manually):
+                self.check_review_recovery(finish_manually)
+
+    def check_review_recovery(self, finish_manually):
+        tasks = TaskList()
+        for title in ("Inspect", "Verify", "Blocked"):
+            tasks.command(f"add {title}")
+        history = [{"role": "user", "content": "Complete the plan"}]
+        checkpoints = []
+        tools = Mock(spec=Tools)
+        tools.tools.return_value = [*tasks.tools(), *Tools().tools()]
+        tools.call.side_effect = lambda n, a: tasks.call(n, a) if n == "todo_check" else "verified"
+        client = FakeClient([chunk(tool_calls=[header(0)], finish="tool_calls")],
+                            [chunk(tool_calls=[header(0, "todo_check", '{"id":1}'), header(1)],
+                                   finish="tool_calls")],
+                            [chunk(content="Original answer", finish="stop")], [KeyboardInterrupt()])
+
+        def run(c):
+            return run_turn(c, history, {}, tools, lambda *_: True, Display, checklist=tasks,
+                            checkpoint=lambda: checkpoints.append((tasks.snapshot(), copy.deepcopy(history))))
+
+        with self.assertRaises(KeyboardInterrupt):
+            run(client)
+        self.assertIn("open IDs 1, 2, 3", client.requests[1][0][-1]["content"])
+        self.assertIn("open IDs 2, 3", client.requests[2][0][-1]["content"])
+        saved_tasks, history = checkpoints[-1]
+        tasks = TaskList.from_snapshot(saved_tasks)
+        self.assertEqual(tasks.open_ids(), [2, 3])
+        self.assertTrue(history[-1]["_checklist_review"])
+        self.assertNotIn("_checklist_review", client.requests[-1][0][-1])
+        tasks.command("check 3")
+        if finish_manually:
+            tasks.command("check 2")
+
+        recovered = FakeClient([chunk(tool_calls=[
+            header(0, "todo_check", '{"id":2}'), header(1, "get"), header(2, "todo_check", '{"id":500}'),
+        ], content="Ignore the original answer", finish="tool_calls")])
+        self.assertEqual(run(recovered), "Original answer")
+        if finish_manually:
+            self.assertFalse(recovered.requests)
+        else:
+            request, options = recovered.requests[0]
+            self.assertEqual([t["function"]["name"] for t in options["tools"]], ["todo_check"])
+            self.assertIn("[x] 3  Blocked", request[-1]["content"])
+            self.assertIn("open IDs 2.", request[-1]["content"])
+            self.assertNotIn("_checklist_review", request[-1])
+            self.assertEqual(tools.call.call_args.args, ("todo_check", {"id": 2}))
+            self.assertEqual(history[-3]["tool_calls"][0]["function"]["name"], "todo_check")
+            self.assertEqual(history[-2]["content"], "[x] 2  Verify")
+        self.assertEqual(tasks.open_ids(), [])
+        self.assertEqual(history[-1], {"role": "assistant", "content": "Original answer"})
+
+    def test_resumed_decline_and_ordinary_checklist_ids_never_start_review(self):
+        tasks = TaskList()
+        tasks.command("add Write greeting")
+        self.tools = Mock(spec=Tools)
+        self.tools.tools.return_value = [*tasks.tools(), *Tools().tools()]
+        self.tools.call.side_effect = tasks.call
+        first = FakeClient([chunk(tool_calls=[header(0)], finish="tool_calls")])
+        with self.assertRaisesRegex(TurnError, "Use /continue"):
+            self.chat(first, confirm=lambda *_: False, checklist=tasks, max_tool_rounds=1)
+        normal_list = FakeClient([chunk(tool_calls=[header(0, "todo_list", call_id="checklist_review_test")],
+                                        finish="tool_calls")])
+        with self.assertRaisesRegex(TurnError, "Use /continue"):
+            self.chat(normal_list, checklist=tasks, max_tool_rounds=1)
+        final = FakeClient([chunk(content="The user declined", finish="stop")])
+        self.assertEqual(self.chat(final, checklist=tasks), "The user declined")
+        self.assertEqual(final.requests[0][1]["tools"], self.tools.tools())
+        self.assertEqual(tasks.open_ids(), [1])
+
+    def test_resuming_in_plan_mode_can_review_a_previously_completed_write(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        chat = Mock(mode="accept-edits", workspace=Workspace(root), tasks=TaskList(), registry=None)
+        chat.tasks.command("add Create notes.txt")
+        self.tools = Toolbox(chat, interactive=True)
+        first = FakeClient([chunk(tool_calls=[header(0, "workspace_create", '{"path":"notes.txt","content":"ok"}')],
+                                  finish="tool_calls")])
+        with self.assertRaisesRegex(TurnError, "Use /continue"):
+            self.chat(first, confirm=self.tools.confirm, checklist=chat.tasks, max_tool_rounds=1)
+        self.assertEqual((root / "notes.txt").read_text(), "ok")
+
+        chat.mode = "plan"
+        final = FakeClient([chunk(content="Created notes.txt", finish="stop")],
+                           [chunk(tool_calls=[header(0, "todo_check", '{"id":1}')], finish="tool_calls")])
+        self.assertEqual(self.chat(final, confirm=self.tools.confirm, checklist=chat.tasks), "Created notes.txt")
+        self.assertEqual(chat.tasks.open_ids(), [])
+        self.assertNotIn("workspace_create", [t["function"]["name"] for t in final.requests[0][1]["tools"]])
+        self.assertEqual([t["function"]["name"] for t in final.requests[1][1]["tools"]], ["todo_check"])
 
     def test_late_diagnostic_visible_in_ui_and_followup_as_a_tool_result(self):
         chat = Mock()
@@ -159,11 +253,11 @@ class TurnTest(unittest.TestCase):
         })
         chat.notice.assert_called_once_with("Language server · main.py\nundefined name on line 3")
 
-    @patch("gaudium_cli.turn._MAX_TOOL_ROUNDS", 0)
-    def test_late_diagnostic_at_limit_can_be_resumed(self):
-        self.tools = Tools()
+    def test_late_diagnostics_are_checkpointed_before_budget_pause(self):
+        self.tools = Tools("ok")
         self.tools.take_diagnostics = lambda wait: [("example.py", "undefined name")]
+        client = FakeClient([chunk(tool_calls=[header(0)], finish="tool_calls")])
         with self.assertRaisesRegex(TurnError, "Use /continue"):
-            self.chat(FakeClient([chunk(content="Saved", finish="stop")]))
+            self.chat(client, max_tool_rounds=1)
         self.assertEqual(self.messages[-1]["role"], "tool")
         self.assertEqual(self.messages[-1]["content"], "undefined name")

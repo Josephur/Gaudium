@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ class Terminal(io.StringIO):
 
 @patch.dict(os.environ, {"TERM": "xterm-kitty"}, clear=True)
 class SidebarTests(unittest.TestCase):
-    def test_wide_terminal_wraps_output_and_keeps_prompt_in_left_pane(self):
+    def test_wide_terminal_wraps_transcript_and_uses_full_width_composer(self):
         out = Terminal()
         rows = [("Tasks", ["[ ] one", "[ ] two"])]
         bar = Sidebar(lambda: rows, out)
@@ -32,8 +33,8 @@ class SidebarTests(unittest.TestCase):
             bar.start()
             bar.bind(editor)
             self.assertTrue(bar.active)
-            self.assertEqual(editor.app.output.get_size().columns, 79)
-            self.assertIn("\x1b[1;20r", out.getvalue())
+            self.assertEqual(editor.app.output.get_size().columns, 119)
+            self.assertIn("\x1b[1;17r", out.getvalue())
             self.assertEqual(editor.app.output.get_size().rows, 5)
             self.assertIn("\x1b[1;81H", out.getvalue())
             bar.notice("x" * 82)
@@ -52,16 +53,16 @@ class SidebarTests(unittest.TestCase):
                 ("MCP", ["docs"]), ("LSP", ["ruff"]), ("Modified", ["file.py"])]
         out = Terminal()
         bar = Sidebar(lambda: rows, out)
-        with patch("os.get_terminal_size", return_value=os.terminal_size((100, 12))):
+        with patch("os.get_terminal_size", return_value=os.terminal_size((100, 14))):
             bar.start()
             self.assertIn("Tasks (+", out.getvalue())
             self.assertIn("file.py", out.getvalue())
-            self.assertLessEqual(len(bar.painted), 12)
+            self.assertLessEqual(len(bar.painted), bar.transcript_end)
             bar.close()
 
     def test_pinned_editor_grows_upwards_and_submits_all_pasted_lines(self):
         out = Terminal()
-        bar = Sidebar(list, out, show_sidebar=False)
+        bar = Sidebar(list, out, show_sidebar=False, footer=lambda: "model · workspace")
         text = "line one\nline two\nline three"
         with (patch("os.get_terminal_size", return_value=os.terminal_size((80, 25))),
               create_pipe_input() as pipe):
@@ -82,17 +83,26 @@ class SidebarTests(unittest.TestCase):
 
             editor.app.after_render += drive
             try:
-                self.assertEqual(bar.prompt(editor, "main › "), text)
-                self.assertEqual(origins[0], 25)
-                self.assertIn(23, origins)
+                self.assertEqual(bar.prompt(editor, "❯ "), text)
+                self.assertEqual(origins[0], 23)
+                self.assertIn(21, origins)
                 self.assertFalse(bar.active)
+                start = out.tell()
                 bar.set_activity("Waiting for first token")
-                self.assertIn("\x1b[25;1H\x1b[2KWaiting for first token", out.getvalue())
+                frame = re.sub(r"\x1b\[[\d;]*m", "", out.getvalue()[start:])
+                rule = "─" * 79
+                self.assertIn(f"\x1b[22;1H{rule}", frame)
+                self.assertIn("\x1b[23;1H\x1b[2K❯ Reply in progress", frame)
+                self.assertIn(f"\x1b[24;1H{rule}", frame)
+                self.assertIn("\x1b[25;1H\x1b[2KWaiting for first token", frame)
+                start = out.tell()
                 bar.set_activity("")
-                self.assertTrue(out.getvalue().endswith("\x1b[25;1H\x1b[2K\x1b8"))
+                idle = re.sub(r"\x1b\[[\d;]*m", "", out.getvalue()[start:])
+                self.assertIn("\x1b[23;1H\x1b[2K❯ ", idle)
+                self.assertIn("model · workspace", idle)
             finally:
                 bar.close()
-            self.assertTrue(out.getvalue().endswith("\x1b[r\x1b[21;1H\x1b[J"))
+            self.assertTrue(out.getvalue().endswith("\x1b[r\x1b[18;1H\x1b[J"))
 
     def test_ghosts_stay_in_the_footer_while_confirmed_content_streams(self):
         out = Terminal()
@@ -104,12 +114,12 @@ class SidebarTests(unittest.TestCase):
             display.chunk({"choices": [{"delta": {"content": "Confirmed prefix"}}],
                            "gaudium_ghost": {"draft": {"tokens": ["only a draft"]}}})
             self.assertIn("Confirmed prefix", out.getvalue())
-            self.assertIn("\x1b[21;1H\x1b[2K\x1b[2mDraft › only a draft", out.getvalue())
+            self.assertIn("\x1b[18;1H\x1b[2K\x1b[2mDraft › only a draft", out.getvalue())
             first_revision = bar.out.layout_revision
         with patch("os.get_terminal_size", return_value=os.terminal_size((80, 18))):
             self.assertGreater(bar.out.layout_revision, first_revision)
             self.assertEqual(bar.draft, "")
-            self.assertIn("\x1b[17;1H\x1b[J", out.getvalue())
+            self.assertIn("\x1b[1;12r\x1b[13;1H\x1b[J", out.getvalue())
             display.chunk({"choices": [{"delta": {"content": " suffix"}}],
                            "gaudium_ghost": {"settle": {"solid": 0, "faded": 1}}})
             display.finish()

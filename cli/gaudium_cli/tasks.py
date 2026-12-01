@@ -27,6 +27,9 @@ class TaskList:
         # The one-based position is the ID exposed by the checklist tools.
         return [{"title": item.title, "done": item.done} for item in self.items]
 
+    def open_ids(self):
+        return [i for i, task in enumerate(self.items, 1) if not task.done]
+
     @classmethod
     def from_snapshot(cls, records):
         if not isinstance(records, list):

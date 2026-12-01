@@ -47,6 +47,11 @@ class ActivityDisplay:
                 if not self.stopped.is_set():
                     self._paint(time.monotonic())
 
+    def review_checklist(self):
+        with self.lock:
+            self.stage = "Reviewing checklist"
+            self._paint(time.monotonic())
+
     def _update(self, chunk):
         choices = chunk.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices else None

@@ -13,8 +13,10 @@ from .display import Display, preview_image, safe_text
 from .extensions import McpRegistry, default_skill_roots, discover_skills
 from .images import drop_paths, load_image, user_message
 from .lsp import LspHub
+from .modes import MODES, PLAN_INSTRUCTIONS
 from .session_state import restore, snapshot
 from .sessions import SessionStore
+from .settings import Settings
 from .sidebar import Sidebar
 from .tasks import TaskList
 from .toolbox import Toolbox
@@ -33,7 +35,9 @@ COMMANDS = """/attach PATH    Queue a local image (or drop it into the prompt)
 /todo ACTION    Add TEXT, check ID, or reopen ID
 /diff           Show workspace changes and the last proposed edit
 /diagnostics P  Show latest language-server diagnostics for a file
+/mode [NAME]    Show or change the execution mode
 /models         List served model IDs
+/settings        Show or change context radar and the tool round limit
 /status         Show model, active skills and available readouts
 /fork NAME      Continue a copy of this conversation under a new name
 /switch NAME    Return to another conversation
@@ -56,7 +60,7 @@ def parser():
     p.add_argument("--ghost", action=argparse.BooleanOptionalAction, default=None,
                    help="show speculative drafts as they settle (default on in supported terminals when offered)")
     p.add_argument("--insight", action=argparse.BooleanOptionalAction, default=None,
-                   help="request context radar and mind reader (default on for terminal output when offered)")
+                   help="request context radar and mind reader for this invocation (default off)")
     p.add_argument("--graphics", choices=["auto", "kitty", "text"], default="auto",
                    help="inline graphics mode (default auto-detect Kitty and Ghostty)")
     p.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None,
@@ -79,6 +83,7 @@ def parser():
     workspace.add_argument("--no-workspace", dest="workspace", action="store_const", const=None,
                            help="disable built-in workspace file tools")
     p.add_argument("--lsp-config", type=Path, metavar="TOML", help="trusted language server commands for this workspace")
+    p.add_argument("--mode", choices=MODES, default="default", help="workspace and tool approval mode (default: review writes and MCP calls)")
     p.add_argument("--no-panel", action="store_true", help="disable the right sidebar in wide terminals")
     sessions = p.add_mutually_exclusive_group()
     sessions.add_argument("--session", metavar="NAME", help="start a new named session")
@@ -115,6 +120,9 @@ class Chat:
     def __init__(self, args, client, session=None):
         self.session = session
         self.args = args
+        self.settings = Settings()
+        self.radar = self.settings.radar if args.insight is None else args.insight
+        self.mode = args.mode
         self.client = client
         self.props = client.props(args.model)
         self.skills = discover_skills([*args.skills_dir, *default_skill_roots()])
@@ -179,10 +187,23 @@ class Chat:
         return self.editor.prompt(label, **options)
 
     def ask(self, prompt):
-        value = self.prompt(prompt) if self.editor else input(prompt)
+        value = self.prompt(prompt, placeholder="") if self.editor else input(prompt)
         if self.panel and self.panel.pinned and isinstance(value, str):
             self.notice(prompt + value)
         return value if isinstance(value, str) else ""
+
+    def footer(self):
+        model = self.args.model or self.props.get("model_alias") or "server default"
+        location = (self.workspace.root.name or str(self.workspace.root)) if self.workspace else "no workspace"
+        parts = [f"{self.mode} mode", model, location, self.branch]
+        counts = self.usage.get(self.branch)
+        if counts:
+            tokens = counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+            capacity = self.props.get("default_generation_settings", {}).get("n_ctx")
+            parts.append(f"Context {100 * tokens / capacity:.1f}%" if capacity else f"{tokens:,} tokens")
+        if self.images:
+            parts.append(f"{len(self.images)} attached")
+        return "  ·  ".join(parts)
 
     def panel_rows(self):
         rows = [(self.subjects.get(self.branch, "Conversation"), [self.branch, self.args.model or self.props.get("model_alias") or "server default"])]
@@ -199,7 +220,9 @@ class Chat:
             if "cache" in counts:
                 usage.append(f"Cached   {counts['cache']:,}")
         rows.append(("Context", usage or ["Awaiting first reply"]))
-        rows.append(("Tasks", self.tasks.command("").splitlines()))
+        total = len(self.tasks.items)
+        heading = f"Tasks  {sum(item.done for item in self.tasks.items)}/{total}" if total else "Tasks"
+        rows.append((heading, self.tasks.command("").splitlines()))
         rows.append(("MCP", [entry.split("=", 1)[0] for entry in self.args.mcp] or ["No servers configured"]))
         rows.append(("LSP", self.hub.status() if self.hub else ["No servers configured"]))
         if self.workspace:
@@ -263,17 +286,19 @@ class Chat:
             "temperature": a.temperature,
             "max_tokens": a.max_tokens,
             "ghost": (terminal and features["ghost"]) if a.ghost is None else a.ghost,
-            "insight": (terminal and (features["radar"] or features["mind reader"]))
-                       if a.insight is None else a.insight,
+            "insight": a.insight is True or (terminal and self.radar and features["radar"]),
         }
         toolbox = Toolbox(self, interactive)
         instructions = [self.tasks.instructions()] if toolbox.checklist_enabled else []
+        if self.mode == "plan":
+            instructions.append(PLAN_INSTRUCTIONS)
         instructions.extend(self.active.values())
         prefix = [{"role": "system", "content": "\n\n".join(instructions)}] if instructions else []
         messages = prefix + history
 
         def display():
-            target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning, props=self.props)
+            target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning,
+                             props=self.props, radar=self.radar, probes=a.insight is True)
             usage = UsageDisplay(target, self.usage, self.branch)
             if self.panel and self.panel.pinned:
                 return ActivityDisplay(usage, self.panel.set_activity, reasoning=a.show_reasoning)
@@ -285,7 +310,9 @@ class Chat:
                 self.save()
 
         try:
-            run_turn(self.client, messages, options, toolbox, toolbox.confirm, display, checkpoint=checkpoint)
+            run_turn(self.client, messages, options, toolbox, toolbox.confirm, display, checkpoint=checkpoint,
+                     max_tool_rounds=self.settings.tool_rounds,
+                     checklist=self.tasks if toolbox.checklist_enabled else None)
         finally:
             history[:] = messages[len(prefix):]
 
@@ -322,6 +349,22 @@ class Chat:
             if not self.workspace:
                 raise ValueError("Workspace file tools are disabled by --no-workspace")
             self.notice(self.workspace.diff() if cmd == "/diff" else self.workspace.diagnostics(arg))
+        elif cmd == "/settings":
+            if arg:
+                key, _, value = arg.partition(" ")
+                self.settings.set(key, value.strip().lower())
+                if key == "radar":
+                    self.radar = self.settings.radar
+            self.notice(f"Context radar  {'on' if self.radar else 'off'}    /settings radar on|off\n"
+                        f"Tool rounds per turn  {self.settings.tool_rounds}    /settings tool-rounds N")
+        elif cmd == "/mode":
+            if arg and arg not in MODES:
+                raise ValueError("Choose a mode: " + ", ".join(MODES))
+            if arg:
+                self.mode = arg
+            self.notice(f"Mode  {self.mode}  ·  {MODES[self.mode]}")
+            if not arg:
+                self.notice("Available modes  " + ", ".join(MODES))
         elif cmd == "/models":
             self.notice("\n".join(self.client.models()))
         elif cmd == "/tools":
@@ -330,7 +373,7 @@ class Chat:
                    or "No MCP tools configured")
         elif cmd == "/status":
             features = ", ".join(k for k, on in self.features().items() if on)
-            self.notice(f"Model  {self.args.model or 'server default'}\n"
+            self.notice(f"Mode  {self.mode}\nModel  {self.args.model or 'server default'}\n"
                         f"Workspace  {self.workspace.root if self.workspace else 'disabled'}\nReadouts offered  {features or 'none'}\n"
                    f"Active skills  {', '.join(self.active) or 'none'}")
         elif cmd == "/history":
@@ -361,7 +404,7 @@ class Chat:
 
     def repl(self):
         if sys.stdout.isatty():
-            self.panel = Sidebar(self.panel_rows, show_sidebar=not self.args.no_panel)
+            self.panel = Sidebar(self.panel_rows, show_sidebar=not self.args.no_panel, footer=self.footer)
             self.panel.start()
         editor = self.editor = composer()
         if self.panel:
@@ -381,7 +424,10 @@ class Chat:
                 self.refresh()
                 queued = f" +{len(self.images)} image" if self.images else ""
                 label = f"{safe_text(self.branch)}{queued} › "
-                line = self.prompt(label, default=draft)
+                if self.panel and self.panel.pinned:
+                    line = self.prompt("❯ ", default=draft, placeholder=[("fg:ansibrightblack", "Message Gaudium")])
+                else:
+                    line = self.prompt(label, default=draft)
                 draft = Document()
                 if isinstance(line, Drop):
                     draft = line.draft

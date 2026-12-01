@@ -98,7 +98,7 @@ def _bands(heat, limit):
 class Display:
     """One segment of a turn. Ghosts only occupy uncommitted space on its last row."""
 
-    def __init__(self, out=None, *, graphics="auto", reasoning=False, props=None):
+    def __init__(self, out=None, *, graphics="auto", reasoning=False, props=None, radar=False, probes=False):
         self.out = sys.stdout if out is None else out
         self.layout_revision = getattr(self.out, "layout_revision", None)
         self.set_draft = getattr(self.out, "set_draft", None)
@@ -115,6 +115,8 @@ class Display:
         self.pending = []
         self.overlay = False
         self.solid = self.faded = self.steps = 0
+        self.show_radar = radar
+        self.show_probes = probes
         self.heat = b""
         self.probe_row = []
         self.probe_token = -1
@@ -185,7 +187,7 @@ class Display:
     def _insight(self, member):
         radar = _dict(member.get("radar"))
         heat = radar.get("heat")
-        if isinstance(heat, str):
+        if self.show_radar and isinstance(heat, str):
             try:
                 decoded = base64.b64decode(heat, validate=True)
                 if len(decoded) == radar.get("n"):
@@ -193,7 +195,7 @@ class Display:
             except (ValueError, binascii.Error):
                 pass
         frames = member.get("probes")
-        if isinstance(frames, list):
+        if self.show_probes and isinstance(frames, list):
             for frame in frames:
                 rows = _dict(frame).get("v")
                 start = _dict(frame).get("from")
@@ -241,12 +243,10 @@ class Display:
         values = _bands(self.heat, min(60, _columns(self.out) - 1))
         _line(self.out, f"Context radar  ·  {len(self.heat)} chunks  ·  peak heat per band")
         if _kitty(self.out, self.graphics):
-            pixels = bytearray()
-            for v in values:
-                # Cold slate through bright amber. Each pixel represents one
-                # contiguous band of context; the placement spans one text row.
-                pixels.extend((26 + v * 224 // 255, 44 + v * 144 // 255, 60 + v * 21 // 255))
-            _graphic(self.out, pixels, f"f=24,s={len(values)},v=1,c={len(values)},r=1")
+            # Paint whole terminal cells so zoom and DPI changes keep band edges sharp.
+            cells = [f"{ESC}[48;2;{26 + v * 224 // 255};{44 + v * 144 // 255};{60 + v * 21 // 255}m "
+                     for v in values]
+            self.out.write("".join(cells) + ESC + "[0m\n")
         else:
             shades = " .:-=+*#%@"
             _line(self.out, "".join(shades[v * (len(shades) - 1) // 255] for v in values))

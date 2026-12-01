@@ -122,7 +122,7 @@ class DisplayTests(unittest.TestCase):
         props = {"insight": {"mind_reader": {"probes": [{"title": "code"}]}}}
         for mode in ["kitty", "text"]:
             out = Tty()
-            d = Display(out, graphics=mode, props=props)
+            d = Display(out, graphics=mode, props=props, radar=True, probes=True)
             d.chunk({"gaudium_insight": {"radar": {"n": 3, "heat": "AH//"},
                                          "probes": [{"from": 5, "v": [[0.5], [-0.02]]}]}})
             # A stale reading cannot displace the more recent token's scores.
@@ -133,7 +133,8 @@ class DisplayTests(unittest.TestCase):
             self.assertIn("3 chunks", text)
             self.assertIn("token 7  ·  code -0.02", text)
             if mode == "kitty":
-                self.assertIn("f=24,s=3,v=1,c=3,r=1,q=2,m=0", text)
+                self.assertIn("\x1b[48;2;26;44;60m \x1b[48;2;137;115;70m \x1b[48;2;250;188;81m \x1b[0m", text)
+                self.assertNotIn("\x1b_G", text)
             else:
                 self.assertIn(" =@", text)
                 self.assertNotIn("\x1b_G", text)
