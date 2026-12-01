@@ -3761,6 +3761,9 @@ impl Qwen3Engine {
             .clone()
             .map(crate::grammar::constraint::Constraint::begin);
 
+        // before the live readout and the MoE gates start this request: its one failure (a
+        // `--tap-capture` write) then ends the request with nothing else begun
+        ins_rt::begin_request(self, prompt_ids, params)?;
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
         let method_label = if penalised {
             k0_method_label(wprec, params)
@@ -3783,7 +3786,6 @@ impl Qwen3Engine {
         spec::readout::arm(self, params.temperature > 0.0); // [readout hook] step byte model
         self.live.prefill_progress(0);
 
-        ins_rt::begin_request(self, prompt_ids, params)?;
         if let Some(rt) = &self.moe_slots {
             rt.set_busy(true); // [moe] serve the slot gates without pause
         }

@@ -491,14 +491,14 @@ impl AppState {
         }
     }
 
-    /// The model a chat request names: the resident one when it names none, the first one when
-    /// it names one that is not served (clients send model names of their own).
     /// The features on the NIC cores that model `idx`'s load left off (`None`: not loaded in this
     /// process yet).
     fn insight_off(&self, idx: usize) -> Option<Vec<crate::nic::options::Unavailable>> {
         self.slot.lock().unwrap().insight_off.get(idx).cloned().flatten()
     }
 
+    /// The model a chat request names: the resident one when it names none, the first one when
+    /// it names one that is not served (clients send model names of their own).
     fn find_model(&self, requested: Option<&str>) -> usize {
         let Some(name) = requested.filter(|s| !s.is_empty()) else {
             return self.slot.lock().unwrap().resident_idx.unwrap_or(0);

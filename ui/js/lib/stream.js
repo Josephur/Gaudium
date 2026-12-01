@@ -5,9 +5,9 @@
 // per-request details: method, steps, accept sequence, switch step, prefix reuse) to the final chunk; nothing else changes.
 
 import { applyGhost } from './ghost.js';
+import { applyInsight } from './insight.js';
 
 // Incremental SSE parser: feed() text in arbitrary pieces; onEvent({event, data, id}) per complete event.
-import { applyInsight } from './insight.js';
 export function createSSEParser(onEvent) {
   let buf = '';
   let ev = { event: 'message', data: [], id: null };
