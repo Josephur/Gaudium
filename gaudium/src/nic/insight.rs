@@ -30,10 +30,26 @@ pub struct RadarFrame {
     pub core_us: f32,
 }
 
+/// The probe values of the accepted rows of one decode step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeFrame {
+    pub step: u64,
+    /// Reply tokens that came before the run this step is of (`InsightTap::base` when the step
+    /// was reported): which run of a resumed reply the rows belong to.
+    pub base: u64,
+    /// Row `i` is reply token `gen_from + i`.
+    pub gen_from: u64,
+    /// `values[row][probe]`: above zero reads as "yes".
+    pub values: Vec<Vec<f32>>,
+    /// Time the core spent on the step's rows.
+    pub core_us: f32,
+}
+
 /// What the features hand a request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Radar(RadarFrame),
+    Probes(ProbeFrame),
 }
 
 #[derive(Default)]
@@ -47,6 +63,9 @@ struct Inner {
     stale: AtomicU64,
     /// Reply tokens that came before the generation now running (a reply that was resumed).
     base: AtomicU64,
+    /// Runs that were cut short, as (their base, the reply tokens kept of them): the rows a
+    /// step computed for tokens past the cut are of tokens the reply does not have.
+    cuts: Mutex<Vec<(u64, u64)>>,
 }
 
 /// A request's tap: the queue the features push into, and counts of what they could not use.
@@ -80,9 +99,34 @@ impl InsightTap {
         self.inner.queue.lock().unwrap().push_back(item);
     }
 
-    /// Everything pushed since the last call, oldest first.
+    /// The run now going on is cut after reply token `kept` (exclusive): what a step computed
+    /// for later tokens is dropped when it is drained, also when it arrives after this call.
+    /// (A thinking budget closes the reasoning in the middle of a step: the step's later rows
+    /// are of tokens the server never keeps, and the tokens that follow in the reply, the closing
+    /// marker and the resumed answer, are other tokens.)
+    pub fn cut_run(&self, kept: u64) {
+        self.inner.cuts.lock().unwrap().push((self.base(), kept));
+    }
+
+    /// Everything pushed since the last call, oldest first, without the probe rows of tokens
+    /// past a cut of their run.
     pub fn drain(&self) -> Vec<Item> {
-        self.inner.queue.lock().unwrap().drain(..).collect()
+        let cuts = self.inner.cuts.lock().unwrap().clone();
+        self.inner
+            .queue
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter_map(|item| match item {
+                Item::Probes(mut f) => {
+                    if let Some(&(_, kept)) = cuts.iter().find(|&&(base, _)| base == f.base) {
+                        f.values.truncate(kept.saturating_sub(f.gen_from) as usize);
+                    }
+                    (!f.values.is_empty()).then_some(Item::Probes(f))
+                }
+                other => Some(other),
+            })
+            .collect()
     }
 
     /// A report went to a feature thread.
@@ -129,6 +173,35 @@ impl InsightTap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_rows_past_a_cut_of_their_run_are_dropped_and_the_next_run_keeps_its_own() {
+        let rows = |n: usize| vec![vec![1.0f32]; n];
+        let pf = |base: u64, from: u64, n: usize| Item::Probes(ProbeFrame { step: 0, base, gen_from: from, values: rows(n), core_us: 1.0 });
+        let lens = |items: &[Item]| -> Vec<(u64, usize)> {
+            items
+                .iter()
+                .map(|i| match i {
+                    Item::Probes(f) => (f.gen_from, f.values.len()),
+                    Item::Radar(f) => (f.gen_from, 0),
+                })
+                .collect()
+        };
+        let tap = InsightTap::new();
+        // a step of 8 rows at reply tokens 16..24; nothing is cut: all of it goes out
+        tap.push(pf(0, 16, 8));
+        assert_eq!(lens(&tap.drain()), vec![(16, 8)]);
+        // the reasoning is closed after reply token 19 (20 kept), in the middle of the step at 16..24
+        tap.push(pf(0, 8, 8)); // an earlier step: untouched
+        tap.push(pf(0, 16, 8));
+        tap.cut_run(20);
+        // (a step that arrives after the cut is cut as well; one wholly past it leaves nothing)
+        tap.push(pf(0, 24, 4));
+        // the reply goes on: two marker tokens, then the resumed run from token 22
+        tap.set_base(22);
+        tap.push(pf(22, 22, 5));
+        assert_eq!(lens(&tap.drain()), vec![(8, 8), (16, 4), (22, 5)]);
+    }
 
     fn frame(step: u64) -> Item {
         Item::Radar(RadarFrame { step, gen_from: 0, gen_to: 1, chunk_tokens: 32, scores: vec![1], exp: 0, core_us: 1.0 })

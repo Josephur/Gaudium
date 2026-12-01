@@ -2,7 +2,7 @@
 // feature (/props `insight`). The state comes from lib/insight.js.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { minimapGrid, chunkAt, chunkRange, heatAlpha } from '../lib/insight.js';
+import { minimapGrid, chunkAt, chunkRange, heatAlpha, probeValue, probeShare, yesStrength, tokenLabel } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
 
 function cssVar(el, name) { return getComputedStyle(el).getPropertyValue(name).trim() || '#888'; }
@@ -63,6 +63,45 @@ export function RadarPanel({ radar, live, passage, onPick, themeKey }) {
   </section>`;
 }
 
+const pct = (x) => `${Math.round(x * 100)} %`;
+// The most tokens the strip draws: the newest of a long reply.
+const STRIP_MAX = 800;
+
+// The mind reader's panel: the probes (pick one), and the reply's tokens shaded by the picked probe's value.
+export function MindPanel({ mind, info, live, picked, onProbe }) {
+  const probes = info.probes;
+  const sel = Math.max(0, probes.findIndex((p) => p.name === picked));
+  const cur = probes[sel];
+  const n = mind ? mind.tokens.length : 0;
+  const start = Math.max(0, n - STRIP_MAX);
+  const spans = [];
+  for (let i = start; i < n; i++) {
+    const v = probeValue(mind, sel, i, cur.appliesTo);
+    const lab = tokenLabel(mind.tokens[i]);
+    spans.push(html`<span class=${cx('tok', v == null && 'none')} style=${v == null ? '' : `--yes:${yesStrength(v).toFixed(2)}`} title=${v == null ? 'no value yet' : `${cur.title}: ${v > 0 ? 'yes' : 'no'} (${v.toFixed(2)})`}>${lab.text}</span>${lab.br ? html`<br />` : null}`);
+  }
+  return html`<section class="insight-card">
+    <h3>Mind reader${live ? html`<span class="live-dot" title="following the reply"></span>` : null}</h3>
+    <div class="insight-sub">${probes.length} probes on the hidden state after layer ${info.layer}${mind && mind.coreUs ? html` · ${fmtInt(Math.round(mind.coreUs))} µs on a NIC core for the last step` : null}</div>
+    <div class="probe-list" role="radiogroup" aria-label="Probe">
+      ${probes.map((p, i) => {
+        const share = probeShare(mind, i, p.appliesTo);
+        return html`<button class=${cx('probe', i === sel && 'on')} role="radio" aria-checked=${i === sel} onClick=${() => onProbe(p.name)}
+            title=${`${p.what}${p.heldOut ? ` — on held-out prompts: right ${pct(p.heldOut.accuracy)} of the time (always guessing the commoner answer: ${pct(p.heldOut.baseline)})` : ''}`}>
+          <span class="probe-name">${p.title}</span>
+          <span class="probe-bar"><i style=${`width:${share == null ? 0 : Math.round(share * 100)}%`}></i></span>
+          <span class="probe-share">${share == null ? '–' : pct(share)}</span>
+        </button>`;
+      })}
+    </div>
+    ${cur.heldOut ? html`<div class="insight-sub">${cur.title}: ${cur.what}. Right on ${pct(cur.heldOut.accuracy)} of ${fmtInt(cur.heldOut.rows)} held-out tokens; always guessing the commoner answer is right on ${pct(cur.heldOut.baseline)}.${cur.appliesTo === 'next' ? ' Read from the token before.' : ''}</div>` : null}
+    ${n ? html`<div class="tok-strip" aria-label=${`The reply's tokens shaded by the probe ${cur.title}`}>${start > 0 ? html`<span class="tok none">… </span>` : null}${spans}</div>`
+      : html`<div class="insight-note">${live ? 'Waiting for the first tokens.' : 'The next reply is read token by token.'}</div>`}
+    <div class="insight-note">A probe is a trained guess about the model’s state at each token (a linear readout of one layer), not a view into what it thinks.
+      The bar beside a probe is the share of this reply’s tokens it says yes to.</div>
+  </section>`;
+}
+
 // A feature the server runs for other models that this model was loaded without, and why.
 export function UnavailableCard({ feature, why }) {
   return html`<section class="insight-card insight-off">
@@ -72,9 +111,10 @@ export function UnavailableCard({ feature, why }) {
 }
 
 // The column beside the chat that holds the panels.
-export function InsightPanel({ offered, radar, live, passage, onPick, themeKey }) {
+export function InsightPanel({ offered, radar, mind, mindInfo, live, passage, onPick, probe, onProbe, themeKey }) {
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Readouts of the NIC-core features">
     ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
+    ${offered.mind || mindInfo ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
     ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}
   </aside>`;
 }

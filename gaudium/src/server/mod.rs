@@ -5058,7 +5058,9 @@ fn run_prompt(
     // request's seed)
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
-    let insight_tap = (stream_mode && insight::asked(val, state.insight_off(idx).as_deref())).then(crate::nic::insight::InsightTap::new);
+    let insight_off = state.insight_off(idx);
+    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref())).then(crate::nic::insight::InsightTap::new);
+    let insight_tokens = insight::wants_tokens(insight_off.as_deref());
     if insight_tap.is_some() {
         *state.insight_ctx.lock().unwrap() = insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() };
     }
@@ -5247,7 +5249,7 @@ fn run_prompt(
                 )
                 .with_index(c as u64)
                 .with_logprobs(lp_top.is_some())
-                .with_insight(insight_tap.clone().filter(|_| c == 0), req_num)
+                .with_insight(insight_tap.clone().filter(|_| c == 0), req_num, insight_tokens)
                 .with_ghost(ghost_on),
             ))
         })
@@ -5346,6 +5348,11 @@ fn run_prompt(
                         // The engine stops this generation; what runs next runs under a fresh
                         // flag, which a cancel of the request reaches like the old one.
                         think_cut.set(Some(step));
+                        // the readouts of this run end with the tokens kept so far: the rest of
+                        // the step's rows are of tokens that are dropped here
+                        if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
+                            t.cut_run(kept.borrow()[r].len() as u64);
+                        }
                         let (_fresh, cancelled) = group.renew(r);
                         client_cancelled.set(cancelled);
                         if step == ThinkStep::End {
@@ -5401,6 +5408,7 @@ fn run_prompt(
                     if let Some(e) = &lp_entry {
                         o.push_logprob(e.clone());
                     }
+                    o.insight_token(tok_ref.token_bytes(tok_id));
                     o.push_token(delta.clone());
                     if timings.is_none() {
                         timings = Some(o.timings());
@@ -6104,7 +6112,13 @@ fn run_prompt(
                 let ins = match &insight_tap {
                     Some(t) => {
                         t.wait_idle(std::time::Duration::from_millis(300));
-                        insight::chunk_member(&t.drain(), req_num)
+                        // (the readouts follow choice 0, whose writer is `out` itself when the
+                        // reply has one choice)
+                        if c == 0 {
+                            out.take_insight_json()
+                        } else {
+                            outs[0].lock().unwrap().take_insight_json()
+                        }
                     }
                     None => String::new(),
                 };

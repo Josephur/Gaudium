@@ -192,6 +192,19 @@ fn print_usage() {
          \x20 --context-radar-layer <l>\n\
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (default: the one nearest to four fifths of the depth)\n\
+         \x20 --mind-reader <probes file>\n\
+         \x20                       Opt-in (default: off; needs --nic-firmware). One NIC core runs\n\
+         \x20                       the file's linear probes on the hidden state of every generated\n\
+         \x20                       token (the output rows of the layer the file names). A request\n\
+         \x20                       that asks (\"gaudium_insight\": true) gets the values on its\n\
+         \x20                       stream; the Web UI shows them token by token beside the reply.\n\
+         \x20                       The file comes from tools/nic_insight/train_probes.py and carries\n\
+         \x20                       each probe's held-out accuracy: a probe is a trained guess about\n\
+         \x20                       the model's state, not a view into it. Same loads as\n\
+         \x20                       --context-radar (a model that cannot take it, or one the probes\n\
+         \x20                       are not for, is handled the same way); no compiled graph\n\
+         \x20                       changes, tokens and speed\n\
+         \x20                       stay as they are (docs/mind-reader.md)\n\
          \x20 --tap-capture <dir>   A tool for choosing layers and training probes (default: off;\n\
          \x20                       needs no firmware): the host reads the tensors named by\n\
          \x20                       --tap-capture-tensors back after every decode step and writes\n\
@@ -1162,7 +1175,7 @@ impl CliRequest {
 fn tapped_params(params: &Qwen3GenParams) -> (Qwen3GenParams, Option<gaudium::nic::insight::InsightTap>) {
     let o = gaudium::nic::options::get();
     let mut p = params.clone();
-    let tap = o.radar.then(gaudium::nic::insight::InsightTap::new);
+    let tap = (o.radar || o.probes_file.is_some()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
@@ -1177,15 +1190,55 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
     let (superseded, stale) = tap.unused();
     let frames: Vec<&gaudium::nic::insight::RadarFrame> = items
         .iter()
-        .map(|i| match i {
-            gaudium::nic::insight::Item::Radar(f) => f,
+        .filter_map(|i| match i {
+            gaudium::nic::insight::Item::Radar(f) => Some(f),
+            gaudium::nic::insight::Item::Probes(_) => None,
         })
         .collect();
+    let pframes: Vec<&gaudium::nic::insight::ProbeFrame> = items
+        .iter()
+        .filter_map(|i| match i {
+            gaudium::nic::insight::Item::Probes(f) => Some(f),
+            gaudium::nic::insight::Item::Radar(_) => None,
+        })
+        .collect();
+    let busy = if idle { "" } else { "; a core was still busy at the end" };
+    if let Some(set) = gaudium::nic::probes::loaded() {
+        let rows: usize = pframes.iter().map(|f| f.values.len()).sum();
+        let us: f64 = pframes.iter().map(|f| f64::from(f.core_us)).sum();
+        eprintln!(
+            "[gaudium] mind reader: readouts for {rows} tokens in {} steps ({stale} steps dropped as stale{busy}); {:.0} us on the core per token ({:.1} us per token and probe)",
+            pframes.len(),
+            us / rows.max(1) as f64,
+            us / (rows.max(1) * set.probes.len()) as f64
+        );
+        // the share of tokens each probe says yes to, and the first tokens' values
+        let yes: Vec<String> = set
+            .probes
+            .iter()
+            .enumerate()
+            .map(|(p, pr)| {
+                let n = pframes.iter().flat_map(|f| f.values.iter()).filter(|v| v[p] > 0.0).count();
+                format!("{} {:.0}%", pr.name, 100.0 * n as f64 / rows.max(1) as f64)
+            })
+            .collect();
+        eprintln!("PROBES yes: {}", yes.join(", "));
+        if std::env::var("GAUDIUM_RADAR_DUMP").is_ok_and(|v| v == "1") {
+            for f in &pframes {
+                for (i, row) in f.values.iter().enumerate() {
+                    let s: Vec<String> = row.iter().map(|x| format!("{x:.3}")).collect();
+                    eprintln!("PROBE-ROW {} {} {}", f.step, f.gen_from + i as u64, s.join(","));
+                }
+            }
+        }
+    }
+    if !gaudium::nic::options::get().radar {
+        return;
+    }
     let mean_us = frames.iter().map(|f| f64::from(f.core_us)).sum::<f64>() / frames.len().max(1) as f64;
     eprintln!(
-        "[gaudium] context radar: {} score sets for this request ({superseded} steps superseded by a later one, {stale} dropped as stale{}); {:.0} us on the core per set on average",
+        "[gaudium] context radar: {} score sets for this request ({superseded} steps superseded by a later one, {stale} dropped as stale{busy}); {:.0} us on the core per set on average",
         frames.len(),
-        if idle { "" } else { ", the core was still busy at the end" },
         mean_us
     );
     for f in frames.iter().rev().take(1).chain(frames.iter().take(1)) {
@@ -3830,6 +3883,14 @@ fn main() {
         Ok(o) => gaudium::nic::options::configure(o),
         Err(e) => {
             eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+    if let Some(file) = gaudium::nic::options::get().probes_file.as_deref() {
+        // read at the start: a file the firmware cannot take ends the start, not a model's load,
+        // and a server says which probes it offers before its first model is loaded
+        if let Err(e) = gaudium::nic::probes::load(file) {
+            eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
             process::exit(2);
         }
     }

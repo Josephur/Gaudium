@@ -8,12 +8,14 @@
 //! - [`wire`]: the requests a core takes, and the cutting of device memory at window ends.
 //! - [`options`], [`insight`], [`radar`]: the context radar (`--context-radar`) and the tap a
 //!   request receives its readouts through.
+//! - [`probes`]: the mind reader (`--mind-reader`): linear probes on each token's hidden state.
 //! - [`selftest`]: `--nic-selftest`, the cores checked against the model on the card.
 
 pub mod cores;
 pub mod insight;
 pub mod layout;
 pub mod options;
+pub mod probes;
 pub mod radar;
 pub mod selftest;
 pub mod start;

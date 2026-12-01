@@ -237,8 +237,15 @@ pub(super) struct StreamOut {
     /// The readouts of the features on the NIC cores for this choice's generation
     /// (`server/insight.rs`); `None`: the request did not ask.
     insight: Option<crate::nic::insight::InsightTap>,
+    /// The texts of the tokens generated since the last chunk that carried them, and the reply
+    /// index of the first (kept only when the mind reader's panel needs them).
+    ins_tokens: Vec<String>,
+    /// Bytes of generated tokens that do not end a character yet.
+    ins_partial: Vec<u8>,
+    ins_from: u64,
     /// The request's number, which the readouts carry.
     ins_job: u64,
+    ins_want_tokens: bool,
 }
 
 /// One generated token's log-probability entry, in the shape of the stream's form (each field
@@ -255,6 +262,37 @@ pub(super) enum LpEntry {
         top: String,
         offset: u64,
     },
+}
+
+/// Takes the characters `pending` holds whole and leaves the bytes of an unfinished last one.
+/// Bytes that can never become a character are taken as U+FFFD, so that nothing waits for ever.
+fn take_whole_chars(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                return out;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                // (the prefix is valid: `valid_up_to` says so)
+                out.push_str(std::str::from_utf8(&pending[..good]).unwrap_or_default());
+                match e.error_len() {
+                    // an unfinished character at the end: it waits for the next token
+                    None => {
+                        pending.drain(..good);
+                        return out;
+                    }
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..good + bad);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl StreamOut {
@@ -306,7 +344,11 @@ impl StreamOut {
             lp_pending: Vec::new(),
             ghost: None,
             insight: None,
+            ins_tokens: Vec::new(),
+            ins_partial: Vec::new(),
+            ins_from: 0,
             ins_job: 0,
+            ins_want_tokens: false,
         }
     }
 
@@ -338,20 +380,36 @@ impl StreamOut {
     }
 
     /// A writer whose chunks carry the readouts that arrive in `tap` (`gaudium_insight`), as
-    /// those of request `job`.
-    pub fn with_insight(mut self, tap: Option<crate::nic::insight::InsightTap>, job: u64) -> Self {
+    /// those of request `job`; `tokens`: the mind reader runs for the request's model (its
+    /// panel needs the reply's token texts).
+    pub fn with_insight(mut self, tap: Option<crate::nic::insight::InsightTap>, job: u64, tokens: bool) -> Self {
+        self.ins_want_tokens = tap.is_some() && tokens;
         self.insight = tap;
         self.ins_job = job;
         self
     }
 
+    /// The bytes of the next generated token, for the mind reader's panel (ignored unless the
+    /// request asked for readouts and the mind reader runs). Every token gets one text: the
+    /// characters its bytes complete. A character spread over several tokens is the text of the
+    /// token that ends it, and the tokens before it have an empty text.
+    pub fn insight_token(&mut self, bytes: &[u8]) {
+        if self.ins_want_tokens {
+            self.ins_partial.extend_from_slice(bytes);
+            self.ins_tokens.push(take_whole_chars(&mut self.ins_partial));
+        }
+    }
+
     /// The `gaudium_insight` member (led by a comma) for the readouts that arrived since the
     /// last call, or nothing.
     pub fn take_insight_json(&mut self) -> String {
-        match &self.insight {
-            Some(t) => super::insight::chunk_member(&t.drain(), self.ins_job),
-            None => String::new(),
-        }
+        let Some(t) = &self.insight else {
+            return String::new();
+        };
+        let toks = std::mem::take(&mut self.ins_tokens);
+        let from = self.ins_from;
+        self.ins_from += toks.len() as u64;
+        super::insight::chunk_member(&t.drain(), Some((from, &toks)), self.ins_job)
     }
 
     /// A writer whose choices carry `logprobs` (the request asks for them).
@@ -687,6 +745,27 @@ pub(super) fn delta_json(d: &Delta) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_spread_over_tokens_is_the_text_of_the_token_that_ends_it() {
+        let mut pending = Vec::new();
+        let mut text = |bytes: &[u8]| {
+            pending.extend_from_slice(bytes);
+            take_whole_chars(&mut pending)
+        };
+        // "é" then a four-byte emoji cut 1 + 3, then a CJK character cut 2 + 1 after an ASCII letter
+        let emoji = "😀".as_bytes();
+        let han = "我".as_bytes();
+        assert_eq!(text("é".as_bytes()), "é");
+        assert_eq!(text(&emoji[..1]), "");
+        assert_eq!(text(&emoji[1..]), "😀");
+        assert_eq!(text(&[b"a".as_slice(), &han[..2]].concat()), "a");
+        assert_eq!(text(&han[2..]), "我");
+        // bytes that can never be a character do not hold the rest back
+        assert_eq!(text(&[0xff, b'b']), "\u{FFFD}b");
+        assert_eq!(text(&[0xe6, 0x88, b'c']), "\u{FFFD}c");
+        assert!(pending.is_empty());
+    }
     use crate::json::{self, JsonValue};
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};

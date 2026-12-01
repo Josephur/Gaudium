@@ -1,7 +1,8 @@
 // Unit tests of the NIC-core readouts' state (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { insightOffered, insightWanted, anyInsight, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha } from '../js/lib/insight.js';
+import { insightOffered, insightWanted, anyInsight, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
+  probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel } from '../js/lib/insight.js';
 import { buildBody } from '../js/lib/api.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -9,11 +10,11 @@ const b64 = (bytes) => Buffer.from(Uint8Array.from(bytes)).toString('base64');
 const radar = (heat, extra = {}) => ({ radar: { step: 3, from: 12, to: 16, chunk_tokens: 32, n: heat.length, heat: b64(heat), top: [[2, 255]], core_us: 271, ...extra } });
 
 test('the panels show only when the server says the feature is on', () => {
-  const none = { radar: false, unavailable: [] };
+  const none = { radar: false, mind: null, unavailable: [] };
   assert.deepEqual(insightOffered(null), none);
   assert.deepEqual(insightOffered({}), none);
   assert.deepEqual(insightOffered({ insight: { radar: { enabled: false } } }), none);
-  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true, unavailable: [] });
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true, mind: null, unavailable: [] });
   assert.equal(anyInsight(insightOffered({ a2ui: { enabled: true } })), false);
 });
 
@@ -27,6 +28,11 @@ test('a model loaded without a feature the server runs for others says why, and 
   // an empty or odd reason is not shown
   assert.deepEqual(insightOffered({ insight: { radar: { enabled: false, unavailable: '' } } }).unavailable, []);
   assert.deepEqual(insightOffered({ insight: { radar: { enabled: true, unavailable: 'x' } } }).unavailable, []);
+  // the radar on, the mind reader off for this model: one panel and one reason
+  const both = insightOffered({ insight: { radar: { enabled: true }, mind_reader: { enabled: false, unavailable: '--mind-reader: the probes are for another model' } } });
+  assert.equal(both.radar, true);
+  assert.equal(both.mind, null);
+  assert.deepEqual(both.unavailable, [{ feature: 'Mind reader', why: '--mind-reader: the probes are for another model' }]);
 });
 
 test('a request asks for the readouts only on a server that offers them, and not when the reader turned them off', () => {
@@ -118,3 +124,79 @@ test('what is kept with a finished message is plain data', () => {
   assert.equal(radarSnapshot(null), null);
   assert.equal(heatAlpha(0) > 0 && heatAlpha(255) === 1, true);
 });
+
+const mindProps = { insight: { request_field: 'gaudium_insight', radar: { enabled: false }, mind_reader: { enabled: true, layer: 47, probes: [
+  { name: 'uncertain', title: 'Uncertain', applies_to: 'next', what: 'unsure of the next token', held_out: { rows: 900, accuracy: 0.91, baseline: 0.86, auc: 0.9 } },
+  { name: 'code', title: 'Code', applies_to: 'token', what: 'inside a code block', held_out: { rows: 800, accuracy: 0.99, baseline: 0.7, auc: 0.999 } },
+] } } };
+
+test('the mind reader is offered with its probes and what they were measured to be worth', () => {
+  const o = insightOffered(mindProps);
+  assert.equal(o.radar, false);
+  assert.equal(o.mind.layer, 47);
+  assert.deepEqual(o.mind.probes.map((p) => [p.name, p.appliesTo]), [['uncertain', 'next'], ['code', 'token']]);
+  assert.deepEqual(o.mind.probes[1].heldOut, { rows: 800, accuracy: 0.99, baseline: 0.7, auc: 0.999 });
+  assert.equal(anyInsight(o), true);
+  assert.equal(insightWanted(mindProps, {}), true);
+  // a server that says the mind reader is off, or lists no probes, offers none
+  assert.equal(insightOffered({ insight: { mind_reader: { enabled: false, probes: [] } } }).mind, null);
+  assert.equal(insightOffered({ insight: { mind_reader: { enabled: true } } }).mind, null);
+});
+
+test('token texts and probe values meet by the token index, in whatever order they arrive', () => {
+  const seg = {};
+  assert.equal(applyInsight(seg, { tokens: { from: 0, t: ['def', ' f', '('] } }), true);
+  const m = seg.insight.mind;
+  assert.deepEqual(m.tokens, ['def', ' f', '(']);
+  assert.equal(probeValue(m, 0, 1, 'token'), null);
+  // the values of tokens 0 and 1 arrive a chunk later, those of token 2 later still
+  applyInsight(seg, { probes: [{ step: 0, from: 0, v: [[0.9, -0.5], [-0.2, 0.7]], core_us: 160 }], tokens: { from: 3, t: ['x'] } });
+  assert.equal(probeValue(m, 0, 0, 'token'), 0.9);
+  assert.equal(probeValue(m, 1, 1, 'token'), 0.7);
+  assert.equal(probeValue(m, 0, 2, 'token'), null);
+  // a probe about the next token is shown on the token after the state it was read from
+  assert.equal(probeValue(m, 0, 0, 'next'), null);
+  assert.equal(probeValue(m, 0, 1, 'next'), 0.9);
+  assert.equal(probeValue(m, 0, 2, 'next'), -0.2);
+  assert.deepEqual(m.tokens, ['def', ' f', '(', 'x']);
+  assert.equal(m.frames, 1);
+  // shares count only tokens that have a value
+  assert.equal(probeShare(m, 0, 'token'), 0.5);
+  assert.equal(probeShare(m, 1, 'token'), 0.5);
+  assert.equal(probeShare(m, 0, 'next'), 0.5);
+  assert.equal(probeShare(null, 0, 'token'), null);
+});
+
+test('a saved reply is read with the probes it was made with, never with another file\'s', () => {
+  const made = { layer: 59, probes: [{ name: 'code', title: 'Code', appliesTo: 'token', what: 'x', heldOut: { rows: 10, accuracy: 0.9, baseline: 0.6, auc: 0.95 } }] };
+  const now = { layer: 47, probes: [{ name: 'lang-zh', title: 'Chinese', appliesTo: 'token', what: 'y', heldOut: null }] };
+  const seg = {};
+  applyInsight(seg, { tokens: { from: 0, t: ['a'] }, probes: [{ from: 0, v: [[1.5]] }] });
+  const snap = mindSnapshot(seg.insight.mind, made);
+  assert.deepEqual(snap.info, made);
+  assert.notEqual(snap.info.probes[0], made.probes[0]);            // a copy: plain data of its own
+  assert.deepEqual(JSON.parse(JSON.stringify(snap)), snap);
+  // the server now runs another probes file: the saved values keep their own names
+  assert.deepEqual(mindView(null, snap, now), { mind: snap, info: made });
+  // a reply saved without its probes shows nothing rather than the wrong names
+  assert.deepEqual(mindView(null, mindSnapshot(seg.insight.mind), now), { mind: null, info: now });
+  assert.deepEqual(mindView(null, null, now), { mind: null, info: now });
+  // a streaming reply is the running server's
+  assert.deepEqual(mindView(seg.insight.mind, snap, now), { mind: seg.insight.mind, info: now });
+});
+
+test('a value is a strength of yes, and a snapshot is plain data', () => {
+  assert.deepEqual([yesStrength(-3), yesStrength(0), yesStrength(0.4), yesStrength(7), yesStrength(null)], [0, 0, 0.4, 1, 0]);
+  const seg = {};
+  applyInsight(seg, { tokens: { from: 0, t: ['a', 'b'] }, probes: [{ from: 1, v: [[0.123456]] }] });
+  const snap = mindSnapshot(seg.insight.mind);
+  assert.deepEqual(snap.tokens, ['a', 'b']);
+  assert.deepEqual(snap.values, [null, [0.12]]);
+  assert.equal(snap.info, null);
+  assert.deepEqual(JSON.parse(JSON.stringify(snap)), snap);
+  assert.equal(mindSnapshot(null), null);
+  assert.deepEqual(tokenLabel(' x\n'), { text: ' x↵', br: true });
+  assert.deepEqual(tokenLabel('ab'), { text: 'ab', br: false });
+  assert.deepEqual(tokenLabel(undefined), { text: '', br: false });
+});
+
