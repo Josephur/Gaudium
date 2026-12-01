@@ -252,8 +252,9 @@ Serve options:
   --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output
                         token-identical to K=0 (repeatable, one per model). The kind
                         follows the directory name: a block drafter when it contains
-                        dflash (7 drafts per launch), a model's own drafter when it
-                        ends in -assistant (4 drafts), otherwise DSpine. <id>=mtp
+                        dflash or is a DFlash2 drafter's GGUF file (7 drafts per
+                        launch), a model's own drafter when it ends in -assistant
+                        (4 drafts), otherwise DSpine. <id>=mtp
                         drafts with the model's own MTP head (no checkpoint; 4 drafts,
                         3 in the routed mixture-of-experts form; an Inkling 2 model:
                         its block drafter, 1 draft in its routed form, 7 dense, as
@@ -654,7 +655,8 @@ Generate options:
                         directory there (BF16 before Q8_0 when several match).
                         Chain modes are token-identical to K=0 (sampled: same seed)
   --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;
-                        assistant: default <model_dir>-assistant)
+                        assistant: default <model_dir>-assistant); dflash2 also takes
+                        the drafter's GGUF file (architecture dflash, any type)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
                         default 7; mtp: at most 15, default 4; assistant: default 4);
                         several values let the engine pick a width per step from
@@ -954,6 +956,8 @@ or reads it to rewrite a file.
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
+| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`. |
+| `GAUDIUM_DFLASH2_GGUF` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A BF16 GGUF file of a DFlash2 drafter (architecture `dflash`): the drafter configuration read from its metadata must equal the checkpoint's, and every checkpoint tensor must come out of the GGUF store under its name, shape and dtype, byte for byte, with nothing left over. |
 | `GAUDIUM_QWEN_DIR` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_GGUF`) | The checkpoint directory of the Qwen3.5 / 3.8 model in `GAUDIUM_QWEN_GGUF`. |
 | `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |

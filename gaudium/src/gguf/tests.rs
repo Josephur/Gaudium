@@ -1346,3 +1346,81 @@ fn qwen35_gguf_and_projector_match_the_checkpoint() {
     }
     assert!(n > 0);
 }
+
+/// Set `GAUDIUM_DFLASH2_GGUF` to a BF16 GGUF file of a DFlash2 drafter and
+/// `GAUDIUM_DFLASH2_DIR` to the safetensors checkpoint of the same drafter: the drafter
+/// configuration read from the file's metadata must equal the checkpoint's, and every tensor
+/// of the checkpoint must come out of the GGUF store under its name, shape and dtype, byte for
+/// byte, with nothing left over.
+#[test]
+#[ignore = "needs GAUDIUM_DFLASH2_GGUF and GAUDIUM_DFLASH2_DIR"]
+fn dflash2_gguf_matches_the_checkpoint() {
+    use crate::engine::qwen3::spec::dflash2::DFlash2Cfg;
+    let gguf = PathBuf::from(std::env::var("GAUDIUM_DFLASH2_GGUF").expect("GAUDIUM_DFLASH2_GGUF"));
+    let dir = PathBuf::from(std::env::var("GAUDIUM_DFLASH2_DIR").expect("GAUDIUM_DFLASH2_DIR"));
+    assert!(super::dflash2::is_dflash_gguf(&gguf));
+    assert!(!super::dflash2::is_dflash_gguf(&dir));
+    let (text, gs) = super::dflash2::open(&gguf).unwrap();
+    let a = DFlash2Cfg::from_json(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let b = DFlash2Cfg::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+        .unwrap();
+    assert_eq!(a, b);
+    let cs = SafetensorsStore::open(&dir).unwrap();
+    let mut names: Vec<&str> = cs.names();
+    names.sort();
+    let mut got: Vec<&str> = gs.names();
+    got.sort();
+    assert_eq!(got, names);
+    for name in names {
+        let (x, y) = (gs.get(name).unwrap(), cs.get(name).unwrap());
+        assert_eq!((&x.dtype, &x.shape), (&y.dtype, &y.shape), "{name}");
+        assert!(gs.tensor_data(name).unwrap() == cs.tensor_data(name).unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn dflash2_names_map_every_drafter_tensor_and_nothing_else() {
+    use super::dflash2::checkpoint_name as n;
+    assert_eq!(n("fc.weight").as_deref(), Some("fc.weight"));
+    assert_eq!(n("enc.output_norm.weight").as_deref(), Some("hidden_norm.weight"));
+    assert_eq!(n("output_norm.weight").as_deref(), Some("norm.weight"));
+    assert_eq!(
+        n("selector_successor.weight").as_deref(),
+        Some("candidate_selector.successor_codebook")
+    );
+    assert_eq!(
+        n("blk.4.ffn_conv_base").as_deref(),
+        Some("layers.4.mlp_conv.base_kernel")
+    );
+    assert_eq!(
+        n("blk.0.attn_output.weight").as_deref(),
+        Some("layers.0.self_attn.o_proj.weight")
+    );
+    assert_eq!(n("blk.x.attn_q.weight"), None);
+    assert_eq!(n("blk.0.attn_qkv.weight"), None);
+    assert_eq!(n("token_embd.weight"), None);
+}
+
+#[test]
+fn a_dflash2_drafter_directory_of_one_file_is_found_and_a_huge_layer_count_refused() {
+    let dir = temp_dir("dflash_dir");
+    let mut d = Builder::new();
+    d.kv_str("general.architecture", "dflash")
+        .kv_raw("dflash.block_count", 10, &(1u64 << 40).to_le_bytes())
+        .tensor("fc.weight", &[4], GgmlType::F32, f32_bytes(&[0.0; 4]));
+    let file = dir.join("drafter.gguf");
+    fs::write(&file, d.build()).unwrap();
+    // the file, and a directory holding only it
+    assert!(super::dflash2::is_dflash_gguf(&file));
+    assert!(super::dflash2::is_dflash_gguf(&dir));
+    // a layer count from the file larger than its tensors is refused, never allocated
+    let e = match super::dflash2::open(&dir) {
+        Ok(_) => panic!("a block_count of 2^40 was accepted"),
+        Err(e) => e,
+    };
+    assert!(e.contains("block_count"), "{e}");
+    // a directory with another file beside the drafter is not a directory of one
+    fs::write(dir.join("x.gguf"), sample().build()).unwrap();
+    assert!(!super::dflash2::is_dflash_gguf(&dir));
+    fs::remove_dir_all(&dir).unwrap();
+}

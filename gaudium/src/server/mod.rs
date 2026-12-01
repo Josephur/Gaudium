@@ -1311,7 +1311,8 @@ fn planned_drafter_of(
         .and_then(|n| n.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let (kind, draft_k) = if name.contains("dflash") {
+    // (a DFlash2 drafter's GGUF file is known by its architecture, whatever its name)
+    let (kind, draft_k) = if name.contains("dflash") || crate::gguf::dflash2::is_dflash_gguf(dir) {
         ("dflash2", vec![7])
     } else if name.ends_with("-assistant") {
         ("mtp", vec![4])

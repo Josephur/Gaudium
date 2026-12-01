@@ -281,8 +281,9 @@ fn print_usage() {
          \x20 --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output\n\
          \x20                       token-identical to K=0 (repeatable, one per model). The kind\n\
          \x20                       follows the directory name: a block drafter when it contains\n\
-         \x20                       dflash (7 drafts per launch), a model's own drafter when it\n\
-         \x20                       ends in -assistant (4 drafts), otherwise DSpine. <id>=mtp\n\
+         \x20                       dflash or is a DFlash2 drafter's GGUF file (7 drafts per\n\
+         \x20                       launch), a model's own drafter when it ends in -assistant\n\
+         \x20                       (4 drafts), otherwise DSpine. <id>=mtp\n\
          \x20                       drafts with the model's own MTP head (no checkpoint; 4 drafts,\n\
          \x20                       3 in the routed mixture-of-experts form; an Inkling 2 model:\n\
          \x20                       its block drafter, 1 draft in its routed form, 7 dense, as\n\
@@ -683,7 +684,8 @@ fn print_usage() {
          \x20                       directory there (BF16 before Q8_0 when several match).\n\
          \x20                       Chain modes are token-identical to K=0 (sampled: same seed)\n\
          \x20 --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;\n\
-         \x20                       assistant: default <model_dir>-assistant)\n\
+         \x20                       assistant: default <model_dir>-assistant); dflash2 also takes\n\
+         \x20                       the drafter's GGUF file (architecture dflash, any type)\n\
          \x20 --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,\n\
          \x20                       default 7; mtp: at most 15, default 4; assistant: default 4);\n\
          \x20                       several values let the engine pick a width per step from\n\
