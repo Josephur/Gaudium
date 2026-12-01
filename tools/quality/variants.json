@@ -1,0 +1,17 @@
+{
+ "about": "Quality suite (tools/quality/quality.py, docs/quality.md): every variant runs the same inputs at K = 0 (greedy, non-speculative: a variant's own numerics; speculative methods equal their own K = 0 by the regression gate). The first variant is the reference the others are scored against. {models} resolves in --models; full variants run with --full.",
+ "model": "Qwen3.8-27B",
+ "variants": [
+  {"name": "bf16", "args": ["--precision", "bf16"]},
+  {"name": "fp8", "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+                           "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc"]},
+  {"name": "bf16-kv8", "full": true, "args": ["--precision", "bf16", "--kv-cache", "fp8"]},
+  {"name": "fp8-kv8", "full": true, "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+                                              "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc", "--kv-cache", "fp8"]}
+ ],
+ "agreement_prompt": "Explain, in about two hundred words, why a bridge that charged its toll in salt rather than coin might have mattered to the villages around it.",
+ "texts": ["prose.txt", "code.rs"],
+ "needle_tokens": [8000, 28000],
+ "needle_tokens_full": [8000, 28000, 60000],
+ "bars": {"ppl_ratio_max": 1.03, "agreement_min": 0.90, "needles_all": true}
+}
