@@ -27,6 +27,7 @@
 
 pub mod adapter;
 pub mod dequant;
+pub mod dflash2;
 pub mod inspect;
 pub mod qwen35;
 pub mod qwen35_vision;

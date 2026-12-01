@@ -857,13 +857,21 @@ pub struct DFlash2 {
 }
 
 impl DFlash2 {
+    /// The drafter at `dir`: a checkpoint directory, or a GGUF file of the drafter (or a
+    /// directory of one), read as its checkpoint (`gguf::dflash2`).
     pub fn open(dir: &Path, spec: &ModelSpec) -> Result<Self, String> {
-        let text = std::fs::read_to_string(dir.join("config.json"))
-            .map_err(|e| format!("read {}/config.json: {e}", dir.display()))?;
+        let (text, store) = if crate::gguf::dflash2::is_dflash_gguf(dir) {
+            crate::gguf::dflash2::open(dir)
+                .map_err(|e| format!("open drafter GGUF {}: {e}", dir.display()))?
+        } else {
+            let text = std::fs::read_to_string(dir.join("config.json"))
+                .map_err(|e| format!("read {}/config.json: {e}", dir.display()))?;
+            let store = SafetensorsStore::open(dir)
+                .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
+            (text, store)
+        };
         let cfg = DFlash2Cfg::from_json(&text)?;
         cfg.check_target(spec)?;
-        let store = SafetensorsStore::open(dir)
-            .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
         Ok(Self {
             cfg,
             store,
@@ -875,7 +883,9 @@ impl DFlash2 {
         })
     }
 
-    fn need(&self, name: &str, shape: &[u64]) -> Result<&[u8], String> {
+    /// A BF16 drafter tensor of `shape`: borrowed from the mapping, or produced on read (a
+    /// GGUF drafter's tensor).
+    fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'_, [u8]>, String> {
         let meta = self
             .store
             .get(name)
@@ -887,16 +897,15 @@ impl DFlash2 {
             ));
         }
         self.store
-            .tensor_bytes(name)
-            .map_err(|e| format!("drafter tensor '{name}': {e}"))?
-            .ok_or_else(|| format!("drafter tensor '{name}' is not mapped"))
+            .tensor_data(name)
+            .map_err(|e| format!("drafter tensor '{name}': {e}"))
     }
 
     /// Device bytes of one drafter weight tensor.
     fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'_, [u8]>, String> {
         let c = &self.cfg;
         let (hid, inter, vocab) = (c.hidden, c.intermediate, c.vocab);
-        let raw = |n: &str, shape: &[u64]| self.need(n, shape).map(Cow::Borrowed);
+        let raw = |n: &str, shape: &[u64]| self.need(n, shape);
         let sel = "candidate_selector.";
         match name {
             "df_W_fc" => return raw("fc.weight", &[hid, hid * c.taps.len() as u64]),
@@ -924,11 +933,11 @@ impl DFlash2 {
         let lp = format!("layers.{l}.");
         let lane = |n: &str| {
             self.need(n, &[D_DH])
-                .map(|b| Cow::Owned(packer_dflash2::lane_f32(b)))
+                .map(|b| Cow::Owned(packer_dflash2::lane_f32(&b)))
         };
         let base = |conv: &str, side: usize| {
             self.need(&format!("{lp}{conv}.base_kernel"), &[2, CONV_TAPS, hid])
-                .map(|b| Cow::Owned(packer_dflash2::conv_base(b, side, hid as usize)))
+                .map(|b| Cow::Owned(packer_dflash2::conv_base(&b, side, hid as usize)))
         };
         match what {
             "w_in" => raw(&format!("{lp}input_layernorm.weight"), &[hid]),
