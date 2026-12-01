@@ -195,7 +195,11 @@ pub fn preprocessor_json(proj: &Gguf) -> Result<String, String> {
 /// The id of the token whose text is `text` in the model's vocabulary.
 fn token_id(main: &Gguf, text: &str) -> Option<u64> {
     let toks = main.kv("tokenizer.ggml.tokens")?.as_array()?;
-    (0..toks.len()).find(|&k| toks.string_at(k) == Some(text.as_bytes()))
+    // one pass over the vocabulary (`string_at` walks from the start: a search through it
+    // would be quadratic in the vocabulary size)
+    toks.byte_strings()
+        .position(|t| t == text.as_bytes())
+        .map(|k| k as u64)
 }
 
 /// The two per-frame kernels `[out, c, y, x]` of the patch embedding as the checkpoint's
