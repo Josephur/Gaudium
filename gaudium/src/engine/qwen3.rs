@@ -3681,8 +3681,12 @@ impl Qwen3Engine {
             &mut on_token,
         );
         // [moe] a gate that gave up ran its layer on slots the host never filled
+        let verbose = self.verbose;
         let res = match self.moe_slots.as_ref().map(|rt| {
             rt.set_busy(false);
+            if verbose {
+                eprintln!("[gaudium] {}", rt.report());
+            }
             rt.take_fatal()
         }) {
             Some(Some(e)) => Err(e),

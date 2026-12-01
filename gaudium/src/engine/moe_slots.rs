@@ -186,12 +186,14 @@ struct HostExperts {
 }
 
 impl HostExperts {
-    fn new(dev: &HpuDevice, bytes: u64) -> Result<Self, String> {
+    /// `stride`: bytes of one expert (both of its slices); a copy reads one expert, and a copy
+    /// must lie inside one mapping, so every piece holds whole experts.
+    fn new(dev: &HpuDevice, bytes: u64, stride: u64) -> Result<Self, String> {
         let mut leave = crate::hostmem::HostMemory::read().admit("the MoE expert store", AnonMap::mapped_len(bytes))?;
         let map = AnonMap::new(bytes, &mut leave)?;
-        // Pinned before it is touched, in pieces of 1 GiB (pinning touched memory can stall on
-        // page migration on this kind of host).
-        let piece = 1u64 << 30;
+        // Pinned before it is touched, in pieces of about 1 GiB (pinning touched memory can stall
+        // on page migration on this kind of host).
+        let piece = stride.max(1) * ((1u64 << 30) / stride.max(1)).max(1);
         let len = map.len() as u64;
         let extents: Vec<u64> = (0..len.div_ceil(piece))
             .map(|i| piece.min(len - i * piece))
@@ -253,6 +255,7 @@ pub struct SlotRt {
     stage_ew3: u64,
     ctl: u64,
     shared: Arc<Shared>,
+    last_report: Mutex<[u64; 5]>,
     thread: Option<JoinHandle<()>>,
     /// Main-thread pinned buffers: the tile's routing (read back and written over) and the
     /// release word.
@@ -341,7 +344,7 @@ impl SlotRt {
             .moe_slots()
             .spill(plan.n_experts)
             .ok_or("moe cache: the plan spills nothing")?;
-        let host = HostExperts::new(dev, plan.host_bytes())?;
+        let host = HostExperts::new(dev, plan.host_bytes(), plan.e12 + plan.e3)?;
         let books = layers
             .iter()
             .map(|_| LayerBook::new(plan.n_experts as usize, s as usize))
@@ -377,6 +380,7 @@ impl SlotRt {
                 fatal: Mutex::new(None),
                 stats: SlotStats::default(),
             }),
+            last_report: Mutex::new([0; 5]),
             thread: None,
             rid_buf,
             ctl_buf,
@@ -459,6 +463,31 @@ impl SlotRt {
     /// slowly otherwise (a gate can still wait between requests, for a launch outside one).
     pub fn set_busy(&self, busy: bool) {
         self.shared.busy.store(busy, Ordering::Release);
+    }
+
+    /// What the cache did since the last call (reported only): gate waits served, experts
+    /// copied into slots, host time serving, experts staged for the prefill.
+    pub fn report(&self) -> String {
+        let st = &self.shared.stats;
+        let now = [
+            st.waits.load(Ordering::Relaxed),
+            st.fills.load(Ordering::Relaxed),
+            st.serve_us.load(Ordering::Relaxed),
+            st.staged.load(Ordering::Relaxed),
+            st.stage_us.load(Ordering::Relaxed),
+        ];
+        let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        let d: Vec<u64> = now.iter().zip(last.iter()).map(|(a, b)| a - b).collect();
+        *last = now;
+        format!(
+            "moe cache: {} gate waits served ({} experts copied into slots, {:.2} ms of host time, {:.3} ms per wait); prefill staged {} experts ({:.1} ms)",
+            d[0],
+            d[1],
+            d[2] as f64 / 1000.0,
+            if d[0] > 0 { d[2] as f64 / 1000.0 / d[0] as f64 } else { 0.0 },
+            d[3],
+            d[4] as f64 / 1000.0
+        )
     }
 
     /// A gate gave up or the thread failed: the tokens of the steps since are not to be used.
@@ -654,9 +683,11 @@ fn poll_once(cx: &ServiceCtx, last: &mut [Vec<i32>], tick: &mut u64, last_wait: 
             }
             GATE_GAVE_UP | GATE_RELEASED if !cx.sh.stop.load(Ordering::Acquire) => {
                 return Err(format!(
-                    "moe cache: the slot gate of spilled layer #{li} {} after {} polls",
+                    "moe cache: the slot gate of spilled layer #{li} {} after {} polls (flag {:?}, ids {:?})",
                     if blk[0] == GATE_GAVE_UP { "gave up" } else { "was released" },
-                    blk[1]
+                    blk[1],
+                    &blk[..4],
+                    ids
                 ));
             }
             _ => {}

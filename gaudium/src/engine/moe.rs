@@ -236,6 +236,9 @@ fn append_slot_gate(
         SynDataType::Int32,
         &[gate_block_elems(spec)],
     );
+    // the host reads the gate block while the step runs: the graph compiler must not lend its
+    // memory to intermediates of earlier nodes (persistent-output reuse) before the gate writes it
+    gb.set_noreuse(true);
     let sid = gb.add_intermediate(format!("{apfx}sid"), SynDataType::Int32, &[ek, t]);
     gb.add_node(
         "gaudium_moe_slot_gate",
