@@ -302,13 +302,13 @@ def rd_keep_before_images(l, f, d, tp):
   L.nat_le_trans(Nat.mul(Nat.min(d, Nat.div(Nat.min(l, f), 1n+tp)), 1n+tp), Nat.min(l, f), f, rd_keep_le(d, Nat.min(l, f), tp), L.nat_min_le_r(l, f))
 
 # promise: when the whole summarised context is unchanged and no image lies in it (the first image position is at or past its end, or there is none), every summary is kept.
-# catches: rd_keep keeps nothing (constant 0n), so every request starts from an empty minimap
+# catches: rd_keep keeps nothing unless the first image lies at or past the common prefix (Bool.pick(Nat, Nat.is_le(lcp, first_image), <the body>, 0n))
 law rd_keep_all_when_unchanged:
   for +d: Nat
   for +tp: Nat
   for +x: Nat
   for +y: Nat
-  {rd_keep(Nat.add(Nat.mul(d, 1n+tp), x), Nat.add(Nat.add(Nat.mul(d, 1n+tp), x), y), d, 1n+tp) == d : Nat}
+  {rd_keep(Nat.add(Nat.mul(d, 1n+tp), x), Nat.add(Nat.mul(d, 1n+tp), y), d, 1n+tp) == d : Nat}
 
 def rd_keep_min_self(+a: Nat) -> {Nat.min(a, a) == a : Nat}:
   match a:
@@ -330,6 +330,49 @@ def rd_min_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.m
       %rd_min_le(ap, bp, h) : {1n+Nat.min(ap, bp) == 1n+_ : Nat}
       {==}
 
+def rd_min_add_l(+m: Nat, +x: Nat, +y: Nat) -> {Nat.min(Nat.add(m, x), Nat.add(m, y)) == Nat.add(m, Nat.min(x, y)) : Nat}:
+  match m:
+    case 0n:
+      {==}
+    case 1n+mp:
+      %rd_min_add_l(mp, x, y) : {1n+Nat.min(Nat.add(mp, x), Nat.add(mp, y)) == 1n+_ : Nat}
+      {==}
+
+def rd_min_ge(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.min(a, b) == b : Nat}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 1n+_ 0n:
+      {==}
+    case 0n 1n+bp:
+      L.bool_absurd({Nat.min(0n, 1n+bp) == 1n+bp : Nat}, h)
+    case 1n+ap 1n+bp:
+      %rd_min_ge(ap, bp, h) : {1n+Nat.min(ap, bp) == 1n+_ : Nat}
+      {==}
+
 def rd_keep_all_when_unchanged(d, tp, x, y):
-  %Equal.sym(Nat, Nat.min(Nat.add(Nat.mul(d, 1n+tp), x), Nat.add(Nat.add(Nat.mul(d, 1n+tp), x), y)), Nat.add(Nat.mul(d, 1n+tp), x), rd_min_le(Nat.add(Nat.mul(d, 1n+tp), x), Nat.add(Nat.add(Nat.mul(d, 1n+tp), x), y), N.nc_le_add(Nat.add(Nat.mul(d, 1n+tp), x), y))) : {Nat.min(d, Nat.div(_, 1n+tp)) == d : Nat}
-  rd_min_le(d, Nat.div(Nat.add(Nat.mul(d, 1n+tp), x), 1n+tp), G.g_div_mul_add_ge(d, tp, x))
+  %Equal.sym(Nat, Nat.min(Nat.add(Nat.mul(d, 1n+tp), x), Nat.add(Nat.mul(d, 1n+tp), y)), Nat.add(Nat.mul(d, 1n+tp), Nat.min(x, y)), rd_min_add_l(Nat.mul(d, 1n+tp), x, y)) : {Nat.min(d, Nat.div(_, 1n+tp)) == d : Nat}
+  rd_min_le(d, Nat.div(Nat.add(Nat.mul(d, 1n+tp), Nat.min(x, y)), 1n+tp), G.g_div_mul_add_ge(d, tp, Nat.min(x, y)))
+
+# promise: every ready chunk is handed to the core while the summary buffer has room for it.
+# harm: the radar would say it is on and summarise nothing (or less than is ready), and the minimap would stay dark.
+# catches: rd_cap hands nothing over (constant 0n)
+law rd_cap_takes_ready:
+  for +r: Nat
+  for +x: Nat
+  {rd_cap(r, Nat.add(r, x)) == r : Nat}
+
+def rd_cap_takes_ready(r, x):
+  rd_min_le(r, Nat.add(r, x), N.nc_le_add(r, x))
+
+# promise: when more chunks are ready than the summary buffer holds, the buffer is filled.
+# harm: the summaries past some point would never be made, and the minimap would stay dark there.
+# catches: rd_cap hands nothing over (constant 0n)
+law rd_cap_fills_capacity:
+  for +c: Nat
+  for +x: Nat
+  {rd_cap(Nat.add(c, x), c) == c : Nat}
+
+def rd_cap_fills_capacity(c, x):
+  rd_min_ge(Nat.add(c, x), c, N.nc_le_add(c, x))
+

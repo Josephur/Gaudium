@@ -1161,24 +1161,64 @@ def nc_window_place_keeps_a_fit.dec(+a: Nat, +l: Nat, b: Bool) -> {Bool.and(b, B
 def nc_window_place_keeps_a_fit(a, l, s):
   nc_window_place_keeps_a_fit.dec(a, l, nc_in_window(a, l, s))
 
-# promise: a buffer that does not lie in one window at the start of its room is placed in the room's second half.
-# harm: a buffer would be left across a window's end although its room has a place for it, and the load would fail by the allocator's address.
+# The room's second half, `a + l`, written as a whole number of windows plus the `d` bytes the
+# buffer reached past the end of `a`'s window (`d + span == a % span + l`).
+def nc_window_place_half_fits.split(+a: Nat, +l: Nat, +sp: Nat, +d: Nat, +ed: {Nat.add(d, 1n+sp) == Nat.add(Nat.mod(a, 1n+sp), l) : Nat}) -> {Nat.add(Nat.mul(1n+Nat.div(a, 1n+sp), 1n+sp), d) == Nat.add(a, l) : Nat}:
+  +q = Nat.div(a, 1n+sp)
+  +qs = Nat.mul(q, 1n+sp)
+  +r = Nat.mod(a, 1n+sp)
+  %L.nat_div_mod_r(a, sp) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(_, l) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(qs, r), l), Nat.add(qs, Nat.add(r, l)), L.nat_add_assoc(qs, r, l)) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == _ : Nat}
+  %ed : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(qs, _) : Nat}
+  %L.nat_add_comm(1n+sp, d) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(qs, _) : Nat}
+  %L.nat_add_assoc(qs, 1n+sp, d) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == _ : Nat}
+  %L.nat_add_comm(1n+sp, qs) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(_, d) : Nat}
+  {==}
+
+# A buffer no longer than half a window that reaches past the end of `a`'s window lies in one
+# window at `a + l`: it starts `d < l` bytes into the next window and ends before its end.
+def nc_window_place_half_fits.moved(+a: Nat, +l: Nat, +sp: Nat, +hh: {Nat.is_le(Nat.add(l, l), 1n+sp) == True{} : Bool}, +hb: {Nat.is_le(Nat.add(Nat.mod(a, 1n+sp), l), 1n+sp) == False{} : Bool}) -> {nc_in_window(Nat.add(a, l), l, 1n+sp) == True{} : Bool}:
+  +r = Nat.mod(a, 1n+sp)
+  +rl = Nat.add(r, l)
+  +d = Nat.sub(rl, 1n+sp)
+  +hlt = G.g_nat_not_le_imp_lt(rl, 1n+sp, hb)
+  +ed = L.nat_sub_add_cancel(rl, 1n+sp, L.nat_lt_imp_le(1n+sp, rl, hlt))
+  +h1 = L.nat_add_lt_le_mono(r, 1n+sp, l, l, L.nat_mod_lt(a, sp), L.nat_le_refl(l))
+  +esd = Equal.trans(Nat, Nat.add(1n+sp, d), Nat.add(d, 1n+sp), rl, L.nat_add_comm(1n+sp, d), ed)
+  +h2 = L.nat_lt_subst_l(rl, Nat.add(1n+sp, d), Nat.add(1n+sp, l), Equal.sym(Nat, Nat.add(1n+sp, d), rl, esd), h1)
+  +hdl = G.g_nat_lt_add_cancel_l(1n+sp, d, l, h2)
+  +hls = L.nat_le_trans(l, Nat.add(l, l), 1n+sp, L.nat_add_le_r(l, l), hh)
+  +hds = L.nat_lt_le_trans(d, l, 1n+sp, hdl, hls)
+  +hdls = L.nat_lt_imp_le(Nat.add(d, l), 1n+sp, L.nat_lt_le_trans(Nat.add(d, l), Nat.add(l, l), 1n+sp, L.nat_add_lt_le_mono(d, l, l, l, hdl, L.nat_le_refl(l)), hh))
+  +hm = L.nat_mod_split(1n+Nat.div(a, 1n+sp), d, sp, hds)
+  %nc_window_place_half_fits.split(a, l, sp, d, ed) : {Nat.is_le(Nat.add(Nat.mod(_, 1n+sp), l), 1n+sp) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(1n+Nat.div(a, 1n+sp), 1n+sp), d), 1n+sp), d, hm) : {Nat.is_le(Nat.add(_, l), 1n+sp) == True{} : Bool}
+  hdls
+
+# promise: a buffer no longer than half a window is placed where it lies in one window.
+# harm: the load would fail by where the allocator put the room, although the doubled room always has a place for it.
 # catches: the start of the room is always taken (nc_window_pick gives addr for both cases)
-law nc_window_place_moves_a_misfit:
+law nc_window_place_half_fits:
   for +a: Nat
   for +l: Nat
-  for +s: Nat
-  {Bool.or(nc_in_window(a, l, s), Nat.is_eq(nc_window_place(a, l, s), Nat.add(a, l))) == True{} : Bool}
+  for +sp: Nat
+  {Bool.and(Nat.is_le(Nat.add(l, l), 1n+sp), Bool.not(nc_in_window(nc_window_place(a, l, 1n+sp), l, 1n+sp))) == False{} : Bool}
 
-def nc_window_place_moves_a_misfit.dec(+a: Nat, +l: Nat, b: Bool) -> {Bool.or(b, Nat.is_eq(nc_window_pick(b, a, l), Nat.add(a, l))) == True{} : Bool}:
-  match b:
-    case True{}:
-      {==}
+def nc_window_place_half_fits.dec(+a: Nat, +l: Nat, +sp: Nat, h: Bool, eh: {h == Nat.is_le(Nat.add(l, l), 1n+sp) : Bool}, b: Bool, eb: {b == nc_in_window(a, l, 1n+sp) : Bool}) -> {Bool.and(h, Bool.not(nc_in_window(nc_window_pick(b, a, l), l, 1n+sp))) == False{} : Bool}:
+  match h:
     case False{}:
-      G.g_nat_eq_refl(Nat.add(a, l))
+      {==}
+    case True{}:
+      match b:
+        case True{}:
+          %eb : {Bool.and(True{}, Bool.not(_)) == False{} : Bool}
+          {==}
+        case False{}:
+          %Equal.sym(Bool, nc_in_window(Nat.add(a, l), l, 1n+sp), True{}, nc_window_place_half_fits.moved(a, l, sp, Equal.sym(Bool, True{}, Nat.is_le(Nat.add(l, l), 1n+sp), eh), Equal.sym(Bool, False{}, nc_in_window(a, l, 1n+sp), eb))) : {Bool.and(True{}, Bool.not(_)) == False{} : Bool}
+          {==}
 
-def nc_window_place_moves_a_misfit(a, l, s):
-  nc_window_place_moves_a_misfit.dec(a, l, nc_in_window(a, l, s))
+def nc_window_place_half_fits(a, l, sp):
+  nc_window_place_half_fits.dec(a, l, sp, Nat.is_le(Nat.add(l, l), 1n+sp), {==}, nc_in_window(a, l, 1n+sp), {==})
 
 # promise: a launch's tap buffer is one of its loop's ring.
 # harm: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.
@@ -1212,23 +1252,33 @@ def nc_tap_slot_plain_within(o):
     case True{}:
       {==}
 
-# promise: the ring the freshness rule is given is exactly the buffers the launches write in turn: the highest buffer is the ring's last.
-# harm: with a ring one larger than the buffers, a readout would be taken for fresh after the launch four later had written its buffer again.
-# catches: a ring of five for the four buffers of the loops that launch ahead
-law nc_tap_ring_is_its_buffers:
-  {Nat.add(nc_tap_slot(True{}, True{}), 1n) == nc_tap_ring(True{}) : Nat}
+# promise: where nothing is launched ahead, a buffer is never taken for fresh once the launch two after its own, which writes it again, has been made.
+# harm: a readout computed from a buffer the step two later was already writing would be shown as this step's.
+# catches: a ring of three for the plain loop (nc_tap_ring's False{} case returns 3n)
+law nc_tap_ring_plain_within_cycle:
+  for +s: Nat
+  {nc_fresh(s, Nat.add(s, 3n), nc_tap_ring(False{})) == False{} : Bool}
 
-def nc_tap_ring_is_its_buffers():
-  {==}
+def nc_tap_ring_plain_within_cycle(s):
+  match s:
+    case 0n:
+      {==}
+    case 1n+p:
+      nc_tap_ring_plain_within_cycle(p)
 
-# promise: where nothing is launched ahead, the ring is exactly the two buffers of the step parities.
-# harm: with a ring of three, a readout would be taken for fresh after the step two later had written its buffer again.
-# catches: a ring of three for the two buffers of the plain loop
-law nc_tap_ring_plain_is_its_buffers:
-  {Nat.add(nc_tap_slot(True{}, False{}), 1n) == nc_tap_ring(False{}) : Nat}
+# promise: where launches are made ahead, a buffer is never taken for fresh once the launch four after its own, the next with the same parity and pair, has been made.
+# harm: a readout computed from a buffer the launch four later was already writing would be shown as this step's.
+# catches: a ring of five for the loops that launch ahead (nc_tap_ring's True{} case returns 5n)
+law nc_tap_ring_ahead_within_cycle:
+  for +s: Nat
+  {nc_fresh(s, Nat.add(s, 5n), nc_tap_ring(True{})) == False{} : Bool}
 
-def nc_tap_ring_plain_is_its_buffers():
-  {==}
+def nc_tap_ring_ahead_within_cycle(s):
+  match s:
+    case 0n:
+      {==}
+    case 1n+p:
+      nc_tap_ring_ahead_within_cycle(p)
 
 # promise: no loop's ring is larger than the ring of the loops that launch ahead.
 # harm: the engine puts every outstanding readout out of date by counting that many launches; a larger ring would leave some in date.
@@ -1253,6 +1303,24 @@ law nc_launch_second_only_ahead:
 
 def nc_launch_second_only_ahead(t):
   {==}
+
+# promise: in a loop that launches ahead, the launch two after another is bound to the other pair of buffers.
+# harm: the loop would cycle through two buffers while its freshness ring counts four, and a stale query block or hidden state would be scored as fresh.
+# catches: the turn ignored (nc_launch_second gives ahead alone)
+law nc_launch_ahead_alternates:
+  for t: NcTurn
+  {Bool.xor(nc_launch_second(True{}, nc_turn_next(nc_turn_next(t))), nc_launch_second(True{}, t)) == True{} : Bool}
+
+def nc_launch_ahead_alternates(t):
+  match t:
+    case NcTurn0{}:
+      {==}
+    case NcTurn1{}:
+      {==}
+    case NcTurn2{}:
+      {==}
+    case NcTurn3{}:
+      {==}
 
 # promise: launches of different parity never write the same tap buffer.
 # harm: the launch after a step would overwrite the buffer a core is reading for that step.

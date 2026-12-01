@@ -267,3 +267,11 @@ def g_nat_div_le(+a: Nat, +bp: Nat) -> {Nat.is_le(Nat.div(a, 1n+bp), a) == True{
   +q = Nat.div(a, 1n+bp)
   +hq = L.nat_le_subst_r(q, Nat.add(q, Nat.mul(q, bp)), Nat.mul(q, 1n+bp), Equal.sym(Nat, Nat.mul(q, 1n+bp), Nat.add(q, Nat.mul(q, bp)), L.nat_mul_succ_r(q, bp)), L.nat_add_le_r(q, Nat.mul(q, bp)))
   L.nat_le_trans(q, Nat.mul(q, 1n+bp), a, hq, L.nat_align_down_le(a, bp))
+
+# `k + x < k + y` gives `x < y`: adding the same amount in front keeps no other order.
+def g_nat_lt_add_cancel_l(+k: Nat, x: Nat, y: Nat, h: {Nat.is_lt(Nat.add(k, x), Nat.add(k, y)) == True{} : Bool}) -> {Nat.is_lt(x, y) == True{} : Bool}:
+  match k:
+    case 0n:
+      h
+    case 1n+kp:
+      g_nat_lt_add_cancel_l(kp, x, y, h)
