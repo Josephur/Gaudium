@@ -119,7 +119,7 @@ def _diagnostic_results(messages, reports, assistant):
     messages.extend([assistant, *results])
 
 
-def run_turn(client, messages, options, registry, confirm, display_factory):
+def run_turn(client, messages, options, registry, confirm, display_factory, *, checkpoint=lambda: None):
     """Append complete rounds to messages. Return the final answer's text."""
     tools = registry.tools() if registry else []
     offered = {tool["function"]["name"] for tool in tools}
@@ -145,8 +145,10 @@ def run_turn(client, messages, options, registry, confirm, display_factory):
             reports = take_diagnostics(wait=1.0) if take_diagnostics else []
             if not reports:
                 messages.append(message)
+                checkpoint()
                 return message["content"]
             _diagnostic_results(messages, reports, message)
+            checkpoint()
             if round_number == _MAX_TOOL_ROUNDS:
                 raise TurnError("Late workspace diagnostics arrived at the turn limit. Use /continue to resume.")
             continue
@@ -156,19 +158,29 @@ def run_turn(client, messages, options, registry, confirm, display_factory):
         results = [{"role": "tool", "tool_call_id": call_id, "content": "Tool call was skipped."}
                    for call_id, _, _ in calls]
         messages.extend([message, *results])
+        checkpoint()
         for (_, name, arguments), result in zip(calls, results):
             if name not in offered:
                 result["content"] = f"Unknown tool: {name}"
-                continue
-            try:
-                if confirm(name, arguments):
-                    result["content"] = "Tool call interrupted. Its outcome is unknown."
-                    result["content"] = registry.call(name, arguments)
+            else:
+                try:
+                    approved = confirm(name, arguments)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    result["content"] = f"Tool call failed: {exc}"
                 else:
-                    result["content"] = "The user declined this tool call."
-            except (ValueError, RuntimeError, OSError) as exc:
-                result["content"] = f"Tool call failed: {exc}"
+                    if approved:
+                        # Persist the uncertain outcome before any external side effect.
+                        result["content"] = "Tool call interrupted. Its outcome is unknown."
+                        checkpoint()
+                        try:
+                            result["content"] = registry.call(name, arguments)
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            result["content"] = f"Tool call failed: {exc}"
+                    else:
+                        result["content"] = "The user declined this tool call."
+            checkpoint()
         if take_diagnostics:
             reports = take_diagnostics(wait=0.0)
             if reports:
                 _diagnostic_results(messages, reports, {"role": "assistant", "content": ""})
+                checkpoint()

@@ -20,7 +20,23 @@ gaudium-chat --image diagram.png 'What connects the two blocks?'
 git diff | gaudium-chat
 ```
 
-Output redirected to a file or pipe contains the confirmed answer. Interactive conversations and tasks live in memory until exit. Type `/help` for session commands and `--help` for the complete command-line reference.
+Output redirected to a file or pipe contains the confirmed answer. Type `/help` for session commands and `--help` for the complete command-line reference.
+
+## Save and resume
+
+Interactive chats save automatically. Start with `gaudium-chat`, then use `gaudium-chat --resume` the next time you open a terminal. This opens the most recently saved session and shows the latest exchange. To work on several things independently:
+
+```sh
+gaudium-chat --session release-notes     # start a named session
+gaudium-chat --sessions                  # list saved IDs and titles, even offline
+gaudium-chat --resume release-notes      # return to that session
+```
+
+Use `/todos` for the restored checklist and `/history` for the active branch's transcript. Each session keeps its branches, active branch, confirmed messages and tool results, task IDs and checkmarks, active skill instructions, queued images and token counters. If a reply was interrupted, `/continue` resumes from the last saved message. An interrupted tool call can appear with its outcome marked unknown. Check its effect before requesting it again.
+
+Data lives on this computer in `$XDG_STATE_HOME/gaudium/sessions` (default `~/.local/state/gaudium/sessions`). The private database contains the conversation, including attached images and any text returned by tools. Supply the server, workspace, LSP and MCP options for the current invocation as usual. Only one client can write a given session at a time.
+
+Use `--ephemeral` for a chat that stays in memory. One-shot prompts and piped input are ephemeral by default. Add `--session NAME` or `--resume NAME` to include a scripted turn in a saved session.
 
 ## Images, ghost drafts and the sidebar
 

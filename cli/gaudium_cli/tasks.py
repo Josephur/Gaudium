@@ -23,6 +23,22 @@ class TaskList:
     def __init__(self):
         self.items = []
 
+    def snapshot(self):
+        # The one-based position is the ID exposed by the checklist tools.
+        return [{"title": item.title, "done": item.done} for item in self.items]
+
+    @classmethod
+    def from_snapshot(cls, records):
+        if not isinstance(records, list):
+            raise ValueError("Invalid saved checklist: expected a list of tasks")  # noqa: TRY004 -- malformed JSON data
+        tasks = cls()
+        for number, item in enumerate(records, 1):
+            if (not isinstance(item, dict) or not isinstance(item.get("title"), str)
+                    or not item["title"].strip() or type(item.get("done")) is not bool):
+                raise ValueError(f"Invalid saved checklist item {number}: expected a title and completion flag")
+            tasks.items.append(_Item(item["title"], item["done"]))
+        return tasks
+
     def tools(self):
         tools = []
         for action, description in _ACTIONS.items():
