@@ -2,7 +2,8 @@
 //! a checkpoint directory against a GGUF file of the same model, two GGUF files, or two
 //! checkpoints. Each source is read the way the engine reads it: a checkpoint directory as its
 //! safetensors, a GGUF model of a family whose names Gaudium maps (Qwen3.5 / 3.8) under the
-//! checkpoint's names, shapes and element order, any other GGUF file under its own tensor names.
+//! checkpoint's names, shapes and element order (with the MTP head and the vision tower of the
+//! files beside it that its loader takes), any other GGUF file under its own tensor names.
 //!
 //! Every tensor present in both is compared value by value in `f32`, as the engine's packers see
 //! it: a lazy tensor registered as BF16 is rounded to BF16 first. The report gives, per tensor and
@@ -159,7 +160,8 @@ pub fn open_source(path: &Path) -> Result<SafetensorsStore, String> {
     let g = Arc::new(g);
     let mut store = SafetensorsStore::empty();
     if crate::gguf::qwen35::is_family(&g) {
-        crate::gguf::qwen35::register_qwen35(&mut store, &g).map_err(|e| e.to_string())?;
+        // the loader's own store: also the MTP head of an mtp*.gguf beside a model without one
+        return crate::gguf::qwen35::open_store(path, false).map(|(s, _)| s);
     } else {
         crate::gguf::adapter::register_identity(&mut store, &g).map_err(|e| e.to_string())?;
     }
