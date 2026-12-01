@@ -2859,6 +2859,39 @@ c33898efdb0d53e6  px_write_idle_gives_up  law px_write_idle_gives_up : for + t :
 161ef990493105b8  px_write_spent_gives_up  law px_write_spent_gives_up : for + i : Nat { px_write_gives_up ( i , 0n ) == True { } : Bool }
 2b1ee1dcff89fe96  px_write_wait_within_idle  law px_write_wait_within_idle : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , i ) == True { } : Bool }
 6f3ad6c263405dff  px_write_wait_within_total  law px_write_wait_within_total : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , t ) == True { } : Bool }
+bab67ad2d7e3e366  qgm_choice_is_candidate  law qgm_choice_is_candidate : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( qgm_step ( head , arch , hid , model_hid , layers , model_layers , best , i , rank ) , best , i ) == True { } : Bool }
+# promise qgm_choice_is_candidate: the chosen file is always the file just seen or the earlier choice, so it is always one of the candidates
+# harm qgm_choice_is_candidate: an index past the candidate list would name no file or another one
+b4f43b1118e3e7ff  qgm_fewer_layers_keeps  law qgm_fewer_layers_keeps : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + e : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , hid , model_hid , layers , Nat.add ( 1n + layers , e ) , best , i , rank ) == best : MmpPick }
+# promise qgm_fewer_layers_keeps: a file of fewer trunk layers than the model's leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_fewer_layers_keeps: the head of another model of the family, trained on other hidden states, would draft for this one
+9cc0f7560cf7a50d  qgm_match_chooses  law qgm_match_chooses : for + hid : Nat for + layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_some ( qgm_step ( True { } , True { } , hid , hid , layers , layers , best , i , rank ) ) == True { } : Bool }
+# promise qgm_match_chooses: after a file that matches the model has been seen, some file is always chosen
+# harm qgm_match_chooses: a GGUF model with its MTP head in a file beside it would refuse MTP drafting
+f9f9041ab0a4002b  qgm_more_layers_keeps  law qgm_more_layers_keeps : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + model_layers : Nat for + e : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , hid , model_hid , Nat.add ( 1n + model_layers , e ) , model_layers , best , i , rank ) == best : MmpPick }
+# promise qgm_more_layers_keeps: a file of more trunk layers than the model's leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_more_layers_keeps: the head of another model of the family, trained on other hidden states, would draft for this one
+c996bb20305292e4  qgm_narrower_keeps  law qgm_narrower_keeps : for head : Bool for arch : Bool for + hid : Nat for + e : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , hid , Nat.add ( 1n + hid , e ) , layers , model_layers , best , i , rank ) == best : MmpPick }
+# promise qgm_narrower_keeps: a file narrower than the model's hidden size leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_narrower_keeps: the head would read the model's hidden states with the wrong width
+92a207cdc4b99dfa  qgm_no_choice_no_file  law qgm_no_choice_no_file : for own : Bool for + d : Nat { qgm_file_or ( qgm_head ( own , MmpNone { } ) , d ) == d : Nat }
+# promise qgm_no_choice_no_file: with no file chosen, the head is never read from a candidate file
+# harm qgm_no_choice_no_file: the head would be read from a file the search refused
+c7f8402e8b1a2852  qgm_no_head_keeps  law qgm_no_head_keeps : for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( False { } , arch , hid , model_hid , layers , model_layers , best , i , rank ) == best : MmpPick }
+# promise qgm_no_head_keeps: a file without an MTP block leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_no_head_keeps: a trunk-only file or a projector would be read as the MTP block's weights
+6c8cdec5bd9c26f0  qgm_nothing_no_head  law qgm_nothing_no_head : { qgm_has_head ( qgm_head ( False { } , MmpNone { } ) ) == False { } : Bool }
+# promise qgm_nothing_no_head: a model without its own MTP block and with no file chosen has no head, so MTP drafting is refused rather than run with weights that are not there
+# harm qgm_nothing_no_head: the MTP step would read tensors the store does not hold
+521efebcddedda17  qgm_other_arch_keeps  law qgm_other_arch_keeps : for head : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , False { } , hid , model_hid , layers , model_layers , best , i , rank ) == best : MmpPick }
+# promise qgm_other_arch_keeps: a file of another architecture leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_other_arch_keeps: the MTP block of another model family would draft for this one
+af7bd1923a5ed7a0  qgm_own_has_head  law qgm_own_has_head : for pick : MmpPick { qgm_has_head ( qgm_head ( True { } , pick ) ) == True { } : Bool }
+# promise qgm_own_has_head: a model that carries its own MTP block always runs with a head, whatever lies beside it
+# harm qgm_own_has_head: a GGUF model with its head inside would refuse MTP drafting
+1147cd4eff157a69  qgm_wider_keeps  law qgm_wider_keeps : for head : Bool for arch : Bool for + model_hid : Nat for + e : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , Nat.add ( 1n + model_hid , e ) , model_hid , layers , model_layers , best , i , rank ) == best : MmpPick }
+# promise qgm_wider_keeps: a file wider than the model's hidden size leaves the choice exactly as it was, so it is never chosen as the head
+# harm qgm_wider_keeps: the head would read the model's hidden states with the wrong width
 f1cbe1206fb49073  recipe_destroy_idempotent  law recipe_destroy_idempotent : for s : RecipeState { recipe_step ( recipe_step ( s , EvRecDestroy { } ) , EvRecDestroy { } ) == recipe_step ( s , EvRecDestroy { } ) : RecipeState }
 836167e72b5b07af  recipe_destroyed_absorbing  law recipe_destroyed_absorbing : for ev : RecipeEvent { recipe_step ( RecDestroyed { } , ev ) == RecDestroyed { } : RecipeState }
 49ef901098934384  recipe_sealed_ws_overflow_fails  law recipe_sealed_ws_overflow_fails : { recipe_bind_ws ( RecCompiled { } , False { } , True { } ) == RecWsFailed { } : RecipeState }
