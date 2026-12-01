@@ -611,10 +611,12 @@ pub fn find_head(
         }
     }
     let head = v::qgm_head(own, pick);
-    let file = match &head {
-        QgHead::QgFile(index) => opened.get(*index as usize).cloned().flatten(),
-        _ => None,
-    };
+    // the file the head is read from (`qgm_file_or`): the default, one past the candidates,
+    // names no file
+    let none = opened.len() as u64;
+    let file = usize::try_from(v::qgm_file_or(head.clone(), none))
+        .ok()
+        .and_then(|k| opened.get(k).cloned().flatten());
     Ok((head, file, reasons))
 }
 
