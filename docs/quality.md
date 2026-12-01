@@ -18,7 +18,8 @@ processes:
 | agree | the reference's greedy stream of the agreement prompt, teacher-forced | top-1 agreement (the share of positions where the variant's own greedy choice is the reference's token) and the variant's mean NLL of that stream; the reference scores its own stream too, so `nll delta` is how much less likely the variant finds the reference's tokens |
 
 The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and
-the NLL of the forced tokens). The engine exposes no full-vocabulary logits, so the suite has no
+the NLL of the forced tokens, taken from the log-probability readout of each forced position: the
+softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
 true KL divergence; `nll delta` is the cross-entropy measure in its place.
 
 ## Bars
