@@ -1,0 +1,279 @@
+{
+ "about": "Regression gate (tools/gate/gate.py, docs/gate.md). Each row is one engine process. A generate row runs every prompt under every sampling, each right after its own K=0 reference on the same engine (--compare-k0): every run must be token-identical to it (a listed known tie excepted) and equal the committed golden stream of its golden key. {models} resolves in --models. quick rows run by default (a long prompt row crosses the first 4096-position K/V chunk), the rest with --full.",
+ "args": [
+  "--chat",
+  "--no-think",
+  "--max-new",
+  "64",
+  "--dump-tokens",
+  "--compare-k0"
+ ],
+ "samplings": [
+  "0",
+  "0.7:20:0.95:0:7"
+ ],
+ "prompts": [
+  {
+   "name": "capital",
+   "prompt": "What is the capital of France? Answer in one short sentence."
+  },
+  {
+   "name": "code",
+   "prompt": "Write a Python function that parses an ISO 8601 date string and returns the number of days until that date, with input validation and a docstring."
+  },
+  {
+   "name": "code-more",
+   "prompt": "Write a Python function that parses an ISO 8601 date string and returns the number of days until that date, with input validation and a docstring. Then show three example calls."
+  },
+  {
+   "name": "list",
+   "prompt": "Give a numbered list of ten practical tips for reducing the latency of a large language model inference server, with one sentence of justification each."
+  },
+  {
+   "name": "long-6k",
+   "synthetic_words": 5200,
+   "seed": 11,
+   "tail": "Which goods appear most often in the record above? Answer in two sentences."
+  }
+ ],
+ "rows": [
+  {
+   "name": "qwen3-8b/dspine",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3-8B",
+   "golden": "qwen3-8b-bf16",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3-8B-DSpine-b16"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8/dspine",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8",
+   "prompts": [
+    "capital",
+    "code",
+    "code-more",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15",
+    "--prefix-cache",
+    "8"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8/dspine-2chunks",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8",
+   "prompts": [
+    "long-6k"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15",
+    "--max-ctx",
+    "12288"
+   ]
+  },
+  {
+   "name": "vision/qwen3.8-27b-fp8-dspine",
+   "quick": true,
+   "kind": "vision",
+   "only": [
+    "qwen3.8-27b-fp8/dspine"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-bf16/dspine",
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-bf16",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "bf16",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-bf16/mtp-chain",
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-bf16",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "bf16",
+    "--spec",
+    "mtp",
+    "--draft-k",
+    "4"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-bf16/dflash2",
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-bf16",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/Qwen3.8-27B-DFlash2"
+   ],
+   "args": [
+    "--precision",
+    "bf16",
+    "--spec",
+    "dflash2",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DFlash2"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-bf16-kv8/dspine",
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-bf16-kv8",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/Qwen3.8-27B-gaudium-pc/kv_scales.txt"
+   ],
+   "args": [
+    "--precision",
+    "bf16",
+    "--kv-cache",
+    "fp8",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15"
+   ]
+  },
+  {
+   "name": "qwen3-8b/sample-check",
+   "kind": "generate",
+   "model": "Qwen3-8B",
+   "golden": "qwen3-8b-bf16",
+   "prompts": [
+    "capital"
+   ],
+   "samplings": [
+    "0.7:20:0.95:0:7"
+   ],
+   "args": [
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3-8B-DSpine-b16",
+    "--sample-check"
+   ]
+  },
+  {
+   "name": "gemma4-e2b/assistant",
+   "kind": "generate",
+   "model": "gemma-4-E2B-it",
+   "golden": "gemma4-e2b-bf16",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/gemma-4-E2B-it-assistant"
+   ],
+   "args": [
+    "--precision",
+    "bf16",
+    "--spec",
+    "assistant",
+    "--draft-model",
+    "{models}/gemma-4-E2B-it-assistant",
+    "--draft-k",
+    "4"
+   ]
+  },
+  {
+   "name": "vision/all",
+   "kind": "vision",
+   "only": []
+  },
+  {
+   "name": "lanes/qwen3-8b-dspine",
+   "kind": "lanes",
+   "model": "Qwen3-8B",
+   "serve_args": [
+    "--parallel",
+    "4",
+    "--max-ctx",
+    "8192",
+    "--draft-model",
+    "Qwen3-8B={models}/Qwen3-8B-DSpine-b16"
+   ],
+   "check_args": [
+    "--prompts",
+    "8",
+    "--max-tokens",
+    "128",
+    "--concurrency",
+    "2,4"
+   ]
+  }
+ ]
+}
