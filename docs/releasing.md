@@ -23,7 +23,9 @@ A release is a git tag `vX.Y.Z` on a commit of `main`. Pushing the tag makes the
    and creates the release with two files:
 
    - `gaudium-<version>-linux-x86_64.tar.gz`: the archive;
-   - `gaudium-<version>-linux-x86_64.tar.gz.sha256`: its SHA-256.
+   - `gaudium_<version>-1_amd64.deb`, `gaudium-<version>-1.x86_64.rpm` and
+     `gaudium-<version>-1-x86_64.pkg.tar.zst`: the Linux packages (below);
+   - a `.sha256` file with the SHA-256 of each.
 
 If the run fails, fix the cause on `main` through a pull request, delete the tag
 (`git push origin :refs/tags/v0.0.2`, `git tag -d v0.0.2`) and tag the new commit.
@@ -36,8 +38,30 @@ If the run fails, fix the cause on `main` through a pull request, delete the tag
 `BUILD-INFO.txt` (commit and tool versions) and `SHA256SUMS`. Only files tracked by git go in,
 plus the binary.
 
-Every pull request and every push to `main` builds the same archive and keeps it for 3 days as
-a workflow artifact of the run, so a release can be inspected before its tag exists.
+## The Linux packages
+
+`packaging/build-packages.sh` builds a `.deb`, an `.rpm` and an Arch package from the archive
+with [nfpm](https://nfpm.goreleaser.com): the same files, laid out for the system
+(`/usr/bin/gaudium`, the Web UI and the kernel sources under `/usr/share/gaudium/`, the
+documents under `/usr/share/doc/gaudium/`), plus:
+
+- `gaudium-build-kernels`, which compiles the kernel sources with the host's SDK into
+  `/var/lib/gaudium/kernels` (the packages hold no compiled kernel either);
+- `gaudium.service`, the server as a system service, installed but not enabled, with its
+  settings in `/etc/gaudium/gaudium.env` (a configuration file an upgrade keeps).
+
+`packaging/linux/` holds these files, the nfpm configuration and `PACKAGES.md` (the user's
+steps, installed as `/usr/share/doc/gaudium/PACKAGES.md`). The script checks each package's
+file list against the staged tree and that the engine is its only ELF file. The workflow then
+installs the `.deb` on the runner: the binary runs, `systemd-analyze verify` passes on the unit,
+and `gaudium-build-kernels` builds a kernel subset from the installed sources. Nothing is
+started: the runner has no card.
+
+To build them by hand from an archive: `packaging/build-packages.sh --archive dist/<archive>.tar.gz`
+(nfpm on `PATH`, or `--nfpm <binary>`; `--formats deb,rpm,archlinux`).
+
+Every pull request and every push to `main` builds the same archive and packages, and keeps them
+for 3 days as a workflow artifact of the run, so a release can be inspected before its tag exists.
 
 ## No compiled kernel and no Intel Gaudi SDK file is shipped
 
@@ -65,6 +89,7 @@ They are the `env` block at the top of `.github/workflows/ci.yml`:
 | `LEAN_VERSION` | The Lean release that `bend --verdict` asks for. It belongs to the Bend release in `gaudium/bend.pin`. |
 | `BEND_SHA256` | The SHA-256 of the Bend archive for the release in `gaudium/bend.pin`; update both together. |
 | `NODE_VERSION` | Node.js for the Web UI tests. |
+| `NFPM_VERSION`, `NFPM_SHA256` | nfpm, which builds the Linux packages, and the SHA-256 of its release tarball; update both together. |
 
 The workflow builds on a GitHub-hosted Ubuntu 24.04 runner; `BUILD-INFO.txt` in the archive
 states the oldest glibc the binary runs on. No job

@@ -66,8 +66,9 @@ The [Releases](https://github.com/Josephur/Gaudium/releases) page has archives w
 `gaudium` binary, the Web UI and the kernel sources. They hold no Intel Gaudi software and no
 compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build the kernels with
 `make -C kernels` in the unpacked archive. `INSTALL.md` in the archive has the steps, and
-`gaudium --version` prints the version. [`docs/releasing.md`](docs/releasing.md) describes how
-a release is cut.
+`gaudium --version` prints the version. The same files also come as `.deb`, `.rpm` and Arch
+packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
+builds the kernels. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 
 ## Building
 

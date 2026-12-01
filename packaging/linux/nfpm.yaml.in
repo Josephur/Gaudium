@@ -1,0 +1,66 @@
+# nfpm configuration of the Linux packages (.deb, .rpm, Arch). packaging/build-packages.sh fills the @...@ values and runs
+# nfpm on the tree it staged from the release archive; it is not meant to be run by hand.
+name: gaudium
+arch: amd64
+platform: linux
+version: "@VERSION@"
+release: "1"
+section: science
+priority: optional
+maintainer: "Gaudium maintainers <noreply@github.com>"
+vendor: Gaudium
+homepage: https://github.com/Josephur/Gaudium
+license: MIT
+description: |
+  Inference engine for the Intel Gaudi 2 (HL-225)
+  Gaudium runs language and vision-language models on one Intel Gaudi 2 card with its own
+  exact speculative decoding, an OpenAI-compatible HTTP/SSE server and a Web UI. It needs the
+  Intel Gaudi driver, firmware and SDK from Intel (not included); the TPC kernels ship as
+  sources and are built on the host with gaudium-build-kernels.
+contents:
+  - src: "@STAGE@/usr/bin/gaudium"
+    dst: /usr/bin/gaudium
+    file_info: { mode: 0755 }
+  - src: "@STAGE@/usr/bin/gaudium-build-kernels"
+    dst: /usr/bin/gaudium-build-kernels
+    file_info: { mode: 0755 }
+  - src: "@STAGE@/usr/share/gaudium"
+    dst: /usr/share/gaudium
+    type: tree
+  - src: "@STAGE@/usr/share/doc/gaudium"
+    dst: /usr/share/doc/gaudium
+    type: tree
+  - src: "@STAGE@/usr/lib/systemd/system/gaudium.service"
+    dst: /usr/lib/systemd/system/gaudium.service
+    file_info: { mode: 0644 }
+  - src: "@STAGE@/etc/gaudium/gaudium.env"
+    dst: /etc/gaudium/gaudium.env
+    type: config|noreplace
+    file_info: { mode: 0640 }
+  - dst: /var/lib/gaudium
+    type: dir
+    file_info: { mode: 0755 }
+scripts:
+  postinstall: "@SCRIPTS@/postinstall.sh"
+  preremove: "@SCRIPTS@/preremove.sh"
+  postremove: "@SCRIPTS@/postremove.sh"
+overrides:
+  deb:
+    depends: ["libc6 (>= @GLIBC_MIN@)"]
+    recommends: [make, g++, habanalabs-graph, habanalabs-tools]
+    suggests: [libssl3]
+  rpm:
+    depends: ["glibc >= @GLIBC_MIN@"]
+    recommends: [make, gcc-c++, habanalabs-graph, habanalabs-tools]
+    suggests: [openssl-libs]
+  archlinux:
+    depends: ["glibc>=@GLIBC_MIN@"]
+archlinux:
+  pkgbase: gaudium
+  packager: "Gaudium maintainers <noreply@github.com>"
+rpm:
+  group: Applications/Engineering
+  summary: Inference engine for the Intel Gaudi 2
+deb:
+  fields:
+    Bugs: https://github.com/Josephur/Gaudium/issues

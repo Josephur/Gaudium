@@ -86,4 +86,6 @@ kind of device (once per device). For a new name or address later, run it again 
 The engine loads `libSynapse.so` from `/usr/lib/habanalabs/` or the loader's search path
 (set `GAUDIUM_SYNAPSE_LIB` to use another file). Only one process may open the card at a time.
 
-The archive can be unpacked anywhere. `docs/reference.md` is the full `--help` text.
+The archive can be unpacked anywhere. The release also has `.deb`, `.rpm` and Arch packages of the
+same files, laid out for the system with a service unit (`/usr/share/doc/gaudium/PACKAGES.md`
+in them). `docs/reference.md` is the full `--help` text.

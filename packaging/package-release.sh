@@ -129,6 +129,11 @@ sources in the archive with \`make -C kernels -j"\$(nproc)"\`. This release was 
 release **$sdk_release** (packages \`$sdk_version\`). See the
 [Intel Gaudi installation guide](https://docs.habana.ai/en/latest/Installation_Guide/index.html).
 
+The same files come as Linux packages, laid out for the system with a service unit:
+\`gaudium_${version}-1_amd64.deb\`, \`gaudium-${version}-1.x86_64.rpm\` and
+\`gaudium-${version}-1-x86_64.pkg.tar.zst\` (Arch), each with its \`.sha256\`. After installing one,
+build the kernels with \`sudo gaudium-build-kernels\`; \`/usr/share/doc/gaudium/PACKAGES.md\` has the steps.
+
 Built on $os_name; the binary needs glibc $glibc_min or later.
 
 Gaudium is in the middle of a port to Rust: interfaces and flags still change, and this is not

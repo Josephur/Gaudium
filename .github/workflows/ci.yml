@@ -35,6 +35,10 @@ env:
   # SHA-256 of bend-<gaudium/bend.pin>-linux-x64.tar.gz, as its installer (bend-lang.com/install.sh) states it.
   BEND_SHA256: "c9ff8d67bd903fb6ad9a26b43d8a62c01021de82a44d55ce4a3dcd4732113d6b"
   NODE_VERSION: "20.19.2"
+  # nfpm, which builds the .deb, .rpm and Arch packages from the archive, and the SHA-256 of its release tarball
+  # (nfpm_<version>_Linux_x86_64.tar.gz, as the release's checksums.txt states it).
+  NFPM_VERSION: "2.48.0"
+  NFPM_SHA256: "6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750"
   # Every proof is rechecked by the Lean kernel; the build fails without Lean.
   BEND_VERDICT: require
   BEND_NO_TELEMETRY: "1"
@@ -185,12 +189,40 @@ jobs:
           ls "$RUNNER_TEMP/unpacked/$name/build/kernels" | sed 's/.*\.//' | sort | uniq -c
           test -f "$RUNNER_TEMP/unpacked/$name/build/kernels/libgaudium_tpc.so"
 
+      # The same files as the archive, laid out for the system (packaging/build-packages.sh): kernel sources only.
+      - name: Linux packages (.deb, .rpm, Arch) from the archive
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
+          sudo apt-get install -y --no-install-recommends rpm
+          packaging/build-packages.sh --archive "dist/${{ steps.version.outputs.artifact }}.tar.gz" --nfpm "$RUNNER_TEMP/nfpm"
+          ls -l dist
+
+      # Install the .deb on the runner as a user would: the binary runs, the unit is valid, and the kernel helper builds
+      # from the installed (read-only) sources. Nothing is started; the runner has no card.
+      - name: The .deb installs, its unit verifies, its kernel helper builds
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/gaudium_*_amd64.deb
+          gaudium --version
+          test -f /etc/gaudium/gaudium.env && test -d /var/lib/gaudium && test -f /usr/share/gaudium/ui/index.html
+          sudo systemd-analyze verify /usr/lib/systemd/system/gaudium.service
+          systemctl is-enabled gaudium.service || true
+          gaudium-build-kernels "$RUNNER_TEMP/pkgk/kernels" qwen3 HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
+          test -f "$RUNNER_TEMP/pkgk/kernels/libgaudium_tpc.so"
+          test -z "$(find /usr/share/gaudium \( -name '*.o' -o -name '*.so' -o -name build \) -print)"
+          sudo apt-get remove -y gaudium
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.version.outputs.artifact }}
           path: |
             dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.sha256
             dist/RELEASE_NOTES.md
           if-no-files-found: error
           retention-days: 3
@@ -212,6 +244,7 @@ jobs:
         run: |
           name="${{ needs.build.outputs.artifact }}"
           sha256sum -c "$name.tar.gz.sha256"
+          for f in *.deb *.rpm *.pkg.tar.zst; do sha256sum -c "$f.sha256"; done
           if tar -tzf "$name.tar.gz" | grep -iE '\.(o|elf|so|a|bc|recipe|habana_recipe)$|\.so\.|libsynapse|libtpc_kernels|tpc-clang'; then
             echo "::error::the archive holds compiled kernels, libraries, recipes or SDK files"
             exit 1
@@ -242,7 +275,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           name="${{ needs.build.outputs.artifact }}"
-          sha256sum -c "$name.tar.gz.sha256"
+          for f in *.sha256; do sha256sum -c "$f"; done
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Gaudium ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md --generate-notes \
-            "$name.tar.gz" "$name.tar.gz.sha256"
+            "$name.tar.gz" "$name.tar.gz.sha256" *.deb *.rpm *.pkg.tar.zst \
+            *.deb.sha256 *.rpm.sha256 *.pkg.tar.zst.sha256
