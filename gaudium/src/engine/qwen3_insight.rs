@@ -177,7 +177,7 @@ fn fit_reason(flag: &str, fit: v::NcFeature) -> String {
 
 /// The probes if they are for this model (its hidden size and a layer it has), or why not.
 fn probes_shape(spec: &ModelSpec, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, String> {
-    if set.hidden != spec.hidden || set.layer >= spec.n_layers {
+    if !v::nc_probes_fit(set.hidden, set.layer, spec.hidden, spec.n_layers) {
         return Err(format!(
             "{}: the probes are for layer {} of a model with hidden states of {} values; this model has {} layers and {}",
             options::PROBES_FLAG,

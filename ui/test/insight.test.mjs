@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { insightOffered, insightWanted, anyInsight, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
-  probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel } from '../js/lib/insight.js';
+  probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel, MIND_KEEP } from '../js/lib/insight.js';
 import { buildBody } from '../js/lib/api.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -200,3 +200,16 @@ test('a value is a strength of yes, and a snapshot is plain data', () => {
   assert.deepEqual(tokenLabel(undefined), { text: '', br: false });
 });
 
+test('a saved long reply keeps the strip\'s tokens and each probe\'s share of the whole reply', () => {
+  const info = { layer: 59, probes: [{ name: 'code', title: 'Code', appliesTo: 'token', what: 'x', heldOut: null }] };
+  const seg = {};
+  const n = 2000;
+  applyInsight(seg, { tokens: { from: 0, t: Array.from({ length: n }, (_, i) => `t${i}`) }, probes: [{ from: 0, v: Array.from({ length: n }, (_, i) => [i < 500 ? 1 : -1]) }] });
+  const snap = mindSnapshot(seg.insight.mind, info);
+  assert.equal(snap.tokens.length, MIND_KEEP);
+  assert.equal(snap.values.length, MIND_KEEP);
+  assert.equal(snap.dropped, n - MIND_KEEP);
+  assert.equal(snap.tokens[0], `t${n - MIND_KEEP}`);
+  assert.equal(probeShare(snap, 0, 'token'), 0.25);                 // the whole reply's, not the kept tail's (0)
+  assert.equal(probeShare(seg.insight.mind, 0, 'token'), 0.25);
+});

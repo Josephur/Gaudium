@@ -108,6 +108,12 @@ impl ProbeSet {
                 return Err(format!("probe '{name}': 'applies_to' is 'token' or 'next'"));
             }
             let h = p.get("held_out").ok_or_else(|| format!("probe '{name}': no 'held_out' results"))?;
+            let rows = num(h, "rows")?;
+            let (accuracy, baseline, auc) = (num(h, "accuracy")?, num(h, "baseline")?, num(h, "auc")?);
+            // shown in /props as JSON numbers: an infinite or NaN value would make /props unreadable
+            if !(rows.is_finite() && rows >= 0.0) || ![accuracy, baseline, auc].iter().all(|x| (0.0..=1.0).contains(x)) {
+                return Err(format!("probe '{name}': 'held_out' needs 'rows' of at least 0 and 'accuracy', 'baseline' and 'auc' from 0 to 1"));
+            }
             probes.push(Probe {
                 title: text(p, "title").unwrap_or_else(|_| name.clone()),
                 what: text(p, "what").unwrap_or_default(),
@@ -116,7 +122,7 @@ impl ProbeSet {
                 unit,
                 bias,
                 weights: bytes.iter().map(|&b| b as i8).collect(),
-                held_out: HeldOut { rows: num(h, "rows")? as u64, accuracy: num(h, "accuracy")?, baseline: num(h, "baseline")?, auc: num(h, "auc")? },
+                held_out: HeldOut { rows: rows as u64, accuracy, baseline, auc },
             });
         }
         Ok(Self { model: text(&val, "model").unwrap_or_default(), layer: layer as u64, hidden: hidden as u64, x_base: x_base as i32, probes })
@@ -314,5 +320,9 @@ mod tests {
         assert!(ProbeSet::parse(&good.replace("\"applies_to\":\"next\"", "\"applies_to\":\"all\"")).unwrap_err().contains("applies_to"));
         assert!(ProbeSet::parse(&file(8, 17)).unwrap_err().contains("17 probes"));
         assert!(ProbeSet::parse(&good.replace(",\"held_out\":{\"rows\":100,\"accuracy\":0.9,\"baseline\":0.6,\"auc\":0.95}", "")).unwrap_err().contains("held_out"));
+        // the held-out numbers go into /props as JSON numbers: a value JSON cannot carry is refused
+        for (from, to) in [("\"accuracy\":0.9", "\"accuracy\":1e999"), ("\"auc\":0.95", "\"auc\":1.5"), ("\"baseline\":0.6", "\"baseline\":-0.1"), ("\"rows\":100", "\"rows\":-3")] {
+            assert!(ProbeSet::parse(&good.replace(from, to)).unwrap_err().contains("held_out"), "{to}");
+        }
     }
 }

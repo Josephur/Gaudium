@@ -95,7 +95,7 @@ export function MindPanel({ mind, info, live, picked, onProbe }) {
       })}
     </div>
     ${cur.heldOut ? html`<div class="insight-sub">${cur.title}: ${cur.what}. Right on ${pct(cur.heldOut.accuracy)} of ${fmtInt(cur.heldOut.rows)} held-out tokens; always guessing the commoner answer is right on ${pct(cur.heldOut.baseline)}.${cur.appliesTo === 'next' ? ' Read from the token before.' : ''}</div>` : null}
-    ${n ? html`<div class="tok-strip" aria-label=${`The reply's tokens shaded by the probe ${cur.title}`}>${start > 0 ? html`<span class="tok none">… </span>` : null}${spans}</div>`
+    ${n ? html`<div class="tok-strip" aria-label=${`The reply's tokens shaded by the probe ${cur.title}`}>${start > 0 || (mind && mind.dropped) ? html`<span class="tok none">… </span>` : null}${spans}</div>`
       : html`<div class="insight-note">${live ? 'Waiting for the first tokens.' : 'The next reply is read token by token.'}</div>`}
     <div class="insight-note">A probe is a trained guess about the model’s state at each token (a linear readout of one layer), not a view into what it thinks.
       The bar beside a probe is the share of this reply’s tokens it says yes to.</div>

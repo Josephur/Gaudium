@@ -147,6 +147,7 @@ export const yesStrength = (v) => (v == null ? 0 : Math.min(1, Math.max(0, v)));
 // The share of the reply's tokens a probe says yes to (of those that have a value), or null.
 export function probeShare(mind, p, appliesTo) {
   if (!mind) return null;
+  if (Array.isArray(mind.share) && mind.share[p] !== undefined) return mind.share[p];   // a saved reply: its whole reply's share
   let n = 0, yes = 0;
   for (let i = 0; i < mind.tokens.length; i++) {
     const v = probeValue(mind, p, i, appliesTo);
@@ -160,10 +161,19 @@ export function probeShare(mind, p, appliesTo) {
 // `info`: the probes the values are of (the server's `mind_reader` as `insightOffered` gives it). It is kept with
 // the values: a server started later with another probes file has other columns, and a saved reply must not be
 // read with them.
+// Only the newest MIND_KEEP tokens are kept (what the strip draws), with each probe's share over the whole reply and
+// the count of tokens left out, so a long reply does not grow the stored conversation by a value per token.
+export const MIND_KEEP = 800;
 export function mindSnapshot(m, info) {
   if (!m || !m.tokens.length) return null;
   const kept = info && Array.isArray(info.probes) ? { layer: info.layer, probes: info.probes.map((p) => ({ ...p, heldOut: p.heldOut ? { ...p.heldOut } : null })) } : null;
-  return { tokens: Array.from(m.tokens, (t) => t || ''), values: Array.from(m.values, (v) => (v ? v.map((x) => Math.round(x * 100) / 100) : null)), frames: m.frames, coreUs: m.coreUs, info: kept };
+  const share = kept ? kept.probes.map((p, i) => probeShare(m, i, p.appliesTo)) : null;
+  const from = Math.max(0, m.tokens.length - MIND_KEEP);
+  return {
+    tokens: Array.from(m.tokens.slice(from), (t) => t || ''),
+    values: Array.from(m.values.slice(from), (v) => (v ? v.map((x) => Math.round(x * 100) / 100) : null)),
+    dropped: from, share, frames: m.frames, coreUs: m.coreUs, info: kept,
+  };
 }
 
 // What a mind-reader panel shows: a streaming reply's values with the server's probes; a saved reply's values
