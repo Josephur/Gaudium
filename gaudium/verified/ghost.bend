@@ -49,7 +49,7 @@ def ghost_on_needs_flag_and_ask(f, a, s):
     case False{} False{} True{}: {==}
     case False{} False{} False{}: {==}
 
-# promise: a request that asks for ghost drafts on a server that offers them gets them whenever its shape carries them.
+# promise: a request that asks for ghost drafts on a server that offers them gets them exactly when its shape carries them.
 # catches: ghost_on returns False{}, so the feature can never be turned on
 law ghost_on_when_offered_and_asked:
   for +s: Bool
@@ -176,6 +176,17 @@ law ghost_solid_le_emitted:
 
 def ghost_solid_le_emitted(s, a, e):
   L.nat_le_trans(ghost_solid(s, a, e), Nat.min(a, e), e, L.nat_min_le_r(s, Nat.min(a, e)), L.nat_min_le_r(a, e))
+
+# promise: a step that accepted and handed over at least one shown draft turns at least one of them into text.
+# catches: ghost_solid is all or nothing (the shown drafts count only when every one was accepted), so a step that kept some of them fades them all
+law ghost_solid_some:
+  for +s: Nat
+  for +a: Nat
+  for +e: Nat
+  {Nat.is_le(1n, ghost_solid(1n+s, 1n+a, 1n+e)) == True{} : Bool}
+
+def ghost_solid_some(s, a, e):
+  L.nat_le_zero(Nat.min(s, Nat.min(a, e)))
 
 # promise: when the step accepted and handed over every shown draft, none of them fades.
 # catches: ghost_faded returns shown, so every ghost fades even when the drafter was right

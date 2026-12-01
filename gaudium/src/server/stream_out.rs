@@ -303,12 +303,11 @@ impl StreamOut {
         }
     }
 
-    /// A writer whose chunks carry ghost drafts (`gaudium_ghost`, `server/ghost.rs`). Only a
-    /// chat-completion stream with the engine's launch feed carries them: their settling is
-    /// paired with the launches the feed reports.
+    /// A writer whose chunks carry ghost drafts (`gaudium_ghost`, `server/ghost.rs`). `on` is
+    /// the verified decision (`ghost_on`): a streamed chat choice with the engine's launch feed,
+    /// whose launches pair each draft with its settling.
     pub fn with_ghost(mut self, on: bool) -> Self {
-        self.ghost = (on && self.feed && self.form == ChunkForm::Chat && self.stream.is_some())
-            .then(super::ghost::GhostOut::default);
+        self.ghost = on.then(super::ghost::GhostOut::default);
         self
     }
 
@@ -954,17 +953,6 @@ mod tests {
         assert_eq!(run(None, true), before);
         assert_eq!(run(Some(true), false), before);
         assert_ne!(run(Some(true), true), before);
-    }
-
-    #[test]
-    fn ghost_drafts_need_a_chat_stream_with_a_launch_feed() {
-        let (tx, _rx) = pair();
-        assert!(writer(tx, false, false).with_ghost(true).ghost.is_none());
-        let w = StreamOut::new(None, "x", "m", 7, true, false, 5, true, Arc::new(AtomicBool::new(false)), ChunkForm::Chat);
-        assert!(w.with_ghost(true).ghost.is_none());
-        let (tx, _rx) = pair();
-        let w = StreamOut::new(Some(SseSink::new(tx.into())), "x", "m", 7, true, false, 5, true, Arc::new(AtomicBool::new(false)), ChunkForm::Text);
-        assert!(w.with_ghost(true).ghost.is_none());
     }
 
     #[test]
