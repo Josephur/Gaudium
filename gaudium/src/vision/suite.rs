@@ -639,7 +639,10 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
         .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
-    let mut child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    // a row runs without `--nic-firmware`: it gets the stock NIC firmware's settings back
+    crate::nic::start::restore_for_child(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))

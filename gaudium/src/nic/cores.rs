@@ -1,0 +1,511 @@
+//! The engine's link to the NIC cores that run its firmware: each core's data memory mapped into
+//! the process, the one-request mailbox in it, and the core's session state.
+//!
+//! The driver exposes every engine core's data memory as a block a process may map (the runtime
+//! maps them the same way). The engine maps the blocks of the two cores that have a role, checks
+//! that its firmware runs there (magic, interface version, state, role, start acknowledgement,
+//! a moving heartbeat and an answered ping), and from then on talks to a core only through the
+//! mailbox: it writes parameter words and a request, the core writes result words and an
+//! acknowledgement. The engine never waits on a core from a decode loop: requests are sent by
+//! the feature threads of `nic::insight`.
+//!
+//! Which word of a mapped block may be read or written is the verified `fr_obj_readable` /
+//! `fr_obj_offset` (one word of a device block); a core's session (`nc_core_step`,
+//! `nc_may_work`) decides whether it is sent anything.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::layout::{self as fw, block};
+use crate::verified as v;
+
+/// The device block of NIC port 0's core; port `n`'s is at `+ (n / 2) * 0x80000 + (n % 2) *
+/// 0x20000` (the driver's register map: two queue managers per NIC macro).
+pub const DCCM0_BASE: u64 = 0x1000_007F_FD41_0000;
+
+/// The device block that holds the data memory of the core with ARC number `arc` (45..=68).
+pub fn dccm_block(arc: u32) -> Option<u64> {
+    let n = u64::from(arc.checked_sub(fw::ARC_RADAR)?);
+    (n < 24).then(|| DCCM0_BASE + (n / 2) * 0x8_0000 + (n % 2) * 0x2_0000)
+}
+
+/// What a request came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ack {
+    /// TIMER0 cycles the core spent on the request (976 MHz); the interface version for a ping.
+    pub value: u32,
+    pub extra: u32,
+}
+
+/// One core's mapped data memory and session.
+pub struct CoreLink {
+    base: *mut u32,
+    bytes: u64,
+    seq: u32,
+    state: v::NcCore,
+    pub arc: u32,
+    pub role: u32,
+    /// Why the core went out of use, once it has.
+    pub trouble: Option<String>,
+}
+
+// SAFETY: the mapping is used by one thread at a time (the link sits in a `Mutex`).
+unsafe impl Send for CoreLink {}
+
+impl CoreLink {
+    fn word_at(&self, off: u64) -> Option<usize> {
+        let i = off / 4;
+        (off % 4 == 0 && v::fr_obj_readable(i, 4, self.bytes)).then(|| v::fr_obj_offset(i, 4) as usize)
+    }
+
+    fn rd(&self, off: u64) -> u32 {
+        match self.word_at(off) {
+            // SAFETY: `fr_obj_readable` keeps the whole word inside the mapped block.
+            Some(o) => unsafe { (self.base as *const u8).add(o).cast::<u32>().read_volatile() },
+            None => 0,
+        }
+    }
+
+    fn wr(&self, off: u64, val: u32) {
+        if let Some(o) = self.word_at(off) {
+            // SAFETY: as in `rd`; the block is mapped read-write.
+            unsafe { (self.base as *mut u8).add(o).cast::<u32>().write_volatile(val) }
+        }
+    }
+
+    fn blk(&self, field: u64) -> u32 {
+        self.rd(fw::BLOCK_OFF + field)
+    }
+
+    fn step(&mut self, e: v::NcEvent) {
+        self.state = v::nc_core_step(self.state, e);
+    }
+
+    /// Takes the core out of use. `e`: `NcTrouble` when the core answered (a refusal, a wrong
+    /// answer) or halted (a fault), `NcSilent` when a request is still unanswered.
+    fn fail(&mut self, e: v::NcEvent, why: String) -> String {
+        self.step(e);
+        if self.trouble.is_none() {
+            eprintln!("[gaudium] NIC core {} is out of use: {why}", self.arc);
+            self.trouble = Some(why.clone());
+        }
+        why
+    }
+
+    /// May this core be sent work on device memory (it accepted a configuration and nothing
+    /// went wrong since)?
+    pub fn may_work(&self) -> bool {
+        v::nc_admits(self.state, v::NcAsk::NcAskWork)
+    }
+
+    /// May this core be configured (it is verified and not out of use)?
+    pub fn usable(&self) -> bool {
+        v::nc_admits(self.state, v::NcAsk::NcAskConfig)
+    }
+
+    /// Is the core known to read no device memory any more (`nc_quiet`)?
+    pub fn quiet(&self) -> bool {
+        v::nc_quiet(self.state)
+    }
+
+    /// Elements that hit a fixed-point limit since the core's last configuration.
+    pub fn saturated(&self) -> u32 {
+        self.blk(block::SATURATED)
+    }
+
+    /// Sends one request and waits for its acknowledgement. `params` go to the parameter area
+    /// first. A refusal, a fault, a missed answer or a request that does not fit takes the core
+    /// out of use.
+    pub fn request(&mut self, kind: u32, a: [u32; 4], params: &[u32], timeout: Duration) -> Result<Ack, String> {
+        let Some(ask) = ask_of(kind) else {
+            return Err(format!("request {kind} is not one the firmware knows"));
+        };
+        if !v::nc_admits(self.state, ask) {
+            return Err(self.trouble.clone().unwrap_or_else(|| format!("the core is not in a state for request {kind}")));
+        }
+        if !v::nc_count_fits(params.len() as u64, 1, fw::PARAM_WORDS) {
+            // nothing was sent: the core is idle
+            return Err(self.fail(v::NcEvent::NcTrouble, format!("request {kind}: {} parameter words", params.len())));
+        }
+        for (i, &p) in params.iter().enumerate() {
+            self.wr(fw::PARAM_OFF + v::nc_row_off(i as u64, 4), p);
+        }
+        self.wr(fw::BLOCK_OFF + block::REQ_KIND, kind);
+        self.wr(fw::BLOCK_OFF + block::REQ_A0, a[0]);
+        self.wr(fw::BLOCK_OFF + block::REQ_A1, a[1]);
+        self.wr(fw::BLOCK_OFF + block::REQ_A2, a[2]);
+        self.wr(fw::BLOCK_OFF + block::REQ_A3, a[3]);
+        self.seq = self.seq.wrapping_add(1);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.wr(fw::BLOCK_OFF + block::REQ_SEQ, self.seq); // last: the core acts on this word
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while self.blk(block::ACK_SEQ) != self.seq {
+            if self.blk(block::STATE) == fw::ST_FAULT {
+                let why = format!(
+                    "the core took a fault during request {kind} (cause {:#x}, at {:#x}, address {:#x})",
+                    self.blk(block::F_ECR),
+                    self.blk(block::F_ERET),
+                    self.blk(block::F_EFA)
+                );
+                // the fault handler halted the core
+                return Err(self.fail(v::NcEvent::NcTrouble, why));
+            }
+            if t0.elapsed() > timeout {
+                // the core may still be working on the request
+                return Err(self.fail(v::NcEvent::NcSilent, format!("no answer to request {kind} within {timeout:?}")));
+            }
+            // a short busy wait for the quick requests, then give the host core away
+            spins += 1;
+            if spins > 64 {
+                std::thread::sleep(Duration::from_micros(20));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        let status = self.blk(block::ACK_STATUS);
+        if status != fw::OK {
+            return Err(self.fail(v::NcEvent::NcTrouble, format!("request {kind} was refused with status {status}")));
+        }
+        self.step(match kind {
+            fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG => v::NcEvent::NcConfigOk,
+            _ => v::NcEvent::NcAnswer,
+        });
+        Ok(Ack { value: self.blk(block::ACK_VALUE), extra: self.blk(block::ACK_EXTRA) })
+    }
+
+    /// The first `n` words of the result area (what the last request left there).
+    pub fn results(&self, n: usize) -> Vec<u32> {
+        if !v::nc_count_fits(n as u64, 1, fw::RESULT_WORDS) {
+            return Vec::new();
+        }
+        (0..n as u64).map(|i| self.rd(fw::RESULT_OFF + v::nc_row_off(i, 4))).collect()
+    }
+
+    /// Checks that the engine's firmware runs on this core with the role its number gives it.
+    fn verify(&mut self, want_role: u32) -> Result<(), String> {
+        let (magic, version, state) = (self.blk(block::MAGIC), self.blk(block::VERSION), self.blk(block::STATE));
+        if magic != fw::MAGIC {
+            return Err(format!("no firmware block (found {magic:#x}): the stock firmware is running"));
+        }
+        if version != fw::VERSION {
+            return Err(format!("the firmware speaks interface version {version}, the engine {}", fw::VERSION));
+        }
+        if state != fw::ST_RUN {
+            return Err(format!("the firmware is in state {state:#x}"));
+        }
+        let (arc, role, hs) = (self.blk(block::ARC_NUM), self.blk(block::ROLE), self.blk(block::HS_STATE));
+        if arc != self.arc || role != want_role {
+            return Err(format!("the core says it is ARC {arc} with role {role}, expected ARC {} with role {want_role}", self.arc));
+        }
+        if hs != fw::HS_DONE {
+            return Err(format!("the start acknowledgement is in state {hs}"));
+        }
+        let h0 = self.blk(block::HEARTBEAT);
+        let t0 = Instant::now();
+        while self.blk(block::HEARTBEAT) == h0 {
+            if t0.elapsed() > Duration::from_millis(50) {
+                return Err("the heartbeat does not move".into());
+            }
+            std::hint::spin_loop();
+        }
+        self.step(v::NcEvent::NcVerified);
+        let ack = self.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(200))?;
+        if ack.value != fw::VERSION || ack.extra != want_role {
+            return Err(self.fail(v::NcEvent::NcTrouble, format!("the ping answered version {} role {}", ack.value, ack.extra)));
+        }
+        Ok(())
+    }
+
+    /// Has the core finished with the last request sent to it: it acknowledged that request, or
+    /// its fault handler halted it?
+    fn settled(&self) -> bool {
+        self.blk(block::ACK_SEQ) == self.seq || self.blk(block::STATE) == fw::ST_FAULT
+    }
+
+    /// Ends the session: asks a core in use to put its windows back and forget its
+    /// configuration, and waits up to `wait` for a core with an unanswered request to answer it
+    /// or halt. Returns whether the core is known to read no device memory any more
+    /// (`nc_quiet`): the engine's own bookkeeping is not taken for the core's.
+    fn stop(&mut self, wait: Duration) -> bool {
+        if v::nc_admits(self.state, v::NcAsk::NcAskStop) && self.request(fw::REQ_STOP, [0; 4], &[], Duration::from_millis(200)).is_ok() {
+            self.step(v::NcEvent::NcStop);
+        }
+        let t0 = Instant::now();
+        loop {
+            // (only a core with a request unanswered changes here: `nc_settle`)
+            self.state = v::nc_settle(self.state, self.settled());
+            if self.quiet() || t0.elapsed() > wait {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.quiet()
+    }
+}
+
+/// What a request code asks of a core (`None`: not a request of this interface).
+fn ask_of(kind: u32) -> Option<v::NcAsk> {
+    match kind {
+        fw::REQ_PING => Some(v::NcAsk::NcAskPing),
+        fw::REQ_STOP => Some(v::NcAsk::NcAskStop),
+        fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG => Some(v::NcAsk::NcAskConfig),
+        fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE | fw::REQ_PROBE_STEP => Some(v::NcAsk::NcAskWork),
+        _ => None,
+    }
+}
+
+impl Drop for CoreLink {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `map_block`.
+        unsafe { munmap(self.base as *mut c_void, self.bytes as usize) };
+    }
+}
+
+/// How long a closing device waits for a core to answer a request it missed the deadline of. The
+/// firmware's longest request (a step's probes at the interface's limits) takes about 40 ms on a
+/// core; a core that neither answers nor halts in this time is not running its request loop.
+const QUIET_WAIT: Duration = Duration::from_secs(2);
+
+/// The cores with a role, shared between the open device (which stops them when it closes) and
+/// the feature threads.
+#[derive(Clone)]
+pub struct NicCores {
+    pub radar: Option<Arc<Mutex<CoreLink>>>,
+    pub probes: Option<Arc<Mutex<CoreLink>>>,
+}
+
+impl NicCores {
+    /// Stops both cores: they put their windows back and are sent nothing more. Called when the
+    /// device closes, after the streams are drained and before any device memory is freed.
+    /// Returns whether every core is known to read no device memory any more; a core with a
+    /// request still unanswered after `QUIET_WAIT` is not, and neither is one whose link another
+    /// thread left poisoned.
+    #[must_use]
+    pub fn stop(&self) -> bool {
+        let mut quiet = true;
+        for c in [&self.radar, &self.probes].into_iter().flatten() {
+            quiet &= match c.lock() {
+                Ok(mut c) => c.stop(QUIET_WAIT),
+                Err(_) => false,
+            };
+        }
+        quiet
+    }
+}
+
+fn map_block(fd: c_int, addr: u64) -> Result<(*mut u32, u64), String> {
+    let lib = CString::new("libhl-thunk.so").unwrap();
+    // SAFETY: RTLD_NOLOAD only returns the copy the runtime already loaded; nothing new runs.
+    let h = unsafe { dlopen(lib.as_ptr(), RTLD_NOW | RTLD_NOLOAD) };
+    if h.is_null() {
+        return Err("the driver library is not loaded".into());
+    }
+    let sym = CString::new("hlthunk_get_hw_block").unwrap();
+    // SAFETY: valid handle and symbol name.
+    let f = unsafe { dlsym(h, sym.as_ptr()) };
+    if f.is_null() {
+        // SAFETY: matches the dlopen above (a reference count only).
+        unsafe { dlclose(h) };
+        return Err("hlthunk_get_hw_block not found".into());
+    }
+    // SAFETY: the driver library's documented signature.
+    let get_block: GetHwBlock = unsafe { std::mem::transmute(f) };
+    let (mut size, mut handle) = (0u32, 0u64);
+    // SAFETY: valid output pointers; the call asks the driver for a mapping handle only.
+    let st = unsafe { get_block(fd, addr, &mut size, &mut handle) };
+    // SAFETY: matches the dlopen above.
+    unsafe { dlclose(h) };
+    if st != 0 {
+        return Err(format!("no mapping handle for block {addr:#x} (status {st})"));
+    }
+    if u64::from(size) < fw::DCCM_BYTES {
+        return Err(format!("block {addr:#x} has {size} bytes, a core's data memory has {}", fw::DCCM_BYTES));
+    }
+    // SAFETY: a shared mapping of the block the driver handed out, as the runtime maps it.
+    let p = unsafe {
+        mmap(std::ptr::null_mut(), size as usize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, handle as i64)
+    };
+    if p == MAP_FAILED {
+        return Err(format!("map block {addr:#x}: {}", std::io::Error::last_os_error()));
+    }
+    Ok((p as *mut u32, u64::from(size)))
+}
+
+fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
+    let addr = dccm_block(arc).ok_or_else(|| format!("ARC {arc} is not a NIC core"))?;
+    let (base, bytes) = map_block(fd, addr)?;
+    let mut c = CoreLink { base, bytes, seq: 0, state: v::NcCore::NcOff, arc, role, trouble: None };
+    // the mailbox may hold the sequence number of an earlier session of this process
+    c.seq = c.blk(block::ACK_SEQ);
+    c.verify(role)?;
+    Ok(c)
+}
+
+/// Finds the engine's firmware on the two cores with a role, for a device just opened, when
+/// `--nic-firmware` was given. Runs on the thread that opened the device. A core that does not
+/// check out is logged and left alone; the features built on it then stay off.
+pub fn start_for_device() -> Option<NicCores> {
+    super::start::started()?;
+    let Some(fd) = crate::synapse::flight_recorder::find_device_fd() else {
+        eprintln!("[gaudium] NIC cores off: no single open device file");
+        return None;
+    };
+    let open = |arc: u32, role: u32, what: &str| match open_core(fd, arc, role) {
+        Ok(c) => Some(Arc::new(Mutex::new(c))),
+        Err(e) => {
+            eprintln!("[gaudium] NIC core {arc} ({what}) off: {e}");
+            None
+        }
+    };
+    let cores = NicCores {
+        radar: open(fw::ARC_RADAR, fw::ROLE_RADAR, "context radar"),
+        probes: open(fw::ARC_PROBES, fw::ROLE_PROBES, "mind reader"),
+    };
+    let n = usize::from(cores.radar.is_some()) + usize::from(cores.probes.is_some());
+    eprintln!(
+        "[gaudium] NIC cores: the engine's firmware answers on {n} of 2 cores with a role (ARC {} and {}); the other 22 only acknowledged the start",
+        fw::ARC_RADAR,
+        fw::ARC_PROBES
+    );
+    (n > 0).then_some(cores)
+}
+
+type GetHwBlock = unsafe extern "C" fn(c_int, u64, *mut u32, *mut u64) -> c_int;
+
+const RTLD_NOW: c_int = 2;
+const RTLD_NOLOAD: c_int = 4;
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const MAP_SHARED: c_int = 1;
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_memory_blocks_follow_the_register_map() {
+        assert_eq!(dccm_block(45), Some(0x1000_007F_FD41_0000));
+        assert_eq!(dccm_block(46), Some(0x1000_007F_FD43_0000));
+        assert_eq!(dccm_block(47), Some(0x1000_007F_FD49_0000));
+        assert_eq!(dccm_block(68), Some(0x1000_007F_FD41_0000 + 11 * 0x8_0000 + 0x2_0000));
+        assert_eq!(dccm_block(44), None);
+        assert_eq!(dccm_block(69), None);
+    }
+
+    /// A link over ordinary memory, with a "core" played by the test.
+    fn fake(words: &mut Vec<u32>) -> CoreLink {
+        let c = CoreLink {
+            base: words.as_mut_ptr(),
+            bytes: (words.len() * 4) as u64,
+            seq: 0,
+            state: v::NcCore::NcReady,
+            arc: 45,
+            role: fw::ROLE_RADAR,
+            trouble: None,
+        };
+        c
+    }
+
+    #[test]
+    fn words_outside_the_block_are_never_touched() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let c = fake(&mut mem);
+        c.wr(fw::DCCM_BYTES, 7);
+        c.wr(fw::DCCM_BYTES - 4, 9);
+        c.wr(fw::DCCM_BYTES - 2, 5); // not a word boundary
+        assert_eq!(c.rd(fw::DCCM_BYTES), 0);
+        assert_eq!(c.rd(fw::DCCM_BYTES - 4), 9);
+        std::mem::forget(c); // the memory is the test's, not a mapping
+    }
+
+    #[test]
+    fn a_missed_answer_takes_the_core_out_of_use() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        let e = c.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(5)).unwrap_err();
+        assert!(e.contains("no answer"), "{e}");
+        assert!(!c.usable() && !c.may_work());
+        // and it stays out: nothing more is written
+        let seq = c.blk(block::REQ_SEQ);
+        assert!(c.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(5)).is_err());
+        assert_eq!(c.blk(block::REQ_SEQ), seq);
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn a_core_with_an_unanswered_request_is_not_quiet_until_it_answers_or_halts() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        assert!(c.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(5)).is_err());
+        // ending the session on the host is not the core's answer
+        assert!(!c.stop(Duration::from_millis(5)));
+        assert!(!c.quiet());
+        // the core answers after all: it is back in its idle loop
+        let seq = c.seq;
+        c.wr(fw::BLOCK_OFF + block::ACK_SEQ, seq);
+        assert!(c.stop(Duration::from_millis(5)));
+        assert!(c.quiet() && !c.usable());
+        std::mem::forget(c);
+
+        // a halt counts too
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        assert!(c.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(5)).is_err());
+        c.wr(fw::BLOCK_OFF + block::STATE, fw::ST_FAULT);
+        assert!(c.stop(Duration::from_millis(5)));
+        std::mem::forget(c);
+
+        // a core that was only verified and is never answered a stop is not quiet either
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        assert!(!c.quiet());
+        assert!(!c.stop(Duration::from_millis(5)));
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn work_is_refused_before_a_configuration_and_unknown_requests_always() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        for kind in [fw::REQ_RADAR_CHUNK, fw::REQ_RADAR_SCORE, fw::REQ_PROBE_STEP, 99] {
+            assert!(c.request(kind, [0; 4], &[], Duration::from_millis(5)).is_err());
+        }
+        // nothing was written, and the core is still in use
+        assert_eq!(c.blk(block::REQ_SEQ), 0);
+        assert!(c.usable() && !c.may_work());
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn too_many_parameters_are_refused_before_anything_is_written() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut c = fake(&mut mem);
+        let p = vec![1u32; fw::PARAM_WORDS as usize + 1];
+        assert!(c.request(fw::REQ_RADAR_CONFIG, [0; 4], &p, Duration::from_millis(5)).is_err());
+        assert_eq!(c.rd(fw::PARAM_OFF), 0);
+        assert_eq!(c.blk(block::REQ_SEQ), 0);
+        std::mem::forget(c);
+    }
+
+    #[test]
+    fn a_fault_is_reported_with_its_cause() {
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        mem[((fw::BLOCK_OFF + block::STATE) / 4) as usize] = fw::ST_FAULT;
+        mem[((fw::BLOCK_OFF + block::F_ECR) / 4) as usize] = 0x20000;
+        let mut c = fake(&mut mem);
+        let e = c.request(fw::REQ_PING, [0; 4], &[], Duration::from_millis(50)).unwrap_err();
+        assert!(e.contains("fault") && e.contains("0x20000"), "{e}");
+        std::mem::forget(c);
+    }
+}

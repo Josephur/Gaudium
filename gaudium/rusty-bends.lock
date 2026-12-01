@@ -2571,6 +2571,89 @@ a6e42a07de382d3e  mtpf_long_never_fits  law mtpf_long_never_fits : for + need : 
 1f6cbcbb1f671314  mtpf_wider_keeps  law mtpf_wider_keeps : for drafter : Bool for + model_hid : Nat for + e : Nat for + vocab : Nat for + model_vocab : Nat for best : MmpPick for + i : Nat for + rank : Nat { mtpf_step ( drafter , Nat.add ( 1n + model_hid , e ) , model_hid , vocab , model_vocab , best , i , rank ) == best : MmpPick }
 # promise mtpf_wider_keeps: a drafter file wider than the model's hidden size leaves the choice exactly as it was, so it is never chosen
 # harm mtpf_wider_keeps: the drafter of another model would read the model's states with the wrong width
+ae43d2dcdce0edce  nc_bf16_row_two_bytes_each  law nc_bf16_row_two_bytes_each : for + n : Nat { nc_bf16_row ( n ) == Nat.add ( n , n ) : Nat }
+# promise nc_bf16_row_two_bytes_each: a row of BF16 values is exactly two bytes for each value, the element size of the tensor the step writes.
+# harm nc_bf16_row_two_bytes_each: a core would be told to read a token's hidden state from the middle of another token's.
+ec5409f456bc0344  nc_configured_works  law nc_configured_works : { nc_admits ( nc_core_step ( nc_core_step ( nc_core_step ( NcOff { } , NcVerified { } ) , NcConfigOk { } ) , NcAnswer { } ) , NcAskWork { } ) == True { } : Bool }
+# promise nc_configured_works: a verified core that accepts its configuration may be sent work, and keeps working over answers.
+adc20394e0c60fb0  nc_count_fits_some  law nc_count_fits_some : for + n : Nat for + ep : Nat for + x : Nat { nc_count_fits ( n , 1n + ep , Nat.add ( Nat.mul ( n , 1n + ep ) , x ) ) == True { } : Bool }
+# promise nc_count_fits_some: a count whose words are there fits.
+86d66d2065aa0d60  nc_count_within  law nc_count_within : for + n : Nat for + e : Nat for + room : Nat { Bool.and ( nc_count_fits ( n , e , room ) , Nat.is_lt ( room , Nat.mul ( n , e ) ) ) == False { } : Bool }
+# promise nc_count_within: a count that fits never needs more words than there is room for.
+# harm nc_count_within: a core's results would run past its result area into its own work memory.
+851417b1ac38fd91  nc_failed_stays_out  law nc_failed_stays_out : for e : NcEvent { nc_core_step ( NcFailed { } , e ) == NcFailed { } : NcCore }
+# promise nc_failed_stays_out: a core that refused, answered wrongly or faulted stays out of use: no event leads out of that state.
+# harm nc_failed_stays_out: a core whose state is unknown would be handed device addresses again.
+e87720bb007066bb  nc_in_use_not_quiet  law nc_in_use_not_quiet : for s : NcCore for k : NcAsk { Bool.and ( nc_admits ( s , k ) , nc_quiet ( s ) ) == False { } : Bool }
+# promise nc_in_use_not_quiet: a core that may still be sent a request is never counted as quiet.
+# harm nc_in_use_not_quiet: device memory would be freed under a core that was not stopped and still has its windows on it.
+a2dec60a822035d4  nc_lost_stays_out  law nc_lost_stays_out : for e : NcEvent { nc_core_step ( NcLost { } , e ) == NcLost { } : NcCore }
+# promise nc_lost_stays_out: a core that missed an answer stays in that state under every event: only the look at its answer (nc_settle) leads out of it.
+# harm nc_lost_stays_out: a second request would be written over the one the core may still be working on, or the core would count as quiet with its request unanswered.
+235c48c0ecf5606a  nc_only_verify_leaves_off  law nc_only_verify_leaves_off : { Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcConfigOk { } ) , NcAskPing { } ) , Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcAnswer { } ) , NcAskPing { } ) , Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcTrouble { } ) , NcAskPing { } ) , Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcSilent { } ) , NcAskPing { } ) , nc_admits ( nc_core_step ( NcOff { } , NcStop { } ) , NcAskPing { } ) ) ) ) ) == False { } : Bool }
+# promise nc_only_verify_leaves_off: only its verification takes a core from the start to a state that is sent requests.
+# harm nc_only_verify_leaves_off: a core whose firmware was never checked would be pinged or configured.
+5d74ad90e0167c31  nc_out_stays_out_over_verify  law nc_out_stays_out_over_verify : for s : NcCore for k : NcAsk { Bool.and ( nc_admits ( s , NcAskPing { } ) , Bool.or ( nc_admits ( nc_core_step ( nc_core_step ( s , NcTrouble { } ) , NcVerified { } ) , k ) , nc_admits ( nc_core_step ( nc_core_step ( s , NcSilent { } ) , NcVerified { } ) , k ) ) ) == False { } : Bool }
+# promise nc_out_stays_out_over_verify: a core that had trouble or missed an answer is not brought back by a later verification.
+# harm nc_out_stays_out_over_verify: a core that went out of use would be handed requests again in the same session.
+b01d836934145a01  nc_piece_progress  law nc_piece_progress : for + a : Nat for + lp : Nat for + sp : Nat { Nat.is_gt ( nc_piece_len ( a , 1n + lp , 1n + sp ) , 0n ) == True { } : Bool }
+# promise nc_piece_progress: while bytes are left, a piece has at least one byte, so cutting a run into pieces ends.
+45f81ee8d6f5317d  nc_piece_within_run  law nc_piece_within_run : for + a : Nat for + l : Nat for + s : Nat { Nat.is_le ( nc_piece_len ( a , l , s ) , l ) == True { } : Bool }
+# promise nc_piece_within_run: a piece never has more bytes than are left of its run.
+# harm nc_piece_within_run: the core would be told to read past the end of the buffer.
+520ee1d7de5bce64  nc_piece_within_window  law nc_piece_within_window : for + a : Nat for + l : Nat for + sp : Nat { Nat.is_le ( Nat.add ( Nat.mod ( a , 1n + sp ) , nc_piece_len ( a , l , 1n + sp ) ) , 1n + sp ) == True { } : Bool }
+# promise nc_piece_within_window: a piece ends inside the window that holds its first byte: its bytes and the address's offset in that window (the remainder by the span) never exceed the span.
+# harm nc_piece_within_window: a core's read past its window's end lands in the next region of its address map, which is not the process's buffer.
+888755c1bc109b7d  nc_ready_takes_config  law nc_ready_takes_config : { nc_admits ( nc_core_step ( NcOff { } , NcVerified { } ) , NcAskConfig { } ) == True { } : Bool }
+# promise nc_ready_takes_config: a verified core can be configured.
+40fb2f0c0436e468  nc_ready_takes_no_work  law nc_ready_takes_no_work : { Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcVerified { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcVerified { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcAnswer { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcTrouble { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcSilent { } ) , NcAskWork { } ) , nc_admits ( nc_core_step ( NcReady { } , NcStop { } ) , NcAskWork { } ) ) ) ) ) ) == False { } : Bool }
+# promise nc_ready_takes_no_work: a verified core is sent no work on device memory before it has accepted a configuration: no other event takes it to a state that admits work.
+# harm nc_ready_takes_no_work: the core would be handed addresses for buffers whose shape it was never told.
+c889c031760b3076  nc_row_inside  law nc_row_inside : for + r : Nat for + n : Nat for + s : Nat { Bool.and ( Nat.is_lt ( r , n ) , Nat.is_lt ( nc_rows_bytes ( n , s ) , Nat.add ( nc_row_off ( r , s ) , s ) ) ) == False { } : Bool }
+# promise nc_row_inside: a row below the row count ends inside the buffer of that many rows.
+# harm nc_row_inside: a summary, a weight row or a hidden-state row would be read or written past its buffer.
+529cee9619849d5a  nc_row_zero_at_start  law nc_row_zero_at_start : for + s : Nat { nc_row_off ( 0n , s ) == 0n : Nat }
+# promise nc_row_zero_at_start: the first row of a buffer starts at the buffer's start.
+2e8cbfae5dd1e3f3  nc_rows_adjacent  law nc_rows_adjacent : for + r : Nat for + s : Nat { nc_row_off ( 1n + r , s ) == Nat.add ( nc_row_off ( r , s ) , s ) : Nat }
+# promise nc_rows_adjacent: rows lie exactly one stride apart: nothing lies between a row's end and the next row's start.
+# harm nc_rows_adjacent: a buffer planned for its rows would be read or written at offsets its plan does not cover.
+7c228601990685d0  nc_rows_bytes_end_at_next_row  law nc_rows_bytes_end_at_next_row : for + n : Nat for + s : Nat { nc_rows_bytes ( n , s ) == nc_row_off ( n , s ) : Nat }
+# promise nc_rows_bytes_end_at_next_row: a buffer of rows ends where the row after its last would begin: it holds no byte past its rows.
+# harm nc_rows_bytes_end_at_next_row: a read of a whole buffer would run past it, and the plan would hold room nothing uses.
+feb601ee83e3791a  nc_rows_disjoint  law nc_rows_disjoint : for + r : Nat for + s : Nat { Nat.is_le ( Nat.add ( nc_row_off ( r , s ) , s ) , nc_row_off ( 1n + r , s ) ) == True { } : Bool }
+# promise nc_rows_disjoint: two consecutive rows never overlap.
+bb7fe3727455f4dc  nc_settle_needs_the_answer  law nc_settle_needs_the_answer : for s : NcCore { nc_settle ( s , False { } ) == s : NcCore }
+# promise nc_settle_needs_the_answer: a look at a core's answer changes nothing unless the answer, or the core's halt, is there.
+# harm nc_settle_needs_the_answer: a core with its request unanswered would count as quiet because the engine looked, and memory would be freed under it.
+4323426960de4d25  nc_settle_only_lost  law nc_settle_only_lost : for s : NcCore for + b : Bool for k : NcAsk { Bool.or ( Bool.and ( nc_admits ( s , NcAskPing { } ) , nc_quiet ( nc_settle ( s , b ) ) ) , Bool.and ( nc_admits ( nc_settle ( s , b ) , k ) , Bool.not ( nc_admits ( s , k ) ) ) ) == False { } : Bool }
+# promise nc_settle_only_lost: a look at its answer never makes a core in use quiet, and never makes any core take requests it did not take.
+# harm nc_settle_only_lost: a configured core that was not stopped would count as quiet, with its windows still on the engine's buffers.
+2809759ad77bfdd1  nc_settled_is_quiet  law nc_settled_is_quiet : { nc_quiet ( nc_settle ( nc_core_step ( NcConfigured { } , NcSilent { } ) , True { } ) ) == True { } : Bool }
+# promise nc_settled_is_quiet: a core whose missed answer, or halt, was seen afterwards counts as quiet.
+8f3a366ec24a7428  nc_silence_ends_work  law nc_silence_ends_work : for s : NcCore for k : NcAsk { nc_admits ( nc_core_step ( s , NcSilent { } ) , k ) == False { } : Bool }
+# promise nc_silence_ends_work: a missed answer in any state takes the core out of use.
+5c8e693ac3a3c167  nc_silence_not_quiet  law nc_silence_not_quiet : for s : NcCore { Bool.and ( nc_admits ( s , NcAskPing { } ) , nc_quiet ( nc_core_step ( s , NcSilent { } ) ) ) == False { } : Bool }
+# promise nc_silence_not_quiet: a core in use that misses an answer is not counted as quiet.
+# harm nc_silence_not_quiet: device memory would be freed while the core may still be reading it for the unanswered request.
+e54de905643472cd  nc_start_needs_comm_off  law nc_start_needs_comm_off : for + i : Bool { nc_started ( nc_start ( False { } , i ) ) == False { } : Bool }
+# promise nc_start_needs_comm_off: the firmware is never started while the runtime's communication layer is on.
+# harm nc_start_needs_comm_off: the layer's start waits without limit for an answer only the stock firmware gives; the device acquire would hang with a command queued.
+6d52aaad2d42f4fc  nc_start_needs_image  law nc_start_needs_image : for + c : Bool { nc_started ( nc_start ( c , False { } ) ) == False { } : Bool }
+# promise nc_start_needs_image: an image that does not carry this engine's tag is never loaded on the cores.
+# harm nc_start_needs_image: another program would run on 24 cores of the card with the process's address space.
+f7913c029c5f0d66  nc_start_runs  law nc_start_runs : { nc_start ( True { } , True { } ) == NcRun { } : NcStart }
+# promise nc_start_runs: an image with the engine's tag is started when the communication layer is off.
+0f498746e4824b2a  nc_stop_ends  law nc_stop_ends : for s : NcCore for k : NcAsk { nc_admits ( nc_core_step ( s , NcStop { } ) , k ) == False { } : Bool }
+# promise nc_stop_ends: a core that has just been stopped is sent nothing until it is verified again.
+900cd12462f3b8de  nc_stopped_is_quiet  law nc_stopped_is_quiet : { nc_quiet ( nc_core_step ( NcConfigured { } , NcStop { } ) ) == True { } : Bool }
+# promise nc_stopped_is_quiet: a configured core that acknowledged its stop counts as quiet.
+f625123b8a17831e  nc_trouble_ends_work  law nc_trouble_ends_work : for s : NcCore for k : NcAsk { nc_admits ( nc_core_step ( s , NcTrouble { } ) , k ) == False { } : Bool }
+# promise nc_trouble_ends_work: trouble in any state takes the core out of use.
+d33fe4e6a8885762  nc_unverified_never_works  law nc_unverified_never_works : for e : NcEvent { nc_admits ( nc_core_step ( NcOff { } , e ) , NcAskWork { } ) == False { } : Bool }
+# promise nc_unverified_never_works: a core that was never verified is not sent work by any single event.
+# harm nc_unverified_never_works: work would go to a core running the stock firmware, or none.
+9b3200583a25e480  nc_unverified_takes_nothing  law nc_unverified_takes_nothing : for k : NcAsk { nc_admits ( NcOff { } , k ) == False { } : Bool }
+# promise nc_unverified_takes_nothing: a core that was not verified is sent no request of any kind.
 7d7f156c04961994  orient_mirror_in_range  law orient_mirror_in_range : for + i : Nat for + p : Nat { Nat.is_le ( orient_mirror ( i , 1n + p ) , p ) == True { } : Bool }
 3177c87c82d1102e  orient_mirror_involution  law orient_mirror_involution : for + i : Nat for + d : Nat { orient_mirror ( orient_mirror ( i , Nat.add ( 1n + i , d ) ) , Nat.add ( 1n + i , d ) ) == i : Nat }
 # promise orient_mirror_involution: orient_mirror applied twice recovers any in-range index i < n
@@ -2898,6 +2981,12 @@ af7bd1923a5ed7a0  qgm_own_has_head  law qgm_own_has_head : for pick : MmpPick { 
 1147cd4eff157a69  qgm_wider_keeps  law qgm_wider_keeps : for head : Bool for arch : Bool for + model_hid : Nat for + e : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , Nat.add ( 1n + model_hid , e ) , model_hid , layers , model_layers , best , i , rank ) == best : MmpPick }
 # promise qgm_wider_keeps: a file wider than the model's hidden size leaves the choice exactly as it was, so it is never chosen as the head
 # harm qgm_wider_keeps: the head would read the model's hidden states with the wrong width
+08877fc8be227b1a  rd_q_row_within  law rd_q_row_within : for + g : Nat for + hl : Nat for + t : Nat for + nkv : Nat for + gp : Nat for + tp : Nat for hg : { Nat.is_lt ( g , nkv ) == True { } : Bool } for hh : { Nat.is_lt ( hl , 1n + gp ) == True { } : Bool } for ht : { Nat.is_lt ( t , 1n + tp ) == True { } : Bool } { Nat.is_lt ( rd_q_row ( g , hl , t , 1n + gp , 1n + tp ) , Nat.mul ( Nat.mul ( nkv , 1n + gp ) , 1n + tp ) ) == True { } : Bool }
+# promise rd_q_row_within: the query row of a kv head, a query head and a step row inside their counts lies inside the rows of the query block.
+# harm rd_q_row_within: a query would be read from past the step's query block.
+01ed7d85e162b791  rd_row_holds_pad  law rd_row_holds_pad : for + n : Nat for + d : Nat for + p : Nat { Nat.sub ( rd_row_bytes ( n , d , p ) , Nat.mul ( n , d ) ) == p : Nat }
+# promise rd_row_holds_pad: a summary row is its heads' bytes followed by exactly the exponent bytes.
+# harm rd_row_holds_pad: the engine would plan a summary buffer whose rows the firmware writes at other offsets.
 f1cbe1206fb49073  recipe_destroy_idempotent  law recipe_destroy_idempotent : for s : RecipeState { recipe_step ( recipe_step ( s , EvRecDestroy { } ) , EvRecDestroy { } ) == recipe_step ( s , EvRecDestroy { } ) : RecipeState }
 836167e72b5b07af  recipe_destroyed_absorbing  law recipe_destroyed_absorbing : for ev : RecipeEvent { recipe_step ( RecDestroyed { } , ev ) == RecDestroyed { } : RecipeState }
 49ef901098934384  recipe_sealed_ws_overflow_fails  law recipe_sealed_ws_overflow_fails : { recipe_bind_ws ( RecCompiled { } , False { } , True { } ) == RecWsFailed { } : RecipeState }

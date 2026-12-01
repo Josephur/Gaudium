@@ -286,7 +286,7 @@ pub fn is_accel_device(link: &str) -> bool {
 }
 
 /// The open file descriptor of the card's device file, if exactly one is open.
-fn find_device_fd() -> Option<c_int> {
+pub(crate) fn find_device_fd() -> Option<c_int> {
     let mut found = None;
     for e in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
         let Ok(target) = std::fs::read_link(e.path()) else {

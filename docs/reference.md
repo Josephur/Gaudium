@@ -41,6 +41,11 @@ Usage:
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
+  gaudium --no-comm-layer --nic-firmware <image> --nic-selftest
+                                            Check the engine's firmware on the card's NIC
+                                            cores against the engine's own model of it, at
+                                            the shapes of a real model (opens the card; no
+                                            model is loaded; docs/nic-cores.md)
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -123,6 +128,23 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         record of a recipe that passes is deleted, a refused one's
                         stays. Works with --build-cache (no card); the records are
                         large (megabytes per recipe)
+  --nic-firmware <image>
+                        Opt-in (default: the card's stock NIC firmware). Loads the
+                        engine's own firmware (firmware/nic-core, built separately) on
+                        the card's NIC cores for this process, for the features that
+                        compute on those idle cores. Needs --no-comm-layer (the
+                        communication layer waits for the stock NIC firmware). The image
+                        is checked (size, container, the engine's tag and interface
+                        version) and refused otherwise. Nothing installed is written:
+                        the engine links the stock images and copies <image> into a
+                        private directory, puts it first in HABANA_SCAL_BIN_PATH, and
+                        appends the NIC cluster's image name to the runtime
+                        configuration patch SCAL_CFG_OVERRIDE_PATH names (keeping the
+                        operations already in it; a patch that already changes that
+                        cluster is refused). The stock images are taken from
+                        ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The
+                        next process without the flag gets the stock firmware again.
+                        Tokens and speed stay as they are (docs/nic-cores.md)
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)

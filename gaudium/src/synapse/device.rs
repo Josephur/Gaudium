@@ -97,6 +97,9 @@ pub struct HpuDevice {
     open: Arc<AtomicBool>,    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
     /// joined in `Drop` after the drain and before any device memory is freed.
     flight: Option<super::flight_recorder::FlightRecorder>,
+    /// `--nic-firmware`: the NIC cores that run the engine's firmware, stopped in `Drop` after
+    /// the drain and before any device memory is freed.
+    nic: Option<crate::nic::cores::NicCores>,
 }
 
 impl HpuDevice {
@@ -170,6 +173,8 @@ impl HpuDevice {
 
         // after the runtime made its own mappings of the device; off unless the flag was given
         let flight = super::flight_recorder::start_for_device();
+        // the cores the runtime just started with the engine's firmware; off unless the flag was given
+        let nic = crate::nic::cores::start_for_device();
 
         Ok(Self {
             api,
@@ -186,7 +191,13 @@ impl HpuDevice {
             shared_ws_size: 0,
             open: Arc::new(AtomicBool::new(true)),
             flight,
+            nic,
         })
+    }
+
+    /// The NIC cores that run the engine's firmware (`--nic-firmware`), if any answered.
+    pub fn nic_cores(&self) -> Option<&crate::nic::cores::NicCores> {
+        self.nic.as_ref()
     }
 
     /// Whether this device is still open, for a holder of host memory that is mapped for it
@@ -845,12 +856,25 @@ impl Drop for HpuDevice {
         if let Some(f) = self.flight.take() {
             f.stop();
         }
+        // the cores put their windows back and read no more of the memory freed below
+        let cores_quiet = self.nic.take().is_none_or(|n| n.stop());
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
-        for alloc in self.allocs.drain(..) {
-            unsafe {
-                (self.api.syn_device_free)(self.dev_id, alloc.addr, 0);
+        if cores_quiet {
+            for alloc in self.allocs.drain(..) {
+                unsafe {
+                    (self.api.syn_device_free)(self.dev_id, alloc.addr, 0);
+                }
             }
+        } else {
+            // a NIC core has a request unanswered and did not halt: the engine does not unmap
+            // memory the core may still be reading. The allocations go with the device release
+            // below, where the driver takes the whole context down.
+            eprintln!(
+                "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
+                self.allocs.len()
+            );
+            self.allocs.clear();
         }
         for s in [self.compute, self.compute2, self.h2d, self.d2h]
             .into_iter()

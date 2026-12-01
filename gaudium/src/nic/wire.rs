@@ -1,0 +1,237 @@
+//! The requests the engine sends a NIC core: their parameter words, and the cutting of a run of
+//! device memory into pieces that each lie inside one of the core's address windows.
+//!
+//! Where a piece ends is the verified `nc_piece_len` (never past the run, never past the
+//! window's end, never empty while bytes are left); where a row of a buffer starts is
+//! `nc_row_off`. The firmware checks every address and length again before it reads.
+
+use std::time::Duration;
+
+use super::cores::{Ack, CoreLink};
+use super::layout as fw;
+use super::twin::RadarShape;
+use crate::verified as v;
+
+/// How long a core gets for one request before it counts as gone.
+pub const TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Is `[addr, addr + len)` in the range the runtime hands out for device memory (what the
+/// firmware accepts)? The engine never names another address to a core.
+pub fn in_device_range(addr: u64, len: u64) -> bool {
+    let end = match addr.checked_add(len) {
+        Some(e) if len > 0 => e - 1,
+        _ => return false,
+    };
+    let ok = |a: u64| ((a >> 32) as u32) & fw::WIN_MSB_MASK == fw::WIN_MSB_BITS;
+    ok(addr) && ok(end)
+}
+
+fn halves(addr: u64) -> [u32; 2] {
+    [addr as u32, (addr >> 32) as u32]
+}
+
+/// One piece of a chunk: `elems` elements at `addr` of kv head `head`, the first being channel
+/// `chan` of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub addr: u64,
+    pub elems: u64,
+    pub head: u64,
+    pub chan: u64,
+}
+
+/// Cuts `bytes` bytes of kv head `head` at `addr` (whole rows of `dh` elements of `elem` bytes,
+/// starting at channel 0) into pieces that each lie inside one address window. `None`: the run
+/// is not made of whole elements, or a piece would split one.
+pub fn pieces(addr: u64, bytes: u64, head: u64, dh: u64, elem: u64) -> Option<Vec<Piece>> {
+    if elem == 0 || dh == 0 || bytes % elem != 0 {
+        return None;
+    }
+    let (mut at, mut left, mut chan, mut out) = (addr, bytes, 0u64, Vec::new());
+    while left > 0 {
+        let n = v::nc_piece_len(at, left, fw::WIN_SPAN);
+        if n == 0 || n % elem != 0 {
+            return None;
+        }
+        out.push(Piece { addr: at, elems: n / elem, head, chan });
+        chan = (chan + n / elem) % dh;
+        at += n;
+        left -= n;
+    }
+    Some(out)
+}
+
+/// The radar's configuration: the shape of its data and its summary buffer.
+#[derive(Debug, Clone)]
+pub struct RadarSetup {
+    pub shape: RadarShape,
+    /// Summaries the buffer holds.
+    pub cap: u64,
+    pub sum_addr: u64,
+}
+
+impl RadarSetup {
+    /// Bytes of the summary buffer.
+    pub fn sum_bytes(&self) -> u64 {
+        v::nc_rows_bytes(self.cap, self.shape.row_bytes())
+    }
+
+    pub fn config_words(&self) -> Vec<u32> {
+        let s = &self.shape;
+        let mut p = vec![0u32; fw::RC_LUT + 256];
+        let [lo, hi] = halves(self.sum_addr);
+        p[fw::RC_SUM_LO] = lo;
+        p[fw::RC_SUM_HI] = hi;
+        p[fw::RC_SUM_BYTES] = self.sum_bytes() as u32;
+        p[fw::RC_NKV] = s.nkv as u32;
+        p[fw::RC_DH] = s.dh as u32;
+        p[fw::RC_ELEM_BYTES] = s.elem as u32;
+        p[fw::RC_CHUNK_CAP] = self.cap as u32;
+        p[fw::RC_K_BASE] = s.k_base as u32;
+        p[fw::RC_GQ] = s.gq as u32;
+        for (g, &h) in s.hx.iter().enumerate() {
+            p[fw::RC_HX + g] = h as u32;
+        }
+        for (i, &x) in s.lut.iter().take(256).enumerate() {
+            p[fw::RC_LUT + i] = x as u32;
+        }
+        p
+    }
+
+    pub fn configure(&self, core: &mut CoreLink) -> Result<Ack, String> {
+        core.request(fw::REQ_RADAR_CONFIG, [0; 4], &self.config_words(), TIMEOUT)
+    }
+}
+
+/// Summarises one chunk from its pieces; the answer's `extra` is the elements that saturated.
+pub fn radar_chunk(core: &mut CoreLink, chunk: u64, pieces: &[Piece]) -> Result<Ack, String> {
+    let mut p = Vec::with_capacity(pieces.len() * fw::RP_WORDS);
+    for q in pieces {
+        let [lo, hi] = halves(q.addr);
+        p.extend([lo, hi, q.elems as u32, q.head as u32, q.chan as u32]);
+    }
+    core.request(fw::REQ_RADAR_CHUNK, [chunk as u32, pieces.len() as u32, 0, 0], &p, TIMEOUT)
+}
+
+/// Scores the first `chunks` chunks against the step rows `rows` of the query block at
+/// `qb_addr` (`trows` rows per query head): the scores, and the exponent they share.
+pub fn radar_score(
+    core: &mut CoreLink,
+    qb_addr: u64,
+    trows: u64,
+    rows: &[u32],
+    chunks: u64,
+) -> Result<(Vec<i32>, i32, Ack), String> {
+    let [lo, hi] = halves(qb_addr);
+    let mut p = vec![lo, hi];
+    p.extend_from_slice(rows);
+    let ack = core.request(fw::REQ_RADAR_SCORE, [chunks as u32, rows.len() as u32, trows as u32, 0], &p, TIMEOUT)?;
+    let scores = core.results(chunks as usize).into_iter().map(|w| w as i32).collect();
+    Ok((scores, ack.extra as i32, ack))
+}
+
+/// The probes' configuration: `probes` weight rows of `hidden` signed bytes at `w_addr`, and
+/// the BF16 exponent base of the hidden states.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeSetup {
+    pub probes: u64,
+    pub hidden: u64,
+    pub x_base: i32,
+    pub w_addr: u64,
+}
+
+impl ProbeSetup {
+    pub fn w_bytes(&self) -> u64 {
+        v::nc_rows_bytes(self.probes, self.hidden)
+    }
+
+    pub fn configure(&self, core: &mut CoreLink) -> Result<Ack, String> {
+        let [lo, hi] = halves(self.w_addr);
+        let p = [lo, hi, self.w_bytes() as u32, self.probes as u32, self.hidden as u32, self.x_base as u32];
+        core.request(fw::REQ_PROBE_CONFIG, [0; 4], &p, TIMEOUT)
+    }
+
+    /// The products of every weight row with the hidden-state rows `rows` of the buffer at
+    /// `tap_addr` (rows `stride` bytes apart): `out[row][probe]`.
+    pub fn step(&self, core: &mut CoreLink, tap_addr: u64, stride: u64, rows: &[u32]) -> Result<(Vec<Vec<i32>>, Ack), String> {
+        if !v::nc_count_fits(rows.len() as u64, self.probes, fw::RESULT_WORDS) {
+            return Err(format!("{} rows of {} products do not fit the result area", rows.len(), self.probes));
+        }
+        let [lo, hi] = halves(tap_addr);
+        let mut p = vec![lo, hi];
+        p.extend_from_slice(rows);
+        let ack = core.request(fw::REQ_PROBE_STEP, [rows.len() as u32, stride as u32, 0, 0], &p, TIMEOUT)?;
+        let words = core.results(rows.len() * self.probes as usize);
+        let out = words
+            .chunks(self.probes as usize)
+            .map(|r| r.iter().map(|&w| w as i32).collect())
+            .collect();
+        Ok((out, ack))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_range_is_the_firmwares() {
+        assert!(in_device_range(0x1001_6001_660c_8000, 16 << 20));
+        assert!(in_device_range(0x1001_60ff_ffff_fff0, 16));
+        assert!(!in_device_range(0x1001_60ff_ffff_fff0, 17)); // runs out of the range
+        assert!(!in_device_range(0x1001_7000_0000_0000, 4));
+        assert!(!in_device_range(0x1000_007f_fd41_0000, 4)); // a register block
+        assert!(!in_device_range(0x1001_6001_0000_0000, 0));
+        assert!(!in_device_range(u64::MAX, 2));
+    }
+
+    #[test]
+    fn a_run_inside_one_window_is_one_piece() {
+        let p = pieces(0x1001_6001_1000_0200, 4096, 2, 256, 2).unwrap();
+        assert_eq!(p, vec![Piece { addr: 0x1001_6001_1000_0200, elems: 2048, head: 2, chan: 0 }]);
+    }
+
+    #[test]
+    fn a_run_across_a_window_end_is_cut_there() {
+        // 300 bytes before the end of a window, rows of 256 two-byte elements
+        let addr = 0x1001_6001_2000_0000 - 300;
+        let p = pieces(addr, 1024, 1, 256, 2).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0], Piece { addr, elems: 150, head: 1, chan: 0 });
+        assert_eq!(p[1], Piece { addr: 0x1001_6001_2000_0000, elems: 362, head: 1, chan: 150 });
+        // every piece inside one window, the pieces cover the run in order
+        for q in &p {
+            let off = q.addr % fw::WIN_SPAN;
+            assert!(off + q.elems * 2 <= fw::WIN_SPAN);
+        }
+        assert_eq!(p.iter().map(|q| q.elems).sum::<u64>(), 512);
+        // the second piece's first channel wraps with the row length
+        let p = pieces(addr, 2048, 0, 100, 2).unwrap();
+        assert_eq!(p[1].chan, 150 % 100);
+    }
+
+    #[test]
+    fn a_run_that_splits_an_element_is_refused() {
+        assert_eq!(pieces(0x1001_6001_2000_0000 - 3, 8, 0, 4, 2), None);
+        assert_eq!(pieces(0x1001_6001_0000_0000, 7, 0, 4, 2), None);
+        assert_eq!(pieces(0x1001_6001_0000_0000, 8, 0, 4, 0), None);
+    }
+
+    #[test]
+    fn config_words_follow_the_layout() {
+        let s = RadarSetup {
+            shape: RadarShape { nkv: 4, dh: 256, elem: 1, gq: 6, k_base: 122, hx: vec![1, -2, 0, 3], lut: (0..256).map(|i| i - 128).collect() },
+            cap: 1024,
+            sum_addr: 0x1001_6002_3000_0100,
+        };
+        let p = s.config_words();
+        assert_eq!(s.sum_bytes(), 1024 * (4 * 256 + fw::EXP_PAD));
+        assert_eq!((p[fw::RC_SUM_LO], p[fw::RC_SUM_HI]), (0x3000_0100, 0x1001_6002));
+        assert_eq!(p[fw::RC_SUM_BYTES] as u64, s.sum_bytes());
+        assert_eq!((p[fw::RC_NKV], p[fw::RC_DH], p[fw::RC_ELEM_BYTES], p[fw::RC_CHUNK_CAP], p[fw::RC_GQ]), (4, 256, 1, 1024, 6));
+        assert_eq!(p[fw::RC_HX + 1] as i32, -2);
+        assert_eq!(p[fw::RC_LUT] as i32, -128);
+        assert_eq!(p.len(), fw::RC_LUT + 256);
+        assert!(p.len() as u64 <= fw::PARAM_WORDS);
+    }
+}
