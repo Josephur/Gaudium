@@ -241,7 +241,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       return html`
         ${hasXrayToks ? html`<${XrayBar} tokens=${g.tokens} showRaw=${!showRawMd} onToggleRaw=${() => setShowRawMd(!showRawMd)} />` : null}
         ${hasXrayToks && !showRawMd
-          ? html`<${XrayTokenStream} tokens=${g.tokens} msgId=${m.id} segIndex=${i} live=${liveSeg} busy=${busy} onFork=${act.forkToken} />`
+          ? html`<${XrayTokenStream} tokens=${g.tokens} texts=${{ content: g.content || '', reasoning: g.reasoning || '' }} msgId=${m.id} segIndex=${i} live=${liveSeg} busy=${busy} onFork=${act.forkToken} />`
           : html`
             ${sum && (g.content || liveSeg) ? html`<${Summary} g=${g} live=${liveSeg} compacted=${isNode ? m.compacted : g.compacted} inTurn=${!isNode} auto=${isNode && m.auto} />` : null}
             ${!sum && g.reasoning ? html`<${Thinking} text=${g.reasoning} live=${liveSeg} inReasoning=${liveSeg && !g.content && !(g.toolCalls || []).length && live.inReasoning} pref=${view.settings.showReasoning}

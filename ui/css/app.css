@@ -487,6 +487,7 @@ a { color: var(--link); }
 .xr-tokens { white-space: pre-wrap; word-break: break-word; line-height: 1.7; font-size: var(--t-b); }
 .xr-tok { border-radius: 3px; padding: 1px 0; cursor: pointer; transition: outline-color .1s ease; }
 .xr-tok.think { color: var(--muted); font-style: italic; }
+.xr-tok.ctl { color: var(--muted); opacity: .55; }   /* a control token: in neither text (the end of the reasoning, tool-call markup) */
 .xr-tok:hover, .xr-tok.sel { outline: 1.5px solid var(--focus); outline-offset: 1px; }
 .xr-pop { margin-top: 8px; border: 1px solid var(--line2); border-radius: var(--r-m); background: var(--panel);
   padding: 10px 12px; box-shadow: var(--shadow); display: grid; gap: 8px; }

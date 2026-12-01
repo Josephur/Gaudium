@@ -77,30 +77,41 @@ export function segmentXraySummary(tokens) {
   };
 }
 
-// Reconstruct exact assistant prefix up to token `tokIdx` replaced with `alt`.
-// Requires non-whitespace assistant `content` so /v1/chat/completions `continue_final_message` matches cleanly.
-export function forkPrefixForToken(tokens, tokIdx, alt) {
+// The assistant prefix of a fork: the reply up to token `tokIdx`, with `alt` in its place.
+// `texts` ({ content, reasoning }: the segment's own text): an answer token that knows where its text starts
+// (`s`, lib/stream.js) cuts the prefix from the answer's text there, and the fork keeps the whole reasoning (an
+// answer token comes after all of it). Without them (tokens stored by an older page) the token texts are joined.
+// Only answer tokens fork: /v1/chat/completions continues the final assistant message (continue_final_message),
+// which needs some non-whitespace answer text.
+export function forkPrefixForToken(tokens, tokIdx, alt, texts = null) {
   if (!Array.isArray(tokens) || tokIdx < 0 || tokIdx >= tokens.length || !alt || typeof alt.t !== 'string') {
     return { forkable: false, reason: 'invalid token index' };
   }
-  const ch = tokens[tokIdx].ch === 'reasoning' ? 'reasoning' : 'content';
+  const tok = tokens[tokIdx];
+  const ch = tok.ch === 'reasoning' || tok.ch === 'control' ? tok.ch : 'content';
   const before = tokens.slice(0, tokIdx);
   let prefixReasoning = '';
   let prefixContent = '';
-  for (const t of before) {
-    if (t.ch === 'reasoning') prefixReasoning += t.t || '';
-    else prefixContent += t.t || '';
+  if (texts && typeof texts.content === 'string' && Number.isInteger(tok.s) && ch === 'content') {
+    prefixContent = texts.content.slice(0, tok.s) + alt.t;
+    prefixReasoning = typeof texts.reasoning === 'string' ? texts.reasoning : '';
+  } else {
+    for (const t of before) {
+      if (t.ch === 'reasoning') prefixReasoning += t.t || '';
+      else if (t.ch !== 'control') prefixContent += t.t || '';
+    }
+    if (ch === 'reasoning') prefixReasoning += alt.t;
+    else if (ch === 'content') prefixContent += alt.t;
   }
-  if (ch === 'reasoning') prefixReasoning += alt.t;
-  else prefixContent += alt.t;
 
   const forkedTok = {
     t: alt.t,
     lp: Number.isFinite(Number(alt.lp)) ? Number(alt.lp) : 0,
     ch,
-    top: Array.isArray(tokens[tokIdx].top) ? tokens[tokIdx].top : [],
+    top: Array.isArray(tok.top) ? tok.top : [],
     forked: true,
   };
+  if (ch === 'content') forkedTok.s = prefixContent.length - alt.t.length;   // where it starts in the fork's answer
   const prefixTokens = [...before, forkedTok];
   const forkable = ch === 'content' && prefixContent.trim().length > 0;
   return {
@@ -110,7 +121,7 @@ export function forkPrefixForToken(tokens, tokIdx, alt) {
     prefixReasoning,
     prefixTokens,
     altToken: alt.t,
-    reason: forkable ? '' : (ch === 'reasoning' ? 'Fork from an answer token' : 'Needs at least one word before forking'),
+    reason: forkable ? '' : (ch !== 'content' ? 'Fork from an answer token' : 'Needs at least one word before forking'),
   };
 }
 

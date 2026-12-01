@@ -181,3 +181,36 @@ test('api.buildBody wires xray logprobs and fork continueFinal flags cleanly', (
   assert.equal(b3.add_generation_prompt, false);
   assert.equal(b3.logprobs, true);
 });
+
+test('without logprobs a segment carries no X-ray fields (nothing stored changes without --xray)', () => {
+  const seg = newSegment();
+  assert.equal('tokens' in seg, false);
+  applyChunk(seg, JSON.stringify({ choices: [{ delta: { reasoning_content: 'hmm' } }] }), 1);
+  applyChunk(seg, JSON.stringify({ choices: [{ delta: { content: 'Hi' } }] }), 2);
+  assert.equal('tokens' in seg, false);
+  assert.equal('lpAt' in seg, false);
+});
+
+test('logprob entries are matched with the text they produced: control tokens, a launch across the end of the reasoning, split characters', () => {
+  const seg = newSegment();
+  const lp = (token, extra = {}) => ({ token, logprob: -0.1, top_logprobs: [{ token, logprob: -0.1 }], ...extra });
+  // one launch: the reasoning's tail, the end of the reasoning (in neither text), stripped newlines, the answer's start
+  applyChunk(seg, JSON.stringify({ choices: [{ delta: { reasoning_content: 'Think.' }, logprobs: { content: [lp('Think.')] } }] }), 1);
+  applyChunk(seg, JSON.stringify({ choices: [{ delta: { reasoning_content: ' Done', content: 'Paris' },
+    logprobs: { content: [lp(' Done'), lp('</think>'), lp('\n\n'), lp('Paris')] } }] }), 2);
+  // a character split over two tokens (bytes are exact), then a whole token
+  applyChunk(seg, JSON.stringify({ choices: [{ delta: { content: ' \u20ac5' },
+    logprobs: { content: [lp(' \ufffd', { bytes: [32, 0xE2, 0x82] }), lp('\ufffd', { bytes: [0xAC] }), lp('5', { bytes: [53] })] } }] }), 3);
+  assert.deepEqual(seg.tokens.map((t) => t.ch), ['reasoning', 'reasoning', 'control', 'control', 'content', 'content', 'content', 'content']);
+  assert.deepEqual(seg.tokens.map((t) => t.s), [0, 6, undefined, undefined, 0, 5, 5, 7]);
+  // a fork at "5" keeps the answer's own text before it, and the whole reasoning
+  const texts = { content: seg.content, reasoning: seg.reasoning };
+  const f = forkPrefixForToken(seg.tokens, 7, { t: '7', lp: -2 }, texts);
+  assert.equal(f.forkable, true);
+  assert.equal(f.prefixContent, 'Paris \u20ac7');
+  assert.equal(f.prefixReasoning, 'Think. Done');
+  assert.equal(f.prefixTokens[7].s, 7);
+  // a control token does not fork
+  assert.equal(forkPrefixForToken(seg.tokens, 2, { t: 'x', lp: -1 }, texts).forkable, false);
+});
+

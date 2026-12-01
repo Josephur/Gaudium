@@ -29,7 +29,7 @@ export function MoeOverlay({ desc, sec, live }) {
   </div>`;
 }
 
-export function XrayTokenStream({ tokens, msgId, segIndex, live, busy, onFork }) {
+export function XrayTokenStream({ tokens, texts = null, msgId, segIndex, live, busy, onFork }) {
   const [hoverIdx, setHoverIdx] = useState(null);
   const activeIdx = hoverIdx != null && hoverIdx < tokens.length ? hoverIdx : null;
   const activeTok = activeIdx != null ? tokens[activeIdx] : null;
@@ -43,7 +43,7 @@ export function XrayTokenStream({ tokens, msgId, segIndex, live, busy, onFork })
         return html`<span
           key=${idx}
           tabindex="0"
-          class=${cx('xr-tok', tok.ch === 'reasoning' && 'think', tok.forked && 'forked', sel && 'sel')}
+          class=${cx('xr-tok', tok.ch === 'reasoning' && 'think', tok.ch === 'control' && 'ctl', tok.forked && 'forked', sel && 'sel')}
           style=${heatStyle(info.heat, tok.forked)}
           onMouseEnter=${() => setHoverIdx(idx)}
           onFocus=${() => setHoverIdx(idx)}
@@ -54,12 +54,12 @@ export function XrayTokenStream({ tokens, msgId, segIndex, live, busy, onFork })
     </div>
     ${activeTok && activeInfo ? html`<div class="xr-pop" role="dialog" aria-label="Token branches">
       <div class="xr-pop-head">
-        <span><code>${visTok(activeTok.t)}</code> · ${activeTok.ch === 'reasoning' ? 'thinking' : 'answer'} #${activeIdx + 1}</span>
+        <span><code>${visTok(activeTok.t)}</code> · ${activeTok.ch === 'reasoning' ? 'thinking' : activeTok.ch === 'control' ? 'control token' : 'answer'} #${activeIdx + 1}</span>
         <span><b>${fmtPct(activeInfo.prob)}</b> · H <b>${fmt2(activeInfo.hBits)}</b> bits · surprisal ${fmt2(activeInfo.surprisalBits)}b</span>
       </div>
       <div class="xr-alts">
         ${activeInfo.alts.map((alt, ai) => {
-          const check = forkPrefixForToken(tokens, activeIdx, alt);
+          const check = forkPrefixForToken(tokens, activeIdx, alt, texts);
           const canClick = !live && !busy && !alt.chosen && check.forkable && onFork;
           return html`<button
             key=${ai}

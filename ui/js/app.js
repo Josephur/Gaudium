@@ -248,6 +248,7 @@ function finishSegment(seg, live, mindInfo) {
   if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
   if (g.insight) { const snap = { radar: radarSnapshot(g.insight.radar), mind: mindSnapshot(g.insight.mind, mindInfo) }; g.insight = snap.radar || snap.mind ? snap : null; }   // plain data for the conversation store
   if (g.gaudium && g.gaudium.tokens) { g.gaudium = { ...g.gaudium }; delete g.gaudium.tokens; }   // ids are not needed in the browser
+  delete g.lpAt;   // X-ray's cursor of the stream (lib/stream.js)
   return g;
 }
 
@@ -336,12 +337,15 @@ async function run(convId, aid, { compactFirst = false } = {}) {
         if ((curNode.segments || []).length) {
           apiMsgs = [...apiMsgs, ...toApiMessages([{ role: 'assistant', segments: curNode.segments }], { sendReasoning: s.sendReasoning })];
         }
-        apiMsgs = [...apiMsgs, { role: 'assistant', content: fork.prefixContent }];
+        // the reply so far, continued (its reasoning too: the model goes on from the thinking it had)
+        apiMsgs = [...apiMsgs, { role: 'assistant', content: fork.prefixContent, ...(fork.prefixReasoning ? { reasoning_content: fork.prefixReasoning } : {}) }];
         initialSeg = {
           ...newSegment(),
           content: fork.prefixContent,
           reasoning: fork.prefixReasoning || '',
           tokens: Array.isArray(fork.prefixTokens) ? [...fork.prefixTokens] : [],
+          // the new tokens' text follows the prefix (lib/stream.js)
+          lpAt: { reasoning: (fork.prefixReasoning || '').length, content: fork.prefixContent.length, held: [], bytes: [] },
         };
       }
       const body = api.buildBody(apiMsgs, sendSettings(), tools.defs, {
@@ -595,7 +599,7 @@ const act = {
     const n = messages[aid];
     const seg = n && n.segments && n.segments[segIndex];
     if (!n || !seg || !Array.isArray(seg.tokens)) return;
-    const fp = forkPrefixForToken(seg.tokens, tokIdx, alt);
+    const fp = forkPrefixForToken(seg.tokens, tokIdx, alt, { content: seg.content || '', reasoning: seg.reasoning || '' });
     if (!fp.forkable) { toast(fp.reason || 'Cannot fork from this token.'); return; }
     const res = forkAssistant(messages, aid, { ...fp, segIndex, request: requestSnapshot() });
     commit(conv, res.messages);
@@ -843,7 +847,7 @@ export function App() {
       <header class="topbar">
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
         <div class="title">${s.saved ? s.conv.title : 'New chat'}<small>${s.hello ? s.hello.model : ''}</small></div>
-        ${xrayOffered() ? html`<button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE routing)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>` : null}
+        ${xrayOffered() ? html`<button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE placement)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>` : null}
         <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
