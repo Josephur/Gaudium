@@ -205,11 +205,18 @@ class Suite:
                                                "--max-new", str(t["scored"]), "--no-eos", "--max-ctx", "4096"]),
                                f"{v['name']}-ppl")
             m = NLL_RE.search(log)
-            if m:
+            if self.a.dry_run:
+                pass
+            elif self.a.build_cache:
+                if rc != 0:
+                    res["failures"].append(f"ppl {t['name']}: exit {rc}")
+            elif m and rc == 0 and int(m.group(3)) == t["scored"]:
                 res["ppl"].append({"text": t["name"], "nll": float(m.group(1)), "ppl": float(m.group(2)), "tokens": int(m.group(3)),
                                    "top1": float(m.group(4)) / 100})
-            elif not (self.a.dry_run or self.a.build_cache):
-                res["failures"].append(f"ppl {t['name']}: exit {rc}, no NLL line")
+            else:
+                # a score counts only from a complete run: a timed-out or failed one may report an easy prefix
+                res["failures"].append(f"ppl {t['name']}: exit {rc}, "
+                                       + (f"{m.group(3)} of {t['scored']} tokens scored" if m else "no NLL line"))
         # agree: the reference's greedy stream teacher-forced (the reference scores its own stream too)
         stream = ref_stream if ref_stream is not None else res.get("stream")
         if stream or self.a.dry_run or self.a.build_cache:
@@ -219,11 +226,18 @@ class Suite:
                                                "--max-new", str(len(stream or [0])), "--no-eos", "--max-ctx", "4096"]),
                                f"{v['name']}-agree")
             m, f = NLL_RE.search(log), FORCED_RE.search(log)
-            if m and f:
+            want = len(stream or [0])
+            if self.a.dry_run:
+                pass
+            elif self.a.build_cache:
+                if rc != 0:
+                    res["failures"].append(f"agree: exit {rc}")
+            elif m and f and rc == 0 and int(f.group(1)) == want and int(m.group(3)) == want:
                 res["agree"] = {"positions": int(f.group(1)), "disagree": int(f.group(2)),
                                 "agreement": 1 - int(f.group(2)) / max(1, int(f.group(1))), "nll": float(m.group(1))}
-            elif not (self.a.dry_run or self.a.build_cache):
-                res["failures"].append(f"agree: exit {rc}, no teacher-forced report")
+            else:
+                res["failures"].append(f"agree: exit {rc}, " + (f"{f.group(1)} of {want} positions forced, {m.group(3)} scored"
+                                                                if m and f else "no teacher-forced report"))
         return res
 
 

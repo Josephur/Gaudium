@@ -42,7 +42,11 @@ fp8 = "fp8" in a
 def val(f):
     return a[a.index(f) + 1] if f in a else None
 if "--force-tokens-file" in a:
+    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
+        sys.exit(2)
     n = len([x for x in open(val("--force-tokens-file")).read().replace(",", " ").split() if x])
+    if os.environ.get("FAKE_SHORT"):
+        n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
     nll = 1.20 if not fp8 else 1.21
     dis = 0 if not fp8 else max(1, n // 20)
     print("[gaudium] teacher-forced %d positions: %d disagree with greedy K=0" % (n, dis), file=sys.stderr)
@@ -74,7 +78,7 @@ class QualityTests(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        for k in ("FAKE_MISS", "FAKE_HANG", "FAKE_HANG_HARD"):
+        for k in ("FAKE_MISS", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL"):
             os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
@@ -132,6 +136,21 @@ class QualityTests(unittest.TestCase):
             quality.STOP_WAIT_S = orig
         self.assertIn("did not exit 1 s after SIGTERM", str(cm.exception))
         self.assertTrue(os.path.exists(marker))
+
+    def test_a_partial_or_failed_scoring_run_is_never_scored(self):
+        os.environ["FAKE_SHORT"] = "1"
+        rc, out = self.run_suite("--variants", "bf16")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("tokens scored", out)
+        self.assertIn("positions forced", out)
+        score = load_json(os.path.join(self.tmp, "out", "score.json"))
+        self.assertEqual(score["raw"][0]["ppl"], [])
+        self.assertNotIn("agree", score["raw"][0])
+        del os.environ["FAKE_SHORT"]
+        # a scoring process that fails to compile its recipes fails --build-cache
+        os.environ["FAKE_BC_FAIL"] = "1"
+        rc, out = self.run_suite("--variants", "bf16", "--build-cache")
+        self.assertEqual(rc, 1, out)
 
     def test_needles_are_deterministic_and_hold_one_passkey(self):
         a = quality.needle_text(5000, 0.5, 42424, seed=7)
