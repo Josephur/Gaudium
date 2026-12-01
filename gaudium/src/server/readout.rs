@@ -423,6 +423,49 @@ pub(super) fn live_record_json(
     out
 }
 
+/// The launch waterfall (`synapse::waterfall`): a reply of `GET /gaudium/waterfall`, or with
+/// `event` set an event of the stream (`{"type":"waterfall",...}`).
+pub(super) fn waterfall_json(w: &crate::synapse::waterfall::Snapshot, event: Option<&str>) -> String {
+    let mut out = String::from("{");
+    if let Some(t) = event {
+        out.push_str(&format!("\"type\":{},", jq(t)));
+    }
+    out.push_str(&format!(
+        "\"active\":{},\"source\":{},\"write_seq\":{},\"races\":{},\"lost\":{},\"passes\":{},\"frames\":[",
+        w.active,
+        jq(w.source),
+        w.write_seq,
+        w.races,
+        w.lost,
+        w.passes
+    ));
+    for (i, f) in w.frames.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let marks: Vec<String> = f.marks_ns.iter().map(u64::to_string).collect();
+        out.push_str(&format!(
+            "{{\"seq\":{},\"src_seq\":{},\"set\":{},\"t_start_ns\":{},\"t_last_ns\":{},\"t_reset_ns\":{},\"t_done_ns\":{},\"mme\":{},\"tpc\":{},\"edma\":{},\"samples\":{},\"race\":{},\"nic\":{},\"marks_ns\":[{}]}}",
+            f.seq,
+            f.src_seq,
+            f.set,
+            f.t_start_ns,
+            f.t_last_ns,
+            f.t_reset_ns,
+            f.t_done_ns,
+            f.mme,
+            f.tpc,
+            f.edma,
+            f.samples,
+            f.race,
+            f.nic,
+            marks.join(",")
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
 /// The `vision` section of a request's details: what its images and videos were, and where the
 /// time before the first token went. `host_ms` is decoding and preparation on the host (before
 /// the request took the card); the tower's times are inside the prefill (`prefill_ms`), and

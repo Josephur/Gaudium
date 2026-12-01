@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_scenario.py <radar|probes|watchdog|idle> > scenario_<name>.txt
+"""gen_scenario.py <radar|probes|watchdog|recorder|idle> > scenario_<name>.txt
 
 Writes one scenario file for the firmware checks (run_fwcheck.sh under Ghidra's emulator,
 run_simcheck.sh under QEMU; the same file for both). A scenario presets registers and memory,
@@ -26,6 +26,8 @@ OK, R_ARG, R_KIND, R_STATE, R_ROLE = 0, 1, 3, 4, 6
 PING, STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP = 1, 2, 16, 17, 18, 32, 33
 W_CONFIG, W_SCAN = 48, 49
 MAX_WD_ELEMS, WR_NONE = 0x80000, 0xFFFFFFFF
+FR_START, FR_READ = 50, 52
+FR_SM, FR_RING, FR_READ_MAX, FR_HEAD = 0xF4702000, 128, 31, 4
 ACC_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 3, 8
 
 out = []
@@ -161,6 +163,45 @@ def wd_scan(rows_data, rows):
                     first = (i, e, x)
                 bad += 1
     return (bad,) + first
+class Recorder:
+    """The recorder's machine, per signal set: the highest counts while a launch counts, the first
+    counter that goes down starts the reset, and a record when all three are back at zero (bit 0 of
+    the flags: they went to zero one after another). Times are not modelled."""
+
+    def __init__(self):
+        self.state = {}                         # set -> ("active" | "resetting", mme, tpc, edma, marks reached)
+        self.records = []
+
+    def sample(self, s, m, p, e):
+        st = self.state.get(s)
+        zero = m == 0 and p == 0 and e == 0
+        if st is None:
+            if not zero:
+                self.state[s] = ["active", m, p, e, 0, 0]
+                self.marks(s, m)
+            return
+        if st[0] == "active":
+            if m < st[1] or p < st[2] or e < st[3]:
+                if zero:
+                    self.commit(s, 0)
+                else:
+                    st[0], st[5] = "resetting", 1
+                return
+            if m > st[1] or p > st[2] or e > st[3]:
+                st[1], st[2], st[3] = m, p, e
+                self.marks(s, m)
+            return
+        if zero:
+            self.commit(s, 1)
+
+    def marks(self, s, m):
+        st = self.state[s]
+        while st[4] < 16 and m >= 64 * (st[4] + 1):
+            st[4] += 1
+
+    def commit(self, s, flags):
+        st = self.state.pop(s)
+        self.records.append((len(self.records) + 1, s, st[1], st[2], st[3], flags | st[5], st[4]))
 
 
 # ---------------------------------------------------------------- scenario writing
@@ -492,12 +533,111 @@ def scenario_watchdog():
     w("writes")
 
 
+def scenario_recorder():
+    w("# recorder core (ARC 47): one record per launch from the counters of sync manager 3, then every refusal.")
+    header(47)
+    counters = {}
+
+    def sm(s, off):
+        return FR_SM + 0x200 * s + off
+
+    def put(s, m, p, e, rec=None):
+        for off, v in ((0x000, m), (0x040, p), (0x140, e)):
+            w("mem 0x%08x 0x%x" % (sm(s, off), v))
+            counters[(s, off)] = v
+        w("loops 40")                            # every set is read at least once (one idle set per pass)
+        if rec is not None:
+            rec.sample(s, m, p, e)
+
+    for s in range(16):                          # all counters at zero before the start
+        for off in (0x000, 0x040, 0x140):
+            w("mem 0x%08x 0" % sm(s, off))
+    boot(4)
+    w("## requests of the other roles are refused")
+    for kind in (R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP):
+        req(kind, 0, 1, 1, 0, R_ROLE)
+    w("## a read before the start is refused; nothing is recorded before the start")
+    req(FR_READ, 1, 0, 0, 0, R_STATE)
+    put(3, 9, 9, 9)
+    put(3, 0, 0, 0)
+    req(FR_START, 0, 0, 0, 0, OK, FR_RING)
+    w("expectblk 0x24 1")
+    w("expectblk 0xd4 0")
+    rec = Recorder()
+
+    def read(want, tag):
+        w("## read from record %d (%s)" % (want, tag))
+        n_written = len(rec.records)
+        oldest = max(1, n_written - FR_RING + 1)
+        first = max(want if want else 1, oldest)
+        n = max(0, min(n_written - first + 1, FR_READ_MAX))
+        req(FR_READ, want, 0, 0, 0, OK, n)
+        expect_words(RESULT, [n_written, first, n])
+        for i in range(n):
+            seq, s, m, p, e, flags, reached = rec.records[first - 1 + i]
+            base = RESULT + 4 * (FR_HEAD + 32 * i)
+            expect_words(base, [seq, s])
+            expect_words(base + 4 * 6, [m, p, e])
+            expect_words(base + 4 * 10, [flags])
+            # the time marks the launch did not reach stay zero
+            for k in range(reached, 16):
+                w("expectmem 0x%08x 0x0" % (base + 4 * (11 + k)))
+            for k in range(27, 32):
+                w("expectmem 0x%08x 0x0" % (base + 4 * k))
+
+    w("## a launch on set 1 whose counters go to zero together")
+    put(1, 5, 3, 1, rec)
+    put(1, 70, 3, 1, rec)
+    put(1, 200, 40, 2, rec)
+    put(1, 0, 0, 0, rec)
+    w("## a launch on set 0 reset counter by counter")
+    put(0, 100, 40, 9, rec)
+    put(0, 0, 40, 9, rec)
+    put(0, 0, 0, 9, rec)
+    put(0, 0, 0, 0, rec)
+    read(1, "two records")
+    read(2, "the second")
+    read(3, "none yet")
+    w("## two launches at once, one still counting at the read")
+    put(15, 64, 1, 0, rec)
+    put(7, 1000, 2, 0, rec)
+    put(15, 0, 0, 0, rec)
+    read(3, "the launch on set 15")
+    put(7, 1100, 2, 0, rec)
+    put(7, 1100, 0, 0, rec)
+    put(7, 0, 0, 0, rec)
+    read(0, "every record")
+    w("## more launches than one read copies")
+    for k in range(34):
+        put(k % 16, 64 * (k % 5) + 1, k + 1, 1, rec)
+        put(k % 16, 0, 0, 0, rec)
+    read(1, "the first 31")
+    read(32, "the rest")
+    w("## a new start clears the record; stop ends the recording")
+    req(FR_START, 0, 0, 0, 0, OK, FR_RING)
+    rec = Recorder()
+    read(1, "nothing after the start")
+    put(2, 7, 7, 7, rec)
+    put(2, 0, 0, 0, rec)
+    read(1, "one")
+    req(STOP, 0, 0, 0, 0, OK)
+    w("expectblk 0x24 0")
+    req(FR_READ, 1, 0, 0, 0, R_STATE)
+    put(2, 5, 5, 5)
+    put(2, 0, 0, 0)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    w("stores 1")
+    w("req 0 0 %d" % R_KIND)
+    w("writes")
+
+
 def scenario_idle():
     w("# a core without a role (ARC 52), started with an address that is not a fence register:")
     w("# it writes nothing outside its own data memory and refuses every request but the ping.")
     header(52, hs=0xF4A0A2A4)
     boot(0, hs_done=False)
-    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN):
+    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ):
         req(kind, 0, 1, 1, 0, R_ROLE)
     w("req 3 0 %d" % R_KIND)
     for n in (0x80000160, 0x80000168):
@@ -508,5 +648,5 @@ def scenario_idle():
 
 
 if __name__ == "__main__":
-    {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "idle": scenario_idle}[sys.argv[1]]()
+    {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "recorder": scenario_recorder, "idle": scenario_idle}[sys.argv[1]]()
     print("\n".join(out))

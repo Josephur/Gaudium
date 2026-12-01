@@ -314,7 +314,7 @@ export function LiveDock({ live, m, view, collapsed, onToggle }) {
   const cover = warm ? html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : pre ? html`<${PrefillWait} seg=${seg} text=${live.progressText} />` : null;
   return html`<div class="dock"><${Readout} mode="live" st=${st} info=${info} switchStep=${live.switchStep} rec=${live.rec} steps=${steps}
     sampling=${samplingOf(seg, snap)} note=${methodNoteOf(seg, snap)} precision=${view.precision} phase=${phase} themeKey=${view.themeKey} mock=${view.mock} tool=${toggle} cover=${cover}
-    desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} /></div>`;
+    desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} wf=${view.waterfall} /></div>`;
 }
 
 export { finalStats };

@@ -169,6 +169,49 @@ export function fmtBytes(n) {
   if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1048576).toFixed(1)} MB`;
 }
+// The launch waterfall (GET /gaudium/waterfall, or a `waterfall` event; docs/flight-recorder.md) as the
+// readout draws it: the newest `limit` launches, each split into the time its counters rose and the time
+// its reset took, and the latest launch's progress marks (the time to every 64 MME signals) as 0..1.
+export function waterfallSummary(wf, limit = 16) {
+  if (!wf || typeof wf !== 'object') {
+    return { active: false, source: 'off', sourceLabel: 'Off', races: 0, lost: 0, passes: 0, maxTotalUs: 1, frames: [] };
+  }
+  const raw = Array.isArray(wf.frames) ? wf.frames.slice(-Math.max(1, limit)) : [];
+  let maxTotalUs = 1;
+  const frames = raw.map((f) => {
+    const start = Number(f.t_start_ns || 0);
+    const reset = Math.max(start, Number(f.t_reset_ns || start));
+    const done = Math.max(reset, Number(f.t_done_ns || reset));
+    const activeUs = (reset - start) / 1000, resetUs = (done - reset) / 1000, totalUs = activeUs + resetUs;
+    if (totalUs > maxTotalUs) maxTotalUs = totalUs;
+    const marks = Array.isArray(f.marks_ns) ? f.marks_ns.slice(0, 16).map((x) => Number(x || 0)) : [];
+    const last = Math.max(1, ...marks);
+    return {
+      seq: Number(f.seq || 0), set: Number(f.set || 0),
+      mme: Number(f.mme || 0), tpc: Number(f.tpc || 0), edma: Number(f.edma || 0),
+      samples: Number(f.samples || 0), race: !!f.race, nic: !!f.nic,
+      activeUs, resetUs, totalUs,
+      marks: marks.map((x) => (x > 0 ? Math.min(1, x / last) : 0)),
+    };
+  });
+  const source = wf.source || (wf.active ? 'host' : 'off');
+  const sourceLabel = source === 'nic' ? 'NIC core, ~3 µs' : source === 'host' ? 'host, ~0.2 ms' : 'Off';
+  return { active: !!wf.active, source, sourceLabel, races: Number(wf.races || 0), lost: Number(wf.lost || 0), passes: Number(wf.passes || 0), maxTotalUs, frames };
+}
+
+// A `waterfall` event carries only the frames the stream had not sent: kept after the ones before (by
+// their place in the server's ring), the newest `keep`, with the event's own totals. A ring whose count
+// is below the frames kept started again (a new server process): its frames replace the old ones.
+export function mergeWaterfall(prev, ev, keep = 64) {
+  const seen = new Map();
+  const kept = (prev && prev.frames) || [];
+  const top = kept.reduce((m, f) => Math.max(m, Number(f.seq || 0)), 0);
+  const restarted = !!ev && typeof ev.write_seq === 'number' && ev.write_seq < top;
+  for (const f of [...(restarted ? [] : kept), ...((ev && ev.frames) || [])]) seen.set(Number(f.seq || 0), f);
+  const frames = [...seen.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).slice(-keep);
+  return { ...(ev || {}), frames };
+}
+
 export function fmtAgo(ts, now = Date.now()) {
   const s = Math.max(0, Math.round((now - ts) / 1000));
   if (s < 60) return 'now';

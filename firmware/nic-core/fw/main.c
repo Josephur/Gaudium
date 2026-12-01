@@ -10,9 +10,11 @@
  *   - aux writes to the six registers of its two spare HBM windows (regions 6 and 7) and to its
  *     own data-cache flush / invalidate registers;
  *   - loads through window 0 and loads and stores through window 1, only inside a buffer whose
- *     device address and length were checked when the window was set.
+ *     device address and length were checked when the window was set;
+ *   - on the recorder core only, uncached loads (never stores) of three counters of each of the
+ *     16 signal sets of sync manager 3, all through one function (`sm3_count`).
  * It never touches the regions the runtime uses (4: this image, 5: the runtime's pool), a queue,
- * a sync object, the NIC, or any register that selects an address space.
+ * the NIC, or any register that selects an address space, and never writes a sync object.
  * No library, no interrupts, no initialised data.
  */
 #include "nicfw.h"
@@ -531,6 +533,168 @@ static u32 wd_scan(u32 rows, u32 *extra)
 }
 
 /* ---------------------------------------------------------------------------------------------
+ * recorder: one record per launch from the counters of the compute sync manager's signal sets
+ * ------------------------------------------------------------------------------------------- */
+#define FR_IDLE      0u
+#define FR_ACTIVE    1u
+#define FR_RESETTING 2u
+
+struct fr_track {
+    u32 state, mme, tpc, edma;            /* highest counts of the launch */
+    u32 t_start, t_last, t_reset, samples, flags, marks_done;
+    u32 marks[NICFW_FR_BUCKETS];
+};
+#define FR_TRACKS    ((volatile struct fr_track *)(WORK + 0x0000))   /* 16 x 104 bytes */
+#define FR_RING      ((volatile u32 *)(WORK + 0x0800))               /* NICFW_FR_RING records */
+
+/* The recorder's only access outside its own memory: one uncached load of a counter of sync
+ * manager 3 (config space), at a fixed base plus a set below NICFW_FR_SETS and a fixed slot.
+ * The address is formed here and nowhere else; nothing in the image writes a sync object. */
+static u32 __attribute__((noinline)) sm3_count(u32 set, u32 slot_off)
+{
+    u32 v, a;
+
+    if (set >= NICFW_FR_SETS) return 0;
+    a = NICFW_FR_SM_BASE + (set << 9) + slot_off;
+    __asm__ volatile("ld.di %0, [%1]" : "=r"(v) : "r"(a) : "memory");
+    return v & NICFW_FR_COUNT_MASK;
+}
+
+static void fr_clear(volatile struct fr_track *t)
+{
+    u32 k;
+
+    t->state = FR_IDLE; t->mme = 0; t->tpc = 0; t->edma = 0;
+    t->t_start = 0; t->t_last = 0; t->t_reset = 0; t->samples = 0; t->flags = 0; t->marks_done = 0;
+    for (k = 0; k < NICFW_FR_BUCKETS; k++) t->marks[k] = 0;
+}
+
+/* the time from the launch's start to every 64 MME signals it has now passed (0 stays "not yet") */
+static void fr_marks(volatile struct fr_track *t, u32 mme, u32 now)
+{
+    u32 k = t->marks_done;
+
+    while (k < NICFW_FR_BUCKETS && mme >= ((k + 1u) << 6)) {
+        u32 d = now - t->t_start;
+        if (d == 0) { d = 1; KEEP(d); }
+        t->marks[k] = d;
+        k++;
+    }
+    t->marks_done = k;
+}
+
+static void fr_commit(u32 set, volatile struct fr_track *t, u32 now)
+{
+    u32 seq = PB->fr_written + 1u, k;
+    volatile u32 *r = FR_RING + (((seq - 1u) & (NICFW_FR_RING - 1u)) << 5);
+
+    r[NICFW_FRR_SEQ] = 0;                 /* the record is being written */
+    r[NICFW_FRR_SET] = set;
+    r[NICFW_FRR_T_START] = t->t_start;
+    r[NICFW_FRR_T_LAST] = t->t_last;
+    r[NICFW_FRR_T_RESET] = t->t_reset;
+    r[NICFW_FRR_T_DONE] = now;
+    r[NICFW_FRR_MME] = t->mme;
+    r[NICFW_FRR_TPC] = t->tpc;
+    r[NICFW_FRR_EDMA] = t->edma;
+    r[NICFW_FRR_SAMPLES] = t->samples;
+    r[NICFW_FRR_FLAGS] = t->flags;
+    for (k = 0; k < NICFW_FR_BUCKETS; k++) r[NICFW_FRR_BUCKET0 + k] = t->marks[k];
+    for (k = NICFW_FRR_BUCKET0 + NICFW_FR_BUCKETS; k < NICFW_FR_REC_WORDS; k++) r[k] = 0;
+    r[NICFW_FRR_SEQ] = seq;
+    PB->fr_written = seq;
+    fr_clear(t);
+}
+
+/* One sample of set `set`: the launch's highest counts rise with its counters; the first counter
+ * that goes down starts the reset (the scheduler zeroes a set's counters one after another), and
+ * the record is written when all three are back at zero. */
+static void fr_sample(u32 set)
+{
+    volatile struct fr_track *t = &FR_TRACKS[set];
+    u32 m = sm3_count(set, NICFW_FR_MME_OFF), p = sm3_count(set, NICFW_FR_TPC_OFF), e = sm3_count(set, NICFW_FR_EDMA_OFF);
+    u32 now = LR(0x21), bit = 1u << set, zero = (m | p | e) == 0;
+
+    if (t->state == FR_IDLE) {
+        if (zero) return;
+        fr_clear(t);
+        t->state = FR_ACTIVE; t->mme = m; t->tpc = p; t->edma = e;
+        t->t_start = now; t->t_last = now; t->t_reset = now; t->samples = 1;
+        PB->fr_active = PB->fr_active | bit;
+        fr_marks(t, m, now);
+        return;
+    }
+    t->samples = t->samples + 1u;
+    if (t->state == FR_ACTIVE) {
+        if (m < t->mme || p < t->tpc || e < t->edma) {
+            t->t_reset = now;
+            PB->fr_active = PB->fr_active & ~bit;
+            if (zero) { fr_commit(set, t, now); return; }
+            t->flags = t->flags | 1u;
+            t->state = FR_RESETTING;
+            PB->fr_resetting = PB->fr_resetting | bit;
+            return;
+        }
+        if (m > t->mme || p > t->tpc || e > t->edma) {
+            t->mme = m; t->tpc = p; t->edma = e; t->t_last = now;
+            fr_marks(t, m, now);
+        }
+        return;
+    }
+    if (zero) {
+        PB->fr_resetting = PB->fr_resetting & ~bit;
+        fr_commit(set, t, now);
+    }
+}
+
+/* every set with a launch counting or resetting, and one idle set in turn */
+static void fr_pass(void)
+{
+    u32 live = PB->fr_active | PB->fr_resetting, cold = PB->fr_cold, s;
+
+    for (s = 0; s < NICFW_FR_SETS; s++) {
+        u32 b = live >> s;
+        if ((b & 1u) || s == cold) fr_sample(s);
+    }
+    PB->fr_cold = (cold + 1u) & (NICFW_FR_SETS - 1u);
+    PB->fr_passes = PB->fr_passes + 1u;
+}
+
+static u32 fr_start(u32 *extra)
+{
+    u32 s, k;
+
+    for (s = 0; s < NICFW_FR_SETS; s++) fr_clear(&FR_TRACKS[s]);
+    for (k = 0; k < NICFW_FR_RING; k++) FR_RING[k << 5] = 0;
+    PB->fr_written = 0; PB->fr_passes = 0; PB->fr_active = 0; PB->fr_resetting = 0; PB->fr_cold = 0;
+    PB->configured = 1;
+    *extra = NICFW_FR_RING;
+    return NICFW_OK;
+}
+
+/* copies the records from sequence number `want` on (the oldest kept, if it was overwritten) */
+static u32 fr_read(u32 want, u32 *extra)
+{
+    u32 written = PB->fr_written, first = want, n = 0, i, k;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (first == 0) first = 1;
+    if (written > NICFW_FR_RING && first < written - NICFW_FR_RING + 1u) { first = written - NICFW_FR_RING + 1u; KEEP(first); }
+    if (first <= written) { n = written - first + 1u; if (n > NICFW_FR_READ_MAX) { n = NICFW_FR_READ_MAX; KEEP(n); } }
+    for (i = 0; i < n; i++) {
+        volatile u32 *r = FR_RING + (((first + i - 1u) & (NICFW_FR_RING - 1u)) << 5);
+        volatile u32 *o = RESULT + NICFW_FR_RES_HEAD + (i << 5);
+        for (k = 0; k < NICFW_FR_REC_WORDS; k++) o[k] = r[k];
+    }
+    RESULT[NICFW_FRS_WRITTEN] = written;
+    RESULT[NICFW_FRS_FIRST] = first;
+    RESULT[NICFW_FRS_COUNT] = n;
+    RESULT[NICFW_FRS_PASSES] = PB->fr_passes;
+    *extra = n;
+    return NICFW_OK;
+}
+
+/* ---------------------------------------------------------------------------------------------
  * mailbox
  * ------------------------------------------------------------------------------------------- */
 static u32 stop(void)
@@ -567,6 +731,10 @@ static void serve(u32 seq)
         st = role != NICFW_ROLE_WATCHDOG ? NICFW_REFUSED_ROLE : wd_config(a0, a1);
     } else if (kind == NICFW_REQ_WD_SCAN) {
         st = role != NICFW_ROLE_WATCHDOG ? NICFW_REFUSED_ROLE : wd_scan(a0, &extra);
+    } else if (kind == NICFW_REQ_FR_START) {
+        st = role != NICFW_ROLE_RECORDER ? NICFW_REFUSED_ROLE : fr_start(&extra);
+    } else if (kind == NICFW_REQ_FR_READ) {
+        st = role != NICFW_ROLE_RECORDER ? NICFW_REFUSED_ROLE : fr_read(a0, &extra);
     } else {
         st = NICFW_REFUSED_KIND;
     }
@@ -593,9 +761,11 @@ int main(void)
     PB->role = arc == NICFW_ARC_RADAR ? NICFW_ROLE_RADAR
              : arc == NICFW_ARC_PROBES ? NICFW_ROLE_PROBES
              : arc == NICFW_ARC_WATCHDOG ? NICFW_ROLE_WATCHDOG
+             : arc == NICFW_ARC_RECORDER ? NICFW_ROLE_RECORDER
              : NICFW_ROLE_IDLE;
     PB->configured = 0;
     PB->saturated = 0;
+    PB->fr_written = 0; PB->fr_passes = 0; PB->fr_active = 0; PB->fr_resetting = 0; PB->fr_cold = 0;
     PB->timer_at_boot = LR(0x21);            /* COUNT0 */
     PB->hs_state = NICFW_HS_NONE;
     /* the spare windows as the runtime left them */
@@ -615,6 +785,8 @@ int main(void)
         DCCM_WORDS[1] = hb;                  /* the runtime's engine heartbeat slot */
         PB->timer = LR(0x21);
         PB->canary_seen = DCCM_WORDS[0];     /* read only: the runtime writes 0x10000 at activation */
+        if (PB->configured && PB->role == NICFW_ROLE_RECORDER)
+            fr_pass();
         seq = PB->req_seq;
         if (seq != PB->ack_seq)
             serve(seq);

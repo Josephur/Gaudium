@@ -5,6 +5,8 @@ data memory). On one card that serves a model they do nothing. `--nic-firmware <
 firmware on them for the life of the process, so that features can compute on them beside the model:
 the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the circuit breaker's
 watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`). It is opt-in and off
+the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the flight recorder's
+launch waterfall (`docs/flight-recorder.md`, `--flight-recorder-nic`). It is opt-in and off
 by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```
@@ -57,7 +59,9 @@ the release of the device.
 A core reaches device memory through address windows it points itself. The window registers hold an address
 only; the address-space id and the MMU setting of each window are in registers a core cannot write, and the
 driver sets them to the process's own. So a core can read and write what the process has mapped and nothing
-else, and the engine only ever names its own planned buffers to it. The firmware checks every address and
+else, and the engine only ever names its own planned buffers to it. The flight recorder's core (ARC 47) also reads, and only
+reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
+uncached load of the image. The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
 missed answer takes a core out of use until the device is closed; the model goes on unaffected.
 

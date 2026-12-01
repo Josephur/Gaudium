@@ -279,6 +279,7 @@ mod tests {
         radar: Option<(RadarShape, u64, u64, BTreeMap<u64, Summary>)>, // shape, summary base, cap
         probes: Option<(usize, usize, i32, u64)>,                         // probes, hidden, x base, weights base
         watchdog: Option<(u64, u64)>,                                     // elements, stride
+        recorder: Option<Recorder>,
         role: u32,
         checked: usize,
     }
@@ -322,6 +323,7 @@ mod tests {
                     self.radar = None;
                     self.probes = None;
                     self.watchdog = None;
+                    self.recorder = None;
                     (fw::OK, 0)
                 }
                 fw::REQ_RADAR_CONFIG | fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE if self.role != fw::ROLE_RADAR => {
@@ -331,6 +333,12 @@ mod tests {
                 fw::REQ_WD_CONFIG | fw::REQ_WD_SCAN if self.role != fw::ROLE_WATCHDOG => (fw::REFUSED_ROLE, 0),
                 fw::REQ_WD_CONFIG => (self.wd_config(a0, a1), 0),
                 fw::REQ_WD_SCAN => self.wd_scan(a0),
+                fw::REQ_FR_START | fw::REQ_FR_READ if self.role != fw::ROLE_RECORDER => (fw::REFUSED_ROLE, 0),
+                fw::REQ_FR_START => {
+                    self.recorder = Some(Recorder::default());
+                    (fw::OK, fw::FR_RING as u32)
+                }
+                fw::REQ_FR_READ => self.fr_read(a0),
                 fw::REQ_RADAR_CONFIG => (self.radar_config(), 0),
                 fw::REQ_RADAR_CHUNK => self.radar_chunk(a0, a1),
                 fw::REQ_RADAR_SCORE => self.radar_score(a0, a1, a2),
@@ -541,6 +549,84 @@ mod tests {
         }
     }
 
+    /// The recorder: the verified machine `fw_sm3_step` per signal set, and the records it made
+    /// (sequence number, set, highest counts, flags, marks reached). Times are not modelled.
+    #[derive(Default)]
+    struct Recorder {
+        sets: BTreeMap<u32, (v::FwSm3State, usize)>,
+        records: Vec<[u32; 7]>,
+    }
+
+    impl Machine {
+        /// One sample of every set, as the core takes at least once per scenario `loops` step.
+        fn fr_sample_all(&mut self) {
+            let Some(mut r) = self.recorder.take() else { return };
+            for set in 0..fw::FR_SETS as u32 {
+                let at = |off: u32| u64::from(fw::FR_SM_BASE + set * fw::FR_SET_STRIDE + off);
+                let c = |off: u32| u64::from(self.word(at(off)) & fw::FR_COUNT_MASK);
+                let (m, t, e) = (c(fw::FR_MME_OFF), c(fw::FR_TPC_OFF), c(fw::FR_EDMA_OFF));
+                let (st, marks) = r.sets.remove(&set).unwrap_or((v::FwSm3State::FwSm3Idle, 0));
+                let out = v::fw_sm3_step(st.clone(), m, t, e);
+                let next = v::fw_out_next(out.clone());
+                // marks: reached as the counts rose (a new launch starts with none)
+                let mut marks = if v::fw_sm3_is_idle(st) { 0 } else { marks };
+                while marks < fw::FR_BUCKETS && v::fw_state_mme(next.clone()) >= fw::FR_BUCKET_STEP * (marks as u64 + 1) {
+                    marks += 1;
+                }
+                if v::fw_out_commit(out.clone()) {
+                    let seq = r.records.len() as u32 + 1;
+                    r.records.push([
+                        seq,
+                        set,
+                        v::fw_out_mme(out.clone()) as u32,
+                        v::fw_out_tpc(out.clone()) as u32,
+                        v::fw_out_edma(out.clone()) as u32,
+                        u32::from(v::fw_out_race(out)),
+                        marks as u32,
+                    ]);
+                }
+                if !v::fw_sm3_is_idle(next.clone()) {
+                    r.sets.insert(set, (next, marks));
+                }
+            }
+            self.recorder = Some(r);
+        }
+
+        fn fr_read(&mut self, want: u32) -> (u32, u32) {
+            let Some(r) = self.recorder.as_ref() else {
+                return (fw::REFUSED_STATE, 0);
+            };
+            let written = r.records.len() as u32;
+            let oldest = written.saturating_sub(fw::FR_RING as u32 - 1).max(1);
+            let first = want.max(1).max(oldest);
+            let n = if first <= written { (written - first + 1).min(fw::FR_READ_MAX as u32) } else { 0 };
+            let res = DCCM + fw::RESULT_OFF;
+            let mut put = |i: usize, w: u32| {
+                self.mem.insert(res + 4 * i as u64, w);
+            };
+            let recs: Vec<[u32; 7]> = r.records.iter().skip(first as usize - 1).take(n as usize).copied().collect();
+            put(fw::FRS_WRITTEN, written);
+            put(fw::FRS_FIRST, first);
+            put(fw::FRS_COUNT, n);
+            for (i, rec) in recs.iter().enumerate() {
+                let b = fw::FR_RES_HEAD + i * fw::FR_REC_WORDS;
+                for k in 0..fw::FR_REC_WORDS {
+                    put(b + k, 0);
+                }
+                put(b + fw::FRR_SEQ, rec[0]);
+                put(b + fw::FRR_SET, rec[1]);
+                put(b + fw::FRR_MME, rec[2]);
+                put(b + fw::FRR_TPC, rec[3]);
+                put(b + fw::FRR_EDMA, rec[4]);
+                put(b + fw::FRR_FLAGS, rec[5]);
+                for k in 0..rec[6] as usize {
+                    put(b + fw::FRR_BUCKET0 + k, 1);
+                }
+            }
+            (fw::OK, n)
+        }
+    }
+
     fn num(s: &str) -> u64 {
         match s.strip_prefix("0x") {
             Some(h) => u64::from_str_radix(h, 16).unwrap(),
@@ -553,7 +639,7 @@ mod tests {
     fn run_scenario(name: &str) -> usize {
         let path = format!("{}/../firmware/nic-core/check/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read scenario");
-        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, role: fw::ROLE_IDLE, checked: 0 };
+        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, recorder: None, role: fw::ROLE_IDLE, checked: 0 };
         for (ln, line) in text.lines().enumerate() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.first().copied() {
@@ -562,12 +648,14 @@ mod tests {
                         fw::ARC_RADAR => fw::ROLE_RADAR,
                         fw::ARC_PROBES => fw::ROLE_PROBES,
                         fw::ARC_WATCHDOG => fw::ROLE_WATCHDOG,
+                        fw::ARC_RECORDER => fw::ROLE_RECORDER,
                         _ => fw::ROLE_IDLE,
                     }
                 }
                 Some("mem") => {
                     m.mem.insert(num(f[1]), num(f[2]) as u32);
                 }
+                Some("loops") => m.fr_sample_all(),
                 Some("req") | Some("reqw") => {
                     // req <kind> <a0> <status> [value] [extra]; reqw <kind> <a0> <a1> <a2> <a3> <status> [value] [extra]
                     let w = f[0] == "reqw";
@@ -608,6 +696,11 @@ mod tests {
     #[test]
     fn the_model_passes_the_watchdog_scenario() {
         assert!(run_scenario("scenario_watchdog.txt") > 40);
+    }
+
+    #[test]
+    fn the_model_passes_the_recorder_scenario() {
+        assert!(run_scenario("scenario_recorder.txt") > 300);
     }
 
     #[test]

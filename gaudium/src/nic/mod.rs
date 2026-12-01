@@ -10,6 +10,7 @@
 //!   request receives its readouts through.
 //! - [`probes`]: the mind reader (`--mind-reader`): linear probes on each token's hidden state.
 //! - [`watchdog`]: the circuit breaker's scan for NaNs and infinities (`--circuit-breaker-nic`).
+//! - [`recorder`]: the flight recorder on a NIC core (`--flight-recorder-nic`).
 //! - [`selftest`]: `--nic-selftest`, the cores checked against the model on the card.
 
 pub mod cores;
@@ -18,6 +19,7 @@ pub mod layout;
 pub mod options;
 pub mod probes;
 pub mod radar;
+pub mod recorder;
 pub mod selftest;
 pub mod start;
 pub mod twin;

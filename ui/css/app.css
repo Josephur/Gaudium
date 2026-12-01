@@ -459,6 +459,19 @@ a { color: var(--link); }
   background: var(--ink); color: var(--on-ink); padding: 8px 14px; border-radius: var(--r-s); font-size: var(--t-s); z-index: 60; box-shadow: var(--shadow); max-width: calc(100vw - 32px); }
 .card-sec h3 { margin: 0 0 8px; font-size: var(--t-xs); text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
 .card-state { display: flex; align-items: center; gap: 10px; font-size: var(--t-l); font-weight: 600; }
+.wf-panel { display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.wf-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: var(--t-xs); color: var(--muted); }
+.wf-title, .wf-meta { display: inline-flex; align-items: center; gap: 6px; }
+.wf-rows { display: grid; gap: 3px; }
+.wf-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) max-content; align-items: center; gap: 8px; font-size: 11px; font-family: var(--font-mono); }
+.wf-set { color: var(--muted); }
+.wf-bar { display: flex; height: 7px; border-radius: 4px; background: var(--sunk); overflow: hidden; }
+.wf-active { background: var(--seg1); height: 100%; }
+.wf-reset { background: var(--seg3); height: 100%; }
+.wf-reset.race { background: var(--warn); }
+.wf-nums { color: var(--muted); font-variant-numeric: tabular-nums; }
+.wf-heat { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 2px; height: 6px; }
+.wf-heat span { background: var(--seg1); border-radius: 1px; display: block; }
 
 /* ------------------------------------------------------------------------------------------------ narrow screens */
 @media (max-width: 900px) {

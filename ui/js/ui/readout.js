@@ -3,7 +3,7 @@
 // from the engine's level-0 profile (docs/profiling.md) via /gaudium/events; the card state from the same stream.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource } from '../lib/stats.js';
+import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary } from '../lib/stats.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
 const HBM_SPEC = 2450, HBM_BEST = 2240;   // GB/s: Gaudi 2 HBM2E spec (tier B) and the best measured on this card (docs/profiling.md)
@@ -136,11 +136,43 @@ export function ModelPanel({ desc, sec, mode }) {
   </div>`;
 }
 
+// The launch waterfall (docs/flight-recorder.md): one bar per launch the card ran, the time its counters rose
+// and the time its reset took (amber: the counters went to zero one after another), the highest MME / TPC /
+// EDMA counts; under it the latest launch's time to every 64 MME signals.
+export function WaterfallPanel({ wf, compact = false }) {
+  const sum = waterfallSummary(wf, compact ? 6 : 12);
+  if (!sum.active && !sum.frames.length) return null;
+  const rows = [...sum.frames].reverse();
+  const latest = rows[0] || null;
+  return html`<div class="wf-panel" aria-label="launch waterfall">
+    <div class="wf-head">
+      <span class="wf-title">Launches <span class=${cx('badge', sum.source === 'nic' ? 'ok' : '')}>${sum.sourceLabel}</span></span>
+      <span class="wf-meta">
+        ${sum.races > 0 ? html`<span class="badge" title="launches whose counters went to zero one after another (the peak was kept)">${fmtInt(sum.races)} staggered reset${sum.races === 1 ? '' : 's'}</span>` : null}
+        ${sum.lost > 0 ? html`<span class="badge warn" title="records the NIC core overwrote before the engine read them">${fmtInt(sum.lost)} lost</span>` : null}
+      </span>
+    </div>
+    ${rows.length ? html`<div class="wf-rows">${rows.map((f) => {
+      const wAct = (100 * f.activeUs) / sum.maxTotalUs;
+      const wRst = (100 * f.resetUs) / sum.maxTotalUs;
+      const title = `#${f.seq} set ${f.set} · counting ${fmt1(f.activeUs)} µs, reset ${fmt1(f.resetUs)} µs · MME ${f.mme} · TPC ${f.tpc} · EDMA ${f.edma}${f.race ? ' · staggered reset' : ''}`;
+      return html`<div class="wf-row" title=${title}>
+        <span class="wf-set">S${f.set}</span>
+        <div class="wf-bar"><div class="wf-active" style=${`width:${Math.max(1, wAct)}%`}></div>${wRst > 0 ? html`<div class=${cx('wf-reset', f.race && 'race')} style=${`width:${Math.max(0.5, wRst)}%`}></div>` : null}</div>
+        <span class="wf-nums">${f.mme}/${f.tpc}/${f.edma} · ${fmt1(f.totalUs)} µs</span>
+      </div>`;
+    })}</div>` : html`<div class="notice">Waiting for launches…</div>`}
+    ${!compact && latest && latest.marks.some((v) => v > 0) ? html`<div class="wf-heat" title="latest launch: time to every 64 MME signals">
+      ${latest.marks.map((v, i) => html`<span style=${`opacity:${v > 0 ? (0.18 + 0.82 * v).toFixed(2) : 0.05}`} title=${`${64 * (i + 1)} MME signals`}></span>`)}
+    </div>` : null}
+  </div>`;
+}
+
 // live: a streaming segment's stats; past: the stored summary. rec: the engine's live record (HBM, split), may be null.
 // tool: an optional control at the end of the head (the dock's collapse toggle). cover: optional content laid over the body
 // (the wait for the card or the prefill) while the box keeps its size: the numbers sit under it until the first token.
 // desc: the model description (lib/model.js modelDesc), sec: this request's sections (requestSections); both optional.
-export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, precision, phase, themeKey, mock, tool, cover, desc, sec }) {
+export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, precision, phase, themeKey, mock, tool, cover, desc, sec, wf }) {
   const spec = isSpeculative(info, st, sec);
   const hostRows = sec && sec.moe && sec.moe.hostWork ? sec.moe.hostRowsPerStep : null;
   const prof = rec && rec.profile;
@@ -182,6 +214,7 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
       </div>
     </div>
     <${ModelPanel} desc=${desc} sec=${sec} mode=${mode} />
+    ${mode === 'live' && wf && wf.frames && wf.frames.length ? html`<${WaterfallPanel} wf=${wf} compact=${true} />` : null}
     <div class="ro-foot">
       ${note ? html`<span class="ro-note" title=${note.title || note.text}>${note.text}</span>` : null}
       ${st.cacheN > 0 ? html`<span class="reuse" title=${(reuseSource(st) || {}).title || ''}>reused <b>${fmtInt(st.cacheN)}</b> tokens${reuseSource(st) ? ` ${reuseSource(st).text}` : ''} · prefill ${fmtMs(st.promptMs)}</span>` : html`<span>prompt <b>${fmtInt(st.promptN)}</b> tokens in ${fmtMs(st.promptMs)}</span>`}

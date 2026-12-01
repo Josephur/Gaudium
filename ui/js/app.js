@@ -15,7 +15,7 @@ import * as db from './lib/db.js';
 import { McpClient, toOpenAiTools, BUILTIN, isNetworkError, connectFailureText } from './lib/mcp.js';
 import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, titleFrom, toApiMessages, uid,
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
-import { finalStats, methodInfo, greedyOnly, setDfName, fmtInt, contextUsed } from './lib/stats.js';
+import { finalStats, methodInfo, greedyOnly, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit } from './lib/model.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { visionLimits } from './lib/media.js';
@@ -33,7 +33,7 @@ export const store = createStore({
   settings: settings0, props: null, propsError: null, needKey: false, keyError: '',
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
-  hello: null, engine: null, engineAt: 0, live: null, events: 'connecting',
+  hello: null, engine: null, engineAt: 0, live: null, waterfall: null, events: 'connecting',
   query: '', railOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
@@ -649,6 +649,8 @@ function onEvent(ev) {
     case 'switch': if (st && (st.job == null || ev.job === st.job)) { st.switchStep = ev.step; bump(); } break;
     // running totals of the request's optional sections (moe, ple, qsa; docs/server.md 7.8): the readout's model panel follows them
     case 'sections': if (st && (st.job == null || ev.job === st.job)) { st.sections = ev; bump(); } break;
+    // the launch waterfall's new frames (docs/flight-recorder.md): kept with the ones before, newest last
+    case 'waterfall': set({ waterfall: mergeWaterfall(S().waterfall, ev) }); break;
     case 'request': if (st && !ev.background && (ev.phase === 'queued' || ev.phase === 'prefill')) st.job = ev.job; break;
     default: break;
   }
@@ -757,7 +759,7 @@ export function App() {
   const limits = useMemo(() => { setVisionLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
   const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui }), [s.settings, s.hello, s.themeKey, s.libs, precision, desc, a2ui]);
-  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true) } : view;
+  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
   const glide = streamedHere.current && !st; streamedHere.current = !!st;
@@ -835,7 +837,7 @@ export function App() {
         greedyOnlyList=${(s.hello && s.hello.methods && s.hello.methods.greedy_only) || null}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
-    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} hello=${s.hello} live=${s.live} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
+    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
         onAction=${async (a, m) => { try { const r = await api.engineAction(a, m); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
     ${s.dialog === 'shortcuts' ? html`<${ShortcutsDialog} onClose=${() => set({ dialog: null })} />` : null}
     ${s.confirm ? html`<${ConfirmDialog} ...${s.confirm} onClose=${() => set({ confirm: null })} />` : null}

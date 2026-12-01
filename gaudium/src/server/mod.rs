@@ -683,7 +683,7 @@ impl AppState {
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\"}},\
-             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"engine\":\"/gaudium/engine\",\
+             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
             m.max_ctx,
@@ -813,6 +813,17 @@ impl AppState {
                 .unwrap_or_else(|| "null".into()),
         ));
         out
+    }
+
+    /// Hands the event stream the launch waterfall's new frames (once: the hub sends them to
+    /// every listener).
+    fn publish_waterfall(&self) {
+        if crate::synapse::waterfall::pending() {
+            let w = crate::synapse::waterfall::drain();
+            if !w.frames.is_empty() {
+                self.hub.publish(readout::waterfall_json(&w, Some("waterfall")));
+            }
+        }
     }
 
     fn live_snapshot_json(&self) -> String {
@@ -2626,6 +2637,11 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
         ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
+        ("GET", "/gaudium/waterfall") => {
+            let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let w = crate::synapse::waterfall::snapshot(since);
+            write_json(&mut stream, 200, &readout::waterfall_json(&w, None));
+        }
         ("GET", "/gaudium/live") => {
             write_json(&mut stream, 200, &state.live_snapshot_json());
         }
@@ -2712,17 +2728,25 @@ fn handle_events_sse(state: &AppState, stream: &mut Conn) {
             return;
         }
     }
+    let mut quiet_since = Instant::now();
     loop {
-        let (evs, closed) = state.hub.since(seq, Duration::from_secs(10));
+        // while a source fills the launch waterfall, its new frames go out within a second
+        state.publish_waterfall();
+        let wait = if crate::synapse::waterfall::active() { Duration::from_secs(1) } else { Duration::from_secs(10) };
+        let (evs, closed) = state.hub.since(seq, wait);
         if closed {
             break;
         }
         if evs.is_empty() {
-            if write_sse_chunk(stream, b":\n\n").is_err() {
-                break;
+            if quiet_since.elapsed() >= Duration::from_secs(10) {
+                if write_sse_chunk(stream, b":\n\n").is_err() {
+                    break;
+                }
+                quiet_since = Instant::now();
             }
             continue;
         }
+        quiet_since = Instant::now();
         for (s, payload) in evs {
             seq = s;
             if write_sse_chunk(stream, format!("data: {payload}\n\n").as_bytes()).is_err() {

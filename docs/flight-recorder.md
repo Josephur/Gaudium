@@ -106,3 +106,44 @@ writes every record as a row.
 The slot numbers and pool ranges are the runtime's stock layout on Gaudi 2. A runtime update
 could move them; the recorder then still reads only inside the block it mapped, but the analyser's
 picture would be wrong until they are updated.
+
+## The launch waterfall, and the recorder on a NIC core (`--flight-recorder-nic`)
+
+The Web UI can draw one bar per launch the card ran: how long its counters rose, how long its reset took,
+its highest MME / TPC / EDMA counts, and for the latest launch the time to every 64 MME signals (a
+progress bar through the layers). `GET /gaudium/waterfall[?since=N]` serves the frames (the newest 256),
+the event stream `/gaudium/events` sends new ones as `{"type":"waterfall",...}` events, and the card
+dialog and the live readout draw them. Two sources fill it, both opt-in:
+
+- **The host recorder** (`--flight-recorder <file>`): its thread already reads the first MME, TPC and EDMA
+  counter of each of the 16 signal sets; every pass steps each set through the verified machine
+  `fw_sm3_step` and frames a launch when it ends. Resolution is the recorder's pass time (about 0.2 ms with
+  the default sleep).
+- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`): the core with ARC
+  number 47 reads the same 48 counters itself, a pass about every 3 us, runs the same machine in its
+  firmware, and keeps one 32-word record per launch (its newest 128 in its own data memory). The engine
+  asks for the new records every 5 ms; a record the core overwrote before the engine read it is counted as
+  lost. The core only reads the counters (one uncached load in the whole image) and writes no sync object
+  and no device memory; no host core is kept busy. When it records, the host's frames are left out.
+
+```
+gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --flight-recorder-nic --serve ...
+gaudium --flight-recorder /var/tmp/fr.bin --serve ...      # the same waterfall from the host's reads
+```
+
+The machine keeps a launch's highest counts and takes the first counter that goes down as the start of
+its reset: the scheduler zeroes a set's counters one after another, so a sample can land in the middle of
+it. A frame whose counters were seen going to zero one after another is marked (amber in the Web UI); its
+counts are the launch's, not the half-reset ones.
+
+What is verified (`verified/flight_waterfall.bend`): the machine (`fw_sm3_step`: an active launch never
+loses its highest counts, a counter that goes down starts the reset and commits nothing, the frame is
+committed with the held counts once all three are back at zero, a clean zero commits at once) and the
+ring's cursor (`fw_wf_pending`, `fw_wf_oldest`, `fw_wf_drain_next`: a reader never gets more than the ring
+holds, never misses a frame it still holds, never moves backwards or past the newest frame). The firmware
+runs the same machine in C: `firmware/nic-core/check/scenario_recorder.txt` checks it under two
+emulators, and the engine's twin runs that scenario through the verified `fw_sm3_step`
+(`nic::twin`). Times are the core's clock (976 MHz) or the host's, and are only reported. The core's
+32-bit timer wraps about every 4.4 s: a frame's later times are counted from its own start, so they
+stay in order inside a launch (shorter than that), while the start times of two launches on either
+side of a wrap are not comparable.

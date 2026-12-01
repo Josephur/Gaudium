@@ -118,6 +118,16 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         256; from 1 to 16384); the oldest records are overwritten. The
                         file's whole size is reserved on disk at the start; without the
                         room the recorder stays off and the engine runs on
+  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware). NIC core ARC 47
+                        follows the counters of the compute sync manager's 16 signal
+                        sets about every 3 us (it only reads them) and keeps one record
+                        per launch: start, last progress, reset, the highest MME / TPC /
+                        EDMA counts and a time every 64 MME signals. The engine reads the
+                        records every 5 ms into the launch waterfall, which the Web UI
+                        draws and GET /gaudium/waterfall serves. Without it,
+                        --flight-recorder <file> feeds the same waterfall from the host's
+                        own reads (coarser). Tokens and speed stay as they are
+                        (docs/flight-recorder.md)
   --check-placement <dir>
                         Diagnostic, opt-in (default: off). Has the graph compiler write
                         its record of every graph it compiles into <dir> (sets

@@ -12,4 +12,5 @@ pub mod profiler;
 pub mod recipe_cache;
 pub mod recipe_trim;
 pub mod upload;
+pub mod waterfall;
 pub mod xfer;
