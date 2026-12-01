@@ -1,0 +1,4 @@
+{
+ "about": "Traced numerical near-ties the gate accepts (AGENTS.md section 7): a run of `row` on `prompt` under `sampling` may differ from its K=0 reference first at generated index `index`, and only when the engine's fork trace for that index is in its log. Each entry says why (the margin, the run that found it). Add an entry only after looking at the trace; never to get a failing method through.",
+ "ties": []
+}
