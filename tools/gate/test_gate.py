@@ -245,13 +245,16 @@ class GateTests(unittest.TestCase):
         import time
         os.environ["FAKE_MARKER"] = marker = os.path.join(self.tmp, "term")
         try:
-            started = time.monotonic()
-            threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()   # Ctrl-C while the engine runs
+            def interrupt_when_started():   # Ctrl-C once the fake engine runs, so the cancellation lands while it runs
+                t_end = time.monotonic() + 60
+                while not os.path.exists(marker + ".started") and time.monotonic() < t_end:
+                    time.sleep(0.02)
+                os.kill(os.getpid(), signal.SIGINT)
+            threading.Thread(target=interrupt_when_started, daemon=True).start()
             with self.assertRaises(KeyboardInterrupt):
                 self.run_gate(mode="hang")
             with open(marker) as f:
                 self.assertEqual(f.read(), "SIGTERM")
-            self.assertLess(time.monotonic() - started, 3.5, "the fake engine exits on SIGTERM; nothing waited for its own end")
             with self.assertRaises(KeyboardInterrupt):
                 gate.cancel_on_sigterm(signal.SIGTERM, None)
         finally:

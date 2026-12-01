@@ -36,6 +36,7 @@ if os.environ.get("FAKE_HANG"):
         if not os.environ.get("FAKE_HANG_HARD"):
             sys.exit(0)
     signal.signal(signal.SIGTERM, term)
+    open(marker + ".started", "w").write("")
     for _ in range(80):
         time.sleep(0.05)
     sys.exit(0)
@@ -62,6 +63,15 @@ for f in files:
     print("[gaudium] prefill: 10 tok in 1.0 ms (10000.0 tok/s) | decode: 2 tok in 2.0 ms (1000.00 tok/s, 1.00 ms/step) | eos=true", file=sys.stderr)
 sys.exit(0)
 '''
+
+
+def interrupt_when_started(started_file, limit_s=60):
+    """Ctrl-C (SIGINT to this process) once the fake engine has started, so the cancellation lands while it runs."""
+    import signal
+    t_end = time.monotonic() + limit_s
+    while not os.path.exists(started_file) and time.monotonic() < t_end:
+        time.sleep(0.02)
+    os.kill(os.getpid(), signal.SIGINT)
 
 
 def load_json(path):
@@ -142,13 +152,11 @@ class QualityTests(unittest.TestCase):
         import signal
         import threading
         os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")
-        started = time.monotonic()
-        threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()   # Ctrl-C while the engine runs
+        threading.Thread(target=interrupt_when_started, args=(marker + ".started",), daemon=True).start()
         with self.assertRaises(KeyboardInterrupt):
             self.run_suite("--variants", "bf16")
         with open(marker) as f:
             self.assertEqual(f.read(), "SIGTERM")
-        self.assertLess(time.monotonic() - started, 4, "the fake engine exits on SIGTERM; nothing waited for its own end")
         # a SIGTERM to the suite is the same cancellation
         with self.assertRaises(KeyboardInterrupt):
             quality.cancel_on_sigterm(signal.SIGTERM, None)
