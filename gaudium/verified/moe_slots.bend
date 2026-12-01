@@ -359,3 +359,14 @@ law ms_stage_sid_within:
 
 def ms_stage_sid_within(s, j, x):
   ms_stage_within_go(s, j, x, Nat.is_lt(j, x), {==})
+
+# promise: every staged position is read at its own index past the slots, so no two staged experts share a view.
+# harm: two staged experts would read the same weights and one of them would compute its rows with the other's.
+# catches: the staged index taken as the larger of the slot count and the position (Nat.max(s, j))
+law ms_stage_sid_distinct:
+  for +s: Nat
+  for +j: Nat
+  {Nat.sub(ms_stage_sid(s, j), s) == j : Nat}
+
+def ms_stage_sid_distinct(s, j):
+  L.nat_add_sub_cancel_l(s, j)
