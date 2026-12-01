@@ -1,0 +1,39 @@
+# gaudium.service: the Gaudium server as a system service. Installed by the .deb, .rpm and Arch packages, NOT enabled.
+#
+#   1. Build the kernels once with your Intel Gaudi SDK:   sudo gaudium-build-kernels
+#   2. Name the model and the other options:               sudo $EDITOR /etc/gaudium/gaudium.env
+#   3. Start it, and at boot if you want:                  sudo systemctl enable --now gaudium
+#
+# Logs: journalctl -u gaudium. The runtime's own logs go to /var/log/gaudium.
+#
+# Only one process may open the card: stop this service before any other job that uses it. Stopping lets the engine
+# drain what it queued on the card (TimeoutStopSec), which a forced kill would not.
+[Unit]
+Description=Gaudium inference server for the Intel Gaudi 2 (OpenAI-compatible API and Web UI)
+Documentation=file:///usr/share/doc/gaudium/PACKAGES.md
+After=network-online.target
+Wants=network-online.target
+# a server that fails at start (a model that does not fit, a missing kernel) is not restarted in a loop
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/gaudium/gaudium.env
+# the package's places; gaudium.env may override them
+Environment=GAUDIUM_UI_DIR=/usr/share/gaudium/ui
+Environment=GAUDIUM_KERNELS=/var/lib/gaudium/kernels
+Environment=GAUDIUM_RECIPE_CACHE=/var/cache/gaudium
+Environment=HABANA_LOGS=/var/log/gaudium
+CacheDirectory=gaudium
+LogsDirectory=gaudium
+ExecStart=/usr/bin/gaudium --serve $GAUDIUM_SERVE_ARGS
+# the engine pins host memory for its transfers to the card
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+TimeoutStopSec=300
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

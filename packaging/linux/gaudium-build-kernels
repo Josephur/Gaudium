@@ -1,0 +1,19 @@
+#!/bin/sh
+# gaudium-build-kernels: compiles Gaudium's TPC kernels and graph-compiler glue libraries with this host's Intel Gaudi SDK.
+#
+#   gaudium-build-kernels [<output dir>] [make options...]    default output: /var/lib/gaudium/kernels
+#
+# The package ships the kernel sources only (/usr/share/gaudium/kernels): the SDK's licence does not allow shipping what
+# its compiler produces. Run this once after installing the package, and again after installing another SDK release.
+# Needs tpc-clang (habanalabs-tools), the SDK headers in /usr/include/habanalabs (habanalabs-graph), make and g++.
+set -eu
+src=/usr/share/gaudium/kernels
+out=${1:-/var/lib/gaudium/kernels}
+[ $# -gt 0 ] && shift
+case $out in /*) ;; *) out=$(pwd)/$out ;; esac
+case $out in */kernels) ;; *) echo "gaudium-build-kernels: the output directory must end in /kernels (got $out)" >&2; exit 2 ;; esac
+command -v "${TPC_CC:-tpc-clang}" >/dev/null 2>&1 || {
+  echo "gaudium-build-kernels: ${TPC_CC:-tpc-clang} not found: install the Intel Gaudi SDK (habanalabs-tools) first" >&2; exit 1; }
+mkdir -p "$out"
+make -C "$src" BUILD="${out%/kernels}" -j"$(nproc)" "$@"
+echo "gaudium-build-kernels: kernels in $out"
