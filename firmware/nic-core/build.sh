@@ -63,12 +63,15 @@ if grep -P "\t(b|bl|j|jl|br)[a-z_0-9]*\.d\s" "$DIS"; then echo "FAIL: delay slot
 # exactly one uncached store (the start acknowledgement) and no uncached load
 NST=$(grep -cE "\sst[bhw]?\.di\s" "$DIS" || true)
 if [ "$NST" != 1 ]; then echo "FAIL: $NST uncached stores, expected 1"; exit 1; fi
-if grep -E "\sld[bhw]?\.di\s" "$DIS"; then echo "FAIL: uncached load"; exit 1; fi
+# exactly one uncached load: the recorder's read of a sync-manager counter (sm3_count)
+NLD=$(grep -cE "\sld[bhw]?\.di\s" "$DIS" || true)
+if [ "$NLD" != 1 ]; then echo "FAIL: $NLD uncached loads, expected 1 (sm3_count)"; exit 1; fi
 # aux registers written: core set-up, the timer, the cache flush / invalidate, and the six window registers only
 ALLOWED_SR='^(sr \[control0\]|sr \[limit0\]|sr \[94\]|sr \[dc_ctrl\]|sr \[ic_ctrl\]|sr \[int_vector_base\]|sr \[0x4b\]|sr \[0x47\]|sr \[dc_flsh\]|sr \[dc_ivdc\]|sr \[0x8000016[048c]\]|sr \[0x8000017[8c]\]|kflag r5)$'
 BAD=$(grep -E "\s(sr|kflag)\s" "$DIS" | sed -E 's/.*\t(sr|kflag)\t/\1 /; s/sr [^,]*,/sr /' | sort -u | grep -Ev "$ALLOWED_SR" || true)
 if [ -n "$BAD" ]; then echo "FAIL: aux write outside the list:"; echo "$BAD"; exit 1; fi
 echo "uncached stores (st.di):"; grep -E "\sst[bhw]?\.di\s" "$DIS" | sed -E 's/^ *//'
+echo "uncached loads (ld.di):"; grep -E "\sld[bhw]?\.di\s" "$DIS" | sed -E 's/^ *//'
 echo "aux writes (sr/kflag):"; grep -E "\s(sr|kflag)\s" "$DIS" | sed -E 's/.*\t(sr|kflag)\t/  \1 /' | sort | uniq -c
 echo "aux reads (lr):";        grep -E "\slr\s" "$DIS" | sed -E 's/.*\tlr\t[^,]*,/  lr /' | sort | uniq -c
 sha256sum "$OUT/$NAME.bin" | tee "$OUT/$NAME.bin.sha256"

@@ -3,8 +3,10 @@
  * One image is loaded on every NIC queue-manager ARC core of a Gaudi 2 (the runtime loads one
  * image per engine cluster). A core takes its role from its ARC number: one core summarises and
  * scores the context ("radar"), one runs linear probes on hidden-state rows ("probes"), one looks
- * for non-finite elements in rows of a step's logits ("watchdog", for the circuit breaker), every
- * other core answers the runtime's start handshake and idles.
+ * for non-finite elements in rows of a step's buffer ("watchdog", for the circuit breaker), one
+ * records the progress of every launch from the compute sync manager's counters ("recorder", the
+ * flight recorder of --flight-recorder-nic), every other core answers the runtime's start
+ * handshake and idles.
  *
  * Everything the engine and a core exchange lives in the core's own data memory (DCCM, 32 KiB):
  * a control block at NICFW_BLOCK_OFF with a one-request mailbox, a parameter area the engine
@@ -30,10 +32,12 @@
 #define NICFW_ARC_RADAR        45
 #define NICFW_ARC_PROBES       46
 #define NICFW_ARC_WATCHDOG     68
+#define NICFW_ARC_RECORDER     47
 #define NICFW_ROLE_IDLE        0
 #define NICFW_ROLE_RADAR       1
 #define NICFW_ROLE_PROBES      2
 #define NICFW_ROLE_WATCHDOG    3
+#define NICFW_ROLE_RECORDER    4
 
 /* start acknowledgement to the runtime: every engine core writes 1 to the address the runtime
  * left in aux SCRATCHPAD_0, a queue manager's fence register in config space (0xF4xxA2A0). */
@@ -54,6 +58,8 @@
 #define NICFW_REQ_PROBE_STEP   33
 #define NICFW_REQ_WD_CONFIG    48
 #define NICFW_REQ_WD_SCAN      49
+#define NICFW_REQ_FR_START     50             /* clear the record and start following the launch counters */
+#define NICFW_REQ_FR_READ      52             /* a0 = first record wanted: copies records to the results */
 
 /* answer status */
 #define NICFW_OK               0
@@ -148,6 +154,44 @@
 #define NICFW_WR_BITS          3
 #define NICFW_WR_NONE          0xFFFFFFFFu    /* row / element words when nothing was found */
 
+/* The recorder (ARC 47). It reads, and only reads, three counters of each of the 16 signal sets
+ * of sync manager 3 (config space, uncached): the first MME, TPC and EDMA slot of a set. A set's
+ * counters rise while a launch runs on it and go back to zero, one after another, when it ends.
+ * One record per launch: when it started, when its counters last rose, when the reset began and
+ * ended, the highest counts, and the time at every 64 MME signals. The core keeps the newest
+ * NICFW_FR_RING records in its data memory; FR_READ copies up to NICFW_FR_READ_MAX of them. */
+#define NICFW_FR_SETS          16
+#define NICFW_FR_SM_BASE       0xF4702000u    /* sync manager 3, object 2048: signal set 0 */
+#define NICFW_FR_SET_STRIDE    0x200u         /* 128 objects per set */
+#define NICFW_FR_MME_OFF       0x000u         /* slot 0 */
+#define NICFW_FR_TPC_OFF       0x040u         /* slot 16 */
+#define NICFW_FR_EDMA_OFF      0x140u         /* slot 80 */
+#define NICFW_FR_COUNT_MASK    0x7FFFu        /* bits 14:0 hold the count */
+#define NICFW_FR_BUCKETS       16
+#define NICFW_FR_BUCKET_STEP   64             /* MME signals per progress mark */
+#define NICFW_FR_REC_WORDS     32
+#define NICFW_FR_RING          128            /* records the core keeps */
+#define NICFW_FR_READ_MAX      31             /* records one FR_READ copies */
+#define NICFW_FR_RES_HEAD      4              /* result words before the first record */
+/* record words */
+#define NICFW_FRR_SEQ          0              /* 1-based, in the order the launches ended */
+#define NICFW_FRR_SET          1
+#define NICFW_FRR_T_START      2              /* TIMER0 cycles */
+#define NICFW_FRR_T_LAST       3
+#define NICFW_FRR_T_RESET      4
+#define NICFW_FRR_T_DONE       5
+#define NICFW_FRR_MME          6              /* highest counts */
+#define NICFW_FRR_TPC          7
+#define NICFW_FRR_EDMA         8
+#define NICFW_FRR_SAMPLES      9
+#define NICFW_FRR_FLAGS        10             /* bit 0: the counters went to zero one after another */
+#define NICFW_FRR_BUCKET0      11             /* cycles from the start to 64 * (k + 1) MME signals; 0 = not reached */
+/* FR_READ result words */
+#define NICFW_FRS_WRITTEN      0              /* records written since FR_START */
+#define NICFW_FRS_FIRST        1              /* sequence number of the first record copied */
+#define NICFW_FRS_COUNT        2              /* records copied */
+#define NICFW_FRS_PASSES       3              /* sampling passes since FR_START */
+
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 struct nicfw_block {
@@ -195,6 +239,11 @@ struct nicfw_block {
     uint32_t win_orig_ofs[2];/* 0xc4 */
     uint32_t win_sets;       /* 0xcc  window register writes done */
     uint32_t saturated;      /* 0xd0  elements that hit a fixed-point limit, since the last CONFIG */
+    uint32_t fr_written;     /* 0xd4  recorder: records written since FR_START */
+    uint32_t fr_passes;      /* 0xd8  recorder: sampling passes since FR_START */
+    uint32_t fr_active;      /* 0xdc  recorder: sets with a launch counting (bit per set) */
+    uint32_t fr_resetting;   /* 0xe0  recorder: sets whose counters are going back to zero */
+    uint32_t fr_cold;        /* 0xe4  recorder: the idle set the next pass also reads */
 };
 #endif
 

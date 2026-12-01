@@ -21,6 +21,7 @@ pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
 pub const PROBES_FLAG: &str = "--mind-reader";
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
+pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
 
 /// The capture file of engine load `load` of this process (0 for the first): a process that
 /// loads an engine again (a server after an idle release, or with another model) writes a new
@@ -44,6 +45,9 @@ pub struct Options {
     /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
     /// breaker's options).
     pub watchdog: bool,
+    /// The flight recorder on a NIC core (`--flight-recorder-nic`): a feature of the device, not
+    /// of a model's decode steps.
+    pub recorder: bool,
 }
 
 impl Options {
@@ -90,6 +94,11 @@ impl FrontOptions {
         };
         if name == RADAR_FLAG {
             self.o.radar = true;
+            args.remove(1);
+            return Ok(true);
+        }
+        if name == RECORDER_FLAG {
+            self.o.recorder = true;
             args.remove(1);
             return Ok(true);
         }
@@ -318,6 +327,13 @@ mod tests {
         assert_eq!(rest, v(&["gaudium", "--serve"]));
         assert!(take_all(v(&["gaudium", PROBES_FLAG])).is_err());
         assert!(take_all(v(&["gaudium", PROBES_FLAG, "--serve"])).is_err());
+    }
+
+    #[test]
+    fn the_recorder_is_a_device_feature() {
+        let (o, rest) = take_all(v(&["gaudium", RECORDER_FLAG, "--serve"])).unwrap();
+        assert!(o.recorder && !o.any());
+        assert_eq!(rest, v(&["gaudium", "--serve"]));
     }
 
     #[test]

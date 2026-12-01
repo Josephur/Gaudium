@@ -14,10 +14,12 @@ pub const ST_FAULT: u32 = 0xFA17;
 pub const ARC_RADAR: u32 = 45;
 pub const ARC_PROBES: u32 = 46;
 pub const ARC_WATCHDOG: u32 = 68;
+pub const ARC_RECORDER: u32 = 47;
 pub const ROLE_IDLE: u32 = 0;
 pub const ROLE_RADAR: u32 = 1;
 pub const ROLE_PROBES: u32 = 2;
 pub const ROLE_WATCHDOG: u32 = 3;
+pub const ROLE_RECORDER: u32 = 4;
 
 pub const HS_DONE: u32 = 1;
 
@@ -30,6 +32,8 @@ pub const REQ_PROBE_CONFIG: u32 = 32;
 pub const REQ_PROBE_STEP: u32 = 33;
 pub const REQ_WD_CONFIG: u32 = 48;
 pub const REQ_WD_SCAN: u32 = 49;
+pub const REQ_FR_START: u32 = 50;
+pub const REQ_FR_READ: u32 = 52;
 
 pub const OK: u32 = 0;
 pub const REFUSED_ARG: u32 = 1;
@@ -101,6 +105,38 @@ pub const WR_ELEM: usize = 2;
 pub const WR_BITS: usize = 3;
 pub const WR_NONE: u32 = 0xFFFF_FFFF;
 
+/// The recorder: three counters of each of the 16 signal sets of sync manager 3, one record of
+/// 32 words per launch, the newest `FR_RING` kept on the core, `FR_READ_MAX` per read.
+pub const FR_SETS: u64 = 16;
+pub const FR_SM_BASE: u32 = 0xF470_2000;
+pub const FR_SET_STRIDE: u32 = 0x200;
+pub const FR_MME_OFF: u32 = 0x000;
+pub const FR_TPC_OFF: u32 = 0x040;
+pub const FR_EDMA_OFF: u32 = 0x140;
+pub const FR_COUNT_MASK: u32 = 0x7FFF;
+pub const FR_BUCKETS: usize = 16;
+pub const FR_BUCKET_STEP: u64 = 64;
+pub const FR_REC_WORDS: usize = 32;
+pub const FR_RING: u64 = 128;
+pub const FR_READ_MAX: u64 = 31;
+pub const FR_RES_HEAD: usize = 4;
+pub const FRR_SEQ: usize = 0;
+pub const FRR_SET: usize = 1;
+pub const FRR_T_START: usize = 2;
+pub const FRR_T_LAST: usize = 3;
+pub const FRR_T_RESET: usize = 4;
+pub const FRR_T_DONE: usize = 5;
+pub const FRR_MME: usize = 6;
+pub const FRR_TPC: usize = 7;
+pub const FRR_EDMA: usize = 8;
+pub const FRR_SAMPLES: usize = 9;
+pub const FRR_FLAGS: usize = 10;
+pub const FRR_BUCKET0: usize = 11;
+pub const FRS_WRITTEN: usize = 0;
+pub const FRS_FIRST: usize = 1;
+pub const FRS_COUNT: usize = 2;
+pub const FRS_PASSES: usize = 3;
+
 /// Byte offsets of the control block's words (the `struct nicfw_block` of the header).
 pub mod block {
     pub const MAGIC: u64 = 0x00;
@@ -125,6 +161,10 @@ pub mod block {
     pub const REQ_A2: u64 = 0x7c;
     pub const REQ_A3: u64 = 0x80;
     pub const SATURATED: u64 = 0xd0;
+    pub const FR_WRITTEN: u64 = 0xd4;
+    pub const FR_PASSES: u64 = 0xd8;
+    pub const FR_ACTIVE: u64 = 0xdc;
+    pub const FR_RESETTING: u64 = 0xe0;
 }
 
 /// The image file: an 11-word header, the data-memory image, the code image.
@@ -185,6 +225,39 @@ mod tests {
             ("NICFW_WR_ELEM", WR_ELEM as u64),
             ("NICFW_WR_BITS", WR_BITS as u64),
             ("NICFW_WR_NONE", WR_NONE as u64),
+            ("NICFW_ARC_RECORDER", ARC_RECORDER as u64),
+            ("NICFW_ROLE_RECORDER", ROLE_RECORDER as u64),
+            ("NICFW_REQ_FR_START", REQ_FR_START as u64),
+            ("NICFW_REQ_FR_READ", REQ_FR_READ as u64),
+            ("NICFW_FR_SETS", FR_SETS),
+            ("NICFW_FR_SM_BASE", FR_SM_BASE as u64),
+            ("NICFW_FR_SET_STRIDE", FR_SET_STRIDE as u64),
+            ("NICFW_FR_MME_OFF", FR_MME_OFF as u64),
+            ("NICFW_FR_TPC_OFF", FR_TPC_OFF as u64),
+            ("NICFW_FR_EDMA_OFF", FR_EDMA_OFF as u64),
+            ("NICFW_FR_COUNT_MASK", FR_COUNT_MASK as u64),
+            ("NICFW_FR_BUCKETS", FR_BUCKETS as u64),
+            ("NICFW_FR_BUCKET_STEP", FR_BUCKET_STEP),
+            ("NICFW_FR_REC_WORDS", FR_REC_WORDS as u64),
+            ("NICFW_FR_RING", FR_RING),
+            ("NICFW_FR_READ_MAX", FR_READ_MAX),
+            ("NICFW_FR_RES_HEAD", FR_RES_HEAD as u64),
+            ("NICFW_FRR_SEQ", FRR_SEQ as u64),
+            ("NICFW_FRR_SET", FRR_SET as u64),
+            ("NICFW_FRR_T_START", FRR_T_START as u64),
+            ("NICFW_FRR_T_LAST", FRR_T_LAST as u64),
+            ("NICFW_FRR_T_RESET", FRR_T_RESET as u64),
+            ("NICFW_FRR_T_DONE", FRR_T_DONE as u64),
+            ("NICFW_FRR_MME", FRR_MME as u64),
+            ("NICFW_FRR_TPC", FRR_TPC as u64),
+            ("NICFW_FRR_EDMA", FRR_EDMA as u64),
+            ("NICFW_FRR_SAMPLES", FRR_SAMPLES as u64),
+            ("NICFW_FRR_FLAGS", FRR_FLAGS as u64),
+            ("NICFW_FRR_BUCKET0", FRR_BUCKET0 as u64),
+            ("NICFW_FRS_WRITTEN", FRS_WRITTEN as u64),
+            ("NICFW_FRS_FIRST", FRS_FIRST as u64),
+            ("NICFW_FRS_COUNT", FRS_COUNT as u64),
+            ("NICFW_FRS_PASSES", FRS_PASSES as u64),
             ("NICFW_ROLE_IDLE", ROLE_IDLE as u64),
             ("NICFW_ROLE_RADAR", ROLE_RADAR as u64),
             ("NICFW_ROLE_PROBES", ROLE_PROBES as u64),
@@ -295,6 +368,10 @@ mod tests {
             ("req_a2", block::REQ_A2),
             ("req_a3", block::REQ_A3),
             ("saturated", block::SATURATED),
+            ("fr_written", block::FR_WRITTEN),
+            ("fr_passes", block::FR_PASSES),
+            ("fr_active", block::FR_ACTIVE),
+            ("fr_resetting", block::FR_RESETTING),
         ] {
             assert_eq!(off(field), mine, "{field}");
         }
@@ -302,7 +379,11 @@ mod tests {
 
     #[test]
     fn areas_do_not_overlap() {
-        assert!(BLOCK_OFF + 0xd4 <= 0x800, "the control block ends before the stack");
+        assert!(BLOCK_OFF + 0xe8 <= 0x800, "the control block ends before the stack");
+        // the recorder's records, after its read header, fit the result area
+        assert!(FR_RES_HEAD as u64 + FR_READ_MAX * FR_REC_WORDS as u64 <= RESULT_WORDS);
+        assert!(FRR_BUCKET0 + FR_BUCKETS <= FR_REC_WORDS);
+        assert!(FR_RING.is_power_of_two());
         assert!(PARAM_OFF + 4 * PARAM_WORDS <= RESULT_OFF);
         assert!(RESULT_OFF + 4 * RESULT_WORDS <= DCCM_BYTES);
         assert!(RC_LUT + 256 <= PARAM_WORDS as usize);

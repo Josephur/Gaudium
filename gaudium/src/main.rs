@@ -147,6 +147,16 @@ fn print_usage() {
          \x20                       256; from 1 to 16384); the oldest records are overwritten. The\n\
          \x20                       file's whole size is reserved on disk at the start; without the\n\
          \x20                       room the recorder stays off and the engine runs on\n\
+         \x20 --flight-recorder-nic Opt-in (default: off; needs --nic-firmware). NIC core ARC 47\n\
+         \x20                       follows the counters of the compute sync manager's 16 signal\n\
+         \x20                       sets about every 3 us (it only reads them) and keeps one record\n\
+         \x20                       per launch: start, last progress, reset, the highest MME / TPC /\n\
+         \x20                       EDMA counts and a time every 64 MME signals. The engine reads the\n\
+         \x20                       records every 5 ms into the launch waterfall, which the Web UI\n\
+         \x20                       draws and GET /gaudium/waterfall serves. Without it,\n\
+         \x20                       --flight-recorder <file> feeds the same waterfall from the host's\n\
+         \x20                       own reads (coarser). Tokens and speed stay as they are\n\
+         \x20                       (docs/flight-recorder.md)\n\
          \x20 --check-placement <dir>\n\
          \x20                       Diagnostic, opt-in (default: off). Has the graph compiler write\n\
          \x20                       its record of every graph it compiles into <dir> (sets\n\
@@ -3939,6 +3949,14 @@ fn main() {
     }
     match nic_options.finish() {
         Ok(mut o) => {
+            if o.recorder && nic_firmware.is_none() {
+                eprintln!(
+                    "FAIL: {} needs {} <image> (and --no-comm-layer)",
+                    gaudium::nic::options::RECORDER_FLAG,
+                    gaudium::nic::start::FLAG
+                );
+                process::exit(2);
+            }
             o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
             gaudium::nic::options::configure(o)
         }

@@ -11,6 +11,8 @@ communication they are idle. The engine can load this image on them (`gaudium --
 | 46 | probes | multiplies rows of probe weights with hidden-state rows (`docs/mind-reader.md`) |
 | 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (`docs/circuit-breaker.md`) |
 | 47..67 | none | answers the runtime's start handshake and idles |
+| 47 | recorder | follows the compute sync manager's launch counters, one record per launch (`docs/flight-recorder.md`) |
+| 48..68 | none | answers the runtime's start handshake and idles |
 
 The runtime loads one image per engine cluster, so all 24 cores get the same image; a core reads its
 ARC number and takes its role from it.
@@ -28,6 +30,7 @@ No built image is in the repository. Build it, run both checks, then hand the `.
 | `build.sh` | compiles, packs and audits the listing |
 | `check/gen_scenario.py` | writes the scenario files from an integer model of the firmware written independently of `main.c` |
 | `check/scenario_*.txt` | the four scenarios: the radar core, the probe core, the watchdog core, a core without a role |
+| `check/scenario_*.txt` | the four scenarios: the radar core, the probe core, the recorder core, a core without a role |
 | `check/run_fwcheck.sh`, `check/ArcFwCheck.java` | runs a scenario in Ghidra's p-code emulator |
 | `check/run_simcheck.sh`, `check/gen_gdb.py` | runs the same scenario under QEMU's ARCv2 model, driven by gdb |
 
@@ -46,7 +49,8 @@ Output: `out/eng_gaudium_nic.bin` (and the ELF, map, listings and its SHA-256). 
   first word is the runtime's canary);
 - the listing holds an instruction class the image may not use: atomics, floating point, 64-bit pairs, vector
   forms, zero-overhead loops, delay slots, or one of the forms under "Emulator limits";
-- there is more than one uncached store (the start acknowledgement) or any uncached load;
+- there is more than one uncached store (the start acknowledgement), or another number of uncached loads than one
+  (the recorder's read of a sync-manager counter, `sm3_count`);
 - an auxiliary register is written that is not on the list: core set-up, the timer, the data-cache flush and
   invalidate registers, and the six registers of the two spare address windows.
 
@@ -59,6 +63,9 @@ QEMU_ARC=<qemu-system-arc> ARC_GNU_BIN=<toolchain>/bin check/run_simcheck.sh che
 
 and the same for `scenario_probes.txt`, `scenario_watchdog.txt` and `scenario_idle.txt`: eight runs, each ending
 in `FWCHECK PASS` / `SIMCHECK PASS`. With `NIC_FW_OUT` set, both scripts read the image from that directory. The Ghidra check needs the community ARCv2 language module; QEMU needs an ARC system
+and the same for `scenario_probes.txt`, `scenario_recorder.txt` and `scenario_idle.txt`: eight runs, each
+ending in `FWCHECK PASS` / `SIMCHECK PASS`. With `NIC_FW_OUT` set, both scripts read the image from that
+directory. The Ghidra check needs the community ARCv2 language module; QEMU needs an ARC system
 emulator (the one in the Zephyr SDK host tools was used, `-M arc-sim -cpu archs`).
 
 A scenario presets registers and memory, boots the image, sends mailbox requests and states what every
@@ -73,6 +80,7 @@ compares a card's answers with that model at real shapes.
 
 Regenerate the scenarios after a layout change: `python3 check/gen_scenario.py radar > check/scenario_radar.txt`
 (and `probes`, `watchdog`, `idle`).
+(and `probes`, `recorder`, `idle`).
 
 ### Emulator limits
 
@@ -123,12 +131,17 @@ The checks also rely on two fixes to the module's carry flag (`cmp_s`, `neg`) an
 - **Watchdog.** `WD_CONFIG` (row length and the bytes from one row to the next), `WD_SCAN` (each named row of
   BF16 values read a 32-bit word at a time; an element whose exponent field is all ones, an infinity or a NaN,
   is counted, and the first one's row, element and bits are kept).
+- **Recorder.** `FR_START` (clear the record, start sampling), `FR_READ` (copy up to 31 records from a given
+  number on). While started, every loop also reads the first MME, TPC and EDMA counter of each signal set that
+  has a launch counting or resetting, and of one idle set in turn (sync manager 3, objects 2048 + 128 s +
+  {0, 16, 80}, through `sm3_count`, the image's only uncached load), and keeps one record per launch.
 - **Stop.** Puts both windows back as the runtime left them.
 - **Faults.** Any exception or interrupt stores its cause in the control block and halts the core; the engine
   reports it and sends the core nothing more.
 
-The image never touches the regions the runtime uses, a queue, a sync object, a NIC or any register that
-selects an address space, and it writes to config space exactly once (the start acknowledgement).
+The image never touches the regions the runtime uses, a queue, a NIC or any register that selects an address
+space, never writes a sync object, writes to config space exactly once (the start acknowledgement) and reads
+from it only the recorder's 48 counters.
 
 ## Memory map (data memory, 32 KiB)
 
@@ -140,7 +153,7 @@ selects an address space, and it writes to config space exactly once (the start 
 | `0x0800` | stack (2 KiB) |
 | `0x1000` | request parameters, written by the engine (384 words) |
 | `0x1600` | results, written by the core before it acknowledges (1024 words) |
-| `0x2600` | the core's work memory |
+| `0x2600` | the core's work memory (the recorder: 16 set trackers, then 128 records of 32 words) |
 
 Measured on a card (`gaudium --nic-selftest`, firmware as in this tree): a summary of 256 positions x 4 heads x
 256 elements takes 7.3 ms with BF16 keys and 4.0 ms with one-byte keys; the scores of 1024 summaries take 12 to

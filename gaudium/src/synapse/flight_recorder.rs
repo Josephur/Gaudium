@@ -83,6 +83,8 @@ pub const SYNC_MANAGER: u16 = 3;
 pub const SM3_OBJS_BASE: u64 = 0x1000_007F_FC70_0000;
 /// Bytes per sync object.
 pub const OBJ_WORD: u64 = 4;
+/// The count a sync object holds: bits 14:0 (the rest are flags of a write).
+pub const COUNT_MASK: u32 = 0x7FFF;
 /// Objects followed, `[lo, hi)`: the compute completion-queue slots and long launch counters
 /// (1024..1920), the 16 signal sets of 128 per-engine counters and the completion queues'
 /// watchdog objects (2048..4111). The runtime's stock pool layout, as measured on the card.
@@ -773,6 +775,16 @@ fn poll(
     rf.set_state(STATE_POLLING);
     let mut sched = Schedule::new(n);
     let mut cold: Vec<usize> = Vec::with_capacity(COLD_QUOTA as usize);
+    // the launch waterfall from the signal sets' counters (left to the NIC core when it records)
+    let sets: Option<Vec<[usize; 3]>> = (0..super::waterfall::SETS)
+        .map(|s| {
+            let o = super::waterfall::set_objects(s);
+            let at = |obj: u16| objs.iter().position(|&x| x == obj);
+            Some([at(o[0])?, at(o[1])?, at(o[2])?])
+        })
+        .collect();
+    let mut tracker = super::waterfall::HostTracker::new();
+    super::waterfall::set_source(false, sets.is_some());
     // totals carry on from the sessions before; the thread CPU clock starts at this thread
     let mut st = Stats {
         passes: rf.get_u64(|h| unsafe { std::ptr::addr_of_mut!((*h).passes) }),
@@ -808,6 +820,18 @@ fn poll(
             reads += 1;
         }
         let tb = now();
+        if let (Some(sets), false) = (&sets, super::waterfall::nic_active()) {
+            let mut frames = Vec::new();
+            for (s, ix) in sets.iter().enumerate() {
+                let c = |i: usize| u64::from(last[ix[i]] & COUNT_MASK);
+                if let Some(f) = tracker.sample(s, c(0), c(1), c(2), tb) {
+                    frames.push(f);
+                }
+            }
+            if !frames.is_empty() {
+                super::waterfall::add(frames, st.passes + 1, 0);
+            }
+        }
         let read_ns = tb - ta;
         st.passes += 1;
         st.reads += reads;
@@ -844,6 +868,7 @@ fn poll(
             std::thread::sleep(sleep);
         }
     }
+    super::waterfall::set_source(false, false);
     st.session_cpu_ns = thread_cpu_ns();
     st.cpu_ns = cpu_before + st.session_cpu_ns;
     st.t_end_ns = now();

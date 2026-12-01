@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
 import { placementOf, drafterNames } from '../lib/model.js';
+import { WaterfallPanel } from './readout.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
 
@@ -152,7 +153,7 @@ function visionLine(props) {
   return parts.join(' · ');
 }
 
-export function CardDialog({ engine, hello, live, onClose, onAction, now, engineAt, desc, props }) {
+export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, now, engineAt, desc, props }) {
   const pl = desc ? placementOf(desc) : null;
   const e = engine || {};
   const info = e.info || (hello && hello.engine_info) || {};
@@ -198,6 +199,7 @@ export function CardDialog({ engine, hello, live, onClose, onAction, now, engine
       <dt>host</dt><dd>${prof.host ? `enqueue ${fmtInt(prof.host.enqueue_us)} µs, synLaunch ${fmtInt(prof.host.launch_us)} µs` : '–'}</dd>
       ${live.source === 'mock' ? html`<dt>source</dt><dd>mock: modelled, not measured</dd>` : null}
     </dl></div>` : null}
+    ${waterfall && (waterfall.active || (waterfall.frames && waterfall.frames.length)) ? html`<div class="card-sec"><h3>Flight recorder</h3><${WaterfallPanel} wf=${waterfall} /></div>` : null}
   </${Dialog}>`;
 }
 

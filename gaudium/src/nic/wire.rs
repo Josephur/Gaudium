@@ -202,6 +202,72 @@ impl WatchdogSetup {
     }
 }
 
+/// One record of the flight recorder's core (`fw::FRR_*` words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrRecord {
+    pub seq: u32,
+    pub set: u32,
+    pub t_start: u32,
+    pub t_last: u32,
+    pub t_reset: u32,
+    pub t_done: u32,
+    pub mme: u32,
+    pub tpc: u32,
+    pub edma: u32,
+    pub samples: u32,
+    pub flags: u32,
+    pub marks: Vec<u32>,
+}
+
+impl FrRecord {
+    pub fn from_words(w: &[u32]) -> Self {
+        Self {
+            seq: w[fw::FRR_SEQ],
+            set: w[fw::FRR_SET],
+            t_start: w[fw::FRR_T_START],
+            t_last: w[fw::FRR_T_LAST],
+            t_reset: w[fw::FRR_T_RESET],
+            t_done: w[fw::FRR_T_DONE],
+            mme: w[fw::FRR_MME],
+            tpc: w[fw::FRR_TPC],
+            edma: w[fw::FRR_EDMA],
+            samples: w[fw::FRR_SAMPLES],
+            flags: w[fw::FRR_FLAGS],
+            marks: w[fw::FRR_BUCKET0..fw::FRR_BUCKET0 + fw::FR_BUCKETS].to_vec(),
+        }
+    }
+}
+
+/// What one read of the recorder's core gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrRead {
+    /// Records the core wrote since its start; the first copied (later than the one asked for
+    /// when the core's ring had moved on); the copies; the core's sampling passes.
+    pub written: u32,
+    pub first: u32,
+    pub records: Vec<FrRecord>,
+    pub passes: u32,
+}
+
+/// Clears the core's record and starts it.
+pub fn fr_start(core: &mut CoreLink) -> Result<Ack, String> {
+    core.request(fw::REQ_FR_START, [0; 4], &[], TIMEOUT)
+}
+
+/// The records from number `want` on (at most `fw::FR_READ_MAX`).
+pub fn fr_read(core: &mut CoreLink, want: u32) -> Result<FrRead, String> {
+    let ack = core.request(fw::REQ_FR_READ, [want, 0, 0, 0], &[], TIMEOUT)?;
+    let n = (ack.extra as u64).min(fw::FR_READ_MAX) as usize;
+    let w = core.results(fw::FR_RES_HEAD + n * fw::FR_REC_WORDS);
+    if w.len() < fw::FR_RES_HEAD + n * fw::FR_REC_WORDS {
+        return Err("the recorder's answer does not fit the result area".into());
+    }
+    let records = (0..n)
+        .map(|i| FrRecord::from_words(&w[fw::FR_RES_HEAD + i * fw::FR_REC_WORDS..fw::FR_RES_HEAD + (i + 1) * fw::FR_REC_WORDS]))
+        .collect();
+    Ok(FrRead { written: w[fw::FRS_WRITTEN], first: w[fw::FRS_FIRST], records, passes: w[fw::FRS_PASSES] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
