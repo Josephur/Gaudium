@@ -5,6 +5,7 @@
 #   make -j"$(nproc)" qwen3   Build the minimal Qwen3-8B kernel subset + libgaudium_tpc.so
 #   make glue                 Build only the Synapse Graph Compiler glue plugins
 #   make clean                Remove built kernel artifacts in $(KDIR)
+#   make sim-run              Run kernels on the SDK's TPC simulator against host references (no card; docs/kernel-sim.md)
 
 SHELL      := /bin/bash
 ROOT       := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -16,7 +17,7 @@ TPC_CC     ?= tpc-clang
 CXX        ?= g++
 HABANA_INC ?= /usr/include/habanalabs
 
-.PHONY: all qwen3 glue clean
+.PHONY: all qwen3 glue clean sim-run
 # kernels.mk (included next) starts with per-ELF rules: without this a bare `make` would build only its first object
 .DEFAULT_GOAL := all
 
@@ -47,6 +48,15 @@ qwen3: $(QWEN3_OBJS) $(KDIR)/libgaudium_tpc.so
 
 $(KDIR):
 	@mkdir -p $@
+
+# TPC simulator check (no card; docs/kernel-sim.md): the cases of sim/sim_check.cpp run on the SDK's TPC simulator
+# (habanalabs-tools), instantiated through this glue, against host references
+HABANA_TOOLS ?= /usr/lib/habanatools
+$(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
+	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
+
+sim-run: $(KDIR)/sim_check $(KDIR)/zero_gaudi2.o $(KDIR)/add_norm_gaudi2.o $(KDIR)/add_normp_gaudi2.o $(KDIR)/libgaudium_tpc.so
+	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 
 clean:
 	rm -rf $(KDIR)
