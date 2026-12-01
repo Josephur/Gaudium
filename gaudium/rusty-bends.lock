@@ -71,6 +71,18 @@ d16e23837f324c6a  cb_inf_refused  law cb_inf_refused : for + sign : Nat { Bool.a
 b8d138bf506ac733  cb_loop_diff_hash_resets  law cb_loop_diff_hash_resets : for + h1 : Nat for + h2 : Nat for + s : Nat for + m : Nat { Bool.and ( Nat.is_ne ( h1 , h2 ) , cb_loop_is_tripped ( cb_loop_step ( CbLoopArmed { h1 , s } , h2 , 2n + m ) ) ) == False { } : Bool }
 # promise cb_loop_diff_hash_resets: a differing hash resets the streak so it never trips immediately when max_repeats >= 2.
 # harm cb_loop_diff_hash_resets: failing to reset the streak on a non-matching hash causes spurious repetition aborts.
+5b633210dc33b7f0  cb_loop_need_bounded  law cb_loop_need_bounded : for + p : Nat for + c : Nat for + s : Nat { Nat.is_le ( cb_loop_need ( p , 1n + c , s ) , Nat.add ( Nat.mul ( 1n + c , p ) , s ) ) == True { } : Bool }
+# promise cb_loop_need_bounded: with cycles asked for, the threshold never exceeds the asked periods and span together, so a real loop still trips.
+# harm cb_loop_need_bounded: a threshold past both would let a reply loop on far longer than the user allowed.
+2ca298f9fa070eff  cb_loop_need_covers_cycles  law cb_loop_need_covers_cycles : for + p : Nat for + c : Nat for + s : Nat { Nat.is_le ( Nat.mul ( 1n + c , p ) , cb_loop_need ( p , 1n + c , s ) ) == True { } : Bool }
+# promise cb_loop_need_covers_cycles: with cycles asked for, a loop trips only after it has repeated its period at least that many times.
+# harm cb_loop_need_covers_cycles: a short repeated phrase (a table rule, a repeated line of code) would end a correct reply.
+7a651e8ea24079c6  cb_loop_need_covers_span  law cb_loop_need_covers_span : for + p : Nat for + c : Nat for + s : Nat { Nat.is_le ( s , cb_loop_need ( p , 1n + c , s ) ) == True { } : Bool }
+# promise cb_loop_need_covers_span: with cycles asked for, a loop trips only after it has run at least the asked span of tokens.
+# harm cb_loop_need_covers_span: a loop of a short period would trip after a handful of tokens, inside ordinary replies.
+fbb80ea3187b9016  cb_loop_need_off_never_trips  law cb_loop_need_off_never_trips : for lh : Nat for ls : Nat for h : Nat for + p : Nat for + s : Nat { cb_loop_is_tripped ( cb_loop_step ( CbLoopArmed { lh , ls } , h , cb_loop_need ( p , 0n , s ) ) ) == False { } : Bool }
+# promise cb_loop_need_off_never_trips: a detector asked for no cycles never trips, whatever the period, the span and the state it is armed in.
+# harm cb_loop_need_off_never_trips: --circuit-breaker-repeat 0 is how a user turns loop detection off; a trip would end replies they asked to keep.
 b98ea01f83e9b94b  cb_loop_no_early_trip  law cb_loop_no_early_trip : for + h : Nat for + s : Nat for + m : Nat { Bool.and ( Nat.is_lt ( 1n + s , m ) , cb_loop_is_tripped ( cb_loop_step ( CbLoopArmed { h , s } , h , m ) ) ) == False { } : Bool }
 # promise cb_loop_no_early_trip: cb_loop_step never trips before streak reaches max_repeats (1 + streak < max_repeats).
 # harm cb_loop_no_early_trip: tripping earlier than max_repeats aborts or nudges normal non-looping text.
@@ -113,6 +125,18 @@ aa4e6309e279733e  cb_ring_slot_lt_cap  law cb_ring_slot_lt_cap : for + seq : Nat
 eb566a0d9d83c4d0  cb_ring_slot_wraps  law cb_ring_slot_wraps : for + q : Nat for + r : Nat for + cp : Nat { Bool.and ( Nat.is_lt ( r , 1n + cp ) , Nat.is_ne ( cb_ring_slot ( Nat.add ( Nat.mul ( q , 1n + cp ) , r ) , 1n + cp ) , r ) ) == False { } : Bool }
 # promise cb_ring_slot_wraps: sequential indices modulo cap map to their distinct remainder within a positive ring capacity.
 # harm cb_ring_slot_wraps: collapsing cb_ring_slot to a constant (e.g. 0) would overwrite slot 0 on every snapshot.
+9a5bf1c6308b5e2f  cb_scan_clean_never_trips  law cb_scan_clean_never_trips : for n : Nat for + f : Bool for m : Nat { cb_guard_step ( CbWatching { n } , cb_scan_event ( f , 0n ) , m ) == CbWatching { n } : CbGuardState }
+# promise cb_scan_clean_never_trips: an answer that found no non-finite element leaves a watched request's guard as it was.
+# harm cb_scan_clean_never_trips: a clean step would end or nudge the request.
+c7a21646a362d60b  cb_scan_fresh_bad_aborts  law cb_scan_fresh_bad_aborts : for + n : Nat for + b : Nat for + m : Nat { cb_is_aborted ( cb_guard_step ( CbWatching { n } , cb_scan_event ( True { } , 1n + b ) , m ) ) == True { } : Bool }
+# promise cb_scan_fresh_bad_aborts: a fresh answer that found a non-finite element ends a watched request.
+# harm cb_scan_fresh_bad_aborts: the watchdog core would see the NaN and the request would go on emitting tokens read from it.
+1b76b7125b83e469  cb_scan_stale_never_trips  law cb_scan_stale_never_trips : for n : Nat for + b : Nat for m : Nat { cb_guard_step ( CbWatching { n } , cb_scan_event ( False { } , b ) , m ) == CbWatching { n } : CbGuardState }
+# promise cb_scan_stale_never_trips: an answer about a buffer a later step may have been writing leaves a watched request's guard as it was, whatever the answer found.
+# harm cb_scan_stale_never_trips: a NaN of a later step (or of a later request) would end, or nudge, the wrong request.
+459cbca5ff122cca  cb_watch_only_keeps_fast_paths  law cb_watch_only_keeps_fast_paths : { cb_fast_paths_kept ( False { } ) == True { } : Bool }
+# promise cb_watch_only_keeps_fast_paths: a breaker without nudges never takes a request off the pipelined greedy loop or speculative decoding.
+# harm cb_watch_only_keeps_fast_paths: --circuit-breaker alone would slow every reply down without saying so.
 01fabc218499faf2  cg_ca_never_replaced  law cg_ca_never_replaced : for + a : Bool for + b : Bool for + c : Bool for + d : Bool for + f : Bool { Bool.and ( cg_writes_ca ( cg_plan ( a , b , c , d , f ) ) , Bool.or ( a , b ) ) == False { } : Bool }
 # promise cg_ca_never_replaced: a run never writes the authority's files while either of them exists, whatever the overwrite flag says
 # harm cg_ca_never_replaced: every device that trusts the authority would stop trusting the server, and its key would be lost
