@@ -188,6 +188,18 @@ law ghost_solid_some:
 def ghost_solid_some(s, a, e):
   L.nat_le_zero(Nat.min(s, Nat.min(a, e)))
 
+# promise: every shown draft that the step accepted and handed over becomes text (the drafts that became text cover all of them).
+# harm: the client fades drafts whose text did arrive, and the reply's kept-draft count under-reports the drafter.
+# catches: ghost_solid caps the accepted drafts at one when the step did not accept every shown draft, so (shown 4, accepted 3, emitted 4) gives 1 solid and 3 faded instead of 3 and 1
+law ghost_solid_covers:
+  for +s: Nat
+  for +a: Nat
+  for +e: Nat
+  {Nat.is_le(Nat.min(s, Nat.min(a, e)), ghost_solid(s, a, e)) == True{} : Bool}
+
+def ghost_solid_covers(s, a, e):
+  L.nat_le_refl(Nat.min(s, Nat.min(a, e)))
+
 # promise: when the step accepted and handed over every shown draft, none of them fades.
 # catches: ghost_faded returns shown, so every ghost fades even when the drafter was right
 law ghost_settle_full:
