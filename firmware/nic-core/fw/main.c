@@ -1,4 +1,4 @@
-/* Gaudium NIC-core firmware: boot, the runtime's start handshake, the mailbox and the two workers.
+/* Gaudium NIC-core firmware: boot, the runtime's start handshake, the mailbox and the three workers.
  *
  * After boot a core loops forever: bump a heartbeat, copy the free-running TIMER0 beside it, note
  * the runtime's canary word, and answer at most one request from the mailbox in its own DCCM.
@@ -457,6 +457,80 @@ static u32 probe_step(u32 rows, u32 stride, u32 *extra)
 }
 
 /* ---------------------------------------------------------------------------------------------
+ * watchdog: the non-finite BF16 elements (exponent field all ones: an infinity or a NaN) in rows
+ * of a step's buffer
+ * ------------------------------------------------------------------------------------------- */
+#define W_CFG        ((u32 *)(WORK + 0x0000))
+#define WC_ELEMS     0
+#define WC_STRIDE    1
+
+static u32 wd_config(u32 elems, u32 stride)
+{
+    PB->configured = 0;
+    if (elems == 0 || elems > NICFW_MAX_WD_ELEMS) return NICFW_REFUSED_ARG;
+    /* whole 32-bit words from one row to the next, and no row runs into the next */
+    if ((stride & 3u) || stride / 2u < elems || stride > 2u * NICFW_MAX_WD_ELEMS) return NICFW_REFUSED_ARG;
+    W_CFG[WC_ELEMS] = elems;
+    W_CFG[WC_STRIDE] = stride;
+    PB->configured = 1;
+    return NICFW_OK;
+}
+
+/* a non-finite element: count it, and remember the first one (row as listed, element, bits) */
+static void wd_note(u32 r, u32 e, u32 bits, u32 *bad)
+{
+    if (*bad == 0) {
+        RESULT[NICFW_WR_ROW] = r;
+        RESULT[NICFW_WR_ELEM] = e;
+        RESULT[NICFW_WR_BITS] = bits & 0xffffu;
+    }
+    *bad = *bad + 1u;
+}
+
+static u32 wd_scan(u32 rows, u32 *extra)
+{
+    u32 elems = W_CFG[WC_ELEMS], stride = W_CFG[WC_STRIDE], r, i, n, st, top = 0, bad = 0;
+    const u8 *buf;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (rows == 0 || rows > NICFW_MAX_ROWS) return NICFW_REFUSED_ARG;
+    if (PARAM[NICFW_WS_TAP_LO] & 3u) return NICFW_REFUSED_ARG;     /* rows are read a word at a time */
+    for (r = 0; r < rows; r++) {
+        u32 t = PARAM[NICFW_WS_ROWS + r];
+        if (t >= NICFW_MAX_STEP_ROWS) return NICFW_REFUSED_ARG;
+        if (t > top) { top = t; KEEP(top); }
+    }
+    st = win_set(0, PARAM[NICFW_WS_TAP_LO], PARAM[NICFW_WS_TAP_HI], MUL(top, stride) + elems * 2u);
+    if (st != NICFW_OK) return st;
+    RESULT[NICFW_WR_ROW] = NICFW_WR_NONE;
+    RESULT[NICFW_WR_ELEM] = NICFW_WR_NONE;
+    RESULT[NICFW_WR_BITS] = 0;
+    buf = (const u8 *)win_core(0);
+    n = elems >> 1;
+    for (r = 0; r < rows; r++) {
+        const u32 *p = (const u32 *)(buf + MUL(PARAM[NICFW_WS_ROWS + r], stride));
+        for (i = 0; i < n; i++) {
+            /* both exponent fields of a word at once: the high element's is all ones exactly when
+             * the masked word is at least 0x7F800000 */
+            u32 x = p[i], m = x & 0x7F807F80u;
+            if (m >= 0x7F800000u || (m & 0x7F80u) == 0x7F80u) {
+                u32 hi;
+                __asm__("lsr %0, %1, 16" : "=r"(hi) : "r"(x));
+                if ((m & 0x7F80u) == 0x7F80u) wd_note(r, i + i, x, &bad);
+                if (m >= 0x7F800000u) wd_note(r, i + i + 1u, hi, &bad);
+            }
+        }
+        if (elems & 1u) {
+            u32 x = ((const u16 *)p)[elems - 1u];
+            if ((x & 0x7F80u) == 0x7F80u) wd_note(r, elems - 1u, x, &bad);
+        }
+    }
+    RESULT[NICFW_WR_BAD] = bad;
+    *extra = bad;
+    return NICFW_OK;
+}
+
+/* ---------------------------------------------------------------------------------------------
  * mailbox
  * ------------------------------------------------------------------------------------------- */
 static u32 stop(void)
@@ -489,6 +563,10 @@ static void serve(u32 seq)
         st = role != NICFW_ROLE_PROBES ? NICFW_REFUSED_ROLE : probe_config();
     } else if (kind == NICFW_REQ_PROBE_STEP) {
         st = role != NICFW_ROLE_PROBES ? NICFW_REFUSED_ROLE : probe_step(a0, a1, &extra);
+    } else if (kind == NICFW_REQ_WD_CONFIG) {
+        st = role != NICFW_ROLE_WATCHDOG ? NICFW_REFUSED_ROLE : wd_config(a0, a1);
+    } else if (kind == NICFW_REQ_WD_SCAN) {
+        st = role != NICFW_ROLE_WATCHDOG ? NICFW_REFUSED_ROLE : wd_scan(a0, &extra);
     } else {
         st = NICFW_REFUSED_KIND;
     }
@@ -512,7 +590,10 @@ int main(void)
     SR(0xffffffffu, 0x23);                   /* LIMIT0 */
     arc = LR(0x80000114);                    /* ARC_NUM */
     PB->arc_num = arc;
-    PB->role = arc == NICFW_ARC_RADAR ? NICFW_ROLE_RADAR : arc == NICFW_ARC_PROBES ? NICFW_ROLE_PROBES : NICFW_ROLE_IDLE;
+    PB->role = arc == NICFW_ARC_RADAR ? NICFW_ROLE_RADAR
+             : arc == NICFW_ARC_PROBES ? NICFW_ROLE_PROBES
+             : arc == NICFW_ARC_WATCHDOG ? NICFW_ROLE_WATCHDOG
+             : NICFW_ROLE_IDLE;
     PB->configured = 0;
     PB->saturated = 0;
     PB->timer_at_boot = LR(0x21);            /* COUNT0 */

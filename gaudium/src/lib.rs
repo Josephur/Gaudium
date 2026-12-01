@@ -15,6 +15,7 @@ pub mod verified {
 }
 
 pub mod cache_ram;
+pub mod circuit_breaker;
 pub mod core;
 pub mod engine;
 pub mod fp8;

@@ -13,9 +13,11 @@ pub const ST_FAULT: u32 = 0xFA17;
 
 pub const ARC_RADAR: u32 = 45;
 pub const ARC_PROBES: u32 = 46;
+pub const ARC_WATCHDOG: u32 = 68;
 pub const ROLE_IDLE: u32 = 0;
 pub const ROLE_RADAR: u32 = 1;
 pub const ROLE_PROBES: u32 = 2;
+pub const ROLE_WATCHDOG: u32 = 3;
 
 pub const HS_DONE: u32 = 1;
 
@@ -26,6 +28,8 @@ pub const REQ_RADAR_CHUNK: u32 = 17;
 pub const REQ_RADAR_SCORE: u32 = 18;
 pub const REQ_PROBE_CONFIG: u32 = 32;
 pub const REQ_PROBE_STEP: u32 = 33;
+pub const REQ_WD_CONFIG: u32 = 48;
+pub const REQ_WD_SCAN: u32 = 49;
 
 pub const OK: u32 = 0;
 pub const REFUSED_ARG: u32 = 1;
@@ -57,6 +61,7 @@ pub const MAX_STEP_ROWS: u64 = 64;
 pub const MAX_PROBES: u64 = 16;
 pub const MAX_HIDDEN: u64 = 8192;
 pub const EXP_PAD: u64 = 8;
+pub const MAX_WD_ELEMS: u64 = 0x8_0000;
 
 pub const ACC_MAX_SHIFT: i32 = 12;
 pub const X_MAX_SHIFT: i32 = 3;
@@ -87,6 +92,14 @@ pub const PC_X_BASE: usize = 5;
 pub const PS_TAP_LO: usize = 0;
 pub const PS_TAP_HI: usize = 1;
 pub const PS_ROWS: usize = 2;
+pub const WS_TAP_LO: usize = 0;
+pub const WS_TAP_HI: usize = 1;
+pub const WS_ROWS: usize = 2;
+pub const WR_BAD: usize = 0;
+pub const WR_ROW: usize = 1;
+pub const WR_ELEM: usize = 2;
+pub const WR_BITS: usize = 3;
+pub const WR_NONE: u32 = 0xFFFF_FFFF;
 
 /// Byte offsets of the control block's words (the `struct nicfw_block` of the header).
 pub mod block {
@@ -159,6 +172,19 @@ mod tests {
             ("NICFW_ST_FAULT", ST_FAULT as u64),
             ("NICFW_ARC_RADAR", ARC_RADAR as u64),
             ("NICFW_ARC_PROBES", ARC_PROBES as u64),
+            ("NICFW_ARC_WATCHDOG", ARC_WATCHDOG as u64),
+            ("NICFW_ROLE_WATCHDOG", ROLE_WATCHDOG as u64),
+            ("NICFW_REQ_WD_CONFIG", REQ_WD_CONFIG as u64),
+            ("NICFW_REQ_WD_SCAN", REQ_WD_SCAN as u64),
+            ("NICFW_MAX_WD_ELEMS", MAX_WD_ELEMS),
+            ("NICFW_WS_TAP_LO", WS_TAP_LO as u64),
+            ("NICFW_WS_TAP_HI", WS_TAP_HI as u64),
+            ("NICFW_WS_ROWS", WS_ROWS as u64),
+            ("NICFW_WR_BAD", WR_BAD as u64),
+            ("NICFW_WR_ROW", WR_ROW as u64),
+            ("NICFW_WR_ELEM", WR_ELEM as u64),
+            ("NICFW_WR_BITS", WR_BITS as u64),
+            ("NICFW_WR_NONE", WR_NONE as u64),
             ("NICFW_ROLE_IDLE", ROLE_IDLE as u64),
             ("NICFW_ROLE_RADAR", ROLE_RADAR as u64),
             ("NICFW_ROLE_PROBES", ROLE_PROBES as u64),
@@ -281,5 +307,7 @@ mod tests {
         assert!(RESULT_OFF + 4 * RESULT_WORDS <= DCCM_BYTES);
         assert!(RC_LUT + 256 <= PARAM_WORDS as usize);
         assert!(MAX_PIECES as usize * RP_WORDS <= PARAM_WORDS as usize);
+        assert!(WS_ROWS + MAX_ROWS as usize <= PARAM_WORDS as usize);
+        assert!(WR_BITS < RESULT_WORDS as usize);
     }
 }

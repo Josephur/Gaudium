@@ -1549,6 +1549,9 @@ pub struct Qwen3Engine {
     /// Step taps (`--context-radar`, `--tap-capture`); its threads talk to NIC cores the device
     /// stops when it closes (must drop before `dev`).
     insight: Option<ins_rt::Insight>,
+    /// The circuit breaker of the request now running (`--circuit-breaker`), shared with the
+    /// NIC watchdog's thread.
+    breaker: Option<std::sync::Arc<crate::circuit_breaker::Breaker>>,
     // On-card sampler of the non-speculative path (owns recipes: must drop before `dev`);
     // `None`: the vocabulary or the kernel directory cannot carry it (host sampler instead).
     samp: Option<samp_rt::SampRt>,
@@ -1671,6 +1674,9 @@ impl Qwen3Engine {
         let reset_mode = request_reset::ResetMode::from_config(cfg.request_reset.as_deref())?;
         // [lanes] several requests at once
         let n_lanes = served_lanes(cfg, &spec) as usize;
+        if n_lanes > 1 {
+            crate::circuit_breaker::not_watched("this load's lane sessions (--parallel above 1)");
+        }
         // [lanes] the verify form of the speculative steps (several lanes: the replay form unless
         // a form was named)
         let step_opts = {
@@ -1761,6 +1767,9 @@ impl Qwen3Engine {
             dev_opt
                 .as_ref()
                 .is_none_or(|d| d.nic_cores().is_some_and(|c| c.probes.is_some())),
+            dev_opt
+                .as_ref()
+                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.watchdog.is_some())),
             cfg.spec.as_ref().is_none_or(|sc| {
                 matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
             }),
@@ -3332,6 +3341,7 @@ impl Qwen3Engine {
             vision_req: vision_hooks::VisionRequestState::default(),
             specdec,
             insight,
+            breaker: None,
             samp,
             calib: cfg
                 .fp8_calibrate
@@ -3604,6 +3614,15 @@ impl Qwen3Engine {
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// `--circuit-breaker`: a logits row the host read, before its token is taken; a NaN or an
+    /// infinity in it ends the request.
+    fn breaker_logits(&self, row: &[u16], seq_pos: u32) -> Result<(), String> {
+        match self.breaker.as_ref().map(|b| b.logits(row, u64::from(seq_pos))) {
+            Some(crate::circuit_breaker::Verdict::End(msg)) => Err(msg),
+            _ => Ok(()),
+        }
+    }
+
     fn sample_from_logits(
         &mut self,
         logits_hbm: u64,
@@ -3620,6 +3639,7 @@ impl Qwen3Engine {
         for &ch in raw.as_chunks::<2>().0 {
             bf16.push(u16::from_le_bytes(ch));
         }
+        self.breaker_logits(&bf16, seq_pos)?;
         let dev_sp = samp_rt::dev_params(params, self.spec.vocab);
         let res = sample_row(&bf16, &dev_sp, 0, seq_pos, true);
         Ok(res.token as i32)
@@ -3655,6 +3675,7 @@ impl Qwen3Engine {
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
+        self.breaker_logits(&bf16, n)?;
         let dev_sp = samp_rt::dev_params(params, self.spec.vocab);
         let mask = self.gram.as_mut().map(|g| g.mask()).transpose()?;
         let tok = crate::sampler_penalty::pick_masked(
@@ -3750,12 +3771,20 @@ impl Qwen3Engine {
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Acquire))
         };
-        let is_cancelled =
-            || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || is_failed();
-        let mut on_token = |tok: i32| {
-            if !is_failed() {
-                on_token(tok);
-            }
+        // `--circuit-breaker`: the request's watcher; a request it ends stops as a cancelled one
+        // does (after its last synced launch), and its tokens go through the loop detector
+        self.breaker = crate::circuit_breaker::Breaker::begin();
+        let breaker = self.breaker.clone();
+        let is_cancelled = || {
+            cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || is_failed()
+                || breaker.as_ref().is_some_and(|b| b.ended())
+        };
+        let mut watched = |tok: i32| match &breaker {
+            _ if is_failed() => {}
+            Some(b) if b.ended() => {}
+            Some(b) if matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) => {}
+            _ => on_token(tok),
         };
         let penalised = params.host_picked();
         self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
@@ -3798,7 +3827,7 @@ impl Qwen3Engine {
             &mut budget,
             &is_eos,
             &is_cancelled,
-            &mut on_token,
+            &mut watched,
         );
         // [moe] a gate that gave up ran its layer on slots the host never filled
         let verbose = self.verbose;
@@ -3815,6 +3844,16 @@ impl Qwen3Engine {
         let res = match (res, ins_rt::end_request_of(self, prompt_ids.len())) {
             (Ok(r), Err(e)) => Err(e).map(|()| r),
             (r, _) => r,
+        };
+        // a request the breaker ended fails with its reason; a failure it did not cause is
+        // recorded as the guard's fault event
+        let res = match (&breaker, res) {
+            (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
+            (Some(b), Err(e)) if !b.ended() => {
+                b.fault(&e);
+                Err(e)
+            }
+            (_, r) => r,
         };
         self.live.end_request();
         request_reset::end_request(self, prompt_ids.len() as u64, &res);
@@ -4429,6 +4468,8 @@ impl Qwen3Engine {
             .as_ref()
             .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled())
             && !params.non_speculative
+            // a circuit breaker with nudges keeps its requests in the plain loop
+            && crate::circuit_breaker::fast_paths_kept()
             // the verify picks its tokens on the card, without the penalties
             && crate::verified::pen_path_allowed(penalised, false)
             // a path without a readout is never taken by a request that asks for logprobs
@@ -4525,6 +4566,7 @@ impl Qwen3Engine {
         let mut piped_ms: Option<f64> = None;
         if !samp_on
             && k0pipe::usable(self, params)
+            && crate::circuit_breaker::fast_paths_kept()
             // (the token is fed back on the card, without the penalties)
             && crate::verified::pen_path_allowed(penalised, false)
             && !stopped_by_eos
@@ -4589,13 +4631,28 @@ impl Qwen3Engine {
                 .map_err(|e| format!("sync decode step {decode_steps}: {e}"))?;
             gdn_parity ^= 1;
 
-            // the row at `cursor_val` yields the token at sequence index `cursor_val + 1`
-            let next_tok = self.read_row_token(
-                params,
-                self.step_tokens,
-                self.step_logits,
-                cursor_val as u32 + 1,
-            )?;
+            // the row at `cursor_val` yields the token at sequence index `cursor_val + 1`;
+            // after a circuit breaker's nudge the host samples it, hotter
+            // (not with the on-card sampler, whose parameters are on the card)
+            let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
+            let next_tok = if nudges > 0 && !samp_on {
+                let mut p = params.clone();
+                let (t, r) = crate::circuit_breaker::nudged(p.temperature, p.penalties.repetition, nudges);
+                p.temperature = t;
+                if penalised {
+                    p.penalties.repetition = r;
+                    self.pick_penalised(self.step_logits, &p, cursor_val as u32 + 1)?
+                } else {
+                    self.sample_from_logits(self.step_logits, &p, cursor_val as u32 + 1)?
+                }
+            } else {
+                self.read_row_token(
+                    params,
+                    self.step_tokens,
+                    self.step_logits,
+                    cursor_val as u32 + 1,
+                )?
+            };
 
             let next_tok = self.apply_force(
                 params,

@@ -9,7 +9,8 @@ communication they are idle. The engine can load this image on them (`gaudium --
 |---|---|---|
 | 45 | radar | sums the keys of a run of context positions into a summary; scores a decode step's queries against every summary (`docs/context-radar.md`) |
 | 46 | probes | multiplies rows of probe weights with hidden-state rows (`docs/mind-reader.md`) |
-| 47..68 | none | answers the runtime's start handshake and idles |
+| 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (`docs/circuit-breaker.md`) |
+| 47..67 | none | answers the runtime's start handshake and idles |
 
 The runtime loads one image per engine cluster, so all 24 cores get the same image; a core reads its
 ARC number and takes its role from it.
@@ -21,12 +22,12 @@ No built image is in the repository. Build it, run both checks, then hand the `.
 | file | what |
 |---|---|
 | `fw/nicfw.h` | the layout the image and the engine share (control block, mailbox, request words, limits); `gaudium/src/nic/layout.rs` holds the same numbers and a test compares them |
-| `fw/main.c` | boot, the start handshake, the two address windows, the mailbox and the two workers |
+| `fw/main.c` | boot, the start handshake, the two address windows, the mailbox and the three workers |
 | `fw/crt0.S` | vector table, reset code, fault handler, data-cache flush |
 | `fw/link.ld`, `fw/pack.py` | memory layout; the container the runtime loads (header, data-memory image, code image) |
 | `build.sh` | compiles, packs and audits the listing |
 | `check/gen_scenario.py` | writes the scenario files from an integer model of the firmware written independently of `main.c` |
-| `check/scenario_*.txt` | the three scenarios: the radar core, the probe core, a core without a role |
+| `check/scenario_*.txt` | the four scenarios: the radar core, the probe core, the watchdog core, a core without a role |
 | `check/run_fwcheck.sh`, `check/ArcFwCheck.java` | runs a scenario in Ghidra's p-code emulator |
 | `check/run_simcheck.sh`, `check/gen_gdb.py` | runs the same scenario under QEMU's ARCv2 model, driven by gdb |
 
@@ -56,21 +57,22 @@ GHIDRA_HOME=<ghidra> JAVA_HOME=<jdk> check/run_fwcheck.sh check/scenario_radar.t
 QEMU_ARC=<qemu-system-arc> ARC_GNU_BIN=<toolchain>/bin check/run_simcheck.sh check/scenario_radar.txt
 ```
 
-and the same for `scenario_probes.txt` and `scenario_idle.txt`: six runs, each ending in `FWCHECK PASS` /
-`SIMCHECK PASS`. The Ghidra check needs the community ARCv2 language module; QEMU needs an ARC system
+and the same for `scenario_probes.txt`, `scenario_watchdog.txt` and `scenario_idle.txt`: eight runs, each ending
+in `FWCHECK PASS` / `SIMCHECK PASS`. With `NIC_FW_OUT` set, both scripts read the image from that directory. The Ghidra check needs the community ARCv2 language module; QEMU needs an ARC system
 emulator (the one in the Zephyr SDK host tools was used, `-M arc-sim -cpu archs`).
 
 A scenario presets registers and memory, boots the image, sends mailbox requests and states what every
 answer and every result word must be: summaries with one-byte and two-byte elements, a chunk in two pieces
 with a channel wrap, scores with a chunk that has no summary, probe products with saturating and vanishing
-inputs, and every refusal (wrong role, no configuration, each argument out of range, an address outside the
+inputs, the watchdog's counts of NaNs and infinities in either half of a word and in an odd last element, and
+every refusal (wrong role, no configuration, each argument out of range, an address outside the
 process's device memory, an odd address, a buffer across a window's end). The expected values come from
 `check/gen_scenario.py`'s own integer model, so a scenario also checks the firmware's arithmetic bit for bit.
 The engine's model (`gaudium/src/nic/twin.rs`) is tested against the same files, and `gaudium --nic-selftest`
 compares a card's answers with that model at real shapes.
 
 Regenerate the scenarios after a layout change: `python3 check/gen_scenario.py radar > check/scenario_radar.txt`
-(and `probes`, `idle`).
+(and `probes`, `watchdog`, `idle`).
 
 ### Emulator limits
 
@@ -118,6 +120,9 @@ The checks also rely on two fixes to the module's carry flag (`cmp_s`, `neg`) an
   exponent). Elements are BF16, or one byte decoded through a table the engine supplies.
 - **Probes.** `PROBE_CONFIG` (the weight rows), `PROBE_STEP` (each named hidden-state row to 12-bit fixed point,
   then one dot product per weight row).
+- **Watchdog.** `WD_CONFIG` (row length and the bytes from one row to the next), `WD_SCAN` (each named row of
+  BF16 values read a 32-bit word at a time; an element whose exponent field is all ones, an infinity or a NaN,
+  is counted, and the first one's row, element and bits are kept).
 - **Stop.** Puts both windows back as the runtime left them.
 - **Faults.** Any exception or interrupt stores its cause in the control block and halts the core; the engine
   reports it and sends the core nothing more.

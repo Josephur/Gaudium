@@ -188,6 +188,36 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture: L<l>_out (the output rows of layer
                         l) and L<l>_qb (the query block of attention layer l)
+  --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a
+                        NaN or an infinity, or whose reply has fallen into a repetition
+                        loop, with an error ("circuit breaker: ..."). Without nudges it
+                        only watches: tokens and every decode loop stay as they are. The
+                        loop detector runs on the host on every reply token; the logits
+                        the host reads (sampled on the host, penalised) are checked
+                        before their token is taken. Qwen3 engine, one request at a time;
+                        other engines and lane sessions say at load that they are not
+                        watched (docs/circuit-breaker.md)
+  --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's
+                        output) of every decode step for NaNs and infinities on NIC core
+                        ARC 68 (needs --nic-firmware; same loads as --mind-reader). The
+                        decode loop never waits for the core: a trip ends the request at
+                        the next token
+  --circuit-breaker-repeat <N>
+                        Periods a repetition loop repeats before it trips (default: 8;
+                        0 turns loop detection off; at most 1024)
+  --circuit-breaker-span <N>
+                        Tokens a repetition loop spans at least before it trips
+                        (default: 128; at most 1048576)
+  --circuit-breaker-nudges <N>
+                        Nudges a loop gets before the request ends (default: 0). A nudge
+                        samples the following steps hotter (temperature +0.25 per nudge,
+                        at most 2; a penalised request also gets +0.15 repetition
+                        penalty). Changes tokens. With nudges, requests decode in the
+                        plain loop (no pipelined greedy loop, no speculative decoding),
+                        which the start log says; with the on-card sampler a nudge cannot
+                        change the sampling and only delays the end
+  --circuit-breaker-snapshot <file>
+                        Append one JSON line per trip or nudge to <file>
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
@@ -563,6 +593,10 @@ Engine environment variables:
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
+  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of
+                        every request (0 = the first) where --circuit-breaker reads it
+                        (the host-read logits row; with --circuit-breaker-nic the row
+                        the NIC core scans, which nothing reads after its step)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before

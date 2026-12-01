@@ -170,6 +170,38 @@ impl ProbeSetup {
     }
 }
 
+/// The watchdog's configuration: rows of `elems` BF16 elements, `stride` bytes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchdogSetup {
+    pub elems: u64,
+    pub stride: u64,
+}
+
+/// What one scan found: the non-finite elements of the rows named, and the first one's row (as
+/// named), element and bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanFound {
+    pub bad: u32,
+    pub first: Option<(u32, u32, u16)>,
+}
+
+impl WatchdogSetup {
+    pub fn configure(&self, core: &mut CoreLink) -> Result<Ack, String> {
+        core.request(fw::REQ_WD_CONFIG, [self.elems as u32, self.stride as u32, 0, 0], &[], TIMEOUT)
+    }
+
+    /// Scans the rows `rows` of the buffer at `addr` for non-finite elements.
+    pub fn scan(&self, core: &mut CoreLink, addr: u64, rows: &[u32]) -> Result<(ScanFound, Ack), String> {
+        let [lo, hi] = halves(addr);
+        let mut p = vec![lo, hi];
+        p.extend_from_slice(rows);
+        let ack = core.request(fw::REQ_WD_SCAN, [rows.len() as u32, 0, 0, 0], &p, TIMEOUT)?;
+        let r = core.results(fw::WR_BITS + 1);
+        let first = (r[fw::WR_BAD] > 0 && r[fw::WR_ROW] != fw::WR_NONE).then(|| (r[fw::WR_ROW], r[fw::WR_ELEM], r[fw::WR_BITS] as u16));
+        Ok((ScanFound { bad: r[fw::WR_BAD], first }, ack))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

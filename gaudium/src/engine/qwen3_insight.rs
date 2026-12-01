@@ -32,7 +32,8 @@ use crate::nic::options::{self, TapKind};
 use crate::nic::probes::{self, MindReader, ProbeSet};
 use crate::nic::radar::{Radar, RadarGeometry, StepJob};
 use crate::nic::twin::RadarShape;
-use crate::nic::wire::{ProbeSetup, RadarSetup};
+use crate::nic::watchdog::{self, Watchdog};
+use crate::nic::wire::{ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::nic::{layout as fw, selftest};
 use crate::verified as v;
 use std::io::Write;
@@ -78,18 +79,28 @@ pub(super) struct Want {
     pub radar: Option<(u64, u64, u64)>,
     /// The mind reader's probes.
     pub probes: Option<Arc<ProbeSet>>,
+    /// The circuit breaker's watchdog scans the last layer's output rows.
+    pub watchdog: bool,
     pub capture: bool,
 }
 
+/// The layer whose output rows the circuit breaker's watchdog scans: the last, the hidden state
+/// the head reads (a NaN or an infinity any layer makes reaches it).
+pub(super) fn watchdog_layer(spec: &ModelSpec) -> u64 {
+    spec.n_layers.saturating_sub(1)
+}
+
 /// Decides what this load taps, or why a requested feature cannot run on it. `cores` /
-/// `probe_core`: the engine's firmware answers on the radar's / the probes' core; `engine_ok`:
-/// the engine decodes with a loop that reports its steps.
+/// `probe_core` / `wd_core`: the engine's firmware answers on the radar's / the probes' / the
+/// watchdog's core; `engine_ok`: the engine decodes with a loop that reports its steps.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn want(
     spec: &ModelSpec,
     max_ctx: u64,
     n_lanes: usize,
     cores: bool,
     probe_core: bool,
+    wd_core: bool,
     engine_ok: bool,
     kv_dtype: crate::core::kv_cache::KvDtype,
 ) -> Result<Option<Want>, String> {
@@ -137,6 +148,28 @@ pub(super) fn want(
             probe_set = Some(set);
         }
     }
+    let mut watchdog = false;
+    if o.watchdog {
+        let flag = crate::circuit_breaker::NIC_FLAG;
+        let fit = v::nc_feature(wd_core, n_lanes == 1, engine_ok);
+        let shape = match fit {
+            v::NcFeature::NfOn if spec.hidden == 0 || spec.hidden > fw::MAX_WD_ELEMS || spec.n_layers == 0 => {
+                Err(format!("{flag}: the firmware scans rows of up to {} elements; this model's hidden state has {}", fw::MAX_WD_ELEMS, spec.hidden))
+            }
+            v::NcFeature::NfOn => Ok(()),
+            _ => Err(fit_reason(flag, fit)),
+        };
+        let shape_ok = shape.is_ok() || !matches!(fit, v::NcFeature::NfOn);
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide(flag, fit, shape_ok, why)? {
+            shape?;
+            let t = format!("L{}_out", watchdog_layer(spec));
+            if !tensors.contains(&t) {
+                tensors.push(t);
+            }
+            watchdog = true;
+        }
+    }
     if o.capture_dir.is_some() {
         match v::nc_feature(true, n_lanes == 1, engine_ok) {
             v::NcFeature::NfOn => {}
@@ -156,7 +189,7 @@ pub(super) fn want(
         // every feature asked for is off for this model
         return Ok(None);
     }
-    Ok(Some(Want { tensors, radar, probes: probe_set, capture: o.capture_dir.is_some() }))
+    Ok(Some(Want { tensors, radar, probes: probe_set, watchdog, capture: o.capture_dir.is_some() }))
 }
 
 /// Why a feature cannot run on this load, for an answer of `nc_feature` other than `NfOn`.
@@ -376,6 +409,8 @@ pub(super) struct Insight {
     taps: Vec<Tap>,
     radar: Option<Radar>,
     reader: Option<MindReader>,
+    /// The circuit breaker's watchdog and the layer whose output it scans.
+    watchdog: Option<(Watchdog, u64)>,
     capture: Option<Capture>,
     /// Decode-step launches the engine has made, counted before each is submitted (the clock
     /// of `nc_fresh`). Never reset: a reader's launch number stays comparable across requests.
@@ -485,6 +520,23 @@ impl Insight {
             }
             reader = Some(MindReader::start(Arc::clone(set), setup, core, Arc::clone(&launched))?);
         }
+        let mut wd = None;
+        if w.watchdog {
+            let core = dev
+                .nic_cores()
+                .and_then(|c| c.watchdog.clone())
+                .ok_or("the circuit breaker's NIC core does not answer")?;
+            let setup = WatchdogSetup { elems: spec.hidden, stride: v::nc_bf16_row(spec.hidden) };
+            let layer = watchdog_layer(spec);
+            if verbose {
+                eprintln!(
+                    "[gaudium] circuit breaker: NaN / infinity scan of the output of layer {layer} ({} values per row) on NIC core ARC {}",
+                    spec.hidden,
+                    fw::ARC_WATCHDOG
+                );
+            }
+            wd = Some((Watchdog::start(setup, core, Arc::clone(&launched))?, layer));
+        }
         let mut capture = None;
         if w.capture {
             let dir = options::get().capture_dir.clone().expect("capture dir");
@@ -524,6 +576,7 @@ impl Insight {
             taps,
             radar,
             reader,
+            watchdog: wd,
             capture,
             launched,
             turn: v::NcTurn::NcTurn0,
@@ -573,6 +626,9 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
     }
     if let Some(m) = &ins.reader {
         m.begin(ins.tap.clone());
+    }
+    if let Some((w, _)) = &ins.watchdog {
+        w.begin(eng.breaker.clone());
     }
     if let Some(c) = ins.capture.as_mut() {
         let mut rec: Vec<u8> = Vec::with_capacity(8 + 4 * prompt_ids.len());
@@ -661,6 +717,20 @@ pub(super) fn step(
             );
         }
     }
+    if let Some((w, layer)) = &ins.watchdog {
+        let hid = ins.taps.iter().find(|t| t.kind == TapKind::Hidden && t.layer == *layer).and_then(|t| t.addr(path, tl.slot));
+        if let (Some(addr), true) = (hid, trows <= fw::MAX_STEP_ROWS) {
+            if crate::circuit_breaker::test_nan_step() == Some(shown) {
+                // the test hook: a NaN in this step's row, which nothing reads after the step
+                let at = addr + 2 * crate::circuit_breaker::TEST_NAN_ELEM;
+                eng.dev
+                    .copy_h2d_sync(&crate::circuit_breaker::TEST_NAN_BITS.to_le_bytes(), at)
+                    .map_err(|e| format!("{}: {e}", crate::circuit_breaker::TEST_NAN_ENV))?;
+                eprintln!("[gaudium] {}: a NaN planted in the row the NIC core scans for decode step {shown}", crate::circuit_breaker::TEST_NAN_ENV);
+            }
+            w.step(watchdog::StepJob { launch: tl.n, ring, step: shown, addr, rows: rows.clone() });
+        }
+    }
     if ins.capture.is_none() {
         return Ok(());
     }
@@ -736,6 +806,9 @@ pub(super) fn end_request(eng: &mut Qwen3Engine, valid: u64) -> Result<(), Strin
     if let Some(r) = &ins.radar {
         r.end();
     }
+    if let Some((w, _)) = &ins.watchdog {
+        w.end();
+    }
     ins.tap = None;
     if ins.capture.is_none() {
         return Ok(());
@@ -809,7 +882,7 @@ mod tests {
     #[test]
     fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
         let spec = ModelSpec::from_config_json(crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
-        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), probes: None, capture: false };
+        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), probes: None, watchdog: false, capture: false };
         let (out, qb, sum) = (5120 * 16 * 2, 256 * 96 * 256 * 2, 1024 * (4 * 256 + fw::EXP_PAD));
         let mut acts = BTreeMap::new();
         acts.insert("L47_out".to_string(), out);
@@ -828,7 +901,7 @@ mod tests {
         assert_eq!((acts[RADAR_SUM], lens[RADAR_SUM]), (2 * sum, sum));
         assert_eq!((acts["ids"], lens.contains_key("ids")), (64, false));
         // a tensor the step does not have is refused
-        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, probes: None, capture: true };
+        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, probes: None, watchdog: false, capture: true };
         assert!(plan(&w2, &spec, &mut acts, false).is_err());
     }
 
