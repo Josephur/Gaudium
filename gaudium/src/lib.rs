@@ -42,5 +42,6 @@ pub mod synapse;
 pub mod tls;
 pub mod tls_cert;
 pub mod tokenizer;
+pub mod weight_compare;
 pub mod tree;
 pub mod vision;

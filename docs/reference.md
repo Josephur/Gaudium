@@ -30,6 +30,14 @@ Usage:
                                             model (a .gguf file, any shard of a split one,
                                             or a directory of them without config.json):
                                             metadata, tensors and weights per type
+  gaudium --compare-weights <A> <B> [<part>...]
+                                            Compare two weight sources of one model tensor by
+                                            tensor (a checkpoint directory; a GGUF file, under
+                                            the checkpoint's names for Qwen3.5 / 3.8): values
+                                            that differ, max and relative RMS difference (B
+                                            the reference), and tensors one side lacks.
+                                            <part>: compare only the tensors whose names
+                                            contain it. Exit 0 identical, 2 different. Host only
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
