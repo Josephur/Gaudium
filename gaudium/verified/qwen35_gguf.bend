@@ -281,7 +281,7 @@ law qgm_nothing_no_head:
 def qgm_nothing_no_head():
   {==}
 
-# promise: a model without its own MTP block runs with the head of the chosen file
+# promise: a model without its own MTP block for which a file was chosen has a head, so MTP drafting is not refused
 # harm: a GGUF model with its MTP head in a file beside it would refuse MTP drafting
 # catches: the chosen file ignored for a model without its own head
 law qgm_chosen_file_used:
@@ -292,21 +292,17 @@ law qgm_chosen_file_used:
 def qgm_chosen_file_used(i, rank):
   {==}
 
-# promise: when the head is read from a candidate file, it is the chosen file and no other
-# harm: the head would be read from another file than the one the search checked against the model
+# promise: a model without its own MTP block reads its head from the chosen file, and from no other file
+# harm: the head would be read from another file than the one the search checked against the model, or from no file while MTP drafting runs
 # catches: the chosen file's index off by one
 law qgm_file_is_choice:
-  for own: Bool
   for +i: Nat
   for +rank: Nat
-  {qgm_file_or(qgm_head(own, MP.MmpAt{i, rank}), i) == i : Nat}
+  for +d: Nat
+  {qgm_file_or(qgm_head(False{}, MP.MmpAt{i, rank}), d) == i : Nat}
 
-def qgm_file_is_choice(own, i, rank):
-  match own:
-    case True{}:
-      {==}
-    case False{}:
-      {==}
+def qgm_file_is_choice(i, rank, d):
+  {==}
 
 # promise: with no file chosen, the head is never read from a candidate file
 # harm: the head would be read from a file the search refused
