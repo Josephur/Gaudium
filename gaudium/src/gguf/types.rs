@@ -97,8 +97,9 @@ const fn ti(id: u32, name: &'static str, bw: u64, bb: u64, decodable: bool) -> T
 }
 
 /// Every ggml type id a GGUF file may carry (removed ids 4, 5, 31..=33, 36..=38 are absent).
-/// The grid-codebook types (IQ1/IQ2/IQ3, TQ, Q1_0, Q2_0) are known to the container so that
-/// a file holding them opens and can be inspected, but they are not decoded yet.
+/// The grid-codebook types IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S are decoded; IQ1_M,
+/// TQ1_0, TQ2_0, Q1_0 and Q2_0 are known to the container so that a file holding them opens and
+/// can be inspected, but they are not decoded yet.
 pub const TYPES: &[TypeInfo] = &[
     ti(0, "F32", 1, 4, true),
     ti(1, "F16", 1, 2, true),
@@ -114,13 +115,13 @@ pub const TYPES: &[TypeInfo] = &[
     ti(13, "Q5_K", 256, 176, true),
     ti(14, "Q6_K", 256, 210, true),
     ti(15, "Q8_K", 256, 292, true),
-    ti(16, "IQ2_XXS", 256, 66, false),
-    ti(17, "IQ2_XS", 256, 74, false),
-    ti(18, "IQ3_XXS", 256, 98, false),
-    ti(19, "IQ1_S", 256, 50, false),
+    ti(16, "IQ2_XXS", 256, 66, true),
+    ti(17, "IQ2_XS", 256, 74, true),
+    ti(18, "IQ3_XXS", 256, 98, true),
+    ti(19, "IQ1_S", 256, 50, true),
     ti(20, "IQ4_NL", 32, 18, true),
-    ti(21, "IQ3_S", 256, 110, false),
-    ti(22, "IQ2_S", 256, 82, false),
+    ti(21, "IQ3_S", 256, 110, true),
+    ti(22, "IQ2_S", 256, 82, true),
     ti(23, "IQ4_XS", 256, 136, true),
     ti(24, "I8", 1, 1, true),
     ti(25, "I16", 1, 2, true),
@@ -157,7 +158,13 @@ impl GgmlType {
     pub const Q5_K: Self = Self(13);
     pub const Q6_K: Self = Self(14);
     pub const Q8_K: Self = Self(15);
+    pub const IQ2_XXS: Self = Self(16);
+    pub const IQ2_XS: Self = Self(17);
+    pub const IQ3_XXS: Self = Self(18);
+    pub const IQ1_S: Self = Self(19);
     pub const IQ4_NL: Self = Self(20);
+    pub const IQ3_S: Self = Self(21);
+    pub const IQ2_S: Self = Self(22);
     pub const IQ4_XS: Self = Self(23);
     pub const I8: Self = Self(24);
     pub const I16: Self = Self(25);

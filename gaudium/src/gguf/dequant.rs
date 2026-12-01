@@ -23,6 +23,29 @@
 //! - `NVFP4` 4 x UE4M3 | 32 B: per 16 weights, `F[q] * ue4m3(d_s) / 2`; low nibbles of the 8
 //!   bytes of a sub-block are its weights 0..8, high nibbles 8..16
 //! - `F8_E4M3` one OCP E4M3 byte per weight (bias 7; 0x7F / 0xFF are NaN)
+//!
+//! Grid-codebook types: 256 weights in 8 groups of 32, each group 4 runs of 8; a run's 8
+//! magnitudes come from a grid entry (one u64 entry, or two u32 entries of 4), its signs from a
+//! sign byte (bit j: weight j negative). The grids are data tables (`third_party/gguf-iq-grids`).
+//! - `IQ2_XXS` d | 32 x u16: per group two u32 `a0`, `a1`; run l takes grid entry byte l of `a0`
+//!   (`IQ2XXS_GRID`), signs `S[(a1 >> 7l) & 127]`, scale `d * (0.5 + (a1 >> 28)) * 0.25`
+//! - `IQ2_XS`  d | 32 x u16 | 8 B scales: run l of group g: `q = qs[4g + l]`, grid `q & 511`
+//!   (`IQ2XS_GRID`), signs `S[q >> 9]`, scale `d * (0.5 + nibble) * 0.25` (low nibble for runs
+//!   0, 1, high for 2, 3)
+//! - `IQ2_S`   d | 32 B grid low bytes | 32 B sign bytes | 8 B high bits | 8 B scales: grid
+//!   `low | ((qh[g] >> 2l) & 3) << 8` (`IQ2S_GRID`), scales as `IQ2_XS`
+//! - `IQ3_XXS` d | 64 B grid indices | 8 x u32: per group `a` = its u32, run l: entries
+//!   `qs[8g + 2l]`, `qs[8g + 2l + 1]` (`IQ3XXS_GRID`), signs `S[(a >> 7l) & 127]`, scale
+//!   `d * (0.5 + (a >> 28)) * 0.5`
+//! - `IQ3_S`   d | 64 B grid low bytes | 8 B high bits | 32 B sign bytes | 4 B scales: entries
+//!   `qs[8g + 2l + h] | ((qh[g] >> (2l + h)) & 1) << 8` (`IQ3S_GRID`), signs byte `4g + l`, scale
+//!   `d * (1 + 2 * nibble)`
+//! - `IQ1_S`   d | 32 B grid low bytes | 8 x u16: per group `q = qh[g]`, scale
+//!   `d * (2 * ((q >> 12) & 7) + 1)`, offset `-1/8` if bit 15 else `1/8`, run l: grid
+//!   `qs[4g + l] | ((q >> 3l) & 7) << 8` (`IQ1S_GRID`, signed bytes), weight `scale * (v + offset)`
+//!
+//! `S[i] = i | (parity of i) << 7`: a 7-bit index gives 8 signs with an even number of minus
+//! signs.
 
 use std::thread;
 
@@ -63,6 +86,132 @@ const FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 const IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
+
+/// The grid tables of the grid-codebook types.
+mod grids {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../third_party/gguf-iq-grids/grids.rs"));
+}
+
+/// The sign byte of a 7-bit index: bit 7 makes the number of minus signs even.
+#[inline]
+fn even_signs(i: u32) -> u8 {
+    let i = i & 127;
+    (i | ((i.count_ones() & 1) << 7)) as u8
+}
+
+/// One run of 8 weights: magnitudes `mag` (byte j is weight j), signs `signs` (bit j negative),
+/// `y[j] = scale * mag[j] * sign`.
+#[inline]
+fn run8(scale: f32, mag: u64, signs: u8, y: &mut [f32]) {
+    for (j, o) in y[..8].iter_mut().enumerate() {
+        let m = ((mag >> (8 * j)) & 0xFF) as f32;
+        *o = scale * m * if signs >> j & 1 == 1 { -1.0 } else { 1.0 };
+    }
+}
+
+/// Two u32 grid entries of 4 magnitudes as one run of 8.
+#[inline]
+fn pair(a: u32, b: u32) -> u64 {
+    a as u64 | (b as u64) << 32
+}
+
+fn iq2_xxs(b: &[u8], y: &mut [f32]) {
+    let d = h(b, 0);
+    for g in 0..8 {
+        let o = 2 + 8 * g;
+        let a0 = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let a1 = u32::from_le_bytes([b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+        let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+        for l in 0..4 {
+            let mag = grids::IQ2XXS_GRID[((a0 >> (8 * l)) & 0xFF) as usize];
+            let s = even_signs(a1 >> (7 * l));
+            run8(db, mag, s, &mut y[32 * g + 8 * l..]);
+        }
+    }
+}
+
+fn iq2_xs(b: &[u8], y: &mut [f32]) {
+    let d = h(b, 0);
+    for g in 0..8 {
+        let sc = b[66 + g];
+        let db = [
+            d * (0.5 + (sc & 0xF) as f32) * 0.25,
+            d * (0.5 + (sc >> 4) as f32) * 0.25,
+        ];
+        for l in 0..4 {
+            let q = u16le(b, 2 + 2 * (4 * g + l)) as u32;
+            let mag = grids::IQ2XS_GRID[(q & 511) as usize];
+            run8(db[l / 2], mag, even_signs(q >> 9), &mut y[32 * g + 8 * l..]);
+        }
+    }
+}
+
+fn iq2_s(b: &[u8], y: &mut [f32]) {
+    let d = h(b, 0);
+    for g in 0..8 {
+        let sc = b[74 + g];
+        let db = [
+            d * (0.5 + (sc & 0xF) as f32) * 0.25,
+            d * (0.5 + (sc >> 4) as f32) * 0.25,
+        ];
+        let qh = b[66 + g] as usize;
+        for l in 0..4 {
+            let idx = b[2 + 4 * g + l] as usize | ((qh >> (2 * l)) & 3) << 8;
+            let signs = b[34 + 4 * g + l];
+            run8(db[l / 2], grids::IQ2S_GRID[idx], signs, &mut y[32 * g + 8 * l..]);
+        }
+    }
+}
+
+fn iq3_xxs(b: &[u8], y: &mut [f32]) {
+    let d = h(b, 0);
+    for g in 0..8 {
+        let o = 66 + 4 * g;
+        let a = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let db = d * (0.5 + (a >> 28) as f32) * 0.5;
+        for l in 0..4 {
+            let q = 2 + 8 * g + 2 * l;
+            let mag = pair(
+                grids::IQ3XXS_GRID[b[q] as usize],
+                grids::IQ3XXS_GRID[b[q + 1] as usize],
+            );
+            run8(db, mag, even_signs(a >> (7 * l)), &mut y[32 * g + 8 * l..]);
+        }
+    }
+}
+
+fn iq3_s(b: &[u8], y: &mut [f32]) {
+    let d = h(b, 0);
+    for g in 0..8 {
+        let db = d * (1 + 2 * ((b[106 + g / 2] >> (4 * (g % 2))) & 0xF) as i32) as f32;
+        let qh = b[66 + g] as usize;
+        for l in 0..4 {
+            let q = 2 + 8 * g + 2 * l;
+            let i0 = b[q] as usize | ((qh >> (2 * l)) & 1) << 8;
+            let i1 = b[q + 1] as usize | ((qh >> (2 * l + 1)) & 1) << 8;
+            let mag = pair(grids::IQ3S_GRID[i0], grids::IQ3S_GRID[i1]);
+            run8(db, mag, b[74 + 4 * g + l], &mut y[32 * g + 8 * l..]);
+        }
+    }
+}
+
+fn iq1_s(b: &[u8], y: &mut [f32]) {
+    const DELTA: f32 = 0.125;
+    let d = h(b, 0);
+    for g in 0..8 {
+        let q = u16le(b, 34 + 2 * g) as usize;
+        let dl = d * (2 * ((q >> 12) & 7) + 1) as f32;
+        let delta = if q & 0x8000 != 0 { -DELTA } else { DELTA };
+        for l in 0..4 {
+            let idx = b[2 + 4 * g + l] as usize | ((q >> (3 * l)) & 7) << 8;
+            let e = grids::IQ1S_GRID[idx];
+            for j in 0..8 {
+                let v = ((e >> (8 * j)) & 0xFF) as u8 as i8 as f32;
+                y[32 * g + 8 * l + j] = dl * (v + delta);
+            }
+        }
+    }
+}
 
 /// E8M0 exponent byte -> `2^(e - 127) / 2` (the MXFP4 block scale, halved for doubled values).
 #[inline]
@@ -438,6 +587,12 @@ pub fn decode_blocks(ty: GgmlType, src: &[u8], dst: &mut [f32]) -> Result<(), St
                 GgmlType::Q8_K => q8_k,
                 GgmlType::IQ4_NL => iq4_nl,
                 GgmlType::IQ4_XS => iq4_xs,
+                GgmlType::IQ2_XXS => iq2_xxs,
+                GgmlType::IQ2_XS => iq2_xs,
+                GgmlType::IQ2_S => iq2_s,
+                GgmlType::IQ3_XXS => iq3_xxs,
+                GgmlType::IQ3_S => iq3_s,
+                GgmlType::IQ1_S => iq1_s,
                 GgmlType::MXFP4 => mxfp4,
                 GgmlType::NVFP4 => nvfp4,
                 _ => return Err(format!("no host decoder for ggml type {} yet", ti.name)),
@@ -639,8 +794,9 @@ mod tests {
         }
         seen.sort();
         let mut want = vec![
-            "BF16", "F16", "F8_E4M3", "IQ4_NL", "IQ4_XS", "MXFP4", "NVFP4", "Q2_K", "Q3_K", "Q4_0",
-            "Q4_1", "Q4_K", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0",
+            "BF16", "F16", "F8_E4M3", "IQ1_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_S", "IQ3_XXS",
+            "IQ4_NL", "IQ4_XS", "MXFP4", "NVFP4", "Q2_K", "Q3_K", "Q4_0", "Q4_1", "Q4_K", "Q5_0",
+            "Q5_1", "Q5_K", "Q6_K", "Q8_0",
         ];
         want.sort();
         assert_eq!(seen, want);
@@ -730,10 +886,35 @@ mod tests {
     }
 
     #[test]
-    fn grid_types_are_refused_by_name() {
-        let ty = GgmlType::from_id(16).unwrap(); // IQ2_XXS
-        let e = decode_blocks(ty, &[0u8; 66], &mut [0f32; 256]).unwrap_err();
-        assert!(e.contains("IQ2_XXS"), "{e}");
+    fn grid_tables_hold_only_their_magnitudes() {
+        let bytes = |e: u64, n: usize| (0..n).map(move |j| ((e >> (8 * j)) & 0xFF) as u8);
+        for (t, set) in [
+            (&grids::IQ2XXS_GRID[..], &[8u8, 25, 43][..]),
+            (&grids::IQ2XS_GRID[..], &[8, 25, 43][..]),
+            (&grids::IQ2S_GRID[..], &[8, 25, 43][..]),
+            (&grids::IQ1S_GRID[..], &[0, 1, 255][..]),
+        ] {
+            assert!(t.iter().all(|&e| bytes(e, 8).all(|b| set.contains(&b))));
+        }
+        let odd: Vec<u8> = (0..8).map(|k| 2 * k + 1).collect();
+        assert!(grids::IQ3S_GRID.iter().all(|&e| bytes(e as u64, 4).all(|b| odd.contains(&b))));
+        let x: [u8; 8] = [4, 12, 20, 28, 36, 44, 52, 62];
+        assert!(grids::IQ3XXS_GRID.iter().all(|&e| bytes(e as u64, 4).all(|b| x.contains(&b))));
+        // every sign byte has an even number of minus signs and keeps its 7-bit index
+        for i in 0..128u32 {
+            let s = even_signs(i);
+            assert_eq!(s.count_ones() % 2, 0);
+            assert_eq!(s as u32 & 127, i);
+        }
+    }
+
+    #[test]
+    fn undecoded_types_are_refused_by_name() {
+        let ty = GgmlType::from_id(29).unwrap(); // IQ1_M
+        let e = decode_blocks(ty, &[0u8; 56], &mut [0f32; 256]).unwrap_err();
+        assert!(e.contains("IQ1_M"), "{e}");
+        // a grid type that is decoded takes whole blocks only
+        assert!(decode_blocks(GgmlType::IQ2_XXS, &[0u8; 65], &mut [0f32; 256]).is_err());
         assert!(decode_blocks(GgmlType::Q8_0, &[0u8; 33], &mut [0f32; 32]).is_err());
     }
 }
