@@ -139,12 +139,52 @@ pub struct ModelSpec {
     /// [moe] Run form chosen at load: the routed experts run through the vendor expert-select
     /// node on stacked BF16 expert tensors instead of the dense-masked wide MLP (`engine/moe.rs`).
     pub moe_routed: bool,
+    /// [moe] Routed-expert slot cache chosen at load (`--moe-cache-mb`, `engine/moe_slots.rs`):
+    /// the default (`MoeSlots::default()`) keeps every expert on the card.
+    pub moe_slots: MoeSlots,
     /// [kv8] Element type of the trunk's K/V caches, chosen at load (`--kv-cache`; not a
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
     pub kv_dtype: crate::verified::KvDtype,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
+}
+
+/// [moe] Where the routed experts of a MoE trunk live (`engine/moe_slots.rs`): the verified plan
+/// (`verified/moe_slots.bend`; `MsAll` keeps every expert on the card). A spilled trunk layer
+/// holds only its slots in its stacked expert tensors and the rest in host memory: its decode
+/// passes run a slot gate (`gaudium_moe_slot_gate`) that writes up to `gate_ids` expert ids for
+/// the host, and its prefill reads the experts in no slot from a staging tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeSlots {
+    pub plan: crate::verified::MsPlan,
+    pub gate_ids: u64,
+}
+
+impl Default for MoeSlots {
+    fn default() -> Self {
+        Self {
+            plan: crate::verified::MsPlan::MsAll,
+            gate_ids: 0,
+        }
+    }
+}
+
+impl MoeSlots {
+    /// Slots of trunk layer `l` of a model of `n_layers` layers and `n_experts` experts
+    /// (`ms_layer_slots`).
+    pub fn layer_slots(&self, l: u64, n_layers: u64, n_experts: u64) -> u64 {
+        crate::verified::ms_layer_slots(self.plan, l, n_layers, n_experts)
+    }
+
+    /// The slots of a spilled layer and the staged experts of its prefill (`None`: nothing
+    /// spills).
+    pub fn spill(&self, n_experts: u64) -> Option<(u64, u64)> {
+        match self.plan {
+            crate::verified::MsPlan::MsSpill(_, s) if s < n_experts => Some((s, n_experts - s)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +561,7 @@ impl ModelSpec {
             fp8_quantized,
             fp8_weights: false,
             moe_routed: false,
+            moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             gemma4,
             inkling2,

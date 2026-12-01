@@ -137,7 +137,7 @@ pub(crate) fn prefill_tile_of(
     if spec.is_moe() && spec.moe_routed {
         let rows =
             crate::engine::moe::routed_prefill_rows(t, crate::engine::qwen3::MAX_PREFILL_TILE);
-        let gb = crate::engine::moe::build_prefill_routed_graph(spec, rows);
+        let gb = crate::engine::moe::build_prefill_routed_graph(spec, rows, false);
         total.add(
             &Traffic::from_graph(&gb, self::rules(spec, rows, nch), &is_weight),
             spec.n_layers as f64,

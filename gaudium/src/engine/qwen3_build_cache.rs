@@ -32,14 +32,19 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             spec.family
         ));
     }
-    let required_elfs = crate::engine::moe::QWEN35_MOE_ELFS;
+    let mut required_elfs = crate::engine::moe::QWEN35_MOE_ELFS.to_vec();
+    // [moe] the slot cache's graphs (`--moe-cache-mb`), as a load of this configuration makes them
+    if let Some(p) = moe_slot_plan(cfg, &spec, 1)? {
+        spec.moe_slots = p.moe_slots();
+        required_elfs.push("GAUDIUM_MOESGATE_ELF");
+    }
     let has_gdn = spec.n_linear_layers() > 0;
     let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     let max_chunks = max_ctx / KV_CHUNK;
     let prefill_tile = cfg.prefill_tile.clamp(1, MAX_PREFILL_TILE);
 
     let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-    let elf_hashes = kenv.fingerprint_hashes(required_elfs)?;
+    let elf_hashes = kenv.fingerprint_hashes(&required_elfs)?;
     let api = Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
     let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
     // SAFETY: the first Synapse lifecycle call of this process; no device is acquired.

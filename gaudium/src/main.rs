@@ -299,6 +299,11 @@ fn print_usage() {
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
          \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
          \x20                       (faster decode, its own token stream)\n\
+         \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):\n\
+         \x20                       at most MB MiB of them on the card, the rest in host memory\n\
+         \x20                       and copied into a slot when a step routes to them (0 = off)\n\
+         \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
+         \x20                       (default: no cap; fewer layers spill when it is lower)\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -850,6 +855,11 @@ fn print_usage() {
          \x20                       geometry fits, else dense), dense (one masked wide MLP per\n\
          \x20                       layer) or routed (only the selected experts are read; its own\n\
          \x20                       token stream)\n\
+         \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of\n\
+         \x20                       them on the card, the rest in host memory and copied into a\n\
+         \x20                       slot when a step routes to them (0 = off, the default)\n\
+         \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\
+         \x20                       fewer layers spill when it is lower)\n\
          \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
          \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
          \x20                       dirty (also the KV rows earlier requests wrote) or full\n\
@@ -1077,6 +1087,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
     let mut kv_scales: Option<PathBuf> = None;
     let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
+    let mut moe_cache_mb = 0u64;
+    let mut moe_cache_host_mb = 0u64;
     let mut prefill_opts: Option<String> = None;
     let mut params = Qwen3GenParams::default();
     // (request, raw RGB8?, path / WxH:path): an image belongs to request 0 unless it follows a
@@ -1502,6 +1514,18 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--moe-cache-mb" => {
+                let s = next_val(&mut i, "--moe-cache-mb")?;
+                moe_cache_mb = s
+                    .parse()
+                    .map_err(|_| format!("invalid --moe-cache-mb '{s}' (MiB, 0 = off)"))?;
+            }
+            "--moe-cache-host-mb" => {
+                let s = next_val(&mut i, "--moe-cache-host-mb")?;
+                moe_cache_host_mb = s
+                    .parse()
+                    .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
+            }
             "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -1673,6 +1697,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.kv_scales = kv_scales;
     cfg.moe_form = moe_form;
     cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
+    cfg.moe_cache_mb = moe_cache_mb;
+    cfg.moe_cache_host_mb = moe_cache_host_mb;
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
@@ -3067,6 +3093,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                         ))
                     }
                 });
+            }
+            "--moe-cache-mb" | "--moe-cache-host-mb" => {
+                let flag = args[i].clone();
+                let raw = next_val(&mut i, &flag)?;
+                let (opts, mb) = model_opt(&mut per_model, &raw, &flag)?;
+                let mb: u64 = mb
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("{flag} expects <model id>=<MiB>, got '{raw}'"))?;
+                if flag == "--moe-cache-mb" {
+                    opts.moe_cache_mb = mb;
+                } else {
+                    opts.moe_cache_host_mb = mb;
+                }
             }
             "--precision" => {
                 let raw = next_val(&mut i, "--precision")?;

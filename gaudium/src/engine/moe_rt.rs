@@ -23,7 +23,15 @@ use crate::engine::moe;
 pub(super) struct RoutedPrefill {
     on: bool,
     recipes: HashMap<u64, CompiledRecipe>,
+    /// The staged form of the spilled layers (`engine/moe_slots.rs`), by padded row count;
+    /// empty when every expert is on the card.
+    staged: HashMap<u64, CompiledRecipe>,
     max_ws: u64,
+}
+
+/// Whether the load spills experts: the spilled layers' prefill runs the staged recipe.
+fn spills(spec: &ModelSpec) -> bool {
+    spec.moe_slots.spill(spec.n_experts).is_some()
 }
 
 impl RoutedPrefill {
@@ -49,21 +57,30 @@ impl RoutedPrefill {
             ..Self::default()
         };
         let rows = moe::routed_prefill_rows(prefill_tile, prefill_tile);
-        let t0 = Instant::now();
-        let r = moe::build_prefill_routed_graph(spec, rows)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile routed-experts prefill T={rows}: {e}"))?;
-        if verbose {
-            eprintln!(
-                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
-                r.name,
-                r.from_cache,
-                r.ws_size as f64 / (1024.0 * 1024.0),
-                t0.elapsed().as_secs_f64()
-            );
+        for stage in [false, true] {
+            if stage && !spills(spec) {
+                continue;
+            }
+            let t0 = Instant::now();
+            let r = moe::build_prefill_routed_graph(spec, rows, stage)
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile routed-experts prefill T={rows}: {e}"))?;
+            if verbose {
+                eprintln!(
+                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
+                    r.name,
+                    r.from_cache,
+                    r.ws_size as f64 / (1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            rt.max_ws = rt.max_ws.max(r.ws_size);
+            if stage {
+                rt.staged.insert(rows, r);
+            } else {
+                rt.recipes.insert(rows, r);
+            }
         }
-        rt.max_ws = r.ws_size;
-        rt.recipes.insert(rows, r);
         Ok(rt)
     }
 
@@ -80,7 +97,7 @@ impl RoutedPrefill {
         if !self.on {
             return Ok(());
         }
-        for r in self.recipes.values_mut() {
+        for r in self.recipes.values_mut().chain(self.staged.values_mut()) {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
         }
@@ -112,26 +129,43 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
         return Ok(());
     }
     let rows = moe::routed_prefill_rows(tile_len, eng.prefill_tile);
-    if eng.moe_rx.recipes.contains_key(&rows) {
-        return Ok(());
+    for stage in [false, true] {
+        if stage && !spills(&eng.spec) {
+            continue;
+        }
+        let have = if stage {
+            &eng.moe_rx.staged
+        } else {
+            &eng.moe_rx.recipes
+        };
+        if have.contains_key(&rows) {
+            continue;
+        }
+        let mut r = moe::build_prefill_routed_graph(&eng.spec, rows, stage)
+            .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+            .map_err(|e| format!("compile routed-experts prefill T={rows}: {e}"))?;
+        r.bind_shared_workspace(&eng.dev)
+            .map_err(|e| format!("bind routed-experts prefill T={rows} ws: {e}"))?;
+        if stage {
+            eng.moe_rx.staged.insert(rows, r);
+        } else {
+            eng.moe_rx.recipes.insert(rows, r);
+        }
     }
-    let mut r = moe::build_prefill_routed_graph(&eng.spec, rows)
-        .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-        .map_err(|e| format!("compile routed-experts prefill T={rows}: {e}"))?;
-    r.bind_shared_workspace(&eng.dev)
-        .map_err(|e| format!("bind routed-experts prefill T={rows} ws: {e}"))?;
-    eng.moe_rx.recipes.insert(rows, r);
     Ok(())
 }
 
 impl RoutedPrefill {
     /// After layer `l`'s prefill recipe of a tile: the layer's routed experts and tail, written
     /// to `xout`. `scratch` = the scratch table of the layer's kind. No-op unless the engine runs
-    /// the routed MoE form.
+    /// the routed MoE form. A spilled layer (`slots`) first has its missing experts staged and
+    /// its tile's ids rewritten to slot and staging indices (`engine/moe_slots.rs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_layer(
         &self,
         dev: &HpuDevice,
+        spec: &ModelSpec,
+        slots: Option<&mut crate::engine::moe_slots::SlotRt>,
         scratch: &BTreeMap<String, u64>,
         weights_addr: &BTreeMap<String, u64>,
         prefill_tile: u64,
@@ -143,8 +177,18 @@ impl RoutedPrefill {
             return Ok(());
         }
         let rows = moe::routed_prefill_rows(tile_len, prefill_tile);
-        let recipe = self
-            .recipes
+        let spilled = spec
+            .moe_slots
+            .layer_slots(l as u64, spec.n_layers, spec.n_experts)
+            < spec.n_experts;
+        if spilled {
+            let rt = slots.ok_or("routed prefill: a spilled layer without the slot runtime")?;
+            let &rid = scratch
+                .get("L_rid")
+                .ok_or("routed prefill: layer scratch has no 'L_rid'")?;
+            rt.stage_tile(dev, l, rid, spec.experts_per_tok, tile_len)?;
+        }
+        let recipe = if spilled { &self.staged } else { &self.recipes }
             .get(&rows)
             .ok_or_else(|| format!("routed-experts prefill recipe T={rows} was not prepared"))?;
         let mut pool = BTreeMap::new();
@@ -160,6 +204,15 @@ impl RoutedPrefill {
                 .get(&real)
                 .ok_or_else(|| format!("routed prefill: no stacked expert tensor '{real}'"))?;
             pool.insert(format!("L_{key}"), addr);
+        }
+        if spilled {
+            for key in ["EW12", "EW3"] {
+                let name = format!("{}{key}", moe::STAGE_PFX);
+                let &addr = weights_addr
+                    .get(&name)
+                    .ok_or_else(|| format!("routed prefill: no staging tensor '{name}'"))?;
+                pool.insert(name, addr);
+            }
         }
         pool.insert("L_out".to_string(), xout);
         let bind = select_exact_bindings(recipe, &pool)?;

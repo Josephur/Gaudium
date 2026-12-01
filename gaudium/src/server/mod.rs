@@ -231,6 +231,10 @@ pub struct ModelRunOptions {
     pub own_mtp: bool,
     /// Mixture-of-experts execution form (`--moe-form`): `None` defaults to `auto`.
     pub moe_form: Option<crate::verified::IkMoeForm>,
+    /// Routed-expert HBM cap in MiB (`--moe-cache-mb`, 0 = off) and the host memory its spilled
+    /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
+    pub moe_cache_mb: u64,
+    pub moe_cache_host_mb: u64,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -1600,6 +1604,8 @@ fn engine_config_of(
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
+        qcfg.moe_cache_mb = opts.moe_cache_mb;
+        qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }

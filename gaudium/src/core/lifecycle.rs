@@ -8,7 +8,7 @@ use crate::verified::{
     lane_can_admit, recipe_bind_shared_ws, recipe_bind_ws, recipe_can_launch, recipe_step,
     req_cancel, req_is_terminal, req_step, router_can_switch, slot_begin_fill, slot_begin_retire,
     slot_is_readable, slot_is_writable, slot_mark_loaded, slot_publish, slot_quiesce,
-    slot_rollback_retire, slot_set_retire_epoch, BackendState, DevEvent, DevState, RecipeEvent,
+    slot_rollback_retire, slot_set_retire_epoch, slot_take, BackendState, DevEvent, DevState, RecipeEvent,
     RecipeState, ReqEvent, ReqState, SlotState,
 };
 
@@ -268,6 +268,20 @@ impl ExpertSlotGuard {
         let prev = self.state;
         self.state = slot_quiesce(self.state, completed_epoch);
         prev != SlotState::SlotFree && self.state == SlotState::SlotFree
+    }
+
+    /// Takes the slot for a fill (`slot_take`): a free slot, or a ready one whose expert the
+    /// waiting gate does not `needed` while no launch can read the layer's slots (`quiet`).
+    pub fn take(&mut self, needed: bool, quiet: bool) -> Result<SlotState, LifecycleError> {
+        let next = slot_take(self.state, needed, quiet);
+        if next == self.state {
+            return Err(LifecycleError::InvalidSlotTransition {
+                from: self.state,
+                op: "take",
+            });
+        }
+        self.state = next;
+        Ok(next)
     }
 }
 
