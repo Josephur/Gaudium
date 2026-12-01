@@ -154,11 +154,15 @@ class Gate:
             return 0, ""
         t0 = time.monotonic()
         with open(log_path, "w", encoding="utf-8") as err, open(out_path or os.devnull, "w", encoding="utf-8") as out:
+            p = subprocess.Popen(cmd, stdout=out, stderr=err)
             try:
-                p = subprocess.run(cmd, stdout=out, stderr=err, timeout=timeout)
-                rc = p.returncode
+                rc = p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
+                # never SIGKILL an engine that may have launches queued (AGENTS.md section 8): SIGTERM, wait for it
                 rc = "timeout"
+                if not stop_server(p):
+                    raise SystemExit(f"gate: {cmd[0]} (pid {p.pid}) did not exit {STOP_WAIT_S} s after SIGTERM; "
+                                     "stopping here, with nothing else started on the card")
         with open(log_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
         self.log(f"  exit {rc} after {time.monotonic() - t0:.0f} s")
@@ -283,7 +287,7 @@ class Gate:
     def lanes(self, row, rdir):
         model = row["model"]
         serve = [self.a.gaudium, "--serve", "--model", f"{model}={os.path.join(self.a.models, model)}"] + self.common
-        serve += sub_models(row.get("serve_args", []), self.a.models)
+        serve += sub_models(row.get("serve_args", []), self.a.models) + self.a.extra
         if self.a.build_cache:
             rc, _ = self.run_cmd(serve + ["--build-cache"], os.path.join(rdir, "stderr.log"), self.a.timeout)
             return {"status": "pass" if rc == 0 else "fail", "failures": [] if rc == 0 else [f"exit status {rc}"]}
@@ -316,7 +320,9 @@ class Gate:
                             failures.append(f"lanes_check {step} failed with status {rc} (see {rdir}/lanes-{step}.txt)")
                             break
             finally:
-                stop_server(srv)
+                if not stop_server(srv):
+                    raise SystemExit(f"gate: the lanes server (pid {srv.pid}) did not exit {STOP_WAIT_S} s after SIGTERM; "
+                                     "stopping here, with nothing else started on the card")
         return {"status": "fail" if failures else "pass", "failures": failures}
 
 
@@ -341,15 +347,21 @@ def wait_health(base, proc, timeout):
     return False
 
 
+STOP_WAIT_S = 300   # how long an engine may take to drain and exit after SIGTERM
+
+
 def stop_server(proc):
-    """SIGTERM, so the engine drains what it queued on the card before it exits (AGENTS.md section 8)."""
+    """SIGTERM, so the engine drains what it queued on the card before it exits (AGENTS.md section 8). False when it is
+    still running after STOP_WAIT_S: it is left running (never SIGKILLed), and the caller must start nothing else."""
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=300)
+            proc.wait(timeout=STOP_WAIT_S)
         except subprocess.TimeoutExpired:
-            print("gate: the server did not exit 300 s after SIGTERM; it is left running (pid %d): stop it by hand, "
-                  "never with SIGKILL while it may have launches queued" % proc.pid, file=sys.stderr)
+            print("gate: the engine did not exit %d s after SIGTERM; it is left running (pid %d): stop it by hand, "
+                  "never with SIGKILL while it may have launches queued" % (STOP_WAIT_S, proc.pid), file=sys.stderr)
+            return False
+    return True
 
 
 def main(argv=None):

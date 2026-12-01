@@ -26,6 +26,18 @@ a = sys.argv[1:]
 if a[:1] == ["--version"]:
     print("gaudium 0.0.0-fake"); sys.exit(0)
 mode = os.environ.get("FAKE_MODE", "identical")
+if mode in ("hang", "hang_hard"):
+    import signal, time
+    marker = os.environ["FAKE_MARKER"]
+    def term(*_):
+        open(marker, "w").write("SIGTERM")
+        if mode == "hang":
+            sys.exit(0)
+    signal.signal(signal.SIGTERM, term)
+    open(marker + ".started", "w").write("")
+    for _ in range(80):
+        time.sleep(0.05)
+    sys.exit(0)
 files = [a[i + 1] for i, x in enumerate(a) if x in ("--prompt-file", "--also-prompt-file")]
 samps = [a[i + 1] for i, x in enumerate(a) if x == "--sampling"] or ["0"]
 runs = [(f, s) for f in files for s in samps]
@@ -205,6 +217,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("3 held back", out)
         self.assertFalse(os.path.exists(os.path.join(self.golden_dir, "m-bf16.json")))
+
+    def test_a_timeout_stops_the_engine_with_sigterm_never_sigkill(self):
+        os.environ["FAKE_MARKER"] = marker = os.path.join(self.tmp, "term")
+        try:
+            rc, out = self.run_gate("--timeout", "1", mode="hang")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("exited with status timeout", out)
+            with open(marker) as f:
+                self.assertEqual(f.read(), "SIGTERM")
+            # an engine that does not exit after SIGTERM is left running and the gate stops: nothing else starts
+            os.remove(marker)
+            orig, gate.STOP_WAIT_S = gate.STOP_WAIT_S, 1
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_gate("--timeout", "1", mode="hang_hard")
+            finally:
+                gate.STOP_WAIT_S = orig
+            self.assertIn("did not exit 1 s after SIGTERM", str(cm.exception))
+            self.assertTrue(os.path.exists(marker))
+        finally:
+            os.environ.pop("FAKE_MARKER", None)
+
+    def test_options_after_the_separator_reach_the_lanes_server(self):
+        cfg = dict(CFG, rows=[{"name": "lanes/m", "kind": "lanes", "model": "M", "serve_args": ["--parallel", "2"]}])
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_gate("--dry-run", "--full", "--", "--no-cache")
+        self.assertEqual(rc, 0, out)
+        serve = [line for line in out.splitlines() if "--serve" in line]
+        self.assertEqual(len(serve), 1, out)
+        self.assertIn("--parallel 2 --no-cache --host 127.0.0.1", serve[0])
 
     def test_dry_run_runs_nothing(self):
         rc, out = self.run_gate("--dry-run", "--full")
