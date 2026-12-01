@@ -10,7 +10,10 @@
 //! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block) |
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::verified as v;
 
 pub const RADAR_FLAG: &str = "--context-radar";
 pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
@@ -141,12 +144,78 @@ pub fn get() -> &'static Options {
     OPTIONS.get().unwrap_or_else(|| NONE.get_or_init(Options::default))
 }
 
-/// For an engine that has no step taps: fails its load when an option asks for them, so that a
-/// feature is never silently absent.
-pub fn refuse_for(engine: &str) -> Result<(), String> {
+static SEVERAL_MODELS: AtomicBool = AtomicBool::new(false);
+
+/// Says that this process serves several models (a server with more than one). Called once by
+/// the server before it loads any; a process that never calls it serves one model.
+pub fn set_several_models(several: bool) {
+    SEVERAL_MODELS.store(several, Ordering::Relaxed);
+}
+
+/// A feature asked for that a model is served without, and why: the server shows it in `/props`
+/// and the Web UI, so that a feature is never silently absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable {
+    /// The feature's flag (`--context-radar`, `--mind-reader`).
+    pub flag: &'static str,
+    pub why: String,
+}
+
+/// What the engine load running now left off (cleared by [`begin_load`]).
+static LOAD_NOTES: Mutex<Vec<Unavailable>> = Mutex::new(Vec::new());
+
+/// Starts the record of what one engine load leaves off. The server calls it before a load and
+/// reads [`load_notes`] after it; loads of one process do not overlap.
+pub fn begin_load() {
+    LOAD_NOTES.lock().unwrap().clear();
+}
+
+/// What the last engine load left off.
+pub fn load_notes() -> Vec<Unavailable> {
+    LOAD_NOTES.lock().unwrap().clone()
+}
+
+/// The load's decision for one feature it was asked for (`verified::nc_feature_use`): `Ok(true)`
+/// runs it, `Ok(false)` serves the model without it (noted for [`load_notes`]), `Err` fails the
+/// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
+/// reason it cannot run, used when it does not.
+pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
+    match decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why) {
+        Ok(Some(u)) => {
+            eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
+            LOAD_NOTES.lock().unwrap().push(u);
+            Ok(false)
+        }
+        Ok(None) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`decide`] for a process that serves several models or one: `Ok(None)` runs the feature,
+/// `Ok(Some(..))` leaves it off, `Err` fails the load.
+fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
+    let u = v::nc_feature_use(fit, shape_ok, several);
+    if v::nc_use_runs(u) {
+        Ok(None)
+    } else if v::nc_use_off(u) {
+        Ok(Some(Unavailable { flag, why }))
+    } else {
+        Err(why)
+    }
+}
+
+/// For an engine that has no step taps: a feature asked for is off for its models on a server of
+/// several models (and says so), and fails the load otherwise (`decide`); the capture, a tool,
+/// always fails it.
+pub fn untapped_engine(engine: &str) -> Result<(), String> {
     let o = get();
     if o.radar {
-        return Err(format!("{RADAR_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's attention layers)"));
+        decide(
+            RADAR_FLAG,
+            v::NcFeature::NfEngine,
+            true,
+            format!("{RADAR_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's attention layers)"),
+        )?;
     }
     if o.capture_dir.is_some() {
         return Err(format!("{CAPTURE_FLAG} is not supported by the {engine} engine"));
@@ -157,6 +226,24 @@ pub fn refuse_for(engine: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_cannot_take_a_feature_is_served_without_it_only_beside_other_models() {
+        use v::NcFeature::*;
+        let d = |several, fit, shape_ok| decide_with(several, RADAR_FLAG, fit, shape_ok, "why".to_string());
+        let off = Ok(Some(Unavailable { flag: RADAR_FLAG, why: "why".to_string() }));
+        // it runs wherever it fits
+        assert_eq!(d(false, NfOn, true), Ok(None));
+        assert_eq!(d(true, NfOn, true), Ok(None));
+        // a reason of the model: off beside other models, the load fails alone
+        for (fit, shape_ok) in [(NfEngine, true), (NfLanes, true), (NfOn, false)] {
+            assert_eq!(d(true, fit, shape_ok), off);
+            assert_eq!(d(false, fit, shape_ok), Err("why".to_string()));
+        }
+        // cores that do not answer fail the load everywhere (today's choice, not a law)
+        assert_eq!(d(true, NfNoCores, true), Err("why".to_string()));
+        assert_eq!(d(false, NfNoCores, true), Err("why".to_string()));
+    }
 
     #[test]
     fn every_engine_load_has_its_own_capture_file() {

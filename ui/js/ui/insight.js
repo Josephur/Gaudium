@@ -63,9 +63,18 @@ export function RadarPanel({ radar, live, passage, onPick, themeKey }) {
   </section>`;
 }
 
+// A feature the server runs for other models that this model was loaded without, and why.
+export function UnavailableCard({ feature, why }) {
+  return html`<section class="insight-card insight-off">
+    <h3>${feature}</h3>
+    <div class="insight-note">Not available for this model: ${why}</div>
+  </section>`;
+}
+
 // The column beside the chat that holds the panels.
 export function InsightPanel({ offered, radar, live, passage, onPick, themeKey }) {
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Readouts of the NIC-core features">
     ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
+    ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}
   </aside>`;
 }

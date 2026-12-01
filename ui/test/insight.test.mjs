@@ -9,11 +9,24 @@ const b64 = (bytes) => Buffer.from(Uint8Array.from(bytes)).toString('base64');
 const radar = (heat, extra = {}) => ({ radar: { step: 3, from: 12, to: 16, chunk_tokens: 32, n: heat.length, heat: b64(heat), top: [[2, 255]], core_us: 271, ...extra } });
 
 test('the panels show only when the server says the feature is on', () => {
-  assert.deepEqual(insightOffered(null), { radar: false });
-  assert.deepEqual(insightOffered({}), { radar: false });
-  assert.deepEqual(insightOffered({ insight: { radar: { enabled: false } } }), { radar: false });
-  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true });
+  const none = { radar: false, unavailable: [] };
+  assert.deepEqual(insightOffered(null), none);
+  assert.deepEqual(insightOffered({}), none);
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: false } } }), none);
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true, unavailable: [] });
   assert.equal(anyInsight(insightOffered({ a2ui: { enabled: true } })), false);
+});
+
+test('a model loaded without a feature the server runs for others says why, and asks for nothing', () => {
+  const props = { insight: { request_field: 'gaudium_insight', decided: true, radar: { enabled: false, unavailable: '--context-radar is not supported by the Gemma 4 engine' } } };
+  const o = insightOffered(props);
+  assert.equal(o.radar, false);
+  assert.equal(anyInsight(o), false);
+  assert.deepEqual(o.unavailable, [{ feature: 'Context radar', why: '--context-radar is not supported by the Gemma 4 engine' }]);
+  assert.equal(insightWanted(props, {}), false);
+  // an empty or odd reason is not shown
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: false, unavailable: '' } } }).unavailable, []);
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true, unavailable: 'x' } } }).unavailable, []);
 });
 
 test('a request asks for the readouts only on a server that offers them, and not when the reader turned them off', () => {

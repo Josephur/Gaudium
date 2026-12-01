@@ -5,10 +5,15 @@
 // stream then carry `gaudium_insight` members. The radar's member holds one byte of heat per chunk of the context
 // (base64): how far the chunk's score for the current decode step stands above the middle of all chunks.
 
-// What the server offers: { radar: bool }. Nothing unless /props says so.
+// What the server offers for the model of these props: { radar: bool, unavailable: [{ feature, why }] }. Nothing unless
+// /props says so. `unavailable` lists the features the server was started with that this model was loaded without, and why
+// (a model that cannot take them, on a server of several models): the page says so instead of leaving them out silently.
 export function insightOffered(props) {
   const i = props && props.insight;
-  return { radar: !!(i && i.radar && i.radar.enabled) };
+  const unavailable = [];
+  const why = (f) => (f && f.enabled === false && typeof f.unavailable === 'string' && f.unavailable ? f.unavailable : null);
+  if (i && why(i.radar)) unavailable.push({ feature: 'Context radar', why: why(i.radar) });
+  return { radar: !!(i && i.radar && i.radar.enabled), unavailable };
 }
 export const anyInsight = (o) => !!(o && o.radar);
 

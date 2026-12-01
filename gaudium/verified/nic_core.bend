@@ -168,6 +168,62 @@ def nc_feature_on(f: NcFeature) -> Bool:
     case NfEngine{}:
       False{}
 
+type NcFeatureUse is Data:
+  NuRun{}
+  NuOff{}
+  NuRefuse{}
+
+def nc_use_unfit(+several: Bool) -> NcFeatureUse:
+  match several:
+    case True{}:
+      NuOff{}
+    case False{}:
+      NuRefuse{}
+
+def nc_use_shape(+shape: Bool, +several: Bool) -> NcFeatureUse:
+  match shape:
+    case True{}:
+      NuRun{}
+    case False{}:
+      nc_use_unfit(several)
+
+# What a load does with a feature it was asked for: run it, serve the model without it (the
+# server says so in /props and the Web UI), or fail. `fit`: the answer of nc_feature; `shape`:
+# the model fits the feature (its layer, the firmware's limits, the probes' model); `several`:
+# the process serves several models. A feature runs where it can. A reason of the model (its
+# lanes, its decode loop, its shape) leaves the feature off on a server of several models, where
+# another model may use it, and fails the load of a process that serves that model alone. Cores
+# that do not answer fail the load.
+def nc_feature_use(+fit: NcFeature, +shape: Bool, +several: Bool) -> NcFeatureUse:
+  match fit:
+    case NfOn{}:
+      nc_use_shape(shape, several)
+    case NfNoCores{}:
+      NuRefuse{}
+    case NfLanes{}:
+      nc_use_unfit(several)
+    case NfEngine{}:
+      nc_use_unfit(several)
+
+# The shell reads the decision through these two: run, else off, else the load fails.
+def nc_use_runs(u: NcFeatureUse) -> Bool:
+  match u:
+    case NuRun{}:
+      True{}
+    case NuOff{}:
+      False{}
+    case NuRefuse{}:
+      False{}
+
+def nc_use_off(u: NcFeatureUse) -> Bool:
+  match u:
+    case NuRun{}:
+      False{}
+    case NuOff{}:
+      True{}
+    case NuRefuse{}:
+      False{}
+
 type NcCore is Data:
   NcOff{}
   NcReady{}
@@ -500,6 +556,69 @@ law nc_feature_runs:
 
 def nc_feature_runs():
   {==}
+
+# promise: a feature asked for runs on a load exactly when its cores, its lanes, its decode loop and the model's shape all fit.
+# harm: a core would read buffers the model does not have (or another lane's), or a model that can take the feature would be served without it.
+# catches: the model's shape ignored (nc_use_shape's False{} case returns NuRun{})
+law nc_use_runs_exactly_when_fit:
+  for f: NcFeature
+  for +s: Bool
+  for +v: Bool
+  {nc_use_runs(nc_feature_use(f, s, v)) == Bool.and(nc_feature_on(f), s) : Bool}
+
+def nc_use_runs_exactly_when_fit(f, s, v):
+  match f s v:
+    case NfOn{} True{} _:
+      {==}
+    case NfOn{} False{} True{}:
+      {==}
+    case NfOn{} False{} False{}:
+      {==}
+    case NfNoCores{} _ _:
+      {==}
+    case NfLanes{} _ True{}:
+      {==}
+    case NfLanes{} _ False{}:
+      {==}
+    case NfEngine{} _ True{}:
+      {==}
+    case NfEngine{} _ False{}:
+      {==}
+
+# promise: a process that serves one model never serves it without a feature it was asked for: the load runs the feature or fails.
+# harm: an operator who asked for the readouts of the one model would get a server that has none.
+# catches: the number of models ignored (nc_use_unfit's False{} case returns NuOff{})
+law nc_use_one_model_never_off:
+  for f: NcFeature
+  for +s: Bool
+  {nc_use_off(nc_feature_use(f, s, False{})) == False{} : Bool}
+
+def nc_use_one_model_never_off(f, s):
+  match f s:
+    case NfOn{} True{}:
+      {==}
+    case NfOn{} False{}:
+      {==}
+    case NfNoCores{} _:
+      {==}
+    case NfLanes{} _:
+      {==}
+    case NfEngine{} _:
+      {==}
+
+# promise: on a server of several models, a model that cannot take a feature (its lanes, its decode loop or its shape) still loads, with the feature off.
+# harm: one flag meant for some models would keep every other model of the server from loading.
+# catches: the decode loop's reason fails the load on several models too (nc_feature_use's NfEngine{} case returns NuRefuse{})
+law nc_use_several_keeps_the_model:
+  for +s: Bool
+  {Bool.and(nc_use_off(nc_feature_use(NfEngine{}, s, True{})), Bool.and(nc_use_off(nc_feature_use(NfLanes{}, s, True{})), nc_use_off(nc_feature_use(NfOn{}, False{}, True{})))) == True{} : Bool}
+
+def nc_use_several_keeps_the_model(s):
+  match s:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
 
 # promise: a core that refused, answered wrongly or faulted stays out of use: no event leads out of that state.
 # harm: a core whose state is unknown would be handed device addresses again.

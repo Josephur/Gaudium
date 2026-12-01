@@ -92,61 +92,19 @@ pub(super) fn want(
     let mut tensors: Vec<String> = Vec::new();
     let mut radar = None;
     if o.radar {
-        match v::nc_feature(cores, n_lanes == 1, engine_ok) {
-            v::NcFeature::NfOn => {}
-            v::NcFeature::NfNoCores => {
-                return Err(format!(
-                    "{} needs the engine's firmware on the NIC cores: add {} <image> (and {})",
-                    options::RADAR_FLAG,
-                    crate::nic::start::FLAG,
-                    crate::synapse::comm_layer::FLAG
-                ))
-            }
-            v::NcFeature::NfLanes => {
-                return Err(format!("{} follows one request at a time: load with one lane (--parallel 1)", options::RADAR_FLAG))
-            }
-            v::NcFeature::NfEngine => {
-                return Err(format!(
-                    "{} is not supported with this drafter: it follows the non-speculative loops and the chain verify loop (DSpine)",
-                    options::RADAR_FLAG
-                ))
-            }
-        }
-        let layer = match o.radar_layer {
-            Some(l) => l,
-            None => default_radar_layer(spec).ok_or_else(|| format!("{}: the model has no full-attention layer", options::RADAR_FLAG))?,
+        let fit = v::nc_feature(cores, n_lanes == 1, engine_ok);
+        // the model's shape is looked at only where the cores, the lanes and the loop fit
+        let shape = match fit {
+            v::NcFeature::NfOn => radar_shape(spec, max_ctx, kv_dtype),
+            _ => Err(fit_reason(options::RADAR_FLAG, fit)),
         };
-        if layer >= spec.n_layers || !spec.is_full_attention_layer(layer as usize) {
-            return Err(format!("{} {layer}: not a full-attention layer of this model", options::RADAR_LAYER_FLAG));
+        let shape_ok = shape.is_ok() || !matches!(fit, v::NcFeature::NfOn);
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide(options::RADAR_FLAG, fit, shape_ok, why)? {
+            let (layer, tokens, n) = shape?;
+            radar = Some((layer, tokens, n));
+            tensors.push(format!("L{layer}_qb"));
         }
-        let gq = spec.n_heads / spec.n_kv_heads.max(1);
-        if spec.n_kv_heads > fw::MAX_KV_HEADS
-            || spec.n_kv_heads * spec.head_dim > fw::MAX_ROW_ELEMS
-            || spec.head_dim % 4 != 0
-            || gq == 0
-            || gq > fw::MAX_GQ
-        {
-            return Err(format!(
-                "{}: the firmware takes at most {} kv heads, {} elements per position and {} query heads per kv head; the model has {} x {} and {}",
-                options::RADAR_FLAG,
-                fw::MAX_KV_HEADS,
-                fw::MAX_ROW_ELEMS,
-                fw::MAX_GQ,
-                spec.n_kv_heads,
-                spec.head_dim,
-                gq
-            ));
-        }
-        if !matches!(kv_dtype, crate::core::kv_cache::KvDtype::KvBf16 | crate::core::kv_cache::KvDtype::KvFp8) {
-            return Err(format!("{}: this K/V cache element type is not supported (BF16 and FP8 E4M3 are)", options::RADAR_FLAG));
-        }
-        let tokens = CHUNK_SIZES
-            .iter()
-            .copied()
-            .find(|&t| v::rd_chunk_ok(t, max_ctx, fw::MAX_CHUNKS, KV_CHUNK, fw::MAX_CHUNK_POS))
-            .ok_or_else(|| format!("{}: no chunk size covers a context of {max_ctx} positions with {} summaries", options::RADAR_FLAG, fw::MAX_CHUNKS))?;
-        radar = Some((layer, tokens, v::rd_chunks_for(max_ctx, tokens)));
-        tensors.push(format!("L{layer}_qb"));
     }
     if o.capture_dir.is_some() {
         match v::nc_feature(true, n_lanes == 1, engine_ok) {
@@ -163,7 +121,67 @@ pub(super) fn want(
             }
         }
     }
+    if tensors.is_empty() && o.capture_dir.is_none() {
+        // every feature asked for is off for this model
+        return Ok(None);
+    }
     Ok(Some(Want { tensors, radar, capture: o.capture_dir.is_some() }))
+}
+
+/// Why a feature cannot run on this load, for an answer of `nc_feature` other than `NfOn`.
+fn fit_reason(flag: &str, fit: v::NcFeature) -> String {
+    match fit {
+        v::NcFeature::NfOn => String::new(),
+        v::NcFeature::NfNoCores => format!(
+            "{flag} needs the engine's firmware on the NIC cores: add {} <image> (and {})",
+            crate::nic::start::FLAG,
+            crate::synapse::comm_layer::FLAG
+        ),
+        v::NcFeature::NfLanes => format!("{flag} follows one request at a time: load with one lane (--parallel 1)"),
+        v::NcFeature::NfEngine => format!(
+            "{flag} is not supported with this drafter: it follows the non-speculative loops and the chain verify loop (DSpine)"
+        ),
+    }
+}
+
+/// The radar's layer, chunk size and summary count on this model, or why its shape does not
+/// fit the radar (the layer, the firmware's limits, the K/V element type, the context).
+fn radar_shape(spec: &ModelSpec, max_ctx: u64, kv_dtype: crate::core::kv_cache::KvDtype) -> Result<(u64, u64, u64), String> {
+    let o = options::get();
+    let layer = match o.radar_layer {
+        Some(l) => l,
+        None => default_radar_layer(spec).ok_or_else(|| format!("{}: the model has no full-attention layer", options::RADAR_FLAG))?,
+    };
+    if layer >= spec.n_layers || !spec.is_full_attention_layer(layer as usize) {
+        return Err(format!("{} {layer}: not a full-attention layer of this model", options::RADAR_LAYER_FLAG));
+    }
+    let gq = spec.n_heads / spec.n_kv_heads.max(1);
+    if spec.n_kv_heads > fw::MAX_KV_HEADS
+        || spec.n_kv_heads * spec.head_dim > fw::MAX_ROW_ELEMS
+        || spec.head_dim % 4 != 0
+        || gq == 0
+        || gq > fw::MAX_GQ
+    {
+        return Err(format!(
+            "{}: the firmware takes at most {} kv heads, {} elements per position and {} query heads per kv head; the model has {} x {} and {}",
+            options::RADAR_FLAG,
+            fw::MAX_KV_HEADS,
+            fw::MAX_ROW_ELEMS,
+            fw::MAX_GQ,
+            spec.n_kv_heads,
+            spec.head_dim,
+            gq
+        ));
+    }
+    if !matches!(kv_dtype, crate::core::kv_cache::KvDtype::KvBf16 | crate::core::kv_cache::KvDtype::KvFp8) {
+        return Err(format!("{}: this K/V cache element type is not supported (BF16 and FP8 E4M3 are)", options::RADAR_FLAG));
+    }
+    let tokens = CHUNK_SIZES
+        .iter()
+        .copied()
+        .find(|&t| v::rd_chunk_ok(t, max_ctx, fw::MAX_CHUNKS, KV_CHUNK, fw::MAX_CHUNK_POS))
+        .ok_or_else(|| format!("{}: no chunk size covers a context of {max_ctx} positions with {} summaries", options::RADAR_FLAG, fw::MAX_CHUNKS))?;
+    Ok((layer, tokens, v::rd_chunks_for(max_ctx, tokens)))
 }
 
 /// The buffers a core reads through one window setting, by name, with the bytes each holds. The

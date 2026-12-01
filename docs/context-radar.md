@@ -102,14 +102,25 @@ the hottest in one step, and fell behind the first chunks of the context as the 
 - **K/V element types.** BF16 keys and queries, and FP8 (`--kv-cache fp8`): the engine hands the core the value
   of each FP8 code. Another type is refused at load.
 - **Where it runs.** The Qwen3 engine, one lane, the non-speculative loops of a greedy request and the DSpine
-  verify loop (greedy and sampled). Other engines, more than one lane and other drafters are refused at load
-  with a message. A sampled request without a drafter runs on steps that are not reported: it gets no scores.
+  verify loop (greedy and sampled). A model that cannot take it (another engine, more than one lane, another
+  drafter, a layer, head shape, K/V type or context the firmware does not take) is never served with it
+  silently missing (`nc_feature_use` in `verified/nic_core.bend`):
+  - on a server of several models it loads with the radar off, and `/props` for that model says why
+    (below); the Web UI shows the reason in place of the panel;
+  - a process that serves that model alone (`--generate`, or a server of one model) refuses the load with
+    the message;
+  - cores that do not answer fail the load either way.
+
+  A sampled request without a drafter runs on steps that are not reported: it gets no scores.
 
 ## On the wire
 
 Nothing changes for a client that does not ask, also on a server with the radar on.
 
-- `/props` carries `"insight": {"request_field": "gaudium_insight", "radar": {"enabled": true}, ...}`.
+- `/props` carries `"insight": {"request_field": "gaudium_insight", "decided": true, "radar": {"enabled": true}}`,
+  per model (`/props?model=<id>`, or the resident model). For a model loaded with the radar off,
+  `"radar": {"enabled": false, "unavailable": "<why>"}`. `decided` is false until the model has been loaded
+  in this process: its load decides.
 - A streamed chat request with `"gaudium_insight": true` gets, on the chunk that follows a step's scores, one
   more top-level member beside `timings`:
 

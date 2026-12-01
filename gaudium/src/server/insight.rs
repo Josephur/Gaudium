@@ -20,7 +20,7 @@
 
 use crate::json::JsonValue;
 use crate::nic::insight::{Item, RadarFrame};
-use crate::nic::options;
+use crate::nic::options::{self, Unavailable};
 
 /// The request field that asks for the readouts.
 pub const REQUEST_FIELD: &str = "gaudium_insight";
@@ -28,25 +28,45 @@ pub const REQUEST_FIELD: &str = "gaudium_insight";
 /// Robust standard deviations above the middle that give full heat.
 const FULL_HEAT: f64 = 8.0;
 
-/// Does this server offer readouts at all?
+/// Does this server offer readouts at all (for some model)?
 pub fn offered() -> bool {
     options::get().radar
 }
 
-/// The `insight` member of `/props` (led by a comma), or nothing on a server without a feature.
-pub fn props_member() -> String {
+/// Why `flag`, asked for, is off for a model whose load left `off` (`None`: the model has not been
+/// loaded in this process, so its load has not decided yet).
+fn off_reason<'a>(off: Option<&'a [Unavailable]>, flag: &str) -> Option<&'a str> {
+    off?.iter().find(|u| u.flag == flag).map(|u| u.why.as_str())
+}
+
+/// One feature's member: `{"enabled": true}`, or `{"enabled": false}` with `"unavailable"`, the
+/// reason, when it was asked for and this model was loaded without it.
+fn feature_json(asked: bool, off: Option<&[Unavailable]>, flag: &str) -> String {
+    match (asked, off_reason(off, flag)) {
+        (true, Some(why)) => format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why)),
+        (on, _) => format!("{{\"enabled\":{on}}}"),
+    }
+}
+
+/// The `insight` member of `/props` for a model whose load left `off` (led by a comma), or
+/// nothing on a server without a feature. `decided`: false until the model has been loaded in
+/// this process (its load decides whether a feature asked for runs on it).
+pub fn props_member(off: Option<&[Unavailable]>) -> String {
     if !offered() {
         return String::new();
     }
     format!(
-        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"radar\":{{\"enabled\":{}}}}}",
-        options::get().radar
+        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{}}}",
+        off.is_some(),
+        feature_json(options::get().radar, off, options::RADAR_FLAG)
     )
 }
 
-/// Does the request ask for the readouts (and does the server offer them)?
-pub fn asked(val: &JsonValue) -> bool {
-    offered() && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
+/// Does the request ask for the readouts, and does the server offer one for this model (whose
+/// load left `off`)?
+pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>) -> bool {
+    let on = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
+    on && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -149,6 +169,21 @@ pub fn passage_range(ctx: &Context, from: u64, to: u64, limit: u64) -> Option<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_feature_left_off_for_a_model_says_why() {
+        let off = [Unavailable { flag: options::RADAR_FLAG, why: "not supported by the \"G\" engine".to_string() }];
+        assert_eq!(
+            feature_json(true, Some(&off), options::RADAR_FLAG),
+            "{\"enabled\":false,\"unavailable\":\"not supported by the \\\"G\\\" engine\"}"
+        );
+        // not decided yet, or decided on: as asked
+        assert_eq!(feature_json(true, None, options::RADAR_FLAG), "{\"enabled\":true}");
+        assert_eq!(feature_json(true, Some(&[]), options::RADAR_FLAG), "{\"enabled\":true}");
+        // not asked for: off, with no reason
+        assert_eq!(feature_json(false, Some(&off), options::RADAR_FLAG), "{\"enabled\":false}");
+        assert_eq!(off_reason(Some(&off), "--mind-reader"), None);
+    }
 
     #[test]
     fn heat_marks_what_stands_out() {

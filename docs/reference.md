@@ -154,7 +154,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         The scores are a similarity of the queries to each chunk as a
                         whole, not the model's attention. Qwen3 engine, one lane, the
                         non-speculative loops and the DSpine verify loop; BF16 and FP8
-                        K/V; other loads are refused. No compiled graph changes: the
+                        K/V. A model that cannot take it is refused, or, on a server of
+                        several models, loaded with the radar off (/props and the Web
+                        UI say why). No compiled graph changes: the
                         attention layer's query block gets three more buffers that
                         the steps write in turn; tokens and speed stay as they are
                         (docs/context-radar.md)

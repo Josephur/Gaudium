@@ -627,7 +627,14 @@ let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply 
 function onEvent(ev) {
   const st = S().streaming;
   switch (ev.type) {
-    case 'hello': set({ hello: ev }); break;
+    case 'hello': {
+      // a model that has just become ready (another one, or the first load of a lazy server): its /props are read again, since
+      // its load decides which NIC-core features it has (lib/insight.js)
+      const prev = S().hello;
+      set({ hello: ev });
+      if (prev && ev.state === 'ready' && !(prev.state === 'ready' && prev.model === ev.model)) loadProps();
+      break;
+    }
     case 'engine': set({ engine: ev, engineAt: Date.now() }); break;
     case 'live':
       set({ live: ev });
@@ -771,6 +778,8 @@ export function App() {
   // the NIC-core readouts (lib/insight.js): the streaming reply's, else the last reply's of this chat
   const offered = insightOffered(s.props);
   const insightOn = anyInsight(offered) && s.settings.insight !== false;
+  // a feature this model was loaded without is said so in the same place (only on a server that runs it for other models)
+  const insightShown = (insightOn || offered.unavailable.length > 0) && s.settings.insight !== false;
   const lastInsight = () => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight.radar) return segs[j].insight.radar; } return null; };
   const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight()) : null;
   const pickChunk = async (chunk) => {
@@ -810,7 +819,7 @@ export function App() {
           ${(cutId ? path.slice(cutAt) : path).map(renderMsg)}
         </div>
       </div>
-      ${insightOn ? html`<${InsightPanel} offered=${offered} radar=${radarNow} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+      ${insightShown ? html`<${InsightPanel} offered=${offered} radar=${radarNow} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} themeKey=${s.themeKey} />` : null}
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}

@@ -503,6 +503,7 @@ a { color: var(--link); }
 @keyframes insight-pulse { 50% { opacity: .25; } }
 .insight-sub { font-size: var(--t-xs); color: var(--muted); margin-bottom: 8px; font-variant-numeric: tabular-nums; }
 .insight-note { font-size: var(--t-xs); color: var(--fg2); line-height: 1.45; margin-top: 8px; }
+.insight-off h3 { color: var(--muted); }
 .radar-map canvas { display: block; width: 100%; cursor: pointer; border-radius: 3px; }
 .radar-tip { font-size: var(--t-xs); color: var(--muted); min-height: 1.4em; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .passage { margin-top: 10px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); }

@@ -377,6 +377,9 @@ struct EngineSlot {
     /// A chat request ended and the engine has not had its idle time since
     /// (`AppState::idle_work`).
     idle_due: bool,
+    /// Per model: the features on the NIC cores asked for that its load left off, and why
+    /// (`None`: not loaded in this process yet). Shown in `/props`.
+    insight_off: Vec<Option<Vec<crate::nic::options::Unavailable>>>,
 }
 
 struct EventHubState {
@@ -490,6 +493,12 @@ impl AppState {
 
     /// The model a chat request names: the resident one when it names none, the first one when
     /// it names one that is not served (clients send model names of their own).
+    /// The features on the NIC cores that model `idx`'s load left off (`None`: not loaded in this
+    /// process yet).
+    fn insight_off(&self, idx: usize) -> Option<Vec<crate::nic::options::Unavailable>> {
+        self.slot.lock().unwrap().insight_off.get(idx).cloned().flatten()
+    }
+
     fn find_model(&self, requested: Option<&str>) -> usize {
         let Some(name) = requested.filter(|s| !s.is_empty()) else {
             return self.slot.lock().unwrap().resident_idx.unwrap_or(0);
@@ -1013,7 +1022,7 @@ impl AppState {
             a2ui::capabilities_json(self.cfg.a2ui, false),
         );
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
-        out.push_str(&insight::props_member());
+        out.push_str(&insight::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
         // what this model is and how it runs (the same description the event stream carries)
@@ -1115,6 +1124,8 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.host_cache = self.host_cache.clone();
 
+        // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
+        crate::nic::options::begin_load();
         match load_engine(&qcfg) {
             Ok(eng) => {
                 let dt = t0.elapsed().as_secs_f64();
@@ -1139,6 +1150,7 @@ impl AppState {
                     s.last_switch_s = Some(dt);
                 }
                 s.last_warmup_s = Some(dt);
+                s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
                 s.engine = Some(eng);
                 s.resident_idx = Some(target_idx);
                 s.lifecycle = Lifecycle::Ready(target_idx);
@@ -1967,6 +1979,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     let _ = listener.set_nonblocking(true);
 
     let n_models = models.len();
+    // a feature on the NIC cores that a model cannot take is off for that model on a server of
+    // several models, and fails the load of a server of one (`nic::options::decide`)
+    crate::nic::options::set_several_models(n_models > 1);
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         models,
@@ -1995,6 +2010,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             prefix: None,
             host_tier: None,
             idle_due: false,
+            insight_off: vec![None; n_models],
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -5042,7 +5058,7 @@ fn run_prompt(
     // request's seed)
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
-    let insight_tap = (stream_mode && insight::asked(val)).then(crate::nic::insight::InsightTap::new);
+    let insight_tap = (stream_mode && insight::asked(val, state.insight_off(idx).as_deref())).then(crate::nic::insight::InsightTap::new);
     if insight_tap.is_some() {
         *state.insight_ctx.lock().unwrap() = insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() };
     }

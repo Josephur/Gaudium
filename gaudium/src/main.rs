@@ -183,7 +183,9 @@ fn print_usage() {
          \x20                       The scores are a similarity of the queries to each chunk as a\n\
          \x20                       whole, not the model's attention. Qwen3 engine, one lane, the\n\
          \x20                       non-speculative loops and the DSpine verify loop; BF16 and FP8\n\
-         \x20                       K/V; other loads are refused. No compiled graph changes: the\n\
+         \x20                       K/V. A model that cannot take it is refused, or, on a server of\n\
+         \x20                       several models, loaded with the radar off (/props and the Web\n\
+         \x20                       UI say why). No compiled graph changes: the\n\
          \x20                       attention layer's query block gets three more buffers that\n\
          \x20                       the steps write in turn; tokens and speed stay as they are\n\
          \x20                       (docs/context-radar.md)\n\
