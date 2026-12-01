@@ -12,6 +12,8 @@ from .display import Display, preview_image, safe_text
 from .extensions import McpRegistry, default_skill_roots, discover_skills
 from .images import drop_paths, load_image, user_message
 from .lsp import LspHub
+from .session_state import restore, snapshot
+from .sessions import SessionStore
 from .sidebar import Sidebar
 from .tasks import TaskList
 from .toolbox import Toolbox
@@ -34,7 +36,8 @@ COMMANDS = """/attach PATH    Queue a local image (or drop it into the prompt)
 /status         Show model, active skills and available readouts
 /fork NAME      Continue a copy of this conversation under a new name
 /switch NAME    Return to another conversation
-/branches       List in-memory conversations
+/branches       List conversation branches
+/history        Show messages from the current branch
 /continue       Resume after a tool round or interrupted reply
 /help           Show these commands
 /quit           Exit"""
@@ -72,6 +75,12 @@ def parser():
     p.add_argument("--workspace", type=Path, metavar="DIR", help="enable file reading and reviewed edits within DIR")
     p.add_argument("--lsp-config", type=Path, metavar="TOML", help="trusted language server commands for this workspace")
     p.add_argument("--no-panel", action="store_true", help="disable the right sidebar in wide terminals")
+    sessions = p.add_mutually_exclusive_group()
+    sessions.add_argument("--session", metavar="NAME", help="start a new named session")
+    sessions.add_argument("--resume", metavar="NAME", nargs="?", const="",
+                          help="resume a saved session, defaulting to the most recently saved")
+    sessions.add_argument("--sessions", action="store_true", help="list saved sessions and exit")
+    sessions.add_argument("--ephemeral", action="store_true", help="keep this interactive session in memory only")
     return p
 
 
@@ -98,14 +107,13 @@ class UsageDisplay:
 
 
 class Chat:
-    def __init__(self, args, client):
+    def __init__(self, args, client, session=None):
+        self.session = session
         self.args = args
         self.client = client
         self.props = client.props(args.model)
         self.skills = discover_skills([*args.skills_dir, *default_skill_roots()])
         self.active = {}
-        for name in args.skill:
-            self.activate(name)
         self.registry = McpRegistry(client, args.mcp, token_envs=args.mcp_token_env) if args.mcp else None
         self.hub = LspHub(args.workspace, args.lsp_config) if args.lsp_config else None
         self.workspace = Workspace(args.workspace, self.hub) if args.workspace else None
@@ -117,6 +125,38 @@ class Chat:
         self.images = []
         self.branches = {"main": []}
         self.branch = "main"
+        if session and session.state is not None:
+            restore(self, session.state)
+        for name in args.skill:
+            self.activate(name)
+        if args.skill:
+            self.save()
+
+    def save(self):
+        if self.session:
+            self.session.save(snapshot(self))
+
+    def history(self, *, recent=False):
+        messages = self.branches[self.branch]
+        if recent:
+            # Show the most recent exchange, including tools used in that exchange.
+            start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user"), 0)
+            messages = messages[start:]
+        for message in messages:
+            role = message["role"]
+            content = message.get("content") or ""
+            if isinstance(content, list):
+                content = " ".join(part.get("text", "[image]") for part in content)
+            if role == "tool":
+                content = "[tool result]" if recent else content
+            elif message.get("tool_calls"):
+                names = ", ".join(call["function"]["name"] for call in message["tool_calls"])
+                content += f" [requested {names}]"
+            if recent and len(content) > 600:
+                content = content[:600] + "…  (/history for full text)"
+            self.notice(f"{role.capitalize()}  {content}")
+        if recent and messages and messages[-1]["role"] in ("tool", "user"):
+            self.notice("Reply pending. Use /continue to finish it.")
 
     def notice(self, text):
         if self.panel:
@@ -167,6 +207,8 @@ class Chat:
     def attach(self, paths, show=True):
         images = [load_image(path) for path in paths]
         self.images.extend(images)
+        if images:
+            self.save()
         if show:
             for img in images:
                 preview_image(img.preview, img.name, graphics=self.args.graphics, out=self.output())
@@ -188,6 +230,7 @@ class Chat:
             self.subjects.setdefault(self.branch, " ".join(text.split())[:100] or "Image conversation")
             history.append(user_message(text, self.images))
             self.images.clear()
+            self.save()
         features = self.features()
         terminal = sys.stdout.isatty()
         a = self.args
@@ -211,8 +254,13 @@ class Chat:
             target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning, props=self.props)
             return UsageDisplay(target, self.usage, self.branch)
 
+        def checkpoint():
+            if self.session:
+                history[:] = messages[len(prefix):]
+                self.save()
+
         try:
-            run_turn(self.client, messages, options, toolbox, toolbox.confirm, display)
+            run_turn(self.client, messages, options, toolbox, toolbox.confirm, display, checkpoint=checkpoint)
         finally:
             history[:] = messages[len(prefix):]
 
@@ -259,6 +307,8 @@ class Chat:
             features = ", ".join(k for k, on in self.features().items() if on)
             self.notice(f"Model  {self.args.model or 'server default'}\nReadouts offered  {features or 'none'}\n"
                    f"Active skills  {', '.join(self.active) or 'none'}")
+        elif cmd == "/history":
+            self.history()
         elif cmd == "/branches":
             self.notice("\n".join(f"{'*' if n == self.branch else ' '} {n}" for n in self.branches))
         elif cmd in ("/fork", "/switch"):
@@ -279,6 +329,8 @@ class Chat:
             self.send("", resume=True, interactive=True)
         else:
             raise ValueError("Unknown command. Use /help for commands or // to send a literal slash.")
+        if cmd in ("/detach", "/skill", "/unskill", "/todo", "/fork", "/switch"):
+            self.save()
         return True
 
     def repl(self):
@@ -292,6 +344,10 @@ class Chat:
             preview_image(img.preview, img.name, graphics=self.args.graphics, out=self.output())
         draft = Document()
         self.notice("Gaudium  ·  drop an image to attach  ·  /help for commands")
+        if self.session:
+            self.notice(f"Session  {self.session.name}")
+            if self.args.resume is not None:
+                self.history(recent=True)
         while True:
             try:
                 self.refresh()
@@ -333,7 +389,15 @@ def main(argv=None):
     if a.lsp_config and not a.workspace:
         p.error("--lsp-config requires --workspace")
     chat = None
+    session = None
     try:
+        if a.sessions:
+            rows = SessionStore().list()
+            for name, title in rows:
+                print(f"{name}  {safe_text(title)}")
+            if not rows:
+                print("No saved sessions")
+            return 0
         client = Client(a.url, os.getenv(a.api_key_env))
         if a.models:
             for model in client.models():
@@ -344,7 +408,13 @@ def main(argv=None):
             prompt = sys.stdin.read()
         if prompt is not None and not prompt.strip() and not a.image:
             p.error("supply a prompt or an image")
-        chat = Chat(a, client)
+        if a.resume is not None:
+            session = SessionStore().open(a.resume or None, resume=True)
+        elif a.session is not None or (prompt is None and not a.ephemeral):
+            session = SessionStore().open(a.session)
+        chat = Chat(a, client, session)
+        if a.session and not a.skill and not a.image and prompt is None:
+            chat.save()
         chat.attach([p.expanduser() for p in a.image], show=prompt is not None and sys.stdout.isatty())
         if prompt is None:
             chat.repl()
@@ -357,6 +427,8 @@ def main(argv=None):
         notice(exc)
         return 1
     finally:
+        if session:
+            session.close()
         if chat and chat.panel:
             chat.panel.close()
         if chat and chat.hub:

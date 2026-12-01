@@ -9,7 +9,7 @@ class Toolbox:
         self.proposal = None
 
     def tools(self):
-        local = self.chat.tasks.tools() if self.interactive or self.chat.workspace else []
+        local = self.chat.tasks.tools() if self.interactive or self.chat.workspace or self.chat.session else []
         if self.chat.workspace:
             local.extend(self.chat.workspace.tools())
         return local + (self.chat.registry.tools() if self.chat.registry else [])
