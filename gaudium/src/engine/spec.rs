@@ -1118,6 +1118,9 @@ fn build_step_graph_for(
 struct StepRecipe {
     recipe: CompiledRecipe,
     launches: [PreparedLaunch; 2],
+    /// [taps] the launches of the second pair of four (`None` without step taps): the same
+    /// bindings, with the tapped tensors' third and fourth buffers.
+    launches_b: Option<[PreparedLaunch; 2]>,
 }
 
 /// Per-request speculative decode statistics.
@@ -1185,6 +1188,11 @@ pub struct SpecRuntime {
     /// buffers from one launch to the next.
     shared_specs: BTreeMap<String, u64>,
     addr: BTreeMap<String, u64>,
+    /// Step taps: the tensors bound to a buffer of their own by launch (`nc_tap_slot`)
+    /// (`engine/qwen3_insight.rs`).
+    tap_names: Vec<String>,
+    /// Step taps: the bytes of each buffer a core reads (placed in its room once allocated)
+    tap_lens: ins_rt::CoreRead,
     kv_addr: Vec<(u64, u64)>,
     max_ws: u64,
     request_idx: usize,
@@ -2024,6 +2032,8 @@ impl SpecRuntime {
             act_specs: BTreeMap::new(),
             shared_specs: BTreeMap::new(),
             addr: BTreeMap::new(),
+            tap_names: Vec::new(),
+            tap_lens: ins_rt::CoreRead::new(),
             kv_addr: Vec::new(),
             max_ws: 0,
             request_idx: 0,
@@ -2399,6 +2409,20 @@ impl SpecRuntime {
         Ok(rt)
     }
 
+    /// Step taps: plans the further buffers of every tapped tensor of the verify steps (before the
+    /// plan is summed).
+    pub(super) fn add_tap_buffers(&mut self, w: &ins_rt::Want) -> Result<(), String> {
+        self.tap_lens = ins_rt::plan_alternates(w, &mut self.act_specs)
+            .map_err(|e| format!("verify steps: {e}"))?;
+        self.tap_names = w.tensors.clone();
+        Ok(())
+    }
+
+    /// Step taps: the verify steps' buffers by name.
+    pub(super) fn tap_addr(&self) -> &BTreeMap<String, u64> {
+        &self.addr
+    }
+
     /// Sorts a graph's persistent tensors into this module's weight / KV / scratch needs. Tensors
     /// owned by the engine (trunk weights, trunk KV, the DeltaNet rings) and the parity-bound
     /// names are skipped.
@@ -2491,8 +2515,30 @@ impl SpecRuntime {
             addr.insert(name.clone(), shared.0 + at);
         }
         self.kv_addr = self.kv_specs.iter().map(|(n, &b)| (addr[n], b)).collect();
+        // step taps: each buffer a core reads is placed in its room, in one window
+        ins_rt::place(&self.tap_lens, &mut addr).map_err(|e| format!("verify steps: {e}"))?;
         self.addr = addr;
         Ok(())
+    }
+
+    /// The two parities' pools of a step launch, and with step taps the pools of the second pair
+    /// of four launches (the tapped tensors' third and fourth buffers).
+    #[allow(clippy::type_complexity)]
+    fn step_pools(
+        &self,
+        weights_addr: &BTreeMap<String, u64>,
+        kv_addr: &BTreeMap<String, (u64, u64)>,
+        gdn_state: &BTreeMap<usize, GdnLayerState>,
+    ) -> ([BTreeMap<String, u64>; 2], Option<[BTreeMap<String, u64>; 2]>) {
+        let a = [self.step_pool(0, weights_addr, kv_addr, gdn_state), self.step_pool(1, weights_addr, kv_addr, gdn_state)];
+        let b = (!self.tap_names.is_empty()).then(|| {
+            let mut b = a.clone();
+            for (p, pool) in b.iter_mut().enumerate() {
+                ins_rt::bind(&self.tap_names, &self.addr, p, true, pool);
+            }
+            b
+        });
+        (a, b)
     }
 
     /// Binding pool of a step launch for step parity `p` (reads buffers `p`, writes `1 - p`).
@@ -2540,6 +2586,7 @@ impl SpecRuntime {
             pool.insert(format!("L{l}_cs_in"), st.cs[p]);
             pool.insert(format!("L{l}_cs_ckpt"), st.cs[q]);
         }
+        ins_rt::bind(&self.tap_names, &self.addr, p, false, &mut pool);
         if self.gdn_replay {
             replay::bind(&mut pool, &self.addr, gdn_state, p);
         }
@@ -2564,25 +2611,28 @@ impl SpecRuntime {
         key: (u64, u64),
         mut recipe: CompiledRecipe,
         dev: &HpuDevice,
-        pools: &[BTreeMap<String, u64>; 2],
+        pools: &([BTreeMap<String, u64>; 2], Option<[BTreeMap<String, u64>; 2]>),
     ) -> Result<(), String> {
         recipe
             .bind_shared_workspace(dev)
             .map_err(|e| format!("bind {} ws: {e}", recipe.name))?;
-        let prep = |p: usize| -> Result<PreparedLaunch, String> {
-            let pool = &pools[p];
+        let prep_from = |pool: &BTreeMap<String, u64>, p: usize| -> Result<PreparedLaunch, String> {
             let exact = select_exact_bindings(&recipe, pool)?;
             recipe
                 .prepare_launch(&exact)
                 .map_err(|e| format!("prepare {} (parity {p}): {e}", recipe.name))
         };
-        let launches = [prep(0)?, prep(1)?];
+        let launches = [prep_from(&pools.0[0], 0)?, prep_from(&pools.0[1], 1)?];
+        let launches_b = match &pools.1 {
+            Some(b) => Some([prep_from(&b[0], 0)?, prep_from(&b[1], 1)?]),
+            None => None,
+        };
         let map = if sampled {
             &mut self.ssteps
         } else {
             &mut self.steps
         };
-        map.insert(key, StepRecipe { recipe, launches });
+        map.insert(key, StepRecipe { recipe, launches, launches_b });
         Ok(())
     }
 
@@ -2686,10 +2736,7 @@ impl SpecRuntime {
             vc.finish(dev, gdn_state)?;
         }
         let pending: Vec<((u64, u64), CompiledRecipe)> = self.pending_steps.drain().collect();
-        let pools = [
-            self.step_pool(0, weights_addr, kv_addr, gdn_state),
-            self.step_pool(1, weights_addr, kv_addr, gdn_state),
-        ];
+        let pools = self.step_pools(weights_addr, kv_addr, gdn_state);
         for (key, r) in pending {
             self.install_step(false, key, r, dev, &pools)?;
         }
@@ -2942,10 +2989,7 @@ fn ensure_step_as(eng: &mut Qwen3Engine, sampled: bool, t: u64, nch: u64) -> Res
         ..
     } = eng;
     let rt = specdec.as_mut().expect("spec runtime");
-    let pools = [
-        rt.step_pool(0, weights_addr, kv_addr, gdn_state),
-        rt.step_pool(1, weights_addr, kv_addr, gdn_state),
-    ];
+    let pools = rt.step_pools(weights_addr, kv_addr, gdn_state);
     rt.install_step(sampled, (t, nch), recipe, dev, &pools)?;
     if eng.verbose {
         eprintln!(
@@ -3321,6 +3365,8 @@ pub(super) fn decode(
     struct Flight {
         k: u64,
         p: usize,
+        /// [taps] the launch's number and the tap buffers it writes
+        tl: ins_rt::Launch,
         launched: Instant,
         /// [gate] the kind of report its width was chosen under
         class: Option<usize>,
@@ -3470,6 +3516,9 @@ pub(super) fn decode(
             }
             tryd!(ensure_step_as(eng, sampled, tk, nch));
             let t_launch = Instant::now();
+            // [taps] counted before it is submitted; with two launches in flight the second
+            // pair of four writes the tapped tensors' other two buffers
+            let tl = ins_rt::launch(eng, depth > 1, p);
             {
                 let rt = eng.specdec.as_ref().unwrap();
                 let step = if sampled {
@@ -3477,13 +3526,17 @@ pub(super) fn decode(
                 } else {
                     &rt.steps[&(tk, nch)]
                 };
+                let prepared = match &step.launches_b {
+                    Some(b) if tl.second => &b[p],
+                    _ => &step.launches[p],
+                };
                 // No host launch marks here: with two launches in flight a mark would be paired
                 // with the `live.step` of the older launch. The reporter times these steps by
                 // their token arrivals and takes their bytes from the armed launch model
                 // (`spec::readout::arm`), which a pending mark would switch off.
                 tryd!(step
                     .recipe
-                    .launch_prepared(&eng.dev, &step.launches[p])
+                    .launch_prepared(&eng.dev, prepared)
                     .map_err(|e| format!("launch spec step (cursor<={cur_hi}, T={t}): {e}")));
             }
             if lp_rt::wanted(params) {
@@ -3508,6 +3561,7 @@ pub(super) fn decode(
             flights.push_back(Flight {
                 k,
                 p,
+                tl,
                 launched: t_launch,
                 class,
                 bmin: branch.as_ref().map_or(0, |b| b.now),
@@ -3629,8 +3683,25 @@ pub(super) fn decode(
         }
 
         // row `i` of the verify gave emitted token `i` (the accepted drafts, then the bonus)
-        let mut lps =
-            tryd!(lp_rt::slot_entries(eng, f.p, t, &emitted[..n_emit], params)).into_iter();
+        let lps = tryd!(lp_rt::slot_entries(eng, f.p, t, &emitted[..n_emit], params));
+        // step taps: row 0 read the last token emitted before this step, row i the draft it
+        // accepted as emitted token i - 1
+        {
+            let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
+            toks_in.extend_from_slice(&emitted[..a]);
+            let top1: Vec<f32> = lps.iter().map(|e| e.logprob as f32).collect();
+            // only the rows whose tokens the loop below hands out: the budget or an end-of-text
+            // token can end the reply inside this step (`t` stays the step's row count: the
+            // stride of its buffers)
+            let mut n_out = n_emit.min(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
+            if params.stop_on_eos {
+                if let Some(i) = emitted[..n_out].iter().position(|&tok| is_eos(tok)) {
+                    n_out = i + 1;
+                }
+            }
+            tryd!(ins_rt::step(eng, ins_rt::Path::Spec, f.tl, t, n_out, cursor, &toks_in, &emitted[..n_out], &top1));
+        }
+        let mut lps = lps.into_iter();
         let mut step_emitted = 0u64;
         for &tok in &emitted[..n_emit] {
             if budget.remaining() == 0 {

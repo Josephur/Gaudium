@@ -7,6 +7,7 @@
 import { applyGhost } from './ghost.js';
 
 // Incremental SSE parser: feed() text in arbitrary pieces; onEvent({event, data, id}) per complete event.
+import { applyInsight } from './insight.js';
 export function createSSEParser(onEvent) {
   let buf = '';
   let ev = { event: 'message', data: [], id: null };
@@ -44,6 +45,7 @@ export function newSegment() {
   return {
     reasoning: '', content: '', toolCalls: [], finish: null, timings: null, gaudium: null, usage: null,
     error: null, id: null, progress: null, samples: [], firstTokenAt: null, sentAt: null, startedAt: null, done: false,
+    insight: null,   // readouts of the NIC-core features (lib/insight.js), when the request asked for them
     ghost: null,   // ghost drafts (lib/ghost.js), when the request asked for them
   };
 }
@@ -87,9 +89,10 @@ export function applyChunk(seg, data, now = 0) {
   }
   if (j.gaudium) seg.gaudium = j.gaudium;
   if (j.usage) seg.usage = j.usage;
+  const insight = j.gaudium_insight ? applyInsight(seg, j.gaudium_insight) : false;
   // (after the chunk's text: a settled draft's kept pieces are in this chunk's delta)
   const ghost = j.gaudium_ghost ? applyGhost(seg, j.gaudium_ghost, now) : false;
-  return { seg, changed, ghost };
+  return { seg, changed, insight, ghost };
 }
 
 export function sampleOf(t, now) {

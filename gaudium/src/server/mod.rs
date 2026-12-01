@@ -71,6 +71,7 @@ mod completion;
 mod conn;
 pub mod file_store;
 mod files;
+mod insight;
 mod ghost;
 mod jinja;
 mod lanes;
@@ -465,6 +466,9 @@ struct AppState {
     lanes: lanes::LaneHub,
     /// The recent chat requests (`/gaudium/requests`, `/v1/streams/lookup`); reported only.
     recent: requests::RecentRequests,
+    /// The context of the last request that asked for the NIC-core readouts
+    /// (`/gaudium/insight/passage`); shown only.
+    insight_ctx: Mutex<insight::Context>,
     /// How long a streamed chat reply goes without a write before a keep-alive goes out (ms):
     /// [`SSE_HEARTBEAT`] in service, shorter in tests.
     stream_heartbeat_ms: AtomicU64,
@@ -1008,6 +1012,8 @@ impl AppState {
             self.proxy.enabled(),
             a2ui::capabilities_json(self.cfg.a2ui, false),
         );
+        // (only a server with a feature on the NIC cores says so: nothing is added without one)
+        out.push_str(&insight::props_member());
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
         // what this model is and how it runs (the same description the event stream carries)
@@ -2002,6 +2008,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         files,
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
     });
@@ -2598,6 +2605,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
                 &a2ui::capabilities_json(state.cfg.a2ui, true),
             );
         }
+        ("GET", "/gaudium/insight/passage") => handle_insight_passage(&state, &req, &mut stream),
         ("GET", "/gaudium/engine") => {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
@@ -3032,6 +3040,43 @@ fn handle_tokenize(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         .collect::<Vec<_>>()
         .join(",");
     write_json(stream, 200, &format!("{{\"tokens\":[{list}]}}"));
+}
+
+/// `GET /gaudium/insight/passage?from=<position>&to=<position>[&job=<n>]`: the text of a run of
+/// positions of the context of the last request that asked for the NIC-core readouts. `job`: the
+/// request the caller's readouts are of (the `job` of their `gaudium_insight` member); when
+/// another request has asked since, the positions are no longer that request's and the answer
+/// is 409 instead of another context's text.
+fn handle_insight_passage(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
+    if !insight::offered() {
+        write_error(stream, 404, "not_found_error", "no feature on the NIC cores is on");
+        return;
+    }
+    let num = |k: &str| req.query.get(k).and_then(|v| v.parse::<u64>().ok());
+    let (Some(from), Some(to)) = (num("from"), num("to")) else {
+        write_error(stream, 400, "invalid_request_error", "'from' and 'to' must be positions");
+        return;
+    };
+    let ctx = state.insight_ctx.lock().unwrap().clone();
+    if req.query.get("job").is_some_and(|j| j.parse::<u64>().ok() != Some(ctx.job)) {
+        write_error(
+            stream,
+            409,
+            "invalid_request_error",
+            "this context is no longer held: another request has asked for readouts since",
+        );
+        return;
+    }
+    let Some((a, b)) = insight::passage_range(&ctx, from, to, 4096) else {
+        write_error(stream, 404, "not_found_error", "no such positions in the last context");
+        return;
+    };
+    let text = state.models[ctx.model].tokenizer.decode(&ctx.ids[a..b], false);
+    write_json(
+        stream,
+        200,
+        &format!("{{\"job\":{},\"from\":{a},\"to\":{b},\"positions\":{},\"text\":{}}}", ctx.job, ctx.ids.len(), jq(&text)),
+    );
 }
 
 fn handle_detokenize(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
@@ -4995,9 +5040,16 @@ fn run_prompt(
 
     // generation `r` runs with the seed of choice `r` (a greedy request's one generation with the
     // request's seed)
+    // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
+    // request that asks, on a server that offers them. They follow the reply's first generation.
+    let insight_tap = (stream_mode && insight::asked(val)).then(crate::nic::insight::InsightTap::new);
+    if insight_tap.is_some() {
+        *state.insight_ctx.lock().unwrap() = insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() };
+    }
     let run_params = |r: usize| Qwen3GenParams {
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
+        insight: insight_tap.clone().filter(|_| r == 0),
         ..params.clone()
     };
 
@@ -5179,6 +5231,7 @@ fn run_prompt(
                 )
                 .with_index(c as u64)
                 .with_logprobs(lp_top.is_some())
+                .with_insight(insight_tap.clone().filter(|_| c == 0), req_num)
                 .with_ghost(ghost_on),
             ))
         })
@@ -5506,6 +5559,10 @@ fn run_prompt(
                         ..run_params(0)
                     };
                     think_cut.set(None);
+                    // the readouts of the resumed run number its tokens after the kept ones
+                    if let Some(t) = params2.insight.as_ref() {
+                        t.set_base(kept.borrow()[0].len() as u64);
+                    }
                     let (rep2, done2) =
                         generate(0, &prompt2, &params2, tower.clone(), &mut on_token);
                     if done2.is_some() {
@@ -5665,6 +5722,12 @@ fn run_prompt(
         finish_reason
     };
     let n_gen = rep.generated_tokens.len() as u64;
+    if insight_tap.is_some() {
+        let mut c = state.insight_ctx.lock().unwrap();
+        if c.job == req_num {
+            c.ids.extend_from_slice(&rep.generated_tokens);
+        }
+    }
     let summary = live.as_ref().and_then(|h| h.request_summary());
     // Launches: the engine's report; an engine whose report carries none is taken at its
     // launch feed; with neither, the count is unknown and left out.
@@ -6020,8 +6083,17 @@ fn run_prompt(
             let pending = out.take_pending();
             let (e, calls, _) = ends[gen_of(c)];
             let tail = if c + 1 == n_out {
+                // the readouts of the last steps: the cores answer within milliseconds of the
+                // last token
+                let ins = match &insight_tap {
+                    Some(t) => {
+                        t.wait_idle(std::time::Duration::from_millis(300));
+                        insight::chunk_member(&t.drain(), req_num)
+                    }
+                    None => String::new(),
+                };
                 format!(
-                    ",\"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}\n\ndata: [DONE]\n\n"
+                    "{ins},\"usage\":{usage},\"timings\":{timings_json},\"gaudium\":{details}}}\n\ndata: [DONE]\n\n"
                 )
             } else {
                 "}\n\n".to_string()

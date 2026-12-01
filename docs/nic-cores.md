@@ -79,14 +79,14 @@ of 1024 summaries 12 to 15 ms, one probe on one hidden state 80 us.
 ## What is verified
 
 `verified/nic_core.bend`: when the firmware is started (`nc_start`: never with the communication layer on,
-never an image without the engine's tag), a core's session
+never an image without the engine's tag), when a feature runs (`nc_feature`), a core's session
 (`nc_core_step`, `nc_admits`: a core that failed or missed an answer is sent nothing more, and work goes
 only to a core that accepted its configuration; `nc_quiet`, `nc_settle`: device memory is not freed under a
 core that is in use or has a request unanswered, and only its answer or its halt ends that), how a run of
 device memory is cut at window ends
 (`nc_piece_len`: never past the run, never past the window, never empty), where a row of a buffer starts and
-how large the buffer is (`nc_row_off`, `nc_rows_bytes`), and whether results fit the core's result area
-(`nc_count_fits`).
+how large the buffer is (`nc_row_off`, `nc_rows_bytes`), whether results fit the core's result area
+(`nc_count_fits`), and whether a step's buffer is still that step's when a core has read it (`nc_fresh`).
 The words of a core's data memory the engine touches are bounded by `fr_obj_readable`.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by

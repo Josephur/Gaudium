@@ -415,6 +415,7 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
         host_cache,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         files: None,
@@ -494,6 +495,7 @@ fn model_harness(id: &str, template: &str, config: Option<&str>, spec: Option<&s
         lanes: lanes::LaneHub::new(1),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         files: None,
     });
@@ -616,6 +618,7 @@ fn vision_harness(max_patches: u64, max_tokens: u64) -> Harness {
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         files: None,
     });
@@ -3015,6 +3018,7 @@ fn lane_harness(n: usize) -> Harness {
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         files: None,

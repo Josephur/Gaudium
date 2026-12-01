@@ -234,6 +234,11 @@ pub(super) struct StreamOut {
     /// Ghost drafts (`server/ghost.rs`): `None` unless the request asked and the server offers
     /// them.
     ghost: Option<super::ghost::GhostOut>,
+    /// The readouts of the features on the NIC cores for this choice's generation
+    /// (`server/insight.rs`); `None`: the request did not ask.
+    insight: Option<crate::nic::insight::InsightTap>,
+    /// The request's number, which the readouts carry.
+    ins_job: u64,
 }
 
 /// One generated token's log-probability entry, in the shape of the stream's form (each field
@@ -300,6 +305,8 @@ impl StreamOut {
             logprobs: false,
             lp_pending: Vec::new(),
             ghost: None,
+            insight: None,
+            ins_job: 0,
         }
     }
 
@@ -328,6 +335,23 @@ impl StreamOut {
     pub fn with_index(mut self, index: u64) -> Self {
         self.index = index;
         self
+    }
+
+    /// A writer whose chunks carry the readouts that arrive in `tap` (`gaudium_insight`), as
+    /// those of request `job`.
+    pub fn with_insight(mut self, tap: Option<crate::nic::insight::InsightTap>, job: u64) -> Self {
+        self.insight = tap;
+        self.ins_job = job;
+        self
+    }
+
+    /// The `gaudium_insight` member (led by a comma) for the readouts that arrived since the
+    /// last call, or nothing.
+    pub fn take_insight_json(&mut self) -> String {
+        match &self.insight {
+            Some(t) => super::insight::chunk_member(&t.drain(), self.ins_job),
+            None => String::new(),
+        }
     }
 
     /// A writer whose choices carry `logprobs` (the request asks for them).
@@ -558,6 +582,8 @@ impl StreamOut {
             String::new()
         };
         timings.push_str(&ghost);
+        // readouts of the features on the NIC cores ride on the chunk that follows them
+        timings.push_str(&self.take_insight_json());
         // a chunk without text keeps the entries for the next one that has text
         let lp = if has_text {
             self.take_logprobs_json()

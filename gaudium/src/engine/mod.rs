@@ -507,6 +507,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
             check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
+            crate::nic::options::refuse_for("Inkling 2")?;
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
         }
         if crate::gguf::qwen35::is_family(&g) {
@@ -525,12 +526,16 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
             Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?))
         }
         // [kv8] these engines' graphs have no FP8 attention
+        // (these engines have no step taps: a load with `--context-radar` or `--tap-capture`
+        // is refused, not served without the feature)
         ModelFamily::Gemma4 => {
             check_setting_taken(false, cfg.kv_dtype, "Gemma 4")?;
+            crate::nic::options::refuse_for("Gemma 4")?;
             Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
         }
         ModelFamily::Inkling2 => {
             check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
+            crate::nic::options::refuse_for("Inkling 2")?;
             Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
         }
         other => Err(format!(
