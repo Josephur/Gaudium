@@ -163,6 +163,11 @@ class Gate:
                 if not stop_server(p):
                     raise SystemExit(f"gate: {cmd[0]} (pid {p.pid}) did not exit {STOP_WAIT_S} s after SIGTERM; "
                                      "stopping here, with nothing else started on the card")
+            except BaseException:
+                # cancelled (Ctrl-C, or SIGTERM to the gate): the engine drains and exits before the gate does
+                print(f"gate: cancelled; stopping {cmd[0]} (pid {p.pid}) with SIGTERM and waiting for it", file=sys.stderr)
+                stop_server(p)
+                raise
         with open(log_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
         self.log(f"  exit {rc} after {time.monotonic() - t0:.0f} s")
@@ -436,5 +441,11 @@ def main(argv=None):
     return 1 if failed else 0
 
 
+def cancel_on_sigterm(*_):
+    """SIGTERM to the gate cancels it like Ctrl-C, so a running engine is drained before the gate exits."""
+    raise KeyboardInterrupt("SIGTERM")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancel_on_sigterm)
     sys.exit(main())

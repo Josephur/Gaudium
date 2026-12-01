@@ -40,7 +40,9 @@ Model names and `{models}` in the rows resolve in `--models`. It prints each row
 verdict, and writes `report.json`, each row's prompts, engine log and output under `--out`
 (default `gate-out/<UTC time>/`). `--list` lists the rows, `--dry-run` prints the commands,
 and options after `--` go to every engine process. The exit status is 0 only when every
-selected row passed or was skipped.
+selected row passed or was skipped. An engine that outlives `--timeout`, or is running when the gate is
+cancelled (Ctrl-C, SIGTERM), gets SIGTERM and the gate waits for it to drain its launches and exit;
+it never sends SIGKILL, and if the engine is still running 300 s later the gate stops and leaves it.
 
 ## Golden streams
 

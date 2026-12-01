@@ -1,0 +1,51 @@
+# Quality suite
+
+A precision change (FP8 weights, an FP8 K/V cache) changes tokens, so token identity cannot judge
+it: the regression gate ([docs/gate.md](gate.md)) checks that every method equals its own K=0
+run, and this suite checks how far a precision's K=0 run moves from the BF16 one.
+`tools/quality/quality.py` runs on the card, **by hand**, under the card lock of the site.
+
+## What it measures
+
+Every variant of `tools/quality/variants.json` (Qwen3.8-27B: `bf16`, the reference, and `fp8`;
+`--full` adds `bf16-kv8` and `fp8-kv8`) runs the same inputs at K = 0, greedy, in three engine
+processes:
+
+| Process | Input | Scores |
+|---|---|---|
+| gen | the agreement prompt, and the needle prompts: a passkey hidden at 10 %, 50 % and 90 % of a seeded synthetic text full of decoy numbers, at about 8K and 28K tokens (`--full`: also 60K) | the greedy stream of the agreement prompt (the reference's is what the others are scored on); whether each answer holds its passkey |
+| ppl | `tools/quality/data/prose.txt` (an original text written for this suite) and `code.rs` (a frozen copy of one of this repository's source files), as one document teacher-forced after a 16-token prefix (`--ppl-tokens` per text, default 1024) | perplexity, and top-1 accuracy on the text |
+| agree | the reference's greedy stream of the agreement prompt, teacher-forced | top-1 agreement (the share of positions where the variant's own greedy choice is the reference's token) and the variant's mean NLL of that stream; the reference scores its own stream too, so `nll delta` is how much less likely the variant finds the reference's tokens |
+
+The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and
+the NLL of the forced tokens, taken from the log-probability readout of each forced position: the
+softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
+true KL divergence; `nll delta` is the cross-entropy measure in its place.
+
+## Bars
+
+A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its
+top-1 agreement is below `agreement_min`, or it misses a needle (`bars` in `variants.json`;
+starting values, to tighten as results come in). The reference fails only on a missed needle.
+
+## Running it
+
+```bash
+# compile the recipes first, without the card
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+    --gaudium <gaudium binary> --build-cache [--full]
+# the card run (nothing else may hold the card)
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+    --gaudium <gaudium binary> [--full] [--variants bf16,fp8] [--out <dir>]
+```
+
+The needle prompts and token files are made first with the model's own tokenizer
+(`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
+process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is
+outside the bars. `--dry-run` prints the commands; options after `--` go to every engine
+process. An engine that outlives `--timeout`, or is running when the suite is cancelled
+(Ctrl-C, SIGTERM), gets SIGTERM and the suite waits for it to exit; it never sends SIGKILL. A
+scoring process counts only when it exited 0 and scored every token asked for.
+
+`python3 -m unittest discover -s tools/quality -p 'test_*.py'` tests the suite against a fake
+engine; the hosted CI runs it.

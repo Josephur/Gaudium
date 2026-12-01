@@ -1049,7 +1049,8 @@ fn print_usage() {
          \x20                       card and the recipe cache, for the compiler's own dumps)\n\
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
-         \x20                       and report every position where greedy K=0 disagrees, with logits\n\
+         \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
+         \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax)\n\
          \x20 --verbose             Print HBM, recipe compile, and timing diagnostics\n\
          \n\
          FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):\n\
@@ -1251,8 +1252,17 @@ impl CliRequest {
 
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
 /// NIC cores is on, and with a log-probability tap when a capture wants each token's own
-/// log-probability as a label (greedy requests: the top-1 probability).
-fn tapped_params(params: &Qwen3GenParams) -> (Qwen3GenParams, Option<gaudium::nic::insight::InsightTap>) {
+/// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
+/// run (`--force-tokens-file`) with no penalty, bias or grammar always has a log-probability tap
+/// (returned third, the capture's when there is one): the log-probability of each forced token
+/// under the softmax of the whole row, from which its NLL is reported.
+fn tapped_params(
+    params: &Qwen3GenParams,
+) -> (
+    Qwen3GenParams,
+    Option<gaudium::nic::insight::InsightTap>,
+    Option<gaudium::logprobs::LogprobTap>,
+) {
     let o = gaudium::nic::options::get();
     let mut p = params.clone();
     let tap = (o.radar || o.probes_file.is_some()).then(gaudium::nic::insight::InsightTap::new);
@@ -1260,7 +1270,27 @@ fn tapped_params(params: &Qwen3GenParams) -> (Qwen3GenParams, Option<gaudium::ni
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
     }
-    (p, tap)
+    // a teacher-forced run scores its forced tokens from the request's tap (the capture's, if it
+    // asked for one: generate mode only fills it, nothing else takes its entries), and only when
+    // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
+    // (a sampled row's readout is the sampler's tempered, truncated one)
+    let mut nll_tap = None;
+    if p.force_tokens.is_some() && p.temperature <= 0.0 && !p.host_picked() {
+        nll_tap = Some(
+            p.logprobs
+                .get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(0))
+                .clone(),
+        );
+    }
+    (p, tap, nll_tap)
+}
+
+/// The NLL of a teacher-forced run from its log-probability tap: the sum of `-logprob` over the
+/// first `forced` entries (the forced positions; a greedy row's log-probability is that of the
+/// model's own distribution, the softmax of the whole row) and how many entries it took.
+fn teacher_nll_from_logprobs(logprobs: &[f64], forced: usize) -> (f64, u64) {
+    let taken = &logprobs[..logprobs.len().min(forced)];
+    (taken.iter().map(|lp| -lp).sum(), taken.len() as u64)
 }
 
 /// Prints what the features on the NIC cores returned for a request (generate mode).
@@ -2342,9 +2372,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
-        let (tapped, insight_tap) = tapped_params(params);
+        let (tapped, insight_tap, nll_tap) = tapped_params(params);
         let params = &tapped;
-        let report = engine.generate_cancellable(
+        let mut report = engine.generate_cancellable(
             prompt_ids,
             params,
             Some(gaudium::signals::term_flag()),
@@ -2372,12 +2402,29 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         if let Some(t) = &insight_tap {
             print_insight(t);
         }
+        if let (Some(t), Some(forced)) = (&nll_tap, &params.force_tokens) {
+            // an engine that does not score the forced tokens itself: from the tap
+            if report.teacher_nll_count == 0 {
+                let mut lps = Vec::new();
+                while let Some(e) = t.pop() {
+                    lps.push(e.logprob);
+                }
+                (report.teacher_nll_sum, report.teacher_nll_count) =
+                    teacher_nll_from_logprobs(&lps, forced.len());
+            }
+        }
         if params.force_tokens.is_some() {
             eprintln!(
                 "[gaudium] teacher-forced {} positions: {} disagree with greedy K=0",
                 report.generated_tokens.len(),
                 report.forks.len()
             );
+            if report.teacher_nll_count == 0 && nll_tap.is_none() {
+                eprintln!(
+                    "[gaudium] teacher-forced NLL: not reported (only a greedy run with no penalty, \
+                     bias or grammar reads the model's own distribution)"
+                );
+            }
             if report.teacher_nll_count > 0 {
                 let mean_nll = report.teacher_nll_sum / report.teacher_nll_count as f64;
                 eprintln!(
@@ -4253,7 +4300,49 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_force_tokens;
+    use super::{parse_force_tokens, tapped_params, teacher_nll_from_logprobs};
+    use gaudium::engine::qwen3::Qwen3GenParams;
+    use gaudium::logprobs::{LogprobTap, TokenLogprob};
+
+    fn entry(lp: f64) -> TokenLogprob {
+        TokenLogprob { token: 1, logprob: lp, top: Vec::new() }
+    }
+
+    #[test]
+    fn a_teacher_forced_run_always_scores_from_the_requests_own_tap() {
+        // no tap asked for: the run gets one, and the engine's entries reach the NLL
+        let mut p = Qwen3GenParams::default();
+        assert!(tapped_params(&p).2.is_none(), "an unforced run gets no NLL tap");
+        p.force_tokens = Some(vec![1, 2]);
+        let (q, _, nll) = tapped_params(&p);
+        q.logprobs.as_ref().unwrap().push(entry(-0.5));
+        assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-0.5));
+        // a tap another feature asked for (a capture) is the one scored, not replaced
+        let other = LogprobTap::new(1);
+        p.logprobs = Some(other.clone());
+        let (q, _, nll) = tapped_params(&p);
+        assert_eq!(q.logprobs.as_ref().unwrap().top, 1);
+        other.push(entry(-2.0));
+        assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-2.0));
+        // a sampled or penalised row's readout is not the model's own distribution: no NLL
+        let mut s = p.clone();
+        s.temperature = 0.7;
+        assert!(tapped_params(&s).2.is_none(), "a sampled run is not scored");
+        let mut r = p.clone();
+        r.penalties.repetition = 1.1;
+        assert!(tapped_params(&r).2.is_none(), "a penalised run is not scored");
+    }
+
+    #[test]
+    fn teacher_nll_sums_the_forced_positions_only() {
+        let lps = [-0.5, -1.0, -2.0, -4.0];
+        assert_eq!(teacher_nll_from_logprobs(&lps, 3), (3.5, 3));
+        // a run shorter than its forced stream (EOS, a cancel) scores what it emitted
+        assert_eq!(teacher_nll_from_logprobs(&lps, 10), (7.5, 4));
+        assert_eq!(teacher_nll_from_logprobs(&[], 5), (0.0, 0));
+        // a forced token outside the distribution makes the NLL infinite, never skipped
+        assert_eq!(teacher_nll_from_logprobs(&[-1.0, f64::NEG_INFINITY], 2).0, f64::INFINITY);
+    }
 
     #[test]
     fn force_tokens_file_refuses_negative_and_oversized_ids() {
