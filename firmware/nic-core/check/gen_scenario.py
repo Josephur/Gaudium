@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""gen_scenario.py <radar|probes|idle> > scenario_<name>.txt
+
+Writes one scenario file for the firmware checks (run_fwcheck.sh under Ghidra's emulator,
+run_simcheck.sh under QEMU; the same file for both). A scenario presets registers and memory,
+boots the image, sends mailbox requests and states what every answer and every result word must
+be. The expected values come from the integer model in this file, written from the firmware's
+description (nicfw.h and docs), not from its C source: a difference between the two is a finding.
+
+The scenarios use small shapes (a few heads, short rows) so that every word can be listed; the
+firmware takes its shapes from the request, so the code that runs is the code a card runs.
+`gaudium/src/nic/twin.rs` (the engine's own model of the firmware) is tested against these files.
+"""
+import random
+import struct
+import sys
+
+DCCM = 0x80000000
+PB = DCCM + 0x600
+PARAM = DCCM + 0x1000
+RESULT = DCCM + 0x1600
+WIN0, WIN1 = 0x60000000, 0x70000000
+HS_ADDR = 0xF4A0A2A0
+MSB = 0x10016001
+OK, R_ARG, R_KIND, R_STATE, R_ROLE = 0, 1, 3, 4, 6
+PING, STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP = 1, 2, 16, 17, 18, 32, 33
+ACC_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 3, 8
+
+out = []
+w = out.append
+
+
+def u32(x):
+    return x & 0xFFFFFFFF
+
+
+# ---------------------------------------------------------------- the model
+def dec16(x, base, maxk):
+    """BF16 bits -> (fixed-point value, saturated?)."""
+    e, m = (x >> 7) & 0xFF, (x & 0x7F) | 0x80
+    if e == 0:
+        return 0, 0
+    k = e - base
+    sat = 0
+    if k > maxk:
+        v, sat = (0x100 << maxk) - 1, 1
+    elif k >= 0:
+        v = m << k
+    elif k < -8:
+        v = 0
+    else:
+        v = (m + (1 << (-k - 1))) >> (-k)
+    return (-v if x & 0x8000 else v), sat
+
+
+def drop_bits(mag, bits):
+    ex = 0
+    while (mag >> ex) >> bits:
+        ex += 1
+    return ex
+
+
+def round_shift(v, ex, limit):
+    if ex:
+        v = (v + (1 << (ex - 1))) >> ex          # Python's >> floors, as an arithmetic shift does
+    return max(-limit, min(limit, v))
+
+
+def wrap32(v):
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+class Radar:
+    def __init__(self, nkv, dh, elem, cap, kbase, gq, hx, lut):
+        self.nkv, self.dh, self.elem, self.cap, self.kbase, self.gq, self.hx, self.lut = nkv, dh, elem, cap, kbase, gq, hx, lut
+        self.row_bytes = nkv * dh + EXP_PAD
+        self.exps = {}                          # chunk -> [ex per head]
+        self.rows = {}                          # chunk -> [s8 per head*dh]
+
+    def value(self, code):
+        if self.elem == 2:
+            return dec16(code, self.kbase, ACC_MAX_SHIFT)
+        return self.lut[code], 0
+
+    def chunk(self, pieces):
+        """pieces: (head, first channel, [codes]) -> (signed bytes of the row, exponents, saturated)."""
+        acc = [0] * (self.nkv * self.dh)
+        sat = 0
+        for head, ch, codes in pieces:
+            for c in codes:
+                v, s = self.value(c)
+                acc[head * self.dh + ch] += v
+                sat += s
+                ch = (ch + 1) % self.dh
+        row, exps = [], []
+        for g in range(self.nkv):
+            a = acc[g * self.dh:(g + 1) * self.dh]
+            ex = drop_bits(max(abs(v) for v in a), 7)
+            exps.append(ex)
+            row += [round_shift(v, ex, 127) for v in a]
+        return row, exps, sat
+
+    def score(self, q, trows, rows, chunks):
+        """q[g][hl * trows + t] = codes of one query row -> (scores, common exponent, saturated)."""
+        acc = [0] * (self.nkv * self.dh)
+        sat = 0
+        for g in range(self.nkv):
+            for hl in range(self.gq):
+                for t in rows:
+                    for i, c in enumerate(q[g][hl * trows + t]):
+                        v, s = self.value(c)
+                        acc[g * self.dh + i] += v
+                        sat += s
+        q12, qex = [], []
+        for g in range(self.nkv):
+            a = acc[g * self.dh:(g + 1) * self.dh]
+            ex = drop_bits(max(abs(v) for v in a), 11)
+            qex.append(ex)
+            q12 += [round_shift(v, ex, 2047) for v in a]
+        es = [self.exps[c][g] + qex[g] + self.hx[g] for c in range(chunks) if c in self.exps for g in range(self.nkv)]
+        gmax = max(es) if es else -0x7FFFFFFF
+        res = []
+        for c in range(chunks):
+            if c not in self.exps:
+                res.append(0x80000000)
+                continue
+            s = 0
+            for g in range(self.nkv):
+                d = sum(q12[g * self.dh + i] * self.rows[c][g * self.dh + i] for i in range(self.dh))
+                sh = gmax - (self.exps[c][g] + qex[g] + self.hx[g])
+                if sh < 31:
+                    s += d >> sh
+            res.append(u32(s))
+        return res, gmax, sat
+
+
+def probe_rows(xrows, weights, xbase):
+    """-> (products[row][probe], saturated)."""
+    res, sat = [], 0
+    for x in xrows:
+        x12 = []
+        for c in x:
+            v, s = dec16(c, xbase, X_MAX_SHIFT)
+            x12.append(v)
+            sat += s
+        res.append([wrap32(sum(a * b for a, b in zip(x12, wr))) for wr in weights])
+    return res, sat
+
+
+# ---------------------------------------------------------------- scenario writing
+def bf16(f):
+    """Nearest-even BF16 bits of a float (for test data only)."""
+    b = struct.unpack("<I", struct.pack("<f", f))[0]
+    r = (b + 0x7FFF + ((b >> 16) & 1)) >> 16
+    return r & 0xFFFF
+
+
+def put_bytes(addr, data):
+    """Memory presets for a run of bytes (whole 32-bit words; the run is padded with zeros)."""
+    data = bytes(data) + bytes(-len(data) % 4)
+    for i in range(0, len(data), 4):
+        w("mem 0x%08x 0x%08x" % (addr + i, struct.unpack_from("<I", data, i)[0]))
+
+
+def codes_bytes(codes, elem):
+    return b"".join(struct.pack("<H", c) for c in codes) if elem == 2 else bytes(codes)
+
+
+def params(words):
+    for i, v in enumerate(words):
+        w("mem 0x%08x 0x%08x" % (PARAM + 4 * i, u32(v)))
+
+
+def poke(i, v):
+    w("mem 0x%08x 0x%08x" % (PARAM + 4 * i, u32(v)))
+
+
+def req(kind, a0, a1, a2, a3, status, extra=None):
+    w("reqw %d 0x%x 0x%x 0x%x 0x%x %d%s" % (kind, a0, a1, a2, a3, status, "" if extra is None else " - 0x%x" % u32(extra)))
+
+
+def expect_words(addr, words):
+    for i, v in enumerate(words):
+        w("expectmem 0x%08x 0x%x" % (addr + 4 * i, u32(v)))
+
+
+def expect_bytes(addr, data):
+    data = bytes(data)
+    assert len(data) % 4 == 0
+    for i in range(0, len(data), 4):
+        w("expectmem 0x%08x 0x%x" % (addr + i, struct.unpack_from("<I", data, i)[0]))
+
+
+def header(arc, hs=HS_ADDR):
+    for n, v in ((0x80000114, arc), (0x80000300, hs), (0x80000304, 0x52002600), (0x80000308, 0xFC), (0x21, 469),
+                 (0x80000160, 0x5), (0x80000164, MSB), (0x80000178, 0), (0x80000168, 0x5), (0x8000016C, MSB), (0x8000017C, 0)):
+        w("aux 0x%x 0x%x" % (n, v))
+    w("mem 0x%08x 0" % HS_ADDR)
+
+
+def boot(role, hs_done=True):
+    w("## boot and the start acknowledgement")
+    w("boot")
+    w("expectblk 0x04 1")                        # interface version
+    w("expectblk 0x20 %d" % role)
+    w("expectblk 0x74 %d" % (1 if hs_done else 2))
+    w("expectmem 0x%08x %d" % (HS_ADDR, 1 if hs_done else 0))
+    w("stores %d" % (1 if hs_done else 0))
+    w("loops 20")
+    w("mem 0x80000000 0x10000")
+    w("loops 5")
+    w("expectblk 0x18 0x10000")
+    w("req %d 0 %d 1 %d" % (PING, OK, role))
+
+
+def radar_config_words(r, sum_lo, sum_bytes):
+    p = [0] * (32 + 256)
+    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8] = sum_lo, MSB, sum_bytes, r.nkv, r.dh, r.elem, r.cap, r.kbase, r.gq
+    for g in range(r.nkv):
+        p[16 + g] = r.hx[g]
+    for i in range(256):
+        p[32 + i] = r.lut[i]
+    return p
+
+
+def radar_pass(rng, elem, sum_lo, k_lo, q_lo, tag):
+    """One configuration: three chunks (one in two pieces with a channel wrap), then scores."""
+    nkv, dh, cap, gq, trows, pos = 2, 8, 4, 2, 3, 4
+    # values of the 256 one-byte codes: an arbitrary signed table (the engine supplies the real one)
+    lut = [0] * 256
+    if elem == 1:
+        lut = [rng.randrange(-(1 << 19), 1 << 19) if i % 5 else 0 for i in range(256)]
+        lut[7], lut[8] = (1 << 20) - 1, -((1 << 20) - 1)
+    r = Radar(nkv, dh, elem, cap, 122, gq, [3, -2], lut)
+    w("## radar %s: configuration" % tag)
+    params(radar_config_words(r, sum_lo, cap * r.row_bytes))
+    req(R_CONFIG, 0, 0, 0, 0, OK)
+    w("expectblk 0x24 1")
+    w("expectaux 0x8000016c 0x%x" % MSB)
+    w("expectaux 0x80000168 0x%x" % (sum_lo >> 28))
+
+    def code():
+        if elem == 1:
+            return rng.randrange(256)
+        # mostly ordinary magnitudes; now and then a tiny, a huge, a zero and an infinity
+        x = rng.choice([0.0, 1e-9, 3e4, float("inf"), -float("inf")]) if rng.random() < 0.06 else rng.uniform(-9.0, 9.0) * rng.choice([1.0, 1.0, 0.01, 30.0])
+        return bf16(x)
+
+    kbase = WIN0 + (k_lo & 0x0FFFFFFF)
+    for chunk in (0, 2, 1):
+        w("## radar %s: chunk %d" % (tag, chunk))
+        pieces, pwords, at = [], [], 0
+        for g in range(nkv):
+            codes = [code() for _ in range(pos * dh)]
+            # chunk 2: head 1 in two pieces, the second starting in the middle of a row
+            cut = [len(codes)] if not (chunk == 2 and g == 1) else [dh + 3, len(codes)]
+            lo = 0
+            for hi_ in cut:
+                part = codes[lo:hi_]
+                put_bytes(kbase + at, codes_bytes(part, elem))
+                pieces.append((g, lo % dh, part))
+                pwords += [u32(k_lo + at), MSB, len(part), g, lo % dh]
+                at += (len(part) * elem + 63) & ~63
+                lo = hi_
+        params(pwords)
+        row, exps, sat = r.chunk(pieces)
+        r.rows[chunk], r.exps[chunk] = row, exps
+        req(R_CHUNK, chunk, len(pieces), 0, 0, OK, sat)
+        rb = struct.pack("<%db" % len(row), *row) + bytes(exps) + bytes(EXP_PAD - nkv)
+        expect_bytes(WIN1 + (sum_lo & 0x0FFFFFFF) + chunk * r.row_bytes, rb)
+    w("## radar %s: scores of chunks 0..3 (chunk 3 has no summary)" % tag)
+    q = [[[code() for _ in range(dh)] for _ in range(gq * trows)] for _ in range(nkv)]
+    qbytes = b"".join(codes_bytes(row, elem) for g in range(nkv) for row in q[g])
+    put_bytes(WIN0 + (q_lo & 0x0FFFFFFF), qbytes)
+    for rows in ([2], [0, 2], [1, 0, 2]):
+        params([q_lo, MSB] + rows)
+        res, gmax, sat = r.score(q, trows, rows, 4)
+        req(R_SCORE, 4, len(rows), trows, 0, OK, gmax)
+        expect_words(RESULT, res)
+    return r, q_lo
+
+
+def scenario_radar():
+    rng = random.Random(20261130)
+    w("# radar core (ARC 45): summaries and scores in both element formats, then every refusal.")
+    header(45)
+    boot(1)
+    w("## requests of the other role are refused")
+    req(P_CONFIG, 0, 0, 0, 0, R_ROLE)
+    req(P_STEP, 1, 64, 0, 0, R_ROLE)
+    w("## work before a configuration is refused")
+    req(R_CHUNK, 0, 1, 0, 0, R_STATE)
+    req(R_SCORE, 1, 1, 1, 0, R_STATE)
+    sum_lo, k_lo, q_lo = 0x70010000, 0x60020000, 0x60040000
+    r, _ = radar_pass(rng, 2, sum_lo, k_lo, q_lo, "bf16")
+    w("## refusals with a configuration in place")
+    params([k_lo, MSB, 8, 0, 0])
+    req(R_CHUNK, 4, 1, 0, 0, R_ARG)              # chunk past the capacity
+    req(R_CHUNK, 0, 0, 0, 0, R_ARG)              # no piece
+    req(R_CHUNK, 0, 17, 0, 0, R_ARG)             # too many pieces
+    params([k_lo, MSB, 8, 2, 0])
+    req(R_CHUNK, 0, 1, 0, 0, R_ARG)              # head past the heads
+    params([k_lo, MSB, 8, 0, 8])
+    req(R_CHUNK, 0, 1, 0, 0, R_ARG)              # channel past the row
+    params([k_lo, MSB, 0, 0, 0])
+    req(R_CHUNK, 0, 1, 0, 0, R_ARG)              # no element
+    params([k_lo, MSB, 1024 * 8 + 1, 0, 0])
+    req(R_CHUNK, 0, 1, 0, 0, R_ARG)              # more positions than one summary takes
+    params([k_lo, 0x10017001, 8, 0, 0])
+    req(R_CHUNK, 3, 1, 0, 0, R_ARG)              # address outside the process's device memory
+    params([k_lo + 1, MSB, 8, 0, 0])
+    req(R_CHUNK, 3, 1, 0, 0, R_ARG)              # odd address
+    params([0x6FFFFFF0, MSB, 16, 0, 0])
+    req(R_CHUNK, 3, 1, 0, 0, R_ARG)              # crosses the window's end
+    params([q_lo, MSB, 3])
+    req(R_SCORE, 4, 1, 3, 0, R_ARG)              # row past the step's rows
+    req(R_SCORE, 5, 1, 3, 0, R_ARG)              # more chunks than the capacity
+    req(R_SCORE, 4, 0, 3, 0, R_ARG)
+    req(R_SCORE, 4, 33, 3, 0, R_ARG)
+    req(R_SCORE, 4, 1, 65, 0, R_ARG)
+    w("## a refused chunk left chunk 3 without a summary; a refused configuration clears the old one")
+    good = radar_config_words(r, sum_lo, 4 * r.row_bytes)
+    params(good)
+    poke(2, 4 * r.row_bytes - 1)
+    req(R_CONFIG, 0, 0, 0, 0, R_ARG)             # buffer one byte short
+    w("expectblk 0x24 0")
+    req(R_SCORE, 1, 1, 3, 0, R_STATE)
+    # one bad word at a time: heads, row length, element size, capacity, exponent base, query heads,
+    # a head exponent, a table value, and a summary buffer outside the process's device memory
+    for field, value in ((2, 4 * r.row_bytes), (3, 0), (3, 9), (4, 6), (4, 1024), (5, 3), (6, 0), (6, 1025), (7, 256), (8, 0), (8, 17),
+                         (16, 65), (16, -65), (39, 1 << 20), (39, -(1 << 20)), (1, 0x20016001)):
+        poke(field, value)
+        if field != 2:
+            req(R_CONFIG, 0, 0, 0, 0, R_ARG)
+            w("expectblk 0x24 0")
+            poke(field, good[field])
+    radar_pass(rng, 1, 0x70030000, 0x60060000, 0x60080000, "one-byte")
+    w("## stop: both windows back as the runtime left them")
+    req(STOP, 0, 0, 0, 0, OK)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    for n in (0x80000164, 0x8000016C):
+        w("expectaux 0x%x 0x%x" % (n, MSB))
+    w("expectblk 0x24 0")
+    req(R_SCORE, 1, 1, 3, 0, R_STATE)
+    w("req 99 0 %d" % R_KIND)
+    w("writes")
+
+
+def scenario_probes():
+    rng = random.Random(20261201)
+    w("# probe core (ARC 46): products of weight rows with hidden-state rows, then every refusal.")
+    header(46)
+    boot(2)
+    w("## requests of the other role are refused")
+    req(R_CONFIG, 0, 0, 0, 0, R_ROLE)
+    req(R_CHUNK, 0, 1, 0, 0, R_ROLE)
+    req(R_SCORE, 1, 1, 1, 0, R_ROLE)
+    w("## work before a configuration is refused")
+    req(P_STEP, 1, 64, 0, 0, R_STATE)
+    hidden, probes, xbase, stride = 24, 3, 128, 64
+    w_lo, tap_lo = 0x70050000, 0x60070000
+    weights = [[rng.randrange(-128, 128) for _ in range(hidden)] for _ in range(probes)]
+    weights[1][:4] = [127, -128, 127, -128]
+    put_bytes(WIN1 + (w_lo & 0x0FFFFFFF), b"".join(struct.pack("<%db" % hidden, *wr) for wr in weights))
+    w("## configuration")
+    params([w_lo, MSB, probes * hidden, probes, hidden, xbase])
+    req(P_CONFIG, 0, 0, 0, 0, OK)
+    w("expectblk 0x24 1")
+    w("expectaux 0x8000016c 0x%x" % MSB)
+
+    def code():
+        x = rng.choice([0.0, 1e-9, 5e3, -5e3, float("inf")]) if rng.random() < 0.15 else rng.uniform(-12.0, 12.0) * rng.choice([1.0, 0.05, 20.0])
+        return bf16(x)
+
+    xrows = [[code() for _ in range(hidden)] for _ in range(6)]
+    for t, x in enumerate(xrows):
+        put_bytes(WIN0 + (tap_lo & 0x0FFFFFFF) + t * stride, codes_bytes(x, 2))
+    for rows in ([0], [5, 1], [3, 2, 4, 0]):
+        w("## step rows %s" % rows)
+        params([tap_lo, MSB] + rows)
+        res, sat = probe_rows([xrows[t] for t in rows], weights, xbase)
+        req(P_STEP, len(rows), stride, 0, 0, OK, sat)
+        expect_words(RESULT, [v for row in res for v in row])
+    w("## refusals")
+    params([tap_lo, MSB, 0])
+    req(P_STEP, 0, stride, 0, 0, R_ARG)
+    req(P_STEP, 33, stride, 0, 0, R_ARG)
+    req(P_STEP, 1, stride + 1, 0, 0, R_ARG)      # odd distance between rows
+    req(P_STEP, 1, 46, 0, 0, R_ARG)              # rows would overlap
+    params([tap_lo, MSB, 64])
+    req(P_STEP, 1, stride, 0, 0, R_ARG)          # row past the step's rows
+    params([tap_lo, 0x10007001, 0])
+    req(P_STEP, 1, stride, 0, 0, R_ARG)          # address outside the process's device memory
+    params([0x6FFFFFE0, MSB, 0])
+    req(P_STEP, 1, stride, 0, 0, R_ARG)          # crosses the window's end
+    good = [w_lo, MSB, probes * hidden, probes, hidden, xbase]
+    params(good)
+    for field, value in ((3, 0), (3, 17), (4, 0), (4, 8193), (5, 256), (2, probes * hidden - 1), (1, 0x30016001)):
+        poke(field, value)
+        req(P_CONFIG, 0, 0, 0, 0, R_ARG)
+        w("expectblk 0x24 0")
+        poke(field, good[field])
+    params([tap_lo, MSB, 0])
+    req(P_STEP, 1, stride, 0, 0, R_STATE)        # the refused configuration cleared the old one
+    w("## stop")
+    req(STOP, 0, 0, 0, 0, OK)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    w("req 0 0 %d" % R_KIND)
+    w("writes")
+
+
+def scenario_idle():
+    w("# a core without a role (ARC 52), started with an address that is not a fence register:")
+    w("# it writes nothing outside its own data memory and refuses every request but the ping.")
+    header(52, hs=0xF4A0A2A4)
+    boot(0, hs_done=False)
+    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP):
+        req(kind, 0, 1, 1, 0, R_ROLE)
+    w("req 3 0 %d" % R_KIND)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    w("expectblk 0xcc 0")                         # no window register was written
+    w("stores 0")
+    w("writes")
+
+
+if __name__ == "__main__":
+    {"radar": scenario_radar, "probes": scenario_probes, "idle": scenario_idle}[sys.argv[1]]()
+    print("\n".join(out))

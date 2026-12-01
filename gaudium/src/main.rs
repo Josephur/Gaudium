@@ -70,6 +70,11 @@ fn print_usage() {
          \x20 gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json\n\
          \x20                                           (or a GGUF model's tokenizer metadata)\n\
          \x20 gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test\n\
+         \x20 gaudium --no-comm-layer --nic-firmware <image> --nic-selftest\n\
+         \x20                                           Check the engine's firmware on the card's NIC\n\
+         \x20                                           cores against the engine's own model of it, at\n\
+         \x20                                           the shapes of a real model (opens the card; no\n\
+         \x20                                           model is loaded; docs/nic-cores.md)\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
@@ -152,6 +157,23 @@ fn print_usage() {
          \x20                       record of a recipe that passes is deleted, a refused one's\n\
          \x20                       stays. Works with --build-cache (no card); the records are\n\
          \x20                       large (megabytes per recipe)\n\
+         \x20 --nic-firmware <image>\n\
+         \x20                       Opt-in (default: the card's stock NIC firmware). Loads the\n\
+         \x20                       engine's own firmware (firmware/nic-core, built separately) on\n\
+         \x20                       the card's NIC cores for this process, for the features that\n\
+         \x20                       compute on those idle cores. Needs --no-comm-layer (the\n\
+         \x20                       communication layer waits for the stock NIC firmware). The image\n\
+         \x20                       is checked (size, container, the engine's tag and interface\n\
+         \x20                       version) and refused otherwise. Nothing installed is written:\n\
+         \x20                       the engine links the stock images and copies <image> into a\n\
+         \x20                       private directory, puts it first in HABANA_SCAL_BIN_PATH, and\n\
+         \x20                       appends the NIC cluster's image name to the runtime\n\
+         \x20                       configuration patch SCAL_CFG_OVERRIDE_PATH names (keeping the\n\
+         \x20                       operations already in it; a patch that already changes that\n\
+         \x20                       cluster is refused). The stock images are taken from\n\
+         \x20                       ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The\n\
+         \x20                       next process without the flag gets the stock firmware again.\n\
+         \x20                       Tokens and speed stay as they are (docs/nic-cores.md)\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -3635,10 +3657,22 @@ fn main() {
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
+    let mut nic_firmware = None;
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
             continue;
+        }
+        match gaudium::nic::start::take_flag(&mut args) {
+            Ok(Some(image)) => {
+                nic_firmware = Some(image);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         match gaudium::synapse::placement::take_flag(&mut args) {
             Ok(Some(d)) => {
@@ -3685,6 +3719,13 @@ fn main() {
     if let Some(dir) = placement_dir {
         // before any mode loads the runtime library, while the process is single-threaded
         if let Err(e) = gaudium::synapse::placement::configure(dir) {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+    if let Some(image) = nic_firmware {
+        // after `--no-comm-layer` took effect, before any mode loads the runtime library
+        if let Err(e) = gaudium::nic::start::prepare(&image) {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }
@@ -3738,6 +3779,13 @@ fn main() {
     if args.len() == 2 && args[1] == "--hpu-smoke" {
         if let Err(e) = hpu_smoke() {
             eprintln!("HPU SMOKE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 2 && args[1] == gaudium::nic::selftest::FLAG {
+        if let Err(e) = gaudium::nic::selftest::run() {
+            eprintln!("NIC SELFTEST FAIL: {e}");
             process::exit(1);
         }
         return;

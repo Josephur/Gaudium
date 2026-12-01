@@ -1,0 +1,542 @@
+/* Gaudium NIC-core firmware: boot, the runtime's start handshake, the mailbox and the two workers.
+ *
+ * After boot a core loops forever: bump a heartbeat, copy the free-running TIMER0 beside it, note
+ * the runtime's canary word, and answer at most one request from the mailbox in its own DCCM.
+ *
+ * What the image can touch, all of it listed by the build's audit (build.sh):
+ *   - its own DCCM (control block, parameter, result and work areas, stack);
+ *   - one store to config space: the start acknowledgement, to the address the runtime left in
+ *     aux SCRATCHPAD_0, and only if that address has the shape of a queue manager's fence register;
+ *   - aux writes to the six registers of its two spare HBM windows (regions 6 and 7) and to its
+ *     own data-cache flush / invalidate registers;
+ *   - loads through window 0 and loads and stores through window 1, only inside a buffer whose
+ *     device address and length were checked when the window was set.
+ * It never touches the regions the runtime uses (4: this image, 5: the runtime's pool), a queue,
+ * a sync object, the NIC, or any register that selects an address space.
+ * No library, no interrupts, no initialised data.
+ */
+#include "nicfw.h"
+
+typedef uint32_t u32;
+typedef int32_t i32;
+typedef uint16_t u16;
+typedef int16_t i16;
+typedef uint8_t u8;
+typedef int8_t i8;
+
+#define DCCM_BASE    0x80000000u
+#define DCCM_WORDS   ((volatile u32 *)DCCM_BASE)
+#define PB           ((volatile struct nicfw_block *)(DCCM_BASE + NICFW_BLOCK_OFF))
+#define PARAM        ((volatile u32 *)(DCCM_BASE + NICFW_PARAM_OFF))
+#define RESULT       ((volatile u32 *)(DCCM_BASE + NICFW_RESULT_OFF))
+#define WORK         (DCCM_BASE + NICFW_WORK_OFF)
+
+/* aux register read/write with the register number fixed at compile time */
+#define LR(n)        ({ u32 v_; __asm__ volatile("lr %0, [" #n "]" : "=r"(v_)); v_; })
+#define SR(val, n)   __asm__ volatile("sr %0, [" #n "]" : : "r"((u32)(val)) : "memory")
+
+/* one uncached 32-bit store: the start acknowledgement, nothing else */
+static inline void st_di(u32 val, u32 addr)
+{
+    __asm__ volatile("st.di %0, [%1]" : : "r"(val), "r"(addr) : "memory");
+}
+
+/* full-width multiply, spelled out so that the compiler never picks the 16-bit encoding (the
+ * checks cannot emulate it): every product of two variables in this file goes through it */
+static inline i32 mul32(i32 a, i32 b)
+{
+    i32 r;
+    __asm__("mpy %0, %1, %2" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+#define MUL(a, b)    ((u32)mul32((i32)(a), (i32)(b)))
+
+/* arithmetic shift right by a variable count, in its 32-bit encoding (the checks run the 16-bit
+ * one as a logical shift) */
+static inline i32 sar(i32 v, u32 n)
+{
+    i32 r;
+    __asm__("asr %0, %1, %2" : "=r"(r) : "r"(v), "r"(n));
+    return r;
+}
+
+/* Keeps a conditional assignment a compare and a branch: without it the compiler picks the
+ * min / max / abs instructions, which the checks cannot emulate (README "Emulator limits"). */
+#define KEEP(v)      __asm__("" : "+r"(v))
+
+/* in crt0.S: write every dirty data-cache line back, wait, then drop the whole cache. Nothing
+ * cached may survive a window change, and device memory another engine wrote must be read anew. */
+extern void dc_flush_inval(void);
+
+/* ---------------------------------------------------------------------------------------------
+ * start handshake
+ * ------------------------------------------------------------------------------------------- */
+static void runtime_handshake(void)
+{
+    u32 addr = LR(0x80000300), val = NICFW_HS_VALUE;          /* SCRATCHPAD_0 */
+
+    PB->hs_addr = addr;
+    PB->hs_cfg_addr = LR(0x80000304);                         /* SCRATCHPAD_1 */
+    PB->hs_cfg_size = LR(0x80000308);                         /* SCRATCHPAD_2 */
+    PB->hs_value = val;
+    if ((addr & NICFW_HS_ADDR_MASK) != NICFW_HS_ADDR_BITS) {
+        PB->hs_state = NICFW_HS_REFUSED;
+        return;
+    }
+    st_di(val, addr);
+    PB->hs_state = NICFW_HS_DONE;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * the two spare HBM windows. Register numbers are compile-time constants:
+ *   window 0 = region 6 (HBM2): LSB 0x80000160  MSB 0x80000164  OFFSET 0x80000178
+ *   window 1 = region 7 (HBM3): LSB 0x80000168  MSB 0x8000016c  OFFSET 0x8000017c
+ * ------------------------------------------------------------------------------------------- */
+static void win_readback(u32 w)
+{
+    if (w == 0) { PB->win_lsb[0] = LR(0x80000160); PB->win_msb[0] = LR(0x80000164); PB->win_ofs[0] = LR(0x80000178); }
+    else        { PB->win_lsb[1] = LR(0x80000168); PB->win_msb[1] = LR(0x8000016c); PB->win_ofs[1] = LR(0x8000017c); }
+}
+
+static void win_write(u32 w, u32 msb, u32 lsb, u32 ofs)
+{
+    if (w == 0) { SR(msb, 0x80000164); SR(lsb, 0x80000160); SR(ofs, 0x80000178); }
+    else        { SR(msb, 0x8000016c); SR(lsb, 0x80000168); SR(ofs, 0x8000017c); }
+    PB->win_sets = PB->win_sets + 1;
+}
+
+static u32 win_restore(u32 w)
+{
+    dc_flush_inval();
+    win_write(w, PB->win_orig_msb[w], PB->win_orig_lsb[w], PB->win_orig_ofs[w]);
+    win_readback(w);
+    PB->win_len[w] = 0;
+    PB->win_base[w] = 0;
+    if (PB->win_msb[w] != PB->win_orig_msb[w] || PB->win_lsb[w] != PB->win_orig_lsb[w] || PB->win_ofs[w] != PB->win_orig_ofs[w]) {
+        PB->win_state[w] = NICFW_WIN_ST_MISMATCH;
+        return NICFW_WIN_MISMATCH;
+    }
+    PB->win_state[w] = NICFW_WIN_ST_ORIG;
+    return NICFW_OK;
+}
+
+/* Point window w at `len` bytes of process memory at device address hi:lo. Refuses an address
+ * outside the range the runtime hands out for HBM, an odd address, an empty buffer and one that
+ * crosses the window's end. On success the buffer is at win_core(w) .. + len. */
+static u32 win_set(u32 w, u32 lo, u32 hi, u32 len)
+{
+    u32 base = lo & (NICFW_WIN_SPAN - 1u), lsb = lo >> 28;
+
+    if ((hi & NICFW_WIN_MSB_MASK) != NICFW_WIN_MSB_BITS) return NICFW_REFUSED_ARG;
+    if ((lo & 1u) || len == 0 || len > NICFW_WIN_SPAN) return NICFW_REFUSED_ARG;
+    if (base > NICFW_WIN_SPAN - len) return NICFW_REFUSED_ARG;
+    if (PB->win_state[w] == NICFW_WIN_ST_MISMATCH) return NICFW_REFUSED_STATE;
+    dc_flush_inval();
+    win_write(w, hi, lsb, 0);
+    win_readback(w);
+    if (PB->win_msb[w] != hi || PB->win_lsb[w] != lsb || PB->win_ofs[w] != 0) {
+        win_write(w, PB->win_orig_msb[w], PB->win_orig_lsb[w], PB->win_orig_ofs[w]);
+        PB->win_state[w] = NICFW_WIN_ST_MISMATCH;
+        PB->win_len[w] = 0;
+        return NICFW_WIN_MISMATCH;
+    }
+    PB->win_base[w] = base;
+    PB->win_len[w] = len;
+    PB->win_state[w] = NICFW_WIN_ST_SET;
+    return NICFW_OK;
+}
+
+static inline u32 win_core(u32 w)
+{
+    return (w ? NICFW_WIN1_BASE : NICFW_WIN0_BASE) + PB->win_base[w];
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * fixed-point decoding
+ * ------------------------------------------------------------------------------------------- */
+/* A BF16 element as a signed fixed-point number: significand << (exponent field - base), rounded
+ * when the shift is to the right, saturated at (0x100 << maxk) - 1. */
+static inline i32 dec16(u32 x, i32 base, i32 maxk, u32 *sat)
+{
+    u32 e, m = (x & 0x7fu) | 0x80u, v;
+    i32 k, s = (i32)(x << 16) >> 31;                          /* s: 0, or -1 for a negative element */
+
+    /* the exponent field, bits 14:7. The shift is spelled out: as plain C it compiles to a
+     * bit-field extract, which the checks cannot emulate. */
+    __asm__("lsr %0, %1, 7" : "=r"(e) : "r"(x));
+    e &= 0xffu;
+    k = (i32)e - base;
+    if (e == 0) return 0;
+    if (k > maxk) { v = (0x100u << maxk) - 1u; *sat = *sat + 1u; }
+    else if (k >= 0) v = m << k;
+    else if (k < -8) v = 0;
+    else v = (m + (1u << (-k - 1))) >> (-k);
+    return ((i32)v ^ s) - s;
+}
+
+/* number of bits to drop so that mag fits in `bits` bits */
+static inline u32 drop_bits(u32 mag, u32 bits)
+{
+    u32 ex = 0, top = (1u << bits) - 1u;
+    while ((mag >> ex) > top) ex++;
+    return ex;
+}
+
+/* v / 2^ex rounded to nearest (ties up), then limited to +-limit */
+static inline i32 round_shift(i32 v, u32 ex, i32 limit)
+{
+    i32 low = -limit;
+
+    /* both limits in registers: the checks get a compare-and-branch with a constant first operand wrong */
+    KEEP(limit);
+    KEEP(low);
+    if (ex) v = sar(v + (1 << (ex - 1)), ex);
+    if (v > limit) { v = limit; KEEP(v); }
+    if (v < low) { v = low; KEEP(v); }
+    return v;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * radar: one summary (the sum of the keys of a run of positions, per kv head) per chunk of the
+ * context, and the product of a step's summed queries with every summary
+ * ------------------------------------------------------------------------------------------- */
+#define R_ACC        ((i32 *)(WORK + 0x0000))            /* nkv * dh sums */
+#define R_Q12        ((i16 *)(WORK + 0x1000))            /* nkv * dh query values, 12 bit */
+#define R_LUT        ((i32 *)(WORK + 0x1800))            /* value of each one-byte code */
+#define R_EXPS       ((u8 *)(WORK + 0x1c00))             /* chunk_cap * EXP_PAD: exponent of each head's summary; 0xff = no summary */
+#define R_CFG        ((u32 *)(WORK + 0x3c00))
+#define RC_NKV       0
+#define RC_DH        1
+#define RC_ELEM      2
+#define RC_CAP       3
+#define RC_KBASE     4
+#define RC_GQ        5
+#define RC_ROWBYTES  6
+#define RC_HX        8                                   /* nkv signed words */
+#define RC_QEX       16                                  /* nkv words, scratch of a score */
+#define R_EX_NONE    0xffu
+
+static u32 radar_config(void)
+{
+    u32 nkv = PARAM[NICFW_RC_NKV], dh = PARAM[NICFW_RC_DH], elem = PARAM[NICFW_RC_ELEM_BYTES];
+    u32 cap = PARAM[NICFW_RC_CHUNK_CAP], gq = PARAM[NICFW_RC_GQ], bytes = PARAM[NICFW_RC_SUM_BYTES];
+    u32 row_bytes, i, st;
+
+    PB->configured = 0;
+    if (nkv == 0 || nkv > NICFW_MAX_KV_HEADS || dh == 0 || (dh & 3u)) return NICFW_REFUSED_ARG;
+    if (dh > NICFW_MAX_ROW_ELEMS / nkv) return NICFW_REFUSED_ARG;
+    if (elem != 1u && elem != 2u) return NICFW_REFUSED_ARG;
+    if (cap == 0 || cap > NICFW_MAX_CHUNKS || gq == 0 || gq > NICFW_MAX_GQ) return NICFW_REFUSED_ARG;
+    row_bytes = MUL(nkv, dh) + NICFW_EXP_PAD;
+    if (bytes / row_bytes < cap) return NICFW_REFUSED_ARG;    /* cap rows must fit the buffer */
+    if (PARAM[NICFW_RC_K_BASE] > 255u) return NICFW_REFUSED_ARG;
+    for (i = 0; i < nkv; i++) {
+        i32 hx = (i32)PARAM[NICFW_RC_HX + i];
+        if (hx > 64 || hx < -64) return NICFW_REFUSED_ARG;
+        R_CFG[RC_HX + i] = (u32)hx;
+    }
+    for (i = 0; i < 256; i++) {
+        i32 v = (i32)PARAM[NICFW_RC_LUT + i];
+        if (v >= (1 << 20) || v <= -(1 << 20)) return NICFW_REFUSED_ARG;
+        R_LUT[i] = v;
+    }
+    st = win_set(1, PARAM[NICFW_RC_SUM_LO], PARAM[NICFW_RC_SUM_HI], MUL(cap, row_bytes));
+    if (st != NICFW_OK) return st;
+    R_CFG[RC_NKV] = nkv; R_CFG[RC_DH] = dh; R_CFG[RC_ELEM] = elem; R_CFG[RC_CAP] = cap;
+    R_CFG[RC_KBASE] = PARAM[NICFW_RC_K_BASE]; R_CFG[RC_GQ] = gq; R_CFG[RC_ROWBYTES] = row_bytes;
+    for (i = 0; i < cap * NICFW_EXP_PAD; i++) R_EXPS[i] = R_EX_NONE;
+    PB->saturated = 0;
+    PB->configured = 1;
+    return NICFW_OK;
+}
+
+/* add `n` elements at `p` to the sums of one head, starting at channel `ch` and wrapping at dh */
+static void radar_add(const u8 *p, u32 n, i32 *acc, u32 ch, u32 dh, u32 elem, i32 kbase, u32 *sat)
+{
+    u32 i;
+
+    if (elem == 2u) {
+        const u16 *q = (const u16 *)p;
+        for (i = 0; i < n; i++) {
+            acc[ch] += dec16(q[i], kbase, NICFW_ACC_MAX_SHIFT, sat);
+            ch++;
+            if (ch == dh) ch = 0;
+        }
+    } else {
+        for (i = 0; i < n; i++) {
+            acc[ch] += R_LUT[p[i]];
+            ch++;
+            if (ch == dh) ch = 0;
+        }
+    }
+}
+
+static u32 radar_chunk(u32 chunk, u32 pieces, u32 *extra)
+{
+    u32 nkv = R_CFG[RC_NKV], dh = R_CFG[RC_DH], elem = R_CFG[RC_ELEM], row_bytes = R_CFG[RC_ROWBYTES];
+    u32 i, g, st, sat = 0, count[NICFW_MAX_KV_HEADS];
+    i8 *row;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (chunk >= R_CFG[RC_CAP] || pieces == 0 || pieces > NICFW_MAX_PIECES) return NICFW_REFUSED_ARG;
+    for (g = 0; g < NICFW_MAX_KV_HEADS; g++) count[g] = 0;
+    for (i = 0; i < pieces; i++) {
+        volatile u32 *pp = PARAM + i * NICFW_RP_WORDS;
+        u32 n = pp[2], head = pp[3], ch = pp[4];
+        if (head >= nkv || ch >= dh || n == 0 || n > NICFW_MAX_CHUNK_POS * dh) return NICFW_REFUSED_ARG;
+        count[head] += n;
+        if (count[head] > NICFW_MAX_CHUNK_POS * dh) return NICFW_REFUSED_ARG;
+    }
+    for (i = 0; i < MUL(nkv, dh); i++) R_ACC[i] = 0;
+    for (i = 0; i < pieces; i++) {
+        volatile u32 *pp = PARAM + i * NICFW_RP_WORDS;
+        u32 n = pp[2], head = pp[3], ch = pp[4];
+        st = win_set(0, pp[0], pp[1], MUL(n, elem));
+        if (st != NICFW_OK) return st;
+        radar_add((const u8 *)win_core(0), n, R_ACC + MUL(head, dh), ch, dh, elem, (i32)R_CFG[RC_KBASE], &sat);
+    }
+    /* each head's sums as signed bytes with one exponent per head */
+    row = (i8 *)(win_core(1) + MUL(chunk, row_bytes));
+    for (g = 0; g < nkv; g++) {
+        i32 *a = R_ACC + MUL(g, dh);
+        i8 *out = row + MUL(g, dh);
+        u32 mag = 0, ex;
+        for (i = 0; i < dh; i++) {
+            i32 v = a[i];
+            if (v < 0) { v = -v; KEEP(v); }
+            if ((u32)v > mag) { mag = (u32)v; KEEP(mag); }
+        }
+        ex = drop_bits(mag, 7);
+        for (i = 0; i < dh; i++) out[i] = (i8)round_shift(a[i], ex, NICFW_S8_LIMIT);
+        R_EXPS[chunk * NICFW_EXP_PAD + g] = (u8)ex;
+        row[MUL(nkv, dh) + g] = (i8)ex;
+    }
+    dc_flush_inval();
+    PB->saturated = PB->saturated + sat;
+    *extra = sat;
+    return NICFW_OK;
+}
+
+/* sign-extending loads in their 32-bit encodings (the checks zero-extend the 16-bit ones) */
+static inline i32 ld_s16(const i16 *p)
+{
+    i32 v;
+    __asm__("ldh.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
+    return v;
+}
+
+static inline i32 ld_s8(const i8 *p)
+{
+    i32 v;
+    __asm__("ldb.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
+    return v;
+}
+
+static i32 dot_s16_s8(const i16 *x, const i8 *w, u32 n)
+{
+    i32 acc = 0;
+    u32 i;
+
+    for (i = 0; i < n; i++) acc += mul32(ld_s16(x + i), ld_s8(w + i));
+    return acc;
+}
+
+static u32 radar_score(u32 chunks, u32 rows, u32 trows, u32 *extra)
+{
+    u32 nkv = R_CFG[RC_NKV], dh = R_CFG[RC_DH], elem = R_CFG[RC_ELEM], gq = R_CFG[RC_GQ];
+    u32 row_bytes = R_CFG[RC_ROWBYTES], i, g, hl, r, c, st, sat = 0;
+    i32 gmax = -0x7fffffff;
+    const u8 *qb;
+    const i8 *sum;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (chunks > R_CFG[RC_CAP] || rows == 0 || rows > NICFW_MAX_ROWS) return NICFW_REFUSED_ARG;
+    if (trows == 0 || trows > NICFW_MAX_STEP_ROWS) return NICFW_REFUSED_ARG;
+    for (r = 0; r < rows; r++)
+        if (PARAM[NICFW_RS_ROWS + r] >= trows) return NICFW_REFUSED_ARG;
+    /* the query block of kv head g: gq * trows rows of dh elements, row hl * trows + t */
+    st = win_set(0, PARAM[NICFW_RS_Q_LO], PARAM[NICFW_RS_Q_HI], MUL(MUL(MUL(nkv, gq), MUL(trows, dh)), elem));
+    if (st != NICFW_OK) return st;
+    qb = (const u8 *)win_core(0);
+    for (i = 0; i < MUL(nkv, dh); i++) R_ACC[i] = 0;
+    for (g = 0; g < nkv; g++)
+        for (hl = 0; hl < gq; hl++)
+            for (r = 0; r < rows; r++) {
+                u32 qrow = MUL(MUL(g, gq) + hl, trows) + PARAM[NICFW_RS_ROWS + r];
+                radar_add(qb + MUL(MUL(qrow, dh), elem), dh, R_ACC + MUL(g, dh), 0, dh, elem, (i32)R_CFG[RC_KBASE], &sat);
+            }
+    for (g = 0; g < nkv; g++) {
+        i32 *a = R_ACC + MUL(g, dh);
+        i16 *out = R_Q12 + MUL(g, dh);
+        u32 mag = 0, ex;
+        for (i = 0; i < dh; i++) {
+            i32 v = a[i];
+            if (v < 0) { v = -v; KEEP(v); }
+            if ((u32)v > mag) { mag = (u32)v; KEEP(mag); }
+        }
+        ex = drop_bits(mag, 11);
+        for (i = 0; i < dh; i++) out[i] = (i16)round_shift(a[i], ex, NICFW_X_LIMIT);
+        R_CFG[RC_QEX + g] = ex;
+    }
+    /* the common exponent of this answer: the largest of any term */
+    for (c = 0; c < chunks; c++)
+        for (g = 0; g < nkv; g++) {
+            u32 kex = R_EXPS[c * NICFW_EXP_PAD + g];
+            i32 e;
+            if (kex == R_EX_NONE) continue;
+            e = (i32)kex + (i32)R_CFG[RC_QEX + g] + (i32)R_CFG[RC_HX + g];
+            if (e > gmax) { gmax = e; KEEP(gmax); }
+        }
+    sum = (const i8 *)win_core(1);
+    for (c = 0; c < chunks; c++) {
+        i32 s = 0;
+        if (R_EXPS[c * NICFW_EXP_PAD] == R_EX_NONE) { RESULT[c] = 0x80000000u; continue; }
+        for (g = 0; g < nkv; g++) {
+            i32 d = dot_s16_s8(R_Q12 + MUL(g, dh), sum + MUL(c, row_bytes) + MUL(g, dh), dh);
+            i32 sh = gmax - ((i32)R_EXPS[c * NICFW_EXP_PAD + g] + (i32)R_CFG[RC_QEX + g] + (i32)R_CFG[RC_HX + g]);
+            if (sh < 31) s += sar(d, (u32)sh);
+        }
+        RESULT[c] = (u32)s;
+    }
+    PB->saturated = PB->saturated + sat;
+    *extra = (u32)gmax;
+    return NICFW_OK;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * probes: the products of weight rows with hidden-state rows
+ * ------------------------------------------------------------------------------------------- */
+#define P_X12        ((i16 *)(WORK + 0x0000))            /* one hidden row, 12 bit */
+#define P_CFG        ((u32 *)(WORK + 0x4000))
+#define PC_PROBES    0
+#define PC_HIDDEN    1
+#define PC_XBASE     2
+
+static u32 probe_config(void)
+{
+    u32 probes = PARAM[NICFW_PC_PROBES], hidden = PARAM[NICFW_PC_HIDDEN], bytes = PARAM[NICFW_PC_W_BYTES], st;
+
+    PB->configured = 0;
+    if (probes == 0 || probes > NICFW_MAX_PROBES || hidden == 0 || hidden > NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
+    if (PARAM[NICFW_PC_X_BASE] > 255u) return NICFW_REFUSED_ARG;
+    if (bytes / hidden < probes) return NICFW_REFUSED_ARG;    /* the weight rows must fit the buffer */
+    st = win_set(1, PARAM[NICFW_PC_W_LO], PARAM[NICFW_PC_W_HI], MUL(probes, hidden));
+    if (st != NICFW_OK) return st;
+    P_CFG[PC_PROBES] = probes; P_CFG[PC_HIDDEN] = hidden; P_CFG[PC_XBASE] = PARAM[NICFW_PC_X_BASE];
+    PB->saturated = 0;
+    PB->configured = 1;
+    return NICFW_OK;
+}
+
+static u32 probe_step(u32 rows, u32 stride, u32 *extra)
+{
+    u32 probes = P_CFG[PC_PROBES], hidden = P_CFG[PC_HIDDEN], r, i, p, st, sat = 0, top = 0;
+    const i8 *w;
+    const u8 *tap;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (rows == 0 || rows > NICFW_MAX_ROWS) return NICFW_REFUSED_ARG;
+    if ((stride & 1u) || stride / 2u < hidden || stride > 4u * NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
+    for (r = 0; r < rows; r++) {
+        u32 t = PARAM[NICFW_PS_ROWS + r];
+        if (t >= NICFW_MAX_STEP_ROWS) return NICFW_REFUSED_ARG;
+        if (t > top) { top = t; KEEP(top); }
+    }
+    st = win_set(0, PARAM[NICFW_PS_TAP_LO], PARAM[NICFW_PS_TAP_HI], MUL(top, stride) + hidden * 2u);
+    if (st != NICFW_OK) return st;
+    tap = (const u8 *)win_core(0);
+    w = (const i8 *)win_core(1);
+    for (r = 0; r < rows; r++) {
+        const u16 *x = (const u16 *)(tap + MUL(PARAM[NICFW_PS_ROWS + r], stride));
+        for (i = 0; i < hidden; i++) P_X12[i] = (i16)dec16(x[i], (i32)P_CFG[PC_XBASE], NICFW_X_MAX_SHIFT, &sat);
+        for (p = 0; p < probes; p++) RESULT[MUL(r, probes) + p] = (u32)dot_s16_s8(P_X12, w + MUL(p, hidden), hidden);
+    }
+    PB->saturated = PB->saturated + sat;
+    *extra = sat;
+    return NICFW_OK;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * mailbox
+ * ------------------------------------------------------------------------------------------- */
+static u32 stop(void)
+{
+    u32 a, b;
+
+    PB->configured = 0;
+    a = win_restore(0);
+    b = win_restore(1);
+    return a != NICFW_OK ? a : b;
+}
+
+static void serve(u32 seq)
+{
+    u32 kind = PB->req_kind, a0 = PB->req_a0, a1 = PB->req_a1, role = PB->role, extra = 0, st, t0 = LR(0x21);
+
+    /* one equality test per kind (a range test would compile to an instruction the checks cannot emulate) */
+    if (kind == NICFW_REQ_PING) {
+        st = NICFW_OK;
+        extra = role;
+    } else if (kind == NICFW_REQ_STOP) {
+        st = role == NICFW_ROLE_IDLE ? NICFW_REFUSED_ROLE : stop();
+    } else if (kind == NICFW_REQ_RADAR_CONFIG) {
+        st = role != NICFW_ROLE_RADAR ? NICFW_REFUSED_ROLE : radar_config();
+    } else if (kind == NICFW_REQ_RADAR_CHUNK) {
+        st = role != NICFW_ROLE_RADAR ? NICFW_REFUSED_ROLE : radar_chunk(a0, a1, &extra);
+    } else if (kind == NICFW_REQ_RADAR_SCORE) {
+        st = role != NICFW_ROLE_RADAR ? NICFW_REFUSED_ROLE : radar_score(a0, a1, PB->req_a2, &extra);
+    } else if (kind == NICFW_REQ_PROBE_CONFIG) {
+        st = role != NICFW_ROLE_PROBES ? NICFW_REFUSED_ROLE : probe_config();
+    } else if (kind == NICFW_REQ_PROBE_STEP) {
+        st = role != NICFW_ROLE_PROBES ? NICFW_REFUSED_ROLE : probe_step(a0, a1, &extra);
+    } else {
+        st = NICFW_REFUSED_KIND;
+    }
+    PB->ack_kind = kind;
+    PB->ack_a0 = a0;
+    PB->ack_value = kind == NICFW_REQ_PING ? NICFW_VERSION : LR(0x21) - t0;
+    PB->ack_extra = extra;
+    PB->ack_status = st;
+    PB->answered = PB->answered + 1;
+    PB->ack_seq = seq;                       /* last: the engine waits for this word */
+}
+
+int main(void)
+{
+    u32 hb = 0, arc;
+
+    PB->state = NICFW_ST_BOOT;
+    PB->version = NICFW_VERSION;
+    /* TIMER0 free-running: no interrupt, wrap at 2^32 (as the stock image sets it) */
+    SR(0, 0x22);                             /* CONTROL0 */
+    SR(0xffffffffu, 0x23);                   /* LIMIT0 */
+    arc = LR(0x80000114);                    /* ARC_NUM */
+    PB->arc_num = arc;
+    PB->role = arc == NICFW_ARC_RADAR ? NICFW_ROLE_RADAR : arc == NICFW_ARC_PROBES ? NICFW_ROLE_PROBES : NICFW_ROLE_IDLE;
+    PB->configured = 0;
+    PB->saturated = 0;
+    PB->timer_at_boot = LR(0x21);            /* COUNT0 */
+    PB->hs_state = NICFW_HS_NONE;
+    /* the spare windows as the runtime left them */
+    PB->win_orig_lsb[0] = LR(0x80000160); PB->win_orig_msb[0] = LR(0x80000164); PB->win_orig_ofs[0] = LR(0x80000178);
+    PB->win_orig_lsb[1] = LR(0x80000168); PB->win_orig_msb[1] = LR(0x8000016c); PB->win_orig_ofs[1] = LR(0x8000017c);
+    PB->win_state[0] = NICFW_WIN_ST_ORIG; PB->win_state[1] = NICFW_WIN_ST_ORIG;
+    PB->win_len[0] = 0; PB->win_len[1] = 0; PB->win_sets = 0;
+    runtime_handshake();
+    PB->state = NICFW_ST_RUN;
+    PB->magic = NICFW_MAGIC;                 /* last: the block is valid from here on */
+
+    for (;;) {
+        u32 seq;
+
+        hb++;
+        PB->heartbeat = hb;
+        DCCM_WORDS[1] = hb;                  /* the runtime's engine heartbeat slot */
+        PB->timer = LR(0x21);
+        PB->canary_seen = DCCM_WORDS[0];     /* read only: the runtime writes 0x10000 at activation */
+        seq = PB->req_seq;
+        if (seq != PB->ack_seq)
+            serve(seq);
+    }
+    return 0;
+}

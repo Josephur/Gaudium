@@ -1,0 +1,16 @@
+//! Work on the card's idle NIC cores: the engine's own firmware on the NIC queue-manager ARC
+//! cores (`--nic-firmware <image>`), opt-in and off by default.
+//!
+//! - [`start`]: the flag, the image check, and the runtime settings that load the image.
+//! - [`cores`]: the engine's link to the two cores that have a role.
+//! - [`layout`]: the numbers the firmware and the engine share.
+//! - [`twin`]: the engine's own integer model of what the firmware computes.
+//! - [`wire`]: the requests a core takes, and the cutting of device memory at window ends.
+//! - [`selftest`]: `--nic-selftest`, the cores checked against the model on the card.
+
+pub mod cores;
+pub mod layout;
+pub mod selftest;
+pub mod start;
+pub mod twin;
+pub mod wire;

@@ -90,3 +90,6 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# --- NIC-core firmware build outputs (firmware/nic-core/build.sh) ---
+firmware/nic-core/out/

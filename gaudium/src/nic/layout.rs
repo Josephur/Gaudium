@@ -1,0 +1,285 @@
+//! The layout the NIC-core firmware and the engine share: the numbers of
+//! `firmware/nic-core/fw/nicfw.h`. A test reads that header and fails on any difference.
+
+/// Control block offset inside a core's data memory.
+pub const BLOCK_OFF: u64 = 0x600;
+/// "GNIC", the last word the image writes at boot.
+pub const MAGIC: u32 = 0x4349_4E47;
+/// Interface version: the engine refuses an image with another.
+pub const VERSION: u32 = 1;
+
+pub const ST_RUN: u32 = 2;
+pub const ST_FAULT: u32 = 0xFA17;
+
+pub const ARC_RADAR: u32 = 45;
+pub const ARC_PROBES: u32 = 46;
+pub const ROLE_IDLE: u32 = 0;
+pub const ROLE_RADAR: u32 = 1;
+pub const ROLE_PROBES: u32 = 2;
+
+pub const HS_DONE: u32 = 1;
+
+pub const REQ_PING: u32 = 1;
+pub const REQ_STOP: u32 = 2;
+pub const REQ_RADAR_CONFIG: u32 = 16;
+pub const REQ_RADAR_CHUNK: u32 = 17;
+pub const REQ_RADAR_SCORE: u32 = 18;
+pub const REQ_PROBE_CONFIG: u32 = 32;
+pub const REQ_PROBE_STEP: u32 = 33;
+
+pub const OK: u32 = 0;
+pub const REFUSED_ARG: u32 = 1;
+pub const REFUSED_KIND: u32 = 3;
+pub const REFUSED_STATE: u32 = 4;
+pub const WIN_MISMATCH: u32 = 5;
+pub const REFUSED_ROLE: u32 = 6;
+
+/// One address window of a core: 256 MiB.
+pub const WIN_SPAN: u64 = 0x1000_0000;
+/// Device addresses the runtime hands out for HBM have these upper 24 bits of their high word.
+pub const WIN_MSB_MASK: u32 = 0xFFFF_FF00;
+pub const WIN_MSB_BITS: u32 = 0x1001_6000;
+
+pub const PARAM_OFF: u64 = 0x1000;
+pub const PARAM_WORDS: u64 = 384;
+pub const RESULT_OFF: u64 = 0x1600;
+pub const RESULT_WORDS: u64 = 1024;
+pub const DCCM_BYTES: u64 = 0x8000;
+
+pub const MAX_KV_HEADS: u64 = 8;
+pub const MAX_ROW_ELEMS: u64 = 1024;
+pub const MAX_CHUNKS: u64 = 1024;
+pub const MAX_PIECES: u64 = 16;
+pub const MAX_CHUNK_POS: u64 = 1024;
+pub const MAX_GQ: u64 = 16;
+pub const MAX_ROWS: u64 = 32;
+pub const MAX_STEP_ROWS: u64 = 64;
+pub const MAX_PROBES: u64 = 16;
+pub const MAX_HIDDEN: u64 = 8192;
+pub const EXP_PAD: u64 = 8;
+
+pub const ACC_MAX_SHIFT: i32 = 12;
+pub const X_MAX_SHIFT: i32 = 3;
+pub const X_LIMIT: i32 = 2047;
+pub const S8_LIMIT: i32 = 127;
+
+pub const RC_SUM_LO: usize = 0;
+pub const RC_SUM_HI: usize = 1;
+pub const RC_SUM_BYTES: usize = 2;
+pub const RC_NKV: usize = 3;
+pub const RC_DH: usize = 4;
+pub const RC_ELEM_BYTES: usize = 5;
+pub const RC_CHUNK_CAP: usize = 6;
+pub const RC_K_BASE: usize = 7;
+pub const RC_GQ: usize = 8;
+pub const RC_HX: usize = 16;
+pub const RC_LUT: usize = 32;
+pub const RP_WORDS: usize = 5;
+pub const RS_Q_LO: usize = 0;
+pub const RS_Q_HI: usize = 1;
+pub const RS_ROWS: usize = 2;
+pub const PC_W_LO: usize = 0;
+pub const PC_W_HI: usize = 1;
+pub const PC_W_BYTES: usize = 2;
+pub const PC_PROBES: usize = 3;
+pub const PC_HIDDEN: usize = 4;
+pub const PC_X_BASE: usize = 5;
+pub const PS_TAP_LO: usize = 0;
+pub const PS_TAP_HI: usize = 1;
+pub const PS_ROWS: usize = 2;
+
+/// Byte offsets of the control block's words (the `struct nicfw_block` of the header).
+pub mod block {
+    pub const MAGIC: u64 = 0x00;
+    pub const VERSION: u64 = 0x04;
+    pub const STATE: u64 = 0x08;
+    pub const HEARTBEAT: u64 = 0x0c;
+    pub const ARC_NUM: u64 = 0x1c;
+    pub const ROLE: u64 = 0x20;
+    pub const CONFIGURED: u64 = 0x24;
+    pub const F_ECR: u64 = 0x28;
+    pub const F_ERET: u64 = 0x2c;
+    pub const F_EFA: u64 = 0x30;
+    pub const REQ_SEQ: u64 = 0x40;
+    pub const REQ_KIND: u64 = 0x44;
+    pub const REQ_A0: u64 = 0x48;
+    pub const REQ_A1: u64 = 0x4c;
+    pub const ACK_SEQ: u64 = 0x50;
+    pub const ACK_STATUS: u64 = 0x54;
+    pub const ACK_VALUE: u64 = 0x58;
+    pub const HS_STATE: u64 = 0x74;
+    pub const ACK_EXTRA: u64 = 0x78;
+    pub const REQ_A2: u64 = 0x7c;
+    pub const REQ_A3: u64 = 0x80;
+    pub const SATURATED: u64 = 0xd0;
+}
+
+/// The image file: an 11-word header, the data-memory image, the code image.
+pub const IMAGE_HEADER: [u32; 11] = [
+    0x8535_BF20, 0x8E56_40A3, 0xA4EA_A098, 0x2C1B_6DF2, 0x1A, 2, 0, 0x4_0000, 0x802C, 0x8000, 0x2C,
+];
+pub const IMAGE_BYTES: u64 = 0x2C + 0x8000 + 0x4_0000;
+/// File offset of the image's tag: "ATAG", [`MAGIC`], [`VERSION`], !"ATAG".
+pub const IMAGE_TAG_OFF: u64 = 0x2C + 0x8000 + 0x100;
+pub const IMAGE_TAG_WORD: u32 = 0x4741_5441;
+/// The image's name in the directory the runtime loads engine images from.
+pub const IMAGE_NAME: &str = "eng_gaudium_nic";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> String {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/nic-core/fw/nicfw.h");
+        std::fs::read_to_string(p).expect("read nicfw.h")
+    }
+
+    fn define(h: &str, name: &str) -> u64 {
+        for line in h.lines() {
+            let mut f = line.split_whitespace();
+            if f.next() == Some("#define") && f.next() == Some(name) {
+                let v = f.next().expect("value").trim_end_matches('u');
+                return match v.strip_prefix("0x") {
+                    Some(x) => u64::from_str_radix(x, 16).expect("hex"),
+                    None => v.parse().expect("decimal"),
+                };
+            }
+        }
+        panic!("nicfw.h has no {name}");
+    }
+
+    #[test]
+    fn constants_equal_the_firmware_header() {
+        let h = header();
+        let pairs: &[(&str, u64)] = &[
+            ("NICFW_BLOCK_OFF", BLOCK_OFF),
+            ("NICFW_MAGIC", MAGIC as u64),
+            ("NICFW_VERSION", VERSION as u64),
+            ("NICFW_ST_RUN", ST_RUN as u64),
+            ("NICFW_ST_FAULT", ST_FAULT as u64),
+            ("NICFW_ARC_RADAR", ARC_RADAR as u64),
+            ("NICFW_ARC_PROBES", ARC_PROBES as u64),
+            ("NICFW_ROLE_IDLE", ROLE_IDLE as u64),
+            ("NICFW_ROLE_RADAR", ROLE_RADAR as u64),
+            ("NICFW_ROLE_PROBES", ROLE_PROBES as u64),
+            ("NICFW_HS_DONE", HS_DONE as u64),
+            ("NICFW_REQ_PING", REQ_PING as u64),
+            ("NICFW_REQ_STOP", REQ_STOP as u64),
+            ("NICFW_REQ_RADAR_CONFIG", REQ_RADAR_CONFIG as u64),
+            ("NICFW_REQ_RADAR_CHUNK", REQ_RADAR_CHUNK as u64),
+            ("NICFW_REQ_RADAR_SCORE", REQ_RADAR_SCORE as u64),
+            ("NICFW_REQ_PROBE_CONFIG", REQ_PROBE_CONFIG as u64),
+            ("NICFW_REQ_PROBE_STEP", REQ_PROBE_STEP as u64),
+            ("NICFW_OK", OK as u64),
+            ("NICFW_REFUSED_ARG", REFUSED_ARG as u64),
+            ("NICFW_REFUSED_KIND", REFUSED_KIND as u64),
+            ("NICFW_REFUSED_STATE", REFUSED_STATE as u64),
+            ("NICFW_WIN_MISMATCH", WIN_MISMATCH as u64),
+            ("NICFW_REFUSED_ROLE", REFUSED_ROLE as u64),
+            ("NICFW_WIN_SPAN", WIN_SPAN),
+            ("NICFW_WIN_MSB_MASK", WIN_MSB_MASK as u64),
+            ("NICFW_WIN_MSB_BITS", WIN_MSB_BITS as u64),
+            ("NICFW_PARAM_OFF", PARAM_OFF),
+            ("NICFW_PARAM_WORDS", PARAM_WORDS),
+            ("NICFW_RESULT_OFF", RESULT_OFF),
+            ("NICFW_RESULT_WORDS", RESULT_WORDS),
+            ("NICFW_DCCM_BYTES", DCCM_BYTES),
+            ("NICFW_MAX_KV_HEADS", MAX_KV_HEADS),
+            ("NICFW_MAX_ROW_ELEMS", MAX_ROW_ELEMS),
+            ("NICFW_MAX_CHUNKS", MAX_CHUNKS),
+            ("NICFW_MAX_PIECES", MAX_PIECES),
+            ("NICFW_MAX_CHUNK_POS", MAX_CHUNK_POS),
+            ("NICFW_MAX_GQ", MAX_GQ),
+            ("NICFW_MAX_ROWS", MAX_ROWS),
+            ("NICFW_MAX_STEP_ROWS", MAX_STEP_ROWS),
+            ("NICFW_MAX_PROBES", MAX_PROBES),
+            ("NICFW_MAX_HIDDEN", MAX_HIDDEN),
+            ("NICFW_EXP_PAD", EXP_PAD),
+            ("NICFW_ACC_MAX_SHIFT", ACC_MAX_SHIFT as u64),
+            ("NICFW_X_MAX_SHIFT", X_MAX_SHIFT as u64),
+            ("NICFW_X_LIMIT", X_LIMIT as u64),
+            ("NICFW_S8_LIMIT", S8_LIMIT as u64),
+            ("NICFW_RC_SUM_LO", RC_SUM_LO as u64),
+            ("NICFW_RC_SUM_HI", RC_SUM_HI as u64),
+            ("NICFW_RC_SUM_BYTES", RC_SUM_BYTES as u64),
+            ("NICFW_RC_NKV", RC_NKV as u64),
+            ("NICFW_RC_DH", RC_DH as u64),
+            ("NICFW_RC_ELEM_BYTES", RC_ELEM_BYTES as u64),
+            ("NICFW_RC_CHUNK_CAP", RC_CHUNK_CAP as u64),
+            ("NICFW_RC_K_BASE", RC_K_BASE as u64),
+            ("NICFW_RC_GQ", RC_GQ as u64),
+            ("NICFW_RC_HX", RC_HX as u64),
+            ("NICFW_RC_LUT", RC_LUT as u64),
+            ("NICFW_RP_WORDS", RP_WORDS as u64),
+            ("NICFW_RS_Q_LO", RS_Q_LO as u64),
+            ("NICFW_RS_Q_HI", RS_Q_HI as u64),
+            ("NICFW_RS_ROWS", RS_ROWS as u64),
+            ("NICFW_PC_W_LO", PC_W_LO as u64),
+            ("NICFW_PC_W_HI", PC_W_HI as u64),
+            ("NICFW_PC_W_BYTES", PC_W_BYTES as u64),
+            ("NICFW_PC_PROBES", PC_PROBES as u64),
+            ("NICFW_PC_HIDDEN", PC_HIDDEN as u64),
+            ("NICFW_PC_X_BASE", PC_X_BASE as u64),
+            ("NICFW_PS_TAP_LO", PS_TAP_LO as u64),
+            ("NICFW_PS_TAP_HI", PS_TAP_HI as u64),
+            ("NICFW_PS_ROWS", PS_ROWS as u64),
+        ];
+        for (name, mine) in pairs {
+            assert_eq!(define(&h, name), *mine, "{name}");
+        }
+    }
+
+    #[test]
+    fn block_offsets_equal_the_firmware_header() {
+        // the struct's fields carry their offset in a comment: `uint32_t name; /* 0x.. */`
+        let h = header();
+        let off = |field: &str| -> u64 {
+            for line in h.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("uint32_t ") {
+                    let name = rest.split([';', '[']).next().unwrap();
+                    if name == field {
+                        let c = t.split("/* 0x").nth(1).expect("offset comment");
+                        return u64::from_str_radix(c.split_whitespace().next().unwrap(), 16).unwrap();
+                    }
+                }
+            }
+            panic!("no field {field}");
+        };
+        for (field, mine) in [
+            ("magic", block::MAGIC),
+            ("version", block::VERSION),
+            ("state", block::STATE),
+            ("heartbeat", block::HEARTBEAT),
+            ("arc_num", block::ARC_NUM),
+            ("role", block::ROLE),
+            ("configured", block::CONFIGURED),
+            ("f_ecr", block::F_ECR),
+            ("f_eret", block::F_ERET),
+            ("f_efa", block::F_EFA),
+            ("req_seq", block::REQ_SEQ),
+            ("req_kind", block::REQ_KIND),
+            ("req_a0", block::REQ_A0),
+            ("req_a1", block::REQ_A1),
+            ("ack_seq", block::ACK_SEQ),
+            ("ack_status", block::ACK_STATUS),
+            ("ack_value", block::ACK_VALUE),
+            ("hs_state", block::HS_STATE),
+            ("ack_extra", block::ACK_EXTRA),
+            ("req_a2", block::REQ_A2),
+            ("req_a3", block::REQ_A3),
+            ("saturated", block::SATURATED),
+        ] {
+            assert_eq!(off(field), mine, "{field}");
+        }
+    }
+
+    #[test]
+    fn areas_do_not_overlap() {
+        assert!(BLOCK_OFF + 0xd4 <= 0x800, "the control block ends before the stack");
+        assert!(PARAM_OFF + 4 * PARAM_WORDS <= RESULT_OFF);
+        assert!(RESULT_OFF + 4 * RESULT_WORDS <= DCCM_BYTES);
+        assert!(RC_LUT + 256 <= PARAM_WORDS as usize);
+        assert!(MAX_PIECES as usize * RP_WORDS <= PARAM_WORDS as usize);
+    }
+}

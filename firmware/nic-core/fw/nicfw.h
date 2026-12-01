@@ -1,0 +1,192 @@
+/* Gaudium NIC-core firmware: the layout the image and the engine share.
+ *
+ * One image is loaded on every NIC queue-manager ARC core of a Gaudi 2 (the runtime loads one
+ * image per engine cluster). A core takes its role from its ARC number: one core summarises and
+ * scores the context ("radar"), one runs linear probes on hidden-state rows ("probes"), every
+ * other core answers the runtime's start handshake and idles.
+ *
+ * Everything the engine and a core exchange lives in the core's own data memory (DCCM, 32 KiB):
+ * a control block at NICFW_BLOCK_OFF with a one-request mailbox, a parameter area the engine
+ * fills before a request, and a result area the core fills before it acknowledges.
+ * DCCM word 0 is the runtime's canary (never written by the image); word 1 mirrors the heartbeat.
+ *
+ * `gaudium/src/nic/layout.rs` holds the same numbers; a test there reads this file and fails on
+ * any difference.
+ */
+#ifndef GAUDIUM_NICFW_H
+#define GAUDIUM_NICFW_H
+
+#define NICFW_BLOCK_OFF        0x600          /* control block offset inside the DCCM */
+#define NICFW_MAGIC            0x43494E47     /* "GNIC", written last during boot */
+#define NICFW_VERSION          1              /* interface version: the engine refuses another */
+
+/* state word */
+#define NICFW_ST_BOOT          0x00000001
+#define NICFW_ST_RUN           0x00000002
+#define NICFW_ST_FAULT         0x0000FA17     /* exception or interrupt taken; the core halted itself */
+
+/* roles, by ARC number (the NIC queue-manager cores of a Gaudi 2 are ARC 45..68) */
+#define NICFW_ARC_RADAR        45
+#define NICFW_ARC_PROBES       46
+#define NICFW_ROLE_IDLE        0
+#define NICFW_ROLE_RADAR       1
+#define NICFW_ROLE_PROBES      2
+
+/* start acknowledgement to the runtime: every engine core writes 1 to the address the runtime
+ * left in aux SCRATCHPAD_0, a queue manager's fence register in config space (0xF4xxA2A0). */
+#define NICFW_HS_NONE          0
+#define NICFW_HS_DONE          1
+#define NICFW_HS_REFUSED       2              /* SCRATCHPAD_0 was not such an address: nothing written */
+#define NICFW_HS_VALUE         1u
+#define NICFW_HS_ADDR_MASK     0xFF00FFFFu
+#define NICFW_HS_ADDR_BITS     0xF400A2A0u
+
+/* request kinds */
+#define NICFW_REQ_PING         1              /* value = NICFW_VERSION, extra = role */
+#define NICFW_REQ_STOP         2              /* put both windows back, forget the configuration */
+#define NICFW_REQ_RADAR_CONFIG 16
+#define NICFW_REQ_RADAR_CHUNK  17
+#define NICFW_REQ_RADAR_SCORE  18
+#define NICFW_REQ_PROBE_CONFIG 32
+#define NICFW_REQ_PROBE_STEP   33
+
+/* answer status */
+#define NICFW_OK               0
+#define NICFW_REFUSED_ARG      1              /* an argument outside what the request allows */
+#define NICFW_REFUSED_KIND     3              /* unknown request kind */
+#define NICFW_REFUSED_STATE    4              /* not configured, or a window is unusable */
+#define NICFW_WIN_MISMATCH     5              /* window registers did not read back as written */
+#define NICFW_REFUSED_ROLE     6              /* this core does not have the role the request needs */
+
+/* The two spare HBM windows of a core (region 6 = HBM2, region 7 = HBM3), 256 MiB each. The
+ * runtime leaves both pointing at its own pool. A window register carries no address-space id
+ * and no bypass bit (those are in registers a core cannot write), so the device MMU translates
+ * every access with the process's own address space: a core reaches what the process has mapped
+ * and nothing else. Window 0 (region 6) is read only; window 1 (region 7) is read and written. */
+#define NICFW_WIN0_BASE        0x60000000u
+#define NICFW_WIN1_BASE        0x70000000u
+#define NICFW_WIN_SPAN         0x10000000u    /* 256 MiB */
+#define NICFW_WIN_MSB_MASK     0xFFFFFF00u    /* device addresses the runtime hands out for HBM: */
+#define NICFW_WIN_MSB_BITS     0x10016000u    /*   0x10016000_........ .. 0x100160FF_........     */
+#define NICFW_WIN_ST_ORIG      0
+#define NICFW_WIN_ST_SET       1
+#define NICFW_WIN_ST_MISMATCH  3
+
+/* DCCM areas (byte offsets inside the 32 KiB DCCM) */
+#define NICFW_PARAM_OFF        0x1000         /* request parameters, written by the engine */
+#define NICFW_PARAM_WORDS      384
+#define NICFW_RESULT_OFF       0x1600         /* results, written by the core before the ack */
+#define NICFW_RESULT_WORDS     1024
+#define NICFW_WORK_OFF         0x2600         /* the core's own work memory, to the end of DCCM */
+#define NICFW_DCCM_BYTES       0x8000
+
+/* limits */
+#define NICFW_MAX_KV_HEADS     8
+#define NICFW_MAX_ROW_ELEMS    1024           /* kv heads x head dim of the radar */
+#define NICFW_MAX_CHUNKS       1024           /* summaries the radar keeps */
+#define NICFW_MAX_PIECES       16             /* memory pieces of one chunk */
+#define NICFW_MAX_CHUNK_POS    1024           /* positions summed into one summary */
+#define NICFW_MAX_GQ           16             /* query heads per kv head */
+#define NICFW_MAX_ROWS         32             /* rows of one step a request may name */
+#define NICFW_MAX_STEP_ROWS    64             /* rows of the step's own tensor */
+#define NICFW_MAX_PROBES       16
+#define NICFW_MAX_HIDDEN       8192
+#define NICFW_EXP_PAD          8              /* exponent bytes after a summary row */
+
+/* fixed-point decoding of BF16: an element with exponent field e and 8-bit significand m
+ * (hidden one included) becomes m << (e - base) (rounded right shift when e < base);
+ * shifts above the cap saturate. */
+#define NICFW_ACC_MAX_SHIFT    12             /* summed elements stay below 2^20 */
+#define NICFW_X_MAX_SHIFT      3              /* probe inputs stay below 2^11 */
+#define NICFW_X_LIMIT          2047           /* 12-bit signed inputs of a dot product */
+#define NICFW_S8_LIMIT         127
+
+/* RADAR_CONFIG parameter words */
+#define NICFW_RC_SUM_LO        0              /* summary buffer: device address, low and high */
+#define NICFW_RC_SUM_HI        1
+#define NICFW_RC_SUM_BYTES     2
+#define NICFW_RC_NKV           3
+#define NICFW_RC_DH            4
+#define NICFW_RC_ELEM_BYTES    5              /* 2 = BF16, 1 = one byte decoded through the table */
+#define NICFW_RC_CHUNK_CAP     6
+#define NICFW_RC_K_BASE        7              /* BF16 exponent base of keys and queries */
+#define NICFW_RC_GQ            8
+#define NICFW_RC_HX            16             /* nkv signed words: exponent of head g's products */
+#define NICFW_RC_LUT           32             /* 256 signed words: value of each one-byte code */
+/* RADAR_CHUNK: a0 = chunk, a1 = pieces; then 5 words per piece */
+#define NICFW_RP_WORDS         5              /* lo, hi, elements, head, first channel */
+/* RADAR_SCORE: a0 = chunks to score, a1 = rows, arg2 = rows of the step's query block */
+#define NICFW_RS_Q_LO          0
+#define NICFW_RS_Q_HI          1
+#define NICFW_RS_ROWS          2              /* a1 row numbers */
+/* PROBE_CONFIG parameter words */
+#define NICFW_PC_W_LO          0
+#define NICFW_PC_W_HI          1
+#define NICFW_PC_W_BYTES       2
+#define NICFW_PC_PROBES        3
+#define NICFW_PC_HIDDEN        4
+#define NICFW_PC_X_BASE        5
+/* PROBE_STEP: a0 = rows, a1 = bytes from one row to the next */
+#define NICFW_PS_TAP_LO        0
+#define NICFW_PS_TAP_HI        1
+#define NICFW_PS_ROWS          2
+
+#ifndef __ASSEMBLER__
+#include <stdint.h>
+struct nicfw_block {
+    uint32_t magic;          /* 0x00 */
+    uint32_t version;        /* 0x04 */
+    uint32_t state;          /* 0x08 */
+    uint32_t heartbeat;      /* 0x0c  loop count */
+    uint32_t timer;          /* 0x10  TIMER0 COUNT0, copied right after the heartbeat */
+    uint32_t timer_at_boot;  /* 0x14 */
+    uint32_t canary_seen;    /* 0x18  DCCM word 0 as last read (the runtime writes 0x10000) */
+    uint32_t arc_num;        /* 0x1c  aux ARC_NUM read at boot */
+    uint32_t role;           /* 0x20  NICFW_ROLE_* */
+    uint32_t configured;     /* 0x24  1 after a CONFIG request succeeded */
+    uint32_t f_ecr;          /* 0x28  fault: ECR */
+    uint32_t f_eret;         /* 0x2c */
+    uint32_t f_efa;          /* 0x30 */
+    uint32_t f_erstatus;     /* 0x34 */
+    uint32_t f_icause;       /* 0x38 */
+    uint32_t answered;       /* 0x3c  requests answered */
+    uint32_t req_seq;        /* 0x40  the engine writes kind and arguments first, this word last */
+    uint32_t req_kind;       /* 0x44 */
+    uint32_t req_a0;         /* 0x48 */
+    uint32_t req_a1;         /* 0x4c */
+    uint32_t ack_seq;        /* 0x50  the core writes the answer first, this word last */
+    uint32_t ack_status;     /* 0x54 */
+    uint32_t ack_value;      /* 0x58  TIMER0 cycles the request took */
+    uint32_t ack_kind;       /* 0x5c  echo */
+    uint32_t ack_a0;         /* 0x60  echo */
+    uint32_t hs_addr;        /* 0x64  aux SCRATCHPAD_0 */
+    uint32_t hs_cfg_addr;    /* 0x68  aux SCRATCHPAD_1 (not used) */
+    uint32_t hs_cfg_size;    /* 0x6c  aux SCRATCHPAD_2 (not used) */
+    uint32_t hs_value;       /* 0x70 */
+    uint32_t hs_state;       /* 0x74  NICFW_HS_* */
+    uint32_t ack_extra;      /* 0x78  second result word */
+    uint32_t req_a2;         /* 0x7c */
+    uint32_t req_a3;         /* 0x80 */
+    uint32_t win_state[2];   /* 0x84  NICFW_WIN_ST_* of window 0, window 1 */
+    uint32_t win_msb[2];     /* 0x8c  registers as last read back */
+    uint32_t win_lsb[2];     /* 0x94 */
+    uint32_t win_ofs[2];     /* 0x9c */
+    uint32_t win_base[2];    /* 0xa4  byte offset of the buffer inside the window */
+    uint32_t win_len[2];     /* 0xac  usable bytes from win_base */
+    uint32_t win_orig_msb[2];/* 0xb4  as found at boot */
+    uint32_t win_orig_lsb[2];/* 0xbc */
+    uint32_t win_orig_ofs[2];/* 0xc4 */
+    uint32_t win_sets;       /* 0xcc  window register writes done */
+    uint32_t saturated;      /* 0xd0  elements that hit a fixed-point limit, since the last CONFIG */
+};
+#endif
+
+/* byte offsets for the assembly fault handler */
+#define NICFW_O_STATE     0x08
+#define NICFW_O_ECR       0x28
+#define NICFW_O_ERET      0x2c
+#define NICFW_O_EFA       0x30
+#define NICFW_O_ERSTATUS  0x34
+#define NICFW_O_ICAUSE    0x38
+
+#endif
