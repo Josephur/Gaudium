@@ -361,6 +361,7 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
             a2ui_prompt: None,
             verbose: false,
             debug_endpoints: false,
+            xray: false,
             per_model: Vec::new(),
             draft_k: Vec::new(),
             draft_step: crate::engine::step_opts::StepOpts::default(),
@@ -1750,6 +1751,7 @@ fn served_engine_configuration_follows_the_server_options() {
         a2ui_prompt: None,
         verbose: false,
         debug_endpoints: false,
+        xray: false,
         per_model: vec![("a".into(), opts), ("moe".into(), own)],
         draft_k: Vec::new(),
         draft_step: crate::engine::step_opts::StepOpts::default(),
@@ -2320,6 +2322,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         a2ui_prompt: None,
         verbose: false,
         debug_endpoints: false,
+        xray: false,
         per_model: vec![
             (
                 "ds".into(),
@@ -2581,6 +2584,18 @@ fn plain_exchange(state: &Arc<AppState>, head: &str, body: &str) -> (u16, String
 
 fn proxy_path(port: u16) -> String {
     format!("/cors-proxy?url=http%3A%2F%2F127.0.0.1%3A{port}%2Fmcp")
+}
+
+#[test]
+fn props_offer_xray_only_with_the_flag() {
+    // off by default: the Web UI shows no X-ray toggle and asks for no logprobs
+    let h = harness();
+    let props = json::parse_json(&h.state.props_json(0, true)).unwrap();
+    assert_eq!(at(&props, &["xray"]).as_bool(), Some(false));
+
+    let h = configured_harness(|cfg| cfg.xray = true);
+    let props = json::parse_json(&h.state.props_json(0, true)).unwrap();
+    assert_eq!(at(&props, &["xray"]).as_bool(), Some(true));
 }
 
 #[test]
@@ -3992,6 +4007,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         a2ui_prompt: None,
         verbose: false,
         debug_endpoints: false,
+        xray: false,
         per_model: vec![("ik".into(), own)],
         draft_k: Vec::new(),
         draft_step: crate::engine::step_opts::StepOpts::default(),
@@ -5735,4 +5751,29 @@ fn the_launch_waterfall_is_served() {
     // the hello names the route
     let (_, _, text) = plain_exchange(&h.state, "GET /gaudium/live HTTP/1.1\r\nHost: localhost", "");
     assert_eq!(at(&json::parse_json(&text).unwrap(), &["hello", "api", "waterfall"]).as_str(), Some("/gaudium/waterfall"));
+}
+
+#[test]
+fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
+    let h = harness();
+    let (status_live, _, live_text) =
+        plain_exchange(&h.state, "GET /gaudium/live HTTP/1.1\r\nHost: localhost", "");
+    assert_eq!(status_live, 200, "{live_text}");
+    let live_v = json::parse_json(&live_text).unwrap();
+    assert_eq!(at(&live_v, &["hello", "logprobs"]).as_bool(), Some(true));
+
+    h.script(" capital.");
+    let body = r#"{"messages":[{"role":"user","content":"Where?"},{"role":"assistant","content":"Paris is the"}],"continue_final_message":true,"add_generation_prompt":false,"stream":true,"max_tokens":16,"logprobs":true,"top_logprobs":3}"#;
+    let (status, text) = h.post("/v1/chat/completions", body);
+    assert_eq!(status, 200, "{text}");
+    let chunks: Vec<JsonValue> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap())
+        .collect();
+    let choices: Vec<&JsonValue> = chunks.iter().map(|c| at(c, &["choices", "0"])).collect();
+    let entries = logprob_entries(&choices);
+    assert!(!entries.is_empty(), "expected streamed logprobs entries: {text}");
+    assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 3);
 }

@@ -40,6 +40,7 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
   const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
   const a2uiOffered = !!(props && props.a2ui && props.a2ui.enabled);
   const insightOffered = !!(props && props.insight && ((props.insight.radar && props.insight.radar.enabled) || (props.insight.mind_reader && props.insight.mind_reader.enabled)));
+  const xrayOffered = !!(props && props.xray === true);   // the server was started with --xray
   const num = (k, label, help, step = 'any', ph) => html`<${Field} id=${'s-' + k} label=${label} help=${help}>
     <input id=${'s-' + k} type="number" step=${step} value=${s[k]} placeholder=${ph != null ? `server default: ${ph}` : 'server default'} onInput=${(e) => set(k, e.target.value)} /></${Field}>`;
   let customOk = true; if (s.custom.trim()) { try { JSON.parse(s.custom); } catch { customOk = false; } }
@@ -65,6 +66,7 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
       <label class="check"><input type="checkbox" checked=${s.telemetry} onChange=${(e) => set('telemetry', e.target.checked)} /><span>Show the engine readout while a reply streams (speed, tokens per step, HBM flow, the step split)</span></label>
       ${insightOffered ? html`<label class="check"><input type="checkbox" id="s-insight" checked=${s.insight !== false} onChange=${(e) => set('insight', e.target.checked)} />
         <span>NIC-core readouts: a panel beside the chat shows what the card’s idle network cores compute while a reply is generated (this server has them on). Requests then ask for the readouts.</span></label>` : null}
+      ${xrayOffered ? html`<label class="check"><input type="checkbox" id="s-xray" checked=${!!s.xray} onChange=${(e) => set('xray', e.target.checked)} /><span>Brain Scan X-Ray mode: request top_logprobs (up to 5 alternatives per token), shade tokens by Shannon entropy, inspect alternate branches on hover, click to fork, and show the MoE placement summary</span></label>` : null}
       <label class=${cx('check', !a2uiOffered && 'off')} title=${a2uiOffered ? '' : 'The server was started without --a2ui'}><input type="checkbox" id="s-a2ui" disabled=${!a2uiOffered} checked=${!!s.a2ui && a2uiOffered} onChange=${(e) => set('a2ui', e.target.checked)} />
         <span>Interactive interfaces (A2UI): the model may answer with forms, pickers, cards and buttons that are drawn in the chat, and it is told what you press. This adds the format's instructions to the system prompt of every request${a2uiOffered ? '.' : ' (the server was started without --a2ui).'}</span></label>
       ${ghostOffered(props) ? html`<label class="check"><input type="checkbox" id="s-ghost" checked=${s.ghost !== false} onChange=${(e) => set('ghost', e.target.checked)} />

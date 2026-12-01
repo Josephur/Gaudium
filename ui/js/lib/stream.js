@@ -3,6 +3,7 @@
 // The wire format is OpenAI-compatible SSE: `data: <json>\n\n` lines ending in `data: [DONE]`, keep-alive
 // comments `:\n\n`, an error after the stream started as `data: {"error": ...}`. Gaudium adds `gaudium` (the engine's
 // per-request details: method, steps, accept sequence, switch step, prefix reuse) to the final chunk; nothing else changes.
+import { tokenTextOf } from './xray.js';
 
 import { applyGhost } from './ghost.js';
 import { applyInsight } from './insight.js';
@@ -50,6 +51,56 @@ export function newSegment() {
   };
 }
 
+// X-ray (lib/xray.js; only when the request asked for logprobs): each entry of `choices[0].logprobs.content`,
+// matched in order with the text of the segment it produced. The reasoning's text comes before the answer's;
+// an entry whose text is in neither (the end of the reasoning, tool-call markup) is a control token. The
+// pieces of a character split over several tokens are joined by their bytes. Each matched token keeps `s`,
+// where its text starts in its channel, and a fork cuts its prefix from the segment's own text there.
+// `seg.tokens` and the cursor `seg.lpAt` exist only once logprobs arrived.
+const utf8 = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: true }) : null;
+function wholeUtf8(bytes) {
+  if (!utf8) return null;
+  try { return utf8.decode(new Uint8Array(bytes)); } catch { return null; }
+}
+function addLogprobs(seg, entries) {
+  const toks = seg.tokens || (seg.tokens = []);
+  const at = seg.lpAt || (seg.lpAt = { reasoning: 0, content: 0, held: [], bytes: [] });
+  // the channel whose text continues with `text` at its cursor (whitespace the server left out or put in
+  // between is skipped); the cursor moves past it
+  const take = (tok, text) => {
+    for (const ch of ['reasoning', 'content']) {
+      const all = seg[ch], from = at[ch];
+      for (const t of new Set([text, text.trimStart()])) {
+        if (!t) continue;
+        const pad = (/^\s*/.exec(all.slice(from, from + 64)) || [''])[0].length;
+        for (const skip of pad ? [0, pad] : [0]) {
+          if (all.startsWith(t, from + skip)) { tok.ch = ch; tok.s = from; at[ch] = from + skip + t.length; return true; }
+        }
+      }
+    }
+    return false;
+  };
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue;
+    const top = Array.isArray(e.top_logprobs)
+      ? e.top_logprobs.map((a) => ({ t: tokenTextOf(a), lp: Number(a && a.logprob) })).filter((a) => Number.isFinite(a.lp))
+      : [];
+    const tok = { t: tokenTextOf(e), lp: Number(e.logprob), ch: 'control', top };
+    toks.push(tok);
+    const bytes = Array.isArray(e.bytes) && e.bytes.length ? e.bytes : null;
+    const whole = bytes ? wholeUtf8(bytes) : tok.t;
+    if (whole !== null && !at.held.length) { take(tok, whole); continue; }
+    // a piece of a character: held until the pieces make whole UTF-8
+    at.held.push(tok); at.bytes.push(...(bytes || []));
+    const text = wholeUtf8(at.bytes);
+    if (text !== null) {
+      const first = at.held[0];
+      if (take(first, text)) for (const h of at.held) { h.ch = first.ch; h.s = first.s; }
+      at.held = []; at.bytes = [];
+    } else if (at.held.length >= 4) { at.held = []; at.bytes = []; }   // not UTF-8: left as control tokens
+  }
+}
+
 // Apply one parsed SSE `data` payload to the segment. Returns the segment (mutated) and whether text changed.
 // `now` = client clock in ms (performance.now()), used for TTFT and the live sample list.
 export function applyChunk(seg, data, now = 0) {
@@ -80,6 +131,7 @@ export function applyChunk(seg, data, now = 0) {
       }
       changed = true;
     }
+    if (ch.logprobs && Array.isArray(ch.logprobs.content)) addLogprobs(seg, ch.logprobs.content);   // X-ray (lib/xray.js)
     if (ch.finish_reason) seg.finish = ch.finish_reason;
   }
   if (changed && seg.firstTokenAt == null) seg.firstTokenAt = now;

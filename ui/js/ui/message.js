@@ -11,6 +11,7 @@ import { parseArgs } from '../lib/stream.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
 import { A2uiBlock, A2Icon } from './a2ui.js';
 import { ghostTail, injectGhost, sumGhostStats } from '../lib/ghost.js';
+import { XrayBar, XrayTokenStream, MoeOverlay } from './xray.js';
 
 // tail: HTML drawn at the end of the text's last block (the ghost drafts of a streaming reply, lib/ghost.js)
 function Markdown({ text, cls = 'answer', tail = '' }) {
@@ -206,8 +207,10 @@ const samplingOf = (seg, snap) => (seg && seg.gaudium && seg.gaudium.sampling) |
 export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, live, busy, view }) {
   const [editing, setEditing] = useState(false);
   const [openRo, setOpenRo] = useState(false);
+  const [showRawMd, setShowRawMd] = useState(false);
   const segs = m.segments || [];
   const isLive = !!live;
+  const xrayOn = !!(view && view.xray && view.settings && view.settings.xray);   // only on a server started with --xray
   // the reply that just streamed keeps its readout open (the live readout turns into the past one in place, not a one-line summary)
   // (open in the very render that ends the stream, not one effect later: the docked panel and this readout swap in one frame)
   // (not a compaction summary: its readout stays one click away, the summary card is what matters there)
@@ -226,6 +229,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
   const text = all.filter((g) => isNode || g.kind !== 'compaction').map((g) => g.content || '').join('\n\n');
   const waiting = isLive && !live.started;
   return html`<div class=${cx('msg assistant', isNode && 'compaction')} data-id=${m.id}>
+    ${xrayOn && !isNode && view.desc && view.desc.moe ? html`<${MoeOverlay} desc=${view.desc} sec=${isLive ? requestSections(null, live.sections) : requestSections(lastDone && lastDone.gaudium)} live=${isLive} />` : null}
     ${all.map((g, i) => {
       const liveSeg = isLive && i === all.length - 1;
       const sum = isNode || g.kind === 'compaction';
@@ -233,11 +237,16 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       // the ghost drafts of the streaming reply follow its newest text: the answer once it started, else the reasoning
       const tail = liveSeg && !sum && g.ghost ? ghostTail(g.ghost, performance.now()) : '';
       const inAnswer = !!g.content;
+      const hasXrayToks = xrayOn && !sum && Array.isArray(g.tokens) && g.tokens.length > 0;
       return html`
-        ${sum && (g.content || liveSeg) ? html`<${Summary} g=${g} live=${liveSeg} compacted=${isNode ? m.compacted : g.compacted} inTurn=${!isNode} auto=${isNode && m.auto} />` : null}
-        ${!sum && g.reasoning ? html`<${Thinking} text=${g.reasoning} live=${liveSeg} inReasoning=${liveSeg && !g.content && !(g.toolCalls || []).length && live.inReasoning} pref=${view.settings.showReasoning}
-            onSkip=${liveSeg && view.canSkip ? () => act.skipReasoning() : null} ms=${g.reasoningMs} tail=${inAnswer ? '' : tail} />` : null}
-        ${!sum && g.content ? html`<${Content} text=${g.content} live=${liveSeg} segKey=${`${m.id}:${i}`} rt=${view.a2ui} act=${act} busy=${busy} tail=${tail} />` : null}
+        ${hasXrayToks ? html`<${XrayBar} tokens=${g.tokens} showRaw=${!showRawMd} onToggleRaw=${() => setShowRawMd(!showRawMd)} />` : null}
+        ${hasXrayToks && !showRawMd
+          ? html`<${XrayTokenStream} tokens=${g.tokens} texts=${{ content: g.content || '', reasoning: g.reasoning || '' }} msgId=${m.id} segIndex=${i} live=${liveSeg} busy=${busy} onFork=${act.forkToken} />`
+          : html`
+            ${sum && (g.content || liveSeg) ? html`<${Summary} g=${g} live=${liveSeg} compacted=${isNode ? m.compacted : g.compacted} inTurn=${!isNode} auto=${isNode && m.auto} />` : null}
+            ${!sum && g.reasoning ? html`<${Thinking} text=${g.reasoning} live=${liveSeg} inReasoning=${liveSeg && !g.content && !(g.toolCalls || []).length && live.inReasoning} pref=${view.settings.showReasoning}
+                onSkip=${liveSeg && view.canSkip ? () => act.skipReasoning() : null} ms=${g.reasoningMs} tail=${inAnswer ? '' : tail} />` : null}
+            ${!sum && g.content ? html`<${Content} text=${g.content} live=${liveSeg} segKey=${`${m.id}:${i}`} rt=${view.a2ui} act=${act} busy=${busy} tail=${tail} />` : null}`}
         ${sum ? null : (g.toolCalls || []).map((c) => html`<${ToolCard} c=${c} act=${act} live=${liveSeg} />`)}
         ${g.error ? html`<div class="err"><b>${g.error.code ? `Error ${g.error.code}` : 'Error'}</b>: ${sum ? 'the summary failed: ' : ''}${g.error.message}${g.error.hint && !sum ? html`<div class="notice">${g.error.hint}</div>` : null}
           ${overflow && !isNode && g.error.canCompact !== false && act.compactRetry ? html`<div class="err-actions"><button class="btn primary" disabled=${busy} onClick=${() => act.compactRetry(m.id)}><${Icon} name="compact" />Compact and retry</button></div>` : null}</div>` : null}
@@ -264,6 +273,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
     </div>` : null}
     ${!isLive && !isNode ? html`<div class="msg-meta">
       <${Branch} sib=${sib} onNav=${(d) => act.nav(m.id, d)} />
+      ${m.fork ? html`<span class="xr-fork-badge" title="Branched from an X-Ray alternate token">forked at “${m.fork.altToken}”</span>` : null}
       <button class="icon-btn" title="Copy" onClick=${() => act.copy(text)}><${Icon} name="copy" /></button>
       <button class="icon-btn" title="Regenerate (makes a branch)" disabled=${busy} onClick=${() => act.regenerate(m.id)}><${Icon} name="refresh" /></button>
       <button class="icon-btn" title="Edit (makes a branch)" disabled=${busy} onClick=${() => setEditing(true)}><${Icon} name="edit" /></button>

@@ -263,3 +263,15 @@ export function userContent(m) {
     ...clips.map((a) => ({ type: 'input_audio', input_audio: { data: a.dataUrl.slice(a.dataUrl.indexOf(',') + 1), format: 'wav' } })),
     ...(text ? [{ type: 'text', text }] : [])];   // a message of only media is sent as only its media: no empty text part
 }
+
+// Create a sibling assistant branch under `messages[aid].parent` pre-seeded from `forkPrefixForToken`,
+// preserving any prior segments (`0..segIndex`) of a multi-step tool loop and making the new branch active.
+export function forkAssistant(messages, aid, { prefixContent, prefixReasoning = '', prefixTokens = [], altToken = '', segIndex = 0, request = null, now = Date.now() }) {
+  const orig = messages[aid];
+  if (!orig || !orig.parent) throw new Error(`cannot fork assistant ${aid}`);
+  const id = uid('a');
+  const prefixSegs = (orig.segments || []).slice(0, Math.max(0, segIndex));
+  const fork = { fromId: aid, segIndex, atToken: Math.max(0, prefixTokens.length - 1), altToken, prefixContent, prefixReasoning, prefixTokens };
+  const node = { id, role: 'assistant', created: now, request: request || orig.request, segments: prefixSegs, fork };
+  return { id, messages: addChild(messages, orig.parent, node) };
+}

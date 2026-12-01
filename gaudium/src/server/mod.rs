@@ -164,6 +164,9 @@ pub struct ServerConfig {
     /// Serve the debug endpoints (`--debug-endpoints`): `GET /gaudium/requests`, the recent
     /// requests and what each last did (`requests.rs`). Off: those paths answer 404.
     pub debug_endpoints: bool,
+    /// Offer the Web UI's X-ray mode (`--xray`): `/props` says so, and only then does the page
+    /// show its toggle and ask for per-token logprobs. Off by default.
+    pub xray: bool,
     /// Per-model options keyed by served model id.
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
@@ -678,7 +681,7 @@ impl AppState {
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
-             \"speculative\":{},\"precision\":{},\
+             \"speculative\":{},\"logprobs\":{},\"precision\":{},\
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
@@ -689,6 +692,7 @@ impl AppState {
             m.max_ctx,
             facts.vision,
             facts.drafter.is_some(),
+            crate::engine::has_logprob_readout(m.spec.family, m.lanes),
             jq(readout::precision_word(&facts)),
             jq(&greedy),
             jq(&sampled),
@@ -1020,7 +1024,7 @@ impl AppState {
              \"supports_system_role\":true,\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":{effort_on},\
              \"supports_object_arguments\":false,\"reasoning_effort_levels\":{effort_levels}}},\
              \"bos_token\":{},\"eos_token\":{},\"build_info\":{},\"is_sleeping\":false,\
-             \"cors_proxy_enabled\":{},\"a2ui\":{}",
+             \"cors_proxy_enabled\":{},\"a2ui\":{},\"xray\":{}",
             m.max_ctx,
             m.lanes.max(1),
             jq(&m.id),
@@ -1031,6 +1035,7 @@ impl AppState {
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
             self.proxy.enabled(),
             a2ui::capabilities_json(self.cfg.a2ui, false),
+            self.cfg.xray,
         );
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref()));

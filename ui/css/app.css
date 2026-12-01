@@ -473,6 +473,42 @@ a { color: var(--link); }
 .wf-heat { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 2px; height: 6px; }
 .wf-heat span { background: var(--seg1); border-radius: 1px; display: block; }
 
+/* ------------------------------------------------------------------------------------------------ Brain Scan X-Ray */
+.xray-btn.on { background: var(--warn-bg); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.xr-moe { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 10px; margin-bottom: 8px;
+  border: 1px solid var(--line); border-radius: var(--r-s); background: var(--sunk); font-size: var(--t-xs); font-family: var(--font-mono); color: var(--fg2); }
+.xr-moe-tag { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: var(--fg); }
+.xr-moe b { color: var(--fg); font-weight: 600; }
+.xr-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px;
+  padding: 5px 9px; border-radius: var(--r-s); background: var(--sunk); font-size: var(--t-xs); color: var(--fg2); }
+.xr-stat { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); }
+.xr-stat b { color: var(--fg); }
+.xr-stream-wrap { position: relative; }
+.xr-tokens { white-space: pre-wrap; word-break: break-word; line-height: 1.7; font-size: var(--t-b); }
+.xr-tok { border-radius: 3px; padding: 1px 0; cursor: pointer; transition: outline-color .1s ease; }
+.xr-tok.think { color: var(--muted); font-style: italic; }
+.xr-tok.ctl { color: var(--muted); opacity: .55; }   /* a control token: in neither text (the end of the reasoning, tool-call markup) */
+.xr-tok:hover, .xr-tok.sel { outline: 1.5px solid var(--focus); outline-offset: 1px; }
+.xr-pop { margin-top: 8px; border: 1px solid var(--line2); border-radius: var(--r-m); background: var(--panel);
+  padding: 10px 12px; box-shadow: var(--shadow); display: grid; gap: 8px; }
+.xr-pop-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: var(--t-xs);
+  font-family: var(--font-mono); color: var(--fg2); border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+.xr-pop-head code { font-family: var(--font-mono); background: var(--code-bg); padding: 1px 5px; border-radius: 4px; color: var(--fg); }
+.xr-alts { display: grid; gap: 4px; }
+.xr-alt { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(60px, 120px) auto auto; align-items: center; gap: 8px;
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--bg); text-align: left;
+  cursor: pointer; font-size: var(--t-xs); font-family: var(--font-mono); }
+.xr-alt:hover:not(:disabled) { border-color: var(--focus); background: var(--hover); }
+.xr-alt:disabled { cursor: default; opacity: .88; }
+.xr-alt.chosen { border-color: var(--ok); background: color-mix(in srgb, var(--ok-bg) 55%, var(--panel)); }
+.xr-alt-tok { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xr-alt-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; display: block; }
+.xr-alt-bar i { display: block; height: 100%; background: var(--mtp); border-radius: 3px; }
+.xr-alt.chosen .xr-alt-bar i { background: var(--ok); }
+.xr-alt-prob { color: var(--fg2); white-space: nowrap; }
+.xr-fork-cta { color: var(--link); font-weight: 600; white-space: nowrap; }
+.xr-fork-badge { font-family: var(--font-mono); background: var(--warn-bg); color: var(--warn); }
+
 /* ------------------------------------------------------------------------------------------------ narrow screens */
 @media (max-width: 900px) {
   .shell, .shell.rail-closed { grid-template-columns: minmax(0, 1fr); }
