@@ -300,7 +300,8 @@ Serve options:
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
                         WebP, or a list of frames with their rate) in chat requests.
                         A GGUF model's tower is a projector file (mmproj*.gguf) beside
-                        it; with none there it is served text only.
+                        it (it takes images, no video); with none there it is served
+                        text only.
                         Drafters that run with image input: DSpine, a dense Qwen
                         model's DFlash2 drafter and MTP head, Inkling 2's own drafter
                         and Gemma 4's -assistant drafter; a model with another drafter
@@ -952,6 +953,8 @@ or reads it to rewrite a file.
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
+| `GAUDIUM_QWEN_DIR` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_GGUF`) | The checkpoint directory of the Qwen3.5 / 3.8 model in `GAUDIUM_QWEN_GGUF`. |
+| `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->

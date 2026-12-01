@@ -342,6 +342,22 @@ pub fn register_qwen35_head(
 /// The `config.json` text equivalent to a GGUF file's metadata (the fields `ModelSpec` reads),
 /// for the dense form of the family (`qwen35`) and the mixture-of-experts form (`qwen35moe`).
 pub fn config_json(g: &Gguf) -> Result<String, String> {
+    config_json_with(g, "")
+}
+
+/// [`config_json`] of the model at `model`, with the `vision_config` of the projector file
+/// beside it when one matches it (`qwen35_vision::find_projector`); text only otherwise.
+pub fn model_config_json(model: &Path, g: &Gguf) -> Result<String, String> {
+    let d = dims(g).map_err(|e| e.to_string())?;
+    let vision = match super::qwen35_vision::find_projector(model, d.hidden).0 {
+        Some((_, proj)) => super::qwen35_vision::vision_fields(g, &proj).unwrap_or_default(),
+        None => String::new(),
+    };
+    config_json_with(g, &vision)
+}
+
+/// [`config_json`] with `extra` (top-level fields starting with a comma) appended.
+fn config_json_with(g: &Gguf, extra: &str) -> Result<String, String> {
     let d = dims(g).map_err(|e| e.to_string())?;
     let arch = g.arch().to_string();
     let key = |k: &str| format!("GGUF metadata key {arch}.{k}");
@@ -465,7 +481,7 @@ pub fn config_json(g: &Gguf) -> Result<String, String> {
 "rope_parameters":{{"rope_theta":{theta},"partial_rotary_factor":{prf},"mrope_section":[{sections}]}},
 "layer_types":[{layers}],"linear_num_key_heads":{hk},"linear_num_value_heads":{hv},"linear_key_head_dim":{dk},
 "linear_value_head_dim":{dv},"linear_conv_kernel_dim":{conv},"max_position_embeddings":{ctx},
-"mtp_num_hidden_layers":{mtp},"tie_word_embeddings":{tie},"eos_token_id":[{eos}]{moe}}}}}"#,
+"mtp_num_hidden_layers":{mtp},"tie_word_embeddings":{tie},"eos_token_id":[{eos}]{moe}}}{extra}}}"#,
         hid = d.hidden,
         n_layers = d.n_layers,
         nh = u("attention.head_count")?,
@@ -610,6 +626,19 @@ pub fn open_store(model: &Path, verbose: bool) -> Result<(SafetensorsStore, QgHe
     let mut store = SafetensorsStore::empty();
     let done = register_qwen35(&mut store, &main).map_err(|e| e.to_string())?;
     let (head, file, reasons) = find_head(model, &main)?;
+    // the vision tower of the projector file beside it (lazy: read only when a tower is loaded)
+    let md = dims(&main).map_err(|e| e.to_string())?;
+    let (proj, why_not) = super::qwen35_vision::find_projector(model, md.hidden);
+    if let Some((path, p)) = &proj {
+        let n = super::qwen35_vision::register_tower(&mut store, p)?;
+        if verbose {
+            eprintln!("[gaudium] gguf: vision tower from {} ({n} tensors)", path.display());
+        }
+    } else if verbose {
+        for r in &why_not {
+            eprintln!("[gaudium] gguf: projector file passed over: {r}");
+        }
+    }
     if let Some(f) = &file {
         let n = register_qwen35_head(&mut store, f).map_err(|e| e.to_string())?;
         if verbose {

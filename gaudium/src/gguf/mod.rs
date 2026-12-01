@@ -29,6 +29,7 @@ pub mod adapter;
 pub mod dequant;
 pub mod inspect;
 pub mod qwen35;
+pub mod qwen35_vision;
 pub mod types;
 
 use std::collections::BTreeMap;

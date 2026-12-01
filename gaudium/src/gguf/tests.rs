@@ -1307,3 +1307,42 @@ fn qwen35_fp8_requantisation_reads_gguf_tensors_like_checkpoint_ones() {
     assert!(packed >= 5, "{packed} matrices packed");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Set `GAUDIUM_QWEN_GGUF` to a BF16 Qwen3.5 / 3.8 GGUF file with a BF16 or F32 projector file
+/// beside it, and `GAUDIUM_QWEN_DIR` to the checkpoint directory of the same model: the model
+/// description, the image spec and every vision-tower tensor must equal the checkpoint's.
+#[test]
+#[ignore = "needs GAUDIUM_QWEN_GGUF and GAUDIUM_QWEN_DIR"]
+fn qwen35_gguf_and_projector_match_the_checkpoint() {
+    use super::qwen35;
+    let gguf = PathBuf::from(std::env::var("GAUDIUM_QWEN_GGUF").expect("GAUDIUM_QWEN_GGUF"));
+    let dir = PathBuf::from(std::env::var("GAUDIUM_QWEN_DIR").expect("GAUDIUM_QWEN_DIR"));
+    let a = crate::model_text::ModelText::open(&gguf).unwrap().spec().unwrap();
+    let b = crate::model_spec::ModelSpec::from_config_file(dir.join("config.json")).unwrap();
+    assert_eq!(
+        (a.family, a.hidden, a.intermediate, a.vocab, a.n_layers, a.n_heads, a.n_kv_heads),
+        (b.family, b.hidden, b.intermediate, b.vocab, b.n_layers, b.n_heads, b.n_kv_heads)
+    );
+    assert_eq!((a.head_dim, a.rotary_dim, a.rms_eps, a.rope_theta), (b.head_dim, b.rotary_dim, b.rms_eps, b.rope_theta));
+    assert_eq!(a.layer_types, b.layer_types);
+    assert_eq!((a.gdn_k_heads, a.gdn_v_heads, a.gdn_k_dim, a.gdn_v_dim, a.gdn_conv_k), (b.gdn_k_heads, b.gdn_v_heads, b.gdn_k_dim, b.gdn_v_dim, b.gdn_conv_k));
+    assert_eq!((a.has_vision, a.text_prefix.as_str()), (b.has_vision, b.text_prefix.as_str()));
+    // the image spec (the GGUF form takes no video: the file carries no video processor)
+    let mut va = crate::vision::VisionSpec::from_model_dir(&gguf).unwrap();
+    let mut vb = crate::vision::VisionSpec::from_model_dir(&dir).unwrap();
+    va.video = None;
+    vb.video = None;
+    assert_eq!(va, vb);
+    // every tower tensor, byte for byte
+    let (gs, _) = qwen35::open_store(&gguf, false).unwrap();
+    let cs = SafetensorsStore::open(&dir).unwrap();
+    let mut n = 0;
+    for name in cs.names().into_iter().filter(|n| n.starts_with("model.visual.")) {
+        let x = gs.get(name).unwrap_or_else(|_| panic!("GGUF store has no {name}"));
+        let y = cs.get(name).unwrap();
+        assert_eq!((&x.dtype, &x.shape), (&y.dtype, &y.shape), "{name}");
+        assert!(gs.tensor_data(name).unwrap() == cs.tensor_data(name).unwrap(), "{name}");
+        n += 1;
+    }
+    assert!(n > 0);
+}

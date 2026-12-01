@@ -329,7 +329,8 @@ fn print_usage() {
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
          \x20                       WebP, or a list of frames with their rate) in chat requests.\n\
          \x20                       A GGUF model's tower is a projector file (mmproj*.gguf) beside\n\
-         \x20                       it; with none there it is served text only.\n\
+         \x20                       it (it takes images, no video); with none there it is served\n\
+         \x20                       text only.\n\
          \x20                       Drafters that run with image input: DSpine, a dense Qwen\n\
          \x20                       model's DFlash2 drafter and MTP head, Inkling 2's own drafter\n\
          \x20                       and Gemma 4's -assistant drafter; a model with another drafter\n\
