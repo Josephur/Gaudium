@@ -29,6 +29,7 @@ import os
 import random
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -93,6 +94,21 @@ def contains(seq, sub):
 
 
 # ------------------------------------------------------------------------------------------ runner
+STOP_WAIT_S = 300   # how long an engine may take to drain and exit after SIGTERM
+
+
+def stop_engine(proc):
+    """SIGTERM, so the engine drains what it queued on the card before it exits (AGENTS.md section 8). False when it is
+    still running after STOP_WAIT_S: it is left running, and the caller must start nothing else on the card."""
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=STOP_WAIT_S)
+        except subprocess.TimeoutExpired:
+            return False
+    return True
+
+
 class Suite:
     def __init__(self, a, cfg):
         self.a, self.cfg = a, cfg
@@ -148,10 +164,15 @@ class Suite:
             return 0, ""
         t0 = time.monotonic()
         with open(log, "w", encoding="utf-8") as err, open(os.path.join(self.a.out, name + ".out"), "w", encoding="utf-8") as out:
+            p = subprocess.Popen(cmd, stdout=out, stderr=err)
             try:
-                rc = subprocess.run(cmd, stdout=out, stderr=err, timeout=self.a.timeout).returncode
+                rc = p.wait(timeout=self.a.timeout)
             except subprocess.TimeoutExpired:
+                # never SIGKILL an engine that may have launches queued (AGENTS.md section 8): SIGTERM, wait for it
                 rc = "timeout"
+                if not stop_engine(p):
+                    raise SystemExit(f"quality: {cmd[0]} (pid {p.pid}) did not exit {STOP_WAIT_S} s after SIGTERM; it is "
+                                     "left running (stop it by hand, never with SIGKILL); stopping here")
         with open(log, encoding="utf-8", errors="replace") as f:
             text = f.read()
         print(f"  exit {rc} after {time.monotonic() - t0:.0f} s", flush=True)

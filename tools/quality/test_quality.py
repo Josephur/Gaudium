@@ -27,6 +27,17 @@ if a[:1] == ["--tokenize"]:
     t = a[2]
     ids = [100 + int(c) if c.isdigit() else ord(c) % 97 for c in t]
     print("vocab=1000 tokens=%d" % len(ids)); print("ids=[" + ", ".join(map(str, ids)) + "]"); sys.exit(0)
+if os.environ.get("FAKE_HANG"):
+    import signal, time
+    marker = os.environ["FAKE_HANG"]
+    def term(*_):
+        open(marker, "w").write("SIGTERM")
+        if not os.environ.get("FAKE_HANG_HARD"):
+            sys.exit(0)
+    signal.signal(signal.SIGTERM, term)
+    for _ in range(80):
+        time.sleep(0.05)
+    sys.exit(0)
 fp8 = "fp8" in a
 def val(f):
     return a[a.index(f) + 1] if f in a else None
@@ -63,7 +74,8 @@ class QualityTests(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        os.environ.pop("FAKE_MISS", None)
+        for k in ("FAKE_MISS", "FAKE_HANG", "FAKE_HANG_HARD"):
+            os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
     def run_suite(self, *extra):
@@ -101,6 +113,25 @@ class QualityTests(unittest.TestCase):
         rc, out = self.run_suite("--config", path)
         self.assertEqual(rc, 1)
         self.assertIn("perplexity of prose.txt+code.rs is", out)
+
+    def test_a_timeout_stops_the_engine_with_sigterm_never_sigkill(self):
+        os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")
+        rc, out = self.run_suite("--variants", "bf16", "--timeout", "1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("exit timeout", out)
+        with open(marker) as f:
+            self.assertEqual(f.read(), "SIGTERM")
+        # an engine that does not exit after SIGTERM is left running and the suite stops
+        os.remove(marker)
+        os.environ["FAKE_HANG_HARD"] = "1"
+        orig, quality.STOP_WAIT_S = quality.STOP_WAIT_S, 1
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                self.run_suite("--variants", "bf16", "--timeout", "1")
+        finally:
+            quality.STOP_WAIT_S = orig
+        self.assertIn("did not exit 1 s after SIGTERM", str(cm.exception))
+        self.assertTrue(os.path.exists(marker))
 
     def test_needles_are_deterministic_and_hold_one_passkey(self):
         a = quality.needle_text(5000, 0.5, 42424, seed=7)
