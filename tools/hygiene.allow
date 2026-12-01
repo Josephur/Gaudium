@@ -1,0 +1,32 @@
+# Exceptions to tools/hygiene.sh, each with its reason. `<check>:<path glob>` lifts one check for those files;
+# `ip:<address glob>` and `host:<name glob>` accept example values wherever they appear.
+
+# Example and test addresses of the address classifier, the MCP proxy's allow list and the certificate tests:
+# made-up hosts on the private ranges, and the ranges' own network and edge addresses.
+ip:10.0.0.*
+ip:10.255.*
+ip:172.16.0.*
+ip:172.31.255.255
+ip:192.168.0.0
+ip:192.168.1.1
+ip:192.168.1.20
+ip:192.168.7.20
+ip:10.9.8.7
+ip:10.20.30.40
+ip:172.20.1.5
+
+# The example host name of the HTTPS and certificate documentation (and names under it), and the malformed
+# names the certificate tests feed the name parser.
+host:gaudium.lan
+host:*.gaudium.lan
+host:-a.lan
+host:b.lan
+host:box.home.arpa
+
+# Third-party bundles keep their authors' contact lines.
+email:ui/vendor/*
+# Made-up form values of the A2UI tests.
+email:ui/test/a2ui.test.mjs
+
+# Vendored bundles larger than the size limit.
+size:ui/vendor/*

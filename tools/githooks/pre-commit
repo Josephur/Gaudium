@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Optional pre-commit hook of this repository (tools/githooks/README.md): install it with
+#   git config core.hooksPath tools/githooks
+# It refuses a commit that would publish what AGENTS.md section 9 keeps out (tools/hygiene.sh --staged) or that carries
+# an identity git made up from the login and the machine, then runs the pre-commit hook of the repository's own hooks
+# directory, if there is one, so a local hook installed there keeps working.
+set -uo pipefail
+root=$(git rev-parse --show-toplevel) || exit 1
+
+# an identity git made up (user@host.domain): an address in a private DNS zone, or one without a dot in its domain
+for ident in "$(git var GIT_AUTHOR_IDENT)" "$(git var GIT_COMMITTER_IDENT)"; do
+  email=$(printf '%s' "$ident" | sed -n 's/.*<\(.*\)>.*/\1/p')
+  domain=${email##*@}
+  if [[ -z $email || $email != *@* || $domain != *.* || $domain =~ \.(local|lan|internal|localdomain|home\.arpa|\(none\))$ ]]; then
+    echo "pre-commit: the commit identity <$email> looks made up from this machine (AGENTS.md section 9)." >&2
+    echo "pre-commit: set git config user.name and user.email to your real identity, then commit again." >&2
+    exit 1
+  fi
+done
+
+bash "$root/tools/hygiene.sh" --staged || exit 1
+
+# chain: the hook git would have run without core.hooksPath
+local_hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-commit"
+if [[ -x $local_hook && $(realpath "$local_hook") != $(realpath "${BASH_SOURCE[0]}") ]]; then
+  exec "$local_hook" "$@"
+fi
