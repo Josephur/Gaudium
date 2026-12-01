@@ -1,8 +1,16 @@
-//! Process-wide SIGINT / SIGTERM handling for clean shutdown between synced launches.
+//! Process-wide signal dispositions: SIGINT / SIGTERM for clean shutdown between synced
+//! launches, and SIGPIPE ignored.
 //!
-//! Loading the SynapseAI runtime and opening the device may replace the process signal
-//! dispositions, which would leave a requested stop unseen. `reassert` re-installs the Gaudium
-//! handler after that point so a stop request is always observed.
+//! Loading the SynapseAI runtime and opening the device replace the process signal dispositions:
+//! the runtime's logger installs one crash handler for SIGINT, SIGTERM, SIGPIPE and most other
+//! signals. That handler formats and opens log files inside the signal, on the small alternate
+//! signal stack each Rust thread has, and overflows it; the resulting SIGSEGV re-enters the
+//! handler, which then either ends the process or waits forever on a lock its first call holds.
+//! A client that closes its connection while the server writes to it raises SIGPIPE, so a
+//! closed browser tab could crash or hang the server. [`reassert`] puts the engine's dispositions
+//! back after each such step: SIGPIPE ignored again in every mode (a write to a closed socket then
+//! returns an error, which the server handles, as Rust programs expect), and, once [`install`]
+//! was called, the engine's stop-request handler for SIGINT / SIGTERM.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,17 +21,31 @@ extern "C" fn on_term_signal(_sig: i32) {
     TERM_FLAG.store(true, Ordering::Relaxed);
 }
 
+const SIGINT: i32 = 2;
+const SIGPIPE: i32 = 13;
+const SIGTERM: i32 = 15;
+/// `SIG_IGN` as `signal` takes it.
+const SIG_IGN: usize = 1;
+
+extern "C" {
+    /// `signal(2)`; the handler is a function address or `SIG_IGN` / `SIG_DFL`.
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
 #[allow(unsafe_code)]
 fn set_handlers() {
-    extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    }
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
     // SAFETY: the handler only performs an async-signal-safe atomic store.
     unsafe {
-        signal(SIGINT, on_term_signal);
-        signal(SIGTERM, on_term_signal);
+        signal(SIGINT, on_term_signal as extern "C" fn(i32) as usize);
+        signal(SIGTERM, on_term_signal as extern "C" fn(i32) as usize);
+    }
+}
+
+#[allow(unsafe_code)]
+fn ignore_broken_pipe() {
+    // SAFETY: `SIG_IGN` installs no code; it only changes the disposition.
+    unsafe {
+        signal(SIGPIPE, SIG_IGN);
     }
 }
 
@@ -34,9 +56,11 @@ pub fn install() {
     set_handlers();
 }
 
-/// Re-installs the handler if `install` was called earlier (no-op otherwise). Call after any
-/// step that may have changed signal dispositions, e.g. opening the device.
+/// Puts the engine's dispositions back: SIGPIPE ignored always, and the stop-request handler if
+/// `install` was called earlier. Call after any step that may have changed signal dispositions:
+/// loading the runtime library, `synInitialize`, opening the device and `synDestroy`.
 pub fn reassert() {
+    ignore_broken_pipe();
     if WANTED.load(Ordering::Relaxed) {
         set_handlers();
     }
@@ -90,6 +114,42 @@ mod tests {
     fn reassert_without_install_is_noop_and_flag_starts_clear() {
         reassert();
         assert!(!term_flag().load(Ordering::Relaxed) || term_requested());
+    }
+
+    extern "C" fn foreign_handler(_sig: i32) {}
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn reassert_takes_sigpipe_back_from_a_foreign_handler() {
+        // what the runtime's logger does when it loads
+        // SAFETY: the handler does nothing; the disposition is restored below.
+        unsafe { signal(SIGPIPE, foreign_handler as extern "C" fn(i32) as usize) };
+        reassert();
+        // SAFETY: setting `SIG_IGN` again returns the disposition `reassert` left
+        let left = unsafe { signal(SIGPIPE, SIG_IGN) };
+        assert_eq!(left, SIG_IGN, "SIGPIPE must be ignored after reassert");
+
+        // a write to a socket whose peer is gone now fails instead of raising the signal
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(b);
+        // a plain `write(2)`, as OpenSSL's socket writes are (no MSG_NOSIGNAL)
+        // SAFETY: `dup` of a live descriptor; the File owns the copy
+        let mut f = unsafe { std::fs::File::from_raw_fd(libc_dup(a.as_raw_fd())) };
+        let e = f.write(b"x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[allow(unsafe_code)]
+    fn libc_dup(fd: i32) -> i32 {
+        extern "C" {
+            fn dup(fd: i32) -> i32;
+        }
+        // SAFETY: `dup` on a descriptor the caller keeps open
+        let d = unsafe { dup(fd) };
+        assert!(d >= 0);
+        d
     }
 
     #[test]

@@ -159,9 +159,10 @@ impl HpuDevice {
             .transition(DevEvent::EvStreamsCreate)
             .map_err(|e| SynapseError::Guard(format!("{e:?}")))?;
 
-        // The runtime replaces SIGINT/SIGTERM dispositions while initializing; a signal it
-        // handles terminates in-flight API calls (`synSynapseTerminated`) instead of letting the
-        // engine stop between synced launches. Put the engine's stop-request handler back.
+        // The runtime replaces the signal dispositions while initializing; a signal it handles
+        // terminates in-flight API calls (`synSynapseTerminated`) instead of letting the engine
+        // stop between synced launches, and its handler can crash or hang the process (see
+        // `signals`). Put the engine's dispositions back.
         crate::signals::reassert();
 
         // after the runtime made its own mappings of the device; off unless the flag was given
@@ -838,6 +839,8 @@ impl Drop for HpuDevice {
             (self.api.syn_device_release)(self.dev_id);
             (self.api.syn_destroy)();
         }
+        // the runtime's teardown may leave its own signal handlers installed
+        crate::signals::reassert();
         let _ = self.guard.transition(DevEvent::EvDevClose);
     }
 }
@@ -854,6 +857,8 @@ impl CompileSession {
     pub fn open(api: Arc<SynapseApi>) -> Result<Self, SynapseError> {
         // SAFETY: first Synapse lifecycle call of this process.
         syn_check("synInitialize", unsafe { (api.syn_initialize)() })?;
+        // the runtime installs its own signal handlers while initializing
+        crate::signals::reassert();
         Ok(Self { api })
     }
 }
@@ -864,6 +869,7 @@ impl Drop for CompileSession {
         unsafe {
             (self.api.syn_destroy)();
         }
+        crate::signals::reassert();
     }
 }
 

@@ -490,6 +490,8 @@ impl SynapseApi {
             };
             return Err(SynapseError::LibraryLoad(msg));
         }
+        // the runtime's libraries install signal handlers as they load (see `crate::signals`)
+        crate::signals::reassert();
 
         let res = unsafe {
             Ok(Self {
