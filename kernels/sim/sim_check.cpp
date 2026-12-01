@@ -99,6 +99,7 @@ struct Glue {
 // Instantiates `guid` for these tensors through the glue and runs it on the simulator. Returns "" or what went wrong; the
 // simulator's return value (the kernel's simulated cycle count) goes to `cycles`.
 static unsigned int g_cycles = 0;
+static std::string g_note;   // what a passing case measured, printed beside its result
 static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins, std::vector<Buf*> outs,
                             std::vector<uint32_t> node_params = {}) {
     std::vector<Tensor> in_t, out_t;
@@ -149,8 +150,12 @@ static std::string case_zero(Glue& g) {
 
 // fused add + RMSNorm: sum = bf16(x + res); y = bf16(sum_r * rsqrt(mean(sum_r^2) + eps) * (1 + w)), or with plain weights
 // y = bf16(bf16(sum_r * rsqrt(...)) * w). The sums must match bit for bit; y within one bf16 unit (the kernel sums the
-// squares in another order than this reference).
-static std::string case_add_norm(Glue& g, bool plain, bool ref_plain) {
+// squares in another order than this reference), and only a few elements may differ by that unit: a different order
+// moves the scale by a few float units, which flips a bf16 rounding only near a tie. A kernel that drops one of the
+// two roundings, or normalises the unrounded sum, is off by one unit in a large share of the elements.
+enum class Ref { Centred, Plain, PlainOneRounding, CentredUnroundedSum };
+static const size_t MAX_ONE_UNIT_PER_MILLE = 10;   // at most 1 % of the elements one unit off
+static std::string case_add_norm(Glue& g, bool plain, Ref ref_kind) {
     const uint64_t HID = 1024, T = 6;
     Buf x(DATA_BF16, {HID, T}), res(DATA_BF16, {HID, T}), w(DATA_BF16, {HID}), sum(DATA_BF16, {HID, T}), y(DATA_BF16, {HID, T});
     std::mt19937 rng(7);
@@ -161,37 +166,56 @@ static std::string case_add_norm(Glue& g, bool plain, bool ref_plain) {
     if (!e.empty()) return e;
     const float eps = 1e-6f;
     int32_t worst = 0;
+    size_t one_unit = 0;
     for (uint64_t t = 0; t < T; ++t) {
         std::vector<float> s(HID);
         double sq = 0;
         for (uint64_t c = 0; c < HID; ++c) {
             size_t i = t * HID + c;
-            s[c] = round_bf16(bf16_to_f32(x.bf16()[i]) + bf16_to_f32(res.bf16()[i]));
-            if (f32_to_bf16(s[c]) != sum.bf16()[i])
+            const float raw = bf16_to_f32(x.bf16()[i]) + bf16_to_f32(res.bf16()[i]);
+            if (f32_to_bf16(raw) != sum.bf16()[i])
                 return "sum differs at row " + std::to_string(t) + " channel " + std::to_string(c);
+            s[c] = ref_kind == Ref::CentredUnroundedSum ? raw : round_bf16(raw);
             sq += static_cast<double>(s[c]) * s[c];
         }
         const float inv = 1.0f / std::sqrt(static_cast<float>(sq / HID) + eps);
         for (uint64_t c = 0; c < HID; ++c) {
             const float wc = bf16_to_f32(w.bf16()[c]);
-            const float ref = ref_plain ? round_bf16(s[c] * inv) * wc : s[c] * inv * (wc + 1.0f);
+            const float ref = ref_kind == Ref::Plain              ? round_bf16(s[c] * inv) * wc
+                              : ref_kind == Ref::PlainOneRounding ? s[c] * inv * wc
+                                                                  : s[c] * inv * (wc + 1.0f);
             const int32_t d = bf16_ulps(f32_to_bf16(ref), y.bf16()[t * HID + c]);
             if (d > worst) worst = d;
+            one_unit += d == 1;
         }
     }
     if (worst > 1) return "y differs from the reference by " + std::to_string(worst) + " bf16 units (at most 1 allowed)";
+    const size_t n = static_cast<size_t>(HID * T);
+    if (one_unit * 1000 > n * MAX_ONE_UNIT_PER_MILLE)
+        return "y differs from the reference by one bf16 unit in " + std::to_string(one_unit) + " of " + std::to_string(n) +
+               " elements (at most " + std::to_string(MAX_ONE_UNIT_PER_MILLE) + " per mille allowed)";
+    g_note = std::to_string(one_unit) + " of " + std::to_string(n) + " one unit off";
     return "";
 }
 
 static const Case CASES[] = {
     {"zero", case_zero},
-    {"add_norm", [](Glue& g) { return case_add_norm(g, false, false); }},
-    {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, true); }},
-    // the check itself: the zero-centred kernel compared with the plain-weight reference must fail, or the comparison is blind
+    {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
+    {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},
+    // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
+    // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
-         std::string e = case_add_norm(g, false, true);
-         return e.find("y differs") == 0 ? std::string()
-                                         : "the add_norm check did not tell the two weight forms apart (" + e + ")";
+         const struct { bool plain; Ref ref; const char* what; } wrong[] = {
+             {false, Ref::Plain, "the two weight forms"},
+             {true, Ref::PlainOneRounding, "the plain form without its first rounding"},
+             {false, Ref::CentredUnroundedSum, "a norm of the unrounded sum"},
+         };
+         for (const auto& w : wrong) {
+             std::string e = case_add_norm(g, w.plain, w.ref);
+             if (e.find("y differs") != 0)
+                 return std::string("the add_norm check did not tell apart ") + w.what + " (" + (e.empty() ? "passed" : e) + ")";
+         }
+         return std::string();
      }},
 };
 
@@ -213,8 +237,11 @@ int main(int argc, char** argv) {
         if (!want) continue;
         ++ran;
         gsim::g_cycles = 0;
+        gsim::g_note.clear();
         std::string e = c.run(glue);
-        if (e.empty()) printf("%-16s pass (%u simulated cycles)\n", c.name, gsim::g_cycles);
+        if (e.empty())
+            printf("%-16s pass (%u simulated cycles%s%s)\n", c.name, gsim::g_cycles, gsim::g_note.empty() ? "" : "; ",
+                   gsim::g_note.c_str());
         else printf("%-16s FAIL: %s\n", c.name, e.c_str());
         failed += !e.empty();
     }

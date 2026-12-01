@@ -19,9 +19,9 @@ simulated cycle count, or what differed.
 | Case | Kernel | Checks |
 |---|---|---|
 | `zero` | `gaudium_zero` (`zero_gaudi2.c`) | a `{64, 2048}` block filled with other values is all zero afterwards |
-| `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference |
+| `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
 | `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
-| `check_is_sharp` | the zero-centred kernel against the plain-weight reference | must fail: proves the comparison can tell the forms apart |
+| `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |
 
 ## What it does not see
 
