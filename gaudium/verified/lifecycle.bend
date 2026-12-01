@@ -547,6 +547,39 @@ law slot_take_ready_when_quiet:
 def slot_take_ready_when_quiet():
   {==}
 
+def slot_free_or_ready(s: SlotState) -> Bool:
+  match s:
+    case SlotFree{}:
+      True{}
+    case SlotReady{}:
+      True{}
+    case _:
+      False{}
+
+# promise: a take makes a slot writable only when it was free or ready, never a loaded or retiring one.
+# harm: a quiet device could refill a slot whose fill is not yet published or that a launch may still read.
+# catches: every other slot taken too (slot_take's last arm returns SlotFilling{})
+law slot_take_only_free_or_ready:
+  for +s: SlotState
+  for needed: Bool
+  for quiet: Bool
+  {Bool.and(Bool.and(slot_is_writable(slot_take(s, needed, quiet)), Bool.not(slot_is_writable(s))), Bool.not(slot_free_or_ready(s))) == False{} : Bool}
+
+def slot_take_only_free_or_ready(s, needed, quiet):
+  match s:
+    case SlotFree{}: {==}
+    case SlotFilling{}: {==}
+    case SlotLoaded{}: {==}
+    case SlotReady{}:
+      match needed:
+        case True{}: {==}
+        case False{}:
+          match quiet:
+            case True{}: {==}
+            case False{}: {==}
+    case SlotRetiringUnbound{}: {==}
+    case SlotRetiringEpoch{_}: {==}
+
 # ============================================================================
 # 4. Request Lifecycle, LaneGate & Multi-Model Router (serve.hpp, server/)
 # ============================================================================

@@ -3639,7 +3639,34 @@ impl Qwen3Engine {
             }
         }
         let is_eos = |tok: i32| eos_ids.contains(&tok);
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        // [moe] a failed slot cache ends the request at once: steps after the failure may have
+        // read slots the host never filled, so none of their tokens is handed on
+        let slots_failed = self.moe_slots.as_ref().map(|rt| rt.failed_flag());
+        if slots_failed
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return Err(format!(
+                "the MoE slot cache failed in an earlier request{}; reload the model",
+                self.moe_slots
+                    .as_ref()
+                    .and_then(|rt| rt.take_fatal())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            ));
+        }
+        let is_failed = || {
+            slots_failed
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        };
+        let is_cancelled =
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || is_failed();
+        let mut on_token = |tok: i32| {
+            if !is_failed() {
+                on_token(tok);
+            }
+        };
         let penalised = params.host_picked();
         self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
         self.gram = params

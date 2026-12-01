@@ -15,6 +15,11 @@
 //!   the layer's gate block (`L<l>_EGATE`) and polls the table until the host has served it. A
 //!   step stays one recipe, launched ahead as before, and a layer whose experts are all in slots
 //!   costs the gate's few loads.
+//! - **Failure.** A gate waits until it is served or released; it never gives up on its own,
+//!   so a pass never reads a slot the host may still be filling. When the thread fails (a copy
+//!   error, a gate state it does not expect) it stops filling, marks the cache failed, and only
+//!   then releases every gate; the engine hands on no token from then on, ends the request with
+//!   the error and refuses later requests (the model must be reloaded).
 //! - **The service thread** ([`SlotRt`]) reads every gate block in one copy, in a loop. For a
 //!   waiting gate it takes a slot for each missing expert (a free one, else the least recently
 //!   routed one the gate does not need), unbinds the evicted expert in the table, copies the new
@@ -46,7 +51,31 @@ use crate::model_spec::{ModelSpec, MoeSlots};
 use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
-use crate::verified::{ms_device_bytes, ms_host_bytes, ms_need, ms_plan, ms_stage_sid, MsPlan};
+use crate::verified::{
+    ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, ms_plan,
+    ms_stage_sid, MsPlan,
+};
+
+/// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
+/// when the buffer has no part `j` (`ms_part_room`): a slot of a stacked tensor, a staged expert,
+/// a layer of the host store or an expert in its layer.
+fn part_at(base: u64, j: u64, x: u64, each: u64) -> Result<u64, String> {
+    if !ms_part_room(j, x) {
+        return Err(format!("moe cache: part {j} of a buffer of {x}"));
+    }
+    ms_part_off(j, each)
+        .and_then(|o| base.checked_add(o))
+        .ok_or_else(|| format!("moe cache: part {j} of {each} bytes overflows"))
+}
+
+/// Offset of expert `e` of spilled layer `li` (of `ls`) in the host store of `ne` experts of
+/// `stride` bytes per layer and expert.
+fn store_off(li: u64, ls: u64, e: u64, ne: u64, stride: u64) -> Result<u64, String> {
+    let layer = ne
+        .checked_mul(stride)
+        .ok_or("moe cache: host store layer size overflows")?;
+    part_at(part_at(0, li, ls, layer)?, e, ne, stride)
+}
 
 /// `ctl[0]` value that lets every waiting gate go (`kernels/tpc/moe_slot_gate_gaudi2.c`).
 pub const GATE_RELEASE: i32 = 0x7FFF_FFFF;
@@ -109,7 +138,7 @@ impl SlotPlan {
     pub fn moe_slots(&self) -> MoeSlots {
         MoeSlots {
             plan: self.plan,
-            gate_ids: self.need.div_ceil(64) * 64,
+            gate_ids: ms_gate_ids(self.need).unwrap_or(u64::MAX),
             rows: self.rows,
         }
     }
@@ -239,6 +268,9 @@ pub struct SlotStats {
 
 struct Shared {
     books: Mutex<Vec<LayerBook>>,
+    /// Set once the thread has failed (before it releases the gates): no slot is filled after
+    /// it, and the engine drops every token from then on and refuses further requests.
+    failed: Arc<AtomicBool>,
     stop: AtomicBool,
     /// A request is running: poll without pause.
     busy: AtomicBool,
@@ -311,10 +343,11 @@ impl SlotRt {
                 ne
             ));
         }
+        let ls = self.layers.len() as u64;
         let dst = self.host.map.as_mut_slice();
         let stride = e12 + e3;
         for e in 0..ne {
-            let at = ((li as u64 * ne + e) * stride + off) as usize;
+            let at = (store_off(li as u64, ls, e, ne, stride)? + off) as usize;
             dst[at..at + each as usize]
                 .copy_from_slice(&full[(e * each) as usize..((e + 1) * each) as usize]);
         }
@@ -375,6 +408,7 @@ impl SlotRt {
             ctl: 0,
             shared: Arc::new(Shared {
                 books: Mutex::new(books),
+                failed: Arc::new(AtomicBool::new(false)),
                 stop: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
                 fatal: Mutex::new(None),
@@ -446,7 +480,13 @@ impl SlotRt {
             region: a.gate_region,
             blk_elems,
             host: self.host.map.as_ptr() as usize,
+            ctl: self.ctl,
             ne: self.plan.n_experts,
+            slots: self
+                .plan
+                .moe_slots()
+                .spill(self.plan.n_experts)
+                .map_or(self.plan.n_experts, |(s, _)| s),
             e12: self.plan.e12,
             e3: self.plan.e3,
         };
@@ -490,9 +530,15 @@ impl SlotRt {
         )
     }
 
+    /// Set once the cache has failed: the steps since may have read slots the host never filled,
+    /// so their tokens are not to be used (checked before every token is handed on).
+    pub fn failed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.failed)
+    }
+
     /// A gate gave up or the thread failed: the tokens of the steps since are not to be used.
     pub fn take_fatal(&self) -> Option<String> {
-        self.shared.fatal.lock().ok().and_then(|mut f| f.take())
+        self.shared.fatal.lock().ok().and_then(|f| f.clone())
     }
 
     /// Prefill of spilled layer `layer`, after its layer recipe (the compute stream is
@@ -543,17 +589,17 @@ impl SlotRt {
                 slot as u64
             } else {
                 if stage_of[e] < 0 {
-                    if staged >= x {
-                        return Err(format!(
-                            "moe cache: layer {layer} needs more than {x} staged experts"
-                        ));
-                    }
-                    let src = (li as u64 * ne as u64 + e as u64) * stride;
+                    let ls = self.layers.len() as u64;
+                    let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
+                    let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
+                        .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
+                    let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
                     // SAFETY: inside the mapped host store; the h2d stream is synchronized
                     // below, before the store or the staging tensors are used again.
                     unsafe {
-                        dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, self.stage_ew12 + staged * self.plan.e12)
-                            .and_then(|_| dev.enqueue_h2d_raw(base.add((src + self.plan.e12) as usize), self.plan.e3, self.stage_ew3 + staged * self.plan.e3))
+                        dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
+                            dev.enqueue_h2d_raw(base.add((src + self.plan.e12) as usize), self.plan.e3, d3)
+                        })
                     }
                     .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
                     stage_of[e] = staged as i64;
@@ -575,19 +621,6 @@ impl SlotRt {
         st.stage_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(staged)
     }
-
-    /// Stops the service thread and lets any gate that still waits go (the steps behind it then
-    /// drain instead of polling). Called before the device is dropped.
-    pub fn shutdown(&mut self, dev: &HpuDevice) {
-        self.shared.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        if self.ctl != 0 {
-            self.ctl_buf.as_mut_slice()[..4].copy_from_slice(&GATE_RELEASE.to_le_bytes());
-            let _ = dev.copy_h2d_pinned_sync(&self.ctl_buf, 4, self.ctl);
-        }
-    }
 }
 
 impl Drop for SlotRt {
@@ -595,6 +628,22 @@ impl Drop for SlotRt {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+        // No fill is in flight any more: let any gate that still waits go, so the steps behind
+        // it drain when the device is dropped (their tokens are no longer read).
+        if self.ctl != 0 {
+            self.ctl_buf.as_mut_slice()[..4].copy_from_slice(&GATE_RELEASE.to_le_bytes());
+            // SAFETY: the pinned control buffer of this device to the control word it planned;
+            // the stream is synchronized below, before the buffer is freed.
+            unsafe {
+                (self.api.syn_mem_copy_async)(
+                    self.h2d,
+                    self.ctl_buf.as_mut_ptr() as u64,
+                    4,
+                    self.ctl,
+                    SynDmaDir::HostToDram as u32,
+                );
+            }
         }
         for s in [self.h2d, self.d2h] {
             // SAFETY: streams of the device, which is dropped after this runtime.
@@ -612,7 +661,9 @@ struct ServiceCtx {
     region: u64,
     blk_elems: usize,
     host: usize,
+    ctl: u64,
     ne: u64,
+    slots: u64,
     e12: u64,
     e3: u64,
 }
@@ -652,12 +703,32 @@ fn service(cx: ServiceCtx) {
             std::thread::sleep(Duration::from_micros(500));
         }
         if let Err(e) = poll_once(&cx, &mut last, &mut tick, &mut last_wait) {
-            if let Ok(mut f) = cx.sh.fatal.lock() {
-                f.get_or_insert(e);
+            fail(&cx, e);
+            // no further fills: wait for the engine to stop the thread
+            while !cx.sh.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            return;
         }
     }
+}
+
+/// The thread failed: mark it (the engine drops the tokens from here on), let the copies in
+/// flight finish, then release every gate so the queued steps drain instead of waiting.
+fn fail(cx: &ServiceCtx, e: String) {
+    if let Ok(mut f) = cx.sh.fatal.lock() {
+        f.get_or_insert(e);
+    }
+    cx.sh.failed.store(true, Ordering::Release);
+    let io = &cx.io;
+    let _ = io.sync(io.h2d);
+    // SAFETY: the pinned table buffer's first word; nothing else is in flight on this stream.
+    unsafe {
+        std::ptr::copy_nonoverlapping(GATE_RELEASE.to_le_bytes().as_ptr(), io.table_buf, 4);
+    }
+    let _ = io
+        .copy(io.h2d, io.table_buf as u64, 4, cx.ctl, SynDmaDir::HostToDram)
+        .and_then(|_| io.sync(io.h2d));
 }
 
 fn poll_once(cx: &ServiceCtx, last: &mut [Vec<i32>], tick: &mut u64, last_wait: &mut Instant) -> Result<(), String> {
@@ -728,9 +799,12 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
         if let Some(old) = job.evicted {
             table_write(io, a.table, &mut tw, old, -1)?;
         }
-        let src = cx.host as u64 + (li as u64 * cx.ne + job.expert as u64) * (cx.e12 + cx.e3);
-        io.copy(io.h2d, src, cx.e12, a.ew12 + job.slot as u64 * cx.e12, SynDmaDir::HostToDram)?;
-        io.copy(io.h2d, src + cx.e12, cx.e3, a.ew3 + job.slot as u64 * cx.e3, SynDmaDir::HostToDram)?;
+        let src = cx.host as u64
+            + store_off(li as u64, cx.addr.len() as u64, job.expert as u64, cx.ne, cx.e12 + cx.e3)?;
+        let d12 = part_at(a.ew12, job.slot as u64, cx.slots, cx.e12)?;
+        let d3 = part_at(a.ew3, job.slot as u64, cx.slots, cx.e3)?;
+        io.copy(io.h2d, src, cx.e12, d12, SynDmaDir::HostToDram)?;
+        io.copy(io.h2d, src + cx.e12, cx.e3, d3, SynDmaDir::HostToDram)?;
     }
     // every expert's bytes are in HBM before any table entry names its slot
     io.sync(io.h2d)?;

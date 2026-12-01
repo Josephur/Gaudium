@@ -223,8 +223,10 @@ fn append_slot_gate(
 ) -> TensorId {
     let ek = spec.experts_per_tok;
     let ms = spec.moe_slots;
+    // the pass's ids fit the gate block and its experts the slots (`ms_pass_fits_block`,
+    // `ms_need_covers_pass`, `ms_plan_slots_cover_need`)
     assert!(
-        t <= ms.rows && ek * t <= ms.gate_ids,
+        crate::verified::ms_pass_ok(t, ms.rows),
         "slot gate of {t} rows: the slot plan holds passes of at most {} rows",
         ms.rows
     );
@@ -940,11 +942,18 @@ mod tests {
         spec.moe_routed = true;
         let (e12, e3) = crate::engine::moe_slots::expert_bytes(&spec);
         let per_layer = 256 * (e12 + e3);
-        // a cap 2.5 layers' worth short of the experts: the 40 layers give up 16 slots each
+        // a cap 2.5 layers' worth short of the experts: the 40 layers give up 17 slots each (one
+        // layer's worth of them comes back as the staging tensors)
         let budget = 40 * per_layer - 5 * per_layer / 2;
         let p = crate::engine::moe_slots::SlotPlan::new(&spec, budget, u64::MAX, 5).unwrap();
-        assert_eq!(p.plan, crate::verified::MsPlan::MsSpill(40, 240));
+        assert_eq!(p.plan, crate::verified::MsPlan::MsSpill(40, 239));
         assert!(p.device_bytes() <= budget && p.host_bytes() == 40 * per_layer);
+        // what the load allocates: every layer's slots and the staging tensors, within the cap
+        let ms0 = p.moe_slots();
+        let (s, x) = ms0.spill(256).unwrap();
+        let slots: u64 = (0..40).map(|l| ms0.layer_slots(l, 40, 256)).sum();
+        assert_eq!((s, x), (239, 17));
+        assert!((slots + x) * (e12 + e3) <= budget);
         spec.moe_slots = p.moe_slots();
         assert_eq!(spec.moe_slots.gate_ids, 64);
         let count = |gb: &GraphBuilder, guid: &str| {
@@ -954,8 +963,8 @@ mod tests {
         assert_eq!(count(&gb, "gaudium_moe_slot_gate"), 40);
         let specs = gb.persistent_tensor_specs();
         let get = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
-        assert_eq!(get("L7_EW12").unwrap().2, vec![2048, 1024, 240]);
-        assert_eq!(get("L7_EW3").unwrap().2, vec![512, 2048, 240]);
+        assert_eq!(get("L7_EW12").unwrap().2, vec![2048, 1024, 239]);
+        assert_eq!(get("L7_EW3").unwrap().2, vec![512, 2048, 239]);
         assert_eq!(get("L7_ESLOT").unwrap().2, vec![256]);
         assert_eq!(get("L7_EGATE").unwrap().2, vec![128]);
         assert_eq!(get(GATE_CTL).unwrap().2, vec![64]);
@@ -965,7 +974,7 @@ mod tests {
             .iter()
             .find(|n| n.guid == "moe_bf16" && n.name.starts_with("L7_"))
             .unwrap();
-        assert_eq!(node.inputs.len(), 3 + 2 * 240);
+        assert_eq!(node.inputs.len(), 3 + 2 * 239);
         let gate = views
             .iter()
             .find(|n| n.guid == "gaudium_moe_slot_gate" && n.name.starts_with("L7_"))
@@ -975,21 +984,21 @@ mod tests {
         assert_eq!(count(&gb, "moe_bf16"), 40);
         // prefill of a spilled layer: the slots, then the staged experts
         let rx = build_prefill_routed_graph(&spec, 8, true);
-        assert!(rx.recipe_name().contains("_S240_X16"));
+        assert!(rx.recipe_name().contains("_S239_X17"));
         let rs = rx.persistent_tensor_specs();
         let rget = |n: &str| rs.iter().find(|s| s.0 == n).cloned();
-        assert_eq!(rget("L_EW12").unwrap().2, vec![2048, 1024, 240]);
-        assert_eq!(rget("MS_EW12").unwrap().2, vec![2048, 1024, 16]);
-        assert_eq!(rget("MS_EW3").unwrap().2, vec![512, 2048, 16]);
+        assert_eq!(rget("L_EW12").unwrap().2, vec![2048, 1024, 239]);
+        assert_eq!(rget("MS_EW12").unwrap().2, vec![2048, 1024, 17]);
+        assert_eq!(rget("MS_EW3").unwrap().2, vec![512, 2048, 17]);
         let rv = rx.node_io_views();
         let n = rv.iter().find(|n| n.guid == "moe_bf16").unwrap();
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
         // a cap that holds every expert spills nothing
         let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
         assert_eq!(all.plan, crate::verified::MsPlan::MsAll);
-        // host memory for 20 layers only: 20 layers give up 32 slots each
+        // host memory for 20 layers only: 20 layers give up 34 slots each
         let half = crate::engine::moe_slots::SlotPlan::new(&spec, budget, 20 * per_layer, 5).unwrap();
-        assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 224));
+        assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 222));
         assert_eq!(half.spilled_layers(), (20..40).collect::<Vec<_>>());
         // too little host memory for the spill: refused with the numbers
         assert!(crate::engine::moe_slots::SlotPlan::new(&spec, budget, per_layer, 5).is_err());

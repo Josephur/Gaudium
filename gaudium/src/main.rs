@@ -300,7 +300,8 @@ fn print_usage() {
          \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
          \x20                       (faster decode, its own token stream)\n\
          \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):\n\
-         \x20                       at most MB MiB of them on the card, the rest in host memory\n\
+         \x20                       at most MB MiB of them on the card (slots and the prefill's\n\
+         \x20                       staging), the rest in host memory\n\
          \x20                       and copied into a slot when a step routes to them (0 = off)\n\
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
@@ -856,7 +857,8 @@ fn print_usage() {
          \x20                       layer) or routed (only the selected experts are read; its own\n\
          \x20                       token stream)\n\
          \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of\n\
-         \x20                       them on the card, the rest in host memory and copied into a\n\
+         \x20                       them on the card (slots and the prefill's staging), the rest\n\
+         \x20                       in host memory and copied into a\n\
          \x20                       slot when a step routes to them (0 = off, the default)\n\
          \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\
          \x20                       fewer layers spill when it is lower)\n\

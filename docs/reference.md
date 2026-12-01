@@ -271,7 +271,8 @@ Serve options:
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
   --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
-                        at most MB MiB of them on the card, the rest in host memory
+                        at most MB MiB of them on the card (slots and the prefill's
+                        staging), the rest in host memory
                         and copied into a slot when a step routes to them (0 = off)
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
@@ -827,7 +828,8 @@ Generate options:
                         layer) or routed (only the selected experts are read; its own
                         token stream)
   --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
-                        them on the card, the rest in host memory and copied into a
+                        them on the card (slots and the prefill's staging), the rest
+                        in host memory and copied into a
                         slot when a step routes to them (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
                         fewer layers spill when it is lower)

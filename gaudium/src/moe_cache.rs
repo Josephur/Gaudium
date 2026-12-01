@@ -16,7 +16,7 @@
 //! (`kernels/tpc/moe_w4_plan_gaudi2.c`), kept for the slot-pool form.
 
 use crate::core::lifecycle::ExpertSlotGuard;
-use crate::verified::SlotState;
+use crate::verified::{slot_take, SlotState};
 
 /// One device slot: its lifecycle and the expert it holds (`-1`: none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,21 +112,24 @@ impl LayerBook {
             if self.slot_of[e] >= 0 || jobs.iter().any(|j: &FillJob| j.expert == e) {
                 continue;
             }
-            let free = self
+            // the slots the verified `slot_take` would give this gate; a free one first, else the
+            // least recently routed one
+            let takeable = |q: &SlotEntry| {
+                let old_needed = q.expert >= 0 && needed.contains(&(q.expert as usize));
+                slot_take(q.guard.state(), old_needed, quiet) != q.guard.state()
+            };
+            let pick = self
                 .slots
                 .iter()
-                .position(|q| q.guard.state() == SlotState::SlotFree);
-            let pick = free.or_else(|| {
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, q)| {
-                        q.guard.state() == SlotState::SlotReady
-                            && !needed.contains(&(q.expert as usize))
-                    })
-                    .min_by_key(|(_, q)| self.last_used[q.expert as usize])
-                    .map(|(s, _)| s)
-            });
+                .enumerate()
+                .filter(|(_, q)| takeable(q))
+                .min_by_key(|(_, q)| {
+                    (
+                        q.guard.state() != SlotState::SlotFree,
+                        if q.expert >= 0 { self.last_used[q.expert as usize] } else { 0 },
+                    )
+                })
+                .map(|(s, _)| s);
             let Some(s) = pick else {
                 return Err(format!(
                     "no slot for expert {e}: {} slots, {} experts needed at once",

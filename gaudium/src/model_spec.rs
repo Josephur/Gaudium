@@ -184,10 +184,8 @@ impl MoeSlots {
     /// The slots of a spilled layer and the staged experts of its prefill (`None`: nothing
     /// spills).
     pub fn spill(&self, n_experts: u64) -> Option<(u64, u64)> {
-        match self.plan {
-            crate::verified::MsPlan::MsSpill(_, s) if s < n_experts => Some((s, n_experts - s)),
-            _ => None,
-        }
+        let x = crate::verified::ms_stage_count(self.plan, n_experts);
+        (x > 0).then(|| (crate::verified::ms_spill_slots(self.plan, n_experts), x))
     }
 }
 

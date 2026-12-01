@@ -13,6 +13,7 @@
 
 import Base
 import nat_lemmas.bend as L
+import lemmas.bend as G
 
 type MsPlan is Data:
   MsAll{}
@@ -23,15 +24,50 @@ type MsPlan is Data:
 # 1. Sizes of a plan
 # ============================================================================
 
-# Bytes of the routed expert tensors on the card: `n` trunk layers of `ne` experts of `eb` bytes, the
-# spilled ones holding `slots` experts each. A refused plan places nothing.
+# Spilled layers, slots of a spilled layer, and experts the prefill's staging tensors hold (what a spilled
+# layer keeps in no slot), of a plan with `ne` experts per layer.
+def ms_spill_layers(+p: MsPlan) -> Nat:
+  match p:
+    case MsAll{}:
+      0n
+    case MsSpill{+ls, +s}:
+      ls
+    case MsRefused{}:
+      0n
+
+def ms_spill_slots(+p: MsPlan, +ne: Nat) -> Nat:
+  match p:
+    case MsAll{}:
+      ne
+    case MsSpill{+ls, +s}:
+      s
+    case MsRefused{}:
+      ne
+
+def ms_stage_count(+p: MsPlan, +ne: Nat) -> Nat:
+  match p:
+    case MsAll{}:
+      0n
+    case MsSpill{+ls, +s}:
+      Nat.sub(ne, s)
+    case MsRefused{}:
+      0n
+
+# Bytes of a layout of the routed experts on the card: `n - ls` layers of all `ne` experts, `ls` layers of
+# `s` slots, and the staging tensors of `x` experts, every expert `eb` bytes.
+# rusty-bends: total
+def ms_layout_bytes(+n: Nat, +ne: Nat, +eb: Nat, +ls: Nat, +s: Nat, +x: Nat) -> Nat:
+  Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, ls), ne), eb), Nat.mul(Nat.mul(ls, s), eb)), Nat.mul(x, eb))
+
+# Bytes of the routed expert tensors a plan puts on the card, staging included. A refused plan places
+# nothing.
 # rusty-bends: total
 def ms_device_bytes(+n: Nat, +ne: Nat, +eb: Nat, +p: MsPlan) -> Nat:
   match p:
     case MsAll{}:
       Nat.mul(Nat.mul(n, ne), eb)
     case MsSpill{+ls, +s}:
-      Nat.add(Nat.mul(Nat.mul(Nat.sub(n, ls), ne), eb), Nat.mul(Nat.mul(ls, s), eb))
+      ms_layout_bytes(n, ne, eb, ls, s, Nat.sub(ne, s))
     case MsRefused{}:
       0n
 
@@ -68,6 +104,25 @@ def ms_layer_slots(+p: MsPlan, +l: Nat, +n: Nat, +ne: Nat) -> Nat:
 def ms_need(+k: Nat, +rows: Nat) -> Nat:
   Nat.mul(k, rows)
 
+# Expert ids a gate block holds after its flag vector: the need in whole 64-lane vectors.
+# rusty-bends: total
+def ms_gate_ids(+need: Nat) -> Nat:
+  Nat.mul(Nat.div(Nat.add(need, 63n), 64n), 64n)
+
+# A gated pass of `t` rows is admitted when the plan was made for passes of at least that many rows.
+def ms_pass_ok(+t: Nat, +rows: Nat) -> Bool:
+  Nat.is_le(t, rows)
+
+# Byte offset of part `j` of `each` bytes in a buffer of parts laid end to end (a slot or a staged expert of a
+# stacked tensor, a layer's experts in the host store, an expert in its layer), and whether part `j` is one of
+# the buffer's `x` parts.
+# rusty-bends: total
+def ms_part_off(+j: Nat, +each: Nat) -> Nat:
+  Nat.mul(j, each)
+
+def ms_part_room(+j: Nat, +x: Nat) -> Bool:
+  Nat.is_lt(j, x)
+
 # ============================================================================
 # 2. The plan
 # ============================================================================
@@ -96,10 +151,11 @@ def ms_keep(+p: MsPlan, ok: Bool) -> MsPlan:
       MsRefused{}
 
 # The even spill over the `ls` layers the host can hold whole: every spilled layer gives up the same number
-# of slots, the deficit over the spilled layers rounded up.
+# of slots, the deficit rounded up. A slot given up saves its expert in every spilled layer but one: the
+# staging tensors hold one layer's missing experts (so one spilled layer saves nothing).
 # rusty-bends: total
 def ms_spread(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +ls: Nat) -> MsPlan:
-  +per = Nat.mul(ls, eb)
+  +per = Nat.mul(Nat.sub(ls, 1n), eb)
   +deficit = Nat.sub(Nat.mul(Nat.mul(n, ne), eb), budget)
   MsSpill{ls, Nat.sub(ne, Nat.div(Nat.add(deficit, Nat.sub(per, 1n)), per))}
 
@@ -148,13 +204,6 @@ def ms_and_r(a: Bool, b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {b == Tr
       h
     case False{}:
       L.bool_absurd({b == True{} : Bool}, h)
-
-def ms_keep_dev(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Nat.is_le(ms_device_bytes(n, ne, eb, ms_keep(p, b)), budget) == True{} : Bool}:
-  match b:
-    case True{}:
-      ms_and_l(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p), e)
-    case False{}:
-      L.nat_le_zero(budget)
 
 # `ls <= host / m` keeps `ls * m` within `host` (a layer count against the host memory).
 def ms_host_fit(+ls: Nat, +host: Nat, +m: Nat, h: {Nat.is_le(ls, Nat.div(host, m)) == True{} : Bool}) -> {Nat.is_le(Nat.mul(ls, m), host) == True{} : Bool}:
@@ -249,11 +298,45 @@ def ms_fits_all(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Na
     case True{}:
       ms_all_kept(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), e)
 
+def ms_is_refused(+p: MsPlan) -> Bool:
+  match p:
+    case MsAll{}:
+      False{}
+    case MsSpill{+ls, +s}:
+      False{}
+    case MsRefused{}:
+      True{}
+
+# Every expert on the card is the layout of no spilled layer and no staging.
+def ms_all_layout(+n: Nat, +ne: Nat, +eb: Nat) -> {Nat.mul(Nat.mul(n, ne), eb) == ms_layout_bytes(n, ne, eb, 0n, ne, 0n) : Nat}:
+  %Equal.sym(Nat, Nat.sub(n, 0n), n, L.nat_sub_zero_r(n)) : {Nat.mul(Nat.mul(n, ne), eb) == Nat.add(Nat.add(Nat.mul(Nat.mul(_, ne), eb), 0n), 0n) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), 0n), Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), L.nat_add_zero_r(Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n))) : {Nat.mul(Nat.mul(n, ne), eb) == _ : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), Nat.mul(Nat.mul(n, ne), eb), L.nat_add_zero_r(Nat.mul(Nat.mul(n, ne), eb))) : {Nat.mul(Nat.mul(n, ne), eb) == _ : Nat}
+  {==}
+
+# A plan whose device bytes fit the cap lays out no more than the cap (refused plans excepted).
+def ms_layout_fits(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +p: MsPlan, h: {Nat.is_le(ms_device_bytes(n, ne, eb, p), budget) == True{} : Bool}) -> {Bool.and(Bool.not(ms_is_refused(p)), Nat.is_lt(budget, ms_layout_bytes(n, ne, eb, ms_spill_layers(p), ms_spill_slots(p, ne), ms_stage_count(p, ne)))) == False{} : Bool}:
+  match p:
+    case MsAll{}:
+      %ms_all_layout(n, ne, eb) : {Bool.and(True{}, Nat.is_lt(budget, _)) == False{} : Bool}
+      L.nat_le_lt_false(budget, Nat.mul(Nat.mul(n, ne), eb), h)
+    case MsSpill{+ls, +s}:
+      L.nat_le_lt_false(budget, ms_layout_bytes(n, ne, eb, ls, s, Nat.sub(ne, s)), h)
+    case MsRefused{}:
+      {==}
+
+def ms_keep_layout(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Bool.and(Bool.not(ms_is_refused(ms_keep(p, b))), Nat.is_lt(budget, ms_layout_bytes(n, ne, eb, ms_spill_layers(ms_keep(p, b)), ms_spill_slots(ms_keep(p, b), ne), ms_stage_count(ms_keep(p, b), ne)))) == False{} : Bool}:
+  match b:
+    case True{}:
+      ms_layout_fits(n, ne, eb, budget, p, ms_and_l(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p), e))
+    case False{}:
+      {==}
+
 # ============================================================================
 # 5. Laws
 # ============================================================================
 
-# promise: the experts a plan puts on the card never take more HBM than the cap.
+# promise: the routed experts a plan lays out on the card (every layer's slots and the prefill's staging) never take more HBM than the cap.
 # harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
 # catches: the candidate kept when the checks fail (ms_keep returns the plan on False)
 law ms_plan_fits_budget:
@@ -263,10 +346,10 @@ law ms_plan_fits_budget:
   for +budget: Nat
   for +host: Nat
   for +need: Nat
-  {Nat.is_le(ms_device_bytes(n, ne, eb, ms_plan(n, ne, eb, budget, host, need)), budget) == True{} : Bool}
+  {Bool.and(Bool.not(ms_is_refused(ms_plan(n, ne, eb, budget, host, need))), Nat.is_lt(budget, Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))), ne), eb), Nat.mul(Nat.mul(ms_spill_layers(ms_plan(n, ne, eb, budget, host, need)), ms_spill_slots(ms_plan(n, ne, eb, budget, host, need), ne)), eb)), Nat.mul(ms_stage_count(ms_plan(n, ne, eb, budget, host, need), ne), eb)))) == False{} : Bool}
 
 def ms_plan_fits_budget(n, ne, eb, budget, host, need):
-  ms_keep_dev(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host), ms_ok(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host)), {==})
+  ms_keep_layout(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host), ms_ok(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host)), {==})
 
 # promise: the experts a plan keeps in host memory never take more than the host memory it was given.
 # harm: the load would pin more host memory than the host has and stall or be killed.
@@ -370,3 +453,153 @@ law ms_stage_sid_distinct:
 
 def ms_stage_sid_distinct(s, j):
   L.nat_add_sub_cancel_l(s, j)
+
+def ms_holds_pick(b: Bool, +s: Nat, +ne: Nat) -> {Bool.and(b, Nat.is_lt(s, ms_pick_slots(b, s, ne))) == False{} : Bool}:
+  match b:
+    case True{}:
+      G.g_nat_lt_irrefl(s)
+    case False{}:
+      {==}
+
+def ms_holds_go(+n: Nat, +l: Nat, +ne: Nat, +p: MsPlan) -> {Bool.and(Nat.is_le(Nat.sub(n, ms_spill_layers(p)), l), Nat.is_lt(ms_spill_slots(p, ne), ms_layer_slots(p, l, n, ne))) == False{} : Bool}:
+  match p:
+    case MsAll{}:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(Nat.is_le(Nat.sub(n, 0n), l), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_le(Nat.sub(n, 0n), l))
+    case MsSpill{+ls, +s}:
+      ms_holds_pick(Nat.is_le(Nat.sub(n, ls), l), s, ne)
+    case MsRefused{}:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(Nat.is_le(Nat.sub(n, 0n), l), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_le(Nat.sub(n, 0n), l))
+
+# promise: each spilled layer of a plan holds no more than the plan's slot count, so the slot tensors take no more than the plan counts.
+# harm: a layer counted as spilled would keep all its experts, and the load would allocate past the cap the plan was checked against.
+# catches: the spilled layers taken as the first ones (ms_layer_slots tests Nat.is_lt(l, ls))
+law ms_plan_spilled_layer_holds_slots:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +budget: Nat
+  for +host: Nat
+  for +need: Nat
+  for +l: Nat
+  {Bool.and(Nat.is_le(Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))), l), Nat.is_lt(ms_spill_slots(ms_plan(n, ne, eb, budget, host, need), ne), ms_layer_slots(ms_plan(n, ne, eb, budget, host, need), l, n, ne))) == False{} : Bool}
+
+def ms_plan_spilled_layer_holds_slots(n, ne, eb, budget, host, need, l):
+  ms_holds_go(n, l, ne, ms_plan(n, ne, eb, budget, host, need))
+
+def ms_short_pick(+n: Nat, +ls: Nat, +l: Nat, +s: Nat, +ne: Nat, b: Bool, e: {Nat.is_le(Nat.sub(n, ls), l) == b : Bool}) -> {Bool.and(Nat.is_lt(ms_pick_slots(b, s, ne), ne), Nat.is_lt(l, Nat.sub(n, ls))) == False{} : Bool}:
+  match b:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_lt(l, Nat.sub(n, ls)), False{}, L.nat_le_lt_false(l, Nat.sub(n, ls), e)) : {Bool.and(Nat.is_lt(s, ne), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_lt(s, ne))
+    case False{}:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, ls))) == False{} : Bool}
+      {==}
+
+def ms_short_go(+n: Nat, +l: Nat, +ne: Nat, +p: MsPlan) -> {Bool.and(Nat.is_lt(ms_layer_slots(p, l, n, ne), ne), Nat.is_lt(l, Nat.sub(n, ms_spill_layers(p)))) == False{} : Bool}:
+  match p:
+    case MsAll{}:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, 0n))) == False{} : Bool}
+      {==}
+    case MsSpill{+ls, +s}:
+      ms_short_pick(n, ls, l, s, ne, Nat.is_le(Nat.sub(n, ls), l), {==})
+    case MsRefused{}:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, 0n))) == False{} : Bool}
+      {==}
+
+# promise: a layer with fewer slots than experts is one of the spilled layers whose experts the host store holds.
+# harm: a short layer outside the host store would read its missing experts past the end of the store.
+# catches: every layer of a spill given the spilled slot count (ms_layer_slots returns s whatever the layer)
+law ms_plan_short_layer_is_spilled:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +budget: Nat
+  for +host: Nat
+  for +need: Nat
+  for +l: Nat
+  {Bool.and(Nat.is_lt(ms_layer_slots(ms_plan(n, ne, eb, budget, host, need), l, n, ne), ne), Nat.is_lt(l, Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))))) == False{} : Bool}
+
+def ms_plan_short_layer_is_spilled(n, ne, eb, budget, host, need, l):
+  ms_short_go(n, l, ne, ms_plan(n, ne, eb, budget, host, need))
+
+def ms_need_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(k, rows), Nat.mul(k, t))) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_le_lt_false(Nat.mul(k, rows), Nat.mul(k, t), L.nat_mul_le_mono_l(k, t, rows, e))
+
+# promise: the need a plan is made for covers every assignment of a pass no wider than the plan's rows.
+# harm: a pass could route to more distinct experts than its layer has slots, and its gate would wait for a slot that never comes.
+# catches: the rows dropped from the need (ms_need returns k)
+law ms_need_covers_pass:
+  for +k: Nat
+  for +t: Nat
+  for +rows: Nat
+  {Bool.and(Nat.is_le(t, rows), Nat.is_lt(ms_need(k, rows), Nat.mul(k, t))) == False{} : Bool}
+
+def ms_need_covers_pass(k, t, rows):
+  ms_need_go(k, t, rows, Nat.is_le(t, rows), {==})
+
+# promise: a gate block holds at least the ids of one pass's need.
+# harm: the gate would write a pass's ids past the end of its block, into the next layer's.
+# catches: the need rounded down to whole vectors (Nat.div(need, 64n) times 64)
+law ms_gate_ids_covers:
+  for +need: Nat
+  {Nat.is_le(need, ms_gate_ids(need)) == True{} : Bool}
+
+def ms_gate_ids_covers(need):
+  G.g_nat_ceil_div_covers(need, 63n)
+
+# promise: a gate block's ids are whole 64-lane vectors, as the gate kernel stores them.
+# harm: the glue would refuse the gated graph, or the gate's last vector store would run past the block.
+# catches: the need kept as it is (ms_gate_ids returns need)
+law ms_gate_ids_whole:
+  for +need: Nat
+  {Nat.mod(ms_gate_ids(need), 64n) == 0n : Nat}
+
+def ms_gate_ids_whole(need):
+  L.nat_mod_mul(Nat.div(Nat.add(need, 63n), 64n), 63n)
+
+def ms_pass_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(ms_gate_ids(Nat.mul(k, rows)), Nat.mul(k, t))) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_le_lt_false(ms_gate_ids(Nat.mul(k, rows)), Nat.mul(k, t), L.nat_le_trans(Nat.mul(k, t), Nat.mul(k, rows), ms_gate_ids(Nat.mul(k, rows)), L.nat_mul_le_mono_l(k, t, rows, e), G.g_nat_ceil_div_covers(Nat.mul(k, rows), 63n)))
+
+# promise: an admitted gated pass's expert ids fit the gate block of the plan's need.
+# harm: a wider pass would be admitted and its gate would write ids past its block.
+# catches: ms_pass_ok admits every width (returns True{})
+law ms_pass_fits_block:
+  for +k: Nat
+  for +t: Nat
+  for +rows: Nat
+  {Bool.and(ms_pass_ok(t, rows), Nat.is_lt(ms_gate_ids(ms_need(k, rows)), Nat.mul(k, t))) == False{} : Bool}
+
+def ms_pass_fits_block(k, t, rows):
+  ms_pass_go(k, t, rows, Nat.is_le(t, rows), {==})
+
+def ms_part_go(+j: Nat, +x: Nat, +each: Nat, b: Bool, e: {Nat.is_lt(j, x) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(x, each), Nat.add(Nat.mul(j, each), each))) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +h = L.nat_mul_le_mono_r(1n+j, x, each, G.g_nat_lt_succ_le(j, x, e))
+      +h2 = L.nat_le_subst_r(Nat.mul(1n+j, each), Nat.mul(x, each), Nat.mul(x, each), {==}, h)
+      %Equal.sym(Nat, Nat.add(Nat.mul(j, each), each), Nat.add(each, Nat.mul(j, each)), L.nat_add_comm(Nat.mul(j, each), each)) : {Nat.is_lt(Nat.mul(x, each), _) == False{} : Bool}
+      L.nat_le_lt_false(Nat.mul(x, each), Nat.add(each, Nat.mul(j, each)), h2)
+
+# promise: a part the buffer has room for ends inside the buffer of x parts laid end to end.
+# harm: a slot fill, a staged expert or a read from the host store would copy past its buffer.
+# catches: the part offset one part too far (Nat.mul(j + 1, each))
+law ms_part_off_within:
+  for +j: Nat
+  for +x: Nat
+  for +each: Nat
+  {Bool.and(ms_part_room(j, x), Nat.is_lt(Nat.mul(x, each), Nat.add(ms_part_off(j, each), each))) == False{} : Bool}
+
+def ms_part_off_within(j, x, each):
+  ms_part_go(j, x, each, Nat.is_lt(j, x), {==})

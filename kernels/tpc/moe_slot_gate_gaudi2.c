@@ -16,7 +16,9 @@
 //                            row-major (k + K t), for the host to serve a wait and to keep its recency. The host reads the
 //                            blocks of every gate in one copy; the ids are stored before the flag
 //   scalars: K, T, E, S (slots: a table entry >= S counts as missing, so a bad entry stops the step instead of reading past the
-//   stacked tensor), maxp (polls before giving up)
+//   stacked tensor), maxp (polls before giving up; 0 = never: the gate then leaves only when served or released, so
+//   a pass never reads a slot the host may still be filling. The host releases the gates only once it has stopped
+//   filling, and drops the tokens of every step after that)
 // Only vector stores write the outputs (a scalar store into a chunk that a vector store also writes can be lost). Index space:
 // one point.
 #define GATE_RELEASE 0x7FFFFFFF
@@ -60,8 +62,8 @@ void main(tensor rid, tensor table, tensor ctl, tensor sid, tensor blk, int K, i
         SET(fv, 0, 1); SET(fv, 2, n); SET(fv, 3, miss0);
         v_i32_st_tnsr(z, blk, fv);                     // the request: the host polls this
         state = -1;
-        while (polls < maxp) {
-            polls = polls + 1;
+        while (maxp == 0 || polls < maxp) {
+            if (polls < 0x7FFFFFFF) polls = polls + 1;
             cache_invalidate(SW_D);
             if (LD1(ctl, 0) == GATE_RELEASE) { state = -2; break; }
             if (count_missing(rid, table, K, T, E, S) == 0) { state = 2; break; }

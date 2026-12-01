@@ -1370,7 +1370,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         GlueCodeReturn r = w4_whole(p, out, 3, 2); if (r != GLUE_SUCCESS) return r;
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
         const uint64_t K = w4_dim(p->inputTensors[0], 0), T = w4_dim(p->inputTensors[0], 1), E = w4_dim(p->inputTensors[1], 0);
-        const uint32_t S = node_u32(p, 0), maxp = node_u32(p, 1) ? node_u32(p, 1) : 20000000u;
+        const uint32_t S = node_u32(p, 0), maxp = node_u32(p, 1);   // 0: wait until served or released
         if (K == 0 || K > 16 || T == 0 || E == 0 || w4_dim(p->inputTensors[2], 0) != 64) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (S == 0 || S > E) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (w4_dim(p->outputTensors[0], 0) != K || w4_dim(p->outputTensors[0], 1) != T
