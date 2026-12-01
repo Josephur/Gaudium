@@ -90,6 +90,17 @@ if [[ $MODE == selftest ]]; then
   expect fail a.md 'open https://box7''.local:8090/' site
   expect pass a.md 'serve on localhost; see example.com or https://gaudium.example.lan/'
   expect pass a.rs 'let a = l.local_addr(); if c.local[i] { x } match frame.local {'
+  expect pass a.rs 'assert_eq!(c.local, vec![true]); f(x.internal, y);'
+  expect fail a.md 'reach jack.stack''.local, then' site
+  expect fail a.md 'The server is at 192.168''.7.40.' site
+  expect fail a.md 'scp f box7''.lan:/tmp/' site
+  expect fail a.md 'Connect to box7''.lan.' site
+  expect fail a.md 'ssh box7''.lan, then run' site
+  expect pass a.md 'see https://gaudium.example.lan/, then run'
+  expect fail a.md 'scp gaudi''.lan:/mnt/models/x .' site
+  expect fail a.md 'cp /home/user/a /ho''me/alice/b' site
+  expect fail a.md 'card 0000:4c'':00.0 under /mnt/data' site
+  expect fail a.sh "curl -H \"Authorization: Bearer \$T\" -d sk-proj-abcdefghij""klmnopqrstuvwxyz0123" secret
   expect fail a.md 'the foundry host' site
   expect pass a.md 'foundryman'
   expect fail a.rs '// mail me: someone@corp''.example-mail.com' email
@@ -137,10 +148,23 @@ if [[ -z ${GAUDIUM_HYGIENE_SITE_RE+x} ]]; then
   common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
   for cfg in "$ROOT/config.env" ${common:+"$(dirname "$common")/config.env"}; do
     [[ -f $cfg ]] || continue
+    grep -q -E "^[[:space:]]*(export[[:space:]]+)?GAUDIUM_HYGIENE_SITE_RE=" "$cfg" || continue
     SITE=$(sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?GAUDIUM_HYGIENE_SITE_RE=//p" "$cfg" | tail -n 1)
     SITE=${SITE#[\'\"]}; SITE=${SITE%[\'\"]}
     break
   done
+fi
+# a malformed pattern would match nothing and turn the site layer off silently
+if [[ -n $SITE ]]; then
+  grep -E -e "$SITE" </dev/null >/dev/null 2>&1
+  [[ $? -eq 2 ]] && { echo "[hygiene] GAUDIUM_HYGIENE_SITE_RE is not a valid extended regular expression" >&2; exit 2; }
+fi
+
+# --staged: check the staged blobs, not the working tree (a file edited or deleted after `git add` is committed as staged)
+if [[ $MODE == staged ]]; then
+  STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+  printf '%s\0' "${FILES[@]}" | git checkout-index -z --stdin --prefix="$STAGE/" || { echo "[hygiene] cannot read the index" >&2; exit 2; }
+  cd "$STAGE" || exit 2
 fi
 
 # --- path and build: by name only ---------------------------------------------------------------------------------
@@ -168,6 +192,16 @@ done
 scan() { local re=$1; shift; [[ $# -gt 0 ]] || return 0; printf '%s\0' "$@" | xargs -0 -r grep -I -n -H -E -e "$re" -- 2>/dev/null; }
 # the files a check applies to
 scope() { local c=$1 f; shift; for f in "$@"; do allowed "$c" "$f" || printf '%s\0' "$f"; done; }
+# drop_placeholders <hit regex> <placeholder regex>: blanks the placeholders of each file:line:text hit and keeps the
+# line (with the placeholders blanked) only when a hit is left, so a placeholder never hides a real hit beside it
+drop_placeholders() {
+  local re=$1 ph=$2 hit f rest ln text
+  while IFS= read -r hit; do
+    f=${hit%%:*}; rest=${hit#*:}; ln=${rest%%:*}; text=${rest#*:}
+    text=$(sed -E "s#$ph#/_/ #g" <<<"$text")
+    grep -q -E -e "$re" <<<"$text" && printf '%s:%s:%s\n' "$f" "$ln" "$text"
+  done
+  return 0; }
 mapfile -d '' SECRETF < <(scope secret "${TXT[@]}")
 mapfile -d '' SITEF < <(scope site "${TXT[@]}")
 mapfile -d '' MAILF < <(scope email "${TXT[@]}")
@@ -188,14 +222,18 @@ while IFS= read -r hit; do
   [[ -n $hit ]] || continue
   f=${hit%%:*}; rest=${hit#*:}; ln=${rest%%:*}
   bad "$f" secret "secret-looking string at line $ln ($(kind_of "${rest#*:}")), not printed here. If it is real, treat it as leaked and rotate it"
-done < <(scan "$SECRET" "${SECRETF[@]}" | grep -v -E "$NOTSECRET")
+done < <(scan "$SECRET" "${SECRETF[@]}" | drop_placeholders "$SECRET" "$NOTSECRET")
 
 # --- site -----------------------------------------------------------------------------------------------------------
 IP4='(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}'
-IP4LINE="(^|[^0-9.])${IP4}([^0-9.]|\.[^0-9]|\$)"
+IP4LINE="(^|[^0-9.])${IP4}([^0-9.]|\.[^0-9]|\.?\$)"
 SITEGEN="/home/[A-Za-z_][A-Za-z0-9_.-]*/|/mnt/[A-Za-z0-9_][A-Za-z0-9_.-]*|pct[[:space:]]+exec|${B}[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]([^0-9]|\$)"
 # a host in a private DNS zone as a URL, a string or a sentence writes it (not `x.local[i]` or `l.local_addr()`)
-ZONE='[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.(local|lan|internal|localdomain|home\.arpa)(:[0-9]|/|["'"'"'`)>]|[[:space:]]*$|[[:space:]]+[^{=[:space:]])'
+H='[A-Za-z0-9-]+'
+ZONE="$H(\\.$H)*\\.(local|lan|internal|localdomain|home\\.arpa)(:[0-9/]|/|[\"'\`)>]|[[:space:]]*\$|[[:space:]]+[^{=[:space:]])"
+# ... or a sentence's punctuation after it (.local and .internal only with two labels or more, so that code such as
+# `c.local, x` passes)
+ZONE+="|($H(\\.$H)*\\.(lan|localdomain|home\\.arpa)|$H(\\.$H)+\\.(local|internal))[.,;!?]([[:space:]]|\$)"
 SITEGEN+="|$ZONE"
 # placeholders of documentation and the hosted CI runner's home
 NOTSITEGEN='/home/(user|runner|USER|you|me|<[^>]*>|\$)/|/mnt/(data|models|path|my|<[^>]*>|\$)([^A-Za-z0-9_.-]|$)'
@@ -208,7 +246,7 @@ drop_example_hosts() {
     grep -q -E "/home/|/mnt/|pct[[:space:]]|[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\." <<<"$text" && keep=1
     while IFS= read -r h; do
       [[ -n $h ]] || continue
-      h=$(grep -o -E '^[A-Za-z0-9.-]+' <<<"$h")
+      h=$(grep -o -E '^[A-Za-z0-9.-]+' <<<"$h"); h=${h%.}
       [[ -n $h ]] || continue
       [[ .$h. == *.example.* ]] && continue
       allowed_host "$h" && continue
@@ -223,7 +261,7 @@ report_first() {  # one FAIL per file: its first hit, and how many lines in all
 while IFS=$'\t' read -r f n hit; do
   [[ -n $f ]] || continue
   bad "$f" site "$n line(s) name one machine or network; use a placeholder or an environment variable: ${hit:0:110}"
-done < <(scan "$SITEGEN" "${SITEF[@]}" | grep -v -E "$NOTSITEGEN" | drop_example_hosts | report_first)
+done < <(scan "$SITEGEN" "${SITEF[@]}" | drop_placeholders "$SITEGEN" "$NOTSITEGEN" | drop_example_hosts | report_first)
 # private addresses: each one on the line must be an allowed example
 while IFS= read -r hit; do
   [[ -n $hit ]] || continue
