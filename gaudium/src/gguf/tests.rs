@@ -1266,6 +1266,27 @@ fn qwen35_fp8_requantisation_reads_gguf_tensors_like_checkpoint_ones() {
     fs::create_dir_all(&ck).unwrap();
     fs::write(ck.join("model.safetensors"), st).unwrap();
     let ckpt = SafetensorsStore::open(&ck).unwrap();
+    // BF16 device weights, as a load packs them: the extension asked first, then the BF16 packer
+    {
+        let ea = ExtPacker::new(&gg, &spec, Default::default(), None);
+        let eb = ExtPacker::new(&ckpt, &spec, Default::default(), None);
+        let mut pa = crate::engine::packer::WeightPacker::new(&gg, &spec);
+        let mut pb = crate::engine::packer::WeightPacker::new(&ckpt, &spec);
+        // (no lane order: the tiny head dimension is not one the attention kernels take)
+        pa.chunked_attn = false;
+        pb.chunked_attn = false;
+        pa.ext = Some(&ea);
+        pb.ext = Some(&eb);
+        for name in [
+            "embed_table", "W_lm", "w_final", "L0_w_in", "L0_w_post", "L0_W_gate", "L0_W_up",
+            "L0_W_down", "L0_W_qkvz", "L0_W_ba", "L0_A_log", "L0_dt_bias", "L0_W_o",
+            "L1_W_qg", "L1_W_k", "L1_W_v", "L1_W_o", "L1_W_gate",
+        ] {
+            let x = pa.pack_weight(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let y = pb.pack_weight(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(x.as_ref(), y.as_ref(), "{name}");
+        }
+    }
     // FP8 device weights: per-channel requantisation of the linear and the full-attention layer
     spec.fp8_weights = true;
     let a = ExtPacker::new(&gg, &spec, Default::default(), None);
