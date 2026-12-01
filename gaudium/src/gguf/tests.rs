@@ -1554,5 +1554,6 @@ fn qwen35_moe_gguf_matches_the_checkpoint() {
         }
     }
     eprintln!("{exact} tensors equal, {fp8} FP8 tensors within block-FP8 rounding (worst relative RMS {worst:.4})");
-    assert!(exact > 0 && fp8 > 0);
+    // a BF16 checkpoint has no FP8 tensors; either form has exact (norm, BF16) ones
+    assert!(exact > 0, "no tensor compared exactly ({fp8} FP8 ones)");
 }
