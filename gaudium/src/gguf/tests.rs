@@ -1424,3 +1424,135 @@ fn a_dflash2_drafter_directory_of_one_file_is_found_and_a_huge_layer_count_refus
     assert!(!super::dflash2::is_dflash_gguf(&dir));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Set `GAUDIUM_QWEN_MOE_GGUF` to a BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model
+/// and `GAUDIUM_QWEN_MOE_DIR` to a checkpoint directory of the same model (BF16, or block-FP8
+/// with `weight_scale_inv`): the model description must equal the checkpoint's (precision and
+/// vision tower aside), and every text tensor of the checkpoint must be in the GGUF store under
+/// its name and shape, with the same values (BF16) or within block-FP8 rounding of them (an
+/// FP8 checkpoint, dequantised per 128 x 128 block). The routed experts are compared for three
+/// experts of every layer (the first, the second and the last); the other experts are views of
+/// the same stacked tensors.
+#[test]
+#[ignore = "needs GAUDIUM_QWEN_MOE_GGUF and GAUDIUM_QWEN_MOE_DIR"]
+fn qwen35_moe_gguf_matches_the_checkpoint() {
+    use super::dequant::e4m3fn_to_f32;
+    use super::qwen35;
+    let gguf =
+        PathBuf::from(std::env::var("GAUDIUM_QWEN_MOE_GGUF").expect("GAUDIUM_QWEN_MOE_GGUF"));
+    let dir = PathBuf::from(std::env::var("GAUDIUM_QWEN_MOE_DIR").expect("GAUDIUM_QWEN_MOE_DIR"));
+    let a = crate::model_text::ModelText::open(&gguf).unwrap().spec().unwrap();
+    let b = crate::model_spec::ModelSpec::from_config_file(dir.join("config.json")).unwrap();
+    assert!(b.is_moe());
+    assert_eq!(
+        (a.family, a.hidden, a.vocab, a.n_layers, a.n_heads, a.n_kv_heads, a.head_dim),
+        (b.family, b.hidden, b.vocab, b.n_layers, b.n_heads, b.n_kv_heads, b.head_dim)
+    );
+    assert_eq!(
+        (a.n_experts, a.experts_per_tok, a.moe_intermediate, a.intermediate),
+        (b.n_experts, b.experts_per_tok, b.moe_intermediate, b.intermediate)
+    );
+    assert_eq!(
+        (a.rotary_dim, a.rms_eps, a.rope_theta, a.attn_gate, a.norm_plus1),
+        (b.rotary_dim, b.rms_eps, b.rope_theta, b.attn_gate, b.norm_plus1)
+    );
+    assert_eq!((&a.architecture, &a.model_type), (&b.architecture, &b.model_type));
+    assert_eq!(a.layer_types, b.layer_types);
+    assert_eq!(
+        (a.gdn_k_heads, a.gdn_v_heads, a.gdn_k_dim, a.gdn_v_dim, a.gdn_conv_k),
+        (b.gdn_k_heads, b.gdn_v_heads, b.gdn_k_dim, b.gdn_v_dim, b.gdn_conv_k)
+    );
+    assert_eq!((a.tie_word_embeddings, &a.text_prefix), (b.tie_word_embeddings, &b.text_prefix));
+    // the file's end tokens are those of `generation_config.json` (end of turn as well):
+    // `config.json`'s are among them
+    assert!(
+        b.eos_token_ids.iter().all(|t| a.eos_token_ids.contains(t)),
+        "{:?} / {:?}",
+        a.eos_token_ids,
+        b.eos_token_ids
+    );
+
+    let (gs, head) = qwen35::open_store(&gguf, false).unwrap();
+    assert!(crate::verified::qgm_has_head(head), "the GGUF carries its MTP block");
+    let cs = SafetensorsStore::open(&dir).unwrap();
+    let last = b.n_experts - 1;
+    let sampled = |n: &str| match n.split_once(".mlp.experts.") {
+        Some((_, rest)) => {
+            let e: u64 = rest.split('.').next().unwrap().parse().unwrap();
+            e == 0 || e == 1 || e == last
+        }
+        None => true,
+    };
+    let (mut exact, mut fp8, mut worst) = (0, 0, 0f64);
+    for name in cs.names() {
+        if name.contains(".visual.") || name.ends_with("_scale_inv") || !sampled(name) {
+            continue;
+        }
+        let y = cs.get(name).unwrap();
+        let x = gs.get(name).unwrap_or_else(|_| panic!("the GGUF store has no {name}"));
+        assert_eq!(x.shape, y.shape, "{name}");
+        let n = y.shape.iter().product::<u64>() as usize;
+        let mut got = vec![0f32; n];
+        match &x.lazy {
+            Some(l) => l
+                .try_rows_f32(0, x.shape[0], &mut got)
+                .unwrap_or_else(|e| panic!("{name}: {e}")),
+            None => {
+                assert_eq!(x.dtype, "BF16", "{name}");
+                let raw = gs.tensor_data(name).unwrap();
+                for (g, c) in got.iter_mut().zip(raw.chunks_exact(2)) {
+                    *g = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+                }
+            }
+        }
+        match y.dtype.as_str() {
+            "BF16" => {
+                let raw = cs.tensor_data(name).unwrap();
+                let want: Vec<f32> = raw
+                    .chunks_exact(2)
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .collect();
+                // a norm the file holds in F32 (`1 + w` form) differs from the BF16 value by
+                // its own rounding only
+                let bad = got
+                    .iter()
+                    .zip(&want)
+                    .filter(|(g, w)| (*g - *w).abs() > 1e-6 * w.abs().max(1.0))
+                    .count();
+                assert_eq!(bad, 0, "{name}: {bad} of {n} values differ");
+                exact += 1;
+            }
+            "F8_E4M3" => {
+                let codes = cs.tensor_data(name).unwrap();
+                let sname = format!("{name}_scale_inv");
+                let st = cs.get(&sname).unwrap();
+                let sraw = cs.tensor_data(&sname).unwrap();
+                assert_eq!(st.dtype, "BF16", "{sname}");
+                let (rows, cols) = (y.shape[0] as usize, y.shape[1] as usize);
+                let sc = st.shape[1] as usize;
+                let scale = |r: usize, c: usize| {
+                    let k = 2 * ((r / 128) * sc + c / 128);
+                    f32::from_bits((u16::from_le_bytes([sraw[k], sraw[k + 1]]) as u32) << 16)
+                };
+                let (mut num, mut den) = (0f64, 0f64);
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let w = e4m3fn_to_f32(codes[r * cols + c]) * scale(r, c);
+                        let d = (got[r * cols + c] - w) as f64;
+                        num += d * d;
+                        den += (got[r * cols + c] as f64).powi(2);
+                    }
+                }
+                // E4M3 keeps 3 mantissa bits: a few percent of relative error; a wrong row
+                // order or expert would be of the order of the values themselves
+                let rel = (num / den.max(f64::MIN_POSITIVE)).sqrt();
+                assert!(rel < 0.08, "{name}: relative RMS {rel:.4} against the FP8 checkpoint");
+                worst = worst.max(rel);
+                fp8 += 1;
+            }
+            other => panic!("{name}: checkpoint dtype {other}"),
+        }
+    }
+    eprintln!("{exact} tensors equal, {fp8} FP8 tensors within block-FP8 rounding (worst relative RMS {worst:.4})");
+    assert!(exact > 0 && fp8 > 0);
+}
