@@ -3189,6 +3189,12 @@ bc53de9d16ed82b8  slot_take_ready_when_quiet  law slot_take_ready_when_quiet : {
 # promise slot_take_ready_when_quiet: a quiet device gives a waiting gate a ready slot whose expert it does not need.
 # harm slot_take_ready_when_quiet: a layer whose slots all hold experts would never take in a missing one and its gate would wait forever.
 a7ddf0cb7323bd51  slot_unbound_never_quiesces  law slot_unbound_never_quiesces : for completed : Nat { slot_quiesce ( SlotRetiringUnbound { } , completed ) == SlotRetiringUnbound { } : SlotState }
+26ae0a64dc6a40e1  spec_deferred_waits  law spec_deferred_waits : for pending : Bool { Bool.and ( spec_submit_ready ( True { } , pending ) , pending ) == False { } : Bool }
+# promise spec_deferred_waits: Deferred submission waits for the outstanding result.
+7ef70e94e7bae8ac  spec_disabled_allows_pipeline  law spec_disabled_allows_pipeline : for pending : Bool { spec_submit_ready ( False { } , pending ) == True { } : Bool }
+# promise spec_disabled_allows_pipeline: Disabling deferral leaves the caller's normal scheduling permission intact.
+2aa900ad92ea7249  spec_empty_can_submit  law spec_empty_can_submit : for defer : Bool { spec_submit_ready ( defer , False { } ) == True { } : Bool }
+# promise spec_empty_can_submit: An empty flight queue can make progress under either submission mode.
 d2f1459314d3bf87  stop_length_is_max_tokens  law stop_length_is_max_tokens : for c : Bool { stop_reason ( GeLength { } , c ) == SrMaxTokens { } : StopReason }
 e06afa1753839470  stop_sequence_needs_stop_string  law stop_sequence_needs_stop_string : for + e : GenEnd for c : Bool { Bool.or ( Bool.not ( sr_is_stop_sequence ( stop_reason ( e , c ) ) ) , ge_is_stop_string ( e ) ) == True { } : Bool }
 02fd1bd807dd2f14  stop_tool_use_needs_calls  law stop_tool_use_needs_calls : for e : GenEnd { sr_is_tool_use ( stop_reason ( e , False { } ) ) == False { } : Bool }

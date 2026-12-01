@@ -521,6 +521,7 @@ fn print_usage() {
          \x20 GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)\n\
          \n\
          Engine environment variables:\n\
+         \x20 GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next\n\
          \x20 GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty\n\
          \x20                       or full (see --request-reset under Generate options)\n\
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
