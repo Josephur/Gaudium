@@ -1025,6 +1025,20 @@ impl<'a> StreamDecoder<'a> {
         }
     }
 
+    /// A decoder that continues one holding `pending` back (the bytes of an unfinished
+    /// character, [`Self::pending`]), without touching that one.
+    pub fn with_pending(tok: &'a Tokenizer, pending: &[u8]) -> Self {
+        Self {
+            tok,
+            pending: pending.to_vec(),
+        }
+    }
+
+    /// The bytes held back: the start of a character a later token finishes.
+    pub fn pending(&self) -> &[u8] {
+        &self.pending
+    }
+
     pub fn push(&mut self, id: i32) -> String {
         self.pending.extend_from_slice(self.tok.token_bytes(id));
         let k = utf8_complete_prefix(&self.pending);

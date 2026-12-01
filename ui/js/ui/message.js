@@ -10,18 +10,29 @@ import { requestSections } from '../lib/model.js';
 import { parseArgs } from '../lib/stream.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
 import { A2uiBlock, A2Icon } from './a2ui.js';
+import { ghostTail, injectGhost, sumGhostStats } from '../lib/ghost.js';
 
-function Markdown({ text, cls = 'answer' }) {
-  return html`<div class=${cls} dangerouslySetInnerHTML=${{ __html: renderMarkdown(text) }}></div>`;
+// tail: HTML drawn at the end of the text's last block (the ghost drafts of a streaming reply, lib/ghost.js)
+function Markdown({ text, cls = 'answer', tail = '' }) {
+  return html`<div class=${cls} dangerouslySetInnerHTML=${{ __html: injectGhost(renderMarkdown(text), tail) }}></div>`;
 }
 
 // A reply's text: Markdown, with the model's interface blocks (A2UI) drawn where they stand. segKey: this segment's key
-// among the conversation's blocks (lib/a2ui.js blocksOfPath).
-function Content({ text, live, segKey, rt, act, busy }) {
+// among the conversation's blocks (lib/a2ui.js blocksOfPath). tail: the ghost drafts, after the last text.
+function Content({ text, live, segKey, rt, act, busy, tail = '' }) {
   if (!live && !hasA2ui(text)) return html`<${Markdown} text=${text} />`;
   let n = 0;
-  return splitContent(text, { live }).map((p, i) => (p.t === 'text' ? html`<${Markdown} key=${`t${i}`} text=${p.text} />`
+  const parts = splitContent(text, { live });
+  return parts.map((p, i) => (p.t === 'text' ? html`<${Markdown} key=${`t${i}`} text=${p.text} tail=${i === parts.length - 1 ? tail : ''} />`
     : html`<${A2uiBlock} key=${`b${i}`} rt=${rt} blockKey=${`${segKey}:${n++}`} raw=${p.raw} closed=${p.closed} live=${live} onAction=${act.a2uiSend} onReport=${act.a2uiReport} busy=${busy} />`));
+}
+
+// The ghost-draft readout of a reply: drafts shown, how many became text, their share, how many per step.
+function GhostLine({ segs }) {
+  const s = sumGhostStats(segs.map((g) => g.ghost));
+  if (!s) return null;
+  return html`<div class="ghost-line" title="Ghost drafts: the drafter's guesses shown ahead of the text, and how many of them the model kept">
+    <span class="ghost-swatch"></span>ghost drafts <b>${fmtInt(s.shown)}</b> shown · <b>${fmtInt(s.solid)}</b> kept (${fmtPct(s.rate)}) · <b>${fmt2(s.perStep)}</b> kept/step over ${fmtInt(s.steps)} steps</div>`;
 }
 
 // A user turn made by pressing a button of an interface: what was pressed, with the message it sent one click away.
@@ -131,7 +142,7 @@ function ToolCard({ c, act, live }) {
   </div>`;
 }
 
-function Thinking({ text, live, inReasoning, pref, onSkip, ms }) {
+function Thinking({ text, live, inReasoning, pref, onSkip, ms, tail = '' }) {
   const auto = pref === 'always' ? true : pref === 'never' ? false : live && inReasoning;
   const [user, setUser] = useState(null);
   const open = user == null ? auto : user;
@@ -144,7 +155,7 @@ function Thinking({ text, live, inReasoning, pref, onSkip, ms }) {
     <summary><${Icon} name="chev" /><span class="label">${label}</span><span class="grow mono" style="color:var(--muted);font-size:11px">${fmtInt(words)} words</span>
       ${live && inReasoning && onSkip ? html`<button class="btn" style="height:26px" onClick=${(e) => { e.preventDefault(); onSkip(); }} title="End the reasoning now and answer"><${Icon} name="skip" />Skip reasoning</button>` : null}
     </summary>
-    ${open ? html`<div class="think-body" ref=${body} onScroll=${onScroll}><${Markdown} text=${text} cls="answer" /></div>` : null}
+    ${open ? html`<div class="think-body" ref=${body} onScroll=${onScroll}><${Markdown} text=${text} cls="answer" tail=${tail} /></div>` : null}
   </details>`;
 }
 
@@ -219,11 +230,14 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       const liveSeg = isLive && i === all.length - 1;
       const sum = isNode || g.kind === 'compaction';
       const overflow = g.error && g.error.overflow && !liveSeg && i === all.length - 1;
+      // the ghost drafts of the streaming reply follow its newest text: the answer once it started, else the reasoning
+      const tail = liveSeg && !sum && g.ghost ? ghostTail(g.ghost, performance.now()) : '';
+      const inAnswer = !!g.content;
       return html`
         ${sum && (g.content || liveSeg) ? html`<${Summary} g=${g} live=${liveSeg} compacted=${isNode ? m.compacted : g.compacted} inTurn=${!isNode} auto=${isNode && m.auto} />` : null}
         ${!sum && g.reasoning ? html`<${Thinking} text=${g.reasoning} live=${liveSeg} inReasoning=${liveSeg && !g.content && !(g.toolCalls || []).length && live.inReasoning} pref=${view.settings.showReasoning}
-            onSkip=${liveSeg && view.canSkip ? () => act.skipReasoning() : null} ms=${g.reasoningMs} />` : null}
-        ${!sum && g.content ? html`<${Content} text=${g.content} live=${liveSeg} segKey=${`${m.id}:${i}`} rt=${view.a2ui} act=${act} busy=${busy} />` : null}
+            onSkip=${liveSeg && view.canSkip ? () => act.skipReasoning() : null} ms=${g.reasoningMs} tail=${inAnswer ? '' : tail} />` : null}
+        ${!sum && g.content ? html`<${Content} text=${g.content} live=${liveSeg} segKey=${`${m.id}:${i}`} rt=${view.a2ui} act=${act} busy=${busy} tail=${tail} />` : null}
         ${sum ? null : (g.toolCalls || []).map((c) => html`<${ToolCard} c=${c} act=${act} live=${liveSeg} />`)}
         ${g.error ? html`<div class="err"><b>${g.error.code ? `Error ${g.error.code}` : 'Error'}</b>: ${sum ? 'the summary failed: ' : ''}${g.error.message}${g.error.hint && !sum ? html`<div class="notice">${g.error.hint}</div>` : null}
           ${overflow && !isNode && g.error.canCompact !== false && act.compactRetry ? html`<div class="err-actions"><button class="btn primary" disabled=${busy} onClick=${() => act.compactRetry(m.id)}><${Icon} name="compact" />Compact and retry</button></div>` : null}</div>` : null}
@@ -231,6 +245,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
         ${!liveSeg && g.finish === 'length' ? html`<div class="notice">${sum ? 'The summary reached its token budget and is used as it is.' : 'Stopped at the token limit.'}</div>` : null}`;
     })}
     ${waiting && !view.settings.telemetry ? (view.engineReady ? html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>Prefilling ${live.progressText || ''}</div>` : html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />`) : null}
+    ${isNode ? null : html`<${GhostLine} segs=${all} />`}
     ${!isLive && lastDone ? html`<${StatsLine} s=${lastDone.stats} nCtx=${isNode ? 0 : view.nCtx} info=${methodOf(lastDone)} open=${roOpen} onToggle=${() => setOpenRo(!roOpen)} />` : null}
     ${!isLive && roOpen && passes.length ? (() => {
       // one readout per reply: a tool loop has one generation pass per model turn; show one at a time (the last by default)

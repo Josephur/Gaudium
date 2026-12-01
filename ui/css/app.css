@@ -260,6 +260,14 @@ a { color: var(--link); }
 .stats-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-family: var(--font-mono); font-size: var(--t-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
 .stats-line b { color: var(--fg2); font-weight: 600; }
 .stats-line button.more { border: 0; background: none; color: var(--link); cursor: pointer; font: inherit; padding: 0; }
+/* ghost drafts (js/lib/ghost.js): the drafts of the step running now in grey after the text; the drafts its step rejected
+   fade out (struck through) while the kept ones are already text. Plain inline spans: no layout of their own. */
+.ghost { color: var(--muted); opacity: .6; }
+.ghost-fade { color: var(--muted); text-decoration: line-through; animation: ghost-fade 450ms ease-out forwards; }
+@keyframes ghost-fade { from { opacity: .6; } to { opacity: 0; } }
+.ghost-line { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: var(--t-xs); color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 2px; }
+.ghost-line b { color: var(--fg2); font-weight: 600; }
+.ghost-swatch { width: 10px; height: 10px; border-radius: 2px; border: 1px dashed var(--muted); opacity: .8; }
 
 /* ------------------------------------------------------------------------------------------------ the readout */
 .readout { position: relative; border: 1px solid var(--line2); border-radius: var(--r-l); background: var(--panel); padding: 12px 14px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0;

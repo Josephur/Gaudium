@@ -3023,6 +3023,44 @@ pub(super) fn read_i32s(eng: &mut Qwen3Engine, addr: u64, n: usize) -> Result<Ve
         .collect())
 }
 
+/// [gate] The drafts a step of width `k` may accept: the gate's bound on its valid rows
+/// (`ds_accept_cap`) when the gate is on, else every draft it verifies.
+fn accept_cap(gate_on: bool, gate_rows: u64, k: u64) -> u64 {
+    if gate_on {
+        crate::verified::ds_accept_cap(gate_rows, k + 1)
+    } else {
+        k
+    }
+}
+
+/// [ghost] Reads the drafts of the step whose block of ids is at `ids_addr` (rows 1 ..= the
+/// verified window, `ghost::rows`) and hands them to the request's tap. Observation only: a
+/// read on the copy stream of ids no launch writes now.
+#[allow(clippy::too_many_arguments)]
+fn ghost_out(
+    eng: &mut Qwen3Engine,
+    tap: &crate::ghost::GhostTap,
+    ids_addr: u64,
+    width: u64,
+    cap: u64,
+    room: u64,
+    blk: usize,
+    before_report: bool,
+) -> Result<(), String> {
+    let rows = crate::ghost::rows(width, cap, room, blk as u64);
+    if rows == 0 {
+        return Ok(());
+    }
+    // (rows + 1 <= blk: the window ends inside the block, `ghost_rows_in_block`)
+    let ids = read_i32s(eng, ids_addr, rows as usize + 1)?;
+    tap.emit(&crate::ghost::GhostDraft {
+        ids: ids[1..].to_vec(),
+        width,
+        before_report,
+    });
+    Ok(())
+}
+
 /// Result of the speculative decode phase, folded into the engine's report by the caller.
 pub(super) struct SpecDecodeOut {
     pub decode_ms: f64,
@@ -3263,6 +3301,13 @@ pub(super) fn decode(
         let rt = eng.specdec.as_ref().unwrap();
         [rt.addr["sp_emit0"], rt.addr["sp_emit1"]]
     };
+    // [ghost] each step's block of ids (row 0 its anchor, then its drafts), read back for a
+    // request that asks for ghost drafts once the step that wrote it has completed
+    let ghost = params.ghost.clone();
+    let ids_addrs = {
+        let rt = eng.specdec.as_ref().unwrap();
+        [rt.addr["sp_ids0"], rt.addr["sp_ids1"]]
+    };
     let events = if depth > 1 {
         let mk = || {
             eng.dev
@@ -3451,6 +3496,12 @@ pub(super) fn decode(
             if let Some(b) = branch.as_mut() {
                 b.at_low += u64::from(b.now < b.strict);
             }
+            if let (Some(tap), true) = (&ghost, flights.is_empty()) {
+                // [ghost] no older step is in flight: this step's block was written by a step
+                // that completed (or by the host), and only this launch reads it now
+                let cap = accept_cap(gate_on, gate_rows, k);
+                tryd!(ghost_out(eng, tap, ids_addrs[p], k, cap, budget.remaining(), blk, false));
+            }
             flights.push_back(Flight {
                 k,
                 p,
@@ -3533,11 +3584,7 @@ pub(super) fn decode(
         // [gate] this step verified only its valid rows; its walk wrote the next step's. The
         // drafts it may have accepted are bounded by the verified core (`ds_accept_cap`): a
         // draft from a row that was not computed would not be the target's token.
-        let cap = if gate_on {
-            crate::verified::ds_accept_cap(gate_rows, t)
-        } else {
-            k
-        };
+        let cap = accept_cap(gate_on, gate_rows, k);
         if a as u64 > cap {
             let _ = eng.dev.sync_all();
             return Err(format!(
@@ -3597,6 +3644,15 @@ pub(super) fn decode(
             }
         }
         stats.emitted += step_emitted;
+        if let (Some(tap), Some(next), false) =
+            (&ghost, flights.front(), stopped_by_eos || budget.remaining() == 0)
+        {
+            // [ghost] the step in flight reads the block this step's walk wrote (complete now);
+            // its drafts go out with this step's report, which follows
+            let (nk, np) = (next.k, next.p);
+            let cap = accept_cap(gate_on, gate_rows, nk);
+            tryd!(ghost_out(eng, tap, ids_addrs[np], nk, cap, budget.remaining(), blk, true));
+        }
         eng.live.step(step_emitted, k, a as u64);
         if stopped_by_eos || budget.remaining() == 0 {
             break;

@@ -71,6 +71,7 @@ mod completion;
 mod conn;
 pub mod file_store;
 mod files;
+mod ghost;
 mod jinja;
 mod lanes;
 mod mcp_client;
@@ -155,6 +156,9 @@ pub struct ServerConfig {
     /// Read the A2UI instructions from this file instead of the built-in text, again whenever it
     /// changes on disk (a file that fails its checks is not served; see `a2ui.rs`).
     pub a2ui_prompt: Option<PathBuf>,
+    /// Offer ghost drafts (`--ghost-drafts`, `ghost.rs`): a streamed chat request that asks
+    /// (`gaudium_ghost`) is shown each speculative step's drafts while the step runs.
+    pub ghost_drafts: bool,
     pub verbose: bool,
     /// Serve the debug endpoints (`--debug-endpoints`): `GET /gaudium/requests`, the recent
     /// requests and what each last did (`requests.rs`). Off: those paths answer 404.
@@ -1000,6 +1004,8 @@ impl AppState {
             self.proxy.enabled(),
             a2ui::capabilities_json(self.cfg.a2ui, false),
         );
+        // (only a server started with --ghost-drafts says so: nothing is added without it)
+        out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
         // what this model is and how it runs (the same description the event stream carries)
         out.push_str(&format!(
             ",\"model_desc\":{}",
@@ -5137,6 +5143,13 @@ fn run_prompt(
         .as_ref()
         .and_then(|e| e.live_profile())
         .filter(|h| h.is_live());
+    // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
+    // reply is one streamed chat choice the engine reports its launches for.
+    let ghost_on = crate::verified::ghost_on(
+        state.cfg.ghost_drafts,
+        ghost::asked(val),
+        stream_mode && matches!(api, Api::Chat) && n_out == 1 && live.is_some(),
+    );
     // one writer per choice, all on the request's one stream
     let outs: Vec<Arc<Mutex<StreamOut>>> = (0..n_out)
         .map(|c| {
@@ -5158,7 +5171,8 @@ fn run_prompt(
                     },
                 )
                 .with_index(c as u64)
-                .with_logprobs(lp_top.is_some()),
+                .with_logprobs(lp_top.is_some())
+                .with_ghost(ghost_on),
             ))
         })
         .collect();
@@ -5203,6 +5217,27 @@ fn run_prompt(
         }
     }
 
+    // Ghost drafts: per generation, the bytes its decoder holds back (kept after every token)
+    // and the tap the engine hands each step's drafts to. The tap reads them with a copy of the
+    // decoder, so the reply's own decoder never sees a draft.
+    let ghost_pending: Vec<Option<Arc<Mutex<Vec<u8>>>>> = (0..runs)
+        .map(|_| ghost_on.then(|| Arc::new(Mutex::new(Vec::new()))))
+        .collect();
+    let ghost_taps: Vec<Option<crate::ghost::GhostTap>> = (0..runs)
+        .map(|r| {
+            let pending = Arc::clone(ghost_pending[r].as_ref()?);
+            let tok = Arc::clone(&tok_ref);
+            let writers: Vec<Arc<Mutex<StreamOut>>> =
+                gen_choices[r].iter().map(|&c| Arc::clone(&outs[c])).collect();
+            Some(crate::ghost::GhostTap::new(move |d| {
+                let held = pending.lock().unwrap().clone();
+                let pieces = ghost::pieces(&tok, &held, &d.ids);
+                for o in &writers {
+                    o.lock().unwrap().on_ghost(&pieces, d.width, d.before_report);
+                }
+            }))
+        })
+        .collect();
     let mut last_live_pub = Instant::now();
     let mut lane_done: Option<Box<LaneDone>> = None;
     // The thinking budget's gate, which every generated token passes first (one choice:
@@ -5260,6 +5295,11 @@ fn run_prompt(
                 } else {
                     g.decoder.push(tok_id)
                 };
+                if let Some(held) = &ghost_pending[r] {
+                    let mut h = held.lock().unwrap();
+                    h.clear();
+                    h.extend_from_slice(g.decoder.pending());
+                }
                 let delta = if piece.is_empty() {
                     Delta::default()
                 } else {
@@ -5350,6 +5390,18 @@ fn run_prompt(
                     let images_set = match images {
                         Some(v) => engine.set_request_images(v),
                         None => Ok(()),
+                    };
+                    // a generation with ghost drafts hands its steps' drafts to its tap
+                    let with_ghost;
+                    let params = match &ghost_taps[r] {
+                        Some(tap) => {
+                            with_ghost = Qwen3GenParams {
+                                ghost: Some(tap.clone()),
+                                ..params.clone()
+                            };
+                            &with_ghost
+                        }
+                        None => params,
                     };
                     let rep = images_set.and_then(|()| {
                         engine.generate_cancellable(prompt, params, Some(&flag), &mut |t| {

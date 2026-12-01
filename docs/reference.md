@@ -335,6 +335,15 @@ Serve options:
                         never names the <a2ui-json> tags is not used: the last good
                         version (or the built-in text) stays, the reason is logged and
                         shown under instructions_source in GET /gaudium/a2ui
+  --ghost-drafts        Offer ghost drafts: a streamed chat request of one choice that
+                        asks with the field gaudium_ghost: true is shown the drafts each
+                        speculative step verifies while the step runs (a gaudium_ghost
+                        member on its chunks: the step's drafts as text, then how many
+                        became text and how many faded). Read-only: the tokens are the
+                        same with it on or off. /props says ghost_drafts when it is on;
+                        the Web UI then offers it in its settings. Requests that do not
+                        ask are unchanged. Chain DSpine / MTP steps of the Qwen engine
+                        without --parallel; other engines send no drafts
   --tls-cert <file>     Serve HTTPS as well: the PEM certificate (with its chain) for
   --tls-key <file>      the server, and its unencrypted PEM private key. HTTP and HTTPS
                         then share the port, and a plain-HTTP request is answered with a
