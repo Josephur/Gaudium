@@ -148,6 +148,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"),
     ("GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"),
     ("GAUDIUM_MOEACT_ELF", "moe_act_gaudi2.o"),
+    ("GAUDIUM_MOESGATE_ELF", "moe_slot_gate_gaudi2.o"),
     ("GAUDIUM_W4GATE_ELF", "moe_w4_gate_gaudi2.o"),
     ("GAUDIUM_W4GATE0_ELF", "moe_w4_gate0_gaudi2.o"),
     ("GAUDIUM_W4PLAN_ELF", "moe_w4_plan_gaudi2.o"),

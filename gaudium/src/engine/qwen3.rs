@@ -101,6 +101,12 @@ pub struct Qwen3Config {
     /// [moe] Routed MoE form: stacked BF16 experts read through the vendor expert-select node
     /// (decode reads only the routed experts); default: the dense-masked wide MLP.
     pub moe_routed: bool,
+    /// [moe] HBM cap of the routed form's expert tensors in MiB (`--moe-cache-mb`); 0 = every
+    /// expert on the card. Experts past the cap live in host memory (`engine/moe_slots.rs`).
+    pub moe_cache_mb: u64,
+    /// [moe] Host memory the slot cache may keep spilled experts in, MiB
+    /// (`--moe-cache-host-mb`); 0 = as many layers as the cap is spread over best.
+    pub moe_cache_host_mb: u64,
     /// Prompt-tail tile lengths `1..=N` whose prefill recipes are loaded (compiled on a recipe
     /// cache miss) while the engine loads, so the first request of a prompt length does not pay
     /// for them inside its time to first token. 0 = on first use (the default).
@@ -155,6 +161,8 @@ impl Qwen3Config {
             fp8_calibrate: false,
             moe_form: crate::verified::IkMoeForm::IkMoeAuto,
             moe_routed: false,
+            moe_cache_mb: 0,
+            moe_cache_host_mb: 0,
             prefill_warm_rows: 0,
             request_reset: None,
             step: crate::engine::step_opts::StepOpts::from_env(),
@@ -382,6 +390,45 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
         cfg.fp8_calibrate || cfg.kv_calibrate,
     );
     crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_ok)
+}
+
+/// [moe] Name of the one region that holds the gate blocks of every spilled layer.
+pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
+
+/// [moe] The routed-expert slot cache of a load (`--moe-cache-mb`, `engine/moe_slots.rs`):
+/// `None` when no cap is set or every expert fits under it. The plan depends on the flags and
+/// the model alone (not on the host's free memory), so the off-card cache build makes the same
+/// graphs; the host memory is admitted when the load maps the store.
+fn moe_slot_plan(
+    cfg: &Qwen3Config,
+    spec: &ModelSpec,
+    n_lanes: usize,
+) -> Result<Option<crate::engine::moe_slots::SlotPlan>, String> {
+    if cfg.moe_cache_mb == 0 {
+        return Ok(None);
+    }
+    if !(spec.is_moe() && spec.moe_routed) {
+        return Err("--moe-cache-mb caps the routed form's expert tensors: give --moe-form routed".into());
+    }
+    if n_lanes > 1 {
+        return Err("--moe-cache-mb serves one lane (the slot gates serve one step at a time)".into());
+    }
+    // the widest pass of a trunk layer: one row, or a verify launch of the widest draft
+    let rows = cfg
+        .spec
+        .as_ref()
+        .map_or(1, |sc| sc.draft_k.iter().copied().max().unwrap_or(0) + 1);
+    let host = match cfg.moe_cache_host_mb {
+        0 => u64::MAX,
+        mb => mb.saturating_mul(1 << 20),
+    };
+    let p = crate::engine::moe_slots::SlotPlan::new(
+        spec,
+        cfg.moe_cache_mb.saturating_mul(1 << 20),
+        host,
+        rows,
+    )?;
+    Ok((p.plan != crate::verified::MsPlan::MsAll).then_some(p))
 }
 
 // [moe hook] recipe pre-compilation without the card
@@ -1411,6 +1458,9 @@ pub struct Qwen3Engine {
     wave_recipes: HashMap<prefill::WaveKey, CompiledRecipe>,
     // [moe hook] routed-experts prefill recipes (owns recipes: must drop before `dev`)
     moe_rx: moe_rt::RoutedPrefill,
+    /// [moe] The routed-expert slot cache (`--moe-cache-mb`): host store mapped for the device,
+    /// service thread, streams (must drop before `dev`).
+    moe_slots: Option<crate::engine::moe_slots::SlotRt>,
 
     // Reusable pinned host staging buffers (must drop before `dev`)
     stage_io: PinnedBuf, // small scalar + logits D2H/H2D
@@ -1598,10 +1648,31 @@ impl Qwen3Engine {
         let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let max_chunks = max_ctx / KV_CHUNK;
         let pf_opts = prefill::PrefillOpts::from_config(cfg)?;
+        // [moe] the routed-expert slot cache (`--moe-cache-mb`), before any graph is built
+        let moe_plan = moe_slot_plan(cfg, &spec, n_lanes)?;
+        if let Some(p) = &moe_plan {
+            spec.moe_slots = p.moe_slots();
+            if cfg.verbose || plan_only {
+                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                let (s, _) = spec.moe_slots.spill(spec.n_experts).unwrap_or((spec.n_experts, 0));
+                eprintln!(
+                    "[gaudium] moe cache: {} of {} layers keep {s} of {} experts on the card: {:.2} GiB of experts in HBM, {:.2} GiB in host memory (one pass needs {} experts)",
+                    p.spilled_layers().len(),
+                    spec.n_layers,
+                    spec.n_experts,
+                    gib(p.device_bytes()),
+                    gib(p.host_bytes()),
+                    p.need
+                );
+            }
+        }
 
         // 2. Configure TPC-C kernel ELFs & Synapse GC glue BEFORE opening SynapseAI
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
         let mut required_elfs: Vec<&str> = required_elfs.to_vec();
+        if moe_plan.is_some() {
+            required_elfs.push("GAUDIUM_MOESGATE_ELF"); // [moe] the slot gate
+        }
         if crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(&spec)) {
             required_elfs.extend_from_slice(kv8::KV8_ELFS); // [kv8]
         }
@@ -1694,6 +1765,9 @@ impl Qwen3Engine {
         let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
 
         for (name, _dt, _dims, bytes) in step_gbs.last().unwrap().persistent_tensor_specs() {
+            if name.ends_with("_EGATE") {
+                continue; // [moe] the gate blocks live in one region (below)
+            }
             if is_kv_tensor(&name) {
                 kv_specs.insert(name, bytes);
             } else if is_gdn_state_tensor(&name) {
@@ -1711,6 +1785,18 @@ impl Qwen3Engine {
         }
         // [step] second cursor buffer of the enqueue-ahead K=0 decode
         step_act_specs.insert("cursor_b".to_string(), 4);
+        // [moe] the slot cache: every spilled layer's gate block in one region (the host reads
+        // them in one copy) and the prefill's staging tensors
+        if let Some(p) = &moe_plan {
+            let n_spilled = p.spilled_layers().len();
+            weight_specs.insert(
+                MOE_GATE_REGION.to_string(),
+                crate::engine::moe_slots::SlotRt::gate_region_bytes(&spec, n_spilled),
+            );
+            let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
+            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
+            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
+        }
         if !spec.norm_plus1 {
             weight_specs
                 .entry("norm_ones".to_string())
@@ -2740,6 +2826,16 @@ impl Qwen3Engine {
         packer.ext = Some(&ext_packer);
         packer.kv8 = kv8_cal.as_ref().map(|(c, _)| c); // [kv8] the layers' scale tables
 
+        // [moe] the slot cache: host store and books (its copies start after the upload)
+        let mut moe_slots = match moe_plan {
+            Some(p) => Some(crate::engine::moe_slots::SlotRt::new(
+                &mut dev,
+                &spec,
+                p,
+                prefill_tile,
+            )?),
+            None => None,
+        };
         let mut stage_upload = dev
             .alloc_pinned(STAGE_BUF_BYTES)
             .map_err(|e| format!("alloc pinned upload stage: {e}"))?;
@@ -2773,6 +2869,56 @@ impl Qwen3Engine {
                 continue;
             }
             let expected = weight_specs[name];
+            // [moe] slot cache buffers: zeroed gate blocks and control, the initial tables,
+            // the slots' share of each spilled layer's stacked experts (all of them go to the
+            // host store); the staging tensors are written before every use
+            if let Some(rt) = moe_slots.as_mut() {
+                if name == MOE_GATE_REGION || name == crate::engine::moe::GATE_CTL {
+                    dev.zero_hbm_chunked(addr, expected, &stage_upload)
+                        .map_err(|e| format!("zero {name}: {e}"))?;
+                    continue;
+                }
+                if name.starts_with(crate::engine::moe::STAGE_PFX) {
+                    continue;
+                }
+                let layer = name
+                    .strip_prefix('L')
+                    .and_then(|r| r.split_once('_'))
+                    .and_then(|(l, k)| Some((l.parse::<usize>().ok()?, k)));
+                if let Some((l, key)) = layer.filter(|(l, _)| rt.layers().contains(l)) {
+                    match key {
+                        "ESLOT" => {
+                            let t = rt
+                                .initial_table(l)
+                                .ok_or_else(|| format!("moe cache: no table of layer {l}"))?;
+                            if t.len() as u64 != expected {
+                                return Err(format!("moe cache: table '{name}' holds {} bytes != {expected}", t.len()));
+                            }
+                            up.put(&t, addr)
+                                .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                            uploaded_bytes += expected;
+                            continue;
+                        }
+                        "EW12" | "EW3" => {
+                            let t_pack = Instant::now();
+                            let full = packer.pack_weight(name)?;
+                            pack_s += t_pack.elapsed().as_secs_f64();
+                            let part = rt.take_stacked(l, key, &full)?;
+                            if part.len() as u64 != expected {
+                                return Err(format!(
+                                    "moe cache: '{name}' slots hold {} bytes != expected graph tensor size {expected}",
+                                    part.len()
+                                ));
+                            }
+                            up.put(part, addr)
+                                .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                            uploaded_bytes += expected;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let t_pack = Instant::now();
             // a concatenation of checkpoint tensors goes up part by part, with no host copy
             if let Some(parts) = packer.concat_parts(name)? {
@@ -2840,6 +2986,21 @@ impl Qwen3Engine {
             &mut stage_upload,
         )
         .map_err(|e| format!("upload samp_rsel: {e}"))?;
+        // [moe] the slot cache: each spilled layer's gate block in the region, then the thread
+        if let Some(rt) = moe_slots.as_mut() {
+            let region = weights_addr[MOE_GATE_REGION];
+            let blk = crate::engine::moe::gate_block_elems(&spec) * 4;
+            for (i, &l) in rt.layers().to_vec().iter().enumerate() {
+                weights_addr.insert(format!("L{l}_EGATE"), region + i as u64 * blk);
+            }
+            rt.start(
+                &spec,
+                crate::engine::moe_slots::SlotAddrs {
+                    weights: &weights_addr,
+                    gate_region: region,
+                },
+            )?;
+        }
         // [lanes] the batched steps bind the weights as the single-stream steps do
         let mut lane_rt = match (lane_plan, lane_alloc) {
             (Some(lp), Some((act, io))) => Some(lanes_rt::LaneRt::new(
@@ -3041,6 +3202,7 @@ impl Qwen3Engine {
             lin_layer_recipes,
             wave_recipes,
             moe_rx,
+            moe_slots,
             stage_io,
             lp_ring,
             weights_addr,
@@ -3477,7 +3639,34 @@ impl Qwen3Engine {
             }
         }
         let is_eos = |tok: i32| eos_ids.contains(&tok);
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        // [moe] a failed slot cache ends the request at once: steps after the failure may have
+        // read slots the host never filled, so none of their tokens is handed on
+        let slots_failed = self.moe_slots.as_ref().map(|rt| rt.failed_flag());
+        if slots_failed
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return Err(format!(
+                "the MoE slot cache failed in an earlier request{}; reload the model",
+                self.moe_slots
+                    .as_ref()
+                    .and_then(|rt| rt.take_fatal())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            ));
+        }
+        let is_failed = || {
+            slots_failed
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+        };
+        let is_cancelled =
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || is_failed();
+        let mut on_token = |tok: i32| {
+            if !is_failed() {
+                on_token(tok);
+            }
+        };
         let penalised = params.host_picked();
         self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
         self.gram = params
@@ -3507,6 +3696,9 @@ impl Qwen3Engine {
         spec::readout::arm(self, params.temperature > 0.0); // [readout hook] step byte model
         self.live.prefill_progress(0);
 
+        if let Some(rt) = &self.moe_slots {
+            rt.set_busy(true); // [moe] serve the slot gates without pause
+        }
         let res = self.run_generate_inner(
             prompt_ids,
             params,
@@ -3515,6 +3707,18 @@ impl Qwen3Engine {
             &is_cancelled,
             &mut on_token,
         );
+        // [moe] a gate that gave up ran its layer on slots the host never filled
+        let verbose = self.verbose;
+        let res = match self.moe_slots.as_ref().map(|rt| {
+            rt.set_busy(false);
+            if verbose {
+                eprintln!("[gaudium] {}", rt.report());
+            }
+            rt.take_fatal()
+        }) {
+            Some(Some(e)) => Err(e),
+            _ => res,
+        };
         self.live.end_request();
         request_reset::end_request(self, prompt_ids.len() as u64, &res);
         // prefix reuse: what the request leaves for the next one (nothing after an error)
@@ -3896,6 +4100,8 @@ impl Qwen3Engine {
                     // [moe hook] routed form: this layer's routed experts and tail -> xout
                     self.moe_rx.launch_layer(
                         &self.dev,
+                        &self.spec,
+                        self.moe_slots.as_mut(),
                         if self.spec.is_full_attention_layer(l) {
                             &rx_attn_scratch
                         } else {
@@ -4441,7 +4647,14 @@ fn is_gdn_state_tensor(name: &str) -> bool {
 pub(crate) fn is_weight_or_table(name: &str) -> bool {
     if matches!(
         name,
-        "embed_table" | "W_lm" | "w_final" | "norm_ones" | "rope_c" | "rope_s" | "zero_slot"
+        "embed_table"
+            | "W_lm"
+            | "w_final"
+            | "norm_ones"
+            | "rope_c"
+            | "rope_s"
+            | "zero_slot"
+            | crate::engine::moe::GATE_CTL
     ) {
         return true;
     }

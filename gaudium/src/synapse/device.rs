@@ -84,6 +84,9 @@ pub struct HpuDevice {
     compute2: SynStreamHandle,
     h2d: SynStreamHandle,
     d2h: SynStreamHandle,
+    /// Streams made after the open for a component's own copies ([`Self::create_stream`]):
+    /// drained and destroyed with the four above.
+    extra: Vec<SynStreamHandle>,
     ledger: HbmLedgerGuard,
     allocs: Vec<HbmAllocRecord>,
     shared_ws_addr: u64,
@@ -176,6 +179,7 @@ impl HpuDevice {
             compute2,
             h2d,
             d2h,
+            extra: Vec::new(),
             ledger: HbmLedgerGuard::new(),
             allocs: Vec::new(),
             shared_ws_addr: 0,
@@ -217,6 +221,20 @@ impl HpuDevice {
 
     pub fn h2d_stream(&self) -> SynStreamHandle {
         self.h2d
+    }
+
+    /// Makes one more generic stream, for a component that copies on its own (a thread of its
+    /// own, for one): it is synchronized with the others in [`Self::sync_all`] and
+    /// [`Self::drain_all`] and destroyed with the device.
+    pub fn create_stream(&mut self, label: &'static str) -> Result<SynStreamHandle, SynapseError> {
+        let mut h: SynStreamHandle = std::ptr::null_mut();
+        // SAFETY: the device is acquired (it is open for as long as `self` lives); valid output
+        // pointer.
+        syn_check(label, unsafe {
+            (self.api.syn_stream_create_generic)(&mut h, self.dev_id, 0)
+        })?;
+        self.extra.push(h);
+        Ok(h)
     }
 
     pub fn d2h_stream(&self) -> SynStreamHandle {
@@ -317,7 +335,10 @@ impl HpuDevice {
 
     /// Synchronizes all 4 device streams (compute, compute2, h2d, d2h).
     pub fn sync_all(&self) -> Result<(), SynapseError> {
-        for s in [self.compute, self.compute2, self.h2d, self.d2h] {
+        for s in [self.compute, self.compute2, self.h2d, self.d2h]
+            .into_iter()
+            .chain(self.extra.iter().copied())
+        {
             if !s.is_null() {
                 // SAFETY: Streams are owned by `self` and alive until `Drop`.
                 unsafe { self.sync_stream(s)? };
@@ -790,7 +811,10 @@ impl HpuDevice {
     /// Drains all streams immediately and moves `DeviceGuard` to `DevDraining` (`AGENTS.md` §8).
     pub fn drain_all(&mut self) {
         self.guard.emergency_drain();
-        for s in [self.compute, self.compute2, self.h2d, self.d2h] {
+        for s in [self.compute, self.compute2, self.h2d, self.d2h]
+            .into_iter()
+            .chain(self.extra.iter().copied())
+        {
             if !s.is_null() {
                 unsafe {
                     (self.api.syn_stream_synchronize)(s);
@@ -828,7 +852,10 @@ impl Drop for HpuDevice {
                 (self.api.syn_device_free)(self.dev_id, alloc.addr, 0);
             }
         }
-        for s in [self.compute, self.compute2, self.h2d, self.d2h] {
+        for s in [self.compute, self.compute2, self.h2d, self.d2h]
+            .into_iter()
+            .chain(self.extra.drain(..))
+        {
             if !s.is_null() {
                 unsafe {
                     (self.api.syn_stream_destroy)(s);
@@ -885,6 +912,12 @@ pub struct PinnedBuf {
 }
 
 impl PinnedBuf {
+    /// The start of the buffer, for a copy enqueued from another thread (the buffer must outlive
+    /// the copy).
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

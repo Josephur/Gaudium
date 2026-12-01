@@ -38,6 +38,10 @@
 //!   experts and the layer tail of a tile run in one generic recipe
 //!   ([`build_prefill_routed_graph`]) that does not depend on the layer kind or on the KV chunk
 //!   count, at a small set of padded row counts ([`routed_prefill_rows`]).
+//! - **Slots.** With `--moe-cache-mb` (`ModelSpec::moe_slots`, `engine/moe_slots.rs`) a spilled
+//!   layer's stacked tensors hold only its slots: each decode pass reads them through a slot gate
+//!   that maps the router's ids to slots (and waits for the host when an expert has none), and the
+//!   prefill reads the slots and a staging tensor of the experts in no slot.
 
 use std::collections::BTreeMap;
 
@@ -114,7 +118,10 @@ pub fn down_site(spec: &ModelSpec) -> &'static str {
 /// layer: the router, the shared-expert gate, the routed form's stacked expert tensors,
 /// per-channel weight scales and site cast scales.
 pub(crate) fn is_ext_layer_weight(suffix: &str) -> bool {
-    matches!(suffix, "W_router" | "W_sgate" | "EW12" | "EW3")
+    matches!(
+        suffix,
+        "W_router" | "W_sgate" | "EW12" | "EW3" | "ESLOT" | "EGATE"
+    )
         || is_fp8_aux_suffix(suffix)
         || crate::engine::qwen3::kv8::is_kv8_suffix(suffix) // [kv8] the FP8 K/V scale tables
 }
@@ -151,6 +158,9 @@ fn stacked_views(
     d1: u64,
     ne: u64,
 ) -> Vec<TensorId> {
+    if ne == 0 {
+        return Vec::new();
+    }
     if let Some(v0) = gb.find_tensor(&format!("{lpfx}{key}_v0")) {
         let mut views = vec![v0];
         for e in 1..ne {
@@ -178,11 +188,80 @@ fn stacked_views(
         .collect()
 }
 
+/// Lanes of the slot gate's flag vector at the start of a layer's gate block (`EGATE`); the
+/// expert ids follow it.
+pub const GATE_FLAG_LANES: u64 = 64;
+/// Name of the host-written control vector every slot gate reads (`[0]` = release).
+pub const GATE_CTL: &str = "moe_gate_ctl";
+/// Name prefix of the prefill's staging tensors (`MS_EW12`, `MS_EW3`): the experts of a spilled
+/// layer that are in no slot, for one layer pass.
+pub const STAGE_PFX: &str = "MS_";
+
+/// i32 elements of one layer's gate block: the flag vector, then room for the expert ids of the
+/// widest pass.
+pub fn gate_block_elems(spec: &ModelSpec) -> u64 {
+    GATE_FLAG_LANES + spec.moe_slots.gate_ids
+}
+
+/// Trunk layer of a weight prefix `L<l>_` (`None` for the generic prefill prefix `L_` and the MTP
+/// head's `M_`).
+pub fn trunk_layer(wpfx: &str) -> Option<usize> {
+    wpfx.strip_prefix('L')?.strip_suffix('_')?.parse().ok()
+}
+
+/// The slot gate of a spilled layer's pass of `t` rows (`gaudium_moe_slot_gate`): the router's
+/// expert ids `rid` in, the slot of every assignment out (and the layer's gate block `<wpfx>EGATE`
+/// written for the host). The layer's table `<wpfx>ESLOT` names each expert's slot.
+fn append_slot_gate(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    rid: TensorId,
+    wpfx: &str,
+    apfx: &str,
+    t: u64,
+    slots: u64,
+) -> TensorId {
+    let ek = spec.experts_per_tok;
+    let ms = spec.moe_slots;
+    // the pass's ids fit the gate block and its experts the slots (`ms_pass_fits_block`,
+    // `ms_need_covers_pass`, `ms_plan_slots_cover_need`)
+    assert!(
+        crate::verified::ms_pass_ok(t, ms.rows),
+        "slot gate of {t} rows: the slot plan holds passes of at most {} rows",
+        ms.rows
+    );
+    let table =
+        gb.get_or_add_persistent_tensor(format!("{wpfx}ESLOT"), SynDataType::Int32, &[spec.n_experts]);
+    let ctl = gb.get_or_add_persistent_tensor(GATE_CTL, SynDataType::Int32, &[GATE_FLAG_LANES]);
+    let blk = gb.add_persistent_tensor(
+        format!("{wpfx}EGATE"),
+        SynDataType::Int32,
+        &[gate_block_elems(spec)],
+    );
+    // the host reads the gate block while the step runs: the graph compiler must not lend its
+    // memory to intermediates of earlier nodes (persistent-output reuse) before the gate writes it
+    gb.set_noreuse(true);
+    let sid = gb.add_intermediate(format!("{apfx}sid"), SynDataType::Int32, &[ek, t]);
+    gb.add_node(
+        "gaudium_moe_slot_gate",
+        format!("{apfx}sgate"),
+        &[rid, table, ctl],
+        &[sid, blk],
+        &u32_params(&[slots as u32]),
+    );
+    sid
+}
+
 /// Appends the routed experts of `t` rows: `r {H, t} = sum_k w_k expert_k(h2)` per row, from the
 /// stacked BF16 expert tensors `<wpfx>EW12` / `<wpfx>EW3` (EW12 = per expert the gate rows then
 /// the up rows, `[NE][2 EF][H]`; EW3 = `[NE][H][EF]`) and the routing tables `rid` (ids) and
 /// `rwb` (weights). `group_rows` > 0 runs one node per group of at most that many rows.
 /// Node and intermediate names start with `apfx`; `r` is the caller's output tensor.
+///
+/// A spilled trunk layer (`ModelSpec::moe_slots`) holds only its slots in the stacked tensors:
+/// a decode pass reads them through its slot gate. The generic prefill recipe (`wpfx == "L_"`)
+/// of a spilled layer (`stage` true) reads the slots and then the staging tensors, at the indices
+/// the host wrote into `rid` (`engine/moe_slots.rs`).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts(
     gb: &mut GraphBuilder,
@@ -195,13 +274,29 @@ fn append_routed_experts(
     apfx: &str,
     t: u64,
     group_rows: u64,
+    stage: bool,
 ) {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
-    let mut experts = stacked_views(gb, wpfx, "EW12", hid, 2 * ef, ne);
-    experts.extend(stacked_views(gb, wpfx, "EW3", ef, hid, ne));
+    let ms = spec.moe_slots;
+    let layer_slots = trunk_layer(wpfx).map(|l| ms.layer_slots(l as u64, spec.n_layers, ne));
+    let (sl, staged) = match (stage, ms.spill(ne)) {
+        (true, Some((s, x))) => (s, x),
+        (true, None) => panic!("a staged prefill recipe for a model whose experts all fit"),
+        (false, _) => (layer_slots.unwrap_or(ne), 0),
+    };
+    let rid = if layer_slots.is_some_and(|s| s < ne) {
+        append_slot_gate(gb, spec, rid, wpfx, apfx, t, sl)
+    } else {
+        rid
+    };
+    let mut experts = stacked_views(gb, wpfx, "EW12", hid, 2 * ef, sl);
+    experts.extend(stacked_views(gb, STAGE_PFX, "EW12", hid, 2 * ef, staged));
+    experts.extend(stacked_views(gb, wpfx, "EW3", ef, hid, sl));
+    experts.extend(stacked_views(gb, STAGE_PFX, "EW3", ef, hid, staged));
+    let ne = experts.len() as u64 / 2;
     let mp = MoeParamsV4 {
         activation: MOE_ACTIVATION_MODE_SILU,
         experts_min: 0,
@@ -269,8 +364,14 @@ pub(crate) const ROUTED_PREFILL_INPUTS: [(&str, &str); 5] = [
 /// experts of `t` rows (one node: prefill rows are the same rows in every run of a request) and
 /// the layer tail `L_out = x2 + (mo + r)`. Inputs are the layer recipe's post-attention residual
 /// `x2`, its normed rows `h2`, the routing tables and the gated shared expert's output `mo`.
-pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!("g_moe_rx_T{t}"));
+/// `stage`: the form of a spilled layer (`g_moe_rxs_T{t}_S{slots}_X{stage}`), whose `rx_rid`
+/// holds slot and staging indices instead of expert ids.
+pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64, stage: bool) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(if let (true, Some((s, x))) = (stage, spec.moe_slots.spill(spec.n_experts)) {
+        format!("g_moe_rxs_T{t}_S{s}_X{x}")
+    } else {
+        format!("g_moe_rx_T{t}")
+    });
     let hid = spec.hidden;
     let ek = spec.experts_per_tok;
     let h2 = gb.add_persistent_tensor("rx_h2", SynDataType::Bf16, &[hid, t]);
@@ -279,7 +380,7 @@ pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
     let x2 = gb.add_persistent_tensor("rx_x2", SynDataType::Bf16, &[hid, t]);
     let mo = gb.add_persistent_tensor("rx_mo", SynDataType::Bf16, &[hid, t]);
     let r = gb.add_intermediate("rx_r", SynDataType::Bf16, &[hid, t]);
-    append_routed_experts(&mut gb, spec, h2, rid, rwb, r, "L_", "rx_", t, 0);
+    append_routed_experts(&mut gb, spec, h2, rid, rwb, r, "L_", "rx_", t, 0, stage);
     let sr = gb.add_intermediate("rx_sr", SynDataType::Bf16, &[hid, t]);
     gb.op_add_bf16("rx_sr_add", mo, r, sr);
     let out = gb.add_persistent_tensor("L_out", SynDataType::Bf16, &[hid, t]);
@@ -440,7 +541,7 @@ pub(crate) fn append_moe_mlp_as(
             return (mo, None);
         }
         let r = gb.add_persistent_tensor(format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, MOE_GROUP_ROWS);
+        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, MOE_GROUP_ROWS, false);
         let sr = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
         gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
         mo = sr;
@@ -609,7 +710,7 @@ mod tests {
         assert!(!anames.iter().any(|n| n == "L_EW12" || n == "L_out"));
 
         // the routed-experts recipe: stacked BF16 experts (never quantised), the tail, 7 bindings
-        let rx = build_prefill_routed_graph(&spec, 4);
+        let rx = build_prefill_routed_graph(&spec, 4, false);
         let rspecs = rx.persistent_tensor_specs();
         let rget = |n: &str| rspecs.iter().find(|s| s.0 == n).cloned();
         let ew12 = rget("L_EW12").unwrap();
@@ -632,11 +733,11 @@ mod tests {
         // one recipe whatever the layer kind or chunk count; another per padded row count
         assert_eq!(
             rx.fingerprint("1.24.2"),
-            build_prefill_routed_graph(&spec, 4).fingerprint("1.24.2")
+            build_prefill_routed_graph(&spec, 4, false).fingerprint("1.24.2")
         );
         assert_ne!(
             rx.fingerprint("1.24.2"),
-            build_prefill_routed_graph(&spec, 8).fingerprint("1.24.2")
+            build_prefill_routed_graph(&spec, 8, false).fingerprint("1.24.2")
         );
         let dense = {
             let mut d = qwen36_moe_spec();
@@ -832,5 +933,74 @@ mod tests {
         assert_eq!(pool.get("L_h2_sa"), Some(&1004));
         // plain weights are bound by the engine's own suffix lists; layer 10 is another layer
         assert_eq!(pool.len(), 5);
+    }
+
+    #[test]
+    fn spilled_layers_gate_their_ids_and_stage_their_prefill() {
+        use crate::engine::qwen3::spec::build_spec_step_graph;
+        let mut spec = qwen36_moe_spec();
+        spec.moe_routed = true;
+        let (e12, e3) = crate::engine::moe_slots::expert_bytes(&spec);
+        let per_layer = 256 * (e12 + e3);
+        // a cap 2.5 layers' worth short of the experts: the 40 layers give up 17 slots each (one
+        // layer's worth of them comes back as the staging tensors)
+        let budget = 40 * per_layer - 5 * per_layer / 2;
+        let p = crate::engine::moe_slots::SlotPlan::new(&spec, budget, u64::MAX, 5).unwrap();
+        assert_eq!(p.plan, crate::verified::MsPlan::MsSpill(40, 239));
+        assert!(p.device_bytes() <= budget && p.host_bytes() == 40 * per_layer);
+        // what the load allocates: every layer's slots and the staging tensors, within the cap
+        let ms0 = p.moe_slots();
+        let (s, x) = ms0.spill(256).unwrap();
+        let slots: u64 = (0..40).map(|l| ms0.layer_slots(l, 40, 256)).sum();
+        assert_eq!((s, x), (239, 17));
+        assert!((slots + x) * (e12 + e3) <= budget);
+        spec.moe_slots = p.moe_slots();
+        assert_eq!(spec.moe_slots.gate_ids, 64);
+        let count = |gb: &GraphBuilder, guid: &str| {
+            gb.node_io_views().iter().filter(|n| n.guid == guid).count()
+        };
+        let gb = build_spec_step_graph(&spec, 4096, 1, 5, 5, None, &[]);
+        assert_eq!(count(&gb, "gaudium_moe_slot_gate"), 40);
+        let specs = gb.persistent_tensor_specs();
+        let get = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(get("L7_EW12").unwrap().2, vec![2048, 1024, 239]);
+        assert_eq!(get("L7_EW3").unwrap().2, vec![512, 2048, 239]);
+        assert_eq!(get("L7_ESLOT").unwrap().2, vec![256]);
+        assert_eq!(get("L7_EGATE").unwrap().2, vec![128]);
+        assert_eq!(get(GATE_CTL).unwrap().2, vec![64]);
+        // the expert-select node reads the slots at the gate's indices
+        let views = gb.node_io_views();
+        let node = views
+            .iter()
+            .find(|n| n.guid == "moe_bf16" && n.name.starts_with("L7_"))
+            .unwrap();
+        assert_eq!(node.inputs.len(), 3 + 2 * 239);
+        let gate = views
+            .iter()
+            .find(|n| n.guid == "gaudium_moe_slot_gate" && n.name.starts_with("L7_"))
+            .unwrap();
+        assert_eq!(node.inputs[1].id, gate.outputs[0].id);
+        // the MTP head's own experts are never spilled
+        assert_eq!(count(&gb, "moe_bf16"), 40);
+        // prefill of a spilled layer: the slots, then the staged experts
+        let rx = build_prefill_routed_graph(&spec, 8, true);
+        assert!(rx.recipe_name().contains("_S239_X17"));
+        let rs = rx.persistent_tensor_specs();
+        let rget = |n: &str| rs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(rget("L_EW12").unwrap().2, vec![2048, 1024, 239]);
+        assert_eq!(rget("MS_EW12").unwrap().2, vec![2048, 1024, 17]);
+        assert_eq!(rget("MS_EW3").unwrap().2, vec![512, 2048, 17]);
+        let rv = rx.node_io_views();
+        let n = rv.iter().find(|n| n.guid == "moe_bf16").unwrap();
+        assert_eq!(n.inputs.len(), 3 + 2 * 256);
+        // a cap that holds every expert spills nothing
+        let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
+        assert_eq!(all.plan, crate::verified::MsPlan::MsAll);
+        // host memory for 20 layers only: 20 layers give up 34 slots each
+        let half = crate::engine::moe_slots::SlotPlan::new(&spec, budget, 20 * per_layer, 5).unwrap();
+        assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 222));
+        assert_eq!(half.spilled_layers(), (20..40).collect::<Vec<_>>());
+        // too little host memory for the spill: refused with the numbers
+        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, budget, per_layer, 5).is_err());
     }
 }

@@ -270,6 +270,12 @@ Serve options:
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
+  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
+                        at most MB MiB of them on the card (slots and the prefill's
+                        staging), the rest in host memory
+                        and copied into a slot when a step routes to them (0 = off)
+  --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
+                        (default: no cap; fewer layers spill when it is lower)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -821,6 +827,12 @@ Generate options:
                         geometry fits, else dense), dense (one masked wide MLP per
                         layer) or routed (only the selected experts are read; its own
                         token stream)
+  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
+                        them on the card (slots and the prefill's staging), the rest
+                        in host memory and copied into a
+                        slot when a step routes to them (0 = off, the default)
+  --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
+                        fewer layers spill when it is lower)
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

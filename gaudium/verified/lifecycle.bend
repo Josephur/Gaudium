@@ -482,6 +482,104 @@ law slot_rollback_roundtrip:
 def slot_rollback_roundtrip():
   {==}
 
+# The routed-expert slot cache (`engine::moe_slots`) takes a slot for a fill one way: a FREE slot, or a READY
+# slot whose expert the waiting gate does not need, and a READY one only while no launch can read the layer's
+# slots (`quiet`: the device is parked at this layer's gate, or idle with every launch synchronized). Every
+# other slot stays as it is (the shell treats an unchanged state as a refusal).
+def slot_take_ready(needed: Bool, quiet: Bool) -> SlotState:
+  match needed:
+    case True{}:
+      SlotReady{}
+    case False{}:
+      match quiet:
+        case True{}:
+          SlotFilling{}
+        case False{}:
+          SlotReady{}
+
+def slot_take(s: SlotState, needed: Bool, quiet: Bool) -> SlotState:
+  match s:
+    case SlotFree{}:
+      SlotFilling{}
+    case SlotReady{}:
+      slot_take_ready(needed, quiet)
+    case other:
+      other
+
+# promise: a slot whose expert the waiting gate needs is never taken for another expert.
+# harm: the gate would be released onto a slot that is being overwritten, and the step would read half of another expert.
+# catches: the needed test dropped (a ready slot taken whenever the device is quiet)
+law slot_take_keeps_needed:
+  for quiet: Bool
+  {slot_take(SlotReady{}, True{}, quiet) == SlotReady{} : SlotState}
+
+def slot_take_keeps_needed(quiet):
+  match quiet:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: while a launch may still read the layer's slots, only a free slot is taken.
+# harm: a fill would overwrite the weights of an expert a running step is reading.
+# catches: the quiet test dropped (a ready slot taken while launches are in flight)
+law slot_take_needs_quiet:
+  for +s: SlotState
+  for needed: Bool
+  {slot_take(s, needed, False{}) == slot_begin_fill(s) : SlotState}
+
+def slot_take_needs_quiet(s, needed):
+  match s:
+    case SlotFree{}: {==}
+    case SlotFilling{}: {==}
+    case SlotLoaded{}: {==}
+    case SlotReady{}:
+      match needed:
+        case True{}: {==}
+        case False{}: {==}
+    case SlotRetiringUnbound{}: {==}
+    case SlotRetiringEpoch{_}: {==}
+
+# promise: a quiet device gives a waiting gate a ready slot whose expert it does not need.
+# harm: a layer whose slots all hold experts would never take in a missing one and its gate would wait forever.
+# catches: slot_take_ready never takes (SlotReady for every input)
+law slot_take_ready_when_quiet:
+  {slot_take(SlotReady{}, False{}, True{}) == SlotFilling{} : SlotState}
+
+def slot_take_ready_when_quiet():
+  {==}
+
+def slot_free_or_ready(s: SlotState) -> Bool:
+  match s:
+    case SlotFree{}:
+      True{}
+    case SlotReady{}:
+      True{}
+    case _:
+      False{}
+
+# promise: a take makes a slot writable only when it was free or ready, never a loaded or retiring one.
+# harm: a quiet device could refill a slot whose fill is not yet published or that a launch may still read.
+# catches: every other slot taken too (slot_take's last arm returns SlotFilling{})
+law slot_take_only_free_or_ready:
+  for +s: SlotState
+  for needed: Bool
+  for quiet: Bool
+  {Bool.and(Bool.and(slot_is_writable(slot_take(s, needed, quiet)), Bool.not(slot_is_writable(s))), Bool.not(slot_free_or_ready(s))) == False{} : Bool}
+
+def slot_take_only_free_or_ready(s, needed, quiet):
+  match s:
+    case SlotFree{}: {==}
+    case SlotFilling{}: {==}
+    case SlotLoaded{}: {==}
+    case SlotReady{}:
+      match needed:
+        case True{}: {==}
+        case False{}:
+          match quiet:
+            case True{}: {==}
+            case False{}: {==}
+    case SlotRetiringUnbound{}: {==}
+    case SlotRetiringEpoch{_}: {==}
+
 # ============================================================================
 # 4. Request Lifecycle, LaneGate & Multi-Model Router (serve.hpp, server/)
 # ============================================================================

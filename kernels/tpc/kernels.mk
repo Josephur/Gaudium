@@ -530,6 +530,11 @@ $(KDIR)/moe_w4_comb_gaudi2.o: $(TPC_SRC)/moe_w4_comb_gaudi2.c $(W4_DEPS) | $(KDI
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_w4_comba_gaudi2.o: $(TPC_SRC)/moe_w4_comb_gaudi2.c $(W4_DEPS) | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DADD -x c++ -c $(notdir $<) -o $@
+# the slot gate of a routed-expert layer whose experts do not all live on the card (gaudium/src/engine/moe_slots.rs)
+$(KDIR)/moe_slot_gate_gaudi2.o: $(TPC_SRC)/moe_slot_gate_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/moe_slot_gate_gaudi2.o
+KERNEL_ASMS += $(KDIR)/moe_slot_gate_gaudi2.asm
 # the miss gate of a hybrid layer in a decode step (expert cache, docs/notes/moe-expert-cache.md); -DFIRST: no running totals in
 $(KDIR)/moe_w4_gate_gaudi2.o: $(TPC_SRC)/moe_w4_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
