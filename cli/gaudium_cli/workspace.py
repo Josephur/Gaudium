@@ -9,10 +9,10 @@ import secrets
 import stat
 import subprocess
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 _MAX_BYTES = 1024 * 1024
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -260,7 +260,7 @@ class Workspace:
                 # A diagnostic failure after publication must not suggest a failed edit.
                 try:
                     diagnostics = self.lsp.check(self.root / path, updated, saved=True)
-                except Exception as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     return f"{result}\nLanguage server check failed: {exc}"
                 if diagnostics is not None:
                     result += "\n" + self._format_diagnostics(path, diagnostics)
@@ -306,7 +306,7 @@ class Workspace:
                 "diff", "--no-ext-diff", "--no-textconv", "--relative", "--no-color"]
         try:
             def git_diff(revisions):
-                return subprocess.run(args + revisions + ["--", "."], capture_output=True, timeout=5)
+                return subprocess.run(args + revisions + ["--", "."], capture_output=True, timeout=5, check=False)
 
             changes = git_diff(["HEAD"])
             if changes.returncode:

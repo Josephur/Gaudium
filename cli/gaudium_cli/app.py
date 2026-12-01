@@ -2,8 +2,8 @@
 import argparse
 import math
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from prompt_toolkit.document import Document
 
@@ -11,14 +11,13 @@ from .composer import Drop, composer
 from .display import Display, preview_image, safe_text
 from .extensions import McpRegistry, default_skill_roots, discover_skills
 from .images import drop_paths, load_image, user_message
-from .transport import Client
-from .turn import run_turn
 from .lsp import LspHub
 from .sidebar import Sidebar
 from .tasks import TaskList
 from .toolbox import Toolbox
+from .transport import Client
+from .turn import run_turn
 from .workspace import Workspace
-
 
 COMMANDS = """/attach PATH    Queue a local image (or drop it into the prompt)
 /images         List queued images
@@ -192,11 +191,17 @@ class Chat:
         features = self.features()
         terminal = sys.stdout.isatty()
         a = self.args
-        options = dict(model=a.model, method=a.method, thinking=a.thinking, seed=a.seed,
-                       temperature=a.temperature, max_tokens=a.max_tokens,
-                       ghost=(terminal and features["ghost"]) if a.ghost is None else a.ghost,
-                       insight=(terminal and (features["radar"] or features["mind reader"]))
-                       if a.insight is None else a.insight)
+        options = {
+            "model": a.model,
+            "method": a.method,
+            "thinking": a.thinking,
+            "seed": a.seed,
+            "temperature": a.temperature,
+            "max_tokens": a.max_tokens,
+            "ghost": (terminal and features["ghost"]) if a.ghost is None else a.ghost,
+            "insight": (terminal and (features["radar"] or features["mind reader"]))
+                       if a.insight is None else a.insight,
+        }
         prefix = [{"role": "system", "content": "\n\n".join(self.active.values())}] if self.active else []
         messages = prefix + history
 

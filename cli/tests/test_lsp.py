@@ -7,7 +7,6 @@ from pathlib import Path
 
 from gaudium_cli.lsp import LspError, LspHub
 
-
 # A process with its own framing code and an exchange log. It deliberately publishes a
 # stale version and an unrelated document before delivering the current diagnostic.
 _SERVER = r'''

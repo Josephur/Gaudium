@@ -3,12 +3,11 @@ import os
 import unittest
 from unittest.mock import patch
 
+from gaudium_cli.display import Display
+from gaudium_cli.sidebar import Sidebar
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
-
-from gaudium_cli.display import Display
-from gaudium_cli.sidebar import Sidebar
 
 
 class Terminal(io.StringIO):

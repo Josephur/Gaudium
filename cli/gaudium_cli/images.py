@@ -1,13 +1,12 @@
 """Read local image attachments and recognize terminal path drops."""
 import base64
 import io
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
-import shlex
 from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageOps
-
 
 MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}
 SUFFIXES = {".jpeg", ".jpg", ".png", ".webp", ".gif"}

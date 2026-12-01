@@ -6,13 +6,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from gaudium_cli.app import Chat, parser
+from gaudium_cli.composer import Drop, composer
+from gaudium_cli.images import drop_paths, load_image, user_message
 from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-
-from gaudium_cli.app import Chat, parser
-from gaudium_cli.composer import Drop, composer
-from gaudium_cli.images import drop_paths, user_message, load_image
 
 
 class AppTests(unittest.TestCase):

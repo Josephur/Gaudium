@@ -2,7 +2,6 @@
 import json
 
 
-
 class Toolbox:
     def __init__(self, chat, interactive):
         self.chat = chat

@@ -2,11 +2,11 @@
 
 import json
 import os
+import subprocess
+import tomllib
 from pathlib import Path
 from queue import Full, Queue
-import subprocess
 from threading import Condition, Thread
-import tomllib
 
 
 class LspError(RuntimeError):
@@ -155,9 +155,11 @@ class _Server:
 
     def _report(self, uri, version, diagnostics):
         doc = self.documents.get(uri)
-        if doc and (version is None or version == doc[0]) and isinstance(diagnostics, list):
-            if all(isinstance(d, dict) and isinstance(d.get("message"), str) for d in diagnostics):
-                self.reports[uri] = diagnostics
+        if not doc or (version is not None and version != doc[0]):
+            return
+        if isinstance(diagnostics, list) and all(isinstance(d, dict) and isinstance(d.get("message"), str)
+                                                  for d in diagnostics):
+            self.reports[uri] = diagnostics
 
     def send(self, message):
         if self.dead is not None:
@@ -270,7 +272,7 @@ class LspHub:
         names = set()
         for spec in entries:
             if not isinstance(spec, dict):
-                raise ValueError("Expected an LSP [[server]] table")
+                raise LspError("Expected an LSP [[server]] table")
             for key in ("name", "language_id"):
                 if not isinstance(spec.get(key), str) or not spec[key]:
                     raise ValueError(f"LSP server requires {key}")

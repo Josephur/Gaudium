@@ -139,6 +139,5 @@ class ExtensionsTest(unittest.TestCase):
         ]
         with patch.dict("os.environ", {}, clear=True):
             for servers, credentials in cases:
-                with self.subTest(servers=servers, credentials=credentials):
-                    with self.assertRaises(ValueError):
-                        McpRegistry(Proxy(), servers, credentials)
+                with self.subTest(servers=servers, credentials=credentials), self.assertRaises(ValueError):
+                    McpRegistry(Proxy(), servers, credentials)
