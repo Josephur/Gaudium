@@ -112,7 +112,7 @@ export function UnavailableCard({ feature, why }) {
 
 // The column beside the chat that holds the panels.
 export function InsightPanel({ offered, radar, mind, mindInfo, live, passage, onPick, probe, onProbe, themeKey }) {
-  return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Readouts of the NIC-core features">
+  return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
     ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
     ${offered.mind || mindInfo ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
     ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}

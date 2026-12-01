@@ -876,7 +876,7 @@ export function App() {
       ${insightShown ? html`<div class="readouts-rail">
         <button class="btn readouts-handle" aria-expanded=${s.insightOpen}
           onClick=${() => set({ insightOpen: !s.insightOpen })}>
-          <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide readouts' : 'Show readouts'}
+          <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide model insights' : 'Show model insights'}
         </button>
         ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
