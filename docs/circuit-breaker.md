@@ -109,7 +109,7 @@ reads after its step, so the tokens do not change). The request must end with `c
   periods and the asked span, and the threshold is never above the two together.
 - `cb_guard_step`: the end is final; a NaN / infinity or a fault ends the request whatever the nudges; nudges
   never exceed the budget; a loop with budget left is nudged, without it ends the request.
-- `cb_scan_event`: a stale or clean answer of the NIC core is never a NaN event; a fresh one that found a
+- `cb_scan_event`: a stale or clean answer of the NIC core leaves the guard as it was; a fresh one that found a
   non-finite value ends the request.
 - `cb_fast_paths_kept`: a breaker without nudges never takes a request off its decode loop.
 - `cb_ring_slot`: the snapshot ring's slot stays inside the ring and wraps.

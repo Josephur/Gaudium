@@ -204,17 +204,6 @@ def cb_scan_event_fresh(fresh: Bool, +bad: Nat) -> CbEvent:
 def cb_scan_event(fresh: Bool, +bad: Nat) -> CbEvent:
   cb_scan_event_fresh(fresh, bad)
 
-def cb_ev_is_nan(ev: CbEvent) -> Bool:
-  match ev:
-    case CbEvNanInf{}:
-      True{}
-    case CbEvHealthy{}:
-      False{}
-    case CbEvRepLoop{}:
-      False{}
-    case CbEvHang{}:
-      False{}
-
 # May a request of a breaker with `nudges_on` take the pipelined greedy loop or speculative
 # decoding? A nudge changes how the next token is sampled, which only the plain loop can do; a
 # breaker without nudges only watches, and keeps every loop the request would take without it.
@@ -823,22 +812,26 @@ def cb_loop_need_bounded(p, c, s):
 
 # --- What an answer of the NIC watchdog core means ---
 
-# promise: an answer about a buffer a later step may have been writing is never a NaN / infinity event, whatever it found.
-# harm: a NaN of a later step (or of a later request) would end the wrong request.
+# promise: an answer about a buffer a later step may have been writing leaves a watched request's guard as it was, whatever the answer found.
+# harm: a NaN of a later step (or of a later request) would end, or nudge, the wrong request.
 # catches: cb_scan_event_fresh ignores fresh and reports what the scan found
 law cb_scan_stale_never_trips:
+  for n: Nat
   for +b: Nat
-  {cb_ev_is_nan(cb_scan_event(False{}, b)) == False{} : Bool}
-def cb_scan_stale_never_trips(b):
+  for m: Nat
+  {cb_guard_step(CbWatching{n}, cb_scan_event(False{}, b), m) == CbWatching{n} : CbGuardState}
+def cb_scan_stale_never_trips(n, b, m):
   {==}
 
-# promise: an answer that found no non-finite element is never a NaN / infinity event.
-# harm: a clean step would end the request.
-# catches: cb_scan_event_bad returns CbEvNanInf when nothing was found
+# promise: an answer that found no non-finite element leaves a watched request's guard as it was.
+# harm: a clean step would end or nudge the request.
+# catches: cb_scan_event_bad returns CbEvHang (a fault, which ends the request) when nothing was found
 law cb_scan_clean_never_trips:
+  for n: Nat
   for +f: Bool
-  {cb_ev_is_nan(cb_scan_event(f, 0n)) == False{} : Bool}
-def cb_scan_clean_never_trips(f):
+  for m: Nat
+  {cb_guard_step(CbWatching{n}, cb_scan_event(f, 0n), m) == CbWatching{n} : CbGuardState}
+def cb_scan_clean_never_trips(n, f, m):
   match f:
     case False{}:
       {==}
