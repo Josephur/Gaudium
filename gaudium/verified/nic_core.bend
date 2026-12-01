@@ -1421,6 +1421,18 @@ def nc_eq_lt_excl(+a: Nat, +b: Nat) -> {Bool.and(Nat.is_eq(a, b), Nat.is_lt(b, a
     case 1n+ap 1n+bp:
       nc_eq_lt_excl(ap, bp)
 
+# `a == b` and `a < b` never hold together.
+def nc_eq_lt_excl_r(+a: Nat, +b: Nat) -> {Bool.and(Nat.is_eq(a, b), Nat.is_lt(a, b)) == False{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+_:
+      {==}
+    case 1n+_ 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      nc_eq_lt_excl_r(ap, bp)
+
 # `a == a`.
 def nc_eq_refl(+a: Nat) -> {Nat.is_eq(a, a) == True{} : Bool}:
   match a:
@@ -1462,6 +1474,19 @@ law nc_probes_row_inside:
 
 def nc_probes_row_inside(h, l, mh, n):
   nc_and_r(Nat.is_eq(h, mh), Nat.is_lt(l, n), Nat.is_lt(mh, h), nc_eq_lt_excl(h, mh))
+
+# promise: probes that fit read whole rows of the model, never a narrower row at a narrower stride.
+# harm: the core would read each step row at the wrong offset, mixing parts of neighbouring rows.
+# catches: the hidden sizes compared with <= (Nat.is_le(file_hidden, model_hidden))
+law nc_probes_row_whole:
+  for +h: Nat
+  for +l: Nat
+  for +mh: Nat
+  for +n: Nat
+  {Bool.and(nc_probes_fit(h, l, mh, n), Nat.is_lt(h, mh)) == False{} : Bool}
+
+def nc_probes_row_whole(h, l, mh, n):
+  nc_and_r(Nat.is_eq(h, mh), Nat.is_lt(l, n), Nat.is_lt(h, mh), nc_eq_lt_excl_r(h, mh))
 
 # promise: probes made for this model's hidden size at a layer it has are accepted.
 # catches: nc_probes_fit refuses every file (constant False{})

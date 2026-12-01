@@ -2627,6 +2627,17 @@ b01d836934145a01  nc_piece_progress  law nc_piece_progress : for + a : Nat for +
 520ee1d7de5bce64  nc_piece_within_window  law nc_piece_within_window : for + a : Nat for + l : Nat for + sp : Nat { Nat.is_le ( Nat.add ( Nat.mod ( a , 1n + sp ) , nc_piece_len ( a , l , 1n + sp ) ) , 1n + sp ) == True { } : Bool }
 # promise nc_piece_within_window: a piece ends inside the window that holds its first byte: its bytes and the address's offset in that window (the remainder by the span) never exceed the span.
 # harm nc_piece_within_window: a core's read past its window's end lands in the next region of its address map, which is not the process's buffer.
+489bb8302154e5e2  nc_probes_fit_some  law nc_probes_fit_some : for + mh : Nat for + l : Nat { nc_probes_fit ( mh , l , mh , 1n + l ) == True { } : Bool }
+# promise nc_probes_fit_some: probes made for this model's hidden size at a layer it has are accepted.
+e9ae8de90f5cbf7c  nc_probes_layer_inside  law nc_probes_layer_inside : for + h : Nat for + l : Nat for + mh : Nat for + n : Nat { Bool.and ( nc_probes_fit ( h , l , mh , n ) , Nat.is_le ( n , l ) ) == False { } : Bool }
+# promise nc_probes_layer_inside: probes that fit are read at a layer the model has.
+# harm nc_probes_layer_inside: the core would be pointed at a hidden-state buffer the model does not have.
+7fc283b0e1b6949d  nc_probes_row_inside  law nc_probes_row_inside : for + h : Nat for + l : Nat for + mh : Nat for + n : Nat { Bool.and ( nc_probes_fit ( h , l , mh , n ) , Nat.is_lt ( mh , h ) ) == False { } : Bool }
+# promise nc_probes_row_inside: probes that fit never read a hidden-state row wider than the model's.
+# harm nc_probes_row_inside: the core would read past the end of each tapped hidden-state row into the next one.
+403496440ad4d522  nc_probes_row_whole  law nc_probes_row_whole : for + h : Nat for + l : Nat for + mh : Nat for + n : Nat { Bool.and ( nc_probes_fit ( h , l , mh , n ) , Nat.is_lt ( h , mh ) ) == False { } : Bool }
+# promise nc_probes_row_whole: probes that fit read whole rows of the model, never a narrower row at a narrower stride.
+# harm nc_probes_row_whole: the core would read each step row at the wrong offset, mixing parts of neighbouring rows.
 888755c1bc109b7d  nc_ready_takes_config  law nc_ready_takes_config : { nc_admits ( nc_core_step ( NcOff { } , NcVerified { } ) , NcAskConfig { } ) == True { } : Bool }
 # promise nc_ready_takes_config: a verified core can be configured.
 40fb2f0c0436e468  nc_ready_takes_no_work  law nc_ready_takes_no_work : { Bool.or ( nc_admits ( nc_core_step ( NcOff { } , NcVerified { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcVerified { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcAnswer { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcTrouble { } ) , NcAskWork { } ) , Bool.or ( nc_admits ( nc_core_step ( NcReady { } , NcSilent { } ) , NcAskWork { } ) , nc_admits ( nc_core_step ( NcReady { } , NcStop { } ) , NcAskWork { } ) ) ) ) ) ) == False { } : Bool }
