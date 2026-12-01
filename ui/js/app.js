@@ -35,7 +35,7 @@ export const store = createStore({
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
   hello: null, engine: null, engineAt: 0, live: null, waterfall: null, events: 'connecting',
-  query: '', railOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
+  query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
   expandCut: null,   // the compaction node whose earlier messages are shown
@@ -843,6 +843,7 @@ export function App() {
   return html`<div class=${cx('shell', s.railOpen ? 'rail-open' : 'rail-closed')}>
     <${Sidebar} convs=${s.convs} curId=${s.saved ? s.conv.id : null} query=${s.query} setQuery=${(q) => set({ query: q })} act=${{ ...railAct, renaming: s.renaming }} searchKey=${s.searchKey} />
     <div class="scrim" onClick=${() => set({ railOpen: false })}></div>
+    <div class=${cx('workspace', insightShown && s.insightOpen && 'insight-open')}>
     <main class="main">
       <header class="topbar">
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
@@ -851,8 +852,10 @@ export function App() {
         <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
+        ${insightShown ? html`<button class="icon-btn insight-toggle" title=${s.insightOpen ? 'Hide readouts' : 'Show readouts'} aria-label=${s.insightOpen ? 'Hide readouts' : 'Show readouts'}
+          aria-expanded=${s.insightOpen} onClick=${() => set({ insightOpen: !s.insightOpen })}><${Icon} name="sidebar" /></button>` : null}
       </header>
-      <div class="chat-row">
+      <div class="chat-body">
       <div class="scroller" ref=${scroller} onScroll=${onScroll}>
         <div class="column">
           ${s.propsError ? html`<div class="err"><b>Server</b>: ${s.propsError}</div>` : null}
@@ -864,16 +867,17 @@ export function App() {
           ${(cutId ? path.slice(cutAt) : path).map(renderMsg)}
         </div>
       </div>
-      ${insightShown ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
-          onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
-      </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
       <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${(s.hello && s.hello.methods && s.hello.methods.greedy_only) || null} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
+      </div>
     </main>
+      ${insightShown && s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+          onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
+    </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
         greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}
         greedyOnlyList=${(s.hello && s.hello.methods && s.hello.methods.greedy_only) || null}

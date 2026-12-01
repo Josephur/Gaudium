@@ -139,7 +139,8 @@ Nothing changes for a client that does not ask, also on a server with the radar 
   text can no longer be looked up.
 
 The Web UI asks for the readouts when `/props` offers them (Settings: "NIC-core readouts") and shows the panel
-beside the chat.
+beside the chat in a full-height, scrollable sidebar. The rightmost toolbar button hides or restores the readouts.
+On narrow screens the sidebar starts closed and opens below the toolbar.
 
 ## What it costs
 

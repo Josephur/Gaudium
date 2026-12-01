@@ -22,7 +22,8 @@ export function useFollow(ref, { active = true, key = '', near = 80, glide = fal
   useLayoutEffect(() => {
     const el = ref.current;
     if (el !== f.el) attach(f, el);
-    if (!el) return;
+    // A hidden chat has zero scroll metrics. Keep its follow state until it is visible again.
+    if (!el || !el.clientHeight) return;
     if (f.key !== key) { f.key = key; f.pinned = true; }   // another chat, or a new turn: start at the bottom
     if (glide && !reduceMotion()) f.glideUntil = performance.now() + 700;
     if (f.pinned) {
@@ -38,6 +39,7 @@ export function useFollow(ref, { active = true, key = '', near = 80, glide = fal
   useEffect(() => () => attach(f, null), []);
   return (e) => {
     const el = e.currentTarget;
+    if (!el.clientHeight) return;
     const up = el.scrollTop < f.top - 1 && el.scrollHeight >= f.sh && el.clientHeight <= f.ch;   // not a clamp after a shrink
     const bottom = el.scrollTop + el.clientHeight;
     const down = el.scrollTop > f.evTop + 1;
