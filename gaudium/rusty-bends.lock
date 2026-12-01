@@ -882,6 +882,33 @@ cc5c2e36ddd3b3f6  gg_vhead_src_in_range  law gg_vhead_src_in_range : for + i : N
 fc9ae56db70bf935  gg_vhead_src_one_to_one  law gg_vhead_src_one_to_one : for + i : Nat for + j : Nat for + base : Nat for + hk : Nat for + r : Nat for + d : Nat { Bool.and ( Bool.and ( Nat.is_lt ( i , gg_vhead_len ( base , hk , r , d ) ) , Nat.is_lt ( j , gg_vhead_len ( base , hk , r , d ) ) ) , Bool.and ( Nat.is_eq ( gg_vhead_src ( i , base , hk , r , d ) , gg_vhead_src ( j , base , hk , r , d ) ) , Nat.is_ne ( i , j ) ) ) == False { } : Bool }
 # promise gg_vhead_src_one_to_one: over a tensor of exactly its leading entries and its value heads (`gg_vhead_len`), no two entries are read from the same place.
 # harm gg_vhead_src_one_to_one: two rows or columns of the checkpoint would carry the same stored values and one would be lost
+33ebb29bb7e195b5  ghost_on_needs_flag_and_ask  law ghost_on_needs_flag_and_ask : for + f : Bool for + a : Bool for + s : Bool { Bool.and ( ghost_on ( f , a , s ) , Bool.not ( Bool.and ( f , a ) ) ) == False { } : Bool }
+# promise ghost_on_needs_flag_and_ask: a request gets ghost drafts only on a server that offers them and only when it asked, so every other client's stream is unchanged.
+# harm ghost_on_needs_flag_and_ask: an OpenAI-compatible client that did not ask sees chunks it never asked for.
+a5eb1e1682b98023  ghost_on_when_offered_and_asked  law ghost_on_when_offered_and_asked : for + s : Bool { ghost_on ( True { } , True { } , s ) == s : Bool }
+# promise ghost_on_when_offered_and_asked: a request that asks for ghost drafts on a server that offers them gets them exactly when its shape carries them.
+00b79cc3078c9c3f  ghost_rows_in_block  law ghost_rows_in_block : for + k : Nat for + c : Nat for + r : Nat for + b : Nat { Nat.is_le ( ghost_rows ( k , c , r , b ) , Nat.sub ( b , 1n ) ) == True { } : Bool }
+# promise ghost_rows_in_block: the drafts read back stay inside the step's block buffer, after its anchor row.
+# harm ghost_rows_in_block: the read-back of the step's ids runs past the buffer into another tensor.
+42eb51dc275e29a8  ghost_rows_le_cap  law ghost_rows_le_cap : for + k : Nat for + c : Nat for + r : Nat for + b : Nat { Nat.is_le ( ghost_rows ( k , c , r , b ) , c ) == True { } : Bool }
+# promise ghost_rows_le_cap: no ghost is shown for a draft the step could not accept (a row the gate left invalid).
+cadda17de3b6ff30  ghost_rows_le_room  law ghost_rows_le_room : for + k : Nat for + c : Nat for + r : Nat for + b : Nat { Nat.is_le ( ghost_rows ( k , c , r , b ) , r ) == True { } : Bool }
+# promise ghost_rows_le_room: no ghost is shown past the tokens the request may still generate.
+6b78b7e81d66a13c  ghost_rows_le_width  law ghost_rows_le_width : for + k : Nat for + c : Nat for + r : Nat for + b : Nat { Nat.is_le ( ghost_rows ( k , c , r , b ) , k ) == True { } : Bool }
+# promise ghost_rows_le_width: no ghost is shown for a row the step does not verify.
+1f9d0f5fee0bfc81  ghost_rows_some  law ghost_rows_some : for + k : Nat for + c : Nat for + r : Nat for + b : Nat { Nat.is_le ( 1n , ghost_rows ( 1n + k , 1n + c , 1n + r , 2n + b ) ) == True { } : Bool }
+# promise ghost_rows_some: a step that verifies a draft it may accept, with room left and a block that holds a draft row, shows at least one ghost.
+1bd338b2bff0fd69  ghost_settle_conserves  law ghost_settle_conserves : for + s : Nat for + a : Nat for + e : Nat { Nat.add ( ghost_faded ( s , a , e ) , ghost_solid ( s , a , e ) ) == s : Nat }
+# promise ghost_settle_conserves: every shown draft either becomes text or fades, exactly once.
+# harm ghost_settle_conserves: a ghost stays on screen after its step landed, or text the step did not show is marked.
+c36964b4cb41cf3d  ghost_settle_full  law ghost_settle_full : for + s : Nat for + x : Nat for + y : Nat { ghost_faded ( s , Nat.add ( s , x ) , Nat.add ( s , y ) ) == 0n : Nat }
+# promise ghost_settle_full: when the step accepted and handed over every shown draft, none of them fades.
+c25413045d00b26a  ghost_solid_le_accepted  law ghost_solid_le_accepted : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( ghost_solid ( s , a , e ) , a ) == True { } : Bool }
+# promise ghost_solid_le_accepted: a shown draft becomes text only if the step accepted it.
+24c19a5cbf10f83f  ghost_solid_le_emitted  law ghost_solid_le_emitted : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( ghost_solid ( s , a , e ) , e ) == True { } : Bool }
+# promise ghost_solid_le_emitted: a shown draft becomes text only if the step handed it over (the reply did not end before it).
+accfe07eb85c83f7  ghost_solid_some  law ghost_solid_some : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( 1n , ghost_solid ( 1n + s , 1n + a , 1n + e ) ) == True { } : Bool }
+# promise ghost_solid_some: a step that accepted and handed over at least one shown draft turns at least one of them into text.
 53fe9947235719b6  gqa_zero_kv_rejected  law gqa_zero_kv_rejected : for + nh : Nat for + dh : Nat { gqa_dims_valid ( nh , 0n , dh ) == False { } : Bool }
 c89e81c8a9c6f58a  gram_admitted_keeps_bias  law gram_admitted_keeps_bias : for b : PenBias { gram_token_class ( True { } , b ) == b : PenBias }
 # promise gram_admitted_keeps_bias: a token the grammar admits keeps its logit_bias class (a ban stays a ban, a plain token stays emittable)
