@@ -903,6 +903,9 @@ cadda17de3b6ff30  ghost_rows_le_room  law ghost_rows_le_room : for + k : Nat for
 # harm ghost_settle_conserves: a ghost stays on screen after its step landed, or text the step did not show is marked.
 c36964b4cb41cf3d  ghost_settle_full  law ghost_settle_full : for + s : Nat for + x : Nat for + y : Nat { ghost_faded ( s , Nat.add ( s , x ) , Nat.add ( s , y ) ) == 0n : Nat }
 # promise ghost_settle_full: when the step accepted and handed over every shown draft, none of them fades.
+a32c721d98b72e61  ghost_solid_covers  law ghost_solid_covers : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( Nat.min ( s , Nat.min ( a , e ) ) , ghost_solid ( s , a , e ) ) == True { } : Bool }
+# promise ghost_solid_covers: every shown draft that the step accepted and handed over becomes text (the drafts that became text cover all of them).
+# harm ghost_solid_covers: the client fades drafts whose text did arrive, and the reply's kept-draft count under-reports the drafter.
 c25413045d00b26a  ghost_solid_le_accepted  law ghost_solid_le_accepted : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( ghost_solid ( s , a , e ) , a ) == True { } : Bool }
 # promise ghost_solid_le_accepted: a shown draft becomes text only if the step accepted it.
 24c19a5cbf10f83f  ghost_solid_le_emitted  law ghost_solid_le_emitted : for + s : Nat for + a : Nat for + e : Nat { Nat.is_le ( ghost_solid ( s , a , e ) , e ) == True { } : Bool }

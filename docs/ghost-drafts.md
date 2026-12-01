@@ -36,7 +36,9 @@ data: {"id":..,"choices":[{"index":0,"delta":{"content":" the cat"},"finish_reas
   continue the reply's text. `width` is the step's verify width (the pieces can be fewer: see
   below).
 - `settle`: what became of the last draft shown when its step landed. Its first `solid` pieces
-  are text now (they are in the same chunk's `delta`), the next `faded` were rejected.
+  are text now (normally in the same chunk's `delta`; text the reply's output parser holds back,
+  such as the start of a possible stop string or tag, follows in a later chunk), the next `faded`
+  were rejected.
 - A draft read before the report of the step it follows rides on that step's chunk. A draft read
   when every step so far was reported goes out at once in a chunk of its own, with
   `"choices":[]`.

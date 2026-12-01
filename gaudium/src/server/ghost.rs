@@ -7,8 +7,8 @@
 //! - `draft`: `{"width": k, "tokens": [..]}`, the drafts the step running now verifies, as text
 //!   pieces (one per token) that continue the reply's text;
 //! - `settle`: `{"solid": s, "faded": f}`, what became of the last draft shown when its step
-//!   landed: its first `s` pieces are now text (they are in the same chunk's delta), the next `f`
-//!   fade.
+//!   landed: its first `s` pieces are now text (normally in the same chunk's delta; text the
+//!   output parser holds back follows later), the next `f` fade.
 //!
 //! A chunk whose step's text has already gone out carries only the member (`"choices":[]`). The
 //! text, the timings and every other member are the same as without ghost drafts, and a request
