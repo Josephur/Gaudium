@@ -91,12 +91,15 @@ class AppTests(unittest.TestCase):
 
     def test_reviewed_edit_returns_real_diff_and_task_to_model(self):
         class Client:
+            def __init__(self):
+                self.offers = []
+
             def props(self, model):
                 return {}
 
             def stream(self, messages, **opts):
                 self.messages = list(messages)
-                self.offered = {tool["function"]["name"] for tool in opts["tools"]}
+                self.offers.append({tool["function"]["name"] for tool in opts["tools"]})
                 if messages[-1]["role"] == "user":
                     calls = [
                         ("todo_add", '{"text":"Write greeting"}'),
@@ -121,7 +124,8 @@ class AppTests(unittest.TestCase):
                     chat.send("Make a greeting", interactive=True)
                     chat.command("/fork variant")
                 ask.assert_called_once()
-                self.assertTrue({"workspace_read", "workspace_list", "workspace_edit", "workspace_create"} <= client.offered)
+                self.assertTrue({"workspace_read", "workspace_list", "workspace_edit", "workspace_create"} <= client.offers[0])
+                self.assertEqual(client.offers[-1], {"todo_check"})
                 self.assertIn("+hello", notice.call_args_list[0].args[0])
                 self.assertEqual((target / "greet.txt").read_text(), "hello")
                 if override:

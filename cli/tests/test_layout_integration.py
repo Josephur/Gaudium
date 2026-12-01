@@ -5,6 +5,7 @@ import pty
 import select
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -57,7 +58,9 @@ class LayoutIntegrationTest(unittest.TestCase):
         self.addCleanup(os.close, slave)
         # tcsetwinsize was added in Python 3.11, the oldest supported client runtime.
         termios.tcsetwinsize(slave, (24, 120))
-        env = {**os.environ, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1",
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        env = {**os.environ, "XDG_CONFIG_HOME": config.name, "TERM": "xterm-256color", "PROMPT_TOOLKIT_NO_CPR": "1",
                "PYTHONPATH": os.path.dirname(os.path.dirname(gaudium_cli.__file__))}
         cmd = [sys.executable, "-m", "gaudium_cli", "--url", f"http://127.0.0.1:{server.server_port}",
                "--ephemeral"]
@@ -72,10 +75,16 @@ class LayoutIntegrationTest(unittest.TestCase):
                     output.extend(os.read(master, 65536))
 
             try:
-                read_until("›".encode())
+                # The editor enables bracketed paste once its terminal input is ready.
+                read_until(b"\x1b[?2004h")
+                submitted = len(output)
                 text = "First line.\nSecond line."
                 os.write(master, b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
-                read_until(b"Waiting for server")
+                read_until(b"Waiting for server", submitted)
+                busy = output[submitted:]
+                self.assertIn("❯".encode(), busy)
+                self.assertIn(b"Reply in progress", busy)
+                self.assertGreaterEqual(busy.count(("─" * 90).encode()), 2)
                 allow_reasoning.set()
                 read_until(b"Thinking (reasoning hidden)")
                 self.assertNotIn(b"private thought", output)

@@ -4,12 +4,11 @@ import json
 from contextlib import closing
 from uuid import uuid4
 
+from .settings import DEFAULT_TOOL_ROUNDS
+
 
 class TurnError(RuntimeError):
     """The model returned a turn that could not be continued."""
-
-
-_MAX_TOOL_ROUNDS = 8
 
 
 class _Round:
@@ -119,38 +118,138 @@ def _diagnostic_results(messages, reports, assistant):
     messages.extend([assistant, *results])
 
 
-def run_turn(client, messages, options, registry, confirm, display_factory, *, checkpoint=lambda: None):
+def _pending_review(messages):
+    if len(messages) < 2:
+        return False
+    assistant, result = messages[-2:]
+    calls = assistant.get("tool_calls", [])
+    return (result.get("_checklist_review") is True and assistant["role"] == "assistant"
+            and result["role"] == "tool" and len(calls) == 1
+            and calls[0]["function"]["name"] == "todo_list"
+            and result["tool_call_id"] == calls[0]["id"])
+
+
+def _checklist_request(messages, open_ids, checklist, reviewing):
+    # Keep the system prompt and saved tool outputs stable. Only the current
+    # request receives a reminder beside the tool evidence it refers to.
+    ids = ", ".join(str(i) for i in open_ids[:32])
+    if len(open_ids) > 32:
+        ids += ", … (use todo_list for all IDs)"
+    note = (f"Shared checklist: open IDs {ids}. Use todo_check now for each step whose "
+            "completion the tool results verify. Leave unrelated, blocked, or unverified work open.")
+    content = messages[-1]["content"]
+    if reviewing:
+        content = checklist.command("list")  # may have changed before /continue
+        note += (" The answer has already been displayed. Review it against the tool evidence. "
+                 "Return all justified todo_check calls together, or finish without a call.")
+    return [*messages[:-1], {**messages[-1], "content": content + "\n\n" + note}]
+
+
+def _finish_review(messages, checkpoint):
+    answer = {"role": "assistant", "content": messages[-2]["content"]}
+    history = []
+    for call, result in messages[-1].get("_review_checks", []):
+        history.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+    messages[-2:] = [*history, answer]
+    checkpoint()
+    return answer["content"]
+
+
+def _resumed_work(messages, offered):
+    # A call alone only records an intention. Match results with their calls
+    # in the last user exchange, including outcomes saved by older clients.
+    worked = False
+    calls = {}
+    for message in messages:
+        if message["role"] == "user":
+            worked = False
+        elif message["role"] == "assistant":
+            calls = {c["id"]: c["function"]["name"] for c in message.get("tool_calls", [])}
+        elif message["role"] == "tool":
+            name = calls.get(message["tool_call_id"])
+            if name in offered and not name.startswith("todo_"):
+                content = message["content"]
+                skipped = content in ("Tool call was skipped.", "The user declined this tool call.",
+                                      "Tool call interrupted. Its outcome is unknown.")
+                if not skipped and not content.startswith(("Unknown tool:", "Tool call failed:")):
+                    worked = True
+    return worked
+
+
+def run_turn(client, messages, options, registry, confirm, display_factory, *, checkpoint=lambda: None,
+             max_tool_rounds=DEFAULT_TOOL_ROUNDS, checklist=None):
     """Append complete rounds to messages. Return the final answer's text."""
     tools = registry.tools() if registry else []
     offered = {tool["function"]["name"] for tool in tools}
     take_diagnostics = getattr(registry, "take_diagnostics", None)
-    for round_number in range(_MAX_TOOL_ROUNDS + 1):
+    reviewing = _pending_review(messages)
+    worked = checklist is not None and _resumed_work(messages, offered)
+    rounds = 0
+    while True:
         output = _Round()
+        open_ids = checklist.open_ids() if checklist and "todo_check" in offered else []
+        if reviewing and not open_ids:
+            return _finish_review(messages, checkpoint)
+        request = messages
+        if open_ids and (worked or reviewing) and messages[-1]["role"] == "tool":
+            request = _checklist_request(messages, open_ids, checklist, reviewing)
+        # Review checkpoints are local metadata, including old ones in the
+        # history if the user sent a new message after an interrupted review.
+        request = [{k: v for k, v in m.items() if k not in ("_checklist_review", "_review_checks")}
+                   if "_checklist_review" in m else m for m in request]
+        selected = [t for t in tools if t["function"]["name"] == "todo_check"] if reviewing else tools
         display = display_factory()
         completed = False
         try:
-            with closing(client.stream(messages, tools=tools, **options)) as chunks:
+            if reviewing and hasattr(display, "review_checklist"):
+                display.review_checklist()
+            with closing(client.stream(request, tools=selected, **options)) as chunks:
                 for chunk in chunks:
                     output.add(chunk)
-                    display.chunk(chunk)
+                    # The final answer has already streamed. Account for the
+                    # extra request without printing a second answer or ghost.
+                    if reviewing:
+                        display.chunk({k: chunk[k] for k in ("usage", "timings") if k in chunk})
+                    else:
+                        display.chunk(chunk)
             message, calls = output.assemble()
             if calls and not tools:
                 raise TurnError("Model requested a tool with no tools configured")
-            if calls and round_number == _MAX_TOOL_ROUNDS:
-                raise TurnError(f"Stopped after {_MAX_TOOL_ROUNDS} tool rounds")
             completed = True
         finally:
             display.finish(completed=completed)
+        if reviewing:
+            # Only an explicit model check can change an open task. Repeating
+            # one after interruption is idempotent. Persist each accepted call
+            # before removing the pending review and restoring the final answer.
+            for tool_call, (_, name, args) in zip(message.get("tool_calls", []), calls):
+                if (name == "todo_check" and args.keys() == {"id"}
+                        and type(args["id"]) is int and args["id"] in open_ids and confirm(name, args)):
+                    result = registry.call(name, args)
+                    messages[-1].setdefault("_review_checks", []).append((tool_call, result))
+                    checkpoint()
+            return _finish_review(messages, checkpoint)
         if not calls:
             reports = take_diagnostics(wait=1.0) if take_diagnostics else []
             if not reports:
+                if worked and open_ids:
+                    # Checkpoint the harness's real checklist read as a tool
+                    # result. /continue can resume this one restricted request.
+                    key = "checklist_review_" + uuid4().hex
+                    message["tool_calls"] = [{"id": key, "type": "function", "function": {
+                        "name": "todo_list", "arguments": "{}",
+                    }}]
+                    messages.extend([message, {"role": "tool", "tool_call_id": key, "_checklist_review": True,
+                                               "content": checklist.command("list")}])
+                    checkpoint()
+                    reviewing = True
+                    continue
                 messages.append(message)
                 checkpoint()
                 return message["content"]
             _diagnostic_results(messages, reports, message)
             checkpoint()
-            if round_number == _MAX_TOOL_ROUNDS:
-                raise TurnError("Late workspace diagnostics arrived at the turn limit. Use /continue to resume.")
             continue
 
         # Reserve one result per ID before any side effect. If the user interrupts,
@@ -174,6 +273,8 @@ def run_turn(client, messages, options, registry, confirm, display_factory, *, c
                         checkpoint()
                         try:
                             result["content"] = registry.call(name, arguments)
+                            if not name.startswith("todo_"):
+                                worked = True
                         except (ValueError, RuntimeError, OSError) as exc:
                             result["content"] = f"Tool call failed: {exc}"
                     else:
@@ -184,3 +285,7 @@ def run_turn(client, messages, options, registry, confirm, display_factory, *, c
             if reports:
                 _diagnostic_results(messages, reports, {"role": "assistant", "content": ""})
                 checkpoint()
+        rounds += 1
+        if rounds >= max_tool_rounds:
+            raise TurnError(f"Paused after {rounds} tool round{'s' if rounds != 1 else ''}. "
+                            "Use /continue to resume, or /settings tool-rounds N to change the limit.")
