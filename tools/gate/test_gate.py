@@ -170,6 +170,25 @@ class GateTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("sample-check: 12 rows sampled again on the host, 1 mismatches", out)
 
+    def test_rows_sharing_a_golden_key_check_each_other_while_writing(self):
+        cfg = json.loads(json.dumps(CFG))
+        cfg["rows"].append({"name": "m/other", "quick": True, "kind": "generate", "model": "M", "golden": "m-bf16", "args": ["--x"]})
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_gate("--write-golden")
+        self.assertEqual(rc, 0, out)
+        # the second row's K=0 differs from the first one's (FAKE_MODE drift applies to both here, so fake it per row)
+        cfg["rows"][-1]["args"] = ["--x", "--drift-me"]
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        with open(self.eng) as f:
+            src = f.read()
+        with open(self.eng, "w") as f:
+            f.write(src.replace('("drift" if mode == "drift" else "")', '("drift" if mode == "drift" or "--drift-me" in a else "")'))
+        rc, out = self.run_gate("--write-golden")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("K=0 is not the same in both processes", out)
+
     def test_dry_run_runs_nothing(self):
         rc, out = self.run_gate("--dry-run", "--full")
         self.assertEqual(rc, 0)

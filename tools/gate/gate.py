@@ -124,6 +124,8 @@ class Gate:
         self.prompts = {p["name"]: p["prompt"] for p in cfg["prompts"]}
         self.common = ["--kernels", a.kernels] + (["--cache-dir", a.cache_dir] if a.cache_dir else [])
         self.golden_changed = {}
+        self.goldens = {}            # golden key -> its streams, loaded once: rows sharing a key see each other's writes
+        self.written = set()         # (golden key, stream key) written by this run
 
     def log(self, msg):
         print(msg, flush=True)
@@ -173,7 +175,7 @@ class Gate:
         plan = [(n, s) for n in names for s in samplings]
         if len(reqs) != len(plan):
             failures.append(f"{len(reqs)} reports in the log for {len(plan)} runs")
-        golden = load_golden(row["golden"])
+        golden = self.goldens.setdefault(row["golden"], load_golden(row["golden"]))
         runs = []
         for (n, s), r in zip(plan, reqs):
             key = f"{n}|{s}"
@@ -205,10 +207,15 @@ class Gate:
             elif self.a.write_golden:
                 if ident and ident["identical"]:
                     old = golden["streams"].get(key)
-                    if old != toks:
+                    if (row["golden"], key) in self.written and old != toks:
+                        # an earlier row of this run wrote it: two processes of one configuration disagree on K=0
+                        failures.append(f"{key}: differs from the stream another row of golden key {row['golden']} wrote in this "
+                                        f"run, at index {first_diff(old, toks)}: K=0 is not the same in both processes")
+                    elif old != toks:
                         golden["streams"][key] = toks
                         self.golden_changed[row["golden"]] = golden
                         run["golden"] = "written" if old is None else f"rewritten (was different from index {first_diff(old, toks)})"
+                    self.written.add((row["golden"], key))   # confirmed or written: later rows of this key must agree
                 else:
                     failures.append(f"{key}: not written to the golden file: the run was not identical to K=0")
             else:
