@@ -32,7 +32,7 @@ impl<'a> VisionPacker<'a> {
         Self { store, vs }
     }
 
-    fn raw(&self, suffix: &str, shape: &[u64]) -> Result<&'a [u8], String> {
+    fn raw(&self, suffix: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
         let full = format!("{VISION_PREFIX}{suffix}");
         let t = self
             .store
@@ -52,10 +52,10 @@ impl<'a> VisionPacker<'a> {
                 t.shape
             ));
         }
+        // borrowed from the mapping, or produced on read (a GGUF projector file's tensor)
         self.store
-            .tensor_bytes(&full)
-            .map_err(|e| format!("read '{full}': {e}"))?
-            .ok_or_else(|| format!("vision weight '{full}' is not memory-mapped"))
+            .tensor_data(&full)
+            .map_err(|e| format!("read '{full}': {e}"))
     }
 
     fn as_f32(&self, suffix: &str, len: u64) -> Result<Cow<'a, [u8]>, String> {
@@ -70,10 +70,13 @@ impl<'a> VisionPacker<'a> {
     }
 
     /// Rows `[r0, r0 + rows)` of a `[_, cols]` BF16 matrix (borrowed from the mmap).
-    fn rows(src: &'a [u8], r0: u64, rows: u64, cols: u64) -> Cow<'a, [u8]> {
+    fn rows(src: Cow<'a, [u8]>, r0: u64, rows: u64, cols: u64) -> Cow<'a, [u8]> {
         let a = (r0 * cols * 2) as usize;
         let b = ((r0 + rows) * cols * 2) as usize;
-        Cow::Borrowed(&src[a..b])
+        match src {
+            Cow::Borrowed(s) => Cow::Borrowed(&s[a..b]),
+            Cow::Owned(v) => Cow::Owned(v[a..b].to_vec()),
+        }
     }
 
     /// `rotate_half` of rows `[r0, r0 + hidden)` per head: row `d < half` takes `-row[d + half]`,
@@ -113,25 +116,19 @@ impl<'a> VisionPacker<'a> {
         );
         match name {
             "V_patch_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw("patch_embed.proj.weight", &[h, row])?,
-                ))
+                return self.raw("patch_embed.proj.weight", &[h, row])
             }
-            "V_patch_b" => return Ok(Cow::Borrowed(self.raw("patch_embed.proj.bias", &[h])?)),
+            "V_patch_b" => return self.raw("patch_embed.proj.bias", &[h]),
             "V_m_n_w" => return self.as_f32("merger.norm.weight", h),
             "V_m_n_b" => return self.as_f32("merger.norm.bias", h),
             "V_m_fc1_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw("merger.linear_fc1.weight", &[mw, mw])?,
-                ))
+                return self.raw("merger.linear_fc1.weight", &[mw, mw])
             }
-            "V_m_fc1_b" => return Ok(Cow::Borrowed(self.raw("merger.linear_fc1.bias", &[mw])?)),
+            "V_m_fc1_b" => return self.raw("merger.linear_fc1.bias", &[mw]),
             "V_m_fc2_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw("merger.linear_fc2.weight", &[out, mw])?,
-                ))
+                return self.raw("merger.linear_fc2.weight", &[out, mw])
             }
-            "V_m_fc2_b" => return Ok(Cow::Borrowed(self.raw("merger.linear_fc2.bias", &[out])?)),
+            "V_m_fc2_b" => return self.raw("merger.linear_fc2.bias", &[out]),
             _ => {}
         }
         let (layer, what) = parse_block_weight(name)
@@ -149,34 +146,22 @@ impl<'a> VisionPacker<'a> {
             "n2_w" => return self.as_f32(&format!("{b}norm2.weight"), h),
             "n2_b" => return self.as_f32(&format!("{b}norm2.bias"), h),
             "o_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}attn.proj.weight"), &[h, h])?,
-                ))
+                return self.raw(&format!("{b}attn.proj.weight"), &[h, h])
             }
             "o_b" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}attn.proj.bias"), &[h])?,
-                ))
+                return self.raw(&format!("{b}attn.proj.bias"), &[h])
             }
             "fc1_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}mlp.linear_fc1.weight"), &[inter, h])?,
-                ))
+                return self.raw(&format!("{b}mlp.linear_fc1.weight"), &[inter, h])
             }
             "fc1_b" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}mlp.linear_fc1.bias"), &[inter])?,
-                ))
+                return self.raw(&format!("{b}mlp.linear_fc1.bias"), &[inter])
             }
             "fc2_W" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}mlp.linear_fc2.weight"), &[h, inter])?,
-                ))
+                return self.raw(&format!("{b}mlp.linear_fc2.weight"), &[h, inter])
             }
             "fc2_b" => {
-                return Ok(Cow::Borrowed(
-                    self.raw(&format!("{b}mlp.linear_fc2.bias"), &[h])?,
-                ))
+                return self.raw(&format!("{b}mlp.linear_fc2.bias"), &[h])
             }
             _ => {}
         }
@@ -189,10 +174,10 @@ impl<'a> VisionPacker<'a> {
             "q_b" => Self::rows(qb, 0, h, 1),
             "k_b" => Self::rows(qb, h, h, 1),
             "v_b" => Self::rows(qb, 2 * h, h, 1),
-            "qr_W" => self.rot_rows(qw, 0, h),
-            "kr_W" => self.rot_rows(qw, h, h),
-            "qr_b" => self.rot_rows(qb, 0, 1),
-            "kr_b" => self.rot_rows(qb, h, 1),
+            "qr_W" => self.rot_rows(&qw, 0, h),
+            "kr_W" => self.rot_rows(&qw, h, h),
+            "qr_b" => self.rot_rows(&qb, 0, 1),
+            "kr_b" => self.rot_rows(&qb, h, 1),
             _ => return Err(format!("unknown vision block weight '{name}'")),
         })
     }

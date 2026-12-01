@@ -194,6 +194,9 @@ fn obj_f64x3(o: &JsonValue, key: &str) -> Option<[f64; 3]> {
 /// model, is decided when its spec is read: [`VisionSpec::from_model_dir`]).
 pub fn model_with_tower(path: &Path) -> Option<crate::model_spec::ModelSpec> {
     if crate::gguf::looks_like_gguf(path) {
+        if let Some(s) = crate::gguf::qwen35_vision::model_spec_with_tower(path) {
+            return Some(s);
+        }
         return crate::engine::inkling2::vision::gguf_tower::model_spec_with_tower(path);
     }
     crate::model_spec::ModelSpec::from_config_file(path.join("config.json"))
@@ -208,6 +211,9 @@ impl VisionSpec {
     pub fn from_model_dir(dir: &Path) -> Result<Self, String> {
         // a GGUF model's tower is its projector file beside it
         if crate::gguf::looks_like_gguf(dir) {
+            if let Some(s) = crate::gguf::qwen35_vision::model_vision_spec(dir) {
+                return s;
+            }
             return crate::engine::inkling2::vision::gguf_tower::model_vision_spec(dir);
         }
         let cfg = std::fs::read_to_string(dir.join("config.json"))

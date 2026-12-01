@@ -29,6 +29,7 @@ pub mod adapter;
 pub mod dequant;
 pub mod inspect;
 pub mod qwen35;
+pub mod qwen35_vision;
 pub mod types;
 
 use std::collections::BTreeMap;
@@ -782,6 +783,21 @@ fn list_gguf(dir: &Path) -> Result<Vec<PathBuf>, GgufError> {
     Ok(out)
 }
 
+/// A file that holds only a model's next-token-prediction (MTP) blocks: its architecture
+/// declares `nextn_predict_layers` and it has no tensor of the first trunk block (a converter
+/// writes the head of a model into a file of its own this way).
+fn head_only(f: &GgufFile) -> bool {
+    let arch = f
+        .kv("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let heads = f
+        .kv(&format!("{arch}.nextn_predict_layers"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    heads > 0 && !f.tensors.iter().any(|t| t.name.starts_with("blk.0."))
+}
+
 /// A model: one GGUF file or every shard of a split model.
 pub struct Gguf {
     /// What was opened (a file or a directory).
@@ -789,8 +805,9 @@ pub struct Gguf {
     /// The model's shards in split order (one entry for an unsplit file).
     pub files: Vec<GgufFile>,
     /// Other GGUF files of a directory that are not part of the model: projector files
-    /// (`general.architecture` `clip`, or `general.type` `mmproj`) and block-drafter files
-    /// (`general.architecture` `dflash`), which a model's loader finds beside it. Not opened.
+    /// (`general.architecture` `clip`, or `general.type` `mmproj`), block-drafter files
+    /// (`general.architecture` `dflash`) and files of MTP blocks only, which a model's loader
+    /// finds beside it. Not opened.
     pub side_files: Vec<PathBuf>,
     by_name: BTreeMap<String, (usize, usize)>,
 }
@@ -826,7 +843,7 @@ impl Gguf {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let ty = f.kv("general.type").and_then(|v| v.as_str()).unwrap_or("");
-                if arch == "clip" || ty == "mmproj" || arch == "dflash" {
+                if arch == "clip" || ty == "mmproj" || arch == "dflash" || head_only(&f) {
                     side_files.push(c);
                 } else {
                     files.push(f);
@@ -835,7 +852,7 @@ impl Gguf {
             if files.is_empty() {
                 return Err(err(
                     &where_,
-                    "holds only companion files (projectors, block drafters), no model",
+                    "holds only companion files (projectors, drafters, MTP heads), no model",
                 ));
             }
         } else if let Some((stem, _, count)) = split_name(path) {

@@ -490,6 +490,14 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
     ) && lanes <= 1
 }
 
+/// The model description of a checkpoint directory (`config.json`) or a GGUF model (built from
+/// its metadata: `model_text::ModelText::spec`).
+pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
+    crate::model_text::ModelText::open(model)
+        .and_then(|t| t.spec())
+        .map_err(|e| format!("load config.json: {e}"))
+}
+
 /// Loads the engine matching the model family declared in `<model_dir>/config.json`.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_setting_taken;
@@ -500,6 +508,10 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
             drop(g);
             check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
+        }
+        if crate::gguf::qwen35::is_family(&g) {
+            drop(g);
+            return Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?));
         }
         return Err(format!(
             "no live Gaudi 2 engine loads a GGUF file of architecture '{}' yet",
@@ -558,8 +570,7 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
 /// Qwen3 / Qwen3.5 / Qwen3.8 engine and the Gemma 4 engine; the Gemma 4 build also compiles
 /// the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
-    let spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
-        .map_err(|e| format!("load config.json: {e}"))?;
+    let spec = model_spec(&cfg.model_dir)?;
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             qwen3::Qwen3Engine::build_cache(cfg)

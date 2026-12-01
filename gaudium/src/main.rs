@@ -329,7 +329,8 @@ fn print_usage() {
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
          \x20                       WebP, or a list of frames with their rate) in chat requests.\n\
          \x20                       A GGUF model's tower is a projector file (mmproj*.gguf) beside\n\
-         \x20                       it; with none there it is served text only.\n\
+         \x20                       it (it takes images, no video); with none there it is served\n\
+         \x20                       text only.\n\
          \x20                       Drafters that run with image input: DSpine, a dense Qwen\n\
          \x20                       model's DFlash2 drafter and MTP head, Inkling 2's own drafter\n\
          \x20                       and Gemma 4's -assistant drafter; a model with another drafter\n\
@@ -591,7 +592,9 @@ fn print_usage() {
          \x20                       drafter activation and the head of its context state as <name>.bin\n\
          \n\
          Generate options:\n\
-         \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2)\n\
+         \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\
+         \x20                       Qwen3.5 / 3.8: the MTP head from the file, else from an\n\
+         \x20                       mtp*.gguf file beside it of the same model)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt <text>       Input prompt text\n\
          \x20 --prompt-ids <csv>    Raw comma-separated prompt token IDs (skips tokenizer)\n\
@@ -839,7 +842,8 @@ fn print_usage() {
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 included, is quantised at load per\n\
-         \x20                       output channel; needs the model's table from --fp8-calibrate.\n\
+         \x20                       output channel, and so is a GGUF model of any tensor type,\n\
+         \x20                       decoded first; needs the model's table from --fp8-calibrate.\n\
          \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\

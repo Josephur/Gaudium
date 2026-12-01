@@ -77,11 +77,29 @@ impl<'a> WeightPacker<'a> {
         Ok(())
     }
 
-    fn raw_bytes(&self, name: &str) -> Result<&'a [u8], String> {
+    /// A checkpoint tensor's bytes in its dtype: borrowed from the mapping when they sit there as
+    /// they are (a safetensors tensor, or a GGUF BF16 tensor kept in place), else produced by the
+    /// tensor's lazy reader (a GGUF tensor decoded or transformed on read).
+    fn raw_bytes(&self, name: &str) -> Result<Cow<'a, [u8]>, String> {
         self.store
+            .tensor_data(name)
+            .map_err(|e| format!("read '{name}': {e}"))
+    }
+
+    /// [`Self::raw_bytes`] when they sit in the mapping as they are; `None` when they would have
+    /// to be produced.
+    fn mapped_bytes(&self, name: &str) -> Result<Option<&'a [u8]>, String> {
+        let store: &'a SafetensorsStore = self.store;
+        if let Some(b) = store
             .tensor_bytes(name)
             .map_err(|e| format!("read '{name}': {e}"))?
-            .ok_or_else(|| format!("weight '{name}' is lazy/unmapped (expected mapped tensor)"))
+        {
+            return Ok(Some(b));
+        }
+        let meta = store
+            .get(name)
+            .map_err(|e| format!("read '{name}': {e}"))?;
+        Ok(meta.lazy.as_ref().and_then(|l| l.mapped_bytes()))
     }
 
     /// Reads a 1-D BF16 or F32 tensor and converts every element to `f32`.
@@ -146,7 +164,11 @@ impl<'a> WeightPacker<'a> {
         self.need_bf16(&fa, ta, m.gdn_qkv_dim(), Some(m.hidden))?;
         let (fz, tz) = self.tensor_ref(&format!("{lpfx}linear_attn.in_proj_z.weight"))?;
         self.need_bf16(&fz, tz, m.gdn_v_heads * m.gdn_v_dim, Some(m.hidden))?;
-        Ok(Some(vec![self.raw_bytes(&fa)?, self.raw_bytes(&fz)?]))
+        // a tensor produced on read (GGUF) goes through `pack_weight`
+        match (self.mapped_bytes(&fa)?, self.mapped_bytes(&fz)?) {
+            (Some(a), Some(z)) => Ok(Some(vec![a, z])),
+            _ => Ok(None),
+        }
     }
 
     /// Packs a named device weight tensor into its exact HBM byte representation.
@@ -170,7 +192,7 @@ impl<'a> WeightPacker<'a> {
             "embed_table" => {
                 let (full, t) = self.tensor_ref("embed_tokens.weight")?;
                 self.need_bf16(&full, t, vocab, Some(hid))?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "W_lm" => {
                 let full = "lm_head.weight";
@@ -179,12 +201,12 @@ impl<'a> WeightPacker<'a> {
                     .get(full)
                     .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
                 self.need_bf16(full, t, vocab, Some(hid))?;
-                return Ok(Cow::Borrowed(self.raw_bytes(full)?));
+                return Ok(self.raw_bytes(full)?);
             }
             "w_final" => {
                 let (full, t) = self.tensor_ref("norm.weight")?;
                 self.need_bf16(&full, t, hid, None)?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "norm_ones" => {
                 let mut buf = Vec::with_capacity((hid as usize) * 2);
@@ -218,28 +240,28 @@ impl<'a> WeightPacker<'a> {
             "w_in" => {
                 let (full, t) = self.tensor_ref(&format!("{lpfx}input_layernorm.weight"))?;
                 self.need_bf16(&full, t, hid, None)?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "w_post" => {
                 let (full, t) =
                     self.tensor_ref(&format!("{lpfx}post_attention_layernorm.weight"))?;
                 self.need_bf16(&full, t, hid, None)?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "W_gate" => {
                 let (full, t) = self.tensor_ref(&format!("{lpfx}mlp.gate_proj.weight"))?;
                 self.need_bf16(&full, t, inter, Some(hid))?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "W_up" => {
                 let (full, t) = self.tensor_ref(&format!("{lpfx}mlp.up_proj.weight"))?;
                 self.need_bf16(&full, t, inter, Some(hid))?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             "W_down" => {
                 let (full, t) = self.tensor_ref(&format!("{lpfx}mlp.down_proj.weight"))?;
                 self.need_bf16(&full, t, hid, Some(inter))?;
-                return Ok(Cow::Borrowed(self.raw_bytes(&full)?));
+                return Ok(self.raw_bytes(&full)?);
             }
             _ => {}
         }
@@ -261,7 +283,7 @@ impl<'a> WeightPacker<'a> {
                     self.need_bf16(&full, t, qg, Some(hid))?;
                     let src = self.raw_bytes(&full)?;
                     if !m.attn_gate {
-                        return Ok(Cow::Borrowed(src));
+                        return Ok(src);
                     }
                     // Gated Qwen3.5: de-interleave per-head [Q_h | G_h] into [Q_0..Q_{NH-1} | G_0..G_{NH-1}]
                     let row_bytes = (hid as usize) * 2;
@@ -282,14 +304,14 @@ impl<'a> WeightPacker<'a> {
                 "W_k" => {
                     let (full, t) = self.tensor_ref(&format!("{lpfx}self_attn.k_proj.weight"))?;
                     self.need_bf16(&full, t, kvd, Some(hid))?;
-                    Ok(Cow::Borrowed(self.raw_bytes(&full)?))
+                    Ok(self.raw_bytes(&full)?)
                 }
                 "W_v" => {
                     let (full, t) = self.tensor_ref(&format!("{lpfx}self_attn.v_proj.weight"))?;
                     self.need_bf16(&full, t, kvd, Some(hid))?;
                     let src = self.raw_bytes(&full)?;
                     if !self.chunked_attn {
-                        return Ok(Cow::Borrowed(src));
+                        return Ok(src);
                     }
                     let row_bytes = (hid as usize) * 2;
                     let mut dst = vec![0u8; src.len()];
@@ -332,7 +354,7 @@ impl<'a> WeightPacker<'a> {
                 "W_o" => {
                     let (full, t) = self.tensor_ref(&format!("{lpfx}self_attn.o_proj.weight"))?;
                     self.need_bf16(&full, t, hid, Some(nh * dh))?;
-                    Ok(Cow::Borrowed(self.raw_bytes(&full)?))
+                    Ok(self.raw_bytes(&full)?)
                 }
                 _ => Err(format!("unsupported full-attention weight '{name}'")),
             }
@@ -357,8 +379,8 @@ impl<'a> WeightPacker<'a> {
                     let a_bytes = self.raw_bytes(&fa)?;
                     let z_bytes = self.raw_bytes(&fz)?;
                     let mut dst = Vec::with_capacity((qkvz as usize) * row_bytes);
-                    dst.extend_from_slice(a_bytes);
-                    dst.extend_from_slice(z_bytes);
+                    dst.extend_from_slice(&a_bytes);
+                    dst.extend_from_slice(&z_bytes);
                     Ok(Cow::Owned(dst))
                 }
                 "W_ba" => {
@@ -429,7 +451,7 @@ impl<'a> WeightPacker<'a> {
                     let (fo, to) =
                         self.tensor_ref(&format!("{lpfx}linear_attn.out_proj.weight"))?;
                     self.need_bf16(&fo, to, hid, Some(hv * dl))?;
-                    Ok(Cow::Borrowed(self.raw_bytes(&fo)?))
+                    Ok(self.raw_bytes(&fo)?)
                 }
                 _ => Err(format!("unsupported linear-attention weight '{name}'")),
             }

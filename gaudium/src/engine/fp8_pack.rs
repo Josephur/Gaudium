@@ -92,11 +92,13 @@ fn decode_lut() -> [f32; 256] {
     t
 }
 
-/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their BF16 block scales.
+/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their BF16 block scales,
+/// or a tensor produced on read (a GGUF tensor: decoded row by row, in `f32`).
 #[derive(Clone, Copy)]
 struct Src<'a> {
     data: &'a [u8],
     scale: Option<&'a [u8]>,
+    lazy: Option<&'a dyn crate::safetensors::LazyRows>,
     cols: usize,
     scale_cols: usize,
 }
@@ -110,6 +112,12 @@ impl Src<'_> {
     #[inline]
     fn row_f32(&self, r: usize, lut: &[f32; 256], out: &mut [f32]) -> bool {
         debug_assert_eq!(out.len(), self.cols);
+        if let Some(lazy) = self.lazy {
+            // the decoder's values before any rounding to BF16 (one quantisation step: the
+            // file's, then the FP8 one); a row the decoder refuses is reported like a NaN row
+            return lazy.try_rows_f32(r as u64, r as u64 + 1, out).is_ok()
+                && out.iter().all(|v| !v.is_nan());
+        }
         match self.scale {
             None => {
                 let row = &self.data[r * self.cols * 2..(r + 1) * self.cols * 2];
@@ -344,15 +352,35 @@ impl<'a> ExtPacker<'a> {
                 t.shape
             ));
         }
-        let data = self
-            .store
-            .tensor_bytes(full)
-            .map_err(|e| format!("read '{full}': {e}"))?
-            .ok_or_else(|| format!("weight '{full}' is lazy/unmapped"))?;
+        // a tensor produced on read (GGUF) is decoded row by row; a BF16 one kept in place in
+        // its file is read like a mapped one
+        let lazy = t.lazy.as_deref();
+        let in_place = lazy.and_then(|l| l.mapped_bytes());
+        if let (Some(l), None) = (lazy, in_place) {
+            if !matches!(t.dtype.as_str(), "BF16" | "F32") {
+                return Err(format!("weight '{full}' has dtype {}, expected BF16 or F32", t.dtype));
+            }
+            return Ok(Src {
+                data: &[],
+                scale: None,
+                lazy: Some(l),
+                cols: cols as usize,
+                scale_cols: 0,
+            });
+        }
+        let data = match in_place {
+            Some(b) => b,
+            None => self
+                .store
+                .tensor_bytes(full)
+                .map_err(|e| format!("read '{full}': {e}"))?
+                .ok_or_else(|| format!("weight '{full}' is lazy/unmapped"))?,
+        };
         match t.dtype.as_str() {
             "BF16" => Ok(Src {
                 data,
                 scale: None,
+                lazy: None,
                 cols: cols as usize,
                 scale_cols: 0,
             }),
@@ -377,6 +405,7 @@ impl<'a> ExtPacker<'a> {
                 Ok(Src {
                     data,
                     scale: Some(scale),
+                    lazy: None,
                     cols: cols as usize,
                     scale_cols: want[1] as usize,
                 })
@@ -767,6 +796,15 @@ impl<'a> ExtPacker<'a> {
             return Some(self.src(&full, rows, m.hidden).and_then(|s| {
                 if s.is_fp8() {
                     Err(format!("'{full}' is quantised: expected a BF16 tensor"))
+                } else if s.lazy.is_some() {
+                    // produced on read (a GGUF tensor): its BF16 bytes
+                    let t = self.store.get(&full).map_err(|e| e.to_string())?;
+                    if t.dtype != "BF16" {
+                        return Err(format!("'{full}' has dtype {}, expected BF16", t.dtype));
+                    }
+                    self.store
+                        .tensor_data(&full)
+                        .map_err(|e| format!("read '{full}': {e}"))
                 } else {
                     Ok(Cow::Borrowed(s.data))
                 }

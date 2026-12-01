@@ -15,7 +15,8 @@
 //!
 //! What a GGUF file gives in place of each checkpoint file:
 //! - `config.json`: the family's description built from the `<arch>.*` keys (Inkling 2:
-//!   `engine::inkling2::gguf_source::config_json`); the context limit is `<arch>.context_length`;
+//!   `engine::inkling2::gguf_source::config_json`, Qwen3.5 / 3.8: `gguf::qwen35::config_json`);
+//!   the context limit is `<arch>.context_length`;
 //! - `tokenizer.json`: `tokenizer.ggml.*` (`Tokenizer::from_gguf`);
 //! - the chat template: `tokenizer.chat_template`;
 //! - the special-token names of `tokenizer_config.json`: the token texts of
@@ -114,7 +115,7 @@ impl ModelText {
     /// The `config.json` text of the model: the checkpoint's file, or the description built from
     /// a GGUF file's metadata.
     pub fn config_json(&self) -> Result<String, String> {
-        let from_file = self.gguf.as_deref().map(gguf_config_json);
+        let from_file = self.gguf.as_deref().map(|g| gguf_config_json(&self.path, g));
         let in_file = matches!(from_file, Some(Ok(_)));
         match self.source(in_file, self.dir_has("config.json")) {
             MtSource::MtFromFile => from_file.unwrap_or_else(|| Err(String::new())),
@@ -251,10 +252,14 @@ fn template_of_config(c: &JsonValue) -> Option<String> {
 }
 
 /// The `config.json` text of a GGUF model of a family whose metadata Gaudium reads.
-fn gguf_config_json(g: &Gguf) -> Result<String, String> {
+fn gguf_config_json(path: &Path, g: &Gguf) -> Result<String, String> {
     use crate::engine::inkling2::gguf_source as ink;
     if ink::is_family(g) {
         return ink::config_json(g);
+    }
+    if crate::gguf::qwen35::is_family(g) {
+        // with the tower of a projector file beside it
+        return crate::gguf::qwen35::model_config_json(path, g);
     }
     Err(format!(
         "no model description for GGUF architecture '{}' yet",

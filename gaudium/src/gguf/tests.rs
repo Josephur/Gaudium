@@ -1077,3 +1077,272 @@ fn split_names_are_read_on_bytes() {
     assert_eq!(p("-aaaaééabcdef.gguf"), None);
     assert_eq!(p("short.gguf"), None);
 }
+
+/// A tiny Qwen3.5-family file: `trunk` blocks (block 0 linear attention, the others full
+/// attention), `mtp` MTP blocks after them, hidden size `h`; `with_trunk = false` writes only the
+/// MTP blocks (a converter's head-only file).
+fn tiny_qwen35(trunk: u32, mtp: u32, h: u64, with_trunk: bool) -> Builder {
+    let seq = |n: u64| f32_bytes(&(0..n).map(|i| i as f32 * 0.25 + 1.0).collect::<Vec<_>>());
+    let mut b = Builder::new();
+    let mut rec = 9u32.to_le_bytes().to_vec(); // an array of bools, one per block
+    rec.extend_from_slice(&7u32.to_le_bytes());
+    rec.extend_from_slice(&((trunk + mtp) as u64).to_le_bytes());
+    rec.extend((0..trunk + mtp).map(|l| (l == 0) as u8));
+    b.kv_str("general.architecture", "qwen35")
+        .kv_u32("qwen35.block_count", trunk + mtp)
+        .kv_u32("qwen35.nextn_predict_layers", mtp)
+        .kv_u32("qwen35.embedding_length", h as u32)
+        .kv_u32("qwen35.feed_forward_length", 8)
+        .kv_u32("qwen35.context_length", 4096)
+        .kv_u32("qwen35.attention.head_count", 2)
+        .kv_u32("qwen35.attention.head_count_kv", 1)
+        .kv_u32("qwen35.attention.key_length", 4)
+        .kv_u32("qwen35.attention.value_length", 4)
+        .kv_u32("qwen35.rope.dimension_count", 1)
+        .kv_raw("qwen35.rope.freq_base", 6, &1.0e7f32.to_le_bytes())
+        .kv_raw("qwen35.attention.layer_norm_rms_epsilon", 6, &1.0e-6f32.to_le_bytes())
+        .kv_raw("qwen35.attention.recurrent_layers", 9, &rec[4..])
+        .kv_u32("qwen35.ssm.conv_kernel", 4)
+        .kv_u32("qwen35.ssm.group_count", 2)
+        .kv_u32("qwen35.ssm.time_step_rank", 4)
+        .kv_u32("qwen35.ssm.state_size", 1)
+        .kv_u32("qwen35.ssm.inner_size", 4)
+        .kv_u32("tokenizer.ggml.eos_token_id", 15)
+        .kv_u32("tokenizer.ggml.padding_token_id", 14);
+    let m = |b: &mut Builder, name: &str, cols: u64, rows: u64| {
+        b.tensor(name, &[cols, rows], GgmlType::F32, seq(cols * rows));
+    };
+    let v = |b: &mut Builder, name: &str, n: u64| {
+        b.tensor(name, &[n], GgmlType::F32, seq(n));
+    };
+    m(&mut b, "token_embd.weight", h, 16);
+    m(&mut b, "output.weight", h, 16);
+    v(&mut b, "output_norm.weight", h);
+    let first = if with_trunk { 0 } else { trunk };
+    for l in first..trunk + mtp {
+        let x = |r: &str| format!("blk.{l}.{r}");
+        v(&mut b, &x("attn_norm.weight"), h);
+        v(&mut b, &x("post_attention_norm.weight"), h);
+        m(&mut b, &x("ffn_gate.weight"), h, 8);
+        m(&mut b, &x("ffn_up.weight"), h, 8);
+        m(&mut b, &x("ffn_down.weight"), 8, h);
+        if l == 0 {
+            m(&mut b, &x("attn_qkv.weight"), h, 8);
+            m(&mut b, &x("attn_gate.weight"), h, 4);
+            m(&mut b, &x("ssm_beta.weight"), h, 4);
+            m(&mut b, &x("ssm_alpha.weight"), h, 4);
+            m(&mut b, &x("ssm_out.weight"), 4, h);
+            m(&mut b, &x("ssm_conv1d.weight"), 4, 8);
+            let a: Vec<f32> = (0..4).map(|i| -((i as f32 * 0.5).exp())).collect();
+            b.tensor(&x("ssm_a"), &[4], GgmlType::F32, f32_bytes(&a));
+            v(&mut b, &x("ssm_dt.bias"), 4);
+            v(&mut b, &x("ssm_norm.weight"), 1);
+        } else {
+            m(&mut b, &x("attn_q.weight"), h, 16);
+            m(&mut b, &x("attn_k.weight"), h, 4);
+            m(&mut b, &x("attn_v.weight"), h, 4);
+            m(&mut b, &x("attn_output.weight"), 8, h);
+            v(&mut b, &x("attn_q_norm.weight"), 4);
+            v(&mut b, &x("attn_k_norm.weight"), 4);
+        }
+        if l >= trunk {
+            m(&mut b, &x("nextn.eh_proj.weight"), 2 * h, h);
+            v(&mut b, &x("nextn.enorm.weight"), h);
+            v(&mut b, &x("nextn.hnorm.weight"), h);
+            v(&mut b, &x("nextn.shared_head_norm.weight"), h);
+        }
+    }
+    b
+}
+
+#[test]
+fn qwen35_metadata_gives_the_model_description() {
+    use super::qwen35;
+    let dir = temp_dir("qwen35cfg");
+    let p = dir.join("m.gguf");
+    fs::write(&p, tiny_qwen35(2, 1, 4, true).build()).unwrap();
+    let g = Gguf::open(&p).unwrap();
+    let text = qwen35::config_json(&g).unwrap();
+    let s = crate::model_spec::ModelSpec::from_config_json(&text).unwrap();
+    assert_eq!(s.family, crate::model_spec::ModelFamily::Qwen35Dense);
+    assert_eq!(s.text_prefix, "model.language_model.");
+    assert_eq!((s.hidden, s.intermediate, s.vocab, s.n_layers), (4, 8, 16, 2));
+    assert_eq!((s.n_heads, s.n_kv_heads, s.head_dim), (2, 1, 4));
+    assert_eq!(s.layer_types, vec!["linear_attention", "full_attention"]);
+    assert_eq!((s.gdn_k_heads, s.gdn_v_heads, s.gdn_k_dim, s.gdn_v_dim), (2, 4, 1, 1));
+    // the f32 keys come back as the decimal they were written from
+    assert_eq!(s.rms_eps, 1e-6);
+    assert_eq!(s.rope_theta, 1e7);
+    assert_eq!(s.rotary_dim, 1);
+    assert!(!s.tie_word_embeddings);
+    // end-of-sequence, then the padding token
+    assert_eq!(s.eos_token_ids, vec![15, 14]);
+    assert!(!s.has_vision);
+    // the same text through the model's resources
+    let t = crate::model_text::ModelText::open(&p).unwrap();
+    assert_eq!(t.config_json().unwrap(), text);
+    assert_eq!(t.max_positions(), Some(4096));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn qwen35_mtp_head_comes_from_the_model_or_a_matching_file_beside_it() {
+    use super::qwen35;
+    use crate::verified::QgHead;
+    let dir = temp_dir("qwen35mtp");
+    let full = dir.join("model-full.gguf");
+    let bare = dir.join("model-bare.gguf");
+    fs::write(&full, tiny_qwen35(2, 1, 4, true).build()).unwrap();
+    fs::write(&bare, tiny_qwen35(2, 0, 4, true).build()).unwrap();
+    // a model carrying its own head keeps it, whatever lies beside it
+    fs::write(dir.join("mtp-other.gguf"), tiny_qwen35(2, 1, 8, false).build()).unwrap();
+    let (head, file, _) = qwen35::find_head(&full, &Gguf::open(&full).unwrap()).unwrap();
+    assert_eq!(head, QgHead::QgOwn);
+    assert!(file.is_none());
+    // a head file of another hidden size is passed over, with the reason
+    let (head, _, why) = qwen35::find_head(&bare, &Gguf::open(&bare).unwrap()).unwrap();
+    assert_eq!(head, QgHead::QgNone);
+    assert!(why[0].contains("hidden size 8"), "{why:?}");
+    // a matching head file is used, under the checkpoint's mtp.* names only
+    fs::write(dir.join("mtp-same.gguf"), tiny_qwen35(2, 1, 4, false).build()).unwrap();
+    let (store, head) = qwen35::open_store(&bare, false).unwrap();
+    assert_eq!(head, QgHead::QgFile(1));
+    for n in ["mtp.fc.weight", "mtp.norm.weight", "mtp.layers.0.self_attn.q_proj.weight"] {
+        assert!(store.find(n).is_some(), "{n}");
+    }
+    assert!(store.find("model.language_model.layers.1.self_attn.q_proj.weight").is_some());
+    // the head of a full model, read through the file beside a bare one: the same tensors
+    let (own, _) = qwen35::open_store(&full, false).unwrap();
+    let mut a: Vec<&str> = own.names();
+    let mut b: Vec<&str> = store.names();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    // a directory with the bare model and head files opens as one model; the head files are
+    // set aside
+    fs::remove_file(&full).unwrap();
+    let g = Gguf::open(&dir).unwrap();
+    assert_eq!(g.files.len(), 1);
+    assert_eq!(g.side_files.len(), 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn qwen35_fp8_requantisation_reads_gguf_tensors_like_checkpoint_ones() {
+    use super::qwen35;
+    use crate::engine::fp8_pack::ExtPacker;
+    let dir = temp_dir("qwen35fp8");
+    let p = dir.join("m.gguf");
+    // every stored value i / 4 + 1 is exact in BF16, so the checkpoint built from the decoded
+    // tensors holds the same numbers
+    fs::write(&p, tiny_qwen35(2, 1, 4, true).build()).unwrap();
+    let (gg, _) = qwen35::open_store(&p, false).unwrap();
+    let mut spec =
+        crate::model_spec::ModelSpec::from_config_json(&qwen35::config_json(&Gguf::open(&p).unwrap()).unwrap())
+            .unwrap();
+    // the same tensors as a safetensors checkpoint
+    let mut header = String::from("{");
+    let mut payload = Vec::new();
+    for (k, name) in gg.names().iter().enumerate() {
+        let t = gg.get(name).unwrap();
+        let data = gg.tensor_data(name).unwrap();
+        let b = payload.len();
+        payload.extend_from_slice(&data);
+        if k > 0 {
+            header.push(',');
+        }
+        header.push_str(&format!(
+            r#""{name}":{{"dtype":"{}","shape":{:?},"data_offsets":[{b},{}]}}"#,
+            t.dtype,
+            t.shape,
+            payload.len()
+        ));
+    }
+    header.push('}');
+    let mut st = (header.len() as u64).to_le_bytes().to_vec();
+    st.extend_from_slice(header.as_bytes());
+    st.extend_from_slice(&payload);
+    let ck = dir.join("ckpt");
+    fs::create_dir_all(&ck).unwrap();
+    fs::write(ck.join("model.safetensors"), st).unwrap();
+    let ckpt = SafetensorsStore::open(&ck).unwrap();
+    // BF16 device weights, as a load packs them: the extension asked first, then the BF16 packer
+    {
+        let ea = ExtPacker::new(&gg, &spec, Default::default(), None);
+        let eb = ExtPacker::new(&ckpt, &spec, Default::default(), None);
+        let mut pa = crate::engine::packer::WeightPacker::new(&gg, &spec);
+        let mut pb = crate::engine::packer::WeightPacker::new(&ckpt, &spec);
+        // (no lane order: the tiny head dimension is not one the attention kernels take)
+        pa.chunked_attn = false;
+        pb.chunked_attn = false;
+        pa.ext = Some(&ea);
+        pb.ext = Some(&eb);
+        for name in [
+            "embed_table", "W_lm", "w_final", "L0_w_in", "L0_w_post", "L0_W_gate", "L0_W_up",
+            "L0_W_down", "L0_W_qkvz", "L0_W_ba", "L0_A_log", "L0_dt_bias", "L0_W_o",
+            "L1_W_qg", "L1_W_k", "L1_W_v", "L1_W_o", "L1_W_gate",
+        ] {
+            let x = pa.pack_weight(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let y = pb.pack_weight(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(x.as_ref(), y.as_ref(), "{name}");
+        }
+    }
+    // FP8 device weights: per-channel requantisation of the linear and the full-attention layer
+    spec.fp8_weights = true;
+    let a = ExtPacker::new(&gg, &spec, Default::default(), None);
+    let b = ExtPacker::new(&ckpt, &spec, Default::default(), None);
+    let mut packed = 0;
+    for name in ["L0_W_gate", "L0_W_up", "L0_W_down", "L1_W_gate", "L1_W_qg", "L1_W_k", "L1_W_v", "L1_W_o", "L0_W_qkvz", "L0_W_o"] {
+        // (no lane order: the tiny head dimension is not one the attention kernels take)
+        let (Some(x), Some(y)) = (a.pack(name, false), b.pack(name, false)) else {
+            continue;
+        };
+        assert_eq!(x.unwrap().as_ref(), y.unwrap().as_ref(), "{name}");
+        let s = format!("{name}_scale");
+        if let (Some(x), Some(y)) = (a.pack(&s, false), b.pack(&s, false)) {
+            assert_eq!(x.unwrap().as_ref(), y.unwrap().as_ref(), "{s}");
+        }
+        packed += 1;
+    }
+    assert!(packed >= 5, "{packed} matrices packed");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Set `GAUDIUM_QWEN_GGUF` to a BF16 Qwen3.5 / 3.8 GGUF file with a BF16 or F32 projector file
+/// beside it, and `GAUDIUM_QWEN_DIR` to the checkpoint directory of the same model: the model
+/// description, the image spec and every vision-tower tensor must equal the checkpoint's.
+#[test]
+#[ignore = "needs GAUDIUM_QWEN_GGUF and GAUDIUM_QWEN_DIR"]
+fn qwen35_gguf_and_projector_match_the_checkpoint() {
+    use super::qwen35;
+    let gguf = PathBuf::from(std::env::var("GAUDIUM_QWEN_GGUF").expect("GAUDIUM_QWEN_GGUF"));
+    let dir = PathBuf::from(std::env::var("GAUDIUM_QWEN_DIR").expect("GAUDIUM_QWEN_DIR"));
+    let a = crate::model_text::ModelText::open(&gguf).unwrap().spec().unwrap();
+    let b = crate::model_spec::ModelSpec::from_config_file(dir.join("config.json")).unwrap();
+    assert_eq!(
+        (a.family, a.hidden, a.intermediate, a.vocab, a.n_layers, a.n_heads, a.n_kv_heads),
+        (b.family, b.hidden, b.intermediate, b.vocab, b.n_layers, b.n_heads, b.n_kv_heads)
+    );
+    assert_eq!((a.head_dim, a.rotary_dim, a.rms_eps, a.rope_theta), (b.head_dim, b.rotary_dim, b.rms_eps, b.rope_theta));
+    assert_eq!(a.layer_types, b.layer_types);
+    assert_eq!((a.gdn_k_heads, a.gdn_v_heads, a.gdn_k_dim, a.gdn_v_dim, a.gdn_conv_k), (b.gdn_k_heads, b.gdn_v_heads, b.gdn_k_dim, b.gdn_v_dim, b.gdn_conv_k));
+    assert_eq!((a.has_vision, a.text_prefix.as_str()), (b.has_vision, b.text_prefix.as_str()));
+    // the image spec (the GGUF form takes no video: the file carries no video processor)
+    let mut va = crate::vision::VisionSpec::from_model_dir(&gguf).unwrap();
+    let mut vb = crate::vision::VisionSpec::from_model_dir(&dir).unwrap();
+    va.video = None;
+    vb.video = None;
+    assert_eq!(va, vb);
+    // every tower tensor, byte for byte
+    let (gs, _) = qwen35::open_store(&gguf, false).unwrap();
+    let cs = SafetensorsStore::open(&dir).unwrap();
+    let mut n = 0;
+    for name in cs.names().into_iter().filter(|n| n.starts_with("model.visual.")) {
+        let x = gs.get(name).unwrap_or_else(|_| panic!("GGUF store has no {name}"));
+        let y = cs.get(name).unwrap();
+        assert_eq!((&x.dtype, &x.shape), (&y.dtype, &y.shape), "{name}");
+        assert!(gs.tensor_data(name).unwrap() == cs.tensor_data(name).unwrap(), "{name}");
+        n += 1;
+    }
+    assert!(n > 0);
+}
