@@ -575,7 +575,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->inputTensorAccessPattern[0], S, -1); pattern(out->inputTensorAccessPattern[1], p->inputTensors[1], -1);
         pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1); pattern(out->outputTensorAccessPattern[1], st, -1);
         out->kernel.paramsNr = 4; out->kernel.scalarParams[0] = T; out->kernel.scalarParams[1] = nch; out->kernel.scalarParams[2] = node_u32(p, 2); out->kernel.scalarParams[3] = node_u32(p, 3);
-        return put_elf(out, p8 ? "GAUDIUM_ASOFT16P8_ELF" : "GAUDIUM_ASOFT16_ELF");
+        return put_elf(out, p8 ? "GAUDIUM_ASOFT16P8_ELF" : node_u32(p, 4) ? "GAUDIUM_ASOFT16I_ELF" : "GAUDIUM_ASOFT16_ELF");
     }
     if (g == "gaudium_attn_qs16") {   // queries bf16 {DH,R,B} x 512 log2 e (the score unit of gaudium_attn_softmax16)
         if (p->inputTensorNr != 1) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }

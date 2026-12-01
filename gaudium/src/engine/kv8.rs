@@ -336,7 +336,19 @@ mod tests {
             assert_eq!(bytes * 2, tensor(&gb16, "L3_kcache").unwrap().2);
             assert_eq!(tensor(&gb8, "L3_vcache").unwrap().0, SynDataType::Fp8_143);
             assert_eq!(tensor(&gb8, "L3_qb").unwrap().0, SynDataType::Fp8_143);
-            assert_eq!(tensor(&gb8, "L3_P").unwrap().0, SynDataType::Fp8_143);
+            let p8_bytes = gb8
+                .node_io_views()
+                .into_iter()
+                .find(|n| n.name == "L3_softmax")
+                .and_then(|n| n.outputs.iter().find(|t| t.name == "L3_P").map(|t| t.bytes))
+                .unwrap();
+            let p16_bytes = gb16
+                .node_io_views()
+                .into_iter()
+                .find(|n| n.name == "L3_softmax")
+                .and_then(|n| n.outputs.iter().find(|t| t.name == "L3_P").map(|t| t.bytes))
+                .unwrap();
+            assert_eq!(p8_bytes * 2, p16_bytes);
             assert_eq!(
                 tensor(&gb8, "L3_kv8").unwrap(),
                 (SynDataType::Float, vec![KV8_TABLE_LEN], KV8_TABLE_LEN * 4)

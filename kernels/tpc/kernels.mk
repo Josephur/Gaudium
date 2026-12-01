@@ -162,6 +162,8 @@ $(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPF8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DVPERM_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_vnat_gaudi2.o: $(TPC_SRC)/attn_vnat_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_qs16_gaudi2.o: $(TPC_SRC)/attn_qs16_gaudi2.c | $(KDIR)
@@ -284,7 +286,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_softmax_chunkx_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx4_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o \
-$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
+$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
 $(KDIR)/gdn_prepa_gaudi2.o \
 $(KDIR)/gdn_prepb_gaudi2.o \
 $(KDIR)/gdn_posta_gaudi2.o \

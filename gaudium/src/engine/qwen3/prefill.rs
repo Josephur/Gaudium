@@ -359,21 +359,15 @@ impl TileForm {
 
 /// Sizes of the chunk groups of an `nch`-chunk attention core split into at most `groups`.
 pub fn chunk_groups(nch: u64, groups: u64) -> Vec<u64> {
-    let ng = groups.clamp(1, nch.max(1));
-    let per = nch.div_ceil(ng);
-    let mut out = Vec::new();
-    let mut c0 = 0;
-    while c0 < nch {
-        let n = per.min(nch - c0);
-        out.push(n);
-        c0 += n;
-    }
-    out
+    let ng = crate::verified::attn_group_count(nch, groups);
+    (0..ng)
+        .map(|g| crate::verified::attn_group_len(nch, groups, g))
+        .collect()
 }
 
 /// Views of `src {d0, d1, NKV * nch}` per chunk group along the outermost axis (no copies).
 #[allow(clippy::too_many_arguments)]
-fn group_views(
+pub(super) fn group_views(
     gb: &mut GraphBuilder,
     src: TensorId,
     name: &str,

@@ -790,66 +790,200 @@ pub(crate) fn append_attn_core_slots(
         st.push((qb, kcache, vcache));
     }
 
-    let mut scores_s = Vec::with_capacity(slots.len());
-    for (sl, &(qb, kcache, _)) in slots.iter().zip(&st) {
-        let (spfx, r) = (&sl.spfx, gq * sl.t);
-        let scores = gb.add_persistent_tensor(
-            format!("{spfx}scores"),
-            SynDataType::Float,
-            &[KV_CHUNK, r, b],
-        );
-        gb.op_batch_gemm(format!("{spfx}qk"), qb, kcache, scores, false, true);
-        scores_s.push(scores);
+    // Split long contexts into chunk groups so MME (qk/pv) of one group overlaps TPC (softmax)
+    // of another, and run the fastexp + pipelined softmax build (bit-identical EXPD).
+    // Opt-in half-width core (`GAUDIUM_VERIFY_S16=1`, BF16 caches only via `kv_half_core_taken`):
+    // BF16 scores + 128-lane EXP16 with interleaved P (no vnat on vcache).
+    let s16_asked = std::env::var("GAUDIUM_VERIFY_S16").is_ok_and(|v| v == "1");
+    let s16 = crate::verified::kv_half_core_taken(s16_asked, kv8::cache_dtype(spec, wpfx));
+    let sdt = if s16 {
+        SynDataType::Bf16
+    } else {
+        SynDataType::Float
+    };
+    let mut q_src_s: Vec<TensorId> = Vec::with_capacity(slots.len());
+    for (sl, &(qb, _, _)) in slots.iter().zip(&st) {
+        if s16 {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let qs = gb.add_intermediate(format!("{spfx}qs16"), SynDataType::Bf16, &[dh, r, b]);
+            gb.add_node("gaudium_attn_qs16", format!("{spfx}qs16"), &[qb], &[qs], &[]);
+            q_src_s.push(qs);
+        } else {
+            q_src_s.push(qb);
+        }
     }
-
-    let mut pm_s = Vec::with_capacity(slots.len());
-    for (sl, &scores) in slots.iter().zip(&scores_s) {
-        let (spfx, r) = (&sl.spfx, gq * sl.t);
-        let pm = gb.add_persistent_tensor(format!("{spfx}P"), kv.dt, &[KV_CHUNK, r, b]);
-        let stats =
-            gb.add_persistent_tensor(format!("{spfx}stats"), SynDataType::Float, &[64, 2, r, b]);
-        let sm_params = u32_params(&[sl.t as u32, nch as u32, 0u32, 0u32]);
-        gb.add_node(
-            "gaudium_attn_softmax_chunk",
-            format!("{spfx}softmax"),
-            &kv.inputs(&[scores, sl.cursor]),
-            &[pm, stats],
-            &sm_params,
-        );
-        pm_s.push((pm, stats));
-    }
-
-    let mut part_s = Vec::with_capacity(slots.len());
-    for ((sl, &(_, _, vcache)), &(pm, _)) in slots.iter().zip(&st).zip(&pm_s) {
-        let (spfx, r) = (&sl.spfx, gq * sl.t);
-        let ao_part =
-            gb.add_persistent_tensor(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
-        gb.op_batch_gemm(format!("{spfx}pv"), pm, vcache, ao_part, false, false);
-        part_s.push(ao_part);
-    }
-
-    let mut ao_s = Vec::with_capacity(slots.len());
-    for ((sl, &ao_part), &(_, stats)) in slots.iter().zip(&part_s).zip(&pm_s) {
-        let (spfx, r) = (&sl.spfx, gq * sl.t);
-        let ao = gb.add_persistent_tensor(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
-        let comb_params = u32_params(&[nch as u32]);
-        gb.add_node(
-            g_acomb,
-            format!("{spfx}combine"),
-            &[ao_part, stats],
-            &[ao],
-            &comb_params,
-        );
-        ao_s.push(ao);
-    }
-
+    const ATTN_CORE_GROUPS: u64 = 16;
+    const ATTN_CORE_MIN_SPLIT_NCH: u64 = 4;
+    let max_groups = if nch < ATTN_CORE_MIN_SPLIT_NCH {
+        1
+    } else {
+        ATTN_CORE_GROUPS
+    };
+    let gsz = prefill::chunk_groups(nch, max_groups);
     let mut cores = Vec::with_capacity(slots.len());
-    for (sl, &ao) in slots.iter().zip(&ao_s) {
-        let spfx = &sl.spfx;
-        let core =
-            gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, sl.t]);
-        gb.add_node(g_apost, format!("{spfx}attn_post"), &[ao, sl.qg], &[core], &[]);
-        cores.push(core);
+    if gsz.len() <= 1 {
+        let mut scores_s = Vec::with_capacity(slots.len());
+        for ((sl, &qsrc), &(_, kcache, _)) in slots.iter().zip(&q_src_s).zip(&st) {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let scores = gb.add_intermediate(format!("{spfx}scores"), sdt, &[KV_CHUNK, r, b]);
+            gb.op_batch_gemm(format!("{spfx}qk"), qsrc, kcache, scores, false, true);
+            scores_s.push(scores);
+        }
+
+        let mut pm_s = Vec::with_capacity(slots.len());
+        for (sl, &scores) in slots.iter().zip(&scores_s) {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let pm = gb.add_intermediate(format!("{spfx}P"), kv.dt, &[KV_CHUNK, r, b]);
+            let stats =
+                gb.add_intermediate(format!("{spfx}stats"), SynDataType::Float, &[64, 2, r, b]);
+            if s16 {
+                let sm_params = u32_params(&[sl.t as u32, nch as u32, 0u32, 0u32, 1u32]);
+                gb.add_node(
+                    "gaudium_attn_softmax16",
+                    format!("{spfx}softmax"),
+                    &[scores, sl.cursor],
+                    &[pm, stats],
+                    &sm_params,
+                );
+            } else {
+                let sm_params = u32_params(&[sl.t as u32, nch as u32, 0u32, 0u32, 1u32, 0u32]);
+                gb.add_node(
+                    "gaudium_attn_softmax_chunk",
+                    format!("{spfx}softmax"),
+                    &kv.inputs(&[scores, sl.cursor]),
+                    &[pm, stats],
+                    &sm_params,
+                );
+            }
+            pm_s.push((pm, stats));
+        }
+
+        let mut part_s = Vec::with_capacity(slots.len());
+        for ((sl, &(_, _, vcache)), &(pm, _)) in slots.iter().zip(&st).zip(&pm_s) {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let ao_part =
+                gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
+            gb.op_batch_gemm(format!("{spfx}pv"), pm, vcache, ao_part, false, false);
+            part_s.push(ao_part);
+        }
+
+        let mut ao_s = Vec::with_capacity(slots.len());
+        for ((sl, &ao_part), &(_, stats)) in slots.iter().zip(&part_s).zip(&pm_s) {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let ao = gb.add_persistent_tensor(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+            let comb_params = u32_params(&[nch as u32, 1u32]);
+            gb.add_node(
+                g_acomb,
+                format!("{spfx}combine"),
+                &[ao_part, stats],
+                &[ao],
+                &comb_params,
+            );
+            ao_s.push(ao);
+        }
+
+        for (sl, &ao) in slots.iter().zip(&ao_s) {
+            let spfx = &sl.spfx;
+            let core =
+                gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, sl.t]);
+            gb.add_node(g_apost, format!("{spfx}attn_post"), &[ao, sl.qg], &[core], &[]);
+            cores.push(core);
+        }
+    } else {
+        let mut ao_s = Vec::with_capacity(slots.len());
+        for ((sl, &qsrc), &(_, kcache, vcache)) in slots.iter().zip(&q_src_s).zip(&st) {
+            let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let qv = prefill::group_views(gb, qsrc, &format!("{spfx}qb"), kv.dt, dh, r, nkv, &gsz);
+            let kvw = prefill::group_views(
+                gb,
+                kcache,
+                &format!("{spfx}kc"),
+                kv.dt,
+                dh,
+                KV_CHUNK,
+                nkv,
+                &gsz,
+            );
+            let vv = prefill::group_views(
+                gb,
+                vcache,
+                &format!("{spfx}vc"),
+                kv.dt,
+                dh,
+                KV_CHUNK,
+                nkv,
+                &gsz,
+            );
+            let mut aops = Vec::with_capacity(gsz.len());
+            let mut sts = Vec::with_capacity(gsz.len());
+            for (g, &n) in gsz.iter().enumerate() {
+                let gp = format!("{spfx}g{g}_");
+                let bg = nkv * n;
+                let c0 = crate::verified::attn_group_base(nch, max_groups, g as u64);
+                let base = (c0 * KV_CHUNK) as u32;
+                let sc = gb.add_intermediate(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
+                gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
+                let pg = gb.add_intermediate(format!("{gp}P"), kv.dt, &[KV_CHUNK, r, bg]);
+                let stg = gb.add_intermediate(
+                    format!("{gp}stats"),
+                    SynDataType::Float,
+                    &[64, 2, r, bg],
+                );
+                if s16 {
+                    let sm_params = u32_params(&[sl.t as u32, n as u32, 0u32, base, 1u32]);
+                    gb.add_node(
+                        "gaudium_attn_softmax16",
+                        format!("{gp}softmax"),
+                        &[sc, sl.cursor],
+                        &[pg, stg],
+                        &sm_params,
+                    );
+                } else {
+                    let sm_params = u32_params(&[sl.t as u32, n as u32, 0u32, 0u32, 1u32, base]);
+                    gb.add_node(
+                        "gaudium_attn_softmax_chunk",
+                        format!("{gp}softmax"),
+                        &kv.inputs(&[sc, sl.cursor]),
+                        &[pg, stg],
+                        &sm_params,
+                    );
+                }
+                let ag = gb.add_intermediate(
+                    format!("{gp}ao_part"),
+                    SynDataType::Float,
+                    &[dh, r, bg],
+                );
+                gb.op_batch_gemm(format!("{gp}pv"), pg, vv[g], ag, false, false);
+                aops.push(ag);
+                sts.push(stg);
+            }
+            let ao_part =
+                gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
+            let stats = gb.add_intermediate(
+                format!("{spfx}stats"),
+                SynDataType::Float,
+                &[64, 2, r, b],
+            );
+            gb.op_concat(format!("{spfx}ao_cat"), &aops, ao_part, 2);
+            gb.op_concat(format!("{spfx}st_cat"), &sts, stats, 3);
+            let ao = gb.add_persistent_tensor(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+            let comb_params = u32_params(&[nch as u32, 1u32]);
+            gb.add_node(
+                g_acomb,
+                format!("{spfx}combine"),
+                &[ao_part, stats],
+                &[ao],
+                &comb_params,
+            );
+            ao_s.push(ao);
+        }
+        for (sl, &ao) in slots.iter().zip(&ao_s) {
+            let spfx = &sl.spfx;
+            let core =
+                gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, sl.t]);
+            gb.add_node(g_apost, format!("{spfx}attn_post"), &[ao, sl.qg], &[core], &[]);
+            cores.push(core);
+        }
     }
     cores
 }

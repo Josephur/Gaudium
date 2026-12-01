@@ -538,6 +538,8 @@ fn print_usage() {
          \x20                       under Generate options). Changes the compiled tile recipes; with\n\
          \x20                       BF16 weights streams may differ between settings at exact BF16\n\
          \x20                       logit ties, s16 > 0 is not token-identical to s16=0.\n\
+         \x20 GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify\n\
+         \x20                       attention core (1 = enable on BF16 KV layers; default off).\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: tile for sizes with\n\

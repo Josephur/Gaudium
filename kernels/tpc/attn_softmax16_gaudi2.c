@@ -47,7 +47,24 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define S16_Q1 0.00130462646484375f
 #define S16_Q2 1.2367963790893555e-06f
 #define S16_LN2U 0.0013538030870311432f   // ln 2 / 512: the stats' m in natural units
-#ifdef PF8
+#ifdef VPERM_OUT
+// Permute natural bfloat128 [0..63, 64..127] -> interleaved [0, 64, 1, 65, ..., 63, 127] (VPERM)
+// so PV GEMM reads vcache directly without attn_vnat.
+static inline bfloat128 vperm_bf16(bfloat128 a, uchar256 pswap, uchar256 pint)
+{
+    short128 _a = (short128)a;
+    short128 _x = v_i16_mov_dual_group_all_b(_a, 0xFFFFFFFF, 0, 0, 1, 1, WRA, _a);
+    short128 _y = v_i16_mov_dual_group_all_b(_a, 0xFFFFFFFF, 2, 2, 3, 3, WRA, _a);
+    short128 _ys = v_i16_shuffle_b(_y, pswap, 0, _y);
+    short128 _z = v_i16_mov_dual_group_all_b(_ys, 0xFFFFFFFF, 0, 1, 2, 3, MkWrA(0b10, 0b01, 0b10, 0b01), _x);
+    return (bfloat128)v_i16_shuffle_b(_z, pint, 0, _z);
+}
+#define S16_ZB(t_) (t_)
+#define S16_ST(j_, r_, ea_, eb_, ec_, ed_) do { int5 _oc = {(j_), (r_), b, 0, 0}; \
+    v_bf16_st_tnsr(_oc, P, vperm_bf16((ea_), PSWAP, PINT)); _oc[0] = (j_) + 128; v_bf16_st_tnsr(_oc, P, vperm_bf16((eb_), PSWAP, PINT)); \
+    _oc[0] = (j_) + 256; v_bf16_st_tnsr(_oc, P, vperm_bf16((ec_), PSWAP, PINT)); _oc[0] = (j_) + 384; v_bf16_st_tnsr(_oc, P, vperm_bf16((ed_), PSWAP, PINT)); } while (0)
+#define S16_ZERO(j0_) for (int _j = (j0_); _j < C; _j += 128) { int5 _oc = {_j, row, b, 0, 0}; v_bf16_st_tnsr(_oc, P, zz); }
+#elif defined(PF8)
 #define S16_ZB(t_) v_i16_add_b((t_), (short128)3584)
 #define S16_ST(j_, r_, ea_, eb_, ec_, ed_) do { int5 _oc = {(j_), (r_), b, 0, 0}; bfloat256 _pa; _pa.v1 = (ea_); _pa.v2 = (eb_); v_f8_st_tnsr(_oc, P, v_convert_bf16_to_f8_all_b(_pa, SW_RHNE | SW_CLIP_FP)); \
     _oc[0] = (j_) + 256; _pa.v1 = (ec_); _pa.v2 = (ed_); v_f8_st_tnsr(_oc, P, v_convert_bf16_to_f8_all_b(_pa, SW_RHNE | SW_CLIP_FP)); } while (0)
@@ -77,6 +94,14 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
+#ifdef VPERM_OUT
+    const uchar256 l32 = (lid8 >> 1) & 31;
+    const uchar256 src_sw = l32 ^ (unsigned char)16;
+    const uchar256 PSWAP = ((src_sw & 15) | ((src_sw >> 4) << 5)) | 0x80;
+    const uchar256 dg_odd = (lid8 >> 6) & 1;
+    const uchar256 src_int = (((l32 & 1) ^ dg_odd) << 4) | (l32 >> 1);
+    const uchar256 PINT = ((src_int & 15) | ((src_int >> 4) << 5)) | 0x80;
+#endif
     const short128 lane = (short128)read_lane_id_2b_b();
     const int C = get_dim_size(scores, 0);
     const int G = get_dim_size(scores, 2) / nch;
