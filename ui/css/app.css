@@ -546,8 +546,14 @@ a { color: var(--link); }
 
 /* ---- readouts of the NIC-core features (js/ui/insight.js) ---- */
 .chat-body { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
-.insight-toggle svg { transform: scaleX(-1); }
-.insight { flex: none; width: 340px; overflow-y: auto; border-left: 1px solid var(--line); background: var(--panel); padding: 14px 14px 20px; display: flex; flex-direction: column; gap: 14px; }
+.readouts-rail { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+.insight-open .readouts-rail { width: clamp(320px, 27vw, 440px); }
+.readouts-handle { flex: none; align-self: flex-start; margin: 8px; }
+.readouts-handle svg { width: 16px; height: 16px; }
+@media (min-width: 901px) {
+  .workspace:not(.insight-open) .readouts-handle { writing-mode: vertical-rl; height: auto; padding: 10px 5px; margin: 8px 4px; }
+}
+.insight { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; background: var(--panel); padding: 14px 14px 20px; display: flex; flex-direction: column; gap: 14px; }
 .insight-card h3 { margin: 0 0 4px; font-size: var(--t-s); font-weight: 600; display: flex; align-items: center; gap: 8px; }
 .insight-card .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ds); animation: insight-pulse 1.2s ease-in-out infinite; }
 @keyframes insight-pulse { 50% { opacity: .25; } }
@@ -558,22 +564,24 @@ a { color: var(--link); }
 .radar-tip { font-size: var(--t-xs); color: var(--muted); min-height: 1.4em; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .passage { margin-top: 10px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); }
 .passage-head { font-size: var(--t-xs); color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
-.passage pre { margin: 0; padding: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: var(--t-xs); line-height: 1.45; }
+.passage pre { margin: 0; padding: 8px; white-space: pre-wrap; word-break: break-word; font-size: var(--t-xs); line-height: 1.45; }
 .probe-list { display: flex; flex-direction: column; gap: 3px; margin: 6px 0 8px; }
-.probe { display: grid; grid-template-columns: 78px 1fr 40px; align-items: center; gap: 8px; height: 26px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-s); background: none; color: var(--fg2); cursor: pointer; font-size: var(--t-xs); text-align: left; }
+.probe { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 40px; align-items: center; gap: 8px; min-height: 26px; padding: 2px 8px; border: 1px solid transparent; border-radius: var(--r-s); background: none; color: var(--fg2); cursor: pointer; font-size: var(--t-xs); text-align: left; }
 .probe:hover { background: var(--sunk); }
 .probe.on { border-color: var(--line2); background: var(--sunk); color: var(--fg); font-weight: 600; }
 .probe-bar { height: 6px; border-radius: 3px; background: var(--line2); overflow: hidden; }
 .probe-bar i { display: block; height: 100%; background: var(--ds); }
 .probe-share { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
-.tok-strip { margin-top: 8px; padding: 8px; max-height: 300px; overflow: auto; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); font-family: var(--mono, ui-monospace, monospace); font-size: var(--t-xs); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.tok-strip { margin-top: 8px; padding: 8px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); font-family: var(--mono, ui-monospace, monospace); font-size: var(--t-xs); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .tok { border-radius: 2px; background: color-mix(in srgb, var(--ds) calc(var(--yes, 0) * 70%), transparent); }
 .tok.none { color: var(--muted); }
 @media (max-width: 900px) {
   .workspace { flex-direction: column; }
   .insight-open .main { height: auto; flex: none; }
   .insight-open .chat-body { display: none; }
-  .insight { width: auto; min-height: 0; flex: 1; border-left: 0; border-top: 1px solid var(--line); }
+  .readouts-rail { border-left: 0; border-top: 1px solid var(--line); }
+  .insight-open .readouts-rail { width: 100%; flex: 1; }
+  .readouts-handle { align-self: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) { .insight-card .live-dot { animation: none; } }
 
