@@ -100,11 +100,16 @@ class Display:
 
     def __init__(self, out=None, *, graphics="auto", reasoning=False, props=None):
         self.out = sys.stdout if out is None else out
+        self.layout_revision = getattr(self.out, "layout_revision", None)
+        self.set_draft = getattr(self.out, "set_draft", None)
         self.tty = self.out.isatty()
         self.effects = self.tty and os.environ.get("TERM") != "dumb"
         self.graphics = graphics
         self.reasoning = reasoning
         self.in_reasoning = False
+        # Ghost packets carry no channel. Wait for a visible delta to establish
+        # that their preview belongs in the user's transcript.
+        self.preview_visible = False
         self.cells = 0
         self.wrote = False
         self.pending = []
@@ -117,6 +122,13 @@ class Display:
         self.finished = False
 
     def _clear(self):
+        revision = getattr(self.out, "layout_revision", None)
+        if revision != self.layout_revision:
+            # The layout settled the old line and removed its preview before
+            # moving the transcript cursor to the resized viewport.
+            self.layout_revision = revision
+            self.cells = 0
+            self.overlay = False
         if self.overlay:
             self.out.write(ESC + "[K")
             self.overlay = False
@@ -157,11 +169,11 @@ class Display:
         if isinstance(tokens, list):
             self.pending = [t for t in tokens if isinstance(t, str)]
 
-    def _draw_draft(self):
+    def _draw_draft(self, draft):
         # Reserve the last cell so even a long draft cannot wrap into scrollback.
         room = _columns(self.out) - self.cells - 1
         tail = []
-        for c in safe_text("".join(self.pending)).replace("\n", "↵").replace("\t", " "):
+        for c in draft:
             room -= _cells(c)
             if room < 0:
                 break
@@ -197,6 +209,10 @@ class Display:
         choice = _dict(choices[0]) if isinstance(choices, list) and choices else {}
         delta = _dict(choice.get("delta") or choice.get("message"))
         reason = delta.get("reasoning_content")
+        if isinstance(reason, str) and reason:
+            self.preview_visible = self.reasoning
+        if delta.get("tool_calls"):
+            self.preview_visible = False
         if self.tty and self.reasoning and isinstance(reason, str) and reason:
             if not self.in_reasoning:
                 self._text("Reasoning\n")
@@ -204,14 +220,19 @@ class Display:
             self._text(reason)
         content = delta.get("content")
         if isinstance(content, str) and content:
+            self.preview_visible = True
             if self.in_reasoning:
                 self._text("\nAnswer\n")
                 self.in_reasoning = False
             self._text(content)
         if self.effects:
             self._ghost(_dict(chunk.get("gaudium_ghost")))
-            if self.pending:
-                self._draw_draft()
+            draft = ""
+            if self.pending and self.preview_visible:
+                draft = safe_text("".join(self.pending)).replace("\n", "↵").replace("\t", " ")
+            handled = self.set_draft(draft) if self.set_draft else False
+            if draft and not handled:
+                self._draw_draft(draft)
         if self.tty:
             self._insight(_dict(chunk.get("gaudium_insight")))
         self.out.flush()
@@ -235,6 +256,8 @@ class Display:
             return
         self.finished = True
         self._clear()
+        if self.set_draft:
+            self.set_draft("")
         if self.tty and self.wrote:
             print(file=self.out)
         if completed and self.tty:

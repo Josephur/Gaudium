@@ -38,13 +38,17 @@ Data lives on this computer in `$XDG_STATE_HOME/gaudium/sessions` (default `~/.l
 
 Use `--ephemeral` for a chat that stays in memory. One-shot prompts and piped input are ephemeral by default. Add `--session NAME` or `--resume NAME` to include a scripted turn in a saved session.
 
+## Entering a prompt
+
+The interactive composer sits at the bottom of the terminal. Paste a multiline prompt and press Enter to submit it. The submitted prompt and streamed answer appear in the transcript above. The footer shows elapsed time while waiting for the server, prompt processing progress when reported, and generation activity. During hidden reasoning it shows the phase and generated token count. Use `--show-reasoning` to include reasoning text in the transcript. Ctrl-C interrupts the current request and returns to the composer.
+
 ## Images, ghost drafts and the sidebar
 
 Drop a PNG, JPEG, WebP or GIF from a file manager into the prompt. A bracketed paste of local paths or file URLs queues the images immediately and keeps the text you were composing. If your terminal inserts file paths as ordinary text, press Enter on the paths alone or use `/attach PATH`. Inspect the queue with `/images`, clear it with `/detach`, then type a question and press Enter to send. Use repeated `--image FILE` options for scripted requests. The preview is a thumbnail of the first frame. The server receives the original file in an inline image part. The client accepts up to 20 MiB and 40 megapixels per image.
 
 Kitty and Ghostty display thumbnails and the context heat strip through the Kitty graphics protocol. Other terminals and multiplexers get attachment labels and a text heat strip. Use `--graphics text` to select text explicitly, or `--graphics kitty` for an unrecognized compatible terminal. The right sidebar appears in interactive terminals at least 96 columns by 12 rows. It shows the current conversation, the latest request's token use, session checklist, MCP configuration, language server state and files changed by the harness. Use `--no-panel` for a single column.
 
-The client checks the model's `/props` before requesting ghost drafts and insight frames. When offered, both are on by default for terminal output. Provisional tokens disappear when a step settles. Only confirmed deltas enter the conversation. The end of a response can show accepted and faded draft counts, a context radar heat strip and the most recent probe scores. `--no-ghost` and `--no-insight` disable these readouts. The server's `--ghost-drafts`, `--context-radar` and `--mind-reader` options control availability. See [ghost drafts](../docs/ghost-drafts.md) and [context radar](../docs/context-radar.md).
+The client checks the model's `/props` before requesting ghost drafts and insight frames. When offered, both are on by default for terminal output. In interactive terminals, visible ghost tokens appear in a labeled draft row above the activity line and disappear when the step settles. Only confirmed deltas enter the conversation. The end of a response can show accepted and faded draft counts, a context radar heat strip and the most recent probe scores. `--no-ghost` and `--no-insight` disable these readouts. The server's `--ghost-drafts`, `--context-radar` and `--mind-reader` options control availability. See [ghost drafts](../docs/ghost-drafts.md) and [context radar](../docs/context-radar.md).
 
 Use `--method` to require a particular active decoding method, `--thinking` or `--no-thinking` for the chat template, and `--show-reasoning` to see reasoning in terminal output. Sampling options include `--seed`, `--temperature` and `--max-tokens`.
 

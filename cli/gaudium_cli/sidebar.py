@@ -4,6 +4,7 @@ import os
 import sys
 
 from prompt_toolkit.data_structures import Size
+from prompt_toolkit.renderer import CPR_Support
 from prompt_toolkit.utils import get_cwidth
 
 from .display import safe_text
@@ -37,6 +38,18 @@ class _Transcript:
     def columns(self):
         self.sidebar.sync_size()
         return self.sidebar.left_width
+
+    @property
+    def layout_revision(self):
+        self.sidebar.sync_size()
+        return self.sidebar.revision
+
+    def set_draft(self, text):
+        self.sidebar.sync_size()
+        if not self.sidebar.pinned:
+            return False
+        self.sidebar.set_draft(text)
+        return True
 
     def write(self, text):
         bar = self.sidebar
@@ -76,11 +89,20 @@ class _Transcript:
 class Sidebar:
     """A wide-screen rail. The callback yields (section title, list of text lines)."""
 
-    def __init__(self, rows_callback, out=None):
+    def __init__(self, rows_callback, out=None, *, show_sidebar=True):
         self.rows = rows_callback
+        self.show_sidebar = show_sidebar
+        self.pinned = False
+        self.activity = ""
+        self.draft = ""
+        self.footer_rows = 0
+        self.transcript_end = 0
+        self.editing = False
+        self.editor_top = None
         self.terminal = sys.stdout if out is None else out
         self.out = _Transcript(self)
         self.size = (0, 0)
+        self.revision = 0
         self.left_width = 80
         self.active = False
         self.started = False
@@ -102,20 +124,44 @@ class Sidebar:
         if self.size == size:
             return
         cols, rows = size
-        wide = cols >= 96 and rows >= 12 and os.environ.get("TERM") != "dumb"
-        old_cols = self.size[0]
-        was_wide = self.active
-        if old_cols == cols:
-            self.erase()  # changing height doesn't reflow the transcript
+        was_pinned = self.pinned
+        # A width change can reflow the old rail. Its previous coordinates
+        # are no longer safe erase targets for the transcript.
+        if cols == self.size[0]:
+            self.erase()
         else:
             self.painted = ()
-        self.active = wide
+        self.revision += 1
+        self.pinned = cols >= 12 and rows >= 5 and os.environ.get("TERM") != "dumb"
+        self.active = self.pinned and self.show_sidebar and cols >= 96 and rows >= 12
         self.size = size
-        self.left_width = cols - min(43, cols // 3) if wide else cols or 80
-        if (wide or was_wide) and (old_cols != cols or wide != was_wide):
-            # Keep the previous viewport in native scrollback. It may contain the
-            # shell command at startup or reflowed conversation after a resize.
-            self.terminal.write("\r\n" * rows + "\x1b[H")
+        self.left_width = cols - min(43, cols // 3) if self.active else cols or 80
+        self.footer_rows = min(5, max(2, rows // 4))
+        self.transcript_end = rows - self.footer_rows
+        self.editor_top = None
+        if was_pinned:
+            # The terminal relocated the real cursor when it reflowed. Clear
+            # ghosts after that cursor before any cursor-addressing command.
+            # Claim blank rows at the bottom rather than overwriting confirmed
+            # text at the old bottom margin (including a partial final line).
+            self.terminal.write("\x1b[J")
+            if self.activity and not self.editing:
+                # The visible status anchors the bottom of the viewport on a
+                # shrink. Clear its dedicated row and any displayed draft.
+                top = rows - 1 if self.draft else rows
+                self.terminal.write(f"\x1b[{top};1H\x1b[J")
+            self.draft = ""
+            self.terminal.write(f"\x1b[r\x1b[{rows};1H" + "\r\n" * (self.footer_rows + 1))
+        if self.pinned:
+            if not was_pinned:
+                # Move the invoking shell's viewport into normal scrollback.
+                self.terminal.write("\r\n" * rows)
+            # Keep transcript line feeds inside their own scroll region. The
+            # editor occupies the rows below it and cannot scroll a reply away.
+            end = self.transcript_end
+            self.terminal.write(f"\x1b[1;{end}r\x1b[{end + 1};1H\x1b[J\x1b[{end};1H")
+            self._draw_activity()
+        self.terminal.flush()
 
     def _at(self, row):
         return f"\x1b[{row};{self.left_width + 1}H"
@@ -131,7 +177,8 @@ class Sidebar:
         self.sync_size()
         if not self.active:
             return
-        cols, height = self.size
+        cols, _ = self.size
+        height = self.transcript_end
         width = cols - self.left_width - 5
         rule = "\x1b[38;5;239m│\x1b[0m  "
         headings = "\x1b[1;38;5;80m"
@@ -175,20 +222,69 @@ class Sidebar:
         self.out.writeline(safe_text(str(text)))
         self.out.flush()
 
-    def _before_render(self, _app):
+    def _draw_activity(self):
+        if self.pinned and not self.editing:
+            label = _clip(self.activity, self.size[0] - 1)
+            self.terminal.write(f"\x1b7\x1b[{self.size[1]};1H\x1b[2K{label}\x1b8")
+
+    def set_draft(self, text):
+        if self.draft != text:
+            self.draft = text
+            if self.pinned and not self.editing:
+                label = _clip(f"Draft › {text}", self.left_width - 1) if text else ""
+                self.terminal.write(f"\x1b7\x1b[{self.size[1] - 1};1H\x1b[2K\x1b[2m{label}\x1b[0m\x1b8")
+                self.terminal.flush()
+
+    def set_activity(self, text):
+        self.activity = text
         self.sync_size()
-        self.erase()
+        self._draw_activity()
         self.terminal.flush()
+
+    def _before_render(self, app):
+        self.sync_size()
+        if not self.pinned or not self.editing:
+            return
+        # A single-line prompt sits on the physical last row. Grow upwards for
+        # pasted text, with a bounded window that follows the editing cursor.
+        size = app.output.get_size()
+        preferred = app.layout.container.preferred_height(size.columns, size.rows).preferred
+        top = self.size[1] - min(size.rows, max(1, preferred)) + 1
+        if top != self.editor_top:
+            app.renderer.reset()
+            self.terminal.write(f"\x1b[{self.transcript_end + 1};1H\x1b[J\x1b[{top};1H")
+            self.terminal.flush()
+            self.editor_top = top
+
+    def prompt(self, editor, label, **options):
+        self.sync_size()
+        if not self.pinned:
+            return editor.prompt(label, **options)
+        self.editing = True
+        self.editor_top = None
+        try:
+            return editor.prompt(label, **options)
+        finally:
+            self.editing = False
+            self.sync_size()
+            if self.pinned:
+                end = self.transcript_end
+                self.terminal.write(f"\x1b[{end + 1};1H\x1b[J\x1b[{end};1H")
+                self._draw_activity()
+                self.terminal.flush()
 
     def bind(self, editor):
         self.editor = editor
         output = editor.app.output
         self.original_size = output.get_size
+        self.original_cpr = editor.app.renderer.cpr_support
+        editor.app.renderer.cpr_support = CPR_Support.NOT_SUPPORTED
 
         def prompt_size():
             self.sync_size()
-            full = self.original_size()
-            return Size(rows=full.rows, columns=self.left_width - 1) if self.active else full
+            if self.pinned:
+                return Size(rows=self.footer_rows, columns=self.left_width - 1)
+            return self.original_size()
 
         output.get_size = prompt_size
         editor.app.before_render += self._before_render
@@ -197,10 +293,14 @@ class Sidebar:
     def close(self):
         self.sync_size()
         self.erase()
+        if self.pinned:
+            # Reset margins and return the shell to the row following the reply.
+            self.terminal.write(f"\x1b[r\x1b[{self.transcript_end + 1};1H\x1b[J")
         if self.editor:
             self.editor.app.before_render -= self._before_render
             self.editor.app.after_render -= self.refresh
             self.editor.app.output.get_size = self.original_size
+            self.editor.app.renderer.cpr_support = self.original_cpr
             self.editor = None
-        self.started = self.active = False
+        self.started = self.active = self.pinned = False
         self.terminal.flush()
