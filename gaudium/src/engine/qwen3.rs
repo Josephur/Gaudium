@@ -229,6 +229,10 @@ pub struct Qwen3GenParams {
     /// Ghost drafts (`crate::ghost`): every chain speculative step's drafts go to this tap while
     /// the step runs (`None`: the request does not ask; nothing more is read back).
     pub ghost: Option<crate::ghost::GhostTap>,
+    /// The readouts of the features on the NIC cores (`--context-radar`): what they compute for
+    /// this request's decode steps goes to this tap (`None`: the request does not ask; the
+    /// cores are sent nothing for it).
+    pub insight: Option<crate::nic::insight::InsightTap>,
 }
 
 impl Qwen3GenParams {
@@ -262,6 +266,7 @@ impl Default for Qwen3GenParams {
             grammar: None,
             logprobs: None,
             ghost: None,
+            insight: None,
         }
     }
 }
@@ -367,6 +372,9 @@ mod samp_rt;
 // per-token log-probabilities (`Qwen3GenParams::logprobs`)
 #[path = "qwen3_logprobs.rs"]
 mod lp_rt;
+// step taps: what the features on the NIC cores and the capture read of a decode step
+#[path = "qwen3_insight.rs"]
+mod ins_rt;
 #[path = "spec.rs"]
 pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
@@ -1507,6 +1515,9 @@ pub struct Qwen3Engine {
     /// from `[step_ids, step_tokens][p]` and its cursor from `[step_cursor, step_cursor_b][p]`,
     /// and writes its token to the other token buffer. Empty: the plain loop only.
     step_fb_launches: Vec<[PreparedLaunch; 2]>,
+    /// [taps] the enqueue-ahead launches of the second pair of four (empty without step taps):
+    /// the same bindings, with the tapped tensors' third and fourth buffers
+    step_fb_launches_b: Vec<[PreparedLaunch; 2]>,
     step_cursor_b: u64,
     /// Every address a single-row decode step binds but the caches and states (the weights, the
     /// step's buffers): a lane's one-row prompt binds its own caches and states beside them.
@@ -1535,6 +1546,9 @@ pub struct Qwen3Engine {
     live: LiveReporter,
     // Speculative decoding runtime (owns recipes: must drop before `dev`)
     specdec: Option<spec::SpecRuntime>,
+    /// Step taps (`--context-radar`, `--tap-capture`); its threads talk to NIC cores the device
+    /// stops when it closes (must drop before `dev`).
+    insight: Option<ins_rt::Insight>,
     // On-card sampler of the non-speculative path (owns recipes: must drop before `dev`);
     // `None`: the vocabulary or the kernel directory cannot carry it (host sampler instead).
     samp: Option<samp_rt::SampRt>,
@@ -1735,6 +1749,20 @@ impl Qwen3Engine {
                 .map_err(|e| format!("query HBM info: {e}"))?,
             None => (0, 0),
         };
+        // step taps: what the NIC-core features and the capture ask of this load (a plan without
+        // a device plans the buffers as if the cores answered)
+        let tap_want = ins_rt::want(
+            &spec,
+            max_ctx,
+            n_lanes,
+            dev_opt
+                .as_ref()
+                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.radar.is_some())),
+            cfg.spec.as_ref().is_none_or(|sc| {
+                matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
+            }),
+            kv8::trunk_dtype(&spec),
+        )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
         let prof = match &dev_opt {
             Some(dev) if !cfg.step.profile.is_empty() => Some(
@@ -1822,6 +1850,12 @@ impl Qwen3Engine {
             weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
             weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
         }
+        // step taps: the tapped tensors' further buffers and the radar's summaries, each with
+        // the room to lie in one address window of the NIC cores
+        let tap_lens = match &tap_want {
+            Some(w) => ins_rt::plan(w, &spec, &mut step_act_specs, true)?,
+            None => ins_rt::CoreRead::new(),
+        };
         if !spec.norm_plus1 {
             weight_specs
                 .entry("norm_ones".to_string())
@@ -1955,6 +1989,10 @@ impl Qwen3Engine {
         };
         if let Some(sd) = &specdec {
             max_ws = max_ws.max(sd.max_ws());
+        }
+        // step taps: the verify steps' tapped tensors get their further buffers too
+        if let (Some(sd), Some(w)) = (specdec.as_mut(), &tap_want) {
+            sd.add_tap_buffers(w)?;
         }
         // [lanes] the batched step recipes and their buffers
         // (lookup rows are one stream's: the token history is the request's, and the launch
@@ -2710,6 +2748,8 @@ impl Qwen3Engine {
         for (name, &bytes) in &step_act_specs {
             step_act_addr.insert(name.clone(), suballoc(&mut act_arena, bytes)?);
         }
+        // step taps: each buffer a core reads is placed in its room, in one window
+        ins_rt::place(&tap_lens, &mut step_act_addr)?;
         // [lanes] the batched step's buffers and its inputs / outputs
         let lane_alloc = match lane_plan.as_ref() {
             Some(lp) => {
@@ -3123,6 +3163,8 @@ impl Qwen3Engine {
             );
         }
 
+        // step taps: a tapped tensor is bound to the buffer of the launch's parity (`nc_tap_slot`)
+        let tap_names: Vec<String> = tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone());
         // Pre-validate decode-step launches for BOTH GDN ping-pong parities (0 and 1)!
         let mut base_step_addrs = BTreeMap::new();
         for (k, &v) in &weights_addr {
@@ -3145,6 +3187,7 @@ impl Qwen3Engine {
                 pool.insert(format!("L{l}_cs_in"), st.cs[parity]);
                 pool.insert(format!("L{l}_cs_out"), st.cs[1 - parity]);
             }
+            ins_rt::bind(&tap_names, &step_act_addr, parity, false, &mut pool);
             pool
         };
         let parity_pools = [parity_pool(0), parity_pool(1)];
@@ -3169,9 +3212,11 @@ impl Qwen3Engine {
         // [step] enqueue-ahead bindings of the same step recipes (`engine/qwen3_k0pipe.rs`)
         let step_cursor_b = step_act_addr["cursor_b"];
         let mut step_fb_launches = Vec::new();
+        // [taps] the same launches bound to the tapped tensors' second pair of buffers
+        let mut step_fb_launches_b = Vec::new();
         if cfg.step.k0_pipeline {
             for r in &step_recipes {
-                let build_for_parity = |parity: usize| -> Result<PreparedLaunch, String> {
+                let build_for = |parity: usize, second: bool| -> Result<PreparedLaunch, String> {
                     let mut pool = base_step_addrs.clone();
                     for (&l, st) in &gdn_state {
                         pool.insert(format!("L{l}_S_in"), st.s[parity]);
@@ -3184,12 +3229,16 @@ impl Qwen3Engine {
                         pool.insert("tokens".to_string(), step_ids);
                         pool.insert("cursor".to_string(), step_cursor_b);
                     }
+                    ins_rt::bind(&tap_names, &step_act_addr, parity, second, &mut pool);
                     let exact = select_exact_bindings(r, &pool)?;
                     r.prepare_launch(&exact).map_err(|e| {
                         format!("prepare enqueue-ahead decode step launch (parity={parity}): {e}")
                     })
                 };
-                step_fb_launches.push([build_for_parity(0)?, build_for_parity(1)?]);
+                step_fb_launches.push([build_for(0, false)?, build_for(1, false)?]);
+                if !tap_names.is_empty() {
+                    step_fb_launches_b.push([build_for(0, true)?, build_for(1, true)?]);
+                }
             }
         }
 
@@ -3209,6 +3258,19 @@ impl Qwen3Engine {
             );
         }
 
+        let insight = match &tap_want {
+            Some(w) => Some(ins_rt::Insight::build(
+                w,
+                &spec,
+                kv8::trunk_dtype(&spec),
+                &step_act_addr,
+                specdec.as_ref().map(|sd| sd.tap_addr()),
+                &kv_addr,
+                &dev,
+                cfg.verbose,
+            )?),
+            None => None,
+        };
         let mut eng = Self {
             spec,
             max_ctx,
@@ -3239,6 +3301,7 @@ impl Qwen3Engine {
             head_scratch,
             step_launches,
             step_fb_launches,
+            step_fb_launches_b,
             step_cursor_b,
             step_base: base_step_addrs,
             step_ids,
@@ -3265,6 +3328,7 @@ impl Qwen3Engine {
             vision,
             vision_req: vision_hooks::VisionRequestState::default(),
             specdec,
+            insight,
             samp,
             calib: cfg
                 .fp8_calibrate
@@ -3697,6 +3761,9 @@ impl Qwen3Engine {
             .clone()
             .map(crate::grammar::constraint::Constraint::begin);
 
+        // before the live readout and the MoE gates start this request: its one failure (a
+        // `--tap-capture` write) then ends the request with nothing else begun
+        ins_rt::begin_request(self, prompt_ids, params)?;
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
         let method_label = if penalised {
             k0_method_label(wprec, params)
@@ -3741,6 +3808,10 @@ impl Qwen3Engine {
         }) {
             Some(Some(e)) => Err(e),
             _ => res,
+        };
+        let res = match (res, ins_rt::end_request_of(self, prompt_ids.len())) {
+            (Ok(r), Err(e)) => Err(e).map(|()| r),
+            (r, _) => r,
         };
         self.live.end_request();
         request_reset::end_request(self, prompt_ids.len() as u64, &res);
@@ -3878,6 +3949,7 @@ impl Qwen3Engine {
                 ttft_recipe_ms += samp_rt::ensure_step(self, 1)?;
                 samp_rt::launch_step(self, 1, gdn_parity)?;
             } else {
+                ins_rt::stray(self);
                 self.step_recipes[0]
                     .launch_prepared(&self.dev, &self.step_launches[0][gdn_parity])
                     .map_err(|e| format!("launch step (prompt len 1): {e}"))?;
@@ -3911,6 +3983,7 @@ impl Qwen3Engine {
                 &mut pf_launch,
             )? {
                 pos = resume + w.tiles * self.prefill_tile as usize;
+                ins_rt::prefill_rows(self, pos as u64);
                 // the wavefront synchronised: the positions its finished tiles wrote are held
                 self.prefix.tiles_done(
                     prompt_ids,
@@ -4170,6 +4243,7 @@ impl Qwen3Engine {
                     gdn_parity ^= 1;
                 }
                 pos += tile_len as usize;
+                ins_rt::prefill_rows(self, pos as u64);
                 // synchronised: a whole tile's end is a position the next request can resume at
                 if tile_len == self.prefill_tile {
                     self.prefix.tiles_done(
@@ -4325,6 +4399,7 @@ impl Qwen3Engine {
         let mut stopped_by_cancel = false;
         let mut forks: Vec<ForkRecord> = Vec::new();
         let first_tok = self.apply_force(params, 0, first_tok, first_logits_hbm, &mut forks)?;
+        ins_rt::prefill_rows(self, prompt_ids.len() as u64);
 
         let penalised = params.host_picked();
         if budget.remaining() > 0 && !is_cancelled() {
@@ -4491,11 +4566,15 @@ impl Qwen3Engine {
             self.live.launch_begin_with(nch as u64, || {
                 qwen3_traffic::decode_step(&self.spec, self.max_ctx, nch as u64)
             });
+            let mut tap_launch = ins_rt::Launch::default();
             if samp_on {
+                // the on-card sampler's steps write the tapped tensors and are not reported
+                ins_rt::stray(self);
                 samp_rt::launch_step(self, nch as u64, gdn_parity).map_err(|e| {
                     format!("decode step {decode_steps} (cursor={cursor_val}): {e}")
                 })?;
             } else {
+                tap_launch = ins_rt::launch(self, false, gdn_parity);
                 self.step_recipes[nch - 1]
                     .launch_prepared(&self.dev, &self.step_launches[nch - 1][gdn_parity])
                     .map_err(|e| {
@@ -4525,6 +4604,11 @@ impl Qwen3Engine {
 
             let step_logits = self.step_logits;
             let lp = lp_rt::row_now(self, step_logits, next_tok, params)?;
+            // step taps: this step's row (the on-card sampler's steps are not reported)
+            if !samp_on {
+                let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
+                ins_rt::step(self, ins_rt::Path::K0, tap_launch, 1, 1, cursor_val, &[cur_tok], &[next_tok], &[top1])?;
+            }
             decode_steps += 1;
             if penalised {
                 self.commit_host_picked(params, next_tok)?;

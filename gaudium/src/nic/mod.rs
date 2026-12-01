@@ -6,10 +6,15 @@
 //! - [`layout`]: the numbers the firmware and the engine share.
 //! - [`twin`]: the engine's own integer model of what the firmware computes.
 //! - [`wire`]: the requests a core takes, and the cutting of device memory at window ends.
+//! - [`options`], [`insight`], [`radar`]: the context radar (`--context-radar`) and the tap a
+//!   request receives its readouts through.
 //! - [`selftest`]: `--nic-selftest`, the cores checked against the model on the card.
 
 pub mod cores;
+pub mod insight;
 pub mod layout;
+pub mod options;
+pub mod radar;
 pub mod selftest;
 pub mod start;
 pub mod twin;

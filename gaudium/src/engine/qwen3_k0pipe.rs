@@ -83,7 +83,7 @@ pub(super) fn decode(
         lp_rt::loop_fits(eng, 1)?;
     }
     let mut launched = 0usize;
-    let mut flights: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut flights: std::collections::VecDeque<(usize, ins_rt::Launch)> = std::collections::VecDeque::new();
     // From here on a launch may be queued: every error path drains the device before returning.
     macro_rules! tryd {
         ($e:expr) => {
@@ -118,8 +118,12 @@ pub(super) fn decode(
             eng.live.launch_begin_with(nch as u64, || {
                 qwen3_traffic::decode_step(&eng.spec, eng.max_ctx, nch as u64)
             });
+            // [taps] counted before it is submitted; the second pair of four writes the tapped
+            // tensors' other two buffers
+            let tl = ins_rt::launch(eng, true, p);
+            let table = if tl.second { &eng.step_fb_launches_b } else { &eng.step_fb_launches };
             tryd!(eng.step_recipes[nch - 1]
-                .launch_prepared(&eng.dev, &eng.step_fb_launches[nch - 1][p])
+                .launch_prepared(&eng.dev, &table[nch - 1][p])
                 .map_err(|e| format!("launch decode step {launched} (cursor={cursor_val}): {e}")));
             eng.live.launch_submitted();
             if lp_rt::wanted(params) {
@@ -130,15 +134,15 @@ pub(super) fn decode(
             tryd!(events[p]
                 .record_compute(&eng.dev)
                 .map_err(|e| format!("record step event: {e}")));
-            flights.push_back(p);
+            flights.push_back((p, tl));
             p ^= 1;
             launched += 1;
         }
-        let Some(fp) = flights.pop_front() else {
+        let Some((fp, tl)) = flights.pop_front() else {
             break;
         };
         if out.cancel {
-            flights.push_front(fp);
+            flights.push_front((fp, tl));
             break;
         }
         tryd!(events[fp]
@@ -146,6 +150,12 @@ pub(super) fn decode(
             .map_err(|e| format!("wait decode step {}: {e}", out.steps)));
         let tok = tryd!(eng.read_i32_scalar(tok_addr[1 - fp]));
         let lp = tryd!(lp_rt::slot_entries(eng, fp, 1, &[tok], params)).pop();
+        // step taps: this step's row
+        {
+            let (cursor, tok_in) = ((prompt_len + out.steps) as u64, *generated.last().unwrap_or(&first_tok));
+            let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
+            tryd!(ins_rt::step(eng, ins_rt::Path::K0, tl, 1, 1, cursor, &[tok_in], &[tok], &[top1]));
+        }
         out.steps += 1;
         budget.record_emitted(1);
         generated.push(tok);

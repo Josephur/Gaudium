@@ -6,6 +6,8 @@ import { Sidebar } from './ui/sidebar.js';
 import { Composer } from './ui/composer.js';
 import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
+import { InsightPanel } from './ui/insight.js';
+import { insightOffered, insightWanted, anyInsight, radarSnapshot, chunkRange } from './lib/insight.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
@@ -203,6 +205,7 @@ function sendSettings() {
   let s = effSettings(S().settings);
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
+  s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
   return forcedGreedy(s) ? { ...s, temperature: 0 } : s;
 }
 function defaultMethod(snap) {
@@ -239,6 +242,7 @@ function finishSegment(seg, live) {
   g.live = live && live.rec ? live.rec : null;
   delete g.samples; delete g.progress; delete g.done;
   if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
+  if (g.insight) g.insight = g.insight.radar ? { radar: radarSnapshot(g.insight.radar) } : null;   // plain data for the conversation store
   if (g.gaudium && g.gaudium.tokens) { g.gaudium = { ...g.gaudium }; delete g.gaudium.tokens; }   // ids are not needed in the browser
   return g;
 }
@@ -623,7 +627,14 @@ let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply 
 function onEvent(ev) {
   const st = S().streaming;
   switch (ev.type) {
-    case 'hello': set({ hello: ev }); break;
+    case 'hello': {
+      // a model that has just become ready (another one, or the first load of a lazy server): its /props are read again, since
+      // its load decides which NIC-core features it has (lib/insight.js)
+      const prev = S().hello;
+      set({ hello: ev });
+      if (prev && ev.state === 'ready' && !(prev.state === 'ready' && prev.model === ev.model)) loadProps();
+      break;
+    }
     case 'engine': set({ engine: ev, engineAt: Date.now() }); break;
     case 'live':
       set({ live: ev });
@@ -764,6 +775,22 @@ export function App() {
   const cutAt = displayCut(path);
   const cutId = cutAt > 0 ? path[cutAt].id : null;
   const expanded = cutId != null && s.expandCut === cutId;
+  // the NIC-core readouts (lib/insight.js): the streaming reply's, else the last reply's of this chat
+  const offered = insightOffered(s.props);
+  const insightOn = anyInsight(offered) && s.settings.insight !== false;
+  // a feature this model was loaded without is said so in the same place (only on a server that runs it for other models)
+  const insightShown = (insightOn || offered.unavailable.length > 0) && s.settings.insight !== false;
+  const lastInsight = () => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight.radar) return segs[j].insight.radar; } return null; };
+  const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight()) : null;
+  const pickChunk = async (chunk) => {
+    if (!radarNow) return;
+    const r = chunkRange(chunk, radarNow.chunkTokens);
+    set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null } });
+    // a minimap without a request number is one saved before the server sent it: its context cannot be told from another's
+    if (radarNow.job == null) { set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null, error: 'This minimap was saved without its request number: its text can no longer be looked up.' } }); return; }
+    try { const p = await api.getPassage(r.from, r.to, radarNow.job); set({ passage: { convId: s.conv.id, chunk, from: p.from, to: p.to, text: p.text } }); }
+    catch (e) { set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null, error: e.status === 409 ? 'The server no longer holds this reply\'s context (another request has run since): its text can no longer be looked up.' : (e.message || 'The passage could not be read.') } }); }
+  };
   const renderMsg = (m) => {
     const sib = siblings(s.messages, m.id);
     return m.role === 'user' ? html`<${UserMessage} key=${m.id} m=${m} sib=${sib} act=${act} busy=${busy} />`
@@ -780,6 +807,7 @@ export function App() {
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
       </header>
+      <div class="chat-row">
       <div class="scroller" ref=${scroller} onScroll=${onScroll}>
         <div class="column">
           ${s.propsError ? html`<div class="err"><b>Server</b>: ${s.propsError}</div>` : null}
@@ -790,6 +818,9 @@ export function App() {
           ${cutId && expanded ? html`<div class="compacted" key="cut-earlier">${path.slice(0, cutAt).map(renderMsg)}</div>` : null}
           ${(cutId ? path.slice(cutAt) : path).map(renderMsg)}
         </div>
+      </div>
+      ${insightShown ? html`<${InsightPanel} offered=${offered} radar=${radarNow} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+          onPick=${pickChunk} themeKey=${s.themeKey} />` : null}
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}

@@ -493,3 +493,25 @@ a { color: var(--link); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
 }
+
+/* ---- readouts of the NIC-core features (js/ui/insight.js) ---- */
+.chat-row { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.chat-row > .scroller { flex: 1; min-width: 0; }
+.insight { flex: none; width: 340px; overflow-y: auto; border-left: 1px solid var(--line); background: var(--panel); padding: 14px 14px 20px; display: flex; flex-direction: column; gap: 14px; }
+.insight-card h3 { margin: 0 0 4px; font-size: var(--t-s); font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.insight-card .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ds); animation: insight-pulse 1.2s ease-in-out infinite; }
+@keyframes insight-pulse { 50% { opacity: .25; } }
+.insight-sub { font-size: var(--t-xs); color: var(--muted); margin-bottom: 8px; font-variant-numeric: tabular-nums; }
+.insight-note { font-size: var(--t-xs); color: var(--fg2); line-height: 1.45; margin-top: 8px; }
+.insight-off h3 { color: var(--muted); }
+.radar-map canvas { display: block; width: 100%; cursor: pointer; border-radius: 3px; }
+.radar-tip { font-size: var(--t-xs); color: var(--muted); min-height: 1.4em; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.passage { margin-top: 10px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); }
+.passage-head { font-size: var(--t-xs); color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.passage pre { margin: 0; padding: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: var(--t-xs); line-height: 1.45; }
+@media (max-width: 900px) {
+  .chat-row { flex-direction: column; }
+  .insight { width: auto; max-height: 38vh; border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (prefers-reduced-motion: reduce) { .insight-card .live-dot { animation: none; } }
+

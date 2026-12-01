@@ -92,6 +92,7 @@ const FIELDS: &[Field] = &[
     applied("draft_trunc"),
     applied("gaudium_method"),
     applied("gaudium_a2ui"),
+    applied("gaudium_insight"),
     applied("gaudium_ghost"),
     applied("gaudium_hidden_tools"),
     applied("gaudium_return_tokens"),

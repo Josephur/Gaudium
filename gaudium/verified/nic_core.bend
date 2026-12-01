@@ -7,13 +7,18 @@ import lemmas.bend as G
 #
 # A NIC core reaches the process's device memory through an address window of a fixed span that
 # the core points itself; the engine tells it which bytes to read. The decisions are:
-#   - whether the firmware is started at all (`nc_start`), which requests a core may be sent
-#     (`nc_core_step`, `nc_admits`), and when it is known to read no device memory any more
-#     (`nc_quiet`, `nc_settle`);
+#   - whether the firmware is started at all, and whether a feature built on it runs
+#     (`nc_start`, `nc_feature`), which requests a core may be sent (`nc_core_step`, `nc_admits`),
+#     and when it is known to read no device memory any more (`nc_quiet`, `nc_settle`);
 #   - how a run of bytes is cut at window ends (`nc_piece_len`);
 #   - where row `r` of a buffer of equal rows starts, and how large the buffer is
 #     (`nc_row_off`, `nc_rows_bytes`), and whether a count of results fits where the core
-#     writes them (`nc_count_fits`).
+#     writes them (`nc_count_fits`);
+#   - where a buffer that a core reads through one window setting is placed in the room planned
+#     for it (`nc_window_room`, `nc_window_place`, `nc_in_window`);
+#   - which of a tapped tensor's buffers a launch writes (`nc_tap_slot`, `nc_turn_next`,
+#     `nc_tap_ring`), and whether the buffer a launch wrote is still that launch's when a core
+#     has finished reading it (`nc_fresh`).
 # The words of a core's own data memory the engine reads and writes are bounded by the rules of
 # `flight_recorder.bend` (one word of a mapped device block: `fr_obj_offset`, `fr_obj_readable`),
 # and a range inside a device buffer by `kv_cache.bend`'s `kv_range_inside`.
@@ -23,6 +28,10 @@ import lemmas.bend as G
 # ============================================================================
 # 1. Helper lemmas (erased before Rust codegen)
 # ============================================================================
+
+# `a <= a + b`.
+def nc_le_add(+a: Nat, +b: Nat) -> {Nat.is_le(a, Nat.add(a, b)) == True{} : Bool}:
+  L.nat_le_subst_r(a, Nat.add(Nat.add(a, b), 0n), Nat.add(a, b), L.nat_add_zero_r(Nat.add(a, b)), L.nat_le_add_add(a, b, 0n))
 
 # `(1 + r) * s` is `r * s + s`.
 def nc_end_eq(+r: Nat, +s: Nat) -> {Nat.mul(1n+r, s) == Nat.add(Nat.mul(r, s), s) : Nat}:
@@ -98,7 +107,7 @@ def nc_per_le(+k: Nat, +tp: Nat, +p: Nat, e: {p == Nat.div(k, 1n+tp) : Nat}) -> 
   L.nat_align_down_le(k, tp)
 
 # ============================================================================
-# 2. Starting the firmware, sending a core work
+# 2. Starting the firmware, running a feature, sending a core work
 # ============================================================================
 
 type NcStart is Data:
@@ -126,6 +135,93 @@ def nc_started(s: NcStart) -> Bool:
     case NcCommLayerOn{}:
       False{}
     case NcBadImage{}:
+      False{}
+
+type NcFeature is Data:
+  NfOn{}
+  NfNoCores{}
+  NfLanes{}
+  NfEngine{}
+
+# Whether a feature that reads a decode step's buffers runs: the firmware answers on its core, the
+# engine decodes one request at a time (every lane has its own buffers; the cores follow one),
+# and the engine's decode loop is one that reports its steps.
+def nc_feature(+cores: Bool, +single: Bool, +engine: Bool) -> NcFeature:
+  match cores single engine:
+    case False{} _ _:
+      NfNoCores{}
+    case True{} False{} _:
+      NfLanes{}
+    case True{} True{} False{}:
+      NfEngine{}
+    case True{} True{} True{}:
+      NfOn{}
+
+def nc_feature_on(f: NcFeature) -> Bool:
+  match f:
+    case NfOn{}:
+      True{}
+    case NfNoCores{}:
+      False{}
+    case NfLanes{}:
+      False{}
+    case NfEngine{}:
+      False{}
+
+type NcFeatureUse is Data:
+  NuRun{}
+  NuOff{}
+  NuRefuse{}
+
+def nc_use_unfit(+several: Bool) -> NcFeatureUse:
+  match several:
+    case True{}:
+      NuOff{}
+    case False{}:
+      NuRefuse{}
+
+def nc_use_shape(+shape: Bool, +several: Bool) -> NcFeatureUse:
+  match shape:
+    case True{}:
+      NuRun{}
+    case False{}:
+      nc_use_unfit(several)
+
+# What a load does with a feature it was asked for: run it, serve the model without it (the
+# server says so in /props and the Web UI), or fail. `fit`: the answer of nc_feature; `shape`:
+# the model fits the feature (its layer, the firmware's limits, the probes' model); `several`:
+# the process serves several models. A feature runs where it can. A reason of the model (its
+# lanes, its decode loop, its shape) leaves the feature off on a server of several models, where
+# another model may use it, and fails the load of a process that serves that model alone. Cores
+# that do not answer fail the load.
+def nc_feature_use(+fit: NcFeature, +shape: Bool, +several: Bool) -> NcFeatureUse:
+  match fit:
+    case NfOn{}:
+      nc_use_shape(shape, several)
+    case NfNoCores{}:
+      NuRefuse{}
+    case NfLanes{}:
+      nc_use_unfit(several)
+    case NfEngine{}:
+      nc_use_unfit(several)
+
+# The shell reads the decision through these two: run, else off, else the load fails.
+def nc_use_runs(u: NcFeatureUse) -> Bool:
+  match u:
+    case NuRun{}:
+      True{}
+    case NuOff{}:
+      False{}
+    case NuRefuse{}:
+      False{}
+
+def nc_use_off(u: NcFeatureUse) -> Bool:
+  match u:
+    case NuRun{}:
+      False{}
+    case NuOff{}:
+      True{}
+    case NuRefuse{}:
       False{}
 
 type NcCore is Data:
@@ -270,6 +366,101 @@ def nc_bf16_row(+n: Nat) -> Nat:
 def nc_count_fits(+n: Nat, +each: Nat, +room: Nat) -> Bool:
   Bool.and(Nat.is_gt(each, 0n), Nat.is_le(n, Nat.div(room, each)))
 
+# The buffer that launch number `step` wrote is still that launch's. A tapped tensor has `ring`
+# buffers that the launches write in turn, so the buffer is written again by launch
+# `step + ring`, and that launch cannot run on the card before the engine has made it. While at
+# most `step + ring` launches were made (numbers `0` to `step + ring - 1`) the buffer is intact,
+# whatever the card has finished of them. `launched` = launches made so far, counted before each
+# is submitted. (What the engine has collected proves nothing here: a launch queued behind
+# another starts the moment that one ends on the card.)
+def nc_fresh(+step: Nat, +launched: Nat, +ring: Nat) -> Bool:
+  Nat.is_le(launched, Nat.add(step, ring))
+
+# Whether `len` bytes at `addr` lie in one window of `span` bytes. A core reads a summary
+# buffer, a weight buffer and a step's tapped tensor through one window setting each, and its
+# firmware refuses a range that reaches past the window's end.
+def nc_in_window(+addr: Nat, +len: Nat, +span: Nat) -> Bool:
+  Nat.is_le(Nat.add(Nat.mod(addr, span), len), span)
+
+# Bytes planned for a buffer of `len` bytes that must lie in one window: the allocator decides
+# where the room starts, and the buffer is placed in it afterwards (`nc_window_place`).
+def nc_window_room(+len: Nat) -> Nat:
+  Nat.add(len, len)
+
+def nc_window_pick(+first: Bool, +addr: Nat, +len: Nat) -> Nat:
+  match first:
+    case True{}:
+      addr
+    case False{}:
+      Nat.add(addr, len)
+
+# Where a buffer of `len` bytes is placed in its room at `addr`: at the room's start when it lies
+# in one window there, else in the room's second half (which lies past the window's end the
+# first half reaches over, and in one window when the buffer is no longer than half a window;
+# the engine checks the placed range with `nc_in_window` before a core is given it).
+def nc_window_place(+addr: Nat, +len: Nat, +span: Nat) -> Nat:
+  nc_window_pick(nc_in_window(addr, len, span), addr, len)
+
+# The position of a launch in a request's cycle of four.
+type NcTurn is Data:
+  NcTurn0{}
+  NcTurn1{}
+  NcTurn2{}
+  NcTurn3{}
+
+def nc_turn_next(t: NcTurn) -> NcTurn:
+  match t:
+    case NcTurn0{}:
+      NcTurn1{}
+    case NcTurn1{}:
+      NcTurn2{}
+    case NcTurn2{}:
+      NcTurn3{}
+    case NcTurn3{}:
+      NcTurn0{}
+
+# Whether a launch is in the second pair of its four.
+def nc_turn_second(t: NcTurn) -> Bool:
+  match t:
+    case NcTurn0{}:
+      False{}
+    case NcTurn1{}:
+      False{}
+    case NcTurn2{}:
+      True{}
+    case NcTurn3{}:
+      True{}
+
+# Whether a launch is bound to the second pair of its tapped tensors' buffers: only in a loop
+# that launches ahead, by the launch's turn.
+def nc_launch_second(+ahead: Bool, t: NcTurn) -> Bool:
+  Bool.and(ahead, nc_turn_second(t))
+
+# Buffers of a tapped tensor. A loop that launches a step only after it collected the one before
+# uses two, by the step parity that already alternates. A loop that launches ahead (two launches
+# in flight) launches the step two after a collected one at once, so two buffers would leave a
+# reader no time at all: it uses four.
+def nc_tap_ring(+ahead: Bool) -> Nat:
+  match ahead:
+    case False{}:
+      2n
+    case True{}:
+      4n
+
+# The buffer of a tapped tensor a launch writes: `odd` = the launch's step parity, `second` =
+# whether it is in the second pair of its four (always the first pair where nothing is launched
+# ahead).
+def nc_tap_slot(+odd: Bool, +second: Bool) -> Nat:
+  match odd second:
+    case False{} False{}:
+      0n
+    case True{} False{}:
+      1n
+    case False{} True{}:
+      2n
+    case True{} True{}:
+      3n
+
 # Bytes of one summary row of the radar: `dh` bytes for each of `nkv` heads, then `pad` bytes
 # that hold the heads' exponents (the firmware's row format).
 def rd_row_bytes(+nkv: Nat, +dh: Nat, +pad: Nat) -> Nat:
@@ -316,6 +507,118 @@ law nc_start_runs:
 
 def nc_start_runs():
   {==}
+
+# promise: a feature never runs without the firmware answering on its core.
+# catches: nc_feature ignores the cores (the first case returns NfOn{})
+law nc_feature_needs_cores:
+  for +s: Bool
+  for +e: Bool
+  {nc_feature_on(nc_feature(False{}, s, e)) == False{} : Bool}
+
+def nc_feature_needs_cores(s, e):
+  {==}
+
+# promise: a feature never runs on an engine that decodes several requests at once.
+# harm: a core would read one lane's buffers and the readout would be shown beside another lane's reply.
+# catches: the lane check dropped (the several-lanes case returns NfOn{})
+law nc_feature_needs_one_stream:
+  for +c: Bool
+  for +e: Bool
+  {nc_feature_on(nc_feature(c, False{}, e)) == False{} : Bool}
+
+def nc_feature_needs_one_stream(c, e):
+  match c:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+# promise: a feature never runs with a decode loop that does not report its steps.
+# catches: the engine check dropped (the unsupported-engine case returns NfOn{})
+law nc_feature_needs_engine:
+  for +c: Bool
+  for +s: Bool
+  {nc_feature_on(nc_feature(c, s, False{})) == False{} : Bool}
+
+def nc_feature_needs_engine(c, s):
+  match c s:
+    case False{} _:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: with the firmware answering, one stream and a reporting decode loop, the feature runs.
+# catches: nc_feature refuses everything (constant NfNoCores{})
+law nc_feature_runs:
+  {nc_feature(True{}, True{}, True{}) == NfOn{} : NcFeature}
+
+def nc_feature_runs():
+  {==}
+
+# promise: a feature asked for runs on a load exactly when its cores, its lanes, its decode loop and the model's shape all fit.
+# harm: a core would read buffers the model does not have (or another lane's), or a model that can take the feature would be served without it.
+# catches: the model's shape ignored (nc_use_shape's False{} case returns NuRun{})
+law nc_use_runs_exactly_when_fit:
+  for f: NcFeature
+  for +s: Bool
+  for +v: Bool
+  {nc_use_runs(nc_feature_use(f, s, v)) == Bool.and(nc_feature_on(f), s) : Bool}
+
+def nc_use_runs_exactly_when_fit(f, s, v):
+  match f s v:
+    case NfOn{} True{} _:
+      {==}
+    case NfOn{} False{} True{}:
+      {==}
+    case NfOn{} False{} False{}:
+      {==}
+    case NfNoCores{} _ _:
+      {==}
+    case NfLanes{} _ True{}:
+      {==}
+    case NfLanes{} _ False{}:
+      {==}
+    case NfEngine{} _ True{}:
+      {==}
+    case NfEngine{} _ False{}:
+      {==}
+
+# promise: a process that serves one model never serves it without a feature it was asked for: the load runs the feature or fails.
+# harm: an operator who asked for the readouts of the one model would get a server that has none.
+# catches: the number of models ignored (nc_use_unfit's False{} case returns NuOff{})
+law nc_use_one_model_never_off:
+  for f: NcFeature
+  for +s: Bool
+  {nc_use_off(nc_feature_use(f, s, False{})) == False{} : Bool}
+
+def nc_use_one_model_never_off(f, s):
+  match f s:
+    case NfOn{} True{}:
+      {==}
+    case NfOn{} False{}:
+      {==}
+    case NfNoCores{} _:
+      {==}
+    case NfLanes{} _:
+      {==}
+    case NfEngine{} _:
+      {==}
+
+# promise: on a server of several models, a model that cannot take a feature (its lanes, its decode loop or its shape) still loads, with the feature off.
+# harm: one flag meant for some models would keep every other model of the server from loading.
+# catches: the decode loop's reason fails the load on several models too (nc_feature_use's NfEngine{} case returns NuRefuse{})
+law nc_use_several_keeps_the_model:
+  for +s: Bool
+  {Bool.and(nc_use_off(nc_feature_use(NfEngine{}, s, True{})), Bool.and(nc_use_off(nc_feature_use(NfLanes{}, s, True{})), nc_use_off(nc_feature_use(NfOn{}, False{}, True{})))) == True{} : Bool}
+
+def nc_use_several_keeps_the_model(s):
+  match s:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
 
 # promise: a core that refused, answered wrongly or faulted stays out of use: no event leads out of that state.
 # harm: a core whose state is unknown would be handed device addresses again.
@@ -766,6 +1069,309 @@ law nc_count_fits_some:
 
 def nc_count_fits_some(n, ep, x):
   G.g_div_mul_add_ge(n, ep, x)
+
+# promise: a launch's buffer is never taken for fresh once the launch that writes it again has been made.
+# harm: a readout computed from a buffer a later step was already writing would be shown as this step's.
+# catches: the comparison admits one launch more (Nat.is_le(launched, Nat.add(Nat.add(step, ring), 1n)))
+law nc_fresh_bounded:
+  for +s: Nat
+  for +l: Nat
+  for +r: Nat
+  {Bool.and(nc_fresh(s, l, r), Nat.is_lt(Nat.add(s, r), l)) == False{} : Bool}
+
+def nc_fresh_bounded(s, l, r):
+  nc_le_lt_excl(l, Nat.add(s, r))
+
+# promise: a launch's buffer is fresh while no launch after its own was made, with a ring of one buffer or more.
+# catches: nc_fresh is constant False{}, so every readout is dropped
+law nc_fresh_just_launched:
+  for +s: Nat
+  for +r: Nat
+  {nc_fresh(s, 1n+s, 1n+r) == True{} : Bool}
+
+def nc_fresh_just_launched(s, r):
+  G.g_nat_lt_succ_le(s, Nat.add(s, 1n+r), G.g_nat_lt_add_succ(s, r))
+
+# promise: a range taken as lying in one window does not reach past the window's end from its offset in it.
+# harm: a core would be handed a buffer its firmware refuses, and the feature would stay silent after a load that said it was on.
+# catches: the offset of the address in its window is left out (Nat.is_le(len, span))
+law nc_in_window_within_span:
+  for +a: Nat
+  for +l: Nat
+  for +sp: Nat
+  {Bool.and(nc_in_window(a, l, 1n+sp), Nat.is_lt(1n+sp, Nat.add(Nat.mod(a, 1n+sp), l))) == False{} : Bool}
+
+def nc_in_window_within_span(a, l, sp):
+  nc_le_lt_excl(Nat.add(Nat.mod(a, 1n+sp), l), 1n+sp)
+
+# promise: a buffer is never placed before the start of its room.
+# harm: the buffer would overlap the allocation before it.
+# catches: the second half is taken downwards (Nat.sub(addr, len))
+law nc_window_place_not_before:
+  for +a: Nat
+  for +l: Nat
+  for +s: Nat
+  {Nat.is_le(a, nc_window_place(a, l, s)) == True{} : Bool}
+
+def nc_window_place_not_before.dec(+a: Nat, +l: Nat, b: Bool) -> {Nat.is_le(a, nc_window_pick(b, a, l)) == True{} : Bool}:
+  match b:
+    case True{}:
+      L.nat_le_refl(a)
+    case False{}:
+      nc_le_add(a, l)
+
+def nc_window_place_not_before(a, l, s):
+  nc_window_place_not_before.dec(a, l, nc_in_window(a, l, s))
+
+# promise: a placed buffer ends inside its room.
+# harm: the buffer would overlap the allocation after it: a step would write a tapped tensor over another buffer.
+# catches: the room is the buffer's own length (nc_window_room gives len)
+law nc_window_place_within_room:
+  for +a: Nat
+  for +l: Nat
+  for +s: Nat
+  {Nat.is_le(Nat.add(nc_window_place(a, l, s), l), Nat.add(a, nc_window_room(l))) == True{} : Bool}
+
+def nc_window_place_within_room.dec(+a: Nat, +l: Nat, b: Bool) -> {Nat.is_le(Nat.add(nc_window_pick(b, a, l), l), Nat.add(a, Nat.add(l, l))) == True{} : Bool}:
+  match b:
+    case True{}:
+      L.nat_add_le_mono(a, a, l, Nat.add(l, l), L.nat_le_refl(a), nc_le_add(l, l))
+    case False{}:
+      L.nat_le_subst_r(Nat.add(Nat.add(a, l), l), Nat.add(Nat.add(a, l), l), Nat.add(a, Nat.add(l, l)), L.nat_add_assoc(a, l, l), L.nat_le_refl(Nat.add(Nat.add(a, l), l)))
+
+def nc_window_place_within_room(a, l, s):
+  nc_window_place_within_room.dec(a, l, nc_in_window(a, l, s))
+
+# promise: a buffer that lies in one window at the start of its room is placed there.
+# catches: the second half is always taken (nc_window_pick ignores its first argument)
+law nc_window_place_keeps_a_fit:
+  for +a: Nat
+  for +l: Nat
+  for +s: Nat
+  {Bool.and(nc_in_window(a, l, s), Bool.not(Nat.is_eq(nc_window_place(a, l, s), a))) == False{} : Bool}
+
+def nc_window_place_keeps_a_fit.dec(+a: Nat, +l: Nat, b: Bool) -> {Bool.and(b, Bool.not(Nat.is_eq(nc_window_pick(b, a, l), a))) == False{} : Bool}:
+  match b:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_eq(a, a), True{}, G.g_nat_eq_refl(a)) : {Bool.and(True{}, Bool.not(_)) == False{} : Bool}
+      {==}
+    case False{}:
+      {==}
+
+def nc_window_place_keeps_a_fit(a, l, s):
+  nc_window_place_keeps_a_fit.dec(a, l, nc_in_window(a, l, s))
+
+# The room's second half, `a + l`, written as a whole number of windows plus the `d` bytes the
+# buffer reached past the end of `a`'s window (`d + span == a % span + l`).
+def nc_window_place_half_fits.split(+a: Nat, +l: Nat, +sp: Nat, +d: Nat, +ed: {Nat.add(d, 1n+sp) == Nat.add(Nat.mod(a, 1n+sp), l) : Nat}) -> {Nat.add(Nat.mul(1n+Nat.div(a, 1n+sp), 1n+sp), d) == Nat.add(a, l) : Nat}:
+  +q = Nat.div(a, 1n+sp)
+  +qs = Nat.mul(q, 1n+sp)
+  +r = Nat.mod(a, 1n+sp)
+  %L.nat_div_mod_r(a, sp) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(_, l) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(qs, r), l), Nat.add(qs, Nat.add(r, l)), L.nat_add_assoc(qs, r, l)) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == _ : Nat}
+  %ed : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(qs, _) : Nat}
+  %L.nat_add_comm(1n+sp, d) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(qs, _) : Nat}
+  %L.nat_add_assoc(qs, 1n+sp, d) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == _ : Nat}
+  %L.nat_add_comm(1n+sp, qs) : {Nat.add(Nat.mul(1n+q, 1n+sp), d) == Nat.add(_, d) : Nat}
+  {==}
+
+# A buffer no longer than half a window that reaches past the end of `a`'s window lies in one
+# window at `a + l`: it starts `d < l` bytes into the next window and ends before its end.
+def nc_window_place_half_fits.moved(+a: Nat, +l: Nat, +sp: Nat, +hh: {Nat.is_le(Nat.add(l, l), 1n+sp) == True{} : Bool}, +hb: {Nat.is_le(Nat.add(Nat.mod(a, 1n+sp), l), 1n+sp) == False{} : Bool}) -> {nc_in_window(Nat.add(a, l), l, 1n+sp) == True{} : Bool}:
+  +r = Nat.mod(a, 1n+sp)
+  +rl = Nat.add(r, l)
+  +d = Nat.sub(rl, 1n+sp)
+  +hlt = G.g_nat_not_le_imp_lt(rl, 1n+sp, hb)
+  +ed = L.nat_sub_add_cancel(rl, 1n+sp, L.nat_lt_imp_le(1n+sp, rl, hlt))
+  +h1 = L.nat_add_lt_le_mono(r, 1n+sp, l, l, L.nat_mod_lt(a, sp), L.nat_le_refl(l))
+  +esd = Equal.trans(Nat, Nat.add(1n+sp, d), Nat.add(d, 1n+sp), rl, L.nat_add_comm(1n+sp, d), ed)
+  +h2 = L.nat_lt_subst_l(rl, Nat.add(1n+sp, d), Nat.add(1n+sp, l), Equal.sym(Nat, Nat.add(1n+sp, d), rl, esd), h1)
+  +hdl = G.g_nat_lt_add_cancel_l(1n+sp, d, l, h2)
+  +hls = L.nat_le_trans(l, Nat.add(l, l), 1n+sp, L.nat_add_le_r(l, l), hh)
+  +hds = L.nat_lt_le_trans(d, l, 1n+sp, hdl, hls)
+  +hdls = L.nat_lt_imp_le(Nat.add(d, l), 1n+sp, L.nat_lt_le_trans(Nat.add(d, l), Nat.add(l, l), 1n+sp, L.nat_add_lt_le_mono(d, l, l, l, hdl, L.nat_le_refl(l)), hh))
+  +hm = L.nat_mod_split(1n+Nat.div(a, 1n+sp), d, sp, hds)
+  %nc_window_place_half_fits.split(a, l, sp, d, ed) : {Nat.is_le(Nat.add(Nat.mod(_, 1n+sp), l), 1n+sp) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(1n+Nat.div(a, 1n+sp), 1n+sp), d), 1n+sp), d, hm) : {Nat.is_le(Nat.add(_, l), 1n+sp) == True{} : Bool}
+  hdls
+
+# promise: a buffer no longer than half a window is placed where it lies in one window.
+# harm: the load would fail by where the allocator put the room, although the doubled room always has a place for it.
+# catches: the start of the room is always taken (nc_window_pick gives addr for both cases)
+law nc_window_place_half_fits:
+  for +a: Nat
+  for +l: Nat
+  for +sp: Nat
+  {Bool.and(Nat.is_le(Nat.add(l, l), 1n+sp), Bool.not(nc_in_window(nc_window_place(a, l, 1n+sp), l, 1n+sp))) == False{} : Bool}
+
+def nc_window_place_half_fits.dec(+a: Nat, +l: Nat, +sp: Nat, h: Bool, eh: {h == Nat.is_le(Nat.add(l, l), 1n+sp) : Bool}, b: Bool, eb: {b == nc_in_window(a, l, 1n+sp) : Bool}) -> {Bool.and(h, Bool.not(nc_in_window(nc_window_pick(b, a, l), l, 1n+sp))) == False{} : Bool}:
+  match h:
+    case False{}:
+      {==}
+    case True{}:
+      match b:
+        case True{}:
+          %eb : {Bool.and(True{}, Bool.not(_)) == False{} : Bool}
+          {==}
+        case False{}:
+          %Equal.sym(Bool, nc_in_window(Nat.add(a, l), l, 1n+sp), True{}, nc_window_place_half_fits.moved(a, l, sp, Equal.sym(Bool, True{}, Nat.is_le(Nat.add(l, l), 1n+sp), eh), Equal.sym(Bool, False{}, nc_in_window(a, l, 1n+sp), eb))) : {Bool.and(True{}, Bool.not(_)) == False{} : Bool}
+          {==}
+
+def nc_window_place_half_fits(a, l, sp):
+  nc_window_place_half_fits.dec(a, l, sp, Nat.is_le(Nat.add(l, l), 1n+sp), {==}, nc_in_window(a, l, 1n+sp), {==})
+
+# promise: a launch's tap buffer is one of its loop's ring.
+# harm: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.
+# catches: the second pair starts one buffer late (slots 3 and 4), past a ring of four
+law nc_tap_slot_within:
+  for +o: Bool
+  for +sec: Bool
+  {Nat.is_lt(nc_tap_slot(o, sec), nc_tap_ring(True{})) == True{} : Bool}
+
+def nc_tap_slot_within(o, sec):
+  match o sec:
+    case False{} False{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: where nothing is launched ahead, a launch's tap buffer is one of that loop's ring.
+# catches: the odd parity of the first pair takes buffer 2
+law nc_tap_slot_plain_within:
+  for +o: Bool
+  {Nat.is_lt(nc_tap_slot(o, False{}), nc_tap_ring(False{})) == True{} : Bool}
+
+def nc_tap_slot_plain_within(o):
+  match o:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+# promise: where nothing is launched ahead, a buffer is never taken for fresh once the launch two after its own, which writes it again, has been made.
+# harm: a readout computed from a buffer the step two later was already writing would be shown as this step's.
+# catches: a ring of three for the plain loop (nc_tap_ring's False{} case returns 3n)
+law nc_tap_ring_plain_within_cycle:
+  for +s: Nat
+  {nc_fresh(s, Nat.add(s, 3n), nc_tap_ring(False{})) == False{} : Bool}
+
+def nc_tap_ring_plain_within_cycle(s):
+  match s:
+    case 0n:
+      {==}
+    case 1n+p:
+      nc_tap_ring_plain_within_cycle(p)
+
+# promise: where launches are made ahead, a buffer is never taken for fresh once the launch four after its own, the next with the same parity and pair, has been made.
+# harm: a readout computed from a buffer the launch four later was already writing would be shown as this step's.
+# catches: a ring of five for the loops that launch ahead (nc_tap_ring's True{} case returns 5n)
+law nc_tap_ring_ahead_within_cycle:
+  for +s: Nat
+  {nc_fresh(s, Nat.add(s, 5n), nc_tap_ring(True{})) == False{} : Bool}
+
+def nc_tap_ring_ahead_within_cycle(s):
+  match s:
+    case 0n:
+      {==}
+    case 1n+p:
+      nc_tap_ring_ahead_within_cycle(p)
+
+# promise: no loop's ring is larger than the ring of the loops that launch ahead.
+# harm: the engine puts every outstanding readout out of date by counting that many launches; a larger ring would leave some in date.
+# catches: the plain loop given a ring of eight
+law nc_tap_ring_ahead_is_largest:
+  for +a: Bool
+  {Nat.is_le(nc_tap_ring(a), nc_tap_ring(True{})) == True{} : Bool}
+
+def nc_tap_ring_ahead_is_largest(a):
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+# promise: a launch of a loop that launches nothing ahead is never bound to the second pair's buffers.
+# harm: the plain loop's steps would write buffers its ring of two does not count, and a reader would be told a stale one is fresh.
+# catches: the turn alone decides (nc_turn_second(t), whatever the loop)
+law nc_launch_second_only_ahead:
+  for t: NcTurn
+  {nc_launch_second(False{}, t) == False{} : Bool}
+
+def nc_launch_second_only_ahead(t):
+  {==}
+
+# promise: in a loop that launches ahead, the launch two after another is bound to the other pair of buffers.
+# harm: the loop would cycle through two buffers while its freshness ring counts four, and a stale query block or hidden state would be scored as fresh.
+# catches: the turn ignored (nc_launch_second gives ahead alone)
+law nc_launch_ahead_alternates:
+  for t: NcTurn
+  {Bool.xor(nc_launch_second(True{}, nc_turn_next(nc_turn_next(t))), nc_launch_second(True{}, t)) == True{} : Bool}
+
+def nc_launch_ahead_alternates(t):
+  match t:
+    case NcTurn0{}:
+      {==}
+    case NcTurn1{}:
+      {==}
+    case NcTurn2{}:
+      {==}
+    case NcTurn3{}:
+      {==}
+
+# promise: launches of different parity never write the same tap buffer.
+# harm: the launch after a step would overwrite the buffer a core is reading for that step.
+# catches: the slot ignores the parity (0n and 2n only)
+law nc_tap_slot_parity_apart:
+  for +a: Bool
+  for +b: Bool
+  {Nat.is_eq(nc_tap_slot(False{}, a), nc_tap_slot(True{}, b)) == False{} : Bool}
+
+def nc_tap_slot_parity_apart(a, b):
+  match a b:
+    case False{} False{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: launches of the same parity in different pairs never write the same tap buffer.
+# harm: with launches made ahead, the launch two after a step would overwrite the buffer a core is reading for that step.
+# catches: the slot ignores the pair (a ring of two where steps are launched ahead)
+law nc_tap_slot_pair_apart:
+  for +o: Bool
+  {Nat.is_eq(nc_tap_slot(o, False{}), nc_tap_slot(o, True{})) == False{} : Bool}
+
+def nc_tap_slot_pair_apart(o):
+  match o:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+# promise: the launch two after another is in the other pair of the four.
+# harm: two launches of the same parity that follow each other would share a tap buffer.
+# catches: the turn stands still (nc_turn_next gives its argument back)
+law nc_turn_two_on_other_pair:
+  for t: NcTurn
+  {Bool.xor(nc_turn_second(nc_turn_next(nc_turn_next(t))), nc_turn_second(t)) == True{} : Bool}
+
+def nc_turn_two_on_other_pair(t):
+  match t:
+    case NcTurn0{}:
+      {==}
+    case NcTurn1{}:
+      {==}
+    case NcTurn2{}:
+      {==}
+    case NcTurn3{}:
+      {==}
 
 # promise: a summary row is its heads' bytes followed by exactly the exponent bytes.
 # harm: the engine would plan a summary buffer whose rows the firmware writes at other offsets.

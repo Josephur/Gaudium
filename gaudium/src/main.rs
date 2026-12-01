@@ -174,6 +174,36 @@ fn print_usage() {
          \x20                       ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The\n\
          \x20                       next process without the flag gets the stock firmware again.\n\
          \x20                       Tokens and speed stay as they are (docs/nic-cores.md)\n\
+         \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
+         \x20                       a summary of every chunk of the context (the summed keys of one\n\
+         \x20                       attention layer) and, for each decode step, scores the step's\n\
+         \x20                       queries against every summary. A request that asks\n\
+         \x20                       (\"gaudium_insight\": true, as the Web UI does) gets the scores on\n\
+         \x20                       its stream; the Web UI draws them as a minimap of the context.\n\
+         \x20                       The scores are a similarity of the queries to each chunk as a\n\
+         \x20                       whole, not the model's attention. Qwen3 engine, one lane, the\n\
+         \x20                       non-speculative loops and the DSpine verify loop; BF16 and FP8\n\
+         \x20                       K/V. A model that cannot take it is refused, or, on a server of\n\
+         \x20                       several models, loaded with the radar off (/props and the Web\n\
+         \x20                       UI say why). No compiled graph changes: the\n\
+         \x20                       attention layer's query block gets three more buffers that\n\
+         \x20                       the steps write in turn; tokens and speed stay as they are\n\
+         \x20                       (docs/context-radar.md)\n\
+         \x20 --context-radar-layer <l>\n\
+         \x20                       The full-attention layer whose keys and queries the radar reads\n\
+         \x20                       (default: the one nearest to four fifths of the depth)\n\
+         \x20 --tap-capture <dir>   A tool for choosing layers and training probes (default: off;\n\
+         \x20                       needs no firmware): the host reads the tensors named by\n\
+         \x20                       --tap-capture-tensors back after every decode step and writes\n\
+         \x20                       the accepted rows to <dir>/taps.bin, with each request's prompt\n\
+         \x20                       and, for a captured query block, its layer's keys\n\
+         \x20                       (tools/nic_insight/taps.py reads the file). A process that\n\
+         \x20                       loads an engine again (a server after an idle release or with\n\
+         \x20                       another model) writes taps-2.bin, taps-3.bin, ... and leaves\n\
+         \x20                       the earlier files as they are. Slows decode\n\
+         \x20 --tap-capture-tensors <a,b,..>\n\
+         \x20                       The step tensors to capture: L<l>_out (the output rows of layer\n\
+         \x20                       l) and L<l>_qb (the query block of attention layer l)\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -549,6 +579,8 @@ fn print_usage() {
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
          \x20 GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)\n\
+         \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
+         \x20                       request (default: a summary)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1120,6 +1152,62 @@ impl CliRequest {
             CliRequest::First => 0,
             CliRequest::Ids(k) => 1 + k,
             CliRequest::Text(k) => 1 + n_ids + k,
+        }
+    }
+}
+
+/// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
+/// NIC cores is on, and with a log-probability tap when a capture wants each token's own
+/// log-probability as a label (greedy requests: the top-1 probability).
+fn tapped_params(params: &Qwen3GenParams) -> (Qwen3GenParams, Option<gaudium::nic::insight::InsightTap>) {
+    let o = gaudium::nic::options::get();
+    let mut p = params.clone();
+    let tap = o.radar.then(gaudium::nic::insight::InsightTap::new);
+    p.insight = tap.clone();
+    if o.capture_dir.is_some() && p.logprobs.is_none() {
+        p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
+    }
+    (p, tap)
+}
+
+/// Prints what the features on the NIC cores returned for a request (generate mode).
+fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
+    let idle = tap.wait_idle(std::time::Duration::from_millis(1500));
+    let items = tap.drain();
+    let (superseded, stale) = tap.unused();
+    let frames: Vec<&gaudium::nic::insight::RadarFrame> = items
+        .iter()
+        .map(|i| match i {
+            gaudium::nic::insight::Item::Radar(f) => f,
+        })
+        .collect();
+    let mean_us = frames.iter().map(|f| f64::from(f.core_us)).sum::<f64>() / frames.len().max(1) as f64;
+    eprintln!(
+        "[gaudium] context radar: {} score sets for this request ({superseded} steps superseded by a later one, {stale} dropped as stale{}); {:.0} us on the core per set on average",
+        frames.len(),
+        if idle { "" } else { ", the core was still busy at the end" },
+        mean_us
+    );
+    for f in frames.iter().rev().take(1).chain(frames.iter().take(1)) {
+        let mut top: Vec<(usize, i32)> = f.scores.iter().copied().enumerate().filter(|&(_, s)| s != i32::MIN).collect();
+        top.sort_by_key(|&(c, s)| (std::cmp::Reverse(s), c));
+        let show: Vec<String> = top.iter().take(6).map(|(c, s)| format!("{c}:{s}")).collect();
+        eprintln!(
+            "RADAR step {} tokens {}..{} chunks {} of {} positions exp {} core {:.0} us top [{}]",
+            f.step,
+            f.gen_from,
+            f.gen_to,
+            f.scores.len(),
+            f.chunk_tokens,
+            f.exp,
+            f.core_us,
+            show.join(" ")
+        );
+    }
+    if std::env::var("GAUDIUM_RADAR_DUMP").is_ok_and(|v| v == "1") {
+        for f in &frames {
+            let s: Vec<String> = f.scores.iter().map(|x| x.to_string()).collect();
+            eprintln!("RADAR-FRAME {} {} {} {} {}", f.step, f.gen_from, f.gen_to, f.exp, s.join(","));
         }
     }
 }
@@ -2120,6 +2208,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
+        // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
+        let (tapped, insight_tap) = tapped_params(params);
+        let params = &tapped;
         let report = engine.generate_cancellable(
             prompt_ids,
             params,
@@ -2144,6 +2235,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
         if dump_tokens {
             eprintln!("TOKENS: {:?}", report.generated_tokens);
+        }
+        if let Some(t) = &insight_tap {
+            print_insight(t);
         }
         if params.force_tokens.is_some() {
             eprintln!(
@@ -3658,10 +3752,19 @@ fn main() {
     let mut placement_dir = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
+    let mut nic_options = gaudium::nic::options::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
             continue;
+        }
+        match nic_options.take_one(&mut args) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         match gaudium::nic::start::take_flag(&mut args) {
             Ok(Some(image)) => {
@@ -3719,6 +3822,13 @@ fn main() {
     if let Some(dir) = placement_dir {
         // before any mode loads the runtime library, while the process is single-threaded
         if let Err(e) = gaudium::synapse::placement::configure(dir) {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+    match nic_options.finish() {
+        Ok(o) => gaudium::nic::options::configure(o),
+        Err(e) => {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }

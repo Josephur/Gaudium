@@ -145,6 +145,36 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The
                         next process without the flag gets the stock firmware again.
                         Tokens and speed stay as they are (docs/nic-cores.md)
+  --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
+                        a summary of every chunk of the context (the summed keys of one
+                        attention layer) and, for each decode step, scores the step's
+                        queries against every summary. A request that asks
+                        ("gaudium_insight": true, as the Web UI does) gets the scores on
+                        its stream; the Web UI draws them as a minimap of the context.
+                        The scores are a similarity of the queries to each chunk as a
+                        whole, not the model's attention. Qwen3 engine, one lane, the
+                        non-speculative loops and the DSpine verify loop; BF16 and FP8
+                        K/V. A model that cannot take it is refused, or, on a server of
+                        several models, loaded with the radar off (/props and the Web
+                        UI say why). No compiled graph changes: the
+                        attention layer's query block gets three more buffers that
+                        the steps write in turn; tokens and speed stay as they are
+                        (docs/context-radar.md)
+  --context-radar-layer <l>
+                        The full-attention layer whose keys and queries the radar reads
+                        (default: the one nearest to four fifths of the depth)
+  --tap-capture <dir>   A tool for choosing layers and training probes (default: off;
+                        needs no firmware): the host reads the tensors named by
+                        --tap-capture-tensors back after every decode step and writes
+                        the accepted rows to <dir>/taps.bin, with each request's prompt
+                        and, for a captured query block, its layer's keys
+                        (tools/nic_insight/taps.py reads the file). A process that
+                        loads an engine again (a server after an idle release or with
+                        another model) writes taps-2.bin, taps-3.bin, ... and leaves
+                        the earlier files as they are. Slows decode
+  --tap-capture-tensors <a,b,..>
+                        The step tensors to capture: L<l>_out (the output rows of layer
+                        l) and L<l>_qb (the query block of attention layer l)
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
@@ -520,6 +550,8 @@ Engine environment variables:
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
+  GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
+                        request (default: a summary)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When
