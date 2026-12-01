@@ -1021,7 +1021,7 @@ Generate options:
   --dump-tokens         Print generated token IDs to stderr
   --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)
                         and report every position where greedy K=0 disagrees, with logits,
-                        and the forced tokens' NLL / perplexity (full-row softmax, T=1)
+                        and, greedy, the forced tokens' NLL / perplexity (full-row softmax)
   --verbose             Print HBM, recipe compile, and timing diagnostics
 
 FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <rms>` lines):
