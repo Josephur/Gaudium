@@ -30,14 +30,6 @@ Usage:
                                             model (a .gguf file, any shard of a split one,
                                             or a directory of them without config.json):
                                             metadata, tensors and weights per type
-  gaudium --compare-weights <A> <B> [<part>...]
-                                            Compare two weight sources of one model tensor by
-                                            tensor (a checkpoint directory; a GGUF file, under
-                                            the checkpoint's names for Qwen3.5 / 3.8): values
-                                            that differ, max and relative RMS difference (B
-                                            the reference), and tensors one side lacks.
-                                            <part>: compare only the tensors whose names
-                                            contain it. Exit 0 identical, 2 different. Host only
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
@@ -118,16 +110,16 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         256; from 1 to 16384); the oldest records are overwritten. The
                         file's whole size is reserved on disk at the start; without the
                         room the recorder stays off and the engine runs on
-  --check-placement <dir>
-                        Diagnostic, opt-in (default: off). Has the graph compiler write
-                        its record of every graph it compiles into <dir> (sets
-                        DUMP_POST_GRAPHS=<dir> in the process environment), compiles
-                        every recipe (the recipe cache is not read; it is still
-                        written) and refuses a recipe whose compiler workspace tensors
-                        share a byte with a kept tensor (a K/V cache, a ring). The
-                        record of a recipe that passes is deleted, a refused one's
-                        stays. Works with --build-cache (no card); the records are
-                        large (megabytes per recipe)
+  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware). NIC core ARC 47
+                        follows the counters of the compute sync manager's 16 signal
+                        sets about every 3 us (it only reads them) and keeps one record
+                        per launch: start, last progress, reset, the highest MME / TPC /
+                        EDMA counts and a time every 64 MME signals. The engine reads the
+                        records every 5 ms into the launch waterfall, which the Web UI
+                        draws and GET /gaudium/waterfall serves. Without it,
+                        --flight-recorder <file> feeds the same waterfall from the host's
+                        own reads (coarser). Tokens and speed stay as they are
+                        (docs/flight-recorder.md)
   --nic-firmware <image>
                         Opt-in (default: the card's stock NIC firmware). Loads the
                         engine's own firmware (firmware/nic-core, built separately) on
@@ -355,9 +347,8 @@ Serve options:
   --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output
                         token-identical to K=0 (repeatable, one per model). The kind
                         follows the directory name: a block drafter when it contains
-                        dflash or is a DFlash2 drafter's GGUF file (7 drafts per
-                        launch), a model's own drafter when it ends in -assistant
-                        (4 drafts), otherwise DSpine. <id>=mtp
+                        dflash (7 drafts per launch), a model's own drafter when it
+                        ends in -assistant (4 drafts), otherwise DSpine. <id>=mtp
                         drafts with the model's own MTP head (no checkpoint; 4 drafts,
                         3 in the routed mixture-of-experts form; an Inkling 2 model:
                         its block drafter, 1 draft in its routed form, 7 dense, as
@@ -374,12 +365,6 @@ Serve options:
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
-  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
-                        at most MB MiB of them on the card (slots and the prefill's
-                        staging), the rest in host memory
-                        and copied into a slot when a step routes to them (0 = off)
-  --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
-                        (default: no cap; fewer layers spill when it is lower)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -404,8 +389,7 @@ Serve options:
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
                         WebP, or a list of frames with their rate) in chat requests.
                         A GGUF model's tower is a projector file (mmproj*.gguf) beside
-                        it (it takes images, no video); with none there it is served
-                        text only.
+                        it; with none there it is served text only.
                         Drafters that run with image input: DSpine, a dense Qwen
                         model's DFlash2 drafter and MTP head, Inkling 2's own drafter
                         and Gemma 4's -assistant drafter; a model with another drafter
@@ -446,15 +430,6 @@ Serve options:
                         never names the <a2ui-json> tags is not used: the last good
                         version (or the built-in text) stays, the reason is logged and
                         shown under instructions_source in GET /gaudium/a2ui
-  --ghost-drafts        Offer ghost drafts: a streamed chat request of one choice that
-                        asks with the field gaudium_ghost: true is shown the drafts each
-                        speculative step verifies while the step runs (a gaudium_ghost
-                        member on its chunks: the step's drafts as text, then how many
-                        became text and how many faded). Read-only: the tokens are the
-                        same with it on or off. /props says ghost_drafts when it is on;
-                        the Web UI then offers it in its settings. Requests that do not
-                        ask are unchanged. Chain DSpine / MTP steps of the Qwen engine
-                        without --parallel; other engines send no drafts
   --tls-cert <file>     Serve HTTPS as well: the PEM certificate (with its chain) for
   --tls-key <file>      the server, and its unencrypted PEM private key. HTTP and HTTPS
                         then share the port, and a plain-HTTP request is answered with a
@@ -587,7 +562,6 @@ Live status environment variables:
   GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)
 
 Engine environment variables:
-  GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next
   GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
@@ -622,9 +596,6 @@ without it):
   ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
   INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
                         device acquire
-SDK environment variable the engine sets only with --check-placement:
-  DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its
-                        record of each compiled graph there
 Measurement switches of the graph compiler (not for serving; each is part of the recipe
 fingerprints it touches):
   GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
@@ -674,9 +645,7 @@ Inkling 2 environment variables (debugging; none changes a served stream unless 
                         drafter activation and the head of its context state as <name>.bin
 
 Generate options:
-  --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,
-                        Qwen3.5 / 3.8: the MTP head from the file, else from an
-                        mtp*.gguf file beside it of the same model)
+  --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt <text>       Input prompt text
   --prompt-ids <csv>    Raw comma-separated prompt token IDs (skips tokenizer)
@@ -765,8 +734,7 @@ Generate options:
                         directory there (BF16 before Q8_0 when several match).
                         Chain modes are token-identical to K=0 (sampled: same seed)
   --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;
-                        assistant: default <model_dir>-assistant); dflash2 also takes
-                        the drafter's GGUF file (architecture dflash, any type)
+                        assistant: default <model_dir>-assistant)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
                         default 7; mtp: at most 15, default 4; assistant: default 4);
                         several values let the engine pick a width per step from
@@ -925,8 +893,7 @@ Generate options:
   --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 included, is quantised at load per
-                        output channel, and so is a GGUF model of any tensor type,
-                        decoded first; needs the model's table from --fp8-calibrate.
+                        output channel; needs the model's table from --fp8-calibrate.
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
@@ -943,12 +910,6 @@ Generate options:
                         geometry fits, else dense), dense (one masked wide MLP per
                         layer) or routed (only the selected experts are read; its own
                         token stream)
-  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
-                        them on the card (slots and the prefill's staging), the rest
-                        in host memory and copied into a
-                        slot when a step routes to them (0 = off, the default)
-  --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
-                        fewer layers spill when it is lower)
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full
@@ -1066,21 +1027,6 @@ or reads it to rewrite a file.
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
-| `GAUDIUM_DFLASH2_DIR` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_GGUF`) | The safetensors checkpoint directory of the DFlash2 drafter in `GAUDIUM_DFLASH2_GGUF`. |
-| `GAUDIUM_DFLASH2_GGUF` | `gguf::tests::dflash2_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_DFLASH2_DIR`) | A BF16 GGUF file of a DFlash2 drafter (architecture `dflash`): the drafter configuration read from its metadata must equal the checkpoint's, and every checkpoint tensor must come out of the GGUF store under its name, shape and dtype, byte for byte, with nothing left over. |
-| `GAUDIUM_QWEN_DIR` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_GGUF`) | The checkpoint directory of the Qwen3.5 / 3.8 model in `GAUDIUM_QWEN_GGUF`. |
-| `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
-| `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
-| `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->
-
-## Variables read by the tools
-
-These are read by the scripts under `tools/`, not by the engine or its tests.
-
-| Variable | Read by | Meaning |
-|---|---|---|
-| `GAUDIUM_HYGIENE_SITE_RE` | `tools/hygiene.sh` (and the hooks in `tools/githooks/`) | An extended regular expression of the site's own names (host names, domains, user names, mount points) that no tracked file, file name or commit message may contain. Read from the environment, else from the gitignored `config.env` of the checkout or of the repository's main checkout. Unset: only the generic checks run. |
-| `HYGIENE_MAX_KB` | `tools/hygiene.sh` | The largest tracked file allowed, in KB (default 2048); larger files must be listed in `tools/hygiene.allow`. |
