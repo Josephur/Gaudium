@@ -1400,3 +1400,27 @@ fn dflash2_names_map_every_drafter_tensor_and_nothing_else() {
     assert_eq!(n("blk.0.attn_qkv.weight"), None);
     assert_eq!(n("token_embd.weight"), None);
 }
+
+#[test]
+fn a_dflash2_drafter_directory_of_one_file_is_found_and_a_huge_layer_count_refused() {
+    let dir = temp_dir("dflash_dir");
+    let mut d = Builder::new();
+    d.kv_str("general.architecture", "dflash")
+        .kv_raw("dflash.block_count", 10, &(1u64 << 40).to_le_bytes())
+        .tensor("fc.weight", &[4], GgmlType::F32, f32_bytes(&[0.0; 4]));
+    let file = dir.join("drafter.gguf");
+    fs::write(&file, d.build()).unwrap();
+    // the file, and a directory holding only it
+    assert!(super::dflash2::is_dflash_gguf(&file));
+    assert!(super::dflash2::is_dflash_gguf(&dir));
+    // a layer count from the file larger than its tensors is refused, never allocated
+    let e = match super::dflash2::open(&dir) {
+        Ok(_) => panic!("a block_count of 2^40 was accepted"),
+        Err(e) => e,
+    };
+    assert!(e.contains("block_count"), "{e}");
+    // a directory with another file beside the drafter is not a directory of one
+    fs::write(dir.join("x.gguf"), sample().build()).unwrap();
+    assert!(!super::dflash2::is_dflash_gguf(&dir));
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -31,9 +31,27 @@ use crate::safetensors::SafetensorsStore;
 /// `general.architecture` of a DFlash2 drafter file.
 pub const ARCH: &str = "dflash";
 
+/// The drafter file `path` names: `path` itself, or the one `.gguf` file of a directory
+/// (without a `config.json`). `None` when there is no single such file. A model's directory
+/// sets a drafter file aside as a companion, so a directory is resolved to its file here
+/// rather than opened as a model.
+fn drafter_file(path: &Path) -> Option<std::path::PathBuf> {
+    if !super::looks_like_gguf(path) {
+        return None;
+    }
+    if path.is_dir() {
+        match super::list_gguf(path).ok()?.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
 /// Whether `path` is a GGUF file (or a directory of one) of a DFlash2 drafter.
 pub fn is_dflash_gguf(path: &Path) -> bool {
-    super::looks_like_gguf(path) && Gguf::open(path).is_ok_and(|g| g.arch() == ARCH)
+    drafter_file(path).is_some_and(|f| Gguf::open(&f).is_ok_and(|g| g.arch() == ARCH))
 }
 
 /// The checkpoint name of a drafter file tensor (`None`: not part of the drafter).
@@ -93,6 +111,14 @@ pub fn config_json(g: &Gguf) -> Result<String, String> {
             .ok_or_else(|| format!("{src}: {ARCH}.{k} is missing or not a number"))
     };
     let nl = u("block_count")?;
+    // the layer count comes from the file: bound it by the tensors the file holds (every
+    // layer has some) before anything is sized by it
+    if nl == 0 || nl > g.tensor_count() as u64 {
+        return Err(format!(
+            "{src}: {ARCH}.block_count {nl} does not fit the file's {} tensors",
+            g.tensor_count()
+        ));
+    }
     // layer outputs counted from 1 -> zero-based layer ids
     let taps = g
         .arch_kv("target_layers")
@@ -178,7 +204,9 @@ pub fn config_json(g: &Gguf) -> Result<String, String> {
 /// tensors under the checkpoint names (decoded when read). A tensor the map does not know is
 /// refused, so a file of another layout is never half-read.
 pub fn open(path: &Path) -> Result<(String, SafetensorsStore), String> {
-    let g = Arc::new(Gguf::open(path).map_err(|e| e.to_string())?);
+    let file = drafter_file(path)
+        .ok_or_else(|| format!("{}: not a drafter GGUF file or a directory of one", path.display()))?;
+    let g = Arc::new(Gguf::open(&file).map_err(|e| e.to_string())?);
     let cfg = config_json(&g)?;
     let mut store = SafetensorsStore::empty();
     register(&mut store, &g, |g, t| match checkpoint_name(&t.name) {
