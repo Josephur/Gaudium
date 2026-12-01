@@ -55,7 +55,7 @@ HABANA_TOOLS ?= /usr/lib/habanatools
 $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
-sim-run: $(KDIR)/sim_check $(KDIR)/zero_gaudi2.o $(KDIR)/add_norm_gaudi2.o $(KDIR)/add_normp_gaudi2.o $(KDIR)/libgaudium_tpc.so
+sim-run: $(KDIR)/attn_prep_gaudi2.o $(KDIR)/attn_prepq_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o $(KDIR)/sim_check $(KDIR)/zero_gaudi2.o $(KDIR)/add_norm_gaudi2.o $(KDIR)/add_normp_gaudi2.o $(KDIR)/libgaudium_tpc.so
 	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 
 clean:

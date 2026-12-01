@@ -271,6 +271,13 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
             if (is_q) {
                 a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale; b.v1 = b.v1 * qscale; b.v2 = b.v2 * qscale;
                 bfloat128 qa = v_convert_f32_to_bf16_all_b(a), qb2 = v_convert_f32_to_bf16_all_b(b);
+#ifdef PREFILL_QS16
+                // Keep the BF16 rounding above: the standalone qs16 reads that rounded value.
+                float128 xa = v_convert_bf16_to_f32_all_b(qa), xb = v_convert_bf16_to_f32_all_b(qb2);
+                xa.v1 = xa.v1 * 738.6598609351492f; xa.v2 = xa.v2 * 738.6598609351492f;
+                xb.v1 = xb.v1 * 738.6598609351492f; xb.v2 = xb.v2 * 738.6598609351492f;
+                qa = v_convert_f32_to_bf16_all_b(xa); qb2 = v_convert_f32_to_bf16_all_b(xb);
+#endif
                 for (int ch = 0; ch < nch; ++ch) {
                     int5 oc = {0, (h % ATT_GQ) * T + t, ch * ATT_NKV + (h / ATT_GQ), 0, 0};
                     v_bf16_st_tnsr(oc, qb, qa); oc[0] = 128; v_bf16_st_tnsr(oc, qb, qb2);

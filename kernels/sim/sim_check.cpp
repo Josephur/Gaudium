@@ -198,8 +198,37 @@ static std::string case_add_norm(Glue& g, bool plain, Ref ref_kind) {
     return "";
 }
 
+// The fused prefill prep must preserve the standalone scale's BF16 rounding and leave K/V intact.
+static std::string case_attn_prepq(Glue& g) {
+    constexpr uint64_t T = 3, C = 4096;
+    for (uint64_t chunks : {1u, 2u}) {
+        const uint64_t B = 4 * chunks;
+        Buf qg(DATA_BF16, {12288, T}), k(DATA_BF16, {1024, T}), v(DATA_BF16, {1024, T});
+        Buf qw(DATA_F32, {256}), kw(DATA_F32, {256}), rc(DATA_F32, {128, 16}), rs(DATA_F32, {128, 16}), cur(DATA_I32, {1});
+        std::mt19937 rng(2026);
+        for (Buf* z : {&qg, &k, &v})
+            for (size_t i = 0; i < z->count(); ++i) z->bf16()[i] = f32_to_bf16(float(int(rng() % 20001) - 10000) / 10000.0f);
+        for (size_t i = 0; i < qw.count(); ++i) qw.f32()[i] = kw.f32()[i] = 1.0f;
+        for (size_t i = 0; i < rc.count(); ++i) rc.f32()[i] = 1.0f;
+        Buf q(DATA_BF16, {256, 6*T, B}), qs(DATA_BF16, {256, 6*T, B}), fused(DATA_BF16, {256, 6*T, B});
+        Buf kc(DATA_BF16, {256, C, B}), vc(DATA_BF16, {256, C, B}), kf(DATA_BF16, {256, C, B}), vf(DATA_BF16, {256, C, B});
+        std::vector<Buf*> ins{&qg, &k, &v, &qw, &kw, &rc, &rs, &cur};
+        std::string e = simulate(g, "gaudium_attn_prep", ins, {&q, &kc, &vc}, {0});
+        if (!e.empty()) return "prep: " + e;
+        e = simulate(g, "gaudium_attn_qs16", {&q}, {&qs});
+        if (!e.empty()) return "qs16: " + e;
+        e = simulate(g, "gaudium_attn_prepq", ins, {&fused, &kf, &vf}, {0});
+        if (!e.empty()) return "fused prep: " + e;
+        if (q.bytes == qs.bytes) return "test inputs did not exercise scaling";
+        if (qs.bytes != fused.bytes || kc.bytes != kf.bytes || vc.bytes != vf.bytes)
+            return "fused Q or K/V cache differs at " + std::to_string(chunks) + " chunks";
+    }
+    return "";
+}
+
 static const Case CASES[] = {
     {"zero", case_zero},
+    {"attn_prepq", case_attn_prepq},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
     {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
@@ -226,7 +255,9 @@ int main(int argc, char** argv) {
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
     const char* elfs[][2] = {{"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
-                             {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"}};
+                             {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
+                             {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
+                             {"GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;

@@ -165,7 +165,7 @@ uint64_t GetLibVersion() { return 78813002322618477ULL; }
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
 #include "moe_w4_glue.inc"
-static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gdn_gate", "gaudium_gdn_post", "gaudium_attn_prep", "gaudium_attn_softmax", "gaudium_attn_post", "gaudium_attn_softmax_chunk", "gaudium_attn_softmax16", "gaudium_attn_vnat", "gaudium_attn_qs16", "gaudium_attn_combine", "gaudium_attn_post_f32", "gaudium_vtest_f32", "gaudium_vtest_bf16", "gaudium_rmw_add", "gaudium_accept_e", "gaudium_sel", "gaudium_next_ids", "gaudium_attn_softmax_fresh", "gaudium_kv_commit", "gaudium_fpos", "gaudium_pld_scan", "gaudium_pld_tail", "gaudium_cert_hq", "gaudium_cert_mark", "gaudium_cert_compact", "gaudium_cert_final",
+static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gdn_gate", "gaudium_gdn_post", "gaudium_attn_prep", "gaudium_attn_prepq", "gaudium_attn_softmax", "gaudium_attn_post", "gaudium_attn_softmax_chunk", "gaudium_attn_softmax16", "gaudium_attn_vnat", "gaudium_attn_qs16", "gaudium_attn_combine", "gaudium_attn_post_f32", "gaudium_vtest_f32", "gaudium_vtest_bf16", "gaudium_rmw_add", "gaudium_accept_e", "gaudium_sel", "gaudium_next_ids", "gaudium_attn_softmax_fresh", "gaudium_kv_commit", "gaudium_fpos", "gaudium_pld_scan", "gaudium_pld_tail", "gaudium_cert_hq", "gaudium_cert_mark", "gaudium_cert_compact", "gaudium_cert_final",
     "gaudium_accept_t", "gaudium_df_conv", "gaudium_df_attn_prep", "gaudium_df_ctx", "gaudium_df_softmax", "gaudium_df_post", "gaudium_df_topk1", "gaudium_df_topk2", "gaudium_df_score", "gaudium_df_walk", "gaudium_df_ids", "gaudium_df_next",
     "gaudium_ds_softmax", "gaudium_ds_read", "gaudium_ds_codes", "gaudium_ds_msg", "gaudium_ds_finish", "gaudium_ds_base", "gaudium_ds_score", "gaudium_ds_cwalk",
     "gaudium_gdn_chunk", "gaudium_gdn_relayout", "gaudium_gdn_solve", "gaudium_gdn_prepa", "gaudium_gdn_prepb", "gaudium_gdn_posta", "gaudium_gdn_postb",
@@ -353,7 +353,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         else { out->kernel.paramsNr = 5; out->kernel.scalarParams[3] = (uint32_t)C; out->kernel.scalarParams[4] = fmt; }
         return put_elf_tag(out, fresh ? "GAUDIUM_APREPF8_ELF" : tree ? "GAUDIUM_APREPT8_ELF" : "GAUDIUM_APREP8_ELF", tag);
     }
-    if (g == "gaudium_attn_prep") {
+    if (g == "gaudium_attn_prep" || g == "gaudium_attn_prepq") {
         // 10 inputs: the fresh-window variant (+ kf_in, vf_in bf16; outputs qb, qb_f, kf_out, vf_out) or the tree variant (+ depth, fix int32;
         // outputs qb, kcache, vcache: DFlash2 draft-tree verify on the chunked cache)
         const bool tree = p->inputTensorNr == 10 && p->inputTensors[8].geometry.dataType == DATA_I32;
@@ -388,6 +388,10 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (fresh) { // the big-cache chunk geometry comes from the qb shape (nch) and the second node param (C of the big cache)
             out->kernel.scalarParams[2] = (uint32_t)nch; out->kernel.scalarParams[3] = node_u32(p, 2); out->kernel.scalarParams[4] = node_u32(p, 1); out->kernel.scalarParams[5] = (uint32_t)C; }
         else { out->kernel.scalarParams[2] = (uint32_t)nch; out->kernel.scalarParams[3] = (uint32_t)C; }
+        if (g == "gaudium_attn_prepq") {
+            if (fresh || tree) return GLUE_INCOMPATIBLE_INPUT_COUNT;
+            return put_elf_tag(out, "GAUDIUM_APREPQ_ELF", tag);
+        }
         return put_elf_tag(out, fresh ? "GAUDIUM_APREPF_ELF" : tree ? "GAUDIUM_APREPT_ELF" : "GAUDIUM_APREP_ELF", tag);
     }
     // ---- 128-channel heads (plain Qwen3, attn_shape.h ATT_DH=128): own GUIDs, so a head width is never guessed from a tensor width ----
