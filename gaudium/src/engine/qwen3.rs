@@ -46,6 +46,9 @@ pub mod prefix_cache;
 // prefix reuse from host memory: what is copied between the device and the store, and when
 #[path = "host_tier.rs"]
 pub mod host_tier;
+// prefix parking: displaced prompts kept in device memory beside the one lane
+#[path = "park_tier.rs"]
+pub mod park_tier;
 #[path = "request_reset.rs"]
 mod request_reset;
 // [kv8] FP8 K/V caches of the trunk's attention
@@ -313,6 +316,8 @@ pub struct Qwen3GenReport {
     /// Where the reused rows came from, and what the host-RAM tier copied for this request
     /// (`None`: the engine has no host tier).
     pub host_tier: Option<host_tier::TierReport>,
+    /// What prefix parking copied for this request (`None`: the engine parks nothing).
+    pub park: Option<park_tier::ParkReport>,
 }
 
 /// Method label of a request decoded on the `K = 0` path, e.g. `K=0 FP8 T=0.70` or
@@ -1541,6 +1546,9 @@ pub struct Qwen3Engine {
     /// through (host memory mapped for the device: must drop before `dev`).
     host: Option<host_tier::HostTier>,
     xfer: Option<crate::synapse::xfer::XferRing>,
+    /// Prefix parking (`engine/park_tier.rs`, `--prefix-park-gb`): `None` unless it was asked
+    /// for and the plan left room for it.
+    park: Option<park_tier::ParkTier>,
     /// Print recipe / timing diagnostics (`Qwen3Config::verbose`).
     verbose: bool,
     live: LiveReporter,
@@ -2391,7 +2399,54 @@ impl Qwen3Engine {
         }
         let pfx_bytes = crate::verified::ln_lane_pfx_bytes(pfx_granted, pfx_slot_bytes, lanes_u);
         let kv_arena_bytes = crate::verified::ln_kv_arena_total(kv_all, pfx_bytes);
-        let planned_total = base_total.saturating_add(pfx_bytes);
+        // Prefix parking (`--prefix-park-gb`): planned after everything else, in an arena of its
+        // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
+        let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
+            None => None,
+            Some(pc) => {
+                let planned = park_tier::plan(
+                    &pc,
+                    &park_tier::ParkGeometry {
+                        caches: kv_specs.len() as u64,
+                        heads: spec.n_kv_heads,
+                        row_bytes: crate::core::kv_cache::row_bytes(
+                            1,
+                            spec.head_dim,
+                            kv8::trunk_dtype(&spec),
+                        ),
+                        tile: prefill_tile,
+                        state_bytes: n_lin * (s_one_bytes + cs_one_bytes),
+                        ring_bytes: match specdec.as_ref() {
+                            Some(sd) if sd.context_rows() > 0 => {
+                                sd.planned_maps()[1].values().sum()
+                            }
+                            _ => 0,
+                        },
+                    },
+                    lanes_u,
+                    pfx_granted,
+                    base_total.saturating_add(pfx_bytes),
+                    dev_opt.as_ref().map(|_| {
+                        crate::core::hbm::usable_hbm_bytes(
+                            total_hbm,
+                            total_hbm.saturating_sub(free_hbm),
+                            headroom,
+                        )
+                    }),
+                );
+                match planned {
+                    Ok(p) => Some(p),
+                    Err(why) => {
+                        eprintln!("[gaudium] prefix park: off ({why})");
+                        None
+                    }
+                }
+            }
+        };
+        let park_bytes = park_plan.as_ref().map_or(0, |p| p.bytes());
+        let planned_total = base_total
+            .saturating_add(pfx_bytes)
+            .saturating_add(park_bytes);
         // [live] the same plan, buffer by buffer under named parts (the live record's
         // `hbm_detail`, and the lines below the plan total)
         let mem_report = {
@@ -2441,6 +2496,22 @@ impl Qwen3Engine {
                     "prefix",
                     "kept position: DeltaNet conv state",
                     n_lin * align256(cs_one_bytes),
+                );
+            }
+            if let Some(pp) = park_plan.as_ref() {
+                r.add(
+                    HbmCat::CatCheckpoints,
+                    "park",
+                    "parked prompts: K/V rows, state and drafter rings",
+                    park_bytes,
+                );
+                r.set_source(
+                    "park",
+                    format!(
+                        "prefix parking: {} slot(s) of {} rows for prompts another conversation pushed off the lane",
+                        pp.slots,
+                        pp.slot_rows()
+                    ),
                 );
             }
             if pfx_granted > 0 {
@@ -2567,7 +2638,7 @@ impl Qwen3Engine {
         if cfg.verbose || plan_only {
             let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
             eprintln!(
-                "[gaudium] HBM plan: total {:.2} GiB = trunk weights {:.2} + trunk KV {:.2} ({}) + state rings {:.2} ({} slots) + prefix reuse {:.2} ({} kept positions{}) + trunk activations {:.2} + drafter weights {:.2} + drafter caches {:.2} + drafter/verify activations {:.2} + workspace {:.2}{}",
+                "[gaudium] HBM plan: total {:.2} GiB = trunk weights {:.2} + trunk KV {:.2} ({}) + state rings {:.2} ({} slots) + prefix reuse {:.2} ({} kept positions{}) + trunk activations {:.2} + drafter weights {:.2} + drafter caches {:.2} + drafter/verify activations {:.2} + workspace {:.2}{}{}",
                 gib(planned_total),
                 gib(weights_bytes),
                 gib(kv_all.saturating_sub(gdn_state_bytes * lanes_u)),
@@ -2586,6 +2657,15 @@ impl Qwen3Engine {
                 gib(spec_bytes[1]),
                 gib(spec_bytes[2]),
                 gib(ws_bytes),
+                match park_plan.as_ref() {
+                    Some(pp) => format!(
+                        " + prefix park {:.2} ({} slots of {} rows)",
+                        gib(park_bytes),
+                        pp.slots,
+                        pp.slot_rows()
+                    ),
+                    None => String::new(),
+                },
                 if plan_only {
                     " (card not opened: free HBM unknown, headroom 0.50 GiB)".to_string()
                 } else {
@@ -2655,6 +2735,15 @@ impl Qwen3Engine {
         let mut act_arena = dev
             .alloc_arena(act_bytes, HbmCat::CatScratch, "act_arena")
             .map_err(|e| format!("alloc act arena: {e}"))?;
+        // (nothing reads a parking slot before a copy has written it whole: not zero-filled)
+        let park_base = match park_plan.as_ref() {
+            Some(_) => Some(
+                dev.alloc_arena(park_bytes, HbmCat::CatCheckpoints, "prefix_park_arena")
+                    .map_err(|e| format!("alloc prefix park arena: {e}"))?
+                    .base(),
+            ),
+            None => None,
+        };
 
         let act_unit = crate::verified::ln_arena_unit();
         let suballoc = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
@@ -2824,7 +2913,7 @@ impl Qwen3Engine {
         let hbm_bytes = [
             weights_bytes + spec_bytes[0],
             kv_only_bytes + spec_bytes[1],
-            gdn_state_bytes * n_lanes as u64 + pfx_bytes,
+            gdn_state_bytes * n_lanes as u64 + pfx_bytes + park_bytes,
             act_bytes + spec_bytes[2],
             ws_bytes,
         ];
@@ -3335,6 +3424,7 @@ impl Qwen3Engine {
             prefix_images: Vec::new(),
             host: None,
             xfer: None,
+            park: None,
             verbose: cfg.verbose,
             live,
             vision,
@@ -3367,6 +3457,9 @@ impl Qwen3Engine {
             eprintln!(
                 "[gaudium] host-RAM tier of prefix reuse: off for an engine with {n_lanes} lanes (each lane keeps its prefixes on the card)"
             );
+        }
+        if let (Some(pp), Some(base), Some(pc)) = (park_plan, park_base, crate::prefix_park::config()) {
+            eng.park = park_tier::attach(&mut eng, pp, base, &pc)?;
         }
         Ok(Some(eng))
     }
@@ -3875,6 +3968,7 @@ impl Qwen3Engine {
             r.reused_tokens = reused;
             r.prefix_common = common;
             r.host_tier = tier_report;
+            r.park = self.park.as_ref().map(|p| p.last());
             r
         });
         // [prefill] measurement of the half-layer recipe forms, once, after the first request
@@ -3933,7 +4027,18 @@ impl Qwen3Engine {
         // Host tier: rows and state the card has lost come back from host memory first, when
         // that is faster than prefilling them (`engine/host_tier.rs`); the plan then finds them
         // as if they had never left.
-        let restored = host_tier::begin_request(self, prompt_ids, reuse_wanted, rows_zeroed)?;
+        // Prefix parking first: the held prompt goes to a parking slot when this request drops
+        // it (`engine/park_tier.rs`). The host tier then saves what it still has to and restores
+        // only what lies past the position a parked prompt resumes this request from; when it
+        // restored nothing, the parked prompt's start is copied back on the card.
+        let park_offer = park_tier::begin_request(self, prompt_ids, reuse_wanted, rows_zeroed)?;
+        if let Some(h) = self.host.as_mut() {
+            h.set_park_offer(park_offer);
+        }
+        let restored = match host_tier::begin_request(self, prompt_ids, reuse_wanted, rows_zeroed)? {
+            Some(shared) => Some(shared),
+            None => park_tier::restore_request(self, prompt_ids, reuse_wanted, rows_zeroed)?,
+        };
         // [lanes] then another lane's copy of the prompt's start, when it gives more (its rows
         // were written after this request's reset: none of them was zeroed)
         let (restored, plan_zeroed) =
@@ -4558,6 +4663,7 @@ impl Qwen3Engine {
                 reused_tokens: 0,
                 prefix_common: 0,
                 host_tier: None,
+                park: None,
             });
         }
 

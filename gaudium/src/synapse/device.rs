@@ -75,6 +75,23 @@ impl HbmArena {
     }
 }
 
+/// What one [`HpuDevice::hbm_copy`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HbmCopyStats {
+    /// On the network DMA engines (else ordinary device-to-device copies).
+    pub edma: bool,
+    pub bytes: u64,
+    pub ranges: u64,
+    pub commands: u64,
+    /// Draining the device's streams before the copy.
+    pub drain_s: f64,
+    /// Encoding and handing over the commands.
+    pub submit_s: f64,
+    /// Waiting for the copy to end.
+    pub wait_s: f64,
+    pub wall_s: f64,
+}
+
 /// Checked Gaudi 2 device handle enforcing Bend 2 lifecycle & `AllocGuard` invariants.
 pub struct HpuDevice {
     api: Arc<SynapseApi>,
@@ -94,7 +111,11 @@ pub struct HpuDevice {
     /// True from the open until the streams have been drained for the last time in `Drop`.
     /// What holds host memory mapped for this device reads it before it unmaps
     /// (`synapse/xfer.rs`).
-    open: Arc<AtomicBool>,    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
+    open: Arc<AtomicBool>,
+    /// `--prefix-park-copy edma`: the transport on the idle network DMA engines, when it could be
+    /// opened. While it holds a command that may still be running, no device memory is freed.
+    net_edma: Option<super::net_edma::NetEdma>,
+    /// `--flight-recorder`: the read-only poller of the compute sync manager, stopped and
     /// joined in `Drop` after the drain and before any device memory is freed.
     flight: Option<super::flight_recorder::FlightRecorder>,
     /// `--nic-firmware`: the NIC cores that run the engine's firmware, stopped in `Drop` after
@@ -190,6 +211,7 @@ impl HpuDevice {
             shared_ws_addr: 0,
             shared_ws_size: 0,
             open: Arc::new(AtomicBool::new(true)),
+            net_edma: None,
             flight,
             nic,
         })
@@ -208,6 +230,167 @@ impl HpuDevice {
 
     pub fn api(&self) -> &Arc<SynapseApi> {
         &self.api
+    }
+
+    /// Opens the transport on the idle network DMA engines and settles it with three trial
+    /// copies from `scratch_src` to `scratch_dst` (two device ranges of at least
+    /// [`super::net_edma::TRIAL_BYTES`]`[2]` bytes plus 4 KiB that nothing else uses yet), each
+    /// compared byte for byte with what was put in the source, with the bytes after the
+    /// destination checked untouched. Returns the completion signals of one command. On an
+    /// `Err` the device copies the ordinary way; a transport that died with a command possibly
+    /// running stays with the device, so that no device memory is freed under it.
+    pub fn enable_net_edma(
+        &mut self,
+        scratch_src: u64,
+        scratch_dst: u64,
+        verbose: bool,
+    ) -> Result<u64, String> {
+        use super::net_edma::{NetEdma, TRIAL_BYTES};
+        self.guard
+            .check_dma()
+            .map_err(|e| format!("device copies are not allowed now: {e:?}"))?;
+        self.sync_all().map_err(|e| format!("drain before the trial copies: {e}"))?;
+        let fd = super::flight_recorder::find_device_fd()
+            .ok_or_else(|| "the card's device file is not open exactly once".to_string())?;
+        let mut t = NetEdma::open(super::comm_layer::is_off(), fd, verbose)?;
+        const GUARD: usize = 4096;
+        let seed = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+        let pattern = std::cell::RefCell::new(Vec::<u8>::new());
+        let res = {
+            let dev: &HpuDevice = self;
+            let mut prepare = |bytes: u64| -> Result<(), String> {
+                let mut pattern = pattern.borrow_mut();
+                pattern.clear();
+                pattern.reserve(bytes as usize + 8);
+                let mut x = seed.get();
+                while (pattern.len() as u64) < bytes {
+                    // (every bit pattern, also NaNs and denormals of a 32-bit float)
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    pattern.extend_from_slice(&x.to_le_bytes());
+                }
+                seed.set(x);
+                pattern.truncate(bytes as usize);
+                dev.copy_h2d_sync(&pattern, scratch_src)
+                    .map_err(|e| format!("fill the source: {e}"))?;
+                let poison = vec![0xa5u8; bytes as usize + GUARD];
+                dev.copy_h2d_sync(&poison, scratch_dst)
+                    .map_err(|e| format!("poison the destination: {e}"))
+            };
+            let mut check = |bytes: u64| -> Result<(), String> {
+                let mut got = vec![0u8; bytes as usize + GUARD];
+                dev.copy_d2h_sync(scratch_dst, &mut got)
+                    .map_err(|e| format!("read the destination back: {e}"))?;
+                if got[..bytes as usize] != pattern.borrow()[..] {
+                    return Err("the destination differs from the source".into());
+                }
+                if got[bytes as usize..].iter().any(|&b| b != 0xa5) {
+                    return Err("bytes after the destination were written".into());
+                }
+                Ok(())
+            };
+            t.settle(scratch_src, scratch_dst, &mut prepare, &mut check)
+        };
+        match res {
+            Ok(n) => {
+                if verbose {
+                    eprintln!(
+                        "[gaudium] network engines: {n} completion signals per command, settled by trial copies of {TRIAL_BYTES:?} bytes (data and guard checked)"
+                    );
+                }
+                self.net_edma = Some(t);
+                Ok(n)
+            }
+            Err(e) => {
+                if !t.may_free() {
+                    self.net_edma = Some(t);
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Whether copies go to the network DMA engines now.
+    pub fn net_edma_usable(&self) -> bool {
+        self.net_edma.as_ref().is_some_and(|t| t.usable())
+    }
+
+    /// `Some(reason)` when the network-engine transport died with a copy possibly still
+    /// running: device memory that copy may write is not to be trusted or reused, and the
+    /// device frees none of it before the card is released.
+    pub fn net_edma_live_dead(&self) -> Option<&str> {
+        self.net_edma
+            .as_ref()
+            .filter(|t| !t.may_free())
+            .map(|t| t.why_dead())
+    }
+
+    /// Copies every `(source, destination, bytes)` device range and returns when all of it is on
+    /// the device: on the network DMA engines when `edma` is asked for and the transport is in
+    /// use and takes every range, else as ordinary device-to-device copies on the compute
+    /// stream. Everything queued on the device's streams is drained first (what the ranges are
+    /// read from may have been written by a launch).
+    pub fn hbm_copy(
+        &mut self,
+        ranges: &[(u64, u64, u64)],
+        edma: bool,
+    ) -> Result<HbmCopyStats, SynapseError> {
+        use super::net_edma::EdmaError;
+        self.guard
+            .check_dma()
+            .map_err(|e| SynapseError::Guard(format!("device copy refused: {e:?}")))?;
+        if let Some(why) = self.net_edma_live_dead() {
+            return Err(SynapseError::Guard(format!(
+                "device copy refused: an earlier copy on the network engines may still be running ({why})"
+            )));
+        }
+        let t0 = std::time::Instant::now();
+        self.sync_all()?;
+        let bytes: u64 = ranges.iter().map(|r| r.2).sum();
+        let mut st = HbmCopyStats {
+            bytes,
+            ranges: ranges.len() as u64,
+            ..HbmCopyStats::default()
+        };
+        st.drain_s = t0.elapsed().as_secs_f64();
+        if edma {
+            if let Some(t) = self.net_edma.as_mut().filter(|t| t.usable()) {
+                match t.copy(ranges) {
+                    Ok(e) => {
+                        st.edma = true;
+                        st.commands = e.commands;
+                        st.submit_s = e.encode_s;
+                        st.wait_s = e.wait_s;
+                        st.wall_s = t0.elapsed().as_secs_f64();
+                        return Ok(st);
+                    }
+                    // nothing was submitted: the ordinary path below takes the whole copy
+                    Err(EdmaError::Refused(_)) | Err(EdmaError::Dead(_)) => {}
+                    Err(e @ EdmaError::Died { live: false, .. }) => {
+                        // nothing is in flight; this copy is made the ordinary way, and so is
+                        // every later one
+                        eprintln!("[gaudium] {e}; device copies go the ordinary way from now on");
+                    }
+                    Err(e @ EdmaError::Died { live: true, .. }) => {
+                        return Err(SynapseError::Guard(e.to_string()));
+                    }
+                }
+            }
+        }
+        let t1 = std::time::Instant::now();
+        let queued = ranges
+            .iter()
+            .try_for_each(|&(src, dst, n)| self.copy_d2d_compute(src, n, dst));
+        st.submit_s = t1.elapsed().as_secs_f64();
+        // earlier ranges may be queued even if a later one was refused
+        let t2 = std::time::Instant::now();
+        // SAFETY: the compute stream is owned by `self`.
+        let drained = unsafe { self.sync_stream(self.compute) };
+        st.wait_s = t2.elapsed().as_secs_f64();
+        st.commands = ranges.len() as u64;
+        st.wall_s = t0.elapsed().as_secs_f64();
+        queued.and(drained).map(|()| st)
     }
 
     pub fn device_id(&self) -> SynDeviceId {
@@ -860,29 +1043,39 @@ impl Drop for HpuDevice {
         let cores_quiet = self.nic.take().is_none_or(|n| n.stop());
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
-        if cores_quiet {
+        // The network-engine transport: its ring goes when nothing of it can still be running
+        // (its own `Drop`). When a copy of it may still be running, neither its ring nor any
+        // device memory is freed here: the release of the card below ends the context in one
+        // step, and a free before that would unmap memory under a live copy.
+        let memory_may_go = self.net_edma.as_ref().is_none_or(|t| t.may_free());
+        drop(self.net_edma.take());
+        if cores_quiet && memory_may_go {
             for alloc in self.allocs.drain(..) {
                 unsafe {
                     (self.api.syn_device_free)(self.dev_id, alloc.addr, 0);
                 }
             }
         } else {
-            // a NIC core has a request unanswered and did not halt: the engine does not unmap
-            // memory the core may still be reading. The allocations go with the device release
-            // below, where the driver takes the whole context down.
-            eprintln!(
-                "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
-                self.allocs.len()
-            );
+            if !cores_quiet {
+                // a NIC core has a request unanswered and did not halt: the engine does not unmap
+                // memory the core may still be reading. The allocations go with the device
+                // release below, where the driver takes the whole context down.
+                eprintln!(
+                    "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
+                    self.allocs.len()
+                );
+            }
             self.allocs.clear();
         }
-        for s in [self.compute, self.compute2, self.h2d, self.d2h]
-            .into_iter()
-            .chain(self.extra.drain(..))
-        {
-            if !s.is_null() {
-                unsafe {
-                    (self.api.syn_stream_destroy)(s);
+        if memory_may_go {
+            for s in [self.compute, self.compute2, self.h2d, self.d2h]
+                .into_iter()
+                .chain(self.extra.drain(..))
+            {
+                if !s.is_null() {
+                    unsafe {
+                        (self.api.syn_stream_destroy)(s);
+                    }
                 }
             }
         }

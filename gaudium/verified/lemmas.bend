@@ -275,3 +275,111 @@ def g_nat_lt_add_cancel_l(+k: Nat, x: Nat, y: Nat, h: {Nat.is_lt(Nat.add(k, x), 
       h
     case 1n+kp:
       g_nat_lt_add_cancel_l(kp, x, y, h)
+
+# `a <= c` and `c < a` never hold together.
+def g_le_lt_excl.dec(+a: Nat, +c: Nat, b: Bool, e: {b == Nat.is_le(a, c) : Bool}) -> {Bool.and(b, Nat.is_lt(c, a)) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_le_lt_false(c, a, Equal.sym(Bool, True{}, Nat.is_le(a, c), e))
+
+def g_le_lt_excl(+a: Nat, +c: Nat) -> {Bool.and(Nat.is_le(a, c), Nat.is_lt(c, a)) == False{} : Bool}:
+  g_le_lt_excl.dec(a, c, Nat.is_le(a, c), {==})
+
+# `a < c` and `c <= a` never hold together.
+def g_lt_le_excl.dec(+a: Nat, +c: Nat, b: Bool, e: {b == Nat.is_lt(a, c) : Bool}) -> {Bool.and(b, Nat.is_le(c, a)) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_lt_le_false(a, c, Equal.sym(Bool, True{}, Nat.is_lt(a, c), e))
+
+def g_lt_le_excl(+a: Nat, +c: Nat) -> {Bool.and(Nat.is_lt(a, c), Nat.is_le(c, a)) == False{} : Bool}:
+  g_lt_le_excl.dec(a, c, Nat.is_lt(a, c), {==})
+
+# A condition between a guard and what it excludes changes nothing: `b && y` false keeps
+# `(b && x) && y` false.
+def g_and_guard(b: Bool, x: Bool, y: Bool, hy: {Bool.and(b, y) == False{} : Bool}) -> {Bool.and(Bool.and(b, x), y) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      %Equal.sym(Bool, y, False{}, hy) : {Bool.and(x, _) == False{} : Bool}
+      g_bool_and_false_r(x)
+
+# A condition in front of two that exclude each other changes nothing: `y1 && y2` false keeps
+# `(x && y1) && y2` false.
+def g_and_tail(x: Bool, y1: Bool, y2: Bool, h: {Bool.and(y1, y2) == False{} : Bool}) -> {Bool.and(Bool.and(x, y1), y2) == False{} : Bool}:
+  match x:
+    case False{}:
+      {==}
+    case True{}:
+      h
+
+# `x * q + q` is `(1 + x) * q`.
+def g_mul_succ_end(+x: Nat, +q: Nat) -> {Nat.add(q, Nat.mul(x, q)) == Nat.add(Nat.mul(x, q), q) : Nat}:
+  L.nat_add_comm(q, Nat.mul(x, q))
+
+# A dividend of at least one divisor has a quotient of at least one.
+def g_div_holds_one(+sp: Nat, +x: Nat) -> {Nat.is_le(1n, Nat.div(Nat.add(1n+sp, x), 1n+sp)) == True{} : Bool}:
+  %L.nat_add_zero_r(1n+sp) : {Nat.is_le(1n, Nat.div(Nat.add(_, x), 1n+sp)) == True{} : Bool}
+  g_div_mul_add_ge(1n, sp, x)
+
+# `(a || b) && (x && y)` is false when `a` excludes `x` and `b` excludes `y`.
+def g_or_and_excl(a: Bool, b: Bool, x: Bool, y: Bool, ha: {Bool.and(a, x) == False{} : Bool}, hb: {Bool.and(b, y) == False{} : Bool}) -> {Bool.and(Bool.or(a, b), Bool.and(x, y)) == False{} : Bool}:
+  match a b:
+    case True{} True{}:
+      %Equal.sym(Bool, x, False{}, ha) : {Bool.and(_, y) == False{} : Bool}
+      {==}
+    case True{} False{}:
+      %Equal.sym(Bool, x, False{}, ha) : {Bool.and(_, y) == False{} : Bool}
+      {==}
+    case False{} True{}:
+      %Equal.sym(Bool, y, False{}, hb) : {Bool.and(x, _) == False{} : Bool}
+      g_bool_and_false_r(x)
+    case False{} False{}:
+      {==}
+
+# `q` and `!q` never hold together.
+def g_and_not(q: Bool) -> {Bool.and(q, Bool.not(q)) == False{} : Bool}:
+  match q:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# `a < c` and `c < a` never hold together.
+def g_lt_lt_excl.dec(+a: Nat, +c: Nat, b: Bool, e: {b == Nat.is_lt(a, c) : Bool}) -> {Bool.and(b, Nat.is_lt(c, a)) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      L.nat_le_lt_false(c, a, L.nat_lt_imp_le(a, c, Equal.sym(Bool, True{}, Nat.is_lt(a, c), e)))
+
+def g_lt_lt_excl(+a: Nat, +c: Nat) -> {Bool.and(Nat.is_lt(a, c), Nat.is_lt(c, a)) == False{} : Bool}:
+  g_lt_lt_excl.dec(a, c, Nat.is_lt(a, c), {==})
+
+# `a == c` and `a < c` never hold together.
+def g_eq_lt_excl.dec(+a: Nat, +c: Nat, b: Bool, e: {b == Nat.is_eq(a, c) : Bool}) -> {Bool.and(b, Nat.is_lt(a, c)) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      %Equal.sym(Nat, a, c, g_nat_eq_of_is_eq(a, c, Equal.sym(Bool, True{}, Nat.is_eq(a, c), e))) : {Nat.is_lt(_, c) == False{} : Bool}
+      g_nat_lt_irrefl(c)
+
+def g_eq_lt_excl(+a: Nat, +c: Nat) -> {Bool.and(Nat.is_eq(a, c), Nat.is_lt(a, c)) == False{} : Bool}:
+  g_eq_lt_excl.dec(a, c, Nat.is_eq(a, c), {==})
+
+# `(a || b) && y` is false when `a` and `b` each exclude `y`.
+def g_or_excl(a: Bool, b: Bool, y: Bool, ha: {Bool.and(a, y) == False{} : Bool}, hb: {Bool.and(b, y) == False{} : Bool}) -> {Bool.and(Bool.or(a, b), y) == False{} : Bool}:
+  match a b:
+    case True{} True{}:
+      ha
+    case True{} False{}:
+      ha
+    case False{} True{}:
+      hb
+    case False{} False{}:
+      {==}

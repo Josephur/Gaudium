@@ -79,6 +79,12 @@ fn print_usage() {
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
          \x20                                           default: 2 GiB of device memory)\n\
+         \x20 gaudium --probe-park-copy [GiB]           Check and measure copies inside device memory\n\
+         \x20                                           (ordinary device-to-device copies and, with\n\
+         \x20                                           --no-comm-layer first, the idle network DMA\n\
+         \x20                                           engines that --prefix-park-copy edma uses; every\n\
+         \x20                                           copy is read back and compared; opens the card;\n\
+         \x20                                           default: 4 GiB of device memory)\n\
          \x20 gaudium --apply-template <model_dir> <request.json|->\n\
          \x20                                           Print the prompt a chat request renders to with\n\
          \x20                                           the model's own chat template (host only; a GGUF\n\
@@ -257,6 +263,31 @@ fn print_usage() {
          \x20                       change the sampling and only delays the end\n\
          \x20 --circuit-breaker-snapshot <file>\n\
          \x20                       Append one JSON line per trip or nudge to <file>\n\
+         \x20 --prefix-park-gb <GiB>\n\
+         \x20                       Prefix parking, opt-in (default: off). An engine with one lane\n\
+         \x20                       keeps up to <GiB> of device memory for prompts another\n\
+         \x20                       conversation pushed off the lane: before a request overwrites\n\
+         \x20                       the rows of the prompt the card holds, they are copied into a\n\
+         \x20                       parking slot on the card, with the recurrent state and the\n\
+         \x20                       drafter's context, and a later request of that conversation gets\n\
+         \x20                       them copied back, not restored from host memory (--cache-ram) or\n\
+         \x20                       prefilled again. The answer is the one a full prefill gives.\n\
+         \x20                       The value is a ceiling: parking is planned after the context\n\
+         \x20                       and everything else and takes what is left, down to nothing\n\
+         \x20                       (the start log says how many slots a load got). More than 0, at\n\
+         \x20                       most 64. Needs prefix reuse (--prefix-cache); off for an engine\n\
+         \x20                       with several lanes (see docs/prefix-park.md)\n\
+         \x20 --prefix-park-rows <N>\n\
+         \x20                       Rows of a prompt one parking slot holds (default: 4096; from 1\n\
+         \x20                       to 1048576). A longer prompt is parked up to its last kept\n\
+         \x20                       position inside that; needs --prefix-park-gb\n\
+         \x20 --prefix-park-copy <d2d|edma>\n\
+         \x20                       How parked rows are copied on the card (default: d2d, the\n\
+         \x20                       runtime's device-to-device copies). edma: the card's idle\n\
+         \x20                       network DMA engines, several times faster; experimental, used\n\
+         \x20                       only with --no-comm-layer and after trial copies at load were\n\
+         \x20                       read back right, else the load says why and copies by d2d;\n\
+         \x20                       needs --prefix-park-gb\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -3851,6 +3882,7 @@ fn main() {
     let mut nic_firmware = None;
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
+    let mut park = gaudium::prefix_park::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
@@ -3894,7 +3926,13 @@ fn main() {
                 process::exit(2);
             }
         }
-        match flight.take_one(&mut args) {
+        match flight.take_one(&mut args).and_then(|took| {
+            if took {
+                Ok(true)
+            } else {
+                park.take_one(&mut args)
+            }
+        }) {
             Ok(true) => continue,
             Ok(false) => break,
             Err(e) => {
@@ -3903,6 +3941,13 @@ fn main() {
             }
         }
     }
+    let park = match park.finish() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    };
     let flight = match flight.finish() {
         Ok(f) => f,
         Err(e) => {
@@ -3983,6 +4028,9 @@ fn main() {
             process::exit(2);
         }
     }
+    if let Some(cfg) = park {
+        gaudium::prefix_park::configure(cfg);
+    }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");
@@ -4054,6 +4102,21 @@ fn main() {
         };
         if let Err(e) = gaudium::synapse::xfer::probe(gib) {
             eprintln!("COPY PROBE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if (args.len() == 2 || args.len() == 3) && args[1] == "--probe-park-copy" {
+        let gib = match args.get(2).map(|s| s.parse::<u64>()) {
+            None => 4,
+            Some(Ok(g)) if g > 0 => g,
+            _ => {
+                eprintln!("PARK COPY PROBE FAIL: --probe-park-copy expects a whole number of GiB");
+                process::exit(1);
+            }
+        };
+        if let Err(e) = gaudium::synapse::net_edma::probe(gib) {
+            eprintln!("PARK COPY PROBE FAIL: {e}");
             process::exit(1);
         }
         return;

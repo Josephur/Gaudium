@@ -176,6 +176,7 @@ impl GenEngine for ScriptedEngine {
             reused_tokens: reused as u64,
             prefix_common: common as u64,
             host_tier,
+            park: None,
             ..GenReport::default()
         };
         // as the engine: a constrained request's tokens must be ones its grammar admits

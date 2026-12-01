@@ -64,6 +64,15 @@ pub fn switch_off() {
     }
 }
 
+/// Whether the process environment switches the layer off, as the flag or a service unit sets
+/// it: every one of [`SETTINGS`] has exactly its value. Anything else counts as "on" (what
+/// depends on the layer being off then stays off).
+pub fn is_off() -> bool {
+    SETTINGS
+        .iter()
+        .all(|(k, v)| std::env::var_os(k).is_some_and(|x| x.to_str() == Some(*v)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
