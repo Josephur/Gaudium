@@ -6,6 +6,7 @@ pub mod device;
 pub mod ffi;
 pub mod flight_recorder;
 pub mod graph;
+pub mod net_edma;
 pub mod ops;
 pub mod placement;
 pub mod profiler;

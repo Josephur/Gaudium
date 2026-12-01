@@ -5897,6 +5897,10 @@ fn run_prompt(
         if let Some(t) = rep.host_tier.as_ref() {
             details.push_str(&format!(",\"host\":{}", readout::tier_json(t)));
         }
+        // `park`: what prefix parking copied on the card for this request
+        if let Some(p) = rep.park.as_ref() {
+            details.push_str(&format!(",\"park\":{}", readout::park_json(p)));
+        }
         details.push('}');
     }
     if n_images > 0 {

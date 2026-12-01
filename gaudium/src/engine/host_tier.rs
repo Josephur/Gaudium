@@ -47,6 +47,7 @@ use crate::verified::{
     hc_pieces_per_tile, hc_range_end, hc_range_inside, hc_restore_bytes, hc_ring_due,
     hc_ring_floor, hc_ring_restore, hc_rows_added, hc_rows_complete, hc_save_ok, hc_saved_whole,
     hc_tile_bytes, hc_tile_chunk, hc_tile_clean, hc_tile_copied, hc_tile_slot, hc_tiles_fill_chunk,
+    pk_offer,
     hc_tiles_per_chunk, hc_written_hi, hc_written_lo, pc_boundary, pc_request_may_reuse, HcLayout,
 };
 
@@ -443,6 +444,8 @@ pub struct HostTier {
     clean: Map<u64, (u64, u64)>,
     /// The entry whose ring image the device's rings equal.
     ring_owner: Option<u64>,
+    /// Prefix parking's offer for the next request ([`Self::set_park_offer`]).
+    park_offer: u64,
     /// The device may hold kept positions host memory lacks.
     unsaved: bool,
     rates: Rates,
@@ -483,6 +486,7 @@ impl HostTier {
             ring_bytes,
             clean: Map::new(),
             ring_owner: None,
+            park_offer: 0,
             unsaved: false,
             rates: Rates::default(),
             last: TierReport::default(),
@@ -618,6 +622,13 @@ impl HostTier {
         Ok(())
     }
 
+    /// Prefix parking: the position a parked prompt resumes the next request from on the card
+    /// (0: none does). The next [`Self::begin_request`] restores only an entry that resumes
+    /// further than that.
+    pub fn set_park_offer(&mut self, rows: u64) {
+        self.park_offer = rows;
+    }
+
     /// [lanes] The device rows of the first `tiles` whole tiles were just replaced by a copy from
     /// another lane (`lanes_rt::fork_prompt`): no entry is known to equal them any more.
     pub fn rows_replaced(&mut self, tiles: u64) {
@@ -645,6 +656,7 @@ impl HostTier {
     ) -> Result<Option<(u64, u64)>, String> {
         self.last = TierReport::default();
         self.restored = false;
+        let park_offer = std::mem::take(&mut self.park_offer);
         // [lanes] nothing of an entry another lane rewrote since is trusted
         self.void_rewritten();
         if rows_zeroed {
@@ -710,7 +722,9 @@ impl HostTier {
             ring_copy,
             self.ring_bytes,
         );
-        let gained = found.pos.saturating_sub(peek.resume);
+        // (what the device resumes from without this tier: its own table's position, or a
+        // parked prompt's that is about to be copied back on the card)
+        let gained = found.pos.saturating_sub(pk_offer(peek.resume, park_offer));
         if !hc_copy_wins(bytes, self.rates.to_device, gained, self.rates.prefill_rows) {
             return Ok(None);
         }

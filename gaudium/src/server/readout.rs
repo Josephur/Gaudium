@@ -548,6 +548,30 @@ pub fn tier_json(t: &crate::engine::qwen3::host_tier::TierReport) -> String {
     )
 }
 
+/// What prefix parking did for one request: the copies it made on the card.
+pub fn park_json(p: &crate::engine::qwen3::park_tier::ParkReport) -> String {
+    format!(
+        "{{\"restored\":{},\"restore_ms\":{:.3},\"restore_bytes\":{},\"restore_tokens\":{},\"restore_skipped_tiles\":{},\"parked\":{},\"park_ms\":{:.3},\"park_bytes\":{},\"copy\":\"{}\",\"submit_ms\":{:.3},\"wait_ms\":{:.3}}}",
+        p.restored,
+        p.restore_ms,
+        p.restore_bytes,
+        p.restore_rows,
+        p.restore_skipped_tiles,
+        p.parked,
+        p.park_ms,
+        p.park_bytes,
+        if !(p.restored || p.parked) {
+            "none"
+        } else if p.edma {
+            "edma"
+        } else {
+            "d2d"
+        },
+        p.submit_ms,
+        p.wait_ms,
+    )
+}
+
 /// Where the reused rows of a request came from when the engine reports no host tier: the
 /// device when any were reused.
 pub fn tier_name(

@@ -50,6 +50,12 @@ Usage:
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
                                             default: 2 GiB of device memory)
+  gaudium --probe-park-copy [GiB]           Check and measure copies inside device memory
+                                            (ordinary device-to-device copies and, with
+                                            --no-comm-layer first, the idle network DMA
+                                            engines that --prefix-park-copy edma uses; every
+                                            copy is read back and compared; opens the card;
+                                            default: 4 GiB of device memory)
   gaudium --apply-template <model_dir> <request.json|->
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
@@ -228,6 +234,31 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         change the sampling and only delays the end
   --circuit-breaker-snapshot <file>
                         Append one JSON line per trip or nudge to <file>
+  --prefix-park-gb <GiB>
+                        Prefix parking, opt-in (default: off). An engine with one lane
+                        keeps up to <GiB> of device memory for prompts another
+                        conversation pushed off the lane: before a request overwrites
+                        the rows of the prompt the card holds, they are copied into a
+                        parking slot on the card, with the recurrent state and the
+                        drafter's context, and a later request of that conversation gets
+                        them copied back, not restored from host memory (--cache-ram) or
+                        prefilled again. The answer is the one a full prefill gives.
+                        The value is a ceiling: parking is planned after the context
+                        and everything else and takes what is left, down to nothing
+                        (the start log says how many slots a load got). More than 0, at
+                        most 64. Needs prefix reuse (--prefix-cache); off for an engine
+                        with several lanes (see docs/prefix-park.md)
+  --prefix-park-rows <N>
+                        Rows of a prompt one parking slot holds (default: 4096; from 1
+                        to 1048576). A longer prompt is parked up to its last kept
+                        position inside that; needs --prefix-park-gb
+  --prefix-park-copy <d2d|edma>
+                        How parked rows are copied on the card (default: d2d, the
+                        runtime's device-to-device copies). edma: the card's idle
+                        network DMA engines, several times faster; experimental, used
+                        only with --no-comm-layer and after trial copies at load were
+                        read back right, else the load says why and copies by d2d;
+                        needs --prefix-park-gb
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)

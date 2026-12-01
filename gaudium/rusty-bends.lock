@@ -2869,6 +2869,190 @@ e9ad20ec2f5883bd  nc_use_runs_exactly_when_fit  law nc_use_runs_exactly_when_fit
 cfed11ec0c93eb21  nc_window_place_within_room  law nc_window_place_within_room : for + a : Nat for + l : Nat for + s : Nat { Nat.is_le ( Nat.add ( nc_window_place ( a , l , s ) , l ) , Nat.add ( a , nc_window_room ( l ) ) ) == True { } : Bool }
 # promise nc_window_place_within_room: a placed buffer ends inside its room.
 # harm nc_window_place_within_room: the buffer would overlap the allocation after it: a step would write a tapped tensor over another buffer.
+ec4f12d083cc5336  ne_apart_never_overlaps  law ne_apart_never_overlaps : for + e : Nat for + s : Nat { Bool.and ( ne_apart ( e , s ) , Nat.is_lt ( s , e ) ) == False { } : Bool }
+# promise ne_apart_never_overlaps: two ranges of one copy that overlap are never taken for apart.
+# harm ne_apart_never_overlaps: the engines run the commands of a submission side by side; a destination that overlaps another range of the same copy would be read or written in an order nobody chose.
+5b0c6db396cc2e44  ne_apart_when_after  law ne_apart_when_after : for + e : Nat for + x : Nat { ne_apart ( e , Nat.add ( e , x ) ) == True { } : Bool }
+# promise ne_apart_when_after: a range that starts where the one before ends, or later, is apart from it.
+355a6fa525de7ae3  ne_batch_count_fits  law ne_batch_count_fits : for + l : Nat for + sg : Nat for + m : Nat for + r : Nat { Nat.is_lt ( m , ne_batch_target ( ne_batch_cmds ( l , 1n + sg , m , r ) , 1n + sg ) ) == False { } : Bool }
+# promise ne_batch_count_fits: the count a submission is complete at never exceeds what the sync object can count.
+# harm ne_batch_count_fits: the counter would wrap and the submission would never be seen complete, or be seen complete early.
+0531ab35c771aedd  ne_batch_never_laps  law ne_batch_never_laps : for + s : Nat { Nat.is_lt ( ne_batch_room ( 1n + s ) , 1n + s ) == True { } : Bool }
+# promise ne_batch_never_laps: one submission never holds as many commands as the ring has slots.
+# harm ne_batch_never_laps: a submission that fills the ring leaves the write index where it was, and the scheduler runs none of it while the engine waits.
+cf834ec2f230a52e  ne_batch_progress  law ne_batch_progress : for + l : Nat for + sg : Nat for + x : Nat for + r : Nat { Nat.is_le ( 1n , ne_batch_cmds ( 1n + l , 1n + sg , Nat.add ( 1n + sg , x ) , 1n + r ) ) == True { } : Bool }
+# promise ne_batch_progress: with commands left, a counter that can count one command and a ring with room, a submission holds at least one command.
+0bf35b8ed23a8ea5  ne_batch_room_some  law ne_batch_room_some : for + s : Nat { Nat.is_le ( 1n , ne_batch_room ( 1n + 1n + s ) ) == True { } : Bool }
+# promise ne_batch_room_some: a ring of two slots or more has room for a submission.
+b9ffa68ee20e5cf8  ne_batch_within_left  law ne_batch_within_left : for + l : Nat for + sg : Nat for + m : Nat for + r : Nat { Nat.is_le ( ne_batch_cmds ( l , sg , m , r ) , l ) == True { } : Bool }
+# promise ne_batch_within_left: a submission never holds more commands than are left.
+# harm ne_batch_within_left: commands past the last one would copy ranges nobody asked for.
+7916b23ed09de78c  ne_batch_within_room  law ne_batch_within_room : for + l : Nat for + sg : Nat for + m : Nat for + r : Nat { Nat.is_le ( ne_batch_cmds ( l , sg , m , r ) , r ) == True { } : Bool }
+# promise ne_batch_within_room: a submission never holds more commands than the ring has room for.
+# harm ne_batch_within_room: commands of one submission would overwrite its own first commands before the scheduler read them.
+4a7450689bd6f48e  ne_busy_dies_without_done  law ne_busy_dies_without_done : for ev : NeEv { Bool.and ( Bool.not ( ne_is_done ( ev ) ) , Bool.not ( ne_is_dead ( ne_step ( NeBusy { } , ev ) ) ) ) == False { } : Bool }
+# promise ne_busy_dies_without_done: a submission in flight that gets anything but its completion ends the transport.
+# harm ne_busy_dies_without_done: a transport left busy after a timeout would become usable again when a late completion is seen.
+b60726be47148a95  ne_busy_freed_only_after_done  law ne_busy_freed_only_after_done : for ev : NeEv { Bool.and ( ne_may_free ( ne_step ( NeBusy { } , ev ) ) , Bool.not ( ne_is_done ( ev ) ) ) == False { } : Bool }
+# promise ne_busy_freed_only_after_done: while a submission is in flight, the memory it reads and writes may be freed only after it completed.
+# harm ne_busy_freed_only_after_done: freeing a buffer a running copy still writes faults the device's memory unit and resets the card.
+7a432eb2ac4d032a  ne_busy_never_freed  law ne_busy_never_freed : for + x : Nat { ne_may_free ( ne_step ( NeIdle { } , NeSubmit { } ) ) == False { } : Bool }
+# promise ne_busy_never_freed: while a submission is in flight, the memory it reads and writes is never freed.
+# harm ne_busy_never_freed: a device that is dropped in the middle of a copy would free buffers the engines are writing.
+10a7fd2b2987fdd3  ne_cmd_aligned  law ne_cmd_aligned : for + s : Nat for + cp : Nat { Nat.mod ( ne_cmd_off ( s , 1n + cp ) , 1n + cp ) == 0n : Nat }
+# promise ne_cmd_aligned: every command starts a whole number of commands into the ring.
+# harm ne_cmd_aligned: a command at any other offset could cross a scheduler block (commands fill a block exactly only from such offsets).
+ddea61be80eb3a19  ne_cmd_inside_ring  law ne_cmd_inside_ring : for + i : Nat for + r : Nat for + cp : Nat { Bool.and ( Nat.is_lt ( i , ne_ring_slots ( r , 1n + cp ) ) , Nat.is_lt ( r , Nat.add ( ne_cmd_off ( i , 1n + cp ) , 1n + cp ) ) ) == False { } : Bool }
+# promise ne_cmd_inside_ring: a command in a slot the ring holds never has a byte past the end of the ring.
+# harm ne_cmd_inside_ring: command bytes would be written past the buffer mapped for the scheduler.
+26aa118e37aca05a  ne_cmd_next  law ne_cmd_next : for + s : Nat for + c : Nat { Nat.add ( ne_cmd_off ( s , c ) , c ) == ne_cmd_off ( 1n + s , c ) : Nat }
+# promise ne_cmd_next: a command ends where the next slot starts, so two commands never overlap.
+2a55f74e994b6132  ne_cmd_slot_in_order  law ne_cmd_slot_in_order : for + n : Nat for + sp : Nat { Bool.and ( Nat.is_lt ( n , 1n + sp ) , Nat.is_ne ( ne_cmd_slot ( n , 1n + sp ) , n ) ) == False { } : Bool }
+# promise ne_cmd_slot_in_order: until the ring is full, the n-th command goes to slot n: commands lie in the order they were written.
+# harm ne_cmd_slot_in_order: the scheduler would run commands out of order, or one slot would be written twice in a submission.
+8e28e88ed85f9563  ne_cmd_slot_inside  law ne_cmd_slot_inside : for + n : Nat for + sp : Nat { Nat.is_lt ( ne_cmd_slot ( n , 1n + sp ) , 1n + sp ) == True { } : Bool }
+# promise ne_cmd_slot_inside: the slot of every command written lies inside the ring, however many were written before.
+# harm ne_cmd_slot_inside: after the ring wraps, commands would be written past its last slot.
+eb3556385d7cc1b0  ne_cmd_slot_wraps  law ne_cmd_slot_wraps : for + n : Nat for + sp : Nat { ne_cmd_slot ( Nat.add ( n , 1n + sp ) , 1n + sp ) == ne_cmd_slot ( n , 1n + sp ) : Nat }
+# promise ne_cmd_slot_wraps: a command a whole lap later goes to the same slot, so the write index stays where the scheduler expects it after the ring wraps.
+# harm ne_cmd_slot_wraps: after the first lap the scheduler would read slots the commands were not written to.
+9dffd3ec6cf23f20  ne_dead_never_submits  law ne_dead_never_submits : for s : NeState for ev : NeEv { Bool.and ( ne_is_dead ( s ) , ne_may_submit ( ne_step ( s , ev ) ) ) == False { } : Bool }
+# promise ne_dead_never_submits: once the transport is dead nothing is ever submitted on it again.
+# harm ne_dead_never_submits: a submission after a count went wrong could complete on signals of the earlier one, and the prefill would read rows that are not written.
+960d4c6a51d66818  ne_dead_stays_dead  law ne_dead_stays_dead : for s : NeState for ev : NeEv { Bool.and ( ne_is_dead ( s ) , Bool.not ( ne_is_dead ( ne_step ( s , ev ) ) ) ) == False { } : Bool }
+# promise ne_dead_stays_dead: a dead transport stays dead, whatever happens next.
+# harm ne_dead_stays_dead: a transport that came back after a count went wrong would submit on sync objects that may still be signalled.
+c5a2097abba2795d  ne_done_at_target  law ne_done_at_target : for + t : Nat { ne_count_done ( t , t ) == True { } : Bool }
+# promise ne_done_at_target: a sync object that reads its target is complete.
+496e4ad56ff86118  ne_done_event_completes  law ne_done_event_completes : for ev : NeEv { Bool.and ( ne_is_done ( ev ) , Bool.not ( ne_may_submit ( ne_step ( NeBusy { } , ev ) ) ) ) == False { } : Bool }
+# promise ne_done_event_completes: only the event that leaves a busy transport usable counts as a completion.
+# harm ne_done_event_completes: a timeout taken for a completion would let the next submission go out while the last may still run.
+e5744969984dc93c  ne_done_leaves_usable  law ne_done_leaves_usable : for + x : Nat { Bool.and ( ne_may_submit ( ne_step ( ne_step ( NeIdle { } , NeSubmit { } ) , NeDone { } ) ) , ne_may_free ( ne_step ( ne_step ( NeIdle { } , NeSubmit { } ) , NeDone { } ) ) ) == True { } : Bool }
+# promise ne_done_leaves_usable: a submission that completed leaves the transport usable and its memory free to release.
+8e551805a5d55b45  ne_done_only_at_target  law ne_done_only_at_target : for + s : Nat for + t : Nat { Bool.and ( ne_count_done ( s , t ) , Nat.is_ne ( s , t ) ) == False { } : Bool }
+# promise ne_done_only_at_target: a submission is complete only when its sync object reads exactly its target.
+# harm ne_done_only_at_target: a count taken for complete below the target lets the prefill read rows that are not written yet.
+76e4abf7070135cd  ne_geometry_accepts_some  law ne_geometry_accepts_some : for + x : Nat { ne_geometry_ok ( 32n , 16n , 8n , 4n ) == True { } : Bool }
+# promise ne_geometry_accepts_some: a ring of two blocks of two commands of two units each is accepted.
+4dee6f7303926411  ne_geometry_blocks_fill_ring  law ne_geometry_blocks_fill_ring : for + r : Nat for + a : Nat for + c : Nat for + q : Nat { Bool.and ( ne_geometry_ok ( r , a , c , q ) , Nat.is_ne ( Nat.mod ( r , a ) , 0n ) ) == False { } : Bool }
+# promise ne_geometry_blocks_fill_ring: a ring is used only when scheduler blocks fill it exactly.
+# harm ne_geometry_blocks_fill_ring: the last block would end past the ring, and a command in it past the mapped buffer.
+a8e7e2bde3111dce  ne_geometry_cmd_fills_block  law ne_geometry_cmd_fills_block : for + r : Nat for + a : Nat for + c : Nat for + q : Nat { Bool.and ( ne_geometry_ok ( r , a , c , q ) , Nat.is_ne ( Nat.mod ( a , c ) , 0n ) ) == False { } : Bool }
+# promise ne_geometry_cmd_fills_block: a ring is used only when commands fill a scheduler block exactly.
+# harm ne_geometry_cmd_fills_block: a command that crosses a block's end is read by the scheduler as two broken ones.
+9558865a9e00b283  ne_geometry_cmd_whole_units  law ne_geometry_cmd_whole_units : for + r : Nat for + a : Nat for + c : Nat for + q : Nat { Bool.and ( ne_geometry_ok ( r , a , c , q ) , Nat.is_ne ( Nat.mod ( c , q ) , 0n ) ) == False { } : Bool }
+# promise ne_geometry_cmd_whole_units: a ring is used only when a command is a whole number of the scheduler's units.
+# harm ne_geometry_cmd_whole_units: the write index handed to the scheduler would point into the middle of a command.
+1074da515ceb59b4  ne_geometry_ring_holds_two  law ne_geometry_ring_holds_two : for + r : Nat for + a : Nat for + c : Nat for + q : Nat { Bool.and ( ne_geometry_ok ( r , a , c , q ) , Nat.is_le ( r , c ) ) == False { } : Bool }
+# promise ne_geometry_ring_holds_two: a ring is used only when it holds more than one command.
+# harm ne_geometry_ring_holds_two: with a one-command ring the write index never moves and the scheduler never sees a submission.
+53c0b47540e24387  ne_live_dead_never_freed  law ne_live_dead_never_freed : for ev : NeEv { ne_may_free ( ne_step ( NeDeadLive { } , ev ) ) == False { } : Bool }
+# promise ne_live_dead_never_freed: a transport that died with a command possibly running never lets its memory be freed, whatever happens next.
+# harm ne_live_dead_never_freed: a late completion or a second timeout would be taken as leave to free buffers a copy may still write.
+9704e41f5ab74207  ne_next_gen_differs  law ne_next_gen_differs : for + g : Bool { Bool.xor ( ne_next_gen ( g ) , g ) == True { } : Bool }
+# promise ne_next_gen_differs: two submissions that follow each other never count on the same sync object.
+# harm ne_next_gen_differs: a signal of the earlier submission that arrives late would be counted for the later one, which would complete before its data is written.
+adba62560088b553  ne_object_before_pool_outside  law ne_object_before_pool_outside : for + i : Nat for + x : Nat for + s : Nat { ne_outside_pool ( i , Nat.add ( i , 1n + x ) , s ) == True { } : Bool }
+# promise ne_object_before_pool_outside: a sync object before the start of a pool is outside it.
+c2c547d0c94b327f  ne_object_past_pool_outside  law ne_object_past_pool_outside : for + b : Nat for + s : Nat for + x : Nat { ne_outside_pool ( Nat.add ( Nat.add ( b , s ) , x ) , b , s ) == True { } : Bool }
+# promise ne_object_past_pool_outside: a sync object past the end of a pool is outside it.
+2f684e0dc0b9a5df  ne_open_needs_comm_off  law ne_open_needs_comm_off : for + g : Bool for + o : Bool for + z : Bool for + s : Bool for + k : Bool { ne_may_open ( False { } , g , o , z , s , k ) == False { } : Bool }
+# promise ne_open_needs_comm_off: the transport is never opened while the communication layer is on.
+# harm ne_open_needs_comm_off: the communication layer drives the same scheduler and engines; commands of two owners on them corrupt both.
+e4578dae80936326  ne_open_needs_free_objects  law ne_open_needs_free_objects : for + c : Bool for + g : Bool for + z : Bool for + s : Bool for + k : Bool { ne_may_open ( c , g , False { } , z , s , k ) == False { } : Bool }
+# promise ne_open_needs_free_objects: the transport is never opened on a sync object that belongs to a pool of the runtime.
+# harm ne_open_needs_free_objects: the engines would signal on a counter the runtime waits on.
+ec856e70baa61a32  ne_open_needs_free_stream  law ne_open_needs_free_stream : for + c : Bool for + g : Bool for + o : Bool for + z : Bool for + k : Bool { ne_may_open ( c , g , o , z , False { } , k ) == False { } : Bool }
+# promise ne_open_needs_free_stream: the transport is never opened on a stream the communication layer may use.
+# harm ne_open_needs_free_stream: two writers of one command stream corrupt each other.
+9354c164534d6801  ne_open_needs_geometry  law ne_open_needs_geometry : for + c : Bool for + o : Bool for + z : Bool for + s : Bool for + k : Bool { ne_may_open ( c , False { } , o , z , s , k ) == False { } : Bool }
+# promise ne_open_needs_geometry: the transport is never opened on a ring its commands do not fit.
+# harm ne_open_needs_geometry: a command would cross a block or the end of the ring.
+d5578cdaa5a0ff08  ne_open_needs_scheduler  law ne_open_needs_scheduler : for + c : Bool for + g : Bool for + o : Bool for + z : Bool for + s : Bool { ne_may_open ( c , g , o , z , s , False { } ) == False { } : Bool }
+# promise ne_open_needs_scheduler: the transport is never opened on a stream of another scheduler.
+# harm ne_open_needs_scheduler: the command opcodes of another scheduler mean something else.
+015a155dd7e44b68  ne_open_needs_zero_objects  law ne_open_needs_zero_objects : for + c : Bool for + g : Bool for + o : Bool for + s : Bool for + k : Bool { ne_may_open ( c , g , o , False { } , s , k ) == False { } : Bool }
+# promise ne_open_needs_zero_objects: the transport is never opened on a sync object that does not read zero.
+# harm ne_open_needs_zero_objects: someone else may be counting on it, or a command of an earlier process may still signal on it.
+b071d6e21cb52a5a  ne_open_when_all_hold  law ne_open_when_all_hold : for + x : Nat { ne_may_open ( True { } , True { } , True { } , True { } , True { } , True { } ) == True { } : Bool }
+# promise ne_open_when_all_hold: with every condition met the transport may be opened.
+fe31b05d9a79492a  ne_over_only_past_target  law ne_over_only_past_target : for + s : Nat for + t : Nat { Bool.and ( ne_count_over ( s , t ) , Nat.is_le ( s , t ) ) == False { } : Bool }
+# promise ne_over_only_past_target: a count at or below the target is never called too high.
+# harm ne_over_only_past_target: a submission still in progress would end the transport.
+6b21ec59e56e3332  ne_over_past_target  law ne_over_past_target : for + t : Nat for + x : Nat { ne_count_over ( Nat.add ( t , 1n + x ) , t ) == True { } : Bool }
+# promise ne_over_past_target: a count past the target is called too high.
+# harm ne_over_past_target: signals that are not this submission's would be taken for its completion later.
+f793a9a9cc5713e5  ne_piece_progress  law ne_piece_progress : for + l : Nat for + m : Nat { Nat.is_le ( 1n , ne_piece ( 1n + l , 1n + m ) ) == True { } : Bool }
+# promise ne_piece_progress: while a range has words left and a command may copy some, the next command copies at least one.
+3031989680ca6d81  ne_piece_within_command  law ne_piece_within_command : for + l : Nat for + m : Nat { Nat.is_le ( ne_piece ( l , m ) , m ) == True { } : Bool }
+# promise ne_piece_within_command: one command never copies more words than a command may.
+# harm ne_piece_within_command: the size field of a command is 32 bits; a longer piece would be cut short without notice.
+7a5bdc60a7784bc0  ne_piece_within_range  law ne_piece_within_range : for + l : Nat for + m : Nat { Nat.is_le ( ne_piece ( l , m ) , l ) == True { } : Bool }
+# promise ne_piece_within_range: one command never copies more words than its range has left.
+# harm ne_piece_within_range: bytes past the end of the destination would be overwritten.
+499e0893b00a33c2  ne_pool_object_never_taken  law ne_pool_object_never_taken : for + i : Nat for + b : Nat for + s : Nat { Bool.and ( ne_outside_pool ( i , b , s ) , Bool.and ( Nat.is_le ( b , i ) , Nat.is_lt ( i , Nat.add ( b , s ) ) ) ) == False { } : Bool }
+# promise ne_pool_object_never_taken: a sync object inside a pool of the runtime is never taken for the transport's own.
+# harm ne_pool_object_never_taken: the engines' signals would change a counter the runtime waits on, and its launches would complete early or never.
+6b4fdf8edb0b8ddc  ne_quiet_dead_freed  law ne_quiet_dead_freed : for + x : Nat { ne_may_free ( ne_step ( NeIdle { } , NeFault { } ) ) == True { } : Bool }
+# promise ne_quiet_dead_freed: a transport that failed with nothing in flight may release its memory.
+21cb09d09010df41  ne_quiet_is_dead  law ne_quiet_is_dead : for + x : Nat { ne_is_dead ( ne_step ( NeIdle { } , NeFault { } ) ) == True { } : Bool }
+# promise ne_quiet_is_dead: a transport that failed with nothing in flight is dead.
+b5da83b07c65e2f5  ne_range_accepts_backward  law ne_range_accepts_backward : for + x : Nat { ne_range_ok ( 8n , 0n , 8n , 4n , 8n , 16n ) == True { } : Bool }
+# promise ne_range_accepts_backward: the same range with the destination before the source is accepted too.
+ef1192dc322c7c5f  ne_range_accepts_forward  law ne_range_accepts_forward : for + x : Nat { ne_range_ok ( 0n , 8n , 8n , 4n , 8n , 16n ) == True { } : Bool }
+# promise ne_range_accepts_forward: a word-aligned range of exactly the smallest trial size whose destination starts where it ends is accepted.
+524e266aa0067876  ne_range_dst_aligned  law ne_range_dst_aligned : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Nat.is_ne ( Nat.mod ( d , w ) , 0n ) ) == False { } : Bool }
+# promise ne_range_dst_aligned: a range whose destination is not on a word boundary is never copied by these engines.
+5b9e60efde5d38b8  ne_range_never_overlaps  law ne_range_never_overlaps : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Bool.and ( Nat.is_lt ( d , Nat.add ( s , b ) ) , Nat.is_lt ( s , Nat.add ( d , b ) ) ) ) == False { } : Bool }
+# promise ne_range_never_overlaps: a range that overlaps its destination is never copied by these engines.
+# harm ne_range_never_overlaps: the engines split a range among themselves, so an overlapping copy would read bytes another engine already overwrote.
+e1e142bf3db11089  ne_range_not_smaller_than_trial  law ne_range_not_smaller_than_trial : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Bool.not ( Nat.is_le ( m , b ) ) ) == False { } : Bool }
+# promise ne_range_not_smaller_than_trial: a range smaller than the smallest trial copy is never copied by these engines.
+# harm ne_range_not_smaller_than_trial: the signal count was settled from that size up; a smaller command may signal another number of times.
+d22109d9e8544c47  ne_range_same_high_part  law ne_range_same_high_part : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Nat.is_ne ( Nat.div ( s , t ) , Nat.div ( d , t ) ) ) == False { } : Bool }
+# promise ne_range_same_high_part: a range whose two addresses differ above the bits the command carries for the source is never copied by these engines.
+# harm ne_range_same_high_part: the engines would read from another address than the one asked for.
+c6139b82d52229b8  ne_range_src_aligned  law ne_range_src_aligned : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Nat.is_ne ( Nat.mod ( s , w ) , 0n ) ) == False { } : Bool }
+# promise ne_range_src_aligned: a range whose source is not on a word boundary is never copied by these engines.
+# harm ne_range_src_aligned: only word-aligned addresses were validated on the card; an unaligned copy is not known to keep every byte.
+94111c9ac3f9b9f9  ne_range_whole_words  law ne_range_whole_words : for + s : Nat for + d : Nat for + b : Nat for + w : Nat for + m : Nat for + t : Nat { Bool.and ( ne_range_ok ( s , d , b , w , m , t ) , Nat.is_ne ( Nat.mod ( b , w ) , 0n ) ) == False { } : Bool }
+# promise ne_range_whole_words: a range whose size is not a whole number of words is never copied by these engines.
+# harm ne_range_whole_words: the command copies whole elements; the last bytes of the range would not be copied, or bytes past it would.
+a11398e2c8b312c5  ne_ring_slots_cover_ring  law ne_ring_slots_cover_ring : for + q : Nat for + cp : Nat for + x : Nat { Nat.is_le ( q , ne_ring_slots ( Nat.add ( Nat.mul ( q , 1n + cp ) , x ) , 1n + cp ) ) == True { } : Bool }
+# promise ne_ring_slots_cover_ring: the ring's slots are never fewer than the commands that fit in it.
+# harm ne_ring_slots_cover_ring: with no slot at all the n-th command would go to slot n, past the end of the ring.
+bf4b9c1b247d42d1  ne_signals_first_two_agree  law ne_signals_first_two_agree : for + a : Nat for + b : Nat for + c : Nat { Bool.and ( ne_signals_ok ( a , b , c ) , Nat.is_ne ( a , b ) ) == False { } : Bool }
+# promise ne_signals_first_two_agree: trial copies that gave different signal counts never settle the count.
+# harm ne_signals_first_two_agree: a submission would be called complete at a count some command does not reach, or reaches before its data is written.
+e7cd636471472b73  ne_signals_last_two_agree  law ne_signals_last_two_agree : for + a : Nat for + b : Nat for + c : Nat { Bool.and ( ne_signals_ok ( a , b , c ) , Nat.is_ne ( b , c ) ) == False { } : Bool }
+# promise ne_signals_last_two_agree: the last trial copy must agree with the others too.
+5fe9f5f4d98b1f92  ne_signals_never_zero  law ne_signals_never_zero : for + b : Nat for + c : Nat { ne_signals_ok ( 0n , b , c ) == False { } : Bool }
+# promise ne_signals_never_zero: a command that gave no signal at all never settles the count.
+# harm ne_signals_never_zero: a target of zero is reached before anything was copied.
+6bb61126d0b66178  ne_signals_settle  law ne_signals_settle : for + a : Nat { ne_signals_ok ( 1n + a , 1n + a , 1n + a ) == True { } : Bool }
+# promise ne_signals_settle: three trial copies that each gave the same number of signals, at least one, settle it.
+861a3166010221f1  ne_stream_inside_free  law ne_stream_inside_free : for + lo : Nat for + x : Nat for + y : Nat { ne_stream_free ( Nat.add ( lo , x ) , lo , Nat.add ( Nat.add ( lo , x ) , y ) , 0n ) == True { } : Bool }
+# promise ne_stream_inside_free: an unused stream inside the range the communication layer leaves alone may be bound.
+034622a9a0623631  ne_stream_not_above  law ne_stream_not_above : for + i : Nat for + lo : Nat for + hi : Nat for + w : Nat { Bool.and ( ne_stream_free ( i , lo , hi , w ) , Nat.is_lt ( hi , i ) ) == False { } : Bool }
+# promise ne_stream_not_above: a stream past the last one the scheduler has is never bound.
+6e47b1ab192219a5  ne_stream_not_below  law ne_stream_not_below : for + i : Nat for + lo : Nat for + hi : Nat for + w : Nat { Bool.and ( ne_stream_free ( i , lo , hi , w ) , Nat.is_lt ( i , lo ) ) == False { } : Bool }
+# promise ne_stream_not_below: a stream below the first one the communication layer leaves alone is never bound.
+# harm ne_stream_not_below: commands written into a stream the communication layer uses would corrupt its own submissions.
+85466917a4fc31a4  ne_stream_used_never_bound  law ne_stream_used_never_bound : for + i : Nat for + lo : Nat for + hi : Nat for + w : Nat { ne_stream_free ( i , lo , hi , 1n + w ) == False { } : Bool }
+# promise ne_stream_used_never_bound: a stream something was submitted on before is never bound.
+# harm ne_stream_used_never_bound: its scheduler's read index is not where this transport's first command goes; commands of an earlier owner could run again.
+bae514b181191fa2  ne_submit_only_after_done  law ne_submit_only_after_done : for s : NeState for ev : NeEv { Bool.and ( ne_may_submit ( ne_step ( s , ev ) ) , Bool.not ( ne_is_done ( ev ) ) ) == False { } : Bool }
+# promise ne_submit_only_after_done: a submission may go out only on a transport whose last step was a submission that completed.
+# harm ne_submit_only_after_done: a second submission while one is in flight, or after a timeout, would count on a sync object that is still being signalled.
+4ee8e52b956d004b  ne_suspect_keeps_memory  law ne_suspect_keeps_memory : for s : NeState { Bool.or ( ne_may_free ( ne_step ( s , NeSuspect { } ) ) , Bool.not ( ne_is_dead ( ne_step ( s , NeSuspect { } ) ) ) ) == False { } : Bool }
+# promise ne_suspect_keeps_memory: after evidence that a command did not behave as counted, the transport is dead and its memory is never free to release, whatever state it was in.
+# harm ne_suspect_keeps_memory: a copy that signalled late or wrote wrong bytes may still be running; freeing or reusing device memory under it corrupts rows or faults the card.
+c2514f0b6e13f650  ne_target_counts_every_signal  law ne_target_counts_every_signal : for c : Nat for s : Nat { ne_batch_target ( c , s ) == Nat.mul ( c , s ) : Nat }
+# promise ne_target_counts_every_signal: the count a submission is complete at is every signal of every command in it: the engines signal a fixed number of times per command.
+# harm ne_target_counts_every_signal: a target below that is reached while commands are still copying, and the prefill would read rows that are not written yet.
+f675a49efb5ff53f  ne_wait_at_least_floor  law ne_wait_at_least_floor : for + b : Nat for + f : Nat for + r : Nat { Nat.is_le ( f , ne_wait_limit_ms ( b , f , r ) ) == True { } : Bool }
+# promise ne_wait_at_least_floor: a submission is never called hung before the floor has passed.
+# harm ne_wait_at_least_floor: a copy that is merely slow would end the transport and fail the request.
 7d7f156c04961994  orient_mirror_in_range  law orient_mirror_in_range : for + i : Nat for + p : Nat { Nat.is_le ( orient_mirror ( i , 1n + p ) , p ) == True { } : Bool }
 3177c87c82d1102e  orient_mirror_involution  law orient_mirror_involution : for + i : Nat for + d : Nat { orient_mirror ( orient_mirror ( i , Nat.add ( 1n + i , d ) ) , Nat.add ( 1n + i , d ) ) == i : Nat }
 # promise orient_mirror_involution: orient_mirror applied twice recovers any in-range index i < n
@@ -3069,6 +3253,157 @@ a683ec3979261071  pfx_reuse_within_mtp_rows  law pfx_reuse_within_mtp_rows : for
 562f7a385f56ce0b  pin_partial_never_usable  law pin_partial_never_usable : for m : Nat { pin_is_usable ( PinPartial { m } ) == False { } : Bool }
 d988530d3e062cc3  pin_rollback_idempotent_and_absorbing  law pin_rollback_idempotent_and_absorbing : for s : PinState for last : Bool { Bool.and ( Nat.is_eq ( pin_mapped_count ( pin_rollback ( pin_rollback ( s ) ) ) , 0n ) , Bool.not ( pin_is_usable ( pin_add_extent ( pin_rollback ( s ) , last ) ) ) ) == True { } : Bool }
 b9ae717603d6847a  pin_rollback_leaves_zero_mapped  law pin_rollback_leaves_zero_mapped : for s : PinState { pin_mapped_count ( pin_rollback ( s ) ) == 0n : Nat }
+7386a0aec098e508  pk_arena_holds_one  law pk_arena_holds_one : for + sp : Nat for + x : Nat { Nat.is_le ( 1n , pk_slot_count ( Nat.add ( 1n + sp , x ) , 1n + sp ) ) == True { } : Bool }
+# promise pk_arena_holds_one: an arena with room for one slot holds at least one.
+73160c76c8b2f5de  pk_dropped_never_readable  law pk_dropped_never_readable : for l : PkLife { pk_may_read ( pk_step ( l , PkDrop { } ) ) == False { } : Bool }
+# promise pk_dropped_never_readable: a dropped entry can never be read, whatever state it was in.
+# harm pk_dropped_never_readable: an entry dropped because its rows are no longer trusted would be restored from.
+b3b8790a3b58b677  pk_failed_copy_frees_slot  law pk_failed_copy_frees_slot : for l : PkLife { Bool.and ( Bool.and ( pk_is_free ( pk_step ( PkWriting { } , PkWriteFail { } ) ) , pk_is_free ( pk_step ( PkReading { } , PkReadFail { } ) ) ) , pk_is_free ( pk_step ( l , PkDrop { } ) ) ) == True { } : Bool }
+# promise pk_failed_copy_frees_slot: a slot whose copy in or out failed, and a dropped slot, are free: nothing of them is kept.
+# harm pk_failed_copy_frees_slot: a slot left in the middle of a copy could become readable by a later event without being written whole.
+810713d1019390a6  pk_failed_read_frees  law pk_failed_read_frees : for l : PkLife { pk_may_read ( pk_step ( pk_step ( l , PkBeginRead { } ) , PkReadFail { } ) ) == False { } : Bool }
+# promise pk_failed_read_frees: an entry whose copy back to the device failed is not read again.
+# harm pk_failed_read_frees: a slot whose copy stopped part-way may be in use by a transport that is no longer trusted.
+5e255e708b234545  pk_failed_write_never_readable  law pk_failed_write_never_readable : for l : PkLife { pk_may_read ( pk_step ( pk_step ( l , PkBeginWrite { } ) , PkWriteFail { } ) ) == False { } : Bool }
+# promise pk_failed_write_never_readable: an entry whose copy into the slot failed can never be read, whatever state it was in before.
+# harm pk_failed_write_never_readable: a slot holding part of a copy would be restored from as if it held a prompt's rows.
+a6707d4080abf2e0  pk_free_needs_whole_write  law pk_free_needs_whole_write : for e1 : PkEv for e2 : PkEv { Bool.and ( pk_may_read ( pk_step ( pk_step ( PkFree { } , e1 ) , e2 ) ) , Bool.not ( Bool.and ( pk_is_begin_write ( e1 ) , pk_is_write_ok ( e2 ) ) ) ) == False { } : Bool }
+# promise pk_free_needs_whole_write: a free slot becomes readable in two steps only by a copy into it that starts and succeeds.
+# harm pk_free_needs_whole_write: a slot nothing was copied into would be restored from.
+59782ec835c3f282  pk_free_never_readable  law pk_free_never_readable : for ev : PkEv { pk_may_read ( pk_step ( PkFree { } , ev ) ) == False { } : Bool }
+# promise pk_free_never_readable: a free slot never becomes readable in one step.
+# harm pk_free_never_readable: a slot nothing was copied into would be restored from.
+1abef6984ab90e85  pk_free_slot_first  law pk_free_slot_first : for + u : Nat for + b : Nat { pk_victim_better ( False { } , u , True { } , b ) == False { } : Bool }
+# promise pk_free_slot_first: a used slot is never taken while a free one was found.
+# harm pk_free_slot_first: a parked prompt would be evicted with room left in the arena.
+b07a1cf397583dc1  pk_free_slot_taken  law pk_free_slot_taken : for + u : Nat for + b : Nat { pk_victim_better ( True { } , u , False { } , b ) == True { } : Bool }
+# promise pk_free_slot_taken: a free slot is taken before a used one.
+c18301d11e375f00  pk_no_image_no_ring  law pk_no_image_no_ring : for + f : Nat for + r : Nat { pk_ring_use ( False { } , f , r ) == False { } : Bool }
+# promise pk_no_image_no_ring: an entry without a ring image never has one put back.
+# harm pk_no_image_no_ring: ring bytes of another prompt would be given to the drafter as this prompt's context rows.
+4d76c0cb7db05832  pk_no_positions_never_plan  law pk_no_positions_never_plan : for + l : Nat { pk_may_plan ( l , 0n ) == False { } : Bool }
+# promise pk_no_positions_never_plan: an engine that keeps no position to resume from plans no parking arena.
+# harm pk_no_positions_never_plan: device memory would be reserved for slots nothing can ever be restored from.
+373e7ae5e1e64d43  pk_offer_covers_device  law pk_offer_covers_device : for o : Nat for p : Nat { Nat.is_le ( o , pk_offer ( o , p ) ) == True { } : Bool }
+# promise pk_offer_covers_device: the position the host tier is told the device resumes from is never before the device's own.
+af1a4ba6f72a75ed  pk_offer_covers_parked  law pk_offer_covers_parked : for o : Nat for p : Nat { Nat.is_le ( p , pk_offer ( o , p ) ) == True { } : Bool }
+# promise pk_offer_covers_parked: the position the host tier is told the device resumes from is never before what a parked entry gives.
+# harm pk_offer_covers_parked: the host tier would restore rows from host memory that the card is about to copy back itself, inside the time to first token.
+c75c09ba82443a9e  pk_one_lane_may_plan  law pk_one_lane_may_plan : for + k : Nat { pk_may_plan ( 1n , 1n + k ) == True { } : Bool }
+# promise pk_one_lane_may_plan: an engine with one lane that keeps a position may plan a parking arena.
+4ae4919beb5b0128  pk_other_slot_takable  law pk_other_slot_takable : for + x : Nat { pk_slot_may_take ( False { } ) == True { } : Bool }
+# promise pk_other_slot_takable: a save may take any slot the request is not restored from.
+95b1ba91a92209b8  pk_park_never_itself  law pk_park_never_itself : for + t : Nat for + c : Nat { pk_park_pick ( t , c , t ) == False { } : Bool }
+# promise pk_park_never_itself: a position never replaces itself as the one chosen.
+# harm pk_park_never_itself: the walk over the kept positions would never settle on one.
+4c86d76c0c8c827e  pk_park_takes_fitting  law pk_park_takes_fitting : for + t : Nat for + x : Nat { pk_park_pick ( 1n + t , Nat.add ( 1n + t , x ) , 0n ) == True { } : Bool }
+# promise pk_park_takes_fitting: a kept position that fits a slot is chosen when none was chosen before.
+93df67453ea2cdb7  pk_park_within_slot  law pk_park_within_slot : for + t : Nat for + c : Nat for + b : Nat { Bool.and ( pk_park_pick ( t , c , b ) , Nat.is_lt ( c , t ) ) == False { } : Bool }
+# promise pk_park_within_slot: a position that is parked never has more tiles than a slot has room for.
+# harm pk_park_within_slot: its last tiles' rows would be written past the slot's K/V rows.
+f40b3fac39668758  pk_parked_once  law pk_parked_once : for + z : Bool for + c : Nat for + p : Nat { pk_must_park ( z , c , p , True { } ) == False { } : Bool }
+# promise pk_parked_once: rows and a state a slot already holds are not parked again.
+9d05ddb30b3c7124  pk_piece_inside  law pk_piece_inside : for + run : Nat for + t : Nat for + runs : Nat for + cp : Nat for + p : Nat { Bool.and ( pk_piece_ok ( run , t , runs , 1n + cp ) , Nat.is_lt ( pk_kv_bytes ( runs , 1n + cp , p ) , Nat.add ( pk_piece_off ( run , t , 1n + cp , p ) , p ) ) ) == False { } : Bool }
+# promise pk_piece_inside: a piece of a slot never has a byte past the end of the slot's K/V rows.
+# harm pk_piece_inside: the rows of a late tile would be written over the slot's state, or over the next slot.
+7feee9e39a3fcbd1  pk_piece_next  law pk_piece_next : for + run : Nat for + t : Nat for + c : Nat for + p : Nat { Nat.add ( pk_piece_off ( run , t , c , p ) , p ) == pk_piece_off ( run , 1n + t , c , p ) : Nat }
+# promise pk_piece_next: the rows of a tile end where the next tile of the same run starts.
+# harm pk_piece_next: overlapping tiles would corrupt each other's rows; a gap would break the single copy a run of tiles is sent as.
+f88006718f00459b  pk_piece_run  law pk_piece_run : for + run : Nat for + t : Nat for + cp : Nat for + pp : Nat { Bool.and ( Nat.is_lt ( t , 1n + cp ) , Nat.is_ne ( Nat.div ( Nat.div ( pk_piece_off ( run , t , 1n + cp , 1n + pp ) , 1n + pp ) , 1n + cp ) , run ) ) == False { } : Bool }
+# promise pk_piece_run: the offset of a piece in a slot names its run: two pieces of different runs never start at the same byte.
+# harm pk_piece_run: two heads' rows written to the same bytes would give a restored request another head's keys.
+f860e06ee595a846  pk_piece_tile  law pk_piece_tile : for + run : Nat for + t : Nat for + cp : Nat for + pp : Nat { Bool.and ( Nat.is_lt ( t , 1n + cp ) , Nat.is_ne ( Nat.mod ( Nat.div ( pk_piece_off ( run , t , 1n + cp , 1n + pp ) , 1n + pp ) , 1n + cp ) , t ) ) == False { } : Bool }
+# promise pk_piece_tile: the offset of a piece in a slot names its tile: two tiles of one run never start at the same byte.
+# harm pk_piece_tile: a tile's rows written over another tile's would give a restored request the wrong positions' rows.
+eb505f21bb306db8  pk_reserved_slot_kept  law pk_reserved_slot_kept : for + x : Nat { pk_slot_may_take ( True { } ) == False { } : Bool }
+# promise pk_reserved_slot_kept: a save never takes the slot the request is about to be restored from.
+# harm pk_reserved_slot_kept: with every slot in use, the prompt that is being asked for would be evicted to park the one it replaces, and prefilled again.
+1b010268799a6284  pk_restore_at_parked_state  law pk_restore_at_parked_state : for + r : Bool for + b : Nat for + o : Nat for + e : Nat { Bool.and ( pk_restore_pick ( r , b , o , e ) , Nat.is_ne ( o , e ) ) == False { } : Bool }
+# promise pk_restore_at_parked_state: a request is restored from an entry only at the position the entry holds the state after.
+# harm pk_restore_at_parked_state: a prefill resumed at another position would start from a state that is not the state after its rows.
+4f83b5722e176b90  pk_restore_can_skip  law pk_restore_can_skip : for + x : Nat { Nat.is_le ( 1n , pk_restore_from ( 8n , 2n , 4n ) ) == True { } : Bool }
+# promise pk_restore_can_skip: some restore leaves a tile the device still holds uncopied.
+8384fea680dbb610  pk_restore_gives_more  law pk_restore_gives_more : for + r : Bool for + b : Nat for + o : Nat for + e : Nat { Bool.and ( pk_restore_pick ( r , b , o , e ) , Nat.is_le ( o , b ) ) == False { } : Bool }
+# promise pk_restore_gives_more: a request is restored from an entry only when that resumes it further than what it already has.
+# harm pk_restore_gives_more: a restore that gives no more rows would overwrite the device's own rows for nothing, inside the time to first token.
+a61985b2dd4d4ff7  pk_restore_skips_shared_only  law pk_restore_skips_shared_only : for + s : Nat for + tp : Nat for + e : Nat { Nat.is_lt ( s , Nat.mul ( pk_restore_from ( s , 1n + tp , e ) , 1n + tp ) ) == False { } : Bool }
+# promise pk_restore_skips_shared_only: the tiles a restore leaves uncopied all lie inside the rows the device's held prompt shares with the entry's.
+# harm pk_restore_skips_shared_only: rows of another prompt left on the device under the restored prompt's tokens would change the output.
+be9f14ab8f985128  pk_restore_within_entry  law pk_restore_within_entry : for + s : Nat for + t : Nat for + e : Nat { Nat.is_le ( pk_restore_from ( s , t , e ) , e ) == True { } : Bool }
+# promise pk_restore_within_entry: a restore never starts past the entry's last tile.
+# harm pk_restore_within_entry: tiles past the entry's would be read from rows the slot never held.
+fe224fbc5144cde2  pk_rewritten_entry_readable  law pk_rewritten_entry_readable : for + x : Nat { pk_may_read ( pk_step ( pk_step ( PkReady { } , PkBeginWrite { } ) , PkWriteOk { } ) ) == True { } : Bool }
+# promise pk_rewritten_entry_readable: a readable entry that is written again, whole, is readable again.
+3dd5c2f7e85969f0  pk_ring_after_state  law pk_ring_after_state : for r : Nat for c : Nat for p : Nat for s : Nat { Nat.is_le ( Nat.add ( pk_state_off ( r , c , p ) , s ) , pk_ring_off ( r , c , p , s ) ) == True { } : Bool }
+# promise pk_ring_after_state: the ring image of a slot starts at or after the end of its state.
+# harm pk_ring_after_state: a ring image over the state would resume a prefill from the wrong recurrent state.
+6610a5438c11c184  pk_ring_image_serves  law pk_ring_image_serves : for + h : Bool for + f : Nat for + r : Nat { Bool.and ( pk_ring_use ( h , f , r ) , Nat.is_le ( r , f ) ) == False { } : Bool }
+# promise pk_ring_image_serves: a ring image with no valid row before the resume point is never put back.
+# harm pk_ring_image_serves: bytes would be copied that the drafter may not read, and it would be told that rows before the image's first valid one may be read.
+efc0acad78f5ed34  pk_ring_inside  law pk_ring_inside : for r : Nat for c : Nat for p : Nat for s : Nat for g : Nat { Nat.is_le ( Nat.add ( pk_ring_off ( r , c , p , s ) , g ) , pk_slot_bytes ( r , c , p , s , g ) ) == True { } : Bool }
+# promise pk_ring_inside: the ring image of a slot never has a byte past the end of the slot.
+# harm pk_ring_inside: the ring copy would overwrite the next slot's rows.
+1a9c046da6a144fe  pk_save_can_continue  law pk_save_can_continue : for + x : Nat { Nat.is_le ( 1n , pk_save_first ( True { } , 8n , 4n , 2n , 6n ) ) == True { } : Bool }
+# promise pk_save_can_continue: some save into the slot of the same conversation leaves tiles the slot holds uncopied.
+f1b46303e9401a20  pk_save_skips_shared_only  law pk_save_skips_shared_only : for + r : Bool for + s : Nat for + e : Nat for + tp : Nat for + p : Nat { Nat.is_lt ( s , Nat.mul ( pk_save_first ( r , s , e , 1n + tp , p ) , 1n + tp ) ) == False { } : Bool }
+# promise pk_save_skips_shared_only: the tiles a save leaves in a slot uncopied all lie inside the rows the parked prompt shares with the slot's entry.
+# harm pk_save_skips_shared_only: a slot would keep another prompt's rows under the parked prompt's tokens, and a restore from it would change the output.
+63b3300e72374c17  pk_save_unreadable_whole  law pk_save_unreadable_whole : for + s : Nat for + e : Nat for + t : Nat for + p : Nat { pk_save_first ( False { } , s , e , t , p ) == 0n : Nat }
+# promise pk_save_unreadable_whole: a save into a slot whose entry cannot be read copies every tile.
+# harm pk_save_unreadable_whole: tiles of a copy that failed would be taken for the parked prompt's rows.
+7ac1f8cb8cae6859  pk_save_within_position  law pk_save_within_position : for + r : Bool for + s : Nat for + e : Nat for + t : Nat for + p : Nat { Nat.is_lt ( p , pk_save_first ( r , s , e , t , p ) ) == False { } : Bool }
+# promise pk_save_within_position: a save never starts past the position being parked.
+# harm pk_save_within_position: the slot would be said to hold the parked position with rows of a longer, older entry under it and no state for them.
+f5b37dbb735da66b  pk_several_lanes_never_plan  law pk_several_lanes_never_plan : for + l : Nat for + k : Nat { pk_may_plan ( 1n + 1n + l , k ) == False { } : Bool }
+# promise pk_several_lanes_never_plan: an engine with several lanes plans no parking arena.
+# harm pk_several_lanes_never_plan: parking saves and restores the one lane's table; with several lanes it would describe the wrong lane's rows.
+9ac50d07e4236065  pk_slot_inside  law pk_slot_inside : for + i : Nat for + a : Nat for + sp : Nat { Bool.and ( Nat.is_lt ( i , pk_slot_count ( a , 1n + sp ) ) , Nat.is_lt ( a , Nat.add ( pk_slot_off ( i , 1n + sp ) , 1n + sp ) ) ) == False { } : Bool }
+# promise pk_slot_inside: a slot the arena holds never has a byte past the end of the arena.
+# harm pk_slot_inside: a save into the last slot would write outside the planned device allocation.
+204eff690c54fdf0  pk_slot_next  law pk_slot_next : for + i : Nat for + s : Nat { Nat.add ( pk_slot_off ( i , s ) , s ) == pk_slot_off ( 1n + i , s ) : Nat }
+# promise pk_slot_next: a slot ends where the next one starts, so two slots never overlap.
+# harm pk_slot_next: a save into one slot would overwrite the rows another prompt is restored from.
+ddb4a953d6d57bcd  pk_slot_tie_evicts_in_order  law pk_slot_tie_evicts_in_order : for + f : Nat for + fr : Bool for + u : Nat for + bfr : Bool for + bu : Nat { pk_slot_better ( f , fr , u , f , bfr , bu ) == pk_victim_better ( fr , u , bfr , bu ) : Bool }
+# promise pk_slot_tie_evicts_in_order: between two slots that keep the same number of tiles, the eviction order decides.
+# harm pk_slot_tie_evicts_in_order: a used slot would be evicted with a free one at hand, or the prompt used last before one not asked for.
+954d8200206b88f5  pk_slots_within_arena  law pk_slots_within_arena : for + a : Nat for + sp : Nat { Nat.is_lt ( a , Nat.mul ( pk_slot_count ( a , 1n + sp ) , 1n + sp ) ) == False { } : Bool }
+# promise pk_slots_within_arena: the slots an arena holds never need more bytes than the arena has.
+# harm pk_slots_within_arena: the last slot would lie past the planned device allocation.
+24f202bfb6fae9e4  pk_some_dropped_is_parked  law pk_some_dropped_is_parked : for + x : Nat { pk_must_park ( False { } , 0n , 4096n , False { } ) == True { } : Bool }
+# promise pk_some_dropped_is_parked: some request that drops a position no slot holds, with rows that were not zeroed, is parked.
+382c7c008407314d  pk_some_parked_is_restored  law pk_some_parked_is_restored : for + x : Nat { pk_restore_pick ( True { } , 0n , 4096n , 4096n ) == True { } : Bool }
+# promise pk_some_parked_is_restored: some readable entry that resumes a request further than the device does is taken.
+7ff2586ff137144f  pk_some_ring_image_used  law pk_some_ring_image_used : for + x : Nat { pk_ring_use ( True { } , 0n , 4096n ) == True { } : Bool }
+# promise pk_some_ring_image_used: some image with a valid row before the resume point is put back.
+2c7b34fbd5374c24  pk_state_after_rows  law pk_state_after_rows : for r : Nat for c : Nat for p : Nat { Nat.is_le ( pk_kv_bytes ( r , c , p ) , pk_state_off ( r , c , p ) ) == True { } : Bool }
+# promise pk_state_after_rows: the state of a slot starts at or after the end of its K/V rows.
+# harm pk_state_after_rows: a state over the last tiles' rows would give a restored request wrong K/V rows.
+9862c7a4c0b9a0f3  pk_state_inside  law pk_state_inside : for r : Nat for c : Nat for p : Nat for s : Nat for g : Nat { Nat.is_le ( Nat.add ( pk_state_off ( r , c , p ) , s ) , pk_slot_bytes ( r , c , p , s , g ) ) == True { } : Bool }
+# promise pk_state_inside: the recurrent state of a slot never has a byte past the end of the slot.
+# harm pk_state_inside: the state copy would overwrite the next slot's rows, which a later restore reads as K/V.
+776f2101235b2d74  pk_unreadable_never_restored  law pk_unreadable_never_restored : for + b : Nat for + o : Nat for + e : Nat { pk_restore_pick ( False { } , b , o , e ) == False { } : Bool }
+# promise pk_unreadable_never_restored: a request is never restored from an entry that cannot be read.
+# harm pk_unreadable_never_restored: rows of a copy that failed or is in the middle of a write would be taken for a prompt's K/V rows.
+d98ed7212a2444f1  pk_victim_never_itself  law pk_victim_never_itself : for + u : Nat { pk_victim_better ( False { } , u , False { } , u ) == False { } : Bool }
+# promise pk_victim_never_itself: a used slot is never a better one to take than itself.
+# harm pk_victim_never_itself: the walk over the slots would never settle on one.
+72040a3bd43f122a  pk_victim_one_way  law pk_victim_one_way : for + u : Nat for + b : Nat { Bool.and ( pk_victim_better ( False { } , u , False { } , b ) , pk_victim_better ( False { } , b , False { } , u ) ) == False { } : Bool }
+# promise pk_victim_one_way: of two used slots, each is never the better one to take than the other.
+# harm pk_victim_one_way: the slot taken would depend on the order the slots are looked at, and could change from one request to the next.
+37ffa7c1e302920f  pk_write_events_mean_it  law pk_write_events_mean_it : for ev : PkEv { Bool.or ( Bool.and ( pk_is_write_ok ( ev ) , Bool.not ( pk_may_read ( pk_step ( PkWriting { } , ev ) ) ) ) , Bool.and ( pk_is_begin_write ( ev ) , pk_is_free ( pk_step ( PkFree { } , ev ) ) ) ) == False { } : Bool }
+# promise pk_write_events_mean_it: only the event that makes a slot in the middle of a write readable counts as its success, and only the event that starts a write on a free slot counts as its start.
+# harm pk_write_events_mean_it: a failed write taken for a success would make a slot with part of a copy readable.
+6c975886e44b7bc0  pk_writing_needs_write_ok  law pk_writing_needs_write_ok : for e1 : PkEv for e2 : PkEv { Bool.and ( pk_may_read ( pk_step ( pk_step ( PkWriting { } , e1 ) , e2 ) ) , Bool.not ( Bool.or ( pk_is_write_ok ( e1 ) , pk_is_write_ok ( e2 ) ) ) ) == False { } : Bool }
+# promise pk_writing_needs_write_ok: a slot in the middle of a copy into it becomes readable within two steps only when one of them is that copy's success.
+# harm pk_writing_needs_write_ok: a read that "ends" on a slot that was never written whole would make it readable.
+67796cd72894fb21  pk_writing_reads_after_ok  law pk_writing_reads_after_ok : for ev : PkEv { Bool.and ( pk_may_read ( pk_step ( PkWriting { } , ev ) ) , Bool.not ( pk_is_write_ok ( ev ) ) ) == False { } : Bool }
+# promise pk_writing_reads_after_ok: an entry in the middle of a copy into its slot becomes readable only when that copy succeeded.
+# harm pk_writing_reads_after_ok: a request that arrives during a save would be restored from rows not all written yet.
+64a958e31502e0af  pk_written_entry_readable  law pk_written_entry_readable : for l : PkLife { Bool.and ( pk_may_read ( pk_step ( pk_step ( PkFree { } , PkBeginWrite { } ) , PkWriteOk { } ) ) , pk_may_read ( pk_step ( pk_step ( PkReady { } , PkBeginRead { } ) , PkReadOk { } ) ) ) == True { } : Bool }
+# promise pk_written_entry_readable: a slot that was written whole can be read, and can be read again after a restore from it.
+e55f8d2e57450db5  pk_zeroed_never_parked  law pk_zeroed_never_parked : for + c : Nat for + p : Nat for + k : Bool { pk_must_park ( True { } , c , p , k ) == False { } : Bool }
+# promise pk_zeroed_never_parked: rows that were zeroed since their prefill are never parked.
+# harm pk_zeroed_never_parked: a slot would hold zeros as a prompt's K/V rows, and a restore from it would change the output.
 fb68ef776588f49d  pool_alloc_conserved  law pool_alloc_conserved : for + a : Nat for + f : Nat for + req : Nat { pool_total ( pool_alloc ( PoolAcct { a , f } , req ) ) == Nat.add ( a , f ) : Nat }
 62d06ff92b1b645a  pool_alloc_within_capacity  law pool_alloc_within_capacity : for + a : Nat for + f : Nat for + req : Nat { Nat.is_le ( pool_allocated ( pool_alloc ( PoolAcct { a , f } , req ) ) , Nat.add ( a , f ) ) == True { } : Bool }
 504161b525faee92  pool_busy_never_evicted  law pool_busy_never_evicted : for pins : Nat { pool_can_evict ( pins , True { } ) == False { } : Bool }
