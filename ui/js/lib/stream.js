@@ -4,6 +4,8 @@
 // comments `:\n\n`, an error after the stream started as `data: {"error": ...}`. Gaudium adds `gaudium` (the engine's
 // per-request details: method, steps, accept sequence, switch step, prefix reuse) to the final chunk; nothing else changes.
 
+import { applyGhost } from './ghost.js';
+
 // Incremental SSE parser: feed() text in arbitrary pieces; onEvent({event, data, id}) per complete event.
 export function createSSEParser(onEvent) {
   let buf = '';
@@ -42,6 +44,7 @@ export function newSegment() {
   return {
     reasoning: '', content: '', toolCalls: [], finish: null, timings: null, gaudium: null, usage: null,
     error: null, id: null, progress: null, samples: [], firstTokenAt: null, sentAt: null, startedAt: null, done: false,
+    ghost: null,   // ghost drafts (lib/ghost.js), when the request asked for them
   };
 }
 
@@ -84,7 +87,9 @@ export function applyChunk(seg, data, now = 0) {
   }
   if (j.gaudium) seg.gaudium = j.gaudium;
   if (j.usage) seg.usage = j.usage;
-  return { seg, changed };
+  // (after the chunk's text: a settled draft's kept pieces are in this chunk's delta)
+  const ghost = j.gaudium_ghost ? applyGhost(seg, j.gaudium_ghost, now) : false;
+  return { seg, changed, ghost };
 }
 
 export function sampleOf(t, now) {

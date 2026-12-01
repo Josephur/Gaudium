@@ -47,6 +47,7 @@ export function buildBody(messages, s, tools) {
   if (s.method && s.method !== 'default') b.gaudium_method = s.method;
   if (tools && tools.length) b.tools = tools;
   if (s.a2ui) b.gaudium_a2ui = { supportedCatalogIds: [BASIC_CATALOG] };   // this page draws A2UI surfaces: the server adds the model's instructions
+  if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
   if (s.custom && s.custom.trim()) { try { Object.assign(b, JSON.parse(s.custom)); } catch { /* shown as invalid in settings */ } }
   return b;
 }

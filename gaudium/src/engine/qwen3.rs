@@ -218,6 +218,9 @@ pub struct Qwen3GenParams {
     /// Per-token log-probabilities: every emitted token's entry goes to this tap before the
     /// token goes to `on_token` (`None`: the request does not ask; nothing is read back).
     pub logprobs: Option<crate::logprobs::LogprobTap>,
+    /// Ghost drafts (`crate::ghost`): every chain speculative step's drafts go to this tap while
+    /// the step runs (`None`: the request does not ask; nothing more is read back).
+    pub ghost: Option<crate::ghost::GhostTap>,
 }
 
 impl Qwen3GenParams {
@@ -250,6 +253,7 @@ impl Default for Qwen3GenParams {
             penalties: crate::sampler_penalty::Penalties::default(),
             grammar: None,
             logprobs: None,
+            ghost: None,
         }
     }
 }

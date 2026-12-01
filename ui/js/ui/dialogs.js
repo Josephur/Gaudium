@@ -5,6 +5,7 @@ import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
 import { placementOf, drafterNames } from '../lib/model.js';
 import { uid } from '../lib/tree.js';
+import { ghostOffered } from '../lib/ghost.js';
 
 function Dialog({ title, onClose, children, foot, narrow, tabs }) {
   const ref = useRef(null);
@@ -62,6 +63,8 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
       <label class="check"><input type="checkbox" checked=${s.telemetry} onChange=${(e) => set('telemetry', e.target.checked)} /><span>Show the engine readout while a reply streams (speed, tokens per step, HBM flow, the step split)</span></label>
       <label class=${cx('check', !a2uiOffered && 'off')} title=${a2uiOffered ? '' : 'The server was started without --a2ui'}><input type="checkbox" id="s-a2ui" disabled=${!a2uiOffered} checked=${!!s.a2ui && a2uiOffered} onChange=${(e) => set('a2ui', e.target.checked)} />
         <span>Interactive interfaces (A2UI): the model may answer with forms, pickers, cards and buttons that are drawn in the chat, and it is told what you press. This adds the format's instructions to the system prompt of every request${a2uiOffered ? '.' : ' (the server was started without --a2ui).'}</span></label>
+      ${ghostOffered(props) ? html`<label class="check"><input type="checkbox" id="s-ghost" checked=${s.ghost !== false} onChange=${(e) => set('ghost', e.target.checked)} />
+        <span>Ghost drafts: while a reply streams, the drafter's guesses for the next tokens show in grey ahead of the text; the ones the model keeps become text, the rest fade (this server has them on). The tokens are the same either way.</span></label>` : null}
       <${Field} id="s-key" label="API key" help="Only if the server was started with --api-key. Kept in this browser.">
         <input id="s-key" type="password" value=${s.apiKey} autocomplete="off" onInput=${(e) => set('apiKey', e.target.value)} /></${Field}>` : null}
     ${tab === 'sampling' ? html`

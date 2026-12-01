@@ -364,6 +364,15 @@ fn print_usage() {
          \x20                       never names the <a2ui-json> tags is not used: the last good\n\
          \x20                       version (or the built-in text) stays, the reason is logged and\n\
          \x20                       shown under instructions_source in GET /gaudium/a2ui\n\
+         \x20 --ghost-drafts        Offer ghost drafts: a streamed chat request of one choice that\n\
+         \x20                       asks with the field gaudium_ghost: true is shown the drafts each\n\
+         \x20                       speculative step verifies while the step runs (a gaudium_ghost\n\
+         \x20                       member on its chunks: the step's drafts as text, then how many\n\
+         \x20                       became text and how many faded). Read-only: the tokens are the\n\
+         \x20                       same with it on or off. /props says ghost_drafts when it is on;\n\
+         \x20                       the Web UI then offers it in its settings. Requests that do not\n\
+         \x20                       ask are unchanged. Chain DSpine / MTP steps of the Qwen engine\n\
+         \x20                       without --parallel; other engines send no drafts\n\
          \x20 --tls-cert <file>     Serve HTTPS as well: the PEM certificate (with its chain) for\n\
          \x20 --tls-key <file>      the server, and its unencrypted PEM private key. HTTP and HTTPS\n\
          \x20                       then share the port, and a plain-HTTP request is answered with a\n\
@@ -2975,6 +2984,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut a2ui_prompt: Option<PathBuf> = env::var_os("GAUDIUM_A2UI_PROMPT")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut ghost_drafts = false;
     let mut verbose = false;
     let mut debug_endpoints = false;
     let mut files_dir: Option<PathBuf> = None;
@@ -3279,6 +3289,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--api-key" => api_key = Some(next_val(&mut i, "--api-key")?),
             "--a2ui" => a2ui = true,
+            "--ghost-drafts" => ghost_drafts = true,
             "--a2ui-prompt" => {
                 a2ui_prompt = Some(PathBuf::from(next_val(&mut i, "--a2ui-prompt")?))
             }
@@ -3509,6 +3520,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         api_key,
         a2ui,
         a2ui_prompt,
+        ghost_drafts,
         verbose,
         debug_endpoints,
         per_model,

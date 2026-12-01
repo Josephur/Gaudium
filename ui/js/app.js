@@ -18,6 +18,7 @@ import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effort
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { visionLimits } from './lib/media.js';
 import { newSegment } from './lib/stream.js';
+import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
 import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed } from './lib/settings.js';
 
@@ -201,6 +202,7 @@ const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabl
 function sendSettings() {
   let s = effSettings(S().settings);
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
+  s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   return forcedGreedy(s) ? { ...s, temperature: 0 } : s;
 }
 function defaultMethod(snap) {
@@ -236,6 +238,7 @@ function finishSegment(seg, live) {
   g.stats = finalStats(seg);
   g.live = live && live.rec ? live.rec : null;
   delete g.samples; delete g.progress; delete g.done;
+  if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
   if (g.gaudium && g.gaudium.tokens) { g.gaudium = { ...g.gaudium }; delete g.gaudium.tokens; }   // ids are not needed in the browser
   return g;
 }

@@ -231,6 +231,9 @@ pub(super) struct StreamOut {
     pub logprobs: bool,
     /// Log-probability entries not written yet (one per token, in order).
     lp_pending: Vec<LpEntry>,
+    /// Ghost drafts (`server/ghost.rs`): `None` unless the request asked and the server offers
+    /// them.
+    ghost: Option<super::ghost::GhostOut>,
 }
 
 /// One generated token's log-probability entry, in the shape of the stream's form (each field
@@ -296,6 +299,29 @@ impl StreamOut {
             chunks: 0,
             logprobs: false,
             lp_pending: Vec::new(),
+            ghost: None,
+        }
+    }
+
+    /// A writer whose chunks carry ghost drafts (`gaudium_ghost`, `server/ghost.rs`). Only a
+    /// chat-completion stream with the engine's launch feed carries them: their settling is
+    /// paired with the launches the feed reports.
+    pub fn with_ghost(mut self, on: bool) -> Self {
+        self.ghost = (on && self.feed && self.form == ChunkForm::Chat && self.stream.is_some())
+            .then(super::ghost::GhostOut::default);
+        self
+    }
+
+    /// The drafts of the step running now, as text pieces (`ghost::pieces`). A draft read
+    /// before the report of the step collected just before it goes out with that report;
+    /// otherwise it goes out at once, in a chunk of its own.
+    pub fn on_ghost(&mut self, pieces: &[String], width: u64, before_report: bool) {
+        let Some(g) = self.ghost.as_mut() else {
+            return;
+        };
+        if let Some(member) = g.draft(pieces, width, !before_report) {
+            let chunk = format!("data: {{{},\"choices\":[],{member}}}\n\n", self.chunk_head);
+            self.write(&chunk);
         }
     }
 
@@ -461,6 +487,9 @@ impl StreamOut {
         }
         self.last = Some(*ev);
         self.covered = ev.gen_tokens;
+        if let (Some(g), LaunchKind::Step) = (self.ghost.as_mut(), ev.kind) {
+            g.step(ev.launch_accepted, ev.launch_emitted);
+        }
         if self.seen >= self.covered {
             self.flush();
         }
@@ -518,15 +547,18 @@ impl StreamOut {
         if self.stream.is_none() {
             return;
         }
-        if !has_text && !self.timings_per_token {
+        // ghost drafts ride on the chunk of the launch they follow
+        let ghost = self.ghost.as_mut().map(|g| g.take_member()).unwrap_or_default();
+        if !has_text && !self.timings_per_token && ghost.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending);
-        let timings = if self.timings_per_token {
+        let mut timings = if self.timings_per_token {
             format!(",\"timings\":{}", self.timings().json())
         } else {
             String::new()
         };
+        timings.push_str(&ghost);
         // a chunk without text keeps the entries for the next one that has text
         let lp = if has_text {
             self.take_logprobs_json()
@@ -829,6 +861,110 @@ mod tests {
         assert_eq!(timing(&c[1], "predicted_n"), Some(2));
         assert!(c[1].get("timings").unwrap().get("launches").is_none());
         assert!(c[1].get("timings").unwrap().get("draft_n").is_none());
+    }
+
+    /// The launches of a short speculative reply: the first token, then two steps of two
+    /// tokens (one accepted draft each). `ghosts`: hand the writer the drafts the engine would.
+    fn ghost_run(w: &mut StreamOut, ghosts: bool) {
+        let step = |gen: u64, n: u64| LaunchEvent {
+            launch_emitted: 2,
+            launch_drafted: 3,
+            launch_accepted: 1,
+            ..ev(LaunchKind::Step, gen, n, 3 * n, n, 5.0)
+        };
+        let s = |x: &[&str]| x.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        w.push_token(text("", "A"));
+        w.on_event(&ev(LaunchKind::First, 1, 0, 0, 0, 0.0));
+        if ghosts {
+            // step 1 launched with nothing in flight: its drafts go at once
+            w.on_ghost(&s(&["b", "x", "y"]), 3, false);
+        }
+        w.push_token(text("", "b"));
+        w.push_token(text("", "c"));
+        if ghosts {
+            // step 2 was in flight when step 1 landed: its drafts go with step 1's report
+            w.on_ghost(&s(&["d", "z"]), 3, true);
+        }
+        w.on_event(&step(3, 1));
+        w.push_token(text("", "d"));
+        w.push_token(text("", "e"));
+        w.on_event(&step(5, 2));
+    }
+
+    fn raw(mut rx: TcpStream) -> String {
+        let mut s = String::new();
+        rx.read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn ghost_drafts_go_before_their_step_and_settle_with_it() {
+        let (tx, rx) = pair();
+        let mut w = writer(tx, true, false).with_ghost(true);
+        ghost_run(&mut w, true);
+        drop(w);
+        let c = payloads(rx);
+        assert_eq!(c.len(), 4, "first token, a ghost of its own, two steps");
+        let g = |i: usize| c[i].get("gaudium_ghost");
+        assert!(g(0).is_none());
+        // the ghost of step 1 has no text and no choice
+        assert_eq!(c[1].get("choices").and_then(JsonValue::as_array).map(|a| a.len()), Some(0));
+        let d = g(1).unwrap().get("draft").unwrap();
+        assert_eq!(d.get("width").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(d.get("tokens").and_then(JsonValue::as_array).map(|a| a.len()), Some(3));
+        assert!(g(1).unwrap().get("settle").is_none());
+        // step 1's chunk: its text, its settling (one of three became text), step 2's drafts
+        let content = c[2]
+            .get("choices")
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|x| x.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(content, Some("bc"));
+        let st = g(2).unwrap().get("settle").unwrap();
+        assert_eq!(st.get("solid").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(st.get("faded").and_then(JsonValue::as_u64), Some(2));
+        assert!(g(2).unwrap().get("draft").is_some());
+        // step 2's chunk settles step 2's drafts and shows nothing new
+        let st = g(3).unwrap().get("settle").unwrap();
+        assert_eq!(st.get("solid").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(st.get("faded").and_then(JsonValue::as_u64), Some(1));
+        assert!(g(3).unwrap().get("draft").is_none());
+    }
+
+    /// A writer that did not ask writes the same bytes as before the feature, also when the
+    /// engine hands it drafts; one that asked but got none writes them too.
+    #[test]
+    fn without_ghost_drafts_the_stream_is_byte_identical() {
+        let run = |ghost: Option<bool>, drafts: bool| {
+            let (tx, rx) = pair();
+            let w = writer(tx, true, false);
+            let mut w = match ghost {
+                Some(on) => w.with_ghost(on),
+                None => w,
+            };
+            ghost_run(&mut w, drafts);
+            drop(w);
+            raw(rx)
+        };
+        let before = run(None, false);
+        assert!(!before.contains("gaudium_ghost"));
+        assert_eq!(run(Some(false), true), before);
+        assert_eq!(run(None, true), before);
+        assert_eq!(run(Some(true), false), before);
+        assert_ne!(run(Some(true), true), before);
+    }
+
+    #[test]
+    fn ghost_drafts_need_a_chat_stream_with_a_launch_feed() {
+        let (tx, _rx) = pair();
+        assert!(writer(tx, false, false).with_ghost(true).ghost.is_none());
+        let w = StreamOut::new(None, "x", "m", 7, true, false, 5, true, Arc::new(AtomicBool::new(false)), ChunkForm::Chat);
+        assert!(w.with_ghost(true).ghost.is_none());
+        let (tx, _rx) = pair();
+        let w = StreamOut::new(Some(SseSink::new(tx.into())), "x", "m", 7, true, false, 5, true, Arc::new(AtomicBool::new(false)), ChunkForm::Text);
+        assert!(w.with_ghost(true).ghost.is_none());
     }
 
     #[test]
