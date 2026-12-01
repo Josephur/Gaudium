@@ -134,6 +134,16 @@ fn print_usage() {
          \x20                       256; from 1 to 16384); the oldest records are overwritten. The\n\
          \x20                       file's whole size is reserved on disk at the start; without the\n\
          \x20                       room the recorder stays off and the engine runs on\n\
+         \x20 --check-placement <dir>\n\
+         \x20                       Diagnostic, opt-in (default: off). Has the graph compiler write\n\
+         \x20                       its record of every graph it compiles into <dir> (sets\n\
+         \x20                       DUMP_POST_GRAPHS=<dir> in the process environment), compiles\n\
+         \x20                       every recipe (the recipe cache is not read; it is still\n\
+         \x20                       written) and refuses a recipe whose compiler workspace tensors\n\
+         \x20                       share a byte with a kept tensor (a K/V cache, a ring). The\n\
+         \x20                       record of a recipe that passes is deleted, a refused one's\n\
+         \x20                       stays. Works with --build-cache (no card); the records are\n\
+         \x20                       large (megabytes per recipe)\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -514,6 +524,9 @@ fn print_usage() {
          \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
          \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
          \x20                       device acquire\n\
+         SDK environment variable the engine sets only with --check-placement:\n\
+         \x20 DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its\n\
+         \x20                       record of each compiled graph there\n\
          Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
          fingerprints it touches):\n\
          \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
@@ -3532,11 +3545,23 @@ fn main() {
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let mut comm_layer_off = false;
+    let mut placement_dir = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
             continue;
+        }
+        match gaudium::synapse::placement::take_flag(&mut args) {
+            Ok(Some(d)) => {
+                placement_dir = Some(d);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         match flight.take_one(&mut args) {
             Ok(true) => continue,
@@ -3568,6 +3593,13 @@ fn main() {
     }
     if let Some(cfg) = flight {
         gaudium::synapse::flight_recorder::configure(cfg);
+    }
+    if let Some(dir) = placement_dir {
+        // before any mode loads the runtime library, while the process is single-threaded
+        if let Err(e) = gaudium::synapse::placement::configure(dir) {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
     }
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

@@ -506,6 +506,9 @@ fn append_attn_first_tile(
         gb.add_persistent_tensor(format!("{lpfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
     let vcache =
         gb.add_persistent_tensor(format!("{lpfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
+    // the prep writes the tile's rows; the earlier rows are context (`GraphBuilder::mark_kept`)
+    gb.mark_kept(kcache);
+    gb.mark_kept(vcache);
     gb.add_node(
         g_aprep,
         format!("{lpfx}attn_prep"),
@@ -2390,6 +2393,25 @@ mod tests {
         assert!(!PrefillOpts::parse("wave=0").unwrap().wave);
         assert!(!PrefillOpts::parse("plain").unwrap().wave);
         assert!(PrefillOpts::parse("plain,wave=1").unwrap().wave);
+    }
+
+    #[test]
+    fn the_fast_tile_keeps_its_caches_from_the_compiler() {
+        // #180: the tile's prep writes its rows of the K/V cache; the rest is context
+        let spec = dense_spec();
+        let form = TileForm {
+            fastexp: true,
+            groups: 2,
+            ..TileForm::PLAIN
+        };
+        for nch in [1, 2, 8] {
+            let gb = build_attn_tile_graph(&spec, 256, 4096 * nch, nch, &form, &[], &[]);
+            assert_eq!(
+                crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb),
+                2,
+                "C{nch}"
+            );
+        }
     }
 
     #[test]
