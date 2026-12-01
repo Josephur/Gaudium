@@ -1,0 +1,45 @@
+# TPC kernels on the simulator
+
+`make -C kernels sim-run` runs Gaudium TPC kernels on the TPC simulator of the Intel Gaudi SDK
+(`habanalabs-tools`: `libtpc_tests_core_ext.so` and its headers under `/usr/lib/habanatools`),
+without a card, and compares their outputs with host references.
+
+```bash
+make -C kernels -j"$(nproc)" sim-run                  # builds what it needs, then runs every case
+build/kernels/sim_check build/kernels add_norm        # one case
+```
+
+Each case of `kernels/sim/sim_check.cpp` instantiates its kernel through Gaudium's own glue
+library (`InstantiateTpcKernel` of `libgaudium_tpc.so`, as the graph compiler does: the same
+ELF, index space, access patterns and scalar parameters the engine gets), lays out host
+buffers as TPC tensor descriptors and runs the kernel with `tpc_tests::RunSimulation`. The
+simulator also checks the kernel's index-space access patterns. A case prints `pass` with the
+simulated cycle count, or what differed.
+
+| Case | Kernel | Checks |
+|---|---|---|
+| `zero` | `gaudium_zero` (`zero_gaudi2.c`) | a `{64, 2048}` block filled with other values is all zero afterwards |
+| `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
+| `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
+| `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |
+
+## What it does not see
+
+The simulator models the TPC's instructions and numerics, not its timing or its store queue: a
+store is visible to the next load at once. A hazard that only shows on the card (the "stale
+zeros" note in `add_norm_gaudi2.c`) is out of its reach, and so is anything about the graph the
+kernel runs in. The regression gate ([docs/gate.md](gate.md)) covers the kernels on the card.
+
+## In CI
+
+The hosted CI installs `habanalabs-tools` to compile the kernels and runs `sim-run` after the
+compile check. Nothing of the SDK is cached or uploaded, and `sim_check` stays in
+`build/kernels/`, which never reaches a release.
+
+## Adding a case
+
+A case is a function in `sim_check.cpp` that fills host buffers, calls `simulate()` with the
+kernel's GUID, its inputs, outputs and node parameters, and compares the outputs with a
+reference written plainly in C++ (never copied from another stack). Set the kernel's
+`GAUDIUM_<KERNEL>_ELF` variable in `main` from the table in `gaudium/src/kernels.rs`, and add the
+kernel's object to the prerequisites of `sim-run` in `kernels/Makefile`.

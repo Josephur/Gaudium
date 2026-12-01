@@ -168,6 +168,10 @@ jobs:
       - name: Kernels and glue libraries compile
         run: make -C kernels -j"$(nproc)" HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
 
+      # A few kernels run on the SDK's TPC simulator against host references (docs/kernel-sim.md): no card.
+      - name: Kernels on the TPC simulator
+        run: make -C kernels sim-run HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
+
       - name: Package (binary, Web UI and kernel sources; no compiled kernel)
         run: |
           packaging/package-release.sh --sdk-version "$SDK_VERSION" --out dist
