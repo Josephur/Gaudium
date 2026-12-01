@@ -783,6 +783,8 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             // `--flight-recorder` given to the suite: each row's process records to its own file
             let fr = crate::synapse::flight_recorder::child_options(&row_dir.join("flight-recorder.bin"));
             args.splice(0..0, fr);
+            // `--circuit-breaker` given to the suite: each row's process watches its requests
+            args.splice(0..0, crate::circuit_breaker::child_options());
         }
         eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
         let t0 = Instant::now();

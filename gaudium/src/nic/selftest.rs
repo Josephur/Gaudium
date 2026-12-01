@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::layout as fw;
 use super::twin::{self, RadarShape, Summary};
-use super::wire::{self, Piece, ProbeSetup, RadarSetup};
+use super::wire::{self, Piece, ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::fp8::{e4m3_to_f32, f32_to_bf16_rne};
 use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::SynapseApi;
@@ -237,6 +237,46 @@ fn probe_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, w_addr: u64, t
     Ok(())
 }
 
+/// The watchdog's rows: logits of the served models' vocabulary (248,320 BF16 elements), one row
+/// clean, the others with a NaN or an infinity planted at one element; every scan is checked
+/// against the model and timed.
+const WD_ELEMS: u64 = 248_320;
+const WD_ROWS: u64 = 16;
+
+fn watchdog_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, addr: u64, rng: &mut Rng) -> Result<(), String> {
+    let stride = v::nc_bf16_row(WD_ELEMS);
+    let setup = WatchdogSetup { elems: WD_ELEMS, stride };
+    let mut buf = rng.bf16((WD_ROWS * WD_ELEMS) as usize);
+    // the test data has no infinity or NaN of its own: keep only finite values
+    for c in buf.chunks_mut(2) {
+        if (u16::from_le_bytes([c[0], c[1]]) >> 7) & 0xff == 0xff {
+            c[1] &= 0x80;
+        }
+    }
+    let plant = [(3usize, 0usize, 0x7fc0u16), (5, 248_319, 0xff80), (5, 17, 0x7f80), (9, 124_161, 0xffff)];
+    for &(r, e, bits) in &plant {
+        let at = r * WD_ELEMS as usize * 2 + 2 * e;
+        buf[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+    dev.copy_h2d_sync(&buf, addr).map_err(|e| format!("upload the watchdog's rows: {e}"))?;
+    setup.configure(core)?;
+    for rows in [vec![0u32], vec![3], vec![1, 2, 4], vec![5], (0..WD_ROWS as u32).collect::<Vec<_>>()] {
+        let (found, ack) = setup.scan(core, addr, &rows)?;
+        let data: Vec<&[u8]> = rows.iter().map(|&r| &buf[(r as u64 * stride) as usize..((r as u64 * stride) + 2 * WD_ELEMS) as usize]).collect();
+        let (bad, first) = twin::nonfinite(&data, WD_ELEMS as usize);
+        if (found.bad, found.first) != (bad, first) {
+            return Err(format!("watchdog scan of rows {rows:?}: {} non-finite, first {:?}; the model says {bad}, {first:?}", found.bad, found.first));
+        }
+        println!(
+            "NIC SELFTEST watchdog: rows {rows:?} of {WD_ELEMS} elements: {} non-finite (equal to the model); {:.3} ms ({:.3} ms per row)",
+            found.bad,
+            ms(ack.value),
+            ms(ack.value) / rows.len() as f64
+        );
+    }
+    Ok(())
+}
+
 /// Runs the self-check. Needs `--no-comm-layer --nic-firmware <image>` in front.
 pub fn run() -> Result<(), String> {
     if super::start::started().is_none() {
@@ -254,7 +294,9 @@ pub fn run() -> Result<(), String> {
     let arena_bytes = 2 * fw::WIN_SPAN;
     let sum_bytes = v::nc_rows_bytes(fw::MAX_CHUNKS, v::rd_row_bytes(4, 256, fw::EXP_PAD));
     let (qb_bytes, w_bytes, tap_bytes) = (4 * 6 * 16 * 256 * 2u64, 8 * 5120u64, 32 * 5120 * 2u64);
-    let planned = arena_bytes + sum_bytes + qb_bytes + w_bytes + tap_bytes + 4096;
+    // the watchdog's rows, when its core answers
+    let wd_bytes = if cores.watchdog.is_some() { v::nc_rows_bytes(WD_ROWS, v::nc_bf16_row(WD_ELEMS)) } else { 0 };
+    let planned = arena_bytes + sum_bytes + qb_bytes + w_bytes + tap_bytes + wd_bytes + 4096;
     dev.check_plan_fits(planned, 64 << 20).map_err(|e| e.to_string())?;
     let mut alloc = |bytes: u64, label: &str| dev.dmalloc(bytes, HbmCat::CatOther, label).map_err(|e| e.to_string());
     let arena = alloc(arena_bytes, "nic_selftest_keys")?;
@@ -262,13 +304,24 @@ pub fn run() -> Result<(), String> {
     let qb_addr = alloc(qb_bytes, "nic_selftest_queries")?;
     let w_addr = alloc(w_bytes, "nic_selftest_weights")?;
     let tap_addr = alloc(tap_bytes, "nic_selftest_hidden")?;
+    let wd_addr = if wd_bytes > 0 { Some(alloc(wd_bytes, "nic_selftest_logits")?) } else { None };
     dev.seal_with_shared_workspace(4096).map_err(|e| e.to_string())?;
+    if let Some(a) = wd_addr {
+        if !wire::in_device_range(a, wd_bytes) {
+            return Err(format!("the logits buffer at {a:#x} is outside the device range the firmware accepts"));
+        }
+    }
     for (what, addr, bytes) in [("keys", arena, arena_bytes), ("summaries", sum_addr, sum_bytes), ("queries", qb_addr, qb_bytes), ("weights", w_addr, w_bytes), ("hidden rows", tap_addr, tap_bytes)] {
         if !wire::in_device_range(addr, bytes) {
             return Err(format!("the {what} buffer at {addr:#x} is outside the device range the firmware accepts"));
         }
     }
-    println!("NIC SELFTEST: device open, firmware answering on ARC {} and {}", fw::ARC_RADAR, fw::ARC_PROBES);
+    println!(
+        "NIC SELFTEST: device open, firmware answering on ARC {} and {}{}",
+        fw::ARC_RADAR,
+        fw::ARC_PROBES,
+        if cores.watchdog.is_some() { format!(" and {}", fw::ARC_WATCHDOG) } else { String::new() }
+    );
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     {
         let mut c = radar.lock().map_err(|_| "radar core lock")?;
@@ -278,6 +331,13 @@ pub fn run() -> Result<(), String> {
     {
         let mut c = probes.lock().map_err(|_| "probe core lock")?;
         probe_pass(&dev, &mut c, w_addr, tap_addr, &mut rng)?;
+    }
+    match (&cores.watchdog, wd_addr) {
+        (Some(wd), Some(a)) => {
+            let mut c = wd.lock().map_err(|_| "watchdog core lock")?;
+            watchdog_pass(&dev, &mut c, a, &mut rng)?;
+        }
+        _ => println!("NIC SELFTEST watchdog: skipped (ARC {} does not answer with the watchdog role)", fw::ARC_WATCHDOG),
     }
     drop(dev); // stops the cores (windows back), frees the buffers, releases the device
     println!("NIC SELFTEST PASS");

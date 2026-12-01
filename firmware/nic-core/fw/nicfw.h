@@ -2,7 +2,8 @@
  *
  * One image is loaded on every NIC queue-manager ARC core of a Gaudi 2 (the runtime loads one
  * image per engine cluster). A core takes its role from its ARC number: one core summarises and
- * scores the context ("radar"), one runs linear probes on hidden-state rows ("probes"), every
+ * scores the context ("radar"), one runs linear probes on hidden-state rows ("probes"), one looks
+ * for non-finite elements in rows of a step's logits ("watchdog", for the circuit breaker), every
  * other core answers the runtime's start handshake and idles.
  *
  * Everything the engine and a core exchange lives in the core's own data memory (DCCM, 32 KiB):
@@ -28,9 +29,11 @@
 /* roles, by ARC number (the NIC queue-manager cores of a Gaudi 2 are ARC 45..68) */
 #define NICFW_ARC_RADAR        45
 #define NICFW_ARC_PROBES       46
+#define NICFW_ARC_WATCHDOG     68
 #define NICFW_ROLE_IDLE        0
 #define NICFW_ROLE_RADAR       1
 #define NICFW_ROLE_PROBES      2
+#define NICFW_ROLE_WATCHDOG    3
 
 /* start acknowledgement to the runtime: every engine core writes 1 to the address the runtime
  * left in aux SCRATCHPAD_0, a queue manager's fence register in config space (0xF4xxA2A0). */
@@ -49,6 +52,8 @@
 #define NICFW_REQ_RADAR_SCORE  18
 #define NICFW_REQ_PROBE_CONFIG 32
 #define NICFW_REQ_PROBE_STEP   33
+#define NICFW_REQ_WD_CONFIG    48
+#define NICFW_REQ_WD_SCAN      49
 
 /* answer status */
 #define NICFW_OK               0
@@ -92,6 +97,7 @@
 #define NICFW_MAX_PROBES       16
 #define NICFW_MAX_HIDDEN       8192
 #define NICFW_EXP_PAD          8              /* exponent bytes after a summary row */
+#define NICFW_MAX_WD_ELEMS     0x80000        /* BF16 elements of one row the watchdog scans */
 
 /* fixed-point decoding of BF16: an element with exponent field e and 8-bit significand m
  * (hidden one included) becomes m << (e - base) (rounded right shift when e < base);
@@ -130,6 +136,17 @@
 #define NICFW_PS_TAP_LO        0
 #define NICFW_PS_TAP_HI        1
 #define NICFW_PS_ROWS          2
+/* WD_CONFIG: a0 = BF16 elements of a row, a1 = bytes from one row to the next */
+/* WD_SCAN: a0 = rows; parameter words: the buffer (low, high), then a0 row numbers.
+ * Results: non-finite elements, the first one's row (as listed), element and bits. */
+#define NICFW_WS_TAP_LO        0
+#define NICFW_WS_TAP_HI        1
+#define NICFW_WS_ROWS          2
+#define NICFW_WR_BAD           0
+#define NICFW_WR_ROW           1
+#define NICFW_WR_ELEM          2
+#define NICFW_WR_BITS          3
+#define NICFW_WR_NONE          0xFFFFFFFFu    /* row / element words when nothing was found */
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>

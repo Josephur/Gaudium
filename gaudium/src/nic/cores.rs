@@ -2,7 +2,7 @@
 //! the process, the one-request mailbox in it, and the core's session state.
 //!
 //! The driver exposes every engine core's data memory as a block a process may map (the runtime
-//! maps them the same way). The engine maps the blocks of the two cores that have a role, checks
+//! maps them the same way). The engine maps the blocks of the three cores that have a role, checks
 //! that its firmware runs there (magic, interface version, state, role, start acknowledgement,
 //! a moving heartbeat and an answered ping), and from then on talks to a core only through the
 //! mailbox: it writes parameter words and a request, the core writes result words and an
@@ -169,7 +169,7 @@ impl CoreLink {
             return Err(self.fail(v::NcEvent::NcTrouble, format!("request {kind} was refused with status {status}")));
         }
         self.step(match kind {
-            fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG => v::NcEvent::NcConfigOk,
+            fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG => v::NcEvent::NcConfigOk,
             _ => v::NcEvent::NcAnswer,
         });
         Ok(Ack { value: self.blk(block::ACK_VALUE), extra: self.blk(block::ACK_EXTRA) })
@@ -250,8 +250,8 @@ fn ask_of(kind: u32) -> Option<v::NcAsk> {
     match kind {
         fw::REQ_PING => Some(v::NcAsk::NcAskPing),
         fw::REQ_STOP => Some(v::NcAsk::NcAskStop),
-        fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG => Some(v::NcAsk::NcAskConfig),
-        fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE | fw::REQ_PROBE_STEP => Some(v::NcAsk::NcAskWork),
+        fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG => Some(v::NcAsk::NcAskConfig),
+        fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE | fw::REQ_PROBE_STEP | fw::REQ_WD_SCAN => Some(v::NcAsk::NcAskWork),
         _ => None,
     }
 }
@@ -274,10 +274,12 @@ const QUIET_WAIT: Duration = Duration::from_secs(2);
 pub struct NicCores {
     pub radar: Option<Arc<Mutex<CoreLink>>>,
     pub probes: Option<Arc<Mutex<CoreLink>>>,
+    /// The circuit breaker's watchdog (`--circuit-breaker-nic`).
+    pub watchdog: Option<Arc<Mutex<CoreLink>>>,
 }
 
 impl NicCores {
-    /// Stops both cores: they put their windows back and are sent nothing more. Called when the
+    /// Stops the cores: they put their windows back and are sent nothing more. Called when the
     /// device closes, after the streams are drained and before any device memory is freed.
     /// Returns whether every core is known to read no device memory any more; a core with a
     /// request still unanswered after `QUIET_WAIT` is not, and neither is one whose link another
@@ -285,7 +287,7 @@ impl NicCores {
     #[must_use]
     pub fn stop(&self) -> bool {
         let mut quiet = true;
-        for c in [&self.radar, &self.probes].into_iter().flatten() {
+        for c in [&self.radar, &self.probes, &self.watchdog].into_iter().flatten() {
             quiet &= match c.lock() {
                 Ok(mut c) => c.stop(QUIET_WAIT),
                 Err(_) => false,
@@ -343,7 +345,7 @@ fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
     Ok(c)
 }
 
-/// Finds the engine's firmware on the two cores with a role, for a device just opened, when
+/// Finds the engine's firmware on the three cores with a role, for a device just opened, when
 /// `--nic-firmware` was given. Runs on the thread that opened the device. A core that does not
 /// check out is logged and left alone; the features built on it then stay off.
 pub fn start_for_device() -> Option<NicCores> {
@@ -362,12 +364,14 @@ pub fn start_for_device() -> Option<NicCores> {
     let cores = NicCores {
         radar: open(fw::ARC_RADAR, fw::ROLE_RADAR, "context radar"),
         probes: open(fw::ARC_PROBES, fw::ROLE_PROBES, "mind reader"),
+        watchdog: open(fw::ARC_WATCHDOG, fw::ROLE_WATCHDOG, "circuit breaker"),
     };
-    let n = usize::from(cores.radar.is_some()) + usize::from(cores.probes.is_some());
+    let n = [&cores.radar, &cores.probes, &cores.watchdog].iter().filter(|c| c.is_some()).count();
     eprintln!(
-        "[gaudium] NIC cores: the engine's firmware answers on {n} of 2 cores with a role (ARC {} and {}); the other 22 only acknowledged the start",
+        "[gaudium] NIC cores: the engine's firmware answers on {n} of 3 cores with a role (ARC {}, {} and {}); the other 21 only acknowledged the start",
         fw::ARC_RADAR,
-        fw::ARC_PROBES
+        fw::ARC_PROBES,
+        fw::ARC_WATCHDOG
     );
     (n > 0).then_some(cores)
 }
@@ -478,7 +482,7 @@ mod tests {
     fn work_is_refused_before_a_configuration_and_unknown_requests_always() {
         let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
         let mut c = fake(&mut mem);
-        for kind in [fw::REQ_RADAR_CHUNK, fw::REQ_RADAR_SCORE, fw::REQ_PROBE_STEP, 99] {
+        for kind in [fw::REQ_RADAR_CHUNK, fw::REQ_RADAR_SCORE, fw::REQ_PROBE_STEP, fw::REQ_WD_SCAN, 99] {
             assert!(c.request(kind, [0; 4], &[], Duration::from_millis(5)).is_err());
         }
         // nothing was written, and the core is still in use

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_scenario.py <radar|probes|idle> > scenario_<name>.txt
+"""gen_scenario.py <radar|probes|watchdog|idle> > scenario_<name>.txt
 
 Writes one scenario file for the firmware checks (run_fwcheck.sh under Ghidra's emulator,
 run_simcheck.sh under QEMU; the same file for both). A scenario presets registers and memory,
@@ -24,6 +24,8 @@ HS_ADDR = 0xF4A0A2A0
 MSB = 0x10016001
 OK, R_ARG, R_KIND, R_STATE, R_ROLE = 0, 1, 3, 4, 6
 PING, STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP = 1, 2, 16, 17, 18, 32, 33
+W_CONFIG, W_SCAN = 48, 49
+MAX_WD_ELEMS, WR_NONE = 0x80000, 0xFFFFFFFF
 ACC_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 3, 8
 
 out = []
@@ -146,6 +148,19 @@ def probe_rows(xrows, weights, xbase):
             sat += s
         res.append([wrap32(sum(a * b for a, b in zip(x12, wr))) for wr in weights])
     return res, sat
+
+
+def wd_scan(rows_data, rows):
+    """Non-finite BF16 elements (exponent field all ones) of the listed rows, in the order listed:
+    -> (count, first one's position in the list, its element, its bits)."""
+    bad, first = 0, (WR_NONE, WR_NONE, 0)
+    for i, t in enumerate(rows):
+        for e, x in enumerate(rows_data[t]):
+            if (x >> 7) & 0xFF == 0xFF:
+                if bad == 0:
+                    first = (i, e, x)
+                bad += 1
+    return (bad,) + first
 
 
 # ---------------------------------------------------------------- scenario writing
@@ -412,12 +427,77 @@ def scenario_probes():
     w("writes")
 
 
+def scenario_watchdog():
+    rng = random.Random(20261202)
+    w("# watchdog core (ARC 68): non-finite elements in rows of a step's buffer, then every refusal.")
+    header(68)
+    boot(3)
+    w("## requests of the other roles are refused")
+    for kind in (R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP):
+        req(kind, 0, 1, 1, 0, R_ROLE)
+    w("## a scan before a configuration is refused")
+    params([0x60070000, MSB, 0])
+    req(W_SCAN, 1, 0, 0, 0, R_STATE)
+    elems, stride = 37, 80                       # an odd row length: the last element is read alone
+    w("## configurations the firmware refuses")
+    for a0, a1 in ((0, stride), (MAX_WD_ELEMS + 1, 4 * MAX_WD_ELEMS), (elems, 78), (elems, 72), (elems, 2 * MAX_WD_ELEMS + 4)):
+        req(W_CONFIG, a0, a1, 0, 0, R_ARG)
+        w("expectblk 0x24 0")
+    w("## configuration")
+    req(W_CONFIG, elems, stride, 0, 0, OK)
+    w("expectblk 0x24 1")
+    req(W_CONFIG, MAX_WD_ELEMS, 2 * MAX_WD_ELEMS, 0, 0, OK)   # the largest row the firmware takes
+    req(W_CONFIG, elems, stride, 0, 0, OK)
+
+    def finite():
+        x = rng.choice([0.0, -0.0, 1e-40, 3.0e38, -3.0e38]) if rng.random() < 0.2 else rng.uniform(-30.0, 30.0)
+        return bf16(x)
+
+    data = [[finite() for _ in range(elems)] for _ in range(6)]
+    data[2][:4] = [0x7F7F, 0xFF7F, 0x0001, 0x8001]      # largest finite values and denormals
+    data[1][0], data[1][5] = 0x7FC0, 0xFF80              # NaN in a word's low half, -Inf in a high half
+    data[3][36] = 0x7FC1                                 # NaN in the last, odd element
+    data[4][1], data[4][2] = 0xFFFF, 0x7F80              # negative NaN, +Inf
+    tap_lo = 0x60070000
+    for t, x in enumerate(data):
+        put_bytes(WIN0 + (tap_lo & 0x0FFFFFFF) + t * stride, codes_bytes(x, 2) + bytes(stride - 2 * elems))
+    for rows in ([0], [2, 5, 0], [1], [5, 3], [4, 1, 3], [3, 3]):
+        w("## scan rows %s" % rows)
+        params([tap_lo, MSB] + rows)
+        bad, row, elem, bits = wd_scan(data, rows)
+        req(W_SCAN, len(rows), 0, 0, 0, OK, bad)
+        expect_words(RESULT, [bad, row, elem, bits])
+    w("## refusals")
+    params([tap_lo, MSB, 0])
+    req(W_SCAN, 0, 0, 0, 0, R_ARG)               # no row
+    req(W_SCAN, 33, 0, 0, 0, R_ARG)              # more rows than a request names
+    params([tap_lo, MSB, 64])
+    req(W_SCAN, 1, 0, 0, 0, R_ARG)               # row past the step's rows
+    params([tap_lo + 2, MSB, 0])
+    req(W_SCAN, 1, 0, 0, 0, R_ARG)               # not a whole word
+    params([tap_lo, 0x10007001, 0])
+    req(W_SCAN, 1, 0, 0, 0, R_ARG)               # address outside the process's device memory
+    params([0x6FFFFFE0, MSB, 1])
+    req(W_SCAN, 1, 0, 0, 0, R_ARG)               # crosses the window's end
+    req(W_CONFIG, 0, stride, 0, 0, R_ARG)
+    params([tap_lo, MSB, 0])
+    req(W_SCAN, 1, 0, 0, 0, R_STATE)             # the refused configuration cleared the old one
+    w("## stop")
+    req(STOP, 0, 0, 0, 0, OK)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    for n in (0x80000164, 0x8000016C):
+        w("expectaux 0x%x 0x%x" % (n, MSB))
+    w("req 0 0 %d" % R_KIND)
+    w("writes")
+
+
 def scenario_idle():
     w("# a core without a role (ARC 52), started with an address that is not a fence register:")
     w("# it writes nothing outside its own data memory and refuses every request but the ping.")
     header(52, hs=0xF4A0A2A4)
     boot(0, hs_done=False)
-    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP):
+    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN):
         req(kind, 0, 1, 1, 0, R_ROLE)
     w("req 3 0 %d" % R_KIND)
     for n in (0x80000160, 0x80000168):
@@ -428,5 +508,5 @@ def scenario_idle():
 
 
 if __name__ == "__main__":
-    {"radar": scenario_radar, "probes": scenario_probes, "idle": scenario_idle}[sys.argv[1]]()
+    {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "idle": scenario_idle}[sys.argv[1]]()
     print("\n".join(out))

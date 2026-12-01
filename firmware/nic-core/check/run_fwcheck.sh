@@ -6,7 +6,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${GHIDRA_HOME:?set GHIDRA_HOME to the Ghidra installation}"
-SC=$(readlink -f "$1"); ELF=$(readlink -f "${2:-$HERE/../out/eng_gaudium_nic.elf}")
+SC=$(readlink -f "$1"); ELF=$(readlink -f "${2:-${NIC_FW_OUT:-$HERE/../out}/eng_gaudium_nic.elf}")
 O=${NIC_FW_OUT:-$HERE/../out}/fwcheck/$(basename "$SC" .txt); P=$(mktemp -d)
 mkdir -p "$O"
 # an earlier run's result must not stand for this one: the log starts empty, and a failed run fails the check

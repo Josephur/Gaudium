@@ -209,6 +209,26 @@ pub fn probe_products(
     (out, sat)
 }
 
+/// The non-finite elements (exponent field all ones: an infinity or a NaN) of BF16 rows of
+/// `elems` elements, in the order given: how many, and the first one's row (its place in `rows`),
+/// element and bits.
+pub fn nonfinite(rows: &[&[u8]], elems: usize) -> (u32, Option<(u32, u32, u16)>) {
+    let mut bad = 0u32;
+    let mut first = None;
+    for (r, row) in rows.iter().enumerate() {
+        for e in 0..elems {
+            let x = u16::from_le_bytes([row[2 * e], row[2 * e + 1]]);
+            if (x >> 7) & 0xff == 0xff {
+                if bad == 0 {
+                    first = Some((r as u32, e as u32, x));
+                }
+                bad += 1;
+            }
+        }
+    }
+    (bad, first)
+}
+
 /// The real number a probe input of fixed-point value 1 stands for: `2^(x_base - 134)`.
 pub fn x_unit(x_base: i32) -> f64 {
     2f64.powi(x_base - 134)
@@ -258,6 +278,7 @@ mod tests {
         mem: BTreeMap<u64, u32>,
         radar: Option<(RadarShape, u64, u64, BTreeMap<u64, Summary>)>, // shape, summary base, cap
         probes: Option<(usize, usize, i32, u64)>,                         // probes, hidden, x base, weights base
+        watchdog: Option<(u64, u64)>,                                     // elements, stride
         role: u32,
         checked: usize,
     }
@@ -300,12 +321,16 @@ mod tests {
                     }
                     self.radar = None;
                     self.probes = None;
+                    self.watchdog = None;
                     (fw::OK, 0)
                 }
                 fw::REQ_RADAR_CONFIG | fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE if self.role != fw::ROLE_RADAR => {
                     (fw::REFUSED_ROLE, 0)
                 }
                 fw::REQ_PROBE_CONFIG | fw::REQ_PROBE_STEP if self.role != fw::ROLE_PROBES => (fw::REFUSED_ROLE, 0),
+                fw::REQ_WD_CONFIG | fw::REQ_WD_SCAN if self.role != fw::ROLE_WATCHDOG => (fw::REFUSED_ROLE, 0),
+                fw::REQ_WD_CONFIG => (self.wd_config(a0, a1), 0),
+                fw::REQ_WD_SCAN => self.wd_scan(a0),
                 fw::REQ_RADAR_CONFIG => (self.radar_config(), 0),
                 fw::REQ_RADAR_CHUNK => self.radar_chunk(a0, a1),
                 fw::REQ_RADAR_SCORE => self.radar_score(a0, a1, a2),
@@ -474,6 +499,48 @@ mod tests {
         }
     }
 
+    impl Machine {
+        fn wd_config(&mut self, elems: u32, stride: u32) -> u32 {
+            self.watchdog = None;
+            let (e, s) = (u64::from(elems), u64::from(stride));
+            if e == 0 || e > fw::MAX_WD_ELEMS || s % 4 != 0 || s / 2 < e || s > 2 * fw::MAX_WD_ELEMS {
+                return fw::REFUSED_ARG;
+            }
+            self.watchdog = Some((e, s));
+            fw::OK
+        }
+
+        fn wd_scan(&mut self, rows: u32) -> (u32, u32) {
+            let Some((elems, stride)) = self.watchdog else {
+                return (fw::REFUSED_STATE, 0);
+            };
+            if rows == 0 || u64::from(rows) > fw::MAX_ROWS {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let (lo, hi) = (self.param(fw::WS_TAP_LO), self.param(fw::WS_TAP_HI));
+            if lo % 4 != 0 {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let list: Vec<u64> = (0..rows as usize).map(|r| u64::from(self.param(fw::WS_ROWS + r))).collect();
+            if list.iter().any(|&t| t >= fw::MAX_STEP_ROWS) {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let top = *list.iter().max().unwrap();
+            if !Self::addr_ok(lo, hi, top * stride + 2 * elems) {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let tap = WIN0 + u64::from(lo) % fw::WIN_SPAN;
+            let data: Vec<Vec<u8>> = list.iter().map(|&t| self.bytes(tap + v::nc_row_off(t, stride), 2 * elems as usize)).collect();
+            let rows: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let (bad, first) = nonfinite(&rows, elems as usize);
+            let (r, e, b) = first.map_or((fw::WR_NONE, fw::WR_NONE, 0), |(r, e, b)| (r, e, u32::from(b)));
+            for (i, w) in [bad, r, e, b].into_iter().enumerate() {
+                self.mem.insert(DCCM + fw::RESULT_OFF + 4 * i as u64, w);
+            }
+            (fw::OK, bad)
+        }
+    }
+
     fn num(s: &str) -> u64 {
         match s.strip_prefix("0x") {
             Some(h) => u64::from_str_radix(h, 16).unwrap(),
@@ -486,7 +553,7 @@ mod tests {
     fn run_scenario(name: &str) -> usize {
         let path = format!("{}/../firmware/nic-core/check/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read scenario");
-        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, role: fw::ROLE_IDLE, checked: 0 };
+        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, role: fw::ROLE_IDLE, checked: 0 };
         for (ln, line) in text.lines().enumerate() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.first().copied() {
@@ -494,6 +561,7 @@ mod tests {
                     m.role = match num(f[2]) as u32 {
                         fw::ARC_RADAR => fw::ROLE_RADAR,
                         fw::ARC_PROBES => fw::ROLE_PROBES,
+                        fw::ARC_WATCHDOG => fw::ROLE_WATCHDOG,
                         _ => fw::ROLE_IDLE,
                     }
                 }
@@ -535,6 +603,11 @@ mod tests {
     #[test]
     fn the_model_passes_the_probe_scenario() {
         assert!(run_scenario("scenario_probes.txt") > 40);
+    }
+
+    #[test]
+    fn the_model_passes_the_watchdog_scenario() {
+        assert!(run_scenario("scenario_watchdog.txt") > 40);
     }
 
     #[test]

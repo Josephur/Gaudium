@@ -41,12 +41,15 @@ pub struct Options {
     pub probes_file: Option<PathBuf>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
+    /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
+    /// breaker's options).
+    pub watchdog: bool,
 }
 
 impl Options {
     /// Does any option ask an engine to tap its decode steps?
     pub fn any(&self) -> bool {
-        self.radar || self.probes_file.is_some() || self.capture_dir.is_some()
+        self.radar || self.probes_file.is_some() || self.capture_dir.is_some() || self.watchdog
     }
 }
 
@@ -228,6 +231,15 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             v::NcFeature::NfEngine,
             true,
             format!("{PROBES_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's decode steps)"),
+        )?;
+    }
+    if o.watchdog {
+        let flag = crate::circuit_breaker::NIC_FLAG;
+        decide(
+            flag,
+            v::NcFeature::NfEngine,
+            true,
+            format!("{flag} is not supported by the {engine} engine (it reads the Qwen3 engine's decode steps)"),
         )?;
     }
     if o.capture_dir.is_some() {

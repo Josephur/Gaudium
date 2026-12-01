@@ -217,6 +217,36 @@ fn print_usage() {
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture: L<l>_out (the output rows of layer\n\
          \x20                       l) and L<l>_qb (the query block of attention layer l)\n\
+         \x20 --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a\n\
+         \x20                       NaN or an infinity, or whose reply has fallen into a repetition\n\
+         \x20                       loop, with an error (\"circuit breaker: ...\"). Without nudges it\n\
+         \x20                       only watches: tokens and every decode loop stay as they are. The\n\
+         \x20                       loop detector runs on the host on every reply token; the logits\n\
+         \x20                       the host reads (sampled on the host, penalised) are checked\n\
+         \x20                       before their token is taken. Qwen3 engine, one request at a time;\n\
+         \x20                       other engines and lane sessions say at load that they are not\n\
+         \x20                       watched (docs/circuit-breaker.md)\n\
+         \x20 --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's\n\
+         \x20                       output) of every decode step for NaNs and infinities on NIC core\n\
+         \x20                       ARC 68 (needs --nic-firmware; same loads as --mind-reader). The\n\
+         \x20                       decode loop never waits for the core: a trip ends the request at\n\
+         \x20                       the next token\n\
+         \x20 --circuit-breaker-repeat <N>\n\
+         \x20                       Periods a repetition loop repeats before it trips (default: 8;\n\
+         \x20                       0 turns loop detection off; at most 1024)\n\
+         \x20 --circuit-breaker-span <N>\n\
+         \x20                       Tokens a repetition loop spans at least before it trips\n\
+         \x20                       (default: 128; at most 1048576)\n\
+         \x20 --circuit-breaker-nudges <N>\n\
+         \x20                       Nudges a loop gets before the request ends (default: 0). A nudge\n\
+         \x20                       samples the following steps hotter (temperature +0.25 per nudge,\n\
+         \x20                       at most 2; a penalised request also gets +0.15 repetition\n\
+         \x20                       penalty). Changes tokens. With nudges, requests decode in the\n\
+         \x20                       plain loop (no pipelined greedy loop, no speculative decoding),\n\
+         \x20                       which the start log says; with the on-card sampler a nudge cannot\n\
+         \x20                       change the sampling and only delays the end\n\
+         \x20 --circuit-breaker-snapshot <file>\n\
+         \x20                       Append one JSON line per trip or nudge to <file>\n\
          \n\
          Serve options:\n\
          \x20 --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)\n\
@@ -592,6 +622,10 @@ fn print_usage() {
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
          \x20 GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)\n\
+         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of\n\
+         \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
+         \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
+         \x20                       the NIC core scans, which nothing reads after its step)\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
@@ -3806,12 +3840,21 @@ fn main() {
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
+    let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     loop {
         if gaudium::synapse::comm_layer::take_flag(&mut args) {
             comm_layer_off = true;
             continue;
         }
         match nic_options.take_one(&mut args) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match breaker.take_one(&mut args) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => {
@@ -3879,12 +3922,33 @@ fn main() {
             process::exit(2);
         }
     }
-    match nic_options.finish() {
-        Ok(o) => gaudium::nic::options::configure(o),
+    let breaker = match breaker.finish() {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }
+    };
+    if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
+        eprintln!(
+            "FAIL: {} needs {} <image> (and --no-comm-layer)",
+            gaudium::circuit_breaker::NIC_FLAG,
+            gaudium::nic::start::FLAG
+        );
+        process::exit(2);
+    }
+    match nic_options.finish() {
+        Ok(mut o) => {
+            o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
+            gaudium::nic::options::configure(o)
+        }
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
+    if let Some(cfg) = breaker {
+        gaudium::circuit_breaker::configure(cfg);
     }
     if let Some(file) = gaudium::nic::options::get().probes_file.as_deref() {
         // read at the start: a file the firmware cannot take ends the start, not a model's load,

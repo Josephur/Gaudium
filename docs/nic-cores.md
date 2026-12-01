@@ -3,7 +3,8 @@
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
 data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
 firmware on them for the life of the process, so that features can compute on them beside the model:
-the context radar (`docs/context-radar.md`) and the mind reader (`docs/mind-reader.md`). It is opt-in and off
+the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the circuit breaker's
+watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`). It is opt-in and off
 by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```
@@ -74,7 +75,10 @@ every run):
 `--nic-selftest` (no model loaded) compares every summary byte, score and probe product a core returns with the
 engine's own integer model, at the shapes of the 27B, with one chunk laid across the end of an address window:
 all equal. One summary of 256 positions takes a core 7.3 ms with BF16 keys and 4.0 ms with FP8 keys, the scores
-of 1024 summaries 12 to 15 ms, one probe on one hidden state 80 us.
+of 1024 summaries 12 to 15 ms, one probe on one hidden state 80 us. When the watchdog's core (ARC 68) answers,
+the self-check also scans rows of 248,320 BF16 values (a logits row of the served models) with NaNs and
+infinities planted in some, compares the counts and first positions with the model, and prints the time per
+row.
 
 ## What is verified
 
