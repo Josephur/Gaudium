@@ -73,7 +73,11 @@ def parser():
                    help="connect an HTTP MCP server through Gaudium's proxy, repeatable")
     p.add_argument("--mcp-token-env", action="append", default=[], metavar="NAME=VAR",
                    help="use a bearer token from VAR for this MCP server, repeatable")
-    p.add_argument("--workspace", type=Path, metavar="DIR", help="enable file reading and reviewed edits within DIR")
+    workspace = p.add_mutually_exclusive_group()
+    workspace.add_argument("--workspace", type=Path, metavar="DIR", default=Path("."),
+                           help="directory for file reads and reviewed edits (default: current directory)")
+    workspace.add_argument("--no-workspace", dest="workspace", action="store_const", const=None,
+                           help="disable built-in workspace file tools")
     p.add_argument("--lsp-config", type=Path, metavar="TOML", help="trusted language server commands for this workspace")
     p.add_argument("--no-panel", action="store_true", help="disable the right sidebar in wide terminals")
     sessions = p.add_mutually_exclusive_group()
@@ -316,7 +320,7 @@ class Chat:
             self.notice(self.tasks.command(arg))
         elif cmd in ("/diff", "/diagnostics"):
             if not self.workspace:
-                raise ValueError("Start with --workspace DIR to inspect workspace files")
+                raise ValueError("Workspace file tools are disabled by --no-workspace")
             self.notice(self.workspace.diff() if cmd == "/diff" else self.workspace.diagnostics(arg))
         elif cmd == "/models":
             self.notice("\n".join(self.client.models()))
@@ -326,7 +330,8 @@ class Chat:
                    or "No MCP tools configured")
         elif cmd == "/status":
             features = ", ".join(k for k, on in self.features().items() if on)
-            self.notice(f"Model  {self.args.model or 'server default'}\nReadouts offered  {features or 'none'}\n"
+            self.notice(f"Model  {self.args.model or 'server default'}\n"
+                        f"Workspace  {self.workspace.root if self.workspace else 'disabled'}\nReadouts offered  {features or 'none'}\n"
                    f"Active skills  {', '.join(self.active) or 'none'}")
         elif cmd == "/history":
             self.history()
@@ -365,6 +370,8 @@ class Chat:
             preview_image(img.preview, img.name, graphics=self.args.graphics, out=self.output())
         draft = Document()
         self.notice("Gaudium  ·  drop an image to attach  ·  /help for commands")
+        if self.workspace:
+            self.notice(f"Workspace  {self.workspace.root}")
         if self.session:
             self.notice(f"Session  {self.session.name}")
             if self.args.resume is not None:
@@ -411,7 +418,7 @@ def main(argv=None):
     if a.mcp_token_env and not a.mcp:
         p.error("--mcp-token-env requires --mcp")
     if a.lsp_config and not a.workspace:
-        p.error("--lsp-config requires --workspace")
+        p.error("--lsp-config cannot be used with --no-workspace")
     chat = None
     session = None
     try:
