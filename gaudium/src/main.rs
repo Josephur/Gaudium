@@ -1253,8 +1253,8 @@ impl CliRequest {
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
 /// NIC cores is on, and with a log-probability tap when a capture wants each token's own
 /// log-probability as a label (greedy requests: the top-1 probability). A teacher-forced run
-/// (`--force-tokens-file`) with no other log-probability tap gets one of its own (returned third):
-/// the log-probability of each forced token, from which its NLL is reported.
+/// (`--force-tokens-file`) always has a log-probability tap (returned third, the capture's when
+/// there is one): the log-probability of each forced token, from which its NLL is reported.
 fn tapped_params(
     params: &Qwen3GenParams,
 ) -> (
@@ -1269,11 +1269,15 @@ fn tapped_params(
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
     }
+    // a teacher-forced run scores its forced tokens from the request's tap (the capture's, if it
+    // asked for one: generate mode only fills it, nothing else takes its entries)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && p.logprobs.is_none() {
-        let t = gaudium::logprobs::LogprobTap::new(0);
-        p.logprobs = Some(t.clone());
-        nll_tap = Some(t);
+    if p.force_tokens.is_some() {
+        nll_tap = Some(
+            p.logprobs
+                .get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(0))
+                .clone(),
+        );
     }
     (p, tap, nll_tap)
 }
@@ -4287,7 +4291,31 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_force_tokens, teacher_nll_from_logprobs};
+    use super::{parse_force_tokens, tapped_params, teacher_nll_from_logprobs};
+    use gaudium::engine::qwen3::Qwen3GenParams;
+    use gaudium::logprobs::{LogprobTap, TokenLogprob};
+
+    fn entry(lp: f64) -> TokenLogprob {
+        TokenLogprob { token: 1, logprob: lp, top: Vec::new() }
+    }
+
+    #[test]
+    fn a_teacher_forced_run_always_scores_from_the_requests_own_tap() {
+        // no tap asked for: the run gets one, and the engine's entries reach the NLL
+        let mut p = Qwen3GenParams::default();
+        assert!(tapped_params(&p).2.is_none(), "an unforced run gets no NLL tap");
+        p.force_tokens = Some(vec![1, 2]);
+        let (q, _, nll) = tapped_params(&p);
+        q.logprobs.as_ref().unwrap().push(entry(-0.5));
+        assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-0.5));
+        // a tap another feature asked for (a capture) is the one scored, not replaced
+        let other = LogprobTap::new(1);
+        p.logprobs = Some(other.clone());
+        let (q, _, nll) = tapped_params(&p);
+        assert_eq!(q.logprobs.as_ref().unwrap().top, 1);
+        other.push(entry(-2.0));
+        assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-2.0));
+    }
 
     #[test]
     fn teacher_nll_sums_the_forced_positions_only() {
