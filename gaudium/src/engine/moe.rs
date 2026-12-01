@@ -38,6 +38,10 @@
 //!   experts and the layer tail of a tile run in one generic recipe
 //!   ([`build_prefill_routed_graph`]) that does not depend on the layer kind or on the KV chunk
 //!   count, at a small set of padded row counts ([`routed_prefill_rows`]).
+//! - **Slots.** With `--moe-cache-mb` (`ModelSpec::moe_slots`, `engine/moe_slots.rs`) a spilled
+//!   layer's stacked tensors hold only its slots: each decode pass reads them through a slot gate
+//!   that maps the router's ids to slots (and waits for the host when an expert has none), and the
+//!   prefill reads the slots and a staging tensor of the experts in no slot.
 
 use std::collections::BTreeMap;
 
