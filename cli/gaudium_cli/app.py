@@ -1,0 +1,360 @@
+"""Entry points for interactive and one-shot Gaudium chat."""
+import argparse
+import math
+import os
+from pathlib import Path
+import sys
+
+from prompt_toolkit.document import Document
+
+from .composer import Drop, composer
+from .display import Display, preview_image, safe_text
+from .extensions import McpRegistry, default_skill_roots, discover_skills
+from .images import drop_paths, load_image, user_message
+from .transport import Client
+from .turn import run_turn
+from .lsp import LspHub
+from .sidebar import Sidebar
+from .tasks import TaskList
+from .toolbox import Toolbox
+from .workspace import Workspace
+
+
+COMMANDS = """/attach PATH    Queue a local image (or drop it into the prompt)
+/images         List queued images
+/detach         Remove queued images
+/skills         List discovered skills
+/skill NAME     Activate a skill for this session
+/unskill NAME   Remove a skill from the prompt
+/tools          List tools from configured MCP servers
+/todos          Show the agent's checklist
+/todo ACTION    Add TEXT, check ID, or reopen ID
+/diff           Show workspace changes and the last proposed edit
+/diagnostics P  Show latest language-server diagnostics for a file
+/models         List served model IDs
+/status         Show model, active skills and available readouts
+/fork NAME      Continue a copy of this conversation under a new name
+/switch NAME    Return to another conversation
+/branches       List in-memory conversations
+/continue       Resume after a tool round or interrupted reply
+/help           Show these commands
+/quit           Exit"""
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="gaudium-chat", description="Chat with a Gaudium server from your terminal.")
+    p.add_argument("prompt", nargs="?", help="send one prompt and exit (also accepts piped stdin)")
+    p.add_argument("--url", default=os.getenv("GAUDIUM_CHAT_URL", "http://localhost:8090"),
+                   help="Gaudium server URL (GAUDIUM_CHAT_URL, default http://localhost:8090)")
+    p.add_argument("--api-key-env", default="GAUDIUM_API_KEY", metavar="VAR",
+                   help="read the Gaudium bearer token from VAR (default GAUDIUM_API_KEY)")
+    p.add_argument("--model", help="served model ID (defaults to the server's model)")
+    p.add_argument("--models", action="store_true", help="list served models and exit")
+    p.add_argument("--ghost", action=argparse.BooleanOptionalAction, default=None,
+                   help="show speculative drafts as they settle (default on in supported terminals when offered)")
+    p.add_argument("--insight", action=argparse.BooleanOptionalAction, default=None,
+                   help="request context radar and mind reader (default on for terminal output when offered)")
+    p.add_argument("--graphics", choices=["auto", "kitty", "text"], default="auto",
+                   help="inline graphics mode (default auto-detect Kitty and Ghostty)")
+    p.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None,
+                   help="enable or disable thinking in the model's chat template")
+    p.add_argument("--show-reasoning", action="store_true", help="display streamed reasoning in the terminal")
+    p.add_argument("--method", help="require the server's active decoding method, e.g. ds-ap")
+    p.add_argument("--seed", type=int, help="sampling seed")
+    p.add_argument("--temperature", type=float, help="sampling temperature")
+    p.add_argument("--max-tokens", type=int, help="response token limit")
+    p.add_argument("--image", type=Path, action="append", default=[], help="attach an image, repeatable")
+    p.add_argument("--skills-dir", type=Path, action="append", default=[], help="additional skill directory, repeatable")
+    p.add_argument("--skill", action="append", default=[], help="activate a discovered skill, repeatable")
+    p.add_argument("--mcp", action="append", default=[], metavar="NAME=URL",
+                   help="connect an HTTP MCP server through Gaudium's proxy, repeatable")
+    p.add_argument("--mcp-token-env", action="append", default=[], metavar="NAME=VAR",
+                   help="use a bearer token from VAR for this MCP server, repeatable")
+    p.add_argument("--workspace", type=Path, metavar="DIR", help="enable file reading and reviewed edits within DIR")
+    p.add_argument("--lsp-config", type=Path, metavar="TOML", help="trusted language server commands for this workspace")
+    p.add_argument("--no-panel", action="store_true", help="disable the right sidebar in wide terminals")
+    return p
+
+
+def notice(value):
+    print(safe_text(str(value)), file=sys.stderr, flush=True)
+
+
+class UsageDisplay:
+    def __init__(self, target, usage, branch):
+        self.target, self.usage, self.branch = target, usage, branch
+
+    def chunk(self, chunk):
+        usage = chunk.get("usage") or {}
+        timing = chunk.get("timings") or {}
+        for key, value in [("prompt_tokens", usage.get("prompt_tokens", timing.get("prompt_n"))),
+                           ("completion_tokens", usage.get("completion_tokens", timing.get("predicted_n"))),
+                           ("cache", timing.get("cache_n"))]:
+            if type(value) is int:
+                self.usage.setdefault(self.branch, {})[key] = value
+        self.target.chunk(chunk)
+
+    def finish(self, completed=True):
+        self.target.finish(completed=completed)
+
+
+class Chat:
+    def __init__(self, args, client):
+        self.args = args
+        self.client = client
+        self.props = client.props(args.model)
+        self.skills = discover_skills([*args.skills_dir, *default_skill_roots()])
+        self.active = {}
+        for name in args.skill:
+            self.activate(name)
+        self.registry = McpRegistry(client, args.mcp, token_envs=args.mcp_token_env) if args.mcp else None
+        self.hub = LspHub(args.workspace, args.lsp_config) if args.lsp_config else None
+        self.workspace = Workspace(args.workspace, self.hub) if args.workspace else None
+        self.tasks = TaskList()
+        self.panel = None
+        self.editor = None
+        self.usage = {}
+        self.subjects = {}
+        self.images = []
+        self.branches = {"main": []}
+        self.branch = "main"
+
+    def notice(self, text):
+        if self.panel:
+            self.panel.notice(str(text))
+        else:
+            notice(text)
+
+    def refresh(self):
+        if self.panel:
+            self.panel.refresh()
+
+    def ask(self, prompt):
+        value = self.editor.prompt(prompt) if self.editor else input(prompt)
+        return value if isinstance(value, str) else ""
+
+    def panel_rows(self):
+        rows = [(self.subjects.get(self.branch, "Conversation"), [self.branch, self.args.model or self.props.get("model_alias") or "server default"])]
+        capacity = self.props.get("default_generation_settings", {}).get("n_ctx")
+        counts = self.usage.get(self.branch, {})
+        context = counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+        usage = []
+        if capacity:
+            usage.append(f"{capacity:,} token window")
+        if counts:
+            if capacity:
+                usage.append(f"{100 * context / capacity:.1f}% last request")
+            usage.extend([f"Input    {counts.get('prompt_tokens', 0):,}", f"Output   {counts.get('completion_tokens', 0):,}"])
+            if "cache" in counts:
+                usage.append(f"Cached   {counts['cache']:,}")
+        rows.append(("Context", usage or ["Awaiting first reply"]))
+        rows.append(("Tasks", self.tasks.command("").splitlines()))
+        rows.append(("MCP", [entry.split("=", 1)[0] for entry in self.args.mcp] or ["No servers configured"]))
+        rows.append(("LSP", self.hub.status() if self.hub else ["No servers configured"]))
+        if self.workspace:
+            rows.append(("Modified files", [f"{path}   +{a} −{d}" for path, (a, d) in self.workspace.changes.items()] or ["No edits this session"]))
+        if self.active:
+            rows.append(("Skills", list(self.active)))
+        return rows
+
+    def output(self):
+        return self.panel.out if self.panel else sys.stdout
+
+    def activate(self, name):
+        if name not in self.skills:
+            raise ValueError(f"Unknown skill {name!r}. Use /skills to see available names.")
+        self.active[name] = self.skills[name].load()
+
+    def attach(self, paths, show=True):
+        images = [load_image(path) for path in paths]
+        self.images.extend(images)
+        if show:
+            for img in images:
+                preview_image(img.preview, img.name, graphics=self.args.graphics, out=self.output())
+
+    def features(self):
+        insight = self.props.get("insight", {})
+        return {
+            "ghost": self.props.get("ghost_drafts", {}).get("enabled") is True,
+            "radar": insight.get("radar", {}).get("enabled") is True,
+            "mind reader": insight.get("mind_reader", {}).get("enabled") is True,
+        }
+
+    def send(self, text, *, resume=False, interactive=False):
+        history = self.branches[self.branch]
+        if resume:
+            if not history or history[-1]["role"] not in ("tool", "user"):
+                raise ValueError("No pending reply to continue")
+        else:
+            self.subjects.setdefault(self.branch, " ".join(text.split())[:100] or "Image conversation")
+            history.append(user_message(text, self.images))
+            self.images.clear()
+        features = self.features()
+        terminal = sys.stdout.isatty()
+        a = self.args
+        options = dict(model=a.model, method=a.method, thinking=a.thinking, seed=a.seed,
+                       temperature=a.temperature, max_tokens=a.max_tokens,
+                       ghost=(terminal and features["ghost"]) if a.ghost is None else a.ghost,
+                       insight=(terminal and (features["radar"] or features["mind reader"]))
+                       if a.insight is None else a.insight)
+        prefix = [{"role": "system", "content": "\n\n".join(self.active.values())}] if self.active else []
+        messages = prefix + history
+
+        toolbox = Toolbox(self, interactive)
+
+        def display():
+            target = Display(out=self.output(), graphics=a.graphics, reasoning=a.show_reasoning, props=self.props)
+            return UsageDisplay(target, self.usage, self.branch)
+
+        try:
+            run_turn(self.client, messages, options, toolbox, toolbox.confirm, display)
+        finally:
+            history[:] = messages[len(prefix):]
+
+    def command(self, line):
+        cmd, _, arg = line.partition(" ")
+        arg = arg.strip()
+        if cmd in ("/quit", "/exit"):
+            return False
+        if cmd == "/help":
+            self.notice(COMMANDS)
+        elif cmd == "/attach":
+            paths = drop_paths(arg)
+            if not paths:
+                raise ValueError("Use /attach followed by an existing PNG, JPEG, GIF or WebP path")
+            self.attach(paths)
+        elif cmd == "/images":
+            self.notice("\n".join(a.name for a in self.images) or "No queued images")
+        elif cmd == "/detach":
+            self.images.clear()
+            self.notice("Queued images removed")
+        elif cmd == "/skills":
+            self.notice("\n".join(f"{'*' if n in self.active else ' '} {n}  {s.description}" for n, s in self.skills.items())
+                   or "No skills found. Add a SKILL.md under a skill directory.")
+        elif cmd == "/skill":
+            self.activate(arg)
+            self.notice(f"Activated {arg}")
+        elif cmd == "/unskill":
+            if self.active.pop(arg, None) is None:
+                raise ValueError(f"Skill {arg!r} is not active")
+            self.notice(f"Removed {arg}")
+        elif cmd in ("/todos", "/todo"):
+            self.notice(self.tasks.command(arg))
+        elif cmd in ("/diff", "/diagnostics"):
+            if not self.workspace:
+                raise ValueError("Start with --workspace DIR to inspect workspace files")
+            self.notice(self.workspace.diff() if cmd == "/diff" else self.workspace.diagnostics(arg))
+        elif cmd == "/models":
+            self.notice("\n".join(self.client.models()))
+        elif cmd == "/tools":
+            tools = self.registry.tools() if self.registry else []
+            self.notice("\n".join(f"{t['function']['name']}  {t['function'].get('description', '')}" for t in tools)
+                   or "No MCP tools configured")
+        elif cmd == "/status":
+            features = ", ".join(k for k, on in self.features().items() if on)
+            self.notice(f"Model  {self.args.model or 'server default'}\nReadouts offered  {features or 'none'}\n"
+                   f"Active skills  {', '.join(self.active) or 'none'}")
+        elif cmd == "/branches":
+            self.notice("\n".join(f"{'*' if n == self.branch else ' '} {n}" for n in self.branches))
+        elif cmd in ("/fork", "/switch"):
+            if self.images:
+                raise ValueError("Send or /detach queued images before switching conversations")
+            if cmd == "/fork":
+                if not arg or arg in self.branches:
+                    raise ValueError("Choose a new conversation name")
+                self.branches[arg] = self.branches[self.branch].copy()
+                if self.branch in self.subjects:
+                    self.subjects[arg] = self.subjects[self.branch]
+                if self.branch in self.usage:
+                    self.usage[arg] = self.usage[self.branch].copy()
+            elif arg not in self.branches:
+                raise ValueError("Unknown conversation. Use /branches to list names.")
+            self.branch = arg
+        elif cmd == "/continue":
+            self.send("", resume=True, interactive=True)
+        else:
+            raise ValueError("Unknown command. Use /help for commands or // to send a literal slash.")
+        return True
+
+    def repl(self):
+        if not self.args.no_panel:
+            self.panel = Sidebar(self.panel_rows)
+            self.panel.start()
+        editor = self.editor = composer()
+        if self.panel:
+            self.panel.bind(editor)
+        for img in self.images:
+            preview_image(img.preview, img.name, graphics=self.args.graphics, out=self.output())
+        draft = Document()
+        self.notice("Gaudium  ·  drop an image to attach  ·  /help for commands")
+        while True:
+            try:
+                self.refresh()
+                queued = f" +{len(self.images)} image" if self.images else ""
+                line = editor.prompt(f"{safe_text(self.branch)}{queued} › ", default=draft)
+                draft = Document()
+                if isinstance(line, Drop):
+                    draft = line.draft
+                    self.attach(line.paths)
+                    continue
+                paths = drop_paths(line)
+                if paths:
+                    self.attach(paths)
+                elif line.startswith("/") and not line.startswith("//"):
+                    if not self.command(line.strip()):
+                        return
+                elif line.strip() or self.images:
+                    self.send(line.removeprefix("/") if line.startswith("//") else line, interactive=True)
+            except EOFError:
+                return
+            except KeyboardInterrupt:
+                draft = Document()
+                self.notice("Interrupted")
+            except (ValueError, RuntimeError, OSError) as exc:
+                self.notice(exc)
+
+
+def main(argv=None):
+    p = parser()
+    a = p.parse_args(argv)
+    if a.max_tokens is not None and a.max_tokens <= 0:
+        p.error("--max-tokens must be positive")
+    if a.seed is not None and a.seed < 0:
+        p.error("--seed must be nonnegative")
+    if a.temperature is not None and (not math.isfinite(a.temperature) or a.temperature < 0):
+        p.error("--temperature must be a finite nonnegative number")
+    if a.mcp_token_env and not a.mcp:
+        p.error("--mcp-token-env requires --mcp")
+    if a.lsp_config and not a.workspace:
+        p.error("--lsp-config requires --workspace")
+    chat = None
+    try:
+        client = Client(a.url, os.getenv(a.api_key_env))
+        if a.models:
+            for model in client.models():
+                print(safe_text(model))
+            return 0
+        prompt = a.prompt
+        if prompt is None and not sys.stdin.isatty():
+            prompt = sys.stdin.read()
+        if prompt is not None and not prompt.strip() and not a.image:
+            p.error("supply a prompt or an image")
+        chat = Chat(a, client)
+        chat.attach([p.expanduser() for p in a.image], show=prompt is not None and sys.stdout.isatty())
+        if prompt is None:
+            chat.repl()
+        else:
+            chat.send(prompt)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, RuntimeError, OSError) as exc:
+        notice(exc)
+        return 1
+    finally:
+        if chat and chat.panel:
+            chat.panel.close()
+        if chat and chat.hub:
+            chat.hub.close()
+        if chat and chat.registry:
+            chat.registry.close()

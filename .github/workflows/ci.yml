@@ -57,6 +57,18 @@ jobs:
       - name: Tracked files
         run: tools/hygiene.sh
 
+  terminal:
+    name: Terminal harness
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install and test the terminal client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gaudium-chat"
+          "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
+          "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
+          "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
+
   build:
     name: Build, test and package
     runs-on: ubuntu-24.04

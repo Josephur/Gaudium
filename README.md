@@ -4,7 +4,8 @@ Gaudium is an inference engine for the **Intel Gaudi 2** (HL-225 HPU), built fro
 for that chip: its MME matrix engines, TPC vector cores, HBM, DMA engines and SynapseAI's
 compiled-recipe launch model. It has its own speculative decoding, whose output is
 token-identical to plain one-token-at-a-time decoding, and an OpenAI-compatible HTTP/SSE
-server with a bundled Web UI.
+server with a bundled Web UI. The [terminal harness](cli/README.md) supports inline vision input,
+streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
 ## Status: mid-port from C++ to Rust
 

@@ -1,0 +1,75 @@
+# Gaudium Chat
+
+An interactive terminal for Gaudium. Watch speculative tokens appear after the cursor, drop a picture into a conversation, or give the model a workspace where it can read files and propose edits.
+
+## Start a session
+
+On Linux or macOS with Python 3.11 or newer, install the client from the repository root and point it at a running Gaudium server. The client machine needs no accelerator or engine SDK.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install ./cli
+.venv/bin/gaudium-chat --workspace .
+```
+
+The default endpoint is `http://localhost:8090`. Set `--url` or `GAUDIUM_CHAT_URL` for another endpoint, including its HTTPS scheme when applicable. Use `GAUDIUM_API_KEY` for an authenticated server, or select another token variable with `--api-key-env VAR`. Private CA certificates can be supplied with `SSL_CERT_FILE`. Run `gaudium-chat --models` to list served model IDs and select one with `--model ID`.
+
+```sh
+gaudium-chat 'Explain speculative decoding in two sentences.'
+gaudium-chat --image diagram.png 'What connects the two blocks?'
+git diff | gaudium-chat
+```
+
+Output redirected to a file or pipe contains the confirmed answer. Interactive conversations and tasks live in memory until exit. Type `/help` for session commands and `--help` for the complete command-line reference.
+
+## Images, ghost drafts and the sidebar
+
+Drop a PNG, JPEG, WebP or GIF from a file manager into the prompt. A bracketed paste of local paths or file URLs queues the images immediately and keeps the text you were composing. If your terminal inserts file paths as ordinary text, press Enter on the paths alone or use `/attach PATH`. Inspect the queue with `/images`, clear it with `/detach`, then type a question and press Enter to send. Use repeated `--image FILE` options for scripted requests. The preview is a thumbnail of the first frame. The server receives the original file in an inline image part. The client accepts up to 20 MiB and 40 megapixels per image.
+
+Kitty and Ghostty display thumbnails and the context heat strip through the Kitty graphics protocol. Other terminals and multiplexers get attachment labels and a text heat strip. Use `--graphics text` to select text explicitly, or `--graphics kitty` for an unrecognized compatible terminal. The right sidebar appears in interactive terminals at least 96 columns by 12 rows. It shows the current conversation, the latest request's token use, session checklist, MCP configuration, language server state and files changed by the harness. Use `--no-panel` for a single column.
+
+The client checks the model's `/props` before requesting ghost drafts and insight frames. When offered, both are on by default for terminal output. Provisional tokens disappear when a step settles. Only confirmed deltas enter the conversation. The end of a response can show accepted and faded draft counts, a context radar heat strip and the most recent probe scores. `--no-ghost` and `--no-insight` disable these readouts. The server's `--ghost-drafts`, `--context-radar` and `--mind-reader` options control availability. See [ghost drafts](../docs/ghost-drafts.md) and [context radar](../docs/context-radar.md).
+
+Use `--method` to require a particular active decoding method, `--thinking` or `--no-thinking` for the chat template, and `--show-reasoning` to see reasoning in terminal output. Sampling options include `--seed`, `--temperature` and `--max-tokens`.
+
+## Tasks, files and diagnostics
+
+The agent can add tasks, list them, mark them complete and reopen them. You can use the same checklist directly with `/todos`, `/todo add TEXT`, `/todo check ID` and `/todo reopen ID`. Tasks, skills and the workspace are shared across conversation branches. Use `/fork NAME` to try a different approach from the current history, `/switch NAME` to return, and `/branches` to list them.
+
+Starting with `--workspace DIR` lets the model list directories, read UTF-8 files, propose an exact replacement, or create a file in an existing directory. File reads can enter the prompt sent to the configured model. Before each write, the client displays its unified diff and asks for confirmation. It checks that the original file still matches the proposal before applying it. Use `/diff` to see tracked Git changes and the most recent proposal. One-shot sessions can read an explicit workspace and decline writes automatically.
+
+Pass a trusted TOML file with `--lsp-config FILE` to enable language-aware feedback. Install the language servers you configure on the client machine. Each server starts on the first matching workspace read or save and runs in the workspace directory. For example, with the Python language server and rust-analyzer installed:
+
+```toml
+[[server]]
+name = "Python"
+command = ["pylsp"]
+suffixes = [".py", ".pyi"]
+language_id = "python"
+settings = { pylsp = { plugins = { pyflakes = { enabled = true } } } }
+
+[[server]]
+name = "Rust"
+command = ["rust-analyzer"]
+suffixes = [".rs"]
+language_id = "rust"
+initialization_options = { checkOnSave = true }
+```
+
+The harness speaks LSP over stdio, including initialize, document sync, save notifications and diagnostics. Findings go into the tool result so the agent can correct the file in the same conversation. Later reports for the same saved content are collected between rounds and during a short wait before returning. Use `/diagnostics PATH` to request the latest report yourself. The server command and arguments are taken directly from the explicit config file.
+
+## Skills and MCP tools
+
+A skill is a directory containing a `SKILL.md`. Give it an optional front matter block with `name` and `description` and put its instructions in the body. The CLI searches repeated `--skills-dir DIR` roots first, then the working directory's `.gaudium/skills`, `.agents/skills` and `.claude/skills`, and finally `$XDG_CONFIG_HOME/gaudium/skills` (default `~/.config/gaudium/skills`). The first skill of a given name wins. `/skills` lists discovered skills. `--skill NAME` or `/skill NAME` adds its instructions to the session and `/unskill NAME` removes them.
+
+Connect Streamable HTTP MCP servers through Gaudium's enabled MCP proxy:
+
+```sh
+gaudium-chat --mcp docs=https://tools.example.org/mcp --mcp-token-env docs=DOCS_TOKEN
+```
+
+Repeat `--mcp NAME=URL` for multiple servers. `--mcp-token-env` is optional and scopes the upstream token to its named server. `/tools` lists discovered tools. The agent sees their schemas, then the terminal shows each proposed MCP call and arguments for approval. Results return to the model alongside the conversation. Noninteractive invocations decline MCP calls. Configure allowed destinations on the server as described in [the proxy guide](../docs/mcp-proxy-https.md).
+
+## Tests
+
+After installing the client into a virtual environment, run `python -m unittest discover -s cli/tests` from the repository root with that environment's interpreter.
