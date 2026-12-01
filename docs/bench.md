@@ -47,8 +47,17 @@ Each request names its method (`gaudium_method`: `0` is the plain K=0 loop; the 
 stream is compared with it. Prefill and decode come from the server's `timings`; with streaming
 (the default) the client's own time to the first token is recorded beside them. The
 configuration comes from the server's model description in `/props`. An API key is read from
-`--api-key` or `GAUDIUM_API_KEY`. One untimed warm-up request per method runs first
-(`--warmup`).
+`--api-key` or `GAUDIUM_API_KEY`; `--insecure` reaches an `https` server whose certificate names
+another host (a local server addressed as `localhost`). One untimed warm-up request per method
+runs first (`--warmup`).
+
+A server runs one method per model and sampling kind, and a model loaded with a drafter runs
+only its drafter's method: it refuses `gaudium_method: "0"`. Before the first request the
+harness reads the methods the server runs (`/gaudium/engine`) and stops when a method it was
+given is not among them. Against such a server the K=0 reference comes from `generate` mode
+with `--compare-k0` (below), or from a server whose model has no drafter;
+`--ref-method <the served method>` compares every repeat with the first one, which shows
+that the server repeats itself, not that it is exact.
 
 ## Driving the engine without a server
 
@@ -73,7 +82,7 @@ process that holds the device.
 | `schema`, `date`, `system`, `variant`, `label`, `notes` | record version, UTC time, `gaudium`, `server` or `generate`, the name given with `--label`, `--note` |
 | `model`, `n_ctx` | the served model id (or the model directory's name) and the context it was loaded for |
 | `precision`, `kv_cache_precision`, `state_precision`, `draft_precision` | as the server's model description states them (generate mode: the `--precision` and `--kv-cache` options) |
-| `drafters` / `drafter`, `draft_model`, `draft_k` | the drafter the model has (server) or the `--spec` / `--draft-model` / `--draft-k` options (generate) |
+| `drafters` / `drafter`, `draft_model`, `draft_k` | the drafters, drafter checkpoint and widths the model description states (server), or the `--spec` / `--draft-model` / `--draft-k` options (generate) |
 | `requested_method`, `method` | the `gaudium_method` asked for, and the method label the engine reports |
 | `prompt_name`, `prompt_type`, `think`, `max_tokens` | the prompt and how it was asked |
 | `sampling` | `"greedy"`, or `{temperature, top_k, top_p, min_p, seed}` |
@@ -102,7 +111,9 @@ A row is one configuration x prompt x sampling x method, the mean over its repea
 standard deviation of the decode rate and the prefill time when there are several). Every row
 says whether all its runs were identical to their reference. Two sets are compared only on rows
 whose configuration and row fields match; the rest are counted, never matched up across
-configurations. `--json` prints the rows as JSON.
+configurations. A row that holds the reference run says so, and whether its repeats matched it.
+Records of failed requests carry no numbers: they are counted under the tables, never averaged.
+`--json` prints the rows as JSON.
 
 The harness's own tests run without a card:
 `python3 -m unittest discover -s tools/bench -p 'test_*.py'`.

@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shlex
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -161,17 +162,32 @@ def _f(v, d):
 
 # ---------------------------------------------------------------------------------- server mode
 class Server:
-    def __init__(self, base, api_key, timeout):
+    def __init__(self, base, api_key, timeout, insecure=False):
         self.base = base.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        # --insecure: TLS without a certificate check, for a server reached by a name its certificate does not carry
+        self.ssl = ssl._create_unverified_context() if insecure and self.base.startswith("https:") else None
 
     def _req(self, path, body=None):
         req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         if self.api_key:
             req.add_header("Authorization", "Bearer " + self.api_key)
-        return urllib.request.urlopen(req, timeout=self.timeout)
+        return urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl)
+
+    @staticmethod
+    def error_text(e):
+        """An HTTP error with the server's own message, when it sent one."""
+        if isinstance(e, urllib.error.HTTPError):
+            try:
+                body = json.loads(e.read() or b"{}")
+                msg = (body.get("error") or {}).get("message") if isinstance(body.get("error"), dict) else body.get("error")
+            except (ValueError, OSError, AttributeError):
+                msg = None
+            if msg:
+                return f"HTTP {e.code}: {msg}"
+        return str(e)
 
     def get(self, path):
         with self._req(path) as r:
@@ -218,6 +234,7 @@ def model_config(props, model):
     """What the server says about how the model runs: from /props `model_desc`, else nothing."""
     desc = props.get("model_desc") or {}
     prec = desc.get("precision") or {}
+    drafter = desc.get("drafter") or {}
     return {
         "model": model or props.get("model_alias"),
         "precision": prec.get("weights"),
@@ -225,6 +242,8 @@ def model_config(props, model):
         "state_precision": prec.get("state"),
         "draft_precision": prec.get("drafter"),
         "drafters": desc.get("drafters"),
+        "draft_model": drafter.get("checkpoint"),
+        "draft_k": ",".join(str(k) for k in drafter["draft_k"]) if isinstance(drafter.get("draft_k"), list) else drafter.get("draft_k"),
         "n_ctx": desc.get("n_ctx") or (props.get("default_generation_settings") or {}).get("n_ctx"),
         "server_build": props.get("build_info") or props.get("version"),
         "model_desc": desc or None,
@@ -232,7 +251,7 @@ def model_config(props, model):
 
 
 def run_server(args):
-    srv = Server(args.base, args.api_key or os.environ.get("GAUDIUM_API_KEY", ""), args.timeout)
+    srv = Server(args.base, args.api_key or os.environ.get("GAUDIUM_API_KEY", ""), args.timeout, args.insecure)
     prompts = load_prompts(args.prompts, args.only)
     methods = [m.strip() for m in args.methods.split(",") if m.strip()] or [""]
     samplings = args.sampling or ["greedy"]
@@ -241,6 +260,7 @@ def run_server(args):
         methods = [ref_method] + [m for m in methods if m != ref_method]
     props = srv.get("/props" + (f"?model={urllib.request.quote(args.model)}" if args.model else ""))
     cfg = model_config(props, args.model)
+    check_methods(served_methods(srv, cfg["model"]), methods, samplings, ref_method)
     out = Writer(args.out)
     failed = diverged = 0
     refs = {}
@@ -252,7 +272,7 @@ def run_server(args):
                 try:
                     srv.chat(body, args.stream)
                 except (urllib.error.URLError, RuntimeError, OSError) as e:
-                    print(f"bench: warm-up of method {m!r} failed: {e}", file=sys.stderr)
+                    print(f"bench: warm-up of method {m!r} failed: {Server.error_text(e)}", file=sys.stderr)
         for rep in range(1, args.repeats + 1):
             for p in prompts:
                 for s in samplings:
@@ -267,9 +287,9 @@ def run_server(args):
                             resp, ttft, wall = srv.chat(request_body(args, p, m, s), args.stream)
                         except (urllib.error.URLError, RuntimeError, OSError, ValueError) as e:
                             failed += 1
-                            rec["error"] = str(e)
+                            rec["error"] = Server.error_text(e)
                             out.write(rec)
-                            print(f"bench: {p['name']} method {m!r}: {e}", file=sys.stderr)
+                            print(f"bench: {p['name']} method {m!r}: {rec['error']}", file=sys.stderr)
                             continue
                         rec["host_load"]["end"] = host_load()
                         fill_server_record(rec, resp, ttft, wall)
@@ -288,6 +308,36 @@ def run_server(args):
     finally:
         out.close()
     return report_exit(failed, diverged, args.allow_divergence)
+
+
+def served_methods(srv, model):
+    """{"greedy": method, "sampled": method} the server runs for `model` (from /gaudium/engine), or None if it does not say."""
+    try:
+        eng = srv.get("/gaudium/engine")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    for m in eng.get("models") or []:
+        if m.get("id") == model and m.get("greedy") and m.get("sampled"):
+            return {"greedy": m["greedy"], "sampled": m["sampled"]}
+    return None
+
+
+def check_methods(served, methods, samplings, ref_method):
+    """A server runs one method per model and sampling kind (a model with a drafter never runs K=0 for a request):
+    stop before the first request when a named method is not the one served."""
+    if served is None:
+        return
+    bad = sorted({(m, "greedy" if s == "greedy" else "sampled") for m in methods if m for s in samplings
+                  if m != served["greedy" if s == "greedy" else "sampled"]})
+    if not bad:
+        return
+    lines = [f"method {m!r} ({kind} requests): this server runs {served[kind]!r}" for m, kind in bad]
+    hint = ""
+    if ref_method is not None and any(m == ref_method for m, _ in bad):
+        hint = ("\n  The reference method is not served: a model with a drafter runs only its drafter's method. For the "
+                "K=0 reference use `generate` with --compare-k0, or a server whose model has no drafter; "
+                "--ref-method <served method> checks that repeats agree, not exactness.")
+    raise SystemExit("bench: " + "\n  ".join(lines) + hint)
 
 
 def request_body(args, prompt, method, sampling):
@@ -534,6 +584,7 @@ def main(argv=None):
     s.add_argument("--base", default="http://localhost:8090")
     s.add_argument("--model", help="served model id (default: the server's default model)")
     s.add_argument("--api-key", help="API key (default: GAUDIUM_API_KEY from the environment)")
+    s.add_argument("--insecure", action="store_true", help="https without a certificate check (a local server whose certificate names another host)")
     s.add_argument("--methods", default="", help="comma-separated gaudium_method values (e.g. 0,ds-ap); default: the model's default")
     s.add_argument("--ref-method", default="0", help="the method every other run is compared with (default: 0, the K=0 loop)")
     s.add_argument("--sampling", action="append", type=parse_sampling,

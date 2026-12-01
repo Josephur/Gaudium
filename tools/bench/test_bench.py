@@ -39,6 +39,7 @@ def fake_tokens(body):
 
 class Handler(BaseHTTPRequestHandler):
     seen = []
+    engine = None  # the /gaudium/engine reply; None: the server has no such endpoint
 
     def log_message(self, *a):
         pass
@@ -54,6 +55,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/props"):
             return self._json(200, PROPS)
+        if self.path == "/gaudium/engine" and Handler.engine is not None:
+            return self._json(200, Handler.engine)
         self._json(404, {"error": "no"})
 
     def do_POST(self):
@@ -106,6 +109,7 @@ def read_jsonl(path):
 class ServerMode(unittest.TestCase):
     def setUp(self):
         Handler.seen = []
+        Handler.engine = None
         self.tmp = tempfile.TemporaryDirectory()
         self.out = os.path.join(self.tmp.name, "r.jsonl")
 
@@ -164,7 +168,25 @@ class ServerMode(unittest.TestCase):
                               "--warmup", "0", "--out", self.out])
         self.assertEqual(rc, 1)
         self.assertIn("1 request(s) failed", err)
-        self.assertIn("error", read_jsonl(self.out)[0])
+        self.assertEqual(read_jsonl(self.out)[0]["error"], "HTTP 500: engine failed", "the server's own message is kept")
+
+    def test_a_method_the_server_does_not_run_stops_the_run_before_any_request(self):
+        # a model with a drafter runs one method per sampling kind: it can not give the K=0 reference
+        Handler.engine = {"models": [{"id": "m27", "greedy": "ds-ap", "sampled": "ds-ap"}]}
+        with FakeServer() as base:
+            with self.assertRaises(SystemExit) as cm:
+                run(["server", "--base", base, "--methods", "0,ds-ap", "--only", "code", "--out", self.out])
+        self.assertIn("method '0' (greedy requests): this server runs 'ds-ap'", str(cm.exception))
+        self.assertIn("--compare-k0", str(cm.exception))
+        self.assertEqual(Handler.seen, [], "no request was sent")
+        # the served method as its own reference: repeats are compared with the first
+        with FakeServer() as base:
+            rc, _, err = run(["server", "--base", base, "--methods", "ds-ap", "--ref-method", "ds-ap", "--only", "code",
+                              "--repeats", "2", "--warmup", "0", "--out", self.out])
+        self.assertEqual(rc, 0, err)
+        recs = read_jsonl(self.out)
+        self.assertTrue(recs[0]["agreement"]["is_reference"])
+        self.assertEqual(recs[1]["agreement"]["identical"], True)
 
     def test_think_off_and_sampling_parsing(self):
         self.assertEqual(bench.parse_sampling("greedy"), "greedy")
@@ -271,6 +293,19 @@ class Compare(unittest.TestCase):
             text = out.getvalue()
             self.assertIn("| prefill ms | prefill tok/s |", text)
             self.assertIn("T=1 k=0 p=1 seed=3", text)
+            self.assertIn("1 failed request(s) left out", text)
+
+    def test_a_reference_row_reports_its_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.jsonl")
+            ref = {"is_reference": True, "reference": "method 'ds-ap'"}
+            self.write(a, [self.rec(agreement=ref), self.rec(agreement={"identical": True}),
+                           self.rec(prompt_name="list", prompt_type="list", agreement=ref),
+                           self.rec(prompt_name="list", prompt_type="list", agreement={"identical": False, "first_divergence": 7}),
+                           self.rec(prompt_name="story", prompt_type="story", agreement=ref)])
+            s = {row[1]: v["identity"] for (c, row), v in compare.summarise(compare.load(a)).items()}
+            self.assertEqual(s, {"code": "reference; repeats identical", "list": "reference; repeats DIFFERS at 7",
+                                 "story": "reference"})
 
     def test_two_sets_side_by_side(self):
         with tempfile.TemporaryDirectory() as tmp:

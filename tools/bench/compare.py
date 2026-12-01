@@ -25,7 +25,8 @@ METRICS = ("context_tokens", "gen_tokens", "prefill_ms", "prefill_tok_s", "ttft_
            "ms_per_launch", "acceptance")
 
 
-def load(path):
+def load(path, failed=None):
+    """The records of one JSONL file; a failed request's record (no numbers) is counted in `failed[path]`, never averaged."""
     recs = []
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
@@ -37,6 +38,8 @@ def load(path):
             except json.JSONDecodeError as e:
                 raise SystemExit(f"compare: {path}:{n}: not JSON ({e})")
             if r.get("error"):
+                if failed is not None:
+                    failed[path] = failed.get(path, 0) + 1
                 continue
             s = r.get("sampling", "greedy")
             r["sampling_key"] = "greedy" if s in ("greedy", None) else "T=%g k=%d p=%g seed=%d" % (
@@ -64,15 +67,18 @@ def summarise(recs):
             if m in ("decode_tok_s", "prefill_ms") and len(vals) > 1:
                 row[m + "_sd"] = statistics.stdev(vals)
         verdicts = [(r.get("agreement") or {}) for r in rs]
-        if any(v.get("is_reference") for v in verdicts):
-            row["identity"] = "reference"
-        elif any(v.get("identical") is False for v in verdicts):
-            firsts = sorted({v.get("first_divergence") for v in verdicts if v.get("identical") is False}, key=lambda x: (x is None, x))
-            row["identity"] = "DIFFERS at %s" % ",".join(str(x) for x in firsts)
-        elif verdicts and all(v.get("identical") is True for v in verdicts):
-            row["identity"] = "identical"
+        is_ref = any(v.get("is_reference") for v in verdicts)
+        others = [v for v in verdicts if not v.get("is_reference")]  # a reference row's repeats are checked against it
+        if any(v.get("identical") is False for v in others):
+            firsts = sorted({v.get("first_divergence") for v in others if v.get("identical") is False}, key=lambda x: (x is None, x))
+            verdict = "DIFFERS at %s" % ",".join(str(x) for x in firsts)
+        elif others and all(v.get("identical") is True for v in others):
+            verdict = "identical"
+        elif others:
+            verdict = "no reference"
         else:
-            row["identity"] = "no reference"
+            verdict = None
+        row["identity"] = ("reference" + (f"; repeats {verdict}" if verdict else "")) if is_ref else verdict
         out[key] = row
     return out
 
@@ -147,18 +153,18 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if len(a.files) > 2:
         ap.error("at most two record files")
-    sets = []
+    sets, failed = [], {}
     if a.by:
         if len(a.files) != 1:
             ap.error("--by takes one file")
-        recs = load(a.files[0])
+        recs = load(a.files[0], failed)
         values = sorted({str(r.get(a.by)) for r in recs})
         if a.base and a.base not in values:
             ap.error(f"--base {a.base!r} is not a value of {a.by}: {values}")
         order = ([a.base] if a.base else []) + [v for v in values if v != a.base]
         sets = [(f"{a.by}={v}", [r for r in recs if str(r.get(a.by)) == v]) for v in order]
     else:
-        sets = [(f, load(f)) for f in a.files]
+        sets = [(f, load(f, failed)) for f in a.files]
     sums = [(name, summarise(recs)) for name, recs in sets]
     if a.json:
         print(json.dumps([{"set": name, "config": dict((k, json.loads(v)) for k, v in cfg), "row": dict(zip(ROW, row)), **vals}
@@ -167,6 +173,8 @@ def main(argv=None):
     out = []
     for name, s in sums:
         out += table(s, name)
+    for path, n in sorted(failed.items()):
+        out += [f"{path}: {n} failed request(s) left out (records with an error).", ""]
     if len(sums) >= 2:
         base_name, base = sums[0]
         for name, s in sums[1:]:
