@@ -3845,8 +3845,8 @@ impl Qwen3Engine {
             (Ok(r), Err(e)) => Err(e).map(|()| r),
             (r, _) => r,
         };
-        // a request the breaker ended fails with its reason; a failure it did not cause is
-        // recorded as the guard's fault event
+        // a request the breaker ended fails with its reason; a failure it did not cause (a launch,
+        // a grammar or a capture error, ...) is recorded as the guard's fault event
         let res = match (&breaker, res) {
             (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
             (Some(b), Err(e)) if !b.ended() => {
@@ -3855,6 +3855,9 @@ impl Qwen3Engine {
             }
             (_, r) => r,
         };
+        // the watcher is this request's only: the lane sessions' host-side row reads after it
+        // must not see it (nor an end it reached)
+        self.breaker = None;
         self.live.end_request();
         request_reset::end_request(self, prompt_ids.len() as u64, &res);
         // prefix reuse: what the request leaves for the next one (nothing after an error)

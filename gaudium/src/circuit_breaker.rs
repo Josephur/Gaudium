@@ -383,9 +383,10 @@ impl Watcher {
         })
     }
 
-    /// The decode failed on the device.
+    /// The request failed for a reason the breaker did not cause (a launch or a sync on the
+    /// device, a grammar, a capture write, ...); the text says only that it failed and why.
     pub fn fault(&mut self, detail: &str) -> Verdict {
-        self.event(v::CbEvent::CbEvHang, || format!("device fault: {detail}"))
+        self.event(v::CbEvent::CbEvHang, || format!("request failed: {detail}"))
     }
 
     fn snapshot(&mut self, what: String) {
