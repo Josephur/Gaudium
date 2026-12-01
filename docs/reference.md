@@ -105,6 +105,16 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         256; from 1 to 16384); the oldest records are overwritten. The
                         file's whole size is reserved on disk at the start; without the
                         room the recorder stays off and the engine runs on
+  --check-placement <dir>
+                        Diagnostic, opt-in (default: off). Has the graph compiler write
+                        its record of every graph it compiles into <dir> (sets
+                        DUMP_POST_GRAPHS=<dir> in the process environment), compiles
+                        every recipe (the recipe cache is not read; it is still
+                        written) and refuses a recipe whose compiler workspace tensors
+                        share a byte with a kept tensor (a K/V cache, a ring). The
+                        record of a recipe that passes is deleted, a refused one's
+                        stays. Works with --build-cache (no card); the records are
+                        large (megabytes per recipe)
 
 Serve options:
   --host <addr>         Bind address (or GAUDIUM_SERVE_HOST; default: 0.0.0.0)
@@ -485,6 +495,9 @@ without it):
   ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
   INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
                         device acquire
+SDK environment variable the engine sets only with --check-placement:
+  DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its
+                        record of each compiled graph there
 Measurement switches of the graph compiler (not for serving; each is part of the recipe
 fingerprints it touches):
   GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to

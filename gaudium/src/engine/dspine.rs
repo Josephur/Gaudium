@@ -862,6 +862,9 @@ pub fn append_ctx_pass_slots(
                 SynDataType::Bf16,
                 &[D_DH, rows, D_NKV],
             );
+            // the context write fills the rows at the cursor; the earlier rows are context
+            gb.mark_kept(kcache);
+            gb.mark_kept(vcache);
             gb.add_node(
                 if dc.ring > 0 {
                     "gaudium_ds_ctxr"
@@ -996,6 +999,9 @@ fn append_spine_layer(
             gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
         let vblk =
             gb.add_persistent_tensor(format!("{ap}vblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+        // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
+        gb.mark_kept(kblk);
+        gb.mark_kept(vblk);
         gb.add_node(
             "gaudium_df_attn_prep",
             format!("{ap}attn_prep"),
@@ -2886,6 +2892,53 @@ pub(crate) mod tests {
                 "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}}}"#,
         )
         .unwrap()
+    }
+
+    /// #180: every cache a node of `gb` writes in part (K/V caches, the drafter's context caches,
+    /// its block caches) is a kept tensor, and the graph compiles with the compiler's
+    /// persistent-output reuse off. Returns how many such outputs it found.
+    pub(crate) fn assert_partial_caches_kept(gb: &GraphBuilder) -> usize {
+        let kept = gb.kept_names();
+        let mut n = 0;
+        for node in gb.node_io_views() {
+            for o in &node.outputs {
+                if ["kcache", "vcache", "kblk", "vblk"].iter().any(|s| o.name.ends_with(s)) {
+                    assert!(kept.iter().any(|k| k == o.name), "{}: {} not kept", gb.recipe_name(), o.name);
+                    n += 1;
+                }
+            }
+        }
+        assert!(n == 0 || gb.persistent_reuse_off(), "{}", gb.recipe_name());
+        n
+    }
+
+    #[test]
+    fn every_graph_that_writes_a_cache_keeps_it_from_the_compiler() {
+        let spec = target_27b();
+        let dc = DSpineCfg::from_json(CFG_27B).unwrap();
+        // the verify step of #180 (16 rows, two chunks) with and without the drafter
+        for d in [None, Some(&dc)] {
+            for (t, nch) in [(16, 2), (16, 1), (8, 64)] {
+                let gb = super::super::build_spec_step_graph(&spec, 4096 * nch, nch, t, 16, d, &[]);
+                // 16 attention layers write K and V (and the drafter its context caches)
+                assert!(assert_partial_caches_kept(&gb) >= 32);
+            }
+        }
+        let ctx = build_ctx_graph(&spec, &dc, 512, 8192, &[]);
+        assert!(assert_partial_caches_kept(&ctx) > 0);
+        for coupled in [false, true] {
+            let blk = build_block0_graph(&spec, &dc, 8192, &[], coupled);
+            assert!(assert_partial_caches_kept(&blk) > 0);
+        }
+        // the decode step and the plain prefill tile
+        let step = crate::engine::qwen3::build_decode_step_graph(&spec, 8192, 2, &[]);
+        assert_eq!(assert_partial_caches_kept(&step), 32);
+        let tile = crate::engine::qwen3::build_prefill_attn_layer_graph(&spec, 256, 8192, 2, &[]);
+        assert_eq!(assert_partial_caches_kept(&tile), 2);
+        // a graph without caches keeps the reuse (and the key it had)
+        let embed = crate::engine::qwen3::build_embed_graph(&spec, 16);
+        assert_eq!(assert_partial_caches_kept(&embed), 0);
+        assert!(!embed.persistent_reuse_off());
     }
 
     #[test]

@@ -884,6 +884,9 @@ fn ctx_graph(
     let qb = gb.add_persistent_tensor("mc_qb", SynDataType::Bf16, &[dh, r, nkv]);
     let kc = gb.add_persistent_tensor("M_kcache", SynDataType::Bf16, &[dh, KV_CHUNK, nkv * nch]);
     let vc = gb.add_persistent_tensor("M_vcache", SynDataType::Bf16, &[dh, KV_CHUNK, nkv * nch]);
+    // the prep writes these rows; the earlier rows are context (`GraphBuilder::mark_kept`)
+    gb.mark_kept(kc);
+    gb.mark_kept(vc);
     gb.add_node(
         "gaudium_attn_prep",
         "mc_attn_prep",

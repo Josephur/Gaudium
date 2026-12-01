@@ -779,6 +779,13 @@ pub(crate) fn append_attn_core_slots(
             gb.add_persistent_tensor(format!("{spfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
         let vcache =
             gb.add_persistent_tensor(format!("{spfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
+        // The prep kernel writes the rows of this step; the earlier rows are the context. The
+        // graph compiler takes the buffer of a persistent tensor a node writes as free until
+        // that node runs, and would place the scores and probabilities of an earlier layer
+        // there (the intermediates declared below): the caches are kept tensors, so the graph
+        // compiles with that reuse off (`gc_reuse_off`).
+        gb.mark_kept(kcache);
+        gb.mark_kept(vcache);
         let prep_params = u32_params(&[0u32]); // coff = 0
         gb.add_node(
             g_aprep,

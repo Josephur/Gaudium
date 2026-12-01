@@ -45,6 +45,8 @@ struct TensorSpec {
     section: Option<(SectionId, u64)>,
     tensor_type: SynTensorType,
     allow_permutation: bool,
+    /// [`GraphBuilder::mark_kept`]
+    kept: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -254,9 +256,47 @@ impl GraphBuilder {
         self.no_pipeline_mgmt = enabled;
     }
 
-    /// Disables persistent-output buffer reuse in the graph compiler (fixes placement-guard hazards).
+    /// Asks for the graph compiler's persistent-output reuse to be off for this graph (see
+    /// [`Self::persistent_reuse_off`]). A graph with kept tensors compiles with it off whatever
+    /// is asked here.
     pub fn set_noreuse(&mut self, enabled: bool) {
         self.no_persistent_reuse = enabled;
+    }
+
+    /// Marks persistent tensor `id` as kept: it holds rows from earlier launches that the nodes
+    /// of this graph do not rewrite in full (a K/V cache: its prep kernel writes the rows of the
+    /// step, the earlier rows are the context). The graph compiler treats the buffer of a
+    /// persistent tensor that a node writes as free until that node runs, and may place its own
+    /// tensors there; a graph with a kept tensor therefore compiles with that reuse off
+    /// ([`Self::persistent_reuse_off`]). Marking the same tensor again changes nothing.
+    pub fn mark_kept(&mut self, id: TensorId) {
+        let t = &mut self.tensors[id.0];
+        debug_assert!(t.section.is_some(), "kept tensor {} is not persistent", t.name);
+        t.kept = true;
+    }
+
+    /// The tensors marked with [`Self::mark_kept`].
+    pub fn kept_tensors(&self) -> u64 {
+        self.tensors.iter().filter(|t| t.kept).count() as u64
+    }
+
+    /// The names of the tensors marked with [`Self::mark_kept`].
+    pub fn kept_names(&self) -> Vec<String> {
+        self.tensors
+            .iter()
+            .filter(|t| t.kept)
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    /// Whether this graph compiles with the graph compiler's persistent-output reuse off
+    /// (`ENABLE_PERSISTENT_OUTPUT_REUSE=false`): every workspace tensor, the graph's declared
+    /// intermediates and the compiler's own, is then placed in the recipe's workspace and never
+    /// in the buffer of a persistent tensor. The verified core decides (`gc_reuse_off`): off when
+    /// the builder asked ([`Self::set_noreuse`]) and always off for a graph with kept tensors.
+    /// Part of the fingerprint.
+    pub fn persistent_reuse_off(&self) -> bool {
+        crate::verified::gc_reuse_off(self.no_persistent_reuse, self.kept_tensors())
     }
 
     /// Compiles this graph with the graph-compiler setting `key` = `value` (see `gc_settings`).
@@ -356,6 +396,7 @@ impl GraphBuilder {
             section: Some((section, byte_offset)),
             tensor_type: SynTensorType::DataTensor,
             allow_permutation: false,
+            kept: false,
         });
         id
     }
@@ -375,6 +416,7 @@ impl GraphBuilder {
             section: None,
             tensor_type: SynTensorType::DataTensor,
             allow_permutation: false,
+            kept: false,
         });
         id
     }
@@ -447,7 +489,9 @@ impl GraphBuilder {
         h.update_str(driver_version);
         h.update_u64(self.device_type as u64);
         h.update_u64(u64::from(self.no_pipeline_mgmt));
-        h.update_u64(u64::from(self.no_persistent_reuse));
+        // (the decision, not the request or the marks: a graph without kept tensors keeps the key
+        // it had before the marks existed)
+        h.update_u64(u64::from(self.persistent_reuse_off()));
 
         h.update_u64(self.graph_attrs.len() as u64);
         for &(a, v) in &self.graph_attrs {
@@ -543,10 +587,12 @@ impl GraphBuilder {
     ) -> Result<CompiledRecipe, SynapseError> {
         let fp = self.fingerprint(driver_version);
 
-        // 1. Try verified cache hit first
+        // 1. Try verified cache hit first (never with the placement check: it reads the compiler's
+        // record of this compile)
         if let Some(r) = self.load_cached_fp(&api, cache, &fp)? {
             return Ok(r);
         }
+        let placement_since = std::time::SystemTime::now();
         let mut guard = RecipeGuard::new();
 
         // 2. Cache miss: check GC_KERNEL_PATH before invoking graph compiler so failures are actionable
@@ -560,8 +606,8 @@ impl GraphBuilder {
         }
 
         // Apply compiler settings, construct graph, compile, and DESTROY graph immediately
-        let use_exp =
-            self.no_pipeline_mgmt || self.no_persistent_reuse || !self.gc_settings.is_empty();
+        let no_persistent_reuse = self.persistent_reuse_off();
+        let use_exp = self.no_pipeline_mgmt || no_persistent_reuse || !self.gc_settings.is_empty();
         if use_exp {
             let k = CString::new("ENABLE_EXPERIMENTAL_FLAGS").unwrap();
             let v = CString::new("true").unwrap();
@@ -569,11 +615,6 @@ impl GraphBuilder {
         }
         if self.no_pipeline_mgmt {
             let k = CString::new("ENABLE_PIPELINE_MANAGEMENT").unwrap();
-            let v = CString::new("false").unwrap();
-            let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
-        }
-        if self.no_persistent_reuse {
-            let k = CString::new("ENABLE_PERSISTENT_OUTPUT_REUSE").unwrap();
             let v = CString::new("false").unwrap();
             let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
         }
@@ -604,6 +645,13 @@ impl GraphBuilder {
             }
             gc_saved.push((k, old));
         }
+        // after the extra settings, so that none of them (`GAUDIUM_GC_SET`) turns the reuse back on
+        // for a graph the verified rule keeps it off for
+        if no_persistent_reuse {
+            let k = CString::new("ENABLE_PERSISTENT_OUTPUT_REUSE").unwrap();
+            let v = CString::new("false").unwrap();
+            let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
+        }
 
         let mut graph: SynGraphHandle = std::ptr::null_mut();
         syn_check("synGraphCreate", unsafe {
@@ -628,7 +676,7 @@ impl GraphBuilder {
             let v = CString::new("true").unwrap();
             let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
         }
-        if self.no_persistent_reuse {
+        if no_persistent_reuse {
             let k = CString::new("ENABLE_PERSISTENT_OUTPUT_REUSE").unwrap();
             let v = CString::new("true").unwrap();
             let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
@@ -640,6 +688,18 @@ impl GraphBuilder {
         }
 
         let handle = compile_result?;
+        // `--check-placement`: no workspace tensor of the compiler's inside a kept tensor
+        if let Some(dir) = super::placement::dir() {
+            let kept = self.kept_names();
+            if let Err(e) =
+                super::placement::check_compiled(dir, &self.recipe_name, &kept, placement_since)
+            {
+                unsafe {
+                    (api.syn_recipe_destroy)(handle);
+                }
+                return Err(SynapseError::InvalidArg(e));
+            }
+        }
         guard.compile();
 
         // Save to on-disk recipe cache if enabled
@@ -677,6 +737,9 @@ impl GraphBuilder {
         cache: &RecipeCache,
         fp: &str,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
+        if super::placement::dir().is_some() {
+            return Ok(None);
+        }
         let Some(cached_path) = cache.lookup_verified(&self.recipe_name, fp) else {
             return Ok(None);
         };

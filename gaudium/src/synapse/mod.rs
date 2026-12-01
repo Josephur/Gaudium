@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod flight_recorder;
 pub mod graph;
 pub mod ops;
+pub mod placement;
 pub mod profiler;
 pub mod recipe_cache;
 pub mod recipe_trim;

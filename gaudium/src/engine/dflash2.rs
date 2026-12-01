@@ -405,6 +405,9 @@ pub fn append_ctx_pass(
             SynDataType::Bf16,
             &[D_DH, lmax, D_NKV],
         );
+        // the context write fills the rows at the cursor; the earlier rows are context
+        gb.mark_kept(kcache);
+        gb.mark_kept(vcache);
         gb.add_node(
             "gaudium_df_ctx",
             format!("ctx_{lp}kv"),
@@ -473,6 +476,9 @@ fn append_layer(
         gb.add_persistent_tensor(format!("{lp}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
     let vblk =
         gb.add_persistent_tensor(format!("{lp}vblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+    // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
+    gb.mark_kept(kblk);
+    gb.mark_kept(vblk);
     gb.add_node(
         "gaudium_df_attn_prep",
         format!("{lp}attn_prep"),

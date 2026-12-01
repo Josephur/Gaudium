@@ -255,6 +255,9 @@ fn append_attn_layer_tree(
         gb.add_persistent_tensor(format!("{lpfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
     let vcache =
         gb.add_persistent_tensor(format!("{lpfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
+    // the prep writes the step's rows; the earlier rows are context (`GraphBuilder::mark_kept`)
+    gb.mark_kept(kcache);
+    gb.mark_kept(vcache);
     gb.add_node(
         g_aprep,
         format!("{lpfx}attn_prep"),
