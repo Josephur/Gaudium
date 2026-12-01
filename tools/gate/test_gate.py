@@ -239,6 +239,24 @@ class GateTests(unittest.TestCase):
         finally:
             os.environ.pop("FAKE_MARKER", None)
 
+    def test_a_cancelled_gate_drains_its_engine_first(self):
+        import signal
+        import threading
+        import time
+        os.environ["FAKE_MARKER"] = marker = os.path.join(self.tmp, "term")
+        try:
+            started = time.monotonic()
+            threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()   # Ctrl-C while the engine runs
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_gate(mode="hang")
+            with open(marker) as f:
+                self.assertEqual(f.read(), "SIGTERM")
+            self.assertLess(time.monotonic() - started, 3.5, "the fake engine exits on SIGTERM; nothing waited for its own end")
+            with self.assertRaises(KeyboardInterrupt):
+                gate.cancel_on_sigterm(signal.SIGTERM, None)
+        finally:
+            os.environ.pop("FAKE_MARKER", None)
+
     def test_options_after_the_separator_reach_the_lanes_server(self):
         cfg = dict(CFG, rows=[{"name": "lanes/m", "kind": "lanes", "model": "M", "serve_args": ["--parallel", "2"]}])
         with open(self.cfg, "w") as f:

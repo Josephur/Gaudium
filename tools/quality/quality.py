@@ -173,6 +173,13 @@ class Suite:
                 if not stop_engine(p):
                     raise SystemExit(f"quality: {cmd[0]} (pid {p.pid}) did not exit {STOP_WAIT_S} s after SIGTERM; it is "
                                      "left running (stop it by hand, never with SIGKILL); stopping here")
+            except BaseException:
+                # cancelled (Ctrl-C, or SIGTERM to the suite): the engine drains and exits before the suite does
+                print(f"quality: cancelled; stopping {cmd[0]} (pid {p.pid}) with SIGTERM and waiting for it", file=sys.stderr)
+                if not stop_engine(p):
+                    print(f"quality: pid {p.pid} did not exit {STOP_WAIT_S} s after SIGTERM; it is left running: stop it by "
+                          "hand, never with SIGKILL", file=sys.stderr)
+                raise
         with open(log, encoding="utf-8", errors="replace") as f:
             text = f.read()
         print(f"  exit {rc} after {time.monotonic() - t0:.0f} s", flush=True)
@@ -351,5 +358,11 @@ def main(argv=None):
     return 1 if bad else 0
 
 
+def cancel_on_sigterm(*_):
+    """SIGTERM to the suite cancels it like Ctrl-C, so a running engine is drained before the suite exits."""
+    raise KeyboardInterrupt("SIGTERM")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancel_on_sigterm)
     sys.exit(main())

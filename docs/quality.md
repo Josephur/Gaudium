@@ -43,7 +43,9 @@ The needle prompts and token files are made first with the model's own tokenizer
 (`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
 process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is
 outside the bars. `--dry-run` prints the commands; options after `--` go to every engine
-process.
+process. An engine that outlives `--timeout`, or is running when the suite is cancelled
+(Ctrl-C, SIGTERM), gets SIGTERM and the suite waits for it to exit; it never sends SIGKILL. A
+scoring process counts only when it exited 0 and scored every token asked for.
 
 `python3 -m unittest discover -s tools/quality -p 'test_*.py'` tests the suite against a fake
 engine; the hosted CI runs it.

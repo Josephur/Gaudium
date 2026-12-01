@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
@@ -136,6 +137,21 @@ class QualityTests(unittest.TestCase):
             quality.STOP_WAIT_S = orig
         self.assertIn("did not exit 1 s after SIGTERM", str(cm.exception))
         self.assertTrue(os.path.exists(marker))
+
+    def test_a_cancelled_suite_drains_its_engine_first(self):
+        import signal
+        import threading
+        os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")
+        started = time.monotonic()
+        threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT)).start()   # Ctrl-C while the engine runs
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_suite("--variants", "bf16")
+        with open(marker) as f:
+            self.assertEqual(f.read(), "SIGTERM")
+        self.assertLess(time.monotonic() - started, 4, "the fake engine exits on SIGTERM; nothing waited for its own end")
+        # a SIGTERM to the suite is the same cancellation
+        with self.assertRaises(KeyboardInterrupt):
+            quality.cancel_on_sigterm(signal.SIGTERM, None)
 
     def test_a_partial_or_failed_scoring_run_is_never_scored(self):
         os.environ["FAKE_SHORT"] = "1"
