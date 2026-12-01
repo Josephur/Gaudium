@@ -202,11 +202,14 @@ const forcedGreedy = (s) => { const p = methodPlan(s); return !!(p && p.kind ===
 // the settings a request is built from: temperature 0 when the plan is greedy
 // (interactive interfaces are declared only to a server that offers them: it refuses the declaration otherwise)
 const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabled);
+// X-ray mode only on a server started with --xray: otherwise no toggle, and no request asks for logprobs
+const xrayOffered = () => !!(S().props && S().props.xray === true);
 function sendSettings() {
   let s = effSettings(S().settings);
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
+  if (s.xray && !xrayOffered()) s = { ...s, xray: false };
   return forcedGreedy(s) ? { ...s, temperature: 0 } : s;
 }
 function defaultMethod(snap) {
@@ -587,7 +590,7 @@ const act = {
     const a = newAssistant(); commit(conv, addChild(messages, n.parent, a)); run(conv.id, a.id);
   },
   forkToken: (aid, segIndex, tokIdx, alt) => {
-    if (S().streaming) return;
+    if (S().streaming || !xrayOffered()) return;
     const { conv, messages } = current();
     const n = messages[aid];
     const seg = n && n.segments && n.segments[segIndex];
@@ -792,7 +795,7 @@ export function App() {
   const video = vision && !!(s.props && s.props.modalities && s.props.modalities.video);   // animations and video files as video parts
   const limits = useMemo(() => { setVisionLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
-  const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui }), [s.settings, s.hello, s.themeKey, s.libs, precision, desc, a2ui]);
+  const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
   const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
@@ -840,7 +843,7 @@ export function App() {
       <header class="topbar">
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
         <div class="title">${s.saved ? s.conv.title : 'New chat'}<small>${s.hello ? s.hello.model : ''}</small></div>
-        <button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE routing)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>
+        ${xrayOffered() ? html`<button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE routing)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>` : null}
         <${CardPill} engine=${s.engine} hello=${s.hello} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>

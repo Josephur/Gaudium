@@ -496,6 +496,11 @@ Serve options:
                         the Web UI then offers it in its settings. Requests that do not
                         ask are unchanged. Chain DSpine / MTP steps of the Qwen engine
                         without --parallel; other engines send no drafts
+  --xray                Offer the Web UI's X-ray mode (default: off): the page then shows
+                        a toggle that asks for logprobs with each reply and shades every
+                        token by the model's confidence, with the alternatives on hover
+                        and a fork from any of them. Without it the page shows no toggle
+                        and never asks for logprobs; API requests are not affected
   --tls-cert <file>     Serve HTTPS as well: the PEM certificate (with its chain) for
   --tls-key <file>      the server, and its unencrypted PEM private key. HTTP and HTTPS
                         then share the port, and a plain-HTTP request is answered with a

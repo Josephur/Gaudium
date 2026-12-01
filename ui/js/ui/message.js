@@ -210,7 +210,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
   const [showRawMd, setShowRawMd] = useState(false);
   const segs = m.segments || [];
   const isLive = !!live;
-  const xrayOn = !!(view && view.settings && view.settings.xray);
+  const xrayOn = !!(view && view.xray && view.settings && view.settings.xray);   // only on a server started with --xray
   // the reply that just streamed keeps its readout open (the live readout turns into the past one in place, not a one-line summary)
   // (open in the very render that ends the stream, not one effect later: the docked panel and this readout swap in one frame)
   // (not a compaction summary: its readout stays one click away, the summary card is what matters there)

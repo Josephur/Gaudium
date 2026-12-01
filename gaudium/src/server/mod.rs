@@ -164,6 +164,9 @@ pub struct ServerConfig {
     /// Serve the debug endpoints (`--debug-endpoints`): `GET /gaudium/requests`, the recent
     /// requests and what each last did (`requests.rs`). Off: those paths answer 404.
     pub debug_endpoints: bool,
+    /// Offer the Web UI's X-ray mode (`--xray`): `/props` says so, and only then does the page
+    /// show its toggle and ask for per-token logprobs. Off by default.
+    pub xray: bool,
     /// Per-model options keyed by served model id.
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
@@ -1021,7 +1024,7 @@ impl AppState {
              \"supports_system_role\":true,\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":{effort_on},\
              \"supports_object_arguments\":false,\"reasoning_effort_levels\":{effort_levels}}},\
              \"bos_token\":{},\"eos_token\":{},\"build_info\":{},\"is_sleeping\":false,\
-             \"cors_proxy_enabled\":{},\"a2ui\":{}",
+             \"cors_proxy_enabled\":{},\"a2ui\":{},\"xray\":{}",
             m.max_ctx,
             m.lanes.max(1),
             jq(&m.id),
@@ -1032,6 +1035,7 @@ impl AppState {
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
             self.proxy.enabled(),
             a2ui::capabilities_json(self.cfg.a2ui, false),
+            self.cfg.xray,
         );
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref()));

@@ -525,6 +525,11 @@ fn print_usage() {
          \x20                       the Web UI then offers it in its settings. Requests that do not\n\
          \x20                       ask are unchanged. Chain DSpine / MTP steps of the Qwen engine\n\
          \x20                       without --parallel; other engines send no drafts\n\
+         \x20 --xray                Offer the Web UI's X-ray mode (default: off): the page then shows\n\
+         \x20                       a toggle that asks for logprobs with each reply and shades every\n\
+         \x20                       token by the model's confidence, with the alternatives on hover\n\
+         \x20                       and a fork from any of them. Without it the page shows no toggle\n\
+         \x20                       and never asks for logprobs; API requests are not affected\n\
          \x20 --tls-cert <file>     Serve HTTPS as well: the PEM certificate (with its chain) for\n\
          \x20 --tls-key <file>      the server, and its unencrypted PEM private key. HTTP and HTTPS\n\
          \x20                       then share the port, and a plain-HTTP request is answered with a\n\
@@ -3293,6 +3298,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut ghost_drafts = false;
     let mut verbose = false;
     let mut debug_endpoints = false;
+    let mut xray = false;
     let mut files_dir: Option<PathBuf> = None;
     let mut files_quota_gb: Option<f64> = None;
     let mut files_max_mb: Option<f64> = None;
@@ -3730,6 +3736,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--verbose" => verbose = true,
             "--debug-endpoints" => debug_endpoints = true,
+            "--xray" => xray = true,
             "--files-dir" => files_dir = Some(PathBuf::from(next_val(&mut i, "--files-dir")?)),
             "--files-quota-gb" => {
                 files_quota_gb = Some(parse_amount(
@@ -3843,6 +3850,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         ghost_drafts,
         verbose,
         debug_endpoints,
+        xray,
         per_model,
         draft_k,
         draft_step,
