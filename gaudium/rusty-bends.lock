@@ -2862,9 +2862,15 @@ c33898efdb0d53e6  px_write_idle_gives_up  law px_write_idle_gives_up : for + t :
 bab67ad2d7e3e366  qgm_choice_is_candidate  law qgm_choice_is_candidate : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( qgm_step ( head , arch , hid , model_hid , layers , model_layers , best , i , rank ) , best , i ) == True { } : Bool }
 # promise qgm_choice_is_candidate: the chosen file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm qgm_choice_is_candidate: an index past the candidate list would name no file or another one
+26678d82c17dd6b1  qgm_chosen_file_used  law qgm_chosen_file_used : for + i : Nat for + rank : Nat { qgm_has_head ( qgm_head ( False { } , MmpAt { i , rank } ) ) == True { } : Bool }
+# promise qgm_chosen_file_used: a model without its own MTP block for which a file was chosen has a head, so MTP drafting is not refused
+# harm qgm_chosen_file_used: a GGUF model with its MTP head in a file beside it would refuse MTP drafting
 b4f43b1118e3e7ff  qgm_fewer_layers_keeps  law qgm_fewer_layers_keeps : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + e : Nat for best : MmpPick for + i : Nat for + rank : Nat { qgm_step ( head , arch , hid , model_hid , layers , Nat.add ( 1n + layers , e ) , best , i , rank ) == best : MmpPick }
 # promise qgm_fewer_layers_keeps: a file of fewer trunk layers than the model's leaves the choice exactly as it was, so it is never chosen as the head
 # harm qgm_fewer_layers_keeps: the head of another model of the family, trained on other hidden states, would draft for this one
+a2f87c2ee16a80ad  qgm_file_is_choice  law qgm_file_is_choice : for + i : Nat for + rank : Nat for + d : Nat { qgm_file_or ( qgm_head ( False { } , MmpAt { i , rank } ) , d ) == i : Nat }
+# promise qgm_file_is_choice: a model without its own MTP block reads its head from the chosen file, and from no other file
+# harm qgm_file_is_choice: the head would be read from another file than the one the search checked against the model, or from no file while MTP drafting runs
 9cc0f7560cf7a50d  qgm_match_chooses  law qgm_match_chooses : for + hid : Nat for + layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_some ( qgm_step ( True { } , True { } , hid , hid , layers , layers , best , i , rank ) ) == True { } : Bool }
 # promise qgm_match_chooses: after a file that matches the model has been seen, some file is always chosen
 # harm qgm_match_chooses: a GGUF model with its MTP head in a file beside it would refuse MTP drafting
