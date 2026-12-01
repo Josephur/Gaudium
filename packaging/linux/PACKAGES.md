@@ -39,7 +39,7 @@ After an SDK upgrade, run `gaudium-build-kernels` again and clear the recipe cac
 (`sudo rm -rf /var/cache/gaudium/*`) before the next start.
 
 Only one process may open the card at a time: stop the service (`systemctl stop gaudium`)
-before running anything else on it. Removing the package leaves `/var/lib/gaudium` and
+before running anything else on it. Removing the package stops and disables the service; it leaves `/var/lib/gaudium` and
 `/var/cache/gaudium`, which the host made; remove them by hand if wanted.
 
 Without the service, run the engine by hand as the archive's `INSTALL.md` shows, with

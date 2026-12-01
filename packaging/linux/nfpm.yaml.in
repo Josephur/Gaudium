@@ -42,6 +42,7 @@ contents:
     file_info: { mode: 0755 }
 scripts:
   postinstall: "@SCRIPTS@/postinstall.sh"
+  preremove: "@SCRIPTS@/preremove.sh"
   postremove: "@SCRIPTS@/postremove.sh"
 overrides:
   deb:

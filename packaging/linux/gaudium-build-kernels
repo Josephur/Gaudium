@@ -5,6 +5,7 @@
 #
 # The package ships the kernel sources only (/usr/share/gaudium/kernels): the SDK's licence does not allow shipping what
 # its compiler produces. Run this once after installing the package, and again after installing another SDK release.
+# Every run rebuilds everything (make -B): the outputs depend on the SDK, which make cannot see.
 # Needs tpc-clang (habanalabs-tools), the SDK headers in /usr/include/habanalabs (habanalabs-graph), make and g++.
 set -eu
 src=/usr/share/gaudium/kernels
@@ -15,5 +16,5 @@ case $out in */kernels) ;; *) echo "gaudium-build-kernels: the output directory 
 command -v "${TPC_CC:-tpc-clang}" >/dev/null 2>&1 || {
   echo "gaudium-build-kernels: ${TPC_CC:-tpc-clang} not found: install the Intel Gaudi SDK (habanalabs-tools) first" >&2; exit 1; }
 mkdir -p "$out"
-make -C "$src" BUILD="${out%/kernels}" -j"$(nproc)" "$@"
+make -B -C "$src" BUILD="${out%/kernels}" -j"$(nproc)" "$@"
 echo "gaudium-build-kernels: kernels in $out"
