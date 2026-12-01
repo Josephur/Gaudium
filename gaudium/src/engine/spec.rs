@@ -4311,7 +4311,8 @@ mod tests {
         ] {
             assert!(!is_step_transient(n), "{n}");
         }
-        // the step graph's own names
+        // the step graph's own names: scores and P are now graph intermediates in workspace
+        // rather than persistent tensors, so none need the prefill scratch region.
         let spec = qwen38_27b_spec();
         let gb = build_spec_step_graph(&spec, 8192, 2, 16, 16, None, &[]);
         let shared: Vec<String> = gb
@@ -4320,17 +4321,7 @@ mod tests {
             .map(|t| t.0)
             .filter(|n| is_step_transient(n))
             .collect();
-        let attn = spec.n_layers as usize - spec.n_linear_layers();
-        assert_eq!(shared.len(), 2 * attn, "{shared:?}");
-        // each is written by one node and read by one node of the same graph
-        for n in &shared {
-            let (mut w, mut r) = (0, 0);
-            for node in gb.node_io_views() {
-                w += node.outputs.iter().filter(|t| t.name == n.as_str()).count();
-                r += node.inputs.iter().filter(|t| t.name == n.as_str()).count();
-            }
-            assert_eq!((w, r), (1, 1), "{n}");
-        }
+        assert_eq!(shared.len(), 0, "{shared:?}");
         assert_eq!(crate::verified::ds_shared_scratch(5, 9), 9);
         assert_eq!(crate::verified::ds_shared_scratch(9, 5), 9);
         // the layout inside the region: unit-aligned starts, at least one unit each

@@ -509,6 +509,8 @@ Qwen prefill environment variables:
                         under Generate options). Changes the compiled tile recipes; with
                         BF16 weights streams may differ between settings at exact BF16
                         logit ties, s16 > 0 is not token-identical to s16=0.
+  GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify
+                        attention core (1 = enable on BF16 KV layers; default off).
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: tile for sizes with
