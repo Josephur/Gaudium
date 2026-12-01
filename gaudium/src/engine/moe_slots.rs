@@ -53,7 +53,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
     ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room,
-    ms_plan, ms_spill_layers, ms_stage_sid, MsPlan,
+    ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
 };
 
 /// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
@@ -66,6 +66,16 @@ fn part_at(base: u64, j: u64, x: u64, each: u64) -> Result<u64, String> {
     ms_part_off(j, each)
         .and_then(|o| base.checked_add(o))
         .ok_or_else(|| format!("moe cache: part {j} of {each} bytes overflows"))
+}
+
+/// Address of an expert's `EW3` half inside its record of `e12 + e3` bytes at `rec` (host store):
+/// the record is three parts of `e3` bytes (`EW12` holds the gate and the up rows, twice the down
+/// rows' bytes), `EW3` the third.
+fn ew3_at(rec: u64, e12: u64, e3: u64) -> Result<u64, String> {
+    if Some(e12) != e3.checked_mul(2) {
+        return Err(format!("moe cache: an expert's EW12 of {e12} bytes is not twice its EW3 of {e3}"));
+    }
+    part_at(rec, 2, 3, e3)
 }
 
 /// Offset of expert `e` of spilled layer `li` (of `ls`) in the host store of `ne` experts of
@@ -134,10 +144,18 @@ impl SlotPlan {
             rows: 0,
         };
         let (mut sum, mut short) = (0u64, 0u64);
+        let spill_slots = ms_spill_slots(plan, ne);
         for l in 0..n {
             let s = ms.layer_slots(l, n, ne);
             sum = sum.saturating_add(s);
             short += u64::from(s < ne);
+            // every reader of a spilled layer's slots (the staged prefill recipe, the staging
+            // indices, the fills) assumes the plan's one slot count
+            if s < ne && s != spill_slots {
+                return Err(format!(
+                    "moe cache: layer {l} keeps {s} slots, the plan's spilled layers keep {spill_slots}"
+                ));
+            }
         }
         if !ms_alloc_ok(sum, short, plan, n, ne) {
             return Err(format!(
@@ -357,9 +375,9 @@ impl SlotRt {
             .position(|&l| l == layer)
             .ok_or_else(|| format!("moe cache: layer {layer} is not spilled"))?;
         let (ne, e12, e3) = (self.plan.n_experts, self.plan.e12, self.plan.e3);
-        let (each, off) = match key {
-            "EW12" => (e12, 0),
-            "EW3" => (e3, e12),
+        let (each, ew3) = match key {
+            "EW12" => (e12, false),
+            "EW3" => (e3, true),
             _ => return Err(format!("moe cache: no stacked tensor '{key}'")),
         };
         if full.len() as u64 != ne * each {
@@ -373,7 +391,8 @@ impl SlotRt {
         let dst = self.host.map.as_mut_slice();
         let stride = e12 + e3;
         for e in 0..ne {
-            let at = (store_off(li as u64, ls, e, ne, stride)? + off) as usize;
+            let rec = store_off(li as u64, ls, e, ne, stride)?;
+            let at = if ew3 { ew3_at(rec, e12, e3)? } else { rec } as usize;
             dst[at..at + each as usize]
                 .copy_from_slice(&full[(e * each) as usize..((e + 1) * each) as usize]);
         }
@@ -621,11 +640,12 @@ impl SlotRt {
                     let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
                         .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
                     let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
+                    let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
                     // SAFETY: inside the mapped host store; the h2d stream is synchronized
                     // below, before the store or the staging tensors are used again.
                     unsafe {
                         dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
-                            dev.enqueue_h2d_raw(base.add((src + self.plan.e12) as usize), self.plan.e3, d3)
+                            dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
                         })
                     }
                     .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
@@ -698,19 +718,20 @@ struct ServiceCtx {
 
 /// Writes `v` into table entry `e` (at `table`) through word `*tw` of the pinned table buffer,
 /// synchronizing the copies first when the buffer is used up.
-fn table_write(io: &ThreadIo, table: u64, tw: &mut usize, e: usize, v: i32) -> Result<(), String> {
+fn table_write(io: &ThreadIo, table: u64, ne: u64, tw: &mut usize, e: usize, v: i32) -> Result<(), String> {
     if *tw >= io.table_cap {
         io.sync(io.h2d)?;
         *tw = 0;
     }
-    // SAFETY: inside the pinned table buffer, and no copy in flight reads this word (the
-    // stream is synchronized before a word is reused).
+    let src = part_at(io.table_buf as u64, *tw as u64, io.table_cap as u64, 4)?;
+    let dst = part_at(table, e as u64, ne, 4)?;
+    // SAFETY: inside the pinned table buffer (`part_at` above), and no copy in flight reads
+    // this word (the stream is synchronized before a word is reused).
     unsafe {
-        std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), io.table_buf.add(*tw * 4), 4);
+        std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), src as *mut u8, 4);
     }
-    let src = io.table_buf as u64 + (*tw * 4) as u64;
     *tw += 1;
-    io.copy(io.h2d, src, 4, table + (e as u64) * 4, SynDmaDir::HostToDram)
+    io.copy(io.h2d, src, 4, dst, SynDmaDir::HostToDram)
 }
 
 fn read_i32s(p: *const u8, n: usize) -> Vec<i32> {
@@ -813,7 +834,7 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
     let t0 = Instant::now();
     let io = &cx.io;
     // the gate's own block, read again now that it waits: its ids are complete
-    let at = cx.region + (li * cx.blk_elems * 4) as u64;
+    let at = part_at(cx.region, li as u64, cx.addr.len() as u64, (cx.blk_elems * 4) as u64)?;
     io.copy(io.d2h, at, (cx.blk_elems * 4) as u64, io.one as u64, SynDmaDir::DramToHost)?;
     io.sync(io.d2h)?;
     let blk = read_i32s(io.one, cx.blk_elems);
@@ -838,21 +859,21 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
     let mut tw = 0usize; // table words written through the pinned table buffer
     for job in &jobs {
         if let Some(old) = job.evicted {
-            table_write(io, a.table, &mut tw, old, -1)?;
+            table_write(io, a.table, cx.ne, &mut tw, old, -1)?;
         }
         let src = cx.host as u64
             + store_off(li as u64, cx.store_layers, job.expert as u64, cx.ne, cx.e12 + cx.e3)?;
         let d12 = part_at(a.ew12, job.slot as u64, cx.slots, cx.e12)?;
         let d3 = part_at(a.ew3, job.slot as u64, cx.slots, cx.e3)?;
         io.copy(io.h2d, src, cx.e12, d12, SynDmaDir::HostToDram)?;
-        io.copy(io.h2d, src + cx.e12, cx.e3, d3, SynDmaDir::HostToDram)?;
+        io.copy(io.h2d, ew3_at(src, cx.e12, cx.e3)?, cx.e3, d3, SynDmaDir::HostToDram)?;
     }
     // every expert's bytes are in HBM before any table entry names its slot
     io.sync(io.h2d)?;
     tw = 0;
     for job in &jobs {
         book.publish(*job)?;
-        table_write(io, a.table, &mut tw, job.expert, job.slot as i32)?;
+        table_write(io, a.table, cx.ne, &mut tw, job.expert, job.slot as i32)?;
     }
     io.sync(io.h2d)?;
     drop(books);
