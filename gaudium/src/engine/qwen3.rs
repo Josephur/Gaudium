@@ -919,8 +919,14 @@ pub(crate) fn append_attn_core_slots(
             for (g, &n) in gsz.iter().enumerate() {
                 let gp = format!("{spfx}g{g}_");
                 let bg = nkv * n;
-                let c0 = crate::verified::attn_group_base(nch, max_groups, g as u64);
-                let base = (c0 * KV_CHUNK) as u32;
+                let base_u64 = crate::verified::attn_group_token_base(
+                    nch,
+                    max_groups,
+                    g as u64,
+                    KV_CHUNK,
+                );
+                let base = u32::try_from(base_u64)
+                    .expect("attn_group_token_base exceeds u32::MAX");
                 let sc = gb.add_intermediate(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
                 gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
                 let pg = gb.add_intermediate(format!("{gp}P"), kv.dt, &[KV_CHUNK, r, bg]);

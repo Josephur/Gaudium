@@ -38,6 +38,10 @@ def attn_group_base(+nch: Nat, +max_groups: Nat, +g: Nat) -> Nat:
 def attn_group_len(+nch: Nat, +max_groups: Nat, +g: Nat) -> Nat:
   Nat.min(attn_group_per(nch, max_groups), Nat.sub(nch, attn_group_base(nch, max_groups, g)))
 
+# Starting token offset of group `g` for chunks of `chunk_len` tokens.
+def attn_group_token_base(+nch: Nat, +max_groups: Nat, +g: Nat, +chunk_len: Nat) -> Nat:
+  Nat.mul(attn_group_base(nch, max_groups, g), chunk_len)
+
 # ============================================================================
 # Helper lemmas
 # ============================================================================
@@ -396,3 +400,30 @@ def attn_group_len_nonempty(nch, max_groups, g):
       {==}
     case 1n+np:
       attn_group_len_nonempty.go(np, max_groups, g, Nat.is_le(attn_group_count(1n+np, max_groups), g), {==})
+
+# promise: every group's starting token offset stays within the total token span `nch * chunk_len`
+# catches: chunk_len added instead of multiplied in attn_group_token_base
+law attn_group_token_base_bounds:
+  for +nch: Nat
+  for +max_groups: Nat
+  for +g: Nat
+  for +chunk_len: Nat
+  {Nat.is_le(attn_group_token_base(nch, max_groups, g, chunk_len), Nat.mul(nch, chunk_len)) == True{} : Bool}
+
+def attn_group_token_base_bounds(nch, max_groups, g, chunk_len):
+  h_base = L.nat_min_le_r(Nat.mul(g, attn_group_per(nch, max_groups)), nch)
+  L.nat_mul_le_mono_r(attn_group_base(nch, max_groups, g), nch, chunk_len, h_base)
+
+# promise: consecutive groups advance by `attn_group_len * chunk_len` tokens
+# catches: chunk_len scaling omitted from attn_group_token_base
+law attn_group_token_base_step:
+  for +nch: Nat
+  for +max_groups: Nat
+  for +g: Nat
+  for +chunk_len: Nat
+  {attn_group_token_base(nch, max_groups, 1n+g, chunk_len) == Nat.add(attn_group_token_base(nch, max_groups, g, chunk_len), Nat.mul(attn_group_len(nch, max_groups, g), chunk_len)) : Nat}
+
+def attn_group_token_base_step(nch, max_groups, g, chunk_len):
+  h_step = attn_group_step(nch, max_groups, g)
+  %h_step : {Nat.mul(_, chunk_len) == Nat.add(Nat.mul(attn_group_base(nch, max_groups, g), chunk_len), Nat.mul(attn_group_len(nch, max_groups, g), chunk_len)) : Nat}
+  L.nat_mul_add_dist_r(attn_group_base(nch, max_groups, g), attn_group_len(nch, max_groups, g), chunk_len)
