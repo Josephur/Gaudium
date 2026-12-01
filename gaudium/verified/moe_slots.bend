@@ -42,7 +42,7 @@ def ms_host_bytes(+ne: Nat, +eb: Nat, +p: MsPlan) -> Nat:
     case MsAll{}:
       0n
     case MsSpill{+ls, +s}:
-      Nat.mul(Nat.mul(ls, ne), eb)
+      Nat.mul(ls, Nat.mul(ne, eb))
     case MsRefused{}:
       0n
 
@@ -72,9 +72,9 @@ def ms_need(+k: Nat, +rows: Nat) -> Nat:
 # 2. The plan
 # ============================================================================
 
-# The checks a plan must pass: it fits the HBM cap and the host memory, a spilled layer holds what one gate
-# can need (else a step could wait for a slot that never comes) and no more slots than experts, and no more
-# spilled layers than layers.
+# The checks a plan must pass: it fits the HBM cap, a spilled layer holds what one gate can need (else a step
+# could wait for a slot that never comes) and no more slots than experts, and no more spilled layers than
+# layers. The host memory needs no check: the candidate spills only as many layers as it holds whole.
 def ms_shape_ok(+n: Nat, +ne: Nat, +need: Nat, +p: MsPlan) -> Bool:
   match p:
     case MsAll{}:
@@ -86,7 +86,7 @@ def ms_shape_ok(+n: Nat, +ne: Nat, +need: Nat, +p: MsPlan) -> Bool:
 
 # rusty-bends: total
 def ms_ok(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan) -> Bool:
-  Bool.and(Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host)), ms_shape_ok(n, ne, need, p))
+  Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p))
 
 def ms_keep(+p: MsPlan, ok: Bool) -> MsPlan:
   match ok:
@@ -152,14 +152,30 @@ def ms_and_r(a: Bool, b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {b == Tr
 def ms_keep_dev(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Nat.is_le(ms_device_bytes(n, ne, eb, ms_keep(p, b)), budget) == True{} : Bool}:
   match b:
     case True{}:
-      ms_and_l(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host), ms_and_l(Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host)), ms_shape_ok(n, ne, need, p), e))
+      ms_and_l(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p), e)
     case False{}:
       L.nat_le_zero(budget)
 
-def ms_keep_host(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Nat.is_le(ms_host_bytes(ne, eb, ms_keep(p, b)), host) == True{} : Bool}:
+# `ls <= host / m` keeps `ls * m` within `host` (a layer count against the host memory).
+def ms_host_fit(+ls: Nat, +host: Nat, +m: Nat, h: {Nat.is_le(ls, Nat.div(host, m)) == True{} : Bool}) -> {Nat.is_le(Nat.mul(ls, m), host) == True{} : Bool}:
+  match m:
+    case 0n:
+      %Equal.sym(Nat, Nat.mul(ls, 0n), 0n, L.nat_mul_zero_r(ls)) : {Nat.is_le(_, host) == True{} : Bool}
+      L.nat_le_zero(host)
+    case 1n+mp:
+      L.nat_le_trans(Nat.mul(ls, 1n+mp), Nat.mul(Nat.div(host, 1n+mp), 1n+mp), host, L.nat_mul_le_mono_r(ls, Nat.div(host, 1n+mp), 1n+mp, h), L.nat_align_down_le(host, mp))
+
+def ms_cand_host(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, f: Bool) -> {Nat.is_le(ms_host_bytes(ne, eb, ms_cand_go(n, ne, eb, budget, host, f)), host) == True{} : Bool}:
+  match f:
+    case True{}:
+      L.nat_le_zero(host)
+    case False{}:
+      ms_host_fit(Nat.min(n, Nat.div(host, Nat.mul(ne, eb))), host, Nat.mul(ne, eb), L.nat_min_le_r(n, Nat.div(host, Nat.mul(ne, eb))))
+
+def ms_keep_host(+ne: Nat, +eb: Nat, +host: Nat, +p: MsPlan, b: Bool, h: {Nat.is_le(ms_host_bytes(ne, eb, p), host) == True{} : Bool}) -> {Nat.is_le(ms_host_bytes(ne, eb, ms_keep(p, b)), host) == True{} : Bool}:
   match b:
     case True{}:
-      ms_and_r(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host), ms_and_l(Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host)), ms_shape_ok(n, ne, need, p), e))
+      h
     case False{}:
       L.nat_le_zero(host)
 
@@ -199,14 +215,14 @@ def ms_shape_within(+l: Nat, +n: Nat, +ne: Nat, +need: Nat, +p: MsPlan, h: {ms_s
 def ms_keep_cover(+l: Nat, +n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Nat.is_le(Nat.min(need, ne), ms_layer_slots(ms_keep(p, b), l, n, ne)) == True{} : Bool}:
   match b:
     case True{}:
-      ms_shape_cover(l, n, ne, need, p, ms_and_r(Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host)), ms_shape_ok(n, ne, need, p), e))
+      ms_shape_cover(l, n, ne, need, p, ms_and_r(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p), e))
     case False{}:
       L.nat_min_le_r(need, ne)
 
 def ms_keep_within(+l: Nat, +n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, +p: MsPlan, b: Bool, e: {ms_ok(n, ne, eb, budget, host, need, p) == b : Bool}) -> {Nat.is_le(ms_layer_slots(ms_keep(p, b), l, n, ne), ne) == True{} : Bool}:
   match b:
     case True{}:
-      ms_shape_within(l, n, ne, need, p, ms_and_r(Bool.and(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), Nat.is_le(ms_host_bytes(ne, eb, p), host)), ms_shape_ok(n, ne, need, p), e))
+      ms_shape_within(l, n, ne, need, p, ms_and_r(Nat.is_le(ms_device_bytes(n, ne, eb, p), budget), ms_shape_ok(n, ne, need, p), e))
     case False{}:
       L.nat_le_refl(ne)
 
@@ -219,23 +235,19 @@ def ms_is_all(+p: MsPlan) -> Bool:
     case MsRefused{}:
       False{}
 
-def ms_all_kept(a: Bool, b: Bool, ea: {a == True{} : Bool}, eb: {b == True{} : Bool}) -> {Bool.not(ms_is_all(ms_keep(MsAll{}, Bool.and(Bool.and(a, b), True{})))) == False{} : Bool}:
+def ms_all_kept(a: Bool, ea: {a == True{} : Bool}) -> {Bool.not(ms_is_all(ms_keep(MsAll{}, Bool.and(a, True{})))) == False{} : Bool}:
   match a:
     case True{}:
-      match b:
-        case True{}:
-          {==}
-        case False{}:
-          L.bool_absurd({Bool.not(ms_is_all(ms_keep(MsAll{}, Bool.and(Bool.and(True{}, False{}), True{})))) == False{} : Bool}, eb)
+      {==}
     case False{}:
-      L.bool_absurd({Bool.not(ms_is_all(ms_keep(MsAll{}, Bool.and(Bool.and(False{}, b), True{})))) == False{} : Bool}, ea)
+      L.bool_absurd({Bool.not(ms_is_all(ms_keep(MsAll{}, Bool.and(False{}, True{})))) == False{} : Bool}, ea)
 
 def ms_fits_all(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat, f: Bool, e: {Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget) == f : Bool}) -> {Bool.and(f, Bool.not(ms_is_all(ms_keep(ms_cand_go(n, ne, eb, budget, host, f), ms_ok(n, ne, eb, budget, host, need, ms_cand_go(n, ne, eb, budget, host, f)))))) == False{} : Bool}:
   match f:
     case False{}:
       {==}
     case True{}:
-      ms_all_kept(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), Nat.is_le(0n, host), e, L.nat_le_zero(host))
+      ms_all_kept(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), e)
 
 # ============================================================================
 # 5. Laws
@@ -258,7 +270,7 @@ def ms_plan_fits_budget(n, ne, eb, budget, host, need):
 
 # promise: the experts a plan keeps in host memory never take more than the host memory it was given.
 # harm: the load would pin more host memory than the host has and stall or be killed.
-# catches: the host-memory check dropped from ms_ok
+# catches: the spill spread over every layer whatever the host holds (ms_cand_go passes n as the layer count)
 law ms_plan_fits_host:
   for +n: Nat
   for +ne: Nat
@@ -269,7 +281,7 @@ law ms_plan_fits_host:
   {Nat.is_le(ms_host_bytes(ne, eb, ms_plan(n, ne, eb, budget, host, need)), host) == True{} : Bool}
 
 def ms_plan_fits_host(n, ne, eb, budget, host, need):
-  ms_keep_host(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host), ms_ok(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host)), {==})
+  ms_keep_host(ne, eb, host, ms_candidate(n, ne, eb, budget, host), ms_ok(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host)), ms_cand_host(n, ne, eb, budget, host, Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget)))
 
 # promise: every layer of a plan holds at least the experts one gate can need at once (or all of them).
 # harm: a step whose rows route to more experts than the layer has slots would wait at its gate for a slot that never comes.

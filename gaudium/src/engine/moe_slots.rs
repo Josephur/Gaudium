@@ -70,6 +70,7 @@ pub struct SlotPlan {
     pub e12: u64,
     pub e3: u64,
     pub need: u64,
+    pub rows: u64,
 }
 
 impl SlotPlan {
@@ -100,6 +101,7 @@ impl SlotPlan {
             e12,
             e3,
             need,
+            rows: rows.max(1),
         })
     }
 
@@ -108,6 +110,7 @@ impl SlotPlan {
         MoeSlots {
             plan: self.plan,
             gate_ids: self.need.div_ceil(64) * 64,
+            rows: self.rows,
         }
     }
 

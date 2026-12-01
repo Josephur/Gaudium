@@ -159,6 +159,9 @@ pub struct ModelSpec {
 pub struct MoeSlots {
     pub plan: crate::verified::MsPlan,
     pub gate_ids: u64,
+    /// Rows of the widest pass the plan holds slots for: a wider gated pass is refused when its
+    /// graph is built (its experts might not fit the slots at once).
+    pub rows: u64,
 }
 
 impl Default for MoeSlots {
@@ -166,6 +169,7 @@ impl Default for MoeSlots {
         Self {
             plan: crate::verified::MsPlan::MsAll,
             gate_ids: 0,
+            rows: 0,
         }
     }
 }

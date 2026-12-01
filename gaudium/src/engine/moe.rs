@@ -224,10 +224,9 @@ fn append_slot_gate(
     let ek = spec.experts_per_tok;
     let ms = spec.moe_slots;
     assert!(
-        ek * t <= ms.gate_ids,
-        "slot gate of {t} rows: {} expert ids do not fit the gate block's {}",
-        ek * t,
-        ms.gate_ids
+        t <= ms.rows && ek * t <= ms.gate_ids,
+        "slot gate of {t} rows: the slot plan holds passes of at most {} rows",
+        ms.rows
     );
     let table =
         gb.get_or_add_persistent_tensor(format!("{wpfx}ESLOT"), SynDataType::Int32, &[spec.n_experts]);
