@@ -156,19 +156,20 @@ def _finish_review(messages, checkpoint):
     return answer["content"]
 
 
-def _resumed_work(messages, offered):
-    # A call alone only records an intention. Match results with their calls
-    # in the last user exchange, including outcomes saved by older clients.
+def _resumed_work(messages):
+    # Tools available in the previous exchange can differ from those available
+    # now. Look for completed calls in its history, including older checkpoints.
     worked = False
     calls = {}
     for message in messages:
         if message["role"] == "user":
             worked = False
+            calls = {}
         elif message["role"] == "assistant":
             calls = {c["id"]: c["function"]["name"] for c in message.get("tool_calls", [])}
         elif message["role"] == "tool":
             name = calls.get(message["tool_call_id"])
-            if name in offered and not name.startswith("todo_"):
+            if name and not name.startswith("todo_"):
                 content = message["content"]
                 skipped = content in ("Tool call was skipped.", "The user declined this tool call.",
                                       "Tool call interrupted. Its outcome is unknown.")
@@ -184,7 +185,7 @@ def run_turn(client, messages, options, registry, confirm, display_factory, *, c
     offered = {tool["function"]["name"] for tool in tools}
     take_diagnostics = getattr(registry, "take_diagnostics", None)
     reviewing = _pending_review(messages)
-    worked = checklist is not None and _resumed_work(messages, offered)
+    worked = checklist is not None and _resumed_work(messages)
     rounds = 0
     while True:
         output = _Round()

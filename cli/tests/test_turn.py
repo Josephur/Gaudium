@@ -1,5 +1,7 @@
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 from gaudium_cli.extensions import McpError
@@ -7,6 +9,7 @@ from gaudium_cli.tasks import TaskList
 from gaudium_cli.toolbox import Toolbox
 from gaudium_cli.transport import TransportError
 from gaudium_cli.turn import TurnError, run_turn
+from gaudium_cli.workspace import Workspace
 
 
 def chunk(*, finish=None, **delta):
@@ -205,6 +208,25 @@ class TurnTest(unittest.TestCase):
         self.assertEqual(self.chat(final, checklist=tasks), "The user declined")
         self.assertEqual(final.requests[0][1]["tools"], self.tools.tools())
         self.assertEqual(tasks.open_ids(), [1])
+
+    def test_resuming_in_plan_mode_can_review_a_previously_completed_write(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        chat = Mock(mode="accept-edits", workspace=Workspace(root), tasks=TaskList(), registry=None)
+        chat.tasks.command("add Create notes.txt")
+        self.tools = Toolbox(chat, interactive=True)
+        first = FakeClient([chunk(tool_calls=[header(0, "workspace_create", '{"path":"notes.txt","content":"ok"}')],
+                                  finish="tool_calls")])
+        with self.assertRaisesRegex(TurnError, "Use /continue"):
+            self.chat(first, confirm=self.tools.confirm, checklist=chat.tasks, max_tool_rounds=1)
+        self.assertEqual((root / "notes.txt").read_text(), "ok")
+
+        chat.mode = "plan"
+        final = FakeClient([chunk(content="Created notes.txt", finish="stop")],
+                           [chunk(tool_calls=[header(0, "todo_check", '{"id":1}')], finish="tool_calls")])
+        self.assertEqual(self.chat(final, confirm=self.tools.confirm, checklist=chat.tasks), "Created notes.txt")
+        self.assertEqual(chat.tasks.open_ids(), [])
+        self.assertNotIn("workspace_create", [t["function"]["name"] for t in final.requests[0][1]["tools"]])
+        self.assertEqual([t["function"]["name"] for t in final.requests[1][1]["tools"]], ["todo_check"])
 
     def test_late_diagnostic_visible_in_ui_and_followup_as_a_tool_result(self):
         chat = Mock()
