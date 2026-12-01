@@ -22,10 +22,12 @@ use crate::synapse::waterfall::{self, Frame};
 /// Time between two reads of the core's new records.
 const POLL: Duration = Duration::from_millis(5);
 
-/// A record of the core as a waterfall frame (core cycles to nanoseconds from the launch's start
-/// on the core's clock).
+/// A record of the core as a waterfall frame (core cycles to nanoseconds on the core's clock).
+/// The core's timer is 32 bits wide and wraps about every 4.4 s: the launch's later times are
+/// taken as their distance from its start, so a wrap inside a launch keeps them in order.
 pub fn frame_of(r: &FrRecord) -> Frame {
     let ns = |cycles: u32| (f64::from(cycles) * 1e9 / CORE_HZ) as u64;
+    let after_start = |cycles: u32| ns(r.t_start) + ns(cycles.wrapping_sub(r.t_start));
     let mut marks_ns = [0u64; waterfall::MARKS];
     for (k, m) in r.marks.iter().enumerate().take(waterfall::MARKS) {
         marks_ns[k] = ns(*m);
@@ -35,9 +37,9 @@ pub fn frame_of(r: &FrRecord) -> Frame {
         src_seq: u64::from(r.seq),
         set: r.set,
         t_start_ns: ns(r.t_start),
-        t_last_ns: ns(r.t_last),
-        t_reset_ns: ns(r.t_reset),
-        t_done_ns: ns(r.t_done),
+        t_last_ns: after_start(r.t_last),
+        t_reset_ns: after_start(r.t_reset),
+        t_done_ns: after_start(r.t_done),
         mme: r.mme,
         tpc: r.tpc,
         edma: r.edma,
@@ -65,7 +67,6 @@ impl RecorderThread {
                 return None;
             }
         }
-        waterfall::set_source(true, true);
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -73,6 +74,8 @@ impl RecorderThread {
             .spawn(move || run(core, s2))
             .map_err(|e| eprintln!("[gaudium] {}: no thread: {e}", super::options::RECORDER_FLAG))
             .ok()?;
+        // the waterfall is the core's only once its reader runs (the host's recorder feeds it until then)
+        waterfall::set_source(true, true);
         eprintln!(
             "[gaudium] flight recorder on NIC core ARC {} ({}): one record per launch from the counters of sync manager 3, about every 3 us",
             fw::ARC_RECORDER,
@@ -129,5 +132,27 @@ fn run(core: Arc<Mutex<CoreLink>>, stop: Arc<AtomicBool>) {
             return;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(t_start: u32, t_last: u32, t_reset: u32, t_done: u32) -> FrRecord {
+        FrRecord { seq: 1, set: 0, t_start, t_last, t_reset, t_done, mme: 0, tpc: 0, edma: 0, samples: 1, flags: 0, marks: Vec::new() }
+    }
+
+    #[test]
+    fn a_launch_across_the_timer_wrap_keeps_its_times_in_order() {
+        let ns = |cycles: u32| (f64::from(cycles) * 1e9 / CORE_HZ) as u64;
+        // the core's 32-bit timer wraps inside the launch
+        let f = frame_of(&record(0xFFFF_0000, 0xFFFF_8000, 0x0000_4000, 0x0001_0000));
+        assert!(f.t_start_ns <= f.t_last_ns && f.t_last_ns <= f.t_reset_ns && f.t_reset_ns <= f.t_done_ns);
+        assert_eq!(f.t_reset_ns - f.t_start_ns, ns(0x1_4000));
+        assert_eq!(f.t_done_ns - f.t_start_ns, ns(0x2_0000));
+        // and a launch that does not wrap is as before
+        let g = frame_of(&record(1000, 2000, 3000, 4000));
+        assert_eq!((g.t_start_ns, g.t_done_ns - g.t_start_ns), (ns(1000), ns(3000)));
     }
 }

@@ -143,4 +143,7 @@ ring's cursor (`fw_wf_pending`, `fw_wf_oldest`, `fw_wf_drain_next`: a reader nev
 holds, never misses a frame it still holds, never moves backwards or past the newest frame). The firmware
 runs the same machine in C: `firmware/nic-core/check/scenario_recorder.txt` checks it under two
 emulators, and the engine's twin runs that scenario through the verified `fw_sm3_step`
-(`nic::twin`). Times are the core's clock (976 MHz) or the host's, and are only reported.
+(`nic::twin`). Times are the core's clock (976 MHz) or the host's, and are only reported. The core's
+32-bit timer wraps about every 4.4 s: a frame's later times are counted from its own start, so they
+stay in order inside a launch (shorter than that), while the start times of two launches on either
+side of a wrap are not comparable.

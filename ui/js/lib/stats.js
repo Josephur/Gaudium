@@ -200,10 +200,14 @@ export function waterfallSummary(wf, limit = 16) {
 }
 
 // A `waterfall` event carries only the frames the stream had not sent: kept after the ones before (by
-// their place in the server's ring), the newest `keep`, with the event's own totals.
+// their place in the server's ring), the newest `keep`, with the event's own totals. A ring whose count
+// is below the frames kept started again (a new server process): its frames replace the old ones.
 export function mergeWaterfall(prev, ev, keep = 64) {
   const seen = new Map();
-  for (const f of [...((prev && prev.frames) || []), ...((ev && ev.frames) || [])]) seen.set(Number(f.seq || 0), f);
+  const kept = (prev && prev.frames) || [];
+  const top = kept.reduce((m, f) => Math.max(m, Number(f.seq || 0)), 0);
+  const restarted = !!ev && typeof ev.write_seq === 'number' && ev.write_seq < top;
+  for (const f of [...(restarted ? [] : kept), ...((ev && ev.frames) || [])]) seen.set(Number(f.seq || 0), f);
   const frames = [...seen.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]).slice(-keep);
   return { ...(ev || {}), frames };
 }

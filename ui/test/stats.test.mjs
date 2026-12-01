@@ -58,4 +58,9 @@ test('waterfall events add their frames after the ones before, once each', () =>
   const many = mergeWaterfall(b, { frames: Array.from({ length: 70 }, (_, i) => ({ seq: 10 + i })) });
   assert.equal(many.frames.length, 64);
   assert.equal(many.frames[63].seq, 79);
+  // a server that started again counts its ring from 1: its frames replace the old process's
+  const again = mergeWaterfall(many, { write_seq: 2, frames: [{ seq: 1 }, { seq: 2 }] });
+  assert.deepEqual(again.frames.map((f) => f.seq), [1, 2]);
+  const same = mergeWaterfall(many, { write_seq: 80, frames: [{ seq: 80 }] });
+  assert.equal(same.frames[63].seq, 80);
 });
