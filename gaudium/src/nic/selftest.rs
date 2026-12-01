@@ -96,8 +96,10 @@ fn radar_pass(
     let gen = |rng: &mut Rng| if elem == 2 { rng.bf16(pos * dh) } else { rng.bytes(pos * dh) };
     // a window end inside the arena: one head's rows of chunk 1 lie across it
     let edge = (arena / fw::WIN_SPAN + 1) * fw::WIN_SPAN;
-    if edge + (head_bytes as u64) > arena + arena_bytes {
-        return Err("the test arena holds no window end".into());
+    // the runs placed from the arena's start (8 chunks of nkv heads) must end before the run
+    // placed across the window end starts, which must itself lie inside the arena
+    if edge + (head_bytes as u64) > arena + arena_bytes || edge - arena < 8 * (nkv * head_bytes) as u64 + 300 {
+        return Err("the test arena holds no window end with room before it".into());
     }
     let mut sums: Vec<Summary> = Vec::new();
     let mut at = arena;

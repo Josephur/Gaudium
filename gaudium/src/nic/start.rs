@@ -49,6 +49,9 @@ pub struct Started {
     pub sha256: String,
     pub dir: PathBuf,
     pub patch: PathBuf,
+    /// [`OVERRIDE_ENV`] and [`BIN_PATH_ENV`] as the process had them before [`prepare`] set
+    /// them (`None`: unset). A child process gets these back ([`restore_for_child`]).
+    pub previous_env: [(&'static str, Option<std::ffi::OsString>); 2],
 }
 
 static STARTED: OnceLock<Started> = OnceLock::new();
@@ -56,6 +59,21 @@ static STARTED: OnceLock<Started> = OnceLock::new();
 /// The firmware this process loads on the NIC cores, if any.
 pub fn started() -> Option<&'static Started> {
     STARTED.get()
+}
+
+/// Gives a child process the two variables [`prepare`] set back as they were before, so a
+/// child started without [`FLAG`] (a vision-suite row, for example) loads the stock NIC
+/// firmware. Does nothing when this process loads no firmware of its own.
+pub fn restore_for_child(cmd: &mut std::process::Command) {
+    let Some(s) = started() else {
+        return;
+    };
+    for (k, v) in &s.previous_env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
 }
 
 /// Takes [`FLAG`] and its value from `args[1..]` (right after the program name, before the
@@ -162,7 +180,8 @@ fn sweep(root: &Path) {
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if let Some(pid) = name.strip_prefix("gaudium-nic-").and_then(|p| p.parse::<u32>().ok()) {
+        let pid = name.strip_prefix("gaudium-nic-").and_then(|p| p.split('-').next()).and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid {
             if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
                 let _ = std::fs::remove_dir_all(e.path());
             }
@@ -185,6 +204,33 @@ fn link_stock_images(stock: &Path, dir: &Path) -> Result<usize, String> {
         return Err(format!("no stock image (*.bin) in {}", stock.display()));
     }
     Ok(n)
+}
+
+/// Makes this process's private directory under `root`: a new directory (never one that is
+/// already there, which someone else could have made and could still write to) with a name no
+/// other process can guess ahead of time, readable and writable by this user only.
+fn private_dir(root: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut last = String::new();
+    for _ in 0..8 {
+        let mut nonce = [0u8; 8];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut nonce))
+            .map_err(|e| format!("{FLAG}: read /dev/urandom: {e}"))?;
+        let dir = root.join(format!("gaudium-nic-{}-{:016x}", std::process::id(), u64::from_le_bytes(nonce)));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = format!("{} exists", dir.display()),
+            Err(e) => return Err(format!("{FLAG}: create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!("{FLAG}: no new private directory under {}: {last}", root.display()))
+}
+
+/// Writes a file that must not exist yet (and is never a link someone left in its place).
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
 }
 
 /// Sets the process up to load `image` on the NIC cores, or says why not. Must run before the
@@ -211,16 +257,13 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
     }
     let root = std::env::temp_dir();
     sweep(&root);
-    let dir = root.join(format!("gaudium-nic-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{FLAG}: create {}: {e}", dir.display()))?;
+    let dir = private_dir(&root)?;
     let stock = std::env::var(STOCK_ENV)
         .ok()
         .filter(|s| !s.is_empty())
         .map_or_else(|| PathBuf::from(STOCK_DIR), PathBuf::from);
     let linked = link_stock_images(&stock, &dir).map_err(|e| format!("{FLAG}: {e}"))?;
-    std::fs::write(dir.join(format!("{}.bin", fw::IMAGE_NAME)), &bytes)
-        .map_err(|e| format!("{FLAG}: copy the image: {e}"))?;
+    write_new(&dir.join(format!("{}.bin", fw::IMAGE_NAME)), &bytes).map_err(|e| format!("{FLAG}: copy the image: {e}"))?;
 
     let previous = std::env::var(OVERRIDE_ENV).ok().filter(|s| !s.is_empty());
     let existing = match &previous {
@@ -230,8 +273,9 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
     let merged = compose_patch(existing.as_deref())
         .map_err(|e| format!("{FLAG}: {OVERRIDE_ENV}={} cannot be merged: {e}", previous.as_deref().unwrap_or("")))?;
     let patch = dir.join("scal_override.json");
-    std::fs::write(&patch, merged).map_err(|e| format!("{FLAG}: write {}: {e}", patch.display()))?;
+    write_new(&patch, merged.as_bytes()).map_err(|e| format!("{FLAG}: write {}: {e}", patch.display()))?;
     let bins = bin_path(&dir, std::env::var(BIN_PATH_ENV).ok().as_deref());
+    let previous_env = [OVERRIDE_ENV, BIN_PATH_ENV].map(|k| (k, std::env::var_os(k)));
     // SAFETY: called from `main` before any other thread exists and before the runtime library
     // is loaded.
     unsafe {
@@ -249,7 +293,7 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
         Some(p) => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the operations of {p}, then the NIC cluster's image name"),
         None => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the NIC cluster's image name"),
     }
-    let _ = STARTED.set(Started { image: image.to_path_buf(), sha256, dir, patch });
+    let _ = STARTED.set(Started { image: image.to_path_buf(), sha256, dir, patch, previous_env });
     Ok(STARTED.get().expect("just set"))
 }
 
@@ -267,6 +311,21 @@ mod tests {
             b[t + 4 * i..t + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn the_private_directory_is_new_and_ours_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("gaudium-nic-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = private_dir(&root).unwrap();
+        let b = private_dir(&root).unwrap();
+        assert_ne!(a, b, "two calls never share a directory");
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        let f = a.join("x.bin");
+        write_new(&f, b"1").unwrap();
+        assert!(write_new(&f, b"2").is_err(), "an existing file is never written through");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
