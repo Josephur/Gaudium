@@ -813,7 +813,8 @@ Generate options:
   --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 included, is quantised at load per
-                        output channel; needs the model's table from --fp8-calibrate.
+                        output channel, and so is a GGUF model of any tensor type,
+                        decoded first; needs the model's table from --fp8-calibrate.
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
