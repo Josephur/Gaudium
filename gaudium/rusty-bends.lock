@@ -2401,9 +2401,27 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+1da85476262180ea  ms_gate_ids_covers  law ms_gate_ids_covers : for + need : Nat { Nat.is_le ( need , ms_gate_ids ( need ) ) == True { } : Bool }
+# promise ms_gate_ids_covers: a gate block holds at least the ids of one pass's need.
+# harm ms_gate_ids_covers: the gate would write a pass's ids past the end of its block, into the next layer's.
+97889d9b050148d4  ms_gate_ids_whole  law ms_gate_ids_whole : for + need : Nat { Nat.mod ( ms_gate_ids ( need ) , 64n ) == 0n : Nat }
+# promise ms_gate_ids_whole: a gate block's ids are whole 64-lane vectors, as the gate kernel stores them.
+# harm ms_gate_ids_whole: the glue would refuse the gated graph, or the gate's last vector store would run past the block.
+23b61c58bb827306  ms_need_covers_pass  law ms_need_covers_pass : for + k : Nat for + t : Nat for + rows : Nat { Bool.and ( Nat.is_le ( t , rows ) , Nat.is_lt ( ms_need ( k , rows ) , Nat.mul ( k , t ) ) ) == False { } : Bool }
+# promise ms_need_covers_pass: the need a plan is made for covers every assignment of a pass no wider than the plan's rows.
+# harm ms_need_covers_pass: a pass could route to more distinct experts than its layer has slots, and its gate would wait for a slot that never comes.
+0b29e60619c06deb  ms_part_off_within  law ms_part_off_within : for + j : Nat for + x : Nat for + each : Nat { Bool.and ( ms_part_room ( j , x ) , Nat.is_lt ( Nat.mul ( x , each ) , Nat.add ( ms_part_off ( j , each ) , each ) ) ) == False { } : Bool }
+# promise ms_part_off_within: a part the buffer has room for ends inside the buffer of x parts laid end to end.
+# harm ms_part_off_within: a slot fill, a staged expert or a read from the host store would copy past its buffer.
+f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for + t : Nat for + rows : Nat { Bool.and ( ms_pass_ok ( t , rows ) , Nat.is_lt ( ms_gate_ids ( ms_need ( k , rows ) ) , Nat.mul ( k , t ) ) ) == False { } : Bool }
+# promise ms_pass_fits_block: an admitted gated pass's expert ids fit the gate block of the plan's need.
+# harm ms_pass_fits_block: a wider pass would be admitted and its gate would write ids past its block.
 8790802e1be518ce  ms_plan_all_when_fits  law ms_plan_all_when_fits : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , Bool.not ( ms_is_all ( ms_plan ( n , ne , eb , budget , host , need ) ) ) ) == False { } : Bool }
 # promise ms_plan_all_when_fits: when every expert fits under the cap, the plan keeps every expert on the card.
 # harm ms_plan_all_when_fits: a model that fits would be served with experts in host memory and every step would wait for copies it does not need.
+57ca65de1af1838b  ms_plan_fits_budget  law ms_plan_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat { Bool.and ( Bool.not ( ms_is_refused ( ms_plan ( n , ne , eb , budget , host , need ) ) ) , Nat.is_lt ( budget , Nat.add ( Nat.add ( Nat.mul ( Nat.mul ( Nat.sub ( n , ms_spill_layers ( ms_plan ( n , ne , eb , budget , host , need ) ) ) , ne ) , eb ) , Nat.mul ( Nat.mul ( ms_spill_layers ( ms_plan ( n , ne , eb , budget , host , need ) ) , ms_spill_slots ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) ) , eb ) ) , Nat.mul ( ms_stage_count ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) , eb ) ) ) ) == False { } : Bool }
+# promise ms_plan_fits_budget: the routed experts a plan lays out on the card (every layer's slots and the prefill's staging) never take more HBM than the cap.
+# harm ms_plan_fits_budget: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
 58cfbdc28dfa963c  ms_plan_fits_host  law ms_plan_fits_host : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat { Nat.is_le ( ms_host_bytes ( ne , eb , ms_plan ( n , ne , eb , budget , host , need ) ) , host ) == True { } : Bool }
 # promise ms_plan_fits_host: the experts a plan keeps in host memory never take more than the host memory it was given.
 # harm ms_plan_fits_host: the load would pin more host memory than the host has and stall or be killed.
@@ -3116,6 +3134,9 @@ dbc07453e75c48e3  slot_take_keeps_needed  law slot_take_keeps_needed : for quiet
 24aeee4f0daf60d9  slot_take_needs_quiet  law slot_take_needs_quiet : for + s : SlotState for needed : Bool { slot_take ( s , needed , False { } ) == slot_begin_fill ( s ) : SlotState }
 # promise slot_take_needs_quiet: while a launch may still read the layer's slots, only a free slot is taken.
 # harm slot_take_needs_quiet: a fill would overwrite the weights of an expert a running step is reading.
+4414b2cf17faf156  slot_take_only_free_or_ready  law slot_take_only_free_or_ready : for + s : SlotState for needed : Bool for quiet : Bool { Bool.and ( Bool.and ( slot_is_writable ( slot_take ( s , needed , quiet ) ) , Bool.not ( slot_is_writable ( s ) ) ) , Bool.not ( slot_free_or_ready ( s ) ) ) == False { } : Bool }
+# promise slot_take_only_free_or_ready: a take makes a slot writable only when it was free or ready, never a loaded or retiring one.
+# harm slot_take_only_free_or_ready: a quiet device could refill a slot whose fill is not yet published or that a launch may still read.
 bc53de9d16ed82b8  slot_take_ready_when_quiet  law slot_take_ready_when_quiet : { slot_take ( SlotReady { } , False { } , True { } ) == SlotFilling { } : SlotState }
 # promise slot_take_ready_when_quiet: a quiet device gives a waiting gate a ready slot whose expert it does not need.
 # harm slot_take_ready_when_quiet: a layer whose slots all hold experts would never take in a missing one and its gate would wait forever.
