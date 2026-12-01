@@ -7,9 +7,10 @@ class Toolbox:
         self.chat = chat
         self.interactive = interactive
         self.proposal = None
+        self.checklist_enabled = interactive or chat.workspace is not None or chat.session is not None
 
     def tools(self):
-        local = self.chat.tasks.tools() if self.interactive or self.chat.workspace or self.chat.session else []
+        local = self.chat.tasks.tools() if self.checklist_enabled else []
         if self.chat.workspace:
             local.extend(self.chat.workspace.tools())
         return local + (self.chat.registry.tools() if self.chat.registry else [])
