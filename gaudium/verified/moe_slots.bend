@@ -454,76 +454,6 @@ law ms_stage_sid_distinct:
 def ms_stage_sid_distinct(s, j):
   L.nat_add_sub_cancel_l(s, j)
 
-def ms_holds_pick(b: Bool, +s: Nat, +ne: Nat) -> {Bool.and(b, Nat.is_lt(s, ms_pick_slots(b, s, ne))) == False{} : Bool}:
-  match b:
-    case True{}:
-      G.g_nat_lt_irrefl(s)
-    case False{}:
-      {==}
-
-def ms_holds_go(+n: Nat, +l: Nat, +ne: Nat, +p: MsPlan) -> {Bool.and(Nat.is_le(Nat.sub(n, ms_spill_layers(p)), l), Nat.is_lt(ms_spill_slots(p, ne), ms_layer_slots(p, l, n, ne))) == False{} : Bool}:
-  match p:
-    case MsAll{}:
-      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(Nat.is_le(Nat.sub(n, 0n), l), _) == False{} : Bool}
-      G.g_bool_and_false_r(Nat.is_le(Nat.sub(n, 0n), l))
-    case MsSpill{+ls, +s}:
-      ms_holds_pick(Nat.is_le(Nat.sub(n, ls), l), s, ne)
-    case MsRefused{}:
-      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(Nat.is_le(Nat.sub(n, 0n), l), _) == False{} : Bool}
-      G.g_bool_and_false_r(Nat.is_le(Nat.sub(n, 0n), l))
-
-# promise: each spilled layer of a plan holds no more than the plan's slot count, so the slot tensors take no more than the plan counts.
-# harm: a layer counted as spilled would keep all its experts, and the load would allocate past the cap the plan was checked against.
-# catches: the spilled layers taken as the first ones (ms_layer_slots tests Nat.is_lt(l, ls))
-law ms_plan_spilled_layer_holds_slots:
-  for +n: Nat
-  for +ne: Nat
-  for +eb: Nat
-  for +budget: Nat
-  for +host: Nat
-  for +need: Nat
-  for +l: Nat
-  {Bool.and(Nat.is_le(Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))), l), Nat.is_lt(ms_spill_slots(ms_plan(n, ne, eb, budget, host, need), ne), ms_layer_slots(ms_plan(n, ne, eb, budget, host, need), l, n, ne))) == False{} : Bool}
-
-def ms_plan_spilled_layer_holds_slots(n, ne, eb, budget, host, need, l):
-  ms_holds_go(n, l, ne, ms_plan(n, ne, eb, budget, host, need))
-
-def ms_short_pick(+n: Nat, +ls: Nat, +l: Nat, +s: Nat, +ne: Nat, b: Bool, e: {Nat.is_le(Nat.sub(n, ls), l) == b : Bool}) -> {Bool.and(Nat.is_lt(ms_pick_slots(b, s, ne), ne), Nat.is_lt(l, Nat.sub(n, ls))) == False{} : Bool}:
-  match b:
-    case True{}:
-      %Equal.sym(Bool, Nat.is_lt(l, Nat.sub(n, ls)), False{}, L.nat_le_lt_false(l, Nat.sub(n, ls), e)) : {Bool.and(Nat.is_lt(s, ne), _) == False{} : Bool}
-      G.g_bool_and_false_r(Nat.is_lt(s, ne))
-    case False{}:
-      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, ls))) == False{} : Bool}
-      {==}
-
-def ms_short_go(+n: Nat, +l: Nat, +ne: Nat, +p: MsPlan) -> {Bool.and(Nat.is_lt(ms_layer_slots(p, l, n, ne), ne), Nat.is_lt(l, Nat.sub(n, ms_spill_layers(p)))) == False{} : Bool}:
-  match p:
-    case MsAll{}:
-      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, 0n))) == False{} : Bool}
-      {==}
-    case MsSpill{+ls, +s}:
-      ms_short_pick(n, ls, l, s, ne, Nat.is_le(Nat.sub(n, ls), l), {==})
-    case MsRefused{}:
-      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(_, Nat.is_lt(l, Nat.sub(n, 0n))) == False{} : Bool}
-      {==}
-
-# promise: a layer with fewer slots than experts is one of the spilled layers whose experts the host store holds.
-# harm: a short layer outside the host store would read its missing experts past the end of the store.
-# catches: every layer of a spill given the spilled slot count (ms_layer_slots returns s whatever the layer)
-law ms_plan_short_layer_is_spilled:
-  for +n: Nat
-  for +ne: Nat
-  for +eb: Nat
-  for +budget: Nat
-  for +host: Nat
-  for +need: Nat
-  for +l: Nat
-  {Bool.and(Nat.is_lt(ms_layer_slots(ms_plan(n, ne, eb, budget, host, need), l, n, ne), ne), Nat.is_lt(l, Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))))) == False{} : Bool}
-
-def ms_plan_short_layer_is_spilled(n, ne, eb, budget, host, need, l):
-  ms_short_go(n, l, ne, ms_plan(n, ne, eb, budget, host, need))
-
 def ms_need_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(k, rows), Nat.mul(k, t))) == False{} : Bool}:
   match b:
     case False{}:
@@ -603,3 +533,107 @@ law ms_part_off_within:
 
 def ms_part_off_within(j, x, each):
   ms_part_go(j, x, each, Nat.is_lt(j, x), {==})
+
+# The load's own totals of a plan's layout (`SlotPlan::new`): `sum` slots over every layer and `short` layers
+# with fewer slots than experts. The load goes on only when they are within what the plan counts, whichever
+# layers spill.
+def ms_alloc_ok(+sum: Nat, +short: Nat, +p: MsPlan, +n: Nat, +ne: Nat) -> Bool:
+  match p:
+    case MsAll{}:
+      Bool.and(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne))), Nat.is_le(short, 0n))
+    case MsSpill{+ls, +s}:
+      Bool.and(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, ls), ne), Nat.mul(ls, s))), Nat.is_le(short, ls))
+    case MsRefused{}:
+      False{}
+
+def ms_alloc_chain(+sum: Nat, +n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +l: Nat, +s: Nat, +x: Nat, hs: {Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, l), ne), Nat.mul(l, s))) == True{} : Bool}, hl: {Nat.is_lt(budget, Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, l), ne), eb), Nat.mul(Nat.mul(l, s), eb)), Nat.mul(x, eb))) == False{} : Bool}) -> {Nat.is_lt(budget, Nat.add(Nat.mul(sum, eb), Nat.mul(x, eb))) == False{} : Bool}:
+  +h1 = L.nat_mul_le_mono_r(sum, Nat.add(Nat.mul(Nat.sub(n, l), ne), Nat.mul(l, s)), eb, hs)
+  +h2 = L.nat_le_subst_r(Nat.mul(sum, eb), Nat.mul(Nat.add(Nat.mul(Nat.sub(n, l), ne), Nat.mul(l, s)), eb), Nat.add(Nat.mul(Nat.mul(Nat.sub(n, l), ne), eb), Nat.mul(Nat.mul(l, s), eb)), L.nat_mul_add_dist_r(Nat.mul(Nat.sub(n, l), ne), Nat.mul(l, s), eb), h1)
+  +h3 = L.nat_add_le_mono(Nat.mul(sum, eb), Nat.add(Nat.mul(Nat.mul(Nat.sub(n, l), ne), eb), Nat.mul(Nat.mul(l, s), eb)), Nat.mul(x, eb), Nat.mul(x, eb), h2, L.nat_le_refl(Nat.mul(x, eb)))
+  +h4 = L.nat_not_lt_imp_le(budget, Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, l), ne), eb), Nat.mul(Nat.mul(l, s), eb)), Nat.mul(x, eb)), hl)
+  L.nat_le_lt_false(budget, Nat.add(Nat.mul(sum, eb), Nat.mul(x, eb)), L.nat_le_trans(Nat.add(Nat.mul(sum, eb), Nat.mul(x, eb)), Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, l), ne), eb), Nat.mul(Nat.mul(l, s), eb)), Nat.mul(x, eb)), budget, h3, h4))
+
+def ms_alloc_go(+sum: Nat, +short: Nat, +n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +p: MsPlan, a: Bool, ea: {ms_alloc_ok(sum, short, p, n, ne) == a : Bool}, hfit: {Bool.and(Bool.not(ms_is_refused(p)), Nat.is_lt(budget, Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, ms_spill_layers(p)), ne), eb), Nat.mul(Nat.mul(ms_spill_layers(p), ms_spill_slots(p, ne)), eb)), Nat.mul(ms_stage_count(p, ne), eb)))) == False{} : Bool}) -> {Bool.and(a, Nat.is_lt(budget, Nat.add(Nat.mul(sum, eb), Nat.mul(ms_stage_count(p, ne), eb)))) == False{} : Bool}:
+  match p:
+    case MsAll{}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          ms_alloc_chain(sum, n, ne, eb, budget, 0n, ne, 0n, ms_and_l(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne))), Nat.is_le(short, 0n), ea), hfit)
+    case MsSpill{+ls, +s}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          ms_alloc_chain(sum, n, ne, eb, budget, ls, s, Nat.sub(ne, s), ms_and_l(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, ls), ne), Nat.mul(ls, s))), Nat.is_le(short, ls), ea), hfit)
+    case MsRefused{}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          L.bool_absurd({Bool.and(True{}, Nat.is_lt(budget, Nat.add(Nat.mul(sum, eb), Nat.mul(0n, eb)))) == False{} : Bool}, ea)
+
+# promise: a layout the load accepts (its slots over every layer, whichever layers spill, and the staging) takes no more HBM than the cap.
+# harm: a placement that gives some layer more slots than the plan counts would allocate past the operator's cap.
+# catches: the slot sum not checked (ms_alloc_ok tests only the short layers)
+law ms_alloc_fits_budget:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +budget: Nat
+  for +host: Nat
+  for +need: Nat
+  for +sum: Nat
+  for +short: Nat
+  {Bool.and(ms_alloc_ok(sum, short, ms_plan(n, ne, eb, budget, host, need), n, ne), Nat.is_lt(budget, Nat.add(Nat.mul(sum, eb), Nat.mul(ms_stage_count(ms_plan(n, ne, eb, budget, host, need), ne), eb)))) == False{} : Bool}
+
+def ms_alloc_fits_budget(n, ne, eb, budget, host, need, sum, short):
+  ms_alloc_go(sum, short, n, ne, eb, budget, ms_plan(n, ne, eb, budget, host, need), ms_alloc_ok(sum, short, ms_plan(n, ne, eb, budget, host, need), n, ne), {==}, ms_plan_fits_budget(n, ne, eb, budget, host, need))
+
+def ms_short_go(+sum: Nat, +short: Nat, +n: Nat, +ne: Nat, +p: MsPlan, a: Bool, ea: {ms_alloc_ok(sum, short, p, n, ne) == a : Bool}) -> {Bool.and(a, Nat.is_lt(ms_spill_layers(p), short)) == False{} : Bool}:
+  match p:
+    case MsAll{}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          L.nat_le_lt_false(0n, short, ms_and_r(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne))), Nat.is_le(short, 0n), ea))
+    case MsSpill{+ls, +s}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          L.nat_le_lt_false(ls, short, ms_and_r(Nat.is_le(sum, Nat.add(Nat.mul(Nat.sub(n, ls), ne), Nat.mul(ls, s))), Nat.is_le(short, ls), ea))
+    case MsRefused{}:
+      match a:
+        case False{}:
+          {==}
+        case True{}:
+          L.bool_absurd({Bool.and(True{}, Nat.is_lt(0n, short)) == False{} : Bool}, ea)
+
+# promise: a layout the load accepts has no more short layers than the host store holds layers, so every short layer's experts are in the store.
+# harm: a short layer past the store's last layer would copy its missing experts from past the end of the store.
+# catches: the short layers not checked (ms_alloc_ok tests only the slot sum)
+law ms_alloc_short_in_store:
+  for +sum: Nat
+  for +short: Nat
+  for +p: MsPlan
+  for +n: Nat
+  for +ne: Nat
+  {Bool.and(ms_alloc_ok(sum, short, p, n, ne), Nat.is_lt(ms_spill_layers(p), short)) == False{} : Bool}
+
+def ms_alloc_short_in_store(sum, short, p, n, ne):
+  ms_short_go(sum, short, n, ne, p, ms_alloc_ok(sum, short, p, n, ne), {==})
+
+# promise: consecutive parts of a buffer never overlap: part j ends where part j + 1 starts or before.
+# harm: two slots or two staged experts would share bytes, and filling one would overwrite an expert a launch reads.
+# catches: every part at the buffer's start (ms_part_off returns 0n)
+law ms_part_off_step:
+  for +j: Nat
+  for +each: Nat
+  {Nat.is_lt(ms_part_off(1n+j, each), Nat.add(ms_part_off(j, each), each)) == False{} : Bool}
+
+def ms_part_off_step(j, each):
+  %Equal.sym(Nat, Nat.add(Nat.mul(j, each), each), Nat.add(each, Nat.mul(j, each)), L.nat_add_comm(Nat.mul(j, each), each)) : {Nat.is_lt(Nat.add(each, Nat.mul(j, each)), _) == False{} : Bool}
+  G.g_nat_lt_irrefl(Nat.add(each, Nat.mul(j, each)))

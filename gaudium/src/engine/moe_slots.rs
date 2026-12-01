@@ -52,8 +52,8 @@ use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
-    ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, ms_plan,
-    ms_stage_sid, MsPlan,
+    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room,
+    ms_plan, ms_spill_layers, ms_stage_sid, MsPlan,
 };
 
 /// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
@@ -123,6 +123,27 @@ impl SlotPlan {
                 need.min(ne)
             ));
         }
+        if ms_gate_ids(need).is_none() {
+            return Err("moe cache: the gate block of one pass overflows".into());
+        }
+        // the layout the graphs will allocate, whichever layers spill: within what the plan
+        // counts (`ms_alloc_fits_budget`, `ms_alloc_short_in_store`)
+        let ms = MoeSlots {
+            plan,
+            gate_ids: 0,
+            rows: 0,
+        };
+        let (mut sum, mut short) = (0u64, 0u64);
+        for l in 0..n {
+            let s = ms.layer_slots(l, n, ne);
+            sum = sum.saturating_add(s);
+            short += u64::from(s < ne);
+        }
+        if !ms_alloc_ok(sum, short, plan, n, ne) {
+            return Err(format!(
+                "moe cache: the layers' slots ({sum} slots, {short} spilled layers) are outside the plan {plan:?}"
+            ));
+        }
         Ok(Self {
             plan,
             n_layers: n,
@@ -134,11 +155,16 @@ impl SlotPlan {
         })
     }
 
+    /// Layers the host store holds (`ms_spill_layers`): what its offsets are bounded by.
+    pub fn store_layers(&self) -> u64 {
+        ms_spill_layers(self.plan)
+    }
+
     /// The model-spec form of the plan; `gate_ids` holds one pass's ids, in whole vectors.
     pub fn moe_slots(&self) -> MoeSlots {
         MoeSlots {
             plan: self.plan,
-            gate_ids: ms_gate_ids(self.need).unwrap_or(u64::MAX),
+            gate_ids: ms_gate_ids(self.need).expect("checked in SlotPlan::new"),
             rows: self.rows,
         }
     }
@@ -343,7 +369,7 @@ impl SlotRt {
                 ne
             ));
         }
-        let ls = self.layers.len() as u64;
+        let ls = self.plan.store_layers();
         let dst = self.host.map.as_mut_slice();
         let stride = e12 + e3;
         for e in 0..ne {
@@ -481,6 +507,7 @@ impl SlotRt {
             blk_elems,
             host: self.host.map.as_ptr() as usize,
             ctl: self.ctl,
+            store_layers: self.plan.store_layers(),
             ne: self.plan.n_experts,
             slots: self
                 .plan
@@ -589,7 +616,7 @@ impl SlotRt {
                 slot as u64
             } else {
                 if stage_of[e] < 0 {
-                    let ls = self.layers.len() as u64;
+                    let ls = self.plan.store_layers();
                     let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
                     let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
                         .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
@@ -662,6 +689,7 @@ struct ServiceCtx {
     blk_elems: usize,
     host: usize,
     ctl: u64,
+    store_layers: u64,
     ne: u64,
     slots: u64,
     e12: u64,
@@ -702,7 +730,20 @@ fn service(cx: ServiceCtx) {
         if !busy && last_wait.elapsed() > Duration::from_millis(200) {
             std::thread::sleep(Duration::from_micros(500));
         }
-        if let Err(e) = poll_once(&cx, &mut last, &mut tick, &mut last_wait) {
+        // a panic must fail the cache too: the gates never give up on their own
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            poll_once(&cx, &mut last, &mut tick, &mut last_wait)
+        }))
+        .unwrap_or_else(|p| {
+            Err(format!(
+                "moe cache: the service thread panicked: {}",
+                p.downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| p.downcast_ref::<&str>().copied())
+                    .unwrap_or("?")
+            ))
+        });
+        if let Err(e) = polled {
             fail(&cx, e);
             // no further fills: wait for the engine to stop the thread
             while !cx.sh.stop.load(Ordering::Acquire) {
@@ -800,7 +841,7 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
             table_write(io, a.table, &mut tw, old, -1)?;
         }
         let src = cx.host as u64
-            + store_off(li as u64, cx.addr.len() as u64, job.expert as u64, cx.ne, cx.e12 + cx.e3)?;
+            + store_off(li as u64, cx.store_layers, job.expert as u64, cx.ne, cx.e12 + cx.e3)?;
         let d12 = part_at(a.ew12, job.slot as u64, cx.slots, cx.e12)?;
         let d3 = part_at(a.ew3, job.slot as u64, cx.slots, cx.e3)?;
         io.copy(io.h2d, src, cx.e12, d12, SynDmaDir::HostToDram)?;
