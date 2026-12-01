@@ -18,8 +18,10 @@ import statistics
 import sys
 
 # what makes two records the same configuration (besides the record set they come from)
-CONFIG = ("model", "precision", "kv_cache_precision", "state_precision", "draft_precision", "drafter", "draft_k", "n_ctx",
-          "variant", "think", "max_tokens")
+CONFIG = ("model", "precision", "kv_cache_precision", "state_precision", "draft_precision", "drafter", "drafters", "draft_model",
+          "draft_k", "n_ctx", "variant", "think", "max_tokens")
+# what tells two builds or runs apart: kept apart in a summary, ignored when two record sets are paired
+SET_FIELDS = ("label", "server_build")
 ROW = ("prompt_type", "prompt_name", "sampling_key", "method")
 METRICS = ("context_tokens", "gen_tokens", "prefill_ms", "prefill_tok_s", "ttft_client_ms", "decode_tok_s", "tok_per_launch",
            "ms_per_launch", "acceptance")
@@ -42,22 +44,24 @@ def load(path, failed=None):
                     failed[path] = failed.get(path, 0) + 1
                 continue
             s = r.get("sampling", "greedy")
-            r["sampling_key"] = "greedy" if s in ("greedy", None) else "T=%g k=%d p=%g seed=%d" % (
-                s.get("temperature", 0), s.get("top_k", 0), s.get("top_p", 1), s.get("seed", 0))
+            r["sampling_key"] = "greedy" if s in ("greedy", None) else "T=%g k=%d p=%g min_p=%g seed=%d" % (
+                s.get("temperature", 0), s.get("top_k", 0), s.get("top_p", 1), s.get("min_p", 0), s.get("seed", 0))
             r["method"] = r.get("method") or r.get("requested_method") or "default"
             recs.append(r)
     return recs
 
 
-def config_of(r):
-    return tuple((k, json.dumps(r.get(k), sort_keys=True)) for k in CONFIG)
+def config_of(r, fields=CONFIG):
+    return tuple((k, json.dumps(r.get(k), sort_keys=True)) for k in fields)
 
 
-def summarise(recs):
-    """(config, row) -> mean metrics, run count, identity verdict."""
+def summarise(recs, keep_sets=False):
+    """(config, row) -> mean metrics, run count, identity verdict. keep_sets: the label and build are part of the
+    configuration (one record set summarised on its own); off when two sets are paired."""
+    fields = CONFIG + (SET_FIELDS if keep_sets else ())
     groups = {}
     for r in recs:
-        groups.setdefault((config_of(r), tuple(r.get(k) for k in ROW)), []).append(r)
+        groups.setdefault((config_of(r, fields), tuple(r.get(k) for k in ROW)), []).append(r)
     out = {}
     for key, rs in groups.items():
         row = {"runs": len(rs)}
@@ -66,6 +70,7 @@ def summarise(recs):
             row[m] = statistics.mean(vals) if vals else None
             if m in ("decode_tok_s", "prefill_ms") and len(vals) > 1:
                 row[m + "_sd"] = statistics.stdev(vals)
+        row["streams"] = sorted({r["tokens_sha256"] for r in rs if r.get("tokens_sha256")})  # distinct token streams
         verdicts = [(r.get("agreement") or {}) for r in rs]
         is_ref = any(v.get("is_reference") for v in verdicts)
         others = [v for v in verdicts if not v.get("is_reference")]  # a reference row's repeats are checked against it
@@ -92,7 +97,12 @@ def config_label(cfg):
     parts = [str(c.get("model") or "?"), "w:" + str(c.get("precision") or "?").split(" ")[0], "kv:" + str(c.get("kv_cache_precision") or "?")]
     if c.get("drafter") or c.get("draft_precision"):
         parts.append("drafter:" + str(c.get("drafter") or c.get("draft_precision")))
+    if c.get("draft_model"):
+        parts.append("draft:" + str(c["draft_model"]) + (" K=" + str(c["draft_k"]) if c.get("draft_k") else ""))
     parts.append("ctx " + str(c.get("n_ctx") or "?"))
+    for k in SET_FIELDS:
+        if c.get(k):
+            parts.append(f"{k}:{c[k]}")
     return " ".join(parts)
 
 
@@ -114,6 +124,13 @@ def table(summary, title):
     return lines
 
 
+def same_streams(b, n):
+    """Whether the two sets generated the same tokens for the row (by the records' token digests)."""
+    if not b.get("streams") or not n.get("streams"):
+        return "–"
+    return "same" if b["streams"] == n["streams"] else "DIFFER"
+
+
 def ratio(a, b):
     return None if a is None or b is None or b == 0 else a / b
 
@@ -123,8 +140,8 @@ def compare(base, new, base_name, new_name):
     lines = [f"### {new_name} vs {base_name}", "",
              "Ratios are new / base: decode tok/s and prefill tok/s higher is better, prefill ms lower is better.", "",
              "| configuration | type | prompt | sampling | method | prefill ms (base → new) | prefill tok/s ratio "
-             "| decode tok/s (base → new) | ratio | tok/launch (base → new) | identity (new) |",
-             "|---|---|---|---|---|---|---:|---|---:|---|---|"]
+             "| decode tok/s (base → new) | ratio | tok/launch (base → new) | identity (new) | tokens vs base |",
+             "|---|---|---|---|---|---|---:|---|---:|---|---|---|"]
     matched = 0
     for (cfg, row), b in sorted(base.items()):
         n = new.get((cfg, row))
@@ -136,7 +153,7 @@ def compare(base, new, base_name, new_name):
         r_dec = ratio(n["decode_tok_s"], b["decode_tok_s"])
         lines.append(f"| {config_label(cfg)} | {pt} | {pn} | {samp} | {meth} | {fmt(b['prefill_ms'])} → {fmt(n['prefill_ms'])} "
                      f"| {fmt(r_pf, 3)} | {fmt(b['decode_tok_s'], 2)} → {fmt(n['decode_tok_s'], 2)} | {fmt(r_dec, 3)} "
-                     f"| {fmt(b['tok_per_launch'], 3)} → {fmt(n['tok_per_launch'], 3)} | {n['identity']} |")
+                     f"| {fmt(b['tok_per_launch'], 3)} → {fmt(n['tok_per_launch'], 3)} | {n['identity']} | {same_streams(b, n)} |")
     only_b = len([k for k in base if k not in new])
     only_n = len([k for k in new if k not in base])
     lines += ["", f"{matched} rows in both; {only_b} only in {base_name}, {only_n} only in {new_name} "
@@ -165,7 +182,7 @@ def main(argv=None):
         sets = [(f"{a.by}={v}", [r for r in recs if str(r.get(a.by)) == v]) for v in order]
     else:
         sets = [(f, load(f, failed)) for f in a.files]
-    sums = [(name, summarise(recs)) for name, recs in sets]
+    sums = [(name, summarise(recs, keep_sets=len(sets) == 1)) for name, recs in sets]
     if a.json:
         print(json.dumps([{"set": name, "config": dict((k, json.loads(v)) for k, v in cfg), "row": dict(zip(ROW, row)), **vals}
                           for name, s in sums for (cfg, row), vals in sorted(s.items())], indent=1))

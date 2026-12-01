@@ -11,8 +11,12 @@ Two ways to drive the engine:
             context, drafter) is read from the server's model description (`/props`).
 
               tools/bench/bench.py server --base http://localhost:8090 --model <id> \\
-                  --methods 0,ds-ap --sampling greedy --sampling 1.0:20:0.95:0:7 \\
+                  --methods 0 --sampling greedy --sampling 1.0:20:0.95:0:7 \\
                   --repeats 3 --out results.jsonl --note "nothing else on the card"
+
+            A server runs one method per model and sampling kind: a model with a drafter runs
+            only its drafter's method and refuses `0`, so a speculative server's K=0
+            reference comes from `generate --compare-k0`.
 
   generate  one `gaudium --generate` process per call (the engine with no server around it):
             the four prompts as requests of one loaded engine, every one R times after a
@@ -23,8 +27,8 @@ Two ways to drive the engine:
                   -- --model <dir> --kernels <dir> --spec dspine --draft-model <dir> --compare-k0
 
 The exactness reference of every record is stated in it: in server mode the run of the
-reference method (`--ref-method`, default `0`) in the same process with the same sampling
-(seed included); in generate mode the engine's own `--compare-k0` run when it was asked for.
+reference method (`--ref-method`, default `0`, when it is among `--methods`) in the same process
+with the same sampling (seed included); in generate mode the engine's own `--compare-k0` run when it was asked for.
 
 Only the Python standard library is used. Exit status: 1 when a request failed, or when a run
 that has a reference differs from it (`--allow-divergence` reports it without failing).
@@ -36,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import http.client
 import shlex
 import ssl
 import subprocess
@@ -258,21 +263,24 @@ def run_server(args):
     ref_method = args.ref_method if args.ref_method in methods else None
     if ref_method is not None:  # the reference runs first, so every other run of the same prompt has it
         methods = [ref_method] + [m for m in methods if m != ref_method]
-    props = srv.get("/props" + (f"?model={urllib.request.quote(args.model)}" if args.model else ""))
-    cfg = model_config(props, args.model)
-    check_methods(served_methods(srv, cfg["model"]), methods, samplings, ref_method)
+    props_path = "/props" + (f"?model={urllib.request.quote(args.model)}" if args.model else "")
+    model = args.model or srv.get(props_path).get("model_alias")
+    check_methods(served_methods(srv, model), methods, samplings, ref_method)
     out = Writer(args.out)
     failed = diverged = 0
     refs = {}
     try:
-        # warm-up: every method once per prompt type is overkill; one request per method loads its recipes
+        # warm-up: every method and prompt once, short, so no timed prefill loads or compiles a recipe for its length
         for m in methods:
-            for _ in range(args.warmup):
-                body = request_body(args, prompts[0], m, samplings[0])
-                try:
-                    srv.chat(body, args.stream)
-                except (urllib.error.URLError, RuntimeError, OSError) as e:
-                    print(f"bench: warm-up of method {m!r} failed: {Server.error_text(e)}", file=sys.stderr)
+            for p in prompts:
+                for _ in range(args.warmup):
+                    body = dict(request_body(args, p, m, samplings[0]), max_tokens=min(args.max_tokens, 16))
+                    try:
+                        srv.chat(body, args.stream)
+                    except REQUEST_ERRORS as e:
+                        print(f"bench: warm-up of {p['name']} method {m!r} failed: {Server.error_text(e)}", file=sys.stderr)
+        # the configuration once the model is loaded: a parked model's description leaves out what only loading tells
+        cfg = model_config(srv.get(props_path), args.model)
         for rep in range(1, args.repeats + 1):
             for p in prompts:
                 for s in samplings:
@@ -285,16 +293,20 @@ def run_server(args):
                         rec["host_load"] = {"start": host_load()}
                         try:
                             resp, ttft, wall = srv.chat(request_body(args, p, m, s), args.stream)
-                        except (urllib.error.URLError, RuntimeError, OSError, ValueError) as e:
+                        except REQUEST_ERRORS as e:
+                            resp, err = None, Server.error_text(e)
+                        else:
+                            err = response_problem(resp)
+                        if err:
                             failed += 1
-                            rec["error"] = Server.error_text(e)
+                            rec["error"] = err
                             out.write(rec)
-                            print(f"bench: {p['name']} method {m!r}: {rec['error']}", file=sys.stderr)
+                            print(f"bench: {p['name']} method {m!r}: {err}", file=sys.stderr)
                             continue
                         rec["host_load"]["end"] = host_load()
                         fill_server_record(rec, resp, ttft, wall)
                         key = (p["name"], sampling_key(s))
-                        toks = (resp.get("gaudium") or {}).get("tokens") or []
+                        toks = resp["gaudium"]["tokens"]
                         if m == ref_method and rep == 1:
                             refs[key] = toks
                         rec["agreement"] = agreement(toks, refs.get(key), m == ref_method and rep == 1,
@@ -310,14 +322,28 @@ def run_server(args):
     return report_exit(failed, diverged, args.allow_divergence)
 
 
+# what a request can fail with: HTTP and socket errors, a stream cut short, a body that is not JSON, a server error event
+REQUEST_ERRORS = (urllib.error.URLError, http.client.HTTPException, RuntimeError, OSError, ValueError)
+
+
+def response_problem(resp):
+    """Why a reply that came back can not be a record (None when it can): it must carry timings and its token ids."""
+    if not isinstance(resp.get("timings"), dict):
+        return "the reply has no timings"
+    toks = (resp.get("gaudium") or {}).get("tokens")
+    if not isinstance(toks, list) or not toks:
+        return "the reply has no token ids (gaudium.tokens): no identity can be checked"
+    return None
+
+
 def served_methods(srv, model):
     """{"greedy": method, "sampled": method} the server runs for `model` (from /gaudium/engine), or None if it does not say."""
     try:
         eng = srv.get("/gaudium/engine")
-    except (urllib.error.URLError, OSError, ValueError):
+    except REQUEST_ERRORS:
         return None
     for m in eng.get("models") or []:
-        if m.get("id") == model and m.get("greedy") and m.get("sampled"):
+        if str(m.get("id", "")).lower() == str(model or "").lower() and m.get("greedy") and m.get("sampled"):
             return {"greedy": m["greedy"], "sampled": m["sampled"]}
     return None
 
@@ -388,7 +414,7 @@ def fill_server_record(rec, resp, ttft_ms, wall_ms):
 def agreement(tokens, ref, is_reference, reference_desc):
     if is_reference:
         return {"reference": reference_desc, "is_reference": True}
-    if ref is None or not reference_desc:
+    if not ref or not reference_desc:  # no reference run, or it failed: nothing to compare with
         return {"reference": None}
     d = first_divergence(tokens, ref)
     return {"reference": reference_desc, "identical": d is None, "first_divergence": d}
@@ -405,10 +431,12 @@ def report_exit(failed, diverged, allow_div):
 # ---------------------------------------------------------------------------------- generate mode
 PREFILL_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s\) \| decode: (\d+) tok in ([\d.]+) ms "
                         r"\(([\d.]+) tok/s, ([\d.]+) ms/step\) \| eos=(\w+)")
-METHOD_RE = re.compile(r"\[gaudium\] method: (\S+) \| launches: (\d+) \| tokens/launch: ([\d.]+) \| ms/launch: ([\d.]+)"
+METHOD_RE = re.compile(r"\[gaudium\] method: (.+?) \| launches: (\d+) \| tokens/launch: ([\d.]+) \| ms/launch: ([\d.]+)"
                        r"(?: \| drafts accepted: (\d+)/(\d+) \([\d.]+%\))?(?: \| accept/pos: ([\d. ]+))?")
 IDENT_RE = re.compile(r"\[gaudium\] IDENTITY vs K=0 \(([^)]*)\): (.*)")
 DIVERGE_RE = re.compile(r"FIRST DIVERGENCE at generated index (\d+)")
+LENGTH_RE = re.compile(r"LENGTH DIFFERS \(K=0 (\d+) tokens, speculative (\d+)\)")  # equal up to the shorter: forks there
+PRECISION_RE = re.compile(r"\[gaudium\] precision: (\S+) weights")  # printed with --verbose
 TOKENS_RE = re.compile(r"^TOKENS: \[(.*)\]$")
 RECIPE_RE = re.compile(r"\[gaudium\] prefill includes ([\d.]+) ms loading / compiling")
 
@@ -448,9 +476,10 @@ def parse_generate_log(text):
         m = IDENT_RE.search(line)
         if m:
             verdict = m.group(2)
-            d = DIVERGE_RE.search(verdict)
+            d, n = DIVERGE_RE.search(verdict), LENGTH_RE.search(verdict)
+            first = int(d.group(1)) if d else (min(int(n.group(1)), int(n.group(2))) if n else None)
             cur["identity"] = {"sampling": m.group(1), "identical": verdict.startswith("identical"),
-                               "first_divergence": int(d.group(1)) if d else None, "text": verdict}
+                               "first_divergence": first, "text": verdict}
     return reqs
 
 
@@ -470,9 +499,17 @@ def generate_value(argv, flag, default=None):
     return default
 
 
+# engine options that give one prompt more or fewer requests than the plan, or take the plan's place
+PLAN_OPTIONS = ("--prompt", "--prompt-file", "--also-prompt-file", "--prompt-ids-file", "--also-prompt-ids-file", "--repeat",
+                "--sweep-draft-k", "--width-sweep", "--sampling", "--max-new", "--after-ids-file", "--after-prompt-file",
+                "--parallel")
+
+
 def run_generate(args, engine_args):
-    if "--prompt" in engine_args or "--prompt-file" in engine_args:
-        raise SystemExit("bench: the prompts come from --prompts; do not pass --prompt / --prompt-file to the engine")
+    given = sorted({a.split("=", 1)[0] for a in engine_args if a.split("=", 1)[0] in PLAN_OPTIONS})
+    if given:
+        raise SystemExit(f"bench: the harness plans the requests (--prompts, --repeats, --max-tokens); do not pass {given} "
+                         "to the engine")
     prompts = load_prompts(args.prompts, args.only)
     sampling = parse_sampling(generate_value(engine_args, "--temperature", "0") + ":" +
                               generate_value(engine_args, "--top-k", "0") + ":" + generate_value(engine_args, "--top-p", "1") +
@@ -495,14 +532,23 @@ def run_generate(args, engine_args):
         cmd += engine_args
         print("bench: " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr, flush=True)
         load0 = host_load()
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        except OSError as e:
+            raise SystemExit(f"bench: can not run the engine {args.gaudium!r}: {e}")
         load1 = host_load()
     log = proc.stderr
     if args.log:
         with open(args.log, "w", encoding="utf-8") as f:
             f.write(log)
     reqs = parse_generate_log(log)
-    k0 = "--compare-k0" in engine_args
+    printed = PRECISION_RE.search(log)
+    k0 = "--compare-k0" in engine_args or "--k0-first" in engine_args
+    if len(reqs) != len(plan):  # a short or unexpected log: pairing its lines with the plan would misattribute numbers
+        print(f"bench: expected {len(plan)} requests in the engine's log, found {len(reqs)}; no records written"
+              + (f"; the engine exited with status {proc.returncode}" if proc.returncode else "") + "; its last lines:\n"
+              + "\n".join(log.splitlines()[-15:]), file=sys.stderr)
+        return 1
     out = Writer(args.out)
     diverged = 0
     try:
@@ -512,7 +558,7 @@ def run_generate(args, engine_args):
             rec = base_record(args, "generate")
             rec.update({
                 "model": os.path.basename(os.path.normpath(generate_value(engine_args, "--model", "") or "")) or None,
-                "precision": generate_value(engine_args, "--precision", "auto"),
+                "precision": printed.group(1) if printed else generate_value(engine_args, "--precision", "auto"),
                 "kv_cache_precision": generate_value(engine_args, "--kv-cache", "bf16"),
                 "drafter": generate_value(engine_args, "--spec"),
                 "draft_model": os.path.basename(os.path.normpath(generate_value(engine_args, "--draft-model", "") or "")) or None,
@@ -551,9 +597,6 @@ def run_generate(args, engine_args):
     if proc.returncode != 0:
         print(f"bench: the engine exited with status {proc.returncode}; its last lines:\n" + "\n".join(log.splitlines()[-15:]),
               file=sys.stderr)
-        failed += 1
-    if len(reqs) != len(plan):
-        print(f"bench: expected {len(plan)} requests in the engine's log, found {len(reqs)}", file=sys.stderr)
         failed += 1
     return report_exit(failed, diverged, args.allow_divergence)
 

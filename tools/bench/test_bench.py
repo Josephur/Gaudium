@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
         spec = method != "0"
         timings = {"cache_n": 0, "prompt_n": 40, "prompt_ms": 20.0, "predicted_n": len(toks), "predicted_ms": 70.0,
                    "launches": 3 if spec else 7, "draft_n": 21 if spec else 0, "draft_n_accepted": 4 if spec else 0}
-        details = {"engine_method": method, "queued_ms": 0.5, "tokens": toks}
+        details = {"engine_method": method, "queued_ms": 0.5, "tokens": [] if method == "notoks" else toks}
         if not body.get("stream"):
             return self._json(200, {"choices": [{"message": {"content": "hello"}, "finish_reason": "length"}],
                                     "timings": timings, "gaudium": details})
@@ -170,6 +170,16 @@ class ServerMode(unittest.TestCase):
         self.assertIn("1 request(s) failed", err)
         self.assertEqual(read_jsonl(self.out)[0]["error"], "HTTP 500: engine failed", "the server's own message is kept")
 
+    def test_a_reply_without_token_ids_is_a_failed_run_not_an_identical_one(self):
+        with FakeServer() as base:
+            rc, _, err = run(["server", "--base", base, "--methods", "notoks", "--ref-method", "notoks", "--only", "code",
+                              "--repeats", "2", "--warmup", "0", "--out", self.out])
+        self.assertEqual(rc, 1)
+        recs = read_jsonl(self.out)
+        self.assertEqual(len(recs), 2)
+        self.assertTrue(all("no token ids" in r["error"] for r in recs))
+        self.assertTrue(all("agreement" not in r for r in recs))
+
     def test_a_method_the_server_does_not_run_stops_the_run_before_any_request(self):
         # a model with a drafter runs one method per sampling kind: it can not give the K=0 reference
         Handler.engine = {"models": [{"id": "m27", "greedy": "ds-ap", "sampled": "ds-ap"}]}
@@ -202,23 +212,26 @@ GEN_LOG = """[gaudium] loading
 TOKENS: [1, 2, 3, 4]
 [gaudium] prefill: 31 tok in 120.5 ms (257.3 tok/s) | decode: 3 tok in 30.0 ms (100.00 tok/s, 10.00 ms/step) | eos=false
 [gaudium] prefill includes 95.0 ms loading / compiling recipes used for the first time in this process
-[gaudium] method: ds-ap | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%) | accept/pos: 0.50 0.00
+[gaudium] method: dspine K=15,7 FP8 greedy | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%) | accept/pos: 0.50 0.00
 [gaudium] K=0 reference: 0 | prefill 50.0 ms | decode: 3 tok in 40.0 ms (75.00 tok/s, 13.33 ms/step)
 TOKENS: [5, 6, 7, 8]
 [gaudium] prefill: 40 tok in 20.0 ms (2000.0 tok/s) | decode: 3 tok in 30.0 ms (100.00 tok/s, 10.00 ms/step) | eos=true
-[gaudium] method: ds-ap | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%)
+[gaudium] method: dspine K=15,7 FP8 greedy | launches: 2 | tokens/launch: 1.500 | ms/launch: 15.00 | drafts accepted: 1/30 (3.3%)
 [gaudium] IDENTITY vs K=0 (greedy): FIRST DIVERGENCE at generated index 2: K=0 7 vs speculative 9 (of 4 / 4 tokens)
+[gaudium] prefill: 40 tok in 20.0 ms (2000.0 tok/s) | decode: 2 tok in 20.0 ms (100.00 tok/s, 10.00 ms/step) | eos=true
+[gaudium] method: dspine K=15,7 FP8 greedy | launches: 1 | tokens/launch: 2.000 | ms/launch: 20.00
+[gaudium] IDENTITY vs K=0 (greedy): LENGTH DIFFERS (K=0 4 tokens, speculative 3), common prefix identical
 """
 
 
 class GenerateMode(unittest.TestCase):
     def test_the_report_lines_parse_per_request(self):
         reqs = bench.parse_generate_log(GEN_LOG)
-        self.assertEqual(len(reqs), 2)
-        a, b = reqs
+        self.assertEqual(len(reqs), 3)
+        a, b, c = reqs
         self.assertEqual((a["context_tokens"], a["prefill_ms"], a["decode_tokens"], a["decode_ms"]), (31, 120.5, 3, 30.0))
         self.assertEqual(a["recipe_ms"], 95.0)
-        self.assertEqual((a["method"], a["launches"], a["drafted"], a["accepted"]), ("ds-ap", 2, 30, 1))
+        self.assertEqual((a["method"], a["launches"], a["drafted"], a["accepted"]), ("dspine K=15,7 FP8 greedy", 2, 30, 1))
         self.assertEqual(a["accept_per_pos"], [0.5, 0.0])
         self.assertEqual(a["tokens"], [1, 2, 3, 4])
         self.assertNotIn("identity", a)
@@ -226,13 +239,14 @@ class GenerateMode(unittest.TestCase):
         self.assertTrue(b["eos"])
         self.assertEqual(b["identity"]["first_divergence"], 2)
         self.assertFalse(b["identity"]["identical"])
+        self.assertEqual((c["identity"]["identical"], c["identity"]["first_divergence"]), (False, 3), "forks where the shorter ends")
 
     def test_a_fake_engine_run_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             eng = os.path.join(tmp, "gaudium")
             # one report per request: 1 warm-up + 2 prompts x 2 repeats, each identical to K=0
             line = ("[gaudium] prefill: 30 tok in 10.0 ms (3000.0 tok/s) | decode: 9 tok in 90.0 ms (100.00 tok/s, 10.00 ms/step)"
-                    " | eos=false\\n[gaudium] method: ds-ap | launches: 3 | tokens/launch: 3.000 | ms/launch: 30.00\\n"
+                    " | eos=false\\n[gaudium] method: dspine K=15,7 FP8 greedy | launches: 3 | tokens/launch: 3.000 | ms/launch: 30.00\\n"
                     "[gaudium] IDENTITY vs K=0 (greedy): identical, 10 tokens\\n")
             with open(eng, "w") as f:
                 f.write("#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\nfor i in 1 2 3 4 5; do printf '" + line + "' >&2; done\n")
@@ -245,7 +259,8 @@ class GenerateMode(unittest.TestCase):
             self.assertEqual([r["prompt_name"] for r in recs], ["code", "list", "code", "list"])
             self.assertEqual([r["repeat"] for r in recs], [1, 1, 2, 2])
             r = recs[0]
-            self.assertEqual((r["model"], r["drafter"], r["n_ctx"], r["method"]), ("Qwen-X", "dspine", 8192, "ds-ap"))
+            self.assertEqual((r["model"], r["drafter"], r["n_ctx"], r["method"]), ("Qwen-X", "dspine", 8192, "dspine K=15,7 FP8 greedy"))
+            self.assertEqual((r["launches"], r["tok_per_launch"]), (3, 3.0))
             self.assertEqual(r["gen_tokens"], 10)
             self.assertEqual(r["decode_tok_s"], 100.0)
             self.assertTrue(r["agreement"]["identical"])
@@ -254,12 +269,18 @@ class GenerateMode(unittest.TestCase):
                 args = f.read()
             self.assertIn("--generate --chat --max-new 256 --dump-tokens --prompt-file", args)
             self.assertEqual(args.count("--also-prompt-file"), 4)
-            # an engine that wrote fewer reports than requests fails the run
+            # an engine that wrote fewer reports than requests fails the run, and nothing is misattributed
             with open(eng, "w") as f:
                 f.write("#!/bin/sh\nprintf '" + line + "' >&2\n")
-            rc, _, se = run(["generate", "--gaudium", eng, "--only", "code", "--repeats", "2", "--", "--model", "m"])
+            short = os.path.join(tmp, "short.jsonl")
+            rc, _, se = run(["generate", "--gaudium", eng, "--only", "code", "--repeats", "2", "--out", short, "--", "--model", "m"])
             self.assertEqual(rc, 1)
             self.assertIn("expected 3 requests", se)
+            self.assertFalse(os.path.exists(short) and os.path.getsize(short), "no records from a short log")
+            # options that change the request plan are refused before the engine starts
+            for opt in (["--repeat", "2"], ["--sweep-draft-k"], ["--max-new=64"]):
+                with self.assertRaises(SystemExit):
+                    run(["generate", "--gaudium", eng, "--", "--model", "m"] + opt)
 
 
 class Compare(unittest.TestCase):
@@ -292,8 +313,17 @@ class Compare(unittest.TestCase):
                 compare.main([a])
             text = out.getvalue()
             self.assertIn("| prefill ms | prefill tok/s |", text)
-            self.assertIn("T=1 k=0 p=1 seed=3", text)
+            self.assertIn("T=1 k=0 p=1 min_p=0 seed=3", text)
             self.assertIn("1 failed request(s) left out", text)
+
+    def test_min_p_drafter_and_build_keep_rows_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a.jsonl")
+            t = {"temperature": 1.0, "seed": 3}
+            self.write(a, [self.rec(sampling=t), self.rec(sampling=dict(t, min_p=0.1)), self.rec(draft_model="d1"),
+                           self.rec(draft_model="d2"), self.rec(label="main"), self.rec(label="pr")])
+            self.assertEqual(len(compare.summarise(compare.load(a), keep_sets=True)), 6)
+            self.assertEqual(len(compare.summarise(compare.load(a))), 5, "paired sets ignore the label")
 
     def test_a_reference_row_reports_its_repeats(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -318,6 +348,16 @@ class Compare(unittest.TestCase):
             text = out.getvalue()
             self.assertIn("100.00 → 125.00 | 1.250", text)
             self.assertIn("1 rows in both; 0 only in", text)
+            self.assertIn("| identical | – |", text, "no digests: nothing said about the streams")
+            self.write(a, [self.rec(tokens_sha256="aa"), self.rec(prompt_name="list", prompt_type="list", tokens_sha256="bb")])
+            self.write(b, [self.rec(tokens_sha256="aa"), self.rec(prompt_name="list", prompt_type="list", tokens_sha256="cc")])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                compare.main([a, b])
+            self.assertIn("| code | code | greedy | ds-ap |", out.getvalue())
+            rows = {line.split("|")[2].strip(): line.rstrip(" |").rsplit("|", 1)[1].strip()
+                    for line in out.getvalue().splitlines() if line.startswith("| m ")}
+            self.assertEqual(rows, {"code": "same", "list": "DIFFER"})
             # one file split by label
             self.write(a, [self.rec(label="main"), self.rec(label="pr", decode_tok_s=50.0)])
             out = io.StringIO()

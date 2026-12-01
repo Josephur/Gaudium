@@ -36,20 +36,23 @@ turns the thinking block off). `--prompts <file>` takes another file of the same
 
 ```bash
 tools/bench/bench.py server --base http://localhost:8090 --model <id> \
-    --methods 0,ds-ap --sampling greedy --sampling 1.0:20:0.95:0:7 \
+    --methods ds-ap --ref-method ds-ap --sampling greedy --sampling 1.0:20:0.95:0:7 \
     --repeats 3 --max-tokens 256 --out results.jsonl --label <branch> --note "nothing else on the card"
 ```
 
 Each request names its method (`gaudium_method`: `0` is the plain K=0 loop; the server's
-`/props` and `/gaudium/engine` list the methods a model offers), asks for a cold prefill
+`/gaudium/engine` lists the method a model runs), asks for a cold prefill
 (`cache_prompt: false`) and for its token ids (`gaudium_return_tokens`). The reference method
-(`--ref-method`, default `0`) runs first for every prompt and sampling, and every other method's
-stream is compared with it. Prefill and decode come from the server's `timings`; with streaming
-(the default) the client's own time to the first token is recorded beside them. The
-configuration comes from the server's model description in `/props`. An API key is read from
+(`--ref-method`, default `0`), when it is among `--methods`, runs first for every prompt and
+sampling, and every other run's stream is compared with its first run. A reply without timings
+or token ids is recorded as a failed request, never as an identical one. Prefill and decode
+come from the server's `timings`; with streaming (the default) the client's own time to the first token is recorded beside them. The
+configuration comes from the server's model description in `/props`, read after the warm-up (a
+parked model's description leaves out what only loading tells). An API key is read from
 `--api-key` or `GAUDIUM_API_KEY`; `--insecure` reaches an `https` server whose certificate names
-another host (a local server addressed as `localhost`). One untimed warm-up request per method
-runs first (`--warmup`).
+another host (a local server addressed as `localhost`). Untimed warm-up requests (`--warmup`
+per method and prompt, at most 16 tokens) run first, so no timed prefill loads or compiles a
+recipe.
 
 A server runs one method per model and sampling kind, and a model loaded with a drafter runs
 only its drafter's method: it refuses `gaudium_method: "0"`. Before the first request the
@@ -69,8 +72,14 @@ tools/bench/bench.py generate --gaudium gaudium/target/release/gaudium --repeats
 One `gaudium --generate` process runs the prompts as requests of one loaded engine (a warm-up
 request, then every prompt `--repeats` times), with `--chat`, `--max-new`, `--dump-tokens` and
 the options after `--`. The records are parsed from the engine's report lines; with
-`--compare-k0` each carries the engine's identity verdict against its own K=0 run. `--log`
+`--compare-k0` each carries the engine's identity verdict against its own K=0 run (a stream
+that is only shorter or longer is recorded as differing where the shorter one ends). `--log`
 keeps the engine's stderr. Paths in the recorded engine options are cut to their last part.
+The harness plans the requests, so engine options that change how many requests a prompt
+gives (`--repeat`, `--sampling`, `--sweep-draft-k`, `--width-sweep`, `--parallel`, more prompt
+files, `--max-new`) are refused; global options (those before `--generate`, such as
+`--no-comm-layer`) can not be passed, so use their environment form where one exists. When the
+engine's log holds another number of requests than planned, no record is written.
 
 Both modes take the card: run them under the card lock of your site, never beside another
 process that holds the device.
@@ -81,7 +90,7 @@ process that holds the device.
 |---|---|
 | `schema`, `date`, `system`, `variant`, `label`, `notes` | record version, UTC time, `gaudium`, `server` or `generate`, the name given with `--label`, `--note` |
 | `model`, `n_ctx` | the served model id (or the model directory's name) and the context it was loaded for |
-| `precision`, `kv_cache_precision`, `state_precision`, `draft_precision` | as the server's model description states them (generate mode: the `--precision` and `--kv-cache` options) |
+| `precision`, `kv_cache_precision`, `state_precision`, `draft_precision` | as the server's model description states them (generate mode: the weight precision the engine prints with `--verbose`, else the `--precision` option, and the `--kv-cache` option; the state and drafter precision are not recorded) |
 | `drafters` / `drafter`, `draft_model`, `draft_k` | the drafters, drafter checkpoint and widths the model description states (server), or the `--spec` / `--draft-model` / `--draft-k` options (generate) |
 | `requested_method`, `method` | the `gaudium_method` asked for, and the method label the engine reports |
 | `prompt_name`, `prompt_type`, `think`, `max_tokens` | the prompt and how it was asked |
@@ -111,7 +120,8 @@ A row is one configuration x prompt x sampling x method, the mean over its repea
 standard deviation of the decode rate and the prefill time when there are several). Every row
 says whether all its runs were identical to their reference. Two sets are compared only on rows
 whose configuration and row fields match; the rest are counted, never matched up across
-configurations. A row that holds the reference run says so, and whether its repeats matched it.
+configurations; a paired row also says whether both sets generated the same tokens (by the
+records' token digests). A row that holds the reference run says so, and whether its repeats matched it.
 Records of failed requests carry no numbers: they are counted under the tables, never averaged.
 `--json` prints the rows as JSON.
 
