@@ -177,6 +177,15 @@ impl RoutedPrefill {
             return Ok(());
         }
         let rows = moe::routed_prefill_rows(tile_len, prefill_tile);
+        // the padded rows' routing ids: whatever the scratch held, made valid expert ids
+        if rows > tile_len {
+            let &rid = scratch
+                .get("L_rid")
+                .ok_or("routed prefill: layer scratch has no 'L_rid'")?;
+            let ek = spec.experts_per_tok;
+            dev.zero_hbm_compute(rid + tile_len * ek * 4, (rows - tile_len) * ek * 4)
+                .map_err(|e| format!("zero the padded routing rows: {e}"))?;
+        }
         let spilled = spec
             .moe_slots
             .layer_slots(l as u64, spec.n_layers, spec.n_experts)
