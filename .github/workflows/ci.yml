@@ -41,6 +41,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # What a commit publishes (AGENTS.md section 9): secrets, private addresses and paths, large files, build output.
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The checks catch what they should
+        run: tools/hygiene.sh --self-test
+      - name: Tracked files
+        run: tools/hygiene.sh
+
   build:
     name: Build, test and package
     runs-on: ubuntu-24.04

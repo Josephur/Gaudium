@@ -953,3 +953,12 @@ or reads it to rewrite a file.
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->
+
+## Variables read by the tools
+
+These are read by the scripts under `tools/`, not by the engine or its tests.
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `GAUDIUM_HYGIENE_SITE_RE` | `tools/hygiene.sh` (and the hooks in `tools/githooks/`) | An extended regular expression of the site's own names (host names, domains, user names, mount points) that no tracked file, file name or commit message may contain. Read from the environment, else from the gitignored `config.env` of the checkout or of the repository's main checkout. Unset: only the generic checks run. |
+| `HYGIENE_MAX_KB` | `tools/hygiene.sh` | The largest tracked file allowed, in KB (default 2048); larger files must be listed in `tools/hygiene.allow`. |

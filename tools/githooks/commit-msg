@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Optional commit-msg hook (tools/githooks/README.md): a commit message is published as well, so it gets the secret,
+# site and e-mail checks of tools/hygiene.sh. Then runs the repository's own commit-msg hook, if there is one.
+set -uo pipefail
+root=$(git rev-parse --show-toplevel) || exit 1
+msg=${1:?commit-msg: no message file}
+# git's own comment lines are not part of the message
+body=$(mktemp); trap 'rm -f "$body"' EXIT
+grep -v '^#' "$msg" > "$body"
+if ! out=$(cd "$root" && bash tools/hygiene.sh --files "$body" 2>&1); then
+  sed "s|$body|commit message|g" <<<"$out" >&2
+  exit 1
+fi
+local_hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/commit-msg"
+if [[ -x $local_hook && $(realpath "$local_hook") != $(realpath "${BASH_SOURCE[0]}") ]]; then
+  exec "$local_hook" "$@"
+fi
