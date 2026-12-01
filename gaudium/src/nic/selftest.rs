@@ -316,7 +316,12 @@ pub fn run() -> Result<(), String> {
             return Err(format!("the {what} buffer at {addr:#x} is outside the device range the firmware accepts"));
         }
     }
-    println!("NIC SELFTEST: device open, firmware answering on ARC {} and {}", fw::ARC_RADAR, fw::ARC_PROBES);
+    println!(
+        "NIC SELFTEST: device open, firmware answering on ARC {} and {}{}",
+        fw::ARC_RADAR,
+        fw::ARC_PROBES,
+        if cores.watchdog.is_some() { format!(" and {}", fw::ARC_WATCHDOG) } else { String::new() }
+    );
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     {
         let mut c = radar.lock().map_err(|_| "radar core lock")?;
