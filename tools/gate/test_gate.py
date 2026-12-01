@@ -43,7 +43,7 @@ for f, s in runs:
     print("[gaudium] K=0 reference: 0 | prefill 1.0 ms | decode: 7 tok in 7.0 ms (1000.00 tok/s, 1.00 ms/step)", file=sys.stderr)
     print("TOKENS: [" + ", ".join(map(str, out)) + "]", file=sys.stderr)
     print("[gaudium] prefill: 20 tok in 5.0 ms (4000.0 tok/s) | decode: 7 tok in 7.0 ms (1000.00 tok/s, 1.00 ms/step) | eos=false", file=sys.stderr)
-    print("[gaudium] method: ds-a | launches: 3 | tokens/launch: 2.333 | ms/launch: 2.33", file=sys.stderr)
+    print("[gaudium] method: dspine K=15 BF16 greedy | launches: 3 | tokens/launch: 2.333 | ms/launch: 2.33", file=sys.stderr)
     if "--sample-check" in a and s != "0":
         print("[gaudium] sample-check: 12 rows sampled again on the host, %d mismatches" % (1 if mode == "badcheck" else 0), file=sys.stderr)
     if mode == "diverge" or (mode == "diverge_first" and first):
@@ -126,6 +126,9 @@ class GateTests(unittest.TestCase):
         report = load_json((os.path.join(self.tmp, "out", "report.json")))
         self.assertEqual(report["rows"][0]["status"], "pass")
         self.assertEqual(len(report["rows"][0]["runs"]), 4)
+        # the engine's method line has spaces in it (method, K, precision, sampling)
+        self.assertEqual(report["rows"][0]["runs"][0]["method"], "dspine K=15 BF16 greedy")
+        self.assertEqual(report["rows"][0]["runs"][0]["tok_per_launch"], 2.333)
 
     def test_a_changed_k0_stream_fails_and_names_the_index(self):
         self.run_gate("--write-golden")

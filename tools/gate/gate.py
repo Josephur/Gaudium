@@ -41,7 +41,7 @@ SUITE = os.path.join(ROOT, "gaudium", "tests", "vision_suite", "suite.json")
 LANES = os.path.join(ROOT, "tools", "lanes_check.py")
 
 PREFILL_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms .* \| decode: (\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s")
-METHOD_RE = re.compile(r"\[gaudium\] method: (\S+) \| launches: (\d+) \| tokens/launch: ([\d.]+)")
+METHOD_RE = re.compile(r"\[gaudium\] method: (.+?) \| launches: (\d+) \| tokens/launch: ([\d.]+)")
 IDENT_RE = re.compile(r"\[gaudium\] IDENTITY vs K=0 \(([^)]*)\): (.*)")
 DIVERGE_RE = re.compile(r"FIRST DIVERGENCE at generated index (\d+)")
 TRACE_RE = re.compile(r"\[gaudium\] FORK TRACE at generated index (\d+): (.*)")
