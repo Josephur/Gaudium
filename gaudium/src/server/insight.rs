@@ -19,7 +19,7 @@
 //! Everything here is presentation of a readout; it decides nothing.
 
 use crate::json::JsonValue;
-use crate::nic::insight::{Item, RadarFrame};
+use crate::nic::insight::{Item, ProbeFrame, RadarFrame};
 use crate::nic::options::{self, Unavailable};
 
 /// The request field that asks for the readouts.
@@ -30,7 +30,38 @@ const FULL_HEAT: f64 = 8.0;
 
 /// Does this server offer readouts at all (for some model)?
 pub fn offered() -> bool {
-    options::get().radar
+    options::get().radar || options::get().probes_file.is_some()
+}
+
+/// What `/props` says of the mind reader for a model whose load left `off`: the layer and, for
+/// each probe, what it tells apart and what it was measured to be worth on held-out prompts; or
+/// why the model was loaded without it.
+fn mind_reader_json(off: Option<&[Unavailable]>) -> String {
+    let asked = options::get().probes_file.is_some();
+    if asked && off_reason(off, options::PROBES_FLAG).is_some() {
+        return feature_json(true, off, options::PROBES_FLAG);
+    }
+    let Some(set) = crate::nic::probes::loaded().filter(|_| asked) else {
+        return "{\"enabled\":false}".to_string();
+    };
+    let probes: Vec<String> = set
+        .probes
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"name\":{},\"title\":{},\"applies_to\":{},\"what\":{},\"held_out\":{{\"rows\":{},\"accuracy\":{:.4},\"baseline\":{:.4},\"auc\":{:.4}}}}}",
+                crate::json::quote_json(&p.name),
+                crate::json::quote_json(&p.title),
+                crate::json::quote_json(&p.applies_to),
+                crate::json::quote_json(&p.what),
+                p.held_out.rows,
+                p.held_out.accuracy,
+                p.held_out.baseline,
+                p.held_out.auc
+            )
+        })
+        .collect();
+    format!("{{\"enabled\":true,\"layer\":{},\"probes\":[{}]}}", set.layer, probes.join(","))
 }
 
 /// Why `flag`, asked for, is off for a model whose load left `off` (`None`: the model has not been
@@ -56,17 +87,23 @@ pub fn props_member(off: Option<&[Unavailable]>) -> String {
         return String::new();
     }
     format!(
-        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{}}}",
+        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{},\"mind_reader\":{}}}",
         off.is_some(),
-        feature_json(options::get().radar, off, options::RADAR_FLAG)
+        feature_json(options::get().radar, off, options::RADAR_FLAG),
+        mind_reader_json(off)
     )
+}
+
+/// Does the mind reader run for this model (its panel needs the reply's token texts)?
+pub fn wants_tokens(off: Option<&[Unavailable]>) -> bool {
+    options::get().probes_file.is_some() && off_reason(off, options::PROBES_FLAG).is_none()
 }
 
 /// Does the request ask for the readouts, and does the server offer one for this model (whose
 /// load left `off`)?
 pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>) -> bool {
-    let on = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
-    on && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
+    let radar = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
+    (radar || wants_tokens(off)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -119,6 +156,16 @@ pub fn radar_heat(scores: &[i32]) -> Vec<u8> {
         .collect()
 }
 
+/// One step's probe values: `{"from": <reply token of the first row>, "v": [[value per probe] per row]}`.
+fn probes_json(f: &ProbeFrame) -> String {
+    let rows: Vec<String> = f
+        .values
+        .iter()
+        .map(|r| format!("[{}]", r.iter().map(|x| format!("{:.3}", if x.is_finite() { *x } else { 0.0 })).collect::<Vec<_>>().join(",")))
+        .collect();
+    format!("{{\"step\":{},\"from\":{},\"v\":[{}],\"core_us\":{:.0}}}", f.step, f.gen_from, rows.join(","), f.core_us)
+}
+
 fn radar_json(f: &RadarFrame) -> String {
     let heat = radar_heat(&f.scores);
     let mut top: Vec<(usize, u8)> = heat.iter().copied().enumerate().filter(|&(_, h)| h > 0).collect();
@@ -139,15 +186,37 @@ fn radar_json(f: &RadarFrame) -> String {
 
 /// The `gaudium_insight` member of a chunk (led by a comma) for what arrived since the last
 /// chunk, or nothing. Of several radar score sets only the newest goes out: each replaces the
-/// one before on the minimap. `job`: the request the readouts are of (a passage is asked for by
-/// this number).
-pub fn chunk_member(items: &[Item], job: u64) -> String {
-    let radar = items.iter().rev().map(|i| match i {
-        Item::Radar(f) => f,
-    }).next();
-    match radar {
-        Some(f) => format!(",\"{REQUEST_FIELD}\":{{\"job\":{job},\"radar\":{}}}", radar_json(f)),
-        None => String::new(),
+/// one before on the minimap. `tokens`: the texts of the reply tokens generated since the last
+/// chunk and the index of the first (the mind reader's panel shows its values token by token).
+pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64) -> String {
+    let radar = items.iter().rev().find_map(|i| match i {
+        Item::Radar(f) => Some(f),
+        Item::Probes(_) => None,
+    });
+    // every probe frame goes out: each is the readout of other tokens
+    let probes: Vec<String> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Probes(f) => Some(probes_json(f)),
+            Item::Radar(_) => None,
+        })
+        .collect();
+    // the request the readouts are of: a passage is asked for by this number
+    let mut parts = vec![format!("\"job\":{job}")];
+    if let Some(f) = radar {
+        parts.push(format!("\"radar\":{}", radar_json(f)));
+    }
+    if !probes.is_empty() {
+        parts.push(format!("\"probes\":[{}]", probes.join(",")));
+    }
+    if let Some((from, t)) = tokens.filter(|(_, t)| !t.is_empty()) {
+        let texts: Vec<String> = t.iter().map(|x| crate::json::quote_json(x)).collect();
+        parts.push(format!("\"tokens\":{{\"from\":{from},\"t\":[{}]}}", texts.join(",")));
+    }
+    if parts.len() == 1 {
+        String::new()
+    } else {
+        format!(",\"{REQUEST_FIELD}\":{{{}}}", parts.join(","))
     }
 }
 
@@ -224,8 +293,8 @@ mod tests {
             scores[hot] = 900;
             Item::Radar(RadarFrame { step, gen_from: step * 4, gen_to: step * 4 + 4, chunk_tokens: 32, scores, exp: -3, core_us: 271.6 })
         };
-        assert_eq!(chunk_member(&[], 7), "");
-        let m = chunk_member(&[frame(0, 1), frame(1, 6)], 7);
+        assert_eq!(chunk_member(&[], None, 7), "");
+        let m = chunk_member(&[frame(0, 1), frame(1, 6)], None, 7);
         let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
         assert_eq!(v.get(REQUEST_FIELD).unwrap().get("job").and_then(JsonValue::as_i64), Some(7));
         let r = v.get(REQUEST_FIELD).unwrap().get("radar").unwrap();
@@ -239,6 +308,34 @@ mod tests {
         assert_eq!(heat[6], 255);
         let top = r.get("top").and_then(JsonValue::as_array).unwrap();
         assert_eq!(top[0].as_array().unwrap()[0].as_i64(), Some(6));
+    }
+
+    #[test]
+    fn every_probe_frame_goes_out_beside_the_newest_scores() {
+        let pf = |step: u64, from: u64| Item::Probes(ProbeFrame { step, base: 0, gen_from: from, values: vec![vec![0.5, -1.25], vec![f32::NAN, 2.0]], core_us: 160.0 });
+        let rf = Item::Radar(RadarFrame { step: 1, gen_from: 2, gen_to: 4, chunk_tokens: 32, scores: vec![1, 5, 2, 1], exp: 0, core_us: 300.0 });
+        let m = chunk_member(&[pf(0, 0), rf, pf(1, 2)], None, 1);
+        let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
+        let i = v.get(REQUEST_FIELD).unwrap();
+        assert!(i.get("radar").is_some());
+        let p = i.get("probes").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[1].get("from").and_then(JsonValue::as_i64), Some(2));
+        let rows = p[0].get("v").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(rows[0].as_array().unwrap()[1].as_f64(), Some(-1.25));
+        // a value that is not a number goes out as 0, never as invalid JSON
+        assert_eq!(rows[1].as_array().unwrap()[0].as_f64(), Some(0.0));
+        // probes alone
+        let m = chunk_member(&[pf(3, 9)], None, 1);
+        assert!(m.contains("\"probes\"") && !m.contains("\"radar\""));
+        // token texts ride along, quoted as JSON
+        let toks = vec!["He".to_string(), "\"llo\n".to_string()];
+        let m = chunk_member(&[], Some((7, &toks)), 1);
+        let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
+        let t = v.get(REQUEST_FIELD).unwrap().get("tokens").unwrap();
+        assert_eq!(t.get("from").and_then(JsonValue::as_i64), Some(7));
+        assert_eq!(t.get("t").and_then(JsonValue::as_array).unwrap()[1].as_str(), Some("\"llo\n"));
+        assert_eq!(chunk_member(&[], Some((7, &[])), 1), "");
     }
 
     #[test]

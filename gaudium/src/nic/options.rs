@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `--context-radar` | a NIC core keeps a summary of every chunk of the context and scores each decode step's queries against them |
 //! | `--context-radar-layer <l>` | the full-attention layer whose keys and queries the radar reads |
+//! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
 //! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block) |
 
@@ -17,6 +18,7 @@ use crate::verified as v;
 
 pub const RADAR_FLAG: &str = "--context-radar";
 pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
+pub const PROBES_FLAG: &str = "--mind-reader";
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
 
@@ -35,6 +37,8 @@ pub fn capture_file_name(load: u64) -> String {
 pub struct Options {
     pub radar: bool,
     pub radar_layer: Option<u64>,
+    /// The probes file of the mind reader.
+    pub probes_file: Option<PathBuf>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
 }
@@ -42,7 +46,7 @@ pub struct Options {
 impl Options {
     /// Does any option ask an engine to tap its decode steps?
     pub fn any(&self) -> bool {
-        self.radar || self.capture_dir.is_some()
+        self.radar || self.probes_file.is_some() || self.capture_dir.is_some()
     }
 }
 
@@ -86,7 +90,7 @@ impl FrontOptions {
             args.remove(1);
             return Ok(true);
         }
-        if ![RADAR_LAYER_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
+        if ![RADAR_LAYER_FLAG, PROBES_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
             return Ok(false);
         }
         let value = match args.get(2) {
@@ -102,6 +106,7 @@ impl FrontOptions {
                 );
                 self.layer_given = true;
             }
+            PROBES_FLAG => self.o.probes_file = Some(PathBuf::from(value)),
             CAPTURE_FLAG => self.o.capture_dir = Some(PathBuf::from(value)),
             _ => {
                 for t in value.split(',') {
@@ -217,6 +222,14 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             format!("{RADAR_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's attention layers)"),
         )?;
     }
+    if o.probes_file.is_some() {
+        decide(
+            PROBES_FLAG,
+            v::NcFeature::NfEngine,
+            true,
+            format!("{PROBES_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's decode steps)"),
+        )?;
+    }
     if o.capture_dir.is_some() {
         return Err(format!("{CAPTURE_FLAG} is not supported by the {engine} engine"));
     }
@@ -283,6 +296,16 @@ mod tests {
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG, "3"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_FLAG, RADAR_LAYER_FLAG, "x"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG])).is_err());
+    }
+
+    #[test]
+    fn the_mind_reader_names_its_probes_file() {
+        let (o, rest) = take_all(v(&["gaudium", PROBES_FLAG, "/m/probes.json", "--serve"])).unwrap();
+        assert_eq!(o.probes_file, Some(PathBuf::from("/m/probes.json")));
+        assert!(o.any() && !o.radar);
+        assert_eq!(rest, v(&["gaudium", "--serve"]));
+        assert!(take_all(v(&["gaudium", PROBES_FLAG])).is_err());
+        assert!(take_all(v(&["gaudium", PROBES_FLAG, "--serve"])).is_err());
     }
 
     #[test]

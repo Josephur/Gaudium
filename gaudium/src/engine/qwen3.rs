@@ -1758,6 +1758,9 @@ impl Qwen3Engine {
             dev_opt
                 .as_ref()
                 .is_none_or(|d| d.nic_cores().is_some_and(|c| c.radar.is_some())),
+            dev_opt
+                .as_ref()
+                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.probes.is_some())),
             cfg.spec.as_ref().is_none_or(|sc| {
                 matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
             }),

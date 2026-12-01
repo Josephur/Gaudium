@@ -38,7 +38,7 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
   const s = settings;
   const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
   const a2uiOffered = !!(props && props.a2ui && props.a2ui.enabled);
-  const insightOffered = !!(props && props.insight && props.insight.radar && props.insight.radar.enabled);
+  const insightOffered = !!(props && props.insight && ((props.insight.radar && props.insight.radar.enabled) || (props.insight.mind_reader && props.insight.mind_reader.enabled)));
   const num = (k, label, help, step = 'any', ph) => html`<${Field} id=${'s-' + k} label=${label} help=${help}>
     <input id=${'s-' + k} type="number" step=${step} value=${s[k]} placeholder=${ph != null ? `server default: ${ph}` : 'server default'} onInput=${(e) => set(k, e.target.value)} /></${Field}>`;
   let customOk = true; if (s.custom.trim()) { try { JSON.parse(s.custom); } catch { customOk = false; } }

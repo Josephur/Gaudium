@@ -7,7 +7,7 @@ import { Composer } from './ui/composer.js';
 import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
 import { InsightPanel } from './ui/insight.js';
-import { insightOffered, insightWanted, anyInsight, radarSnapshot, chunkRange } from './lib/insight.js';
+import { insightOffered, insightWanted, anyInsight, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
@@ -236,13 +236,13 @@ function friendlyError(e, { canCompact = true } = {}) {
   return { message: /Failed to fetch|NetworkError|network/i.test(String(e && e.message)) ? 'The connection to the server was lost.' : String((e && e.message) || e), hint: 'Check that gaudium-server is running (gaudium-serve status).' };
 }
 
-function finishSegment(seg, live) {
+function finishSegment(seg, live, mindInfo) {
   const g = { ...seg };
   g.stats = finalStats(seg);
   g.live = live && live.rec ? live.rec : null;
   delete g.samples; delete g.progress; delete g.done;
   if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
-  if (g.insight) g.insight = g.insight.radar ? { radar: radarSnapshot(g.insight.radar) } : null;   // plain data for the conversation store
+  if (g.insight) { const snap = { radar: radarSnapshot(g.insight.radar), mind: mindSnapshot(g.insight.mind, mindInfo) }; g.insight = snap.radar || snap.mind ? snap : null; }   // plain data for the conversation store
   if (g.gaudium && g.gaudium.tokens) { g.gaudium = { ...g.gaudium }; delete g.gaudium.tokens; }   // ids are not needed in the browser
   return g;
 }
@@ -283,7 +283,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
       if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
     }
     if (seg.toolCalls.length) for (const c of seg.toolCalls) c.status = aborted ? 'skipped' : 'pending';
-    const fin = finishSegment(seg, st);
+    const fin = finishSegment(seg, st, insightOffered(S().props).mind);
     if (kind && fin.content) fin.content = SUMMARY_PREFILL + fin.content;
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
@@ -780,8 +780,9 @@ export function App() {
   const insightOn = anyInsight(offered) && s.settings.insight !== false;
   // a feature this model was loaded without is said so in the same place (only on a server that runs it for other models)
   const insightShown = (insightOn || offered.unavailable.length > 0) && s.settings.insight !== false;
-  const lastInsight = () => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight.radar) return segs[j].insight.radar; } return null; };
-  const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight()) : null;
+  const lastInsight = (k) => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight[k]) return segs[j].insight[k]; } return null; };
+  const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight('radar')) : null;
+  const mindShown = insightOn ? mindView(st && st.seg && st.seg.insight && st.seg.insight.mind, lastInsight('mind'), offered.mind) : { mind: null, info: offered.mind };
   const pickChunk = async (chunk) => {
     if (!radarNow) return;
     const r = chunkRange(chunk, radarNow.chunkTokens);
@@ -819,8 +820,8 @@ export function App() {
           ${(cutId ? path.slice(cutAt) : path).map(renderMsg)}
         </div>
       </div>
-      ${insightShown ? html`<${InsightPanel} offered=${offered} radar=${radarNow} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
-          onPick=${pickChunk} themeKey=${s.themeKey} />` : null}
+      ${insightShown ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+          onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}

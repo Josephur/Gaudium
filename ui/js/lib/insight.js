@@ -5,17 +5,31 @@
 // stream then carry `gaudium_insight` members. The radar's member holds one byte of heat per chunk of the context
 // (base64): how far the chunk's score for the current decode step stands above the middle of all chunks.
 
-// What the server offers for the model of these props: { radar: bool, unavailable: [{ feature, why }] }. Nothing unless
-// /props says so. `unavailable` lists the features the server was started with that this model was loaded without, and why
-// (a model that cannot take them, on a server of several models): the page says so instead of leaving them out silently.
+// What the server offers for the model of these props:
+// { radar: bool, mind: null | { layer, probes: [{ name, title, appliesTo, what, heldOut }] }, unavailable: [{ feature, why }] }.
+// Nothing unless /props says so. `unavailable` lists the features the server was started with that this model was loaded
+// without, and why (a model that cannot take them, on a server of several models): the page says so instead of leaving
+// them out silently.
 export function insightOffered(props) {
   const i = props && props.insight;
+  const m = i && i.mind_reader && i.mind_reader.enabled && Array.isArray(i.mind_reader.probes) ? i.mind_reader : null;
   const unavailable = [];
   const why = (f) => (f && f.enabled === false && typeof f.unavailable === 'string' && f.unavailable ? f.unavailable : null);
   if (i && why(i.radar)) unavailable.push({ feature: 'Context radar', why: why(i.radar) });
-  return { radar: !!(i && i.radar && i.radar.enabled), unavailable };
+  if (i && why(i.mind_reader)) unavailable.push({ feature: 'Mind reader', why: why(i.mind_reader) });
+  return {
+    radar: !!(i && i.radar && i.radar.enabled),
+    mind: m ? {
+      layer: m.layer | 0,
+      probes: m.probes.filter((p) => p && typeof p.name === 'string').map((p) => ({
+        name: p.name, title: p.title || p.name, appliesTo: p.applies_to === 'next' ? 'next' : 'token', what: p.what || '',
+        heldOut: p.held_out && typeof p.held_out === 'object' ? { rows: p.held_out.rows | 0, accuracy: +p.held_out.accuracy || 0, baseline: +p.held_out.baseline || 0, auc: +p.held_out.auc || 0 } : null,
+      })),
+    } : null,
+    unavailable,
+  };
 }
-export const anyInsight = (o) => !!(o && o.radar);
+export const anyInsight = (o) => !!(o && (o.radar || o.mind));
 
 // Whether a request asks for the readouts: the server offers one and the reader has not turned the panels off.
 export function insightWanted(props, settings) {
@@ -39,11 +53,36 @@ export function newRadar() {
   return { n: 0, chunkTokens: 0, heat: new Uint8Array(0), trail: new Float32Array(0), step: -1, from: 0, to: 0, top: [], coreUs: 0, frames: 0, job: null };
 }
 
+// A fresh mind-reader state of one reply: the reply's tokens and, per token, its probe values (null until they arrive).
+export function newMind() {
+  return { tokens: [], values: [], frames: 0, coreUs: 0 };
+}
+
 // Apply one `gaudium_insight` member of a chunk to a segment's readouts. Returns whether anything changed.
 export function applyInsight(seg, member) {
   if (!member || typeof member !== 'object') return false;
-  const r = member.radar;
-  const job = member.job;
+  let changed = false;
+  const t = member.tokens;
+  if (t && typeof t === 'object' && Array.isArray(t.t) && t.from >= 0) {
+    if (!seg.insight) seg.insight = {};
+    const m = seg.insight.mind || (seg.insight.mind = newMind());
+    t.t.forEach((text, i) => { m.tokens[t.from + i] = typeof text === 'string' ? text : ''; });
+    changed = true;
+  }
+  if (Array.isArray(member.probes)) {
+    if (!seg.insight) seg.insight = {};
+    const m = seg.insight.mind || (seg.insight.mind = newMind());
+    for (const f of member.probes) {
+      if (!f || !Array.isArray(f.v) || !(f.from >= 0)) continue;
+      f.v.forEach((row, i) => { if (Array.isArray(row)) m.values[f.from + i] = row.map((x) => +x || 0); });
+      m.frames += 1; m.coreUs = +f.core_us || 0;
+      changed = true;
+    }
+  }
+  return applyRadar(seg, member.radar, member.job) || changed;
+}
+
+function applyRadar(seg, r, job) {
   if (!r || typeof r !== 'object' || !(r.n >= 0)) return false;
   if (!seg.insight) seg.insight = {};
   const st = seg.insight.radar || (seg.insight.radar = newRadar());
@@ -94,3 +133,61 @@ export function radarSnapshot(st) {
 
 // 0..255 heat as an opacity of the accent colour (a cold chunk is still visible as a cell).
 export const heatAlpha = (h) => 0.08 + 0.92 * Math.min(1, Math.max(0, h / 255));
+
+// A probe's value for reply token `index`: its own state's value, or for a probe about the token that follows
+// (`appliesTo` 'next') the value of the token before it. null: not there (yet).
+export function probeValue(mind, p, index, appliesTo) {
+  const row = mind && mind.values[appliesTo === 'next' ? index - 1 : index];
+  return row && p < row.length ? row[p] : null;
+}
+
+// A value as a strength of "yes" in 0..1: zero and below is no, one and above is a sure yes.
+export const yesStrength = (v) => (v == null ? 0 : Math.min(1, Math.max(0, v)));
+
+// The share of the reply's tokens a probe says yes to (of those that have a value), or null.
+export function probeShare(mind, p, appliesTo) {
+  if (!mind) return null;
+  if (Array.isArray(mind.share) && mind.share[p] !== undefined) return mind.share[p];   // a saved reply: its whole reply's share
+  let n = 0, yes = 0;
+  for (let i = 0; i < mind.tokens.length; i++) {
+    const v = probeValue(mind, p, i, appliesTo);
+    if (v == null) continue;
+    n += 1; if (v > 0) yes += 1;
+  }
+  return n ? yes / n : null;
+}
+
+// What is kept with a finished message (plain data).
+// `info`: the probes the values are of (the server's `mind_reader` as `insightOffered` gives it). It is kept with
+// the values: a server started later with another probes file has other columns, and a saved reply must not be
+// read with them.
+// Only the newest MIND_KEEP tokens are kept (what the strip draws), with each probe's share over the whole reply and
+// the count of tokens left out, so a long reply does not grow the stored conversation by a value per token.
+export const MIND_KEEP = 800;
+export function mindSnapshot(m, info) {
+  if (!m || !m.tokens.length) return null;
+  const kept = info && Array.isArray(info.probes) ? { layer: info.layer, probes: info.probes.map((p) => ({ ...p, heldOut: p.heldOut ? { ...p.heldOut } : null })) } : null;
+  const share = kept ? kept.probes.map((p, i) => probeShare(m, i, p.appliesTo)) : null;
+  const from = Math.max(0, m.tokens.length - MIND_KEEP);
+  return {
+    tokens: Array.from(m.tokens.slice(from), (t) => t || ''),
+    values: Array.from(m.values.slice(from), (v) => (v ? v.map((x) => Math.round(x * 100) / 100) : null)),
+    dropped: from, share, frames: m.frames, coreUs: m.coreUs, info: kept,
+  };
+}
+
+// What a mind-reader panel shows: a streaming reply's values with the server's probes; a saved reply's values
+// with the probes saved beside them, and nothing of a reply saved without them (its columns cannot be named).
+export function mindView(streaming, saved, offeredMind) {
+  if (streaming) return { mind: streaming, info: offeredMind };
+  if (saved && saved.info && Array.isArray(saved.info.probes) && saved.info.probes.length) return { mind: saved, info: saved.info };
+  return { mind: null, info: offeredMind };
+}
+
+// How a token's text is shown in the strip: a line break as a mark, other control characters dropped.
+export function tokenLabel(t) {
+  if (!t) return { text: '', br: false };
+  const br = t.includes('\n');
+  return { text: t.replace(/\n/g, '↵').replace(/[\u0000-\u001f]/g, ''), br };
+}
+

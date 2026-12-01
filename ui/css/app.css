@@ -509,6 +509,16 @@ a { color: var(--link); }
 .passage { margin-top: 10px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); }
 .passage-head { font-size: var(--t-xs); color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .passage pre { margin: 0; padding: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: var(--t-xs); line-height: 1.45; }
+.probe-list { display: flex; flex-direction: column; gap: 3px; margin: 6px 0 8px; }
+.probe { display: grid; grid-template-columns: 78px 1fr 40px; align-items: center; gap: 8px; height: 26px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-s); background: none; color: var(--fg2); cursor: pointer; font-size: var(--t-xs); text-align: left; }
+.probe:hover { background: var(--sunk); }
+.probe.on { border-color: var(--line2); background: var(--sunk); color: var(--fg); font-weight: 600; }
+.probe-bar { height: 6px; border-radius: 3px; background: var(--line2); overflow: hidden; }
+.probe-bar i { display: block; height: 100%; background: var(--ds); }
+.probe-share { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 400; }
+.tok-strip { margin-top: 8px; padding: 8px; max-height: 300px; overflow: auto; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); font-family: var(--mono, ui-monospace, monospace); font-size: var(--t-xs); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.tok { border-radius: 2px; background: color-mix(in srgb, var(--ds) calc(var(--yes, 0) * 70%), transparent); }
+.tok.none { color: var(--muted); }
 @media (max-width: 900px) {
   .chat-row { flex-direction: column; }
   .insight { width: auto; max-height: 38vh; border-left: 0; border-top: 1px solid var(--line); }

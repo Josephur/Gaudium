@@ -1,5 +1,6 @@
-//! Step taps of the Qwen3 engine: what the features on the NIC cores (`--context-radar`) and the
-//! capture (`--tap-capture`) read of a decode step. A child module of `engine::qwen3`.
+//! Step taps of the Qwen3 engine: what the features on the NIC cores (`--context-radar`,
+//! `--mind-reader`) and the capture (`--tap-capture`) read of a decode step. A child module of
+//! `engine::qwen3`.
 //!
 //! Nothing is added to a compiled graph. The tensors a feature reads are already persistent
 //! tensors of every decode-step recipe, each with its own device buffer: a layer's output rows
@@ -16,7 +17,8 @@
 //! has collected proves nothing: a launch queued behind another starts when that one ends on
 //! the card.
 //!
-//! The extra buffers (a tapped tensor's further buffers, the radar's summaries) are planned with
+//! The extra buffers (a tapped tensor's further buffers, the radar's summaries, the probes'
+//! weights) are planned with
 //! the step activations before anything is allocated, and itemised in the memory report.
 //!
 //! The decode loops report every collected step here ([`step`]); the report is forwarded to the
@@ -27,9 +29,10 @@
 use super::*;
 use crate::nic::insight::InsightTap;
 use crate::nic::options::{self, TapKind};
+use crate::nic::probes::{self, MindReader, ProbeSet};
 use crate::nic::radar::{Radar, RadarGeometry, StepJob};
 use crate::nic::twin::RadarShape;
-use crate::nic::wire::RadarSetup;
+use crate::nic::wire::{ProbeSetup, RadarSetup};
 use crate::nic::{layout as fw, selftest};
 use crate::verified as v;
 use std::io::Write;
@@ -49,6 +52,8 @@ fn tap_slots() -> u64 {
 
 /// The radar's summary buffer.
 pub(super) const RADAR_SUM: &str = "nc_radar_sum";
+/// The probes' weight rows.
+pub(super) const PROBE_W: &str = "nc_probe_w";
 
 /// Chunk sizes the radar tries, smallest first: the finest minimap the core's summary count
 /// allows for the served context.
@@ -71,17 +76,20 @@ pub(super) struct Want {
     pub tensors: Vec<String>,
     /// The radar's layer, chunk size and summary count.
     pub radar: Option<(u64, u64, u64)>,
+    /// The mind reader's probes.
+    pub probes: Option<Arc<ProbeSet>>,
     pub capture: bool,
 }
 
-/// Decides what this load taps, or why a requested feature cannot run on it. `cores`: the
-/// engine's firmware answers on the radar's core; `engine_ok`: the engine decodes with a loop
-/// that reports its steps.
+/// Decides what this load taps, or why a requested feature cannot run on it. `cores` /
+/// `probe_core`: the engine's firmware answers on the radar's / the probes' core; `engine_ok`:
+/// the engine decodes with a loop that reports its steps.
 pub(super) fn want(
     spec: &ModelSpec,
     max_ctx: u64,
     n_lanes: usize,
     cores: bool,
+    probe_core: bool,
     engine_ok: bool,
     kv_dtype: crate::core::kv_cache::KvDtype,
 ) -> Result<Option<Want>, String> {
@@ -106,6 +114,29 @@ pub(super) fn want(
             tensors.push(format!("L{layer}_qb"));
         }
     }
+    let mut probe_set = None;
+    if let Some(path) = &o.probes_file {
+        let fit = v::nc_feature(probe_core, n_lanes == 1, engine_ok);
+        // the probes file is read only where the cores, the lanes and the loop fit; a file that
+        // cannot be read fails the load (no model could use it)
+        let shape = match fit {
+            v::NcFeature::NfOn => {
+                let set = probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?;
+                probes_shape(spec, set)
+            }
+            _ => Err(fit_reason(options::PROBES_FLAG, fit)),
+        };
+        let shape_ok = shape.is_ok() || !matches!(fit, v::NcFeature::NfOn);
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide(options::PROBES_FLAG, fit, shape_ok, why)? {
+            let set = shape?;
+            let t = format!("L{}_out", set.layer);
+            if !tensors.contains(&t) {
+                tensors.push(t);
+            }
+            probe_set = Some(set);
+        }
+    }
     if o.capture_dir.is_some() {
         match v::nc_feature(true, n_lanes == 1, engine_ok) {
             v::NcFeature::NfOn => {}
@@ -125,7 +156,7 @@ pub(super) fn want(
         // every feature asked for is off for this model
         return Ok(None);
     }
-    Ok(Some(Want { tensors, radar, capture: o.capture_dir.is_some() }))
+    Ok(Some(Want { tensors, radar, probes: probe_set, capture: o.capture_dir.is_some() }))
 }
 
 /// Why a feature cannot run on this load, for an answer of `nc_feature` other than `NfOn`.
@@ -142,6 +173,21 @@ fn fit_reason(flag: &str, fit: v::NcFeature) -> String {
             "{flag} is not supported with this drafter: it follows the non-speculative loops and the chain verify loop (DSpine)"
         ),
     }
+}
+
+/// The probes if they are for this model (its hidden size and a layer it has), or why not.
+fn probes_shape(spec: &ModelSpec, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, String> {
+    if !v::nc_probes_fit(set.hidden, set.layer, spec.hidden, spec.n_layers) {
+        return Err(format!(
+            "{}: the probes are for layer {} of a model with hidden states of {} values; this model has {} layers and {}",
+            options::PROBES_FLAG,
+            set.layer,
+            set.hidden,
+            spec.n_layers,
+            spec.hidden
+        ));
+    }
+    Ok(set)
 }
 
 /// The radar's layer, chunk size and summary count on this model, or why its shape does not
@@ -221,6 +267,9 @@ pub(super) fn plan(w: &Want, spec: &ModelSpec, acts: &mut BTreeMap<String, u64>,
         // a summary holds one signed byte per key element, whatever the cache's element type
         let row = v::rd_row_bytes(spec.n_kv_heads, spec.head_dim, fw::EXP_PAD);
         room(acts, &mut lens, RADAR_SUM.to_string(), v::nc_rows_bytes(cap, row));
+    }
+    if let (true, Some(set)) = (with_summaries, &w.probes) {
+        room(acts, &mut lens, PROBE_W.to_string(), v::nc_rows_bytes(set.probes.len() as u64, set.hidden));
     }
     Ok(lens)
 }
@@ -326,6 +375,7 @@ struct Capture {
 pub(super) struct Insight {
     taps: Vec<Tap>,
     radar: Option<Radar>,
+    reader: Option<MindReader>,
     capture: Option<Capture>,
     /// Decode-step launches the engine has made, counted before each is submitted (the clock
     /// of `nc_fresh`). Never reset: a reader's launch number stays comparable across requests.
@@ -414,6 +464,27 @@ impl Insight {
             }
             radar = Some(Radar::start(geo, core, Arc::clone(&launched))?);
         }
+        let mut reader = None;
+        if let Some(set) = &w.probes {
+            let w_addr = *k0.get(PROBE_W).ok_or("the probes' weight buffer was not planned")?;
+            dev.copy_h2d_sync(&set.weight_bytes(), w_addr).map_err(|e| format!("upload the probe weights: {e}"))?;
+            let core = dev
+                .nic_cores()
+                .and_then(|c| c.probes.clone())
+                .ok_or("the mind reader's NIC core does not answer")?;
+            let setup = ProbeSetup { probes: set.probes.len() as u64, hidden: set.hidden, x_base: set.x_base, w_addr };
+            if verbose {
+                eprintln!(
+                    "[gaudium] mind reader: {} probes on the output of layer {} ({}), {:.1} KiB of weights, on NIC core ARC {}",
+                    set.probes.len(),
+                    set.layer,
+                    set.probes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "),
+                    setup.w_bytes() as f64 / 1024.0,
+                    fw::ARC_PROBES
+                );
+            }
+            reader = Some(MindReader::start(Arc::clone(set), setup, core, Arc::clone(&launched))?);
+        }
         let mut capture = None;
         if w.capture {
             let dir = options::get().capture_dir.clone().expect("capture dir");
@@ -452,6 +523,7 @@ impl Insight {
         Ok(Self {
             taps,
             radar,
+            reader,
             capture,
             launched,
             turn: v::NcTurn::NcTurn0,
@@ -498,6 +570,9 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
         ins.ctx = prompt_ids.to_vec();
         ins.ctx_first_image = fi;
         r.begin(ins.tap.clone(), keep, 0);
+    }
+    if let Some(m) = &ins.reader {
+        m.begin(ins.tap.clone());
     }
     if let Some(c) = ins.capture.as_mut() {
         let mut rec: Vec<u8> = Vec::with_capacity(8 + 4 * prompt_ids.len());
@@ -563,6 +638,25 @@ pub(super) fn step(
                     rows: rows.clone(),
                     gen_from: tap.base() + cursor.saturating_sub(ins.prompt_len),
                     valid: cursor + n_acc as u64,
+                },
+            );
+        }
+    }
+    if let (Some(m), Some(tap)) = (&ins.reader, &ins.tap) {
+        let layer = m.set.layer;
+        let hid = ins.taps.iter().find(|t| t.kind == TapKind::Hidden && t.layer == layer).and_then(|t| t.addr(path, tl.slot));
+        if let (Some(tap_addr), true) = (hid, trows <= fw::MAX_STEP_ROWS) {
+            m.step(
+                tap,
+                probes::StepJob {
+                    launch: tl.n,
+                    ring,
+                    step: shown,
+                    tap_addr,
+                    stride: v::nc_bf16_row(m.set.hidden),
+                    rows: rows.clone(),
+                    gen_from: tap.base() + cursor.saturating_sub(ins.prompt_len),
+                    base: tap.base(),
                 },
             );
         }
@@ -715,7 +809,7 @@ mod tests {
     #[test]
     fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
         let spec = ModelSpec::from_config_json(crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
-        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), capture: false };
+        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), probes: None, capture: false };
         let (out, qb, sum) = (5120 * 16 * 2, 256 * 96 * 256 * 2, 1024 * (4 * 256 + fw::EXP_PAD));
         let mut acts = BTreeMap::new();
         acts.insert("L47_out".to_string(), out);
@@ -734,7 +828,7 @@ mod tests {
         assert_eq!((acts[RADAR_SUM], lens[RADAR_SUM]), (2 * sum, sum));
         assert_eq!((acts["ids"], lens.contains_key("ids")), (64, false));
         // a tensor the step does not have is refused
-        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, capture: true };
+        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, probes: None, capture: true };
         assert!(plan(&w2, &spec, &mut acts, false).is_err());
     }
 

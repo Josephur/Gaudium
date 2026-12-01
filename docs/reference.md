@@ -163,6 +163,19 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --context-radar-layer <l>
                         The full-attention layer whose keys and queries the radar reads
                         (default: the one nearest to four fifths of the depth)
+  --mind-reader <probes file>
+                        Opt-in (default: off; needs --nic-firmware). One NIC core runs
+                        the file's linear probes on the hidden state of every generated
+                        token (the output rows of the layer the file names). A request
+                        that asks ("gaudium_insight": true) gets the values on its
+                        stream; the Web UI shows them token by token beside the reply.
+                        The file comes from tools/nic_insight/train_probes.py and carries
+                        each probe's held-out accuracy: a probe is a trained guess about
+                        the model's state, not a view into it. Same loads as
+                        --context-radar (a model that cannot take it, or one the probes
+                        are not for, is handled the same way); no compiled graph
+                        changes, tokens and speed
+                        stay as they are (docs/mind-reader.md)
   --tap-capture <dir>   A tool for choosing layers and training probes (default: off;
                         needs no firmware): the host reads the tensors named by
                         --tap-capture-tensors back after every decode step and writes
