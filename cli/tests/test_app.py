@@ -2,13 +2,14 @@ import base64
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gaudium_cli.app import Chat, parser
 from gaudium_cli.composer import Drop, composer
 from gaudium_cli.images import drop_paths, load_image, user_message
+from gaudium_cli.sessions import SessionStore
 from PIL import Image
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -51,7 +52,7 @@ class AppTests(unittest.TestCase):
                                            "content": "[ ] 1  Check the generated report"})
         self.assertNotIn("system", [m["role"] for m in chat.branches["main"]])
 
-    def test_one_shot_without_checklist_preserves_skill_only_prompt(self):
+    def test_no_workspace_one_shot_preserves_skill_only_prompt(self):
         client = Mock()
         client.props.return_value = {}
         def stream(messages, **options):
@@ -60,7 +61,7 @@ class AppTests(unittest.TestCase):
         client.stream.side_effect = stream
         for skills in ({}, {"style": "Use concise answers."}):
             with self.subTest(skills=skills), redirect_stdout(io.StringIO()):
-                chat = Chat(parser().parse_args([]), client)
+                chat = Chat(parser().parse_args(["--no-workspace"]), client)
                 chat.active.update(skills)
                 chat.send("Hello")
                 request = client.stream.call_args
@@ -95,6 +96,7 @@ class AppTests(unittest.TestCase):
 
             def stream(self, messages, **opts):
                 self.messages = list(messages)
+                self.offered = {tool["function"]["name"] for tool in opts["tools"]}
                 if messages[-1]["role"] == "user":
                     calls = [
                         ("todo_add", '{"text":"Write greeting"}'),
@@ -106,15 +108,45 @@ class AppTests(unittest.TestCase):
                 else:
                     yield {"choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}]}
 
+        for override in (False, True):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+                launch_dir = Path.cwd()
+                target = launch_dir / "other" if override else launch_dir
+                if override:
+                    target.mkdir()
+                client = Client()
+                chat = Chat(parser().parse_args(["--workspace", str(target)] if override else []), client)
+                with (patch.object(chat, "notice") as notice, patch.object(chat, "ask", return_value="yes") as ask,
+                      redirect_stdout(io.StringIO())):
+                    chat.send("Make a greeting", interactive=True)
+                    chat.command("/fork variant")
+                ask.assert_called_once()
+                self.assertTrue({"workspace_read", "workspace_list", "workspace_edit", "workspace_create"} <= client.offered)
+                self.assertIn("+hello", notice.call_args_list[0].args[0])
+                self.assertEqual((target / "greet.txt").read_text(), "hello")
+                if override:
+                    self.assertFalse((launch_dir / "greet.txt").exists())
+                self.assertEqual(chat.tasks.command(""), "[ ] 1  Write greeting")
+                self.assertEqual(client.messages[-1]["role"], "tool")
+                self.assertEqual(chat.branches["variant"], chat.branches["main"])
+                self.assertIsNot(chat.branches["variant"], chat.branches["main"])
+
+    def test_resuming_uses_current_working_directory(self):
+        client = Mock()
+        client.props.return_value = {}
         with tempfile.TemporaryDirectory() as tmp:
-            client = Client()
-            chat = Chat(parser().parse_args(["--workspace", tmp]), client)
-            with patch.object(chat, "notice") as notice, patch.object(chat, "ask", return_value="yes"), redirect_stdout(io.StringIO()):
-                chat.send("Make a greeting", interactive=True)
-                chat.command("/fork variant")
-            self.assertIn("+hello", notice.call_args_list[0].args[0])
-            self.assertEqual((Path(tmp) / "greet.txt").read_text(), "hello")
-            self.assertEqual(chat.tasks.command(""), "[ ] 1  Write greeting")
-            self.assertEqual(client.messages[-1]["role"], "tool")
-            self.assertEqual(chat.branches["variant"], chat.branches["main"])
-            self.assertIsNot(chat.branches["variant"], chat.branches["main"])
+            root = Path(tmp)
+            old, new = root / "old", root / "new"
+            old.mkdir()
+            new.mkdir()
+            (new / "marker.txt").write_text("current workspace")
+            store = SessionStore(root / "sessions")
+            with chdir(old), closing(store.open("work")) as session:
+                previous = Chat(parser().parse_args([]), client, session)
+                previous.tasks.command("add Read marker")
+                previous.save()
+            with chdir(new), closing(store.open("work", resume=True)) as session:
+                resumed = Chat(parser().parse_args(["--resume", "work"]), client, session)
+                self.assertEqual(resumed.tasks.command(""), "[ ] 1  Read marker")
+                self.assertEqual(resumed.workspace.prepare("workspace_read", {"path": "marker.txt"}).run(),
+                                 "current workspace")

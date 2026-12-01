@@ -1,4 +1,4 @@
-"""Review local UTF-8 file changes before applying them to an explicit workspace."""
+"""Review local UTF-8 file changes before applying them to the selected workspace."""
 
 import difflib
 import fcntl

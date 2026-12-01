@@ -1,6 +1,6 @@
 # Gaudium Chat
 
-An interactive terminal for Gaudium. Watch speculative tokens appear after the cursor, drop a picture into a conversation, or give the model a workspace where it can read files and propose edits.
+An interactive terminal for Gaudium. Watch speculative tokens appear after the cursor, drop a picture into a conversation, or work with the model on files in your current directory.
 
 ## Start a session
 
@@ -9,7 +9,7 @@ On Linux or macOS with Python 3.11 or newer, install the client from the reposit
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install ./cli
-.venv/bin/gaudium-chat --workspace .
+.venv/bin/gaudium-chat
 ```
 
 The default endpoint is `http://localhost:8090`. Set `--url` or `GAUDIUM_CHAT_URL` for another endpoint, including its HTTPS scheme when applicable. Use `GAUDIUM_API_KEY` for an authenticated server, or select another token variable with `--api-key-env VAR`. Private CA certificates can be supplied with `SSL_CERT_FILE`. Run `gaudium-chat --models` to list served model IDs and select one with `--model ID`.
@@ -34,7 +34,7 @@ gaudium-chat --resume release-notes      # return to that session
 
 Use `/todos` for the restored checklist and `/history` for the active branch's transcript. Each session keeps its branches, active branch, confirmed messages and tool results, task IDs and checkmarks, active skill instructions, queued images and token counters. If a reply was interrupted, `/continue` resumes from the last saved message. An interrupted tool call can appear with its outcome marked unknown. Check its effect before requesting it again.
 
-Data lives on this computer in `$XDG_STATE_HOME/gaudium/sessions` (default `~/.local/state/gaudium/sessions`). The private database contains the conversation, including attached images and any text returned by tools. Supply the server, workspace, LSP and MCP options for the current invocation as usual. Only one client can write a given session at a time.
+Data lives on this computer in `$XDG_STATE_HOME/gaudium/sessions` (default `~/.local/state/gaudium/sessions`). The private database contains the conversation, including attached images and any text returned by tools. A resumed session uses the directory you launch it from, or the directory selected for that invocation with `--workspace DIR`. Server, LSP and MCP options also apply to the current invocation. Only one client can write a given session at a time.
 
 Use `--ephemeral` for a chat that stays in memory. One-shot prompts and piped input are ephemeral by default. Add `--session NAME` or `--resume NAME` to include a scripted turn in a saved session.
 
@@ -56,7 +56,7 @@ Use `--method` to require a particular active decoding method, `--thinking` or `
 
 When checklist tools are available, the CLI instructs the agent to plan multi-step work in the shared list, reuse existing items and check each one off after verifying the result. On resumed work the agent is prompted to read the current list, including manual edits made on another branch. Simple questions can be answered directly. You can use the same checklist directly with `/todos`, `/todo add TEXT`, `/todo check ID` and `/todo reopen ID`. Tasks, skills and the workspace are shared across conversation branches. Use `/fork NAME` to try a different approach from the current history, `/switch NAME` to return, and `/branches` to list them.
 
-Starting with `--workspace DIR` lets the model list directories, read UTF-8 files, propose an exact replacement, or create a file in an existing directory. File reads can enter the prompt sent to the configured model. Before each write, the client displays its unified diff and asks for confirmation. It checks that the original file still matches the proposal before applying it. Use `/diff` to see tracked Git changes and the most recent proposal. One-shot sessions can read an explicit workspace and decline writes automatically.
+Start the CLI in your project directory to let the model list files, read UTF-8 text, propose an exact replacement, or create a file in an existing directory. The workspace root appears at startup and in `/status`. Use `--workspace DIR` to select another root or `--no-workspace` to disable the built-in file tools. File reads can enter the prompt sent to the configured model. Before each write, the client displays its unified diff and asks for confirmation. It checks that the original file still matches the proposal before applying it. Use `/diff` to see tracked Git changes and the most recent proposal. One-shot requests use the same workspace and decline writes automatically.
 
 Pass a trusted TOML file with `--lsp-config FILE` to enable language-aware feedback. Install the language servers you configure on the client machine. Each server starts on the first matching workspace read or save and runs in the workspace directory. For example, with the Python language server and rust-analyzer installed:
 
