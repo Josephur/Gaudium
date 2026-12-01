@@ -15,7 +15,8 @@
 //!
 //! What a GGUF file gives in place of each checkpoint file:
 //! - `config.json`: the family's description built from the `<arch>.*` keys (Inkling 2:
-//!   `engine::inkling2::gguf_source::config_json`); the context limit is `<arch>.context_length`;
+//!   `engine::inkling2::gguf_source::config_json`, Qwen3.5 / 3.8: `gguf::qwen35::config_json`);
+//!   the context limit is `<arch>.context_length`;
 //! - `tokenizer.json`: `tokenizer.ggml.*` (`Tokenizer::from_gguf`);
 //! - the chat template: `tokenizer.chat_template`;
 //! - the special-token names of `tokenizer_config.json`: the token texts of
@@ -255,6 +256,9 @@ fn gguf_config_json(g: &Gguf) -> Result<String, String> {
     use crate::engine::inkling2::gguf_source as ink;
     if ink::is_family(g) {
         return ink::config_json(g);
+    }
+    if crate::gguf::qwen35::is_family(g) {
+        return crate::gguf::qwen35::config_json(g);
     }
     Err(format!(
         "no model description for GGUF architecture '{}' yet",

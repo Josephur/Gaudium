@@ -1141,7 +1141,8 @@ impl Mtp {
         layer: &WeightPacker<'a>,
     ) -> Result<Cow<'a, [u8]>, String> {
         let store = packer.store();
-        let raw = |tensor: &str, shape: &[u64]| -> Result<&'a [u8], String> {
+        // borrowed from the mapping, or produced on read (a GGUF head)
+        let raw = |tensor: &str, shape: &[u64]| -> Result<Cow<'a, [u8]>, String> {
             let meta = store
                 .get(tensor)
                 .map_err(|e| format!("the checkpoint has no MTP head tensor '{tensor}': {e}"))?;
@@ -1152,18 +1153,14 @@ impl Mtp {
                 ));
             }
             store
-                .tensor_bytes(tensor)
-                .map_err(|e| format!("read '{tensor}': {e}"))?
-                .ok_or_else(|| format!("MTP tensor '{tensor}' is not mapped"))
+                .tensor_data(tensor)
+                .map_err(|e| format!("read '{tensor}': {e}"))
         };
         let hid = spec.hidden;
         match name {
-            "mtp_w_e" => Ok(Cow::Borrowed(raw(
-                "mtp.pre_fc_norm_embedding.weight",
-                &[hid],
-            )?)),
-            "mtp_w_h" => Ok(Cow::Borrowed(raw("mtp.pre_fc_norm_hidden.weight", &[hid])?)),
-            "mtp_w_norm" => Ok(Cow::Borrowed(raw("mtp.norm.weight", &[hid])?)),
+            "mtp_w_e" => raw("mtp.pre_fc_norm_embedding.weight", &[hid]),
+            "mtp_w_h" => raw("mtp.pre_fc_norm_hidden.weight", &[hid]),
+            "mtp_w_norm" => raw("mtp.norm.weight", &[hid]),
             "mtp_W_fc_e" | "mtp_W_fc_h" => {
                 // fc.weight [HID, 2 HID] = [W_e | W_h] per output row
                 let src = raw("mtp.fc.weight", &[hid, 2 * hid])?;

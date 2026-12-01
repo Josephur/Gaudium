@@ -16,16 +16,24 @@
 //!   (index map: [`crate::verified::gg_vhead_src`]);
 //! - routed experts are stacked (`{H, F, E}`): one view per expert selects its rows.
 //!
-//! Not done here: a ModelSpec from the GGUF metadata, a tokenizer from `tokenizer.ggml.*`, an
-//! MTP head from a separate file, and the packers' reads of lazy tensors; until those exist the
-//! Qwen engine does not start from a `.gguf` (see the pull request of issue #20).
+//!
+//! What else a GGUF model of this family needs, and where it is:
+//! - the model description: [`config_json`] builds the `config.json` text `ModelSpec` reads from
+//!   the `qwen35.*` keys (the tokenizer, chat template and sampling defaults come from the
+//!   file's own metadata through `model_text`);
+//! - the MTP head: the file's own `nextn` block, or a file of MTP blocks only beside the model
+//!   (`mtp*.gguf`), found by the verified rule of `verified/qwen35_gguf.bend` ([`find_head`]);
+//! - the weight store the Qwen packers read ([`open_store`]): every tensor a lazy view, BF16
+//!   tensors without a transform read in place, the others decoded on read.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::adapter::{register, Registered, ViewSpec};
-use super::{err, Gguf, GgufError, TensorInfo};
+use super::{err, GgmlType, Gguf, GgufError, TensorInfo};
 use crate::safetensors::SafetensorsStore;
 use crate::verified as v;
+use crate::verified::{MmpPick, QgHead};
 
 const P: &str = "model.language_model.";
 
@@ -313,6 +321,322 @@ pub fn register_qwen35(
 ) -> Result<Registered, GgufError> {
     let d = dims(g)?;
     register(store, g, |g, t| map_tensor(g, &d, t))
+}
+
+/// Registers the MTP head of `head_file` (a file of the family that carries the MTP block:
+/// a file of MTP blocks only, or a whole model) under the checkpoint's `mtp.*` names; its other
+/// tensors (trunk blocks, copies of the embedding table, final norm and output) are skipped.
+pub fn register_qwen35_head(
+    store: &mut SafetensorsStore,
+    head_file: &Arc<Gguf>,
+) -> Result<Registered, GgufError> {
+    let d = dims(head_file)?;
+    register(store, head_file, |g, t| {
+        Ok(map_tensor(g, &d, t)?
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("mtp."))
+            .collect())
+    })
+}
+
+/// The `config.json` text equivalent to a GGUF file's metadata (the fields `ModelSpec` reads),
+/// for the dense form of the family (`qwen35`) and the mixture-of-experts form (`qwen35moe`).
+pub fn config_json(g: &Gguf) -> Result<String, String> {
+    let d = dims(g).map_err(|e| e.to_string())?;
+    let arch = g.arch().to_string();
+    let key = |k: &str| format!("GGUF metadata key {arch}.{k}");
+    let u = |k: &str| -> Result<u64, String> {
+        g.arch_kv(k)
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("{} is missing or not a number", key(k)))
+    };
+    let f = |k: &str| -> Result<f64, String> {
+        g.arch_kv(k)
+            .and_then(|x| x.as_f64())
+            .ok_or_else(|| format!("{} is missing or not a number", key(k)))
+    };
+    // a value stored as an f32 key, written as its shortest decimal (1e-6, not
+    // 9.999999974752427e-7): the graphs take it as f32, so the two read the same
+    let f32_text = |x: f64| format!("{}", x as f32);
+    let head_dim = u("attention.key_length")?;
+    if u("attention.value_length").unwrap_or(head_dim) != head_dim {
+        return Err(format!(
+            "{} differs from its key length {head_dim}",
+            key("attention.value_length")
+        ));
+    }
+    let rot = u("rope.dimension_count")?;
+    if rot == 0 || rot > head_dim {
+        return Err(format!(
+            "{} = {rot} for a head dimension of {head_dim}",
+            key("rope.dimension_count")
+        ));
+    }
+    // per-layer kinds: `attention.recurrent_layers` (one flag per block), else every
+    // `full_attention_interval`-th layer is full attention
+    let layer_types: Vec<&str> = match g
+        .arch_kv("attention.recurrent_layers")
+        .and_then(|x| x.as_array())
+    {
+        Some(a) => (0..d.n_layers)
+            .map(|l| {
+                a.get(l)
+                    .and_then(|x| x.as_bool())
+                    .map(|rec| if rec { "linear_attention" } else { "full_attention" })
+                    .ok_or_else(|| format!("{} has no flag for layer {l}", key("attention.recurrent_layers")))
+            })
+            .collect::<Result<_, _>>()?,
+        None => {
+            let every = u("full_attention_interval")?;
+            if every == 0 {
+                return Err(format!("{} is 0", key("full_attention_interval")));
+            }
+            (0..d.n_layers)
+                .map(|l| {
+                    if (l + 1) % every == 0 {
+                        "full_attention"
+                    } else {
+                        "linear_attention"
+                    }
+                })
+                .collect()
+        }
+    };
+    let embd = g
+        .tensor("token_embd.weight")
+        .ok_or("the GGUF file has no token_embd.weight")?;
+    if embd.dims.len() != 2 || embd.dims[0] != d.hidden {
+        return Err(format!(
+            "token_embd.weight {:?} is not {{{}, vocab}}",
+            embd.dims, d.hidden
+        ));
+    }
+    let vocab = embd.dims[1];
+    let tie = g.tensor("output.weight").is_none();
+    // stop tokens: the end-of-sequence token, the end-of-turn / end-of-message tokens when the
+    // file names them, and the padding token (never a meaningful output; this family's
+    // checkpoint lists it among its end tokens)
+    let mut eos: Vec<u64> = Vec::new();
+    for k in [
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+        "tokenizer.ggml.padding_token_id",
+    ] {
+        if let Some(id) = g.get_u64(k) {
+            if id < vocab && !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
+    }
+    let sections = g
+        .arch_kv("rope.dimension_sections")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.to_i64())
+        .unwrap_or_default();
+    let sections: Vec<String> = {
+        let mut s: Vec<i64> = sections;
+        while s.last() == Some(&0) {
+            s.pop();
+        }
+        s.iter().map(|x| x.to_string()).collect()
+    };
+    let moe = if arch == "qwen35moe" {
+        format!(
+            r#","num_experts":{},"num_experts_per_tok":{},"moe_intermediate_size":{},"shared_expert_intermediate_size":{}"#,
+            u("expert_count")?,
+            u("expert_used_count")?,
+            u("expert_feed_forward_length")?,
+            u("expert_shared_feed_forward_length")?
+        )
+    } else {
+        format!(r#","intermediate_size":{}"#, u("feed_forward_length")?)
+    };
+    let (architecture, model_type) = if arch == "qwen35moe" {
+        ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe")
+    } else {
+        ("Qwen3_5ForConditionalGeneration", "qwen3_5")
+    };
+    let list = |v: &[String]| v.join(",");
+    Ok(format!(
+        r#"{{"architectures":["{architecture}"],"model_type":"{model_type}","tie_word_embeddings":{tie},
+"text_config":{{"model_type":"{model_type}_text","hidden_size":{hid},"vocab_size":{vocab},"num_hidden_layers":{n_layers},
+"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{head_dim},"rms_norm_eps":{eps},
+"rope_parameters":{{"rope_theta":{theta},"partial_rotary_factor":{prf},"mrope_section":[{sections}]}},
+"layer_types":[{layers}],"linear_num_key_heads":{hk},"linear_num_value_heads":{hv},"linear_key_head_dim":{dk},
+"linear_value_head_dim":{dv},"linear_conv_kernel_dim":{conv},"max_position_embeddings":{ctx},
+"mtp_num_hidden_layers":{mtp},"tie_word_embeddings":{tie},"eos_token_id":[{eos}]{moe}}}}}"#,
+        hid = d.hidden,
+        n_layers = d.n_layers,
+        nh = u("attention.head_count")?,
+        nkv = u("attention.head_count_kv")?,
+        eps = f32_text(f("attention.layer_norm_rms_epsilon")?),
+        theta = f32_text(f("rope.freq_base")?),
+        prf = rot as f64 / head_dim as f64,
+        sections = list(&sections),
+        layers = layer_types
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(","),
+        hk = d.k_heads,
+        hv = d.v_heads,
+        dk = d.k_dim,
+        dv = d.v_dim,
+        conv = u("ssm.conv_kernel")?,
+        ctx = u("context_length")?,
+        mtp = d.mtp_layers,
+        eos = eos.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+    ))
+}
+
+/// Whether `g` carries an MTP block of its own: `nextn_predict_layers` > 0 and the first MTP
+/// block's fusion matrix is in the file.
+pub fn carries_head(g: &Gguf) -> bool {
+    dims(g).is_ok_and(|d| {
+        d.mtp_layers > 0
+            && g.tensor(&format!("blk.{}.nextn.eh_proj.weight", d.n_layers))
+                .is_some()
+    })
+}
+
+/// The `mtp*.gguf` files beside the model at `model` (a GGUF file, or a directory of one), in
+/// name order.
+pub fn head_candidates(model: &Path) -> Vec<PathBuf> {
+    let dir = if model.is_dir() {
+        model.to_path_buf()
+    } else {
+        match model.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.as_path() != model
+                && p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.starts_with("mtp") && n.ends_with(".gguf")
+                })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Preference rank of an MTP file by the type of its fusion matrix (`mmp_rank`: BF16, F32, F16,
+/// then the others).
+fn head_rank(g: &Gguf, n_layers: u64) -> u64 {
+    use crate::verified::MmpPrecision as P;
+    let p = match g
+        .tensor(&format!("blk.{n_layers}.nextn.eh_proj.weight"))
+        .map(|t| t.ty)
+    {
+        Some(GgmlType::BF16) => P::MmpBf16,
+        Some(GgmlType::F32) => P::MmpF32,
+        Some(GgmlType::F16) => P::MmpF16,
+        _ => P::MmpOther,
+    };
+    v::mmp_rank(p)
+}
+
+/// The MTP head of the GGUF model `main` opened from `model`: its own block, else the best
+/// `mtp*.gguf` file beside it that matches it (the verified rule `qgm_step` / `qgm_head`).
+/// Returns the decision and the chosen file; `reasons` lists why each candidate was passed over.
+pub fn find_head(
+    model: &Path,
+    main: &Gguf,
+) -> Result<(QgHead, Option<Arc<Gguf>>, Vec<String>), String> {
+    let own = carries_head(main);
+    let md = dims(main).map_err(|e| e.to_string())?;
+    let mut pick = MmpPick::MmpNone;
+    // the opened candidates, by fold index (`None`: it could not be opened)
+    let mut opened: Vec<Option<Arc<Gguf>>> = Vec::new();
+    let mut reasons = Vec::new();
+    if !own {
+        for (i, path) in head_candidates(model).into_iter().enumerate() {
+            let g = match Gguf::open(&path) {
+                Ok(g) => Arc::new(g),
+                Err(e) => {
+                    reasons.push(format!("{}: {e}", path.display()));
+                    // keep the indices of the fold and of `opened` together
+                    opened.push(None);
+                    continue;
+                }
+            };
+            let fd = dims(&g).ok();
+            let head = carries_head(&g);
+            let arch = g.arch() == main.arch();
+            let (hid, layers) = fd.map_or((0, 0), |d| (d.hidden, d.n_layers));
+            let rank = head_rank(&g, layers);
+            if !v::qgm_matches(head, arch, hid, md.hidden, layers, md.n_layers) {
+                reasons.push(format!(
+                    "{}: {}",
+                    path.display(),
+                    if !head {
+                        "carries no MTP block".to_string()
+                    } else if !arch {
+                        format!("architecture '{}', the model is '{}'", g.arch(), main.arch())
+                    } else {
+                        format!(
+                            "hidden size {hid} / {layers} trunk layers, the model has {} / {}",
+                            md.hidden, md.n_layers
+                        )
+                    }
+                ));
+            }
+            pick = v::qgm_step(head, arch, hid, md.hidden, layers, md.n_layers, pick, i as u64, rank);
+            opened.push(Some(g));
+        }
+    }
+    let head = v::qgm_head(own, pick);
+    let file = match &head {
+        QgHead::QgFile(index) => opened.get(*index as usize).cloned().flatten(),
+        _ => None,
+    };
+    Ok((head, file, reasons))
+}
+
+/// The weight store of the GGUF model at `model` for the Qwen packers: every tensor under its
+/// checkpoint name, plus the MTP head of the chosen `mtp*.gguf` file when the model carries none.
+/// Also returns the head decision.
+pub fn open_store(model: &Path, verbose: bool) -> Result<(SafetensorsStore, QgHead), String> {
+    let main = Arc::new(Gguf::open(model).map_err(|e| format!("open GGUF: {e}"))?);
+    let mut store = SafetensorsStore::empty();
+    let done = register_qwen35(&mut store, &main).map_err(|e| e.to_string())?;
+    let (head, file, reasons) = find_head(model, &main)?;
+    if let Some(f) = &file {
+        let n = register_qwen35_head(&mut store, f).map_err(|e| e.to_string())?;
+        if verbose {
+            eprintln!(
+                "[gaudium] gguf: MTP head from {} ({} tensors)",
+                f.source.display(),
+                n.names.len()
+            );
+        }
+    }
+    if verbose {
+        eprintln!(
+            "[gaudium] gguf: {} checkpoint tensors from {} ({} skipped); MTP head: {}",
+            done.names.len(),
+            main.source.display(),
+            done.skipped.len(),
+            match &head {
+                QgHead::QgOwn => "the file's own".to_string(),
+                QgHead::QgFile(_) => "the file beside it".to_string(),
+                QgHead::QgNone => "none".to_string(),
+            }
+        );
+        for r in &reasons {
+            eprintln!("[gaudium] gguf: MTP file passed over: {r}");
+        }
+    }
+    Ok((store, head))
 }
 
 #[cfg(test)]

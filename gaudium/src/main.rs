@@ -591,7 +591,9 @@ fn print_usage() {
          \x20                       drafter activation and the head of its context state as <name>.bin\n\
          \n\
          Generate options:\n\
-         \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2)\n\
+         \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\
+         \x20                       Qwen3.5 / 3.8: the MTP head from the file, else from an\n\
+         \x20                       mtp*.gguf file beside it of the same model)\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --prompt <text>       Input prompt text\n\
          \x20 --prompt-ids <csv>    Raw comma-separated prompt token IDs (skips tokenizer)\n\

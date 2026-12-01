@@ -21,8 +21,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
     if cfg.no_cache {
         return Err("--build-cache writes the recipe cache: drop --no-cache".into());
     }
-    let mut spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
-        .map_err(|e| format!("load config.json: {e}"))?;
+    let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.validate()
         .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
     crate::engine::fp8_pack::resolve_precision(cfg, &mut spec)?;

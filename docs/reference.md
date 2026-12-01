@@ -562,7 +562,9 @@ Inkling 2 environment variables (debugging; none changes a served stream unless 
                         drafter activation and the head of its context state as <name>.bin
 
 Generate options:
-  --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2)
+  --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,
+                        Qwen3.5 / 3.8: the MTP head from the file, else from an
+                        mtp*.gguf file beside it of the same model)
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
   --prompt <text>       Input prompt text
   --prompt-ids <csv>    Raw comma-separated prompt token IDs (skips tokenizer)

@@ -377,6 +377,30 @@ mod moe_rt;
 /// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
 /// (The batched speculative steps are DSpine's with the checkpoint form of the verify rows.)
 /// The load and the off-card cache build both ask here, so they plan for the same streams.
+/// The weight store of a load: the checkpoint directory's safetensors, or a GGUF model's tensors
+/// under the checkpoint names (`gguf::qwen35::open_store`). A GGUF model asked to draft with an
+/// MTP head that it neither carries nor finds beside it (`verified::qgm_has_head`) is refused
+/// here, before any device time.
+fn open_weights(
+    model: &std::path::Path,
+    sc: Option<&spec::SpecConfig>,
+    verbose: bool,
+) -> Result<SafetensorsStore, String> {
+    if !crate::gguf::looks_like_gguf(model) {
+        return SafetensorsStore::open(model).map_err(|e| format!("open safetensors: {e}"));
+    }
+    let (store, head) = crate::gguf::qwen35::open_store(model, verbose)?;
+    if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. }))
+        && !crate::verified::qgm_has_head(head)
+    {
+        return Err(format!(
+            "--spec mtp: {} carries no MTP block and no matching mtp*.gguf file lies beside it",
+            model.display()
+        ));
+    }
+    Ok(store)
+}
+
 fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
     let lane_drafter = crate::engine::lane_drafter(
         cfg.spec
@@ -1581,10 +1605,11 @@ impl Qwen3Engine {
         live.set_model(&model_name);
         live.set_phase("loading", "opening device and compiling recipes");
 
-        let mut spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
-            .map_err(|e| format!("load config.json: {e}"))?;
+        let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
         spec.validate()
             .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
+        // mapped only (a GGUF model's tensors are decoded when the packer reads them)
+        let store = open_weights(&cfg.model_dir, cfg.spec.as_ref(), cfg.verbose)?;
         // [moe/fp8 hook] run precision (and the FP8 calibration table) before any graph is built
         let fp8_act_table = crate::engine::fp8_pack::resolve_precision(cfg, &mut spec)?;
         // [kv8] the trunk's K/V dtype (and the FP8 calibration), before any graph is built
@@ -2810,8 +2835,6 @@ impl Qwen3Engine {
         // 8. Upload weights + RoPE tables from zero-copy mmap Safetensors into `weights_arena`
         let before_upload_s = t_start.elapsed().as_secs_f64();
         let t_up = Instant::now();
-        let store =
-            SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
         // what the host tier's identity says about this load's FP8 inputs: the table as parsed
         // (now), the cache files as used (after the upload)
         let fp8_table_id = crate::engine::fp8_pack::act_table_id(&fp8_act_table);
