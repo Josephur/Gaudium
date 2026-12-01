@@ -750,6 +750,33 @@ dcfddfa5a53ff82e  g4v_whole_token_patches_within  law g4v_whole_token_patches_wi
 # promise g4v_whole_token_patches_within: flooring a patch count to whole tokens never raises it.
 6dcec9a285ad3c40  g4v_zero_patch_refused  law g4v_zero_patch_refused : for + q : Nat for + n : Nat { g4v_grid_ok ( 0n , q , n ) == False { } : Bool }
 # promise g4v_zero_patch_refused: an image path without a patch size is refused.
+864c2bed8b437488  gc_place_refused_before_start  law gc_place_refused_before_start : for + t : Nat for + tn : Nat for + d : Nat for + hn : Nat for + k : Bool { gc_place_refused ( t , tn , Nat.add ( Nat.add ( t , tn ) , d ) , hn , k ) == False { } : Bool }
+# promise gc_place_refused_before_start: a workspace tensor that ends at or before a kept tensor's start is never refused for it.
+# harm gc_place_refused_before_start: a recipe whose workspace merely precedes a K cache is refused and the load fails.
+ac3e63bc348dfb44  gc_place_refused_empty  law gc_place_refused_empty : for + t : Nat for + h : Nat for + hn : Nat for + k : Bool { gc_place_refused ( t , 0n , h , hn , k ) == False { } : Bool }
+# promise gc_place_refused_empty: a workspace tensor of no bytes is never refused, wherever its offset lies.
+# harm gc_place_refused_empty: an empty tensor the compiler records at an offset inside a K cache fails a recipe that writes nothing there.
+8300c063e04d9a89  gc_place_refused_empty_kept  law gc_place_refused_empty_kept : for + t : Nat for + tn : Nat for + h : Nat for + k : Bool { gc_place_refused ( t , tn , h , 0n , k ) == False { } : Bool }
+# promise gc_place_refused_empty_kept: nothing is refused for a kept tensor of no bytes.
+# harm gc_place_refused_empty_kept: a kept tensor recorded with no bytes fails every recipe whose workspace starts at its offset.
+9f30cc01821e70bb  gc_place_refused_inside  law gc_place_refused_inside : for + h : Nat for + d : Nat for + e : Nat for + tn : Nat { gc_place_refused ( Nat.add ( h , d ) , 1n + tn , h , 1n + Nat.add ( d , e ) , True { } ) == True { } : Bool }
+# promise gc_place_refused_inside: a workspace tensor that starts inside a kept tensor is refused, however far past the kept tensor's end it reaches.
+# harm gc_place_refused_inside: the compiler's scores of one layer sit on the context rows of a later layer's K cache and the recipe is let through.
+3cb57413d4923107  gc_place_refused_not_kept  law gc_place_refused_not_kept : for + t : Nat for + tn : Nat for + h : Nat for + hn : Nat { gc_place_refused ( t , tn , h , hn , False { } ) == False { } : Bool }
+# promise gc_place_refused_not_kept: a workspace tensor is never refused for a tensor the graph did not mark as kept, wherever it lies.
+# harm gc_place_refused_not_kept: a recipe whose compiler tensors reuse a buffer that is written in full (the logits) is refused and the load fails.
+bceb1454ecb70696  gc_place_refused_past_end  law gc_place_refused_past_end : for + h : Nat for + hn : Nat for + d : Nat for + tn : Nat for + k : Bool { gc_place_refused ( Nat.add ( Nat.add ( h , hn ) , d ) , tn , h , hn , k ) == False { } : Bool }
+# promise gc_place_refused_past_end: a workspace tensor that starts at or past a kept tensor's end is never refused for it.
+# harm gc_place_refused_past_end: a recipe whose workspace merely follows a K cache is refused and the load fails.
+cc1f82b2668ce2d0  gc_place_refused_reaching_in  law gc_place_refused_reaching_in : for + t : Nat for + d : Nat for + e : Nat for + hn : Nat { gc_place_refused ( t , 1n + Nat.add ( d , e ) , Nat.add ( t , d ) , 1n + hn , True { } ) == True { } : Bool }
+# promise gc_place_refused_reaching_in: a workspace tensor that starts before a kept tensor and reaches into it is refused, however little of it lies inside.
+# harm gc_place_refused_reaching_in: the compiler's scores start just before a K cache, run into its context rows, and the recipe is let through.
+a3d1846785a4d46b  gc_reuse_off_when_asked  law gc_reuse_off_when_asked : for + kept : Nat { gc_reuse_off ( True { } , kept ) == True { } : Bool }
+# promise gc_reuse_off_when_asked: a graph whose builder asks for the persistent-output reuse to be off compiles with it off, with or without kept tensors.
+# harm gc_reuse_off_when_asked: a graph that asked because the compiler's own tensors could land in its rings would compile with the reuse on.
+a1aa8cae65006fc8  gc_reuse_off_with_kept  law gc_reuse_off_with_kept : for asked : Bool for + kp : Nat { gc_reuse_off ( asked , 1n + kp ) == True { } : Bool }
+# promise gc_reuse_off_with_kept: a graph that holds a kept tensor compiles with the compiler's persistent-output reuse off, whatever its builder asked for.
+# harm gc_reuse_off_with_kept: the compiler places a step's attention scores in a K/V cache; the cache's context rows are overwritten and every later token is wrong.
 13a2fa8783059771  gdn_zero_k_rejected  law gdn_zero_k_rejected : for + vh : Nat for ck : Nat { gdn_dims_valid ( 0n , vh , ck ) == False { } : Bool }
 019bf212458dba00  gdn_zero_v_heads_rejected  law gdn_zero_v_heads_rejected : for + k : Nat for ck : Nat { gdn_dims_valid ( k , 0n , ck ) == False { } : Bool }
 # promise gdn_zero_v_heads_rejected: zero DeltaNet value head count is always rejected

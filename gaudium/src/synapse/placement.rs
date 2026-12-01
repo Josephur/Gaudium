@@ -149,7 +149,11 @@ pub fn read_record(json: &JsonValue) -> Result<Vec<Placed>, String> {
         .ok_or("no tensors in the record")?;
     let mut out = Vec::with_capacity(tensors.len());
     for t in tensors {
-        let name = t.get("name").and_then(JsonValue::as_str).unwrap_or("?").to_string();
+        let name = t
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("?")
+            .to_string();
         if t.get("type").and_then(JsonValue::as_str) != Some("DATA_TENSOR") {
             continue;
         }
@@ -236,17 +240,12 @@ pub fn check_compiled(
             dir.display()
         ));
     };
-    if kept.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
-    }
     let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let json = crate::json::parse_json_bytes(&bytes)
         .map_err(|e| format!("placement check: {}: {e}", path.display()))?;
     let placed =
         read_record(&json).map_err(|e| format!("placement check: {}: {e}", path.display()))?;
-    let bad = violations(&placed, kept)
-        .map_err(|e| format!("placement check: {recipe}: {e}"))?;
+    let bad = violations(&placed, kept).map_err(|e| format!("placement check: {recipe}: {e}"))?;
     if bad.is_empty() {
         let _ = std::fs::remove_file(&path);
         return Ok(());
@@ -275,7 +274,14 @@ mod tests {
 
     // One tensor of a record, the fields the compiler writes (offsets in its address space: the
     // section in the high bits).
-    fn tensor(name: &str, persistent: bool, alias: bool, offset: u64, shape: &[u64], bits: u64) -> String {
+    fn tensor(
+        name: &str,
+        persistent: bool,
+        alias: bool,
+        offset: u64,
+        shape: &[u64],
+        bits: u64,
+    ) -> String {
         let mut strides = vec![bits / 8];
         for &n in shape {
             let last = *strides.last().unwrap();
@@ -359,7 +365,10 @@ mod tests {
     #[test]
     fn spans_follow_the_strides() {
         // dense: the element size times the shape
-        assert_eq!(span_bytes(&[128, 64, 8], &[2, 256, 16384, 131072], 16), Some(131072));
+        assert_eq!(
+            span_bytes(&[128, 64, 8], &[2, 256, 16384, 131072], 16),
+            Some(131072)
+        );
         // a strided view reaches its last element only
         assert_eq!(span_bytes(&[4, 2], &[2, 64], 16), Some(64 + 3 * 2 + 2));
         assert_eq!(span_bytes(&[4, 0], &[2, 8], 16), Some(0));

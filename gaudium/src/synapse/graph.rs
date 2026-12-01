@@ -618,11 +618,6 @@ impl GraphBuilder {
             let v = CString::new("false").unwrap();
             let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
         }
-        if no_persistent_reuse {
-            let k = CString::new("ENABLE_PERSISTENT_OUTPUT_REUSE").unwrap();
-            let v = CString::new("false").unwrap();
-            let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
-        }
 
         // extra settings: remember what each one was, so the next compile sees the defaults again
         let mut gc_saved: Vec<(CString, Option<CString>)> = Vec::new();
@@ -649,6 +644,13 @@ impl GraphBuilder {
                 );
             }
             gc_saved.push((k, old));
+        }
+        // after the extra settings, so that none of them (`GAUDIUM_GC_SET`) turns the reuse back on
+        // for a graph the verified rule keeps it off for
+        if no_persistent_reuse {
+            let k = CString::new("ENABLE_PERSISTENT_OUTPUT_REUSE").unwrap();
+            let v = CString::new("false").unwrap();
+            let _ = unsafe { (api.syn_configuration_set)(k.as_ptr(), v.as_ptr()) };
         }
 
         let mut graph: SynGraphHandle = std::ptr::null_mut();
