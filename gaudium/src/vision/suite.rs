@@ -896,11 +896,14 @@ mod tests {
         assert_eq!(s.samplings[0], "0");
         assert!(s.samplings.len() >= 2);
         // the methods every row of a model carries: each Qwen3.8-27B row every drafter of its
-        // family, each Gemma 4 row its size's -assistant drafter, all of them K=0
+        // family, the mixture-of-experts row both of its drafters, each Gemma 4 row its size's
+        // -assistant drafter, all of them K=0
         for m in &s.models {
             let names: Vec<&str> = m.methods.iter().map(|k| k.name.as_str()).collect();
             let wants: &[&str] = if m.model.starts_with("gemma-4-") {
                 &["k0", "assistant"]
+            } else if m.model == "Qwen3.6-35B-A3B-FP8" {
+                &["k0", "dflash2", "mtp-chain"]
             } else {
                 assert_eq!(m.model, "Qwen3.8-27B", "{}", m.name);
                 &["k0", "dspine", "dflash2", "mtp-chain", "mtp-tree"]
