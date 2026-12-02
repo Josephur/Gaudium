@@ -427,3 +427,67 @@ def attn_group_token_base_step(nch, max_groups, g, chunk_len):
   h_step = attn_group_step(nch, max_groups, g)
   %h_step : {Nat.mul(_, chunk_len) == Nat.add(Nat.mul(attn_group_base(nch, max_groups, g), chunk_len), Nat.mul(attn_group_len(nch, max_groups, g), chunk_len)) : Nat}
   L.nat_mul_add_dist_r(attn_group_base(nch, max_groups, g), attn_group_len(nch, max_groups, g), chunk_len)
+
+# Route the actual group outputs of a prefill attention tile. Joined parts may use
+# the joined buffer directly or have their own launch buffers; only the former
+# omits storage. An empty input has no output to bind or feed to combine.
+type AttnGroupOutputPlan is Data:
+  NoGroupOutputs{}
+  DirectGroupOutput{}
+  JoinGroupOutputs{omit_part_buffers: Bool}
+
+def attn_group_output_plan(groups: Nat) -> AttnGroupOutputPlan:
+  match groups:
+    case 0n: NoGroupOutputs{}
+    case 1n+more:
+      match more:
+        case 0n: DirectGroupOutput{}
+        case 1n+_: JoinGroupOutputs{True{}}
+
+def attn_group_omit_part_buffers(plan: AttnGroupOutputPlan) -> Bool:
+  match plan:
+    case NoGroupOutputs{}: False{}
+    case DirectGroupOutput{}: False{}
+    case JoinGroupOutputs{omit}: omit
+
+# Each route must accept the number of groups the graph actually produced.
+def attn_group_route_covers(plan: AttnGroupOutputPlan, groups: Nat) -> Bool:
+  match plan:
+    case NoGroupOutputs{}: Nat.is_eq(groups, 0n)
+    case DirectGroupOutput{}: Nat.is_eq(groups, 1n)
+    case JoinGroupOutputs{_}: Nat.is_gt(groups, 0n)
+
+# promise: Empty input has no consumer, a direct read consumes the sole group, and a join consumes every group of a nonempty input.
+# catches: Return DirectGroupOutput for multiple groups, silently discarding all but the first.
+law attn_group_output_covers_groups:
+  for +groups: Nat
+  {attn_group_route_covers(attn_group_output_plan(groups), groups) == True{} : Bool}
+
+def attn_group_output_covers_groups(groups):
+  match groups:
+    case 0n: {==}
+    case 1n+more:
+      match more:
+        case 0n: {==}
+        case 1n+_: {==}
+
+# Only a nonempty concat can provide storage to its inputs.
+def attn_group_has_join_destination(plan: AttnGroupOutputPlan, groups: Nat) -> Bool:
+  match plan:
+    case NoGroupOutputs{}: False{}
+    case DirectGroupOutput{}: False{}
+    case JoinGroupOutputs{_}: Nat.is_gt(groups, 0n)
+
+# promise: A group output may omit its launch buffer only when there is a nonempty joined output to hold it.
+# catches: Return True for DirectGroupOutput in attn_group_omit_part_buffers, leaving the direct consumer without its launch buffer.
+law attn_group_unbound_parts_need_join:
+  for +groups: Nat
+  {Bool.or(Bool.not(attn_group_omit_part_buffers(attn_group_output_plan(groups))), attn_group_has_join_destination(attn_group_output_plan(groups), groups)) == True{} : Bool}
+
+def attn_group_unbound_parts_need_join(groups):
+  match groups:
+    case 0n: {==}
+    case 1n+more:
+      match more:
+        case 0n: {==}
+        case 1n+_: {==}

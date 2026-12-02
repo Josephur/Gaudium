@@ -43,7 +43,7 @@ use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
 use crate::synapse::ops::{as_param_bytes, u32_params, ConvertToFp8Params, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::align_up;
+use crate::verified::{align_up, AttnGroupOutputPlan};
 
 /// Rows of one DeltaNet chunk of the MME recurrence (the solve kernel's blocks are 16 rows; 64
 /// rows is the largest chunk whose coefficient rows fit the TPC's local memory beside a table).
@@ -446,6 +446,13 @@ fn append_attn_first_tile(
     nch: u64,
     form: &TileForm,
 ) -> TensorId {
+    let gsz = chunk_groups(nch, form.groups);
+    let output_plan = crate::verified::attn_group_output_plan(gsz.len() as u64);
+    let join_outputs = match output_plan {
+        AttnGroupOutputPlan::NoGroupOutputs => panic!("prefill attention needs at least one KV chunk"),
+        AttnGroupOutputPlan::DirectGroupOutput => false,
+        AttnGroupOutputPlan::JoinGroupOutputs(_) => true,
+    };
     let hid = spec.hidden;
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
@@ -522,10 +529,9 @@ fn append_attn_first_tile(
     let ao = gb.add_persistent_tensor(format!("{lpfx}ao"), SynDataType::Float, &[dh, r, nkv]);
     // the half-width core reads BF16 caches: an FP8 layer never takes it, whatever the form
     // (`kv_half_core_taken`)
-    let gsz = chunk_groups(nch, form.groups);
     // Mode 2 selects the paired-row kernel for tile prefill.
     let comb = u32_params(&[nch as u32, 2]);
-    if gsz.len() == 1 && !s16 {
+    if !join_outputs && !s16 {
         // one group: the plain node chain with the tile builds of the softmax and the combine
         let scores = gb.add_persistent_tensor(
             format!("{lpfx}scores"),
@@ -633,7 +639,7 @@ fn append_attn_first_tile(
         // Let concat place each group directly in the joined output. A single group
         // feeds combine directly and keeps its own planned scratch buffer.
         let group_output: fn(&mut GraphBuilder, String, SynDataType, &[u64]) -> TensorId =
-            if gsz.len() > 1 {
+            if crate::verified::attn_group_omit_part_buffers(output_plan) {
                 GraphBuilder::add_intermediate
             } else {
                 GraphBuilder::add_persistent_tensor
@@ -670,7 +676,7 @@ fn append_attn_first_tile(
             sts.push(stg);
             c0 += n;
         }
-        if gsz.len() > 1 {
+        if join_outputs {
             let ao_part =
                 gb.add_persistent_tensor(format!("{lpfx}ao_part"), SynDataType::Float, &[dh, r, b]);
             let stats = gb.add_persistent_tensor(
@@ -2552,13 +2558,30 @@ mod tests {
         let tail = build_attn_tile_graph(&spec, 511, 262144, 64, &form, &[], &[]);
         let key = WaveKey { first: Some(FirstHalf::Attn(64)), second: true };
         let wave = build_wave_graph(&spec, 512, 262144, key, &form, &[], &[]).unwrap();
+        let single = build_attn_tile_graph(&spec, 511, 262144, 1, &form, &[], &[]);
+        let direct = scratch_layout(&single).0;
+        let single_nodes = single.node_io_views();
+        let combine = single_nodes.iter().find(|n| n.name == "L_combine").unwrap();
+        assert_eq!(
+            combine.inputs.iter().map(|t| t.name).collect::<Vec<_>>(),
+            ["L_g0_ao_part", "L_g0_stats"]
+        );
+        for output in ["stats", "ao_part"] {
+            assert!(direct.contains_key(&format!("L_g0_{output}")));
+            assert!(!direct.contains_key(&format!("L_{output}")));
+        }
         for graph in [tail, wave] {
             let layout = scratch_layout(&graph).0;
-            for output in ["stats", "ao_part"] {
-                assert!(layout.contains_key(&format!("L_{output}")));
-                for group in 0..16 {
+            let nodes = graph.node_io_views();
+            for (output, join) in [("stats", "L_st_cat"), ("ao_part", "L_ao_cat")] {
+                let target = format!("L_{output}");
+                let concat = nodes.iter().find(|n| n.name == join).unwrap();
+                assert!(layout.contains_key(&target));
+                assert_eq!(concat.outputs[0].name, target);
+                assert_eq!(concat.inputs.len(), 16);
+                for (group, input) in concat.inputs.iter().enumerate() {
                     let part = format!("L_g{group}_{output}");
-                    assert!(graph.find_tensor(&part).is_some());
+                    assert_eq!(input.name, part);
                     assert!(!layout.contains_key(&part));
                 }
             }
