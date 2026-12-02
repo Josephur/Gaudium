@@ -133,10 +133,10 @@ def mp_blocks(+d: Nat) -> Nat:
 def mp_whole(+d: Nat) -> Bool:
   Nat.is_eq(Nat.mul(mp_blocks(d), 128n), d)
 
-# The matrix widths the expansion kernel takes: whole blocks, four of them or a multiple of eight, and at
-# most the kernel's `cap` (it keeps one scale vector per block of a row).
-def mp_cols_ok(+d: Nat, +cap: Nat) -> Bool:
-  Bool.and(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
+# The matrix widths the expansion kernel takes: whole blocks, `few` of them or a multiple of `step` (the block
+# counts its loops are unrolled for), and at most the kernel's `cap` (it keeps one scale vector per block of a row).
+def mp_cols_ok(+d: Nat, +cap: Nat, +few: Nat, +step: Nat) -> Bool:
+  Bool.and(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)))
 
 # The packed slots (a cap below the all-packed layout: every layer packed, some with only a share of their
 # experts' codes on the card): what they keep beside the codes, one layer's experts in BF16 for the prefill and
@@ -426,14 +426,6 @@ def mp_bytes_zero(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat) -> {Nat.mul(Nat.mul(n, 
   %Equal.sym(Nat, Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), Nat.mul(Nat.mul(n, ne), eb), L.nat_add_zero_r(Nat.mul(Nat.mul(n, ne), eb))) : {Nat.mul(Nat.mul(n, ne), eb) == _ : Nat}
   {==}
 
-def mp_stage_eq(lp: Nat, +ne: Nat) -> {Bool.and(Nat.is_lt(0n, lp), Bool.not(Nat.is_eq(mp_stage_count(lp, ne), ne))) == False{} : Bool}:
-  match lp:
-    case 0n:
-      {==}
-    case 1n+_:
-      %Equal.sym(Bool, Nat.is_eq(ne, ne), True{}, G.g_nat_eq_refl(ne)) : {Bool.not(_) == False{} : Bool}
-      {==}
-
 def mp_head_excl(a: Bool, b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == False{} : Bool}:
   match a b:
     case True{} True{}:
@@ -464,6 +456,91 @@ def mp_scales_le(+d0: Nat, +d1: Nat) -> {Nat.is_le(mp_mat_scales(d0, d1), mp_mat
 
 def mp_four(+a: Nat, +b: Nat, +c: Nat, +d: Nat, hc: {Nat.is_le(c, a) == True{} : Bool}, hd: {Nat.is_le(d, b) == True{} : Bool}) -> {Nat.is_le(Nat.add(Nat.add(a, b), Nat.add(c, d)), Nat.add(Nat.add(a, b), Nat.add(a, b))) == True{} : Bool}:
   L.nat_add_le_mono(Nat.add(a, b), Nat.add(a, b), Nat.add(c, d), Nat.add(a, b), L.nat_le_refl(Nat.add(a, b)), L.nat_add_le_mono(c, a, d, b, hc, hd))
+
+def mp_cols_both(a: Bool, b: Bool, ha: {a == True{} : Bool}, hb: {b == True{} : Bool}) -> {Bool.and(a, b) == True{} : Bool}:
+  %Equal.sym(Bool, a, True{}, ha) : {Bool.and(_, b) == True{} : Bool}
+  hb
+
+def mp_cols_blocks(+b: Nat) -> {mp_blocks(Nat.mul(b, 128n)) == b : Nat}:
+  L.nat_div_mul(b, 127n)
+
+def mp_cols_whole(+b: Nat, +x: Nat) -> {Bool.and(mp_whole(Nat.mul(b, 128n)), Nat.is_le(mp_blocks(Nat.mul(b, 128n)), Nat.add(b, x))) == True{} : Bool}:
+  %Equal.sym(Nat, mp_blocks(Nat.mul(b, 128n)), b, mp_cols_blocks(b)) : {Bool.and(Nat.is_eq(Nat.mul(_, 128n), Nat.mul(b, 128n)), Nat.is_le(_, Nat.add(b, x))) == True{} : Bool}
+  mp_cols_both(Nat.is_eq(Nat.mul(b, 128n), Nat.mul(b, 128n)), Nat.is_le(b, Nat.add(b, x)), G.g_nat_eq_refl(Nat.mul(b, 128n)), L.nat_add_le_r(b, x))
+
+def mp_cols_few_or(+few: Nat, +sq: Nat) -> {Bool.or(Nat.is_eq(mp_blocks(Nat.mul(few, 128n)), few), Nat.is_eq(Nat.mod(mp_blocks(Nat.mul(few, 128n)), 1n+sq), 0n)) == True{} : Bool}:
+  %Equal.sym(Nat, mp_blocks(Nat.mul(few, 128n)), few, mp_cols_blocks(few)) : {Bool.or(Nat.is_eq(_, few), Nat.is_eq(Nat.mod(_, 1n+sq), 0n)) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_eq(few, few), True{}, G.g_nat_eq_refl(few)) : {Bool.or(_, Nat.is_eq(Nat.mod(few, 1n+sq), 0n)) == True{} : Bool}
+  {==}
+
+def mp_cols_few(+few: Nat, +sq: Nat, +x: Nat) -> {mp_cols_ok(Nat.mul(few, 128n), Nat.add(few, x), few, 1n+sq) == True{} : Bool}:
+  mp_cols_both(Bool.and(mp_whole(Nat.mul(few, 128n)), Nat.is_le(mp_blocks(Nat.mul(few, 128n)), Nat.add(few, x))), Bool.or(Nat.is_eq(mp_blocks(Nat.mul(few, 128n)), few), Nat.is_eq(Nat.mod(mp_blocks(Nat.mul(few, 128n)), 1n+sq), 0n)), mp_cols_whole(few, x), mp_cols_few_or(few, sq))
+
+def mp_or_true(b: Bool) -> {Bool.or(b, True{}) == True{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def mp_cols_step_or(+few: Nat, +b: Nat, +sq: Nat, h: {Nat.mod(b, 1n+sq) == 0n : Nat}) -> {Bool.or(Nat.is_eq(mp_blocks(Nat.mul(b, 128n)), few), Nat.is_eq(Nat.mod(mp_blocks(Nat.mul(b, 128n)), 1n+sq), 0n)) == True{} : Bool}:
+  %Equal.sym(Nat, mp_blocks(Nat.mul(b, 128n)), b, mp_cols_blocks(b)) : {Bool.or(Nat.is_eq(_, few), Nat.is_eq(Nat.mod(_, 1n+sq), 0n)) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mod(b, 1n+sq), 0n, h) : {Bool.or(Nat.is_eq(b, few), Nat.is_eq(_, 0n)) == True{} : Bool}
+  mp_or_true(Nat.is_eq(b, few))
+
+def mp_cols_step(+few: Nat, +q: Nat, +sq: Nat, +x: Nat) -> {mp_cols_ok(Nat.mul(Nat.mul(q, 1n+sq), 128n), Nat.add(Nat.mul(q, 1n+sq), x), few, 1n+sq) == True{} : Bool}:
+  mp_cols_both(Bool.and(mp_whole(Nat.mul(Nat.mul(q, 1n+sq), 128n)), Nat.is_le(mp_blocks(Nat.mul(Nat.mul(q, 1n+sq), 128n)), Nat.add(Nat.mul(q, 1n+sq), x))), Bool.or(Nat.is_eq(mp_blocks(Nat.mul(Nat.mul(q, 1n+sq), 128n)), few), Nat.is_eq(Nat.mod(mp_blocks(Nat.mul(Nat.mul(q, 1n+sq), 128n)), 1n+sq), 0n)), mp_cols_whole(Nat.mul(q, 1n+sq), x), mp_cols_step_or(few, Nat.mul(q, 1n+sq), sq, L.nat_mod_mul(q, sq)))
+
+def mp_two_false(a: Bool, b: Bool) -> {Bool.and(a, Bool.and(b, False{})) == False{} : Bool}:
+  match a b:
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} _:
+      {==}
+
+def mp_lt_not_le(+l: Nat, +n: Nat, +c: Bool, b: Bool, e: {b == Nat.is_lt(l, n) : Bool}) -> {Bool.and(b, Bool.and(Nat.is_le(n, l), c)) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(n, l), False{}, L.nat_lt_le_false(l, n, Equal.sym(Bool, True{}, Nat.is_lt(l, n), e))) : {Bool.and(_, c) == False{} : Bool}
+      {==}
+
+def mp_stage_covers.lp(+ne: Nat, +l: Nat, +n: Nat, +lp: Nat) -> {Bool.and(Nat.is_lt(l, n), Bool.and(Nat.is_le(Nat.sub(n, lp), l), Nat.is_lt(mp_stage_count(lp, ne), ne))) == False{} : Bool}:
+  match lp:
+    case 0n:
+      %Equal.sym(Nat, Nat.sub(n, 0n), n, L.nat_sub_zero_r(n)) : {Bool.and(Nat.is_lt(l, n), Bool.and(Nat.is_le(_, l), Nat.is_lt(0n, ne))) == False{} : Bool}
+      mp_lt_not_le(l, n, Nat.is_lt(0n, ne), Nat.is_lt(l, n), {==})
+    case 1n+lq:
+      %Equal.sym(Bool, Nat.is_lt(ne, ne), False{}, G.g_nat_lt_irrefl(ne)) : {Bool.and(Nat.is_lt(l, n), Bool.and(Nat.is_le(Nat.sub(n, 1n+lq), l), _)) == False{} : Bool}
+      mp_two_false(Nat.is_lt(l, n), Nat.is_le(Nat.sub(n, 1n+lq), l))
+
+def mp_stage_covers.go(+ne: Nat, +l: Nat, +n: Nat, p: MpPlan) -> {Bool.and(Nat.is_lt(l, n), Bool.and(mp_layer_packed(p, l, n), Nat.is_lt(mp_stage_count(mp_layers(p), ne), ne))) == False{} : Bool}:
+  match p:
+    case MpPlain{}:
+      G.g_bool_and_false_r(Nat.is_lt(l, n))
+    case MpPacked{+lp}:
+      mp_stage_covers.lp(ne, l, n, lp)
+    case MpRefused{}:
+      G.g_bool_and_false_r(Nat.is_lt(l, n))
+
+def mp_stage_most.lp(+ne: Nat, +lp: Nat) -> {Nat.is_lt(Nat.mul(lp, ne), mp_stage_count(lp, ne)) == False{} : Bool}:
+  match lp:
+    case 0n:
+      {==}
+    case 1n+lq:
+      L.nat_le_lt_false(Nat.add(ne, Nat.mul(lq, ne)), ne, L.nat_add_le_r(ne, Nat.mul(lq, ne)))
+
+def mp_stage_most.go(+ne: Nat, p: MpPlan) -> {Nat.is_lt(Nat.mul(mp_layers(p), ne), mp_stage_count(mp_layers(p), ne)) == False{} : Bool}:
+  match p:
+    case MpPlain{}:
+      {==}
+    case MpPacked{+lp}:
+      mp_stage_most.lp(ne, lp)
+    case MpRefused{}:
+      {==}
 
 def mp_hot_fits.go(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +lp: Nat, +b: Nat, +s: Nat, o: Bool, f: Bool, ef: {f == Nat.is_le(mp_hot_bytes(n, ne, eb, pb, lp, s), b) : Bool}) -> {Bool.and(Nat.is_lt(0n, mp_hot_pick(Bool.and(o, f), s)), Nat.is_lt(b, mp_hot_bytes(n, ne, eb, pb, lp, mp_hot_pick(Bool.and(o, f), s)))) == False{} : Bool}:
   match o f:
@@ -719,16 +796,29 @@ law mp_plan_keeps_all_packed:
 def mp_plan_keeps_all_packed(n, ne, eb, pb, budget):
   mp_pick_kept(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
 
-# promise: a plan that packs any layer stages a whole layer's experts for the prefill, and every staged expert is one of the layer's.
+# promise: a plan that packs a layer of the model stages at least a whole layer's experts for the prefill.
 # harm: the prefill of a packed layer would expand experts past the staging tensors' end.
-# catches: the staging dropped for a single packed layer (mp_stage_count gives 0 at lp = 1)
+# catches: the packed layers counted as none (mp_layers returns 0n)
 law mp_stage_covers_layer:
-  for +lp: Nat
   for +ne: Nat
-  {Bool.and(Nat.is_lt(0n, lp), Bool.not(Nat.is_eq(mp_stage_count(lp, ne), ne))) == False{} : Bool}
+  for +l: Nat
+  for +n: Nat
+  for +p: MpPlan
+  {Bool.and(Nat.is_lt(l, n), Bool.and(mp_layer_packed(p, l, n), Nat.is_lt(mp_stage_count(mp_layers(p), ne), ne))) == False{} : Bool}
 
-def mp_stage_covers_layer(lp, ne):
-  mp_stage_eq(lp, ne)
+def mp_stage_covers_layer(ne, l, n, p):
+  mp_stage_covers.go(ne, l, n, p)
+
+# promise: the staging never holds more than the experts of the packed layers, so a plan that packs none stages none.
+# harm: the staging tensors would take HBM no prefill reads.
+# catches: the staging kept for a plan that packs nothing (mp_stage_count gives ne at lp = 0)
+law mp_stage_at_most:
+  for +ne: Nat
+  for +p: MpPlan
+  {Nat.is_lt(Nat.mul(mp_layers(p), ne), mp_stage_count(mp_layers(p), ne)) == False{} : Bool}
+
+def mp_stage_at_most(ne, p):
+  mp_stage_most.go(ne, p)
 
 # promise: an admitted pass numbers no more assignments than the numbering kernel's table holds.
 # harm: the kernel would write past its table and expand the wrong experts.
@@ -742,16 +832,41 @@ law mp_pass_within_table:
 def mp_pass_within_table(k, t, cap):
   G.g_le_lt_excl(Nat.mul(k, t), cap)
 
+# promise: a pass of one row whose experts fit the table is admitted.
+# harm: every model would be refused the packed tier.
+# catches: the last table entry left unused by the check (mp_pass_ok with Nat.is_lt)
+law mp_pass_row_admitted:
+  for +k: Nat
+  for +x: Nat
+  {mp_pass_ok(k, 1n, Nat.add(k, x)) == True{} : Bool}
+
+def mp_pass_row_admitted(k, x):
+  %Equal.sym(Nat, Nat.mul(k, 1n), k, L.nat_mul_one_r(k)) : {Nat.is_le(_, Nat.add(k, x)) == True{} : Bool}
+  L.nat_add_le_r(k, x)
+
+# promise: the expanded matrices of a pass have an entry for every assignment of its rows.
+# harm: two experts of a pass would share an entry and one row would be computed with the other's weights.
+# catches: the rows dropped from the entries (mp_entries returns k)
+law mp_entries_cover_pass:
+  for +k: Nat
+  for +t: Nat
+  {Nat.is_lt(mp_entries(k, t), Nat.mul(k, t)) == False{} : Bool}
+
+def mp_entries_cover_pass(k, t):
+  G.g_nat_lt_irrefl(Nat.mul(k, t))
+
 # promise: an admitted matrix width is covered exactly by its scale blocks, and they fit the kernel's table of scale vectors.
 # harm: the last weights of every row would be expanded with no scale, or with one read past the table.
 # catches: the whole-block check dropped from mp_cols_ok
 law mp_cols_covered:
   for +d: Nat
   for +cap: Nat
-  {Bool.and(mp_cols_ok(d, cap), Bool.not(Bool.and(Nat.is_eq(Nat.mul(mp_blocks(d), 128n), d), Nat.is_le(mp_blocks(d), cap)))) == False{} : Bool}
+  for +few: Nat
+  for +step: Nat
+  {Bool.and(mp_cols_ok(d, cap, few, step), Bool.not(Bool.and(Nat.is_eq(Nat.mul(mp_blocks(d), 128n), d), Nat.is_le(mp_blocks(d), cap)))) == False{} : Bool}
 
-def mp_cols_covered(d, cap):
-  mp_head_excl(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
+def mp_cols_covered(d, cap, few, step):
+  mp_head_excl(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)))
 
 # promise: the codes of packed slots that keep to their share of the cap, the prefill's BF16 layer and every expert's scales together stay within the cap.
 # harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
@@ -782,16 +897,31 @@ def mp_code_budget_gives_rest(reserve, x):
   %Equal.sym(Bool, Nat.is_lt(x, x), False{}, G.g_nat_lt_irrefl(x)) : {Bool.not(_) == True{} : Bool}
   {==}
 
-# promise: an admitted matrix width has four scale blocks per row or a multiple of eight, the only counts the expansion kernel's loops take.
+# promise: an admitted matrix width has one of the block counts the expansion kernel's loops are unrolled for.
 # harm: the kernel would read scale vectors it never loaded and write rows past the matrix.
 # catches: the count check dropped from mp_cols_ok
 law mp_cols_unrolled:
   for +d: Nat
   for +cap: Nat
-  {Bool.and(mp_cols_ok(d, cap), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))) == False{} : Bool}
+  for +few: Nat
+  for +step: Nat
+  {Bool.and(mp_cols_ok(d, cap, few, step), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)))) == False{} : Bool}
 
-def mp_cols_unrolled(d, cap):
-  G.g_and_tail(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n))), G.g_and_not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n))))
+def mp_cols_unrolled(d, cap, few, step):
+  G.g_and_tail(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n))), G.g_and_not(Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n))))
+
+# promise: a width of whole blocks in a count the kernel takes, within its table, is admitted.
+# harm: a model the kernels can serve would be refused the packed tier.
+# catches: only the small count admitted (mp_cols_ok without the multiple of step)
+law mp_cols_admitted:
+  for +few: Nat
+  for +q: Nat
+  for +sq: Nat
+  for +x: Nat
+  {Bool.and(mp_cols_ok(Nat.mul(few, 128n), Nat.add(few, x), few, 1n+sq), mp_cols_ok(Nat.mul(Nat.mul(q, 1n+sq), 128n), Nat.add(Nat.mul(q, 1n+sq), x), few, 1n+sq)) == True{} : Bool}
+
+def mp_cols_admitted(few, q, sq, x):
+  mp_cols_both(mp_cols_ok(Nat.mul(few, 128n), Nat.add(few, x), few, 1n+sq), mp_cols_ok(Nat.mul(Nat.mul(q, 1n+sq), 128n), Nat.add(Nat.mul(q, 1n+sq), x), few, 1n+sq), mp_cols_few(few, sq, x), mp_cols_step(few, q, sq, x))
 
 # promise: the bytes a plan counts for a packed expert cover its codes and the scales of every block of both matrices.
 # harm: the packed layers would take more HBM than the plan counted, past the operator's cap.
@@ -826,6 +956,18 @@ law mp_expert_bf16_covers:
 
 def mp_expert_bf16_covers(h, f):
   %L.nat_mul_add_dist_l(2n, mp_mat_codes(h, Nat.mul(2n, f)), mp_mat_codes(f, h)) : {Nat.is_lt(_, Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h)))) == False{} : Bool}
+  G.g_nat_lt_irrefl(Nat.mul(2n, mp_expert_codes(h, f)))
+
+# promise: the bytes a plan counts for an expert in BF16 are no more than two per weight of both matrices.
+# harm: a cap that holds the experts would be refused, or layers packed for nothing.
+# catches: three bytes counted per weight (mp_mat_bf16 with Nat.mul(3n, ..))
+law mp_expert_bf16_no_more:
+  for +h: Nat
+  for +f: Nat
+  {Nat.is_lt(Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h))), mp_expert_bf16(h, f)) == False{} : Bool}
+
+def mp_expert_bf16_no_more(h, f):
+  %L.nat_mul_add_dist_l(2n, mp_mat_codes(h, Nat.mul(2n, f)), mp_mat_codes(f, h)) : {Nat.is_lt(Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h))), _) == False{} : Bool}
   G.g_nat_lt_irrefl(Nat.mul(2n, mp_expert_codes(h, f)))
 
 # promise: the BF16 layers, the packed layers, their hot slots and the prefill's BF16 layer together stay within the cap.

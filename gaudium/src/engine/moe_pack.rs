@@ -33,11 +33,14 @@ use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
     mp_bytes, mp_code_budget, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan,
-    mp_layer_packed, mp_layers, mp_mat_codes, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, mp_whole, ms_need, MpHot, MpPlan,
+    mp_layer_packed, mp_layers, mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, ms_need, MpHot, MpPlan,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
 pub const MAX_COL_BLOCKS: u64 = 32;
+/// Block counts the expansion kernel's loops are unrolled for: this one, or a multiple of the next.
+pub const FEW_COL_BLOCKS: u64 = 4;
+pub const COL_BLOCK_STEP: u64 = 8;
 /// Assignments the numbering kernel's table holds (`MAXN` of `moe_pack_ids_gaudi2.c`).
 pub const MAX_PASS_IDS: u64 = 128;
 /// Experts the hot slot table holds, and as many slots (`moe_hot_gaudi2.c`).
@@ -90,8 +93,13 @@ fn unfit(spec: &ModelSpec) -> Option<String> {
     if !spec.fp8_quantized {
         return Some("the checkpoint's experts are not block-scaled FP8".into());
     }
-    if !(mp_cols_ok(hid, MAX_COL_BLOCKS) && mp_cols_ok(ef, MAX_COL_BLOCKS) && mp_whole(hid) && mp_whole(ef)) {
+    let takes = |d| mp_cols_ok(d, MAX_COL_BLOCKS, FEW_COL_BLOCKS, COL_BLOCK_STEP);
+    if !(takes(hid) && takes(ef)) {
         return Some(format!("experts of {hid} x {ef} weights are not whole 128 x 128 blocks the kernels take"));
+    }
+    let (k, rows) = (spec.experts_per_tok, crate::engine::moe::MOE_GROUP_ROWS);
+    if mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
+        return Some(format!("a pass of {rows} rows of {k} experts is more than the {MAX_PASS_IDS} assignments the numbering kernel takes"));
     }
     None
 }
@@ -115,7 +123,7 @@ impl PackPlan {
     /// are left. Unchanged when not even that holds one pass's experts.
     fn with_hot(self, k: u64, budget: u64, rows: u64) -> Self {
         let Some(need) = ms_need(k, rows) else { return self };
-        if crate::verified::mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
+        if mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
             return self;
         }
         let plan = mp_hot_plan(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, HOT_SLOTS_GOAL, self.layers());
@@ -399,10 +407,10 @@ mod tests {
     #[test]
     fn the_kernels_take_whole_blocks_only() {
         for d in [512, 1024, 2048, 4096] {
-            assert!(mp_cols_ok(d, MAX_COL_BLOCKS), "{d}");
+            assert!(mp_cols_ok(d, MAX_COL_BLOCKS, FEW_COL_BLOCKS, COL_BLOCK_STEP), "{d}");
         }
         for d in [0, 100, 256, 640, 1536 - 1, 8192] {
-            assert_eq!(mp_cols_ok(d, MAX_COL_BLOCKS), d == 0, "{d}");
+            assert_eq!(mp_cols_ok(d, MAX_COL_BLOCKS, FEW_COL_BLOCKS, COL_BLOCK_STEP), d == 0, "{d}");
         }
         assert!(crate::verified::mp_pass_ok(8, 16, MAX_PASS_IDS).unwrap());
         assert!(!crate::verified::mp_pass_ok(8, 17, MAX_PASS_IDS).unwrap());

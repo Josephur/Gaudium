@@ -556,13 +556,14 @@ pub(super) fn run_super(
         // every tile's ids and cursor in one synchronised upload
         let ids_bytes = (tile * 4) as usize;
         let cur_base = (n_tiles as usize * ids_bytes).next_multiple_of(64);
-        let mut xfers = vec![(0usize, n_tiles as usize * ids_bytes, sb.ids)];
+        let mut xfers = Vec::with_capacity(2 * n_tiles as usize);
         for t in 0..n_tiles as usize {
             let p0 = pos + t * tile as usize;
             for (k, &id) in prompt_ids[p0..p0 + tile as usize].iter().enumerate() {
                 let at = t * ids_bytes + k * 4;
                 eng.stage_io.as_mut_slice()[at..at + 4].copy_from_slice(&id.to_le_bytes());
             }
+            xfers.push((t * ids_bytes, ids_bytes, sb.part(sb.ids, t as u64, tile, 4)?));
             eng.stage_prefill_cursor(cur_base + t * 64, p0, resume)?;
             xfers.push((cur_base + t * 64, 8, sb.cursor(t as u64)?));
         }
