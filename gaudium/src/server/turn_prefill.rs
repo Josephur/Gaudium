@@ -44,6 +44,21 @@ pub(super) struct TurnPrefill {
     /// Set when a request starts to wait for the card (and by a park); the running prefill stops
     /// at its next tile.
     pub cancel: AtomicBool,
+    /// Card operations (a park, a model load) that wait for the card's operation lock: they count
+    /// as waiting, so no prefill starts in front of them (changed under the slot lock).
+    pub blockers: std::sync::atomic::AtomicU64,
+}
+
+/// A card operation's claim on the card while it waits for the operation lock: a running turn
+/// prefill stops at its next tile and none starts until the claim is dropped.
+pub(super) struct TurnBlock<'a> {
+    pub turn: &'a TurnPrefill,
+}
+
+impl Drop for TurnBlock<'_> {
+    fn drop(&mut self) {
+        self.turn.blockers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The chat body of the next turn's opening: the request's body with `reply` (the assistant
@@ -133,9 +148,11 @@ pub(super) fn run(state: &AppState) {
         let mut pending = state.turn.job.lock().unwrap();
         let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
         let same = pending.as_ref().is_some_and(|j| s.resident_idx == Some(j.idx));
-        // requests waiting for the card, and lane sessions that hold or wait for its turn (their
-        // requests have left the waiting count already)
-        let waiting: u64 = s.waiting.iter().map(|&w| w as u64).sum::<u64>() + state.lanes.sessions();
+        // requests waiting for the card, lane sessions that hold or wait for its turn (their
+        // requests have left the waiting count already), and card operations waiting for its lock
+        let waiting: u64 = s.waiting.iter().map(|&w| w as u64).sum::<u64>()
+            + state.lanes.sessions()
+            + state.turn.blockers.load(Ordering::SeqCst);
         if !crate::verified::tp_starts(
             pending.is_some(),
             same,

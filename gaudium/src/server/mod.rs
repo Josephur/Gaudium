@@ -1087,7 +1087,7 @@ impl AppState {
 
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
-        self.cancel_turn_prefill();
+        let _claim = self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
         let need_drop_prev;
         {
@@ -1222,11 +1222,14 @@ impl AppState {
     /// (the verified `hc_idle_starts`, `hc_idle_left`). A connection that ends while the
     /// request still holds the card finds the card busy and changes nothing; the request's own
     /// connection, or whichever ends next, then does the work.
-    /// A running turn prefill (`--turn-prefill`) stops at its next tile: something else needs
-    /// the card. Set under the slot lock, where `turn_prefill::run` decides and clears it.
-    fn cancel_turn_prefill(&self) {
+    /// A running turn prefill (`--turn-prefill`) stops at its next tile and none starts while the
+    /// returned claim lives: a card operation needs the card. Set under the slot lock, where
+    /// `turn_prefill::run` decides and clears the flag.
+    fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
         let _s = self.slot.lock().unwrap();
+        self.turn.blockers.fetch_add(1, Ordering::SeqCst);
         self.turn.cancel.store(true, Ordering::SeqCst);
+        turn_prefill::TurnBlock { turn: &self.turn }
     }
 
     fn idle_work(&self) {
@@ -1264,7 +1267,7 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
-        self.cancel_turn_prefill();
+        let _claim = self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
         let mut s = self.slot.lock().unwrap();
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {

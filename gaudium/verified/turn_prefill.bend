@@ -164,12 +164,15 @@ def tp_wanted_fits_the_context(f, m, e, l, c, k, p):
   %tp_add_not_lt(c, k) : {Bool.and(tp_may_offer(f, m, e, l), Bool.and(_, Nat.is_lt(p, Nat.add(c, k)))) == False{} : Bool}
   tp_and1_false(tp_may_offer(f, m, e, l))
 
-# promise: with the feature on, a single-lane text conversation whose reply ended leaves its next turn's opening to prefill when it fits.
+# promise: once the offer holds (the feature on, a single-lane text conversation whose reply ended), only the fit of the opening decides.
 # catches: tp_wanted returns False{}, so the feature never runs
-law tp_wanted_runs:
-  {tp_wanted(True{}, False{}, True{}, 1n, 3n, 1n, 8n) == True{} : Bool}
+law tp_wanted_is_the_fit_once_offered:
+  for +n: Nat
+  for +p: Nat
+  for +c: Nat
+  {tp_wanted(True{}, False{}, True{}, 1n, n, p, c) == tp_fits(n, p, c) : Bool}
 
-def tp_wanted_runs():
+def tp_wanted_is_the_fit_once_offered(n, p, c):
   {==}
 
 # ============================================================================
