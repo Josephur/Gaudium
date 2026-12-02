@@ -162,7 +162,7 @@ impl RoutedPrefill {
             rt.staged_all = Some((prefill_tile, r));
         }
         if packs(spec) {
-            let r = moe::build_expand_all_graph(spec)
+            let r = moe::build_expand_all_graph(spec, elf_hashes)
                 .compile(Arc::clone(api), cache, driver_version)
                 .map_err(|e| format!("compile whole-layer expert expansion: {e}"))?;
             rt.max_ws = rt.max_ws.max(r.ws_size);

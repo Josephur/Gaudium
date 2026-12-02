@@ -307,9 +307,12 @@ fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str,
 /// The prefill's whole-layer expansion of a packed layer: every expert of the layer from its
 /// codes and scales into the staging tensors, which the layer's routed-experts recipe then reads
 /// as its stacked tensors.
-pub fn build_expand_all_graph(spec: &ModelSpec) -> GraphBuilder {
+pub fn build_expand_all_graph(spec: &ModelSpec, elf_hashes: &[(String, String)]) -> GraphBuilder {
     use crate::engine::moe_pack::{stage_count, PACKED_KEYS, SRC_ALL};
     let mut gb = GraphBuilder::new(format!("g_moe_xall_E{}", stage_count(spec)));
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
     let (hid, ef, ne) = (spec.hidden, spec.moe_intermediate, spec.n_experts);
     let src = gb.add_persistent_tensor(SRC_ALL, SynDataType::Int32, &[ne]);
     for ((key, codes, scales), (d0, d1)) in PACKED_KEYS.into_iter().zip([(hid, 2 * ef), (ef, hid)]) {
@@ -1216,7 +1219,10 @@ mod tests {
         let wide = build_spec_step_graph(&spec, 4096, 1, 12, 12, None, &[]);
         assert_eq!(count(&wide, "gaudium_moe_pack_ids"), 4);
         // the prefill: the whole layer into the staging tensors, the routed recipe unchanged
-        let xa = build_expand_all_graph(&spec);
+        let xa = build_expand_all_graph(&spec, &[]);
+        // the expansion kernel's hash is in its recipe key
+        let elf = [("GAUDIUM_MOEEXPAND_ELF".to_string(), "00ff".to_string())];
+        assert_ne!(xa.fingerprint("drv"), build_expand_all_graph(&spec, &elf).fingerprint("drv"));
         let xs = xa.persistent_tensor_specs();
         let xget = |n: &str| xs.iter().find(|s| s.0 == n).cloned();
         assert_eq!(xget("MS_EW12").unwrap().2, vec![2048, 1024, 256]);
