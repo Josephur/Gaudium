@@ -713,3 +713,27 @@ law g4a_feat_cols_hold:
 def g4a_feat_cols_hold(i, a, ip, ap):
   %Equal.sym(Bool, Nat.is_le(Nat.add(1n+Nat.add(i, a), ap), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap))), True{}, L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ap, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_r(ip, ap))) : {Bool.and(_, Nat.is_le(Nat.add(1n+Nat.add(i, a), ip), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap)))) == True{} : Bool}
   L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ip, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_l(ip, ap))
+
+def g4a_max_le_add(+a: Nat, +b: Nat) -> {Nat.is_le(Nat.max(a, b), Nat.add(a, b)) == True{} : Bool}:
+  match a b:
+    case 0n _:
+      L.nat_le_refl(b)
+    case 1n+ap 0n:
+      %L.nat_add_comm(0n, 1n+ap) : {Nat.is_le(1n+ap, _) == True{} : Bool}
+      L.nat_le_refl(1n+ap)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.add(ap, 1n+bp), 1n+Nat.add(ap, bp), L.nat_add_succ_r(ap, bp)) : {Nat.is_le(Nat.max(ap, bp), _) == True{} : Bool}
+      L.nat_le_succ_r(Nat.max(ap, bp), Nat.add(ap, bp), g4a_max_le_add(ap, bp))
+
+# promise: the feature buffer holds at most the zero column, the request's soft tokens and the padding of one image and one clip.
+# harm: the buffer grows past what its writes can reach, and card memory the context needs is held by columns nobody writes.
+# catches: g4a_feat_cols counts the tokens twice (IV.ikv_feat_cols(Nat.mul(Nat.add(img, aud), 2n), Nat.max(ip, ap)))
+law g4a_feat_cols_tight:
+  for +i: Nat
+  for +a: Nat
+  for +ip: Nat
+  for +ap: Nat
+  {Nat.is_le(g4a_feat_cols(i, a, ip, ap), Nat.add(1n+Nat.add(i, a), Nat.add(ip, ap))) == True{} : Bool}
+
+def g4a_feat_cols_tight(i, a, ip, ap):
+  L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), Nat.max(ip, ap), Nat.add(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), g4a_max_le_add(ip, ap))
