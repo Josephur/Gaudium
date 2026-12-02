@@ -49,7 +49,7 @@ const SUPER_MIN_TILES: u64 = 2;
 const SUPER_CURSOR_BYTES: u64 = 256;
 
 /// Device buffers of the super-tile prefill: every buffer holds [`SUPER_TILES`] tiles' parts
-/// laid end to end (`ms_part_off`), the prefill tables one part per spilled layer.
+/// laid end to end (`verified/moe_super.bend`), the prefill tables one part per spilled layer.
 #[derive(Debug, Clone, Copy)]
 struct SuperBufs {
     x: [u64; 2],
@@ -62,6 +62,8 @@ struct SuperBufs {
     cur: u64,
     ptab: u64,
     pblk: u64,
+    /// Rows of a tile the buffers were sized for.
+    tile: u64,
 }
 
 /// Names and bytes of the super-tile prefill buffers of a load that spills or packs experts, for
@@ -70,21 +72,22 @@ pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result
     if !(spec.is_moe() && spec.moe_routed) || !(spills(spec) || packs(spec)) || tile == 0 {
         return Ok(Vec::new());
     }
-    let parts = |each: u64, n: u64| {
-        crate::verified::ms_part_off(n, each).ok_or_else(|| format!("super-tile prefill buffer of {n} parts of {each} bytes overflows"))
+    let buf = |name: &str, parts: u64, rows: u64, width: u64| {
+        crate::verified::msp_bytes(parts, rows, width)
+            .map(|b| (name.to_string(), b))
+            .ok_or_else(|| format!("super-tile prefill buffer {name} of {parts} parts of {rows} x {width} bytes overflows"))
     };
     let (hid, ek, ne) = (spec.hidden, spec.experts_per_tok, spec.n_experts);
-    let rows_bytes = parts(hid * 2, tile)?;
     let mut v = Vec::new();
     for name in ["msp_x0", "msp_x1", "msp_h2", "msp_x2", "msp_mo"] {
-        v.push((name.to_string(), parts(rows_bytes, SUPER_TILES)?));
+        v.push(buf(name, SUPER_TILES, tile, hid * 2)?);
     }
-    v.push(("msp_rid".to_string(), parts(parts(ek * 4, tile)?, SUPER_TILES)?));
-    v.push(("msp_rwb".to_string(), parts(parts(ek * 2, tile)?, SUPER_TILES)?));
-    v.push(("msp_ids".to_string(), parts(parts(4, tile)?, SUPER_TILES)?));
-    v.push(("msp_cur".to_string(), parts(SUPER_CURSOR_BYTES, SUPER_TILES)?));
+    v.push(buf("msp_rid", SUPER_TILES, tile, ek * 4)?);
+    v.push(buf("msp_rwb", SUPER_TILES, tile, ek * 2)?);
+    v.push(buf("msp_ids", SUPER_TILES, tile, 4)?);
+    v.push(buf("msp_cur", SUPER_TILES, 1, SUPER_CURSOR_BYTES)?);
     if spills(spec) {
-        v.push(("msp_ptab".to_string(), parts(ne * 4, n_spilled.max(1))?));
+        v.push(buf("msp_ptab", n_spilled.max(1), 1, ne * 4)?);
         v.push(("msp_pblk".to_string(), moe::prefill_table_block_elems(spec, tile) * 4));
     }
     Ok(v)
@@ -108,12 +111,7 @@ fn table_part(rt: &crate::engine::moe_slots::SlotRt, base: u64, l: usize, ne: u6
         .iter()
         .position(|&x| x == l)
         .ok_or("routed prefill: layer not in the slot runtime")? as u64;
-    if !crate::verified::ms_part_room(li, rt.layers().len() as u64) {
-        return Err("routed prefill: prefill table past its buffer".into());
-    }
-    crate::verified::ms_part_off(li, ne * 4)
-        .and_then(|o| base.checked_add(o))
-        .ok_or_else(|| "routed prefill: prefill table past its buffer".into())
+    crate::engine::moe_slots::prefill_table_at(base, li, rt.layers().len() as u64, ne)
 }
 
 impl RoutedPrefill {
@@ -202,7 +200,7 @@ impl RoutedPrefill {
 
     /// After the activation arena is placed: the super-tile prefill buffers (see
     /// [`super_specs`]); a load without them runs the tile loop only.
-    pub(super) fn set_super(&mut self, addr: &BTreeMap<String, u64>) {
+    pub(super) fn set_super(&mut self, addr: &BTreeMap<String, u64>, tile: u64) {
         let get = |n: &str| addr.get(n).copied();
         self.sup = (|| {
             Some(SuperBufs {
@@ -216,6 +214,7 @@ impl RoutedPrefill {
                 cur: get("msp_cur")?,
                 ptab: get("msp_ptab").unwrap_or(0),
                 pblk: get("msp_pblk").unwrap_or(0),
+                tile,
             })
         })()
         .filter(|_| self.staged_all.is_some() || self.expand_all.is_some() || self.expand_slots.is_some());
@@ -450,15 +449,17 @@ impl RoutedPrefill {
     }
 }
 
-/// Address of tile `t`'s part of `each` bytes in a super-tile buffer at `base` (`ms_part_off`),
-/// refused past the buffer's [`SUPER_TILES`] parts (`ms_part_room`).
-fn tile_part(base: u64, t: u64, each: u64) -> Result<u64, String> {
-    if !crate::verified::ms_part_room(t, SUPER_TILES) {
-        return Err(format!("super-tile prefill: tile {t} of {SUPER_TILES}"));
+impl SuperBufs {
+    /// Address of tile `t`'s part of `rows` rows of `width` bytes in the buffer at `base`,
+    /// refused when the buffers have no room for it (`msp_room`).
+    fn part(&self, base: u64, t: u64, rows: u64, width: u64) -> Result<u64, String> {
+        crate::engine::moe_slots::super_part(base, t, SUPER_TILES, rows, self.tile, width)
     }
-    crate::verified::ms_part_off(t, each)
-        .and_then(|o| base.checked_add(o))
-        .ok_or_else(|| format!("super-tile prefill: part {t} of {each} bytes overflows"))
+
+    /// Address of tile `t`'s cursor.
+    fn cursor(&self, t: u64) -> Result<u64, String> {
+        crate::engine::moe_slots::super_part(self.cur, t, SUPER_TILES, 1, 1, SUPER_CURSOR_BYTES)
+    }
 }
 
 /// How a super-tile prefill ended.
@@ -519,7 +520,6 @@ pub(super) fn run_super(
     }
     let has_gdn = !eng.gdn_state.is_empty();
     let row_bytes = eng.spec.hidden * 2;
-    let x_each = row_bytes * tile;
     let ek = eng.spec.experts_per_tok;
     let ne = eng.spec.n_experts;
     let mut pos = start;
@@ -563,7 +563,7 @@ pub(super) fn run_super(
                 eng.stage_io.as_mut_slice()[at..at + 4].copy_from_slice(&id.to_le_bytes());
             }
             eng.stage_prefill_cursor(cur_base + t * 64, p0, resume)?;
-            xfers.push((cur_base + t * 64, 8, tile_part(sb.cur, t as u64, SUPER_CURSOR_BYTES)?));
+            xfers.push((cur_base + t * 64, 8, sb.cursor(t as u64)?));
         }
         eng.dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &xfers)
@@ -572,8 +572,8 @@ pub(super) fn run_super(
         for t in 0..n_tiles {
             let mut pool = BTreeMap::new();
             pool.insert("embed_table".to_string(), eng.weights_addr["embed_table"]);
-            pool.insert("ids".to_string(), tile_part(sb.ids, t, tile * 4)?);
-            let x0 = tile_part(sb.x[0], t, x_each)?;
+            pool.insert("ids".to_string(), sb.part(sb.ids, t, tile, 4)?);
+            let x0 = sb.part(sb.x[0], t, tile, row_bytes)?;
             pool.insert("x0".to_string(), x0);
             let r = &eng.embed_recipes[&tile];
             let bind = select_exact_bindings(r, &pool)?;
@@ -597,16 +597,16 @@ pub(super) fn run_super(
                 } else {
                     eng.pf.lin_pool(tile)
                 };
-                pool.insert("x_in".to_string(), tile_part(xin, t, x_each)?);
-                pool.insert("L_out".to_string(), tile_part(xout, t, x_each)?);
-                for (name, base, each) in [
-                    ("L_h2", sb.h2, x_each),
-                    ("L_x2", sb.x2, x_each),
-                    ("L_mo", sb.mo, x_each),
-                    ("L_rid", sb.rid, ek * 4 * tile),
-                    ("L_rwb", sb.rwb, ek * 2 * tile),
+                pool.insert("x_in".to_string(), sb.part(xin, t, tile, row_bytes)?);
+                pool.insert("L_out".to_string(), sb.part(xout, t, tile, row_bytes)?);
+                for (name, base, width) in [
+                    ("L_h2", sb.h2, row_bytes),
+                    ("L_x2", sb.x2, row_bytes),
+                    ("L_mo", sb.mo, row_bytes),
+                    ("L_rid", sb.rid, ek * 4),
+                    ("L_rwb", sb.rwb, ek * 2),
                 ] {
-                    pool.insert(name.to_string(), tile_part(base, t, each)?);
+                    pool.insert(name.to_string(), sb.part(base, t, tile, width)?);
                 }
                 if let Some(&ones) = eng.weights_addr.get("norm_ones") {
                     pool.insert("norm_ones".to_string(), ones);
@@ -624,7 +624,7 @@ pub(super) fn run_super(
                 }
                 crate::engine::moe::bind_ext_layer_weights(&eng.weights_addr, l, &mut pool);
                 let recipe = if attn {
-                    pool.insert("cursor".to_string(), tile_part(sb.cur, t, SUPER_CURSOR_BYTES)?);
+                    pool.insert("cursor".to_string(), sb.cursor(t)?);
                     pool.insert("rope_c".to_string(), eng.weights_addr["rope_c"]);
                     pool.insert("rope_s".to_string(), eng.weights_addr["rope_s"]);
                     if let Some(&addr) = eng.pf.vshadows.get(&l) {
@@ -714,16 +714,16 @@ pub(super) fn run_super(
                 pool.insert(moe::GATE_CTL.to_string(), eng.weights_addr[moe::GATE_CTL]);
             }
             for t in 0..n_tiles {
-                for (name, base, each) in [
-                    ("rx_h2", sb.h2, x_each),
-                    ("rx_x2", sb.x2, x_each),
-                    ("rx_mo", sb.mo, x_each),
-                    ("rx_rid", sb.rid, ek * 4 * tile),
-                    ("rx_rwb", sb.rwb, ek * 2 * tile),
+                for (name, base, width) in [
+                    ("rx_h2", sb.h2, row_bytes),
+                    ("rx_x2", sb.x2, row_bytes),
+                    ("rx_mo", sb.mo, row_bytes),
+                    ("rx_rid", sb.rid, ek * 4),
+                    ("rx_rwb", sb.rwb, ek * 2),
                 ] {
-                    pool.insert(name.to_string(), tile_part(base, t, each)?);
+                    pool.insert(name.to_string(), sb.part(base, t, tile, width)?);
                 }
-                pool.insert("L_out".to_string(), tile_part(xout, t, x_each)?);
+                pool.insert("L_out".to_string(), sb.part(xout, t, tile, row_bytes)?);
                 let bind = select_exact_bindings(rx, &pool)?;
                 rx.launch_checked(&eng.dev, &bind)
                     .map_err(|e| format!("launch super-tile routed experts of layer {l} tile {t}: {e}"))?;
@@ -748,10 +748,10 @@ pub(super) fn run_super(
                     unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
                         .map_err(|e| format!("sync the drafter's super-tile context: {e}"))?;
                 }
-                let xf = tile_part(x_final, t, x_each)?;
+                let xf = sb.part(x_final, t, tile, row_bytes)?;
                 eng.pf_x0 = xf;
                 eng.pf_x1 = xf;
-                eng.pf_cursor = tile_part(sb.cur, t, SUPER_CURSOR_BYTES)?;
+                eng.pf_cursor = sb.cursor(t)?;
                 res = spec::prefill_tile_hook(eng, (pos as u64) + t * tile, tile);
                 if res.is_err() {
                     break;
@@ -768,7 +768,7 @@ pub(super) fn run_super(
         eng.pf.timers.wait_ms += prefill::ms_since(t_wait);
         eng.pf.timers.tiles += n_tiles;
         eng.pf.timers.launches += n_tiles * (2 * n_layers as u64 + 1);
-        final_x = tile_part(x_final, n_tiles - 1, x_each)?;
+        final_x = sb.part(x_final, n_tiles - 1, tile, row_bytes)?;
         for t in 0..n_tiles {
             let nch = nch_of(t);
             if has_gdn {
