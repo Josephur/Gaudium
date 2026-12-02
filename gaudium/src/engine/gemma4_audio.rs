@@ -27,7 +27,7 @@
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
-    af_tokens, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_recipe_rows, g4a_s1_row, g4a_tap, g4a_tap_in,
+    af_tokens, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in,
     g4a_write_col, g4a_zero_row, vis_rows_fit,
 };
 
@@ -193,9 +193,9 @@ impl G4aDims {
         g4a_zero_row(rows, self.f0)
     }
 
-    /// Positions of stage 2 in a recipe of `rows` soft tokens.
+    /// Positions of stage 2 in a recipe of `rows` soft tokens (`g4a_s2_positions`).
     pub fn stage2_positions(&self, rows: u64) -> u64 {
-        rows * self.f1
+        g4a_s2_positions(rows, self.f1)
     }
 }
 
@@ -279,22 +279,21 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
             }
         }
     }
-    let mut idx = Vec::with_capacity(d.stage2_positions(rows) as usize * 9);
+    let mut idx = vec![0i32; d.stage2_positions(rows) as usize * 9];
     for t1 in 0..rows {
         for f1 in 0..d.f1 {
+            // the position's row of the table (`g4a_s2_positions_cover`: inside it)
+            let p = g4a_s1_row(t1, f1, d.f1) as usize;
             for a in 0..3 {
                 for b in 0..3 {
                     // the device table holds 32-bit indices
                     let r = g4a_nb_row(t1, f1, a, b, t0v, f0n, zero);
-                    idx.push(i32::try_from(r).map_err(|_| {
+                    idx[p * 9 + (3 * a + b) as usize] = i32::try_from(r).map_err(|_| {
                         format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({r})")
-                    })?);
+                    })?;
                 }
             }
         }
-    }
-    if idx.len() as u64 != d.stage2_positions(rows) * 9 {
-        return Err(format!("the gather table of {rows} soft tokens has {} indices", idx.len()));
     }
     Ok(EncoderInputs { rows, im, idx })
 }

@@ -280,6 +280,27 @@ law g4a_s1_row_distinct:
 def g4a_s1_row_distinct(t0, f0, t1, f1, fn):
   g4a_s1_distinct.dec(fn, t0, f0, t1, f1, Bool.and(Bool.and(Nat.is_lt(f0, fn), Nat.is_lt(f1, fn)), Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn))), {==})
 
+# Positions of stage 2 in a recipe of `rows` soft tokens, `f1n` bins each: the rows of the gather
+# table (row g4a_s1_row(t1, f1, f1n) for position (t1, f1)) and of stage 2's output.
+def g4a_s2_positions(+rows: Nat, +f1n: Nat) -> Nat:
+  Nat.mul(rows, f1n)
+
+def g4a_s2_cover.dec(+t: Nat, +f: Nat, +rows: Nat, +fn: Nat, c: Bool, e: {c == Bool.and(Nat.is_lt(t, rows), Nat.is_lt(f, fn)) : Bool}) -> {Bool.and(c, Nat.is_le(g4a_s2_positions(rows, fn), g4a_s1_row(t, f, fn))) == False{} : Bool}:
+  g4a_s1_row_in.dec(t, f, rows, fn, c, e)
+
+# promise: every stage-2 position of a recipe has its row of the gather table and of stage 2's output inside the buffers sized for the recipe.
+# harm: the host writes gather indices past the table, or the second stage's output runs past its planned buffer.
+# catches: g4a_s2_positions returns Nat.mul(g4a_prev(rows), f1n), so the last soft token's positions have no rows
+law g4a_s2_positions_cover:
+  for +t: Nat
+  for +f: Nat
+  for +rows: Nat
+  for +fn: Nat
+  {Bool.and(Bool.and(Nat.is_lt(t, rows), Nat.is_lt(f, fn)), Nat.is_le(g4a_s2_positions(rows, fn), g4a_s1_row(t, f, fn))) == False{} : Bool}
+
+def g4a_s2_positions_cover(t, f, rows, fn):
+  g4a_s2_cover.dec(t, f, rows, fn, Bool.and(Nat.is_lt(t, rows), Nat.is_lt(f, fn)), {==})
+
 # The stage-1 row of an in-clip neighbour: (2 t1 + a - 1) f0n + (2 f1 + b - 1).
 def g4a_nb_real(+t1: Nat, +f1: Nat, +a: Nat, +b: Nat, +f0n: Nat) -> Nat:
   g4a_s1_row(g4a_prev(g4a_tap(t1, a)), g4a_prev(g4a_tap(f1, b)), f0n)
