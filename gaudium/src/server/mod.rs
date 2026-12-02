@@ -45,6 +45,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::budget::SequenceBudget;
+use crate::core::card_share::{idle_releases, IdleFacts, IdleLimits};
 use crate::core::think_budget::{ThinkBudget, ThinkStep};
 use crate::core::effort::EffortLevels;
 use crate::core::lifecycle::{can_switch_resident_model, is_backend_card_released, RequestGuard};
@@ -56,7 +57,7 @@ use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
-use crate::verified::{BackendState, ReqEvent};
+use crate::verified::{BackendState, CsState, ReqEvent};
 use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
@@ -350,6 +351,17 @@ impl Lifecycle {
             Self::Ready(_) => "ready",
             Self::Stopping => "stopping",
             Self::Failed(_) => "failed",
+        }
+    }
+
+    /// Where the engine stands, in the card-sharing state machine's terms (what its idle rules
+    /// look at).
+    fn as_card_state(&self) -> CsState {
+        match self {
+            Self::Parked | Self::Failed(_) => CsState::CsOff,
+            Self::Loading(_) => CsState::CsOpening,
+            Self::Ready(_) => CsState::CsHeld,
+            Self::Stopping => CsState::CsYielding,
         }
     }
 
@@ -2173,7 +2185,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // Idle auto-park watchdog thread (keeps card free when unused!).
     if cfg.idle_park_secs > 0 {
         let st = Arc::clone(&state);
-        let limit = Duration::from_secs(cfg.idle_park_secs);
+        // outside the card queue the server cannot see who waits: release after the idle time
+        let limits = IdleLimits::release_only(cfg.idle_park_secs);
         thread::Builder::new()
             .name("gaudium-idle-park".into())
             .spawn(move || loop {
@@ -2183,10 +2196,13 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 thread::sleep(Duration::from_secs(5));
                 let should_park = {
                     let s = st.slot.lock().unwrap();
-                    matches!(s.lifecycle, Lifecycle::Ready(_))
-                        && !s.hold
-                        && s.active_requests == 0
-                        && s.last_activity.elapsed() >= limit
+                    let facts = IdleFacts {
+                        active: s.active_requests,
+                        hold: s.hold,
+                        idle_s: s.last_activity.elapsed().as_secs(),
+                        ..IdleFacts::default()
+                    };
+                    idle_releases(s.lifecycle.as_card_state(), &facts, &limits)
                 };
                 if should_park {
                     let _ = st.park(false, "idle auto-release (will reload on next chat)");
