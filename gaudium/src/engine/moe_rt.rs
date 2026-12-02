@@ -86,6 +86,16 @@ pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result
     Ok(v)
 }
 
+/// Pinned host bytes of one super-tile's upload (ids of every tile, then their cursors, in parts
+/// laid out as the device buffers); 0 for a load without super-tiles.
+pub(super) fn super_host_bytes(spec: &ModelSpec, tile: u64) -> Result<u64, String> {
+    Ok(super_specs(spec, tile, 1)?
+        .iter()
+        .filter(|(name, _)| name == "msp_ids" || name == "msp_cur")
+        .map(|&(_, bytes)| bytes)
+        .sum())
+}
+
 /// Whether the load spills experts: the spilled layers' prefill runs the staged recipe.
 fn spills(spec: &ModelSpec) -> bool {
     spec.moe_slots.spill(spec.n_experts).is_some()
@@ -449,17 +459,18 @@ pub(super) fn run_super(
         ensure(eng, tile)?;
         // every tile's ids and cursor in one synchronised upload
         let ids_bytes = (tile * 4) as usize;
-        let cur_base = (n_tiles as usize * ids_bytes).next_multiple_of(64);
+        let host = SuperBufs { ids: 0, cur: crate::verified::msp_bytes(SUPER_TILES, sb.tile, 4).unwrap_or(u64::MAX), ..sb };
         let mut xfers = Vec::with_capacity(2 * n_tiles as usize);
-        for t in 0..n_tiles as usize {
-            let p0 = pos + t * tile as usize;
-            for (k, &id) in prompt_ids[p0..p0 + tile as usize].iter().enumerate() {
-                let at = t * ids_bytes + k * 4;
-                eng.stage_io.as_mut_slice()[at..at + 4].copy_from_slice(&id.to_le_bytes());
+        for t in 0..n_tiles {
+            let p0 = pos + (t * tile) as usize;
+            let at = host.part(host.ids, t, tile, 4)? as usize;
+            for (b, id) in eng.stage_io.as_mut_slice()[at..at + ids_bytes].chunks_exact_mut(4).zip(&prompt_ids[p0..]) {
+                b.copy_from_slice(&id.to_le_bytes());
             }
-            xfers.push((t * ids_bytes, ids_bytes, sb.part(sb.ids, t as u64, tile, 4)?));
-            eng.stage_prefill_cursor(cur_base + t * 64, p0, resume)?;
-            xfers.push((cur_base + t * 64, 8, sb.cursor(t as u64)?));
+            xfers.push((at, ids_bytes, sb.part(sb.ids, t, tile, 4)?));
+            let at = host.cursor(t)? as usize;
+            eng.stage_prefill_cursor(at, p0, resume)?;
+            xfers.push((at, 8, sb.cursor(t)?));
         }
         eng.dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &xfers)
