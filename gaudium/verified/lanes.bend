@@ -3210,8 +3210,8 @@ def ln_pack_end_holds_rows(s, r, i):
     case 0n: ln_pack_and_not(Nat.is_lt(i, r))
     case 1n+sp: ln_pack_end_holds_rows(sp, r, i)
 
-# promise: a slot never ends before it starts, so the next slot's rows lie past every earlier slot's
-# catches: the end is the slot's own row count alone (rows): the next slot starts inside this one
+# promise: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+# catches: the end is the slot's own row count alone (rows): the next slot starts inside an earlier one
 law ln_pack_end_apart:
   for +s: Nat
   for +r: Nat

@@ -720,7 +720,7 @@ pub(crate) fn append_gdn_ckpt_slots(
     let dl = spec.gdn_v_dim;
     let qkv = spec.gdn_qkv_dim();
     let hvp = spec.gdn_hvp();
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let f32t = SynDataType::Float;
     let split = |gb: &mut GraphBuilder, x: TensorId, dims: &[u64], axis: usize, name: &str| -> Vec<TensorId> {
         let parts: Vec<TensorId> = widths
@@ -850,7 +850,7 @@ pub(crate) fn append_gdn_post_groups(
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     let f32t = SynDataType::Float;
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let groups = post_call_groups(widths, GDN_POST_ROWS);
     let norm_w = gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), f32t, &[dl]);
     let core = gb.add_persistent_tensor(format!("{wpfx}core"), SynDataType::Bf16, &[hv * dl, rows]);
@@ -866,7 +866,10 @@ pub(crate) fn append_gdn_post_groups(
         );
         return core;
     }
-    let g_rows: Vec<u64> = groups.iter().map(|g| widths[g.clone()].iter().sum()).collect();
+    let g_rows: Vec<u64> = groups
+        .iter()
+        .map(|g| dspine::packed_rows(&widths[g.clone()]))
+        .collect();
     let qkvz_dim = spec.gdn_qkvz_dim();
     let zs: Vec<TensorId> = g_rows
         .iter()

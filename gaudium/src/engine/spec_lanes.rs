@@ -572,6 +572,13 @@ mod tests {
     }
 
     #[test]
+    fn the_packed_rows_of_several_slots_are_all_their_rows() {
+        assert_eq!(dspine::packed_rows(&[16, 8, 8]), 32);
+        assert_eq!(dspine::packed_rows(&[8]), 8);
+        assert_eq!(dspine::packed_rows(&[]), 0);
+    }
+
+    #[test]
     fn batched_mtp_step_reads_each_weight_once_and_drafts_per_slot() {
         let spec = target_27b();
         let draft = LaneDraft::Mtp { kd: 4, nvd: 0 };

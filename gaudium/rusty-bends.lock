@@ -2238,6 +2238,12 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
+6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }
+# promise ln_pack_end_apart: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s : Nat for + r : Nat for + i : Nat { Bool.and ( Nat.is_lt ( i , r ) , Bool.not ( Nat.is_lt ( Nat.add ( s , i ) , ln_pack_end ( s , r ) ) ) ) == False { } : Bool }
+# promise ln_pack_end_holds_rows: every row of a slot lies inside the packed tensor, whatever slots come before it
+6af656129750a80d  ln_pack_end_no_gap  law ln_pack_end_no_gap : for + s : Nat for + r : Nat { Nat.sub ( ln_pack_end ( s , r ) , s ) == r : Nat }
+# promise ln_pack_end_no_gap: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
 29f0b746463b60c9  ln_parity_alternates  law ln_parity_alternates : for + p : Nat { Bool.or ( Nat.is_gt ( p , 1n ) , Nat.is_ne ( ln_lane_parity_next ( p ) , p ) ) == True { } : Bool }
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
