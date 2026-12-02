@@ -1087,6 +1087,7 @@ impl AppState {
 
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
+        self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
         let need_drop_prev;
         {
@@ -1221,12 +1222,18 @@ impl AppState {
     /// (the verified `hc_idle_starts`, `hc_idle_left`). A connection that ends while the
     /// request still holds the card finds the card busy and changes nothing; the request's own
     /// connection, or whichever ends next, then does the work.
+    /// A running turn prefill (`--turn-prefill`) stops at its next tile: something else needs
+    /// the card. Set under the slot lock, where `turn_prefill::run` decides and clears it.
+    fn cancel_turn_prefill(&self) {
+        let _s = self.slot.lock().unwrap();
+        self.turn.cancel.store(true, Ordering::SeqCst);
+    }
+
     fn idle_work(&self) {
-        // the next turn's opening first (`--turn-prefill`), then the host-RAM tier's save of it
-        if self.cfg.turn_prefill {
-            if let Ok(_op) = self.card_op.try_lock() {
-                turn_prefill::run(self);
-            }
+        // the next turn's opening first (`--turn-prefill`: only a pending job runs), then the
+        // host-RAM tier's save of it
+        if let Ok(_op) = self.card_op.try_lock() {
+            turn_prefill::run(self);
         }
         if self.host_cache.is_none() {
             return;
@@ -1257,7 +1264,7 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
-        self.turn.cancel.store(true, Ordering::SeqCst);
+        self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
         let mut s = self.slot.lock().unwrap();
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {
@@ -6011,8 +6018,7 @@ fn run_prompt(
 
     // the next turn's opening (`--turn-prefill`): a reply of one choice on a chat-shaped API whose
     // turns the client sends (not a round of the server's own tool loop)
-    let turn_offer = state.cfg.turn_prefill
-        && n_out == 1
+    let turn_offer = n_out == 1
         && rounds.is_none()
         && !matches!(api, Api::Completion { .. });
     if api == Api::Responses {
@@ -6234,7 +6240,8 @@ fn run_prompt(
         write_json(stream, 200, &resp);
     }
     if turn_offer {
-        let ended = matches!(end, GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit);
+        // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
+        let ended = end != GenEnd::GeCancelled;
         turn_prefill::offer(state, idx, val, &gens[0].parser, ended, n_prompt, n_images > 0);
     }
 }

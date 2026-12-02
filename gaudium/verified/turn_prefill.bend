@@ -4,8 +4,8 @@
 # that reply, up to where the next message starts) while the card is idle, so the next request
 # resumes from the engine's prefix positions instead of prefilling the previous reply again.
 #   - Whether a finished reply leaves a turn prefill pending (the feature is on, the model runs one
-#     lane, the conversation has no images, the reply ended by itself, and the opening is longer
-#     than the prompt the reply came from and fits the served context)
+#     lane, the conversation has no images, the reply ended whole, and the opening is longer than
+#     the prompt the reply came from and fits the served context)
 #   - Whether a pending turn prefill starts now (the engine is ready and holds that model, and no
 #     request runs or waits for the card)
 #
@@ -34,6 +34,12 @@ def tp_and1_false(a: Bool) -> {Bool.and(a, False{}) == False{} : Bool}:
     case True{}: {==}
     case False{}: {==}
 
+# (a and b) and not a never holds.
+def tp_and_not_self(a: Bool, b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == False{} : Bool}:
+  match a:
+    case True{}: tp_and1_false(b)
+    case False{}: {==}
+
 def tp_and2_false(a: Bool, b: Bool) -> {Bool.and(a, Bool.and(b, False{})) == False{} : Bool}:
   match a:
     case True{}: tp_and1_false(b)
@@ -59,66 +65,76 @@ def tp_and4_false(a: Bool, b: Bool, c: Bool, d: Bool) -> {Bool.and(a, Bool.and(b
 def tp_fits(+n_next: Nat, +n_prompt: Nat, +max_ctx: Nat) -> Bool:
   Bool.and(Nat.is_lt(n_next, max_ctx), Nat.is_lt(n_prompt, n_next))
 
+# The part decided before the opening is rendered (the shell renders nothing when it is false).
 # flag:     the server was started with --turn-prefill
 # media:    the conversation holds images or videos (their rows need the vision tower's output)
-# ended:    the reply ended by itself (a stop or a tool call: not cut by its token limit, a cancel
-#           or an error)
+# ended:    the reply ended and was written whole (not cancelled, not failed): the client can send
+#           it back in its next turn
 # lanes:    the model's lanes (--parallel); the prefill runs on the single-stream engine only
+def tp_may_offer(flag: Bool, media: Bool, ended: Bool, lanes: Nat) -> Bool:
+  Bool.and(flag, Bool.and(Bool.not(media), Bool.and(ended, Nat.is_eq(lanes, 1n))))
+
+# The whole decision, once the opening is rendered: the same facts (media now also counts what
+# the rendering carries), and the opening fits.
 # n_next:   tokens of the next turn's opening
 # n_prompt: tokens of the prompt the reply came from
 # max_ctx:  the model's served context
 def tp_wanted(flag: Bool, media: Bool, ended: Bool, lanes: Nat, n_next: Nat, n_prompt: Nat, max_ctx: Nat) -> Bool:
-  Bool.and(flag, Bool.and(Bool.not(media), Bool.and(ended, Bool.and(Nat.is_eq(lanes, 1n), tp_fits(n_next, n_prompt, max_ctx)))))
+  Bool.and(tp_may_offer(flag, media, ended, lanes), tp_fits(n_next, n_prompt, max_ctx))
 
 # promise: a server started without --turn-prefill never prefills a turn on its own.
 # harm: the card runs work nobody asked for, and the prefix positions an operator relies on change.
-# catches: tp_wanted drops the flag from its conjunction, so every reply leaves a turn prefill pending
-law tp_wanted_needs_flag:
+# catches: tp_may_offer drops the flag from its conjunction, so every reply leaves a turn prefill pending
+law tp_offer_needs_flag:
   for +m: Bool
   for +e: Bool
   for +l: Nat
-  for +n: Nat
-  for +p: Nat
-  for +c: Nat
-  {tp_wanted(False{}, m, e, l, n, p, c) == False{} : Bool}
+  {tp_may_offer(False{}, m, e, l) == False{} : Bool}
 
-def tp_wanted_needs_flag(m, e, l, n, p, c):
+def tp_offer_needs_flag(m, e, l):
   {==}
 
 # promise: a turn prefill never covers a conversation with images or videos.
 # harm: the prefill would write the image positions without the vision tower's embeddings, and the next request could take over wrong rows.
-# catches: tp_wanted ignores media (Bool.not(media) replaced by True{}), so a conversation with an image is prefilled as text
-law tp_wanted_refuses_media:
+# catches: tp_may_offer ignores media (Bool.not(media) replaced by True{}), so a conversation with an image is prefilled as text
+law tp_offer_refuses_media:
   for +f: Bool
   for +e: Bool
   for +l: Nat
-  for +n: Nat
-  for +p: Nat
-  for +c: Nat
-  {tp_wanted(f, True{}, e, l, n, p, c) == False{} : Bool}
+  {tp_may_offer(f, True{}, e, l) == False{} : Bool}
 
-def tp_wanted_refuses_media(f, e, l, n, p, c):
+def tp_offer_refuses_media(f, e, l):
   tp_and1_false(f)
 
-# promise: a reply cut by its limit, a cancel or an error leaves no turn prefill.
+# promise: a reply that did not end whole (a cancel, an error) leaves no turn prefill.
 # harm: the opening of a turn that will not follow is prefilled, and a cancelled reply keeps the card busy after the client left.
-# catches: tp_wanted ignores ended, so a cancelled reply still starts a prefill
-law tp_wanted_needs_an_ended_reply:
+# catches: tp_may_offer ignores ended, so a cancelled reply still starts a prefill
+law tp_offer_needs_an_ended_reply:
   for +f: Bool
   for +m: Bool
   for +l: Nat
-  for +n: Nat
-  for +p: Nat
-  for +c: Nat
-  {tp_wanted(f, m, False{}, l, n, p, c) == False{} : Bool}
+  {tp_may_offer(f, m, False{}, l) == False{} : Bool}
 
-def tp_wanted_needs_an_ended_reply(f, m, l, n, p, c):
+def tp_offer_needs_an_ended_reply(f, m, l):
   tp_and2_false(f, Bool.not(m))
 
 # promise: a model served with several lanes never gets a turn prefill.
 # harm: the prefill would run on the single-stream path beside a lane session that owns the engine's state.
-# catches: tp_wanted drops the lane test (Nat.is_eq(lanes, 1n) replaced by True{}), so a model with lanes is prefilled
-law tp_wanted_one_lane_only:
+# catches: tp_may_offer drops the lane test (Nat.is_eq(lanes, 1n) replaced by True{}), so a model with lanes is prefilled
+law tp_offer_one_lane_only:
+  for +f: Bool
+  for +m: Bool
+  for +e: Bool
+  for +l: Nat
+  {tp_may_offer(f, m, e, Nat.add(2n, l)) == False{} : Bool}
+
+def tp_offer_one_lane_only(f, m, e, l):
+  tp_and3_false(f, Bool.not(m), e)
+
+# promise: the whole decision never wants a turn prefill the first part would not offer.
+# harm: a conversation with images, a model with lanes, or a server without the flag gets a prefill after its opening is rendered.
+# catches: tp_wanted drops tp_may_offer from its conjunction (only tp_fits left), so the offer rules are skipped once rendered
+law tp_wanted_needs_the_offer:
   for +f: Bool
   for +m: Bool
   for +e: Bool
@@ -126,10 +142,10 @@ law tp_wanted_one_lane_only:
   for +n: Nat
   for +p: Nat
   for +c: Nat
-  {tp_wanted(f, m, e, Nat.add(2n, l), n, p, c) == False{} : Bool}
+  {Bool.and(tp_wanted(f, m, e, l, n, p, c), Bool.not(tp_may_offer(f, m, e, l))) == False{} : Bool}
 
-def tp_wanted_one_lane_only(f, m, e, l, n, p, c):
-  tp_and3_false(f, Bool.not(m), e)
+def tp_wanted_needs_the_offer(f, m, e, l, n, p, c):
+  tp_and_not_self(tp_may_offer(f, m, e, l), tp_fits(n, p, c))
 
 # promise: a turn prefill is never longer than the engine can prefill within the served context.
 # harm: the engine is handed a prompt past its context: refused, or rows written past the planned KV.
@@ -145,8 +161,8 @@ law tp_wanted_fits_the_context:
   {tp_wanted(f, m, e, l, Nat.add(c, k), p, c) == False{} : Bool}
 
 def tp_wanted_fits_the_context(f, m, e, l, c, k, p):
-  %tp_add_not_lt(c, k) : {Bool.and(f, Bool.and(Bool.not(m), Bool.and(e, Bool.and(Nat.is_eq(l, 1n), Bool.and(_, Nat.is_lt(p, Nat.add(c, k))))))) == False{} : Bool}
-  tp_and4_false(f, Bool.not(m), e, Nat.is_eq(l, 1n))
+  %tp_add_not_lt(c, k) : {Bool.and(tp_may_offer(f, m, e, l), Bool.and(_, Nat.is_lt(p, Nat.add(c, k)))) == False{} : Bool}
+  tp_and1_false(tp_may_offer(f, m, e, l))
 
 # promise: with the feature on, a single-lane text conversation whose reply ended leaves its next turn's opening to prefill when it fits.
 # catches: tp_wanted returns False{}, so the feature never runs

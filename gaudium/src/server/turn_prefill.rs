@@ -78,20 +78,17 @@ pub(super) fn next_turn_body(val: &JsonValue, reply: JsonValue, first_call: Opti
     Some(JsonValue::Object(out))
 }
 
-/// The tokens of the next turn's opening: `body` rendered as a request is, cut where the
-/// placeholder starts. `None` when the template does not show the placeholder, or the rendering
-/// carries images or videos.
-pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue) -> Option<Vec<i32>> {
+/// The tokens of the next turn's opening (`body` rendered as a request is, cut where the
+/// placeholder starts) and whether the rendering carries images or videos. `None` when the
+/// template does not show the placeholder.
+pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue) -> Option<(Vec<i32>, bool)> {
     let prompt = prepare_prompt(a2ui, m, body).ok()?;
-    if !prompt.media.is_empty() {
-        return None;
-    }
     let at = prompt.text.find(MARK)?;
-    Some(m.tokenizer.encode(&prompt.text[..at], true))
+    Some((m.tokenizer.encode(&prompt.text[..at], true), !prompt.media.is_empty()))
 }
 
 /// After a reply: leaves the next turn's opening pending when the verified rule wants it.
-/// `ended`: the reply ended by itself; `n_prompt`: its prompt's tokens; `media`: the request
+/// `ended`: the reply ended whole (not cancelled or failed); `n_prompt`: its prompt's tokens; `media`: the request
 /// carried images or videos.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn offer(
@@ -103,19 +100,20 @@ pub(super) fn offer(
     n_prompt: u64,
     media: bool,
 ) {
-    if !state.cfg.turn_prefill {
+    let m = &state.models[idx];
+    // decided before anything is rendered (with the feature off, nothing is)
+    if !crate::verified::tp_may_offer(state.cfg.turn_prefill, media, ended, m.lanes as u64) {
         return;
     }
-    let m = &state.models[idx];
     let Ok(reply) = json::parse_json(&super::assistant_message_json(parser)) else {
         return;
     };
     let first_call = parser.tool_calls().first().map(|c| c.id.as_str());
-    let ids = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.cfg.a2ui, m, &b));
-    let Some(ids) = ids else { return };
+    let opening = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.cfg.a2ui, m, &b));
+    let Some((ids, opening_media)) = opening else { return };
     let wanted = crate::verified::tp_wanted(
         state.cfg.turn_prefill,
-        media,
+        media || opening_media,
         ended,
         m.lanes as u64,
         ids.len() as u64,
@@ -135,7 +133,9 @@ pub(super) fn run(state: &AppState) {
         let mut pending = state.turn.job.lock().unwrap();
         let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
         let same = pending.as_ref().is_some_and(|j| s.resident_idx == Some(j.idx));
-        let waiting: u64 = s.waiting.iter().map(|&w| w as u64).sum();
+        // requests waiting for the card, and lane sessions that hold or wait for its turn (their
+        // requests have left the waiting count already)
+        let waiting: u64 = s.waiting.iter().map(|&w| w as u64).sum::<u64>() + state.lanes.sessions();
         if !crate::verified::tp_starts(
             pending.is_some(),
             same,
@@ -171,7 +171,9 @@ pub(super) fn run(state: &AppState) {
             Err(e) => eprintln!("[turn-prefill] {}: {e}", state.models[job.idx].id),
         }
     }
-    state.slot.lock().unwrap().engine = Some(engine);
+    let mut s = state.slot.lock().unwrap();
+    s.prefix = engine.prefix_stats();
+    s.engine = Some(engine);
 }
 
 #[cfg(test)]
