@@ -129,12 +129,17 @@ impl CardQueueConfig {
     }
 
     fn dir_of_tool(tool: &Path, path: &std::ffi::OsStr) -> Result<PathBuf, String> {
-        // as the process start finds it: a name without a directory is looked up on PATH only
+        use std::os::unix::fs::PermissionsExt;
+        // as the process start finds it: a name without a directory is looked up on PATH only,
+        // where a file that cannot be executed is passed over
+        let executable = |p: &PathBuf| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
         let found = if tool.components().count() == 1 && tool.file_name() == Some(tool.as_os_str())
         {
             std::env::split_paths(path)
                 .map(|d| d.join(tool))
-                .find(|p| p.is_file())
+                .find(executable)
         } else {
             Some(tool.to_path_buf())
         };
@@ -962,7 +967,9 @@ impl CardQueue {
             .view
             .others(&self.cfg.owner, std::process::id(), now_unix());
         let facts = IdleFacts {
-            active,
+            // a load that has begun or waits (a model switch from the engine endpoint included)
+            // counts like a request
+            active: active.saturating_add(g.wanted),
             hold,
             // a lock that was broken from outside goes like an explicit park
             park: g.lost,
@@ -1409,9 +1416,18 @@ pub(super) mod tests {
         fs::create_dir_all(d.join("bin")).unwrap();
         fs::create_dir_all(d.join("links")).unwrap();
         fs::write(d.join("bin/queue-tool"), "").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(d.join("bin/queue-tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        // earlier on PATH, but not executable: passed over
+        fs::create_dir_all(d.join("plain/bin")).unwrap();
+        fs::write(d.join("plain/bin/queue-tool"), "").unwrap();
         std::os::unix::fs::symlink(d.join("bin/queue-tool"), d.join("links/queue-tool")).unwrap();
         let want = fs::canonicalize(&d).unwrap();
-        let path = std::ffi::OsString::from(format!("/nonexistent:{}", d.join("links").display()));
+        let path = std::ffi::OsString::from(format!(
+            "/nonexistent:{}:{}",
+            d.join("plain/bin").display(),
+            d.join("links").display()
+        ));
         let of = |t: &Path| CardQueueConfig::dir_of_tool(t, &path);
         assert_eq!(
             of(Path::new("queue-tool")).unwrap(),
@@ -2025,6 +2041,9 @@ esac
         let why = q.idle_verdict(0, false, 60).unwrap();
         assert!(why.contains("dev/a"), "{why}");
         assert_eq!(q.idle_verdict(0, true, 99_999), None, "hold");
+        let w = q.want();
+        assert_eq!(q.idle_verdict(0, false, 60), None, "a load wants the card");
+        drop(w);
         q.shutdown();
         let _ = fs::remove_dir_all(&d);
     }

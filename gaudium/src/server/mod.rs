@@ -1396,8 +1396,21 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
+        self.park_when(admin_parked, &|| Some(reason.to_string()))
+    }
+
+    /// [`Self::park`] if `why`, asked while no other card operation runs, gives a reason.
+    fn park_when(
+        &self,
+        admin_parked: bool,
+        why: &dyn Fn() -> Option<String>,
+    ) -> Result<(), String> {
         let _claim = self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
+        let Some(reason) = why() else {
+            return Ok(());
+        };
+        let reason = reason.as_str();
         let mut s = self.slot.lock().unwrap();
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {
             return Err("cannot release card while a request is active".into());
@@ -2318,33 +2331,37 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     break;
                 }
                 thread::sleep(every);
-                let (active, admitted, hold, idle_s, lifecycle_state) = {
-                    let s = st.slot.lock().unwrap();
-                    (
-                        s.active_requests,
-                        // admitted requests that wait for their turn run next: busy, too
-                        s.active_requests + s.waiting.iter().sum::<u64>(),
-                        s.hold,
-                        s.last_activity.elapsed().as_secs(),
-                        s.lifecycle.as_card_state(),
-                    )
-                };
-                let verdict = match &st.card {
-                    // a member of the queue: the verified idle rules over what the queue shows
-                    Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
-                    None => {
-                        let facts = IdleFacts {
-                            active,
-                            hold,
-                            idle_s,
-                            ..IdleFacts::default()
-                        };
-                        idle_releases(lifecycle_state, &facts, &limits)
-                            .then(|| "idle auto-release (will reload on next chat)".to_string())
+                let verdict = || {
+                    let (active, admitted, hold, idle_s, lifecycle_state) = {
+                        let s = st.slot.lock().unwrap();
+                        (
+                            s.active_requests,
+                            // admitted requests that wait for their turn run next: busy, too
+                            s.active_requests + s.waiting.iter().sum::<u64>(),
+                            s.hold,
+                            s.last_activity.elapsed().as_secs(),
+                            s.lifecycle.as_card_state(),
+                        )
+                    };
+                    match &st.card {
+                        // a member of the queue: the verified idle rules over what the queue shows
+                        Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+                        None => {
+                            let facts = IdleFacts {
+                                active,
+                                hold,
+                                idle_s,
+                                ..IdleFacts::default()
+                            };
+                            idle_releases(lifecycle_state, &facts, &limits)
+                                .then(|| "idle auto-release (will reload on next chat)".to_string())
+                        }
                     }
                 };
-                if let Some(reason) = verdict {
-                    let _ = st.park(false, &reason);
+                if verdict().is_some() {
+                    // asked again once no other card operation runs: a load that came first is not
+                    // undone
+                    let _ = st.park_when(false, &verdict);
                 }
             })
             .ok();
