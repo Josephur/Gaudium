@@ -26,6 +26,9 @@ ec410dbfdb6a3e2e  af_frame_real_complete  law af_frame_real_complete : for + i :
 d16203fab01db7a6  af_rate_len_covers  law af_rate_len_covers : for + l : Nat for + f : Nat for + t : Nat { Bool.or ( Nat.is_eq ( f , 0n ) , Nat.is_lt ( Nat.mul ( l , t ) , Nat.mul ( 1n + af_rate_len ( l , f , t ) , f ) ) ) == True { } : Bool }
 # promise af_rate_len_covers: the samples made at the new rate fall short of the clip's length by less than one sample.
 # harm af_rate_len_covers: the end of a resampled clip is dropped silently.
+5bd89419be2606f7  af_rate_len_inside  law af_rate_len_inside : for + l : Nat for + f : Nat for + t : Nat { Bool.or ( Nat.is_eq ( f , 0n ) , Nat.is_lt ( Nat.mul ( af_rate_len ( l , f , t ) , f ) , Nat.add ( Nat.mul ( l , t ) , f ) ) ) == True { } : Bool }
+# promise af_rate_len_inside: the last sample made at the new rate lies inside the clip: (count - 1) * from < len * to.
+# harm af_rate_len_inside: output samples are made for times past the end of the clip, from the interpolation's zero padding or past the decoded buffer.
 2e77501b6c8f5574  af_resampled_covers  law af_resampled_covers : for + l : Nat for + f : Nat for + t : Nat for + c : Nat { Bool.or ( Nat.is_le ( af_rate_len ( l , f , t ) , af_resampled ( l , f , t , c ) ) , Nat.is_le ( c , af_resampled ( l , f , t , c ) ) ) == True { } : Bool }
 # promise af_resampled_covers: a resampler makes the whole clip at the new rate unless it is longer than the cap, and then the cap's worth.
 # harm af_resampled_covers: the end of a resampled clip is dropped silently.
