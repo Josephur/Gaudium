@@ -25,9 +25,9 @@
 //! Every lever is a field of [`PrefillOpts`] (`--prefill k=v,..` or `GAUDIUM_PREFILL`); with all
 //! of them off the engine builds the plain per-layer recipes of `qwen3.rs`, bit for bit.
 //!
-//! Scratch: a tile recipe's activations are persistent tensors (the compiler never has to place
-//! them), and only one tile recipe runs at a time, so all of them are laid out in ONE planned
-//! region sized by the largest recipe ([`TileRt::plan_bytes`]): nothing is allocated per recipe.
+//! Tile recipes share a planned region for their persistent scratch tensors, sized by
+//! [`TileRt::plan_bytes`]. The graph compiler places intermediate tensors. In grouped
+//! attention it can place the group results directly in slices of the joined outputs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -2527,19 +2527,11 @@ mod tests {
                 .count(),
             16
         );
-        // Only the joined outputs need launch buffers. Pinning the parts too forces
-        // the compiler to insert copies to join them.
-        let (layout, grouped) = scratch_layout(&att);
-        for output in ["stats", "ao_part"] {
-            assert!(layout.contains_key(&format!("L_{output}")));
-            for group in 0..16 {
-                assert!(!layout.contains_key(&format!("L_g{group}_{output}")));
-            }
-        }
+        let (_, grouped) = scratch_layout(&att);
         let one = TileForm { groups: 1, ..form };
         let att1 = build_attn_tile_graph(&spec, 256, 262144, 64, &one, &[], &[]);
         let (_, single) = scratch_layout(&att1);
-        assert!(grouped >= single && grouped < single + single / 8);
+        assert_eq!(grouped, single);
 
         // half-width core: BF16 scores and FP8 P halve the big buffers
         let h8 = TileForm { s16: 2, ..form };
@@ -2550,6 +2542,27 @@ mod tests {
             .iter()
             .any(|s| s.0 == "fp8_one"));
         assert!(!scratch_layout(&att8).0.contains_key("fp8_one"));
+    }
+
+    #[test]
+    fn grouped_attention_plans_only_the_joined_outputs_for_tails_and_wavefronts() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let tail = build_attn_tile_graph(&spec, 511, 262144, 64, &form, &[], &[]);
+        let key = WaveKey { first: Some(FirstHalf::Attn(64)), second: true };
+        let wave = build_wave_graph(&spec, 512, 262144, key, &form, &[], &[]).unwrap();
+        for graph in [tail, wave] {
+            let layout = scratch_layout(&graph).0;
+            for output in ["stats", "ao_part"] {
+                assert!(layout.contains_key(&format!("L_{output}")));
+                for group in 0..16 {
+                    let part = format!("L_g{group}_{output}");
+                    assert!(graph.find_tensor(&part).is_some());
+                    assert!(!layout.contains_key(&part));
+                }
+            }
+        }
     }
 }
 
