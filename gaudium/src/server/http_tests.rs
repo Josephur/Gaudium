@@ -68,6 +68,13 @@ impl GenEngine for ScriptedEngine {
         Ok(())
     }
 
+    fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
+        // recorded beside the images, as (1, tokens, mel values)
+        self.pending_images
+            .extend(clips.iter().map(|c| (1, c.tokens, c.mel.len())));
+        Ok(())
+    }
+
     fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
         let last = self.images.lock().unwrap().last().cloned()?;
         (!last.is_empty()).then(|| crate::vision::VisionReport {
@@ -334,6 +341,7 @@ fn harness_with(
             gen_defaults: SamplerDefaults::FALLBACK,
             vision: None,
             n_ctx_train: None,
+            audio: None,
             lanes: 1,
         }
     };
@@ -383,6 +391,7 @@ fn harness_with(
             vision: true,
             vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
             vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+            audio_max_tokens: 0,
             prefix_slots: 0,
             mcp_proxy: ProxyOptions::default(),
             pdf: crate::pdf::Limits::default(),
@@ -496,6 +505,7 @@ fn model_harness_with(
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        audio: None,
         lanes: 1,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
@@ -575,6 +585,8 @@ const VISION_TEMPLATE: &str = r#"{%- set image_count = namespace(value=0) %}
                     {{- 'Video ' ~ video_count.value ~ ': ' }}
                 {%- endif %}
                 {{- '<|vision_start|><|video_pad|><|vision_end|>' }}
+            {%- elif item.type == 'audio' %}
+                {{- '<|audio|>' }}
             {%- elif 'text' in item %}
                 {{- item.text }}
             {%- else %}
@@ -597,6 +609,11 @@ const VISION_TEMPLATE: &str = r#"{%- set image_count = namespace(value=0) %}
 /// The harness with a vision-language model: the template above, and a tower planned for
 /// images of `max_patches` patches and `max_tokens` image tokens per request.
 fn vision_harness(max_patches: u64, max_tokens: u64) -> Harness {
+    media_harness(max_patches, max_tokens, None)
+}
+
+/// The vision harness whose model also takes audio clips (`audio`).
+fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::AudioServe>) -> Harness {
     let h = harness();
     let m = &h.state.models[0];
     let (chat, _) = ChatTemplate::from_parts(VISION_TEMPLATE, None).unwrap();
@@ -621,6 +638,7 @@ fn vision_harness(max_patches: u64, max_tokens: u64) -> Harness {
             VisionServe::new(vs, max_patches, max_tokens, MediaLimits::default()).unwrap(),
         ),
         n_ctx_train: None,
+        audio,
         lanes: 1,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
@@ -1799,6 +1817,7 @@ fn served_engine_configuration_follows_the_server_options() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
         prefix_slots: 5,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
@@ -2402,6 +2421,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
         pdf: crate::pdf::Limits::default(),
@@ -3056,6 +3076,7 @@ fn lane_harness(n: usize) -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        audio: None,
         lanes: n,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
@@ -3688,6 +3709,7 @@ fn two_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        audio: None,
         lanes: 1,
     };
     st.models.push(other);
@@ -4076,6 +4098,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         vision: false,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
         tls_cert: None,
@@ -4323,6 +4346,7 @@ fn three_model_harness() -> Harness {
         gen_defaults: m.gen_defaults,
         vision: None,
         n_ctx_train: None,
+        audio: None,
         lanes: 1,
     };
     st.models.push(third);
@@ -5855,6 +5879,59 @@ fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
     let entries = logprob_entries(&choices);
     assert!(!entries.is_empty(), "expected streamed logprobs entries: {text}");
     assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn audio_clips_reach_the_engine_as_the_processors_runs() {
+    let serve = audio_in::AudioServe {
+        budget: crate::engine::gemma4::audio::AudioBudget::new(100, 750).unwrap(),
+        dims: audio_in::tests::e4b_dims(),
+    };
+    let h = media_harness(4096, 16384, Some(serve));
+    let (_, props) = h.get("/props");
+    let props = json::parse_json(&props).unwrap();
+    assert_eq!(at(&props, &["modalities", "audio"]).as_bool(), Some(true));
+    assert_eq!(at(&props, &["audio", "max_clip_tokens"]).as_u64(), Some(100));
+    let (_, models) = h.get("/v1/models");
+    assert!(models.contains("\"input_modalities\":[\"text\",\"file\",\"image\",\"video\",\"audio\"]"), "{models}");
+    // 3.5 s at 16 kHz: 88 soft tokens
+    let b64 = audio_in::tests::b64(&audio_in::tests::wav(56_000, 16_000));
+    let body = |parts: &str| format!(r#"{{"messages":[{{"role":"user","content":[{parts},{{"type":"text","text":"What is said?"}}]}}],"max_tokens":4}}"#);
+    let one = format!(r#"{{"type":"input_audio","input_audio":{{"data":"{b64}","format":"wav"}}}}"#);
+    let (status, text) = h.post("/gaudium/count_tokens", &body(&one));
+    assert_eq!(status, 200, "{text}");
+    let c = json::parse_json(&text).unwrap();
+    assert_eq!(at(&c, &["audio_clips"]).as_u64(), Some(1));
+    assert_eq!(at(&c, &["audio_tokens"]).as_u64(), Some(88));
+    h.replies.lock().unwrap().push_back("It says hello.".into());
+    let (status, text) = h.post("/v1/chat/completions", &body(&one));
+    assert_eq!(status, 200, "{text}");
+    let prompt = h.prompts.lock().unwrap().last().cloned().unwrap();
+    let run = format!("<|audio>{}<audio|>", "<|audio|>".repeat(88));
+    assert!(prompt.contains(&format!("{run}What is said?")), "{prompt}");
+    // the engine got the clip's features
+    let seen = h.images.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(seen, vec![(1, 88, 349 * 128)]);
+    // two clips are more than the 100 audio tokens this model takes a request
+    let (status, text) = h.post("/v1/chat/completions", &body(&format!("{one},{one}")));
+    assert_eq!(status, 400);
+    assert!(text.contains("176") && text.contains("100"), "{text}");
+    // a format other than WAV
+    let mp3 = r#"{"type":"input_audio","input_audio":{"data":"AA==","format":"mp3"}}"#;
+    let (status, text) = h.post("/v1/chat/completions", &body(mp3));
+    assert_eq!(status, 400);
+    assert!(text.contains("WAV"), "{text}");
+    // the Messages API's audio block and the Responses API's input_audio part
+    h.replies.lock().unwrap().push_back("Hello.".into());
+    let msg = format!(r#"{{"model":"vl","max_tokens":4,"messages":[{{"role":"user","content":[{{"type":"audio","source":{{"type":"base64","media_type":"audio/wav","data":"{b64}"}}}},{{"type":"text","text":"What is said?"}}]}}]}}"#);
+    let (status, text) = h.post("/v1/messages", &msg);
+    assert_eq!(status, 200, "{text}");
+    assert!(h.prompts.lock().unwrap().last().unwrap().contains(&run));
+    h.replies.lock().unwrap().push_back("Hello.".into());
+    let resp = format!(r#"{{"model":"vl","max_output_tokens":4,"input":[{{"role":"user","content":[{{"type":"input_audio","input_audio":{{"data":"{b64}","format":"wav"}}}},{{"type":"input_text","text":"What is said?"}}]}}]}}"#);
+    let (status, text) = h.post("/v1/responses", &resp);
+    assert_eq!(status, 200, "{text}");
+    assert!(h.prompts.lock().unwrap().last().unwrap().contains(&run));
 }
 
 /// `--turn-prefill`: after a reply the engine prefills the next turn's opening (the conversation

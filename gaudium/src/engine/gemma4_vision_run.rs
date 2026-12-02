@@ -24,9 +24,9 @@ use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{
-    g4_lane, ikv_feat_cols, ikv_feat_next, ikv_feat_row, ikv_feat_start, ikv_feat_write_safe,
+    g4_lane, ikv_feat_cols, ikv_feat_row, ikv_feat_write_safe,
     g4v_add_part, g4v_image_budget, g4v_pad_cols, g4v_pool_w_one, g4v_recipe_rows, g4v_request_tokens, g4v_rot_neg,
-    g4v_rot_quarter, g4v_rot_src, ikv_rows_match,
+    g4v_rot_quarter, g4v_rot_src,
     vis_grid_fits, vis_rows_fit,
 };
 use crate::vision::preprocess::PreparedImage;
@@ -49,6 +49,9 @@ pub struct G4vGeo {
     pub max_tokens: u64,
     /// Columns of the feature buffer.
     pub feat_cols: u64,
+    /// Columns behind an image's last soft token that its recipe may write (the unified
+    /// recipe's fixed rows).
+    pub pad_cols: u64,
 }
 
 impl G4vGeo {
@@ -96,7 +99,17 @@ impl G4vGeo {
             max_n,
             max_tokens,
             feat_cols,
+            pad_cols: cap,
         }))
+    }
+
+    /// Makes room in the feature buffer for `tokens` audio soft tokens a request and `pad`
+    /// columns an audio recipe may write behind a clip's tokens (the buffer holds the soft tokens
+    /// of a request's images and clips in prompt order).
+    pub fn with_audio(&mut self, tokens: u64, pad: u64) -> Result<(), String> {
+        self.feat_cols = crate::verified::g4a_feat_cols(self.max_tokens, tokens, self.pad_cols, pad)
+            .ok_or("the feature buffer's column count overflows")?;
+        Ok(())
     }
 
     /// The image path's recipes for `n` (tower: patches of one image; unified: its fixed rows).
@@ -415,7 +428,8 @@ pub struct G4Vision {
     pending: Vec<PreparedImage>,
     pub req: Option<VisRequest>,
     report: Option<VisionReport>,
-    last_tokens: u64,
+    /// Feature columns and tokens of the last request's images.
+    last: Vec<(u64, u64)>,
 }
 
 impl G4Vision {
@@ -433,7 +447,7 @@ impl G4Vision {
             pending: Vec::new(),
             req: None,
             report: None,
-            last_tokens: 0,
+            last: Vec::new(),
         }
     }
 
@@ -547,106 +561,76 @@ impl G4Vision {
         self.report.clone()
     }
 
-    /// Lays the request's images over its prompt: the pad rows must be the images' tokens in
-    /// order (one run per image). Takes the pending images (also when it fails).
-    pub fn begin_request(&mut self, prompt_ids: &[i32]) -> Result<Vec<PreparedImage>, String> {
-        let images = std::mem::take(&mut self.pending);
+    /// The pending images of the next request (taken by the request's start, also when it fails);
+    /// the previous request's layout and report are dropped.
+    pub fn take_pending(&mut self) -> Vec<PreparedImage> {
         self.req = None;
         self.report = None;
-        let runs = pad_runs(prompt_ids, self.geo.spec.image_token_id);
-        if images.is_empty() {
-            if !runs.is_empty() {
-                return Err("the prompt holds image placeholders but the request has no image".into());
-            }
-            return Ok(images);
-        }
-        let rows: usize = runs.iter().map(|r| r.1).sum();
-        let feats: u64 = images.iter().map(|i| i.n_tokens() as u64).sum();
-        if !ikv_rows_match(rows as u64, feats) || runs.len() != images.len() {
-            return Err(format!(
-                "the prompt has {} image placeholder runs of {rows} rows for {} images of {feats} tokens",
-                runs.len(),
-                images.len()
-            ));
-        }
-        for (k, (r, im)) in runs.iter().zip(&images).enumerate() {
-            if !ikv_rows_match(r.1 as u64, im.n_tokens() as u64) {
-                return Err(format!(
-                    "image {k}: {} placeholder rows for {} tokens",
-                    r.1,
-                    im.n_tokens()
-                ));
-            }
-        }
-        let fidx = feature_rows(prompt_ids.len(), &runs);
-        self.req = Some(VisRequest { fidx, blocks: runs });
-        Ok(images)
+        self.last.clear();
+        std::mem::take(&mut self.pending)
     }
 
-    /// Runs the image path over the request's images into the feature buffer (synced).
-    pub fn encode(
+    /// Runs the image path over one image of the request into the feature buffer at column
+    /// `off` (synced; the request's report adds it).
+    pub fn encode_at(
         &mut self,
         dev: &HpuDevice,
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         driver: &str,
-        images: &[PreparedImage],
+        im: &PreparedImage,
+        off: u64,
     ) -> Result<(), String> {
-        let mut rep = VisionReport {
-            images: images.len(),
-            ..VisionReport::default()
-        };
-        let mut off = ikv_feat_start();
-        for im in images {
-            let n = self.image_rows(im);
-            let t0 = Instant::now();
-            if !self.recipes.contains_key(&n) {
-                let mut v = Vec::new();
-                for gb in self.geo.graphs(n, &self.elf) {
-                    let mut r = gb
-                        .compile(Arc::clone(api), cache, driver)
-                        .map_err(|e| format!("compile vision recipe for {n}: {e}"))?;
-                    if r.ws_size > dev.shared_workspace().1 {
-                        return Err(format!(
-                            "vision recipe {} needs a workspace of {} bytes, more than the planned {}",
-                            r.name,
-                            r.ws_size,
-                            dev.shared_workspace().1
-                        ));
-                    }
-                    r.bind_shared_workspace(dev)
-                        .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-                    v.push(r);
+        let n = self.image_rows(im);
+        let t0 = Instant::now();
+        if !self.recipes.contains_key(&n) {
+            let mut v = Vec::new();
+            for gb in self.geo.graphs(n, &self.elf) {
+                let mut r = gb
+                    .compile(Arc::clone(api), cache, driver)
+                    .map_err(|e| format!("compile vision recipe for {n}: {e}"))?;
+                if r.ws_size > dev.shared_workspace().1 {
+                    return Err(format!(
+                        "vision recipe {} needs a workspace of {} bytes, more than the planned {}",
+                        r.name,
+                        r.ws_size,
+                        dev.shared_workspace().1
+                    ));
                 }
-                self.recipes.insert(n, v);
+                r.bind_shared_workspace(dev)
+                    .map_err(|e| format!("bind {} ws: {e}", r.name))?;
+                v.push(r);
             }
-            rep.compile_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            let tokens = im.n_tokens() as u64;
-            let cols = match self.geo.d.kind {
-                G4vKind::Tower => tokens,
-                G4vKind::Unified => self.geo.max_n,
-            };
-            if !ikv_feat_write_safe(off, cols, self.geo.feat_cols) {
-                return Err(format!(
-                    "image features at column {off} (+{cols}) leave the feature buffer of {} columns",
-                    self.geo.feat_cols
-                ));
-            }
-            let t1 = Instant::now();
-            self.upload_inputs(dev, im)?;
-            rep.prep_ms += t1.elapsed().as_secs_f64() * 1000.0;
-            let t2 = Instant::now();
-            self.launch_chain(dev, n, off)?;
-            // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
-            unsafe { dev.sync_stream(dev.compute_stream()) }
-                .map_err(|e| format!("sync vision: {e}"))?;
-            rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
-            rep.patches += im.n_patches() as u64;
-            rep.image_tokens += tokens;
-            off = ikv_feat_next(off, tokens);
+            self.recipes.insert(n, v);
         }
-        self.last_tokens = rep.image_tokens;
-        self.report = Some(rep);
+        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tokens = im.n_tokens() as u64;
+        let cols = match self.geo.d.kind {
+            G4vKind::Tower => tokens,
+            G4vKind::Unified => self.geo.max_n,
+        };
+        if !ikv_feat_write_safe(off, cols, self.geo.feat_cols) {
+            return Err(format!(
+                "image features at column {off} (+{cols}) leave the feature buffer of {} columns",
+                self.geo.feat_cols
+            ));
+        }
+        let t1 = Instant::now();
+        self.upload_inputs(dev, im)?;
+        let prep_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        self.launch_chain(dev, n, off)?;
+        // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
+        unsafe { dev.sync_stream(dev.compute_stream()) }
+            .map_err(|e| format!("sync vision: {e}"))?;
+        let rep = self.report.get_or_insert_with(VisionReport::default);
+        rep.images += 1;
+        rep.compile_ms += compile_ms;
+        rep.prep_ms += prep_ms;
+        rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
+        rep.patches += im.n_patches() as u64;
+        rep.image_tokens += tokens;
+        self.last.push((off, tokens));
         Ok(())
     }
 
@@ -751,15 +735,20 @@ impl G4Vision {
         }
     }
 
-    /// The soft tokens of the last image request (`tokens x out` BF16), read back from HBM.
+    /// The soft tokens of the last request's images (`tokens x out` BF16, in prompt order), read
+    /// back from HBM.
     pub fn read_features(&self, dev: &HpuDevice) -> Result<Vec<u8>, String> {
-        if self.last_tokens == 0 {
+        if self.last.is_empty() {
             return Err("no image request has run on this engine".into());
         }
         let row = self.geo.d.out * 2;
-        let mut out = vec![0u8; (self.last_tokens * row) as usize];
-        dev.copy_d2h_sync(self.feat + row, &mut out)
-            .map_err(|e| format!("read image features: {e}"))?;
+        let mut out = Vec::new();
+        for &(col, tokens) in &self.last {
+            let mut b = vec![0u8; (tokens * row) as usize];
+            dev.copy_d2h_sync(self.feat + col * row, &mut b)
+                .map_err(|e| format!("read image features: {e}"))?;
+            out.extend_from_slice(&b);
+        }
         Ok(out)
     }
 }

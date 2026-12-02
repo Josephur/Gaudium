@@ -482,6 +482,12 @@ Serve options:
                         grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)
   --vision-max-tokens <N>  Image tokens one request may hold, all images and video
                         frames together (default: 16384; 10 KiB of device memory each)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio
+                        input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where
+                        the E sizes' processor cuts a clip; 0: no audio input). The E
+                        sizes' encoder (about 0.6 GB of weights) and its buffers are
+                        planned for the longest clip this allows; it needs the model's
+                        image path
   --model-vision <id=N|off>  The vision tower of model <id> instead of the two options
                         above: its largest image in patches, or off for text only
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
@@ -815,6 +821,17 @@ Generate options:
   --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);
                         slightly faster, slightly less accurate image embeddings
   --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file
+  --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;
+                        the 12B: frames of 640 samples, a clip past the budget refused),
+                        repeatable, in prompt order, for the first request; a text
+                        prompt gets one placeholder run per clip (where it writes
+                        <|audio|>, else in front). The clips' soft tokens land in the
+                        image path's feature buffer, so the image path is planned too
+                        (--vision-max-patches, default 4096)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold (default with --audio:
+                        750, one 30 s clip; 0: no audio input); the encoder's buffers
+                        are planned for the longest clip it allows
+  --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)
   --dump-prompt-ids     Print the final prompt token IDs to stderr and continue
   --repeat <N>          Run the same request N times in one process (warm timings)
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once

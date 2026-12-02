@@ -312,6 +312,25 @@ impl Parts {
         Ok(())
     }
 
+    /// An audio block (`audio` with a base64 `source` of a WAV file, or the chat form
+    /// `input_audio`), passed on for the chat path to decode. The Messages API defines no audio
+    /// block; this server takes these for the models with audio input.
+    fn push_audio(&mut self, b: &JsonValue, path: &str) -> R<()> {
+        if let Some(ia) = b.get("input_audio").filter(|x| x.as_object().is_some()) {
+            self.parts
+                .push(obj(vec![("type", s("input_audio")), ("input_audio", ia.clone())]));
+        } else if let Some(src) = b.get("source").filter(|x| x.as_object().is_some()) {
+            self.parts
+                .push(obj(vec![("type", s("audio")), ("source", src.clone())]));
+        } else {
+            return bad(format!(
+                "{path}: an audio block needs a source object (type base64, a WAV file) or input_audio"
+            ));
+        }
+        self.has_image = true;
+        Ok(())
+    }
+
     fn is_empty(&self) -> bool {
         self.parts.is_empty()
     }
@@ -477,6 +496,7 @@ fn convert_user(
                 .get_or_insert_with(Parts::default)
                 .push_str(&document_text(b, &p)?),
             "image" => text.get_or_insert_with(Parts::default).push_image(b, &p)?,
+            "audio" | "input_audio" => text.get_or_insert_with(Parts::default).push_audio(b, &p)?,
             "tool_result" => {
                 if let Some(t) = text.take() {
                     msgs.push(user(t.into_content()));

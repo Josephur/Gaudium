@@ -949,7 +949,12 @@ fn user_content(c: &JsonValue, path: &str) -> R<JsonValue> {
                     format!("{pp}: an input_file part needs file_data (a base64 data: URL of a PDF or a text file), file_url or file_id"),
                 )
             }
-            "input_audio" => return refuse(&pp, format!("{pp}: audio input is not supported by this server")),
+            // a WAV clip (`input_audio: {data, format}`), decoded on the chat path for the models
+            // with audio input
+            "input_audio" => match present(p, "input_audio").filter(|x| x.as_object().is_some()) {
+                Some(ia) => out.push(obj(vec![("type", s("input_audio")), ("input_audio", ia.clone())])),
+                None => return refuse(&format!("{pp}.input_audio"), format!("{pp}.input_audio: an object with data (a WAV file as base64) is required")),
+            },
             k => return refuse(&format!("{pp}.type"), format!("{pp}.type: '{k}' content parts are not supported here")),
         }
     }
