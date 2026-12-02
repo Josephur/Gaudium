@@ -1,0 +1,158 @@
+# The Web UI
+
+The server serves a chat UI for its models at `/` (files from `--ui-dir`, default `./ui`). It is plain
+ES modules with Preact and htm vendored under `ui/vendor/`: no build step, no package manager. Everything
+it knows about the server comes from the HTTP API and the live event stream (`server.md`); everything it
+stores stays in the browser.
+
+## 1. Pages and state
+
+- One page: the conversation list on the left, the open conversation, the composer at the bottom, and the
+  live readout above the composer while a reply streams.
+- **Conversations** are kept in the browser's IndexedDB (database `gaudium-ui`, schema 2,
+  `ui/js/lib/migrate.js`), never on the server. A conversation is a tree: editing a message or
+  regenerating a reply makes a branch, and the arrows on a message switch between branches. **Export all
+  chats** writes them to one JSON file; **Import chats** reads such a file back.
+- **Settings** are kept in `localStorage` (`gaudium-ui.settings.v1`): section 11.
+- With an API key on the server, the key goes in Settings; the UI sends it as a Bearer token.
+
+## 2. The connection
+
+On load the UI reads `/props` and `/gaudium/ui`, and opens `/gaudium/events`. The `hello` event names the
+resident model, its context, its methods and what the server offers; `engine` events drive the card chip
+in the header (`card ready`, `card parked`, `waiting for the card`, `warming up`, `engine failed`). A
+closed event stream is reopened after 3 s. **Engine & Model** shows the engine state and its actions
+(start the engine, release the card, hold the card while idle) and the model's description.
+
+After a reload, the UI asks `POST /v1/streams/lookup` which of its replies are still running; such a reply
+is shown as running and can be stopped (`POST /v1/chat/completions/control`), but its text is not taken
+over: it reaches only the connection that asked for it.
+
+## 3. The composer
+
+Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ lists the shortcuts.
+
+### 3.1 The speculative method
+
+The method picker lists the methods the loaded engine runs (`hello.methods`, `server.md` 7.4) and sends the
+choice as `gaudium_method`. Some methods run greedy only (`methods.greedy_only`); picking one while the
+request would sample:
+
+- with the temperature left empty (the server's default is to sample): the request is sent at
+  temperature 0 and a `greedy` chip says so;
+- with a temperature above 0 set by hand: sampling wins, the server runs its sampled method instead
+  (the reply's `gaudium.method` names it), and a `sampled: <method>` chip says which.
+
+A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
+back when a model that runs it is loaded.
+
+### 3.2 Thinking and effort
+
+**Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
+lists the template's reasoning-effort levels (`/props` `chat_template_caps`). Earlier turns' reasoning is
+sent back by default (setting `sendReasoning`), so the template renders the history as the model wrote it
+and the engine can reuse the prompt's rows.
+
+### 3.3 Attachments
+
+The clip button, drag and drop, and paste attach files:
+
+- images, for a model with a vision tower;
+- videos and animations, drawn into frames in the browser (settings `videoFps`, `videoMaxFrames`,
+  `videoMaxSide`);
+- text files and PDFs; a PDF is read in the browser (setting `pdfMode`: `text` sends its text layer,
+  `images` its pages as images, for a vision model);
+- pasted text longer than `pasteToFile` characters becomes a text attachment.
+
+The composer's limits follow `/props` (image size, image tokens per request).
+
+## 4. Replies
+
+The reply streams as Markdown (headings, lists, tables, code with a copy button and highlighting, maths
+with KaTeX; both load on first need). The reasoning goes
+into a block above the answer, open while it streams and folded once the answer starts (setting
+`showReasoning`). A reply carries its numbers under it (tokens, time to first token, decode rate, the method
+that ran) and can be copied, regenerated or branched. **Stop** ends a reply; the engine stops at its next
+launch.
+
+## 5. Tools
+
+- The built-in tool `get_datetime` (setting `builtinTools`) runs in the browser.
+- MCP servers (Settings → MCP): each server's tools are offered to the model. A server is reached directly,
+  or through the server's MCP proxy (`/cors-proxy`, `--mcp-proxy`, `mcp-proxy-https.md`) when the browser
+  cannot reach it itself.
+- A call waits for approval (**Run**, **Decline**, **Always allow**; setting `askTools`) unless the tool
+  is in `allowedTools`. Its result goes back to the model and the reply continues, for at most
+  `maxToolTurns` rounds.
+
+## 6. The live readout
+
+While a reply streams, the docked readout above the composer shows the method, precision, temperature and
+seed, then decode rate, time to first token, prefill rate, time per step and steps, from the stream's
+`timings` and the `live` events. Its strip splits each step's time (verify, drafts, readout, other) and
+shows the HBM traffic from the engine's level-0 profile. The readout can be folded to one line. After the
+reply, the same panel opens from the reply's numbers.
+
+## 7. X-ray
+
+Setting `xray` asks for `top_logprobs` and shades each token by its entropy; hovering a token shows the
+alternatives the model weighed, and clicking one forks the reply from there.
+
+## 8. NIC-core panels and ghost drafts
+
+On a server that offers them (`/props`), the UI asks for the NIC-core readouts (`gaudium_insight`,
+setting `insight`: `context-radar.md`, `mind-reader.md`) and draws their panels, and shows ghost drafts
+(`gaudium_ghost`, setting `ghost`: `ghost-drafts.md`), the drafts of each speculative step in grey ahead of
+the reply.
+
+## 9. Interactive interfaces (A2UI)
+
+With setting `a2ui` on a server started with `--a2ui`, requests declare the page's renderer
+(`gaudium_a2ui`) and the model may answer with an interactive interface, drawn in the reply.
+
+## 10. The context ring and compaction
+
+**The ring** around the send button shows how much of the model's context the next turn takes: the
+conversation as it would be sent, plus the draft. Green up to 80 %, yellow up to 90 %, red above (the
+percentage is rounded up, so it agrees with the colour); the tooltip gives the numbers. The size is counted
+by the server (`POST /gaudium/count_tokens`, the same template, tools and image spans as the request);
+only a server without that route gets an estimate (3.4 characters per token, one token per character
+outside ASCII).
+
+**Automatic compaction** (setting `autoCompact`, threshold `compactAt`, 90 % by default, 50 to 99): before
+a turn whose prompt plus the reply's reserve (the `max_tokens` setting, else 4,096 tokens, at most a
+quarter of the context) would pass the threshold, the UI asks the model for a summary of the conversation
+so far and sends the turn with the summary in place of the earlier messages. The summary has a budget of
+about a twelfth of the context (256 to 6,144 tokens). It is added to the system message, so no turn is
+put in the model's mouth. The earlier messages stay in the conversation for the user; a marker shows where
+the compaction is, and its summary can be read.
+
+**By hand:** `/compact` (optionally with a focus: `/compact the API design`), Ctrl+Shift+L, or the
+ring's panel. A reply that failed because the conversation no longer fits offers **Compact and retry**.
+
+## 11. Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `apiKey` | empty | the server's API key, sent as a Bearer token |
+| `system` | empty | the system message of new turns |
+| `theme` | `system` | `system`, `light` or `dark` |
+| `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
+| `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
+| `method` | `default` | `gaudium_method` (3.1) |
+| `sendReasoning` | on | send earlier turns' reasoning back |
+| `pdfMode` | `text` | PDFs as text or page images (3.3) |
+| `videoFps`, `videoMaxFrames`, `videoMaxSide` | 2, 64, 768 | how video files are drawn into frames |
+| `pasteToFile` | 2500 | pasted text longer than this becomes an attachment (0 = never) |
+| `telemetry` | on | the live strip under a streaming reply |
+| `builtinTools`, `askTools`, `maxToolTurns` | on, on, 12 | tools (5) |
+| `autoCompact`, `compactAt` | on, 90 | compaction (10) |
+| `a2ui`, `insight`, `ghost`, `xray` | see `ui/js/lib/settings.js` | sections 7 to 9 |
+| `custom` | empty | extra request JSON, merged last into every request |
+| `mcpServers`, `allowedTools` | none | MCP servers and the tools that run without asking |
+
+## 12. Tests
+
+- `node --test test/` in `ui/`: unit tests of the pure modules (stream parsing, the context ring, the
+  conversation tree, media, MCP, A2UI and the rest), no browser and no server.
