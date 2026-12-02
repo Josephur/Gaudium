@@ -32,8 +32,8 @@
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
-    mp_bytes, mp_code_budget, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_slots,
-    mp_layer_packed, mp_layers, mp_mat_codes, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, mp_whole, ms_need, MpPlan,
+    mp_bytes, mp_code_budget, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan,
+    mp_layer_packed, mp_layers, mp_mat_codes, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, mp_whole, ms_need, MpHot, MpPlan,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -118,11 +118,10 @@ impl PackPlan {
         if crate::verified::mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
             return self;
         }
-        let slots = |lp| mp_hot_slots(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, lp).unwrap_or(0);
-        let lp = (self.layers()..=self.n).find(|&lp| slots(lp) >= HOT_SLOTS_GOAL).unwrap_or(self.n);
-        match slots(lp) {
-            0 => self,
-            s => Self { plan: MpPlan::MpPacked(lp), hot: s, hot_rows: rows, ..self },
+        let plan = mp_hot_plan(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, HOT_SLOTS_GOAL, self.layers());
+        match plan {
+            None | Some(MpHot::MpHot(_, 0)) => self,
+            Some(MpHot::MpHot(lp, s)) => Self { plan: MpPlan::MpPacked(lp), hot: s, hot_rows: rows, ..self },
         }
     }
 
