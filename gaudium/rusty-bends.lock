@@ -4101,6 +4101,34 @@ d6f5f339fd83fcd8  tool_invalid_choice_never_forces  law tool_invalid_choice_neve
 80facae85f77c743  tool_no_tools_offers_nothing  law tool_no_tools_offers_nothing : for + c : ToolChoice { Bool.or ( tool_choice_offers ( c , False { } ) , tool_choice_forces ( c , False { } ) ) == False { } : Bool }
 79740d35d49f20cb  tool_none_offers_nothing  law tool_none_offers_nothing : for + g : Bool { Bool.or ( tool_choice_offers ( TcNone { } , g ) , tool_choice_forces ( TcNone { } , g ) ) == False { } : Bool }
 8bbd01462fd1da03  top_k_clamped_to_vocab  law top_k_clamped_to_vocab : for + k : Nat for + v : Nat { Nat.is_le ( clamp_top_k ( k , v ) , v ) == True { } : Bool }
+576bc4826aba7aef  tp_never_starts_before_a_waiter  law tp_never_starts_before_a_waiter : for + p : Bool for + s : Bool for + r : Bool for + a : Nat for + w : Nat { tp_starts ( p , s , r , a , 1n + w ) == False { } : Bool }
+# promise tp_never_starts_before_a_waiter: a turn prefill never starts while a request waits for the card.
+# harm tp_never_starts_before_a_waiter: background work delays a client that is already waiting.
+2c4c215d55e65fb1  tp_never_starts_beside_a_request  law tp_never_starts_beside_a_request : for + p : Bool for + s : Bool for + r : Bool for + a : Nat for + w : Nat { tp_starts ( p , s , r , 1n + a , w ) == False { } : Bool }
+# promise tp_never_starts_beside_a_request: a turn prefill never starts while a request runs on the engine.
+# harm tp_never_starts_beside_a_request: two users of one engine: the prefill overwrites the rows and the state a running request reads.
+2988ca1efe617ace  tp_never_starts_without_a_job  law tp_never_starts_without_a_job : for + s : Bool for + r : Bool for + a : Nat for + w : Nat { tp_starts ( False { } , s , r , a , w ) == False { } : Bool }
+# promise tp_never_starts_without_a_job: nothing starts when no turn prefill is pending.
+# harm tp_never_starts_without_a_job: the engine is taken from the slot for work that does not exist, and a request finds it gone.
+0619320c566f07e5  tp_offer_needs_an_ended_reply  law tp_offer_needs_an_ended_reply : for + f : Bool for + m : Bool for + l : Nat { tp_may_offer ( f , m , False { } , l ) == False { } : Bool }
+# promise tp_offer_needs_an_ended_reply: a reply that did not end whole (a cancel, an error) leaves no turn prefill.
+# harm tp_offer_needs_an_ended_reply: the opening of a turn that will not follow is prefilled, and a cancelled reply keeps the card busy after the client left.
+da17224e1f025e7c  tp_offer_needs_flag  law tp_offer_needs_flag : for + m : Bool for + e : Bool for + l : Nat { tp_may_offer ( False { } , m , e , l ) == False { } : Bool }
+# promise tp_offer_needs_flag: a server started without --turn-prefill never prefills a turn on its own.
+# harm tp_offer_needs_flag: the card runs work nobody asked for, and the prefix positions an operator relies on change.
+ccb956e7484e5683  tp_starts_on_its_ready_model  law tp_starts_on_its_ready_model : for + p : Bool for + s : Bool for + r : Bool for + a : Nat for + w : Nat { Bool.and ( tp_starts ( p , s , r , a , w ) , Bool.not ( Bool.and ( s , r ) ) ) == False { } : Bool }
+# promise tp_starts_on_its_ready_model: a turn prefill starts only on a ready engine that holds the model it was made for.
+# harm tp_starts_on_its_ready_model: the opening of one model's conversation is prefilled on another model, or on an engine that is loading or parked.
+6026c11306684e8e  tp_starts_when_idle  law tp_starts_when_idle : { tp_starts ( True { } , True { } , True { } , 0n , 0n ) == True { } : Bool }
+# promise tp_starts_when_idle: a pending turn prefill starts once the card is idle on its model.
+86eef28edd8630a2  tp_wanted_fits_the_context  law tp_wanted_fits_the_context : for + f : Bool for + m : Bool for + e : Bool for + l : Nat for + c : Nat for + k : Nat for + p : Nat { tp_wanted ( f , m , e , l , Nat.add ( c , k ) , p , c ) == False { } : Bool }
+# promise tp_wanted_fits_the_context: a turn prefill is never longer than the engine can prefill within the served context.
+# harm tp_wanted_fits_the_context: the engine is handed a prompt past its context: refused, or rows written past the planned KV.
+45a9ca571eaa763f  tp_wanted_is_the_fit_once_offered  law tp_wanted_is_the_fit_once_offered : for + n : Nat for + p : Nat for + c : Nat { tp_wanted ( True { } , False { } , True { } , 1n , n , p , c ) == tp_fits ( n , p , c ) : Bool }
+# promise tp_wanted_is_the_fit_once_offered: once the offer holds (the feature on, a single-lane text conversation whose reply ended), only the fit of the opening decides.
+c2130fd52eff4372  tp_wanted_needs_the_offer  law tp_wanted_needs_the_offer : for + f : Bool for + m : Bool for + e : Bool for + l : Nat for + n : Nat for + p : Nat for + c : Nat { Bool.and ( tp_wanted ( f , m , e , l , n , p , c ) , Bool.not ( tp_may_offer ( f , m , e , l ) ) ) == False { } : Bool }
+# promise tp_wanted_needs_the_offer: the whole decision never wants a turn prefill the first part would not offer.
+# harm tp_wanted_needs_the_offer: a conversation with images, a model with lanes, or a server without the flag gets a prefill after its opening is rendered.
 fb48a38269eaafac  tree_over_max_nodes_rejected  law tree_over_max_nodes_rejected : for + mn : Nat for + extra : Nat for + sp : Nat for md : Nat for tk : Nat { tree_shape_bounds_valid ( Nat.add ( mn , 1n + extra ) , sp , mn , md , tk ) == False { } : Bool }
 f438ba027c288a28  tree_self_parent_rejected  law tree_self_parent_rejected : for + i : Nat for + d : Nat for pd : Nat for r : Nat for + sp : Nat for tk : Nat { tree_node_valid ( i , i , d , pd , r , sp , tk ) == False { } : Bool }
 d38c417fe8fc6948  turn_better_strict  law turn_better_strict : for + r : Nat { turn_better ( r , r ) == False { } : Bool }
