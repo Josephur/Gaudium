@@ -17,6 +17,21 @@ c6d3f96fdd50f5f8  a2ui_refusal_never_injects  law a2ui_refusal_never_injects : f
 30cfe882fbb72bc5  a2ui_scan_within_limit  law a2ui_scan_within_limit : for + l : Nat for + m : Nat { Nat.is_le ( a2ui_ids_scanned ( l , m ) , m ) == True { } : Bool }
 90386463ade431b5  a2ui_scan_within_list  law a2ui_scan_within_list : for + l : Nat for + m : Nat { Nat.is_le ( a2ui_ids_scanned ( l , m ) , l ) == True { } : Bool }
 4c5cfed7ad8d0f50  a2ui_unrequested_is_off  law a2ui_unrequested_is_off : for e : Bool for c : Bool { a2ui_decide ( False { } , e , c ) == A2Off { } : A2uiDecision }
+52e2688d1f4fbb56  af_frame_real_inside  law af_frame_real_inside : for + i : Nat for + n : Nat for + w : Nat for + hop : Nat { Bool.and ( af_frame_real ( i , n , w , hop ) , Nat.is_le ( n , Nat.add ( Nat.mul ( i , hop ) , w ) ) ) == False { } : Bool }
+# promise af_frame_real_inside: a frame counted as real never reads a sample at or past the end of the clip.
+# harm af_frame_real_inside: the feature pass reads past the decoded samples (garbage or a fault), and the clip's last frame is not what the model's processor makes.
+7f95dcc1d817825d  af_samples_covers  law af_samples_covers : for + n : Nat for + c : Nat { Bool.or ( Nat.is_le ( n , af_samples ( n , c ) ) , Nat.is_le ( c , af_samples ( n , c ) ) ) == True { } : Bool }
+# promise af_samples_covers: a clip is read whole unless it is longer than the cap, and then the cap's worth is read.
+# harm af_samples_covers: the end of a clip is dropped silently, and the model hears less than it was sent.
+9190df48d3154c1a  af_samples_within  law af_samples_within : for + n : Nat for + c : Nat { Bool.and ( Nat.is_le ( af_samples ( n , c ) , n ) , Nat.is_le ( af_samples ( n , c ) , c ) ) == True { } : Bool }
+# promise af_samples_within: no more samples are read than the clip holds or the cap allows.
+# harm af_samples_within: the feature pass reads past the end of the decoded clip, or a long clip makes more frames than the encoder plan holds.
+a8322446b70a526d  af_tokens_cover  law af_tokens_cover : for + f : Nat { Nat.is_le ( f , Nat.mul ( af_tokens ( f ) , 4n ) ) == True { } : Bool }
+# promise af_tokens_cover: the soft tokens cover every real frame: four frames per token, none left out.
+# harm af_tokens_cover: the prompt reserves fewer placeholder rows than the encoder writes, and the last rows land on the text after the clip.
+2a117ded98cc1192  af_tokens_tight  law af_tokens_tight : for + f : Nat { Nat.is_le ( Nat.mul ( af_tokens ( f ) , 4n ) , Nat.add ( f , 3n ) ) == True { } : Bool }
+# promise af_tokens_tight: no soft token is reserved without a real frame behind it: fewer than four frames per token are left over.
+# harm af_tokens_tight: the prompt holds placeholder rows the encoder never writes, and the model reads stale embedding rows.
 75e3fb07794da87a  align_up_is_multiple  law align_up_is_multiple : for + x : Nat for + ap : Nat { Nat.mod ( align_up ( x , 1n + ap ) , 1n + ap ) == 0n : Nat }
 # promise align_up_is_multiple: align_up with a positive alignment always yields a multiple of that alignment
 2bf79af1179eb9b8  align_up_never_shrinks  law align_up_never_shrinks : for + x : Nat for + a : Nat { Nat.is_le ( x , align_up ( x , a ) ) == True { } : Bool }
