@@ -1066,7 +1066,9 @@ pub(super) fn fork_prompt(
     };
     // (the request's reset already ran: a reset that zeroed this lane's rows, as the first request
     // of a lane's does, came before the copy, which writes the rows the table then describes)
-    if !crate::verified::pc_request_may_reuse(wanted, false, eng.prefix.enabled()) {
+    if !crate::verified::pc_request_may_reuse(wanted, false, eng.prefix.enabled())
+        || eng.specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok())
+    {
         return Ok(None);
     }
     let me = rt.active;

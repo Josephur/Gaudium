@@ -316,7 +316,7 @@ Serve options:
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
                         its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter, with DSpine or with DFlash2 (its context in rings)
+                        drafter, with DSpine or with DFlash2
                         (N positions), and Inkling 2 (any N > 0: the rows on the card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each

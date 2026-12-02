@@ -1482,11 +1482,19 @@ impl SpecRuntime {
     /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
     /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
     /// of a tile is also computed from the next tile's first token, so a tile does not write its
-    /// rows alone; a draft tree carries its path from step to step.
+    /// rows alone; a draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
         let rows_by_tile = self.mtp.is_none();
         let other_state = self.tree.is_some();
         crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
+    }
+
+    /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
+    /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
+    /// at the floor it is given. DFlash2's linear context has no floor: it would draft from rows
+    /// of another prompt (verification keeps the output exact, the drafts would be of no use).
+    pub fn copied_rows_ok(&self) -> bool {
+        self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0

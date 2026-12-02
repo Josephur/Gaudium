@@ -3204,6 +3204,12 @@ f46d8606685ae8e8  pc_commit_done_keeps_held  law pc_commit_done_keeps_held : for
 b16b3ed89d59481e  pc_commit_done_keeps_position  law pc_commit_done_keeps_position : for + s : PcSlot for + t : Nat for + d : Nat { pc_slot_tiles ( pc_commit_done ( pc_begin_write ( s , t ) , d ) ) == t : Nat }
 49ad8741d4297be9  pc_commit_empty_stays_empty  law pc_commit_empty_stays_empty : for u : Unit { pc_readable ( pc_commit ( PcEmpty { } ) ) == False { } : Bool }
 abf47b25bae0ca28  pc_commit_holds_what_was_written  law pc_commit_holds_what_was_written : for + s : PcSlot for + t : Nat { pc_slot_tiles ( pc_commit ( pc_begin_write ( s , t ) ) ) == t : Nat }
+f9c37efe68ed5932  pc_draft_complete_not_refused  law pc_draft_complete_not_refused : { pc_draft_may_resume ( True { } , False { } ) == True { } : Bool }
+# promise pc_draft_complete_not_refused: pc_draft_may_resume(True, False) is True
+457c2078da6f8860  pc_draft_other_state_refused  law pc_draft_other_state_refused : for r : Bool { pc_draft_may_resume ( r , True { } ) == False { } : Bool }
+# promise pc_draft_other_state_refused: pc_draft_may_resume returns False when other_state is True
+0c01ebe6242a80af  pc_draft_unwritten_rows_refused  law pc_draft_unwritten_rows_refused : for o : Bool { pc_draft_may_resume ( False { } , o ) == False { } : Bool }
+# promise pc_draft_unwritten_rows_refused: pc_draft_may_resume returns False when rows_by_tile is False
 df47dd1eff7d111d  pc_free_slot_first  law pc_free_slot_first : for + t : Nat for + r : Bool for + m : Bool for + ca : Nat for + r2 : Bool for + m2 : Bool for + cb : Nat { pc_victim_better ( pc_victim_class ( PcHeld { t } , r , m ) , ca , pc_victim_class ( PcEmpty { } , r2 , m2 ) , cb ) == False { } : Bool }
 814eddf55918b0c8  pc_grant_none_when_over  law pc_grant_none_when_over : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Bool.or ( pc_plan_fits ( g , sb , bp , u ) , Nat.is_eq ( pc_grant_checked ( g , sb , bp , u ) , 0n ) ) == True { } : Bool }
 831b6b69c65f6b9f  pc_grant_within_request  law pc_grant_within_request : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Nat.is_le ( pc_grant_checked ( g , sb , bp , u ) , g ) == True { } : Bool }

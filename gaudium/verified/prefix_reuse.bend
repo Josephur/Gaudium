@@ -218,7 +218,7 @@ def pc_request_may_reuse(wanted: Bool, rows_zeroed: Bool, supported: Bool) -> Bo
 # May the drafter of an engine resume from held state? `rows_by_tile`: every context row it keeps
 # (none counts) is positional and was written by the prefill tile of its position, from that tile
 # alone, so the rows below a tile boundary are the ones a cold prefill writes. `other_state`: it
-# keeps request state that the prefill tiles do not write.
+# keeps request state that neither the prefill tiles nor the start of decode write again.
 def pc_draft_may_resume(rows_by_tile: Bool, other_state: Bool) -> Bool:
   Bool.and(rows_by_tile, Bool.not(other_state))
 
