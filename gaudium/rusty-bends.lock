@@ -2672,6 +2672,51 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+7edd1053a0aa3900  mp_cols_admitted  law mp_cols_admitted : for + few : Nat for + q : Nat for + sq : Nat for + x : Nat { Bool.and ( mp_cols_ok ( Nat.mul ( few , 128n ) , Nat.add ( few , x ) , few , 1n + sq ) , mp_cols_ok ( Nat.mul ( Nat.mul ( q , 1n + sq ) , 128n ) , Nat.add ( Nat.mul ( q , 1n + sq ) , x ) , few , 1n + sq ) ) == True { } : Bool }
+# promise mp_cols_admitted: a width of whole blocks in a count the kernel takes, within its table, is admitted.
+# harm mp_cols_admitted: a model the kernels can serve would be refused the packed tier.
+744f2925bdd2b8b9  mp_cols_covered  law mp_cols_covered : for + d : Nat for + cap : Nat for + few : Nat for + step : Nat { Bool.and ( mp_cols_ok ( d , cap , few , step ) , Bool.not ( Bool.and ( Nat.is_eq ( Nat.mul ( mp_blocks ( d ) , 128n ) , d ) , Nat.is_le ( mp_blocks ( d ) , cap ) ) ) ) == False { } : Bool }
+# promise mp_cols_covered: an admitted matrix width is covered exactly by its scale blocks, and they fit the kernel's table of scale vectors.
+# harm mp_cols_covered: the last weights of every row would be expanded with no scale, or with one read past the table.
+256288b3ee249b12  mp_cols_unrolled  law mp_cols_unrolled : for + d : Nat for + cap : Nat for + few : Nat for + step : Nat { Bool.and ( mp_cols_ok ( d , cap , few , step ) , Bool.not ( Bool.or ( Nat.is_eq ( mp_blocks ( d ) , few ) , Nat.is_eq ( Nat.mod ( mp_blocks ( d ) , step ) , 0n ) ) ) ) == False { } : Bool }
+# promise mp_cols_unrolled: an admitted matrix width has one of the block counts the expansion kernel's loops are unrolled for.
+# harm mp_cols_unrolled: the kernel would read scale vectors it never loaded and write rows past the matrix.
+7003255d6787d253  mp_entries_cover_pass  law mp_entries_cover_pass : for + k : Nat for + t : Nat { Nat.is_lt ( mp_entries ( k , t ) , Nat.mul ( k , t ) ) == False { } : Bool }
+# promise mp_entries_cover_pass: the expanded matrices of a pass have an entry for every assignment of its rows.
+# harm mp_entries_cover_pass: two experts of a pass would share an entry and one row would be computed with the other's weights.
+805caa22b8c8675e  mp_expert_bf16_covers  law mp_expert_bf16_covers : for + h : Nat for + f : Nat { Nat.is_lt ( mp_expert_bf16 ( h , f ) , Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) ) == False { } : Bool }
+# promise mp_expert_bf16_covers: the bytes a plan counts for an expert in BF16 cover two bytes per weight of both matrices.
+# harm mp_expert_bf16_covers: the BF16 layers would take more HBM than the plan counted, past the operator's cap.
+54d3b18f6ca9d6e3  mp_expert_bf16_no_more  law mp_expert_bf16_no_more : for + h : Nat for + f : Nat { Nat.is_lt ( Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) , mp_expert_bf16 ( h , f ) ) == False { } : Bool }
+# promise mp_expert_bf16_no_more: the bytes a plan counts for an expert in BF16 are no more than two per weight of both matrices.
+# harm mp_expert_bf16_no_more: a cap that holds the experts would be refused, or layers packed for nothing.
+4ed2a4a1ae969b26  mp_expert_covers_tensors  law mp_expert_covers_tensors : for + h : Nat for + f : Nat { Nat.is_lt ( mp_expert_packed ( h , f ) , Nat.add ( Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) , Nat.add ( Nat.mul ( 2n , Nat.mul ( Nat.div ( h , 128n ) , Nat.div ( Nat.mul ( 2n , f ) , 128n ) ) ) , Nat.mul ( 2n , Nat.mul ( Nat.div ( f , 128n ) , Nat.div ( h , 128n ) ) ) ) ) ) == False { } : Bool }
+# promise mp_expert_covers_tensors: the bytes a plan counts for a packed expert cover its codes and the scales of every block of both matrices.
+# harm mp_expert_covers_tensors: the packed layers would take more HBM than the plan counted, past the operator's cap.
+1037db5517fff946  mp_expert_packed_smaller  law mp_expert_packed_smaller : for + h : Nat for + f : Nat { Nat.is_lt ( Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) , mp_expert_packed ( h , f ) ) == False { } : Bool }
+# promise mp_expert_packed_smaller: a packed expert never counts for more than the same weights in BF16, two bytes each.
+# harm mp_expert_packed_smaller: packing layers would take HBM instead of making room, and a cap that fits would be refused.
+0a48b8ff1484dd9a  mp_pass_row_admitted  law mp_pass_row_admitted : for + k : Nat for + x : Nat { mp_pass_ok ( k , 1n , Nat.add ( k , x ) ) == True { } : Bool }
+# promise mp_pass_row_admitted: a pass of one row whose experts fit the table is admitted.
+# harm mp_pass_row_admitted: every model would be refused the packed tier.
+ca201d859ab92be8  mp_pass_within_table  law mp_pass_within_table : for + k : Nat for + t : Nat for + cap : Nat { Bool.and ( mp_pass_ok ( k , t , cap ) , Nat.is_lt ( cap , Nat.mul ( k , t ) ) ) == False { } : Bool }
+# promise mp_pass_within_table: an admitted pass numbers no more assignments than the numbering kernel's table holds.
+# harm mp_pass_within_table: the kernel would write past its table and expand the wrong experts.
+af64d60ffeca8111  mp_plan_fits_budget  law mp_plan_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Bool.not ( mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) , Nat.is_lt ( budget , Nat.add ( Nat.add ( Nat.mul ( Nat.mul ( Nat.sub ( n , mp_counted ( mp_plan ( n , ne , eb , pb , budget ) , n , n ) ) , ne ) , eb ) , Nat.mul ( Nat.mul ( mp_counted ( mp_plan ( n , ne , eb , pb , budget ) , n , n ) , ne ) , pb ) ) , Nat.mul ( mp_stage_count ( mp_layers ( mp_plan ( n , ne , eb , pb , budget ) ) , ne ) , eb ) ) ) ) == False { } : Bool }
+# promise mp_plan_fits_budget: the routed experts a plan lays out (the layers it packs, counted one by one, the others in BF16, and the prefill's staging) never take more HBM than the cap.
+# harm mp_plan_fits_budget: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+b7689288842492ad  mp_plan_keeps_all_packed  law mp_plan_keeps_all_packed : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Nat.is_le ( Nat.add ( Nat.add ( Nat.mul ( Nat.mul ( Nat.sub ( n , n ) , ne ) , eb ) , Nat.mul ( Nat.mul ( n , ne ) , pb ) ) , Nat.mul ( mp_stage_count ( n , ne ) , eb ) ) , budget ) , mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) == False { } : Bool }
+# promise mp_plan_keeps_all_packed: a cap that holds every layer packed and the prefill's staging is never refused.
+# harm mp_plan_keeps_all_packed: a model the card can hold would be refused.
+1a0516920f0eb336  mp_plan_keeps_whole  law mp_plan_keeps_whole : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) == False { } : Bool }
+# promise mp_plan_keeps_whole: a cap that holds every routed expert in BF16 is never refused.
+# harm mp_plan_keeps_whole: a model that fits would not load.
+61e6bf44283d71fe  mp_stage_at_most  law mp_stage_at_most : for + ne : Nat for + p : MpPlan { Nat.is_lt ( Nat.mul ( mp_layers ( p ) , ne ) , mp_stage_count ( mp_layers ( p ) , ne ) ) == False { } : Bool }
+# promise mp_stage_at_most: the staging never holds more than the experts of the packed layers, so a plan that packs none stages none.
+# harm mp_stage_at_most: the staging tensors would take HBM no prefill reads.
+31f04aa722ce1794  mp_stage_covers_layer  law mp_stage_covers_layer : for + ne : Nat for + l : Nat for + n : Nat for + p : MpPlan { Bool.and ( Nat.is_lt ( l , n ) , Bool.and ( mp_layer_packed ( p , l , n ) , Nat.is_lt ( mp_stage_count ( mp_layers ( p ) , ne ) , ne ) ) ) == False { } : Bool }
+# promise mp_stage_covers_layer: a plan that packs a layer of the model stages at least a whole layer's experts for the prefill.
+# harm mp_stage_covers_layer: the prefill of a packed layer would expand experts past the staging tensors' end.
 100a1d3f2ba1f370  ms_alloc_fits_budget  law ms_alloc_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + sum : Nat for + short : Nat { Bool.and ( ms_alloc_ok ( sum , short , ms_plan ( n , ne , eb , budget , host , need ) , n , ne ) , Nat.is_lt ( budget , Nat.add ( Nat.mul ( sum , eb ) , Nat.mul ( ms_stage_count ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) , eb ) ) ) ) == False { } : Bool }
 # promise ms_alloc_fits_budget: a layout the load accepts (its slots over every layer, whichever layers spill, and the staging) takes no more HBM than the cap.
 # harm ms_alloc_fits_budget: a placement that gives some layer more slots than the plan counts would allocate past the operator's cap.
