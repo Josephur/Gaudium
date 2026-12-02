@@ -241,6 +241,24 @@ def cs_ev_ends_use(ev: CsEvent) -> Bool:
     case _:
       False{}
 
+def cs_ev_ends_load(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvLoaded{}:
+      True{}
+    case CsEvLoadFailed{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_ends_held(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvYield{}:
+      True{}
+    case CsEvReopen{}:
+      True{}
+    case _:
+      False{}
+
 # This transition starts the server's waiter (a ticket appears).
 def cs_joins_queue(+s: CsState, +ev: CsEvent) -> Bool:
   Bool.and(Bool.not(cs_has_ticket(s)), cs_has_ticket(cs_step(s, ev)))
@@ -258,38 +276,48 @@ def cs_starts_open(+s: CsState, +ev: CsEvent) -> Bool:
   Bool.and(Bool.not(cs_may_open(s)), cs_may_open(cs_step(s, ev)))
 
 # The server wants a ticket in the queue: a request waits for the card, and the server is not
-# parked, not stopping and not in the pause after a refusal (`blocked`: the requests that met the
-# refusal have not all failed yet). A server that queues and no longer wants a ticket leaves.
-def cs_wants_ticket(+wanted: Nat, blocked: Bool, parked: Bool, stopping: Bool) -> Bool:
-  Bool.and(Nat.is_gt(wanted, 0n), Bool.not(Bool.or(blocked, Bool.or(parked, stopping))))
+# parked, not stopping, not in the pause after a refusal (`blocked`: the requests that met the
+# refusal have not all failed yet) and its last waiter is not still ending (`leaving`). A server
+# that queues and no longer wants a ticket leaves.
+def cs_wants_ticket(+wanted: Nat, blocked: Bool, leaving: Bool, parked: Bool, stopping: Bool) -> Bool:
+  Bool.and(Nat.is_gt(wanted, 0n), Bool.not(Bool.or(Bool.or(blocked, leaving), Bool.or(parked, stopping))))
 
-# A grant that nobody uses is given back: no load runs, no request waits, and `grace_s` passed
-# since the grant.
-def cs_abandons_open(loading: Bool, +wanted: Nat, +since_s: Nat, +grace_s: Nat) -> Bool:
-  Bool.and(Bool.not(Bool.or(loading, Nat.is_gt(wanted, 0n))), Nat.is_le(grace_s, since_s))
+# The server is closing: parked, stopping, or its lock was lost. It loads nothing any more.
+def cs_closing(parked: Bool, stopping: Bool, lost: Bool) -> Bool:
+  Bool.or(parked, Bool.or(stopping, lost))
+
+# A grant is given back: no load runs, and the server is closing, or no request waits and `grace_s`
+# passed since the grant.
+def cs_abandons_open(loading: Bool, +wanted: Nat, +since_s: Nat, +grace_s: Nat, parked: Bool, stopping: Bool, lost: Bool) -> Bool:
+  Bool.and(Bool.not(loading), Bool.or(cs_closing(parked, stopping, lost), Bool.and(Bool.not(Nat.is_gt(wanted, 0n)), Nat.is_le(grace_s, since_s))))
 
 # The device is free: no compute context on it and none being released.
 def cs_device_free(active: Bool, in_release: Bool) -> Bool:
   Bool.not(Bool.or(active, in_release))
 
-# The load may open the device: the server's turn to open, its lock not lost, the device free.
-def cs_may_load(+s: CsState, lost: Bool, active: Bool, in_release: Bool) -> Bool:
-  Bool.and(cs_may_open(s), Bool.and(Bool.not(lost), cs_device_free(active, in_release)))
+# The load may open the device: the server's turn to open, the server not closing, the device free.
+def cs_may_load(+s: CsState, parked: Bool, stopping: Bool, lost: Bool, active: Bool, in_release: Bool) -> Bool:
+  Bool.and(cs_may_open(s), Bool.and(Bool.not(cs_closing(parked, stopping, lost)), cs_device_free(active, in_release)))
 
-# A held server whose old engine is gone may load another model without queueing again: its lock
-# not lost, the device free.
-def cs_may_reopen(+s: CsState, lost: Bool, active: Bool, in_release: Bool) -> Bool:
-  Bool.and(cs_is_held(s), Bool.and(Bool.not(lost), cs_device_free(active, in_release)))
+# A held server whose old engine is gone may load another model without queueing again: the server
+# not closing, the device free.
+def cs_may_reopen(+s: CsState, parked: Bool, stopping: Bool, lost: Bool, active: Bool, in_release: Bool) -> Bool:
+  Bool.and(cs_is_held(s), Bool.and(Bool.not(cs_closing(parked, stopping, lost)), cs_device_free(active, in_release)))
 
 # The waiter ended with the grant: its exit says so, or the queue lists this server as the holder
 # (a waiter stopped between the grant and its exit).
 def cs_granted(exit_ok: Bool, listed: Bool) -> Bool:
   Bool.or(exit_ok, listed)
 
-# A release is complete: the device is free, and the queue took the lock back (`returned`) or no
-# longer lists this server as the holder.
-def cs_release_done(free: Bool, returned: Bool, listed: Bool) -> Bool:
-  Bool.and(free, Bool.or(returned, Bool.not(listed)))
+# The queue's lock may be given back now: the release is this state's next step, and the device is
+# free (`free` false also when the device cannot be asked).
+def cs_may_unlock(+s: CsState, free: Bool) -> Bool:
+  Bool.and(cs_unlocks(s, CsEvReleased{}), free)
+
+# A release is complete: the queue no longer lists this server as the holder (it took the lock back,
+# or the lock was broken from outside: then what is on the device is not this server's).
+def cs_release_done(free: Bool, listed: Bool) -> Bool:
+  Bool.not(listed)
 
 # The lock is lost: a renewal failed and the queue does not list this server as the holder.
 def cs_lock_lost(renewed: Bool, listed: Bool) -> Bool:
@@ -352,7 +380,7 @@ def cs_held_action(busy: Bool, hold: Bool, park: Bool, waited: Bool, yield_due: 
       cs_free_action(park, hold, waited, yield_due, release_due)
 
 # What the idle watchdog does now. `active`: requests running; `hold`: the hold switch;
-# `park`: an explicit park is asked for; `waiters`: other tickets in the queue; `idle_s`:
+# `park`: a park is asked for, or the lock was lost; `waiters`: other tickets in the queue; `idle_s`:
 # seconds since the last request ended; `waited_s`: how long the oldest waiter has waited;
 # `yield_s`, `pause_s`, `fair_s`, `release_s`: the limits (`--idle-yield`,
 # `--card-fair-pause`, `--card-fair-wait`, `--idle-release`).
@@ -1271,6 +1299,304 @@ law cs_failed_release_recovers:
 def cs_failed_release_recovers():
   {==}
 
+# promise: `cs_is_yielding` holds for the state CsYielding and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_is_yielding` true for every constructor
+law cs_is_yielding_means:
+  {Bool.and(Bool.not(cs_is_yielding(CsOff{})), Bool.and(Bool.not(cs_is_yielding(CsQueued{})), Bool.and(Bool.not(cs_is_yielding(CsOpening{})), Bool.and(Bool.not(cs_is_yielding(CsHeld{})), Bool.and(cs_is_yielding(CsYielding{}), Bool.not(cs_is_yielding(CsStuck{}))))))) == True{} : Bool}
+
+def cs_is_yielding_means():
+  {==}
+
+# promise: `cs_is_held` holds for the state CsHeld and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_is_held` true for every constructor
+law cs_is_held_means:
+  {Bool.and(Bool.not(cs_is_held(CsOff{})), Bool.and(Bool.not(cs_is_held(CsQueued{})), Bool.and(Bool.not(cs_is_held(CsOpening{})), Bool.and(cs_is_held(CsHeld{}), Bool.and(Bool.not(cs_is_held(CsYielding{})), Bool.not(cs_is_held(CsStuck{}))))))) == True{} : Bool}
+
+def cs_is_held_means():
+  {==}
+
+# promise: `cs_is_opening` holds for the state CsOpening and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_is_opening` true for every constructor
+law cs_is_opening_means:
+  {Bool.and(Bool.not(cs_is_opening(CsOff{})), Bool.and(Bool.not(cs_is_opening(CsQueued{})), Bool.and(cs_is_opening(CsOpening{}), Bool.and(Bool.not(cs_is_opening(CsHeld{})), Bool.and(Bool.not(cs_is_opening(CsYielding{})), Bool.not(cs_is_opening(CsStuck{}))))))) == True{} : Bool}
+
+def cs_is_opening_means():
+  {==}
+
+# promise: `cs_is_stuck` holds for the state CsStuck and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_is_stuck` true for every constructor
+law cs_is_stuck_means:
+  {Bool.and(Bool.not(cs_is_stuck(CsOff{})), Bool.and(Bool.not(cs_is_stuck(CsQueued{})), Bool.and(Bool.not(cs_is_stuck(CsOpening{})), Bool.and(Bool.not(cs_is_stuck(CsHeld{})), Bool.and(Bool.not(cs_is_stuck(CsYielding{})), cs_is_stuck(CsStuck{})))))) == True{} : Bool}
+
+def cs_is_stuck_means():
+  {==}
+
+# promise: `cs_ev_is_grant` holds for the event CsEvGranted and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_grant` true for every constructor
+law cs_ev_is_grant_means:
+  {Bool.and(Bool.not(cs_ev_is_grant(CsEvWant{})), Bool.and(cs_ev_is_grant(CsEvGranted{}), Bool.and(Bool.not(cs_ev_is_grant(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvReleased{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_is_grant(CsEvRecheck{})), Bool.not(cs_ev_is_grant(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_grant_means():
+  {==}
+
+# promise: `cs_ev_is_reopen` holds for the event CsEvReopen and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_reopen` true for every constructor
+law cs_ev_is_reopen_means:
+  {Bool.and(Bool.not(cs_ev_is_reopen(CsEvWant{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvReleased{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_is_reopen(CsEvRecheck{})), cs_ev_is_reopen(CsEvReopen{}))))))))))) == True{} : Bool}
+
+def cs_ev_is_reopen_means():
+  {==}
+
+# promise: `cs_ev_is_released` holds for the event CsEvReleased and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_released` true for every constructor
+law cs_ev_is_released_means:
+  {Bool.and(Bool.not(cs_ev_is_released(CsEvWant{})), Bool.and(Bool.not(cs_ev_is_released(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_released(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_released(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_released(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_released(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_released(CsEvYield{})), Bool.and(cs_ev_is_released(CsEvReleased{}), Bool.and(Bool.not(cs_ev_is_released(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_is_released(CsEvRecheck{})), Bool.not(cs_ev_is_released(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_released_means():
+  {==}
+
+# promise: `cs_ev_is_want` holds for the event CsEvWant and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_want` true for every constructor
+law cs_ev_is_want_means:
+  {Bool.and(cs_ev_is_want(CsEvWant{}), Bool.and(Bool.not(cs_ev_is_want(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_want(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_want(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_want(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_want(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_want(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_want(CsEvReleased{})), Bool.and(Bool.not(cs_ev_is_want(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_is_want(CsEvRecheck{})), Bool.not(cs_ev_is_want(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_want_means():
+  {==}
+
+# promise: `cs_ev_is_loaded` holds for the event CsEvLoaded and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_loaded` true for every constructor
+law cs_ev_is_loaded_means:
+  {Bool.and(Bool.not(cs_ev_is_loaded(CsEvWant{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvCancel{})), Bool.and(cs_ev_is_loaded(CsEvLoaded{}), Bool.and(Bool.not(cs_ev_is_loaded(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvReleased{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_is_loaded(CsEvRecheck{})), Bool.not(cs_ev_is_loaded(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_loaded_means():
+  {==}
+
+# promise: `cs_ev_is_recheck` holds for the event CsEvRecheck and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_recheck` true for every constructor
+law cs_ev_is_recheck_means:
+  {Bool.and(Bool.not(cs_ev_is_recheck(CsEvWant{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvReleased{})), Bool.and(Bool.not(cs_ev_is_recheck(CsEvReleaseStuck{})), Bool.and(cs_ev_is_recheck(CsEvRecheck{}), Bool.not(cs_ev_is_recheck(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_recheck_means():
+  {==}
+
+# promise: `cs_ev_is_release_stuck` holds for the event CsEvReleaseStuck and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_is_release_stuck` true for every constructor
+law cs_ev_is_release_stuck_means:
+  {Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvWant{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvGranted{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvRefused{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvCancel{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvYield{})), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvReleased{})), Bool.and(cs_ev_is_release_stuck(CsEvReleaseStuck{}), Bool.and(Bool.not(cs_ev_is_release_stuck(CsEvRecheck{})), Bool.not(cs_ev_is_release_stuck(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_is_release_stuck_means():
+  {==}
+
+# promise: `cs_ev_ends_ticket` holds for the events CsEvGranted, CsEvCancel, CsEvRefused and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_ends_ticket` true for every constructor
+law cs_ev_ends_ticket_means:
+  {Bool.and(Bool.not(cs_ev_ends_ticket(CsEvWant{})), Bool.and(cs_ev_ends_ticket(CsEvGranted{}), Bool.and(cs_ev_ends_ticket(CsEvRefused{}), Bool.and(cs_ev_ends_ticket(CsEvCancel{}), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvLoadFailed{})), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvYield{})), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvReleased{})), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_ends_ticket(CsEvRecheck{})), Bool.not(cs_ev_ends_ticket(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_ends_ticket_means():
+  {==}
+
+# promise: `cs_ev_ends_use` holds for the events CsEvLoadFailed, CsEvYield and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_ends_use` true for every constructor
+law cs_ev_ends_use_means:
+  {Bool.and(Bool.not(cs_ev_ends_use(CsEvWant{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvGranted{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvRefused{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvCancel{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvLoaded{})), Bool.and(cs_ev_ends_use(CsEvLoadFailed{}), Bool.and(cs_ev_ends_use(CsEvYield{}), Bool.and(Bool.not(cs_ev_ends_use(CsEvReleased{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_ends_use(CsEvRecheck{})), Bool.not(cs_ev_ends_use(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_ends_use_means():
+  {==}
+
+# promise: `cs_ev_ends_load` holds for the events CsEvLoaded, CsEvLoadFailed and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_ends_load` true for every constructor
+law cs_ev_ends_load_means:
+  {Bool.and(Bool.not(cs_ev_ends_load(CsEvWant{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvGranted{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvRefused{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvCancel{})), Bool.and(cs_ev_ends_load(CsEvLoaded{}), Bool.and(cs_ev_ends_load(CsEvLoadFailed{}), Bool.and(Bool.not(cs_ev_ends_load(CsEvYield{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvReleased{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_ends_load(CsEvRecheck{})), Bool.not(cs_ev_ends_load(CsEvReopen{})))))))))))) == True{} : Bool}
+
+def cs_ev_ends_load_means():
+  {==}
+
+# promise: `cs_ev_ends_held` holds for the events CsEvYield, CsEvReopen and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_ev_ends_held` true for every constructor
+law cs_ev_ends_held_means:
+  {Bool.and(Bool.not(cs_ev_ends_held(CsEvWant{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvGranted{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvRefused{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvCancel{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvLoaded{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvLoadFailed{})), Bool.and(cs_ev_ends_held(CsEvYield{}), Bool.and(Bool.not(cs_ev_ends_held(CsEvReleased{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvReleaseStuck{})), Bool.and(Bool.not(cs_ev_ends_held(CsEvRecheck{})), cs_ev_ends_held(CsEvReopen{}))))))))))) == True{} : Bool}
+
+def cs_ev_ends_held_means():
+  {==}
+
+# promise: `cs_is_release` holds for the action CsRelease and for nothing else.
+# harm: a wider or narrower predicate quietly weakens every law stated with it.
+# catches: `cs_is_release` true for every constructor
+law cs_is_release_means:
+  {Bool.and(Bool.not(cs_is_release(CsKeep{})), cs_is_release(CsRelease{})) == True{} : Bool}
+
+def cs_is_release_means():
+  {==}
+
+# promise: a load in progress ends only when the engine is loaded or the load has failed.
+# harm: a load cut off by an idle rule drops an engine that is opening the device.
+# catches: CsOpening + CsEvYield goes to CsYielding
+law cs_load_ends_only_by_result:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(cs_is_opening(s), Bool.not(cs_is_opening(cs_step(s, ev)))), Bool.not(cs_ev_ends_load(ev))) == False{} : Bool}
+
+def cs_load_ends_only_by_result(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: a loaded engine's hold ends only when the engine is given up or another model is loaded.
+# harm: an event about something else drops a loaded engine.
+# catches: CsHeld + CsEvLoadFailed goes to CsYielding
+law cs_held_ends_only_by_release:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(cs_is_held(s), Bool.not(cs_is_held(cs_step(s, ev)))), Bool.not(cs_ev_ends_held(ev))) == False{} : Bool}
+
+def cs_held_ends_only_by_release(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
 # promise: a device with a compute context on it, or one still being released, never counts as free.
 # harm: an engine opened beside another job's context crashes both.
 # catches: the context being released ignored
@@ -1300,198 +1626,636 @@ def cs_clear_device_is_free():
 # catches: the turn not asked
 law cs_load_only_on_turn:
   for +s: CsState
-  for lost: Bool
-  for active: Bool
-  for in_release: Bool
-  {Bool.and(cs_may_load(s, lost, active, in_release), Bool.not(cs_may_open(s))) == False{} : Bool}
+  for +parked: Bool
+  for +stopping: Bool
+  for +lost: Bool
+  for +active: Bool
+  for +in_release: Bool
+  {Bool.and(cs_may_load(s, parked, stopping, lost, active, in_release), Bool.not(cs_may_open(s))) == False{} : Bool}
 
-def cs_load_only_on_turn(s, lost, active, in_release):
-  match s lost active in_release:
-    case CsOff{} True{} True{} True{}: {==}
-    case CsOff{} True{} True{} False{}: {==}
-    case CsOff{} True{} False{} True{}: {==}
-    case CsOff{} True{} False{} False{}: {==}
-    case CsOff{} False{} True{} True{}: {==}
-    case CsOff{} False{} True{} False{}: {==}
-    case CsOff{} False{} False{} True{}: {==}
-    case CsOff{} False{} False{} False{}: {==}
-    case CsQueued{} True{} True{} True{}: {==}
-    case CsQueued{} True{} True{} False{}: {==}
-    case CsQueued{} True{} False{} True{}: {==}
-    case CsQueued{} True{} False{} False{}: {==}
-    case CsQueued{} False{} True{} True{}: {==}
-    case CsQueued{} False{} True{} False{}: {==}
-    case CsQueued{} False{} False{} True{}: {==}
-    case CsQueued{} False{} False{} False{}: {==}
-    case CsOpening{} True{} True{} True{}: {==}
-    case CsOpening{} True{} True{} False{}: {==}
-    case CsOpening{} True{} False{} True{}: {==}
-    case CsOpening{} True{} False{} False{}: {==}
-    case CsOpening{} False{} True{} True{}: {==}
-    case CsOpening{} False{} True{} False{}: {==}
-    case CsOpening{} False{} False{} True{}: {==}
-    case CsOpening{} False{} False{} False{}: {==}
-    case CsHeld{} True{} True{} True{}: {==}
-    case CsHeld{} True{} True{} False{}: {==}
-    case CsHeld{} True{} False{} True{}: {==}
-    case CsHeld{} True{} False{} False{}: {==}
-    case CsHeld{} False{} True{} True{}: {==}
-    case CsHeld{} False{} True{} False{}: {==}
-    case CsHeld{} False{} False{} True{}: {==}
-    case CsHeld{} False{} False{} False{}: {==}
-    case CsYielding{} True{} True{} True{}: {==}
-    case CsYielding{} True{} True{} False{}: {==}
-    case CsYielding{} True{} False{} True{}: {==}
-    case CsYielding{} True{} False{} False{}: {==}
-    case CsYielding{} False{} True{} True{}: {==}
-    case CsYielding{} False{} True{} False{}: {==}
-    case CsYielding{} False{} False{} True{}: {==}
-    case CsYielding{} False{} False{} False{}: {==}
-    case CsStuck{} True{} True{} True{}: {==}
-    case CsStuck{} True{} True{} False{}: {==}
-    case CsStuck{} True{} False{} True{}: {==}
-    case CsStuck{} True{} False{} False{}: {==}
-    case CsStuck{} False{} True{} True{}: {==}
-    case CsStuck{} False{} True{} False{}: {==}
-    case CsStuck{} False{} False{} True{}: {==}
-    case CsStuck{} False{} False{} False{}: {==}
+def cs_load_only_on_turn(s, parked, stopping, lost, active, in_release):
+  match s parked stopping lost active in_release:
+    case CsOff{} True{} True{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} True{} True{} False{}: {==}
+    case CsOff{} True{} True{} True{} False{} True{}: {==}
+    case CsOff{} True{} True{} True{} False{} False{}: {==}
+    case CsOff{} True{} True{} False{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{} True{} False{}: {==}
+    case CsOff{} True{} True{} False{} False{} True{}: {==}
+    case CsOff{} True{} True{} False{} False{} False{}: {==}
+    case CsOff{} True{} False{} True{} True{} True{}: {==}
+    case CsOff{} True{} False{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} True{} False{} False{}: {==}
+    case CsOff{} True{} False{} False{} True{} True{}: {==}
+    case CsOff{} True{} False{} False{} True{} False{}: {==}
+    case CsOff{} True{} False{} False{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{} True{} True{}: {==}
+    case CsOff{} False{} True{} True{} True{} False{}: {==}
+    case CsOff{} False{} True{} True{} False{} True{}: {==}
+    case CsOff{} False{} True{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{} True{} False{}: {==}
+    case CsOff{} False{} True{} False{} False{} True{}: {==}
+    case CsOff{} False{} True{} False{} False{} False{}: {==}
+    case CsOff{} False{} False{} True{} True{} True{}: {==}
+    case CsOff{} False{} False{} True{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{} False{} True{}: {==}
+    case CsOff{} False{} False{} True{} False{} False{}: {==}
+    case CsOff{} False{} False{} False{} True{} True{}: {==}
+    case CsOff{} False{} False{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} True{} True{} False{}: {==}
+    case CsQueued{} True{} True{} True{} False{} True{}: {==}
+    case CsQueued{} True{} True{} True{} False{} False{}: {==}
+    case CsQueued{} True{} True{} False{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{} True{} False{}: {==}
+    case CsQueued{} True{} True{} False{} False{} True{}: {==}
+    case CsQueued{} True{} True{} False{} False{} False{}: {==}
+    case CsQueued{} True{} False{} True{} True{} True{}: {==}
+    case CsQueued{} True{} False{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} True{} False{} False{}: {==}
+    case CsQueued{} True{} False{} False{} True{} True{}: {==}
+    case CsQueued{} True{} False{} False{} True{} False{}: {==}
+    case CsQueued{} True{} False{} False{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{} True{} True{}: {==}
+    case CsQueued{} False{} True{} True{} True{} False{}: {==}
+    case CsQueued{} False{} True{} True{} False{} True{}: {==}
+    case CsQueued{} False{} True{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{} True{} False{}: {==}
+    case CsQueued{} False{} True{} False{} False{} True{}: {==}
+    case CsQueued{} False{} True{} False{} False{} False{}: {==}
+    case CsQueued{} False{} False{} True{} True{} True{}: {==}
+    case CsQueued{} False{} False{} True{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{} False{} True{}: {==}
+    case CsQueued{} False{} False{} True{} False{} False{}: {==}
+    case CsQueued{} False{} False{} False{} True{} True{}: {==}
+    case CsQueued{} False{} False{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} True{} True{} False{}: {==}
+    case CsOpening{} True{} True{} True{} False{} True{}: {==}
+    case CsOpening{} True{} True{} True{} False{} False{}: {==}
+    case CsOpening{} True{} True{} False{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{} True{} False{}: {==}
+    case CsOpening{} True{} True{} False{} False{} True{}: {==}
+    case CsOpening{} True{} True{} False{} False{} False{}: {==}
+    case CsOpening{} True{} False{} True{} True{} True{}: {==}
+    case CsOpening{} True{} False{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} True{} False{} False{}: {==}
+    case CsOpening{} True{} False{} False{} True{} True{}: {==}
+    case CsOpening{} True{} False{} False{} True{} False{}: {==}
+    case CsOpening{} True{} False{} False{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{} True{} True{}: {==}
+    case CsOpening{} False{} True{} True{} True{} False{}: {==}
+    case CsOpening{} False{} True{} True{} False{} True{}: {==}
+    case CsOpening{} False{} True{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{} True{} False{}: {==}
+    case CsOpening{} False{} True{} False{} False{} True{}: {==}
+    case CsOpening{} False{} True{} False{} False{} False{}: {==}
+    case CsOpening{} False{} False{} True{} True{} True{}: {==}
+    case CsOpening{} False{} False{} True{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{} False{} True{}: {==}
+    case CsOpening{} False{} False{} True{} False{} False{}: {==}
+    case CsOpening{} False{} False{} False{} True{} True{}: {==}
+    case CsOpening{} False{} False{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} True{} True{} False{}: {==}
+    case CsHeld{} True{} True{} True{} False{} True{}: {==}
+    case CsHeld{} True{} True{} True{} False{} False{}: {==}
+    case CsHeld{} True{} True{} False{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{} True{} False{}: {==}
+    case CsHeld{} True{} True{} False{} False{} True{}: {==}
+    case CsHeld{} True{} True{} False{} False{} False{}: {==}
+    case CsHeld{} True{} False{} True{} True{} True{}: {==}
+    case CsHeld{} True{} False{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} True{} False{} False{}: {==}
+    case CsHeld{} True{} False{} False{} True{} True{}: {==}
+    case CsHeld{} True{} False{} False{} True{} False{}: {==}
+    case CsHeld{} True{} False{} False{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{} True{} True{}: {==}
+    case CsHeld{} False{} True{} True{} True{} False{}: {==}
+    case CsHeld{} False{} True{} True{} False{} True{}: {==}
+    case CsHeld{} False{} True{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{} True{} False{}: {==}
+    case CsHeld{} False{} True{} False{} False{} True{}: {==}
+    case CsHeld{} False{} True{} False{} False{} False{}: {==}
+    case CsHeld{} False{} False{} True{} True{} True{}: {==}
+    case CsHeld{} False{} False{} True{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{} False{} True{}: {==}
+    case CsHeld{} False{} False{} True{} False{} False{}: {==}
+    case CsHeld{} False{} False{} False{} True{} True{}: {==}
+    case CsHeld{} False{} False{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} True{} True{} False{}: {==}
+    case CsYielding{} True{} True{} True{} False{} True{}: {==}
+    case CsYielding{} True{} True{} True{} False{} False{}: {==}
+    case CsYielding{} True{} True{} False{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{} True{} False{}: {==}
+    case CsYielding{} True{} True{} False{} False{} True{}: {==}
+    case CsYielding{} True{} True{} False{} False{} False{}: {==}
+    case CsYielding{} True{} False{} True{} True{} True{}: {==}
+    case CsYielding{} True{} False{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} True{} False{} False{}: {==}
+    case CsYielding{} True{} False{} False{} True{} True{}: {==}
+    case CsYielding{} True{} False{} False{} True{} False{}: {==}
+    case CsYielding{} True{} False{} False{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{} True{} True{}: {==}
+    case CsYielding{} False{} True{} True{} True{} False{}: {==}
+    case CsYielding{} False{} True{} True{} False{} True{}: {==}
+    case CsYielding{} False{} True{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{} True{} False{}: {==}
+    case CsYielding{} False{} True{} False{} False{} True{}: {==}
+    case CsYielding{} False{} True{} False{} False{} False{}: {==}
+    case CsYielding{} False{} False{} True{} True{} True{}: {==}
+    case CsYielding{} False{} False{} True{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{} False{} True{}: {==}
+    case CsYielding{} False{} False{} True{} False{} False{}: {==}
+    case CsYielding{} False{} False{} False{} True{} True{}: {==}
+    case CsYielding{} False{} False{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} True{} True{} False{}: {==}
+    case CsStuck{} True{} True{} True{} False{} True{}: {==}
+    case CsStuck{} True{} True{} True{} False{} False{}: {==}
+    case CsStuck{} True{} True{} False{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{} True{} False{}: {==}
+    case CsStuck{} True{} True{} False{} False{} True{}: {==}
+    case CsStuck{} True{} True{} False{} False{} False{}: {==}
+    case CsStuck{} True{} False{} True{} True{} True{}: {==}
+    case CsStuck{} True{} False{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} True{} False{} False{}: {==}
+    case CsStuck{} True{} False{} False{} True{} True{}: {==}
+    case CsStuck{} True{} False{} False{} True{} False{}: {==}
+    case CsStuck{} True{} False{} False{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{} True{} True{}: {==}
+    case CsStuck{} False{} True{} True{} True{} False{}: {==}
+    case CsStuck{} False{} True{} True{} False{} True{}: {==}
+    case CsStuck{} False{} True{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{} True{} False{}: {==}
+    case CsStuck{} False{} True{} False{} False{} True{}: {==}
+    case CsStuck{} False{} True{} False{} False{} False{}: {==}
+    case CsStuck{} False{} False{} True{} True{} True{}: {==}
+    case CsStuck{} False{} False{} True{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{} False{} True{}: {==}
+    case CsStuck{} False{} False{} True{} False{} False{}: {==}
+    case CsStuck{} False{} False{} False{} True{} True{}: {==}
+    case CsStuck{} False{} False{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{} False{} False{}: {==}
 
-# promise: the engine never loads once its lock is lost or while the device is not free.
+# promise: the engine never loads on a server that is parked or stopping, once its lock is lost, or while the device is not free.
 # harm: an engine opened beside another job crashes both.
 # catches: a lost lock ignored
 law cs_load_needs_lock_and_device:
   for +s: CsState
-  for lost: Bool
-  for active: Bool
-  for in_release: Bool
-  {Bool.and(cs_may_load(s, lost, active, in_release), Bool.or(lost, Bool.not(cs_device_free(active, in_release)))) == False{} : Bool}
+  for +parked: Bool
+  for +stopping: Bool
+  for +lost: Bool
+  for +active: Bool
+  for +in_release: Bool
+  {Bool.and(cs_may_load(s, parked, stopping, lost, active, in_release), Bool.or(Bool.or(parked, Bool.or(stopping, lost)), Bool.not(cs_device_free(active, in_release)))) == False{} : Bool}
 
-def cs_load_needs_lock_and_device(s, lost, active, in_release):
-  match s lost active in_release:
-    case CsOff{} True{} True{} True{}: {==}
-    case CsOff{} True{} True{} False{}: {==}
-    case CsOff{} True{} False{} True{}: {==}
-    case CsOff{} True{} False{} False{}: {==}
-    case CsOff{} False{} True{} True{}: {==}
-    case CsOff{} False{} True{} False{}: {==}
-    case CsOff{} False{} False{} True{}: {==}
-    case CsOff{} False{} False{} False{}: {==}
-    case CsQueued{} True{} True{} True{}: {==}
-    case CsQueued{} True{} True{} False{}: {==}
-    case CsQueued{} True{} False{} True{}: {==}
-    case CsQueued{} True{} False{} False{}: {==}
-    case CsQueued{} False{} True{} True{}: {==}
-    case CsQueued{} False{} True{} False{}: {==}
-    case CsQueued{} False{} False{} True{}: {==}
-    case CsQueued{} False{} False{} False{}: {==}
-    case CsOpening{} True{} True{} True{}: {==}
-    case CsOpening{} True{} True{} False{}: {==}
-    case CsOpening{} True{} False{} True{}: {==}
-    case CsOpening{} True{} False{} False{}: {==}
-    case CsOpening{} False{} True{} True{}: {==}
-    case CsOpening{} False{} True{} False{}: {==}
-    case CsOpening{} False{} False{} True{}: {==}
-    case CsOpening{} False{} False{} False{}: {==}
-    case CsHeld{} True{} True{} True{}: {==}
-    case CsHeld{} True{} True{} False{}: {==}
-    case CsHeld{} True{} False{} True{}: {==}
-    case CsHeld{} True{} False{} False{}: {==}
-    case CsHeld{} False{} True{} True{}: {==}
-    case CsHeld{} False{} True{} False{}: {==}
-    case CsHeld{} False{} False{} True{}: {==}
-    case CsHeld{} False{} False{} False{}: {==}
-    case CsYielding{} True{} True{} True{}: {==}
-    case CsYielding{} True{} True{} False{}: {==}
-    case CsYielding{} True{} False{} True{}: {==}
-    case CsYielding{} True{} False{} False{}: {==}
-    case CsYielding{} False{} True{} True{}: {==}
-    case CsYielding{} False{} True{} False{}: {==}
-    case CsYielding{} False{} False{} True{}: {==}
-    case CsYielding{} False{} False{} False{}: {==}
-    case CsStuck{} True{} True{} True{}: {==}
-    case CsStuck{} True{} True{} False{}: {==}
-    case CsStuck{} True{} False{} True{}: {==}
-    case CsStuck{} True{} False{} False{}: {==}
-    case CsStuck{} False{} True{} True{}: {==}
-    case CsStuck{} False{} True{} False{}: {==}
-    case CsStuck{} False{} False{} True{}: {==}
-    case CsStuck{} False{} False{} False{}: {==}
+def cs_load_needs_lock_and_device(s, parked, stopping, lost, active, in_release):
+  match s parked stopping lost active in_release:
+    case CsOff{} True{} True{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} True{} True{} False{}: {==}
+    case CsOff{} True{} True{} True{} False{} True{}: {==}
+    case CsOff{} True{} True{} True{} False{} False{}: {==}
+    case CsOff{} True{} True{} False{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{} True{} False{}: {==}
+    case CsOff{} True{} True{} False{} False{} True{}: {==}
+    case CsOff{} True{} True{} False{} False{} False{}: {==}
+    case CsOff{} True{} False{} True{} True{} True{}: {==}
+    case CsOff{} True{} False{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} True{} False{} False{}: {==}
+    case CsOff{} True{} False{} False{} True{} True{}: {==}
+    case CsOff{} True{} False{} False{} True{} False{}: {==}
+    case CsOff{} True{} False{} False{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{} True{} True{}: {==}
+    case CsOff{} False{} True{} True{} True{} False{}: {==}
+    case CsOff{} False{} True{} True{} False{} True{}: {==}
+    case CsOff{} False{} True{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{} True{} False{}: {==}
+    case CsOff{} False{} True{} False{} False{} True{}: {==}
+    case CsOff{} False{} True{} False{} False{} False{}: {==}
+    case CsOff{} False{} False{} True{} True{} True{}: {==}
+    case CsOff{} False{} False{} True{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{} False{} True{}: {==}
+    case CsOff{} False{} False{} True{} False{} False{}: {==}
+    case CsOff{} False{} False{} False{} True{} True{}: {==}
+    case CsOff{} False{} False{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} True{} True{} False{}: {==}
+    case CsQueued{} True{} True{} True{} False{} True{}: {==}
+    case CsQueued{} True{} True{} True{} False{} False{}: {==}
+    case CsQueued{} True{} True{} False{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{} True{} False{}: {==}
+    case CsQueued{} True{} True{} False{} False{} True{}: {==}
+    case CsQueued{} True{} True{} False{} False{} False{}: {==}
+    case CsQueued{} True{} False{} True{} True{} True{}: {==}
+    case CsQueued{} True{} False{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} True{} False{} False{}: {==}
+    case CsQueued{} True{} False{} False{} True{} True{}: {==}
+    case CsQueued{} True{} False{} False{} True{} False{}: {==}
+    case CsQueued{} True{} False{} False{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{} True{} True{}: {==}
+    case CsQueued{} False{} True{} True{} True{} False{}: {==}
+    case CsQueued{} False{} True{} True{} False{} True{}: {==}
+    case CsQueued{} False{} True{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{} True{} False{}: {==}
+    case CsQueued{} False{} True{} False{} False{} True{}: {==}
+    case CsQueued{} False{} True{} False{} False{} False{}: {==}
+    case CsQueued{} False{} False{} True{} True{} True{}: {==}
+    case CsQueued{} False{} False{} True{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{} False{} True{}: {==}
+    case CsQueued{} False{} False{} True{} False{} False{}: {==}
+    case CsQueued{} False{} False{} False{} True{} True{}: {==}
+    case CsQueued{} False{} False{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} True{} True{} False{}: {==}
+    case CsOpening{} True{} True{} True{} False{} True{}: {==}
+    case CsOpening{} True{} True{} True{} False{} False{}: {==}
+    case CsOpening{} True{} True{} False{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{} True{} False{}: {==}
+    case CsOpening{} True{} True{} False{} False{} True{}: {==}
+    case CsOpening{} True{} True{} False{} False{} False{}: {==}
+    case CsOpening{} True{} False{} True{} True{} True{}: {==}
+    case CsOpening{} True{} False{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} True{} False{} False{}: {==}
+    case CsOpening{} True{} False{} False{} True{} True{}: {==}
+    case CsOpening{} True{} False{} False{} True{} False{}: {==}
+    case CsOpening{} True{} False{} False{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{} True{} True{}: {==}
+    case CsOpening{} False{} True{} True{} True{} False{}: {==}
+    case CsOpening{} False{} True{} True{} False{} True{}: {==}
+    case CsOpening{} False{} True{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{} True{} False{}: {==}
+    case CsOpening{} False{} True{} False{} False{} True{}: {==}
+    case CsOpening{} False{} True{} False{} False{} False{}: {==}
+    case CsOpening{} False{} False{} True{} True{} True{}: {==}
+    case CsOpening{} False{} False{} True{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{} False{} True{}: {==}
+    case CsOpening{} False{} False{} True{} False{} False{}: {==}
+    case CsOpening{} False{} False{} False{} True{} True{}: {==}
+    case CsOpening{} False{} False{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} True{} True{} False{}: {==}
+    case CsHeld{} True{} True{} True{} False{} True{}: {==}
+    case CsHeld{} True{} True{} True{} False{} False{}: {==}
+    case CsHeld{} True{} True{} False{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{} True{} False{}: {==}
+    case CsHeld{} True{} True{} False{} False{} True{}: {==}
+    case CsHeld{} True{} True{} False{} False{} False{}: {==}
+    case CsHeld{} True{} False{} True{} True{} True{}: {==}
+    case CsHeld{} True{} False{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} True{} False{} False{}: {==}
+    case CsHeld{} True{} False{} False{} True{} True{}: {==}
+    case CsHeld{} True{} False{} False{} True{} False{}: {==}
+    case CsHeld{} True{} False{} False{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{} True{} True{}: {==}
+    case CsHeld{} False{} True{} True{} True{} False{}: {==}
+    case CsHeld{} False{} True{} True{} False{} True{}: {==}
+    case CsHeld{} False{} True{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{} True{} False{}: {==}
+    case CsHeld{} False{} True{} False{} False{} True{}: {==}
+    case CsHeld{} False{} True{} False{} False{} False{}: {==}
+    case CsHeld{} False{} False{} True{} True{} True{}: {==}
+    case CsHeld{} False{} False{} True{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{} False{} True{}: {==}
+    case CsHeld{} False{} False{} True{} False{} False{}: {==}
+    case CsHeld{} False{} False{} False{} True{} True{}: {==}
+    case CsHeld{} False{} False{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} True{} True{} False{}: {==}
+    case CsYielding{} True{} True{} True{} False{} True{}: {==}
+    case CsYielding{} True{} True{} True{} False{} False{}: {==}
+    case CsYielding{} True{} True{} False{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{} True{} False{}: {==}
+    case CsYielding{} True{} True{} False{} False{} True{}: {==}
+    case CsYielding{} True{} True{} False{} False{} False{}: {==}
+    case CsYielding{} True{} False{} True{} True{} True{}: {==}
+    case CsYielding{} True{} False{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} True{} False{} False{}: {==}
+    case CsYielding{} True{} False{} False{} True{} True{}: {==}
+    case CsYielding{} True{} False{} False{} True{} False{}: {==}
+    case CsYielding{} True{} False{} False{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{} True{} True{}: {==}
+    case CsYielding{} False{} True{} True{} True{} False{}: {==}
+    case CsYielding{} False{} True{} True{} False{} True{}: {==}
+    case CsYielding{} False{} True{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{} True{} False{}: {==}
+    case CsYielding{} False{} True{} False{} False{} True{}: {==}
+    case CsYielding{} False{} True{} False{} False{} False{}: {==}
+    case CsYielding{} False{} False{} True{} True{} True{}: {==}
+    case CsYielding{} False{} False{} True{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{} False{} True{}: {==}
+    case CsYielding{} False{} False{} True{} False{} False{}: {==}
+    case CsYielding{} False{} False{} False{} True{} True{}: {==}
+    case CsYielding{} False{} False{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} True{} True{} False{}: {==}
+    case CsStuck{} True{} True{} True{} False{} True{}: {==}
+    case CsStuck{} True{} True{} True{} False{} False{}: {==}
+    case CsStuck{} True{} True{} False{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{} True{} False{}: {==}
+    case CsStuck{} True{} True{} False{} False{} True{}: {==}
+    case CsStuck{} True{} True{} False{} False{} False{}: {==}
+    case CsStuck{} True{} False{} True{} True{} True{}: {==}
+    case CsStuck{} True{} False{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} True{} False{} False{}: {==}
+    case CsStuck{} True{} False{} False{} True{} True{}: {==}
+    case CsStuck{} True{} False{} False{} True{} False{}: {==}
+    case CsStuck{} True{} False{} False{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{} True{} True{}: {==}
+    case CsStuck{} False{} True{} True{} True{} False{}: {==}
+    case CsStuck{} False{} True{} True{} False{} True{}: {==}
+    case CsStuck{} False{} True{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{} True{} False{}: {==}
+    case CsStuck{} False{} True{} False{} False{} True{}: {==}
+    case CsStuck{} False{} True{} False{} False{} False{}: {==}
+    case CsStuck{} False{} False{} True{} True{} True{}: {==}
+    case CsStuck{} False{} False{} True{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{} False{} True{}: {==}
+    case CsStuck{} False{} False{} True{} False{} False{}: {==}
+    case CsStuck{} False{} False{} False{} True{} True{}: {==}
+    case CsStuck{} False{} False{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{} False{} False{}: {==}
 
 # promise: a granted server with its lock and a free device may load.
 # harm: a server that is never allowed to load keeps the card and answers nobody.
 # catches: the device check the wrong way round (a load only onto a busy device)
 law cs_granted_server_loads:
-  {cs_may_load(CsOpening{}, False{}, False{}, False{}) == True{} : Bool}
+  {cs_may_load(CsOpening{}, False{}, False{}, False{}, False{}, False{}) == True{} : Bool}
 
 def cs_granted_server_loads():
   {==}
 
-# promise: another model is loaded without queueing only by a server that holds the card, its lock not lost and the device free.
+# promise: another model is loaded without queueing only by a server that holds the card, is neither parked nor stopping, with its lock not lost and the device free.
 # harm: a server whose lock was broken reopens the device beside the next job.
 # catches: a lost lock ignored
 law cs_reopen_needs_lock_and_device:
   for +s: CsState
-  for lost: Bool
-  for active: Bool
-  for in_release: Bool
-  {Bool.and(cs_may_reopen(s, lost, active, in_release), Bool.or(Bool.not(cs_is_held(s)), Bool.or(lost, Bool.not(cs_device_free(active, in_release))))) == False{} : Bool}
+  for +parked: Bool
+  for +stopping: Bool
+  for +lost: Bool
+  for +active: Bool
+  for +in_release: Bool
+  {Bool.and(cs_may_reopen(s, parked, stopping, lost, active, in_release), Bool.or(Bool.not(cs_is_held(s)), Bool.or(Bool.or(parked, Bool.or(stopping, lost)), Bool.not(cs_device_free(active, in_release))))) == False{} : Bool}
 
-def cs_reopen_needs_lock_and_device(s, lost, active, in_release):
-  match s lost active in_release:
-    case CsOff{} True{} True{} True{}: {==}
-    case CsOff{} True{} True{} False{}: {==}
-    case CsOff{} True{} False{} True{}: {==}
-    case CsOff{} True{} False{} False{}: {==}
-    case CsOff{} False{} True{} True{}: {==}
-    case CsOff{} False{} True{} False{}: {==}
-    case CsOff{} False{} False{} True{}: {==}
-    case CsOff{} False{} False{} False{}: {==}
-    case CsQueued{} True{} True{} True{}: {==}
-    case CsQueued{} True{} True{} False{}: {==}
-    case CsQueued{} True{} False{} True{}: {==}
-    case CsQueued{} True{} False{} False{}: {==}
-    case CsQueued{} False{} True{} True{}: {==}
-    case CsQueued{} False{} True{} False{}: {==}
-    case CsQueued{} False{} False{} True{}: {==}
-    case CsQueued{} False{} False{} False{}: {==}
-    case CsOpening{} True{} True{} True{}: {==}
-    case CsOpening{} True{} True{} False{}: {==}
-    case CsOpening{} True{} False{} True{}: {==}
-    case CsOpening{} True{} False{} False{}: {==}
-    case CsOpening{} False{} True{} True{}: {==}
-    case CsOpening{} False{} True{} False{}: {==}
-    case CsOpening{} False{} False{} True{}: {==}
-    case CsOpening{} False{} False{} False{}: {==}
-    case CsHeld{} True{} True{} True{}: {==}
-    case CsHeld{} True{} True{} False{}: {==}
-    case CsHeld{} True{} False{} True{}: {==}
-    case CsHeld{} True{} False{} False{}: {==}
-    case CsHeld{} False{} True{} True{}: {==}
-    case CsHeld{} False{} True{} False{}: {==}
-    case CsHeld{} False{} False{} True{}: {==}
-    case CsHeld{} False{} False{} False{}: {==}
-    case CsYielding{} True{} True{} True{}: {==}
-    case CsYielding{} True{} True{} False{}: {==}
-    case CsYielding{} True{} False{} True{}: {==}
-    case CsYielding{} True{} False{} False{}: {==}
-    case CsYielding{} False{} True{} True{}: {==}
-    case CsYielding{} False{} True{} False{}: {==}
-    case CsYielding{} False{} False{} True{}: {==}
-    case CsYielding{} False{} False{} False{}: {==}
-    case CsStuck{} True{} True{} True{}: {==}
-    case CsStuck{} True{} True{} False{}: {==}
-    case CsStuck{} True{} False{} True{}: {==}
-    case CsStuck{} True{} False{} False{}: {==}
-    case CsStuck{} False{} True{} True{}: {==}
-    case CsStuck{} False{} True{} False{}: {==}
-    case CsStuck{} False{} False{} True{}: {==}
-    case CsStuck{} False{} False{} False{}: {==}
+def cs_reopen_needs_lock_and_device(s, parked, stopping, lost, active, in_release):
+  match s parked stopping lost active in_release:
+    case CsOff{} True{} True{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} True{} True{} False{}: {==}
+    case CsOff{} True{} True{} True{} False{} True{}: {==}
+    case CsOff{} True{} True{} True{} False{} False{}: {==}
+    case CsOff{} True{} True{} False{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{} True{} False{}: {==}
+    case CsOff{} True{} True{} False{} False{} True{}: {==}
+    case CsOff{} True{} True{} False{} False{} False{}: {==}
+    case CsOff{} True{} False{} True{} True{} True{}: {==}
+    case CsOff{} True{} False{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} True{} False{} False{}: {==}
+    case CsOff{} True{} False{} False{} True{} True{}: {==}
+    case CsOff{} True{} False{} False{} True{} False{}: {==}
+    case CsOff{} True{} False{} False{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{} True{} True{}: {==}
+    case CsOff{} False{} True{} True{} True{} False{}: {==}
+    case CsOff{} False{} True{} True{} False{} True{}: {==}
+    case CsOff{} False{} True{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{} True{} False{}: {==}
+    case CsOff{} False{} True{} False{} False{} True{}: {==}
+    case CsOff{} False{} True{} False{} False{} False{}: {==}
+    case CsOff{} False{} False{} True{} True{} True{}: {==}
+    case CsOff{} False{} False{} True{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{} False{} True{}: {==}
+    case CsOff{} False{} False{} True{} False{} False{}: {==}
+    case CsOff{} False{} False{} False{} True{} True{}: {==}
+    case CsOff{} False{} False{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} True{} True{} False{}: {==}
+    case CsQueued{} True{} True{} True{} False{} True{}: {==}
+    case CsQueued{} True{} True{} True{} False{} False{}: {==}
+    case CsQueued{} True{} True{} False{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{} True{} False{}: {==}
+    case CsQueued{} True{} True{} False{} False{} True{}: {==}
+    case CsQueued{} True{} True{} False{} False{} False{}: {==}
+    case CsQueued{} True{} False{} True{} True{} True{}: {==}
+    case CsQueued{} True{} False{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} True{} False{} False{}: {==}
+    case CsQueued{} True{} False{} False{} True{} True{}: {==}
+    case CsQueued{} True{} False{} False{} True{} False{}: {==}
+    case CsQueued{} True{} False{} False{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{} True{} True{}: {==}
+    case CsQueued{} False{} True{} True{} True{} False{}: {==}
+    case CsQueued{} False{} True{} True{} False{} True{}: {==}
+    case CsQueued{} False{} True{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{} True{} False{}: {==}
+    case CsQueued{} False{} True{} False{} False{} True{}: {==}
+    case CsQueued{} False{} True{} False{} False{} False{}: {==}
+    case CsQueued{} False{} False{} True{} True{} True{}: {==}
+    case CsQueued{} False{} False{} True{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{} False{} True{}: {==}
+    case CsQueued{} False{} False{} True{} False{} False{}: {==}
+    case CsQueued{} False{} False{} False{} True{} True{}: {==}
+    case CsQueued{} False{} False{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} True{} True{} False{}: {==}
+    case CsOpening{} True{} True{} True{} False{} True{}: {==}
+    case CsOpening{} True{} True{} True{} False{} False{}: {==}
+    case CsOpening{} True{} True{} False{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{} True{} False{}: {==}
+    case CsOpening{} True{} True{} False{} False{} True{}: {==}
+    case CsOpening{} True{} True{} False{} False{} False{}: {==}
+    case CsOpening{} True{} False{} True{} True{} True{}: {==}
+    case CsOpening{} True{} False{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} True{} False{} False{}: {==}
+    case CsOpening{} True{} False{} False{} True{} True{}: {==}
+    case CsOpening{} True{} False{} False{} True{} False{}: {==}
+    case CsOpening{} True{} False{} False{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{} True{} True{}: {==}
+    case CsOpening{} False{} True{} True{} True{} False{}: {==}
+    case CsOpening{} False{} True{} True{} False{} True{}: {==}
+    case CsOpening{} False{} True{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{} True{} False{}: {==}
+    case CsOpening{} False{} True{} False{} False{} True{}: {==}
+    case CsOpening{} False{} True{} False{} False{} False{}: {==}
+    case CsOpening{} False{} False{} True{} True{} True{}: {==}
+    case CsOpening{} False{} False{} True{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{} False{} True{}: {==}
+    case CsOpening{} False{} False{} True{} False{} False{}: {==}
+    case CsOpening{} False{} False{} False{} True{} True{}: {==}
+    case CsOpening{} False{} False{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} True{} True{} False{}: {==}
+    case CsHeld{} True{} True{} True{} False{} True{}: {==}
+    case CsHeld{} True{} True{} True{} False{} False{}: {==}
+    case CsHeld{} True{} True{} False{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{} True{} False{}: {==}
+    case CsHeld{} True{} True{} False{} False{} True{}: {==}
+    case CsHeld{} True{} True{} False{} False{} False{}: {==}
+    case CsHeld{} True{} False{} True{} True{} True{}: {==}
+    case CsHeld{} True{} False{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} True{} False{} False{}: {==}
+    case CsHeld{} True{} False{} False{} True{} True{}: {==}
+    case CsHeld{} True{} False{} False{} True{} False{}: {==}
+    case CsHeld{} True{} False{} False{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{} True{} True{}: {==}
+    case CsHeld{} False{} True{} True{} True{} False{}: {==}
+    case CsHeld{} False{} True{} True{} False{} True{}: {==}
+    case CsHeld{} False{} True{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{} True{} False{}: {==}
+    case CsHeld{} False{} True{} False{} False{} True{}: {==}
+    case CsHeld{} False{} True{} False{} False{} False{}: {==}
+    case CsHeld{} False{} False{} True{} True{} True{}: {==}
+    case CsHeld{} False{} False{} True{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{} False{} True{}: {==}
+    case CsHeld{} False{} False{} True{} False{} False{}: {==}
+    case CsHeld{} False{} False{} False{} True{} True{}: {==}
+    case CsHeld{} False{} False{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} True{} True{} False{}: {==}
+    case CsYielding{} True{} True{} True{} False{} True{}: {==}
+    case CsYielding{} True{} True{} True{} False{} False{}: {==}
+    case CsYielding{} True{} True{} False{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{} True{} False{}: {==}
+    case CsYielding{} True{} True{} False{} False{} True{}: {==}
+    case CsYielding{} True{} True{} False{} False{} False{}: {==}
+    case CsYielding{} True{} False{} True{} True{} True{}: {==}
+    case CsYielding{} True{} False{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} True{} False{} False{}: {==}
+    case CsYielding{} True{} False{} False{} True{} True{}: {==}
+    case CsYielding{} True{} False{} False{} True{} False{}: {==}
+    case CsYielding{} True{} False{} False{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{} True{} True{}: {==}
+    case CsYielding{} False{} True{} True{} True{} False{}: {==}
+    case CsYielding{} False{} True{} True{} False{} True{}: {==}
+    case CsYielding{} False{} True{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{} True{} False{}: {==}
+    case CsYielding{} False{} True{} False{} False{} True{}: {==}
+    case CsYielding{} False{} True{} False{} False{} False{}: {==}
+    case CsYielding{} False{} False{} True{} True{} True{}: {==}
+    case CsYielding{} False{} False{} True{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{} False{} True{}: {==}
+    case CsYielding{} False{} False{} True{} False{} False{}: {==}
+    case CsYielding{} False{} False{} False{} True{} True{}: {==}
+    case CsYielding{} False{} False{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} True{} True{} False{}: {==}
+    case CsStuck{} True{} True{} True{} False{} True{}: {==}
+    case CsStuck{} True{} True{} True{} False{} False{}: {==}
+    case CsStuck{} True{} True{} False{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{} True{} False{}: {==}
+    case CsStuck{} True{} True{} False{} False{} True{}: {==}
+    case CsStuck{} True{} True{} False{} False{} False{}: {==}
+    case CsStuck{} True{} False{} True{} True{} True{}: {==}
+    case CsStuck{} True{} False{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} True{} False{} False{}: {==}
+    case CsStuck{} True{} False{} False{} True{} True{}: {==}
+    case CsStuck{} True{} False{} False{} True{} False{}: {==}
+    case CsStuck{} True{} False{} False{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{} True{} True{}: {==}
+    case CsStuck{} False{} True{} True{} True{} False{}: {==}
+    case CsStuck{} False{} True{} True{} False{} True{}: {==}
+    case CsStuck{} False{} True{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{} True{} False{}: {==}
+    case CsStuck{} False{} True{} False{} False{} True{}: {==}
+    case CsStuck{} False{} True{} False{} False{} False{}: {==}
+    case CsStuck{} False{} False{} True{} True{} True{}: {==}
+    case CsStuck{} False{} False{} True{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{} False{} True{}: {==}
+    case CsStuck{} False{} False{} True{} False{} False{}: {==}
+    case CsStuck{} False{} False{} False{} True{} True{}: {==}
+    case CsStuck{} False{} False{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{} False{} False{}: {==}
 
 # promise: a server that holds the card with the device free may load another model without queueing again.
 # harm: every model switch would wait in the queue behind other jobs.
 # catches: the device check the wrong way round
 law cs_held_server_reopens:
-  {cs_may_reopen(CsHeld{}, False{}, False{}, False{}) == True{} : Bool}
+  {cs_may_reopen(CsHeld{}, False{}, False{}, False{}, False{}, False{}) == True{} : Bool}
 
 def cs_held_server_reopens():
   {==}
@@ -1520,47 +2284,74 @@ law cs_no_grant_without_sign:
 def cs_no_grant_without_sign():
   {==}
 
-# promise: a release is never complete while the device is not free.
+# promise: the lock is never given back while the device is not free.
 # harm: the lock given back over a busy device lets the next job open it on top.
 # catches: the device state ignored
-law cs_release_needs_free_device:
-  for returned: Bool
-  for listed: Bool
-  {cs_release_done(False{}, returned, listed) == False{} : Bool}
+law cs_never_unlocks_busy:
+  for +s: CsState
+  {cs_may_unlock(s, False{}) == False{} : Bool}
 
-def cs_release_needs_free_device(returned, listed):
-  match returned listed:
-    case True{} True{}: {==}
-    case True{} False{}: {==}
-    case False{} True{}: {==}
-    case False{} False{}: {==}
+def cs_never_unlocks_busy(s):
+  match s:
+    case CsOff{}: {==}
+    case CsQueued{}: {==}
+    case CsOpening{}: {==}
+    case CsHeld{}: {==}
+    case CsYielding{}: {==}
+    case CsStuck{}: {==}
 
-# promise: a release the queue did not take, with this server still the listed holder, is not complete.
+# promise: the lock is given back only where that ends the release.
+# harm: a lock given back under a loaded engine lets the next job open the device on top.
+# catches: the state not asked
+law cs_unlocks_only_in_release:
+  for +s: CsState
+  for +free: Bool
+  {Bool.and(cs_may_unlock(s, free), Bool.not(cs_unlocks(s, CsEvReleased{}))) == False{} : Bool}
+
+def cs_unlocks_only_in_release(s, free):
+  match s free:
+    case CsOff{} True{}: {==}
+    case CsOff{} False{}: {==}
+    case CsQueued{} True{}: {==}
+    case CsQueued{} False{}: {==}
+    case CsOpening{} True{}: {==}
+    case CsOpening{} False{}: {==}
+    case CsHeld{} True{}: {==}
+    case CsHeld{} False{}: {==}
+    case CsYielding{} True{}: {==}
+    case CsYielding{} False{}: {==}
+    case CsStuck{} True{}: {==}
+    case CsStuck{} False{}: {==}
+
+# promise: a release whose device is free may give the lock back.
+# harm: a lock that is never given back keeps the card from everybody.
+# catches: the device state asked the wrong way round
+law cs_finished_release_unlocks:
+  {cs_may_unlock(CsYielding{}, True{}) == True{} : Bool}
+
+def cs_finished_release_unlocks():
+  {==}
+
+# promise: a release is not complete while the queue still lists this server as the holder.
 # harm: a server that forgets a lock it still holds queues behind itself and the card idles.
-# catches: a failed unlock counted as done
+# catches: the holder record ignored (a failed unlock counted as done)
 law cs_listed_lock_not_released:
   for free: Bool
-  {cs_release_done(free, False{}, True{}) == False{} : Bool}
+  {cs_release_done(free, True{}) == False{} : Bool}
 
 def cs_listed_lock_not_released(free):
   match free:
     case True{}: {==}
     case False{}: {==}
 
-# promise: with the device free, a release is complete once the queue took the lock back or no longer lists this server.
+# promise: with the device free and the server no longer listed as the holder, the release is complete.
 # harm: a release that never completes leaves the server stuck with the card free.
-# catches: the queue's answer ignored (only an unlisted server is done)
-law cs_returned_lock_released:
-  for returned: Bool
-  for listed: Bool
-  {Bool.or(cs_release_done(True{}, returned, listed), Bool.and(Bool.not(returned), listed)) == True{} : Bool}
+# catches: never complete
+law cs_unlisted_lock_released:
+  {cs_release_done(True{}, False{}) == True{} : Bool}
 
-def cs_returned_lock_released(returned, listed):
-  match returned listed:
-    case True{} True{}: {==}
-    case True{} False{}: {==}
-    case False{} True{}: {==}
-    case False{} False{}: {==}
+def cs_unlisted_lock_released():
+  {==}
 
 # promise: a lock that was renewed, or that the queue still lists as this server's, is not lost.
 # harm: one failed renewal drops a loaded engine and the conversation's cache.
@@ -1591,16 +2382,17 @@ def cs_broken_lock_is_lost():
 # catches: the request count ignored (an idle server queues)
 law cs_no_ticket_without_request:
   for blocked: Bool
+  for leaving: Bool
   for parked: Bool
   for stopping: Bool
-  {cs_wants_ticket(0n, blocked, parked, stopping) == False{} : Bool}
+  {cs_wants_ticket(0n, blocked, leaving, parked, stopping) == False{} : Bool}
 
-def cs_no_ticket_without_request(blocked, parked, stopping):
+def cs_no_ticket_without_request(blocked, leaving, parked, stopping):
   {==}
 
-def cs_no_ticket.or(+w: Nat, blocked: Bool, parked: Bool, stopping: Bool, e: {Bool.or(parked, stopping) == True{} : Bool}) -> {cs_wants_ticket(w, blocked, parked, stopping) == False{} : Bool}:
-  %Equal.sym(Bool, Bool.or(parked, stopping), True{}, e) : {Bool.and(Nat.is_gt(w, 0n), Bool.not(Bool.or(blocked, _))) == False{} : Bool}
-  %Equal.sym(Bool, Bool.or(blocked, True{}), True{}, G.g_bool_or_true_r(blocked)) : {Bool.and(Nat.is_gt(w, 0n), Bool.not(_)) == False{} : Bool}
+def cs_no_ticket.or(+w: Nat, +x: Bool, parked: Bool, stopping: Bool, e: {Bool.or(parked, stopping) == True{} : Bool}) -> {Bool.and(Nat.is_gt(w, 0n), Bool.not(Bool.or(x, Bool.or(parked, stopping)))) == False{} : Bool}:
+  %Equal.sym(Bool, Bool.or(parked, stopping), True{}, e) : {Bool.and(Nat.is_gt(w, 0n), Bool.not(Bool.or(x, _))) == False{} : Bool}
+  %Equal.sym(Bool, Bool.or(x, True{}), True{}, G.g_bool_or_true_r(x)) : {Bool.and(Nat.is_gt(w, 0n), Bool.not(_)) == False{} : Bool}
   G.g_bool_and_false_r(Nat.is_gt(w, 0n))
 
 # promise: a server that is parked or stopping wants no ticket, however many requests wait.
@@ -1609,51 +2401,83 @@ def cs_no_ticket.or(+w: Nat, blocked: Bool, parked: Bool, stopping: Bool, e: {Bo
 law cs_no_ticket_when_parked:
   for +w: Nat
   for +blocked: Bool
+  for +leaving: Bool
   for +b: Bool
-  {Bool.or(cs_wants_ticket(w, blocked, True{}, b), cs_wants_ticket(w, blocked, b, True{})) == False{} : Bool}
+  {Bool.or(cs_wants_ticket(w, blocked, leaving, True{}, b), cs_wants_ticket(w, blocked, leaving, b, True{})) == False{} : Bool}
 
-def cs_no_ticket_when_parked(w, blocked, b):
-  %Equal.sym(Bool, cs_wants_ticket(w, blocked, True{}, b), False{}, cs_no_ticket.or(w, blocked, True{}, b, {==})) : {Bool.or(_, cs_wants_ticket(w, blocked, b, True{})) == False{} : Bool}
-  cs_no_ticket.or(w, blocked, b, True{}, G.g_bool_or_true_r(b))
+def cs_no_ticket_when_parked(w, blocked, leaving, b):
+  %Equal.sym(Bool, cs_wants_ticket(w, blocked, leaving, True{}, b), False{}, cs_no_ticket.or(w, Bool.or(blocked, leaving), True{}, b, {==})) : {Bool.or(_, cs_wants_ticket(w, blocked, leaving, b, True{})) == False{} : Bool}
+  cs_no_ticket.or(w, Bool.or(blocked, leaving), b, True{}, G.g_bool_or_true_r(b))
 
 # promise: in the pause after a refusal the server wants no ticket, so the requests that met the refusal fail with its reason first.
 # harm: a server that queues again at once runs the queue tool in a loop against a card that a person has to look at.
 # catches: the pause after a refusal ignored
 law cs_no_ticket_after_refusal:
   for +w: Nat
+  for leaving: Bool
   for parked: Bool
   for stopping: Bool
-  {cs_wants_ticket(w, True{}, parked, stopping) == False{} : Bool}
+  {cs_wants_ticket(w, True{}, leaving, parked, stopping) == False{} : Bool}
 
-def cs_no_ticket_after_refusal(w, parked, stopping):
+def cs_no_ticket_after_refusal(w, leaving, parked, stopping):
   G.g_bool_and_false_r(Nat.is_gt(w, 0n))
 
-# promise: a waiting request gets a ticket when the server is neither parked, nor stopping, nor in the pause after a refusal.
+# promise: while its last waiter is still ending, the server starts no other.
+# harm: a grant to the old waiter would reach the server with the new one still in the queue, and the card be held for nobody.
+# catches: the old waiter ignored
+law cs_no_ticket_while_leaving:
+  for +w: Nat
+  for blocked: Bool
+  for parked: Bool
+  for stopping: Bool
+  {cs_wants_ticket(w, blocked, True{}, parked, stopping) == False{} : Bool}
+
+def cs_no_ticket_while_leaving(w, blocked, parked, stopping):
+  match blocked:
+    case True{}: G.g_bool_and_false_r(Nat.is_gt(w, 0n))
+    case False{}: G.g_bool_and_false_r(Nat.is_gt(w, 0n))
+
+# promise: a waiting request gets a ticket when the server is neither parked, nor stopping, nor in the pause after a refusal, nor still ending its last waiter.
 # harm: a request with no ticket waits forever.
 # catches: the request count compared with 1 instead of 0 (a single request never queues)
 law cs_request_wants_ticket:
   for +w: Nat
-  {cs_wants_ticket(1n+w, False{}, False{}, False{}) == True{} : Bool}
+  {cs_wants_ticket(1n+w, False{}, False{}, False{}, False{}) == True{} : Bool}
 
 def cs_request_wants_ticket(w):
   {==}
 
-# promise: a granted card is never given back while an engine loads or a request still waits for it.
-# harm: giving the grant back under a load closes the queue's protection while the device is being opened.
+# promise: a granted card is never given back while an engine loads.
+# harm: giving the grant back under a load ends the queue's protection while the device is being opened.
 # catches: the load ignored (a slow load loses its grant)
-law cs_never_abandons_in_use:
+law cs_never_abandons_under_load:
+  for +w: Nat
+  for +t: Nat
+  for +g: Nat
+  for parked: Bool
+  for stopping: Bool
+  for lost: Bool
+  {cs_abandons_open(True{}, w, t, g, parked, stopping, lost) == False{} : Bool}
+
+def cs_never_abandons_under_load(w, t, g, parked, stopping, lost):
+  {==}
+
+# promise: a granted card is not given back while a request waits for it, unless the server is closing.
+# harm: the request the card was granted for would queue again.
+# catches: the waiting requests ignored
+law cs_wanted_grant_stays:
   for loading: Bool
   for +w: Nat
   for +t: Nat
   for +g: Nat
-  {Bool.or(cs_abandons_open(True{}, w, t, g), cs_abandons_open(loading, 1n+w, t, g)) == False{} : Bool}
+  {cs_abandons_open(loading, 1n+w, t, g, False{}, False{}, False{}) == False{} : Bool}
 
-def cs_never_abandons_in_use(loading, w, t, g):
+def cs_wanted_grant_stays(loading, w, t, g):
   match loading:
     case True{}: {==}
     case False{}: {==}
 
-# promise: a fresh grant is kept for the grace time, so the request it was made for can start its load.
+# promise: a fresh grant is kept for the grace time, unless the server is closing, so the request it was made for can start its load.
 # harm: a grant given back at once sends the server round the queue without ever loading.
 # catches: the grace time ignored
 law cs_fresh_grant_stays:
@@ -1661,11 +2485,12 @@ law cs_fresh_grant_stays:
   for +w: Nat
   for +t: Nat
   for +d: Nat
-  {cs_abandons_open(loading, w, t, Nat.add(t, 1n+d)) == False{} : Bool}
+  {cs_abandons_open(loading, w, t, Nat.add(t, 1n+d), False{}, False{}, False{}) == False{} : Bool}
 
 def cs_fresh_grant_stays(loading, w, t, d):
-  %Equal.sym(Bool, Nat.is_le(Nat.add(t, 1n+d), t), False{}, G.g_nat_le_add_succ_false(t, d)) : {Bool.and(Bool.not(Bool.or(loading, Nat.is_gt(w, 0n))), _) == False{} : Bool}
-  G.g_bool_and_false_r(Bool.not(Bool.or(loading, Nat.is_gt(w, 0n))))
+  %Equal.sym(Bool, Nat.is_le(Nat.add(t, 1n+d), t), False{}, G.g_nat_le_add_succ_false(t, d)) : {Bool.and(Bool.not(loading), Bool.and(Bool.not(Nat.is_gt(w, 0n)), _)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Bool.not(Nat.is_gt(w, 0n)), False{}), False{}, G.g_bool_and_false_r(Bool.not(Nat.is_gt(w, 0n)))) : {Bool.and(Bool.not(loading), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.not(loading))
 
 # promise: a granted card that no load and no request uses is given back once the grace time has passed.
 # harm: a grant nobody uses keeps every other job off the card.
@@ -1673,10 +2498,33 @@ def cs_fresh_grant_stays(loading, w, t, d):
 law cs_unused_grant_returns:
   for +g: Nat
   for +e: Nat
-  {cs_abandons_open(False{}, 0n, Nat.add(g, e), g) == True{} : Bool}
+  {cs_abandons_open(False{}, 0n, Nat.add(g, e), g, False{}, False{}, False{}) == True{} : Bool}
 
 def cs_unused_grant_returns(g, e):
   L.nat_add_le_r(g, e)
+
+# promise: a server that is parked, stopping or has lost its lock gives a grant it does not load on back.
+# harm: a stopping server leaves the card locked behind it.
+# catches: the closing server ignored (the grant waits for its grace time)
+law cs_closing_returns_grant:
+  for +w: Nat
+  for +t: Nat
+  for +g: Nat
+  for parked: Bool
+  for stopping: Bool
+  for lost: Bool
+  {Bool.or(cs_abandons_open(False{}, w, t, g, parked, stopping, lost), Bool.not(Bool.or(parked, Bool.or(stopping, lost)))) == True{} : Bool}
+
+def cs_closing_returns_grant(w, t, g, parked, stopping, lost):
+  match parked stopping lost:
+    case True{} True{} True{}: {==}
+    case True{} True{} False{}: {==}
+    case True{} False{} True{}: {==}
+    case True{} False{} False{}: {==}
+    case False{} True{} True{}: {==}
+    case False{} True{} False{}: {==}
+    case False{} False{} True{}: {==}
+    case False{} False{} False{}: G.g_bool_or_true_r(cs_abandons_open(False{}, w, t, g, False{}, False{}, False{}))
 
 # ============================================================================
 # 6. Laws: the idle rules
@@ -1734,8 +2582,8 @@ def cs_releases_only_held(st, a, hold, park, w, i, ws, ys, ps, fs, rs):
     case CsYielding{}: {==}
     case CsStuck{}: {==}
 
-# promise: an explicit park releases an engine that runs no request.
-# harm: a park that does nothing leaves the card held when the owner asked for it back.
+# promise: a park or a lost lock releases an engine that runs no request.
+# harm: a server whose lock was broken, or that was asked to park, keeps its engine on a card that is no longer its own.
 # catches: park ignored while hold is set
 law cs_park_releases:
   for hold: Bool
@@ -1751,7 +2599,7 @@ law cs_park_releases:
 def cs_park_releases(hold, w, i, ws, ys, ps, fs, rs):
   {==}
 
-# promise: hold keeps the card through every idle rule, a waiting job included (only an explicit park releases it).
+# promise: hold keeps the card through every idle rule, a waiting job included (only a park or a lost lock releases it).
 # harm: a server that yields during a demo while hold is set drops the owner's conversation.
 # catches: hold ignored when a waiter is due
 law cs_hold_wins:
@@ -1786,7 +2634,7 @@ def cs_no_waiter.free(hold: Bool, +i: Nat, +d: Nat, yd: Bool) -> {cs_free_action
       %Equal.sym(Bool, Bool.and(Nat.is_gt(rs, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(rs, 0n))) : {cs_bool_action(Bool.or(Bool.and(False{}, yd), _)) == CsKeep{} : CsAction}
       {==}
 
-# promise: with nobody waiting and no park asked for, the card is not released before the long release time.
+# promise: with nobody waiting, no park asked for and the lock not lost, the card is not released before the long release time.
 # harm: a server that drops the card with nobody waiting costs the owner a full engine start for nothing.
 # catches: the waiter check dropped (the yield time alone releases)
 law cs_no_waiter_no_yield:

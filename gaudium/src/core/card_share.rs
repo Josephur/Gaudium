@@ -12,8 +12,8 @@
 use crate::verified::{
     cs_abandons_open, cs_device_free, cs_granted, cs_has_ticket, cs_has_turn, cs_holds_lock,
     cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_lock_lost, cs_may_load, cs_may_open,
-    cs_may_reopen, cs_release_done, cs_starts_open, cs_step, cs_unlocks, cs_wants_ticket, CsAction,
-    CsEvent, CsState,
+    cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_unlocks,
+    cs_wants_ticket, CsAction, CsEvent, CsState,
 };
 
 /// What one transition asks of the shell.
@@ -70,15 +70,14 @@ impl CardMember {
         cs_may_open(self.state)
     }
 
-    /// The engine may load now: the turn to open, the lock not lost, the device free.
-    pub fn may_load(&self, lost: bool, active: bool, in_release: bool) -> bool {
-        cs_may_load(self.state, lost, active, in_release)
+    /// The engine may load now: the turn to open, the server not closing, the device free.
+    pub fn may_load(&self, c: Closing, active: bool, in_release: bool) -> bool {
+        cs_may_load(self.state, c.parked, c.stopping, c.lost, active, in_release)
     }
 
-    /// A held server may load another model without queueing again: the lock not lost, the
-    /// device free.
-    pub fn may_reopen(&self, lost: bool, active: bool, in_release: bool) -> bool {
-        cs_may_reopen(self.state, lost, active, in_release)
+    /// A held server may load another model without queueing again: not closing, the device free.
+    pub fn may_reopen(&self, c: Closing, active: bool, in_release: bool) -> bool {
+        cs_may_reopen(self.state, c.parked, c.stopping, c.lost, active, in_release)
     }
 
     /// The server has the card's turn: the engine may load, or is loaded.
@@ -86,9 +85,9 @@ impl CardMember {
         cs_has_turn(self.state)
     }
 
-    /// `ev` would give the queue's lock back.
-    pub fn would_unlock(&self, ev: CsEvent) -> bool {
-        cs_unlocks(self.state, ev)
+    /// The queue's lock may be given back now: it ends the release, and the device is free.
+    pub fn may_unlock(&self, free: bool) -> bool {
+        cs_may_unlock(self.state, free)
     }
 
     pub fn has_ticket(&self) -> bool {
@@ -116,11 +115,25 @@ pub fn state_name(s: CsState) -> &'static str {
     }
 }
 
+/// Why a server takes the card no more: it is parked, it stops, or its lock was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Closing {
+    pub parked: bool,
+    pub stopping: bool,
+    pub lost: bool,
+}
+
 /// The server wants a ticket in the queue: `wanted` requests wait for the card, and it is not in
-/// the pause after a refusal (`blocked`), not parked and not stopping. A queued server that no
-/// longer wants one leaves the queue.
-pub fn wants_ticket(wanted: u64, blocked: bool, parked: bool, stopping: bool) -> bool {
-    cs_wants_ticket(wanted, blocked, parked, stopping)
+/// the pause after a refusal (`blocked`), not still ending its last waiter (`leaving`), not parked
+/// and not stopping. A queued server that no longer wants one leaves the queue.
+pub fn wants_ticket(
+    wanted: u64,
+    blocked: bool,
+    leaving: bool,
+    parked: bool,
+    stopping: bool,
+) -> bool {
+    cs_wants_ticket(wanted, blocked, leaving, parked, stopping)
 }
 
 /// The device is free: no compute context (`active`) and none being released.
@@ -133,10 +146,9 @@ pub fn granted(exit_ok: bool, listed: bool) -> bool {
     cs_granted(exit_ok, listed)
 }
 
-/// A release is complete: the device is free, and the queue took the lock back or no longer
-/// lists this server as holder.
-pub fn release_done(free: bool, returned: bool, listed: bool) -> bool {
-    cs_release_done(free, returned, listed)
+/// A release is complete: the queue no longer lists this server as holder.
+pub fn release_done(free: bool, listed: bool) -> bool {
+    cs_release_done(free, listed)
 }
 
 /// The lock is lost: it was not renewed and the queue does not list this server as holder.
@@ -144,9 +156,12 @@ pub fn lock_lost(renewed: bool, listed: bool) -> bool {
     cs_lock_lost(renewed, listed)
 }
 
-/// A grant that no load and no request uses is given back `grace_s` after it came.
-pub fn abandons_open(loading: bool, wanted: u64, since_s: u64, grace_s: u64) -> bool {
-    cs_abandons_open(loading, wanted, since_s, grace_s)
+/// A grant that no load uses is given back: at once when the server is closing, else `grace_s`
+/// after it came when no request waits.
+pub fn abandons_open(loading: bool, wanted: u64, since_s: u64, grace_s: u64, c: Closing) -> bool {
+    cs_abandons_open(
+        loading, wanted, since_s, grace_s, c.parked, c.stopping, c.lost,
+    )
 }
 
 /// The idle rules' limits, in seconds.
@@ -224,20 +239,36 @@ mod tests {
         assert!(device_free(false, false));
         assert!(!device_free(true, false) && !device_free(false, true));
         let mut m = CardMember::new();
-        assert!(!m.may_load(false, false, false), "no grant");
+        let run = Closing::default();
+        let closing = [
+            Closing {
+                parked: true,
+                ..run
+            },
+            Closing {
+                stopping: true,
+                ..run
+            },
+            Closing { lost: true, ..run },
+        ];
+        assert!(!m.may_load(run, false, false), "no grant");
         m.apply(CsEvent::CsEvWant);
         m.apply(CsEvent::CsEvGranted);
-        assert!(m.may_load(false, false, false) && !m.may_reopen(false, false, false));
-        assert!(
-            !m.may_load(true, false, false),
-            "the lock was broken from outside"
-        );
+        assert!(m.may_load(run, false, false) && !m.may_reopen(run, false, false));
+        assert!(!m.may_load(run, true, false) && !m.may_load(run, false, true));
+        for c in closing {
+            assert!(!m.may_load(c, false, false), "{c:?}");
+        }
         m.apply(CsEvent::CsEvLoaded);
-        assert!(m.may_reopen(false, false, false) && !m.may_load(false, false, false));
-        assert!(!m.may_reopen(true, false, false) && !m.may_reopen(false, false, true));
+        assert!(m.may_reopen(run, false, false) && !m.may_load(run, false, false));
+        assert!(!m.may_reopen(run, true, false) && !m.may_reopen(run, false, true));
+        for c in closing {
+            assert!(!m.may_reopen(c, false, false), "{c:?}");
+        }
         assert!(granted(true, false) && granted(false, true) && !granted(false, false));
-        assert!(release_done(true, true, true) && release_done(true, false, false));
-        assert!(!release_done(true, false, true) && !release_done(false, true, false));
+        // a lock broken from outside is released whatever is on the device now
+        assert!(release_done(true, false) && release_done(false, false));
+        assert!(!release_done(true, true) && !release_done(false, true));
         assert!(lock_lost(false, false) && !lock_lost(false, true) && !lock_lost(true, false));
     }
 
@@ -251,7 +282,7 @@ mod tests {
         assert!(m.has_turn());
         run(&mut m, &[CsEvent::CsEvLoaded, CsEvent::CsEvYield]);
         assert_eq!(m.name(), "yielding");
-        assert!(!m.has_turn() && m.would_unlock(CsEvent::CsEvReleased));
+        assert!(!m.has_turn() && m.may_unlock(true) && !m.may_unlock(false));
         let fx = run(&mut m, &[CsEvent::CsEvReleased]);
         assert!(fx[0].unlock && m.state() == CsState::CsOff && !m.holds_lock());
     }
@@ -321,22 +352,38 @@ mod tests {
 
     #[test]
     fn a_ticket_needs_a_waiting_request_and_a_server_that_runs() {
-        assert!(wants_ticket(1, false, false, false));
-        assert!(!wants_ticket(0, false, false, false));
+        assert!(wants_ticket(1, false, false, false, false));
+        assert!(!wants_ticket(0, false, false, false, false));
         assert!(
-            !wants_ticket(3, true, false, false),
+            !wants_ticket(3, true, false, false, false),
             "the pause after a refusal"
         );
-        assert!(!wants_ticket(3, false, true, false), "parked");
-        assert!(!wants_ticket(3, false, false, true), "stopping");
+        assert!(!wants_ticket(3, false, true, false, false), "still leaving");
+        assert!(!wants_ticket(3, false, false, true, false), "parked");
+        assert!(!wants_ticket(3, false, false, false, true), "stopping");
     }
 
     #[test]
     fn an_unused_grant_goes_back_after_the_grace() {
-        assert!(!abandons_open(false, 0, 4, 5));
-        assert!(abandons_open(false, 0, 5, 5));
-        assert!(!abandons_open(true, 0, 99, 5), "a load runs");
-        assert!(!abandons_open(false, 1, 99, 5), "a request waits");
+        let run = Closing::default();
+        assert!(!abandons_open(false, 0, 4, 5, run));
+        assert!(abandons_open(false, 0, 5, 5, run));
+        assert!(!abandons_open(true, 0, 99, 5, run), "a load runs");
+        assert!(!abandons_open(false, 1, 99, 5, run), "a request waits");
+        for c in [
+            Closing {
+                parked: true,
+                ..run
+            },
+            Closing {
+                stopping: true,
+                ..run
+            },
+            Closing { lost: true, ..run },
+        ] {
+            assert!(abandons_open(false, 1, 0, 5, c), "{c:?}");
+            assert!(!abandons_open(true, 1, 0, 5, c), "a load runs: {c:?}");
+        }
     }
 
     // today's values of the idle rules (the laws bound them; these pin the chosen formula)
