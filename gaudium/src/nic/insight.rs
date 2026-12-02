@@ -48,7 +48,10 @@ impl RadarShadow {
     pub(super) fn publish(&self, frame: RadarFrame) {
         let frame = Arc::new(frame);
         let mut frames = self.frames.lock().unwrap();
-        frames.previous = frames.latest.replace(frame);
+        let previous = frames.latest.replace(frame);
+        let evicted = std::mem::replace(&mut frames.previous, previous);
+        drop(frames);
+        drop(evicted);
     }
 
     /// The previous and latest completed frames at the instant a launch chooses its

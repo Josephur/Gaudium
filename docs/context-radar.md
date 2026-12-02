@@ -236,6 +236,15 @@ of evidence. `status` describes frame availability and coverage. For a usable pa
 `shift` records whether the strongest eligible outside-window chunk entered the top three
 among shared chunks (omitting the first context chunk and ranking ties conservatively).
 A null `shift` means there was insufficient evidence to compare. `tail_8_15` records the
-number of accepted drafts past seven on an uncapped 15-wide verification. Null means the
+number of accepted drafts past seven on an uncapped 15-wide verification that emitted its whole result. Null means the
 full-width outcome was unobserved. The accompanying `draft-radar-width-summary` record
-reports lost diagnostics if the trace writer could not keep up.
+reports records dropped by its bounded queue. A failed request can end without this summary.
+Keep stderr draining during a study: output is asynchronous during decode and the writer
+finishes after device drain.
+
+`fits_15` reports the context and row-area limits at enqueue, independently of a benchmark's
+width pin. `gate_class` describes the available gate report even on pinned runs.
+`previous_accepted` is the last collected outcome, which can precede the immediately prior
+launch when `pending` is nonzero. `step_ms` is a host completion interval; warm the recipes
+before timing. Coverage counts the complete chunks available before the frame's step started.
+A busy frame publisher and an empty frame history both yield `no_frame` for that decision.

@@ -3497,7 +3497,8 @@ pub(super) fn decode(
                 None
             };
             let decision = shadow.as_ref().map(|s| {
-                s.capture(stats.launches + flights.len() as u64, flights.len() as u64, class, report, &policy)
+                s.capture(stats.launches + flights.len() as u64, flights.len() as u64, class, report,
+                    kblk, 15 < room && in_area(15), &policy)
             });
             let want = match force_k {
                 Some(fk) if fk < room && in_area(fk) => fk,

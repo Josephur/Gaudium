@@ -630,6 +630,8 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
     if eng.insight.is_none() {
         return Ok(());
     }
+    let shadow_run = eng.insight.as_ref().is_some_and(|ins| ins.draft_radar_shadow)
+        && eng.request_uses_spec(params);
     let fi = first_image(eng, prompt_ids);
     let ins = eng.insight.as_mut().unwrap();
     // whatever a reader still holds of an earlier request's launches no longer counts
@@ -640,8 +642,7 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
     ins.prompt_len = prompt_ids.len() as u64;
     ins.valid = ins.prompt_len;
     ins.tap = params.insight.clone();
-    ins.shadow = (ins.draft_radar_shadow && !params.non_speculative && !params.host_picked())
-        .then(RadarShadow::default);
+    ins.shadow = shadow_run.then(RadarShadow::default);
     if let Some(r) = &ins.radar {
         let lcp = ins.ctx.iter().zip(prompt_ids).take_while(|(a, b)| a == b).count() as u64;
         let keep = v::rd_keep(lcp, ins.ctx_first_image.min(fi), r.summarised(), r.geo.chunk_tokens);

@@ -16,6 +16,7 @@ pub(super) struct Decision {
     pub pending: u64,
     pub previous: Option<(u64, usize)>,
     gate_class: Option<usize>,
+    fits_15: bool,
     gate: Option<GateReport>,
     estimates: [Option<(f64, f64)>; 2],
 }
@@ -49,17 +50,18 @@ impl Decision {
         let Some((prev, cur)) = &self.frames else {
             return f;
         };
-        if cur.chunk_tokens == 0 {
+        if cur.chunk_tokens == 0 || cur.step >= self.step {
             f.status = "invalid_frame";
             return f;
         }
-        let ready = |r: &RadarFrame| prompt.saturating_add(r.gen_to) / cur.chunk_tokens;
+        // The worker scores before summarizing any chunk completed by this step.
+        let ready = |r: &RadarFrame| prompt.saturating_add(r.gen_from) / cur.chunk_tokens;
         f.ready = Some(ready(cur));
         let Some(prev) = prev else {
             f.status = "one_frame";
             return f;
         };
-        if prev.chunk_tokens != cur.chunk_tokens || prev.step >= cur.step || cur.step >= self.step {
+        if prev.chunk_tokens != cur.chunk_tokens || prev.step >= cur.step {
             f.status = "invalid_frame";
             return f;
         }
@@ -68,11 +70,18 @@ impl Decision {
         f.shared_chunks = Some(shared);
         // Allow two launches ahead and a single missed report. The ages and counts on the wire
         // also let a study price other cutoffs.
-        if self.step - cur.step > 3 || cur.step - prev.step > 2 {
+        if self.step - cur.step > self.pending + 3 || cur.step - prev.step > 2 {
             f.status = "stale";
             return f;
         }
         if (cur.scores.len() as u64) < ready(cur) || (prev.scores.len() as u64) < ready(prev) {
+            f.status = "partial";
+            return f;
+        }
+        if [cur, prev]
+            .iter()
+            .any(|frame| frame.scores[..shared].contains(&i32::MIN))
+        {
             f.status = "partial";
             return f;
         }
@@ -113,7 +122,8 @@ impl Decision {
         let float = |n: Option<f64>| n.map_or(Json::Null, Json::Float);
         // The full extra eight are observable only on an unrestricted wide verify. Report the
         // raw prefix and cap too, so a study may use a different censoring rule.
-        let tail = (out.k == 15 && out.cap == 15).then(|| out.accepted.saturating_sub(7));
+        let tail = (out.k == 15 && out.cap == 15 && out.emitted == out.accepted as u64 + 1)
+            .then(|| out.accepted.saturating_sub(7));
         let fields = [
             ("pid", int(std::process::id().into())),
             ("run", int(meta.id)),
@@ -124,6 +134,8 @@ impl Decision {
             ("sampled", Json::Bool(meta.sampled)),
             ("pinned", Json::Bool(meta.pinned)),
             ("k", int(out.k)),
+            ("fits_15", Json::Bool(self.fits_15)),
+            ("chunk_tokens", number(cur.map(|r| r.chunk_tokens))),
             ("previous_k", number(self.previous.map(|p| p.0))),
             ("previous_accepted", index(self.previous.map(|p| p.1))),
             ("gate_class", index(self.gate_class)),
@@ -251,6 +263,8 @@ impl Trace {
         pending: u64,
         class: Option<usize>,
         gate: Option<GateReport>,
+        block_k: u64,
+        fits_15: bool,
         policy: &SignalPolicy,
     ) -> Decision {
         let frames = self.radar.snapshot();
@@ -260,7 +274,8 @@ impl Trace {
             step,
             pending,
             previous: self.previous,
-            gate_class: class,
+            gate_class: gate.map(|r| super::signal_class(&r, block_k)),
+            fits_15,
             gate,
             estimates,
         }
@@ -311,6 +326,7 @@ mod tests {
             pending: 1,
             previous: Some((7, 1)),
             gate_class: None,
+            fits_15: true,
             gate: None,
             estimates: [None, None],
         }
@@ -342,15 +358,31 @@ mod tests {
     #[test]
     fn missing_stale_and_partial_maps_never_count_as_no_shift() {
         let mut d = decision();
-        d.step += 2;
+        d.step += 3;
         assert_eq!(d.feature(192, 64).status, "stale");
-        d.step -= 2;
+        d.step -= 3;
         let f = d.feature(224, 64);
         assert_eq!((f.status, f.shift, f.ready), ("partial", None, Some(7)));
         d.frames.as_mut().unwrap().0 = None;
         assert_eq!(d.feature(192, 64).status, "one_frame");
         d.frames = None;
         assert_eq!(d.feature(192, 64).status, "no_frame");
+    }
+
+    #[test]
+    fn a_frame_can_cross_a_chunk_boundary_and_arrive_one_launch_late() {
+        let mut d = decision();
+        d.step = 5;
+        let latest = Arc::make_mut(&mut d.frames.as_mut().unwrap().1);
+        latest.gen_from = 30;
+        latest.gen_to = 40;
+        assert_eq!(d.feature(192, 64).status, "ready");
+        d.pending = 0;
+        assert_eq!(d.feature(192, 64).status, "stale");
+        d.pending = 1;
+        let previous = d.frames.as_mut().unwrap().0.as_mut().unwrap();
+        Arc::make_mut(previous).scores[2] = i32::MIN;
+        assert_eq!(d.feature(192, 64).shift, None);
     }
 
     #[test]
@@ -363,11 +395,13 @@ mod tests {
             sampled: false,
             pinned: true,
         };
-        for (k, cap, accepted, label) in [
-            (7, 7, 7, None),
-            (15, 10, 10, None),
-            (15, 15, 9, Some(2)),
-            (15, 15, 6, Some(0)),
+        for (k, cap, accepted, emitted, label) in [
+            (7, 7, 7, 8, None),
+            (0, 0, 0, 1, None),
+            (15, 10, 10, 11, None),
+            (15, 15, 12, 4, None),
+            (15, 15, 9, 10, Some(2)),
+            (15, 15, 6, 7, Some(0)),
         ] {
             let mut buf = vec![];
             decision()
@@ -376,7 +410,7 @@ mod tests {
                         k,
                         cap,
                         accepted,
-                        emitted: accepted as u64 + 1,
+                        emitted,
                         step_ms: 2.5,
                     },
                     &meta,

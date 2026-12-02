@@ -1597,6 +1597,24 @@ pub struct Qwen3Engine {
 unsafe impl Send for Qwen3Engine {}
 
 impl Qwen3Engine {
+    /// Shared by the speculative decode route and its prefill-time radar observer.
+    fn request_uses_spec(&self, params: &Qwen3GenParams) -> bool {
+        self
+            .specdec
+            .as_ref()
+            .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled())
+            && !params.non_speculative
+            // a circuit breaker with nudges keeps its requests in the plain loop
+            && crate::circuit_breaker::fast_paths_kept()
+            // the verify picks its tokens on the card, without the penalties
+            && crate::verified::pen_path_allowed(params.host_picked(), false)
+            // a path without a readout is never taken by a request that asks for logprobs
+            && crate::verified::lp_path_keeps(
+                lp_rt::wanted(params),
+                self.specdec.as_ref().is_some_and(|sd| sd.has_logprob_readout()),
+            )
+    }
+
     /// Initializes the Gaudi 2 device, validates the model against the verified core, compiles/loads
     /// core recipes, plans & seals HBM arenas (`AllocGuard`), and uploads Safetensors weights.
     pub fn load(cfg: &Qwen3Config) -> Result<Self, String> {
@@ -4568,20 +4586,7 @@ impl Qwen3Engine {
         }
 
         // ---- SPECULATIVE DECODE PHASE (requests of an engine loaded with `--spec`) ----
-        if self
-            .specdec
-            .as_ref()
-            .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled())
-            && !params.non_speculative
-            // a circuit breaker with nudges keeps its requests in the plain loop
-            && crate::circuit_breaker::fast_paths_kept()
-            // the verify picks its tokens on the card, without the penalties
-            && crate::verified::pen_path_allowed(penalised, false)
-            // a path without a readout is never taken by a request that asks for logprobs
-            && crate::verified::lp_path_keeps(
-                lp_rt::wanted(params),
-                self.specdec.as_ref().is_some_and(|sd| sd.has_logprob_readout()),
-            )
+        if self.request_uses_spec(params)
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
