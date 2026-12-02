@@ -31,12 +31,16 @@ e22f2bd7c2900302  attn_group_count_bounds  law attn_group_count_bounds : for + n
 # promise attn_group_covers_all: groups start at chunk 0 and the final group boundary equals nch so every chunk is covered
 1e3ba6e3e01fb020  attn_group_len_nonempty  law attn_group_len_nonempty : for + nch : Nat for + max_groups : Nat for + g : Nat { Bool.or ( Nat.is_le ( attn_group_count ( nch , max_groups ) , g ) , Nat.is_le ( 1n , attn_group_len ( nch , max_groups , g ) ) ) == True { } : Bool }
 # promise attn_group_len_nonempty: every group index below the group count has at least one chunk
+1b1f1bf76b5332b6  attn_group_output_covers_groups  law attn_group_output_covers_groups : for + groups : Nat { attn_group_route_covers ( attn_group_output_plan ( groups ) , groups ) == True { } : Bool }
+# promise attn_group_output_covers_groups: Empty input has no consumer, a direct read consumes the sole group, and a join consumes every group of a nonempty input.
 e75f4e495335dbf8  attn_group_step  law attn_group_step : for + nch : Nat for + max_groups : Nat for + g : Nat { Nat.add ( attn_group_base ( nch , max_groups , g ) , attn_group_len ( nch , max_groups , g ) ) == attn_group_base ( nch , max_groups , 1n + g ) : Nat }
 # promise attn_group_step: each group's base plus its length equals the next group's base
 86520d3bf6c74490  attn_group_token_base_bounds  law attn_group_token_base_bounds : for + nch : Nat for + max_groups : Nat for + g : Nat for + chunk_len : Nat { Nat.is_le ( attn_group_token_base ( nch , max_groups , g , chunk_len ) , Nat.mul ( nch , chunk_len ) ) == True { } : Bool }
 # promise attn_group_token_base_bounds: every group's starting token offset stays within the total token span `nch * chunk_len`
 9c567154071e98f3  attn_group_token_base_step  law attn_group_token_base_step : for + nch : Nat for + max_groups : Nat for + g : Nat for + chunk_len : Nat { attn_group_token_base ( nch , max_groups , 1n + g , chunk_len ) == Nat.add ( attn_group_token_base ( nch , max_groups , g , chunk_len ) , Nat.mul ( attn_group_len ( nch , max_groups , g ) , chunk_len ) ) : Nat }
 # promise attn_group_token_base_step: consecutive groups advance by `attn_group_len * chunk_len` tokens
+e978659cb29ac31b  attn_group_unbound_parts_need_join  law attn_group_unbound_parts_need_join : for + groups : Nat { Bool.or ( Bool.not ( attn_group_omit_part_buffers ( attn_group_output_plan ( groups ) ) ) , attn_group_has_join_destination ( attn_group_output_plan ( groups ) , groups ) ) == True { } : Bool }
+# promise attn_group_unbound_parts_need_join: A group output may omit its launch buffer only when there is a nonempty joined output to hold it.
 2ffa0d49fcaf0748  block_close_idempotent  law block_close_idempotent : for k : BlockKind { block_close_events ( block_close ( k ) ) == 0n : Nat }
 63493361526980c7  block_none_never_opens  law block_none_never_opens : for k : BlockKind { block_must_open ( BkNone { } , k ) == False { } : Bool }
 c577bc00a1eae468  block_same_kind_continues  law block_same_kind_continues : for + k : BlockKind { Bool.and ( block_must_open ( k , k ) , Bool.not ( block_is_tool ( k ) ) ) == False { } : Bool }
