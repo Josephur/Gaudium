@@ -94,7 +94,7 @@ fn placement_json(spec: &ModelSpec, ms: &MoeSlots, dt: Option<&StepDtypes>) -> S
         .filter(|&(_, s)| s < ne)
         .collect();
     let (e12, e3) = if packed > 0 {
-        crate::engine::moe_pack::code_bytes(spec)
+        crate::engine::moe_pack::code_bytes(spec).unwrap_or_default()
     } else {
         crate::engine::moe_slots::expert_bytes(spec)
     };
