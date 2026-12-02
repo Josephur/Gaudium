@@ -53,7 +53,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
     mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
-    ms_place, ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsEntry, MsPlan,
+    ms_place, ms_plan, ms_spill_layers, ms_spill_slots, MsEntry, MsPlan,
 };
 
 /// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
@@ -658,28 +658,33 @@ impl SlotRt {
                 .ok()
                 .filter(|&e| e < ne)
                 .ok_or_else(|| format!("moe cache: layer {layer} routed to expert {id}"))?;
-            let v = if let Some(slot) = book.resident(e) {
-                slot as u64
-            } else {
-                if stage_of[e] < 0 {
-                    let ls = self.plan.store_layers();
-                    let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
-                    let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
-                        .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
-                    let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
-                    let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
-                    // SAFETY: inside the mapped host store; the h2d stream is synchronized
-                    // below, before the store or the staging tensors are used again.
-                    unsafe {
-                        dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
-                            dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
-                        })
+            let slot = book.resident(e).map(|s| s as u64);
+            // a second row of the same expert reads the copy the first one staged
+            let j = if stage_of[e] < 0 { staged } else { stage_of[e] as u64 };
+            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), true, s, j).ok_or("moe cache: staged index overflow")? {
+                MsEntry::MsInSlot(slot) => slot,
+                MsEntry::MsAbsent => return Err(format!("moe cache: routed expert {e} of layer {layer} has no place")),
+                MsEntry::MsStaged(sid) => {
+                    if stage_of[e] < 0 {
+                        let ls = self.plan.store_layers();
+                        let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
+                        let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
+                            .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
+                        let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
+                        let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
+                        // SAFETY: inside the mapped host store; the h2d stream is synchronized
+                        // below, before the store or the staging tensors are used again.
+                        unsafe {
+                            dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
+                                dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
+                            })
+                        }
+                        .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
+                        stage_of[e] = staged as i64;
+                        staged += 1;
                     }
-                    .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                    stage_of[e] = staged as i64;
-                    staged += 1;
+                    sid
                 }
-                ms_stage_sid(s, stage_of[e] as u64).ok_or("moe cache: staged index overflow")?
             };
             sid.push(v as i32);
         }
