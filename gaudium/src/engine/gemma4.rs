@@ -1721,6 +1721,13 @@ impl Gemma4Engine {
             None
         };
         if let Some(a) = &aud_geo {
+            // the encoder writes rows of the decoder's width into the feature buffer
+            if a.d.dec_hid != spec.hidden {
+                return Err(format!(
+                    "the audio encoder writes rows of {} values; the decoder's are {}",
+                    a.d.dec_hid, spec.hidden
+                ));
+            }
             let v = vis_geo.as_mut().ok_or(
                 "audio input lands in the image path's feature buffer: load with --vision-max-patches > 0, or without audio (--audio-max-tokens 0)",
             )?;
@@ -2417,10 +2424,12 @@ impl Gemma4Engine {
             return Ok(Vec::new());
         }
         let n_img = runs.iter().filter(|r| r.kind == audio::MediaKind::Image).count();
-        if n_img != images.len() || runs.len() - n_img != clips.len() {
+        let n_aud = runs.len() - n_img;
+        if !crate::verified::ikv_rows_match(n_img as u64, images.len() as u64)
+            || !crate::verified::ikv_rows_match(n_aud as u64, clips.len() as u64)
+        {
             return Err(format!(
-                "the prompt has {n_img} image and {} audio placeholder runs for {} images and {} audio clips",
-                runs.len() - n_img,
+                "the prompt has {n_img} image and {n_aud} audio placeholder runs for {} images and {} audio clips",
                 images.len(),
                 clips.len()
             ));

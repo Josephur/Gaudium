@@ -47,6 +47,9 @@ pub const MAX_BAND: u64 = 16;
 pub const MAX_SUB_CHANNELS: u64 = 128;
 /// The clip length the processor cuts at when its config does not say (30 s).
 pub const DEFAULT_CLIP_TOKENS: u64 = 750;
+/// Most audio soft tokens a request may be planned for (`--audio-max-tokens`; far above any
+/// context, it keeps the budget's sums inside 64 bits).
+pub const MAX_REQUEST_TOKENS: u64 = 1 << 24;
 
 /// Geometry of the audio encoder, from `audio_config`, the decoder's width and the feature
 /// extractor's mel bins.

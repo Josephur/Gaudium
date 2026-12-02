@@ -1598,8 +1598,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--audio-max-tokens" => {
                 audio_max_tokens = Some(
                     next_val(&mut i, "--audio-max-tokens")?
-                        .parse()
-                        .map_err(|_| "invalid --audio-max-tokens".to_string())?,
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
+                        .ok_or("invalid --audio-max-tokens (0 to 16777216)")?,
                 );
             }
             "--dump-audio-emb" => dump_audio_emb = Some(next_val(&mut i, "--dump-audio-emb")?),
