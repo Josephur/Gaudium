@@ -639,6 +639,11 @@ Engine environment variables:
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
+  GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may
+                        take before the log says [pin] STALL with the host's memory
+                        figures, again at every further deadline (default: 60). Report
+                        only: the engine goes on waiting. A pinned region of 1 GiB or
+                        more, or with a slow piece, gets one [pin] line with its times
   GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of
                         every request (0 = the first) where --circuit-breaker reads it
                         (the host-read logits row; with --circuit-breaker-nic the row
