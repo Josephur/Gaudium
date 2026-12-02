@@ -6241,7 +6241,7 @@ fn run_prompt(
     }
     if turn_offer {
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
-        let ended = end != GenEnd::GeCancelled;
+        let ended = !crate::verified::ge_is_cancelled(end);
         turn_prefill::offer(state, idx, val, &gens[0].parser, ended, n_prompt, n_images > 0);
     }
 }
