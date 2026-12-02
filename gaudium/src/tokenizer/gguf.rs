@@ -186,6 +186,9 @@ impl Tokenizer {
         }
         Ok(Self {
             byte_fallback: false,
+            // the Qwen families' tokenizer.json names an NFC normalizer, which a GGUF file does not
+            // carry; the letter-case family has none
+            nfc: matches!(pretok, Pretok::Qwen { .. }),
             pretok,
             ignore_merges,
             byte_char,
