@@ -645,11 +645,13 @@ impl Drop for Want<'_> {
 }
 
 const PR_SET_PDEATHSIG: i32 = 1;
+const ESRCH: i32 = 3;
 const SIGTERM: i32 = 15;
 
 extern "C" {
     fn prctl(option: i32, ...) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn getppid() -> i32;
 }
 
 impl CardQueue {
@@ -1187,10 +1189,16 @@ impl CardQueue {
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: `prctl(PR_SET_PDEATHSIG)` is async-signal-safe and touches only the child.
+        let server = std::process::id() as i32;
+        // SAFETY: `prctl(PR_SET_PDEATHSIG)` and `getppid` are async-signal-safe and touch only the
+        // child.
         unsafe {
-            c.pre_exec(|| {
+            c.pre_exec(move || {
                 prctl(PR_SET_PDEATHSIG, SIGTERM as u64, 0, 0, 0);
+                // (a server that died before the call above sends no signal)
+                if getppid() != server {
+                    return Err(std::io::Error::from_raw_os_error(ESRCH));
+                }
                 Ok(())
             });
         }
