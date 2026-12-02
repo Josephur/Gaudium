@@ -938,13 +938,14 @@ impl AppState {
         let mut out = format!(
             "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"gaudium\",\"created\":{MODEL_CREATED},\
              \"type\":\"model\",\"display_name\":{},\"created_at\":{},\
-             \"context_length\":{},\"architecture\":{{\"input_modalities\":[\"text\"]}},\
+             \"context_length\":{},\"architecture\":{{\"input_modalities\":{}}},\
              \"meta\":{{\"n_ctx_train\":{n_ctx_train},\"speculative\":{},\"precision\":{},\
              \"greedy\":{},\"sampled\":{},\"family\":{},\"layers\":{},\"hidden\":{}",
             jq(&m.id),
             jq(&m.id),
             jq(MODEL_CREATED_AT),
             m.max_ctx,
+            input_modalities_json(m),
             facts.drafter.is_some(),
             jq(readout::precision_word(&facts)),
             jq(&greedy),
@@ -1478,6 +1479,17 @@ fn effort_override(
     }
     t.effort = levels;
     Ok(())
+}
+
+/// The `architecture.input_modalities` of a model list entry: text and documents (a PDF's text
+/// layer and text files, read for any model) always, images and videos when the model is served
+/// with its vision tower.
+fn input_modalities_json(m: &RegisteredModel) -> &'static str {
+    match &m.vision {
+        Some(v) if v.spec.video.is_some() => "[\"text\",\"file\",\"image\",\"video\"]",
+        Some(_) => "[\"text\",\"file\",\"image\"]",
+        None => "[\"text\",\"file\"]",
+    }
 }
 
 /// The `chat_template` family name `/props` reports.
