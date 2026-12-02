@@ -52,7 +52,7 @@ use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
-    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room,
+    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
     ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
 };
 
@@ -66,6 +66,22 @@ fn part_at(base: u64, j: u64, x: u64, each: u64) -> Result<u64, String> {
     ms_part_off(j, each)
         .and_then(|o| base.checked_add(o))
         .ok_or_else(|| format!("moe cache: part {j} of {each} bytes overflows"))
+}
+
+/// Address of part `t` of `rows` rows of `width` bytes in the buffer at `base`, which the load
+/// sized for `parts` parts of `tile` rows.
+pub(crate) fn super_part(base: u64, t: u64, parts: u64, rows: u64, tile: u64, width: u64) -> Result<u64, String> {
+    if !msp_room(t, parts, rows, tile) {
+        return Err(format!("super-tile prefill: no room for part {t} of {rows} rows in {parts} parts of {tile}"));
+    }
+    msp_off(t, rows, width)
+        .and_then(|o| base.checked_add(o))
+        .ok_or_else(|| format!("super-tile prefill: part {t} of {rows} x {width} bytes overflows"))
+}
+
+/// Address of spilled layer `li`'s prefill table (`ne` i32) of the super-tile's `n` tables at `ptab`.
+pub(crate) fn prefill_table_at(ptab: u64, li: u64, n: u64, ne: u64) -> Result<u64, String> {
+    super_part(ptab, li, n, 1, 1, ne * 4)
 }
 
 /// Address of an expert's `EW3` half inside its record of `e12 + e3` bytes at `rec` (host store):
@@ -433,7 +449,8 @@ impl SlotRt {
             dev.alloc_pinned(b.max(256))
                 .map_err(|e| format!("moe cache: pinned buffer: {e}"))
         };
-        let rid_buf = pin(dev, (spec.experts_per_tok * max_tile * 4) as usize)?;
+        // a tile's routing ids, or a layer's whole prefill table
+        let rid_buf = pin(dev, (spec.experts_per_tok * max_tile).max(spec.n_experts) as usize * 4)?;
         let ctl_buf = pin(dev, 256)?;
         let poll_buf = pin(dev, poll_bytes)?;
         let one_buf = pin(dev, blk)?;
@@ -727,7 +744,7 @@ impl SlotRt {
             return Err("moe cache: the prefill table exceeds its pinned buffer".into());
         }
         self.rid_buf.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        let dst = part_at(ptab, li as u64, self.layers.len() as u64, ne * 4)?;
+        let dst = prefill_table_at(ptab, li as u64, self.layers.len() as u64, ne)?;
         // SAFETY: the pinned buffer of this runtime, untouched until the h2d stream is
         // synchronised below.
         unsafe { dev.enqueue_h2d_raw(self.rid_buf.as_mut_ptr(), bytes.len() as u64, dst) }
