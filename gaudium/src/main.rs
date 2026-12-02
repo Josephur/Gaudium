@@ -491,10 +491,11 @@ fn print_usage() {
          \x20 --vision-max-tokens <N>  Image tokens one request may hold, all images and video\n\
          \x20                       frames together (default: 16384; 10 KiB of device memory each)\n\
          \x20 --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio\n\
-         \x20                       input (Gemma 4 E2B / E4B; default 750: one 30 s clip, where the\n\
-         \x20                       model's processor cuts a clip; 0: no audio input). The encoder\n\
-         \x20                       (about 0.6 GB of weights) and its buffers are planned for the\n\
-         \x20                       longest clip this allows; it needs the model's image path\n\
+         \x20                       input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where\n\
+         \x20                       the E sizes' processor cuts a clip; 0: no audio input). The E\n\
+         \x20                       sizes' encoder (about 0.6 GB of weights) and its buffers are\n\
+         \x20                       planned for the longest clip this allows; it needs the model's\n\
+         \x20                       image path\n\
          \x20 --model-vision <id=N|off>  The vision tower of model <id> instead of the two options\n\
          \x20                       above: its largest image in patches, or off for text only\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
@@ -823,7 +824,8 @@ fn print_usage() {
          \x20 --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);\n\
          \x20                       slightly faster, slightly less accurate image embeddings\n\
          \x20 --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file\n\
-         \x20 --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s),\n\
+         \x20 --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;\n\
+         \x20                       the 12B: frames of 640 samples, a clip past the budget refused),\n\
          \x20                       repeatable, in prompt order, for the first request; a text\n\
          \x20                       prompt gets one placeholder run per clip (where it writes\n\
          \x20                       <|audio|>, else in front). The clips' soft tokens land in the\n\

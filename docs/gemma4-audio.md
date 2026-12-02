@@ -2,8 +2,9 @@
 
 The Gemma 4 E sizes (E2B, E4B) hear audio clips: a 12-layer encoder over the clip's log-mel
 frames makes one soft token per 40 ms, and those rows take the place of the clip's placeholder
-rows in the prompt. The 31B has no audio path (`audio_config: null`). The 12B embeds raw samples
-without an encoder (not yet served; see "Not yet" below).
+rows in the prompt. The 12B has no encoder: a soft token is its own frame of 640 raw samples
+(40 ms), through a weightless RMS norm and the embedder's projection. The 31B has no audio path
+(`audio_config: null`).
 
 ## Using it
 
@@ -35,7 +36,9 @@ gaudium --generate --model <E-size dir> --kernels <dir> --audio clip.wav [--audi
 ```
 
 - `--audio <wav>`: PCM (8 to 32 bit) or float WAV, any channel count (averaged) and rate
-  (resampled to 16 kHz); a clip is cut to 30 s, where the model's processor cuts it. A text prompt
+  (resampled to 16 kHz). On the E sizes a clip is cut to 30 s, where their processor cuts it; the
+  12B's processor cuts nothing, so a clip longer than `--audio-max-tokens` allows is refused with
+  both lengths. A text prompt
   gets the processor's run for each clip (begin marker, one `<|audio|>` per soft token, end
   marker) where it writes `<|audio|>`, else in front of the text; a token-ID prompt
   (`--prompt-ids`) must carry the expanded runs itself.
@@ -65,8 +68,11 @@ on audio prompts as on text and image prompts (measured below).
   overwrites them.
 - Audio rows are causal in the decoder (only images attend their block both ways); at a soft-token
   row the per-layer input gathers the pad id, as the reference does.
+- The 12B: the host cuts the clip into frames of 640 samples (the last zero-padded, as its
+  processor pads it); one recipe of 256 rows (BF16 frames, the weightless norm in f32 with one
+  rounding, the projection to 3840) runs once per 256 soft tokens into the feature buffer.
 - Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
-  size, a request's admission) are in `gaudium/verified/gemma4_audio.bend`.
+  size, a request's admission, the 12B's token count) are in `gaudium/verified/gemma4_audio.bend`.
 
 ## Measured (Gaudi 2, BF16, 2026-12-02)
 
@@ -96,7 +102,18 @@ The first request of a clip size compiles its three recipes (140 to 350 ms more)
   E2B / E4B / 12B / 31B) give the same streams as the binary before this change, with and without
   the encoder loaded (E sizes).
 
-## Not yet
+### The 12B (raw samples)
 
-- The 12B, which embeds raw samples (640 per soft token) without an encoder.
+| clip | greedy answer (thinking on, as the reference prompt) | drafter = K = 0 |
+|---|---|---|
+| 3.5 s | "And so, my fellow Americans," is a classic opening phrase often used in political speeches ... (the reference answer, word for word) | yes (greedy, sampled) |
+| 11 s | The quote is attributed to **John F. Kennedy** (JFK). He delivered this famous line during his **Inaugural Address** on January 20, 1961. | yes |
+
+The 12B's soft tokens against a reference (the processor's frames, the embedder in f32 with BF16
+rounding where the model rounds): 99.99 % of the values equal as BF16, relative error 4e-6 (3.5 s)
+and 1.3e-5 (11 s). Text and image streams (three text prompts and the photo, greedy and sampled)
+with the 12B's audio loaded equal the base binary's. The server's prompt ids for the reference
+conversations equal the model's own processor's on both the 12B and the E4B.
+
+## Not yet
 - `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.

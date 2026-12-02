@@ -809,6 +809,31 @@ mod tests {
         assert!(media_runs(&ids, Some(img), None).iter().all(|r| r.kind == MediaKind::Image));
     }
 
+    const U12_AUDIO: &str = r#"{"model_type":"gemma4_unified","text_config":{"hidden_size":3840},
+        "audio_config":{"model_type":"gemma4_unified_audio","audio_embed_dim":640,"audio_samples_per_token":640,
+        "hidden_size":640,"output_proj_dims":640,"rms_norm_eps":1e-06}}"#;
+
+    #[test]
+    fn the_12b_raw_form() {
+        assert_eq!(audio_kind(U12_AUDIO), Some(G4aKind::Raw));
+        assert!(!is_gemma4_audio(U12_AUDIO));
+        let proc = r#"{"audio_seq_length":750,"feature_extractor":{"audio_samples_per_token":640,"feature_extractor_type":"Gemma4UnifiedAudioFeatureExtractor","feature_size":640,"padding_value":0.0,"sampling_rate":16000}}"#;
+        let d = G4aDims::raw_from_config_json(U12_AUDIO, Some(proc)).unwrap();
+        assert_eq!((d.kind, d.spt, d.out, d.dec_hid), (G4aKind::Raw, 640, 640, 3840));
+        assert!(G4aDims::raw_from_config_json(&U12_AUDIO.replace("\"output_proj_dims\":640", "\"output_proj_dims\":512"), None).is_err());
+        assert!(G4aDims::raw_from_config_json(U12_AUDIO, Some(&proc.replace("16000", "22050"))).is_err());
+        // frames of 640 samples, the last zero-padded: 3.5 s is 88 tokens, as the processor counts
+        let f = raw_frames(&vec![0.5; 56_000], 640);
+        assert_eq!((f.frames, f.tokens, f.mel.len()), (56_000, 88, 88 * 640));
+        assert_eq!((f.mel[55_999], f.mel[56_000]), (0.5, 0.0));
+        assert_eq!(raw_frames(&vec![0.0; 640 * 3], 640).tokens, 3);
+        // the budget: no cut of its own, recipes of whole pieces of RAW_ROWS
+        let b = AudioBudget::new_raw(750).unwrap();
+        assert_eq!((b.clip_tokens, b.max_rows, b.pad_cols()), (750, 768, RAW_ROWS - 1));
+        assert_eq!((b.rows(88), b.rows(257)), (Some(256), Some(512)));
+        assert!(AudioBudget::new_raw(0).is_none());
+    }
+
     #[test]
     fn processor_limits_of_the_e_sizes() {
         let p = r#"{"audio_seq_length":750,"feature_extractor":{"feature_size":128,"feature_extractor_type":"Gemma4AudioFeatureExtractor"}}"#;

@@ -707,4 +707,19 @@ mod tests {
         let gb = p.weights_bytes() as f64 / 1e9;
         assert!(gb > 0.5 && gb < 0.8, "{gb} GB");
     }
+
+    #[test]
+    fn the_raw_form_plans_one_recipe_and_no_chain() {
+        let cfg = r#"{"text_config":{"hidden_size":3840},"audio_config":{"model_type":"gemma4_unified_audio","audio_embed_dim":640,"audio_samples_per_token":640,"output_proj_dims":640}}"#;
+        let geo = G4aGeo {
+            d: G4aDims::raw_from_config_json(cfg, None).unwrap(),
+            budget: AudioBudget::new_raw(750).unwrap(),
+        };
+        let p = geo.plan_bytes();
+        assert_eq!(p.x_bytes, 0);
+        assert_eq!(p.weights.keys().cloned().collect::<Vec<_>>(), vec!["A_raw_one".to_string(), "A_rawproj_W".to_string()]);
+        assert_eq!(p.acts["a_raw"], 640 * RAW_ROWS * 2);
+        // the plan's activation bytes are exactly the buffers the load takes (no chain buffers)
+        assert_eq!(p.act_bytes(), p.acts.values().fold(0, |t, &b| g4v_add_part(t, b)));
+    }
 }
