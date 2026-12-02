@@ -60,6 +60,40 @@ def af_samples_covers(n, c):
 def af_rate_len(+len: Nat, +from: Nat, +to: Nat) -> Nat:
   Nat.div(Nat.mul(len, to), from)
 
+# promise: the samples made at the new rate never last longer than the clip: count * from <= len * to.
+# harm: output samples are made for times past the end of the clip, from the interpolation's zero padding or past the decoded buffer.
+# catches: af_rate_len swaps the rates (len * from / to), so a 48 kHz file makes nine times too many samples
+law af_rate_len_inside:
+  for +l: Nat
+  for +f: Nat
+  for +t: Nat
+  {Nat.is_le(Nat.mul(af_rate_len(l, f, t), f), Nat.mul(l, t)) == True{} : Bool}
+
+def af_rate_len_inside(l, f, t):
+  match f:
+    case 0n:
+      L.nat_le_zero(Nat.mul(l, t))
+    case 1n+fp:
+      L.nat_align_down_le(Nat.mul(l, t), fp)
+
+# promise: the samples made at the new rate fall short of the clip's length by less than one sample.
+# harm: the end of a resampled clip is dropped silently.
+# catches: af_rate_len returns len (the rates ignored), so a 4 kHz clip keeps a quarter of its samples
+law af_rate_len_covers:
+  for +l: Nat
+  for +f: Nat
+  for +t: Nat
+  {Bool.or(Nat.is_eq(f, 0n), Nat.is_lt(Nat.mul(l, t), Nat.mul(1n+af_rate_len(l, f, t), f))) == True{} : Bool}
+
+def af_rate_len_covers(l, f, t):
+  match f:
+    case 0n:
+      {==}
+    case 1n+fp:
+      %L.nat_div_mod_r(Nat.mul(l, t), fp) : {Nat.is_lt(_, Nat.add(1n+fp, Nat.mul(Nat.div(Nat.mul(l, t), 1n+fp), 1n+fp))) == True{} : Bool}
+      %L.nat_add_comm(Nat.mul(Nat.div(Nat.mul(l, t), 1n+fp), 1n+fp), 1n+fp) : {Nat.is_lt(Nat.add(Nat.mul(Nat.div(Nat.mul(l, t), 1n+fp), 1n+fp), Nat.mod(Nat.mul(l, t), 1n+fp)), _) == True{} : Bool}
+      L.nat_add_lt_l(Nat.mul(Nat.div(Nat.mul(l, t), 1n+fp), 1n+fp), Nat.mod(Nat.mul(l, t), 1n+fp), 1n+fp, L.nat_mod_lt(Nat.mul(l, t), fp))
+
 def af_resampled(+len: Nat, +from: Nat, +to: Nat, +cap: Nat) -> Nat:
   af_samples(af_rate_len(len, from, to), cap)
 
