@@ -213,7 +213,7 @@ class Stress:
             rec["ok"] = r.status == 200 and (b"[DONE]" in data and not failed if stream else b"choices" in data)
             if not rec["ok"]:
                 rec["err"] = f"{r.status} {data[:200]!r}"
-                rec["cut"] = r.status == 200  # the stream broke off
+                rec["cut"] = r.status == 200 and not failed  # the answer broke off (an error event is an answer)
         except (OSError, http.client.HTTPException) as e:
             rec["err"] = f"{type(e).__name__} {e}"
             rec["cut"] = True
@@ -431,7 +431,13 @@ class Stress:
                 w.join(30)
         # everything left over (killed holders, the idle server) lets go of the card by itself
         while self.now() - t < self.a.drain_s + 120:
-            subprocess.run([self.tool, "status"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                # (subprocess.run kills the tool when the time is up)
+                subprocess.run([self.tool, "status"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=min(60, max(1, self.a.drain_s + 120 - (self.now() - t))))
+            except subprocess.TimeoutExpired:
+                self.fault("the queue tool's status did not return")
+                break
             if not os.path.exists(f"{self.dir}/holder") and not os.listdir(f"{self.dir}/queue"):
                 break
             time.sleep(2)
