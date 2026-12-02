@@ -230,6 +230,16 @@ def ms_entry_absent(e: MsEntry) -> Bool:
     case MsAbsent{}:
       True{}
 
+# Whether the entry is one `SlotRt::stage_table` copies from the host store before the prefill's pass.
+def ms_entry_staged(e: MsEntry) -> Bool:
+  match e:
+    case MsInSlot{_}:
+      False{}
+    case MsStaged{_}:
+      True{}
+    case MsAbsent{}:
+      False{}
+
 # ============================================================================
 # 4. Proof helpers
 # ============================================================================
@@ -527,6 +537,18 @@ law ms_place_reads_its_own:
 def ms_place_reads_its_own(slot, s, j, needed):
   %Equal.sym(Bool, Nat.is_eq(slot, slot), True{}, G.g_nat_eq_refl(slot)) : {Bool.and(_, Nat.is_eq(ms_stage_sid(s, j), ms_stage_sid(s, j))) == True{} : Bool}
   G.g_nat_eq_refl(ms_stage_sid(s, j))
+
+# promise: an expert the prefill's rows route to that is in no slot is staged, so the prefill copies its weights before it reads them.
+# harm: the rows would be computed with the codes an earlier layer or pass left at the staged position.
+# catches: the staged index returned as a slot's (ms_out returns MsInSlot{sid})
+law ms_place_stages_missing:
+  for +slot: Nat
+  for +s: Nat
+  for +j: Nat
+  {ms_entry_staged(ms_place(False{}, slot, True{}, s, j)) == True{} : Bool}
+
+def ms_place_stages_missing(slot, s, j):
+  {==}
 
 def ms_need_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(k, rows), Nat.mul(k, t))) == False{} : Bool}:
   match b:
