@@ -1,0 +1,291 @@
+# The HTTP server: API and live protocol
+
+`gaudium --serve` serves the models it is given over HTTP (and HTTPS, see `mcp-proxy-https.md`): three
+generation APIs (chat completions, Messages, Responses), plain completions, tokenizer routes, the Files
+API, the live event stream the Web UI draws from, and the Web UI itself (`ui.md`). Every flag is in
+`gaudium --help` (copied in `reference.md`). This page describes what goes over the wire; the code is in
+`gaudium/src/server/`.
+
+## 1. Requests, the API key and errors
+
+- One request per connection (`Connection: close`); bodies are JSON unless stated. `OPTIONS` gets `204`
+  for every path (CORS preflight); responses allow any origin, the methods `GET, HEAD, POST, DELETE,
+  OPTIONS` and the headers `Content-Type, Authorization, X-Api-Key`.
+- **The API key** (`--api-key`, or `GAUDIUM_API_KEY`): a request presents it as
+  `Authorization: Bearer <key>` or `x-api-key: <key>`. With no key configured every route is open. With
+  one, only `GET /health` and the Web UI's files are answered without it; every other route, listed or
+  not, gets `401` (the gate is the verified `route_admit` in `verified/route_auth.bend`; the route table
+  is `server/routes.rs`). A request under `/v1/` or `/gaudium/` that the table does not list also needs
+  the key, so a new route is closed by default.
+- **Errors** are JSON. The chat, completion and Responses routes answer in the OpenAI shape
+  `{"error": {"message", "type", "code"}}`; `/v1/messages` and any request with an `anthropic-version`
+  header in the Messages shape `{"type": "error", "error": {"type", "message"}}`. Types:
+  `invalid_request_error` (400, 405, 409), `authentication_error` (401), `not_found_error` (404),
+  `server_error` (500, 503).
+- **Unknown request fields are never refused.** Each top-level field of a chat or Responses request is
+  applied, or accepted and named in the reply's `gaudium.ignored` with the reason (for example
+  `"store (not applied: completions are not stored)"`), or (for a field whose silent dropping would
+  change the reply) refused with a 400 that names it. A field the server does not know is reported as
+  `"<name> (unknown field)"`. The tables are `server/chat_fields.rs` and `server/responses.rs`.
+
+## 2. Routes
+
+| Method, path | Key needed | What it does |
+|---|---|---|
+| `GET /health` | never | `{"status":"ok"}` while the process serves |
+| `GET /v1/health` | with a key set | the same, under the API prefix |
+| `POST /v1/chat/completions`, `/chat/completions` | yes | chat completions (section 3) |
+| `POST /v1/chat/completions/control` | yes | `{"id": "<reply id>"}` stops that running reply (also one waiting for the card); `{"ok": true}` when it was running |
+| `POST /v1/messages` | yes | the Messages API (section 5) |
+| `POST /v1/messages/count_tokens` | yes | `{"input_tokens": n}` for a Messages body, rendered exactly as it would run |
+| `POST /v1/responses`; `GET`, `DELETE /v1/responses/{id}`; `POST /v1/responses/{id}/cancel`; `GET /v1/responses/{id}/input_items` | yes | the Responses API (section 6) |
+| `POST /completion`, `/completions`, `/v1/completions` | yes | plain-text completion of a `prompt` (section 10); `GET` on these paths is a 405 |
+| `POST /tokenize` | yes | `{"content": "...", "model"?, "parse_special"?: true}` → `{"tokens": [...]}` |
+| `POST /detokenize` | yes | `{"tokens": [...], "model"?}` → `{"content": "..."}` |
+| `POST /apply-template` | yes | a chat body → `{"prompt": "..."}`, the text the model's chat template renders |
+| `POST /gaudium/count_tokens` | yes | a chat body → `{"n_prompt_tokens", "n_ctx", "max_tokens", "fits", "images", "videos", "image_tokens"}`: its exact prompt size and the reply room left (`"return_tokens": true` adds the ids; the Web UI's context ring, `ui.md` 10) |
+| `GET /v1/models`, `/models` | yes | the served models, in both list shapes (section 8) |
+| `GET /v1/models/{id}` | yes | one model entry; 404 when it is not served |
+| `GET /props[?model=id]` | yes | a model's properties: context, template capabilities, modalities, methods, generation defaults (section 8) |
+| `GET /models/sse` | yes | the model list again whenever a model's state changes (server-sent events) |
+| `POST /models/load`, `/models/unload` | yes | `{"model": id}`: load that model on the card now / park the engine (section 8) |
+| `GET /gaudium/engine`, `POST /gaudium/engine` | yes | the engine's state; actions `start`, `park`, `release`, `hold`, `unhold` (section 8) |
+| `GET /gaudium/events` | yes | the live event stream (section 9) |
+| `GET /gaudium/live` | yes | the latest live snapshot (section 9) |
+| `GET /gaudium/waterfall[?since=n]` | yes | the launch waterfall frames since `n` (section 9) |
+| `GET /slots` | yes | one entry per lane of the resident model (`--parallel`) |
+| `POST /v1/streams/lookup` | yes | `{"ids"?: [...]}` → which of those reply ids are still running (a reloaded page asks) |
+| `GET /gaudium/requests` | yes | the recent requests, with `--debug-endpoints` only (404 otherwise) |
+| `GET /gaudium/ui` | yes | what the Web UI needs to know: `{"root","gaudium":"/","events":true,"files":0|1}` |
+| `GET /gaudium/a2ui` | yes | the interactive-interface (A2UI) capability (`--a2ui`) |
+| `GET /gaudium/insight/passage?from&to[&job]` | yes | the text of a span of the last NIC-core readout request's context (`context-radar.md`) |
+| `POST /v1/files`; `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`[`/content`] | yes | the Files API (`--files-dir`, `files-api.md`) |
+| `/cors-proxy` (any method), `GET /gaudium/proxy` | yes | the MCP proxy and its status (`--mcp-proxy`, `mcp-proxy-https.md`) |
+| any other `GET` / `HEAD` | never | a Web UI file (`--ui-dir`, default `./ui`) |
+| anything else | | `404 unknown endpoint` |
+
+A request names its model with `model` (a served id). An unknown or missing name means the resident
+model, else the first one served. Only one model holds the card at a time: a request for another one
+waits in the card's turn queue while the server parks the resident model and loads the asked one.
+
+## 3. Chat completions
+
+`POST /v1/chat/completions` takes the usual body (`messages`, `model`, `stream`, `temperature`,
+`top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `seed`, `tools`, `tool_choice`,
+`parallel_tool_calls`, `reasoning_effort`, `response_format`, `logprobs` / `top_logprobs`, `n`,
+`presence_penalty`, `frequency_penalty`, `logit_bias`). Message content may hold text, images
+(`image_url` with a data URL) and videos for a model with a vision tower, and `file` parts (a text file
+or a PDF, inline, as a Files API `file_id`, or by URL through the MCP proxy's outbound rules). A PDF is
+reduced to its text layer (`server/documents.rs`).
+
+**Audio:** no served engine takes audio input yet, so an `input_audio` (or `audio`, `audio_url`) part is
+refused with a 400, and `/props` `modalities.audio` is false. The Web UI converts a clip to 16 kHz mono
+16-bit WAV before it sends it, for a model that offers audio.
+
+Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
+the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names
+no token limit may generate to the end of the served context.
+
+Extensions:
+
+| Field | Meaning |
+|---|---|
+| `top_k`, `min_p`, `repetition_penalty` | sampler settings beside `top_p` |
+| `reasoning_format` | `"none"` leaves the reasoning in `content`; otherwise it goes to `reasoning_content` |
+| `thinking_budget_tokens` | cap on the reasoning span; when it is reached the end of thinking is forced and the answer follows |
+| `chat_template_kwargs` | extra variables for the chat template (e.g. `{"enable_thinking": false}`) |
+| `continue_final_message`, `add_generation_prompt` | continue the last assistant message instead of opening a new turn |
+| `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default) |
+| `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
+| `return_progress` | a streamed request gets `prompt_progress` chunks during a long prefill |
+| `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"default"` or empty: whatever it runs |
+| `coupled`, `draft_trunc` | sampled speculative decoding: drafts follow the verify's noise (default `true`); drafts truncated to the sampler's support (default `true`) |
+| `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
+| `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
+| `gaudium_insight` | streamed chunks carry the NIC-core readouts (`context-radar.md`, `mind-reader.md`) |
+| `gaudium_a2ui` | the client's A2UI renderer (`--a2ui`): the model may answer with an interactive interface |
+| `gaudium_hidden_tools` | tools the template renders but the reply does not report as calls (used by the Messages translation) |
+
+The answer: `choices[].message` with `content`, `reasoning_content` (when the model reasoned) and
+`tool_calls`; `finish_reason` `stop`, `length` or `tool_calls`; `usage`; and two additions, `timings` and
+`gaudium` (section 7).
+
+## 4. Streaming
+
+With `"stream": true` the reply is server-sent events: `data: {chunk}` lines, ended by `data: [DONE]`.
+
+- **One chunk per decode launch.** The text a launch committed goes out as one chunk when the launch is
+  complete, so a speculative step that accepted five tokens is one chunk. Each chunk's `timings` are
+  cumulative (`predicted_n`, `launches`, `draft_n`, `draft_n_accepted`, section 7.1), which is how a client
+  draws tokens per step. An engine without a launch feed sends one chunk per token.
+- `delta.reasoning_content` carries the reasoning, `delta.content` the answer, `delta.tool_calls` the calls
+  (each call's arguments arrive in pieces, as usual).
+- With `return_progress`, chunks with `prompt_progress: {"total", "cache", "processed", "time_ms"}` come at
+  most every 100 ms during the prefill.
+- The last chunk carries `finish_reason`, `usage`, `timings` and `gaudium`; then `[DONE]`.
+- A comment line `: keep-alive` keeps a quiet stream open. A client that goes away cancels the request at
+  the next write or keep-alive: the engine stops at its next launch.
+- An error after the stream began comes as a chunk `{"error": {"message", "type": "server_error"}}` before `[DONE]`.
+
+## 5. The Messages API
+
+`POST /v1/messages` is a translation onto the chat path: the request is rewritten into a chat body, so
+the template, tokenizer, tools, reasoning and sampling are the same. Supported: `system` (string or
+blocks), text and image blocks, document blocks (PDF or text: base64, a URL fetched through the MCP
+proxy, or a Files API `file_id`),
+`tools` and `tool_choice` (`auto`, `any`, `tool`, `none`), `tool_use` / `tool_result` turns,
+`thinking: {"type": "enabled", "budget_tokens"}` (at least 1024 and below `max_tokens`, as the API
+requires) with `thinking` blocks returned and accepted back in the history, `stop_sequences`,
+`temperature`, `top_p`, `top_k`, `metadata`, and the MCP connector (`mcp_servers`, with `--mcp-proxy`:
+the server runs those tools itself over several rounds, `mcp-proxy-https.md`). The streamed form sends
+the API's events (`message_start`, `content_block_start` / `_delta` / `_stop`, `message_delta`,
+`message_stop`; `ping` keeps a quiet stream open; an error after the start is an `error` event), and the accumulated stream equals the non-streamed message. `count_tokens` renders
+the request exactly as it would run.
+
+The Anthropic Python SDK and Claude Code are clients of this endpoint.
+
+## 6. The Responses API
+
+`POST /v1/responses` is a translation onto the chat path too: input items become chat messages,
+`instructions` the system turn, function tools and `tool_choice`, `max_output_tokens`,
+`reasoning.effort`, `text.format` (as `response_format`). Output items are `reasoning`, `message`
+(`output_text`) and `function_call`, streamed as the API's semantic events. Responses are kept in a
+bounded in-memory store (`--response-store`, `--response-store-mb`) so `previous_response_id`,
+`GET /v1/responses/{id}`, `input_items`, `cancel` and `DELETE` work. Fields whose dropping would change the
+reply silently (`background`, `conversation`, built-in tools, log probabilities) are refused with a 400.
+
+## 7. What a reply reports
+
+### 7.1 `timings`
+
+Cumulative, in every streamed chunk and the final body:
+
+| Field | Meaning |
+|---|---|
+| `cache_n` | prompt tokens taken over from the previous request (prefix reuse), not prefilled |
+| `prompt_n` | prompt tokens this request prefilled (`cache_n + prompt_n` = the prompt) |
+| `prompt_ms`, `prompt_per_second` | the engine's prefill time (its own clock, to the first token) |
+| `predicted_n`, `predicted_ms`, `predicted_per_second` | tokens generated so far (the first included), first token to the newest launch |
+| `launches`, `draft_n`, `draft_n_accepted` | decode launches, drafted and accepted tokens (absent for an engine without a launch feed) |
+
+### 7.2 `gaudium`
+
+The final chunk or body's `gaudium` object: `method` (the label the request ran, 7.4), `engine_method`
+(the engine's own name for it), `queued_ms` (received → the engine took it), `reset_ms`, `prefill_ms`,
+`ttft_ms` (the engine took it → first token), `decode_loop_ms`, `steps`, `ms_per_step`, `tok_per_step`,
+`decode_tok_s`, `aseq` (one base-32 digit per launch: the tokens that launch committed minus one),
+`tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
+`seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.8.
+
+### 7.3 Greedy and sampled requests
+
+A request is greedy when its temperature is 0 (or `top_k` 1). Every default method is token-identical to
+the engine's own non-speculative run (K = 0) with the same seed: greedy streams equal the greedy K = 0
+stream, sampled ones the sampled K = 0 stream of that seed. A penalised request (presence / frequency /
+repetition penalty or a logit bias) decodes at K = 0, its tokens picked on the host.
+
+### 7.4 Method labels
+
+The label of a request's decoding method, from the model's drafter (`--draft-model`, `--spec`) and
+whether the request samples:
+
+| Label | Method |
+|---|---|
+| `0` | no drafter (K = 0), or a greedy-only drafter on a sampled request |
+| `ds<K>p`, `ds-ap` | DSpine block drafts of width K, or adaptive widths |
+| `df<K>p`, `df-ap` | DFlash2 block drafts |
+| `<K>`, `adaptive` | the model's own MTP head, chain of K drafts or adaptive K |
+| `T<tree>` | MTP draft tree (`--tree`) |
+| `<kind>:<K,...>` | another drafter kind with its widths |
+
+The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
+`methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
+names its greedy and sampled labels. A request may ask for one with
+`gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.1).
+
+### 7.5 `spec`, `thinking`, `prefix`
+
+- `spec` (a request that drafted): `drafted`, `accepted`, `rate`, `steps`, `tok_per_step`.
+- `thinking` (a request with a thinking budget): `cap`, `reasoning_tokens`, `forced_close`.
+- `prefix` (prefix reuse on): `hit`, `reused_tokens`, `common_tokens` (prompt rows equal to the rows the
+  engine held), `tier` (`device`, `host` or `prefilled`), `host` (what the host-RAM tier, `--cache-ram`,
+  copied) and `park` (what prefix parking copied, `prefix-park.md`).
+
+### 7.6 `vision`
+
+A request with images or videos: their counts, the host's decode and resize time, the vision encoder's
+time and the image tokens.
+
+### 7.7 Several choices and token ids
+
+- `n > 1` (bounded by `--max-choices`): `n`, `generations` and per choice its `seed` (choice `i` equals the
+  request sent alone with that seed and `n = 1`), `completion_tokens`, `finish_reason`, `prompt_ms`,
+  `reused_tokens`, `decode_tok_s`, and its drafts.
+- `gaudium_return_tokens`: `tokens`, the generated ids (per choice as well).
+
+### 7.8 The model description
+
+The engine describes its model once it is loaded (`model_desc`, in the `hello` event and in
+`GET /gaudium/engine`'s `info`): `name`, `arch`, `kind` (`dense` or `moe`), layers and attention,
+`n_ctx`, the precision of each part (`weights`, `kv`, the drafter's), the drafters, and for a
+mixture-of-experts model `moe` (`experts`, `top_k`, `expert_width`, `form`, and the expert placement:
+card or host share, slot cache). The Web UI's readout shows a panel only for what the description or
+the request's sections carry.
+
+## 8. Models and the engine
+
+- `GET /v1/models` lists every served model in both list shapes at once (`object: "list"` with
+  `data[]`, and `has_more` / `first_id` / `last_id` of the Messages shape; `limit`, `after_id`,
+  `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
+  `display_name`, `owned_by`, `context_length`, `architecture.input_modalities` (the inputs it takes),
+  and `meta` (`n_ctx_train`, `speculative`, `precision`, the greedy and sampled method labels, `family`,
+  `layers`, `hidden`, `drafter`); with several models served also `status.value` and `resident`.
+- `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
+  (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
+  parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
+  must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`,
+  and which optional features the server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts,
+  `cors_proxy_enabled`).
+- `POST /models/load` loads the named model on the card and answers when it is ready (503 when the load
+  fails); `POST /models/unload` parks the engine (409 while a request runs).
+- `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
+  (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
+  the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
+  model's run facts and `model_desc`).
+- `POST /gaudium/engine` with `{"action": ..., "model"?}`: `start` (also `unpark`, `load`) loads the
+  model in the background; `park` (also `stop`) frees the card but keeps the server's own state;
+  `release` gives the card up entirely; `hold` keeps the engine resident through idle time; `unhold`
+  ends that. The answer is `{"ok": true, "message", "status"}` or a 409.
+
+## 9. The live protocol
+
+`GET /gaudium/events` is a server-sent event stream of JSON objects, each with a `type`. On connect it
+sends `hello`, then `engine`, then the last `live` record if a request ran; after that every event as it
+happens, and a comment line after 10 s of silence.
+
+| `type` | When | Content |
+|---|---|---|
+| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui`, and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
+| `engine` | connect, and every state change | the same object as `GET /gaudium/engine` |
+| `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
+| `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (per-launch time split and HBM traffic) |
+| `waterfall` | while a source fills the launch waterfall | the new frames (as `GET /gaudium/waterfall`) |
+
+`GET /gaudium/live` answers the latest snapshot (the last `hello`, `engine`, `request` and `live`) in one
+object, for a client that polls instead. `GET /models/sse` sends the model list (as `GET /v1/models`) on
+connect and again whenever it changes.
+
+The Web UI is the main reader of this protocol: its readout (the live strip, the card state, the model
+panel, the X-ray view) is drawn from these events (`ui.md`).
+
+## 10. Plain completions and tokenizer routes
+
+- `POST /completion` (and `/completions`, `/v1/completions`): `prompt` (text or token ids), the sampling
+  fields of section 3, `n_predict` / `max_tokens`, `stream`. The text is generated as is (no template,
+  no reasoning split). `/completion` answers `{"content", "stop_type", "stopping_word",
+  "tokens_predicted", "tokens_evaluated", "tokens_cached", "usage", "timings", "gaudium"}` (its stream has
+  no `[DONE]` marker); `/completions` and `/v1/completions` answer in the OpenAI text-completion shape
+  (`choices[].text`).
+- `POST /tokenize`: `parse_special` (default `true`) matches the template's added tokens in the text.
+- `POST /apply-template`: the prompt text a chat body renders to. `gaudium --apply-template <dir> <file>`
+  does the same on the command line, and `gaudium --tokenize <dir> <text>` encodes without a server.
