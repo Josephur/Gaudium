@@ -248,9 +248,14 @@ impl StepOpts {
     }
 
     /// [`Self::apply_draft_options`] for a chain drafter without a gate (DFlash2, an MTP chain):
-    /// the lookup rows alone, on one stream. Returns the rows applied (0 = none).
-    pub fn apply_lookup_options(&self, to: &mut StepOpts, single: bool) -> u64 {
-        let rows = self.draft_lookup.filter(|_| single).unwrap_or(0);
+    /// the lookup rows alone, on one stream, when a step has room for them after a block of
+    /// `widest` drafts. Returns the rows applied (0 = none).
+    pub fn apply_lookup_options(&self, to: &mut StepOpts, single: bool, widest: u64) -> u64 {
+        let max = crate::engine::qwen3::spec::SPEC_MAX_ROWS;
+        let rows = self
+            .draft_lookup
+            .filter(|&r| single && crate::verified::ds_step_rows_fit(widest.saturating_add(1), r, max))
+            .unwrap_or(0);
         if rows > 0 {
             to.draft_lookup = Some(rows);
             to.draft_lookup_match = self.draft_lookup_match;

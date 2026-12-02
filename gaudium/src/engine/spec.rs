@@ -1595,8 +1595,7 @@ impl SpecRuntime {
     ) -> Option<GraphBuilder> {
         // an MTP chain step's key may carry its draft count ([`mtp_step_key`])
         let (t, kd) = mtp_key_parts(t);
-        // (steps with lookup rows draft the same block whatever rows they verify)
-        let kd = |m: &mtp::Mtp| if m.lookup.rows > 0 && t > 1 { m.kd } else { kd };
+        let kd = |m: &mtp::Mtp| m.step_drafts(kd);
         if sampled {
             // tree steps are greedy-only; a sampled request of an MTP chain runs its own family
             return self.mtp.as_ref().filter(|_| self.tree.is_none()).map(|m| {
@@ -2018,13 +2017,12 @@ impl SpecRuntime {
                 // (the lookup rows are the last of the widest step's)
                 let rows = opts.draft_lookup.unwrap_or(0);
                 let block = crate::verified::ds_chain_block(t_max, rows);
-                if rows > 0
-                    && !(crate::verified::ds_step_rows_fit(block, rows, t_max)
-                        && crate::verified::ds_width_in_step(t_max, block, rows))
+                if !(crate::verified::ds_step_rows_fit(block, rows, t_max)
+                    && crate::verified::ds_width_in_step(t_max, block, rows))
                 {
                     return Err(format!(
-                        "--draft-lookup {rows}: the widest step (--draft-k {}) must have more drafts than lookup rows",
-                        t_max - 1
+                        "--draft-k {}: the widest step must have a draft beside its {rows} lookup rows",
+                        t_max.saturating_sub(1)
                     ));
                 }
                 let mut m = mtp::Mtp::new(
@@ -3398,6 +3396,8 @@ pub(super) fn decode(
     let kmax = ks.iter().copied().max().unwrap_or(0) as usize;
     // a request may pin one of the engine's widths (measurement runs)
     let force_k = params.spec_k.filter(|k| ks.contains(k));
+    // (the one-row step of an MTP chain runs neither the drafter nor the lookup tail)
+    let one_row_tail = eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_none());
     // MTP chain: a step verifies drafts the step before it produced (the first block drafts the
     // widest), and the width chosen at its enqueue is also what IT drafts for the next step
     // (an MTP step's drafts follow the width chosen next; with lookup rows its block is fixed)
@@ -3717,6 +3717,10 @@ pub(super) fn decode(
                 let k = mtp_avail.min(want);
                 let kd = mtp_next_drafts(&ks, k, want);
                 (k, mtp_step_key(k + 1, kd), kd)
+            } else if keeps_history {
+                // (a drafter whose one-row step writes no drafts leaves none to verify)
+                let k = mtp_avail.min(want);
+                (k, k + 1, crate::verified::ds_chain_left(k, kmax as u64, one_row_tail))
             } else {
                 (want, want + 1, want)
             };

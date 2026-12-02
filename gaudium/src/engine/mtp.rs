@@ -1387,6 +1387,16 @@ pub struct Mtp {
 }
 
 impl Mtp {
+    /// Drafts of a step whose key asks for `key_kd`: with lookup rows every step drafts the
+    /// block the load admitted (`ds_chain_block`), whatever rows it verifies.
+    pub fn step_drafts(&self, key_kd: u64) -> u64 {
+        if self.lookup.rows > 0 {
+            self.kd
+        } else {
+            key_kd
+        }
+    }
+
     /// Checks that the target can carry the MTP passes (the checkpoint itself is checked when
     /// its tensors are packed).
     pub fn new(

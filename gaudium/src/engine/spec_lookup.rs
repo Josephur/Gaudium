@@ -49,7 +49,7 @@ impl LookupOpts {
         let max = super::SPEC_MAX_ROWS;
         if !crate::verified::ds_step_rows_fit(block, rows, max) {
             return Err(format!(
-                "--draft-lookup {rows}: the block's {block} rows and the lookup rows exceed the {max} rows of a step"
+                "--draft-lookup {rows}: a step has at most {max} rows: a block of two or more (here {block}) and the lookup rows"
             ));
         }
         if opts.draft_lookup_check {

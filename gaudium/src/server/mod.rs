@@ -1785,15 +1785,19 @@ fn engine_config_of(
             }
         }
         // the other chain drafters take the lookup rows: one wider step beside their own
-        let chain = match &method {
-            SpecMethod::DFlash2 { .. } => true,
-            SpecMethod::Mtp { tree, .. } => tree.is_none() && !is_inkling2,
-            _ => false,
-        };
+        let qwen = spec.as_ref().is_some_and(|s| {
+            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+        });
+        let chain = qwen
+            && match &method {
+                SpecMethod::DFlash2 { .. } => true,
+                SpecMethod::Mtp { tree, .. } => tree.is_none(),
+                _ => false,
+            };
         if chain {
             let rows = cfg
                 .draft_step
-                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1);
+                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, draft_k.iter().copied().max().unwrap_or(1));
             draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });

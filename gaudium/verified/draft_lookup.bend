@@ -321,6 +321,48 @@ def ds_chain_block_fits_step(t, l, ok):
   %Equal.sym(Bool, Nat.is_le(2n, Nat.sub(t, l)), True{}, ok) : {Bool.and(_, True{}) == True{} : Bool}
   {==}
 
+# Drafts the step after a step of `k` drafts may verify, when a full step hands on `full` drafts.
+# `one_row_tail`: a step of one row (no draft) still runs the drafter and the lookup tail, so it
+# writes the ids and the token history like any other. A drafter whose one-row step writes only the
+# next token leaves nothing for the next step to verify, and the history it skipped has a gap no
+# later step fills. The Rust shell calls this where a request launches a step that keeps a history.
+def ds_chain_left(k: Nat, full: Nat, one_row_tail: Bool) -> Nat:
+  match k one_row_tail:
+    case 0n True{}:
+      full
+    case 0n False{}:
+      0n
+    case 1n+kp tail:
+      full
+
+# promise: after a step that wrote no drafts, the next step verifies none.
+# harm: the next step verifies draft ids of an older step and searches a token history with rows never written, whose values become embedding indices.
+# catches: the one-row step's missing tail ignored (full for every k)
+law ds_chain_left_nothing_written:
+  for +full: Nat
+  {ds_chain_left(0n, full, False{}) == 0n : Nat}
+
+def ds_chain_left_nothing_written(full):
+  {==}
+
+# promise: the next step never verifies more drafts than a full step hands on.
+# harm: the rows past them verify ids no step wrote.
+# catches: one draft too many (1n+full after a step with drafts)
+law ds_chain_left_within_full:
+  for +k: Nat
+  for +full: Nat
+  for +tail: Bool
+  {Nat.is_le(ds_chain_left(k, full, tail), full) == True{} : Bool}
+
+def ds_chain_left_within_full(k, full, tail):
+  match k tail:
+    case 0n True{}:
+      L.nat_le_refl(full)
+    case 0n False{}:
+      L.nat_le_zero(full)
+    case 1n+kp t:
+      L.nat_le_refl(full)
+
 # Rows a step may have at a cursor: `room` = the context's positions from the cursor on (the
 # context's positions minus the cursor), `history` = the step keeps the request's token history
 # (it has lookup rows). The history has one element per context position, and the step's tail
