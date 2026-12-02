@@ -773,6 +773,9 @@ fc58423191eb3f1d  g4a_s1_row_distinct  law g4a_s1_row_distinct : for + t0 : Nat 
 8df5c22dbb32449e  g4a_s1_row_inside  law g4a_s1_row_inside : for + t0 : Nat for + f0 : Nat for + t0v : Nat for + f0n : Nat { Bool.and ( Bool.and ( Nat.is_lt ( t0 , t0v ) , Nat.is_lt ( f0 , f0n ) ) , Nat.is_le ( Nat.mul ( t0v , f0n ) , g4a_s1_row ( t0 , f0 , f0n ) ) ) == False { } : Bool }
 # promise g4a_s1_row_inside: a stage-1 position of the clip has its row in front of the clip's last row, never on the zero row behind them.
 # harm g4a_s1_row_inside: the host's tap rows overwrite the zero row, and every out-of-clip neighbour of stage 2 reads sound instead of silence.
+1aed3405267c2827  g4a_s2_positions_cover  law g4a_s2_positions_cover : for + t : Nat for + f : Nat for + rows : Nat for + fn : Nat { Bool.and ( Bool.and ( Nat.is_lt ( t , rows ) , Nat.is_lt ( f , fn ) ) , Nat.is_le ( g4a_s2_positions ( rows , fn ) , g4a_s1_row ( t , f , fn ) ) ) == False { } : Bool }
+# promise g4a_s2_positions_cover: every stage-2 position of a recipe has its row of the gather table and of stage 2's output inside the buffers sized for the recipe.
+# harm g4a_s2_positions_cover: the host writes gather indices past the table, or the second stage's output runs past its planned buffer.
 6cf9fd43abc06a01  g4a_tap_in_complete  law g4a_tap_in_complete : for + o : Nat for + k : Nat for + l : Nat { Bool.or ( g4a_tap_in ( o , k , l ) , Bool.or ( Nat.is_eq ( g4a_tap ( o , k ) , 0n ) , Nat.is_lt ( l , g4a_tap ( o , k ) ) ) ) == True { } : Bool }
 # promise g4a_tap_in_complete: every tap that lies inside the axis is read: only the padding and positions past the end read zero.
 # harm g4a_tap_in_complete: real mel values or stage-1 rows are replaced by zeros, and the encoder hears a damaged clip.
