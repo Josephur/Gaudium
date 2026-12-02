@@ -301,6 +301,46 @@ law g4a_s2_positions_cover:
 def g4a_s2_positions_cover(t, f, rows, fn):
   g4a_s2_cover.dec(t, f, rows, fn, Bool.and(Nat.is_lt(t, rows), Nat.is_lt(f, fn)), {==})
 
+# promise: a recipe has no more stage-2 positions than its soft tokens have bins, and a soft token's input row has no more values than its bins have channels.
+# harm: the gather table and stage 2's output hold rows no position fills, and the input width disagrees with the checkpoint's first linear layer.
+# catches: g4a_s2_positions returns Nat.mul(Nat.succ(rows), f1n), so a recipe gets one soft token's positions too many
+law g4a_s2_positions_tight:
+  for +rows: Nat
+  for +fn: Nat
+  {Nat.is_le(g4a_s2_positions(rows, fn), Nat.mul(rows, fn)) == True{} : Bool}
+
+def g4a_s2_positions_tight(rows, fn):
+  L.nat_le_refl(Nat.mul(rows, fn))
+
+# Values of stage 1's tap table: `k` taps for every stage-1 row and for the zero row behind them
+# (index `zero`). Tap c of row r is value g4a_s1_row(r, c, k).
+def g4a_tap_vals(+zero: Nat, +k: Nat) -> Nat:
+  g4a_s2_positions(1n+zero, k)
+
+# promise: every tap of every stage-1 row, the zero row included, has its value inside the tap table.
+# harm: the host writes taps past the table, or the card reads the zero row past the uploaded buffer.
+# catches: g4a_tap_vals returns g4a_s2_positions(zero, k), so the zero row has no values
+law g4a_tap_vals_cover:
+  for +r: Nat
+  for +c: Nat
+  for +zero: Nat
+  for +k: Nat
+  {Bool.and(Bool.and(Nat.is_lt(r, 1n+zero), Nat.is_lt(c, k)), Nat.is_le(g4a_tap_vals(zero, k), g4a_s1_row(r, c, k))) == False{} : Bool}
+
+def g4a_tap_vals_cover(r, c, zero, k):
+  g4a_s2_cover.dec(r, c, 1n+zero, k, Bool.and(Nat.is_lt(r, 1n+zero), Nat.is_lt(c, k)), {==})
+
+# promise: the tap table holds the taps of the stage-1 rows and the one zero row, and nothing behind them.
+# harm: the table is uploaded past the planned buffer of its recipe.
+# catches: g4a_tap_vals returns g4a_s2_positions(2n+zero, k), so the table holds a second zero row
+law g4a_tap_vals_tight:
+  for +zero: Nat
+  for +k: Nat
+  {Nat.is_le(g4a_tap_vals(zero, k), Nat.mul(1n+zero, k)) == True{} : Bool}
+
+def g4a_tap_vals_tight(zero, k):
+  L.nat_le_refl(Nat.mul(1n+zero, k))
+
 # The stage-1 row of an in-clip neighbour: (2 t1 + a - 1) f0n + (2 f1 + b - 1).
 def g4a_nb_real(+t1: Nat, +f1: Nat, +a: Nat, +b: Nat, +f0n: Nat) -> Nat:
   g4a_s1_row(g4a_prev(g4a_tap(t1, a)), g4a_prev(g4a_tap(f1, b)), f0n)

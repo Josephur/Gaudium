@@ -797,12 +797,21 @@ fc58423191eb3f1d  g4a_s1_row_distinct  law g4a_s1_row_distinct : for + t0 : Nat 
 1aed3405267c2827  g4a_s2_positions_cover  law g4a_s2_positions_cover : for + t : Nat for + f : Nat for + rows : Nat for + fn : Nat { Bool.and ( Bool.and ( Nat.is_lt ( t , rows ) , Nat.is_lt ( f , fn ) ) , Nat.is_le ( g4a_s2_positions ( rows , fn ) , g4a_s1_row ( t , f , fn ) ) ) == False { } : Bool }
 # promise g4a_s2_positions_cover: every stage-2 position of a recipe has its row of the gather table and of stage 2's output inside the buffers sized for the recipe.
 # harm g4a_s2_positions_cover: the host writes gather indices past the table, or the second stage's output runs past its planned buffer.
+a44bb3f03bb54384  g4a_s2_positions_tight  law g4a_s2_positions_tight : for + rows : Nat for + fn : Nat { Nat.is_le ( g4a_s2_positions ( rows , fn ) , Nat.mul ( rows , fn ) ) == True { } : Bool }
+# promise g4a_s2_positions_tight: a recipe has no more stage-2 positions than its soft tokens have bins, and a soft token's input row has no more values than its bins have channels.
+# harm g4a_s2_positions_tight: the gather table and stage 2's output hold rows no position fills, and the input width disagrees with the checkpoint's first linear layer.
 6cf9fd43abc06a01  g4a_tap_in_complete  law g4a_tap_in_complete : for + o : Nat for + k : Nat for + l : Nat { Bool.or ( g4a_tap_in ( o , k , l ) , Bool.or ( Nat.is_eq ( g4a_tap ( o , k ) , 0n ) , Nat.is_lt ( l , g4a_tap ( o , k ) ) ) ) == True { } : Bool }
 # promise g4a_tap_in_complete: every tap that lies inside the axis is read: only the padding and positions past the end read zero.
 # harm g4a_tap_in_complete: real mel values or stage-1 rows are replaced by zeros, and the encoder hears a damaged clip.
 2965cbf6946e09df  g4a_tap_in_inside  law g4a_tap_in_inside : for + o : Nat for + k : Nat for + l : Nat { Bool.and ( g4a_tap_in ( o , k , l ) , Bool.or ( Nat.is_eq ( g4a_tap ( o , k ) , 0n ) , Nat.is_lt ( l , g4a_tap ( o , k ) ) ) ) == False { } : Bool }
 # promise g4a_tap_in_inside: a tap counted as inside the axis reads a real position: never the padding before it, never a position at or past its end.
 # harm g4a_tap_in_inside: the host reads a mel value past the clip's frames, or the index table names a stage-1 row the clip does not have.
+0d2edd67d92eb08f  g4a_tap_vals_cover  law g4a_tap_vals_cover : for + r : Nat for + c : Nat for + zero : Nat for + k : Nat { Bool.and ( Bool.and ( Nat.is_lt ( r , 1n + zero ) , Nat.is_lt ( c , k ) ) , Nat.is_le ( g4a_tap_vals ( zero , k ) , g4a_s1_row ( r , c , k ) ) ) == False { } : Bool }
+# promise g4a_tap_vals_cover: every tap of every stage-1 row, the zero row included, has its value inside the tap table.
+# harm g4a_tap_vals_cover: the host writes taps past the table, or the card reads the zero row past the uploaded buffer.
+b69ea178e2047908  g4a_tap_vals_tight  law g4a_tap_vals_tight : for + zero : Nat for + k : Nat { Nat.is_le ( g4a_tap_vals ( zero , k ) , Nat.mul ( 1n + zero , k ) ) == True { } : Bool }
+# promise g4a_tap_vals_tight: the tap table holds the taps of the stage-1 rows and the one zero row, and nothing behind them.
+# harm g4a_tap_vals_tight: the table is uploaded past the planned buffer of its recipe.
 330cb7887eab8d49  g4a_write_col_reads  law g4a_write_col_reads : for before : Nat for r : Nat { Nat.add ( g4a_write_col ( before ) , r ) == ikv_feat_row ( True { } , Nat.add ( before , r ) ) : Nat }
 # promise g4a_write_col_reads: the column a clip's encoder writes its r-th row to is the column the decoder reads at the clip's r-th placeholder row.
 # harm g4a_write_col_reads: a clip's rows are read at another clip's or an image's placeholders, or one column off, and the model hears the wrong sound.

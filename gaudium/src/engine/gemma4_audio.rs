@@ -32,10 +32,13 @@ pub mod run;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
-    af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in,
+    af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in, g4a_tap_vals,
     g4a_write_col, g4a_zero_row, vis_rows_fit,
 };
 
+/// Taps of the subsampling convolutions' kernels along one axis, and of the whole 3 x 3 kernel.
+const KERNEL: u64 = 3;
+const TAPS: u64 = KERNEL * KERNEL;
 /// Clip tokens are rounded up to a whole number of this many rows for their recipes.
 pub const BUCKET: u64 = 8;
 /// Channels of one attention head and of one block of the norm kernels (`gaudium_ga_relattn`
@@ -430,34 +433,37 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
     if i32::try_from(zero).is_err() {
         return Err(format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({zero})"));
     }
-    let mut im = vec![0u16; (zero as usize + 1) * 9];
+    // value `c` of a table row: the row-major `g4a_s1_row` (inside the lengths below:
+    // `g4a_tap_vals_cover`, `g4a_s2_positions_cover`); tap (a, b) of a 3 x 3 kernel likewise
+    let at = |row: u64, a: u64, b: u64| g4a_s1_row(row, g4a_s1_row(a, b, KERNEL), TAPS) as usize;
+    let mut im = vec![0u16; g4a_tap_vals(zero, TAPS) as usize];
     for t0 in 0..t0v {
         for f0 in 0..f0n {
-            let row = g4a_s1_row(t0, f0, f0n) as usize;
-            for a in 0..3u64 {
+            let row = g4a_s1_row(t0, f0, f0n);
+            for a in 0..KERNEL {
                 if !g4a_tap_in(t0, a, frames as u64) {
                     continue;
                 }
-                let t = g4a_prev(g4a_tap(t0, a)) as usize;
-                for b in 0..3u64 {
+                let t = g4a_prev(g4a_tap(t0, a));
+                for b in 0..KERNEL {
                     if g4a_tap_in(f0, b, d.mel) {
-                        let f = g4a_prev(g4a_tap(f0, b)) as usize;
-                        im[row * 9 + (3 * a + b) as usize] = f32_to_bf16_rne(mel[t * nmel + f]);
+                        let f = g4a_prev(g4a_tap(f0, b));
+                        im[at(row, a, b)] = f32_to_bf16_rne(mel[g4a_s1_row(t, f, d.mel) as usize]);
                     }
                 }
             }
         }
     }
-    let mut idx = vec![0i32; d.stage2_positions(rows) as usize * 9];
+    let mut idx = vec![0i32; g4a_s2_positions(d.stage2_positions(rows), TAPS) as usize];
     for t1 in 0..rows {
         for f1 in 0..d.f1 {
             // the position's row of the table (`g4a_s2_positions_cover`: inside it)
-            let p = g4a_s1_row(t1, f1, d.f1) as usize;
-            for a in 0..3 {
-                for b in 0..3 {
+            let p = g4a_s1_row(t1, f1, d.f1);
+            for a in 0..KERNEL {
+                for b in 0..KERNEL {
                     // the device table holds 32-bit indices
                     let r = g4a_nb_row(t1, f1, a, b, t0v, f0n, zero);
-                    idx[p * 9 + (3 * a + b) as usize] = i32::try_from(r).map_err(|_| {
+                    idx[at(p, a, b)] = i32::try_from(r).map_err(|_| {
                         format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({r})")
                     })?;
                 }
