@@ -5,11 +5,14 @@
 //! state and changes it only through `cs_step`; each transition says what the shell must do
 //! (start or stop the waiter, open the device, give the lock back) through the verified
 //! `cs_joins_queue`, `cs_leaves_queue`, `cs_starts_open` and `cs_unlocks`; `cs_may_open` says
-//! whether the device may be opened in the current state. [`idle_releases`] is `cs_idle_action`.
+//! whether the device may be opened in the current state. [`wants_ticket`] and [`abandons_open`]
+//! say when the server queues, leaves the queue or gives an unused grant back; [`idle_releases`]
+//! is `cs_idle_action`.
 
 use crate::verified::{
-    cs_has_ticket, cs_holds_lock, cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_may_open,
-    cs_starts_open, cs_step, cs_unlocks, CsAction, CsEvent, CsState,
+    cs_abandons_open, cs_has_ticket, cs_holds_lock, cs_idle_action, cs_joins_queue,
+    cs_leaves_queue, cs_may_open, cs_starts_open, cs_step, cs_unlocks, cs_wants_ticket, CsAction,
+    CsEvent, CsState,
 };
 
 /// What one transition asks of the shell.
@@ -89,6 +92,18 @@ pub fn state_name(s: CsState) -> &'static str {
         CsState::CsYielding => "yielding",
         CsState::CsStuck => "stuck",
     }
+}
+
+/// The server wants a ticket in the queue: `wanted` requests wait for the card, and it is not in
+/// the pause after a refusal (`blocked`), not parked and not stopping. A queued server that no
+/// longer wants one leaves the queue.
+pub fn wants_ticket(wanted: u64, blocked: bool, parked: bool, stopping: bool) -> bool {
+    cs_wants_ticket(wanted, blocked, parked, stopping)
+}
+
+/// A grant that no load and no request uses is given back `grace_s` after it came.
+pub fn abandons_open(loading: bool, wanted: u64, since_s: u64, grace_s: u64) -> bool {
+    cs_abandons_open(loading, wanted, since_s, grace_s)
 }
 
 /// The idle rules' limits, in seconds.
@@ -235,6 +250,23 @@ mod tests {
             ],
         );
         assert_eq!(m.name(), "yielding");
+    }
+
+    #[test]
+    fn a_ticket_needs_a_waiting_request_and_a_server_that_runs() {
+        assert!(wants_ticket(1, false, false, false));
+        assert!(!wants_ticket(0, false, false, false));
+        assert!(!wants_ticket(3, true, false, false), "the pause after a refusal");
+        assert!(!wants_ticket(3, false, true, false), "parked");
+        assert!(!wants_ticket(3, false, false, true), "stopping");
+    }
+
+    #[test]
+    fn an_unused_grant_goes_back_after_the_grace() {
+        assert!(!abandons_open(false, 0, 4, 5));
+        assert!(abandons_open(false, 0, 5, 5));
+        assert!(!abandons_open(true, 0, 99, 5), "a load runs");
+        assert!(!abandons_open(false, 1, 99, 5), "a request waits");
     }
 
     // today's values of the idle rules (the laws bound them; these pin the chosen formula)
