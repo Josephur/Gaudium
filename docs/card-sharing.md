@@ -51,7 +51,8 @@ never broken. A renewal loop renews only while the process it renews for is aliv
 ticket whose heartbeat is older than the stale limit and whose waiter is not alive (or cannot be
 seen and has gone quiet) is dropped by the next queue decision, with a log line. A live waiter
 whose ticket was dropped writes it again under its original enqueue time, so a wrong drop costs
-it nothing. Tickets record the waiter's process start time next to its PID, so a reused PID is
+it nothing. A waiter whose caller (the `run` wrapper, the server) is gone leaves the queue
+instead of taking the card for nobody. Tickets record the waiter's process start time next to its PID, so a reused PID is
 not mistaken for the waiter.
 
 **P5. The server is an ordinary member.** To open the device the server queues: its waiter is a
@@ -78,9 +79,11 @@ expected remaining time plus the expected time of every job ahead (from those ow
 jobs, else their leases) plus the server's own start time, and says which of the two it is.
 
 **P8. Order.** User lane first, then the express lane (short jobs with a hard cap, a shared time
-budget between two normal jobs), then normal jobs, which go round-robin across agents (the part
-of the owner name before `/`) and back to back when their configuration matches the previous
-job exactly. Ticket names are compared bytewise in every locale.
+budget between two normal jobs), then normal jobs, which take turns across agents (the part
+of the owner name before `/`): an agent's turn counts from its last grant or from when its oldest
+waiting job was queued, whichever is later, and the longest ago goes first, so a waiting agent's
+turn never moves and nobody starves. Jobs go back to back when their configuration matches the
+previous job exactly (within limits). Ticket names are compared bytewise in every locale.
 
 **P9. Accounting.** Every grant and release is logged with owner, lane, time waited, time held
 and the device opens made during the hold (the change of `open_counter`). A change of
