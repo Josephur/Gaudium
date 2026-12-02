@@ -7,6 +7,26 @@ without an encoder (not yet served; see "Not yet" below).
 
 ## Using it
 
+The server (`--serve`) takes clips on the models with audio input (the E sizes, with their image
+path loaded) in all three APIs, as a WAV file (base64, or a data URL):
+
+- chat completions: `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`
+  (also `{"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,..."}}`);
+- Responses: an `input_audio` part of the same form;
+- Messages: `{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data":
+  "<base64>"}}` (the Messages API defines no audio block; this server takes this one, and the
+  chat form `input_audio`).
+
+The model's template writes `<|audio|>` for each clip, and the server puts the processor's run in
+its place (begin marker, one placeholder per 40 ms, end marker): the prompt ids equal the model's
+own processor's. `--audio-max-tokens <N>` (default 750, one 30 s clip; 0: no audio) bounds a
+request's audio soft tokens; a clip or a request over it is refused with both numbers.
+`/props` says `modalities.audio` and `audio: {max_clip_s, max_clip_tokens, max_tokens, rate}`,
+`/v1/models` lists `audio` among a model's `input_modalities`, and `/gaudium/count_tokens` counts
+`audio_clips` and `audio_tokens`. The Web UI's recorder and file attach (shown when
+`modalities.audio` is true) convert every clip to a 16 kHz WAV and stop or refuse at
+`audio.max_clip_s`.
+
 `--generate` (one request's clips, for tests and measurements):
 
 ```
@@ -78,6 +98,5 @@ The first request of a clip size compiles its three recipes (140 to 350 ms more)
 
 ## Not yet
 
-- The HTTP APIs, `/props` and the Web UI recorder (the next slice).
 - The 12B, which embeds raw samples (640 per soft token) without an encoder.
 - `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.

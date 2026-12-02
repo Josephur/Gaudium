@@ -3573,7 +3573,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 let s = next_val(&mut i, "--audio-max-tokens")?;
                 audio_max_tokens = s
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --audio-max-tokens '{s}'"))?;
+                    .ok()
+                    .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
+                    .ok_or_else(|| format!("invalid --audio-max-tokens '{s}' (0 to 16777216)"))?;
             }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
