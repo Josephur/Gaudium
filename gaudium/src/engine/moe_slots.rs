@@ -53,7 +53,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
     ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
-    ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
+    ms_place, ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsEntry, MsPlan,
 };
 
 /// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
@@ -759,13 +759,17 @@ impl SlotRt {
         let mut table = Vec::with_capacity(ne as usize);
         let mut staged = 0u64;
         for e in 0..ne {
-            let v = match book.resident(e as usize) {
-                Some(slot) => slot as u64,
-                None if need.is_some_and(|n| !n[e as usize]) => {
+            let slot = book.resident(e as usize).map(|s| s as u64);
+            let needed = need.is_none_or(|n| n[e as usize]);
+            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), needed, s, staged)
+                .ok_or("moe cache: staged index overflow")?
+            {
+                MsEntry::MsInSlot(slot) => slot,
+                MsEntry::MsAbsent => {
                     table.push(-1);
                     continue;
                 }
-                None => {
+                MsEntry::MsStaged(sid) => {
                     let src = store_off(li as u64, ls, e, ne, e12 + e3)?;
                     let d12 = part_at(self.stage_ew12, staged, x, e12)
                         .map_err(|err| format!("layer {layer} has more than {x} experts in no slot: {err}"))?;
@@ -778,7 +782,6 @@ impl SlotRt {
                             .and_then(|_| dev.enqueue_h2d_raw(base.add(src3 as usize), e3, d3))
                     }
                     .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                    let sid = ms_stage_sid(s, staged).ok_or("moe cache: staged index overflow")?;
                     staged += 1;
                     sid
                 }
