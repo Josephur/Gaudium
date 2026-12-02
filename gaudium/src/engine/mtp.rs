@@ -45,7 +45,7 @@
 use std::borrow::Cow;
 
 use super::super::*;
-use super::dspine::{cat_slot_cols, split_slot_cols, StepSlot};
+use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
 use super::SpecRuntime;
 use crate::tree::TreeShape;
 
@@ -517,10 +517,10 @@ pub fn append_step_drafter_slots(
     lmax: u64,
 ) {
     let (hid, nh, nkv, dh) = (spec.hidden, spec.n_heads, spec.n_kv_heads, spec.head_dim);
-    let b = slots.len() as u64;
     let ts: Vec<u64> = slots.iter().map(|s| s.t).collect();
     let ones = vec![1u64; slots.len()];
-    let rows: u64 = ts.iter().sum();
+    let b = packed_rows(&ones);
+    let rows = packed_rows(&ts);
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);

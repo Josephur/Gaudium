@@ -131,7 +131,7 @@ pub fn build_batched_spec_step_graph(
     let b = ts.len() as u64;
     let t_max = ts.iter().copied().max().unwrap_or(1);
     let hid = spec.hidden;
-    let rows: u64 = ts.iter().sum();
+    let rows = dspine::packed_rows(ts);
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);

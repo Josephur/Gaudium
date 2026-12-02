@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::super::*;
-use super::dspine::{cat_slot_cols, split_slot_cols, CtxSlot, StepSlot};
+use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, CtxSlot, StepSlot};
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{ds_ctx_rows, ds_ring_pick};
 
@@ -435,7 +435,7 @@ pub fn append_ctx_pass_slots(
     let hid = dc.hidden;
     let fci = hid * hs.len() as u64;
     let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
-    let t: u64 = widths.iter().sum();
+    let t = packed_rows(&widths);
     let cat = gb.add_persistent_tensor("ctx_cat", SynDataType::Bf16, &[fci, t]);
     gb.op_concat("ctx_concat", hs, cat, 0);
     let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
@@ -524,8 +524,8 @@ fn append_layer(
     lmax: u64,
 ) -> TensorId {
     let tb = dc.block;
-    let t = tb * slots.len() as u64;
     let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let inter = dc.intermediate;
     let r4 = (D_NQ / D_NKV) * tb;
@@ -790,8 +790,8 @@ pub fn append_block_pass_slots(
     lmax: u64,
 ) -> Vec<BlockOut> {
     let tb = dc.block;
-    let t = tb * slots.len() as u64;
     let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let s = tb - 1;
     let hid = dc.hidden;
     let vocab = spec.vocab;

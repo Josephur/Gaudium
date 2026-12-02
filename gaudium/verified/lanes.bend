@@ -3180,3 +3180,52 @@ law ln_fork_pick_some:
 def ln_fork_pick_some(k, tp, m):
   %Equal.sym(Nat, Nat.div(Nat.mul(1n+k, 1n+tp), 1n+tp), 1n+k, L.nat_div_mul(1n+k, tp)) : {Bool.or(Nat.is_lt(1n+k, m), Bool.and(Bool.and(Nat.is_gt(Nat.mul(1n+k, 1n+tp), 0n), Nat.is_le(Nat.mul(_, 1n+tp), Nat.mul(1n+k, 1n+tp))), Nat.is_ge(_, m))) == True{} : Bool}
   ln_fork_pick_some_aux(1n+k, m, Nat.mul(1n+k, 1n+tp))
+
+# ============================================================================
+# 9. The packed rows of a batched step
+# ============================================================================
+# A batched step keeps its slots' rows side by side in one tensor, slot by slot, and splits it
+# back into the slots' parts; a split's parts fill their tensor without a gap.
+
+# Where a slot's rows end in the packed tensor: they start at `start` and there are `rows`. The
+# packed tensor of several slots ends where its last slot does.
+def ln_pack_end(start: Nat, rows: Nat) -> Nat:
+  Nat.add(start, rows)
+
+def ln_pack_and_not(b: Bool) -> {Bool.and(b, Bool.not(b)) == False{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: every row of a slot lies inside the packed tensor, whatever slots come before it
+# catches: the packed rows are the widest slot's alone (Nat.max(start, rows)): a later slot's rows lie past the tensor
+law ln_pack_end_holds_rows:
+  for +s: Nat
+  for +r: Nat
+  for +i: Nat
+  {Bool.and(Nat.is_lt(i, r), Bool.not(Nat.is_lt(Nat.add(s, i), ln_pack_end(s, r)))) == False{} : Bool}
+
+def ln_pack_end_holds_rows(s, r, i):
+  match s:
+    case 0n: ln_pack_and_not(Nat.is_lt(i, r))
+    case 1n+sp: ln_pack_end_holds_rows(sp, r, i)
+
+# promise: a slot never ends before it starts, so the next slot's rows lie past every earlier slot's
+# catches: the end is the slot's own row count alone (rows): the next slot starts inside this one
+law ln_pack_end_apart:
+  for +s: Nat
+  for +r: Nat
+  {Nat.is_le(s, ln_pack_end(s, r)) == True{} : Bool}
+
+def ln_pack_end_apart(s, r):
+  L.nat_add_le_r(s, r)
+
+# promise: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
+# catches: one row of padding per slot (Nat.add(start, 1n+rows)): the parts of the split no longer fill the tensor
+law ln_pack_end_no_gap:
+  for +s: Nat
+  for +r: Nat
+  {Nat.sub(ln_pack_end(s, r), s) == r : Nat}
+
+def ln_pack_end_no_gap(s, r):
+  L.nat_add_sub_cancel_l(s, r)
