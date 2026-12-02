@@ -105,6 +105,9 @@ fn bind_first(
     pool.insert("cursor".into(), bufs.cursor[set]);
     bind_weights(eng, pool, l, "L_");
     if eng.spec.is_full_attention_layer(l) {
+        if let Some(&addr) = eng.pf.vshadows.get(&l) {
+            pool.insert("L_vnat8".into(), addr);
+        }
         for (k, name) in [("L_kcache", "kcache"), ("L_vcache", "vcache")] {
             let &(a, _) = eng
                 .kv_addr
@@ -178,11 +181,11 @@ fn begin_tile(
         eng.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
     }
     let cur_off = tile_bytes.next_multiple_of(64);
-    eng.stage_io.as_mut_slice()[cur_off..cur_off + 4].copy_from_slice(&(pos as i32).to_le_bytes());
+    eng.stage_prefill_cursor(cur_off, pos, eng.prefix_plan.resume as usize)?;
     eng.dev
         .copy_h2d_pinned_batch_sync(
             &eng.stage_io,
-            &[(0, tile_bytes, bufs.ids[set]), (cur_off, 4, bufs.cursor[set])],
+            &[(0, tile_bytes, bufs.ids[set]), (cur_off, 8, bufs.cursor[set])],
         )
         .map_err(|e| format!("upload prefill ids / cursor: {e}"))?;
     eng.pf.timers.upload_ms += prefill::ms_since(t_up);

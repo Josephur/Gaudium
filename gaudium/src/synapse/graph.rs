@@ -290,9 +290,9 @@ impl GraphBuilder {
     }
 
     /// Whether this graph compiles with the graph compiler's persistent-output reuse off
-    /// (`ENABLE_PERSISTENT_OUTPUT_REUSE=false`): every workspace tensor, the graph's declared
-    /// intermediates and the compiler's own, is then placed in the recipe's workspace and never
-    /// in the buffer of a persistent tensor. The verified core decides (`gc_reuse_off`): off when
+    /// (`ENABLE_PERSISTENT_OUTPUT_REUSE=false`). This keeps workspace allocations out of
+    /// persistent buffers. A logical operation such as concat can still make its inputs
+    /// views of its output. The verified core decides (`gc_reuse_off`): off when
     /// the builder asked ([`Self::set_noreuse`]) and always off for a graph with kept tensors.
     /// Part of the fingerprint.
     pub fn persistent_reuse_off(&self) -> bool {
@@ -401,7 +401,7 @@ impl GraphBuilder {
         id
     }
 
-    /// Creates an intermediate (workspace-allocated) tensor.
+    /// Creates a compiler-placed tensor. It can occupy workspace or alias a logical view.
     pub fn add_intermediate(
         &mut self,
         name: impl Into<String>,

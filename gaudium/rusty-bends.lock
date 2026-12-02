@@ -31,12 +31,16 @@ e22f2bd7c2900302  attn_group_count_bounds  law attn_group_count_bounds : for + n
 # promise attn_group_covers_all: groups start at chunk 0 and the final group boundary equals nch so every chunk is covered
 1e3ba6e3e01fb020  attn_group_len_nonempty  law attn_group_len_nonempty : for + nch : Nat for + max_groups : Nat for + g : Nat { Bool.or ( Nat.is_le ( attn_group_count ( nch , max_groups ) , g ) , Nat.is_le ( 1n , attn_group_len ( nch , max_groups , g ) ) ) == True { } : Bool }
 # promise attn_group_len_nonempty: every group index below the group count has at least one chunk
+1b1f1bf76b5332b6  attn_group_output_covers_groups  law attn_group_output_covers_groups : for + groups : Nat { attn_group_route_covers ( attn_group_output_plan ( groups ) , groups ) == True { } : Bool }
+# promise attn_group_output_covers_groups: Empty input has no consumer, a direct read consumes the sole group, and a join consumes every group of a nonempty input.
 e75f4e495335dbf8  attn_group_step  law attn_group_step : for + nch : Nat for + max_groups : Nat for + g : Nat { Nat.add ( attn_group_base ( nch , max_groups , g ) , attn_group_len ( nch , max_groups , g ) ) == attn_group_base ( nch , max_groups , 1n + g ) : Nat }
 # promise attn_group_step: each group's base plus its length equals the next group's base
 86520d3bf6c74490  attn_group_token_base_bounds  law attn_group_token_base_bounds : for + nch : Nat for + max_groups : Nat for + g : Nat for + chunk_len : Nat { Nat.is_le ( attn_group_token_base ( nch , max_groups , g , chunk_len ) , Nat.mul ( nch , chunk_len ) ) == True { } : Bool }
 # promise attn_group_token_base_bounds: every group's starting token offset stays within the total token span `nch * chunk_len`
 9c567154071e98f3  attn_group_token_base_step  law attn_group_token_base_step : for + nch : Nat for + max_groups : Nat for + g : Nat for + chunk_len : Nat { attn_group_token_base ( nch , max_groups , 1n + g , chunk_len ) == Nat.add ( attn_group_token_base ( nch , max_groups , g , chunk_len ) , Nat.mul ( attn_group_len ( nch , max_groups , g ) , chunk_len ) ) : Nat }
 # promise attn_group_token_base_step: consecutive groups advance by `attn_group_len * chunk_len` tokens
+e978659cb29ac31b  attn_group_unbound_parts_need_join  law attn_group_unbound_parts_need_join : for + groups : Nat { Bool.or ( Bool.not ( attn_group_omit_part_buffers ( attn_group_output_plan ( groups ) ) ) , attn_group_has_join_destination ( attn_group_output_plan ( groups ) , groups ) ) == True { } : Bool }
+# promise attn_group_unbound_parts_need_join: A group output may omit its launch buffer only when there is a nonempty joined output to hold it.
 2ffa0d49fcaf0748  block_close_idempotent  law block_close_idempotent : for k : BlockKind { block_close_events ( block_close ( k ) ) == 0n : Nat }
 63493361526980c7  block_none_never_opens  law block_none_never_opens : for k : BlockKind { block_must_open ( BkNone { } , k ) == False { } : Bool }
 c577bc00a1eae468  block_same_kind_continues  law block_same_kind_continues : for + k : BlockKind { Bool.and ( block_must_open ( k , k ) , Bool.not ( block_is_tool ( k ) ) ) == False { } : Bool }
@@ -3413,6 +3417,26 @@ b30c6bd81672818b  pool_free_conserved  law pool_free_conserved : for + a : Nat f
 f37e1ea922e84f0b  pool_init_conserved  law pool_init_conserved : for cap : Nat { pool_total ( pool_init ( cap ) ) == cap : Nat }
 59241ade773e071d  pool_oom_alloc_noop  law pool_oom_alloc_noop : for + a : Nat for + f : Nat for + extra : Nat { pool_alloc ( PoolAcct { a , f } , Nat.add ( f , 1n + extra ) ) == PoolAcct { a , f } : PoolAcct }
 e7c4808878bc6e78  pool_pinned_never_evicted  law pool_pinned_never_evicted : for p : Nat for busy : Bool { pool_can_evict ( 1n + p , busy ) == False { } : Bool }
+6b3c7a7fe93fb6a5  prefill_query_batches_per_copy  law prefill_query_batches_per_copy : for layout : PrefillQueryLayout for + heads : Nat { prefill_query_batches ( layout , heads ) == prefill_query_written_batches ( layout , heads ) : Nat }
+# promise prefill_query_batches_per_copy: The query tensor has one physical batch per KV head in every stored copy.
+a2f0db52308af20d  prefill_query_copies_cover_groups  law prefill_query_copies_cover_groups : for + chunks : Nat for capable : Bool for + groups : Nat for + g : Nat { Bool.and ( Nat.is_le ( attn_group_len ( chunks , groups , g ) , prefill_query_copies ( prefill_query_layout ( chunks , capable , groups ) ) ) , Nat.is_le ( prefill_query_copies ( prefill_query_layout ( chunks , capable , groups ) ) , chunks ) ) == True { } : Bool }
+# promise prefill_query_copies_cover_groups: Every attention group fits in the query storage and the storage never exceeds the complete chunk axis.
+88148529cf4f044f  prefill_query_layout_supported  law prefill_query_layout_supported : for + chunks : Nat for capable : Bool for + groups : Nat { prefill_query_route_ok ( prefill_query_layout ( chunks , capable , groups ) , capable , chunks ) == True { } : Bool }
+# promise prefill_query_layout_supported: Chunk-major groups retain the complete chunk axis, and a shared window requires a compatible prep and a nonempty cache.
+ea767470f5dfb3ad  prefill_query_prefix_fits  law prefill_query_prefix_fits : for + copies : Nat for + group : Nat { prefill_query_view_fits ( prefill_query_view ( copies , group ) , copies , group ) == True { } : Bool }
+# promise prefill_query_prefix_fits: A group gets a prefix precisely when it fits, and the group and its unused suffix cover the entire window.
+30847d26a31f0aca  prefill_v_grant_all_layers_or_none  law prefill_v_grant_all_layers_or_none : for + need : Nat for + committed : Nat for + usable : Nat { Bool.or ( Nat.is_eq ( prefill_v_grant_bytes ( need , committed , usable ) , 0n ) , Nat.is_eq ( prefill_v_grant_bytes ( need , committed , usable ) , need ) ) == True { } : Bool }
+# promise prefill_v_grant_all_layers_or_none: A tile can use one refresh cursor across all layers because retention is granted for all of them or none.
+3557b686e6783108  prefill_v_grant_fits_remainder  law prefill_v_grant_fits_remainder : for + need : Nat for + committed : Nat for + usable : Nat { Nat.is_le ( prefill_v_grant_bytes ( need , committed , usable ) , Nat.sub ( usable , committed ) ) == True { } : Bool }
+# promise prefill_v_grant_fits_remainder: Prepared V copies only consume HBM left after all previously committed memory and the device headroom.
+690bb1acf99b21b1  prefill_v_refresh_covers_first_new_token  law prefill_v_refresh_covers_first_new_token : for retained : Bool for + pos : Nat for + resume : Nat for + width : Nat { Nat.is_le ( prefill_v_first_chunk ( retained , pos , resume , width ) , Nat.div ( pos , width ) ) == True { } : Bool }
+# promise prefill_v_refresh_covers_first_new_token: The refresh includes the chunk containing the first new token, also when it begins in the middle of a chunk.
+bcbe3e41991575f5  prefill_v_request_covers_layers  law prefill_v_request_covers_layers : for + layers : Nat for + layer_bytes : Nat { prefill_v_requested_bytes ( layers , layer_bytes ) == Nat.mul ( layer_bytes , layers ) : Nat }
+# promise prefill_v_request_covers_layers: The requested storage contains exactly as many whole prepared V tensors as the layer bindings require.
+3cecddccce7e9ad6  prefill_v_resume_refreshes_history  law prefill_v_resume_refreshes_history : for retained : Bool for + pos : Nat for + extra : Nat for + width : Nat { prefill_v_first_chunk ( retained , pos , Nat.add ( pos , extra ) , width ) == 0n : Nat }
+# promise prefill_v_resume_refreshes_history: At or before the request's restored position, the first tile rebuilds all visible history.
+4afb5e294a808459  prefill_v_shared_refreshes_history  law prefill_v_shared_refreshes_history : for + pos : Nat for + resume : Nat for + width : Nat { prefill_v_first_chunk ( False { } , pos , resume , width ) == 0n : Nat }
+# promise prefill_v_shared_refreshes_history: Shared scratch contains no reusable chunks from another layer.
 6e7ecfc69aba4cc1  prompt_token_first_ok  law prompt_token_first_ok : for + r : Nat for + n : Nat { prompt_token_ok ( 0n , 1n + r , 1n + n ) == True { } : Bool }
 # promise prompt_token_first_ok: the first token of a model with any embedding rows and tokens is accepted.
 58caa2d2bcdccc1d  prompt_token_within_names  law prompt_token_within_names : for + id : Nat for + rows : Nat for + names : Nat { Bool.and ( prompt_token_ok ( id , rows , names ) , Nat.is_le ( names , id ) ) == False { } : Bool }

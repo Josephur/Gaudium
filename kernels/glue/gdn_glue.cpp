@@ -70,6 +70,7 @@
 // GC requires GetShapeInference and GetLibVersion entry points (KERNEL_DB log) or the library is skipped.
 //   gaudium_ple_sync    qwen4_exp, GAUDIUM_PLE_GATE=1: hold the n-gram rows of a decode step until the host's flag, then copy them   ELF: GAUDIUM_PLESYNC_ELF
 #include "tpc_kernel_lib_interface.h"
+#include "../tpc/attn_softmax16_coeffs.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -165,7 +166,7 @@ uint64_t GetLibVersion() { return 78813002322618477ULL; }
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
 #include "moe_w4_glue.inc"
-static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gdn_gate", "gaudium_gdn_post", "gaudium_attn_prep", "gaudium_attn_prepq", "gaudium_attn_softmax", "gaudium_attn_post", "gaudium_attn_softmax_chunk", "gaudium_attn_softmax16", "gaudium_attn_vnat", "gaudium_attn_qs16", "gaudium_attn_combine", "gaudium_attn_post_f32", "gaudium_vtest_f32", "gaudium_vtest_bf16", "gaudium_rmw_add", "gaudium_accept_e", "gaudium_sel", "gaudium_next_ids", "gaudium_attn_softmax_fresh", "gaudium_kv_commit", "gaudium_fpos", "gaudium_pld_scan", "gaudium_pld_tail", "gaudium_cert_hq", "gaudium_cert_mark", "gaudium_cert_compact", "gaudium_cert_final",
+static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gdn_gate", "gaudium_gdn_post", "gaudium_attn_prep", "gaudium_attn_prepq", "gaudium_attn_softmax", "gaudium_attn_post", "gaudium_attn_softmax_chunk", "gaudium_attn_softmax16", "gaudium_attn_vnat", "gaudium_attn_vnat8", "gaudium_attn_qs16", "gaudium_attn_combine", "gaudium_attn_post_f32", "gaudium_vtest_f32", "gaudium_vtest_bf16", "gaudium_rmw_add", "gaudium_accept_e", "gaudium_sel", "gaudium_next_ids", "gaudium_attn_softmax_fresh", "gaudium_kv_commit", "gaudium_fpos", "gaudium_pld_scan", "gaudium_pld_tail", "gaudium_cert_hq", "gaudium_cert_mark", "gaudium_cert_compact", "gaudium_cert_final",
     "gaudium_accept_t", "gaudium_df_conv", "gaudium_df_attn_prep", "gaudium_df_ctx", "gaudium_df_softmax", "gaudium_df_post", "gaudium_df_topk1", "gaudium_df_topk2", "gaudium_df_score", "gaudium_df_walk", "gaudium_df_ids", "gaudium_df_next",
     "gaudium_ds_softmax", "gaudium_ds_read", "gaudium_ds_codes", "gaudium_ds_msg", "gaudium_ds_finish", "gaudium_ds_base", "gaudium_ds_score", "gaudium_ds_cwalk",
     "gaudium_gdn_chunk", "gaudium_gdn_relayout", "gaudium_gdn_solve", "gaudium_gdn_prepa", "gaudium_gdn_prepb", "gaudium_gdn_posta", "gaudium_gdn_postb",
@@ -178,6 +179,47 @@ GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCo
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
     if (guids) { memset(guids, 0, n * sizeof(GuidInfo)); for (uint32_t i = 0; i < n; ++i) strcpy(guids[i].name, GUIDS[i]); }
     if (kernelCount) *kernelCount = n;
+    return GLUE_SUCCESS;
+}
+
+static uint16_t softmax16_bf16(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static float softmax16_float(uint16_t value) {
+    uint32_t bits = static_cast<uint32_t>(value) << 16;
+    float result;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+static GlueCodeReturn softmax16_mantissas(HabanaKernelInstantiation* out) {
+    constexpr unsigned count = 256;
+    constexpr size_t bytes = count * sizeof(uint32_t);
+    out->auxiliaryTensorNr = 1;
+    if (!out->auxiliaryTensors) return GLUE_INSUFFICIENT_AUX_BUFFER_SIZE;
+    AuxTensor& aux = out->auxiliaryTensors[0];
+    aux.geometry.dims = 1;
+    aux.geometry.maxSizes[0] = count;
+    aux.geometry.dataType = DATA_I32;
+    aux.flags = 0;
+    if (aux.bufferSize < bytes || !aux.pData) {
+        aux.bufferSize = bytes;
+        return GLUE_INSUFFICIENT_AUX_BUFFER_SIZE;
+    }
+    aux.bufferSize = bytes;
+    // Match the device's RHNE conversion and both rounded BF16 MACs for every fraction.
+    // The inputs are dyadic and these intermediates fit exactly in an IEEE float.
+    uint32_t entries[count] = {};
+    for (unsigned f = 0; f < 2 * count; ++f) {
+        float x = softmax16_float(softmax16_bf16(static_cast<float>(f)));
+        float c = softmax16_float(softmax16_bf16(std::fma(x, S16_Q2, S16_Q1)));
+        uint32_t q = softmax16_bf16(std::fma(c, x, 1.0f));
+        entries[f % count] |= q << (16 * (f / count));
+    }
+    std::memcpy(aux.pData, entries, bytes);
     return GLUE_SUCCESS;
 }
 
@@ -373,13 +415,20 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const Tensor& qb = p->outputTensors[0]; const Tensor& kc = p->outputTensors[fresh ? 2 : 1]; const Tensor& vc = p->outputTensors[fresh ? 3 : 2];
         if (qb.geometry.dims != 3 || kc.geometry.dims != 3 || vc.geometry.dims != 3 || qb.geometry.maxSizes[2] % NKVs || qb.geometry.maxSizes[1] != GQs * T) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         uint64_t nch = qb.geometry.maxSizes[2] / NKVs, C = kc.geometry.maxSizes[1];
-        // QSA gathered sparse core: a one-chunk q block (nch 1: q written once) beside a multi-chunk cache; the kernel uses nch only for the q copies
-        const bool q1 = !fresh && !tree && nch == 1 && kc.geometry.maxSizes[2] % NKVs == 0 && kc.geometry.maxSizes[2] > NKVs;
+        // Regular chunked prep writes nch identical Q copies. A sparse query needs one
+        // copy; scaled prefill can provide a shared Q window of up to the full KV span.
+        const bool compactQ = !fresh && !tree && (nch == 1 || g == "gaudium_attn_prepq");
         if (fresh) {   // kc/vc are the window {256, NF, 4}: C = NF, 4 batches
             if (nch == 0 || C % 128 || kc.geometry.maxSizes[2] != NKVs || vc.geometry.maxSizes[1] != C || vc.geometry.maxSizes[2] != NKVs) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
             const Tensor& qf = p->outputTensors[1]; if (qf.geometry.dims != 3 || qf.geometry.maxSizes[1] != GQs * T || qf.geometry.maxSizes[2] != NKVs) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
             const Tensor& ki = p->inputTensors[8]; if (ki.geometry.dims != 3 || ki.geometry.maxSizes[1] != C || ki.geometry.maxSizes[2] != NKVs) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-        } else if (nch == 0 || C % 128 || vc.geometry.maxSizes[1] != C || (q1 ? vc.geometry.maxSizes[2] != kc.geometry.maxSizes[2] : (kc.geometry.maxSizes[2] != NKVs * nch || vc.geometry.maxSizes[2] != NKVs * nch))) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        } else {
+            const uint64_t cacheBatches = kc.geometry.maxSizes[2];
+            if (nch == 0 || C % 128 || vc.geometry.maxSizes[1] != C ||
+                cacheBatches % NKVs || vc.geometry.maxSizes[2] != cacheBatches ||
+                (compactQ ? nch > cacheBatches / NKVs : nch != cacheBatches / NKVs))
+                return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        }
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = NHs + NKVs;      // 24 q heads + 4 kv heads
         for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < nout; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
@@ -434,7 +483,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = (uint32_t)T;
         return put_elf_tag(out, "GAUDIUM_A128POST_ELF", att_tag(NKVs, NHs / NKVs));
     }
-    if (g == "gaudium_attn128_combine") {   // ao_part f32 {128,R,B}, stats f32 {64,2,R,B} -> ao f32 {128,R,G}; params: nch [, unroll]
+    if (g == "gaudium_attn128_combine") {   // ao_part f32 {128,R,B}, stats f32 {64,2,R,B} -> ao f32 {128,R,G}; params: nch [, combine mode]
         if (p->inputTensorNr != 2) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
         const TensorDataType in[2] = {DATA_F32, DATA_F32}, ot[1] = {DATA_F32};
@@ -449,6 +498,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < 2; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], O, -1);
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = nch;
+        if (node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_A128COMB_PAIR_ELF");
         return put_elf(out, node_u32(p, 1) ? "GAUDIUM_A128COMBX_ELF" : "GAUDIUM_A128COMB_ELF");
     }
     if (g == "gaudium_attn_softmax") {
@@ -579,6 +629,10 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->inputTensorAccessPattern[0], S, -1); pattern(out->inputTensorAccessPattern[1], p->inputTensors[1], -1);
         pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1); pattern(out->outputTensorAccessPattern[1], st, -1);
         out->kernel.paramsNr = 4; out->kernel.scalarParams[0] = T; out->kernel.scalarParams[1] = nch; out->kernel.scalarParams[2] = node_u32(p, 2); out->kernel.scalarParams[3] = node_u32(p, 3);
+        if (p8) {
+            auto status = softmax16_mantissas(out);
+            if (status != GLUE_SUCCESS) return status;
+        }
         return put_elf(out, p8 ? "GAUDIUM_ASOFT16P8_ELF" : node_u32(p, 4) ? "GAUDIUM_ASOFT16I_ELF" : "GAUDIUM_ASOFT16_ELF");
     }
     if (g == "gaudium_attn_qs16") {   // queries bf16 {DH,R,B} x 512 log2 e (the score unit of gaudium_attn_softmax16)
@@ -595,6 +649,40 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 0;
         return put_elf(out, "GAUDIUM_AQS16_ELF");
     }
+    if (g == "gaudium_attn_vnat8") {
+        const bool partial = p->inputTensorNr == 2;
+        if (p->inputTensorNr != 1 && !partial) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType inputs[] = {DATA_BF16, DATA_I32}, outputs[] = {DATA_F8_143};
+        if (!all_dtype(p, inputs, outputs)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& cache = p->inputTensors[0];
+        const Tensor& out_tensor = p->outputTensors[0];
+        if (cache.geometry.dims != 3 || !cache.geometry.maxSizes[0] || cache.geometry.maxSizes[0] % 128 ||
+            !cache.geometry.maxSizes[1] || cache.geometry.maxSizes[1] % 256 || !cache.geometry.maxSizes[2])
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (out_tensor.geometry.dims != 3) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        for (unsigned d = 0; d < 3; ++d)
+            if (cache.geometry.maxSizes[d] != out_tensor.geometry.maxSizes[d]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 2;
+        out->indexSpaceGeometry[0] = cache.geometry.maxSizes[1] / 16;
+        out->indexSpaceGeometry[1] = cache.geometry.maxSizes[2];
+        pattern(out->inputTensorAccessPattern[0], cache, -1);
+        pattern(out->outputTensorAccessPattern[0], out_tensor, -1);
+        out->kernel.paramsNr = 1;
+        out->kernel.scalarParams[0] = 0x3f800000; // the prefill cast's unit scale as IEEE float
+        if (partial) {
+            const unsigned heads = node_u32(p, 0);
+            const Tensor& tile = p->inputTensors[1];
+            if (!heads || cache.geometry.maxSizes[2] % heads || tile.geometry.dims != 1 || tile.geometry.maxSizes[0] != 2)
+                return GLUE_INCOMPATIBLE_INPUT_SIZE;
+            out->indexSpaceGeometry[1] = heads;
+            pattern(out->inputTensorAccessPattern[1], tile, -1);
+            out->kernel.paramsNr = 2;
+            out->kernel.scalarParams[1] = heads;
+            return put_elf(out, "GAUDIUM_AVAPPEND8_ELF");
+        }
+        return put_elf(out, "GAUDIUM_AVNAT8_ELF");
+    }
     if (g == "gaudium_attn_vnat") {   // V chunks bf16 {DH,C,B} in cache row order -> the same in natural key order (loads and stores only)
         if (p->inputTensorNr != 1) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
@@ -610,7 +698,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = node_u32(p, 0);   // key order: 0 natural, 1 the FP8 P's byte order
         return put_elf(out, "GAUDIUM_AVNAT_ELF");
     }
-    if (g == "gaudium_attn_combine") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch
+    if (g == "gaudium_attn_combine") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch [, combine mode]
         const bool fresh = p->inputTensorNr == 4;
         if (p->inputTensorNr != 2 && p->inputTensorNr != 4) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
@@ -629,7 +717,8 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], O, -1);
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = nch;
-        if (!fresh && node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_ELF");   // node param 1 = 1: the -DUNROLL prefill build (bit-identical)
+        if (!fresh && node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_ACOMB_PAIR_ELF");
+        if (!fresh && node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_ELF");
         return put_elf(out, fresh ? "GAUDIUM_ACOMBF_ELF" : "GAUDIUM_ACOMB_ELF");
     }
     if (g == "gaudium_attn_post_f32") {   // ao f32 {256, 6T, 4} (lane order), qg bf16 {12288, T} -> core bf16 {6144, T}

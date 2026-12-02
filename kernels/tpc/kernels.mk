@@ -150,6 +150,8 @@ $(KDIR)/gdn_prep2s_gaudi2.o: $(TPC_SRC)/gdn_prep2_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_combinex_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DUNROLL -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_combine_pair_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DUNROLL -DROW_PAIR -x c++ -c $(notdir $<) -o $@
 # -DPIPE: software-pipelined sweeps over the rows of a fully valid chunk (bit-identical to the build without it: tests/sim/build_sim_softmaxp.sh)
 # -DPIPE8: eight exp chains per loop iteration instead of four (bit-identical). chunkx4 (GAUDIUM_PREFILL_FASTEXP=2) is built with
 # -DUSE_EXP6: the same values as the -DUSE_EXP4 form bit for bit, with two operations fewer per score. chunkx5 (=3): the degree-3 form.
@@ -160,14 +162,18 @@ $(KDIR)/attn_softmax_chunkx4_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | 
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFASTEXP -DSTAGE -DUSE_EXP5 -DPIPE -DPIPE8 -x c++ -c $(notdir $<) -o $@
 # the half-width prefill attention core (GAUDIUM_PREFILL_S16): bf16 scores, 128-lane softmax, natural-order V chunks
-$(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPF8 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DVPERM_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_vnat_gaudi2.o: $(TPC_SRC)/attn_vnat_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_vnat8_gaudi2.o: $(TPC_SRC)/attn_vnat8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_vappend8_gaudi2.o: $(TPC_SRC)/attn_vnat8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DRETAINED -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_qs16_gaudi2.o: $(TPC_SRC)/attn_qs16_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_prepa_gaudi2.o: $(TPC_SRC)/gdn_prepa_gaudi2.c | $(KDIR)
@@ -286,10 +292,11 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/gdn_post2_gaudi2.o \
   $(KDIR)/gdn_prep2s_gaudi2.o \
   $(KDIR)/attn_combinex_gaudi2.o \
+  $(KDIR)/attn_combine_pair_gaudi2.o \
   $(KDIR)/attn_softmax_chunkx_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx4_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o \
-$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
+$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_vnat8_gaudi2.o $(KDIR)/attn_vappend8_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
 $(KDIR)/gdn_prepa_gaudi2.o \
 $(KDIR)/gdn_prepb_gaudi2.o \
 $(KDIR)/gdn_posta_gaudi2.o \
@@ -321,6 +328,7 @@ KERNEL_ASMS := $(KDIR)/accept_e_gaudi2.asm \
   $(KDIR)/accept_tree_gaudi2.asm \
   $(KDIR)/accept_treer_gaudi2.asm \
   $(KDIR)/attn_combine_gaudi2.asm \
+  $(KDIR)/attn_combine_pair_gaudi2.asm \
   $(KDIR)/attn_post_f32_gaudi2.asm \
   $(KDIR)/attn_post_gaudi2.asm \
   $(KDIR)/attn_prep_gaudi2.asm \
@@ -392,7 +400,7 @@ KERNEL_ASMS := $(KDIR)/accept_e_gaudi2.asm \
 # graph-compiler glue (GC_KERNEL_PATH): flags as build.sh had them
 # the glue includes its *.inc parts: without them here a changed part left the old library in place (a kernel's new signature was
 # refused at graph compile, 2026-11-15)
-$(KDIR)/libgaudium_tpc.so: $(GLUE_SRC)/gdn_glue.cpp $(wildcard $(GLUE_SRC)/*.inc) | $(KDIR)
+$(KDIR)/libgaudium_tpc.so: $(GLUE_SRC)/gdn_glue.cpp $(wildcard $(GLUE_SRC)/*.inc) $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # the glue of the Gemma 4 kernels (GA_KERNELS below): its own plugin library beside libgaudium_tpc.so in GC_KERNEL_PATH, so that library
 # stays the same binary when this family's kernels are added or changed (docs/notes/engine-gemma4.md)
@@ -454,7 +462,7 @@ $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAP
 
 # ---- 128-channel attention heads (plain Qwen3: Qwen3-8B; GUIDs gaudium_attn128_*): attn_shape.h with ATT_DH=128 (one 128-lane row per
 # head, full RoPE, no output gate). ATT128_SHAPES <tag>:<NKV>:<GQ> builds prep / tree prep / post per head-count shape (env.sh exports
-# GAUDIUM_A128<K>_<TAG>_ELF: keep the two lists in step); the combine depends on the head width only (two builds). bf16 KV only.
+# GAUDIUM_A128<K>_<TAG>_ELF: keep the two lists in step); the combine depends on the head width only. bf16 KV only.
 ATT128_SHAPES := g8q4:8:4
 ATT128_VARIANT_KERNELS := attn128_prep:attn_prep_gaudi2.c: attn128_prept:attn_prep_gaudi2.c:-DTREE attn128_post:attn_post_f32_gaudi2.c:
 $(foreach sh,$(ATT128_SHAPES),$(foreach k,$(ATT128_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_DH=128 -DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
@@ -462,8 +470,10 @@ $(KDIR)/attn128_combine_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/at
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn128_combinex_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/attn128_combine_gaudi2.o $(KDIR)/attn128_combinex_gaudi2.o
-KERNEL_ASMS += $(KDIR)/attn128_combine_gaudi2.asm $(KDIR)/attn128_combinex_gaudi2.asm
+$(KDIR)/attn128_combine_pair_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -DUNROLL -DROW_PAIR -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/attn128_combine_gaudi2.o $(KDIR)/attn128_combinex_gaudi2.o $(KDIR)/attn128_combine_pair_gaudi2.o
+KERNEL_ASMS += $(KDIR)/attn128_combine_gaudi2.asm $(KDIR)/attn128_combinex_gaudi2.asm $(KDIR)/attn128_combine_pair_gaudi2.asm
 # plain-weight fused add + RMSNorm (Qwen3RMSNorm: w * bf16(normalised), two roundings), gaudium_fused_add_norm node param 1 = 1
 $(KDIR)/add_normp_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAIN_W -x c++ -c $(notdir $<) -o $@

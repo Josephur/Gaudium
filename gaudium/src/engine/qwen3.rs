@@ -2144,7 +2144,6 @@ impl Qwen3Engine {
         let pf_x_bytes = align256(spec.hidden * prefill_tile * 2);
         let pf_ids_bytes = align256(prefill_tile * 4);
         let pf_cursor_bytes = 256u64;
-        let pf_const_bytes = pf.const_bytes();
         // [prefill] the wavefront's second buffer set, when this load can run two tiles in flight
         pf.set_wave_taps(match (&specdec, cfg.fp8_calibrate || spec.is_moe()) {
             (_, true) => None,
@@ -2155,7 +2154,6 @@ impl Qwen3Engine {
         let act_fixed_bytes: u64 = pf_x_bytes * 2
             + pf_ids_bytes
             + pf_cursor_bytes
-            + pf_const_bytes
             + pf_wave_bytes
             + head_act_specs.values().map(|&b| align256(b)).sum::<u64>()
             + step_act_specs.values().map(|&b| align256(b)).sum::<u64>()
@@ -2444,9 +2442,25 @@ impl Qwen3Engine {
             }
         };
         let park_bytes = park_plan.as_ref().map_or(0, |p| p.bytes());
-        let planned_total = base_total
-            .saturating_add(pfx_bytes)
-            .saturating_add(park_bytes);
+        let committed = base_total.saturating_add(pfx_bytes).saturating_add(park_bytes);
+        // Read the real maximum-context graph: only the FP8 PV path declares a prepared V tensor.
+        // Each retained allocation follows the same alignment as the regular scratch binding.
+        let vshadow_layers: Vec<usize> = (0..spec.n_layers as usize)
+            .filter(|&l| spec.is_full_attention_layer(l))
+            .collect();
+        // A compile-only run has no measurement of available HBM. These optional copies
+        // follow the full device plan, including prefix reuse and parking.
+        let usable = dev_opt.as_ref().map_or(0, |_| {
+            crate::core::hbm::usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom)
+        });
+        let (vshadow_stride, vshadow_bytes) = if vshadow_layers.is_empty() {
+            (0, 0)
+        } else {
+            let graph = pf.attn_graph(&spec, prefill_tile, max_ctx, max_chunks, &elf_hashes);
+            prefill::retained_v_storage(&graph, vshadow_layers.len() as u64, committed, usable)
+        };
+        let planned_total = committed.checked_add(vshadow_bytes).ok_or("retained V total overflows")?;
+        let act_bytes = act_bytes.checked_add(vshadow_bytes).ok_or("retained V arena overflows")?;
         // [live] the same plan, buffer by buffer under named parts (the live record's
         // `hbm_detail`, and the lines below the plan total)
         let mem_report = {
@@ -2558,7 +2572,11 @@ impl Qwen3Engine {
             r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
             r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids_bytes);
             r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cursor_bytes);
-            r.add(HbmCat::CatOther, "prefill", "tile constants", pf_const_bytes);
+            if vshadow_bytes > 0 {
+                for _ in &vshadow_layers {
+                    r.add(HbmCat::CatOther, "prefill", "prepared V retained by layer", vshadow_stride);
+                }
+            }
             r.add(
                 HbmCat::CatOther,
                 "prefill",
@@ -2829,14 +2847,17 @@ impl Qwen3Engine {
         let pf_ids = suballoc(&mut act_arena, pf_ids_bytes)?;
         let pf_cursor = suballoc(&mut act_arena, pf_cursor_bytes)?;
 
-        // [prefill] one scratch region for every tile recipe (+ the cast constant)
+        // [prefill] one scratch region for every tile recipe
         let pf_scratch_base = suballoc(&mut act_arena, pf_scratch_bytes)?;
-        let pf_const_one = if pf_const_bytes > 0 {
-            suballoc(&mut act_arena, pf_const_bytes)?
-        } else {
-            0
-        };
-        pf.set_addresses(pf_scratch_base, pf_const_one);
+        pf.set_scratch_base(pf_scratch_base);
+        if vshadow_bytes > 0 {
+            for l in vshadow_layers {
+                pf.vshadows.insert(l, suballoc(&mut act_arena, vshadow_stride)?);
+            }
+        }
+        if cfg.verbose && vshadow_stride > 0 {
+            eprintln!("[gaudium] retained prefill V: {vshadow_bytes} bytes allocated");
+        }
         if pf_wave_bytes > 0 {
             let base = suballoc(&mut act_arena, pf_wave_bytes)?;
             pf.set_wave_addresses(&spec, prefill_tile, base, [pf_x0, pf_x1], pf_ids, pf_cursor);
@@ -3199,8 +3220,7 @@ impl Qwen3Engine {
             (Some(rt), Some(sd)) => rt.attach_spec(sd),
             _ => Vec::new(),
         };
-        pf.finish_load(&dev)?; // [prefill]
-                               // [moe hook] routed form: bind the routed-experts prefill recipe, zero its padded rows
+        // [moe hook] routed form: bind the routed-experts prefill recipe, zero its padded rows
         moe_rx.finish(
             &dev,
             &spec,
@@ -3216,7 +3236,7 @@ impl Qwen3Engine {
         );
 
         let logits_bytes = (spec.vocab as usize) * 2;
-        let stage_io_bytes = logits_bytes.max((prefill_tile as usize) * 4).max(4096);
+        let stage_io_bytes = logits_bytes.max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8).max(4096);
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
@@ -3676,6 +3696,23 @@ impl Qwen3Engine {
             .map_err(|e| format!("bind lin layer T={t} ws: {e}"))?;
         self.note_late_recipe(&r, t0);
         self.lin_layer_recipes.insert(t, r);
+        Ok(())
+    }
+
+    /// Existing tile staging holds one aligned cursor tensor per in-flight slot. The first word
+    /// is read by attention prep and softmax. The second tells the V kernel where to start.
+    fn stage_prefill_cursor(&mut self, offset: usize, pos: usize, resume: usize) -> Result<(), String> {
+        let first = crate::verified::prefill_v_first_chunk(
+            !self.pf.vshadows.is_empty(),
+            pos as u64,
+            resume as u64,
+            KV_CHUNK,
+        );
+        let pos = i32::try_from(pos).map_err(|_| "prefill cursor exceeds device range")?;
+        let first = i32::try_from(first).map_err(|_| "prefill V chunk exceeds device range")?;
+        let words = &mut self.stage_io.as_mut_slice()[offset..offset + 8];
+        words[..4].copy_from_slice(&pos.to_le_bytes());
+        words[4..].copy_from_slice(&first.to_le_bytes());
         Ok(())
     }
 
@@ -4200,12 +4237,11 @@ impl Qwen3Engine {
                 }
                 // the tile's ids and its cursor in one synchronised upload
                 let cur_off = tile_bytes.next_multiple_of(64);
-                self.stage_io.as_mut_slice()[cur_off..cur_off + 4]
-                    .copy_from_slice(&(pos as i32).to_le_bytes());
+                self.stage_prefill_cursor(cur_off, pos, resume)?;
                 self.dev
                     .copy_h2d_pinned_batch_sync(
                         &self.stage_io,
-                        &[(0, tile_bytes, self.pf_ids), (cur_off, 4, self.pf_cursor)],
+                        &[(0, tile_bytes, self.pf_ids), (cur_off, 8, self.pf_cursor)],
                     )
                     .map_err(|e| format!("upload prefill ids / cursor: {e}"))?;
                 self.pf.timers.upload_ms += prefill::ms_since(t_tile);
@@ -4273,6 +4309,9 @@ impl Qwen3Engine {
                     };
 
                     if self.spec.is_full_attention_layer(l) {
+                        if let Some(&addr) = self.pf.vshadows.get(&l) {
+                            apool.insert("L_vnat8".to_string(), addr);
+                        }
                         apool.insert("x_in".to_string(), xin);
                         apool.insert("L_out".to_string(), xout);
                         for suffix in [

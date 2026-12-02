@@ -7,8 +7,8 @@
 //  out0 ao f32 {256, R, G}: ao[:, r, g] = sum_ch w_ch ao_part[:, r, ch*G+g] / sum_ch w_ch s_ch,   w_ch = exp(m_ch - max_ch m_ch)
 //  Channel order as stored by the PV GEMM (the V cache's lane order: attn_post_f32 reads it directly). nch = 1 is the plain 1/s normalisation.
 //  index space 2-D: dim0 = R, dim1 = G.   scalars: nch
-//  -DUNROLL build (prefill recipes, node param 1 = 1): the chunk loops unrolled by 4 so the exp and loads of
-//  independent chunks overlap; the accumulation order is unchanged (bit-identical output).
+//  -DUNROLL (node param 1 = 1) overlaps independent chunks, preserving their accumulation order.
+//  -DROW_PAIR with -DUNROLL (prefill, param 1 = 2) also overlaps adjacent rows; an odd final row uses the one-row loop.
 // Decode exp (research/exp_bug): the vendor v_exp_f32 is off by a factor of ~2 at exactly 42 inputs in [-104, 0]
 // (one per odd k in -121..-1, x log2 e just below k; x = -0.693147182 gives 1.0; exhaustive card scan == libtpcsim). DEXP is the
 // FASTEXP formula of the prefill build (EXPD below: max 1 ulp on [-87, 0], none of those errors, 13 VPU ops instead of 29);
@@ -38,7 +38,55 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
     const int G = get_dim_size(ao, 2);
     const float NEG = -1e30f;
     for (int g = idx[1]; g < idx[1] + isz[1]; ++g) {
+#ifdef ROW_PAIR
+        int row = idx[0];
+        const int end = row + isz[0];
+        // Traverse the chunks once per pair. The two independent rows keep
+        // separate accumulators and preserve the chunk order of the one-row tail.
+        for (; row + 1 < end; row += 2) {
+            float64 maxima[2] = {NEG, NEG};
+#pragma unroll 4
+            for (int ch = 0; ch < nch; ++ch) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    int5 sc = {0, 0, row + r, ch * G + g, 0};
+                    maxima[r] = v_f32_max_b(maxima[r], v_f32_ld_tnsr_b(sc, stats));
+                }
+            }
+
+            float64 sums[2] = {0};
+            float64 partial[2][ATT_DH / 64] = {{0}};
+#pragma unroll 2
+            for (int ch = 0; ch < nch; ++ch) {
+                const int b = ch * G + g;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    int5 sc = {0, 0, row + r, b, 0};
+                    float64 m = v_f32_ld_tnsr_b(sc, stats);
+                    sc[1] = 1;
+                    float64 w = DEXP(m - maxima[r]);
+                    sums[r] = sums[r] + w * v_f32_ld_tnsr_b(sc, stats);
+#pragma unroll
+                    for (int v = 0; v < ATT_DH / 64; ++v) {
+                        int5 ac = {v * 64, row + r, b, 0, 0};
+                        partial[r][v] = partial[r][v] + w * v_f32_ld_tnsr_b(ac, ao_part);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                float64 inv = v_reciprocal_f32(sums[r]);
+#pragma unroll
+                for (int v = 0; v < ATT_DH / 64; ++v) {
+                    int5 oc = {v * 64, row + r, g, 0, 0};
+                    v_f32_st_tnsr(oc, ao, partial[r][v] * inv);
+                }
+            }
+        }
+        for (; row < end; ++row) {
+#else
         for (int row = idx[0]; row < idx[0] + isz[0]; ++row) {
+#endif
             float64 M = NEG;
 #ifdef UNROLL
 #pragma unroll 4
