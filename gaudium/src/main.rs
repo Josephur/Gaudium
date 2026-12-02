@@ -361,7 +361,7 @@ fn print_usage() {
          \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
-         \x20                       least of another conversation's rows. Dense Qwen3 /\n\
+         \x20                       least of another conversation's rows. Qwen3 /\n\
          \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
          \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
          \x20                       rows that are replayed or checkpointed:\n\
@@ -471,6 +471,10 @@ fn print_usage() {
          \x20                       and copied into a slot when a step routes to them (0 = off)\n\
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
+         \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
+         \x20                       --parallel (default: one lane). Its batched steps take\n\
+         \x20                       minutes each to compile the first time (--build-cache);\n\
+         \x20                       not with --moe-cache-mb\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -3548,6 +3552,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                         ))
                     }
                 });
+            }
+            "--moe-lanes" => {
+                let raw = next_val(&mut i, "--moe-lanes")?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--moe-lanes")?;
+                opts.moe_lanes = match v.to_str() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(format!("--moe-lanes expects <model id>=on|off, got '{raw}'")),
+                };
             }
             "--moe-cache-mb" | "--moe-cache-host-mb" => {
                 let flag = args[i].clone();

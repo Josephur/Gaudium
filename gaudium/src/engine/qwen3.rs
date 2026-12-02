@@ -112,6 +112,8 @@ pub struct Qwen3Config {
     /// [moe] Host memory the slot cache may keep spilled experts in, MiB
     /// (`--moe-cache-host-mb`); 0 = as many layers as the cap is spread over best.
     pub moe_cache_host_mb: u64,
+    /// [moe] The model takes the lanes of `lanes` (`--moe-lanes`).
+    pub moe_lanes: bool,
     /// Prompt-tail tile lengths `1..=N` whose prefill recipes are loaded (compiled on a recipe
     /// cache miss) while the engine loads, so the first request of a prompt length does not pay
     /// for them inside its time to first token. 0 = on first use (the default).
@@ -169,6 +171,7 @@ impl Qwen3Config {
             moe_routed: false,
             moe_cache_mb: 0,
             moe_cache_host_mb: 0,
+            moe_lanes: false,
             prefill_warm_rows: 0,
             request_reset: None,
             step: crate::engine::step_opts::StepOpts::from_env(),
@@ -424,7 +427,7 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
         crate::engine::lane_verify(&cfg.step, cfg.lanes),
     );
     let lanes_ok = crate::verified::ln_lanes_ok(
-        crate::engine::lanes_supported(spec),
+        crate::engine::lanes_supported(spec, cfg.moe_lanes),
         lane_drafter,
         cfg.fp8_calibrate || cfg.kv_calibrate,
     );

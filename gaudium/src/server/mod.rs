@@ -252,6 +252,8 @@ pub struct ModelRunOptions {
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
     pub moe_cache_host_mb: u64,
+    /// Lanes (`--parallel`) for this mixture-of-experts model (`--moe-lanes`).
+    pub moe_lanes: bool,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -1444,7 +1446,8 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
             .map(|m| m.lane_kind()),
         crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
     );
-    let engine_ok = crate::engine::lanes_supported(spec);
+    let moe_lanes = cfg.per_model.iter().any(|(k, o)| k == id && o.moe_lanes);
+    let engine_ok = crate::engine::lanes_supported(spec, moe_lanes);
     // (the server never calibrates)
     let n = ln_served_lanes(
         cfg.parallel,
@@ -1453,6 +1456,8 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
+    } else if crate::engine::lanes_supported(spec, true) {
+        "a mixture-of-experts model takes lanes with --moe-lanes"
     } else {
         "its engine has no batched steps"
     });
@@ -1739,6 +1744,7 @@ fn engine_config_of(
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
+        qcfg.moe_lanes = opts.moe_lanes;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }
