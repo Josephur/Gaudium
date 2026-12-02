@@ -316,7 +316,7 @@ Serve options:
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
                         its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter or with DSpine
+                        drafter, with DSpine or with DFlash2 (its context in rings)
                         (N positions), and Inkling 2 (any N > 0: the rows on the card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
@@ -891,11 +891,11 @@ Generate options:
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
                         launch at a time, its GEMM input sites are read back after every
                         launch and the table is written to <f> after each request
-  --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window
+  --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window
                         instead of one row per context position: the drafter's share of
                         a step then does not grow with --max-ctx (default, or
-                        GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue
-                        library are in the kernels directory). Drafts only: the output
+                        GAUDIUM_DRAFT_RING: on when the ring kernels and their glue
+                        libraries are in the kernels directory). Drafts only: the output
                         is unchanged
   --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are
                         worth computing: those whose chain it believes right with

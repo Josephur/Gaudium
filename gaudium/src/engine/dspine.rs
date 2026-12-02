@@ -258,6 +258,27 @@ pub fn ring_rows(window: u64, pass_rows: u64) -> u64 {
     ds_ring_rows(window, pass_rows, RING_GUARD)
 }
 
+/// The card's word for a context floor (`lim[0]`): 0 and "no bound" are the same to the ring
+/// softmax, so a cold request keeps the load-time value.
+pub fn floor_word(floor: u64) -> Result<i32, String> {
+    let v = i32::try_from(floor).map_err(|_| format!("draft context floor {floor}"))?;
+    Ok(if v == 0 { -1 } else { v })
+}
+
+/// Writes a context floor to a drafter's bound tensor `{floor, -1}` at `addr`.
+pub fn upload_floor(
+    dev: &HpuDevice,
+    stage_io: &mut PinnedBuf,
+    addr: u64,
+    v: i32,
+) -> Result<(), String> {
+    let buf = stage_io.as_mut_slice();
+    buf[..4].copy_from_slice(&v.to_le_bytes());
+    buf[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+    dev.copy_h2d_pinned_sync(stage_io, 8, addr)
+        .map_err(|e| format!("draft context floor H2D: {e}"))
+}
+
 /// Drafter attention shape fixed by the shared block-attention kernels: 32 query / 8 KV heads x 128.
 const D_DH: u64 = 128;
 const D_NKV: u64 = 8;
@@ -2676,9 +2697,7 @@ impl DSpine {
         if self.cfg.ring == 0 {
             return Ok(());
         }
-        let v = i32::try_from(floor).map_err(|_| format!("dspine context floor {floor}"))?;
-        // 0 and "no bound" are the same to the kernel; keep the load-time value for a cold request
-        let v = if v == 0 { -1 } else { v };
+        let v = floor_word(floor)?;
         if self.ctx_floor == v {
             return Ok(());
         }
@@ -2686,11 +2705,7 @@ impl DSpine {
             .pool
             .get("df_nofix")
             .ok_or("dspine: no context bound tensor")?;
-        let buf = stage_io.as_mut_slice();
-        buf[..4].copy_from_slice(&v.to_le_bytes());
-        buf[4..8].copy_from_slice(&(-1i32).to_le_bytes());
-        dev.copy_h2d_pinned_sync(stage_io, 8, addr)
-            .map_err(|e| format!("dspine context floor H2D: {e}"))?;
+        upload_floor(dev, stage_io, addr, v)?;
         self.ctx_floor = v;
         Ok(())
     }
