@@ -167,32 +167,47 @@ jobs:
           GAUDIUM_BUILD_COMMIT=${GITHUB_SHA::12} cargo build --release --locked
           target/release/gaudium --version
 
-      # The SDK stays on this runner: tpc-clang through apt, and the headers of habanalabs-graph
-      # unpacked beside the checkout (the package itself pulls in the card's user-space stack,
-      # which a build needs nothing of).
-      - name: Intel Gaudi SDK ${{ env.SDK_VERSION }} (tpc-clang and headers; never cached or uploaded)
+      # Fork pull requests cannot receive repository secrets. Keep the remaining checks running,
+      # and run the SDK checks after a maintainer brings the changes to a trusted branch.
+      - name: Explain skipped SDK checks for fork pull requests
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: echo '::warning::SDK-dependent checks require a trusted branch with access to the private mirror.'
+
+      - name: Intel Gaudi SDK ${{ env.SDK_VERSION }} (private mirror; never cached or uploaded)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          MIRROR_URL: ${{ secrets.GAUDIUM_SDK_MIRROR_URL }}
+          ACCESS_ID: ${{ secrets.GAUDIUM_CF_ACCESS_CLIENT_ID }}
+          ACCESS_SECRET: ${{ secrets.GAUDIUM_CF_ACCESS_CLIENT_SECRET }}
+          MIRROR_TOKEN: ${{ secrets.GAUDIUM_SDK_MIRROR_TOKEN }}
         run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://vault.habana.ai/artifactory/api/gpg/key/public \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/habana-artifactory.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/habana-artifactory.gpg] https://vault.habana.ai/artifactory/debian $(lsb_release -cs) main" \
-            | sudo tee /etc/apt/sources.list.d/habanalabs.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends "habanalabs-tools=$SDK_VERSION"
+          set -euo pipefail
+          test -n "$MIRROR_URL" && test -n "$ACCESS_ID" && test -n "$ACCESS_SECRET" && test -n "$MIRROR_TOKEN"
           mkdir -p "$RUNNER_TEMP/sdk"
           cd "$RUNNER_TEMP/sdk"
-          apt-get download "habanalabs-graph=$SDK_VERSION"
-          dpkg-deb --fsys-tarfile habanalabs-graph_*.deb | tar -x --wildcards './usr/include/habanalabs/*'
-          rm habanalabs-graph_*.deb
+          for package in tools graph; do
+            file="habanalabs-${package}_${SDK_VERSION}_amd64.deb"
+            curl --proto '=https' --tlsv1.2 -fsS --retry 3 \
+              -H "CF-Access-Client-Id: $ACCESS_ID" -H "CF-Access-Client-Secret: $ACCESS_SECRET" \
+              -H "Authorization: Bearer $MIRROR_TOKEN" -o "$file" "$MIRROR_URL/$SDK_VERSION/$file"
+          done
+          echo "b42a8075ed7706de646e8638df53783d537a3d924c7906f408d3fec82548d0c6  habanalabs-tools_${SDK_VERSION}_amd64.deb" | sha256sum -c -
+          echo "7237958be81ecd54139b9e4bcad1ebdb628fcd54a4052aa5bf0d20669c2f0501  habanalabs-graph_${SDK_VERSION}_amd64.deb" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "./habanalabs-tools_${SDK_VERSION}_amd64.deb"
+          dpkg-deb --fsys-tarfile "habanalabs-graph_${SDK_VERSION}_amd64.deb" | tar -x --wildcards './usr/include/habanalabs/*'
+          rm ./*.deb
           test -f usr/include/habanalabs/tpc_kernel_lib_interface.h
           tpc-clang --version
 
       # A compile check: what it writes (build/kernels/) is never packed or uploaded.
       - name: Kernels and glue libraries compile
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: make -C kernels -j"$(nproc)" HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
 
       # A few kernels run on the SDK's TPC simulator against host references (docs/kernel-sim.md): no card.
       - name: Kernels on the TPC simulator
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: make -C kernels sim-run HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
 
       - name: Package (binary, Web UI and kernel sources; no compiled kernel)
@@ -206,6 +221,7 @@ jobs:
       # INSTALL.md tells users to build the kernels from the archive: do exactly that, outside
       # the checkout and outside dist/.
       - name: The kernel sources in the archive build on their own
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           name="${{ steps.version.outputs.artifact }}"
           mkdir "$RUNNER_TEMP/unpacked"
@@ -230,6 +246,7 @@ jobs:
       # Install the .deb on the runner as a user would: the binary runs, the unit is valid, and the kernel helper builds
       # from the installed (read-only) sources. Nothing is started; the runner has no card.
       - name: The .deb installs, its unit verifies, its kernel helper builds
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         run: |
           sudo apt-get install -y --no-install-recommends ./dist/gaudium_*_amd64.deb
           gaudium --version
