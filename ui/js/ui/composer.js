@@ -8,7 +8,7 @@ import { readAttachment, textAttachment, VIDEO_TYPES } from '../lib/attachments.
 import { methodInfo, greedyOnly, fmtInt } from '../lib/stats.js';
 import { userContent } from '../lib/tree.js';
 import { ringLevel, ringFrac, ringLabel, estimateText, estimateImage, estimateVideo } from '../lib/context.js';
-import { estimateAudio, fmtDuration, recordUnavailable, startRecording, recordingToClip, AUDIO_MAX_S, SILENT_DB } from '../lib/audio.js';
+import { estimateAudio, fmtDuration, recordUnavailable, startRecording, recordingToClip, audioMaxS, SILENT_DB } from '../lib/audio.js';
 
 const FILE_TYPES = 'application/pdf,text/*,.md,.json,.csv,.py,.js,.ts,.c,.cpp,.h,.hpp,.rs,.go,.java,.sh,.yaml,.yml,.toml,.sql,.html,.css,.xml,.log';
 const AUDIO_TYPES = 'audio/*,.wav,.mp3,.m4a,.aac,.ogg,.oga,.opus,.flac,.weba';
@@ -28,7 +28,7 @@ function Recorder({ onClip, notify }) {
     if (!rec) return undefined;
     const h = setInterval(() => {
       const L = lvl.current; L.shown = L.cur; L.cur = -Infinity; setTick((n) => n + 1);
-      if ((Date.now() - rec.t0) / 1000 >= AUDIO_MAX_S) stopRef.current && stopRef.current();
+      if ((Date.now() - rec.t0) / 1000 >= audioMaxS()) stopRef.current && stopRef.current();
     }, 100);
     return () => clearInterval(h);
   }, [rec]);
@@ -45,13 +45,13 @@ function Recorder({ onClip, notify }) {
         stopRef.current = null; setRec(null);
         if (drop) { handle.cancel(); return; }
         const pcm = await handle.stop();
-        const full = (Date.now() - t0) / 1000 >= AUDIO_MAX_S;
+        const full = (Date.now() - t0) / 1000 >= audioMaxS();
         let clip;
         try { clip = await recordingToClip(pcm, `recording-${new Date(t0).toTimeString().slice(0, 8).replace(/:/g, '')}.wav`); }
         catch (e) { notify(e.message || String(e)); return; }
         onClip(clip);
         if (clip.warn) notify(clip.warn.text);
-        else if (full) notify(`Recording stopped at ${fmtDuration(AUDIO_MAX_S)}, the longest clip this model takes.`);
+        else if (full) notify(`Recording stopped at ${fmtDuration(audioMaxS())}, the longest clip this model takes.`);
       };
     } catch (e) { notify(e.message || String(e)); }
     finally { opening.current = false; }
@@ -66,7 +66,7 @@ function Recorder({ onClip, notify }) {
       <button class="icon-btn" title="Stop and attach the recording" aria-label="Stop recording" onClick=${() => stopRef.current && stopRef.current()}><${Icon} name="stop" /></button>
       <button class="icon-btn" title="Discard the recording" aria-label="Discard recording" onClick=${() => stopRef.current && stopRef.current(true)}><${Icon} name="x" /></button></span>`;
   }
-  return html`<button class="icon-btn" id="record-btn" aria-disabled=${why ? 'true' : undefined} title=${why || `Record from the microphone (up to ${fmtDuration(AUDIO_MAX_S)})`}
+  return html`<button class="icon-btn" id="record-btn" aria-disabled=${why ? 'true' : undefined} title=${why || `Record from the microphone (up to ${fmtDuration(audioMaxS())})`}
     aria-label=${why ? `Record audio (unavailable: ${why})` : 'Record audio'} onClick=${() => (why ? notify(why) : start())}><${Icon} name="mic" /></button>`;
 }
 

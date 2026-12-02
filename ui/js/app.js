@@ -19,6 +19,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, greedyOnly, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit } from './lib/model.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
+import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
 import { newSegment } from './lib/stream.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
@@ -797,7 +798,7 @@ export function App() {
   const vision = !s.props || !s.props.modalities || s.props.modalities.vision !== false;
   const audio = !!(s.props && s.props.modalities && s.props.modalities.audio);   // only when the server advertises audio support
   const video = vision && !!(s.props && s.props.modalities && s.props.modalities.video);   // animations and video files as video parts
-  const limits = useMemo(() => { setVisionLimits(s.props); return visionLimits(s.props); }, [s.props]);
+  const limits = useMemo(() => { setVisionLimits(s.props); setAudioLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
   const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
   const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall } : view;

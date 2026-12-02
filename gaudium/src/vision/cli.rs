@@ -197,6 +197,7 @@ fn timing_line(tag: &str, r: &GenReport) -> String {
 pub fn run_extra_requests(
     engine: &mut dyn GenEngine,
     images: Option<&[PreparedImage]>,
+    audio: &[crate::audio::ClipFeatures],
     prompt_ids: &[i32],
     settings: &[GenParams],
     repeat: usize,
@@ -213,6 +214,7 @@ pub fn run_extra_requests(
         if let Some(imgs) = images {
             engine.set_request_images(imgs.to_vec())?;
         }
+        engine.set_request_audio(audio.to_vec())?;
         let r = engine.generate_cancellable(prompt_ids, params, Some(cancel), &mut |_| {})?;
         eprintln!("REPEAT{run} TOKENS: {:?}", r.generated_tokens);
         eprintln!("{}", timing_line(&format!("repeat {run}"), &r));
