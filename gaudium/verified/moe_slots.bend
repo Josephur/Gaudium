@@ -550,6 +550,19 @@ law ms_place_stages_missing:
 def ms_place_stages_missing(slot, s, j):
   {==}
 
+# promise: an expert in a slot is never staged, so it takes no staging position from one that is in none.
+# harm: the prefill would copy experts the card already holds, run out of staging positions and be refused although the plan fits.
+# catches: an expert in a slot staged as well (ms_place's first arm returns MsStaged{slot})
+law ms_place_keeps_resident:
+  for +slot: Nat
+  for +s: Nat
+  for +j: Nat
+  for needed: Bool
+  {ms_entry_staged(ms_place(True{}, slot, needed, s, j)) == False{} : Bool}
+
+def ms_place_keeps_resident(slot, s, j, needed):
+  {==}
+
 def ms_need_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(k, rows), Nat.mul(k, t))) == False{} : Bool}:
   match b:
     case False{}:
