@@ -2635,8 +2635,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/models/load") => handle_model_load(&state, &req, &mut stream, true),
         ("POST", "/models/unload") => handle_model_load(&state, &req, &mut stream, false),
         ("GET", "/gaudium/ui") => {
+            // `llama` is the path of a second (llama.cpp) Web UI; this server serves none
             let body = format!(
-                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\",\"events\":true,\"files\":{}}}",
+                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"events\":true,\"files\":{}}}",
                 if state.cfg.ui_dir.is_some() { 1 } else { 0 }
             );
             write_json(&mut stream, 200, &body);
