@@ -104,17 +104,22 @@ fn plan_kept(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> boo
     !matches!(ms_plan(n, ne, eb, budget, host, need), None | Some(MsPlan::MsRefused))
 }
 
+/// A host memory budget for a message (`u64::MAX`: no cap).
+fn host_text(host: u64) -> String {
+    if host == u64::MAX {
+        "unlimited host memory".to_string()
+    } else {
+        format!("{:.2} GiB of host memory", host as f64 / (1u64 << 30) as f64)
+    }
+}
+
 /// What would make a refused cap work (reported only): the smallest cap the given host memory
 /// allows, and the host memory the given cap needs, both asked of the verified `ms_plan`.
 fn refusal_hint(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> String {
     const MIB: u64 = 1 << 20;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let all = n.saturating_mul(ne).saturating_mul(eb);
-    let host_txt = if host == u64::MAX {
-        "unlimited host memory".to_string()
-    } else {
-        format!("{:.2} GiB of host memory", gib(host))
-    };
+    let host_txt = host_text(host);
     // the smallest cap in whole MiB that this host memory admits: a cap that holds every
     // expert is always admitted (nothing spills), so bisect between the refused cap and that
     // one, keeping only caps the plan admits
@@ -140,7 +145,7 @@ fn refusal_hint(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> 
             gib(ls.saturating_mul(layer)),
             ls.saturating_mul(layer).div_ceil(MIB)
         ),
-        None => " No host memory makes this cap work: even with every layer spilled it leaves a spilled layer fewer slots than one pass needs.".to_string(),
+        None => " No host memory makes this cap work: even with every layer spilled, the slots one pass needs and the prefill's staging do not fit it.".to_string(),
     };
     cap + &mem
 }
@@ -170,10 +175,10 @@ impl SlotPlan {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         if plan == MsPlan::MsRefused {
             return Err(format!(
-                "--moe-cache-mb: {:.2} GiB of routed experts cannot be held in {:.2} GiB of HBM with {:.2} GiB of host memory for the rest (each spilled layer keeps all {ne} experts in host memory, {:.2} GiB, and at least {} slots, one pass's experts). {}",
+                "--moe-cache-mb: {:.2} GiB of routed experts cannot be held in {:.2} GiB of HBM with {} for the rest (each spilled layer keeps all {ne} experts in host memory, {:.2} GiB, and at least {} slots, one pass's experts). {}",
                 gib(n * ne * (e12 + e3)),
                 gib(budget),
-                gib(host),
+                host_text(host),
                 gib(ne * (e12 + e3)),
                 need.min(ne),
                 refusal_hint(n, ne, e12 + e3, budget, host, need)

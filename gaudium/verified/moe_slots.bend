@@ -663,7 +663,7 @@ def ms_accept_refused_go(+p: MsPlan, +n: Nat, +ne: Nat, +need: Nat) -> {Bool.and
     case MsRefused{}:
       {==}
 
-# promise: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan the plan's own checks admit.
+# promise: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan that is not refused and passes the plan's shape checks.
 # harm: every load that spills would be refused although its layout is the plan's own.
 # catches: the slot sum compared with < instead of <= (ms_alloc_ok tests Nat.is_lt(sum, ...))
 law ms_alloc_accepts_plan:
