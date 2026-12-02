@@ -88,3 +88,15 @@ def msp_room_planned(t, x, rows, y):
   %Equal.sym(Bool, Nat.is_lt(t, Nat.add(1n+t, x)), True{}, msp_lt_succ_add(t, x)) : {Bool.not(Bool.and(_, Nat.is_le(rows, Nat.add(rows, y)))) == False{} : Bool}
   %Equal.sym(Bool, Nat.is_le(rows, Nat.add(rows, y)), True{}, L.nat_add_le_r(rows, y)) : {Bool.not(Bool.and(True{}, _)) == False{} : Bool}
   {==}
+
+# promise: a buffer ends where the part after its last planned one would start: the load allocates no bytes no part uses.
+# harm: the prefill buffers would take HBM the plan needs for context or experts.
+# catches: every buffer sized for the planned parts twice (msp_bytes doubled)
+law msp_bytes_no_more:
+  for +parts: Nat
+  for +tile: Nat
+  for +width: Nat
+  {Nat.is_lt(msp_off(parts, tile, width), msp_bytes(parts, tile, width)) == False{} : Bool}
+
+def msp_bytes_no_more(parts, tile, width):
+  G.g_nat_lt_irrefl(Nat.mul(parts, Nat.mul(tile, width)))
