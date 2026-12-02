@@ -43,7 +43,6 @@ impl G4aGeo {
         graphs(&self.d, rows, elf)
     }
 
-    /// Exact device bytes of the encoder, from its largest recipes.
     /// Rows of the recipes the plan is sized for (the longest clip's; the raw form's one recipe).
     pub fn planned_rows(&self) -> u64 {
         match self.d.kind {
@@ -52,6 +51,7 @@ impl G4aGeo {
         }
     }
 
+    /// Exact device bytes of the encoder, from its largest recipes.
     pub fn plan_bytes(&self) -> G4aPlan {
         let mut p = G4aPlan::default();
         for gb in self.graphs(self.planned_rows(), &[]) {
@@ -96,10 +96,16 @@ impl G4aPlan {
         self.weights.values().fold(0, |t, &b| g4v_add_part(t, b))
     }
 
+    /// Whether the plan has the two chain buffers of the encoder's layers (the raw form has
+    /// none). The plan's bytes and the load's allocation both follow this.
+    pub fn has_chain(&self) -> bool {
+        self.x_bytes > 0
+    }
+
     /// Arena bytes of the activations and the two chain buffers (none for the raw form).
     pub fn act_bytes(&self) -> u64 {
         let acts = self.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
-        if self.x_bytes == 0 {
+        if !self.has_chain() {
             return acts;
         }
         g4v_add_part(g4v_add_part(acts, self.x_bytes), self.x_bytes)

@@ -171,6 +171,8 @@ pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<
 /// The raw form's frames of a clip of 16 kHz samples: `tokens` rows of `spt` samples (the last
 /// zero-padded, as the processor pads it); `frames` holds the sample count.
 pub fn raw_frames(samples: &[f32], spt: u64) -> crate::audio::ClipFeatures {
+    // frames of no samples hold nothing (`raw_from_config_json` refuses them; a guard here too)
+    let spt = spt.max(1);
     let tokens = g4a_raw_tokens(samples.len() as u64, spt) as usize;
     let mut mel = vec![0f32; tokens * spt as usize];
     mel[..samples.len()].copy_from_slice(samples);
