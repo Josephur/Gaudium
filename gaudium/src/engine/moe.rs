@@ -314,12 +314,15 @@ fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str,
 /// as its stacked tensors. `slots`: the form of a layer of packed slots, whose codes are part in
 /// its slots and part in the code staging tensors, where its prefill table `rx_ptab` says
 /// (`engine/moe_slots.rs`).
-pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>) -> GraphBuilder {
+pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>, elf_hashes: &[(String, String)]) -> GraphBuilder {
     use crate::engine::moe_pack::{stage_count, PACKED_KEYS, SRC_ALL};
     let mut gb = GraphBuilder::new(match slots {
         None => format!("g_moe_xall_E{}", stage_count(spec)),
         Some((s, x)) => format!("g_moe_xall_E{}_S{s}_X{x}", stage_count(spec)),
     });
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
     let (hid, ef, ne) = (spec.hidden, spec.moe_intermediate, spec.n_experts);
     let who = gb.add_persistent_tensor(SRC_ALL, SynDataType::Int32, &[ne]);
     let src = match slots {
@@ -505,10 +508,13 @@ pub fn prefill_routed_all_name(spec: &ModelSpec, t: u64) -> Option<String> {
 /// expert named: its slot, or `S + j` for the `j`-th staged expert) by the slot gate kernel with
 /// `S + X` views, so no routing is read back to the host. The table names every expert, so the
 /// gate never waits; its block `rx_pblk` is written and never read.
-pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
+pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let name = prefill_routed_all_name(spec, t).expect("a super-tile prefill recipe for a model whose experts all fit");
     let (s, x) = spec.moe_slots.spill(spec.n_experts).expect("checked above");
     let mut gb = GraphBuilder::new(name);
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
     let hid = spec.hidden;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
@@ -1167,7 +1173,13 @@ pub(crate) mod tests {
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
         // super-tile prefill of a spilled layer: the tile's ids turned into slot or staging
         // indices on the card through the layer's prefill table, then the slots and the staging
-        let ra = build_prefill_routed_all_graph(&spec, 256);
+        let ra = build_prefill_routed_all_graph(&spec, 256, &[]);
+        // the gate kernel's hash is in its recipe key
+        let elf = [("GAUDIUM_MOESGATE_ELF".to_string(), "00ff".to_string())];
+        assert_ne!(
+            ra.fingerprint("drv"),
+            build_prefill_routed_all_graph(&spec, 256, &elf).fingerprint("drv")
+        );
         assert_eq!(ra.recipe_name(), "g_moe_rxa_T256_S239_X17");
         let ras = ra.persistent_tensor_specs();
         let aget = |n: &str| ras.iter().find(|s| s.0 == n).cloned();
@@ -1237,7 +1249,10 @@ pub(crate) mod tests {
         let wide = build_spec_step_graph(&spec, 4096, 1, 12, 12, None, &[]);
         assert_eq!(count(&wide, "gaudium_moe_pack_ids"), 4);
         // the prefill: the whole layer into the staging tensors, the routed recipe unchanged
-        let xa = build_expand_all_graph(&spec, None);
+        let xa = build_expand_all_graph(&spec, None, &[]);
+        // the expansion kernel's hash is in its recipe key
+        let elf = [("GAUDIUM_MOEEXPAND_ELF".to_string(), "00ff".to_string())];
+        assert_ne!(xa.fingerprint("drv"), build_expand_all_graph(&spec, None, &elf).fingerprint("drv"));
         let xs = xa.persistent_tensor_specs();
         let xget = |n: &str| xs.iter().find(|s| s.0 == n).cloned();
         assert_eq!(xget("MS_EW12").unwrap().2, vec![2048, 1024, 256]);
@@ -1306,7 +1321,7 @@ pub(crate) mod tests {
             assert_eq!(of.count(), 2);
         }
         // the prefill: slots and staged codes expanded together, by expert
-        let xa = build_expand_all_graph(&spec, Some((s, x)));
+        let xa = build_expand_all_graph(&spec, Some((s, x)), &[]);
         assert_eq!(xa.recipe_name(), format!("g_moe_xall_E256_S{s}_X{x}"));
         let xs = xa.persistent_tensor_specs();
         let xget = |n: &str| xs.iter().find(|s| s.0 == n).cloned();
