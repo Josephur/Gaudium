@@ -17,6 +17,9 @@ c6d3f96fdd50f5f8  a2ui_refusal_never_injects  law a2ui_refusal_never_injects : f
 30cfe882fbb72bc5  a2ui_scan_within_limit  law a2ui_scan_within_limit : for + l : Nat for + m : Nat { Nat.is_le ( a2ui_ids_scanned ( l , m ) , m ) == True { } : Bool }
 90386463ade431b5  a2ui_scan_within_list  law a2ui_scan_within_list : for + l : Nat for + m : Nat { Nat.is_le ( a2ui_ids_scanned ( l , m ) , l ) == True { } : Bool }
 4c5cfed7ad8d0f50  a2ui_unrequested_is_off  law a2ui_unrequested_is_off : for e : Bool for c : Bool { a2ui_decide ( False { } , e , c ) == A2Off { } : A2uiDecision }
+ec410dbfdb6a3e2e  af_frame_real_complete  law af_frame_real_complete : for + i : Nat for + n : Nat for + w : Nat for + hop : Nat { Bool.or ( af_frame_real ( i , n , w , hop ) , Nat.is_le ( n , Nat.add ( Nat.mul ( i , hop ) , w ) ) ) == True { } : Bool }
+# promise af_frame_real_complete: a frame whose window's last sample lies inside the clip is counted as real.
+# harm af_frame_real_complete: the end of a clip (or all of it) gets no frames and no tokens, and the model hears less than it was sent.
 52e2688d1f4fbb56  af_frame_real_inside  law af_frame_real_inside : for + i : Nat for + n : Nat for + w : Nat for + hop : Nat { Bool.and ( af_frame_real ( i , n , w , hop ) , Nat.is_le ( n , Nat.add ( Nat.mul ( i , hop ) , w ) ) ) == False { } : Bool }
 # promise af_frame_real_inside: a frame counted as real never reads a sample at or past the end of the clip.
 # harm af_frame_real_inside: the feature pass reads past the decoded samples (garbage or a fault), and the clip's last frame is not what the model's processor makes.

@@ -102,7 +102,7 @@ pub fn decode(bytes: &[u8]) -> Result<Wav, String> {
 /// The sample rates a file may have: telephone quality to studio rates (outside them the
 /// resampler's work per output sample is unbounded or the clip holds nothing worth hearing).
 pub const MIN_RATE: u32 = 4_000;
-pub const MAX_RATE: u32 = 384_000;
+pub const MAX_RATE: u32 = 192_000;
 
 /// The first `max_out` samples of `samples` at `from` Hz resampled to `to` Hz: band-limited
 /// interpolation with a Hann-windowed sinc of 32 zero crossings on each side, the cut-off at the
