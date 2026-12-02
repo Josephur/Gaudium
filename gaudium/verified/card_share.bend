@@ -1148,3 +1148,24 @@ def cs_waiter_gets_card(w, e, ws, ys, ps, fs, rs):
   +le = L.nat_le_trans(af, ys, Nat.add(ys, e), cs_after_le(ys, ps, ws, fs), L.nat_add_le_r(ys, e))
   %Equal.sym(Bool, Nat.is_le(af, Nat.add(ys, e)), True{}, le) : {cs_bool_action(Bool.or(Bool.and(True{}, _), cs_release_due(Nat.add(ys, e), rs))) == CsRelease{} : CsAction}
   {==}
+
+# promise: with the fairness rule on, a job that has waited the fairness time gets the card once the server has idled the fairness pause, unless hold is set.
+# harm: a fairness rule that never shortens the wait leaves an agent waiting behind a chat that keeps going.
+# catches: the fairness rule ignored (always the yield time)
+law cs_fair_waiter_gets_card:
+  for +w: Nat
+  for +e: Nat
+  for +f: Nat
+  for +g: Nat
+  for +ys: Nat
+  for +ps: Nat
+  for +rs: Nat
+  {cs_idle_action(CsHeld{}, 0n, False{}, False{}, 1n+w, Nat.add(ps, e), Nat.add(1n+f, g), ys, ps, 1n+f, rs) == CsRelease{} : CsAction}
+
+def cs_fair_waiter_gets_card(w, e, f, g, ys, ps, rs):
+  +i = Nat.add(ps, e)
+  +ws = Nat.add(1n+f, g)
+  +le = L.nat_le_trans(Nat.min(ys, ps), ps, i, L.nat_min_le_r(ys, ps), L.nat_add_le_r(ps, e))
+  %Equal.sym(Bool, Nat.is_le(1n+f, ws), True{}, L.nat_add_le_r(1n+f, g)) : {cs_bool_action(Bool.or(Bool.and(True{}, Nat.is_le(cs_yield_after_on(Bool.and(Nat.is_gt(1n+f, 0n), _), ys, ps), i)), cs_release_due(i, rs))) == CsRelease{} : CsAction}
+  %Equal.sym(Bool, Nat.is_le(Nat.min(ys, ps), i), True{}, le) : {cs_bool_action(Bool.or(Bool.and(True{}, _), cs_release_due(i, rs))) == CsRelease{} : CsAction}
+  {==}
