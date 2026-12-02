@@ -3295,7 +3295,10 @@ impl Qwen3Engine {
         );
 
         let logits_bytes = (spec.vocab as usize) * 2;
-        let stage_io_bytes = logits_bytes.max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8).max(4096);
+        let stage_io_bytes = logits_bytes
+            .max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8)
+            .max(moe_rt::super_host_bytes(&spec, super_tile)? as usize)
+            .max(4096);
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
