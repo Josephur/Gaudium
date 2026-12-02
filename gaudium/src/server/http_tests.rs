@@ -4333,9 +4333,9 @@ fn models_list_carries_both_api_shapes() {
     }
 }
 
-/// `/gaudium/ui` names only the Web UI this server serves: there is no second (llama.cpp) UI.
+/// `/gaudium/ui` names only the Web UI this server serves: there is no second, legacy Web UI.
 #[test]
-fn ui_info_names_no_llama_ui() {
+fn ui_info_names_no_second_ui() {
     let h = harness();
     let (status, body) = h.get("/gaudium/ui");
     assert_eq!(status, 200, "{body}");
