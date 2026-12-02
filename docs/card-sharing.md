@@ -69,11 +69,14 @@ server gives the card back by its own rules, which are a verified state machine
   has waited `--card-fair-wait` seconds, at the next pause of `--card-fair-pause` seconds;
 - with nobody waiting, after `--idle-release` seconds (0: keep the card);
 - `hold` (from the engine endpoint) beats every idle rule; an explicit park does not;
-- every release ends with P2.
+- every release ends with P2;
+- the job that is next in line when a yielding holder gives the card back gets the next grant, also
+  before a chat that arrives in between: the queue keeps its place for a minute.
 
 **P7. Re-acquire queues, in the user lane.** A request that arrives while the server is not on
 the card queues for it. A chat is the owner asking, so its ticket goes in the user lane: it
-sorts before every other ticket and never interrupts the holder. While it waits, the request
+sorts before every other ticket (but not before a job the card was just yielded to, P6) and
+never interrupts the holder. While it waits, the request
 and the Web UI are told "waiting for the card, position N, about T s"; T is the holder's
 expected remaining time plus the expected time of every job ahead (from those owners' past
 jobs, else their leases) plus the server's own start time, and says which of the two it is.
@@ -127,7 +130,7 @@ started to load on goes back at once.
 | T10 | Two waiters race for a free card | | The queue lock serialises decisions; only the first ticket of the run order is granted. | queue tests, stress harness |
 | T11 | The owner chats while an agent's job holds the card | The server did not queue: it could open the device beside the job, or the chat failed. | P7: user lane, next after the job, never interrupting it; position and estimate shown. | server tests, stress harness |
 | T12 | An agent waits while the owner chats | | P6: the card is yielded at the first idle gap of `--idle-yield`, shorter once the agent has waited `--card-fair-wait`. | verified laws, stress harness |
-| T13 | The owner's next message arrives just after a yield | | P7: queued at once in the user lane; the conversation's rows come back from host memory when the host-RAM tier holds them. | stress harness, card run |
+| T13 | The owner's next message arrives just after a yield | The server got the card back before the waiting job had looked (first card run of this protocol). | P6: the job the card was yielded to still runs next. P7: the message is queued at once in the user lane; the conversation's rows come back from host memory when the host-RAM tier holds them. | queue tests, stress harness, card run |
 | T14 | Every request waiting for the card is cancelled | | P5: the waiter leaves the queue. | verified laws, server tests |
 | T15 | The grant arrives just after the last request was cancelled | | The server releases at once without opening the device. | verified laws |
 | T16 | The server wrote the holder record while another job held the card | It overwrote that job's record. | P5: in queue mode the server never writes it. | server tests |
@@ -158,3 +161,32 @@ overlaps and nothing stands still.
 - A program that opens the device without the lock is noticed (P9), not stopped.
 - While the control node cannot be read (a reset, a driver reload) nothing is granted; an expired
   lease may then still be broken.
+
+## 8. Measured
+
+One card run of the whole protocol (a server with `--card-queue` and version 2 of the queue tool on a
+scratch queue directory, inside one ordinary job of the site's queue; Qwen3.8 27B, FP8 weights, BF16
+K/V cache, 262144 tokens of context, vision tower of 8192 patches, DSpine drafter; greedy chats of 64
+tokens). The text after every re-acquire equals the first one's.
+
+| What | Time |
+|---|---|
+| Job ends to the server's grant (the waiter looks every 3 s; the device settles for up to 3 s) | 2.4 to 2.8 s |
+| Grant to a loaded engine, 7 re-acquires (two in a new server process) | 27.5 to 28.5 s (the first load: 32.5 s) |
+| of it: device open | 2.3 s |
+| recipes, all from the cache | 2.1 to 2.4 s |
+| plan, allocations, other | 1.1 to 1.5 s |
+| trunk weights, 27.5 GiB | 12.0 to 12.3 s, of it 10.3 s reading files at 2.4 GiB/s |
+| drafter and vision weights, their tables | 8.7 to 9.3 s |
+| launch preparation | 1.2 to 1.3 s |
+| Chat sent while a job runs: job's end to first token | 31 s |
+| Release: engine dropped to lock given back (a stop by SIGTERM while held) | 1.2 s |
+| Lock given back to the waiting job's start | 2.8 s |
+| Compute context in release, as the control node shows it | 0.1 to 0.2 s |
+
+What stays warm across a yield today: compiled recipes, packed FP8 codes and the weights' files on
+disk, and the conversation's rows in host memory (the host-RAM tier). Nothing stays on the device,
+whose context is closed. About 20 s of the 28 s move weights, two thirds of that at the speed of the
+storage, so the part worth keeping warm is the packed weights in pinned host memory (about 32 GiB for
+this model with its drafter). The server does not do that yet: it would take the memory of other jobs'
+host-side work, so it needs its own plan and its own limit.
