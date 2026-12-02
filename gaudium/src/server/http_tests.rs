@@ -4333,6 +4333,22 @@ fn models_list_carries_both_api_shapes() {
     }
 }
 
+/// `/gaudium/ui` names only the Web UI this server serves: there is no second, legacy Web UI.
+#[test]
+fn ui_info_names_no_second_ui() {
+    let h = harness();
+    let (status, body) = h.get("/gaudium/ui");
+    assert_eq!(status, 200, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    assert_eq!(s(&v, &["root"]), "gaudium");
+    assert_eq!(s(&v, &["gaudium"]), "/");
+    assert!(matches!(at(&v, &["llama"]), JsonValue::Null), "{body}");
+    // the hello of the live event stream says the same
+    let hello = json::parse_json(&h.state.hello_json()).unwrap();
+    assert_eq!(s(&hello, &["ui", "gaudium"]), "/");
+    assert!(matches!(at(&hello, &["ui", "llama"]), JsonValue::Null));
+}
+
 #[test]
 fn model_created_at_is_created_in_rfc_3339() {
     // `created` (Unix seconds) and `created_at` name the same instant

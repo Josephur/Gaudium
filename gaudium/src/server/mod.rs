@@ -685,7 +685,7 @@ impl AppState {
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
-             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\"}},\
+             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
              \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
@@ -2635,8 +2635,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/models/load") => handle_model_load(&state, &req, &mut stream, true),
         ("POST", "/models/unload") => handle_model_load(&state, &req, &mut stream, false),
         ("GET", "/gaudium/ui") => {
+            // `llama` is the path of a second, legacy Web UI; this server serves none
             let body = format!(
-                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\",\"events\":true,\"files\":{}}}",
+                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"events\":true,\"files\":{}}}",
                 if state.cfg.ui_dir.is_some() { 1 } else { 0 }
             );
             write_json(&mut stream, 200, &body);
