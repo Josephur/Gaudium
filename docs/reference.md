@@ -316,7 +316,7 @@ Serve options:
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
                         its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of
-                        experts with all of them on the card) without a drafter,
+                        experts with --moe-cache-mb too) without a drafter,
                         with DSpine, with DFlash2 or with an MTP chain (N positions;
                         with MTP they stay on the card: no --cache-ram, no
                         --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the
