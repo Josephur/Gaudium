@@ -322,7 +322,9 @@ fn print_usage() {
          \x20                       A model needs only its config.json and tokenizer.json (and\n\
          \x20                       its image settings for image input); every request gets a fixed\n\
          \x20                       Markdown reply, after a closing reasoning block when the\n\
-         \x20                       prompt opened one, streamed through the real server.\n\
+         \x20                       prompt opened one, streamed through the real server. A request\n\
+         \x20                       that offers tools (Qwen form) gets a call of the first tool, and\n\
+         \x20                       the turn after a tool result an answer quoting it.\n\
          \x20                       Sampling settings are accepted, not applied\n\
          \x20 --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to\n\
          \x20                       100000); the prefill takes 20 ms + 4000 prompt tokens a second\n\

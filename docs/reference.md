@@ -293,7 +293,9 @@ Serve options:
                         A model needs only its config.json and tokenizer.json (and
                         its image settings for image input); every request gets a fixed
                         Markdown reply, after a closing reasoning block when the
-                        prompt opened one, streamed through the real server.
+                        prompt opened one, streamed through the real server. A request
+                        that offers tools (Qwen form) gets a call of the first tool, and
+                        the turn after a tool result an answer quoting it.
                         Sampling settings are accepted, not applied
   --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second

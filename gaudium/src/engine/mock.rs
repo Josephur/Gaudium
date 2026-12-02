@@ -8,7 +8,7 @@
 //!
 //! A request gets a fixed reply: a reasoning block when the prompt opens one, then a short
 //! Markdown answer (a heading, a list, a code block) that names the prompt's size and its images.
-//! Its tokens come from the model's own tokenizer, at `--mock-engine <tok/s>`; the prefill takes
+//! Its tokens come from the model's own tokenizer, at `--mock-speed <tok/s>`; the prefill takes
 //! 20 ms plus the prompt at 4000 tokens a second. Sampling settings are accepted and not applied:
 //! every request of the same prompt gets the same reply. A cancel is seen between tokens, as an
 //! engine sees it between launches.
@@ -20,19 +20,19 @@ use super::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::model_spec::ModelSpec;
 use crate::tokenizer::Tokenizer;
 
-/// Default replay speed of `--mock-engine`, tokens per second.
+/// Default replay speed of `--mock-engine` (`--mock-speed`), tokens per second.
 pub const DEFAULT_TOK_S: f64 = 60.0;
 
 /// The prefill's simulated time: a fixed part and a rate.
 const PREFILL_FIXED_MS: f64 = 20.0;
 const PREFILL_TOK_S: f64 = 4000.0;
 
-/// `--mock-engine [tok/s]`: a speed from 1 to 100000 tokens a second.
+/// `--mock-speed <tok/s>`: a speed from 1 to 100000 tokens a second.
 pub fn parse_speed(text: &str) -> Result<f64, String> {
     match text.trim().parse::<f64>() {
         Ok(v) if v.is_finite() && (1.0..=100_000.0).contains(&v) => Ok(v),
         _ => Err(format!(
-            "--mock-engine: '{text}' is not a speed from 1 to 100000 tokens a second"
+            "--mock-speed: '{text}' is not a speed from 1 to 100000 tokens a second"
         )),
     }
 }
