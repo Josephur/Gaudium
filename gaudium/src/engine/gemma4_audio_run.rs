@@ -19,7 +19,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
+use crate::verified::{g4_lane, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
 
 /// Pinned host stage for a clip's inputs (uploaded in pieces of this size).
 const STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -228,13 +228,17 @@ pub fn pack_weight(store: &SafetensorsStore, d: &G4aDims, name: &str) -> Result<
         "A_c1_g" => f32_bytes(lane_vec(&bf16_vals(&bf16_of(store, &t("subsample_conv_projection.layer1.norm.weight"), d.c1)?)).into_iter()),
         "A_c1_W" => {
             // [out][in][3][3] -> [out][tap][in]: the gathered rows hold nine neighbours of c0
+            // row-major indices through the verified `g4a_s1_row` (inside the tensor and one
+            // element each: `g4a_s1_row_inside` / `g4a_s1_row_distinct`, applied per axis)
             let w = bf16_vals(&bf16_of(store, &t("subsample_conv_projection.layer1.conv.weight"), d.c1 * d.c0 * 9)?);
-            let (c0, c1) = (d.c0 as usize, d.c1 as usize);
-            let mut b = vec![0u16; c1 * c0 * 9];
+            let (c0, c1) = (d.c0, d.c1);
+            let mut b = vec![0u16; (c1 * c0 * 9) as usize];
             for o in 0..c1 {
                 for ci in 0..c0 {
                     for k in 0..9 {
-                        b[(o * 9 + k) * c0 + ci] = w[(o * c0 + ci) * 9 + k];
+                        let dst = g4a_s1_row(g4a_s1_row(o, k, 9), ci, c0);
+                        let src = g4a_s1_row(g4a_s1_row(o, ci, c0), k, 9);
+                        b[dst as usize] = w[src as usize];
                     }
                 }
             }
@@ -264,11 +268,11 @@ pub fn pack_weight(store: &SafetensorsStore, d: &G4aDims, name: &str) -> Result<
             } else if kind == "dw_W" {
                 // [channel][1][tap] -> one column per tap
                 let w = bf16_vals(&bf16_of(store, &t(&format!("{base}lconv1d.depthwise_conv1d.weight")), h * d.kw)?);
-                let (hh, kw) = (h as usize, d.kw as usize);
-                let mut b = vec![0u16; hh * kw];
-                for ch in 0..hh {
-                    for i in 0..kw {
-                        b[i * hh + ch] = w[ch * kw + i];
+                // a transpose through the verified row-major index (`g4a_s1_row`)
+                let mut b = vec![0u16; (h * d.kw) as usize];
+                for ch in 0..h {
+                    for i in 0..d.kw {
+                        b[g4a_s1_row(i, ch, h) as usize] = w[g4a_s1_row(ch, i, d.kw) as usize];
                     }
                 }
                 u16_bytes(b.into_iter())

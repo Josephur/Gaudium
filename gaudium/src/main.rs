@@ -1958,9 +1958,13 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         audio_clips.push(gaudium::audio::from_wav(&bytes).map_err(|e| format!("{path}: {e}"))?);
     }
     let prompt = match prompt {
-        Some(p) if !audio_clips.is_empty() && prompt_ids_raw.is_none() => {
+        // a clip without a prompt is asked for its transcription (as an image is described)
+        p if !audio_clips.is_empty() && prompt_ids_raw.is_none() => {
             let tokens: Vec<usize> = audio_clips.iter().map(|c| c.tokens).collect();
-            Some(gaudium::audio::with_placeholders(&p, &tokens))
+            Some(gaudium::audio::with_placeholders(
+                p.as_deref().unwrap_or("Transcribe this audio clip."),
+                &tokens,
+            ))
         }
         p => p,
     };
@@ -2664,6 +2668,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     gaudium::vision::cli::run_extra_requests(
         engine.as_mut(),
         vision_in.map(|v| v.images.as_slice()),
+        &audio_clips,
         &all_prompts[0],
         &settings,
         repeat,
