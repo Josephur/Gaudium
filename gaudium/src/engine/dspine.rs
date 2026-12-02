@@ -258,6 +258,27 @@ pub fn ring_rows(window: u64, pass_rows: u64) -> u64 {
     ds_ring_rows(window, pass_rows, RING_GUARD)
 }
 
+/// The card's word for a context floor (`lim[0]`): 0 and "no bound" are the same to the ring
+/// softmax, so a cold request keeps the load-time value.
+pub fn floor_word(floor: u64) -> Result<i32, String> {
+    let v = i32::try_from(floor).map_err(|_| format!("draft context floor {floor}"))?;
+    Ok(if v == 0 { -1 } else { v })
+}
+
+/// Writes a context floor to a drafter's bound tensor `{floor, -1}` at `addr`.
+pub fn upload_floor(
+    dev: &HpuDevice,
+    stage_io: &mut PinnedBuf,
+    addr: u64,
+    v: i32,
+) -> Result<(), String> {
+    let buf = stage_io.as_mut_slice();
+    buf[..4].copy_from_slice(&v.to_le_bytes());
+    buf[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+    dev.copy_h2d_pinned_sync(stage_io, 8, addr)
+        .map_err(|e| format!("draft context floor H2D: {e}"))
+}
+
 /// Drafter attention shape fixed by the shared block-attention kernels: 32 query / 8 KV heads x 128.
 const D_DH: u64 = 128;
 const D_NKV: u64 = 8;
@@ -757,7 +778,7 @@ pub struct CtxSlot {
 
 /// `x {d, sum widths}` as one tensor per slot of `widths[j]` columns (intermediates named by
 /// `name(j)`); a single slot is `x` itself.
-fn split_slot_cols(
+pub fn split_slot_cols(
     gb: &mut GraphBuilder,
     x: TensorId,
     dt: SynDataType,
@@ -778,9 +799,16 @@ fn split_slot_cols(
     parts
 }
 
+/// The rows of several slots side by side, slot by slot (`ln_pack_end`): what a packed tensor has.
+pub fn packed_rows(widths: &[u64]) -> u64 {
+    widths
+        .iter()
+        .fold(0, |end, &rows| crate::verified::ln_pack_end(end, rows))
+}
+
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
 /// a single slot's is its own tensor.
-fn cat_slot_cols(
+pub fn cat_slot_cols(
     gb: &mut GraphBuilder,
     parts: &[TensorId],
     dt: SynDataType,
@@ -816,7 +844,7 @@ pub fn append_ctx_pass_slots(
     let hid = dc.hidden;
     let fci = hid * hs.len() as u64;
     let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
-    let t: u64 = widths.iter().sum();
+    let t = packed_rows(&widths);
     let cat = gb.add_persistent_tensor(format!("{bpfx}ctx_cat"), SynDataType::Bf16, &[fci, t]);
     gb.op_concat(format!("{bpfx}ctx_concat"), hs, cat, 0);
     let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, &format!("{bpfx}ctx_f"));
@@ -929,7 +957,8 @@ fn append_spine_layer(
     vocab: u64,
 ) -> (TensorId, TensorId, Stash) {
     let tb = dc.block;
-    let t = tb * slots.len() as u64;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let inter = dc.intermediate;
     let r4 = 4 * tb;
@@ -977,7 +1006,6 @@ fn append_spine_layer(
     );
     let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), SynDataType::Float, &[D_DH]);
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
-    let widths = vec![tb; slots.len()];
     let qs = split_slot_cols(gb, q, SynDataType::Bf16, D_QD, &widths, &format!("{ap}q_split"), |j| {
         format!("{}D{l}_q", slots[j].pfx)
     });
@@ -1308,11 +1336,11 @@ pub fn append_block_pass_slots(
 ) -> Vec<BlockOut> {
     let tb = dc.block;
     let s = tb - 1;
-    let t = tb * slots.len() as u64;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let vocab = spec.vocab;
     let pfx = bpfx;
-    let widths = vec![tb; slots.len()];
     let ids_s: Vec<TensorId> = slots.iter().map(|sl| sl.ids_blk).collect();
     let ids_all = cat_slot_cols(gb, &ids_s, SynDataType::Int32, &[t], 0, &format!("{pfx}blk_ids_all"));
     let table = gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, vocab]);
@@ -1820,7 +1848,7 @@ pub struct DSpine {
     lanes_on: bool,
 }
 
-/// [lanes] What one lane owns of the drafter: the addresses of its context caches and context
+/// [lanes] What one lane owns of a block drafter: the addresses of its context caches and context
 /// bound (by the pool's names), and the bound's value on the device.
 #[derive(Debug, Clone, Default)]
 pub struct DSpineLane {
@@ -2676,9 +2704,7 @@ impl DSpine {
         if self.cfg.ring == 0 {
             return Ok(());
         }
-        let v = i32::try_from(floor).map_err(|_| format!("dspine context floor {floor}"))?;
-        // 0 and "no bound" are the same to the kernel; keep the load-time value for a cold request
-        let v = if v == 0 { -1 } else { v };
+        let v = floor_word(floor)?;
         if self.ctx_floor == v {
             return Ok(());
         }
@@ -2686,11 +2712,7 @@ impl DSpine {
             .pool
             .get("df_nofix")
             .ok_or("dspine: no context bound tensor")?;
-        let buf = stage_io.as_mut_slice();
-        buf[..4].copy_from_slice(&v.to_le_bytes());
-        buf[4..8].copy_from_slice(&(-1i32).to_le_bytes());
-        dev.copy_h2d_pinned_sync(stage_io, 8, addr)
-            .map_err(|e| format!("dspine context floor H2D: {e}"))?;
+        upload_floor(dev, stage_io, addr, v)?;
         self.ctx_floor = v;
         Ok(())
     }
