@@ -12,6 +12,7 @@ pub mod gemma4_fp8;
 pub mod gemma4_packer;
 pub mod inkling2;
 pub mod mem_report;
+pub mod mock;
 pub mod moe;
 pub mod moe_slots;
 pub mod packer;

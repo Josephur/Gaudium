@@ -1,0 +1,49 @@
+# Client and tokenizer checks (no card)
+
+Three scripts in `tools/api_check/` check the server against real clients and the tokenizers against their
+reference library. None of them opens the card: the two client checks start the server with the card-free
+mock engine (`gaudium --serve --mock-engine`, see `gaudium --help`), which reads only a model's
+`config.json`, tokenizer and chat template. Each starts its own server on a free loopback port and stops it
+with SIGTERM.
+
+Python packages are not installed system-wide: run the Python scripts with `uv run --with <package>`.
+
+## The Anthropic Python SDK against the Messages API
+
+```bash
+uv run --with anthropic tools/api_check/anthropic_sdk_check.py \
+    --gaudium target/release/gaudium --model-dir <Qwen3.5 / 3.8 checkpoint>
+```
+
+Checks a plain and a streamed message (the SDK's stream accumulator must rebuild the plain one), thinking
+blocks and their return in the history, a tool loop plain and streamed with `tool_choice` `any` and `tool`,
+`count_tokens` against the usage of the same request, `max_tokens` and `stop_sequences`, an image block, and
+the error shapes of a bad request and of a wrong API key (a second server runs with `--api-key`). With
+`--base-url <url>` it checks a running server instead; add `--engine` for a real engine, where only the
+structure of the replies is checked.
+
+## Claude Code against the Messages API
+
+```bash
+tools/api_check/claude_code_check.sh target/release/gaudium <Qwen3.5 / 3.8 checkpoint> [model id]
+```
+
+Runs `claude -p` in an empty scratch directory with a throwaway home and configuration directory, a dummy
+key and a clean environment (`env -i`): the user's own settings, credentials and `ANTHROPIC_*` variables are
+never read, and no request leaves the machine. The mock calls the first tool Claude Code offers, with no
+arguments; Claude Code returns a tool result (an input error is a result too) and the mock's next reply
+quotes it. The check passes when Claude Code exits 0 and prints that reply: one whole tool round went
+through the server. The server runs with `--max-ctx 65536`, because Claude Code's system prompt and tool
+definitions alone take about 12K tokens.
+
+## The tokenizers against the reference library
+
+```bash
+uv run --with tokenizers tools/api_check/hf_tokenizer_check.py \
+    --gaudium target/release/gaudium <model dir>...
+```
+
+For each model directory and each text of a fixed set (English, code, several scripts, emoji, numbers, runs
+of whitespace, chat markup with added tokens; more with `--text` or `--text-file`), compares the ids of
+`gaudium --tokenize` with the reference `encode(text, add_special_tokens=False)`, and the engine's decoding
+of its ids with the reference `decode`. A difference is reported with its first differing position.

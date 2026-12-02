@@ -319,7 +319,7 @@ impl HostExperts {
             .collect();
         // SAFETY: `map` is live host memory of exactly `len` bytes, unmapped in `Drop` before
         // it is released.
-        let mapped = unsafe { dev.host_map_extents(map.as_ptr(), &extents) }
+        let mapped = unsafe { dev.host_map_extents(map.as_ptr(), &extents, "the MoE expert store") }
             .map_err(|e| format!("map the MoE expert store for the device: {e}"))?;
         Ok(Self {
             map,

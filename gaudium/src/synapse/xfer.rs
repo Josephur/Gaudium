@@ -335,7 +335,9 @@ impl XferRing {
                         AnonMap::new(buf_bytes as u64, &mut leave).map_err(SynapseError::Guard)?;
                     // SAFETY: `map` is live host memory of exactly this length and stays live
                     // until the unmap in `RingMem::drop`.
-                    unsafe { dev.host_map_extents(map.as_ptr(), &[map.len() as u64])? };
+                    unsafe {
+                        dev.host_map_extents(map.as_ptr(), &[map.len() as u64], "a transfer buffer")?
+                    };
                     RingMem::Mapped {
                         map,
                         api: Arc::clone(dev.api()),
