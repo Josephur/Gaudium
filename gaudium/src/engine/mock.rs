@@ -77,14 +77,32 @@ impl MockEngine {
         })
     }
 
-    /// The reply text for a prompt of `prompt_tokens` tokens with `images` images, after the
-    /// prompt `tail` (its last characters): a reasoning block first when the prompt opened one.
-    pub fn reply_text(tail: &str, prompt_tokens: usize, images: usize) -> String {
-        let reasoning = if opens_reasoning(tail) {
+    /// The reply text for `prompt` (the decoded prompt, `prompt_tokens` tokens, `images`
+    /// images): a reasoning block first when the prompt opened one; then, for a prompt in the
+    /// Qwen tool form (`<tools>` in it), a call of the first tool offered unless the last user
+    /// turn carries a tool result, which the answer quotes instead.
+    pub fn reply_text(prompt: &str, prompt_tokens: usize, images: usize) -> String {
+        let reasoning = if opens_reasoning(prompt) {
             "The mock engine does not reason; this block shows where reasoning goes.\n</think>\n\n"
         } else {
             ""
         };
+        let last_user = prompt
+            .rfind("<|im_start|>user")
+            .map_or("", |i| &prompt[i..]);
+        if let Some(result) = tool_result(last_user) {
+            let quoted: String = result.chars().take(200).collect();
+            return format!(
+                "{reasoning}The tool answered (mock engine, no model ran):\n\n> {}",
+                quoted.replace('\n', " ")
+            );
+        }
+        if let Some(name) = first_tool(prompt) {
+            return format!(
+                "{reasoning}I will call {name} (mock engine, no model ran).\n\n\
+                 <tool_call>\n<function={name}>\n</function>\n</tool_call>"
+            );
+        }
         let pictures = match images {
             0 => String::new(),
             1 => " and one image".to_string(),
@@ -113,6 +131,21 @@ impl MockEngine {
             std::thread::sleep((end - now).min(Duration::from_millis(10)));
         }
     }
+}
+
+/// The name of the first tool a prompt in the Qwen tool form offers.
+fn first_tool(prompt: &str) -> Option<&str> {
+    let tools = &prompt[prompt.find("<tools>")?..];
+    let after = &tools[tools.find("\"name\": \"")? + 9..];
+    let name = &after[..after.find('"')?];
+    (!name.is_empty()).then_some(name)
+}
+
+/// The content of the first tool result in a user turn (`<tool_response>..</tool_response>`).
+fn tool_result(turn: &str) -> Option<&str> {
+    let start = turn.find("<tool_response>")? + "<tool_response>".len();
+    let rest = &turn[start..];
+    Some(rest[..rest.find("</tool_response>").unwrap_or(rest.len())].trim())
 }
 
 /// Whether a prompt ends inside an opened reasoning block (`<think>` with no `</think>` after it).
@@ -176,11 +209,10 @@ impl GenEngine for MockEngine {
         }
         rep.ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
         rep.prefill_tok_s = prompt_ids.len() as f64 / (rep.ttft_ms / 1e3).max(1e-9);
-        let tail_ids = &prompt_ids[prompt_ids.len().saturating_sub(16)..];
-        let tail = self.tok.decode(tail_ids, false);
+        let prompt = self.tok.decode(prompt_ids, false);
         let ids = self
             .tok
-            .encode(&Self::reply_text(&tail, prompt_ids.len(), images), true);
+            .encode(&Self::reply_text(&prompt, prompt_ids.len(), images), true);
         let per_token = Duration::from_secs_f64(1.0 / self.tok_s);
         let t1 = Instant::now();
         for id in ids {
@@ -232,6 +264,18 @@ mod tests {
         assert!(closed.starts_with("## Mock reply"));
         let plain = MockEngine::reply_text("<start_of_turn>model\n", 12, 0);
         assert!(plain.starts_with("## Mock reply"));
+    }
+
+    #[test]
+    fn a_prompt_with_tools_gets_a_call_then_an_answer_from_the_result() {
+        let offer = "<|im_start|>system\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\"}}\n</tools><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        let call = MockEngine::reply_text(offer, 30, 0);
+        assert!(call.contains("</think>"));
+        assert!(call.ends_with("<tool_call>\n<function=get_weather>\n</function>\n</tool_call>"));
+        let back = format!("{offer}\n</think>\n\n<tool_call>..</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny, 21 C\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n");
+        let answer = MockEngine::reply_text(&back, 60, 0);
+        assert!(answer.contains("> sunny, 21 C"), "{answer}");
+        assert!(!answer.contains("<tool_call>"));
     }
 
     #[test]
