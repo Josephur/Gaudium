@@ -55,6 +55,8 @@ pub mod vmme;
 // --- lanes: batched speculative steps of several requests (`--parallel`) ---
 #[path = "spec_lanes.rs"]
 pub mod lanes;
+#[path = "spec_radar_shadow.rs"]
+mod radar_shadow;
 #[path = "spec_readout.rs"]
 pub mod readout;
 
@@ -268,12 +270,7 @@ impl WidthPolicy {
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
-        let mut stats = stats.clone();
-        for (j, &age) in age.iter().enumerate().skip(2) {
-            if age > Self::MAX_AGE && j < stats.cn.len() {
-                stats.cn[j] = 0;
-            }
-        }
+        let stats = Self::unexpired(stats, age);
         let extrapolated;
         let cost = if lazy {
             extrapolated = self.cost_extrapolated();
@@ -284,6 +281,16 @@ impl WidthPolicy {
         choose_shape(&stats, &cands, cost, None, &keys).map_or(0, |c| cands[c].spine() as u64)
     }
 
+    fn unexpired(stats: &TreeStats, age: &[usize]) -> TreeStats {
+        let mut stats = stats.clone();
+        for (j, &age) in age.iter().enumerate().skip(2) {
+            if age > Self::MAX_AGE && j < stats.cn.len() {
+                stats.cn[j] = 0;
+            }
+        }
+        stats
+    }
+
     /// [lanes] Expected tokens of a step that verifies `k` drafts (its accepted drafts and the
     /// bonus token), by the acceptance seen so far; estimates of positions untested for longer
     /// than [`WidthPolicy::MAX_AGE`] steps count as untested, as in [`Self::choose`]. 0 for a
@@ -292,12 +299,7 @@ impl WidthPolicy {
         let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) else {
             return 0.0;
         };
-        let mut stats = self.stats.clone();
-        for (j, &age) in self.age.iter().enumerate().skip(2) {
-            if age > Self::MAX_AGE && j < stats.cn.len() {
-                stats.cn[j] = 0;
-            }
-        }
+        let stats = Self::unexpired(&self.stats, &self.age);
         stats.expected_tokens(&self.shapes[i])
     }
 
@@ -3362,7 +3364,15 @@ pub(super) fn decode(
     } else {
         None
     };
+    let mut shadow = ins_rt::shadow_reader(eng).and_then(|reader| {
+        let window = eng.specdec.as_ref()?.drafter.as_ref()?.cfg.window;
+        let pinned = force_k.is_some() || ks.len() == 1;
+        radar_shadow::Trace::start(reader, prompt_len as u64, window, sampled, pinned)
+            .map_err(|e| eprintln!("[gaudium] could not start draft radar width trace: {e}"))
+            .ok()
+    });
     struct Flight {
+        shadow: Option<radar_shadow::Decision>,
         k: u64,
         p: usize,
         /// [taps] the launch's number and the tap buffers it writes
@@ -3486,6 +3496,9 @@ pub(super) fn decode(
             } else {
                 None
             };
+            let decision = shadow.as_ref().map(|s| {
+                s.capture(stats.launches + flights.len() as u64, flights.len() as u64, class, report, &policy)
+            });
             let want = match force_k {
                 Some(fk) if fk < room && in_area(fk) => fk,
                 Some(_) => 0,
@@ -3559,6 +3572,7 @@ pub(super) fn decode(
                 tryd!(ghost_out(eng, tap, ids_addrs[p], k, cap, budget.remaining(), blk, false));
             }
             flights.push_back(Flight {
+                shadow: decision,
                 k,
                 p,
                 tl,
@@ -3718,6 +3732,11 @@ pub(super) fn decode(
             }
         }
         stats.emitted += step_emitted;
+        if let (Some(trace), Some(decision)) = (&mut shadow, f.shadow) {
+            trace.record(decision, radar_shadow::Outcome {
+                k, cap, accepted: a, emitted: step_emitted, step_ms,
+            });
+        }
         if let (Some(tap), Some(next), false) =
             (&ghost, flights.front(), stopped_by_eos || budget.remaining() == 0)
         {
@@ -3760,6 +3779,9 @@ pub(super) fn decode(
         unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
             .map_err(|e| format!("drain spec steps: {e}"))?;
         stats.drain_ms = t_drain.elapsed().as_secs_f64() * 1000.0;
+    }
+    if let Some(trace) = shadow {
+        trace.finish(stats.launches);
     }
     prof_rt::end_request(eng, stats.launches + flights.len() as u64)?;
     if calibrating {

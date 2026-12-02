@@ -176,6 +176,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         attention layer's query block gets three more buffers that
                         the steps write in turn; tokens and speed stay as they are
                         (docs/context-radar.md)
+  --draft-radar-width <off|shadow>
+                        Shadow logs JSON to stderr with radar observations available
+                        at width selection, the chosen width and accepted drafts. Needs
+                        --context-radar, single-lane DSpine and --draft-k 7,15.
+                        Default: off. The current policy still chooses every width.
   --context-radar-layer <l>
                         The full-attention layer whose keys and queries the radar reads
                         (default: the one nearest to four fifths of the depth)

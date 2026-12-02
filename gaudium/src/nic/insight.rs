@@ -30,6 +30,35 @@ pub struct RadarFrame {
     pub core_us: f32,
 }
 
+/// Radar frames for one generation run, independent of the client readout queue.
+/// Only the radar worker publishes, in step order. Each begin (including a resumed
+/// generation) creates a new handle, so a late result stays with its original run.
+#[derive(Clone, Default)]
+pub(crate) struct RadarShadow {
+    frames: Arc<Mutex<RecentFrames>>,
+}
+
+#[derive(Default)]
+struct RecentFrames {
+    previous: Option<Arc<RadarFrame>>,
+    latest: Option<Arc<RadarFrame>>,
+}
+
+impl RadarShadow {
+    pub(super) fn publish(&self, frame: RadarFrame) {
+        let frame = Arc::new(frame);
+        let mut frames = self.frames.lock().unwrap();
+        frames.previous = frames.latest.replace(frame);
+    }
+
+    /// The previous and latest completed frames at the instant a launch chooses its
+    /// width. A busy publisher or a run with no scores yet yields no observation.
+    pub(crate) fn snapshot(&self) -> Option<(Option<Arc<RadarFrame>>, Arc<RadarFrame>)> {
+        let frames = self.frames.try_lock().ok()?;
+        Some((frames.previous.clone(), frames.latest.clone()?))
+    }
+}
+
 /// The probe values of the accepted rows of one decode step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeFrame {
@@ -205,6 +234,17 @@ mod tests {
 
     fn frame(step: u64) -> Item {
         Item::Radar(RadarFrame { step, gen_from: 0, gen_to: 1, chunk_tokens: 32, scores: vec![1], exp: 0, core_us: 1.0 })
+    }
+
+    #[test]
+    fn a_decision_can_skip_a_frame_the_worker_is_publishing() {
+        let shadow = RadarShadow::default();
+        let guard = shadow.frames.lock().unwrap();
+        assert!(shadow.snapshot().is_none());
+        drop(guard);
+        let Item::Radar(f) = frame(0) else { unreachable!() };
+        shadow.publish(f);
+        assert!(shadow.snapshot().is_some());
     }
 
     #[test]

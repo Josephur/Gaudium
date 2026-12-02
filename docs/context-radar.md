@@ -203,3 +203,39 @@ in the firmware's scenario files and on the card (`--nic-selftest`).
 - `tools/nic_insight/radar_check.py` computes the table above from such a capture (of the BF16 K/V cache: with
   FP8 K/V the attention needs the layers' score multipliers, which a capture does not hold, and the tool says so);
   `tools/nic_insight/make_prompts.py` writes the documents and questions.
+
+## Measuring adaptive DSpine widths
+
+Pass `--draft-radar-width shadow` with `--nic-firmware` and `--context-radar` before
+`--serve` or `--generate`. Use single-lane Qwen with a DSpine drafter configured for both
+7 and 15 drafts. The default is `off`. Shadow mode records observations while the existing
+adaptive policy chooses the width. A client can leave model insights hidden and still
+contribute observations.
+
+The experiment asks whether a change in the target's strongest matches to passages beyond
+the drafter's sliding window predicts the value of verifying drafts 8 through 15. The relevant
+frame is the newest one available **when the host chooses the width**. A later frame can
+describe an earlier step and still arrive too late for that decision. Look for the
+`[gaudium] draft-radar-width ` records in the engine's standard error. They contain numeric
+summaries of decode steps. Prompt text and generated token IDs are unnecessary for this experiment.
+
+To evaluate the signal, run a mix of copy, edit, code and prose requests longer than the
+drafter's window, including second turns on the same documents. Include short requests as
+a control. Record width, accepted drafts and elapsed step time. Among wide steps with an
+observable tail, compare the number of accepted drafts beyond seven with the prediction
+from recent acceptance and the drafter's gate or lookup report. Track how often a usable
+frame arrived in time and how often it changed the prediction on held-out documents.
+A narrow step leaves the tail unobserved. Benchmark runs that pin each width help avoid
+learning only from the steps the existing policy already considered worth widening.
+
+Group records by `pid` and `run` within a capture. `step` is the launch whose width was
+chosen. `frame_step` and `previous_frame_step` identify earlier collected steps whose
+frames were already available. `frame_rows` matters because the score sums queries over
+the accepted rows. A successful long step and a one-row miss contribute different amounts
+of evidence. `status` describes frame availability and coverage. For a usable pair,
+`shift` records whether the strongest eligible outside-window chunk entered the top three
+among shared chunks (omitting the first context chunk and ranking ties conservatively).
+A null `shift` means there was insufficient evidence to compare. `tail_8_15` records the
+number of accepted drafts past seven on an uncapped 15-wide verification. Null means the
+full-width outcome was unobserved. The accompanying `draft-radar-width-summary` record
+reports lost diagnostics if the trace writer could not keep up.

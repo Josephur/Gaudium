@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::cores::CoreLink;
-use super::insight::{InsightTap, Item, RadarFrame};
+use super::insight::{InsightTap, Item, RadarFrame, RadarShadow};
 use super::selftest::CORE_HZ;
 use super::twin::RadarShape;
 use super::wire::{self, Piece, RadarSetup};
@@ -88,13 +88,15 @@ pub struct StepJob {
     /// The accepted rows, and the reply tokens they are.
     pub rows: Vec<u32>,
     pub gen_from: u64,
+    /// Reply tokens preceding this run (used only for the client readout).
+    pub client_base: u64,
     /// Context positions that hold final keys after this step.
     pub valid: u64,
 }
 
 enum Job {
     /// A request begins: `keep` summaries stay, `valid` positions hold final keys.
-    Begin { tap: Option<InsightTap>, keep: u64, valid: u64 },
+    Begin { tap: Option<InsightTap>, shadow: Option<RadarShadow>, keep: u64, valid: u64 },
     Valid(u64),
     Step(StepJob),
     End,
@@ -128,18 +130,18 @@ impl Radar {
         self.summarised.load(Ordering::Acquire)
     }
 
-    pub fn begin(&self, tap: Option<InsightTap>, keep: u64, valid: u64) {
-        let _ = self.tx.send(Job::Begin { tap, keep, valid });
+    pub(crate) fn begin(&self, tap: Option<InsightTap>, shadow: Option<RadarShadow>, keep: u64, valid: u64) {
+        let _ = self.tx.send(Job::Begin { tap, shadow, keep, valid });
     }
 
     pub fn valid(&self, positions: u64) {
         let _ = self.tx.send(Job::Valid(positions));
     }
 
-    pub fn step(&self, tap: &InsightTap, job: StepJob) {
-        tap.sent();
+    pub fn step(&self, tap: Option<&InsightTap>, job: StepJob) {
+        if let Some(t) = tap { t.sent(); }
         if self.tx.send(Job::Step(job)).is_err() {
-            tap.done();
+            if let Some(t) = tap { t.done(); }
         }
     }
 
@@ -159,6 +161,7 @@ impl Drop for Radar {
 
 fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launched: Arc<AtomicU64>, shared: Arc<AtomicU64>) {
     let (mut summarised, mut valid, mut tap): (u64, u64, Option<InsightTap>) = (0, 0, None);
+    let mut shadow = None;
     // whether the core takes work, as its link said when this thread last held it (the link's
     // session state decides; this is only what the thread waits by)
     let mut dead = false;
@@ -169,13 +172,14 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
         let mut next = if behind { rx.try_recv() } else { rx.recv().map_err(|_| TryRecvError::Disconnected) };
         loop {
             match next {
-                Ok(Job::Begin { tap: t, keep, valid: n }) => {
+                Ok(Job::Begin { tap: t, shadow: next_shadow, keep, valid: n }) => {
                     if let (Some(old), Some(t)) = (step.take(), tap.as_ref()) {
                         let _ = old;
                         t.note_superseded();
                         t.done();
                     }
                     tap = t;
+                    shadow = next_shadow;
                     summarised = summarised.min(keep);
                     valid = n;
                 }
@@ -206,21 +210,20 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
             if !dead && summarised > 0 {
                 match wire::radar_score(&mut c, s.qb_addr, s.trows, &s.rows, summarised) {
                     Ok((scores, exp, ack)) => {
-                        if let Some(t) = tap.as_ref() {
-                            // a query block whose next writer was launched while the core read it is not this step's
-                            if v::nc_fresh(s.launch, launched.load(Ordering::Acquire), s.ring) {
-                                t.push(Item::Radar(RadarFrame {
-                                    step: s.step,
-                                    gen_from: s.gen_from,
-                                    gen_to: s.gen_from + s.rows.len() as u64,
-                                    chunk_tokens: geo.chunk_tokens,
-                                    scores,
-                                    exp,
-                                    core_us: (f64::from(ack.value) / CORE_HZ * 1e6) as f32,
-                                }));
-                            } else {
-                                t.note_stale();
-                            }
+                        // A query block whose next writer was launched while the core read it
+                        // must be discarded by both consumers.
+                        if v::nc_fresh(s.launch, launched.load(Ordering::Acquire), s.ring) {
+                            publish_frame(tap.as_ref(), shadow.as_ref(), s.client_base, RadarFrame {
+                                step: s.step,
+                                gen_from: s.gen_from,
+                                gen_to: s.gen_from + s.rows.len() as u64,
+                                chunk_tokens: geo.chunk_tokens,
+                                scores,
+                                exp,
+                                core_us: (f64::from(ack.value) / CORE_HZ * 1e6) as f32,
+                            });
+                        } else if let Some(t) = tap.as_ref() {
+                            t.note_stale();
                         }
                     }
                     Err(_) => dead = !c.may_work(),
@@ -243,9 +246,57 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
     }
 }
 
+/// Shadow positions are local to the generation run. Client positions include the
+/// tokens from prior runs of a resumed reply. Only duplicate scores when both read them.
+fn publish_frame(tap: Option<&InsightTap>, shadow: Option<&RadarShadow>, client_base: u64, mut frame: RadarFrame) {
+    match (shadow, tap) {
+        (Some(shadow), None) => shadow.publish(frame),
+        (shadow, Some(tap)) => {
+            if let Some(shadow) = shadow {
+                shadow.publish(frame.clone());
+            }
+            frame.gen_from += client_base;
+            frame.gen_to += client_base;
+            tap.push(Item::Radar(frame));
+        }
+        (None, None) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scored(step: u64) -> RadarFrame {
+        RadarFrame { step, gen_from: 2, gen_to: 5, chunk_tokens: 32, scores: vec![3, 1], exp: 0, core_us: 1.0 }
+    }
+
+    #[test]
+    fn reading_a_resumed_client_stream_preserves_the_run_local_shadow_frames() {
+        let shadow = RadarShadow::default();
+        let client = InsightTap::new();
+        for step in [0, 3, 5] {
+            publish_frame(Some(&client), Some(&shadow), 20, scored(step));
+        }
+        let frames = client.drain();
+        assert_eq!(frames.len(), 3);
+        let Item::Radar(last) = &frames[2] else { panic!("expected radar frame") };
+        assert_eq!((last.gen_from, last.gen_to, last.step), (22, 25, 5));
+        let (previous, latest) = shadow.snapshot().unwrap();
+        assert_eq!(*latest, scored(5));
+        assert_eq!(*previous.unwrap(), scored(3));
+
+        // A late report to this handle cannot repopulate a newer request's frames,
+        // even when both requests have the same client (a resumed reply).
+        let next_run = RadarShadow::default();
+        publish_frame(None, Some(&shadow), 0, scored(6));
+        assert!(next_run.snapshot().is_none());
+        publish_frame(None, Some(&next_run), 0, scored(0));
+        let (previous, latest) = next_run.snapshot().unwrap();
+        assert!(previous.is_none());
+        assert_eq!(*latest, scored(0));
+        assert!(client.drain().is_empty());
+    }
 
     #[test]
     fn launches_made_ahead_write_four_buffers_in_turn() {

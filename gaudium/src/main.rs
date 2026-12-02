@@ -205,6 +205,11 @@ fn print_usage() {
          \x20                       attention layer's query block gets three more buffers that\n\
          \x20                       the steps write in turn; tokens and speed stay as they are\n\
          \x20                       (docs/context-radar.md)\n\
+         \x20 --draft-radar-width <off|shadow>\n\
+         \x20                       Shadow logs JSON to stderr with radar observations available\n\
+         \x20                       at width selection, the chosen width and accepted drafts. Needs\n\
+         \x20                       --context-radar, single-lane DSpine and --draft-k 7,15.\n\
+         \x20                       Default: off. The current policy still chooses every width.\n\
          \x20 --context-radar-layer <l>\n\
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (default: the one nearest to four fifths of the depth)\n\

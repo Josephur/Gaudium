@@ -27,7 +27,7 @@
 //! another loop gets no readout, and its tap says so.
 
 use super::*;
-use crate::nic::insight::InsightTap;
+use crate::nic::insight::{InsightTap, RadarShadow};
 use crate::nic::options::{self, TapKind};
 use crate::nic::probes::{self, MindReader, ProbeSet};
 use crate::nic::radar::{Radar, RadarGeometry, StepJob};
@@ -77,6 +77,7 @@ pub(super) struct Want {
     pub tensors: Vec<String>,
     /// The radar's layer, chunk size and summary count.
     pub radar: Option<(u64, u64, u64)>,
+    pub draft_radar_shadow: bool,
     /// The mind reader's probes.
     pub probes: Option<Arc<ProbeSet>>,
     /// The circuit breaker's watchdog scans the last layer's output rows.
@@ -92,7 +93,7 @@ pub(super) fn watchdog_layer(spec: &ModelSpec) -> u64 {
 
 /// Decides what this load taps, or why a requested feature cannot run on it. `cores` /
 /// `probe_core` / `wd_core`: the engine's firmware answers on the radar's / the probes' / the
-/// watchdog's core; `engine_ok`: the engine decodes with a loop that reports its steps.
+/// watchdog's core; `draft`: the verify loop this model loads.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn want(
     spec: &ModelSpec,
@@ -101,13 +102,16 @@ pub(super) fn want(
     cores: bool,
     probe_core: bool,
     wd_core: bool,
-    engine_ok: bool,
+    draft: Option<&spec::SpecConfig>,
     kv_dtype: crate::core::kv_cache::KvDtype,
 ) -> Result<Option<Want>, String> {
     let o = options::get();
     if !o.any() {
         return Ok(None);
     }
+    let engine_ok = draft.is_none_or(|sc| {
+        matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
+    });
     let mut tensors: Vec<String> = Vec::new();
     let mut radar = None;
     if o.radar {
@@ -125,6 +129,21 @@ pub(super) fn want(
             tensors.push(format!("L{layer}_qb"));
         }
     }
+    let draft_radar_shadow = if o.draft_radar_shadow {
+        let flag = options::DRAFT_RADAR_WIDTH_FLAG;
+        let fit = v::nc_feature(cores, n_lanes == 1, draft.is_some_and(|sc| {
+            matches!(sc.method, spec::SpecMethod::DSpine { .. })
+        }));
+        let widths_fit = draft.is_some_and(|sc| matches!(sc.draft_k.as_slice(), [7, 15] | [15, 7]));
+        options::decide(
+            flag,
+            fit,
+            radar.is_some() && widths_fit,
+            format!("{flag} shadow needs active context radar and single-lane DSpine with --draft-k 7,15"),
+        )?
+    } else {
+        false
+    };
     let mut probe_set = None;
     if let Some(path) = &o.probes_file {
         let fit = v::nc_feature(probe_core, n_lanes == 1, engine_ok);
@@ -189,7 +208,7 @@ pub(super) fn want(
         // every feature asked for is off for this model
         return Ok(None);
     }
-    Ok(Some(Want { tensors, radar, probes: probe_set, watchdog, capture: o.capture_dir.is_some() }))
+    Ok(Some(Want { tensors, radar, draft_radar_shadow, probes: probe_set, watchdog, capture: o.capture_dir.is_some() }))
 }
 
 /// Why a feature cannot run on this load, for an answer of `nc_feature` other than `NfOn`.
@@ -420,6 +439,8 @@ pub(super) struct Insight {
     /// The kind of loop the last counted launch was made by.
     last_ahead: Option<bool>,
     tap: Option<InsightTap>,
+    draft_radar_shadow: bool,
+    shadow: Option<RadarShadow>,
     prompt_len: u64,
     /// Steps reported in the current request (what a readout shows as its step).
     step: u64,
@@ -582,6 +603,8 @@ impl Insight {
             turn: v::NcTurn::NcTurn0,
             last_ahead: None,
             tap: None,
+            draft_radar_shadow: w.draft_radar_shadow,
+            shadow: None,
             prompt_len: 0,
             step: 0,
             valid: 0,
@@ -617,12 +640,14 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
     ins.prompt_len = prompt_ids.len() as u64;
     ins.valid = ins.prompt_len;
     ins.tap = params.insight.clone();
+    ins.shadow = (ins.draft_radar_shadow && !params.non_speculative && !params.host_picked())
+        .then(RadarShadow::default);
     if let Some(r) = &ins.radar {
         let lcp = ins.ctx.iter().zip(prompt_ids).take_while(|(a, b)| a == b).count() as u64;
         let keep = v::rd_keep(lcp, ins.ctx_first_image.min(fi), r.summarised(), r.geo.chunk_tokens);
         ins.ctx = prompt_ids.to_vec();
         ins.ctx_first_image = fi;
-        r.begin(ins.tap.clone(), keep, 0);
+        r.begin(ins.tap.clone(), ins.shadow.clone(), keep, 0);
     }
     if let Some(m) = &ins.reader {
         m.begin(ins.tap.clone());
@@ -646,10 +671,16 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &
 /// or the whole prompt): the radar may summarise them, beside the rest of the prefill.
 pub(super) fn prefill_rows(eng: &mut Qwen3Engine, rows: u64) {
     if let Some(ins) = eng.insight.as_ref() {
-        if let (Some(r), Some(_)) = (&ins.radar, &ins.tap) {
+        if let Some(r) = ins.radar.as_ref().filter(|_| ins.tap.is_some() || ins.shadow.is_some()) {
             r.valid(rows);
         }
     }
+}
+
+/// Per-run observation handle for the speculative loop. No consumer drains this
+/// handle, so reading the UI stream cannot change a width decision's observation.
+pub(super) fn shadow_reader(eng: &Qwen3Engine) -> Option<RadarShadow> {
+    eng.insight.as_ref()?.shadow.clone()
 }
 
 /// One collected decode step, launched as `tl`: `trows` rows at `cursor`, of which the first
@@ -678,13 +709,14 @@ pub(super) fn step(
     let ring = v::nc_tap_ring(tl.ahead);
     ins.valid = cursor + n_acc as u64;
     let rows: Vec<u32> = (0..n_acc.min(fw::MAX_ROWS as usize) as u32).collect();
-    if let (Some(r), Some(tap)) = (&ins.radar, &ins.tap) {
+    let radar_needed = ins.tap.is_some() || (path == Path::Spec && ins.shadow.is_some());
+    if let Some(r) = ins.radar.as_ref().filter(|_| radar_needed) {
         let qb = ins.taps.iter().find(|t| t.kind == TapKind::Query && t.layer == r.geo.layer).and_then(|t| t.addr(path, tl.slot));
         if let (Some(qb_addr), true) = (qb, trows <= fw::MAX_STEP_ROWS) {
             ins.ctx.truncate(cursor as usize);
             ins.ctx.extend_from_slice(&toks_in[..n_acc]);
             r.step(
-                tap,
+                ins.tap.as_ref(),
                 StepJob {
                     launch: tl.n,
                     ring,
@@ -692,7 +724,8 @@ pub(super) fn step(
                     qb_addr,
                     trows,
                     rows: rows.clone(),
-                    gen_from: tap.base() + cursor.saturating_sub(ins.prompt_len),
+                    gen_from: cursor.saturating_sub(ins.prompt_len),
+                    client_base: ins.tap.as_ref().map_or(0, InsightTap::base),
                     valid: cursor + n_acc as u64,
                 },
             );
@@ -810,6 +843,7 @@ pub(super) fn end_request(eng: &mut Qwen3Engine, valid: u64) -> Result<(), Strin
         w.end();
     }
     ins.tap = None;
+    ins.shadow = None;
     if ins.capture.is_none() {
         return Ok(());
     }
@@ -882,7 +916,7 @@ mod tests {
     #[test]
     fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
         let spec = ModelSpec::from_config_json(crate::vision::test_util::QWEN38_27B_CONFIG).unwrap();
-        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), probes: None, watchdog: false, capture: false };
+        let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some((35, 256, 1024)), draft_radar_shadow: false, probes: None, watchdog: false, capture: false };
         let (out, qb, sum) = (5120 * 16 * 2, 256 * 96 * 256 * 2, 1024 * (4 * 256 + fw::EXP_PAD));
         let mut acts = BTreeMap::new();
         acts.insert("L47_out".to_string(), out);
@@ -901,7 +935,7 @@ mod tests {
         assert_eq!((acts[RADAR_SUM], lens[RADAR_SUM]), (2 * sum, sum));
         assert_eq!((acts["ids"], lens.contains_key("ids")), (64, false));
         // a tensor the step does not have is refused
-        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, probes: None, watchdog: false, capture: true };
+        let w2 = Want { tensors: vec!["L46_qb".into()], radar: None, draft_radar_shadow: false, probes: None, watchdog: false, capture: true };
         assert!(plan(&w2, &spec, &mut acts, false).is_err());
     }
 

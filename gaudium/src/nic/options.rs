@@ -5,6 +5,7 @@
 //! | option | meaning |
 //! |---|---|
 //! | `--context-radar` | a NIC core keeps a summary of every chunk of the context and scores each decode step's queries against them |
+//! | `--draft-radar-width off\|shadow` | record radar observations at DSpine width decisions |
 //! | `--context-radar-layer <l>` | the full-attention layer whose keys and queries the radar reads |
 //! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
@@ -17,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::verified as v;
 
 pub const RADAR_FLAG: &str = "--context-radar";
+pub const DRAFT_RADAR_WIDTH_FLAG: &str = "--draft-radar-width";
 pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
 pub const PROBES_FLAG: &str = "--mind-reader";
 pub const CAPTURE_FLAG: &str = "--tap-capture";
@@ -37,6 +39,7 @@ pub fn capture_file_name(load: u64) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub radar: bool,
+    pub draft_radar_shadow: bool,
     pub radar_layer: Option<u64>,
     /// The probes file of the mind reader.
     pub probes_file: Option<PathBuf>,
@@ -102,7 +105,7 @@ impl FrontOptions {
             args.remove(1);
             return Ok(true);
         }
-        if ![RADAR_LAYER_FLAG, PROBES_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
+        if ![DRAFT_RADAR_WIDTH_FLAG, RADAR_LAYER_FLAG, PROBES_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
             return Ok(false);
         }
         let value = match args.get(2) {
@@ -110,6 +113,13 @@ impl FrontOptions {
             _ => return Err(format!("{name} needs a value")),
         };
         match name.as_str() {
+            DRAFT_RADAR_WIDTH_FLAG => {
+                self.o.draft_radar_shadow = match value.as_str() {
+                    "off" => false,
+                    "shadow" => true,
+                    _ => return Err(format!("{name} expects off or shadow, got '{value}'")),
+                };
+            }
             RADAR_LAYER_FLAG => {
                 self.o.radar_layer = Some(
                     value
@@ -138,6 +148,9 @@ impl FrontOptions {
 
     /// The options, or why they do not go together.
     pub fn finish(self) -> Result<Options, String> {
+        if self.o.draft_radar_shadow && !self.o.radar {
+            return Err(format!("{DRAFT_RADAR_WIDTH_FLAG} shadow needs {RADAR_FLAG}"));
+        }
         if self.layer_given && !self.o.radar {
             return Err(format!("{RADAR_LAYER_FLAG} needs {RADAR_FLAG}"));
         }
@@ -234,6 +247,14 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             format!("{RADAR_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's attention layers)"),
         )?;
     }
+    if o.draft_radar_shadow {
+        decide(
+            DRAFT_RADAR_WIDTH_FLAG,
+            v::NcFeature::NfEngine,
+            true,
+            format!("{DRAFT_RADAR_WIDTH_FLAG} shadow needs the Qwen3 DSpine verify loop, not the {engine} engine"),
+        )?;
+    }
     if o.probes_file.is_some() {
         decide(
             PROBES_FLAG,
@@ -304,6 +325,26 @@ mod tests {
         let (o, rest) = take_all(v(&["gaudium", "--generate", "--prompt", RADAR_FLAG])).unwrap();
         assert!(!o.any());
         assert_eq!(rest.len(), 4);
+    }
+
+    #[test]
+    fn radar_width_shadow_requires_explicit_radar_in_either_flag_order() {
+        for flags in [
+            [RADAR_FLAG, DRAFT_RADAR_WIDTH_FLAG, "shadow"],
+            [DRAFT_RADAR_WIDTH_FLAG, "shadow", RADAR_FLAG],
+        ] {
+            let mut args = v(&["gaudium"]);
+            args.extend(v(&flags));
+            args.extend(v(&["--serve"]));
+            let (o, rest) = take_all(args).unwrap();
+            assert!(o.radar && o.draft_radar_shadow);
+            assert_eq!(rest, v(&["gaudium", "--serve"]));
+        }
+        let (off, _) = take_all(v(&["gaudium", DRAFT_RADAR_WIDTH_FLAG, "off"])).unwrap();
+        assert_eq!(off, Options::default());
+        assert!(take_all(v(&["gaudium", DRAFT_RADAR_WIDTH_FLAG, "shadow"])).is_err());
+        assert!(take_all(v(&["gaudium", DRAFT_RADAR_WIDTH_FLAG, "--serve"])).is_err());
+        assert!(take_all(v(&["gaudium", RADAR_FLAG, DRAFT_RADAR_WIDTH_FLAG, "on"])).is_err());
     }
 
     #[test]

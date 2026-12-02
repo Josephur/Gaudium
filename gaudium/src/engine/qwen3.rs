@@ -232,9 +232,8 @@ pub struct Qwen3GenParams {
     /// Ghost drafts (`crate::ghost`): every chain speculative step's drafts go to this tap while
     /// the step runs (`None`: the request does not ask; nothing more is read back).
     pub ghost: Option<crate::ghost::GhostTap>,
-    /// The readouts of the features on the NIC cores (`--context-radar`): what they compute for
-    /// this request's decode steps goes to this tap (`None`: the request does not ask; the
-    /// cores are sent nothing for it).
+    /// Client-requested NIC readouts for this request's decode steps. The engine can also
+    /// observe radar frames for shadow width measurements independently of this tap.
     pub insight: Option<crate::nic::insight::InsightTap>,
 }
 
@@ -1778,9 +1777,7 @@ impl Qwen3Engine {
             dev_opt
                 .as_ref()
                 .is_none_or(|d| d.nic_cores().is_some_and(|c| c.watchdog.is_some())),
-            cfg.spec.as_ref().is_none_or(|sc| {
-                matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
-            }),
+            cfg.spec.as_ref(),
             kv8::trunk_dtype(&spec),
         )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
