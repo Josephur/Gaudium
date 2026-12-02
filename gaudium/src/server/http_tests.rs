@@ -2271,12 +2271,28 @@ fn props_report_the_modalities_truthfully() {
         Some(768)
     );
     assert!(h.state.hello_json().contains("\"vision\":true"));
+    assert_eq!(
+        listed_input_modalities(&h),
+        ["text", "file", "image", "video"]
+    );
     let text_only = harness();
     let p = json::parse_json(&text_only.state.props_json(0, false)).unwrap();
     assert_eq!(at(&p, &["modalities", "vision"]).as_bool(), Some(false));
     assert_eq!(at(&p, &["modalities", "video"]).as_bool(), Some(false));
     assert!(matches!(at(&p, &["vision"]), JsonValue::Null));
     assert!(text_only.state.hello_json().contains("\"vision\":false"));
+    assert_eq!(listed_input_modalities(&text_only), ["text", "file"]);
+}
+
+/// The `architecture.input_modalities` of the first model in `GET /v1/models`.
+fn listed_input_modalities(h: &Harness) -> Vec<String> {
+    let (status, body) = h.get("/v1/models");
+    assert_eq!(status, 200, "{body}");
+    let v = json::parse_json(&body).unwrap();
+    match at(&v, &["data", "0", "architecture", "input_modalities"]) {
+        JsonValue::Array(a) => a.iter().map(|m| m.as_str().unwrap().to_string()).collect(),
+        other => panic!("input_modalities is not a list: {}", other.dump()),
+    }
 }
 
 /// Which served models get a vision tower, and what a load of them is configured with.
