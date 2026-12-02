@@ -138,6 +138,19 @@ def mp_whole(+d: Nat) -> Bool:
 def mp_cols_ok(+d: Nat, +cap: Nat) -> Bool:
   Bool.and(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
 
+# The packed slots (a cap below the all-packed layout: every layer packed, some with only a share of their
+# experts' codes on the card): what they keep beside the codes, one layer's experts in BF16 for the prefill and
+# the scales of every expert (`sc` bytes each), whether the cap holds it, and the cap the codes then have.
+# rusty-bends: total
+def mp_reserve(+n: Nat, +ne: Nat, +eb: Nat, +sc: Nat) -> Nat:
+  Nat.add(Nat.mul(ne, eb), Nat.mul(Nat.mul(n, ne), sc))
+
+def mp_reserve_ok(+budget: Nat, +reserve: Nat) -> Bool:
+  Nat.is_le(reserve, budget)
+
+def mp_code_budget(+budget: Nat, +reserve: Nat) -> Nat:
+  Nat.sub(budget, reserve)
+
 # ============================================================================
 # 4. Proof helpers
 # ============================================================================
@@ -335,6 +348,15 @@ def mp_head_excl(a: Bool, b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == 
     case False{} _:
       {==}
 
+def mp_code_fits(+b: Nat, +r: Nat, +u: Nat, f: Bool, ef: {f == Nat.is_le(r, b) : Bool}, g: Bool, eg: {g == Nat.is_le(u, Nat.sub(b, r)) : Bool}) -> {Bool.and(Bool.and(f, g), Nat.is_lt(b, Nat.add(u, r))) == False{} : Bool}:
+  match f g:
+    case False{} _:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      L.nat_le_lt_false(b, Nat.add(u, r), L.nat_le_subst_r(Nat.add(u, r), Nat.add(Nat.sub(b, r), r), b, L.nat_sub_add_cancel(b, r, Equal.sym(Bool, True{}, Nat.is_le(r, b), ef)), L.nat_add_le_mono(u, Nat.sub(b, r), r, r, Equal.sym(Bool, True{}, Nat.is_le(u, Nat.sub(b, r)), eg), L.nat_le_refl(r))))
+
 # ============================================================================
 # 5. Laws
 # ============================================================================
@@ -415,3 +437,18 @@ law mp_cols_covered:
 
 def mp_cols_covered(d, cap):
   mp_head_excl(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
+
+# promise: the codes of packed slots that keep to their share of the cap, the prefill's BF16 layer and every expert's scales together stay within the cap.
+# harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+# catches: the codes given the whole cap (mp_code_budget returns budget)
+law mp_code_budget_leaves_reserve:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +sc: Nat
+  for +budget: Nat
+  for +used: Nat
+  {Bool.and(Bool.and(mp_reserve_ok(budget, mp_reserve(n, ne, eb, sc)), Nat.is_le(used, mp_code_budget(budget, mp_reserve(n, ne, eb, sc)))), Nat.is_lt(budget, Nat.add(used, Nat.add(Nat.mul(ne, eb), Nat.mul(Nat.mul(n, ne), sc))))) == False{} : Bool}
+
+def mp_code_budget_leaves_reserve(n, ne, eb, sc, budget, used):
+  mp_code_fits(budget, mp_reserve(n, ne, eb, sc), used, Nat.is_le(mp_reserve(n, ne, eb, sc), budget), {==}, Nat.is_le(used, Nat.sub(budget, mp_reserve(n, ne, eb, sc))), {==})

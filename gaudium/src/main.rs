@@ -470,7 +470,8 @@ fn print_usage() {
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
          \x20 --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto\n\
-         \x20                       (default), packed or slots (see run --moe-cache-tier)\n\
+         \x20                       (default), packed, packed-slots or slots (see\n\
+         \x20                       run --moe-cache-tier)\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -1050,10 +1051,11 @@ fn print_usage() {
          \x20                       fewer layers spill when it is lower)\n\
          \x20 --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the\n\
          \x20                       card as the FP8 checkpoint's own codes, expanded as a pass\n\
-         \x20                       routes to them (about half the HBM per layer); slots = in host\n\
-         \x20                       memory, copied into HBM slots when a step routes to them;\n\
-         \x20                       auto (default) = packed when the cap and the checkpoint allow\n\
-         \x20                       it, else slots\n\
+         \x20                       routes to them (about half the HBM per layer); packed-slots =\n\
+         \x20                       every layer so, with the codes in host memory and the ones in\n\
+         \x20                       use in HBM slots; slots = BF16 experts in host memory, copied\n\
+         \x20                       into HBM slots when a step routes to them; auto (default) =\n\
+         \x20                       the first of these that the cap and the checkpoint allow\n\
          \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
          \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
          \x20                       dirty (also the KV rows earlier requests wrote) or full\n\

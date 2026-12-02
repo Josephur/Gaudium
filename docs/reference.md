@@ -441,7 +441,8 @@ Serve options:
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
   --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
-                        (default), packed or slots (see run --moe-cache-tier)
+                        (default), packed, packed-slots or slots (see
+                        run --moe-cache-tier)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -1021,10 +1022,11 @@ Generate options:
                         fewer layers spill when it is lower)
   --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the
                         card as the FP8 checkpoint's own codes, expanded as a pass
-                        routes to them (about half the HBM per layer); slots = in host
-                        memory, copied into HBM slots when a step routes to them;
-                        auto (default) = packed when the cap and the checkpoint allow
-                        it, else slots
+                        routes to them (about half the HBM per layer); packed-slots =
+                        every layer so, with the codes in host memory and the ones in
+                        use in HBM slots; slots = BF16 experts in host memory, copied
+                        into HBM slots when a step routes to them; auto (default) =
+                        the first of these that the cap and the checkpoint allow
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full
