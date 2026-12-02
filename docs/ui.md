@@ -40,8 +40,10 @@ request would sample:
 
 - with the temperature left empty (the server's default is to sample): the request is sent at
   temperature 0 and a `greedy` chip says so;
-- with a temperature above 0 set by hand: sampling wins, the server runs its sampled method instead
-  (the reply's `gaudium.method` names it), and a `sampled: <method>` chip says which.
+- with a temperature above 0 set by hand: the request still names the greedy-only method, and the
+  server refuses it with a 400 (the method is not available for a sampled request). The
+  `sampled: <method>` chip shown in that case names the method a sampled request runs; pick
+  `default` in the method picker to sample with it.
 
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
