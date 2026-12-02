@@ -20,7 +20,7 @@
 //! - **Hot experts**: with room to spare, each packed layer also has BF16 slots that keep experts
 //!   expanded between passes. A pass finds its experts' slots and expands only those in none, on
 //!   the card alone (`gaudium_moe_hot`, `gaudium_moe_expandd`). The slots hold at least one pass's
-//!   experts (`mp_hot_slots`), so a pass never gives up a slot it reads. The prefill does not read
+//!   experts (`mp_hot_holds_pass`), so a pass never gives up a slot it reads. The prefill does not read
 //!   them.
 //! - **Packed slots** are the tier below: for a cap that not even the packed layout fits, every
 //!   layer is packed and some hold only slots of codes, with every expert's codes in host memory
@@ -128,7 +128,7 @@ impl PackPlan {
         }
         let plan = mp_hot_plan(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, HOT_SLOTS_GOAL, self.layers());
         match plan {
-            None | Some(MpHot::MpHot(_, 0)) => self,
+            None => self,
             Some(MpHot::MpHot(lp, s)) => Self { plan: MpPlan::MpPacked(lp), hot: s, hot_rows: rows, ..self },
         }
     }

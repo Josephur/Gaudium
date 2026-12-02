@@ -725,6 +725,44 @@ def mp_hot_plain_go(+k: Nat, +n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat
     case 1n+kq:
       mp_hot_plain_take(lp0, Nat.is_le(goal, mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq))), mp_hot_end(mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq)), Nat.sub(n, 1n+kq), lp0), mp_hot_go(kq, n, ne, eb, pb, budget, need, cap, goal, lp0), mp_hot_plain_end(Nat.sub(n, 1n+kq), lp0, mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq))), mp_hot_plain_go(kq, n, ne, eb, pb, budget, need, cap, goal, lp0))
 
+def mp_hot_none_at(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +need: Nat, +cap: Nat, +lp: Nat, e: {Nat.is_le(ne, cap) == False{} : Bool}) -> {mp_hot_slots(n, ne, eb, pb, budget, need, cap, lp) == 0n : Nat}:
+  %Equal.sym(Bool, Nat.is_le(ne, cap), False{}, e) : {mp_hot_pick(Bool.and(Bool.and(_, Nat.is_le(need, mp_hot_room(n, ne, eb, pb, budget, lp))), Nat.is_le(mp_hot_bytes(n, ne, eb, pb, lp, mp_hot_room(n, ne, eb, pb, budget, lp)), budget)), mp_hot_room(n, ne, eb, pb, budget, lp)) == 0n : Nat}
+  {==}
+
+def mp_hot_none_end(+lp: Nat, +lp0: Nat, s: Nat, h: {s == 0n : Nat}) -> {mp_hot_each(mp_hot_end(s, lp, lp0)) == 0n : Nat}:
+  match s:
+    case 0n:
+      {==}
+    case 1n+_:
+      h
+
+def mp_hot_none_take(ok: Bool, +here: MpHot, +later: MpHot, a: {mp_hot_each(here) == 0n : Nat}, b: {mp_hot_each(later) == 0n : Nat}) -> {mp_hot_each(mp_hot_take(ok, here, later)) == 0n : Nat}:
+  match ok:
+    case True{}:
+      a
+    case False{}:
+      b
+
+def mp_hot_none_go(+k: Nat, +n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +need: Nat, +cap: Nat, +goal: Nat, +lp0: Nat, +e: {Nat.is_le(ne, cap) == False{} : Bool}) -> {mp_hot_each(mp_hot_go(k, n, ne, eb, pb, budget, need, cap, goal, lp0)) == 0n : Nat}:
+  match k:
+    case 0n:
+      mp_hot_none_end(n, lp0, mp_hot_slots(n, ne, eb, pb, budget, need, cap, n), mp_hot_none_at(n, ne, eb, pb, budget, need, cap, n, e))
+    case 1n+kq:
+      mp_hot_none_take(Nat.is_le(goal, mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq))), mp_hot_end(mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq)), Nat.sub(n, 1n+kq), lp0), mp_hot_go(kq, n, ne, eb, pb, budget, need, cap, goal, lp0), mp_hot_none_end(Nat.sub(n, 1n+kq), lp0, mp_hot_slots(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq)), mp_hot_none_at(n, ne, eb, pb, budget, need, cap, Nat.sub(n, 1n+kq), e)), mp_hot_none_go(kq, n, ne, eb, pb, budget, need, cap, goal, lp0, e))
+
+def mp_hot_true(+a: Bool, +b: Bool, h: {a == b : Bool}, k: {b == True{} : Bool}) -> {a == True{} : Bool}:
+  %Equal.sym(Bool, a, b, h) : {_ == True{} : Bool}
+  k
+
+def mp_hot_past_table(+cap: Nat, +y: Nat) -> {Nat.is_le(Nat.add(1n+cap, y), cap) == False{} : Bool}:
+  +h = L.nat_lt_succ_eq_le(cap, Nat.add(cap, y))
+  +k = L.nat_add_le_r(cap, y)
+  L.nat_lt_le_false(cap, 1n+Nat.add(cap, y), mp_hot_true(Nat.is_lt(cap, 1n+Nat.add(cap, y)), Nat.is_le(cap, Nat.add(cap, y)), h, k))
+
+def mp_hot_none_eq(+x: Nat, h: {x == 0n : Nat}) -> {Nat.is_eq(x, 0n) == True{} : Bool}:
+  %Equal.sym(Nat, x, 0n, h) : {Nat.is_eq(_, 0n) == True{} : Bool}
+  {==}
+
 def mp_hot_room_take(+need: Nat, +g: Nat, +lp: Nat, +lp0: Nat, +s: Nat, ok: Bool, e: {ok == Nat.is_le(1n+g, s) : Bool}, +later: MpHot, h: {Bool.and(Nat.is_lt(0n, s), Nat.is_lt(s, need)) == False{} : Bool}, b: {Nat.is_lt(mp_hot_each(later), need) == False{} : Bool}) -> {Nat.is_lt(mp_hot_each(mp_hot_take(ok, mp_hot_end(s, lp, lp0), later)), need) == False{} : Bool}:
   match ok:
     case True{}:
@@ -1029,6 +1067,24 @@ law mp_hot_within_table:
 
 def mp_hot_within_table(n, ne, eb, pb, budget, need, cap, goal, lp0):
   mp_hot_table_go(Nat.sub(n, lp0), n, ne, eb, pb, budget, need, cap, goal, lp0)
+
+# promise: a layer has hot slots only when the kernel's slot table has an entry for every expert of the layer.
+# harm: the kernel would read and write the entry of a later expert past the end of its table.
+# catches: the table checked against the slots instead of the experts (mp_hot_ok with Nat.is_le(s, cap))
+law mp_hot_experts_in_table:
+  for +need: Nat
+  for +x: Nat
+  for +eb: Nat
+  for +y: Nat
+  for +pb: Nat
+  for +cap: Nat
+  for +goal: Nat
+  for +lq: Nat
+  for +lp0: Nat
+  {Nat.is_eq(mp_hot_each(mp_hot_plan(1n+lq, Nat.add(1n+cap, y), eb, pb, Nat.add(mp_bytes(1n+lq, Nat.add(1n+cap, y), eb, pb, 1n+lq), x), need, cap, goal, lp0)), 0n) == True{} : Bool}
+
+def mp_hot_experts_in_table(need, x, eb, y, pb, cap, goal, lq, lp0):
+  mp_hot_none_eq(mp_hot_each(mp_hot_plan(1n+lq, Nat.add(1n+cap, y), eb, pb, Nat.add(mp_bytes(1n+lq, Nat.add(1n+cap, y), eb, pb, 1n+lq), x), need, cap, goal, lp0)), mp_hot_none_go(Nat.sub(1n+lq, lp0), 1n+lq, Nat.add(1n+cap, y), eb, pb, Nat.add(mp_bytes(1n+lq, Nat.add(1n+cap, y), eb, pb, 1n+lq), x), need, cap, goal, lp0, mp_hot_past_table(cap, y)))
 
 # promise: a plan never packs more layers than the model has.
 # harm: the plan would count bytes of layers that do not exist and pack the wrong ones.
