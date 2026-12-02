@@ -628,6 +628,14 @@ fn append_attn_first_tile(
         let vv = group_views(gb, vsrc, &format!("{lpfx}vc"), vdt, dh, KV_CHUNK, nkv, &gsz);
         let mut aops = Vec::with_capacity(gsz.len());
         let mut sts = Vec::with_capacity(gsz.len());
+        // Let concat place each group directly in the joined output. A single group
+        // feeds combine directly and keeps its own planned scratch buffer.
+        let group_output: fn(&mut GraphBuilder, String, SynDataType, &[u64]) -> TensorId =
+            if gsz.len() > 1 {
+                GraphBuilder::add_intermediate
+            } else {
+                GraphBuilder::add_persistent_tensor
+            };
         let mut c0 = 0u64;
         for (g, &n) in gsz.iter().enumerate() {
             let gp = format!("{lpfx}g{g}_");
@@ -635,8 +643,7 @@ fn append_attn_first_tile(
             let sc = gb.add_persistent_tensor(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
             gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
             let pg = gb.add_persistent_tensor(format!("{gp}P"), pdt, &[KV_CHUNK, r, bg]);
-            let stg =
-                gb.add_persistent_tensor(format!("{gp}stats"), SynDataType::Float, &[64, 2, r, bg]);
+            let stg = group_output(gb, format!("{gp}stats"), SynDataType::Float, &[64, 2, r, bg]);
             let base = (c0 * KV_CHUNK) as u32;
             if s16 {
                 gb.add_node(
@@ -655,8 +662,7 @@ fn append_attn_first_tile(
                     &u32_params(&[t as u32, n as u32, 0, 0, 1, base]),
                 );
             }
-            let ag =
-                gb.add_persistent_tensor(format!("{gp}ao_part"), SynDataType::Float, &[dh, r, bg]);
+            let ag = group_output(gb, format!("{gp}ao_part"), SynDataType::Float, &[dh, r, bg]);
             gb.op_batch_gemm(format!("{gp}pv"), pg, vv[g], ag, false, false);
             aops.push(ag);
             sts.push(stg);
@@ -2503,10 +2509,17 @@ mod tests {
                 .count(),
             16
         );
-        // grouping never changes the scratch a chunk count needs by more than the concat copies
+        // Only the joined outputs need launch buffers. Pinning the parts too forces
+        // the compiler to insert copies to join them.
+        let (layout, grouped) = scratch_layout(&att);
+        for output in ["stats", "ao_part"] {
+            assert!(layout.contains_key(&format!("L_{output}")));
+            for group in 0..16 {
+                assert!(!layout.contains_key(&format!("L_g{group}_{output}")));
+            }
+        }
         let one = TileForm { groups: 1, ..form };
         let att1 = build_attn_tile_graph(&spec, 256, 262144, 64, &one, &[], &[]);
-        let (_, grouped) = scratch_layout(&att);
         let (_, single) = scratch_layout(&att1);
         assert!(grouped >= single && grouped < single + single / 8);
 
