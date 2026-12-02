@@ -1126,9 +1126,9 @@ impl DFlash2 {
     /// already in place).
     ///
     /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are zeroed first (`zero_unfilled_rows`), and the cache slots
-    /// they write lie at positions the prompt has not reached, which the block attention masks and
-    /// the decode steps overwrite before they become visible. That keeps one context recipe per engine
+    /// end: the rows past `tile_len` are zeroed first (`zero_unfilled_rows`), and the slots they write
+    /// lie at positions the prompt has not reached, which the block attention masks and the decode
+    /// steps overwrite before they become visible. That keeps one context recipe per engine
     /// instead of one per prompt length.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_ctx(
@@ -1148,6 +1148,8 @@ impl DFlash2 {
         } else {
             tile_len
         };
+        let taps = self.cfg.taps.len();
+        super::dspine::zero_unfilled_rows(dev, &self.pool, taps, spec.hidden, rows, tile_len)?;
         if !self.ctx_recipes.contains_key(&tile_len) {
             let mut r = build_ctx_graph(spec, &self.cfg, tile_len, lmax, elf_hashes)
                 .compile(Arc::clone(dev.api()), cache, driver_version)
@@ -1158,7 +1160,6 @@ impl DFlash2 {
         }
         let r = &self.ctx_recipes[&tile_len];
         let exact = select_exact_bindings(r, &self.pool)?;
-        super::dspine::zero_unfilled_rows(dev, &exact, self.cfg.taps.len(), spec.hidden, rows, tile_len)?;
         r.launch_checked(dev, &exact)
             .map_err(|e| format!("launch dflash2 ctx T={tile_len}: {e}"))
     }

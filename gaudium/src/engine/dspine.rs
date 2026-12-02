@@ -252,14 +252,14 @@ pub const GATE_ALL_ROWS: i32 = 64;
 pub const RING_GUARD: u64 = 256;
 
 /// Before a context pass of `pass` rows over a tile that filled only `rows` of them: zeroes the
-/// other rows of the `taps` tap buffers the pass is bound to (`exact`), in the order of the compute
+/// other rows of the `taps` tap buffers (`df_tap{i}` in `addrs`), in the order of the compute
 /// stream. The pass reads every row of its recipe and writes the K / V of each into the context
 /// caches, and a masked cache row must still be a finite number (0 x NaN in the P x V GEMM): what
 /// the rows held before need not be, because the routed-experts recipe pads a short tile and
 /// computes the padded rows from whatever its scratch held.
 pub(super) fn zero_unfilled_rows(
     dev: &HpuDevice,
-    exact: &BTreeMap<String, u64>,
+    addrs: &BTreeMap<String, u64>,
     taps: usize,
     hidden: u64,
     rows: u64,
@@ -271,7 +271,7 @@ pub(super) fn zero_unfilled_rows(
     let row = hidden * 2;
     let (from, bytes) = (dt_pad_from(rows, pass, row), dt_pad_bytes(rows, pass, row));
     for i in 0..taps {
-        let addr = exact
+        let addr = addrs
             .get(&format!("df_tap{i}"))
             .ok_or_else(|| format!("context pass without its tap buffer {i}"))?;
         dev.zero_hbm_compute(addr + from, bytes)
