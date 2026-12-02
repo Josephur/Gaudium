@@ -1260,7 +1260,7 @@ pub(crate) mod tests {
         use crate::verified::{MpPlan, MsPlan};
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
-        let cb = crate::engine::moe_pack::code_bytes(&spec);
+        let cb = crate::engine::moe_pack::code_bytes(&spec).unwrap();
         assert_eq!(cb, (2 << 20, 1 << 20));
         // half of the codes on the card
         let p = crate::engine::moe_slots::SlotPlan::sized(&spec, cb, 40 * 128 * (cb.0 + cb.1), u64::MAX, 12).unwrap();

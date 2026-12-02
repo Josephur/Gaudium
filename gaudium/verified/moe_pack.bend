@@ -151,6 +151,38 @@ def mp_reserve_ok(+budget: Nat, +reserve: Nat) -> Bool:
 def mp_code_budget(+budget: Nat, +reserve: Nat) -> Nat:
   Nat.sub(budget, reserve)
 
+# Bytes of one expert's matrix `{d0, d1}`: in BF16, and packed as one code per weight and one BF16 scale per
+# block of 128 x 128 (the tensors the graphs declare, per expert).
+# rusty-bends: total
+def mp_mat_bf16(+d0: Nat, +d1: Nat) -> Nat:
+  Nat.mul(2n, Nat.mul(d0, d1))
+
+# rusty-bends: total
+def mp_mat_codes(+d0: Nat, +d1: Nat) -> Nat:
+  Nat.mul(d0, d1)
+
+# rusty-bends: total
+def mp_mat_scales(+d0: Nat, +d1: Nat) -> Nat:
+  Nat.mul(2n, Nat.mul(mp_blocks(d0), mp_blocks(d1)))
+
+# An expert of `h` model channels and `f` expert channels is two matrices: the gate and up rows `{h, 2 f}` and
+# the down rows `{f, h}`.
+# rusty-bends: total
+def mp_expert_bf16(+h: Nat, +f: Nat) -> Nat:
+  Nat.add(mp_mat_bf16(h, Nat.mul(2n, f)), mp_mat_bf16(f, h))
+
+# rusty-bends: total
+def mp_expert_codes(+h: Nat, +f: Nat) -> Nat:
+  Nat.add(mp_mat_codes(h, Nat.mul(2n, f)), mp_mat_codes(f, h))
+
+# rusty-bends: total
+def mp_expert_scales(+h: Nat, +f: Nat) -> Nat:
+  Nat.add(mp_mat_scales(h, Nat.mul(2n, f)), mp_mat_scales(f, h))
+
+# rusty-bends: total
+def mp_expert_packed(+h: Nat, +f: Nat) -> Nat:
+  Nat.add(mp_expert_codes(h, f), mp_expert_scales(h, f))
+
 # ============================================================================
 # 4. Proof helpers
 # ============================================================================
@@ -348,6 +380,19 @@ def mp_code_fits(+b: Nat, +r: Nat, +u: Nat, f: Bool, ef: {f == Nat.is_le(r, b) :
     case True{} True{}:
       L.nat_le_lt_false(b, Nat.add(u, r), L.nat_le_subst_r(Nat.add(u, r), Nat.add(Nat.sub(b, r), r), b, L.nat_sub_add_cancel(b, r, Equal.sym(Bool, True{}, Nat.is_le(r, b), ef)), L.nat_add_le_mono(u, Nat.sub(b, r), r, r, Equal.sym(Bool, True{}, Nat.is_le(u, Nat.sub(b, r)), eg), L.nat_le_refl(r))))
 
+def mp_two(+x: Nat) -> {Nat.mul(2n, x) == Nat.add(x, x) : Nat}:
+  %Equal.sym(Nat, Nat.add(x, 0n), x, L.nat_add_zero_r(x)) : {Nat.add(x, _) == Nat.add(x, x) : Nat}
+  {==}
+
+# the scales of a matrix never take more than its codes
+def mp_scales_le(+d0: Nat, +d1: Nat) -> {Nat.is_le(mp_mat_scales(d0, d1), mp_mat_codes(d0, d1)) == True{} : Bool}:
+  %L.nat_mul_comm(Nat.mul(mp_blocks(d0), mp_blocks(d1)), 2n) : {Nat.is_le(_, Nat.mul(d0, d1)) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mul(Nat.mul(mp_blocks(d0), mp_blocks(d1)), 2n), Nat.mul(mp_blocks(d0), Nat.mul(mp_blocks(d1), 2n)), L.nat_mul_assoc(mp_blocks(d0), mp_blocks(d1), 2n)) : {Nat.is_le(_, Nat.mul(d0, d1)) == True{} : Bool}
+  L.nat_mul_le_mono(mp_blocks(d0), d0, Nat.mul(mp_blocks(d1), 2n), d1, G.g_nat_div_le(d0, 127n), L.nat_le_trans(Nat.mul(mp_blocks(d1), 2n), Nat.mul(mp_blocks(d1), 128n), d1, L.nat_mul_le_mono_l(mp_blocks(d1), 2n, 128n, {==}), L.nat_align_down_le(d1, 127n)))
+
+def mp_four(+a: Nat, +b: Nat, +c: Nat, +d: Nat, hc: {Nat.is_le(c, a) == True{} : Bool}, hd: {Nat.is_le(d, b) == True{} : Bool}) -> {Nat.is_le(Nat.add(Nat.add(a, b), Nat.add(c, d)), Nat.add(Nat.add(a, b), Nat.add(a, b))) == True{} : Bool}:
+  L.nat_add_le_mono(Nat.add(a, b), Nat.add(a, b), Nat.add(c, d), Nat.add(a, b), L.nat_le_refl(Nat.add(a, b)), L.nat_add_le_mono(c, a, d, b, hc, hd))
+
 # ============================================================================
 # 5. Laws
 # ============================================================================
@@ -443,3 +488,63 @@ law mp_code_budget_leaves_reserve:
 
 def mp_code_budget_leaves_reserve(n, ne, eb, sc, budget, used):
   mp_code_fits(budget, mp_reserve(n, ne, eb, sc), used, Nat.is_le(mp_reserve(n, ne, eb, sc), budget), {==}, Nat.is_le(used, Nat.sub(budget, mp_reserve(n, ne, eb, sc))), {==})
+
+# promise: a cap that holds the BF16 layer and the scales is taken, and the codes get everything the cap has beyond them.
+# harm: a cap that can be served would be refused, or HBM the operator granted would stay unused and the passes would copy more experts.
+# catches: the packed slots refused at every cap (mp_reserve_ok always false)
+law mp_code_budget_gives_rest:
+  for +reserve: Nat
+  for +x: Nat
+  {Bool.and(mp_reserve_ok(Nat.add(reserve, x), reserve), Bool.not(Nat.is_lt(mp_code_budget(Nat.add(reserve, x), reserve), x))) == True{} : Bool}
+
+def mp_code_budget_gives_rest(reserve, x):
+  %Equal.sym(Nat, Nat.sub(Nat.add(reserve, x), reserve), x, L.nat_add_sub_cancel_l(reserve, x)) : {Bool.and(Nat.is_le(reserve, Nat.add(reserve, x)), Bool.not(Nat.is_lt(_, x))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(reserve, Nat.add(reserve, x)), True{}, L.nat_add_le_r(reserve, x)) : {Bool.and(_, Bool.not(Nat.is_lt(x, x))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(x, x), False{}, G.g_nat_lt_irrefl(x)) : {Bool.not(_) == True{} : Bool}
+  {==}
+
+# promise: an admitted matrix width has four scale blocks per row or a multiple of eight, the only counts the expansion kernel's loops take.
+# harm: the kernel would read scale vectors it never loaded and write rows past the matrix.
+# catches: the count check dropped from mp_cols_ok
+law mp_cols_unrolled:
+  for +d: Nat
+  for +cap: Nat
+  {Bool.and(mp_cols_ok(d, cap), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))) == False{} : Bool}
+
+def mp_cols_unrolled(d, cap):
+  G.g_and_tail(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)), Bool.not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n))), G.g_and_not(Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n))))
+
+# promise: the bytes a plan counts for a packed expert cover its codes and the scales of every block of both matrices.
+# harm: the packed layers would take more HBM than the plan counted, past the operator's cap.
+# catches: the scales of the down matrix left out (mp_expert_scales gives the first matrix's alone)
+law mp_expert_covers_tensors:
+  for +h: Nat
+  for +f: Nat
+  {Nat.is_lt(mp_expert_packed(h, f), Nat.add(Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h)), Nat.add(Nat.mul(2n, Nat.mul(Nat.div(h, 128n), Nat.div(Nat.mul(2n, f), 128n))), Nat.mul(2n, Nat.mul(Nat.div(f, 128n), Nat.div(h, 128n)))))) == False{} : Bool}
+
+def mp_expert_covers_tensors(h, f):
+  G.g_nat_lt_irrefl(mp_expert_packed(h, f))
+
+# promise: a packed expert never counts for more than the same weights in BF16, two bytes each.
+# harm: packing layers would take HBM instead of making room, and a cap that fits would be refused.
+# catches: the scales counted for every weight (mp_mat_scales without the division into blocks)
+law mp_expert_packed_smaller:
+  for +h: Nat
+  for +f: Nat
+  {Nat.is_lt(Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h))), mp_expert_packed(h, f)) == False{} : Bool}
+
+def mp_expert_packed_smaller(h, f):
+  %Equal.sym(Nat, Nat.mul(2n, mp_expert_codes(h, f)), Nat.add(mp_expert_codes(h, f), mp_expert_codes(h, f)), mp_two(mp_expert_codes(h, f))) : {Nat.is_lt(_, mp_expert_packed(h, f)) == False{} : Bool}
+  L.nat_le_lt_false(Nat.add(mp_expert_codes(h, f), mp_expert_codes(h, f)), mp_expert_packed(h, f), mp_four(mp_mat_codes(h, Nat.mul(2n, f)), mp_mat_codes(f, h), mp_mat_scales(h, Nat.mul(2n, f)), mp_mat_scales(f, h), mp_scales_le(h, Nat.mul(2n, f)), mp_scales_le(f, h)))
+
+# promise: the bytes a plan counts for an expert in BF16 cover two bytes per weight of both matrices.
+# harm: the BF16 layers would take more HBM than the plan counted, past the operator's cap.
+# catches: the down matrix left out (mp_expert_bf16 gives the gate and up rows alone)
+law mp_expert_bf16_covers:
+  for +h: Nat
+  for +f: Nat
+  {Nat.is_lt(mp_expert_bf16(h, f), Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h)))) == False{} : Bool}
+
+def mp_expert_bf16_covers(h, f):
+  %L.nat_mul_add_dist_l(2n, mp_mat_codes(h, Nat.mul(2n, f)), mp_mat_codes(f, h)) : {Nat.is_lt(_, Nat.mul(2n, Nat.add(Nat.mul(h, Nat.mul(2n, f)), Nat.mul(f, h)))) == False{} : Bool}
+  G.g_nat_lt_irrefl(Nat.mul(2n, mp_expert_codes(h, f)))

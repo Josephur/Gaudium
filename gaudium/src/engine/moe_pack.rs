@@ -27,8 +27,8 @@
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
-    mp_blocks, mp_bytes, mp_code_budget, mp_cols_ok, mp_layer_packed, mp_layers, mp_plan, mp_reserve,
-    mp_reserve_ok, mp_stage_count, mp_whole, MpPlan,
+    mp_bytes, mp_code_budget, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_layer_packed, mp_layers,
+    mp_mat_codes, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, mp_whole, MpPlan,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -38,9 +38,12 @@ pub const MAX_PASS_IDS: u64 = 128;
 /// Kernels of the packed tier.
 pub const PACK_ELFS: [&str; 3] = ["GAUDIUM_MOEEXPAND_ELF", "GAUDIUM_MOEEXPAND2_ELF", "GAUDIUM_MOEPACKIDS_ELF"];
 /// The code tensors of one expert (`EQ12`, `EQ3`) and the BF16 ones it is expanded to.
-pub fn code_bytes(spec: &ModelSpec) -> (u64, u64) {
-    let (e12, e3) = crate::engine::moe_slots::expert_bytes(spec);
-    (e12 / 2, e3 / 2)
+pub fn code_bytes(spec: &ModelSpec) -> Result<(u64, u64), String> {
+    let (h, f) = (spec.hidden, spec.moe_intermediate);
+    f.checked_mul(2)
+        .and_then(|f2| mp_mat_codes(h, f2))
+        .zip(mp_mat_codes(f, h))
+        .ok_or_else(|| "moe cache: the expert sizes overflow".into())
 }
 
 /// Name of the identity table the prefill's whole-layer expansion reads (i32 `{E}`).
@@ -51,10 +54,11 @@ pub const SRC_ALL: &str = "moe_src_all";
 pub const PACKED_KEYS: [(&str, &str, &str); 2] = [("EW12", "EQ12", "ES12"), ("EW3", "EQ3", "ES3")];
 
 /// Bytes of one expert in BF16 and packed (codes and scales of both stacked matrices).
-fn expert_bytes(spec: &ModelSpec) -> (u64, u64) {
-    let (e12, e3) = crate::engine::moe_slots::expert_bytes(spec);
-    let (h, f) = (mp_blocks(spec.hidden), mp_blocks(spec.moe_intermediate));
-    (e12 + e3, (e12 + e3) / 2 + 3 * h * f * 2)
+fn expert_bytes(spec: &ModelSpec) -> Result<(u64, u64), String> {
+    let (h, f) = (spec.hidden, spec.moe_intermediate);
+    mp_expert_bf16(h, f)
+        .zip(mp_expert_packed(h, f))
+        .ok_or_else(|| "moe cache: the expert sizes overflow".into())
 }
 
 /// Why the packed tier cannot hold this model's experts (`None`: it can).
@@ -83,7 +87,7 @@ impl PackPlan {
     /// The packed layout for a cap of `budget` bytes: `Ok(None)` when every expert fits in BF16,
     /// an error that says what is missing when the tier cannot serve the cap.
     pub fn new(spec: &ModelSpec, budget: u64) -> Result<Option<Self>, String> {
-        let (eb, pb) = expert_bytes(spec);
+        let (eb, pb) = expert_bytes(spec)?;
         let (n, ne) = (spec.n_layers, spec.n_experts);
         let plan = mp_plan(n, ne, eb, pb, budget).ok_or("moe cache: the expert sizes overflow")?;
         let p = Self { plan, n, ne, eb, pb };
@@ -116,10 +120,11 @@ impl PackPlan {
         if let Some(why) = unfit(spec) {
             return Err(why);
         }
-        let (eb, pb) = expert_bytes(spec);
-        let (c12, c3) = code_bytes(spec);
+        let (eb, pb) = expert_bytes(spec)?;
+        let (c12, c3) = code_bytes(spec)?;
+        let sc = mp_expert_scales(spec.hidden, spec.moe_intermediate).ok_or("the expert sizes overflow")?;
         let (n, ne) = (spec.n_layers, spec.n_experts);
-        let reserve = mp_reserve(n, ne, eb, pb - c12 - c3).ok_or("the expert sizes overflow")?;
+        let reserve = mp_reserve(n, ne, eb, sc).ok_or("the expert sizes overflow")?;
         if !mp_reserve_ok(budget, reserve) {
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             return Err(format!(
