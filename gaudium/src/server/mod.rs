@@ -1694,7 +1694,8 @@ fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
 /// verifies the rows too.
 fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
     if let (Some(&k), true) = (ks.iter().max(), rows > 0) {
-        ks.push(k.saturating_add(rows));
+        // (the step that verifies the root, the widest width's drafts and every lookup row)
+        ks.push(crate::verified::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
     }
     ks
 }
