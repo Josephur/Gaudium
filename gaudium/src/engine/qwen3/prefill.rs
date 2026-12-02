@@ -1549,15 +1549,15 @@ fn wave_seq(gb: &GraphBuilder, first: FirstHalf) -> Result<String, String> {
                 let pre = pre.map(|n| format!("F:{n},")).unwrap_or_default();
                 Ok(format!("{head},{pre}F={qk},F={sm},G:*,F:*"))
             } else {
-                // several chunk groups: the compiler's own order of the core (every QK GEMM,
-                // then the softmaxes, then the PV GEMMs) pipelines the groups, and a full order
-                // would serialise them (card, 4 groups: 1914 us against 1806 us apart). So only
-                // the second body and a few nodes of the first get a position: the cluster
-                // follows the softmaxes of up to 8 groups (card, 4 groups: 1686 us after all
-                // four, 1705 us after two, 1789 us after one) and of half of them beyond that
-                // (a 131072-token prefill, up to 16 groups: 32.7 s after half, 33.6 s after
-                // all, 34.2 s with one tile in flight).
-                let after = if groups <= 8 { groups } else { groups / 2 };
+                // Keep the compiler's pipeline across QK, softmax and PV groups. With up
+                // to eight groups, the second body's last GEMMs follow all the softmaxes.
+                // With more groups, the shorter FP8 value conversion leaves room for those
+                // GEMMs at the head. Placing them midway stalls the remaining softmaxes.
+                let after = match groups {
+                    0..=8 => groups,
+                    _ if gb.node_io_views().iter().any(|node| node.guid == "gaudium_attn_vnat8") => 0,
+                    _ => groups / 2,
+                };
                 let mid: String = (0..after).map(|g| format!("F=g{g}_softmax,")).collect();
                 Ok(format!("~{head},{mid}G=up_gemm,G:*"))
             }
