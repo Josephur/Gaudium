@@ -46,13 +46,16 @@ function findChrome(given) {
   const cache = join(homedir(), '.cache', 'ms-playwright');
   if (existsSync(cache)) {
     const dirs = readdirSync(cache).sort().reverse();
+    // older and newer cache layouts of the headless shell, then of the full browser
     for (const d of dirs.filter((x) => x.startsWith('chromium_headless_shell-'))) {
-      const p = join(cache, d, 'chrome-linux', 'headless_shell');
-      if (existsSync(p)) return p;
+      for (const p of [join(cache, d, 'chrome-headless-shell-linux64', 'chrome-headless-shell'), join(cache, d, 'chrome-linux', 'headless_shell')]) {
+        if (existsSync(p)) return p;
+      }
     }
     for (const d of dirs.filter((x) => /^chromium-\d+$/.test(x))) {
-      const p = join(cache, d, 'chrome-linux', 'chrome');
-      if (existsSync(p)) return p;
+      for (const p of [join(cache, d, 'chrome-linux64', 'chrome'), join(cache, d, 'chrome-linux', 'chrome')]) {
+        if (existsSync(p)) return p;
+      }
     }
   }
   throw new Error('no Chromium found: give --chrome or set CHROME');
@@ -91,8 +94,20 @@ function tinyPng(w = 32, h = 32) {
 // the browser's fd 3 and read from its fd 4.
 class Cdp {
   constructor(proc) {
-    this.id = 0; this.wait = new Map(); this.handlers = []; this.buf = Buffer.alloc(0);
+    this.id = 0; this.wait = new Map(); this.handlers = []; this.buf = Buffer.alloc(0); this.gone = null;
     this.out = proc.stdio[3];
+    // a browser that exits or crashes fails every pending and later request (no hang, no stray error)
+    const fail = (why) => {
+      if (this.gone) return;
+      this.gone = new Error(`the browser went away: ${why}`);
+      for (const { fail: f } of this.wait.values()) f(this.gone);
+      this.wait.clear();
+    };
+    this.out.on('error', (e) => fail(e.message));
+    proc.stdio[4].on('error', (e) => fail(e.message));
+    proc.stdio[4].on('close', () => fail('its pipe closed'));
+    proc.on('exit', (code, sig) => fail(`exit ${code ?? sig}`));
+    proc.on('error', (e) => fail(e.message));
     proc.stdio[4].on('data', (d) => {
       this.buf = Buffer.concat([this.buf, d]);
       let z;
@@ -110,6 +125,7 @@ class Cdp {
     });
   }
   send(method, params = {}, sessionId) {
+    if (this.gone) return Promise.reject(this.gone);
     const id = ++this.id;
     this.out.write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
     return new Promise((ok, fail) => this.wait.set(id, { ok, fail }));
