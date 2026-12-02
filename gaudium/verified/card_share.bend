@@ -213,6 +213,33 @@ def cs_wants_ticket(+wanted: Nat, blocked: Bool, parked: Bool, stopping: Bool) -
 def cs_abandons_open(loading: Bool, +wanted: Nat, +since_s: Nat, +grace_s: Nat) -> Bool:
   Bool.and(Bool.not(Bool.or(loading, Nat.is_gt(wanted, 0n))), Nat.is_le(grace_s, since_s))
 
+# The device is free: no compute context on it and none being released.
+def cs_device_free(active: Bool, in_release: Bool) -> Bool:
+  Bool.not(Bool.or(active, in_release))
+
+# The load may open the device: the server's turn to open, its lock not lost, the device free.
+def cs_may_load(+s: CsState, lost: Bool, active: Bool, in_release: Bool) -> Bool:
+  Bool.and(cs_may_open(s), Bool.and(Bool.not(lost), cs_device_free(active, in_release)))
+
+# A held server whose old engine is gone may load another model without queueing again: its lock
+# not lost, the device free.
+def cs_may_reopen(+s: CsState, lost: Bool, active: Bool, in_release: Bool) -> Bool:
+  Bool.and(cs_is_held(s), Bool.and(Bool.not(lost), cs_device_free(active, in_release)))
+
+# The waiter ended with the grant: its exit says so, or the queue lists this server as the holder
+# (a waiter stopped between the grant and its exit).
+def cs_granted(exit_ok: Bool, listed: Bool) -> Bool:
+  Bool.or(exit_ok, listed)
+
+# A release is complete: the device is free, and the queue took the lock back (`returned`) or no
+# longer lists this server as the holder.
+def cs_release_done(free: Bool, returned: Bool, listed: Bool) -> Bool:
+  Bool.and(free, Bool.or(returned, Bool.not(listed)))
+
+# The lock is lost: a renewal failed and the queue does not list this server as the holder.
+def cs_lock_lost(renewed: Bool, listed: Bool) -> Bool:
+  Bool.and(Bool.not(renewed), Bool.not(listed))
+
 # ============================================================================
 # 3. Idle rules
 # ============================================================================
@@ -553,6 +580,321 @@ law cs_turn_of_granted_and_held:
   {Bool.and(cs_has_turn(cs_step(CsQueued{}, CsEvGranted{})), cs_has_turn(cs_step(CsOpening{}, CsEvLoaded{}))) == True{} : Bool}
 
 def cs_turn_of_granted_and_held():
+  {==}
+
+# promise: a device with a compute context on it, or one still being released, never counts as free.
+# harm: an engine opened beside another job's context crashes both.
+# catches: the context being released ignored
+law cs_busy_device_not_free:
+  for active: Bool
+  for in_release: Bool
+  {Bool.and(cs_device_free(active, in_release), Bool.or(active, in_release)) == False{} : Bool}
+
+def cs_busy_device_not_free(active, in_release):
+  match active in_release:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a device without a context counts as free.
+# harm: a check that never passes keeps the card from everybody.
+# catches: no device ever counted as free
+law cs_clear_device_is_free:
+  {cs_device_free(False{}, False{}) == True{} : Bool}
+
+def cs_clear_device_is_free():
+  {==}
+
+# promise: the engine loads only in the state that may open the device.
+# harm: an engine opened without the grant can start beside another job.
+# catches: the turn not asked
+law cs_load_only_on_turn:
+  for +s: CsState
+  for lost: Bool
+  for active: Bool
+  for in_release: Bool
+  {Bool.and(cs_may_load(s, lost, active, in_release), Bool.not(cs_may_open(s))) == False{} : Bool}
+
+def cs_load_only_on_turn(s, lost, active, in_release):
+  match s lost active in_release:
+    case CsOff{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{}: {==}
+
+# promise: the engine never loads once its lock is lost or while the device is not free.
+# harm: an engine opened beside another job crashes both.
+# catches: a lost lock ignored
+law cs_load_needs_lock_and_device:
+  for +s: CsState
+  for lost: Bool
+  for active: Bool
+  for in_release: Bool
+  {Bool.and(cs_may_load(s, lost, active, in_release), Bool.or(lost, Bool.not(cs_device_free(active, in_release)))) == False{} : Bool}
+
+def cs_load_needs_lock_and_device(s, lost, active, in_release):
+  match s lost active in_release:
+    case CsOff{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{}: {==}
+
+# promise: a granted server with its lock and a free device may load.
+# harm: a server that is never allowed to load keeps the card and answers nobody.
+# catches: the device check the wrong way round (a load only onto a busy device)
+law cs_granted_server_loads:
+  {cs_may_load(CsOpening{}, False{}, False{}, False{}) == True{} : Bool}
+
+def cs_granted_server_loads():
+  {==}
+
+# promise: another model is loaded without queueing only by a server that holds the card, its lock not lost and the device free.
+# harm: a server whose lock was broken reopens the device beside the next job.
+# catches: a lost lock ignored
+law cs_reopen_needs_lock_and_device:
+  for +s: CsState
+  for lost: Bool
+  for active: Bool
+  for in_release: Bool
+  {Bool.and(cs_may_reopen(s, lost, active, in_release), Bool.or(Bool.not(cs_is_held(s)), Bool.or(lost, Bool.not(cs_device_free(active, in_release))))) == False{} : Bool}
+
+def cs_reopen_needs_lock_and_device(s, lost, active, in_release):
+  match s lost active in_release:
+    case CsOff{} True{} True{} True{}: {==}
+    case CsOff{} True{} True{} False{}: {==}
+    case CsOff{} True{} False{} True{}: {==}
+    case CsOff{} True{} False{} False{}: {==}
+    case CsOff{} False{} True{} True{}: {==}
+    case CsOff{} False{} True{} False{}: {==}
+    case CsOff{} False{} False{} True{}: {==}
+    case CsOff{} False{} False{} False{}: {==}
+    case CsQueued{} True{} True{} True{}: {==}
+    case CsQueued{} True{} True{} False{}: {==}
+    case CsQueued{} True{} False{} True{}: {==}
+    case CsQueued{} True{} False{} False{}: {==}
+    case CsQueued{} False{} True{} True{}: {==}
+    case CsQueued{} False{} True{} False{}: {==}
+    case CsQueued{} False{} False{} True{}: {==}
+    case CsQueued{} False{} False{} False{}: {==}
+    case CsOpening{} True{} True{} True{}: {==}
+    case CsOpening{} True{} True{} False{}: {==}
+    case CsOpening{} True{} False{} True{}: {==}
+    case CsOpening{} True{} False{} False{}: {==}
+    case CsOpening{} False{} True{} True{}: {==}
+    case CsOpening{} False{} True{} False{}: {==}
+    case CsOpening{} False{} False{} True{}: {==}
+    case CsOpening{} False{} False{} False{}: {==}
+    case CsHeld{} True{} True{} True{}: {==}
+    case CsHeld{} True{} True{} False{}: {==}
+    case CsHeld{} True{} False{} True{}: {==}
+    case CsHeld{} True{} False{} False{}: {==}
+    case CsHeld{} False{} True{} True{}: {==}
+    case CsHeld{} False{} True{} False{}: {==}
+    case CsHeld{} False{} False{} True{}: {==}
+    case CsHeld{} False{} False{} False{}: {==}
+    case CsYielding{} True{} True{} True{}: {==}
+    case CsYielding{} True{} True{} False{}: {==}
+    case CsYielding{} True{} False{} True{}: {==}
+    case CsYielding{} True{} False{} False{}: {==}
+    case CsYielding{} False{} True{} True{}: {==}
+    case CsYielding{} False{} True{} False{}: {==}
+    case CsYielding{} False{} False{} True{}: {==}
+    case CsYielding{} False{} False{} False{}: {==}
+    case CsStuck{} True{} True{} True{}: {==}
+    case CsStuck{} True{} True{} False{}: {==}
+    case CsStuck{} True{} False{} True{}: {==}
+    case CsStuck{} True{} False{} False{}: {==}
+    case CsStuck{} False{} True{} True{}: {==}
+    case CsStuck{} False{} True{} False{}: {==}
+    case CsStuck{} False{} False{} True{}: {==}
+    case CsStuck{} False{} False{} False{}: {==}
+
+# promise: a server that holds the card with the device free may load another model without queueing again.
+# harm: every model switch would wait in the queue behind other jobs.
+# catches: the device check the wrong way round
+law cs_held_server_reopens:
+  {cs_may_reopen(CsHeld{}, False{}, False{}, False{}) == True{} : Bool}
+
+def cs_held_server_reopens():
+  {==}
+
+# promise: a grant that the waiter's exit or the holder record shows is always noticed.
+# harm: a granted lock that nobody knows about keeps the card from everybody until its lease ends.
+# catches: the holder record not asked (a grant just before the waiter was stopped is missed)
+law cs_grant_is_seen:
+  for exit_ok: Bool
+  for listed: Bool
+  {Bool.or(cs_granted(exit_ok, listed), Bool.not(Bool.or(exit_ok, listed))) == True{} : Bool}
+
+def cs_grant_is_seen(exit_ok, listed):
+  match exit_ok listed:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: without the waiter's success and without the holder record there is no grant.
+# harm: a refused server that opens the device can start beside another job.
+# catches: every waiter's end counted as a grant
+law cs_no_grant_without_sign:
+  {cs_granted(False{}, False{}) == False{} : Bool}
+
+def cs_no_grant_without_sign():
+  {==}
+
+# promise: a release is never complete while the device is not free.
+# harm: the lock given back over a busy device lets the next job open it on top.
+# catches: the device state ignored
+law cs_release_needs_free_device:
+  for returned: Bool
+  for listed: Bool
+  {cs_release_done(False{}, returned, listed) == False{} : Bool}
+
+def cs_release_needs_free_device(returned, listed):
+  match returned listed:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a release the queue did not take, with this server still the listed holder, is not complete.
+# harm: a server that forgets a lock it still holds queues behind itself and the card idles.
+# catches: a failed unlock counted as done
+law cs_listed_lock_not_released:
+  for free: Bool
+  {cs_release_done(free, False{}, True{}) == False{} : Bool}
+
+def cs_listed_lock_not_released(free):
+  match free:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: with the device free, a release is complete once the queue took the lock back or no longer lists this server.
+# harm: a release that never completes leaves the server stuck with the card free.
+# catches: the queue's answer ignored (only an unlisted server is done)
+law cs_returned_lock_released:
+  for returned: Bool
+  for listed: Bool
+  {Bool.or(cs_release_done(True{}, returned, listed), Bool.and(Bool.not(returned), listed)) == True{} : Bool}
+
+def cs_returned_lock_released(returned, listed):
+  match returned listed:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a lock that was renewed, or that the queue still lists as this server's, is not lost.
+# harm: one failed renewal drops a loaded engine and the conversation's cache.
+# catches: a failed renewal alone counted as lost
+law cs_listed_or_renewed_not_lost:
+  for renewed: Bool
+  for listed: Bool
+  {Bool.and(cs_lock_lost(renewed, listed), Bool.or(renewed, listed)) == False{} : Bool}
+
+def cs_listed_or_renewed_not_lost(renewed, listed):
+  match renewed listed:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a lock that cannot be renewed and is not listed as this server's is lost.
+# harm: a server that keeps a broken lock's card can meet the next job on the device.
+# catches: never counted as lost
+law cs_broken_lock_is_lost:
+  {cs_lock_lost(False{}, False{}) == True{} : Bool}
+
+def cs_broken_lock_is_lost():
   {==}
 
 # promise: a server that no request waits for wants no ticket, so it neither joins nor stays in the queue.

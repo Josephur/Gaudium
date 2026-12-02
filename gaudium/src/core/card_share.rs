@@ -10,8 +10,9 @@
 //! is `cs_idle_action`.
 
 use crate::verified::{
-    cs_abandons_open, cs_has_ticket, cs_has_turn, cs_holds_lock, cs_idle_action, cs_joins_queue,
-    cs_leaves_queue, cs_may_open, cs_starts_open, cs_step, cs_unlocks, cs_wants_ticket, CsAction,
+    cs_abandons_open, cs_device_free, cs_granted, cs_has_ticket, cs_has_turn, cs_holds_lock,
+    cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_lock_lost, cs_may_load, cs_may_open,
+    cs_may_reopen, cs_release_done, cs_starts_open, cs_step, cs_unlocks, cs_wants_ticket, CsAction,
     CsEvent, CsState,
 };
 
@@ -69,6 +70,17 @@ impl CardMember {
         cs_may_open(self.state)
     }
 
+    /// The engine may load now: the turn to open, the lock not lost, the device free.
+    pub fn may_load(&self, lost: bool, active: bool, in_release: bool) -> bool {
+        cs_may_load(self.state, lost, active, in_release)
+    }
+
+    /// A held server may load another model without queueing again: the lock not lost, the
+    /// device free.
+    pub fn may_reopen(&self, lost: bool, active: bool, in_release: bool) -> bool {
+        cs_may_reopen(self.state, lost, active, in_release)
+    }
+
     /// The server has the card's turn: the engine may load, or is loaded.
     pub fn has_turn(&self) -> bool {
         cs_has_turn(self.state)
@@ -109,6 +121,27 @@ pub fn state_name(s: CsState) -> &'static str {
 /// longer wants one leaves the queue.
 pub fn wants_ticket(wanted: u64, blocked: bool, parked: bool, stopping: bool) -> bool {
     cs_wants_ticket(wanted, blocked, parked, stopping)
+}
+
+/// The device is free: no compute context (`active`) and none being released.
+pub fn device_free(active: bool, in_release: bool) -> bool {
+    cs_device_free(active, in_release)
+}
+
+/// The waiter ended with the grant: its exit says so, or the queue lists this server as holder.
+pub fn granted(exit_ok: bool, listed: bool) -> bool {
+    cs_granted(exit_ok, listed)
+}
+
+/// A release is complete: the device is free, and the queue took the lock back or no longer
+/// lists this server as holder.
+pub fn release_done(free: bool, returned: bool, listed: bool) -> bool {
+    cs_release_done(free, returned, listed)
+}
+
+/// The lock is lost: it was not renewed and the queue does not list this server as holder.
+pub fn lock_lost(renewed: bool, listed: bool) -> bool {
+    cs_lock_lost(renewed, listed)
 }
 
 /// A grant that no load and no request uses is given back `grace_s` after it came.
@@ -184,6 +217,28 @@ mod tests {
 
     fn run(m: &mut CardMember, evs: &[CsEvent]) -> Vec<Effects> {
         evs.iter().map(|e| m.apply(*e)).collect()
+    }
+
+    #[test]
+    fn device_lock_and_grant_facts() {
+        assert!(device_free(false, false));
+        assert!(!device_free(true, false) && !device_free(false, true));
+        let mut m = CardMember::new();
+        assert!(!m.may_load(false, false, false), "no grant");
+        m.apply(CsEvent::CsEvWant);
+        m.apply(CsEvent::CsEvGranted);
+        assert!(m.may_load(false, false, false) && !m.may_reopen(false, false, false));
+        assert!(
+            !m.may_load(true, false, false),
+            "the lock was broken from outside"
+        );
+        m.apply(CsEvent::CsEvLoaded);
+        assert!(m.may_reopen(false, false, false) && !m.may_load(false, false, false));
+        assert!(!m.may_reopen(true, false, false) && !m.may_reopen(false, false, true));
+        assert!(granted(true, false) && granted(false, true) && !granted(false, false));
+        assert!(release_done(true, true, true) && release_done(true, false, false));
+        assert!(!release_done(true, false, true) && !release_done(false, true, false));
+        assert!(lock_lost(false, false) && !lock_lost(false, true) && !lock_lost(true, false));
     }
 
     #[test]
@@ -268,7 +323,10 @@ mod tests {
     fn a_ticket_needs_a_waiting_request_and_a_server_that_runs() {
         assert!(wants_ticket(1, false, false, false));
         assert!(!wants_ticket(0, false, false, false));
-        assert!(!wants_ticket(3, true, false, false), "the pause after a refusal");
+        assert!(
+            !wants_ticket(3, true, false, false),
+            "the pause after a refusal"
+        );
         assert!(!wants_ticket(3, false, true, false), "parked");
         assert!(!wants_ticket(3, false, false, true), "stopping");
     }
