@@ -434,7 +434,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = (uint32_t)T;
         return put_elf_tag(out, "GAUDIUM_A128POST_ELF", att_tag(NKVs, NHs / NKVs));
     }
-    if (g == "gaudium_attn128_combine") {   // ao_part f32 {128,R,B}, stats f32 {64,2,R,B} -> ao f32 {128,R,G}; params: nch [, unroll]
+    if (g == "gaudium_attn128_combine") {   // ao_part f32 {128,R,B}, stats f32 {64,2,R,B} -> ao f32 {128,R,G}; params: nch [, combine mode]
         if (p->inputTensorNr != 2) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
         const TensorDataType in[2] = {DATA_F32, DATA_F32}, ot[1] = {DATA_F32};
@@ -449,6 +449,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < 2; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], O, -1);
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = nch;
+        if (node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_A128COMB_PAIR_ELF");
         return put_elf(out, node_u32(p, 1) ? "GAUDIUM_A128COMBX_ELF" : "GAUDIUM_A128COMB_ELF");
     }
     if (g == "gaudium_attn_softmax") {
@@ -610,7 +611,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = node_u32(p, 0);   // key order: 0 natural, 1 the FP8 P's byte order
         return put_elf(out, "GAUDIUM_AVNAT_ELF");
     }
-    if (g == "gaudium_attn_combine") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch
+    if (g == "gaudium_attn_combine") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch [, combine mode]
         const bool fresh = p->inputTensorNr == 4;
         if (p->inputTensorNr != 2 && p->inputTensorNr != 4) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
@@ -629,7 +630,8 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], O, -1);
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = nch;
-        if (!fresh && node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_ELF");   // node param 1 = 1: the -DUNROLL prefill build (bit-identical)
+        if (!fresh && node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_ACOMB_PAIR_ELF");
+        if (!fresh && node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_ELF");
         return put_elf(out, fresh ? "GAUDIUM_ACOMBF_ELF" : "GAUDIUM_ACOMB_ELF");
     }
     if (g == "gaudium_attn_post_f32") {   // ao f32 {256, 6T, 4} (lane order), qg bf16 {12288, T} -> core bf16 {6144, T}

@@ -70,7 +70,7 @@ pub struct PrefillOpts {
     /// Conv prep / gated norm kernels of the MME form: 0 = one point per channel block,
     /// 1 = row-parallel (two tables per kernel), 2 = row-parallel, one table per kernel.
     pub rows: u32,
-    /// Tile attention recipes use the fast-`exp` chunk softmax and the unrolled combine.
+    /// Tile attention recipes use the fast-`exp` chunk softmax and the paired-row combine.
     pub fastexp: bool,
     /// Chunk groups of a tile attention layer (1 = one QK / softmax / PV node each).
     pub groups: u64,
@@ -294,9 +294,9 @@ impl TileForm {
         if self.fastexp {
             v.push("GAUDIUM_ASOFTCX_ELF");
             v.push(if spec.head_dim == 128 {
-                "GAUDIUM_A128COMBX_ELF"
+                "GAUDIUM_A128COMB_PAIR_ELF"
             } else {
-                "GAUDIUM_ACOMBX_ELF"
+                "GAUDIUM_ACOMB_PAIR_ELF"
             });
         }
         if self.s16 > 0 {
@@ -523,6 +523,8 @@ fn append_attn_first_tile(
     // the half-width core reads BF16 caches: an FP8 layer never takes it, whatever the form
     // (`kv_half_core_taken`)
     let gsz = chunk_groups(nch, form.groups);
+    // Mode 2 selects the paired-row kernel for tile prefill.
+    let comb = u32_params(&[nch as u32, 2]);
     if gsz.len() == 1 && !s16 {
         // one group: the plain node chain with the tile builds of the softmax and the combine
         let scores = gb.add_persistent_tensor(
@@ -549,7 +551,7 @@ fn append_attn_first_tile(
             format!("{lpfx}combine"),
             &[ao_part, stats],
             &[ao],
-            &u32_params(&[nch as u32, 1]),
+            &comb,
         );
     } else {
         // half-width core: queries in the score unit of the 128-lane softmax, V chunks in the
@@ -668,7 +670,6 @@ fn append_attn_first_tile(
             sts.push(stg);
             c0 += n;
         }
-        let comb = u32_params(&[nch as u32, 1]);
         if gsz.len() > 1 {
             let ao_part =
                 gb.add_persistent_tensor(format!("{lpfx}ao_part"), SynDataType::Float, &[dh, r, b]);
@@ -2435,6 +2436,23 @@ mod tests {
                 2,
                 "C{nch}"
             );
+        }
+    }
+
+    #[test]
+    fn fast_attention_tiles_require_the_paired_combine_for_their_head_width() {
+        let mut spec = dense_spec();
+        let fast = TileForm { fastexp: true, ..TileForm::PLAIN };
+        for (head_dim, elf) in [
+            (128, "GAUDIUM_A128COMB_PAIR_ELF"),
+            (256, "GAUDIUM_ACOMB_PAIR_ELF"),
+        ] {
+            spec.head_dim = head_dim;
+            let combines: Vec<_> = fast.extra_elfs(&spec).into_iter()
+                .filter(|name| name.contains("COMB"))
+                .collect();
+            assert_eq!(combines, [elf]);
+            assert!(!TileForm::PLAIN.extra_elfs(&spec).contains(&elf));
         }
     }
 

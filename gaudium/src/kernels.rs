@@ -22,6 +22,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     // Core Qwen3 / Qwen3.5 attention & fused add+norm
     ("GAUDIUM_A128COMB_ELF", "attn128_combine_gaudi2.o"),
     ("GAUDIUM_A128COMBX_ELF", "attn128_combinex_gaudi2.o"),
+    ("GAUDIUM_A128COMB_PAIR_ELF", "attn128_combine_pair_gaudi2.o"),
     ("GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"),
     ("GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"),
     ("GAUDIUM_ZERO_ELF", "zero_gaudi2.o"),
@@ -45,6 +46,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ACOMB_ELF", "attn_combine_gaudi2.o"),
     ("GAUDIUM_ACOMBF_ELF", "attn_combinef_gaudi2.o"),
     ("GAUDIUM_ACOMBX_ELF", "attn_combinex_gaudi2.o"),
+    ("GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"),
     ("GAUDIUM_APOST_ELF", "attn_post_gaudi2.o"),
     ("GAUDIUM_APOSTF_ELF", "attn_post_f32_gaudi2.o"),
     ("GAUDIUM_KVCOMMIT_ELF", "kv_commit_gaudi2.o"),

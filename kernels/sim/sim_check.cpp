@@ -101,7 +101,7 @@ struct Glue {
 static unsigned int g_cycles = 0;
 static std::string g_note;   // what a passing case measured, printed beside its result
 static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins, std::vector<Buf*> outs,
-                            std::vector<uint32_t> node_params = {}) {
+                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr) {
     std::vector<Tensor> in_t, out_t;
     for (Buf* b : ins) in_t.push_back(gc_tensor(*b));
     for (Buf* b : outs) out_t.push_back(gc_tensor(*b));
@@ -127,6 +127,14 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
     k.kernel.elfSize = static_cast<uint32_t>(elf.size());
     GlueCodeReturn r = glue.instantiate(&p, &k);
     if (r != GLUE_SUCCESS) return "the glue refused the instantiation (GlueCodeReturn " + std::to_string(static_cast<int>(r)) + ")";
+    if (expected_elf) {
+        using ElfGet = int (*)(const char*, const unsigned char**, uint64_t*);
+        auto get = reinterpret_cast<ElfGet>(dlsym(glue.lib, "GaudiumElfGet"));
+        const unsigned char* expected = nullptr;
+        uint64_t size = 0;
+        if (!get || !get(expected_elf, &expected, &size) || size != k.kernel.elfSize || memcmp(expected, elf.data(), size))
+            return std::string("glue did not select ") + expected_elf;
+    }
     std::vector<tpc_tests::TensorDesc2> desc;
     for (Buf* b : ins) desc.push_back(descriptor(*b));
     for (Buf* b : outs) desc.push_back(descriptor(*b));
@@ -226,9 +234,53 @@ static std::string case_attn_prepq(Glue& g) {
     return "";
 }
 
+// The prefill combine must merge every row in the same FP32 order as the plain kernel.
+static std::string case_attn_combine_pair(Glue& g) {
+    constexpr uint64_t rows = 5, groups = 2;
+    std::mt19937 rng(155);
+    for (uint64_t head : {128u, 256u}) {
+        const char* guid = head == 128 ? "gaudium_attn128_combine" : "gaudium_attn_combine";
+        const char* plain_elf = head == 128 ? "GAUDIUM_A128COMB_ELF" : "GAUDIUM_ACOMB_ELF";
+        const char* unrolled_elf = head == 128 ? "GAUDIUM_A128COMBX_ELF" : "GAUDIUM_ACOMBX_ELF";
+        const char* paired_elf = head == 128 ? "GAUDIUM_A128COMB_PAIR_ELF" : "GAUDIUM_ACOMB_PAIR_ELF";
+        for (uint32_t chunks : {7u, 64u}) {
+            Buf part(DATA_F32, {head, rows, groups * chunks});
+            Buf stats(DATA_F32, {64, 2, rows, groups * chunks});
+            Buf plain(DATA_F32, {head, rows, groups}), unrolled(DATA_F32, plain.sizes), paired(DATA_F32, plain.sizes);
+            // Different initial bytes detect an unwritten output, including the odd row at the end.
+            memset(paired.bytes.data(), 0xff, paired.bytes.size());
+            for (uint64_t batch = 0; batch < groups * chunks; ++batch) {
+                for (uint64_t row = 0; row < rows; ++row) {
+                    const uint64_t index = batch * rows + row;
+                    const bool masked = batch >= groups && (batch + row) % 5 == 0;
+                    const float m = masked ? -1e30f : float(int(rng() % 701) - 350) / 70.f;
+                    const float s = masked ? 0.f : float(1 + rng() % 300) / 11.f;
+                    for (uint64_t lane = 0; lane < 64; ++lane) {
+                        stats.f32()[128 * index + lane] = m;
+                        stats.f32()[128 * index + 64 + lane] =
+                            lane % 3 == 0 && !masked ? std::nextafter(s, s + 1.f) : s;
+                    }
+                    for (uint64_t channel = 0; channel < head; ++channel)
+                        part.f32()[head * index + channel] = masked ? 0.f : float(int(rng() % 4001) - 2000) / 31.f;
+                }
+            }
+            std::string error = simulate(g, guid, {&part, &stats}, {&plain}, {chunks, 0}, plain_elf);
+            if (!error.empty()) return "plain: " + error;
+            error = simulate(g, guid, {&part, &stats}, {&unrolled}, {chunks, 1}, unrolled_elf);
+            if (!error.empty()) return "unrolled: " + error;
+            error = simulate(g, guid, {&part, &stats}, {&paired}, {chunks, 2}, paired_elf);
+            if (!error.empty()) return "paired: " + error;
+            if (paired.bytes != plain.bytes || unrolled.bytes != plain.bytes)
+                return "outputs differ for head width " + std::to_string(head) + " and " + std::to_string(chunks) + " chunks";
+        }
+    }
+    return "";
+}
+
 static const Case CASES[] = {
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
+    {"attn_combine_pair", case_attn_combine_pair},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
     {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
@@ -257,7 +309,11 @@ int main(int argc, char** argv) {
     const char* elfs[][2] = {{"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
-                             {"GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"}};
+                             {"GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"},
+                             {"GAUDIUM_ACOMB_ELF", "attn_combine_gaudi2.o"}, {"GAUDIUM_ACOMBX_ELF", "attn_combinex_gaudi2.o"},
+                             {"GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"},
+                             {"GAUDIUM_A128COMB_ELF", "attn128_combine_gaudi2.o"}, {"GAUDIUM_A128COMBX_ELF", "attn128_combinex_gaudi2.o"},
+                             {"GAUDIUM_A128COMB_PAIR_ELF", "attn128_combine_pair_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;
