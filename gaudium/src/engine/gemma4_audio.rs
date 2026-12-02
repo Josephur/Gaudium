@@ -182,10 +182,12 @@ impl G4aDims {
         Ok(())
     }
 
-    /// Values of a soft token's input row to the encoder's first linear layer (stage 2's bins
-    /// times its channels).
+    /// Values of a soft token's input row to the encoder's first linear layer: its stage-2 bins
+    /// of `c1` channels each, bin-major (`g4a_s2_positions`; every (bin, channel) value's index
+    /// `g4a_s1_row(f, c, c1)` lies inside: `g4a_s2_positions_cover`). The checkpoint's weight is
+    /// checked against it at load.
     pub fn in_width(&self) -> u64 {
-        self.f1 * self.c1
+        g4a_s2_positions(self.f1, self.c1)
     }
 
     /// Positions of stage 1 in a recipe of `rows` soft tokens; the zero row is this index.
