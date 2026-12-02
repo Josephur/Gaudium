@@ -187,6 +187,49 @@ def ms_plan(+n: Nat, +ne: Nat, +eb: Nat, +budget: Nat, +host: Nat, +need: Nat) -
 def ms_stage_sid(+s: Nat, +j: Nat) -> Nat:
   Nat.add(s, j)
 
+# An expert's entry of a spilled layer's prefill table: the slot it is in, the index past the `s` slots it is
+# staged at, or nothing.
+type MsEntry is Data:
+  MsInSlot{slot: Nat}
+  MsStaged{sid: Nat}
+  MsAbsent{}
+
+def ms_out(+sid: Nat, needed: Bool) -> MsEntry:
+  match needed:
+    case True{}:
+      MsStaged{sid}
+    case False{}:
+      MsAbsent{}
+
+# The entry of an expert that is in slot `slot` (`held`) or in none, for a prefill whose rows route to it
+# (`needed`) or not; `j` experts are staged before it.
+# rusty-bends: total
+def ms_place(held: Bool, +slot: Nat, needed: Bool, +s: Nat, +j: Nat) -> MsEntry:
+  match held:
+    case True{}:
+      MsInSlot{slot}
+    case False{}:
+      ms_out(ms_stage_sid(s, j), needed)
+
+# Index the expert-select node reads the entry's expert at, and whether there is one.
+def ms_entry_index(e: MsEntry) -> Nat:
+  match e:
+    case MsInSlot{slot}:
+      slot
+    case MsStaged{sid}:
+      sid
+    case MsAbsent{}:
+      0n
+
+def ms_entry_absent(e: MsEntry) -> Bool:
+  match e:
+    case MsInSlot{_}:
+      False{}
+    case MsStaged{_}:
+      False{}
+    case MsAbsent{}:
+      True{}
+
 # ============================================================================
 # 4. Proof helpers
 # ============================================================================
@@ -453,6 +496,37 @@ law ms_stage_sid_distinct:
 
 def ms_stage_sid_distinct(s, j):
   L.nat_add_sub_cancel_l(s, j)
+
+# promise: an expert the prefill's rows route to always has an entry, in a slot or staged.
+# harm: the expert would not be expanded and its rows computed with the weights an earlier layer left there.
+# catches: the staged case kept for the experts no row routes to (ms_out's arms swapped)
+law ms_place_never_skips:
+  for +slot: Nat
+  for +s: Nat
+  for +j: Nat
+  for held: Bool
+  {ms_entry_absent(ms_place(held, slot, True{}, s, j)) == False{} : Bool}
+
+def ms_place_never_skips(slot, s, j, held):
+  match held:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: an expert in a slot is read from that slot, and one the rows route to that is in none from its own staged position.
+# harm: the rows would be computed with another expert's weights.
+# catches: the staged index given to an expert that is in a slot (ms_place's arms swapped)
+law ms_place_reads_its_own:
+  for +slot: Nat
+  for +s: Nat
+  for +j: Nat
+  for needed: Bool
+  {Bool.and(Nat.is_eq(ms_entry_index(ms_place(True{}, slot, needed, s, j)), slot), Nat.is_eq(ms_entry_index(ms_place(False{}, slot, True{}, s, j)), ms_stage_sid(s, j))) == True{} : Bool}
+
+def ms_place_reads_its_own(slot, s, j, needed):
+  %Equal.sym(Bool, Nat.is_eq(slot, slot), True{}, G.g_nat_eq_refl(slot)) : {Bool.and(_, Nat.is_eq(ms_stage_sid(s, j), ms_stage_sid(s, j))) == True{} : Bool}
+  G.g_nat_eq_refl(ms_stage_sid(s, j))
 
 def ms_need_go(+k: Nat, +t: Nat, +rows: Nat, b: Bool, e: {Nat.is_le(t, rows) == b : Bool}) -> {Bool.and(b, Nat.is_lt(Nat.mul(k, rows), Nat.mul(k, t))) == False{} : Bool}:
   match b:
