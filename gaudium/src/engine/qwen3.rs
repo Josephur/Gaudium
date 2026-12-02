@@ -81,6 +81,8 @@ pub struct Qwen3Config {
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (0 = the tokens of one largest image).
     pub vision_max_tokens: u64,
+    /// Audio soft tokens one request may hold (models with an audio encoder); 0 = no audio input.
+    pub audio_max_tokens: u64,
     /// Patch counts whose tower recipes are compiled at start-up (others on first use).
     pub vision_precompile: Vec<u64>,
     /// Further patch counts whose tower recipes `build_cache` compiles into the recipe cache
@@ -156,6 +158,7 @@ impl Qwen3Config {
             verbose: false,
             vision_max_patches: 0,
             vision_max_tokens: 0,
+            audio_max_tokens: 0,
             vision_precompile: Vec::new(),
             vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,

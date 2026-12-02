@@ -62,6 +62,7 @@ use crate::vision::VisionSpec;
 
 mod a2ui;
 mod anthropic;
+mod audio_in;
 mod documents;
 mod chat;
 mod chat_fields;
@@ -130,6 +131,9 @@ const CANCEL_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30
 /// image tokens per request.
 pub const DEFAULT_VISION_MAX_PATCHES: u64 = 4096;
 pub const DEFAULT_VISION_MAX_TOKENS: u64 = 16_384;
+/// Audio soft tokens one request may hold on a model with audio input (`--audio-max-tokens`):
+/// one 30 s clip, where the E sizes' processor cuts a clip.
+pub const DEFAULT_AUDIO_MAX_TOKENS: u64 = 750;
 
 #[derive(Debug, Clone)]
 pub struct ModelSpecEntry {
@@ -185,6 +189,8 @@ pub struct ServerConfig {
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (the tower's embedding buffer).
     pub vision_max_tokens: u64,
+    /// Audio soft tokens one request may hold on a model with audio input (0 = no audio input).
+    pub audio_max_tokens: u64,
     /// Prefix reuse across requests: positions of the previous prompt whose recurrent state an
     /// engine keeps on the card (0 = off; a load keeps as many as fit beside the context).
     pub prefix_slots: u64,
@@ -286,6 +292,8 @@ struct RegisteredModel {
     vision: Option<VisionServe>,
     /// The model's own context limit (`ModelText::max_positions`), read once at registration.
     n_ctx_train: Option<u64>,
+    /// Audio input: what the model's encoder is loaded for. `None`: no audio.
+    audio: Option<audio_in::AudioServe>,
     /// Lanes the model is served with (`--parallel`; 1 = one request at a time).
     lanes: usize,
 }
@@ -1004,6 +1012,18 @@ impl AppState {
         // what a request's images and videos must fit (the Web UI sizes its estimates by it)
         let vision = m.vision.is_some();
         let video = m.vision.as_ref().is_some_and(|v| v.spec.video.is_some());
+        // what a request's audio clips must fit (the Web UI's recorder stops at the clip limit)
+        let audio = m.audio.is_some();
+        let audio_limits = match &m.audio {
+            Some(a) => format!(
+                "{{\"max_clip_s\":{},\"max_clip_tokens\":{},\"max_tokens\":{},\"rate\":{}}}",
+                a.max_clip_s(),
+                a.budget.clip_tokens,
+                a.budget.request_tokens,
+                crate::audio::RATE
+            ),
+            None => "null".into(),
+        };
         let vision_limits = match &m.vision {
             Some(v) => format!(
                 "{{\"max_patches\":{},\"max_tokens\":{},\"patch\":{},\"merge\":{},\"min_pixels\":{},\
@@ -1033,8 +1053,8 @@ impl AppState {
              \"timings_per_token\":false,\"reasoning_format\":\"auto\",\"speculative\":{speculative},\
              \"samplers\":[\"top_k\",\"top_p\",\"min_p\",\"temperature\"]}}}},\
              \"total_slots\":{},\"model_alias\":{},\"model_path\":{},\
-             \"modalities\":{{\"vision\":{vision},\"audio\":false,\"video\":{video}}},\
-             \"vision\":{vision_limits},\
+             \"modalities\":{{\"vision\":{vision},\"audio\":{audio},\"video\":{video}}},\
+             \"vision\":{vision_limits},\"audio\":{audio_limits},\
              \"endpoint_slots\":true,\"endpoint_props\":false,\"endpoint_metrics\":false,\"ui\":{},\
              \"ui_settings\":{{}},\"chat_template\":{family},\
              \"chat_template_caps\":{{\"supports_string_content\":true,\"supports_typed_content\":true,\
@@ -1521,13 +1541,20 @@ fn effort_override(
 
 /// The `architecture.input_modalities` of a model list entry: text and documents (a PDF's text
 /// layer and text files, read for any model) always, images and videos when the model is served
-/// with its vision tower.
-fn input_modalities_json(m: &RegisteredModel) -> &'static str {
-    match &m.vision {
-        Some(v) if v.spec.video.is_some() => "[\"text\",\"file\",\"image\",\"video\"]",
-        Some(_) => "[\"text\",\"file\",\"image\"]",
-        None => "[\"text\",\"file\"]",
+/// with its vision tower, audio when it is served with its audio encoder.
+fn input_modalities_json(m: &RegisteredModel) -> String {
+    let mut out = String::from("[\"text\",\"file\"");
+    if let Some(v) = &m.vision {
+        out.push_str(",\"image\"");
+        if v.spec.video.is_some() {
+            out.push_str(",\"video\"");
+        }
     }
+    if m.audio.is_some() {
+        out.push_str(",\"audio\"");
+    }
+    out.push(']');
+    out
 }
 
 /// The `chat_template` family name `/props` reports.
@@ -1681,6 +1708,11 @@ fn engine_config_of(
         // `--build-cache` also compiles the sizes that usual pictures come to
         if let Ok(Some(serve)) = vision_serve_of(cfg, id, dir, max_ctx) {
             qcfg.vision_cache_sizes = serve.common_patch_counts();
+        }
+        // audio input (the encoder's soft tokens land in the image path's feature buffer): the
+        // registration's rule, so a load plans what the server advertises
+        if let Ok(Some(_)) = audio_in::audio_serve_of(dir, cfg.audio_max_tokens, true) {
+            qcfg.audio_max_tokens = cfg.audio_max_tokens;
         }
     }
     if let Some((_, opts)) = cfg.per_model.iter().find(|(k, _)| k == id) {
@@ -2000,6 +2032,17 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 v.max_tokens,
             );
         }
+        let audio = audio_in::audio_serve_of(&entry.dir, cfg.audio_max_tokens, vision.is_some())
+            .map_err(|e| format!("audio input of '{}': {e}", entry.id))?;
+        if let Some(a) = &audio {
+            eprintln!(
+                "[server] model '{}': audio input, clips up to {} soft tokens ({:.1} s), {} audio tokens per request",
+                entry.id,
+                a.budget.clip_tokens,
+                a.max_clip_s(),
+                a.budget.request_tokens,
+            );
+        }
         let lanes = lanes_of(&cfg, &entry.id, &spec);
         models.push(RegisteredModel {
             id: entry.id.clone(),
@@ -2020,6 +2063,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
                 .unwrap_or(false),
             n_ctx_train: text.max_positions(),
+            audio,
             lanes,
         });
     }
@@ -3237,7 +3281,7 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         }
     };
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let (ids, media) = match tokenize_prompt(m, &prompt, false) {
+    let (ids, media, clips) = match tokenize_prompt(m, &prompt, false) {
         Ok(x) => x,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
@@ -3262,8 +3306,13 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         200,
         &format!(
             "{{\"n_prompt_tokens\":{n_prompt},\"n_ctx\":{},\"max_tokens\":{max_tokens},\"fits\":{fits},\
-             \"images\":{},\"videos\":{},\"image_tokens\":{}{tokens}}}",
-            m.max_ctx, c.images, c.videos, c.tokens
+             \"images\":{},\"videos\":{},\"image_tokens\":{},\"audio_clips\":{},\"audio_tokens\":{}{tokens}}}",
+            m.max_ctx,
+            c.images,
+            c.videos,
+            c.tokens,
+            clips.len(),
+            clips.iter().map(|c| c.tokens).sum::<usize>()
         ),
     );
 }
@@ -3899,6 +3948,14 @@ fn prepare_prompt(
 }
 
 fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, String> {
+    // a clip for a model that takes none is refused before its template sees the part
+    if m.audio.is_none() && chat::has_audio_parts(body) {
+        return Err(if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
+            "this model is served without audio input (--audio-max-tokens 0, or without its image path)".into()
+        } else {
+            "audio input is not supported by this model".into()
+        });
+    }
     if let Some(t) = &m.chat {
         return chat::render_chat(t, body);
     }
@@ -3944,9 +4001,27 @@ fn tokenize_prompt(
     m: &RegisteredModel,
     prompt: &ChatPrompt,
     with_pixels: bool,
-) -> Result<(Vec<i32>, Option<RequestMedia>), String> {
-    if prompt.media.is_empty() {
-        return Ok((m.tokenizer.encode(&prompt.text, true), None));
+) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+    // audio clips: decoded here (their features are small), their runs written into the text
+    let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
+    let visual: Vec<crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
+    let (clips, text) = if audio_refs.is_empty() {
+        (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
+    } else {
+        let Some(serve) = &m.audio else {
+            return Err(if m.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) {
+                "this model is served without audio input (--audio-max-tokens 0, or without its image path)".to_string()
+            } else {
+                "audio input is not supported by this model".to_string()
+            });
+        };
+        let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
+        let clips = audio_in::prepare_clips(&audio_refs, serve, &limits)?;
+        let text = audio_in::expand_text(&prompt.text, &clips)?;
+        (clips, std::borrow::Cow::Owned(text))
+    };
+    if visual.is_empty() {
+        return Ok((m.tokenizer.encode(&text, true), None, clips));
     }
     let Some(serve) = &m.vision else {
         return Err(if m.spec.has_vision {
@@ -3955,10 +4030,10 @@ fn tokenize_prompt(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare(&prompt.media, serve, with_pixels)?;
-    let text = media.expand_text(&prompt.text)?;
+    let media = RequestMedia::prepare(&visual, serve, with_pixels)?;
+    let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
-    Ok((ids, Some(media)))
+    Ok((ids, Some(media), clips))
 }
 
 /// Turns a request's binary documents into their text (`documents.rs`): Messages `document`
@@ -4081,7 +4156,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
             let _tools = tool_loop::open_server_tools(state, caller, &val, &mut t)?;
             let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
-            Ok(tokenize_prompt(m, &p, false).map(|(ids, _)| ids.len())?)
+            Ok(tokenize_prompt(m, &p, false).map(|(ids, _, _)| ids.len())?)
         });
     match rendered {
         Ok(n) => write_json(stream, 200, &format!("{{\"input_tokens\":{n}}}")),
@@ -4472,7 +4547,7 @@ fn run_chat(
     ignored.extend(prompt.ignored.iter().cloned());
     // Images and videos are decoded and prepared here, on the request's own thread, before the
     // request waits for the card.
-    let (prompt_ids, media) = match tokenize_prompt(m, &prompt, true) {
+    let (prompt_ids, media, audio) = match tokenize_prompt(m, &prompt, true) {
         Ok(x) => x,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
@@ -4495,6 +4570,7 @@ fn run_chat(
             prompt,
             ids: prompt_ids,
             media,
+            audio,
             req_max,
             ignored,
         },
@@ -4557,6 +4633,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
             prompt,
             ids,
             media: None,
+            audio: Vec::new(),
             req_max: creq.max_tokens,
             ignored: creq.ignored,
         },
@@ -4574,6 +4651,8 @@ struct PreparedPrompt {
     /// The prompt's token ids, and its prepared images and videos.
     ids: Vec<i32>,
     media: Option<RequestMedia>,
+    /// The prompt's audio clips (their frontend features), in prompt order.
+    audio: Vec<crate::audio::ClipFeatures>,
     /// The generation limit the request names (`None`: none).
     req_max: Option<u64>,
     /// Request fields accepted but not applied.
@@ -4596,6 +4675,7 @@ fn run_prompt(
         prompt,
         ids: prompt_ids,
         media,
+        audio,
         req_max,
         mut ignored,
     } = p;
@@ -5041,6 +5121,10 @@ fn run_prompt(
     // A model served with lanes: the request joins the model's lane session, which takes the
     // card's turn and loads the model (`drive_lanes`). Otherwise the request takes them itself.
     let lane_mode = m.lanes > 1;
+    if lane_mode && !audio.is_empty() {
+        refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", "audio input is not served with --parallel lanes");
+        return;
+    }
     // One turn covers the model load and the generation, so no request for another model can swap the card
     // between them; a request for the model already on the card may go ahead of older ones (TurnQueue).
     // A request cancelled while it waits leaves the queue (`None`).
@@ -5577,7 +5661,8 @@ fn run_prompt(
                     let images_set = match images {
                         Some(v) => engine.set_request_images(v),
                         None => Ok(()),
-                    };
+                    }
+                    .and_then(|()| engine.set_request_audio(audio.clone()));
                     // a generation with ghost drafts hands its steps' drafts to its tap
                     let with_ghost;
                     let params = match &ghost_taps[r] {

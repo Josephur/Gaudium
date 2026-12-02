@@ -100,3 +100,13 @@ test('recording needs a secure context, getUserMedia and Web Audio', () => {
   assert.match(recordUnavailable({ isSecureContext: true, navigator: { mediaDevices: { getUserMedia() {} } } }), /no Web Audio/);
   assert.equal(recordUnavailable({ isSecureContext: true, navigator: { mediaDevices: { getUserMedia() {} } }, AudioContext: class {} }), null);
 });
+
+test('the clip limit follows /props', async () => {
+  const { setAudioLimits, audioMaxS, checkDuration: cd, estimateAudio: ea, AUDIO_MAX_S: def } = await import('../js/lib/audio.js');
+  setAudioLimits({ audio: { max_clip_s: 30 } });
+  assert.equal(audioMaxS(), 30);
+  assert.match(cd(31), /at most 0:30\.0/);
+  assert.equal(ea(60), ea(30), 'the server cuts at the clip limit');
+  setAudioLimits({});
+  assert.equal(audioMaxS(), def);
+});

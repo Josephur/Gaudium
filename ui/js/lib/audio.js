@@ -6,9 +6,17 @@
 // silent or very quiet, a warning. The pure parts (mono, resample, WAV, levels, limits, estimates) are unit-tested in node.
 
 export const AUDIO_RATE = 16000;
-// the server's longest clip: 7500 soft tokens of 40 ms (five minutes; the engine's --audio-max-tokens). It cuts a longer clip
-// there without saying so, so the UI refuses one instead (and a recording stops by itself at the limit).
+// the server's longest clip when /props does not say (/props audio.max_clip_s: 30 s on the Gemma 4 E sizes, where their
+// processor cuts a clip). The server cuts a longer clip there without saying so, so the UI refuses one instead (and a
+// recording stops by itself at the limit).
 export const AUDIO_MAX_S = 300;
+let maxClipS = AUDIO_MAX_S;
+// the loaded model's clip limit from /props (audio.max_clip_s); without one, AUDIO_MAX_S
+export function setAudioLimits(props) {
+  const s = props && props.audio && props.audio.max_clip_s;
+  maxClipS = s > 0 ? s : AUDIO_MAX_S;
+}
+export function audioMaxS() { return maxClipS; }
 const TOKEN_SAMPLES = 640;   // one soft token per 40 ms (640 samples at 16 kHz)
 
 const AUDIO_EXT = /\.(wav|wave|mp3|m4a|aac|ogg|oga|opus|flac|webm|weba|mka|aif|aiff|caf|amr|3gp)$/i;
@@ -28,7 +36,7 @@ export function fmtDuration(s) {
 // the clip's prompt tokens: the begin marker, one soft token per 40 ms, the end marker
 export function estimateAudio(seconds) {
   if (!(seconds > 0)) return 2;
-  return Math.ceil(Math.round(Math.min(seconds, AUDIO_MAX_S) * AUDIO_RATE) / TOKEN_SAMPLES) + 2;
+  return Math.ceil(Math.round(Math.min(seconds, maxClipS) * AUDIO_RATE) / TOKEN_SAMPLES) + 2;
 }
 // the same from a stored part (base64 of a 16-bit mono WAV at 16 kHz with a 44-byte header, as this file writes them)
 export function audioSecondsOfBase64(b64) {
@@ -37,7 +45,7 @@ export function audioSecondsOfBase64(b64) {
   return Math.max(0, bytes - 44) / 2 / AUDIO_RATE;
 }
 
-export function checkDuration(seconds, max = AUDIO_MAX_S) {
+export function checkDuration(seconds, max = maxClipS) {
   if (seconds > max + 1e-6) return `The clip is ${fmtDuration(seconds)} long; this model takes at most ${fmtDuration(max)} a clip. Cut it shorter and attach it again.`;
   if (!(seconds > 0)) return 'The clip is empty.';
   return null;
@@ -148,7 +156,7 @@ export function liftGain(lv) {
 
 // a File or Blob -> the attachment the conversation keeps: {kind 'audio', name, mime 'audio/wav', size, dataUrl, duration,
 // levels, warn}; trim: cut a clip that is too long at the limit (a recording) instead of refusing it (a file)
-export async function readAudio(file, { max = AUDIO_MAX_S, name, trim = false } = {}) {
+export async function readAudio(file, { max = maxClipS, name, trim = false } = {}) {
   const label = name || file.name || 'audio';
   let dec;
   try { dec = await decodeToMono16k(await file.arrayBuffer()); }
