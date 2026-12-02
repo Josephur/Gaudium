@@ -344,9 +344,12 @@ fn print_usage() {
          \x20                       model). The\n\
          \x20                       context is planned first: a load keeps as many as fit beside\n\
          \x20                       it and says so. A request with cache_prompt: false prefills\n\
-         \x20                       its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a\n\
-         \x20                       drafter, with DSpine or with DFlash2\n\
-         \x20                       (N positions), and Inkling 2 (any N > 0: the rows on the card\n\
+         \x20                       its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of\n\
+         \x20                       experts with all of them on the card) without a drafter,\n\
+         \x20                       with DSpine, with DFlash2 or with an MTP chain (N positions;\n\
+         \x20                       with MTP they stay on the card: no --cache-ram, no\n\
+         \x20                       --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the\n\
+         \x20                       card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\

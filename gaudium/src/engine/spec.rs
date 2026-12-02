@@ -1495,22 +1495,24 @@ impl SpecRuntime {
     }
 
     /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
-    /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
-    /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
-    /// of a tile is also computed from the next tile's first token, so a tile does not write its
-    /// rows alone; a draft tree is not validated for it.
+    /// drafter keeps is stated here; the rule is the verified one. Every drafter's prefill rows are
+    /// positional and written with the tile of their position: a block drafter's (DSpine, DFlash2)
+    /// from the tile's rows, the MTP head's from those and the token after each, which a resumed
+    /// prompt shares because a resume point lies strictly inside the shared rows
+    /// (`pfx_reuse_within_common_prefix`). A draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
-        let rows_by_tile = self.mtp.is_none();
+        let rows_by_tile = true;
         let other_state = self.tree.is_some();
         crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
     }
 
     /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
     /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
-    /// at the floor it is given. DFlash2's linear context has no floor: it would draft from rows
-    /// of another prompt (verification keeps the output exact, the drafts would be of no use).
+    /// at the floor it is given. DFlash2's linear context and the MTP head's rows (one per
+    /// position, in no copy) have no floor: the drafter would draft from rows of another prompt
+    /// (verification keeps the output exact, the drafts would be of no use).
     pub fn copied_rows_ok(&self) -> bool {
-        self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
+        self.mtp.is_none() && self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0
