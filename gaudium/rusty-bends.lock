@@ -23,6 +23,15 @@ ec410dbfdb6a3e2e  af_frame_real_complete  law af_frame_real_complete : for + i :
 52e2688d1f4fbb56  af_frame_real_inside  law af_frame_real_inside : for + i : Nat for + n : Nat for + w : Nat for + hop : Nat { Bool.and ( af_frame_real ( i , n , w , hop ) , Nat.is_le ( n , Nat.add ( Nat.mul ( i , hop ) , w ) ) ) == False { } : Bool }
 # promise af_frame_real_inside: a frame counted as real never reads a sample at or past the end of the clip.
 # harm af_frame_real_inside: the feature pass reads past the decoded samples (garbage or a fault), and the clip's last frame is not what the model's processor makes.
+d16203fab01db7a6  af_rate_len_covers  law af_rate_len_covers : for + l : Nat for + f : Nat for + t : Nat { Bool.or ( Nat.is_eq ( f , 0n ) , Nat.is_lt ( Nat.mul ( l , t ) , Nat.mul ( 1n + af_rate_len ( l , f , t ) , f ) ) ) == True { } : Bool }
+# promise af_rate_len_covers: the samples made at the new rate fall short of the clip's length by less than one sample.
+# harm af_rate_len_covers: the end of a resampled clip is dropped silently.
+2e77501b6c8f5574  af_resampled_covers  law af_resampled_covers : for + l : Nat for + f : Nat for + t : Nat for + c : Nat { Bool.or ( Nat.is_le ( af_rate_len ( l , f , t ) , af_resampled ( l , f , t , c ) ) , Nat.is_le ( c , af_resampled ( l , f , t , c ) ) ) == True { } : Bool }
+# promise af_resampled_covers: a resampler makes the whole clip at the new rate unless it is longer than the cap, and then the cap's worth.
+# harm af_resampled_covers: the end of a resampled clip is dropped silently.
+1c85705a244d66b9  af_resampled_within  law af_resampled_within : for + l : Nat for + f : Nat for + t : Nat for + c : Nat { Bool.and ( Nat.is_le ( af_resampled ( l , f , t , c ) , af_rate_len ( l , f , t ) ) , Nat.is_le ( af_resampled ( l , f , t , c ) , c ) ) == True { } : Bool }
+# promise af_resampled_within: a resampler never makes more samples than the clip lasts at the new rate or the cap allows.
+# harm af_resampled_within: the output buffer is sized past the cap (memory a client controls), or samples are made past the end of the clip.
 7f95dcc1d817825d  af_samples_covers  law af_samples_covers : for + n : Nat for + c : Nat { Bool.or ( Nat.is_le ( n , af_samples ( n , c ) ) , Nat.is_le ( c , af_samples ( n , c ) ) ) == True { } : Bool }
 # promise af_samples_covers: a clip is read whole unless it is longer than the cap, and then the cap's worth is read.
 # harm af_samples_covers: the end of a clip is dropped silently, and the model hears less than it was sent.
