@@ -89,14 +89,20 @@ and the device opens made during the hold (the change of `open_counter`). A chan
 
 ## 4. The contract between the server and the queue
 
-The server uses four commands of the queue tool and reads three files. Nothing else is assumed.
+The server uses five commands of the queue tool and reads the files below. Nothing else is assumed.
+Every call gets `GAUDI_CARDLOCK_DIR`, the state directory the server reads.
 
 | Use | Command or file | Meaning |
 |---|---|---|
-| Join | `<tool> lock --owner O --lease M --note TEXT [--priority \| --express]` | Blocks until granted (exit 0) and writes the holder record with the caller's parent PID, which is the server. Exit 9: the card is STUCK. Other non-zero: refused. TERM leaves the queue. |
-| Renew | `<tool> renew --owner O --lease M` | Extends the lease and writes the heartbeat. |
-| Leave | `<tool> unlock --owner O` | Releases; called only after P2 holds. |
-| Look | `holder`, `queue/*`, `order` | `key=value` lines: owner, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`. Read-only; used for the waiting position and estimate and for "a job is waiting". |
+| Ask | `<tool> version` | `<name> <number> ...`, read once at the start. 2 or later: a holder that yields (below) may renew past the short lanes' total, so chats use the user lane; an older tool gets them in the normal lane. |
+| Join | `<tool> lock --owner O --lease M --note TEXT [--priority \| --express]` with `GAUDI_CARD_BEAT=1` (the grant is the first heartbeat) and, in the user lane, `GAUDI_CARD_YIELDS=1` (this holder gives the card back by itself) | Blocks until granted (exit 0) and writes the holder record with the caller's parent PID, which is the server. Exit 9: the card is STUCK. Other non-zero: refused. TERM leaves the queue; from the moment the holder record is written TERM is ignored and the exit is 0. |
+| Renew | `<tool> renew --owner O --lease M` with `GAUDI_CARD_BEAT=1` | Extends the lease and writes the heartbeat, every 30 s while the server holds the lock. |
+| Leave | `<tool> unlock --owner O` | Releases; called only after P2 holds. A failed `unlock` with the server still listed as the holder keeps the lock, and the release is tried again. |
+| Look | `holder`, `queue/*`, `order`, `acct` | `key=value` lines: owner, pid, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`, `yields`; `acct` has one line per past hold. Read-only; used for the waiting position and estimate, for "a job is waiting", and to see whether this server is the listed holder. |
+
+A lock the queue no longer lists as the server's (broken from outside, seen after a failed
+renewal or just before a load) is lost: the engine is released as soon as no request runs, and
+nothing is loaded on it.
 
 ## 5. Threats
 
@@ -120,7 +126,7 @@ The server uses four commands of the queue tool and reads three files. Nothing e
 | T16 | The server wrote the holder record while another job held the card | It overwrote that job's record. | P5: in queue mode the server never writes it. | server tests |
 | T17 | A host-side wrapper of a container job is signalled | It could not see the container process holding the device and released. | P2 through the control node. | queue tests, card run |
 | T18 | A manual `lock` holder forgets to unlock | | Its lease ends (P3), never onto a busy device. | queue tests |
-| T19 | The device is in reset or not operational | | No grant (P1); the reason is shown. | queue tests |
+| T19 | The device is in reset or not operational | | No grant while the control node cannot be asked or shows a context (P1); the reason is shown. | queue tests |
 | T20 | Someone opens the device without the lock | Nothing noticed it. | P9: an unlocked open is logged. | queue tests |
 | T21 | The queue's lock file is held by a hung command | Every decision waits on it (60 s limit, then the command fails with a message). | Unchanged; heartbeats are written before the lock is taken, so a long wait does not make live waiters look stale. | queue tests |
 
@@ -132,3 +138,18 @@ only after a confirmed release, never releases mid-request or mid-load, yields o
 an explicit park or the long idle limit, lets `hold` win over idle rules, and leaves the queue
 when nobody needs the card. The queue tool is a shell program with its own tests; the control
 node query, the child process and the file formats are Rust with Rust tests.
+`tools/card_share_stress.py` runs the real queue tool, a real server with a stand-in engine, and
+five agents whose jobs crash and are killed against one fake device, and checks that nothing ever
+overlaps and nothing stands still.
+
+## 7. Known limits
+
+- Nothing is ever taken from a holder, so a job that holds the card keeps a chat waiting until it
+  ends, and a server under unbroken traffic has no pause at which the fairness rule can yield.
+- The owner name is the queue's only credential: a program that uses another's name can renew or
+  release that lock.
+- A program that opens the device without the lock is noticed (P9), not stopped.
+- While the control node cannot be read (a reset, a driver reload) nothing is granted; an expired
+  lease may then still be broken.
+- With several lanes (`--parallel`) a request that waits for the card gets no comment lines in its
+  stream; the engine endpoint and the Web UI say where it stands.
