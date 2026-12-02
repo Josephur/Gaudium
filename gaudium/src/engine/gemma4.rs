@@ -59,6 +59,10 @@ pub mod spec;
 // hand-over of the soft tokens to the prefill.
 #[path = "gemma4_vision.rs"]
 pub mod vision;
+// Audio input: the E sizes' encoder geometry, the host inputs of a clip, the request's
+// admission and where a clip's soft tokens land.
+#[path = "gemma4_audio.rs"]
+pub mod audio;
 // The prefill of a prompt with images: the embedding stage of image rows and the two-way image
 // blocks of the sliding layers.
 #[path = "gemma4_units.rs"]
