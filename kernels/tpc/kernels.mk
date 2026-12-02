@@ -14,6 +14,8 @@ $(KDIR)/gdn_post_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_prep_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_prepq_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPREFILL_QS16 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax_gaudi2.o: $(TPC_SRC)/attn_softmax_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_gaudi2.o: $(TPC_SRC)/attn_post_gaudi2.c | $(KDIR)
@@ -216,6 +218,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/gdn_gate_gaudi2.o \
   $(KDIR)/gdn_post_gaudi2.o \
   $(KDIR)/attn_prep_gaudi2.o \
+  $(KDIR)/attn_prepq_gaudi2.o \
   $(KDIR)/attn_softmax_gaudi2.o \
   $(KDIR)/attn_post_gaudi2.o \
   $(KDIR)/attn_softmax_chunk_gaudi2.o \
@@ -431,7 +434,7 @@ ATT_SHAPES := g2q8:2:8 g2q12:2:12
 GDN_VARIANT_KERNELS := gdn_prep:gdn_prep_gaudi2.c: gdn_preps:gdn_prep_gaudi2.c:-DSLOT gdn_prepd:gdn_prep_dec_gaudi2.c: gdn_prepsd:gdn_prep_dec_gaudi2.c:-DSLOT \
   gdn_prept:gdn_prep_dec_gaudi2.c:-DTREE gdn_prep2:gdn_prep2_gaudi2.c: gdn_prep2s:gdn_prep2_gaudi2.c:-DSLOT gdn_prepa:gdn_prepa_gaudi2.c: gdn_prepb:gdn_prepb_gaudi2.c: \
   gdn_post:gdn_post_gaudi2.c: gdn_postd:gdn_post_gaudi2.c:-DDECODE gdn_post2:gdn_post2_gaudi2.c: gdn_postb:gdn_postb_gaudi2.c:
-ATT_VARIANT_KERNELS := attn_prep:attn_prep_gaudi2.c: attn_prepf:attn_prep_gaudi2.c:-DFRESH attn_prept:attn_prep_gaudi2.c:-DTREE attn_prep8:attn_prep_gaudi2.c:-DKV8 \
+ATT_VARIANT_KERNELS := attn_prepq:attn_prep_gaudi2.c:-DPREFILL_QS16 attn_prep:attn_prep_gaudi2.c: attn_prepf:attn_prep_gaudi2.c:-DFRESH attn_prept:attn_prep_gaudi2.c:-DTREE attn_prep8:attn_prep_gaudi2.c:-DKV8 \
   attn_prepf8:attn_prep_gaudi2.c:-DKV8+-DFRESH attn_prept8:attn_prep_gaudi2.c:-DKV8+-DTREE attn_post:attn_post_gaudi2.c: attn_post_f32:attn_post_f32_gaudi2.c: \
   attn_softmax:attn_softmax_gaudi2.c: kv_commit:kv_commit_gaudi2.c: kv_commit8:kv_commit_gaudi2.c:-DKV8
 # $(1) object stem, $(2) source, $(3) variant flags (+ separated), $(4) shape tag, $(5) the shape's -D flags

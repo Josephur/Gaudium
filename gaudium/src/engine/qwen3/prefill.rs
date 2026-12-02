@@ -305,7 +305,7 @@ impl TileForm {
             } else {
                 "GAUDIUM_ASOFT16_ELF"
             });
-            v.extend(["GAUDIUM_AVNAT_ELF", "GAUDIUM_AQS16_ELF"]);
+            v.extend(["GAUDIUM_AVNAT_ELF", "GAUDIUM_AQS16_ELF", "GAUDIUM_APREPQ_ELF"]);
         }
         v
     }
@@ -509,8 +509,10 @@ fn append_attn_first_tile(
     // the prep writes the tile's rows; the earlier rows are context (`GraphBuilder::mark_kept`)
     gb.mark_kept(kcache);
     gb.mark_kept(vcache);
+    // The existing verified half-core decision also selects the prep variant that scales Q.
+    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
     gb.add_node(
-        g_aprep,
+        if s16 { "gaudium_attn_prepq" } else { g_aprep },
         format!("{lpfx}attn_prep"),
         &kv.inputs(&[qg, k, v, qn_w, kn_w, rope_c, rope_s, cursor]),
         &[qb, kcache, vcache],
@@ -520,7 +522,6 @@ fn append_attn_first_tile(
     let ao = gb.add_persistent_tensor(format!("{lpfx}ao"), SynDataType::Float, &[dh, r, nkv]);
     // the half-width core reads BF16 caches: an FP8 layer never takes it, whatever the form
     // (`kv_half_core_taken`)
-    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
     let gsz = chunk_groups(nch, form.groups);
     if gsz.len() == 1 && !s16 {
         // one group: the plain node chain with the tile builds of the softmax and the combine
@@ -556,15 +557,7 @@ fn append_attn_first_tile(
         // context.
         let p8 = s16 && form.s16 >= 2;
         let (qsrc, vsrc, vdt) = if s16 {
-            let qs =
-                gb.add_persistent_tensor(format!("{lpfx}qs16"), SynDataType::Bf16, &[dh, r, b]);
-            gb.add_node(
-                "gaudium_attn_qs16",
-                format!("{lpfx}qs16"),
-                &[qb],
-                &[qs],
-                &[],
-            );
+            let qs = qb;
             let vn = gb.add_persistent_tensor(
                 format!("{lpfx}vnat"),
                 SynDataType::Bf16,
@@ -1727,7 +1720,17 @@ impl TileRt {
     ) -> Result<Self, String> {
         let form = TileForm::resolve(&opts, spec);
         let mut elf_tile = Vec::new();
-        for (k, h) in kenv.fingerprint_hashes(&form.extra_elfs(spec))? {
+        let mut required = form.extra_elfs(spec);
+        if form.s16 > 0 {
+            // The glue picks the shape-specific ELF from tensor dimensions. Hash every
+            // installed variant so changing or removing one cannot reuse a stale recipe.
+            for name in ["GAUDIUM_APREPQ_G2Q8_ELF", "GAUDIUM_APREPQ_G2Q12_ELF"] {
+                if kenv.present_elfs.contains_key(name) {
+                    required.push(name);
+                }
+            }
+        }
+        for (k, h) in kenv.fingerprint_hashes(&required)? {
             if !elf_base.iter().any(|(bk, _)| *bk == k) {
                 elf_tile.push((k, h));
             }
@@ -2426,6 +2429,21 @@ mod tests {
                 2,
                 "C{nch}"
             );
+        }
+    }
+
+    #[test]
+    fn scaled_query_is_produced_once_by_the_half_core_prep() {
+        let spec = dense_spec();
+        for s16 in [0, 1, 2] {
+            let form = TileForm { fastexp: true, groups: 2, s16, ..TileForm::PLAIN };
+            let gb = build_attn_tile_graph(&spec, 256, 8192, 2, &form, &[], &[]);
+            let nodes = gb.node_io_views();
+            let fused = nodes.iter().filter(|n| n.guid == "gaudium_attn_prepq").count();
+            let plain = nodes.iter().filter(|n| n.guid == "gaudium_attn_prep").count();
+            assert_eq!((fused, plain), if s16 == 0 { (0, 1) } else { (1, 0) });
+            assert!(!nodes.iter().any(|n| n.guid == "gaudium_attn_qs16"));
+            assert_eq!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb), 2);
         }
     }
 

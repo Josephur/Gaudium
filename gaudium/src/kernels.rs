@@ -27,6 +27,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ZERO_ELF", "zero_gaudi2.o"),
     // Default-shape (NKV=4, GQ=6, DH=256) attention kernels
     ("GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"),
+    ("GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"),
     ("GAUDIUM_APREPF_ELF", "attn_prepf_gaudi2.o"),
     ("GAUDIUM_APREPT_ELF", "attn_prept_gaudi2.o"),
     ("GAUDIUM_ASOFT_ELF", "attn_softmax_gaudi2.o"),
@@ -286,6 +287,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
         let tag = shape.to_ascii_uppercase();
         for &(var_pfx, file_pfx) in &[
             ("APREP", "attn_prep"),
+            ("APREPQ", "attn_prepq"),
             ("APREPF", "attn_prepf"),
             ("APREPT", "attn_prept"),
             ("APREP8", "attn_prep8"),
