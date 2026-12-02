@@ -57,6 +57,8 @@ pub struct Gemma4Spec {
     pub bidirectional_vision: bool,
     /// `pad_token_id`: what an image row's per-layer input gathers.
     pub pad_id: i32,
+    /// `audio_token_id`: the placeholder of an audio clip's soft tokens (-1: none).
+    pub audio_token_id: i32,
 }
 
 /// Geometry of an Inkling 2 decoder beyond the common fields (`text_config` of its `config.json`).
@@ -530,6 +532,10 @@ impl ModelSpec {
                     .or_else(|| root.get("pad_token_id"))
                     .and_then(JsonValue::as_i64)
                     .map_or(0, |v| v as i32),
+                audio_token_id: root
+                    .get("audio_token_id")
+                    .and_then(JsonValue::as_i64)
+                    .map_or(-1, |v| v as i32),
             })
         } else {
             None

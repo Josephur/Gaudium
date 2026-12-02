@@ -215,6 +215,23 @@ pub trait GenEngine: Send {
     fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         Err("this engine has no image input".into())
     }
+    /// What the engine takes of audio when it was loaded with audio input (`None` otherwise).
+    fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
+        None
+    }
+    /// Hands the audio clips of the NEXT `generate_cancellable` call to the engine, in prompt
+    /// order (the prompt holds one expanded audio-placeholder run per clip).
+    fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
+        if clips.is_empty() {
+            Ok(())
+        } else {
+            Err("this model has no audio input".into())
+        }
+    }
+    /// Audio embeddings of the last request's clips read back from HBM (`tokens x hidden` BF16).
+    fn read_audio_embeddings(&self) -> Result<Vec<u8>, String> {
+        Err("this engine has no audio input".into())
+    }
     /// Turns the loaded drafter off (`false`) or on again for the requests that follow, so one
     /// process can produce a request's non-speculative stream and its speculative one.
     fn set_speculative(&mut self, _on: bool) -> Result<(), String> {
@@ -383,6 +400,15 @@ impl GenEngine for gemma4::Gemma4Engine {
     }
     fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         gemma4::Gemma4Engine::read_vision_embeddings(self)
+    }
+    fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
+        gemma4::Gemma4Engine::audio_budget(self)
+    }
+    fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
+        gemma4::Gemma4Engine::set_request_audio(self, clips)
+    }
+    fn read_audio_embeddings(&self) -> Result<Vec<u8>, String> {
+        gemma4::Gemma4Engine::read_audio_embeddings(self)
     }
 }
 
