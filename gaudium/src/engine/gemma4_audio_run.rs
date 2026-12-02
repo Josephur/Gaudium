@@ -19,7 +19,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
+use crate::verified::{g4_lane, g4a_piece_have, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
 
 /// Pinned host stage for a clip's inputs (uploaded in pieces of this size).
 const STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -560,8 +560,11 @@ impl G4Audio {
         let mut piece = vec![0u16; r * spt];
         let mut at = 0u64;
         while at < rows {
+            // the clip's rows this piece holds (`g4a_piece_have_within` / `_covers`: inside the
+            // clip and the piece, none skipped); the piece's columns start at `col + at`, checked
+            // below
             let first = at as usize;
-            let have = (tokens.saturating_sub(at) as usize).min(r);
+            let have = g4a_piece_have(tokens, at, RAW_ROWS) as usize;
             piece.fill(0);
             for (k, v) in clip.mel[first * spt..(first + have) * spt].iter().enumerate() {
                 piece[k] = crate::fp8::f32_to_bf16_rne(*v);

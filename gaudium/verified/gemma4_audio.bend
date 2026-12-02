@@ -638,3 +638,42 @@ law g4a_raw_tokens_tight:
 
 def g4a_raw_tokens_tight(n, sp):
   L.nat_align_down_le(Nat.add(n, sp), sp)
+
+# Rows of the clip that the raw recipe's piece starting at clip row `at` holds: the clip's rows left
+# from `at`, at most the recipe's `r` rows (the rest of the piece is zero).
+def g4a_piece_have(+t: Nat, +at: Nat, +r: Nat) -> Nat:
+  Nat.min(Nat.sub(t, at), r)
+
+def g4a_piece_in.dec(+t: Nat, +a: Nat, +r: Nat, c: Bool, e: {c == Nat.is_lt(t, a) : Bool}) -> {Bool.or(c, Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t)) == True{} : Bool}:
+  match c:
+    case True{}:
+      {==}
+    case False{}:
+      +h = L.nat_not_lt_imp_le(t, a, Equal.sym(Bool, False{}, Nat.is_lt(t, a), e))
+      %L.nat_sub_add_cancel(t, a, h) : {Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), _) == True{} : Bool}
+      L.nat_add_le_mono(g4a_piece_have(t, a, r), Nat.sub(t, a), a, a, L.nat_min_le_l(Nat.sub(t, a), r), L.nat_le_refl(a))
+
+# promise: a piece of the raw recipe holds at most its rows, and reads only rows of the clip (none at or past its end).
+# harm: the host copies samples past the clip's frames into the piece, or more rows than the recipe's input buffer holds.
+# catches: g4a_piece_have returns r (a full piece always), so the last piece reads past the clip
+law g4a_piece_have_within:
+  for +t: Nat
+  for +a: Nat
+  for +r: Nat
+  {Bool.and(Nat.is_le(g4a_piece_have(t, a, r), r), Bool.or(Nat.is_lt(t, a), Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t))) == True{} : Bool}
+
+def g4a_piece_have_within(t, a, r):
+  %Equal.sym(Bool, Nat.is_le(g4a_piece_have(t, a, r), r), True{}, L.nat_min_le_r(Nat.sub(t, a), r)) : {Bool.and(_, Bool.or(Nat.is_lt(t, a), Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t))) == True{} : Bool}
+  g4a_piece_in.dec(t, a, r, Nat.is_lt(t, a), {==})
+
+# promise: a piece takes a full piece of the clip's rows, or every row the clip has left from its start: no sample of the clip is skipped.
+# harm: samples in the middle or at the end of a clip are dropped (left zero), and the model hears gaps.
+# catches: g4a_piece_have returns Nat.min(Nat.sub(t, at), g4a_prev(r)), so every piece drops one row
+law g4a_piece_have_covers:
+  for +t: Nat
+  for +a: Nat
+  for +r: Nat
+  {Bool.or(Nat.is_le(Nat.sub(t, a), g4a_piece_have(t, a, r)), Nat.is_le(r, g4a_piece_have(t, a, r))) == True{} : Bool}
+
+def g4a_piece_have_covers(t, a, r):
+  g4a_cap_cover_go(Nat.sub(t, a), r)
