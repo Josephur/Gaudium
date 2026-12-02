@@ -164,24 +164,26 @@ overlaps and nothing stands still.
 
 ## 8. Measured
 
-One card run of the whole protocol (a server with `--card-queue` and version 2 of the queue tool on a
-scratch queue directory, inside one ordinary job of the site's queue; Qwen3.8 27B, FP8 weights, BF16
+Two card runs of the whole protocol (a server with `--card-queue` and version 2 of the queue tool on a
+scratch queue directory, inside one ordinary job of the site's queue each; Qwen3.8 27B, FP8 weights, BF16
 K/V cache, 262144 tokens of context, vision tower of 8192 patches, DSpine drafter; greedy chats of 64
-tokens). The text after every re-acquire equals the first one's.
+tokens). The text after every re-acquire equals the first one's of its run.
 
 | What | Time |
 |---|---|
 | Job ends to the server's grant (the waiter looks every 3 s; the device settles for up to 3 s) | 2.4 to 2.8 s |
-| Grant to a loaded engine, 7 re-acquires (two in a new server process) | 27.5 to 28.5 s (the first load: 32.5 s) |
+| Grant to a loaded engine, 11 loads (three in a new server process) | 27.2 to 28.5 s (the first of all: 32.5 s) |
 | of it: device open | 2.3 s |
-| recipes, all from the cache | 2.1 to 2.4 s |
+| recipes, all from the cache | 2.0 to 2.4 s |
 | plan, allocations, other | 1.1 to 1.5 s |
-| trunk weights, 27.5 GiB | 12.0 to 12.3 s, of it 10.3 s reading files at 2.4 GiB/s |
-| drafter and vision weights, their tables | 8.7 to 9.3 s |
+| trunk weights, 27.5 GiB | 11.9 to 12.3 s, of it 10.3 s reading files at 2.4 GiB/s |
+| drafter and vision weights, their tables | 8.4 to 9.3 s |
 | launch preparation | 1.2 to 1.3 s |
 | Chat sent while a job runs: job's end to first token | 31 s |
+| Chat sent in the same second as a yield to a 5 s job: send to first token (the job ran first) | 39 to 40 s |
+| Job queued while chats keep coming every 3.5 s (`--card-fair-wait 25 --card-fair-pause 2`): its wait | 33 s |
 | Release: engine dropped to lock given back (a stop by SIGTERM while held) | 1.2 s |
-| Lock given back to the waiting job's start | 2.8 s |
+| Lock given back to the waiting job's start | 2.6 to 3.7 s |
 | Compute context in release, as the control node shows it | 0.1 to 0.2 s |
 
 What stays warm across a yield today: compiled recipes, packed FP8 codes and the weights' files on
