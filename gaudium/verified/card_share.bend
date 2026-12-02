@@ -133,6 +133,17 @@ def cs_holds_lock(s: CsState) -> Bool:
     case _:
       False{}
 
+# The server has the card's turn: the engine may load, or is loaded. Device work (a load, a model
+# switch) goes on only with the turn.
+def cs_has_turn(s: CsState) -> Bool:
+  match s:
+    case CsOpening{}:
+      True{}
+    case CsHeld{}:
+      True{}
+    case _:
+      False{}
+
 def cs_is_yielding(s: CsState) -> Bool:
   match s:
     case CsYielding{}:
@@ -519,6 +530,31 @@ law cs_reopen_opens:
 def cs_reopen_opens():
   {==}
 
+# promise: the server has the card's turn only while it loads or holds the engine under the queue's lock.
+# harm: a request that goes on without the turn opens the device beside another job, or beside a release that has not finished.
+# catches: CsYielding counted as having the turn
+law cs_turn_only_in_use:
+  for +s: CsState
+  {Bool.and(cs_has_turn(s), Bool.not(Bool.and(cs_holds_lock(s), Bool.or(cs_is_opening(s), cs_is_held(s))))) == False{} : Bool}
+
+def cs_turn_only_in_use(s):
+  match s:
+    case CsOff{}: {==}
+    case CsQueued{}: {==}
+    case CsOpening{}: {==}
+    case CsHeld{}: {==}
+    case CsYielding{}: {==}
+    case CsStuck{}: {==}
+
+# promise: a server that was granted the card, and one whose engine is on it, have the turn.
+# harm: a granted server that never gets its turn keeps its requests waiting with the card in hand.
+# catches: CsHeld not counted as having the turn
+law cs_turn_of_granted_and_held:
+  {Bool.and(cs_has_turn(cs_step(CsQueued{}, CsEvGranted{})), cs_has_turn(cs_step(CsOpening{}, CsEvLoaded{}))) == True{} : Bool}
+
+def cs_turn_of_granted_and_held():
+  {==}
+
 # promise: a server that no request waits for wants no ticket, so it neither joins nor stays in the queue.
 # harm: a ticket with nobody behind it takes the card from an agent and serves no one.
 # catches: the request count ignored (an idle server queues)
@@ -549,6 +585,18 @@ def cs_no_ticket_when_parked(w, blocked, b):
   %Equal.sym(Bool, cs_wants_ticket(w, blocked, True{}, b), False{}, cs_no_ticket.or(w, blocked, True{}, b, {==})) : {Bool.or(_, cs_wants_ticket(w, blocked, b, True{})) == False{} : Bool}
   cs_no_ticket.or(w, blocked, b, True{}, G.g_bool_or_true_r(b))
 
+# promise: in the pause after a refusal the server wants no ticket, so the requests that met the refusal fail with its reason first.
+# harm: a server that queues again at once runs the queue tool in a loop against a card that a person has to look at.
+# catches: the pause after a refusal ignored
+law cs_no_ticket_after_refusal:
+  for +w: Nat
+  for parked: Bool
+  for stopping: Bool
+  {cs_wants_ticket(w, True{}, parked, stopping) == False{} : Bool}
+
+def cs_no_ticket_after_refusal(w, parked, stopping):
+  G.g_bool_and_false_r(Nat.is_gt(w, 0n))
+
 # promise: a waiting request gets a ticket when the server is neither parked, nor stopping, nor in the pause after a refusal.
 # harm: a request with no ticket waits forever.
 # catches: the request count compared with 1 instead of 0 (a single request never queues)
@@ -573,6 +621,20 @@ def cs_never_abandons_in_use(loading, w, t, g):
   match loading:
     case True{}: {==}
     case False{}: {==}
+
+# promise: a fresh grant is kept for the grace time, so the request it was made for can start its load.
+# harm: a grant given back at once sends the server round the queue without ever loading.
+# catches: the grace time ignored
+law cs_fresh_grant_stays:
+  for loading: Bool
+  for +w: Nat
+  for +t: Nat
+  for +d: Nat
+  {cs_abandons_open(loading, w, t, Nat.add(t, 1n+d)) == False{} : Bool}
+
+def cs_fresh_grant_stays(loading, w, t, d):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(t, 1n+d), t), False{}, G.g_nat_le_add_succ_false(t, d)) : {Bool.and(Bool.not(Bool.or(loading, Nat.is_gt(w, 0n))), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.not(Bool.or(loading, Nat.is_gt(w, 0n))))
 
 # promise: a granted card that no load and no request uses is given back once the grace time has passed.
 # harm: a grant nobody uses keeps every other job off the card.
@@ -1169,3 +1231,39 @@ def cs_fair_waiter_gets_card(w, e, f, g, ys, ps, rs):
   %Equal.sym(Bool, Nat.is_le(1n+f, ws), True{}, L.nat_add_le_r(1n+f, g)) : {cs_bool_action(Bool.or(Bool.and(True{}, Nat.is_le(cs_yield_after_on(Bool.and(Nat.is_gt(1n+f, 0n), _), ys, ps), i)), cs_release_due(i, rs))) == CsRelease{} : CsAction}
   %Equal.sym(Bool, Nat.is_le(Nat.min(ys, ps), i), True{}, le) : {cs_bool_action(Bool.or(Bool.and(True{}, _), cs_release_due(i, rs))) == CsRelease{} : CsAction}
   {==}
+
+def cs_not_fair_yet(+i: Nat, +y: Nat, +ps: Nat, +ws: Nat, +k: Nat) -> {Nat.is_le(cs_yield_after(Nat.add(i, 1n+y), ps, ws, Nat.add(ws, 1n+k)), i) == False{} : Bool}:
+  +ys = Nat.add(i, 1n+y)
+  +fs = Nat.add(ws, 1n+k)
+  %Equal.sym(Bool, Nat.is_le(fs, ws), False{}, G.g_nat_le_add_succ_false(ws, k)) : {Nat.is_le(cs_yield_after_on(Bool.and(Nat.is_gt(fs, 0n), _), ys, ps), i) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_gt(fs, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(fs, 0n))) : {Nat.is_le(cs_yield_after_on(_, ys, ps), i) == False{} : Bool}
+  G.g_nat_le_add_succ_false(i, y)
+
+# promise: a job that has not yet waited the fairness time does not take the card before the server has idled the full yield time.
+# harm: a fairness rule that applies from the start makes the yield time of the conversation meaningless.
+# catches: the waited time ignored (the pause applies to every waiter)
+law cs_no_pause_before_fair_wait:
+  for +st: CsState
+  for +a: Nat
+  for hold: Bool
+  for +w: Nat
+  for +i: Nat
+  for +ws: Nat
+  for +k: Nat
+  for +y: Nat
+  for +ps: Nat
+  for +off: Bool
+  for +d: Nat
+  {cs_idle_action(st, a, hold, False{}, w, i, ws, Nat.add(i, 1n+y), ps, Nat.add(ws, 1n+k), Bool.pick(Nat, off, 0n, Nat.add(i, 1n+d))) == CsKeep{} : CsAction}
+
+def cs_no_pause_before_fair_wait(st, a, hold, w, i, ws, k, y, ps, off, d):
+  match st a:
+    case CsOff{} _: {==}
+    case CsQueued{} _: {==}
+    case CsOpening{} _: {==}
+    case CsHeld{} 0n:
+      +yd = Nat.is_le(cs_yield_after(Nat.add(i, 1n+y), ps, ws, Nat.add(ws, 1n+k)), i)
+      cs_keeps.free(hold, Nat.is_gt(w, 0n), yd, cs_not_fair_yet(i, y, ps, ws, k), cs_release_due(i, cs_not_yet(off, i, d)), cs_not_yet_due(off, i, d))
+    case CsHeld{} 1n+ap: {==}
+    case CsYielding{} _: {==}
+    case CsStuck{} _: {==}

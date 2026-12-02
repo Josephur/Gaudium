@@ -10,7 +10,7 @@
 //! is `cs_idle_action`.
 
 use crate::verified::{
-    cs_abandons_open, cs_has_ticket, cs_holds_lock, cs_idle_action, cs_joins_queue,
+    cs_abandons_open, cs_has_ticket, cs_has_turn, cs_holds_lock, cs_idle_action, cs_joins_queue,
     cs_leaves_queue, cs_may_open, cs_starts_open, cs_step, cs_unlocks, cs_wants_ticket, CsAction,
     CsEvent, CsState,
 };
@@ -67,6 +67,16 @@ impl CardMember {
     /// The device may be opened now (the queue granted the card and the engine is to load).
     pub fn may_open(&self) -> bool {
         cs_may_open(self.state)
+    }
+
+    /// The server has the card's turn: the engine may load, or is loaded.
+    pub fn has_turn(&self) -> bool {
+        cs_has_turn(self.state)
+    }
+
+    /// `ev` would give the queue's lock back.
+    pub fn would_unlock(&self, ev: CsEvent) -> bool {
+        cs_unlocks(self.state, ev)
     }
 
     pub fn has_ticket(&self) -> bool {
@@ -183,8 +193,10 @@ mod tests {
         assert!(fx[0].join_queue && m.has_ticket() && !m.may_open());
         let fx = run(&mut m, &[CsEvent::CsEvGranted]);
         assert!(fx[0].leave_queue && fx[0].open && m.may_open() && m.holds_lock());
+        assert!(m.has_turn());
         run(&mut m, &[CsEvent::CsEvLoaded, CsEvent::CsEvYield]);
         assert_eq!(m.name(), "yielding");
+        assert!(!m.has_turn() && m.would_unlock(CsEvent::CsEvReleased));
         let fx = run(&mut m, &[CsEvent::CsEvReleased]);
         assert!(fx[0].unlock && m.state() == CsState::CsOff && !m.holds_lock());
     }
