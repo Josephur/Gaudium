@@ -415,7 +415,7 @@ law g4a_nb_row_reads_its_row:
   for +t0v: Nat
   for +f0n: Nat
   for +z: Nat
-  {Bool.or(Bool.not(Bool.and(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n))), Nat.is_eq(g4a_nb_row(t1, f1, a, b, t0v, f0n, z), g4a_s1_row(g4a_prev(Nat.add(Nat.mul(t1, 2n), a)), g4a_prev(Nat.add(Nat.mul(f1, 2n), b)), f0n))) == True{} : Bool}
+  {Bool.or(Bool.not(Bool.and(g4a_in_range(Nat.add(Nat.mul(t1, 2n), a), t0v), g4a_in_range(Nat.add(Nat.mul(f1, 2n), b), f0n))), Nat.is_eq(g4a_nb_row(t1, f1, a, b, t0v, f0n, z), g4a_s1_row(g4a_prev(Nat.add(Nat.mul(t1, 2n), a)), g4a_prev(Nat.add(Nat.mul(f1, 2n), b)), f0n))) == True{} : Bool}
 
 def g4a_nb_row_reads_its_row(t1, f1, a, b, t0v, f0n, z):
   g4a_nb_reads.dec(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n), g4a_s1_row(g4a_prev(Nat.add(Nat.mul(t1, 2n), a)), g4a_prev(Nat.add(Nat.mul(f1, 2n), b)), f0n), z)

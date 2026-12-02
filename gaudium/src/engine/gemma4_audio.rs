@@ -246,9 +246,8 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
     let (nmel, f0n) = (d.mel as usize, d.f0);
     if Some(mel.len()) != frames.checked_mul(nmel) {
         return Err(format!(
-            "an audio clip of {frames} frames has {} mel values, not {}",
-            mel.len(),
-            frames * nmel
+            "an audio clip of {frames} frames has {} mel values, not {frames} x {nmel}",
+            mel.len()
         ));
     }
     let t0v = g4a_half(frames as u64);
@@ -258,6 +257,10 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
         ));
     }
     let zero = d.stage1_positions(rows);
+    // the device table holds 32-bit indices, every one at most the zero row (`g4a_nb_row_within`)
+    if i32::try_from(zero).is_err() {
+        return Err(format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({zero})"));
+    }
     let mut im = vec![0u16; (zero as usize + 1) * 9];
     for t0 in 0..t0v {
         for f0 in 0..f0n {
@@ -289,6 +292,9 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
                 }
             }
         }
+    }
+    if idx.len() as u64 != d.stage2_positions(rows) * 9 {
+        return Err(format!("the gather table of {rows} soft tokens has {} indices", idx.len()));
     }
     Ok(EncoderInputs { rows, im, idx })
 }
