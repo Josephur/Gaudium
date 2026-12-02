@@ -741,6 +741,13 @@ pub(super) fn run_super(
             let keep = (eng.pf_x0, eng.pf_x1, eng.pf_cursor);
             let mut res = Ok(());
             for t in 0..n_tiles {
+                // the drafter's pass reads ids the host writes into one buffer per pass: the
+                // pass of the tile before must have read its own
+                if t > 0 {
+                    // SAFETY: the compute stream of this device.
+                    unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
+                        .map_err(|e| format!("sync the drafter's super-tile context: {e}"))?;
+                }
                 let xf = tile_part(x_final, t, x_each)?;
                 eng.pf_x0 = xf;
                 eng.pf_x1 = xf;
