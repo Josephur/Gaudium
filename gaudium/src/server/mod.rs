@@ -1227,9 +1227,7 @@ impl AppState {
     /// `turn_prefill::run` decides and clears the flag.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
         let _s = self.slot.lock().unwrap();
-        self.turn.blockers.fetch_add(1, Ordering::SeqCst);
-        self.turn.cancel.store(true, Ordering::SeqCst);
-        turn_prefill::TurnBlock { turn: &self.turn }
+        turn_prefill::TurnBlock::claim(&self.turn)
     }
 
     fn idle_work(&self) {
