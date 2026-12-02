@@ -490,6 +490,11 @@ fn print_usage() {
          \x20                       grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)\n\
          \x20 --vision-max-tokens <N>  Image tokens one request may hold, all images and video\n\
          \x20                       frames together (default: 16384; 10 KiB of device memory each)\n\
+         \x20 --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio\n\
+         \x20                       input (Gemma 4 E2B / E4B; default 750: one 30 s clip, where the\n\
+         \x20                       model's processor cuts a clip; 0: no audio input). The encoder\n\
+         \x20                       (about 0.6 GB of weights) and its buffers are planned for the\n\
+         \x20                       longest clip this allows; it needs the model's image path\n\
          \x20 --model-vision <id=N|off>  The vision tower of model <id> instead of the two options\n\
          \x20                       above: its largest image in patches, or off for text only\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
@@ -3440,6 +3445,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
+    let mut audio_max_tokens = gaudium::server::DEFAULT_AUDIO_MAX_TOKENS;
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut cache_ram_bytes: Option<u64> = None;
@@ -3562,6 +3568,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("invalid --vision-max-tokens '{s}'"))?;
+            }
+            "--audio-max-tokens" => {
+                let s = next_val(&mut i, "--audio-max-tokens")?;
+                audio_max_tokens = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --audio-max-tokens '{s}'"))?;
             }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
@@ -3981,6 +3993,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         vision,
         vision_max_patches,
         vision_max_tokens,
+        audio_max_tokens,
         prefix_slots,
         mcp_proxy,
         pdf,

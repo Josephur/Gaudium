@@ -461,6 +461,11 @@ Serve options:
                         grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)
   --vision-max-tokens <N>  Image tokens one request may hold, all images and video
                         frames together (default: 16384; 10 KiB of device memory each)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio
+                        input (Gemma 4 E2B / E4B; default 750: one 30 s clip, where the
+                        model's processor cuts a clip; 0: no audio input). The encoder
+                        (about 0.6 GB of weights) and its buffers are planned for the
+                        longest clip this allows; it needs the model's image path
   --model-vision <id=N|off>  The vision tower of model <id> instead of the two options
                         above: its largest image in patches, or off for text only
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
