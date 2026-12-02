@@ -147,6 +147,9 @@ pub struct ServerConfig {
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
     pub lazy: bool,
+    /// `--mock-engine`: every model is served by the card-free stand-in engine
+    /// (`engine/mock.rs`) at this many tokens a second; `None`: the real engines.
+    pub mock_engine: Option<f64>,
     pub idle_park_secs: u64,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
@@ -685,7 +688,7 @@ impl AppState {
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
-             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\"}},\
+             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
              \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
@@ -767,12 +770,15 @@ impl AppState {
         drop(s);
 
         let info = self.engine_info_json(res_idx, last_warmup_s);
-        let holder_str = if state_str == "ready" || state_str == "loading" {
+        // the mock engine (`--mock-engine`) never holds the card
+        let mock = self.cfg.mock_engine.is_some();
+        let holds = !mock && (state_str == "ready" || state_str == "loading");
+        let holder_str = if holds {
             "\"server/gaudium-rust\""
         } else {
             "\"\""
         };
-        let card_holder_str = if state_str == "ready" || state_str == "loading" {
+        let card_holder_str = if holds {
             "\"server/gaudium-rust\""
         } else {
             "null"
@@ -795,7 +801,7 @@ impl AppState {
             out.push_str("\"type\":\"engine\",");
         }
         out.push_str(&format!(
-            "\"available\":true,\"mock\":false,\"state\":{},\"detail\":{},\"state_for_s\":{},\
+            "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},\
              \"holder\":{holder_str},\"owner\":\"server/gaudium-rust\",\"waiting_jobs\":{waiting_total},\
              \"idle_s\":{idle_for_s},\"idle_for_s\":{idle_for_s},{idle_yield}\
              \"idle_release_s\":{},\"idle_park_s\":{},\
@@ -938,13 +944,14 @@ impl AppState {
         let mut out = format!(
             "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"gaudium\",\"created\":{MODEL_CREATED},\
              \"type\":\"model\",\"display_name\":{},\"created_at\":{},\
-             \"context_length\":{},\"architecture\":{{\"input_modalities\":[\"text\"]}},\
+             \"context_length\":{},\"architecture\":{{\"input_modalities\":{}}},\
              \"meta\":{{\"n_ctx_train\":{n_ctx_train},\"speculative\":{},\"precision\":{},\
              \"greedy\":{},\"sampled\":{},\"family\":{},\"layers\":{},\"hidden\":{}",
             jq(&m.id),
             jq(&m.id),
             jq(MODEL_CREATED_AT),
             m.max_ctx,
+            input_modalities_json(m),
             facts.drafter.is_some(),
             jq(readout::precision_word(&facts)),
             jq(&greedy),
@@ -1142,7 +1149,12 @@ impl AppState {
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
-        match load_engine(&qcfg) {
+        let loaded = match self.cfg.mock_engine {
+            Some(tok_s) => crate::engine::mock::MockEngine::load(&qcfg, tok_s)
+                .map(|e| Box::new(e) as Box<dyn GenEngine>),
+            None => load_engine(&qcfg),
+        };
+        match loaded {
             Ok(eng) => {
                 let dt = t0.elapsed().as_secs_f64();
                 let hbm = eng.hbm_bytes();
@@ -1478,6 +1490,17 @@ fn effort_override(
     }
     t.effort = levels;
     Ok(())
+}
+
+/// The `architecture.input_modalities` of a model list entry: text and documents (a PDF's text
+/// layer and text files, read for any model) always, images and videos when the model is served
+/// with its vision tower.
+fn input_modalities_json(m: &RegisteredModel) -> &'static str {
+    match &m.vision {
+        Some(v) if v.spec.video.is_some() => "[\"text\",\"file\",\"image\",\"video\"]",
+        Some(_) => "[\"text\",\"file\",\"image\"]",
+        None => "[\"text\",\"file\"]",
+    }
 }
 
 /// The `chat_template` family name `/props` reports.
@@ -2122,6 +2145,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             );
         }
     }
+    if let Some(tok_s) = cfg.mock_engine {
+        eprintln!(
+            "[server] MOCK ENGINE (--mock-engine): no model runs and the card is never opened; every request gets a fixed reply at {tok_s} tokens a second"
+        );
+    }
     eprintln!(
         "[server] listening on http://{0}/{1} (models: {2}, lazy={3}, idle_park={4}s, ui={5})",
         addr,
@@ -2635,8 +2663,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/models/load") => handle_model_load(&state, &req, &mut stream, true),
         ("POST", "/models/unload") => handle_model_load(&state, &req, &mut stream, false),
         ("GET", "/gaudium/ui") => {
+            // `llama` is the path of a second, legacy Web UI; this server serves none
             let body = format!(
-                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\",\"events\":true,\"files\":{}}}",
+                "{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"events\":true,\"files\":{}}}",
                 if state.cfg.ui_dir.is_some() { 1 } else { 0 }
             );
             write_json(&mut stream, 200, &body);

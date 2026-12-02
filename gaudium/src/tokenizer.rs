@@ -18,9 +18,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::json::parse_json;
+use crate::json::{parse_json, JsonValue};
 
 mod char_classes;
+mod nfc;
+mod nfc_tables;
 pub(crate) mod gguf;
 
 #[derive(Debug)]
@@ -79,37 +81,23 @@ fn pair_key(a: i32, b: i32) -> u64 {
     ((a as u32 as u64) << 32) | (b as u32 as u64)
 }
 
-#[inline]
-fn is_combining_mark(c: char) -> bool {
-    let u = c as u32;
-    (0x0300..=0x036F).contains(&u)
-        || (0x1AB0..=0x1AFF).contains(&u)
-        || (0x1DC0..=0x1DFF).contains(&u)
-        || (0x20D0..=0x20FF).contains(&u)
-        || (0xFE20..=0xFE2F).contains(&u)
-}
-
 const FLAG_L: u8 = 1;
 const FLAG_M: u8 = 2;
 const FLAG_N: u8 = 4;
 const FLAG_WS: u8 = 8;
 
+/// A character's classes under the Qwen patterns (`\p{L}`, `\p{M}`, `\p{N}`, `\s`), as the
+/// reference library's regular-expression engine sees them: the generated `char_classes.rs`
+/// table (the same classes the letter-case pattern reads).
 #[inline]
 fn char_flags(c: char) -> u8 {
-    let mut f = 0u8;
-    if c.is_alphabetic() {
-        f |= FLAG_L;
+    match char_class(c) {
+        CharClass::Upper | CharClass::Lower | CharClass::Both => FLAG_L,
+        CharClass::Mark => FLAG_M,
+        CharClass::Number => FLAG_N,
+        CharClass::Space => FLAG_WS,
+        CharClass::Other => 0,
     }
-    if is_combining_mark(c) {
-        f |= FLAG_M;
-    }
-    if c.is_numeric() {
-        f |= FLAG_N;
-    }
-    if c.is_whitespace() {
-        f |= FLAG_WS;
-    }
-    f
 }
 
 /// Exact Qwen2 / Qwen3.5 regex pre-tokenizer state machine over Unicode code points.
@@ -434,6 +422,8 @@ enum Pretok {
 
 pub struct Tokenizer {
     byte_fallback: bool,
+    /// The normalizer is Unicode NFC (applied to the text between added tokens).
+    nfc: bool,
     pretok: Pretok,
     /// A piece that is a whole vocabulary entry is that entry (the model's `ignore_merges`).
     ignore_merges: bool,
@@ -666,8 +656,17 @@ impl Tokenizer {
         for (slot, &cp) in byte_char.iter_mut().zip(b2cp.iter()) {
             *slot = char::from_u32(cp).unwrap_or('\0');
         }
+        // the normalizer: NFC, alone or in a sequence
+        let is_nfc = |n: &JsonValue| n.get("type").and_then(|v| v.as_str()) == Some("NFC");
+        let nfc = root.get("normalizer").is_some_and(|n| {
+            is_nfc(n)
+                || n.get("normalizers")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|l| l.iter().any(is_nfc))
+        });
         Ok(Self {
             byte_fallback,
+            nfc,
             pretok: if letter_case {
                 Pretok::LetterCase
             } else {
@@ -794,7 +793,13 @@ impl Tokenizer {
             return;
         }
 
-        // ByteLevel BPE pre-tokenization
+        // ByteLevel BPE: the normalizer, then the pre-tokenization
+        let normalized = if self.nfc {
+            nfc::nfc(seg)
+        } else {
+            std::borrow::Cow::Borrowed(seg)
+        };
+        let seg: &str = &normalized;
         let mut chars: Vec<char> = Vec::with_capacity(seg.len());
         let mut offs: Vec<usize> = Vec::with_capacity(seg.len() + 1);
         for (byte_idx, ch) in seg.char_indices() {
@@ -1123,6 +1128,12 @@ pub fn gemma4_template_closes_thought(chat_template: &str) -> bool {
 /// tokens `(content, special)` from id 256 on.
 #[cfg(test)]
 pub(crate) fn test_tokenizer(added: &[(&str, bool)]) -> Tokenizer {
+    Tokenizer::from_json_str(&test_tokenizer_json(added)).unwrap()
+}
+
+/// The `tokenizer.json` text of [`test_tokenizer`].
+#[cfg(test)]
+pub(crate) fn test_tokenizer_json(added: &[(&str, bool)]) -> String {
     let (b2cp, _) = byte_level_tables();
     let vocab: Vec<String> = b2cp
         .iter()
@@ -1150,7 +1161,7 @@ pub(crate) fn test_tokenizer(added: &[(&str, bool)]) -> Tokenizer {
         vocab.join(", "),
         added.join(", ")
     );
-    Tokenizer::from_json_str(&json).unwrap()
+    json
 }
 
 #[cfg(test)]
@@ -1159,6 +1170,11 @@ mod tests {
     use crate::json::JsonValue;
 
     fn synthetic_byte_level_tokenizer() -> Tokenizer {
+        Tokenizer::from_json_str(&synthetic_json()).unwrap()
+    }
+
+    /// The `tokenizer.json` text of [`synthetic_byte_level_tokenizer`].
+    fn synthetic_json() -> String {
         let (b2cp, _) = byte_level_tables();
         let mut vocab_entries = Vec::new();
         for (b, &cp) in b2cp.iter().enumerate() {
@@ -1196,7 +1212,7 @@ mod tests {
             }}"#,
             vocab_entries.join(", ")
         );
-        Tokenizer::from_json_str(&json).unwrap()
+        json.trim_start().to_string()
     }
 
     #[test]
@@ -1246,6 +1262,49 @@ mod tests {
             i = e;
         }
         out
+    }
+
+    /// The reference library's NFC and Qwen split pieces on scripts with marks, decomposed
+    /// accents, jamo and emoji (`tests/data/tokenizer/make_qwen_fixture.py`).
+    #[test]
+    fn qwen_normalizer_and_splits_match_the_reference() {
+        let cases = parse_json(include_str!("../tests/data/tokenizer/qwen_cases.json")).unwrap();
+        let split = |text: &str, marks: bool| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < chars.len() {
+                let e = match_pretok_at(&chars, i, marks);
+                out.push(chars[i..e].iter().collect());
+                i = e;
+            }
+            out
+        };
+        let strs = |v: &JsonValue| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect()
+        };
+        let mut n = 0;
+        for case in cases.get("cases").unwrap().as_array().unwrap() {
+            let text = case.get("text").unwrap().as_str().unwrap();
+            assert_eq!(nfc::nfc(text), case.get("nfc").unwrap().as_str().unwrap(), "NFC of {text:?}");
+            assert_eq!(split(text, false), strs(case.get("qwen2").unwrap()), "Qwen2 pieces of {text:?}");
+            assert_eq!(split(text, true), strs(case.get("qwen35").unwrap()), "Qwen3.5 pieces of {text:?}");
+            n += 1;
+        }
+        assert!(n >= 20, "{n} cases");
+    }
+
+    #[test]
+    fn an_nfc_normalizer_composes_before_the_split() {
+        let mut nfc_json = String::from(r#"{"normalizer":{"type":"NFC"},"#);
+        let plain = synthetic_json();
+        nfc_json.push_str(&plain[1..]);
+        let with = Tokenizer::from_json_str(&nfc_json).unwrap();
+        let without = Tokenizer::from_json_str(&plain).unwrap();
+        assert!(with.nfc && !without.nfc);
+        // the decomposed and the composed spelling give the same ids with the normalizer
+        assert_eq!(with.encode("e\u{301}", false), with.encode("\u{e9}", false));
+        assert_ne!(without.encode("e\u{301}", false), without.encode("\u{e9}", false));
     }
 
     fn inkling2_cases() -> JsonValue {
