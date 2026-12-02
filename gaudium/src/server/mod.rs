@@ -4602,14 +4602,15 @@ impl LaneEvents {
 /// when it is not running, and waits for the first one's lane: the jobs' events then come tagged
 /// by generation. Each job's `out` is replaced by the channel's sender. A session that can not
 /// start ends them all here; with `group` (the jobs are its generations, counted there) the
-/// others are told to stop, and the error comes once each one delivered its end.
+/// others are told to stop, and the error comes once each one delivered its end. The error says
+/// beside its text whether the request had been cancelled before.
 fn join_lanes(
     state: &Arc<AppState>,
     idx: usize,
     jobs: Vec<LaneJob>,
     group: Option<&choices::ChoiceGroup>,
     gave_up: &dyn Fn() -> bool,
-) -> Result<LaneEvents, String> {
+) -> Result<LaneEvents, (String, bool)> {
     let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
     let jobs: Vec<LaneJob> = jobs
         .into_iter()
@@ -4670,6 +4671,7 @@ fn join_lanes(
     let Some(e) = err else {
         return Ok(LaneEvents { rx, early });
     };
+    let cancelled = group.is_some_and(choices::ChoiceGroup::cancelled);
     if let Some(g) = group {
         // the other generations are stopped, and the request answers once each has ended
         g.cancel_all();
@@ -4686,7 +4688,7 @@ fn join_lanes(
             }
         }
     }
-    Err(e)
+    Err((e, cancelled))
 }
 
 /// A request refused before the engine takes it: a status and an error body, or, for a later round
@@ -5398,6 +5400,14 @@ fn run_prompt(
         .then(|| state.ensure_loaded_with(idx, false, &gave_up))
         .unwrap_or(Ok(()))
     {
+        // a request cancelled while the server waited for the card ends as cancelled
+        if state.card.is_some() && gave_up() {
+            drop(turn);
+            rguard.cancel();
+            debug_assert!(rguard.is_terminal());
+            end_cancelled(&mut resp_start, stream);
+            return;
+        }
         step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
         state.publish_request(
             req_num,
@@ -5492,8 +5502,15 @@ fn run_prompt(
             Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
         };
-        if let Some(e) = err {
+        if let Some((e, cancelled)) = err {
             release_cancel();
+            // a request cancelled while the server waited for the card ends as cancelled
+            if state.card.is_some() && cancelled {
+                rguard.cancel();
+                debug_assert!(rguard.is_terminal());
+                end_cancelled(&mut resp_start, stream);
+                return;
+            }
             step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
             debug_assert!(rguard.is_terminal());
             state.publish_request(
@@ -5906,7 +5923,7 @@ fn run_prompt(
                     };
                     let mut feed = match join_lanes(state, idx, vec![job], None, &|| false) {
                         Ok(f) => f,
-                        Err(e) => return (Err(e), None),
+                        Err((e, _)) => return (Err(e), None),
                     };
                     loop {
                         match feed.recv() {

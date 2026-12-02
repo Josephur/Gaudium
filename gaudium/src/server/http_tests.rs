@@ -6114,7 +6114,31 @@ fn a_member_of_the_card_queue_waits_says_so_and_serves_after_the_grant() {
         drop(c);
         until("the lane request's ticket is gone", &|| tickets() == 0);
     }
-    lanes_of(&mut h, 1);
+
+    // a cancelled response ends as cancelled and is kept, with lanes and without
+    for n in [2, 1] {
+        lanes_of(&mut h, n);
+        for body in [r#"{"input":"Hi"}"#, r#"{"input":"Hi","stream":true}"#] {
+            let (h, body) = (&h, body);
+            thread::scope(|sc| {
+                let run = sc.spawn(|| h.post("/v1/responses", body));
+                until("the response queued", &|| tickets() == 1);
+                let id = h.queued_request("");
+                let (status, text) = h.post(&format!("/v1/responses/{id}/cancel"), "");
+                assert_eq!(status, 200, "{text}");
+                let r = json::parse_json(&text).unwrap();
+                assert_eq!(s(&r, &["status"]), "cancelled", "{text}");
+                let (status, text) = run.join().unwrap();
+                assert_eq!(status, 200, "{text}");
+                assert!(text.contains("cancelled") && !text.contains("response.failed"), "{text}");
+                let (status, kept) = h.get(&format!("/v1/responses/{id}"));
+                assert_eq!(status, 200, "{kept}");
+                let kept = json::parse_json(&kept).unwrap();
+                assert_eq!(s(&kept, &["status"]), "cancelled");
+            });
+            until("the response's ticket is gone", &|| tickets() == 0);
+        }
+    }
 
     // granted: the request is served, and the server holds the card
     std::fs::write(dir.join("grant"), "").unwrap();
