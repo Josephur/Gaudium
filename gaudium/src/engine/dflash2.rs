@@ -1762,7 +1762,8 @@ pub(crate) mod tests {
         let plain = step(&dc, 8, false);
         dc.lookup = super::super::lookup::LookupOpts { rows: 8, cap: 16 };
         assert_eq!(dc.step_ids(), dc.block + 8);
-        for (t, s) in [(8, false), (16, false), (16, true)] {
+        // (a one-row step runs the drafter and the tail as well: `ds_chain_left`)
+        for (t, s) in [(1, false), (8, false), (16, false), (16, true)] {
             let gb = step(&dc, t, s);
             let specs = gb.persistent_tensor_specs();
 

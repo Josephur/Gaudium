@@ -491,7 +491,8 @@ fn print_usage() {
          \x20                       the shared scratch one stream (no --parallel); the others are\n\
          \x20                       dropped for that model. --draft-lookup and\n\
          \x20                       --draft-lookup-match also apply to DFlash2 drafters and\n\
-         \x20                       Qwen MTP heads (one stream): they get one more step width\n\
+         \x20                       Qwen MTP heads (one stream, when a step of 32 rows has room\n\
+         \x20                       for the block and the rows): they get one more step width\n\
          \x20                       that verifies the lookup rows. The output is unchanged\n\
          \x20 --no-vision           Load no vision tower: every model is served text only. By default\n\
          \x20                       a model whose checkpoint has a vision tower takes images (JPEG,\n\

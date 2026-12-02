@@ -1795,9 +1795,22 @@ fn engine_config_of(
                 _ => false,
             };
         if chain {
+            // the drafts before the rows: the widest width, or the checkpoint's whole block
+            let block = match &method {
+                SpecMethod::DFlash2 { draft_model } => {
+                    std::fs::read_to_string(draft_model.join("config.json"))
+                        .ok()
+                        .and_then(|t| {
+                            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&t).ok()
+                        })
+                        .map_or(0, |c| c.block.saturating_sub(1))
+                }
+                _ => 0,
+            };
+            let widest = draft_k.iter().copied().max().unwrap_or(1).max(block);
             let rows = cfg
                 .draft_step
-                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, draft_k.iter().copied().max().unwrap_or(1));
+                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, widest);
             draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });

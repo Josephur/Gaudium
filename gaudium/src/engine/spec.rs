@@ -3718,7 +3718,8 @@ pub(super) fn decode(
                 let kd = mtp_next_drafts(&ks, k, want);
                 (k, mtp_step_key(k + 1, kd), kd)
             } else if keeps_history {
-                // (a drafter whose one-row step writes no drafts leaves none to verify)
+                // (a drafter whose one-row step writes neither drafts nor history leaves none to
+                // verify, and stays at one row: the gap in the history is never filled)
                 let k = mtp_avail.min(want);
                 (k, k + 1, crate::verified::ds_chain_left(k, kmax as u64, one_row_tail))
             } else {

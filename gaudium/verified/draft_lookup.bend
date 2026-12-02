@@ -363,6 +363,26 @@ def ds_chain_left_within_full(k, full, tail):
     case 1n+kp t:
       L.nat_le_refl(full)
 
+# promise: after a step that wrote drafts, the next step may verify at least one when a full step hands one on.
+# catches: the drafts given up after every step (0n for every input): one step decides that no later one speculates
+law ds_chain_left_keeps_some:
+  for +k: Nat
+  for +f: Nat
+  for +tail: Bool
+  {Nat.is_le(1n, ds_chain_left(1n+k, 1n+f, tail)) == True{} : Bool}
+
+def ds_chain_left_keeps_some(k, f, tail):
+  L.nat_le_zero(f)
+
+# promise: after a one-row step that ran the drafter and the lookup tail, the next step may verify at least one draft.
+# catches: the tail of a one-row step ignored (0n for every one-row step)
+law ds_chain_left_keeps_tail:
+  for +f: Nat
+  {Nat.is_le(1n, ds_chain_left(0n, 1n+f, True{})) == True{} : Bool}
+
+def ds_chain_left_keeps_tail(f):
+  L.nat_le_zero(f)
+
 # Rows a step may have at a cursor: `room` = the context's positions from the cursor on (the
 # context's positions minus the cursor), `history` = the step keeps the request's token history
 # (it has lookup rows). The history has one element per context position, and the step's tail

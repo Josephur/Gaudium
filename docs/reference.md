@@ -462,7 +462,8 @@ Serve options:
                         the shared scratch one stream (no --parallel); the others are
                         dropped for that model. --draft-lookup and
                         --draft-lookup-match also apply to DFlash2 drafters and
-                        Qwen MTP heads (one stream): they get one more step width
+                        Qwen MTP heads (one stream, when a step of 32 rows has room
+                        for the block and the rows): they get one more step width
                         that verifies the lookup rows. The output is unchanged
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
