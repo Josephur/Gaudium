@@ -441,7 +441,7 @@ Serve options:
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
   --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
-                        (default), packed, packed-slots or slots (see
+                        (default), hot, packed, packed-slots or slots (see
                         run --moe-cache-tier)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
@@ -1039,8 +1039,10 @@ Generate options:
                         fewer layers spill when it is lower)
   --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the
                         card as the FP8 checkpoint's own codes, expanded as a pass
-                        routes to them (about half the HBM per layer); packed-slots =
-                        every layer so, with the codes in host memory and the ones in
+                        routes to them (about half the HBM per layer); hot = packed,
+                        and what the cap leaves keeps experts expanded between passes
+                        (packed, where that is too little for a pass); packed-slots =
+                        every layer packed, the codes in host memory and the ones in
                         use in HBM slots; slots = BF16 experts in host memory, copied
                         into HBM slots when a step routes to them; auto (default) =
                         the first of these that the cap and the checkpoint allow
