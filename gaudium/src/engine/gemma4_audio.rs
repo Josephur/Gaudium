@@ -24,6 +24,11 @@
 //! `verified/gemma4_audio.bend`; the feature buffer's columns and the check before every write
 //! from `verified/inkling2_vision.bend`.
 
+#[path = "gemma4_audio_graphs.rs"]
+pub mod graphs;
+#[path = "gemma4_audio_run.rs"]
+pub mod run;
+
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
@@ -45,6 +50,9 @@ pub const MAX_BAND: u64 = 16;
 pub const MAX_SUB_CHANNELS: u64 = 128;
 /// The clip length the processor cuts at when its config does not say (30 s).
 pub const DEFAULT_CLIP_TOKENS: u64 = 750;
+/// Most audio soft tokens a request may be planned for (`--audio-max-tokens`; far above any
+/// context, it keeps the budget's sums inside 64 bits).
+pub const MAX_REQUEST_TOKENS: u64 = 1 << 24;
 
 /// Geometry of the audio encoder, from `audio_config`, the decoder's width and the feature
 /// extractor's mel bins.

@@ -72,6 +72,12 @@ mod units;
 #[path = "gemma4_recipes.rs"]
 mod recipes;
 
+/// One image or audio clip of a request, in prompt order.
+pub(crate) enum MediaItem {
+    Image(crate::vision::PreparedImage),
+    Audio(crate::audio::ClipFeatures),
+}
+
 /// Rows of one chunk of a global layer's K / V cache (the chunked softmax kernel's `C`).
 pub const G4_CHUNK: u64 = 4096;
 /// Largest prefill tile planned into the activation scratch.
@@ -1271,6 +1277,8 @@ struct G4Plan {
     pf_hfin_bytes: u64,
     /// Image input: the image path's own weights and activations.
     vis: Option<vision::run::G4vPlan>,
+    /// Audio input: the encoder's own weights and activations.
+    aud: Option<audio::run::G4aPlan>,
     /// Image input: the tiles of a prefill unit beyond the first (two layer buffers, ids, cursor
     /// and extension table each).
     unit_extra: u64,
@@ -1284,8 +1292,10 @@ impl G4Plan {
         tile: u64,
         sp: Option<&spec::G4SpecCfg>,
         vis: Option<&units::VisLoad>,
+        aud: Option<&audio::run::G4aGeo>,
     ) -> Self {
         let mut p = Self::default();
+        p.aud = aud.map(|a| a.plan_bytes());
         let step = build_step_graph(d, max_ctx, max_chunks, &[]);
         for (name, _dt, _dims, bytes) in step.persistent_tensor_specs() {
             if is_weight_name(&name) {
@@ -1367,7 +1377,9 @@ impl G4Plan {
     }
 
     fn weights_bytes(&self) -> u64 {
-        Self::sum(&self.weights) + self.vis.as_ref().map_or(0, |v| v.weights_bytes())
+        Self::sum(&self.weights)
+            + self.vis.as_ref().map_or(0, |v| v.weights_bytes())
+            + self.aud.as_ref().map_or(0, |a| a.weights_bytes())
     }
 
     fn kv_bytes(&self) -> u64 {
@@ -1387,6 +1399,7 @@ impl G4Plan {
             + g4v_part_bytes(self.pf_ple_bytes)
             + g4v_part_bytes(self.pf_hfin_bytes)
             + self.vis.as_ref().map_or(0, |v| v.act_bytes())
+            + self.aud.as_ref().map_or(0, |a| a.act_bytes())
             + units::unit_bytes(self.unit_extra, self.pf_x_bytes, self.pf_ids_bytes)
     }
 
@@ -1411,7 +1424,7 @@ pub fn hbm_plan_bytes(
     let max_ctx = align_up(max_ctx.max(G4_CHUNK), G4_CHUNK);
     let tile = prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
     let d = G4Dims::from_spec(spec, tile, norm)?;
-    let p = G4Plan::build(&d, max_ctx, max_ctx / G4_CHUNK, tile, None, None);
+    let p = G4Plan::build(&d, max_ctx, max_ctx / G4_CHUNK, tile, None, None, None);
     Ok([
         p.weights_bytes(),
         p.kv_bytes(),
@@ -1522,6 +1535,8 @@ pub struct Gemma4Engine {
     vis_recipes: HashMap<(units::VisRecipe, u64), CompiledRecipe>,
     /// Buffers of the tiles of a prefill unit beyond the first.
     pf_unit: Vec<units::TileBufs>,
+    // Audio input (recipes and pinned memory: must drop before `dev`)
+    audio: Option<audio::run::G4Audio>,
 
     // Device handle (dropped LAST)
     dev: HpuDevice,
@@ -1691,11 +1706,33 @@ impl Gemma4Engine {
 
         // image input: the image path's share of the plan (none without `--vision-max-patches`,
         // a checkpoint without an image path, or a calibration load)
-        let vis_geo = if spec.has_vision && !cfg.fp8_calibrate {
+        let mut vis_geo = if spec.has_vision && !cfg.fp8_calibrate {
             vision::run::G4vGeo::plan(cfg)?
         } else {
             None
         };
+        // audio input: the encoder's share of the plan (none without `--audio-max-tokens`, a
+        // checkpoint without an encoder, or a calibration load). Its soft tokens land in the
+        // image path's feature buffer, which makes room for them.
+        let has_audio = spec.gemma4.as_ref().is_some_and(|g| g.has_audio);
+        let aud_geo = if has_audio && !cfg.fp8_calibrate {
+            audio::run::G4aGeo::plan(cfg)?
+        } else {
+            None
+        };
+        if let Some(a) = &aud_geo {
+            // the encoder writes rows of the decoder's width into the feature buffer
+            if a.d.dec_hid != spec.hidden {
+                return Err(format!(
+                    "the audio encoder writes rows of {} values; the decoder's are {}",
+                    a.d.dec_hid, spec.hidden
+                ));
+            }
+            let v = vis_geo.as_mut().ok_or(
+                "audio input lands in the image path's feature buffer: load with --vision-max-patches > 0, or without audio (--audio-max-tokens 0)",
+            )?;
+            v.with_audio(a.budget.request_tokens, a.budget.pad_cols())?;
+        }
         // the drafter must be one that runs beside the image path (the verified table): the
         // size's assistant reads the target's states and keys only, a block drafter embeds
         // prompt rows of its own
@@ -1720,7 +1757,7 @@ impl Gemma4Engine {
                 Some(g) => Some(units::VisLoad::new(g.clone(), &spec, &d, tile)?),
                 None => None,
             };
-            let p = G4Plan::build(&d, max_ctx, max_chunks, tile, spec_cfg.as_ref(), vl.as_ref());
+            let p = G4Plan::build(&d, max_ctx, max_chunks, tile, spec_cfg.as_ref(), vl.as_ref(), aud_geo.as_ref());
             let total = p.total(MIN_SHARED_WORKSPACE_BYTES);
             // `--build-cache`: the widest tile (a load that finds it does not fit settles on a
             // narrower one and compiles that width's recipes on the card)
@@ -1732,13 +1769,18 @@ impl Gemma4Engine {
                 Ok(()) => break (d, p, vl),
                 Err(e) if tile <= G4_MIN_PREFILL_TILE => {
                     return Err(format!(
-                        "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
+                        "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}{}) of {:.2} GiB free: {e}",
                         gib(total),
                         gib(p.weights_bytes()),
                         gib(p.kv_bytes()),
                         gib(p.ring_bytes()),
                         gib(p.act_bytes()),
                         gib(MIN_SHARED_WORKSPACE_BYTES),
+                        p.aud.as_ref().map_or(String::new(), |a| format!(
+                            "; the audio encoder's {:.2} GiB of weights and {:.2} GiB of buffers are in these, --audio-max-tokens 0 frees them",
+                            gib(a.weights_bytes()),
+                            gib(a.act_bytes())
+                        )),
                         gib(free_hbm),
                     ));
                 }
@@ -1892,6 +1934,27 @@ impl Gemma4Engine {
                 );
             }
         }
+        // audio input: the encoder's recipes for the longest clip, so the workspace covers them
+        let mut audio = aud_geo
+            .as_ref()
+            .map(|g| -> Result<audio::run::G4Audio, String> {
+                let elf = kenv.fingerprint_hashes(audio::graphs::G4A_ELFS)?;
+                Ok(audio::run::G4Audio::new(g.clone(), elf))
+            })
+            .transpose()?;
+        if let Some(a) = audio.as_mut() {
+            max_ws = max_ws.max(a.compile_planned(&api, &cache, &driver_version)?);
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] gemma4 audio: clips of up to {} soft tokens, {} per request, recipes of up to {} rows, {:.2} GiB weights + {:.2} GiB buffers",
+                    a.geo.budget.clip_tokens,
+                    a.geo.budget.request_tokens,
+                    a.geo.budget.max_rows,
+                    gib(plan.aud.as_ref().map_or(0, |p| p.weights_bytes())),
+                    gib(plan.aud.as_ref().map_or(0, |p| p.act_bytes())),
+                );
+            }
+        }
         if cfg.verbose {
             eprintln!(
                 "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
@@ -2023,6 +2086,22 @@ impl Gemma4Engine {
                 ];
             }
         }
+        // audio input: the encoder's weights and buffers
+        let mut aud_w_addr = BTreeMap::new();
+        let mut aud_act_addr = BTreeMap::new();
+        let mut aud_x = [0u64; 2];
+        if let Some(ap) = plan.aud.as_ref() {
+            for (name, &bytes) in &ap.weights {
+                aud_w_addr.insert(name.clone(), arena_take(&mut weights_arena, bytes)?);
+            }
+            for (name, &bytes) in &ap.acts {
+                aud_act_addr.insert(name.clone(), arena_take(&mut act_arena, bytes)?);
+            }
+            aud_x = [
+                arena_take(&mut act_arena, ap.x_bytes)?,
+                arena_take(&mut act_arena, ap.x_bytes)?,
+            ];
+        }
         let mut pf_unit = Vec::new();
         for _ in 0..plan.unit_extra {
             pf_unit.push(units::TileBufs {
@@ -2064,6 +2143,9 @@ impl Gemma4Engine {
         }
         if let Some(v) = vision.as_mut() {
             v.bind_workspaces(&dev)?;
+        }
+        if let Some(a) = audio.as_mut() {
+            a.bind_workspaces(&dev)?;
         }
 
         // ---- Upload weights and RoPE tables from the mmap'd checkpoint ----
@@ -2145,6 +2227,22 @@ impl Gemma4Engine {
                 .get("vis_feat")
                 .ok_or("the plan has no feature buffer")?;
             v.attach(&store, &dev, vis_w_addr, vis_act_addr, vis_x, feat)?;
+            if let Some(a) = audio.as_mut() {
+                for (name, &addr) in &aud_w_addr {
+                    let data = audio::run::pack_weight(&store, &a.geo.d, name)?;
+                    let expected = plan.aud.as_ref().map_or(0, |p| p.weights[name]);
+                    if data.len() as u64 != expected {
+                        return Err(format!(
+                            "audio weight '{name}' packed size {} != graph tensor size {expected}",
+                            data.len()
+                        ));
+                    }
+                    dev.upload_h2d_chunked(&data, addr, &mut stage_upload)
+                        .map_err(|e| format!("upload audio weight '{name}': {e}"))?;
+                    uploaded_bytes += expected;
+                }
+                a.attach(&dev, aud_w_addr, aud_act_addr, aud_x, feat, v.geo.feat_cols)?;
+            }
         }
         let fstats = fpacker.stats();
         drop(fpacker);
@@ -2233,6 +2331,7 @@ impl Gemma4Engine {
             vis_load,
             vis_recipes: pre_vis.into_iter().collect(),
             pf_unit,
+            audio,
             dev,
         };
         let prepared = engine.prepare_step(&step1)?;
@@ -2274,6 +2373,106 @@ impl Gemma4Engine {
             .as_ref()
             .ok_or("this engine was loaded without image input")?
             .read_features(&self.dev)
+    }
+
+    /// What the engine takes of audio when it was loaded with audio input.
+    pub fn audio_budget(&self) -> Option<audio::AudioBudget> {
+        self.audio.as_ref().map(|a| a.geo.budget)
+    }
+
+    /// Hands the audio clips of the next request to the engine, in prompt order (refused with the
+    /// numbers when the plan does not hold them).
+    pub fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Result<(), String> {
+        match self.audio.as_mut() {
+            Some(a) => a.set_request_clips(clips),
+            None if clips.is_empty() => Ok(()),
+            None if self.spec.gemma4.as_ref().is_some_and(|g| g.has_audio) => {
+                Err("this engine was loaded without audio input (--audio-max-tokens 0 or no image path)".into())
+            }
+            None => Err("this model has no audio input".into()),
+        }
+    }
+
+    /// Encoder timings of the last request (`None`: it had no clips).
+    pub fn last_audio_report(&self) -> Option<audio::run::AudioReport> {
+        self.audio.as_ref().and_then(|a| a.last_report())
+    }
+
+    /// Soft tokens of the last request's clips read back from HBM (`tokens x hidden` BF16).
+    pub fn read_audio_embeddings(&self) -> Result<Vec<u8>, String> {
+        self.audio
+            .as_ref()
+            .ok_or("this engine was loaded without audio input")?
+            .read_features(&self.dev)
+    }
+
+    /// Lays the request's images and clips over its prompt: the image placeholder runs must be
+    /// the images' tokens in order and the audio runs the clips' (one run each). Sets the
+    /// prefill's feature columns and image blocks and returns the media in prompt order with the
+    /// column each one's encoder writes. Takes the pending media (also when it fails).
+    fn begin_media(&mut self, prompt_ids: &[i32]) -> Result<Vec<(MediaItem, u64)>, String> {
+        let images = self.vision.as_mut().map(|v| v.take_pending()).unwrap_or_default();
+        let clips = self.audio.as_mut().map(|a| a.take_pending()).unwrap_or_default();
+        let image_pad = self.vision.as_ref().map(|v| v.spec().image_token_id);
+        let audio_pad = self
+            .audio
+            .as_ref()
+            .and_then(|_| self.spec.gemma4.as_ref())
+            .map(|g| g.audio_token_id);
+        let runs = audio::media_runs(prompt_ids, image_pad, audio_pad);
+        if runs.is_empty() && images.is_empty() && clips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n_img = runs.iter().filter(|r| r.kind == audio::MediaKind::Image).count();
+        let n_aud = runs.len() - n_img;
+        if !crate::verified::ikv_rows_match(n_img as u64, images.len() as u64)
+            || !crate::verified::ikv_rows_match(n_aud as u64, clips.len() as u64)
+        {
+            return Err(format!(
+                "the prompt has {n_img} image and {n_aud} audio placeholder runs for {} images and {} audio clips",
+                images.len(),
+                clips.len()
+            ));
+        }
+        let (mut images, mut clips) = (images.into_iter(), clips.into_iter());
+        let mut items = Vec::with_capacity(runs.len());
+        for (k, r) in runs.iter().enumerate() {
+            let (item, tokens) = match r.kind {
+                audio::MediaKind::Image => {
+                    let im = images.next().expect("counted");
+                    let t = im.n_tokens() as u64;
+                    (MediaItem::Image(im), t)
+                }
+                audio::MediaKind::Audio => {
+                    let c = clips.next().expect("counted");
+                    let t = c.tokens as u64;
+                    (MediaItem::Audio(c), t)
+                }
+            };
+            if !crate::verified::ikv_rows_match(r.len as u64, tokens) {
+                return Err(format!(
+                    "placeholder run {k} ({:?} at row {}): {} rows for {tokens} soft tokens",
+                    r.kind, r.start, r.len
+                ));
+            }
+            items.push((item, r.col));
+        }
+        let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.len)).collect();
+        // only images attend their block both ways (the sizes that do); audio rows are causal
+        let blocks: Vec<(usize, usize)> = runs
+            .iter()
+            .filter(|r| r.kind == audio::MediaKind::Image)
+            .map(|r| (r.start, r.len))
+            .collect();
+        let v = self
+            .vision
+            .as_mut()
+            .ok_or("a request with media on an engine without the image path's feature buffer")?;
+        v.req = Some(vision::run::VisRequest {
+            fidx: vision::run::feature_rows(prompt_ids.len(), &spans),
+            blocks,
+        });
+        Ok(items)
     }
 
     pub fn max_ctx(&self) -> u64 {
@@ -2549,12 +2748,9 @@ impl Gemma4Engine {
         cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(i32),
     ) -> Result<GenReport, String> {
-        // image input: the request's images (taken even when the request fails) against its
-        // placeholder rows
-        let images = match self.vision.as_mut() {
-            Some(v) => v.begin_request(prompt_ids)?,
-            None => Vec::new(),
-        };
+        // image and audio input: the request's media (taken even when the request fails) against
+        // its placeholder rows
+        let images = self.begin_media(prompt_ids)?;
         if !images.is_empty() && self.calib.is_some() {
             return Err("a calibration load takes text prompts only".into());
         }
@@ -2621,7 +2817,7 @@ impl Gemma4Engine {
     fn run_generate_inner(
         &mut self,
         prompt_ids: &[i32],
-        images: &[crate::vision::PreparedImage],
+        images: &[(MediaItem, u64)],
         params: &GenParams,
         budget: &mut SequenceBudget,
         is_eos: &impl Fn(i32) -> bool,
@@ -2657,15 +2853,23 @@ impl Gemma4Engine {
         // the prefill then reads them at the image rows
         let mut last_out = None;
         if !images.is_empty() {
-            let v = self.vision.as_mut().expect("images are taken by the image path");
-            v.encode(
-                &self.dev,
-                self.dev.api(),
-                &self.cache,
-                &self.driver_version,
-                images,
-            )?;
-            if let Some(r) = v.last_report() {
+            // in prompt order: a recipe's padding columns behind its tokens are the next run's
+            for (item, col) in images {
+                match item {
+                    MediaItem::Image(im) => {
+                        let v = self.vision.as_mut().expect("images are taken by the image path");
+                        v.encode_at(&self.dev, self.dev.api(), &self.cache, &self.driver_version, im, *col)?;
+                    }
+                    MediaItem::Audio(clip) => {
+                        let a = self.audio.as_mut().expect("clips are taken by the encoder");
+                        a.encode_clip(&self.dev, self.dev.api(), &self.cache, &self.driver_version, clip, *col)?;
+                    }
+                }
+            }
+            if let Some(r) = self.vision.as_ref().and_then(|v| v.last_report()) {
+                recipe_ms += r.compile_ms;
+            }
+            if let Some(r) = self.audio.as_ref().and_then(|a| a.last_report()) {
                 recipe_ms += r.compile_ms;
             }
             match self.prefill_vis(prompt_ids, is_cancelled)? {
@@ -3180,7 +3384,7 @@ pub(crate) mod tests {
     fn plan_of_the_large_size_matches_the_shapes() {
         let s = b31();
         let d = G4Dims::from_spec(&s, 256, G4NormMode::Vendor).unwrap();
-        let p = G4Plan::build(&d, 4096, 1, 256, None, None);
+        let p = G4Plan::build(&d, 4096, 1, 256, None, None, None);
         // 50 sliding layers: K and V rings of 16 heads x 256 x 2048 slots, BF16
         assert_eq!(p.rings.len(), 100);
         assert_eq!(p.ring_bytes(), 100 * 16 * 256 * 2048 * 2);
@@ -3199,7 +3403,7 @@ pub(crate) mod tests {
             );
         }
         // the full context: the global caches grow 64-fold, the rings do not
-        let p64 = G4Plan::build(&d, 262_144, 64, 256, None, None);
+        let p64 = G4Plan::build(&d, 262_144, 64, 256, None, None, None);
         assert_eq!(p64.kv_bytes(), 64 * p.kv_bytes());
         assert_eq!(p64.ring_bytes(), p.ring_bytes());
         // generic layer recipes name every weight of their kind with the generic prefix

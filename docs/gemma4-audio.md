@@ -1,0 +1,83 @@
+# Gemma 4 audio input
+
+The Gemma 4 E sizes (E2B, E4B) hear audio clips: a 12-layer encoder over the clip's log-mel
+frames makes one soft token per 40 ms, and those rows take the place of the clip's placeholder
+rows in the prompt. The 31B has no audio path (`audio_config: null`). The 12B embeds raw samples
+without an encoder (not yet served; see "Not yet" below).
+
+## Using it
+
+`--generate` (one request's clips, for tests and measurements):
+
+```
+gaudium --generate --model <E-size dir> --kernels <dir> --audio clip.wav [--audio more.wav] \
+        --prompt "Transcribe this audio clip." --chat [--dump-audio-emb rows.bf16]
+```
+
+- `--audio <wav>`: PCM (8 to 32 bit) or float WAV, any channel count (averaged) and rate
+  (resampled to 16 kHz); a clip is cut to 30 s, where the model's processor cuts it. A text prompt
+  gets the processor's run for each clip (begin marker, one `<|audio|>` per soft token, end
+  marker) where it writes `<|audio|>`, else in front of the text; a token-ID prompt
+  (`--prompt-ids`) must carry the expanded runs itself.
+- `--audio-max-tokens <N>`: audio soft tokens one request may hold (default with `--audio`: 750,
+  one 30 s clip; 0: no audio input). The encoder's buffers are planned for the longest clip this
+  allows; a clip or a request that does not fit is refused with both numbers.
+- The clips' soft tokens land in the image path's feature buffer, so an audio run plans the image
+  path too (`--vision-max-patches`, default 4096 then).
+- `--dump-audio-emb <file>`: the clips' soft tokens as the decoder reads them (tokens x hidden,
+  raw BF16), for comparison with a reference.
+
+Speculative decoding with the size's own drafter (`--spec assistant`) is token-identical to K = 0
+on audio prompts as on text and image prompts (measured below).
+
+## How it runs
+
+- Host: WAV decoding, resampling and the log-mel frontend (`gaudium/src/audio/`), the clip's
+  stage-1 tap rows and the stage-2 gather table (`engine/gemma4_audio.rs`).
+- Card, three recipes per clip size (`engine/gemma4_audio_graphs.rs`): the two subsampling stages
+  as GEMMs (stage 2 gathers its neighbours' rows by the host's table), one generic encoder layer
+  launched once per layer (banded attention with a distance term: `gaudium_ga_relattn`; causal
+  depthwise convolution: `gaudium_ga_dwconv`), the output projection and the embedder written
+  straight into the feature buffer at the clip's column.
+- A clip runs in recipes of its token count rounded up to 8 rows (fewer recipes to compile); the
+  encoder is causal, so the rows behind the clip change nothing in front of them and land in the
+  feature buffer's padding columns. Media are encoded in prompt order, so the next image or clip
+  overwrites them.
+- Audio rows are causal in the decoder (only images attend their block both ways); at a soft-token
+  row the per-layer input gathers the pad id, as the reference does.
+- Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
+  size, a request's admission) are in `gaudium/verified/gemma4_audio.bend`.
+
+## Measured (Gaudi 2, BF16, 2026-12-02)
+
+A public-domain 11 s speech clip: its first 3.5 s (88 soft tokens), the whole clip (275), and the
+two parts as two clips (88 + 188), each with the processor's prompt.
+
+| size | prompt | time to first token (encoder + prefill) | greedy answer (K = 0 and the drafter) |
+|---|---|---|---|
+| E2B | 3.5 s | 13.1 ms | And so my fellow Americans. |
+| E2B | 11 s | 29.3 ms | And so my fellow Americans ask not what your country can do for you ask what you can do for your country. |
+| E2B | two clips | 31.7 ms | The speaker asks the listeners to consider what their country can do for them and what they can do for their country. |
+| E4B | 3.5 s | 16.7 ms | And so my fellow Americans. |
+| E4B | 11 s | 38.5 ms | (as E2B) |
+| E4B | two clips | 40.3 ms | The speaker asks the listeners to consider what they can do for their country, rather than what their country can do for them. |
+
+The first request of a clip size compiles its three recipes (140 to 350 ms more).
+
+- The soft tokens against the reference (transformers' encoder and embedder on CPU, BF16, the
+  clip's real frames; `gaudium/tests/data/audio/make_encoder_refs.py`, compared by
+  `compare_audio_emb.py`): relative error 1.0 to 1.3 % for the 3.5 s clip and the two clips
+  (cosine of every row at least 0.997), 1.4 to 1.5 % for the 11 s clip except two rows (8.0 s
+  into the clip) that differ by 60 to 95 %. Those rows are a sensitive point of the model: the same
+  reference run in f32 differs from its BF16 run by 21 % there and by 60 % at two other rows.
+- Every drafter run equals its K = 0 run on every audio prompt, greedy and seeded sampling (12
+  comparisons, both sizes).
+- Text and image prompts (four text prompts and a photo, greedy and seeded sampling, every size
+  E2B / E4B / 12B / 31B) give the same streams as the binary before this change, with and without
+  the encoder loaded (E sizes).
+
+## Not yet
+
+- The HTTP APIs, `/props` and the Web UI recorder (the next slice).
+- The 12B, which embeds raw samples (640 per soft token) without an encoder.
+- `--build-cache` compiles the largest clip's recipes only; other clip sizes compile on first use.
