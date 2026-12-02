@@ -1,0 +1,86 @@
+# Slice — Verified Audio Frames
+# Formally specifies and proves the counting of the Gemma 4 audio frontend: how many samples of
+# a clip are read, which feature frames hold only real samples, and how many soft tokens the
+# prompt reserves for the clip (the rows the audio encoder will write there).
+#
+# The frontend (the model's feature extractor) prepends half a frame of zeros and cuts a frame
+# every `hop` samples; frame i counts only when the last sample of its window, sample
+# i * hop + w of the clip (w = the window past the prepended zeros), is a real sample. Two
+# stride-2 subsampling stages then keep every fourth frame. A clip is cut to `cap` samples first.
+# The window, hop and cap are the shell's constants (the model's processor configuration); the
+# laws hold for any of them.
+
+import Base
+import nat_lemmas.bend as L
+import lemmas.bend as G
+
+# ============================================================================
+# 1. Samples read
+# ============================================================================
+
+# The samples of a clip of `n` samples that are read: at most `cap`.
+def af_samples(+n: Nat, +cap: Nat) -> Nat:
+  Nat.min(n, cap)
+
+# promise: no more samples are read than the clip holds or the cap allows.
+# harm: the feature pass reads past the end of the decoded clip, or a long clip makes more frames than the encoder plan holds.
+# catches: af_samples returns n (the cap ignored), so a clip longer than the cap is read whole
+law af_samples_within:
+  for +n: Nat
+  for +c: Nat
+  {Bool.and(Nat.is_le(af_samples(n, c), n), Nat.is_le(af_samples(n, c), c)) == True{} : Bool}
+
+def af_samples_within(n, c):
+  %Equal.sym(Bool, Nat.is_le(Nat.min(n, c), n), True{}, L.nat_min_le_l(n, c)) : {Bool.and(_, Nat.is_le(Nat.min(n, c), c)) == True{} : Bool}
+  L.nat_min_le_r(n, c)
+
+# ============================================================================
+# 2. Real frames
+# ============================================================================
+
+# Frame i of a clip of `n` read samples holds only real samples: its window's last sample,
+# i * hop + w, lies inside the clip.
+def af_frame_real(+i: Nat, +n: Nat, +w: Nat, +hop: Nat) -> Bool:
+  Nat.is_lt(Nat.add(Nat.mul(i, hop), w), n)
+
+# promise: a frame counted as real never reads a sample at or past the end of the clip.
+# harm: the feature pass reads past the decoded samples (garbage or a fault), and the clip's last frame is not what the model's processor makes.
+# catches: af_frame_real tests Nat.is_le (i * hop + w <= n), counting a frame whose window ends one sample past the clip
+law af_frame_real_inside:
+  for +i: Nat
+  for +n: Nat
+  for +w: Nat
+  for +hop: Nat
+  {Bool.and(af_frame_real(i, n, w, hop), Nat.is_le(n, Nat.add(Nat.mul(i, hop), w))) == False{} : Bool}
+
+def af_frame_real_inside(i, n, w, hop):
+  G.g_lt_le_excl(Nat.add(Nat.mul(i, hop), w), n)
+
+# ============================================================================
+# 3. Soft tokens
+# ============================================================================
+
+# Soft tokens of `f` real frames: two stride-2 stages keep frames 0, 4, 8, ...: ceil(f / 4).
+def af_tokens(+f: Nat) -> Nat:
+  Nat.div(Nat.add(f, 3n), 4n)
+
+# promise: the soft tokens cover every real frame: four frames per token, none left out.
+# harm: the prompt reserves fewer placeholder rows than the encoder writes, and the last rows land on the text after the clip.
+# catches: af_tokens returns Nat.div(f, 4n) (rounded down), so the last frames of a clip get no token
+law af_tokens_cover:
+  for +f: Nat
+  {Nat.is_le(f, Nat.mul(af_tokens(f), 4n)) == True{} : Bool}
+
+def af_tokens_cover(f):
+  G.g_nat_ceil_div_covers(f, 3n)
+
+# promise: no soft token is reserved without a real frame behind it: fewer than four frames per token are left over.
+# harm: the prompt holds placeholder rows the encoder never writes, and the model reads stale embedding rows.
+# catches: af_tokens returns Nat.div(Nat.add(f, 4n), 4n), so a clip of 0 frames gets one token
+law af_tokens_tight:
+  for +f: Nat
+  {Nat.is_le(Nat.mul(af_tokens(f), 4n), Nat.add(f, 3n)) == True{} : Bool}
+
+def af_tokens_tight(f):
+  %L.nat_div_mod_r(Nat.add(f, 3n), 3n) : {Nat.is_le(Nat.mul(Nat.div(Nat.add(f, 3n), 4n), 4n), _) == True{} : Bool}
+  L.nat_add_le_r(Nat.mul(Nat.div(Nat.add(f, 3n), 4n), 4n), Nat.mod(Nat.add(f, 3n), 4n))

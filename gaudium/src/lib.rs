@@ -14,6 +14,7 @@ pub mod verified {
     include!(concat!(env!("OUT_DIR"), "/verified.rs"));
 }
 
+pub mod audio;
 pub mod cache_ram;
 pub mod circuit_breaker;
 pub mod core;
