@@ -650,9 +650,10 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         return put_elf(out, "GAUDIUM_AQS16_ELF");
     }
     if (g == "gaudium_attn_vnat8") {
-        if (p->inputTensorNr != 1) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        const bool partial = p->inputTensorNr == 2;
+        if (p->inputTensorNr != 1 && !partial) { p->inputTensorNr = 1; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
-        const TensorDataType inputs[] = {DATA_BF16}, outputs[] = {DATA_F8_143};
+        const TensorDataType inputs[] = {DATA_BF16, DATA_I32}, outputs[] = {DATA_F8_143};
         if (!all_dtype(p, inputs, outputs)) return GLUE_INCOMPATIBLE_DATA_TYPE;
         const Tensor& cache = p->inputTensors[0];
         const Tensor& out_tensor = p->outputTensors[0];
@@ -669,6 +670,17 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->outputTensorAccessPattern[0], out_tensor, -1);
         out->kernel.paramsNr = 1;
         out->kernel.scalarParams[0] = 0x3f800000; // the prefill cast's unit scale as IEEE float
+        if (partial) {
+            const unsigned heads = node_u32(p, 0);
+            const Tensor& tile = p->inputTensors[1];
+            if (!heads || cache.geometry.maxSizes[2] % heads || tile.geometry.dims != 1 || tile.geometry.maxSizes[0] != 2)
+                return GLUE_INCOMPATIBLE_INPUT_SIZE;
+            out->indexSpaceGeometry[1] = heads;
+            pattern(out->inputTensorAccessPattern[1], tile, -1);
+            out->kernel.paramsNr = 2;
+            out->kernel.scalarParams[1] = heads;
+            return put_elf(out, "GAUDIUM_AVAPPEND8_ELF");
+        }
         return put_elf(out, "GAUDIUM_AVNAT8_ELF");
     }
     if (g == "gaudium_attn_vnat") {   // V chunks bf16 {DH,C,B} in cache row order -> the same in natural key order (loads and stores only)

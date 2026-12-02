@@ -303,7 +303,7 @@ impl TileForm {
                 "GAUDIUM_ASOFT16_ELF"
             });
             v.push(if self.s16 >= 2 {
-                "GAUDIUM_AVNAT8_ELF"
+                "GAUDIUM_AVAPPEND8_ELF"
             } else {
                 "GAUDIUM_AVNAT_ELF"
             });
@@ -574,7 +574,15 @@ fn append_attn_first_tile(
             let packed = gb.add_persistent_tensor(
                 format!("{lpfx}vnat8"), SynDataType::Fp8_143, &[dh, KV_CHUNK, b],
             );
-            gb.add_node("gaudium_attn_vnat8", format!("{lpfx}vnat"), &[vcache], &[packed], &[]);
+            // Earlier chunks survive subsequent tile launches when this layer owns the view.
+            gb.mark_kept(packed);
+            gb.add_node(
+                "gaudium_attn_vnat8",
+                format!("{lpfx}vnat"),
+                &[vcache, cursor],
+                &[packed],
+                &u32_params(&[nkv as u32]),
+            );
             (packed, SynDataType::Fp8_143)
         } else if s16 {
             let packed = gb.add_persistent_tensor(
@@ -1132,7 +1140,7 @@ pub fn build_attn_tile_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[2]);
     let rope_c = gb.add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
     let rope_s = gb.add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
     let _ = append_attn_layer_tile(
@@ -1434,7 +1442,7 @@ pub fn build_half_graph(
         }
         Some(FirstHalf::Attn(nch)) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-            let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+            let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[2]);
             let rope_c = gb.add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
             let rope_s = gb.add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
             let _ = append_attn_first_tile(
@@ -1663,6 +1671,17 @@ fn scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
     (map, off)
 }
 
+/// Returns the aligned bytes per prepared V tensor and the all-layer storage grant.
+pub(super) fn retained_v_storage(graph: &GraphBuilder, layers: u64, committed: u64, usable: u64) -> (u64, u64) {
+    let layer_bytes = graph
+        .persistent_tensor_specs()
+        .into_iter()
+        .find(|(name, ..)| name == "L_vnat8")
+        .map_or(0, |(_, _, _, bytes)| align_up(bytes, 256));
+    let request = crate::verified::prefill_v_requested_bytes(layers, layer_bytes).unwrap_or(0);
+    (layer_bytes, crate::verified::prefill_v_grant_bytes(request, committed, usable))
+}
+
 /// Per-request timers of the tile loop.
 #[derive(Debug, Default)]
 pub(super) struct TileTimers {
@@ -1710,6 +1729,8 @@ pub(super) struct TileRt {
     wave_on: bool,
     wave_layout: HashMap<WaveKey, BTreeMap<String, u64>>,
     pub(super) wave_bufs: Option<WaveBufs>,
+    /// Dedicated prepared V tensors, indexed by full attention layer, when the entire set fits.
+    pub(super) vshadows: BTreeMap<usize, u64>,
 }
 
 impl TileRt {
@@ -1755,6 +1776,7 @@ impl TileRt {
             wave_on: false,
             wave_layout: HashMap::new(),
             wave_bufs: None,
+            vshadows: BTreeMap::new(),
         })
     }
 
@@ -2259,6 +2281,51 @@ mod tests {
     }
 
     #[test]
+    fn retained_v_refresh_at_request_and_chunk_boundaries() {
+        use crate::verified::prefill_v_first_chunk;
+        let resumed = 63 * KV_CHUNK;
+        for pos in [0, resumed - 1, resumed] {
+            assert_eq!(prefill_v_first_chunk(true, pos, resumed, KV_CHUNK), 0);
+        }
+        for pos in [resumed + 1, resumed + 511, resumed + KV_CHUNK] {
+            assert_eq!(prefill_v_first_chunk(true, pos, resumed, KV_CHUNK), pos / KV_CHUNK);
+            assert_eq!(prefill_v_first_chunk(false, pos, resumed, KV_CHUNK), 0);
+        }
+    }
+
+    #[test]
+    fn retained_v_storage_keeps_prior_grants_and_binds_only_complete_models() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let chunks = 64;
+        let max_ctx = KV_CHUNK * chunks;
+        let offered = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &form, &[], &[]);
+        let layers = spec.n_full_attention_layers() as u64;
+        let layer_bytes = max_ctx * spec.n_kv_heads * spec.head_dim;
+        let whole = layers * layer_bytes;
+        assert_eq!(whole, 4 << 30);
+        let committed = 70 << 30;
+        for (available, expected) in [
+            (committed - 1, 0),
+            (committed, 0),
+            (committed + whole - 1, 0),
+            (committed + whole, whole),
+            (committed + whole + layer_bytes, whole),
+        ] {
+            assert_eq!(retained_v_storage(&offered, layers, committed, available), (layer_bytes, expected));
+        }
+        assert_eq!(retained_v_storage(&offered, u64::MAX, 0, u64::MAX), (layer_bytes, 0));
+        for s16 in [0, 1] {
+            let graph = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &TileForm { s16, ..form }, &[], &[]);
+            assert_eq!(retained_v_storage(&graph, layers, 0, u64::MAX), (0, 0));
+        }
+        spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+        let graph = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &form, &[], &[]);
+        assert_eq!(retained_v_storage(&graph, layers, 0, u64::MAX), (0, 0));
+    }
+
+    #[test]
     fn options_parse_and_reject() {
         assert_eq!(PrefillOpts::parse("").unwrap(), PrefillOpts::default());
         let o = PrefillOpts::parse("tile=256, groups=8,s16=1,profile").unwrap();
@@ -2501,7 +2568,11 @@ mod tests {
         let h8 = TileForm { s16: 2, ..form };
         let att8 = build_attn_tile_graph(&spec, 256, 262144, 64, &h8, &[], &[]);
         assert!(scratch_layout(&att8).1 < grouped * 3 / 4);
-        assert!(att8.node_io_views().iter().any(|n| n.guid == "gaudium_attn_vnat8"));
+        assert!(att8.kept_names().iter().any(|name| name == "L_vnat8"));
+        assert!(scratch_layout(&att8).0.contains_key("L_vnat8")); // fallback has a full shared view
+        let specs = att8.persistent_tensor_specs();
+        assert!(specs.iter().any(|(name, _, dims, bytes)| name == "cursor" && dims == &[2] && *bytes == 8));
+        assert!(att8.node_io_views().iter().any(|n| n.guid == "gaudium_attn_vnat8" && n.inputs.len() == 2));
         assert!(!att8.persistent_tensor_specs().iter().any(|s| s.0 == "fp8_one" || s.0 == "L_vnat"));
         assert!(!scratch_layout(&att8).0.contains_key("fp8_one"));
     }

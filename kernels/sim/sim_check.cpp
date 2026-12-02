@@ -357,7 +357,7 @@ static std::string case_attn_vnat8(Glue& g) {
     Glue vendor;
     if (!vendor.open("libtpc_kernels.so")) return "cannot load the SDK's cast kernels";
     for (uint64_t width : {128u, 256u}) {
-        const uint64_t chunk = 512, batches = 2;
+        const uint64_t chunk = 512, heads = 4, batches = 2 * heads;
         Buf cache(DATA_BF16, {width, chunk, batches}), halved(DATA_BF16, cache.sizes), scaled(DATA_BF16, cache.sizes);
         Buf unit(DATA_F32, {1}), bf_unit(DATA_BF16, {1}), expect(DATA_F8_143, cache.sizes), got(DATA_F8_143, cache.sizes);
         unit.f32()[0] = 1.0f;
@@ -377,6 +377,21 @@ static std::string case_attn_vnat8(Glue& g) {
         for (size_t i = 0; i < got.count(); ++i)
             if (got.bytes[i] != expect.bytes[i])
                 return "FP8 value differs at byte " + std::to_string(i) + " for head width " + std::to_string(width);
+        Buf tile(DATA_I32, {2});
+        const int32_t position = 261120;
+        std::memcpy(tile.bytes.data(), &position, sizeof(position));
+        // A zero starts a full rebuild. Starting at one preserves every head and
+        // padding row of chunk zero, regardless of the softmax cursor next to it.
+        for (int32_t first : {0, 1}) {
+            std::memcpy(tile.bytes.data() + 4, &first, sizeof(first));
+            std::fill(got.bytes.begin(), got.bytes.end(), 0x55);
+            err = simulate(g, "gaudium_attn_vnat8", {&cache, &tile}, {&got}, {heads}, "GAUDIUM_AVAPPEND8_ELF");
+            if (!err.empty()) return err;
+            for (size_t i = 0; i < got.count(); ++i) {
+                uint8_t expected = i / (width * chunk * heads) >= static_cast<size_t>(first) ? expect.bytes[i] : 0x55;
+                if (got.bytes[i] != expected) return "retained FP8 chunk differs at byte " + std::to_string(i);
+            }
+        }
     }
     return "";
 }
@@ -416,7 +431,7 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
                              {"GAUDIUM_ASOFT16_ELF", "attn_softmax16_gaudi2.o"}, {"GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"},
-                             {"GAUDIUM_AVNAT_ELF", "attn_vnat_gaudi2.o"}, {"GAUDIUM_AVNAT8_ELF", "attn_vnat8_gaudi2.o"},
+                             {"GAUDIUM_AVAPPEND8_ELF", "attn_vappend8_gaudi2.o"}, {"GAUDIUM_AVNAT_ELF", "attn_vnat_gaudi2.o"}, {"GAUDIUM_AVNAT8_ELF", "attn_vnat8_gaudi2.o"},
                              {"GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"},
                              {"GAUDIUM_ACOMB_ELF", "attn_combine_gaudi2.o"}, {"GAUDIUM_ACOMBX_ELF", "attn_combinex_gaudi2.o"},
                              {"GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"},

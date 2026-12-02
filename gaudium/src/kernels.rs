@@ -42,6 +42,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"),
     ("GAUDIUM_ASOFT16I_ELF", "attn_softmax16i_gaudi2.o"),
     ("GAUDIUM_AVNAT8_ELF", "attn_vnat8_gaudi2.o"),
+    ("GAUDIUM_AVAPPEND8_ELF", "attn_vappend8_gaudi2.o"),
     ("GAUDIUM_AVNAT_ELF", "attn_vnat_gaudi2.o"),
     ("GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"),
     ("GAUDIUM_ACOMB_ELF", "attn_combine_gaudi2.o"),
