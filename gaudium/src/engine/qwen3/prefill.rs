@@ -41,7 +41,7 @@ use crate::kernels::KernelEnv;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, u32_params, ConvertToFp8Params, TransposeParams};
+use crate::synapse::ops::{as_param_bytes, u32_params, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, AttnGroupOutputPlan};
 
@@ -57,9 +57,6 @@ const TILE_CANDIDATES: [u64; 2] = [512, 256];
 /// than one cache chunk (any softmax build, with or without chunk groups); 256-row tiles are
 /// correct at every chunk count.
 pub const KV8_TILE_MAX: u64 = 256;
-/// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
-const CAST_ROUND_HALF_NE: u32 = 0;
-
 /// The prefill levers as the user sets them (`--prefill`, `GAUDIUM_PREFILL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillOpts {
@@ -305,7 +302,12 @@ impl TileForm {
             } else {
                 "GAUDIUM_ASOFT16_ELF"
             });
-            v.extend(["GAUDIUM_AVNAT_ELF", "GAUDIUM_AQS16_ELF", "GAUDIUM_APREPQ_ELF"]);
+            v.push(if self.s16 >= 2 {
+                "GAUDIUM_AVNAT8_ELF"
+            } else {
+                "GAUDIUM_AVNAT_ELF"
+            });
+            v.extend(["GAUDIUM_AQS16_ELF", "GAUDIUM_APREPQ_ELF"]);
         }
         v
     }
@@ -508,16 +510,18 @@ fn append_attn_first_tile(
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lpfx}kn_w"), SynDataType::Float, &[dh]);
     // [kv8] the cache dtype of this layer (q block, caches and P) and its scale table
     let kv = super::kv8::AttnKv::of(gb, spec, lpfx);
-    let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, b]);
+    // The scaled BF16-cache prep can reuse a window of query copies across groups.
+    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
+    let query = crate::verified::prefill_query_layout(nch, s16, form.groups);
+    let q_batches = crate::verified::prefill_query_batches(query, nkv);
+    let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, q_batches]);
     let kcache =
         gb.add_persistent_tensor(format!("{lpfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
     let vcache =
         gb.add_persistent_tensor(format!("{lpfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
-    // the prep writes the tile's rows; the earlier rows are context (`GraphBuilder::mark_kept`)
+    // The prep writes the tile's rows; the earlier rows are context (GraphBuilder::mark_kept).
     gb.mark_kept(kcache);
     gb.mark_kept(vcache);
-    // The existing verified half-core decision also selects the prep variant that scales Q.
-    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
     gb.add_node(
         if s16 { "gaudium_attn_prepq" } else { g_aprep },
         format!("{lpfx}attn_prep"),
@@ -564,44 +568,22 @@ fn append_attn_first_tile(
         // key order of its P. Kept persistent (scratch) so no recipe's workspace grows with the
         // context.
         let p8 = s16 && form.s16 >= 2;
-        let (qsrc, vsrc, vdt) = if s16 {
-            let qs = qb;
-            let vn = gb.add_persistent_tensor(
-                format!("{lpfx}vnat"),
-                SynDataType::Bf16,
-                &[dh, KV_CHUNK, b],
+        let (vsrc, vdt) = if p8 {
+            // Pack V directly in the FP8 probability matrix's key order. The
+            // kernel preserves the BF16 half, unit-scale multiply and clipped cast.
+            let packed = gb.add_persistent_tensor(
+                format!("{lpfx}vnat8"), SynDataType::Fp8_143, &[dh, KV_CHUNK, b],
             );
-            gb.add_node(
-                "gaudium_attn_vnat",
-                format!("{lpfx}vnat"),
-                &[vcache],
-                &[vn],
-                &u32_params(&[u32::from(p8)]),
+            gb.add_node("gaudium_attn_vnat8", format!("{lpfx}vnat"), &[vcache], &[packed], &[]);
+            (packed, SynDataType::Fp8_143)
+        } else if s16 {
+            let packed = gb.add_persistent_tensor(
+                format!("{lpfx}vnat"), SynDataType::Bf16, &[dh, KV_CHUNK, b],
             );
-            if p8 {
-                // P and the PV GEMM's V as FP8: V / 2 through the vendor cast (unit scale)
-                let v8 = gb.add_persistent_tensor(
-                    format!("{lpfx}vnat8"),
-                    SynDataType::Fp8_143,
-                    &[dh, KV_CHUNK, b],
-                );
-                let one = gb.get_or_add_persistent_tensor("fp8_one", SynDataType::Float, &[1]);
-                let cp = ConvertToFp8Params {
-                    round_mode: CAST_ROUND_HALF_NE,
-                };
-                gb.add_node(
-                    "convert_to_fp8_bf16",
-                    format!("{lpfx}vnat_cast"),
-                    &[vn, one],
-                    &[v8],
-                    as_param_bytes(&cp),
-                );
-                (qs, v8, SynDataType::Fp8_143)
-            } else {
-                (qs, vn, SynDataType::Bf16)
-            }
+            gb.add_node("gaudium_attn_vnat", format!("{lpfx}vnat"), &[vcache], &[packed], &u32_params(&[0]));
+            (packed, SynDataType::Bf16)
         } else {
-            (qb, vcache, kv.dt)
+            (vcache, kv.dt)
         };
         let sdt = if s16 {
             SynDataType::Bf16
@@ -613,16 +595,26 @@ fn append_attn_first_tile(
         } else {
             kv.dt
         };
-        let qv = group_views(
-            gb,
-            qsrc,
-            &format!("{lpfx}qb"),
-            if s16 { SynDataType::Bf16 } else { kv.dt },
-            dh,
-            r,
-            nkv,
-            &gsz,
-        );
+        let qv = match query {
+            crate::verified::PrefillQueryLayout::ChunkQueries(_) => {
+                group_views(gb, qb, &format!("{lpfx}qb"), kv.dt, dh, r, nkv, &gsz)
+            }
+            crate::verified::PrefillQueryLayout::WindowQueries(copies) => gsz
+                .iter()
+                .enumerate()
+                .map(|(group, &width)| match crate::verified::prefill_query_view(copies, width) {
+                    crate::verified::PrefillQueryView::QueryPrefix(0) => qb,
+                    crate::verified::PrefillQueryView::QueryPrefix(suffix) => {
+                        // A shorter group reads the first complete head sets in the window.
+                        let name = format!("{lpfx}qb_prefix{group}");
+                        group_views(gb, qb, &name, kv.dt, dh, r, nkv, &[width, suffix])[0]
+                    }
+                    crate::verified::PrefillQueryView::NoQueryView => {
+                        panic!("prefill attention group {group} exceeds its query window")
+                    }
+                })
+                .collect(),
+        };
         let kvw = group_views(
             gb,
             kcache,
@@ -1633,7 +1625,6 @@ fn is_loop_bound(name: &str) -> bool {
             | "rope_s"
             | "norm_ones"
             | "zero_slot"
-            | "fp8_one"
             | "L_kcache"
             | "L_vcache"
             | "L_S_in"
@@ -1709,8 +1700,6 @@ pub(super) struct TileRt {
     elf_tile: Vec<(String, String)>,
     scratch_base: u64,
     scratch_bytes: u64,
-    /// Device address of the f32 constant 1.0 the FP8 cast of the half-width core reads.
-    const_one: u64,
     attn_layout: HashMap<(u64, u64), BTreeMap<String, u64>>,
     lin_layout: HashMap<u64, BTreeMap<String, u64>>,
     pub timers: TileTimers,
@@ -1759,7 +1748,6 @@ impl TileRt {
             elf_tile,
             scratch_base: 0,
             scratch_bytes: 0,
-            const_one: 0,
             attn_layout: HashMap::new(),
             lin_layout: HashMap::new(),
             timers: TileTimers::default(),
@@ -1862,7 +1850,7 @@ impl TileRt {
         self.wave_on && self.wave_bufs.is_some()
     }
 
-    /// Scratch bindings (and the cast constant) of the wavefront recipe `key`.
+    /// Scratch bindings of the wavefront recipe `key`.
     pub(super) fn wave_pool(&self, key: WaveKey) -> BTreeMap<String, u64> {
         self.pool_of(self.wave_layout.get(&key))
     }
@@ -1880,20 +1868,6 @@ impl TileRt {
     /// Hashes of the kernels the tile forms add to the engine's base set.
     pub(super) fn elf_tile(&self) -> &[(String, String)] {
         &self.elf_tile
-    }
-
-    /// Device address of the f32 constant 1.0 (None: no recipe of this form reads it).
-    pub(super) fn const_one_addr(&self) -> Option<u64> {
-        (self.const_one != 0).then_some(self.const_one)
-    }
-
-    /// Bytes of the `fp8_one` constant buffer (0 when no recipe reads it).
-    pub(super) fn const_bytes(&self) -> u64 {
-        if self.form.s16 >= 2 {
-            256
-        } else {
-            0
-        }
     }
 
     pub(super) fn attn_graph(
@@ -2160,22 +2134,9 @@ impl TileRt {
         Ok((scratch, ws))
     }
 
-    /// Records where the planned scratch region (and the constant buffer) were allocated.
-    pub(super) fn set_addresses(&mut self, scratch_base: u64, const_one: u64) {
-        self.scratch_base = scratch_base;
-        self.const_one = const_one;
-    }
-
-    /// Fills the constant buffer after the allocations are sealed.
-    pub(super) fn finish_load(
-        &self,
-        dev: &crate::synapse::device::HpuDevice,
-    ) -> Result<(), String> {
-        if self.const_one != 0 {
-            dev.copy_h2d_sync(&1.0f32.to_le_bytes(), self.const_one)
-                .map_err(|e| format!("upload prefill constant: {e}"))?;
-        }
-        Ok(())
+    /// Records where the planned scratch for tile recipes was allocated.
+    pub(super) fn set_scratch_base(&mut self, base: u64) {
+        self.scratch_base = base;
     }
 
     /// Registers the scratch layout of a newly built attention tile recipe; refuses a recipe
@@ -2216,9 +2177,6 @@ impl TileRt {
             for (name, &off) in l {
                 pool.insert(name.clone(), self.scratch_base + off);
             }
-        }
-        if self.const_one != 0 {
-            pool.insert("fp8_one".to_string(), self.const_one);
         }
         pool
     }
@@ -2543,11 +2501,60 @@ mod tests {
         let h8 = TileForm { s16: 2, ..form };
         let att8 = build_attn_tile_graph(&spec, 256, 262144, 64, &h8, &[], &[]);
         assert!(scratch_layout(&att8).1 < grouped * 3 / 4);
-        assert!(att8
-            .persistent_tensor_specs()
-            .iter()
-            .any(|s| s.0 == "fp8_one"));
+        assert!(att8.node_io_views().iter().any(|n| n.guid == "gaudium_attn_vnat8"));
+        assert!(!att8.persistent_tensor_specs().iter().any(|s| s.0 == "fp8_one" || s.0 == "L_vnat"));
         assert!(!scratch_layout(&att8).0.contains_key("fp8_one"));
+    }
+
+    #[test]
+    fn prefill_query_windows_cover_each_group_and_keep_complete_caches() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let fast = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let nkv = spec.n_kv_heads;
+        let rows = 511;
+        let dh = spec.head_dim;
+        let r = rows * (spec.n_heads / nkv);
+        for (chunks, groups) in [(1, 2), (4, 1), (3, 2), (5, 2), (64, 16)] {
+            let form = TileForm { groups, ..fast };
+            let graph = build_attn_tile_graph(&spec, rows, KV_CHUNK * chunks, chunks, &form, &[], &[]);
+            let nodes = graph.node_io_views();
+            let prep = nodes.iter().find(|n| n.guid == "gaudium_attn_prepq").unwrap();
+            let widths = chunk_groups(chunks, groups);
+            let widest = *widths.iter().max().unwrap();
+            assert_eq!(prep.outputs[0].dims, [dh, r, nkv * widest]);
+            for cache in &prep.outputs[1..] {
+                assert_eq!(cache.dims, [dh, KV_CHUNK, nkv * chunks]);
+            }
+            for (g, width) in widths.into_iter().enumerate() {
+                let qk = nodes.iter().find(|n| n.name == format!("L_g{g}_qk")).unwrap();
+                let batch = nkv * width;
+                assert_eq!(qk.inputs[0].dims, [dh, r, batch]);
+                assert_eq!(qk.inputs[1].dims, [dh, KV_CHUNK, batch]);
+                assert_eq!(qk.outputs[0].dims, [KV_CHUNK, r, batch]);
+                if width == widest {
+                    assert_eq!(qk.inputs[0].id, prep.outputs[0].id);
+                } else {
+                    let split = nodes.iter().find(|n| n.name == format!("L_qb_prefix{g}_split")).unwrap();
+                    assert_eq!(split.inputs[0].id, prep.outputs[0].id);
+                    assert_eq!(split.outputs[0].id, qk.inputs[0].id);
+                    assert_eq!(split.outputs[1].dims, [dh, r, nkv * (widest - width)]);
+                }
+            }
+        }
+        // An FP8 KV cache or a full-width BF16 core still reads chunk-major query views.
+        let chunks = 4;
+        for kv8 in [false, true] {
+            let form = TileForm { groups: 2, s16: if kv8 { 2 } else { 0 }, ..fast };
+            if kv8 {
+                spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+            }
+            let graph = build_attn_tile_graph(&spec, rows, KV_CHUNK * chunks, chunks, &form, &[], &[]);
+            let nodes = graph.node_io_views();
+            let prep = nodes.iter().find(|n| n.guid == "gaudium_attn_prep").unwrap();
+            assert_eq!(prep.outputs[0].dims, [dh, r, nkv * chunks]);
+            assert!(nodes.iter().any(|n| n.name == "L_qb_split"));
+        }
     }
 
     #[test]

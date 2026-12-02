@@ -2144,7 +2144,6 @@ impl Qwen3Engine {
         let pf_x_bytes = align256(spec.hidden * prefill_tile * 2);
         let pf_ids_bytes = align256(prefill_tile * 4);
         let pf_cursor_bytes = 256u64;
-        let pf_const_bytes = pf.const_bytes();
         // [prefill] the wavefront's second buffer set, when this load can run two tiles in flight
         pf.set_wave_taps(match (&specdec, cfg.fp8_calibrate || spec.is_moe()) {
             (_, true) => None,
@@ -2155,7 +2154,6 @@ impl Qwen3Engine {
         let act_fixed_bytes: u64 = pf_x_bytes * 2
             + pf_ids_bytes
             + pf_cursor_bytes
-            + pf_const_bytes
             + pf_wave_bytes
             + head_act_specs.values().map(|&b| align256(b)).sum::<u64>()
             + step_act_specs.values().map(|&b| align256(b)).sum::<u64>()
@@ -2558,7 +2556,6 @@ impl Qwen3Engine {
             r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
             r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids_bytes);
             r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cursor_bytes);
-            r.add(HbmCat::CatOther, "prefill", "tile constants", pf_const_bytes);
             r.add(
                 HbmCat::CatOther,
                 "prefill",
@@ -2829,14 +2826,9 @@ impl Qwen3Engine {
         let pf_ids = suballoc(&mut act_arena, pf_ids_bytes)?;
         let pf_cursor = suballoc(&mut act_arena, pf_cursor_bytes)?;
 
-        // [prefill] one scratch region for every tile recipe (+ the cast constant)
+        // [prefill] one scratch region for every tile recipe
         let pf_scratch_base = suballoc(&mut act_arena, pf_scratch_bytes)?;
-        let pf_const_one = if pf_const_bytes > 0 {
-            suballoc(&mut act_arena, pf_const_bytes)?
-        } else {
-            0
-        };
-        pf.set_addresses(pf_scratch_base, pf_const_one);
+        pf.set_scratch_base(pf_scratch_base);
         if pf_wave_bytes > 0 {
             let base = suballoc(&mut act_arena, pf_wave_bytes)?;
             pf.set_wave_addresses(&spec, prefill_tile, base, [pf_x0, pf_x1], pf_ids, pf_cursor);
@@ -3199,8 +3191,7 @@ impl Qwen3Engine {
             (Some(rt), Some(sd)) => rt.attach_spec(sd),
             _ => Vec::new(),
         };
-        pf.finish_load(&dev)?; // [prefill]
-                               // [moe hook] routed form: bind the routed-experts prefill recipe, zero its padded rows
+        // [moe hook] routed form: bind the routed-experts prefill recipe, zero its padded rows
         moe_rx.finish(
             &dev,
             &spec,

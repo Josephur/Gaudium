@@ -3417,6 +3417,14 @@ b30c6bd81672818b  pool_free_conserved  law pool_free_conserved : for + a : Nat f
 f37e1ea922e84f0b  pool_init_conserved  law pool_init_conserved : for cap : Nat { pool_total ( pool_init ( cap ) ) == cap : Nat }
 59241ade773e071d  pool_oom_alloc_noop  law pool_oom_alloc_noop : for + a : Nat for + f : Nat for + extra : Nat { pool_alloc ( PoolAcct { a , f } , Nat.add ( f , 1n + extra ) ) == PoolAcct { a , f } : PoolAcct }
 e7c4808878bc6e78  pool_pinned_never_evicted  law pool_pinned_never_evicted : for p : Nat for busy : Bool { pool_can_evict ( 1n + p , busy ) == False { } : Bool }
+6b3c7a7fe93fb6a5  prefill_query_batches_per_copy  law prefill_query_batches_per_copy : for layout : PrefillQueryLayout for + heads : Nat { prefill_query_batches ( layout , heads ) == prefill_query_written_batches ( layout , heads ) : Nat }
+# promise prefill_query_batches_per_copy: The query tensor has one physical batch per KV head in every stored copy.
+a2f0db52308af20d  prefill_query_copies_cover_groups  law prefill_query_copies_cover_groups : for + chunks : Nat for capable : Bool for + groups : Nat for + g : Nat { Bool.and ( Nat.is_le ( attn_group_len ( chunks , groups , g ) , prefill_query_copies ( prefill_query_layout ( chunks , capable , groups ) ) ) , Nat.is_le ( prefill_query_copies ( prefill_query_layout ( chunks , capable , groups ) ) , chunks ) ) == True { } : Bool }
+# promise prefill_query_copies_cover_groups: Every attention group fits in the query storage and the storage never exceeds the complete chunk axis.
+88148529cf4f044f  prefill_query_layout_supported  law prefill_query_layout_supported : for + chunks : Nat for capable : Bool for + groups : Nat { prefill_query_route_ok ( prefill_query_layout ( chunks , capable , groups ) , capable , chunks ) == True { } : Bool }
+# promise prefill_query_layout_supported: Chunk-major groups retain the complete chunk axis, and a shared window requires a compatible prep and a nonempty cache.
+ea767470f5dfb3ad  prefill_query_prefix_fits  law prefill_query_prefix_fits : for + copies : Nat for + group : Nat { prefill_query_view_fits ( prefill_query_view ( copies , group ) , copies , group ) == True { } : Bool }
+# promise prefill_query_prefix_fits: A group gets a prefix precisely when it fits, and the group and its unused suffix cover the entire window.
 6e7ecfc69aba4cc1  prompt_token_first_ok  law prompt_token_first_ok : for + r : Nat for + n : Nat { prompt_token_ok ( 0n , 1n + r , 1n + n ) == True { } : Bool }
 # promise prompt_token_first_ok: the first token of a model with any embedding rows and tokens is accepted.
 58caa2d2bcdccc1d  prompt_token_within_names  law prompt_token_within_names : for + id : Nat for + rows : Nat for + names : Nat { Bool.and ( prompt_token_ok ( id , rows , names ) , Nat.is_le ( names , id ) ) == False { } : Bool }

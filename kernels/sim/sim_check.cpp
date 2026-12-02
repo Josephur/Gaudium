@@ -32,7 +32,7 @@ struct Buf {
     TensorDataType dt;
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
-    size_t esize() const { return dt == DATA_BF16 ? 2 : 4; }
+    size_t esize() const { return dt == DATA_F8_143 ? 1 : dt == DATA_BF16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
     float* f32() { return reinterpret_cast<float*>(bytes.data()); }
@@ -41,7 +41,7 @@ struct Buf {
 
 // Gaudi tensor descriptor configuration: data type in bits 2:0 (INT32 2, BF16 6, FP32 7), the valid-dimension mask in bits
 // 12:8 and the last dimension in bits 18:16; strides in elements.
-static uint32_t dtype_code(TensorDataType t) { return t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : 2; }
+static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : 2; }
 
 static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     tpc_tests::TensorDesc2 d;
@@ -63,6 +63,9 @@ static Tensor gc_tensor(const Buf& b) {
     memset(&t, 0, sizeof(t));
     t.geometry.dims = static_cast<uint32_t>(b.sizes.size());
     t.geometry.dataType = b.dt;
+    t.quantizationParam.scale = 1.0;
+    if (b.dt == DATA_F8_143) t.quantizationParam.fp8bias = 7;
+    for (uint32_t i = 0; i < MAX_TENSOR_DIM; ++i) t.permutation[i] = i;
     for (size_t i = 0; i < b.sizes.size(); ++i) t.geometry.maxSizes[i] = t.geometry.minSizes[i] = b.sizes[i];
     return t;
 }
@@ -101,7 +104,7 @@ struct Glue {
 static unsigned int g_cycles = 0;
 static std::string g_note;   // what a passing case measured, printed beside its result
 static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins, std::vector<Buf*> outs,
-                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr) {
+                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr, bool lookup = false) {
     std::vector<Tensor> in_t, out_t;
     for (Buf* b : ins) in_t.push_back(gc_tensor(*b));
     for (Buf* b : outs) out_t.push_back(gc_tensor(*b));
@@ -125,6 +128,23 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
     k.outputTensorAccessPattern = out_ap.data();
     k.kernel.kernelElf = elf.data();
     k.kernel.elfSize = static_cast<uint32_t>(elf.size());
+    // An auxiliary tensor is allocated by the graph compiler before the second instantiation.
+    // The TPC table pointer requires 256-byte alignment; reserve padding in the simulator buffer.
+    AuxTensor aux = {};
+    std::vector<uint32_t> table_memory;
+    tpc_tests::TensorDesc2 table_descriptor;
+    if (lookup) {
+        k.auxiliaryTensors = &aux;
+        k.auxiliaryTensorNr = 1;
+        if (glue.instantiate(&p, &k) != GLUE_INSUFFICIENT_AUX_BUFFER_SIZE || aux.bufferSize != 1024)
+            return "the softmax did not request its 1 KiB table";
+        table_memory.resize(256 + 64);
+        uintptr_t addr = (reinterpret_cast<uintptr_t>(table_memory.data()) + 255) & ~uintptr_t{255};
+        aux.pData = reinterpret_cast<void*>(addr);
+        Buf layout(DATA_I32, {256});
+        table_descriptor = descriptor(layout);
+        table_descriptor.baseAddrUnion.baseAddr = addr;
+    }
     GlueCodeReturn r = glue.instantiate(&p, &k);
     if (r != GLUE_SUCCESS) return "the glue refused the instantiation (GlueCodeReturn " + std::to_string(static_cast<int>(r)) + ")";
     if (expected_elf) {
@@ -138,6 +158,20 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
     std::vector<tpc_tests::TensorDesc2> desc;
     for (Buf* b : ins) desc.push_back(descriptor(*b));
     for (Buf* b : outs) desc.push_back(descriptor(*b));
+    if (lookup) {
+        if (aux.geometry.dataType != DATA_I32 || aux.geometry.dims != 1 || aux.geometry.maxSizes[0] != 256)
+            return "softmax mantissa table has the wrong tensor layout";
+        const auto* words = static_cast<const uint32_t*>(aux.pData);
+        // Both MACs round to BF16, including conversion of the 9-bit fraction before the first MAC.
+        for (unsigned f = 0; f < 512; ++f) {
+            float fraction = round_bf16(static_cast<float>(f));
+            float c = round_bf16(std::fma(fraction, 1.2367963790893555e-6f, 0.00130462646484375f));
+            uint16_t expect = f32_to_bf16(std::fma(c, fraction, 1.0f));
+            uint16_t actual = static_cast<uint16_t>(words[f % 256] >> (16 * (f / 256)));
+            if (actual != expect) return "softmax polynomial differs at fraction " + std::to_string(f);
+        }
+        desc.push_back(table_descriptor);
+    }
     VPEStats stats;
     g_cycles = tpc_tests::RunSimulation(p, k, desc, stats);
     return "";
@@ -277,7 +311,79 @@ static std::string case_attn_combine_pair(Glue& g) {
     return "";
 }
 
+// The live BF16-P kernel evaluates the polynomial on the device. Its probabilities are
+// natural-order BF16; the FP8-P graph scales them by 128, exchanges row bits 0 and 7
+// of the original PV operands and scales the sum by 64. Compare every output lane.
+static std::string case_attn_softmax16_fp8(Glue& g) {
+    Glue vendor;
+    if (!vendor.open("libtpc_kernels.so")) return "cannot load the SDK's cast kernels";
+    struct Shape { uint32_t rows, cols, chunks, cursor; };
+    for (const Shape shape : {Shape{14, 4096, 1, 4096}, Shape{9, 4096, 3, 4102},
+                              Shape{11, 512, 2, 508}, Shape{3, 1024, 1, 16}}) {
+        const uint32_t rows = shape.rows, cols = shape.cols, chunks = shape.chunks;
+        Buf scores(DATA_BF16, {cols, rows, chunks}), cursor(DATA_I32, {1});
+        Buf natural(DATA_BF16, scores.sizes), ordered(DATA_BF16, scores.sizes);
+        Buf expected(DATA_F8_143, scores.sizes), got(DATA_F8_143, scores.sizes);
+        Buf stats(DATA_F32, {64, 2, rows, chunks}), reference(DATA_F32, stats.sizes);
+        std::mt19937 random(1681);
+        for (size_t i = 0; i < scores.count(); ++i)
+            scores.bf16()[i] = f32_to_bf16((static_cast<int>(random() % 240001) - 120000) / 12.0f);
+        std::memcpy(cursor.bytes.data(), &shape.cursor, 4);
+        std::vector<uint32_t> params{rows, chunks, 0, 0, 0};
+        std::string err = simulate(g, "gaudium_attn_softmax16", {&scores, &cursor}, {&natural, &reference}, params, "GAUDIUM_ASOFT16_ELF");
+        if (!err.empty()) return err;
+        for (size_t base = 0; base < natural.count(); base += 256)
+            for (size_t col = 0; col < 256; ++col) {
+                size_t byte = 2 * (col % 128) + col / 128;
+                ordered.bf16()[base + byte] = f32_to_bf16(128.0f * bf16_to_f32(natural.bf16()[base + col]));
+            }
+        err = simulate(vendor, "cast_bf16_to_hf8", {&ordered}, {&expected}, {0, 0, 1, 0});
+        if (!err.empty()) return err;
+        std::fill(got.bytes.begin(), got.bytes.end(), 0x7d);
+        std::fill(stats.bytes.begin(), stats.bytes.end(), 0x7d);
+        err = simulate(g, "gaudium_attn_softmax16", {&scores, &cursor}, {&got, &stats}, params, "GAUDIUM_ASOFT16P8_ELF", true);
+        if (!err.empty()) return err;
+        if (got.bytes != expected.bytes) return "FP8 probability bytes differ for " + std::to_string(cols) + " columns";
+        for (size_t i = 0; i < stats.count(); ++i)
+            if ((i / 64) % 2) reference.f32()[i] *= 64.0f;
+        if (stats.bytes != reference.bytes) return "softmax statistics differ for " + std::to_string(cols) + " columns";
+    }
+    return "";
+}
+
+// Cover every BF16 bit pattern, including negative subnormals whose sign the cast's unit multiply clears.
+// The SDK expands convert_to_fp8_bf16 to the three compute kernels below on Gaudi 2.
+static std::string case_attn_vnat8(Glue& g) {
+    Glue vendor;
+    if (!vendor.open("libtpc_kernels.so")) return "cannot load the SDK's cast kernels";
+    for (uint64_t width : {128u, 256u}) {
+        const uint64_t chunk = 512, batches = 2;
+        Buf cache(DATA_BF16, {width, chunk, batches}), halved(DATA_BF16, cache.sizes), scaled(DATA_BF16, cache.sizes);
+        Buf unit(DATA_F32, {1}), bf_unit(DATA_BF16, {1}), expect(DATA_F8_143, cache.sizes), got(DATA_F8_143, cache.sizes);
+        unit.f32()[0] = 1.0f;
+        for (size_t i = 0; i < cache.count(); ++i)
+            cache.bf16()[i] = static_cast<uint16_t>(259 * i + 27 + 9539 * (i / (chunk * width)));
+        std::string err = simulate(g, "gaudium_attn_vnat", {&cache}, {&halved}, {1}, "GAUDIUM_AVNAT_ELF");
+        if (!err.empty()) return err;
+        err = simulate(vendor, "cast_f32_to_bf16", {&unit}, {&bf_unit}, {0});
+        if (!err.empty()) return err;
+        err = simulate(vendor, "mult_bf16", {&halved, &bf_unit}, {&scaled});
+        if (!err.empty()) return err;
+        // The graph compiler passes round-to-nearest-even, seed 0, CAST_CLIP, safeCastCheck false.
+        err = simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&expect}, {0, 0, 1, 0});
+        if (!err.empty()) return err;
+        err = simulate(g, "gaudium_attn_vnat8", {&cache}, {&got}, {}, "GAUDIUM_AVNAT8_ELF");
+        if (!err.empty()) return err;
+        for (size_t i = 0; i < got.count(); ++i)
+            if (got.bytes[i] != expect.bytes[i])
+                return "FP8 value differs at byte " + std::to_string(i) + " for head width " + std::to_string(width);
+    }
+    return "";
+}
+
 static const Case CASES[] = {
+    {"attn_vnat8", case_attn_vnat8},
+    {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
     {"attn_combine_pair", case_attn_combine_pair},
@@ -309,6 +415,8 @@ int main(int argc, char** argv) {
     const char* elfs[][2] = {{"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
+                             {"GAUDIUM_ASOFT16_ELF", "attn_softmax16_gaudi2.o"}, {"GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"},
+                             {"GAUDIUM_AVNAT_ELF", "attn_vnat_gaudi2.o"}, {"GAUDIUM_AVNAT8_ELF", "attn_vnat8_gaudi2.o"},
                              {"GAUDIUM_AQS16_ELF", "attn_qs16_gaudi2.o"},
                              {"GAUDIUM_ACOMB_ELF", "attn_combine_gaudi2.o"}, {"GAUDIUM_ACOMBX_ELF", "attn_combinex_gaudi2.o"},
                              {"GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"},

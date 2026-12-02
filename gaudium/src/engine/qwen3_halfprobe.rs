@@ -298,9 +298,6 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
                 pool.insert(name.to_string(), a);
             }
         }
-        if let Some(a) = eng.pf.const_one_addr() {
-            pool.insert("fp8_one".into(), a);
-        }
         pool.insert("x_in".into(), eng.pf_x0);
         pool.insert("L_out".into(), g_out);
         pool.insert("cursor".into(), eng.pf_cursor);

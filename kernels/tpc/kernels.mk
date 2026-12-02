@@ -162,13 +162,15 @@ $(KDIR)/attn_softmax_chunkx4_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | 
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFASTEXP -DSTAGE -DUSE_EXP5 -DPIPE -DPIPE8 -x c++ -c $(notdir $<) -o $@
 # the half-width prefill attention core (GAUDIUM_PREFILL_S16): bf16 scores, 128-lane softmax, natural-order V chunks
-$(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPF8 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c | $(KDIR)
+$(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DVPERM_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_vnat_gaudi2.o: $(TPC_SRC)/attn_vnat_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_vnat8_gaudi2.o: $(TPC_SRC)/attn_vnat8_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_qs16_gaudi2.o: $(TPC_SRC)/attn_qs16_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -292,7 +294,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_softmax_chunkx_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx4_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o \
-$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
+$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_vnat8_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
 $(KDIR)/gdn_prepa_gaudi2.o \
 $(KDIR)/gdn_prepb_gaudi2.o \
 $(KDIR)/gdn_posta_gaudi2.o \
@@ -396,7 +398,7 @@ KERNEL_ASMS := $(KDIR)/accept_e_gaudi2.asm \
 # graph-compiler glue (GC_KERNEL_PATH): flags as build.sh had them
 # the glue includes its *.inc parts: without them here a changed part left the old library in place (a kernel's new signature was
 # refused at graph compile, 2026-11-15)
-$(KDIR)/libgaudium_tpc.so: $(GLUE_SRC)/gdn_glue.cpp $(wildcard $(GLUE_SRC)/*.inc) | $(KDIR)
+$(KDIR)/libgaudium_tpc.so: $(GLUE_SRC)/gdn_glue.cpp $(wildcard $(GLUE_SRC)/*.inc) $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # the glue of the Gemma 4 kernels (GA_KERNELS below): its own plugin library beside libgaudium_tpc.so in GC_KERNEL_PATH, so that library
 # stays the same binary when this family's kernels are added or changed (docs/notes/engine-gemma4.md)
