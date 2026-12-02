@@ -406,6 +406,7 @@ fn harness_with(
             profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
             files: Default::default(),
+            turn_prefill: false,
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -453,6 +454,7 @@ fn harness_with(
         insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
     });
     let _ = model; // (one resident model per harness)
@@ -472,7 +474,20 @@ fn call_form_harness() -> Harness {
 
 /// The same harness with another template (and model family) as its model.
 fn model_harness(id: &str, template: &str, config: Option<&str>, spec: Option<&str>) -> Harness {
+    model_harness_with(id, template, config, spec, |_| {})
+}
+
+/// [`model_harness`] with the server configuration changed by `cfg`.
+fn model_harness_with(
+    id: &str,
+    template: &str,
+    config: Option<&str>,
+    spec: Option<&str>,
+    cfg: impl FnOnce(&mut ServerConfig),
+) -> Harness {
     let h = harness();
+    let mut server_cfg = h.state.cfg.clone();
+    cfg(&mut server_cfg);
     let m = &h.state.models[0];
     let config = config.map(|c| json::parse_json(c).unwrap());
     let (chat, note) = ChatTemplate::from_parts(template, config.as_ref()).unwrap();
@@ -495,7 +510,7 @@ fn model_harness(id: &str, template: &str, config: Option<&str>, spec: Option<&s
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
-        cfg: h.state.cfg.clone(),
+        cfg: server_cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
             engine,
@@ -534,6 +549,7 @@ fn model_harness(id: &str, template: &str, config: Option<&str>, spec: Option<&s
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
     });
     Harness {
@@ -666,6 +682,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
     });
     Harness {
@@ -1815,6 +1832,7 @@ fn served_engine_configuration_follows_the_server_options() {
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        turn_prefill: false,
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -2418,6 +2436,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        turn_prefill: false,
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -3103,6 +3122,7 @@ fn lane_harness(n: usize) -> Harness {
         insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
     });
     Harness { state, ..h }
@@ -4093,6 +4113,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        turn_prefill: false,
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -5911,6 +5932,75 @@ fn audio_clips_reach_the_engine_as_the_processors_runs() {
     let (status, text) = h.post("/v1/responses", &resp);
     assert_eq!(status, 200, "{text}");
     assert!(h.prompts.lock().unwrap().last().unwrap().contains(&run));
+}
+
+/// `--turn-prefill`: after a reply the engine prefills the next turn's opening (the conversation
+/// with the reply, up to where the next message starts), and the next request resumes from it.
+#[test]
+fn turn_prefill_runs_the_next_turns_opening() {
+    let h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
+    h.replies.lock().unwrap().extend([
+        "Some thought.\n</think>\n\nHello there, this is the first reply.".to_string(),
+        // the turn prefill's one generated token (dropped)
+        "x".to_string(),
+        "Again.".to_string(),
+    ]);
+    let first = r#"{"model":"tags","messages":[{"role":"user","content":"Hi"}],"temperature":0}"#;
+    let (status, body) = h.post("/v1/chat/completions", first);
+    assert_eq!(status, 200, "{body}");
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "the request and the turn prefill ran: {prompts:?}");
+    let opening = prompts[1].clone();
+    assert!(opening.starts_with(&prompts[0][..prompts[0].find("Hi").unwrap()]), "{opening:?}");
+    assert!(opening.contains("Hello there, this is the first reply."), "{opening:?}");
+    assert!(h.state.turn.job.lock().unwrap().is_none(), "the job was taken");
+    // the next request's prompt starts with the opening, and it resumes from the opening's rows
+    let second = r#"{"model":"tags","messages":[{"role":"user","content":"Hi"},
+        {"role":"assistant","content":"Hello there, this is the first reply."},
+        {"role":"user","content":"More"}],"temperature":0}"#;
+    let (status, body) = h.post("/v1/chat/completions", second);
+    assert_eq!(status, 200, "{body}");
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert!(prompts[2].starts_with(opening.as_str()), "{:?} vs {opening:?}", prompts[2]);
+    let v = json::parse_json(&body).unwrap();
+    let reused = at(&v, &["timings", "cache_n"]).as_u64().unwrap();
+    let tok = &h.state.models[0].tokenizer;
+    let n_first = tok.encode(&prompts[0], true).len() as u64;
+    assert!(reused > n_first, "reused {reused}: no more than the first prompt's {n_first}");
+}
+
+/// Without `--turn-prefill` nothing runs after a reply.
+#[test]
+fn turn_prefill_is_off_by_default() {
+    let h = harness();
+    h.replies.lock().unwrap().push_back("Hello there.".to_string());
+    let (status, body) = h.post(
+        "/v1/chat/completions",
+        r#"{"model":"tags","messages":[{"role":"user","content":"Hi"}],"temperature":0}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(h.prompts.lock().unwrap().len(), 1);
+    assert!(h.state.turn.job.lock().unwrap().is_none());
+}
+
+/// After a reply that calls a tool, the opening ends where the tool's result starts.
+#[test]
+fn turn_prefill_after_a_tool_call_stops_at_the_result() {
+    let h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
+    h.replies.lock().unwrap().extend([
+        "Look it up.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>".to_string(),
+        "x".to_string(),
+    ]);
+    let body = r#"{"model":"tags","temperature":0,"messages":[{"role":"user","content":"Weather in Oslo?"}],
+        "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#;
+    let (status, out) = h.post("/v1/chat/completions", body);
+    assert_eq!(status, 200, "{out}");
+    let v = json::parse_json(&out).unwrap();
+    assert_eq!(s(&v, &["choices", "0", "finish_reason"]), "tool_calls", "{out}");
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("<function=get_weather>"), "{:?}", prompts[1]);
+    assert!(prompts[1].ends_with("<|im_start|>user\n<tool_response>\n"), "{:?}", prompts[1]);
 }
 
 /// `--mock-engine`: the first request loads the card-free stand-in from the model's own files
