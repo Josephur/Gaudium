@@ -1737,6 +1737,7 @@ impl Qwen3Engine {
         // the HBM plan below settles the width
         let mut pf = prefill::TileRt::new(pf_opts, &spec, &kenv, &elf_hashes)?;
         let prefill_tile = pf.tile();
+        let super_tile = prefill_tile; // [moe hook] the tile the super-tile buffers are sized for
 
         // 3. Load SynapseAI & open Gaudi 2 device
         let api =
@@ -1873,7 +1874,7 @@ impl Qwen3Engine {
             weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
             weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
             // the super-tile prefill's buffers (tile parts of the widest tile candidate)
-            for (name, bytes) in moe_rt::super_specs(&spec, prefill_tile, n_spilled as u64)? {
+            for (name, bytes) in moe_rt::super_specs(&spec, super_tile, n_spilled as u64)? {
                 step_act_specs.insert(name, bytes);
             }
         }
@@ -2877,7 +2878,7 @@ impl Qwen3Engine {
         for (name, &bytes) in &step_act_specs {
             step_act_addr.insert(name.clone(), suballoc(&mut act_arena, bytes)?);
         }
-        moe_rx.set_super(&step_act_addr); // [moe hook] super-tile prefill buffers
+        moe_rx.set_super(&step_act_addr, super_tile); // [moe hook] super-tile prefill buffers
         // step taps: each buffer a core reads is placed in its room, in one window
         ins_rt::place(&tap_lens, &mut step_act_addr)?;
         // [lanes] the batched step's buffers and its inputs / outputs
