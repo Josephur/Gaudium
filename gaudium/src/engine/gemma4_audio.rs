@@ -27,7 +27,7 @@
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
-    af_tokens, g4_audio_ctx_valid, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_prev, g4a_recipe_rows, g4a_s1_row, g4a_tap, g4a_tap_in,
+    af_tokens, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_recipe_rows, g4a_s1_row, g4a_tap, g4a_tap_in,
     g4a_write_col, g4a_zero_row, vis_rows_fit,
 };
 
@@ -244,7 +244,7 @@ pub struct EncoderInputs {
 /// row of every stage-2 neighbour (`g4a_nb_row`: the zero row outside the clip).
 pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Result<EncoderInputs, String> {
     let (nmel, f0n) = (d.mel as usize, d.f0);
-    if mel.len() != frames * nmel {
+    if Some(mel.len()) != frames.checked_mul(nmel) {
         return Err(format!(
             "an audio clip of {frames} frames has {} mel values, not {}",
             mel.len(),
@@ -281,7 +281,11 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
         for f1 in 0..d.f1 {
             for a in 0..3 {
                 for b in 0..3 {
-                    idx.push(g4a_nb_row(t1, f1, a, b, t0v, f0n, zero) as i32);
+                    // the device table holds 32-bit indices
+                    let r = g4a_nb_row(t1, f1, a, b, t0v, f0n, zero);
+                    idx.push(i32::try_from(r).map_err(|_| {
+                        format!("an audio clip of {rows} soft tokens has stage-1 rows past 32-bit indices ({r})")
+                    })?);
                 }
             }
         }
@@ -306,14 +310,14 @@ pub struct AudioBudget {
 
 impl AudioBudget {
     /// The budget for `request_tokens` audio tokens a request and clips the processor cuts at
-    /// `clip_cut` tokens (`None` when either is 0).
+    /// `clip_cut` tokens (`None` when it holds no clip, or its recipe size overflows).
     pub fn new(request_tokens: u64, clip_cut: u64) -> Option<Self> {
-        let clip_tokens = request_tokens.min(clip_cut);
-        if clip_tokens == 0 {
+        let clip_tokens = g4a_clip_cap(request_tokens, clip_cut);
+        // the longest clip's recipe, rounded up to the bucket with no cap of its own
+        let max_rows = g4a_recipe_rows(clip_tokens, BUCKET, u64::MAX)?;
+        if max_rows == 0 {
             return None;
         }
-        // the longest clip's recipe, rounded up to the bucket with no cap of its own
-        let max_rows = g4a_recipe_rows(clip_tokens, BUCKET, u64::MAX);
         Some(Self {
             clip_tokens,
             request_tokens,
@@ -321,14 +325,14 @@ impl AudioBudget {
         })
     }
 
-    /// Recipe rows of a clip of `tokens` soft tokens (at most `max_rows`).
-    pub fn rows(&self, tokens: u64) -> u64 {
+    /// Recipe rows of a clip of `tokens` soft tokens (at most `max_rows`; `None` on overflow).
+    pub fn rows(&self, tokens: u64) -> Option<u64> {
         g4a_recipe_rows(tokens, BUCKET, self.max_rows)
     }
 
     /// Feature columns behind a clip's tokens that its recipe may write (less than one bucket).
     pub fn pad_cols(&self) -> u64 {
-        BUCKET - 1
+        g4a_pad_cols(BUCKET)
     }
 
     /// Checks a request's clips (their soft tokens, in prompt order) against the plan and returns
@@ -354,7 +358,10 @@ impl AudioBudget {
             }
             total += t;
         }
-        Ok(clips.iter().map(|&t| self.rows(t)).collect())
+        clips
+            .iter()
+            .map(|&t| self.rows(t).ok_or_else(|| format!("an audio clip of {t} soft tokens overflows its recipe size")))
+            .collect()
     }
 }
 
@@ -510,7 +517,7 @@ mod tests {
             let w0 = small(11, c0 * 9, 3);
             let w1 = small(13, c1 * c0 * 9, 3);
             let tokens = clip_tokens(frames as u64);
-            let rows = AudioBudget::new(750, 750).unwrap().rows(tokens);
+            let rows = AudioBudget::new(750, 750).unwrap().rows(tokens).unwrap();
             let inp = encoder_inputs(&d, &mel, frames, rows).unwrap();
             // stage 1 as the card runs it: one GEMM over the tap rows
             let p0 = d.stage1_positions(rows) as usize;
@@ -563,7 +570,9 @@ mod tests {
     fn recipe_rows_and_admission() {
         let b = AudioBudget::new(750, 750).unwrap();
         assert_eq!(b.max_rows, 752);
-        assert_eq!((b.rows(88), b.rows(275), b.rows(750), b.rows(1)), (88, 280, 752, 8));
+        assert_eq!((b.rows(88), b.rows(275), b.rows(750), b.rows(1)), (Some(88), Some(280), Some(752), Some(8)));
+        assert_eq!(b.pad_cols(), BUCKET - 1);
+        assert!(AudioBudget::new(u64::MAX, u64::MAX).is_none(), "a recipe size past 64 bits is refused");
         assert_eq!(b.admit(&[88, 188]).unwrap(), vec![88, 192]);
         let e = b.admit(&[751]).unwrap_err();
         assert!(e.contains("751") && e.contains("750"), "{e}");
@@ -574,7 +583,7 @@ mod tests {
         assert_eq!((small.clip_tokens, small.max_rows), (100, 104));
         assert!(AudioBudget::new(0, 750).is_none());
         for t in 0..=750 {
-            let r = b.rows(t);
+            let r = b.rows(t).unwrap();
             assert!(t <= r && r < t + BUCKET && r <= b.max_rows, "{t} -> {r}");
         }
     }

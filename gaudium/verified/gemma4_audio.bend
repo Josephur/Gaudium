@@ -227,6 +227,59 @@ law g4a_s1_row_inside:
 def g4a_s1_row_inside(t0, f0, t0v, f0n):
   g4a_s1_row_in.dec(t0, f0, t0v, f0n, Bool.and(Nat.is_lt(t0, t0v), Nat.is_lt(f0, f0n)), {==})
 
+def g4a_rows_same(+t0: Nat, +f0: Nat, +t1: Nat, +f1: Nat, et: {t0 == t1 : Nat}, ef: {f0 == f1 : Nat}) -> {Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}:
+  %et : {Bool.and(Nat.is_eq(t0, _), Nat.is_eq(f0, f1)) == True{} : Bool}
+  %ef : {Bool.and(Nat.is_eq(t0, t0), Nat.is_eq(f0, _)) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_eq(t0, t0), True{}, G.g_nat_eq_refl(t0)) : {Bool.and(_, Nat.is_eq(f0, f0)) == True{} : Bool}
+  G.g_nat_eq_refl(f0)
+
+def g4a_s1_distinct.go(+fn: Nat, +t0: Nat, +f0: Nat, +t1: Nat, +f1: Nat, a: Bool, ea: {a == Nat.is_lt(f0, fn) : Bool}, b: Bool, eb: {b == Nat.is_lt(f1, fn) : Bool}, q: Bool, eq: {q == Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn)) : Bool}, e: {True{} == Bool.and(Bool.and(a, b), q) : Bool}) -> {Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}:
+  match fn:
+    case 0n:
+      match a:
+        case False{}:
+          L.bool_absurd_tf({Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}, e)
+        case True{}:
+          G.g_nat_lt_zero_absurd({Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}, f0, Equal.sym(Bool, True{}, Nat.is_lt(f0, 0n), ea))
+    case 1n+fp:
+      match a:
+        case False{}:
+          L.bool_absurd_tf({Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}, e)
+        case True{}:
+          match b:
+            case False{}:
+              L.bool_absurd_tf({Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}, e)
+            case True{}:
+              match q:
+                case False{}:
+                  L.bool_absurd_tf({Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1)) == True{} : Bool}, e)
+                case True{}:
+                  +h0 = Equal.sym(Bool, True{}, Nat.is_lt(f0, 1n+fp), ea)
+                  +h1 = Equal.sym(Bool, True{}, Nat.is_lt(f1, 1n+fp), eb)
+                  +er = G.g_nat_eq_of_is_eq(g4a_s1_row(t0, f0, 1n+fp), g4a_s1_row(t1, f1, 1n+fp), Equal.sym(Bool, True{}, Nat.is_eq(g4a_s1_row(t0, f0, 1n+fp), g4a_s1_row(t1, f1, 1n+fp)), eq))
+                  g4a_rows_same(t0, f0, t1, f1, L.nat_split_unique_q(t0, f0, t1, f1, fp, h0, h1, er), L.nat_split_unique_r(t0, f0, t1, f1, fp, h0, h1, er))
+
+def g4a_s1_distinct.dec(+fn: Nat, +t0: Nat, +f0: Nat, +t1: Nat, +f1: Nat, c: Bool, e: {c == Bool.and(Bool.and(Nat.is_lt(f0, fn), Nat.is_lt(f1, fn)), Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn))) : Bool}) -> {Bool.or(Bool.not(c), Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1))) == True{} : Bool}:
+  match c:
+    case False{}:
+      {==}
+    case True{}:
+      g4a_s1_distinct.go(fn, t0, f0, t1, f1, Nat.is_lt(f0, fn), {==}, Nat.is_lt(f1, fn), {==}, Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn)), {==}, e)
+
+# promise: two stage-1 positions with bins inside the stage hold different rows: no row of the stage-1 buffer serves two positions.
+# harm: two positions' taps land in one row, one overwrites the other, and the gather reads the wrong frame's values.
+# catches: g4a_s1_row returns Nat.add(t0, f0) (the frame's stride dropped), so frame 1 bin 0 and frame 0 bin 1 share a row
+law g4a_s1_row_distinct:
+  for +t0: Nat
+  for +f0: Nat
+  for +t1: Nat
+  for +f1: Nat
+  for +fn: Nat
+  {Bool.or(Bool.not(Bool.and(Bool.and(Nat.is_lt(f0, fn), Nat.is_lt(f1, fn)), Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn)))), Bool.and(Nat.is_eq(t0, t1), Nat.is_eq(f0, f1))) == True{} : Bool}
+
+def g4a_s1_row_distinct(t0, f0, t1, f1, fn):
+  g4a_s1_distinct.dec(fn, t0, f0, t1, f1, Bool.and(Bool.and(Nat.is_lt(f0, fn), Nat.is_lt(f1, fn)), Nat.is_eq(g4a_s1_row(t0, f0, fn), g4a_s1_row(t1, f1, fn))), {==})
+
 # The stage-1 row of an in-clip neighbour: (2 t1 + a - 1) f0n + (2 f1 + b - 1).
 def g4a_nb_real(+t1: Nat, +f1: Nat, +a: Nat, +b: Nat, +f0n: Nat) -> Nat:
   g4a_s1_row(g4a_prev(g4a_tap(t1, a)), g4a_prev(g4a_tap(f1, b)), f0n)
@@ -362,10 +415,37 @@ law g4a_nb_row_reads_its_row:
   for +t0v: Nat
   for +f0n: Nat
   for +z: Nat
-  {Bool.or(Bool.not(Bool.and(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n))), Nat.is_eq(g4a_nb_row(t1, f1, a, b, t0v, f0n, z), g4a_s1_row(g4a_prev(g4a_tap(t1, a)), g4a_prev(g4a_tap(f1, b)), f0n))) == True{} : Bool}
+  {Bool.or(Bool.not(Bool.and(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n))), Nat.is_eq(g4a_nb_row(t1, f1, a, b, t0v, f0n, z), g4a_s1_row(g4a_prev(Nat.add(Nat.mul(t1, 2n), a)), g4a_prev(Nat.add(Nat.mul(f1, 2n), b)), f0n))) == True{} : Bool}
 
 def g4a_nb_row_reads_its_row(t1, f1, a, b, t0v, f0n, z):
-  g4a_nb_reads.dec(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n), g4a_s1_row(g4a_prev(g4a_tap(t1, a)), g4a_prev(g4a_tap(f1, b)), f0n), z)
+  g4a_nb_reads.dec(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n), g4a_s1_row(g4a_prev(Nat.add(Nat.mul(t1, 2n), a)), g4a_prev(Nat.add(Nat.mul(f1, 2n), b)), f0n), z)
+
+def g4a_nb_out.dec(c1: Bool, c2: Bool, +real: Nat, +z: Nat) -> {Bool.or(Bool.and(c1, c2), Nat.is_eq(g4a_nb_pick(c1, c2, real, z), z)) == True{} : Bool}:
+  match c1:
+    case False{}:
+      G.g_nat_eq_refl(z)
+    case True{}:
+      match c2:
+        case False{}:
+          G.g_nat_eq_refl(z)
+        case True{}:
+          {==}
+
+# promise: a neighbour outside the clip gathers exactly the zero row: the convolution's padding and the frames after the clip read silence.
+# harm: out-of-clip neighbours read a real stage-1 row (sound where the clip has none), or a row past the zero row.
+# catches: g4a_nb_pick returns 0n for an out-of-clip neighbour, so padding reads the clip's first stage-1 row
+law g4a_nb_row_outside:
+  for +t1: Nat
+  for +f1: Nat
+  for +a: Nat
+  for +b: Nat
+  for +t0v: Nat
+  for +f0n: Nat
+  for +z: Nat
+  {Bool.or(Bool.and(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n)), Nat.is_eq(g4a_nb_row(t1, f1, a, b, t0v, f0n, z), z)) == True{} : Bool}
+
+def g4a_nb_row_outside(t1, f1, a, b, t0v, f0n, z):
+  g4a_nb_out.dec(g4a_tap_in(t1, a, t0v), g4a_tap_in(f1, b, f0n), g4a_nb_real(t1, f1, a, b, f0n), z)
 
 # ============================================================================
 # 4. Recipe rows of a clip
@@ -376,7 +456,9 @@ def g4a_round_up(+n: Nat, +b: Nat) -> Nat:
   Nat.mul(Nat.div(Nat.add(n, g4a_prev(b)), b), b)
 
 # Soft tokens of the recipes a clip of `n` tokens runs in: its count rounded up to the bucket `b`,
-# at most `max` (the largest recipe the plan holds).
+# at most `max` (the largest recipe the plan holds). Refused on overflow (the counts come from
+# flags and the model's processor configuration).
+# rusty-bends: total
 def g4a_recipe_rows(+n: Nat, +b: Nat, +max: Nat) -> Nat:
   Nat.min(g4a_round_up(n, b), max)
 
@@ -411,14 +493,18 @@ law g4a_recipe_rows_covers:
 def g4a_recipe_rows_covers(n, bp, m):
   g4a_rows_cover.dec(n, bp, m, Nat.is_lt(m, n), {==})
 
-# promise: a clip's recipe holds less than one bucket of rows beyond its tokens.
+# Feature columns behind a clip's tokens that its recipe may write: less than one bucket.
+def g4a_pad_cols(+b: Nat) -> Nat:
+  g4a_prev(b)
+
+# promise: a clip's recipe writes no more columns behind its tokens than the feature buffer keeps for them (less than one bucket).
 # harm: the recipe writes more padding columns behind the clip's tokens than the feature buffer keeps for them.
 # catches: g4a_round_up adds a whole bucket (Nat.mul(1n+Nat.div(n, b), b)), so a clip of whole buckets gets an extra bucket of padding
 law g4a_recipe_rows_tight:
   for +n: Nat
   for +bp: Nat
   for +m: Nat
-  {Nat.is_le(g4a_recipe_rows(n, 1n+bp, m), Nat.add(n, bp)) == True{} : Bool}
+  {Nat.is_le(g4a_recipe_rows(n, 1n+bp, m), Nat.add(n, g4a_pad_cols(1n+bp))) == True{} : Bool}
 
 def g4a_recipe_rows_tight(n, bp, m):
   L.nat_le_trans(g4a_recipe_rows(n, 1n+bp, m), g4a_round_up(n, 1n+bp), Nat.add(n, bp), L.nat_min_le_l(g4a_round_up(n, 1n+bp), m), L.nat_align_down_le(Nat.add(n, bp), bp))
@@ -442,3 +528,40 @@ law g4a_write_col_reads:
 
 def g4a_write_col_reads(before, r):
   {==}
+
+# Soft tokens of the longest clip the plan takes: the request's audio budget, at most the clip
+# length the model's processor cuts at.
+def g4a_clip_cap(+req: Nat, +cut: Nat) -> Nat:
+  Nat.min(req, cut)
+
+# promise: the plan never takes a clip longer than the request budget or the processor's cut.
+# harm: the encoder is planned (and a clip admitted) past what a request may bring or what the model's processor makes, and the prompt holds more audio than the context budget counted.
+# catches: g4a_clip_cap returns req (the processor's cut ignored)
+law g4a_clip_cap_within:
+  for +r: Nat
+  for +c: Nat
+  {Bool.and(Nat.is_le(g4a_clip_cap(r, c), r), Nat.is_le(g4a_clip_cap(r, c), c)) == True{} : Bool}
+
+def g4a_clip_cap_within(r, c):
+  %Equal.sym(Bool, Nat.is_le(Nat.min(r, c), r), True{}, L.nat_min_le_l(r, c)) : {Bool.and(_, Nat.is_le(Nat.min(r, c), c)) == True{} : Bool}
+  L.nat_min_le_r(r, c)
+
+def g4a_cap_cover_go(+n: Nat, +c: Nat) -> {Bool.or(Nat.is_le(n, Nat.min(n, c)), Nat.is_le(c, Nat.min(n, c))) == True{} : Bool}:
+  match n c:
+    case 0n _:
+      {==}
+    case 1n+np 0n:
+      {==}
+    case 1n+np 1n+cp:
+      g4a_cap_cover_go(np, cp)
+
+# promise: the plan takes clips up to the request budget, or up to the processor's cut when that is shorter.
+# harm: clips the model's processor makes and the budget allows are refused.
+# catches: g4a_clip_cap returns Nat.div(Nat.min(req, cut), 2n), so clips longer than half the cut are refused
+law g4a_clip_cap_covers:
+  for +r: Nat
+  for +c: Nat
+  {Bool.or(Nat.is_le(r, g4a_clip_cap(r, c)), Nat.is_le(c, g4a_clip_cap(r, c))) == True{} : Bool}
+
+def g4a_clip_cap_covers(r, c):
+  g4a_cap_cover_go(r, c)
