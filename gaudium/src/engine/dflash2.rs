@@ -112,9 +112,16 @@ pub struct DFlash2Cfg {
     /// position mod `ring`; 0 = linear caches with one row per context position). A ring makes
     /// the drafter's block attention cost what its window costs, whatever the engine's context.
     pub ring: u64,
+    /// Run option, not part of the checkpoint: prompt-lookup rows a step appends to the block's ids.
+    pub lookup: super::lookup::LookupOpts,
 }
 
 impl DFlash2Cfg {
+    /// Ids a step hands to the next one: the block's, then the lookup rows.
+    pub fn step_ids(&self) -> u64 {
+        crate::verified::ds_step_ids(self.block, self.lookup.rows)
+    }
+
     pub fn from_json(text: &str) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("dflash2 config: {e}"))?;
         let fail = |m: &str| format!("dflash2 config: {m}");
@@ -205,6 +212,7 @@ impl DFlash2Cfg {
             vocab: num(&j, "vocab_size")?,
             nvd: 0,
             ring: 0,
+            lookup: Default::default(),
         };
         if cfg.taps.is_empty() || cfg.nl == 0 || cfg.window <= cfg.block {
             return Err(fail("taps / layers / window layout"));
@@ -964,8 +972,14 @@ pub fn append_step_drafter_slots(
     let outs = append_block_pass_slots(gb, spec, dc, &blk, rc, rs, lmax);
     for (sl, out) in slots.iter().zip(outs) {
         let pfx = &sl.pfx;
+        // (lookup rows are one stream's: the tail appended after the block makes `next_ids`)
+        let next_name = if dc.lookup.rows > 0 {
+            super::dspine::LOOKUP_CHAIN
+        } else {
+            "next_ids"
+        };
         let next_ids =
-            gb.add_persistent_tensor(format!("{pfx}next_ids"), SynDataType::Int32, &[dc.block]);
+            gb.add_persistent_tensor(format!("{pfx}{next_name}"), SynDataType::Int32, &[dc.block]);
         gb.add_node(
             "gaudium_df_next",
             format!("{pfx}next_ids"),
@@ -1029,6 +1043,10 @@ pub fn build_step_graph_as(
     append_step_drafter(
         &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax,
     );
+    if let Some(lt) = dc.lookup.tail(dc.block) {
+        let ids = gb.get_or_add_persistent_tensor("ids", i32s, &[t]);
+        super::dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, false);
+    }
     gb
 }
 
@@ -1734,5 +1752,33 @@ pub(crate) mod tests {
         }
         // 9 global tensors + 17 per layer
         assert_eq!(names.len(), 9 + 17 * 5);
+    }
+
+    #[test]
+    fn lookup_rows_follow_the_block() {
+        let spec = target_27b();
+        let mut dc = DFlash2Cfg::from_json(CFG_27B).unwrap();
+        let step = |dc: &DFlash2Cfg, t: u64, s: bool| build_step_graph_as(&spec, dc, 4096, 1, t, 16, &[], s);
+        let plain = step(&dc, 8, false);
+        dc.lookup = super::super::lookup::LookupOpts { rows: 8, cap: 16 };
+        assert_eq!(dc.step_ids(), dc.block + 8);
+        for (t, s) in [(8, false), (16, false), (16, true)] {
+            let gb = step(&dc, t, s);
+            let specs = gb.persistent_tensor_specs();
+
+            let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+            assert_eq!(dims(super::super::dspine::LOOKUP_CHAIN), Some(vec![dc.block]));
+            assert_eq!(dims("next_ids"), Some(vec![dc.block + 8]));
+            assert_eq!(dims(super::super::dspine::LOOKUP_HIST_OUT), Some(vec![4096]));
+            let tail = gb
+                .node_io_views()
+                .iter()
+                .filter(|n| n.guid == "gaudium_pld_tailx")
+                .count();
+            assert_eq!(tail, 1);
+            assert!(!gb.node_io_views().iter().any(|n| n.guid == "gaudium_pld_tail"));
+        }
+        dc.lookup = Default::default();
+        assert_eq!(step(&dc, 8, false).fingerprint("x"), plain.fingerprint("x"));
     }
 }

@@ -861,12 +861,12 @@ mod tests {
         assert_eq!(count(&g, "split", "M_EW"), 2);
         assert_eq!(dims(&g, "d3_mlp_r").unwrap().1, vec![2048, 1]);
         // a step's draft count is chosen apart from its verify rows (several verify widths)
-        let wide = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 6, 7, 0, &[], false);
+        let wide = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 6, 7, 0, &[], false, &Default::default());
         assert_eq!(dims(&wide, "tokens").unwrap().1, vec![1, 3]);
         assert_eq!(dims(&wide, "M_rid").unwrap().1, vec![8, 3]);
         assert_eq!(dims(&wide, "next_ids").unwrap().1, vec![7]);
         assert!(dims(&wide, "d6_tok").is_some() && dims(&wide, "d7_tok").is_none());
-        let fixed = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 2, 7, 0, &[], false);
+        let fixed = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 2, 7, 0, &[], false, &Default::default());
         assert_ne!(wide.fingerprint("x"), fixed.fingerprint("x"));
         assert_eq!(
             fixed.fingerprint("x"),

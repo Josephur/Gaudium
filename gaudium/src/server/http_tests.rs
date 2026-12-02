@@ -6058,3 +6058,18 @@ fn the_lane_rule_judges_the_method_a_load_runs() {
     let oracle = SpecMethod::Oracle { requests: Vec::new() };
     assert_eq!(oracle.lane_kind(), DraftKind::DkOther);
 }
+
+#[test]
+fn a_chain_drafter_with_lookup_rows_gets_one_wider_step() {
+    assert_eq!(widths_with_lookup(vec![7], 8), vec![7, 15]);
+    assert_eq!(widths_with_lookup(vec![2, 4], 11), vec![2, 4, 15]);
+    assert_eq!(widths_with_lookup(vec![7], 0), vec![7]);
+    let mut asked = crate::engine::step_opts::StepOpts::default();
+    asked.set_draft_option("--draft-lookup", "8").unwrap();
+    let mut to = crate::engine::step_opts::StepOpts::default();
+    // (the lanes' steps keep no token history)
+    assert_eq!(asked.apply_lookup_options(&mut to, false), 0);
+    assert_eq!(to.draft_lookup, None);
+    assert_eq!(asked.apply_lookup_options(&mut to, true), 8);
+    assert_eq!(to.draft_lookup, Some(8));
+}

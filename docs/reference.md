@@ -460,7 +460,10 @@ Serve options:
                         DSpine drafter. A model takes the options it can: the gate
                         and the lookup branch need a hybrid model, the row limit and
                         the shared scratch one stream (no --parallel); the others are
-                        dropped for that model. The output is unchanged
+                        dropped for that model. --draft-lookup and
+                        --draft-lookup-match also apply to DFlash2 drafters and
+                        Qwen MTP heads (one stream): they get one more step width
+                        that verifies the lookup rows. The output is unchanged
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
@@ -934,8 +937,10 @@ Generate options:
                         N - 1 drafts, 2..32) instead of the checkpoint's block_size, so
                         --draft-k may list widths up to N - 1. Rows past the trained
                         length are extrapolation. Drafts only: the output is unchanged
-  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block
-                        (block rows + L <= 32). The card finds the most recent earlier
+  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each block of a chain
+                        drafter (DSpine, DFlash2, an MTP head without --tree; block
+                        rows + L <= 32). An MTP head then drafts the widest
+                        --draft-k minus L tokens in every step. The card finds the most recent earlier
                         place where the block's last tokens (up to 4) occurred in the
                         prompt or the output so far and proposes the L tokens that
                         followed; --draft-k may then list widths up to block - 1 + L.
@@ -948,6 +953,7 @@ Generate options:
   --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a
                         match of up to N tokens (2..16) instead of 4, so the longest
                         earlier occurrence wins over a more recent short one
+                        (DFlash2 and MTP always count up to 16 unless told otherwise)
   --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and
                         --draft-gate: when the walk does not trust its whole block,
                         the lookup rows take the rows after the drafts it trusts (cut) or after the
