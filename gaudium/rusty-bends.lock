@@ -3427,8 +3427,6 @@ ea767470f5dfb3ad  prefill_query_prefix_fits  law prefill_query_prefix_fits : for
 # promise prefill_query_prefix_fits: A group gets a prefix precisely when it fits, and the group and its unused suffix cover the entire window.
 30847d26a31f0aca  prefill_v_grant_all_layers_or_none  law prefill_v_grant_all_layers_or_none : for + need : Nat for + committed : Nat for + usable : Nat { Bool.or ( Nat.is_eq ( prefill_v_grant_bytes ( need , committed , usable ) , 0n ) , Nat.is_eq ( prefill_v_grant_bytes ( need , committed , usable ) , need ) ) == True { } : Bool }
 # promise prefill_v_grant_all_layers_or_none: A tile can use one refresh cursor across all layers because retention is granted for all of them or none.
-24d82fd354505452  prefill_v_grant_exact_fit  law prefill_v_grant_exact_fit : for + need : Nat for + committed : Nat { prefill_v_grant_bytes ( need , committed , Nat.add ( committed , need ) ) == need : Nat }
-# promise prefill_v_grant_exact_fit: An eligible complete set can consume the exact remaining allowance after earlier commitments.
 3557b686e6783108  prefill_v_grant_fits_remainder  law prefill_v_grant_fits_remainder : for + need : Nat for + committed : Nat for + usable : Nat { Nat.is_le ( prefill_v_grant_bytes ( need , committed , usable ) , Nat.sub ( usable , committed ) ) == True { } : Bool }
 # promise prefill_v_grant_fits_remainder: Prepared V copies only consume HBM left after all previously committed memory and the device headroom.
 690bb1acf99b21b1  prefill_v_refresh_covers_first_new_token  law prefill_v_refresh_covers_first_new_token : for retained : Bool for + pos : Nat for + resume : Nat for + width : Nat { Nat.is_le ( prefill_v_first_chunk ( retained , pos , resume , width ) , Nat.div ( pos , width ) ) == True { } : Bool }

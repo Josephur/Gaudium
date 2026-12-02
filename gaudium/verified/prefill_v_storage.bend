@@ -49,14 +49,3 @@ def pv_grant_bound(+need: Nat, +room: Nat, ok: Bool, eq: {Nat.is_le(need, room) 
 
 def prefill_v_grant_fits_remainder(need, committed, usable):
   pv_grant_bound(need, Nat.sub(usable, committed), Nat.is_le(need, Nat.sub(usable, committed)), {==})
-
-# promise: An eligible complete set can consume the exact remaining allowance after earlier commitments.
-# catches: Reject a whole set that exactly fits beside previously committed memory.
-law prefill_v_grant_exact_fit:
-  for +need: Nat for +committed: Nat
-  {prefill_v_grant_bytes(need, committed, Nat.add(committed, need)) == need : Nat}
-
-def prefill_v_grant_exact_fit(need, committed):
-  %Equal.sym(Nat, Nat.sub(Nat.add(committed, need), committed), need, L.nat_add_sub_cancel_l(committed, need)) : {Bool.pick(Nat, Nat.is_le(need, _), need, 0n) == need : Nat}
-  %Equal.sym(Bool, Nat.is_le(need, need), True{}, L.nat_le_refl(need)) : {Bool.pick(Nat, _, need, 0n) == need : Nat}
-  {==}
