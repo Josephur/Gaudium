@@ -895,7 +895,7 @@ impl CardQueue {
         if self.lock().member.may_unlock(free) {
             self.run_tool(&["unlock", "--owner", &self.cfg.owner], &[]);
         }
-        let done = release_done(free, self.holder_is_this_server());
+        let done = release_done(free, self.holder_may_be_this_server());
         let released = match dev {
             _ if done => Ok(()),
             Err(e) => Err(e),
@@ -1124,6 +1124,20 @@ impl CardQueue {
         QueueView::read(&self.cfg.dir).held_by(&self.cfg.owner, std::process::id())
     }
 
+    /// The holder record may name this process: it does, or it cannot be read. What ends the
+    /// server's claim on the lock asks this; what opens the device asks
+    /// [`Self::holder_is_this_server`].
+    fn holder_may_be_this_server(&self) -> bool {
+        match fs::read_to_string(self.cfg.dir.join("holder")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            // (a record without an owner is not a holder the queue wrote whole)
+            Ok(t) if kv(&t).get("owner").is_some_and(|o| !o.is_empty()) => {
+                self.holder_is_this_server()
+            }
+            _ => true,
+        }
+    }
+
     /// What a client is shown of the line: the position, the tickets and the holder.
     fn line_of(&self, g: &Inner) -> (Option<usize>, usize, Option<String>) {
         (
@@ -1295,7 +1309,10 @@ impl CardQueue {
                     t.elapsed() >= Duration::from_secs(self.cfg.recheck_s)
                 }) {
                     g.last_recheck = Some(Instant::now());
-                    if device_state(&self.cfg.control).is_ok_and(|d| d.free()) {
+                    // (a lock broken meanwhile is released whatever the next job has on the
+                    // device)
+                    let free = device_state(&self.cfg.control).is_ok_and(|d| d.free());
+                    if free || release_done(free, self.holder_may_be_this_server()) {
                         g.member.apply(CsEvent::CsEvRecheck);
                         late_grant = true;
                     }
@@ -1325,7 +1342,7 @@ impl CardQueue {
                 &["renew", "--owner", &self.cfg.owner, "--lease", &lease],
                 &[("GAUDI_CARD_BEAT", "1")],
             );
-            if lock_lost(renewed, self.holder_is_this_server()) {
+            if lock_lost(renewed, self.holder_may_be_this_server()) {
                 let mut g = self.lock();
                 if g.member.holds_lock() && !g.lost {
                     g.lost = true;
@@ -1839,6 +1856,53 @@ esac
         let held = Holding::open(&d.join("accel0"));
         q.released_engine("test");
         assert_eq!(q.state(), CsState::CsOff, "not stuck behind another's job");
+        assert!(!calls(&d).contains("unlock") && d.join("holder").exists());
+        drop(held);
+        q.shutdown();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_holder_record_that_cannot_be_read_keeps_the_lock() {
+        let (d, q) = queue("unreadable");
+        let w = q.want();
+        fs::write(d.join("grant"), "").unwrap();
+        q.wait_turn(&|| false).unwrap();
+        q.begin_load().unwrap();
+        q.end_load(true);
+        drop(w);
+        let record = fs::read_to_string(d.join("holder")).unwrap();
+        fs::write(d.join("holder"), "").unwrap();
+        let held = Holding::open(&d.join("accel0"));
+        q.released_engine("test");
+        assert_eq!(q.state(), CsState::CsStuck);
+        fs::write(d.join("holder"), record).unwrap();
+        drop(held);
+        until("given back", || {
+            q.state() == CsState::CsOff && !d.join("holder").exists()
+        });
+        q.shutdown();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stuck_server_whose_lock_is_broken_is_free_under_the_next_job() {
+        let (d, q) = queue("stuckbroken");
+        let w = q.want();
+        fs::write(d.join("grant"), "").unwrap();
+        q.wait_turn(&|| false).unwrap();
+        q.begin_load().unwrap();
+        q.end_load(true);
+        drop(w);
+        let held = Holding::open(&d.join("accel0"));
+        q.released_engine("test");
+        assert_eq!(q.state(), CsState::CsStuck);
+        fs::write(
+            d.join("holder"),
+            "owner=dev/other\npid=1\nsince=1\nlease_until=2\n",
+        )
+        .unwrap();
+        until("not stuck", || q.state() == CsState::CsOff);
         assert!(!calls(&d).contains("unlock") && d.join("holder").exists());
         drop(held);
         q.shutdown();
