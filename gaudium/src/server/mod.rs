@@ -685,7 +685,7 @@ impl AppState {
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
-             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":\"/\"}},\
+             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
              \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),

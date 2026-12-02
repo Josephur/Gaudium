@@ -4343,6 +4343,10 @@ fn ui_info_names_no_second_ui() {
     assert_eq!(s(&v, &["root"]), "gaudium");
     assert_eq!(s(&v, &["gaudium"]), "/");
     assert!(matches!(at(&v, &["llama"]), JsonValue::Null), "{body}");
+    // the hello of the live event stream says the same
+    let hello = json::parse_json(&h.state.hello_json()).unwrap();
+    assert_eq!(s(&hello, &["ui", "gaudium"]), "/");
+    assert!(matches!(at(&hello, &["ui", "llama"]), JsonValue::Null));
 }
 
 #[test]
