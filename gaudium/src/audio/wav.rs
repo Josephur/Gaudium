@@ -61,8 +61,10 @@ pub fn decode(bytes: &[u8]) -> Result<Wav, String> {
     }
     let (tag, channels, rate, bits) = fmt.ok_or("WAV file without a fmt chunk")?;
     let data = data.ok_or("WAV file without a data chunk")?;
-    if channels == 0 || rate == 0 {
-        return Err(format!("WAV file with {channels} channels at {rate} Hz"));
+    if channels == 0 || !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        return Err(format!(
+            "WAV file with {channels} channels at {rate} Hz (one or more channels at {MIN_RATE} to {MAX_RATE} Hz)"
+        ));
     }
     let width = match (tag, bits) {
         (PCM, 8 | 16 | 24 | 32) | (FLOAT, 32 | 64) => usize::from(bits / 8),
@@ -97,16 +99,22 @@ pub fn decode(bytes: &[u8]) -> Result<Wav, String> {
     Ok(Wav { rate, samples })
 }
 
-/// `samples` at `from` Hz resampled to `to` Hz: band-limited interpolation with a Hann-windowed
-/// sinc of 32 zero crossings on each side, the cut-off at the lower of the two Nyquist rates.
-pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+/// The sample rates a file may have: telephone quality to studio rates (outside them the
+/// resampler's work per output sample is unbounded or the clip holds nothing worth hearing).
+pub const MIN_RATE: u32 = 4_000;
+pub const MAX_RATE: u32 = 384_000;
+
+/// The first `max_out` samples of `samples` at `from` Hz resampled to `to` Hz: band-limited
+/// interpolation with a Hann-windowed sinc of 32 zero crossings on each side, the cut-off at the
+/// lower of the two Nyquist rates. Only the input those output samples need is read.
+pub fn resample(samples: &[f32], from: u32, to: u32, max_out: usize) -> Vec<f32> {
     if from == to || samples.is_empty() {
-        return samples.to_vec();
+        return samples[..samples.len().min(max_out)].to_vec();
     }
     let ratio = f64::from(from) / f64::from(to);
     let fc = (1.0 / ratio).min(1.0);
     let half = 32.0 / fc;
-    let n_out = ((samples.len() as f64) / ratio).floor() as usize;
+    let n_out = (((samples.len() as f64) / ratio).floor() as usize).min(max_out);
     let mut out = Vec::with_capacity(n_out);
     for j in 0..n_out {
         let t = j as f64 * ratio;
@@ -155,6 +163,7 @@ mod tests {
         assert_eq!(w.rate, 16000);
         assert_eq!(w.samples, vec![0.0, 0.5, -1.0, 32767.0 / 32768.0]);
         let w8 = decode(&wav(PCM, 1, 8000, 8, &[128, 192, 0])).unwrap();
+        assert!(decode(&wav(PCM, 1, 1, 8, &[128])).is_err(), "a 1 Hz file");
         assert_eq!(w8.samples, vec![0.0, 0.5, -1.0]);
         let d24 = [0x00, 0x00, 0x40, 0x00, 0x00, 0x80];
         assert_eq!(decode(&wav(PCM, 1, 16000, 24, &d24)).unwrap().samples, vec![0.5, -1.0]);
@@ -179,13 +188,17 @@ mod tests {
     #[test]
     fn resampling_keeps_a_tone_and_the_length() {
         let tone: Vec<f32> = (0..48000).map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin()).collect();
-        let r = resample(&tone, 48000, 16000);
+        let r = resample(&tone, 48000, 16000, usize::MAX);
         assert_eq!(r.len(), 16000);
         // away from the edges the 440 Hz tone comes through within 1 %
         for (j, &v) in r.iter().enumerate().skip(200).take(15600) {
             let want = (2.0 * std::f64::consts::PI * 440.0 * j as f64 / 16000.0).sin();
             assert!((f64::from(v) - want).abs() < 0.01, "{j}: {v} vs {want}");
         }
-        assert_eq!(resample(&tone, 16000, 16000), tone);
+        assert_eq!(resample(&tone, 16000, 16000, usize::MAX), tone);
+        // only what is kept is made
+        assert_eq!(resample(&tone, 48000, 16000, 100).len(), 100);
+        assert_eq!(resample(&tone, 48000, 16000, 100), r[..100]);
+        assert_eq!(resample(&tone, 16000, 16000, 7).len(), 7);
     }
 }

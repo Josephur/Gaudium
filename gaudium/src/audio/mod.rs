@@ -56,7 +56,8 @@ pub fn features(samples: &[f32]) -> ClipFeatures {
 /// at another rate.
 pub fn from_wav(bytes: &[u8]) -> Result<ClipFeatures, String> {
     let w = wav::decode(bytes)?;
-    let samples = wav::resample(&w.samples, w.rate, RATE);
+    // only the samples the frontend reads are made
+    let samples = wav::resample(&w.samples, w.rate, RATE, MAX_SAMPLES);
     Ok(features(&samples))
 }
 

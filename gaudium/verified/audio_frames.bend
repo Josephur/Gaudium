@@ -77,6 +77,31 @@ law af_frame_real_inside:
 def af_frame_real_inside(i, n, w, hop):
   G.g_lt_le_excl(Nat.add(Nat.mul(i, hop), w), n)
 
+# a < b or b <= a.
+def af_lt_or_le(+a: Nat, +b: Nat) -> {Bool.or(Nat.is_lt(a, b), Nat.is_le(b, a)) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      af_lt_or_le(ap, bp)
+
+# promise: a frame whose window's last sample lies inside the clip is counted as real.
+# harm: the end of a clip (or all of it) gets no frames and no tokens, and the model hears less than it was sent.
+# catches: af_frame_real returns False{}, so every clip makes no frames
+law af_frame_real_complete:
+  for +i: Nat
+  for +n: Nat
+  for +w: Nat
+  for +hop: Nat
+  {Bool.or(af_frame_real(i, n, w, hop), Nat.is_le(n, Nat.add(Nat.mul(i, hop), w))) == True{} : Bool}
+
+def af_frame_real_complete(i, n, w, hop):
+  af_lt_or_le(Nat.add(Nat.mul(i, hop), w), n)
+
 # ============================================================================
 # 3. Soft tokens
 # ============================================================================
