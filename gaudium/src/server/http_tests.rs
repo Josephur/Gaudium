@@ -365,6 +365,7 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        card: None,
         cfg: ServerConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -378,6 +379,7 @@ fn harness_with(
             mock_engine: mock.as_ref().map(|m| m.1),
             idle_park_secs: 0,
             queue_config: None,
+            card_queue: None,
             api_key: None,
             a2ui: true,
             ghost_drafts: false,
@@ -510,6 +512,7 @@ fn model_harness_with(
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        card: None,
         cfg: server_cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -643,6 +646,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        card: None,
         cfg: h.state.cfg.clone(),
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -1804,6 +1808,7 @@ fn served_engine_configuration_follows_the_server_options() {
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -2394,6 +2399,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -3083,6 +3089,7 @@ fn lane_harness(n: usize) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        card: None,
         cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -4085,6 +4092,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -6034,5 +6042,96 @@ fn the_mock_engine_serves_without_the_card() {
     let (status, r) = h.chat(",\"max_tokens\":5");
     assert_eq!(status, 200, "{}", r.dump());
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--card-queue`: a request that finds the card elsewhere queues for it, the engine record and
+/// the reply's own stream say so, a client that goes away leaves the queue, and the server serves
+/// once the queue granted the card.
+#[test]
+fn a_member_of_the_card_queue_waits_says_so_and_serves_after_the_grant() {
+    use super::card_queue::tests::test_config;
+    let dir = std::env::temp_dir().join(format!("gaudium-cardq-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("queue")).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS),
+    )
+    .unwrap();
+    let mut h = harness_with(None, Some((dir.clone(), 100_000.0)));
+    {
+        let st = Arc::get_mut(&mut h.state).unwrap();
+        let cfg = test_config(&dir);
+        st.cfg.card_queue = Some(cfg.clone());
+        st.card = Some(card_queue::CardQueue::new(cfg));
+    }
+    let cq = Arc::clone(h.state.card.as_ref().unwrap());
+    cq.start();
+    let tickets = || std::fs::read_dir(dir.join("queue")).unwrap().count();
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4}"#;
+
+    // a streamed request waits: its stream says where, and so does the engine record
+    let mut c = send_raw(&h.state, "/v1/chat/completions", body);
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, ": waiting for the card, position 1", 1);
+    let (_, engine) = h.get("/gaudium/engine");
+    let e = json::parse_json(&engine).unwrap();
+    assert_eq!(s(&e, &["state"]), "queued", "{engine}");
+    assert_eq!(at(&e, &["card_queue", "position"]).as_f64(), Some(1.0), "{engine}");
+    assert_eq!(s(&e, &["card_queue", "member"]), "queued", "{engine}");
+    assert!(s(&e, &["detail"]).starts_with("waiting for the card, position 1"), "{engine}");
+
+    // its client goes away: the ticket leaves the queue (a plain request's client, too)
+    drop(c);
+    until("the streamed client's ticket is gone", &|| tickets() == 0);
+    let plain = send_raw(
+        &h.state,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#,
+    );
+    until("the plain request queued", &|| tickets() == 1);
+    drop(plain);
+    until("the plain client's ticket is gone", &|| tickets() == 0);
+
+    // the same with lanes: the request waits in the model's lane session
+    let lanes_of = |h: &mut Harness, n: usize| {
+        until("the last request ended", &|| Arc::strong_count(&h.state) == 1);
+        Arc::get_mut(&mut h.state).unwrap().models[0].lanes = n;
+    };
+    lanes_of(&mut h, 2);
+    for body in [body, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#] {
+        let c = send_raw(&h.state, "/v1/chat/completions", body);
+        until("the lane request queued", &|| tickets() == 1);
+        drop(c);
+        until("the lane request's ticket is gone", &|| tickets() == 0);
+    }
+    lanes_of(&mut h, 1);
+
+    // granted: the request is served, and the server holds the card
+    std::fs::write(dir.join("grant"), "").unwrap();
+    let (status, r) = h.chat("");
+    assert_eq!(status, 200, "{}", r.dump());
+    let (_, engine) = h.get("/gaudium/engine");
+    let e = json::parse_json(&engine).unwrap();
+    assert_eq!(s(&e, &["state"]), "ready", "{engine}");
+    assert_eq!(s(&e, &["card", "holder"]), "server/test", "{engine}");
+
+    // park gives the lock back, and the next request is refused until the engine is started
+    let (status, _) = h.post("/gaudium/engine", r#"{"action":"park"}"#);
+    assert_eq!(status, 200);
+    assert!(!dir.join("holder").exists(), "the park gives the card back");
+    let (status, r) = h.chat("");
+    assert_eq!(status, 503, "{}", r.dump());
+    assert_eq!(tickets(), 0, "a parked server does not queue");
+    cq.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

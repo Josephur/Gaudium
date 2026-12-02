@@ -39,7 +39,14 @@ const GENERAL_ENV: &[&str] = &[
     "LD_LIBRARY_PATH",
 ];
 /// Flags of other programs that the engine passes on. A flag of this binary never goes here.
-const FOREIGN_FLAGS: &[&str] = &[];
+const FOREIGN_FLAGS: &[&str] = &[
+    // the card queue tool's (`server/card_queue.rs` runs it)
+    "--owner",
+    "--lease",
+    "--note",
+    "--priority",
+    "--express",
+];
 /// How the help spells the per-kernel ELF variables.
 const ELF_FAMILY: &str = "GAUDIUM_<KERNEL>_ELF";
 const HELP_BEGIN: &str =

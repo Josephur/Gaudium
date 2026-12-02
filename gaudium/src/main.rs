@@ -442,6 +442,35 @@ fn print_usage() {
          \x20                       that many times (a request a --parallel lane session admits\n\
          \x20                       counts too: the session then lets its lanes drain and hands\n\
          \x20                       the card on)\n\
+         \x20 --card-queue <tool>   Join the card queue like any job (docs/card-sharing.md): the\n\
+         \x20                       server opens the card only after the queue's tool <tool>\n\
+         \x20                       ('<tool> lock' exits 0) granted it, never writes the queue's\n\
+         \x20                       holder record itself, gives the card back by the verified\n\
+         \x20                       idle rules below, and gives the lock back only once the\n\
+         \x20                       card's control node shows no compute context. A request while\n\
+         \x20                       the card is elsewhere waits in the queue; /gaudium/engine and\n\
+         \x20                       the Web UI show 'waiting for the card, position N, about T s'.\n\
+         \x20                       Replaces --idle-park (refused together). Off by default\n\
+         \x20 --card-queue-dir <dir> The queue's state directory (default: GAUDI_CARDLOCK_DIR, else\n\
+         \x20                       the parent of the directory <tool> lives in)\n\
+         \x20 --card-owner <name>   The server's owner name in the queue (default: GAUDI_CARD_OWNER,\n\
+         \x20                       else server/gaudium)\n\
+         \x20 --card-lease <min>    Minutes each renewal asks for (default 10, at most 10 in the user\n\
+         \x20                       and express lanes); renewals, each also a\n\
+         \x20                       heartbeat, run every 30 s while the server holds the card\n\
+         \x20 --card-lane <lane>    user (default; the queue's priority lane: first in line, never\n\
+         \x20                       interrupting the holder), express or normal. user needs a queue\n\
+         \x20                       tool whose 'version' is 2 or later; with an older one chats go\n\
+         \x20                       in the normal lane\n\
+         \x20 --idle-yield <secs>   With --card-queue: give the card to a waiting job after this\n\
+         \x20                       many seconds without a request (default 60)\n\
+         \x20 --card-fair-wait <secs> Once the oldest waiting job has waited this long, a pause of\n\
+         \x20                       --card-fair-pause seconds is enough to yield (default 600; 0 =\n\
+         \x20                       off)\n\
+         \x20 --card-fair-pause <secs> See --card-fair-wait (default 10)\n\
+         \x20 --idle-release <secs> With --card-queue: give the card back after this many idle\n\
+         \x20                       seconds when nobody waits (default 1800; 0 = keep it). hold\n\
+         \x20                       (POST /gaudium/engine) beats every idle rule\n\
          \x20 --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output\n\
          \x20                       token-identical to K=0 (repeatable, one per model). The kind\n\
          \x20                       follows the directory name: a block drafter when it contains\n\
@@ -681,6 +710,15 @@ fn print_usage() {
          \x20                       the host name)\n\
          \x20 GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder\n\
          \x20                       file (default: server/<engine>)\n\
+         \x20 GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a\n\
+         \x20                       compute context exists (default /dev/accel/accel_controlD0), or\n\
+         \x20                       scan:<file> to look for processes holding <file> (tests)\n\
+         \x20 GAUDI_CARD_BEAT, GAUDI_CARD_YIELDS  Set by the server for the queue tool it runs\n\
+         \x20                       (--card-queue): the renewals are heartbeats, and the holder\n\
+         \x20                       gives the card back by itself when a job waits\n\
+         \x20 GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake\n\
+         \x20                       device while the mock engine is loaded, and take that many\n\
+         \x20                       seconds to load (card-sharing tests)\n\
          \x20 GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log\n\
          \x20                       (default: the parent of a records directory named `live`)\n\
          \x20 GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to\n\
@@ -3447,6 +3485,16 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut mock_engine = false;
     let mut mock_speed: Option<f64> = None;
     let mut idle_park_secs = 300u64;
+    let mut idle_park_given = false;
+    let mut card_queue_tool: Option<PathBuf> = None;
+    let mut card_queue_dir: Option<PathBuf> = None;
+    let mut card_owner: Option<String> = None;
+    let mut card_lease = gaudium::server::CardQueueConfig::DEFAULT_LEASE_MIN;
+    let mut card_lane = gaudium::server::CardLane::User;
+    let mut idle_yield = gaudium::server::CardQueueConfig::DEFAULT_YIELD_S;
+    let mut idle_release = gaudium::server::CardQueueConfig::DEFAULT_RELEASE_S;
+    let mut card_fair_wait = gaudium::server::CardQueueConfig::DEFAULT_FAIR_WAIT_S;
+    let mut card_fair_pause = gaudium::server::CardQueueConfig::DEFAULT_FAIR_PAUSE_S;
     // the card-queue settings file: flag, then env, then `queue.conf` in the card-lock state directory
     let mut queue_config: Option<PathBuf> = env::var_os("GAUDIUM_QUEUE_CONFIG")
         .filter(|s| !s.is_empty())
@@ -3731,6 +3779,32 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 idle_park_secs = s
                     .parse()
                     .map_err(|_| format!("invalid --idle-park '{s}'"))?;
+                idle_park_given = true;
+            }
+            "--card-queue" => {
+                card_queue_tool = Some(PathBuf::from(next_val(&mut i, "--card-queue")?))
+            }
+            "--card-queue-dir" => {
+                card_queue_dir = Some(PathBuf::from(next_val(&mut i, "--card-queue-dir")?))
+            }
+            "--card-owner" => card_owner = Some(next_val(&mut i, "--card-owner")?),
+            "--card-lane" => {
+                card_lane = gaudium::server::CardLane::parse(&next_val(&mut i, "--card-lane")?)?
+            }
+            f @ ("--card-lease" | "--idle-yield" | "--idle-release" | "--card-fair-wait"
+            | "--card-fair-pause") => {
+                let s = next_val(&mut i, f)?;
+                let v: u64 = s.parse().map_err(|_| format!("invalid {f} '{s}'"))?;
+                match f {
+                    "--card-lease" if v == 0 => {
+                        return Err("--card-lease must be at least 1 minute".into())
+                    }
+                    "--card-lease" => card_lease = v,
+                    "--idle-yield" => idle_yield = v,
+                    "--idle-release" => idle_release = v,
+                    "--card-fair-wait" => card_fair_wait = v,
+                    _ => card_fair_pause = v,
+                }
             }
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -4028,6 +4102,43 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         // compile in the process, the others load from the recipe cache)
         gaudium::synapse::profiler::setup_env();
     }
+    if card_queue_tool.is_some() && idle_park_given {
+        return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());
+    }
+    if card_queue_tool.is_some()
+        && card_lane != gaudium::server::CardLane::Normal
+        && card_lease > gaudium::server::CardQueueConfig::SHORT_LANE_LEASE_MIN
+    {
+        return Err(format!(
+            "--card-lease {card_lease}: the {} lane takes at most {} minutes per renewal (renewals run every 30 s); use --card-lane normal for a longer lease",
+            card_lane.name(),
+            gaudium::server::CardQueueConfig::SHORT_LANE_LEASE_MIN
+        ));
+    }
+    let card_queue_dir = match (&card_queue_tool, card_queue_dir) {
+        (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
+        (_, dir) => dir,
+    };
+    let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
+        dir: card_queue_dir.clone().unwrap_or_default(),
+        owner: card_owner
+            .clone()
+            .or_else(|| env::var("GAUDI_CARD_OWNER").ok().filter(|o| !o.is_empty()))
+            .unwrap_or_else(|| "server/gaudium".into()),
+        lease_min: card_lease,
+        lane: card_lane,
+        limits: gaudium::core::card_share::IdleLimits {
+            yield_s: idle_yield,
+            pause_s: card_fair_pause,
+            fair_s: card_fair_wait,
+            release_s: idle_release,
+        },
+        control: gaudium::server::CardControl::from_env(),
+        beat_s: 30,
+        release_wait_s: 60,
+        recheck_s: 15,
+        tool,
+    });
     let cfg = ServerConfig {
         host,
         port,
@@ -4039,8 +4150,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         no_cache,
         lazy,
         mock_engine,
-        idle_park_secs,
+        idle_park_secs: if card_queue.is_some() { 0 } else { idle_park_secs },
         queue_config,
+        card_queue,
         api_key,
         a2ui,
         a2ui_prompt,

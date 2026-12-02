@@ -4,6 +4,7 @@
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary } from '../lib/stats.js';
+import { queueLine } from '../lib/card.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
 const HBM_SPEC = 2450, HBM_BEST = 2240;   // GB/s: Gaudi 2 HBM2E spec (tier B) and the best measured on this card (docs/profiling.md)
@@ -237,8 +238,9 @@ export function WarmUp({ engine, receivedAt, now }) {
   if (st === 'parked') { title = 'Taking the card'; body = 'The engine is parked: it gave the card to other jobs while the chat was idle. It is being started for this message.'; }
   else if (st === 'queued') {
     const holder = engine.holder && engine.holder !== engine.owner ? engine.holder : null;
+    const line = queueLine(engine);
     title = holder ? `Waiting for the card: ${holder} has it` : 'Waiting for the card';
-    body = holder ? `Another job holds the Gaudi 2. This message runs as soon as it releases the card${engine.waiting_jobs ? ` (${engine.waiting_jobs} job${engine.waiting_jobs > 1 ? 's' : ''} in the queue)` : ''}, then the engine takes about ${Math.round(expect)} s to start.` : `The card queue is handing the card over. Then the engine starts, about ${Math.round(expect)} s.`;
+    body = line ? `${line} This message runs as soon as it is this server's turn and the engine has started; the job that has the card is not interrupted.` : holder ? `Another job holds the Gaudi 2. This message runs as soon as it releases the card${engine.waiting_jobs ? ` (${engine.waiting_jobs} job${engine.waiting_jobs > 1 ? 's' : ''} in the queue)` : ''}, then the engine takes about ${Math.round(expect)} s to start.` : `The card queue is handing the card over. Then the engine starts, about ${Math.round(expect)} s.`;
   } else if (st === 'loading') {
     title = 'Warming up the card';
     body = `Loading the weights and compiled recipes onto the Gaudi 2. A start takes about ${Math.round(expect)} s with the checkpoint in the page cache (about 3 min from disk).`;

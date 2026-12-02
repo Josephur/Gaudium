@@ -62,6 +62,8 @@ use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
 mod a2ui;
+mod card_queue;
+pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
 mod audio_in;
 mod documents;
@@ -159,6 +161,9 @@ pub struct ServerConfig {
     pub idle_park_secs: u64,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
+    /// Membership in the card queue (`--card-queue`): the server queues for the card like any
+    /// job and gives it back by the verified idle rules. `None`: the old `--idle-park` rule.
+    pub card_queue: Option<CardQueueConfig>,
     pub api_key: Option<String>,
     /// Offer A2UI: a request that declares renderer capabilities (`gaudium_a2ui`) gets the
     /// instructions that teach the model to write interface blocks.
@@ -478,6 +483,8 @@ struct AppState {
     slot: Mutex<EngineSlot>,
     /// Serializes device-level load/generate/unload operations without blocking status reads.
     card_op: Mutex<()>,
+    /// The server's membership in the card queue (`--card-queue`); `None`: not a member.
+    card: Option<Arc<card_queue::CardQueue>>,
     /// What a cancel by reply id reaches (`POST /v1/chat/completions/control`, a DELETE or a
     /// cancel of a response): every generation the reply runs.
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
@@ -798,25 +805,44 @@ impl AppState {
         let info = self.engine_info_json(res_idx, last_warmup_s);
         // the mock engine (`--mock-engine`) never holds the card
         let mock = self.cfg.mock_engine.is_some();
+        let mut state_str = state_str;
+        let mut detail = detail;
         let holds = !mock && (state_str == "ready" || state_str == "loading");
-        let holder_str = if holds {
-            "\"server/gaudium-rust\""
-        } else {
-            "\"\""
-        };
-        let card_holder_str = if holds {
-            "\"server/gaudium-rust\""
-        } else {
-            "null"
-        };
+        let owner = self
+            .cfg
+            .card_queue
+            .as_ref()
+            .map_or("server/gaudium-rust", |c| c.owner.as_str());
+        let mut holder = if holds { Some(owner.to_string()) } else { None };
+        // jobs that wait: this server's own requests, or (in the card queue) the other tickets
+        let mut waiting_jobs = waiting_total;
+        // a member of the card queue: where it stands there, and who has the card
+        let mut card_queue = String::new();
+        if let Some(cq) = &self.card {
+            let q = cq.status(last_warmup_s);
+            if let Some((st, d)) = q.show {
+                state_str = st;
+                detail = d;
+            }
+            holder = q.other_holder.or(q.holds.then(|| owner.to_string()));
+            waiting_jobs = q.waiters;
+            card_queue = format!(",\"card_queue\":{}", q.json);
+        }
+        let holder_str = jq(holder.as_deref().unwrap_or(""));
+        let card_holder_str = holder.as_deref().map_or("null".into(), jq);
+        let owner = jq(owner);
         let warmup_val = last_warmup_s
             .map(|v| format!("{v:.1}"))
             .unwrap_or_else(|| "null".into());
         // the last measured start of this process; unknown (null) before the first one
         let expected_ready = warmup_val.clone();
-        // this server's only idle rule: it releases the card after `--idle-park` seconds idle
-        let idle_yield = if self.cfg.idle_park_secs > 0 {
-            format!("\"idle_yield_s\":{},", self.cfg.idle_park_secs)
+        // outside the queue the only idle rule: release after `--idle-park` seconds idle
+        let (yield_s, release_s) = match &self.cfg.card_queue {
+            Some(c) => (c.limits.yield_s, c.limits.release_s),
+            None => (self.cfg.idle_park_secs, self.cfg.idle_park_secs),
+        };
+        let idle_yield = if yield_s > 0 {
+            format!("\"idle_yield_s\":{yield_s},")
         } else {
             String::new()
         };
@@ -828,18 +854,18 @@ impl AppState {
         }
         out.push_str(&format!(
             "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},\
-             \"holder\":{holder_str},\"owner\":\"server/gaudium-rust\",\"waiting_jobs\":{waiting_total},\
+             \"holder\":{holder_str},\"owner\":{owner},\"waiting_jobs\":{waiting_jobs},\
              \"idle_s\":{idle_for_s},\"idle_for_s\":{idle_for_s},{idle_yield}\
              \"idle_release_s\":{},\"idle_park_s\":{},\
              \"expected_ready_s\":{expected_ready},\"last_warmup_s\":{warmup_val},\"last_start_to_ready_s\":{warmup_val},\
              \"last_error\":{},\"info\":{info},\
              \"hold\":{hold},\"admin_parked\":{admin_parked},\"running\":{active_reqs},\"residency\":\"swap\",\"resident\":{},\
              \"switching_to\":{},\"switches\":{switches},\"last_switch_s\":{},\"models\":{models_arr},\
-             \"card\":{{\"owner\":\"server/gaudium-rust\",\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_total}}}}}",
+             \"card\":{{\"owner\":{owner},\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_jobs}}}{card_queue}}}",
             jq(state_str),
             jq(&detail),
             state_for_s,
-            self.cfg.idle_park_secs,
+            release_s,
             self.cfg.idle_park_secs,
             jq(&last_error),
             jq(&resident_id),
@@ -1126,8 +1152,43 @@ impl AppState {
 
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
+        self.ensure_loaded_with(target_idx, force_unpark, &|| false)
+    }
+
+    /// [`Self::ensure_loaded`], for a caller that may give up while the server waits for the
+    /// card (`cancelled`).
+    fn ensure_loaded_with(
+        &self,
+        target_idx: usize,
+        force_unpark: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        // a member of the card queue waits for its turn before it takes the card's operations; a
+        // turn that went again in between (the idle rules, a park) is waited for once more
         let _claim = self.cancel_turn_prefill();
-        let _op = self.card_op.lock().unwrap();
+        let _want = self.card.as_ref().map(|cq| cq.want());
+        let _op = loop {
+            if let Some(cq) = &self.card {
+                let ready = {
+                    let s = self.slot.lock().unwrap();
+                    if s.admin_parked && !force_unpark {
+                        return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
+                    }
+                    matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
+                        && s.engine.is_some()
+                };
+                if force_unpark {
+                    cq.set_parked(false);
+                }
+                if !ready {
+                    cq.wait_turn(cancelled)?;
+                }
+            }
+            let op = self.card_op.lock().unwrap();
+            if self.card.as_ref().map_or(true, |cq| cq.has_turn()) {
+                break op;
+            }
+        };
         let need_drop_prev;
         {
             let mut s = self.slot.lock().unwrap();
@@ -1176,9 +1237,29 @@ impl AppState {
         }
         self.publish_engine_event();
 
-        if need_drop_prev {
-            // Brief grace interval for the accelerator driver's post-release reset cycle.
-            thread::sleep(Duration::from_millis(1200));
+        // a member of the queue opens the device only where the verified state machine says
+        // (after the grant, or a reopen that keeps the lock) and only onto a free device
+        let card_ready = match &self.card {
+            Some(cq) => cq.reopen_if_held().and_then(|()| cq.begin_load()),
+            None => {
+                if need_drop_prev {
+                    // Brief grace interval for the accelerator driver's post-release reset cycle.
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = card_ready {
+            if let Some(cq) = &self.card {
+                cq.end_load(false);
+            }
+            let mut s = self.slot.lock().unwrap();
+            s.lifecycle = Lifecycle::Failed(e.clone());
+            s.detail = format!("load refused: {e}");
+            s.since = Instant::now();
+            drop(s);
+            self.publish_engine_event();
+            return Err(e);
         }
 
         let m = &self.models[target_idx];
@@ -1229,6 +1310,9 @@ impl AppState {
                 s.prefix = prefix;
                 s.host_tier = host_tier;
                 drop(s);
+                if let Some(cq) = &self.card {
+                    cq.end_load(true);
+                }
                 self.publish_engine_event();
                 if self.cfg.verbose {
                     eprintln!("[server] model '{}' ready on Gaudi 2 in {:.2}s", m.id, dt);
@@ -1251,6 +1335,9 @@ impl AppState {
                 s.detail = format!("load failed: {e}");
                 s.since = Instant::now();
                 drop(s);
+                if let Some(cq) = &self.card {
+                    cq.end_load(false);
+                }
                 self.publish_engine_event();
                 Err(e)
             }
@@ -1340,6 +1427,15 @@ impl AppState {
         s.detail = reason.to_string();
         s.since = Instant::now();
         drop(s);
+        if let Some(cq) = &self.card {
+            if admin_parked {
+                cq.set_parked(true);
+            }
+            // the lock goes back only once the device check passes (verified `cs_unlocks`)
+            if had_engine {
+                cq.released_engine(reason);
+            }
+        }
         self.publish_engine_event();
         if had_engine && self.cfg.verbose {
             eprintln!("[server] card released ({reason})");
@@ -2140,6 +2236,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             insight_off: vec![None; n_models],
         }),
         card_op: Mutex::new(()),
+        card: cfg.card_queue.clone().map(card_queue::CardQueue::new),
         cancels: Mutex::new(HashMap::new()),
         next_req_id: AtomicU64::new(1),
         hub: EventHub::new(),
@@ -2156,6 +2253,31 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
     });
+    if cfg.card_queue.is_some() {
+        // the queue's holder record and log are the queue's own: the live record writes neither
+        crate::live_report::set_queue_member();
+    }
+    if let Some(cq) = &state.card {
+        let weak = Arc::downgrade(&state);
+        cq.set_on_change(Box::new(move || {
+            if let Some(st) = weak.upgrade() {
+                st.publish_engine_event();
+            }
+        }));
+        cq.start();
+        let c = cq.config();
+        eprintln!(
+            "[server] card queue: {} (state {}), owner {}, lease {} min per renewal, idle yield {} s, fair wait {} s / pause {} s, idle release {} s",
+            c.tool.display(),
+            c.dir.display(),
+            c.owner,
+            c.lease_min,
+            c.limits.yield_s,
+            c.limits.fair_s,
+            c.limits.pause_s,
+            c.limits.release_s
+        );
+    }
 
     // The recipe-cache trim starts once the first load has taken (and marked) its recipes, so it
     // never races that load for an entry; with --lazy it starts now.
@@ -2183,7 +2305,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Idle auto-park watchdog thread (keeps card free when unused!).
-    if cfg.idle_park_secs > 0 {
+    if cfg.idle_park_secs > 0 || state.card.is_some() {
         let st = Arc::clone(&state);
         // outside the card queue the server cannot see who waits: release after the idle time
         let limits = IdleLimits::release_only(cfg.idle_park_secs);
@@ -2194,18 +2316,33 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                     break;
                 }
                 thread::sleep(Duration::from_secs(5));
-                let should_park = {
+                let (active, admitted, hold, idle_s, lifecycle_state) = {
                     let s = st.slot.lock().unwrap();
-                    let facts = IdleFacts {
-                        active: s.active_requests,
-                        hold: s.hold,
-                        idle_s: s.last_activity.elapsed().as_secs(),
-                        ..IdleFacts::default()
-                    };
-                    idle_releases(s.lifecycle.as_card_state(), &facts, &limits)
+                    (
+                        s.active_requests,
+                        // admitted requests that wait for their turn run next: busy, too
+                        s.active_requests + s.waiting.iter().sum::<u64>(),
+                        s.hold,
+                        s.last_activity.elapsed().as_secs(),
+                        s.lifecycle.as_card_state(),
+                    )
                 };
-                if should_park {
-                    let _ = st.park(false, "idle auto-release (will reload on next chat)");
+                let verdict = match &st.card {
+                    // a member of the queue: the verified idle rules over what the queue shows
+                    Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+                    None => {
+                        let facts = IdleFacts {
+                            active,
+                            hold,
+                            idle_s,
+                            ..IdleFacts::default()
+                        };
+                        idle_releases(lifecycle_state, &facts, &limits)
+                            .then(|| "idle auto-release (will reload on next chat)".to_string())
+                    }
+                };
+                if let Some(reason) = verdict {
+                    let _ = st.park(false, &reason);
                 }
             })
             .ok();
@@ -2284,7 +2421,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     state.hub.close();
+    if let Some(cq) = &state.card {
+        // no load starts from here on (the park below waits for one that runs)
+        cq.stop();
+    }
     let _ = state.park(false, "server shutdown");
+    if let Some(cq) = &state.card {
+        cq.shutdown();
+    }
     Ok(())
 }
 
@@ -2997,6 +3141,9 @@ fn handle_models_sse(state: &AppState, stream: &mut Conn) {
 /// How long an event stream goes without a write before a comment line keeps it open.
 const SSE_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// How often a streamed reply that waits in the card queue gets a new estimate.
+const CARD_WAIT_NOTICE: Duration = Duration::from_secs(5);
+
 /// [`SSE_HEARTBEAT`] in milliseconds, the start value of `AppState::stream_heartbeat_ms`.
 const SSE_HEARTBEAT_MS: u64 = SSE_HEARTBEAT.as_secs() * 1000;
 
@@ -3634,8 +3781,21 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         let turn = state
             .turns
             .acquire_from(idx, since, || state.ready_model(), limits);
-        if let Err(e) = state.ensure_loaded(idx, false) {
+        // a member of the card queue stops waiting once no lane request waits any more
+        let gave_up = std::cell::Cell::new(false);
+        let cancelled = || {
+            gave_up.set(!state.lanes.drop_cancelled(idx));
+            gave_up.get()
+        };
+        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled) {
             drop(turn);
+            if gave_up.get() {
+                // every request was cancelled: the session ends, unless one has just arrived
+                if state.lanes.end_if_empty(idx) {
+                    return;
+                }
+                continue;
+            }
             state.lanes.fail_waiting(idx, &e);
             return;
         }
@@ -4448,6 +4608,7 @@ fn join_lanes(
     idx: usize,
     jobs: Vec<LaneJob>,
     group: Option<&choices::ChoiceGroup>,
+    gave_up: &dyn Fn() -> bool,
 ) -> Result<LaneEvents, String> {
     let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
     let jobs: Vec<LaneJob> = jobs
@@ -4473,10 +4634,28 @@ fn join_lanes(
                 .fail_waiting(idx, &format!("start the lane session: {e}"));
         }
     }
-    // the request waits for its first job's lane; a session that cannot start ends it here
+    // the request waits for its first job's lane; a session that cannot start ends it here. While
+    // the server waits in the card queue, a request whose client went away is cancelled (its
+    // queued jobs then leave, `drop_cancelled`).
     let mut early = VecDeque::new();
+    let next = || match &state.card {
+        None => rx.recv(),
+        Some(cq) => loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(ev) => break Ok(ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(std::sync::mpsc::RecvError)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(g) = group.filter(|_| !cq.has_turn() && gave_up()) {
+                        g.cancel_all();
+                    }
+                }
+            }
+        },
+    };
     let err = loop {
-        match rx.recv() {
+        match next() {
             Ok((0, LaneOut::Started { .. })) => break None,
             Ok((0, LaneOut::Done(d))) => {
                 if let Some(g) = group {
@@ -5190,9 +5369,33 @@ fn run_prompt(
         return;
     }
 
-    // Ensure target model is loaded on Gaudi 2 before starting generation.
+    // Ensure target model is loaded on Gaudi 2 before starting generation. While the server waits
+    // in the card queue, a streamed reply says where it stands (an SSE comment), and a client
+    // that went away stops waiting.
+    let peer = stream.try_clone().ok();
+    let told = std::cell::RefCell::new((Instant::now(), None::<(Option<usize>, String)>));
+    let gave_up = || {
+        if let (Some(cq), Some(sk)) = (&state.card, &sink) {
+            let mut told = told.borrow_mut();
+            let start_s = state.slot.lock().unwrap().last_warmup_s;
+            let due = told.0.elapsed() >= CARD_WAIT_NOTICE;
+            // a new place in line at once, a new estimate now and then
+            let news = cq.waiting_text(start_s).filter(|now| match &told.1 {
+                None => true,
+                Some(old) => old.0 != now.0 || (due && old != now),
+            });
+            if let Some(now) = news {
+                let line = now.1.replace(['\r', '\n'], " ");
+                let _ = sk.write(format!(": {line}\n\n").as_bytes());
+                *told = (Instant::now(), Some(now));
+            }
+        }
+        group.cancelled()
+            || sink.as_ref().is_some_and(SseSink::failed)
+            || peer.as_ref().is_some_and(Conn::peer_closed)
+    };
     if let Err(e) = (!lane_mode)
-        .then(|| state.ensure_loaded(idx, false))
+        .then(|| state.ensure_loaded_with(idx, false, &gave_up))
         .unwrap_or(Ok(()))
     {
         step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
@@ -5284,7 +5487,7 @@ fn run_prompt(
                 out: Box::new(|_| {}),
             })
             .collect();
-        let started = join_lanes(state, idx, jobs, Some(&group));
+        let started = join_lanes(state, idx, jobs, Some(&group), &gave_up);
         let (feed, err) = match started {
             Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
@@ -5701,7 +5904,7 @@ fn run_prompt(
                         cancel: flag,
                         out: Box::new(|_| {}),
                     };
-                    let mut feed = match join_lanes(state, idx, vec![job], None) {
+                    let mut feed = match join_lanes(state, idx, vec![job], None, &|| false) {
                         Ok(f) => f,
                         Err(e) => return (Err(e), None),
                     };

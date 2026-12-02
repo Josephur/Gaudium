@@ -413,6 +413,35 @@ Serve options:
                         that many times (a request a --parallel lane session admits
                         counts too: the session then lets its lanes drain and hands
                         the card on)
+  --card-queue <tool>   Join the card queue like any job (docs/card-sharing.md): the
+                        server opens the card only after the queue's tool <tool>
+                        ('<tool> lock' exits 0) granted it, never writes the queue's
+                        holder record itself, gives the card back by the verified
+                        idle rules below, and gives the lock back only once the
+                        card's control node shows no compute context. A request while
+                        the card is elsewhere waits in the queue; /gaudium/engine and
+                        the Web UI show 'waiting for the card, position N, about T s'.
+                        Replaces --idle-park (refused together). Off by default
+  --card-queue-dir <dir> The queue's state directory (default: GAUDI_CARDLOCK_DIR, else
+                        the parent of the directory <tool> lives in)
+  --card-owner <name>   The server's owner name in the queue (default: GAUDI_CARD_OWNER,
+                        else server/gaudium)
+  --card-lease <min>    Minutes each renewal asks for (default 10, at most 10 in the user
+                        and express lanes); renewals, each also a
+                        heartbeat, run every 30 s while the server holds the card
+  --card-lane <lane>    user (default; the queue's priority lane: first in line, never
+                        interrupting the holder), express or normal. user needs a queue
+                        tool whose 'version' is 2 or later; with an older one chats go
+                        in the normal lane
+  --idle-yield <secs>   With --card-queue: give the card to a waiting job after this
+                        many seconds without a request (default 60)
+  --card-fair-wait <secs> Once the oldest waiting job has waited this long, a pause of
+                        --card-fair-pause seconds is enough to yield (default 600; 0 =
+                        off)
+  --card-fair-pause <secs> See --card-fair-wait (default 10)
+  --idle-release <secs> With --card-queue: give the card back after this many idle
+                        seconds when nobody waits (default 1800; 0 = keep it). hold
+                        (POST /gaudium/engine) beats every idle rule
   --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output
                         token-identical to K=0 (repeatable, one per model). The kind
                         follows the directory name: a block drafter when it contains
@@ -652,6 +681,15 @@ Live status environment variables:
                         the host name)
   GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder
                         file (default: server/<engine>)
+  GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a
+                        compute context exists (default /dev/accel/accel_controlD0), or
+                        scan:<file> to look for processes holding <file> (tests)
+  GAUDI_CARD_BEAT, GAUDI_CARD_YIELDS  Set by the server for the queue tool it runs
+                        (--card-queue): the renewals are heartbeats, and the holder
+                        gives the card back by itself when a job waits
+  GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake
+                        device while the mock engine is loaded, and take that many
+                        seconds to load (card-sharing tests)
   GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log
                         (default: the parent of a records directory named `live`)
   GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to
