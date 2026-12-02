@@ -1,0 +1,134 @@
+# Card sharing: one Gaudi 2, a server and several agents
+
+One HL-225 is shared by the chat server and by four or five agents that test engine builds on
+it. This document is the protocol they all obey and the list of failures it is built to
+survive. The server's side of it is opt-in (`--card-queue`, below); the queue itself is a site
+tool outside this repository, and the server talks to it only through the contract in section 4.
+
+## 1. What the protocol rests on
+
+| Fact | Evidence |
+|---|---|
+| The driver keeps one compute context per device. A second open of the compute node while one is active is refused (`EBUSY`, "another user is working on it"), and an open while the last context is still being released (its device memory scrubbed) is refused with `EAGAIN`. When a context closes with engines still busy, the driver may reset the device. | Driver source, `hl_device_open`, `hl_device_release`, `hpriv_release` (tier B). |
+| Two programs on the card at once still go wrong in practice: a second Synapse program started beside a running one has crashed both, and a process that exits with launches queued can fault the device MMU and reset the card. | Measured on this card (AGENTS.md section 8). |
+| The control node (`/dev/accel/accel_controlD<N>`) answers the information ioctl `HL_INFO_OPEN_STATS` without opening a compute context: `is_compute_ctx_active`, `compute_ctx_in_release`, an ever-growing `open_counter` and the length of the last open. The control node accepts every information opcode except the event-fd ones. | Driver source, `hl_info_ioctl_control` and `open_stats_info`; user library `hlthunk_get_open_stats` (tier B); the counters' introduction on the kernel mailing list (web). Measured: an unprivileged process outside the SDK container reads it while the card is idle, and it agrees with the server's state. |
+| A process's open file descriptors are visible only inside its own PID namespace and, for another user's process, only to root. A scan of `/proc/*/fd` from the host as an ordinary user does not see a container process that holds the device. | Linux `proc(5)`; the reason the queue's old device check could miss a holder. |
+| A release followed by a re-acquire costs the server one engine start: 25 to 32 s with the recipe cache warm and the checkpoint in the page cache (the start log's `ready (... s init)`), minutes from a cold page cache. | Measured on this card (server start logs). |
+
+So "nobody holds the lock" never proves "nobody holds the device". The control node does, from
+any namespace, and the protocol asks it before every grant and before every release.
+
+## 2. Participants
+
+- **The queue**: a directory shared by every place that runs card work (the host and the SDK
+  container) holding one `holder` record, one ticket file per waiter in `queue/`, the run order
+  in `order`, an audit `log`, and a lock file that every state change takes (`flock`).
+- **Jobs**: short-lived. A job runs one command under the queue's `run` wrapper, which waits for
+  the grant, renews the lease while the command runs, and releases when it has ended.
+- **The server**: long-lived, and on the card only while it serves. With `--card-queue` it is
+  an ordinary queue member that joins and leaves the queue many times a day.
+
+## 3. The rules
+
+**P1. Only a granted holder opens the device.** The queue grants under its lock, to the first
+ticket of the run order, only when there is no holder and the control node shows no compute
+context and none in release. A job or a server that has not been granted never opens the
+compute node; the server also asks the control node itself just before it opens the device,
+and waits (then refuses with the reason) rather than opening beside a context.
+
+**P2. Release only once the device is closed.** A holder releases the queue only after its own
+device handle is closed and the control node shows no compute context. A holder whose device is
+still held after its job ended (a process left behind, a hang in the kernel) is marked STUCK:
+its lease never expires, new grants are refused, nothing is signalled, and a person decides.
+
+**P3. Leases end, but never onto a busy card.** A holder renews its lease; each renewal also
+writes a heartbeat. An expired lease, or a holder whose process is provably gone (dead in a
+namespace that can see it, or a heartbeat older than three renewal periods), is reaped only
+when the control node shows the device free. An expired lease over a busy device is reported,
+never broken. A renewal loop renews only while the process it renews for is alive.
+
+**P4. Waiters that are gone leave the queue.** A waiter touches its ticket on every poll. A
+ticket whose heartbeat is older than the stale limit and whose waiter is not alive (or cannot be
+seen and has gone quiet) is dropped by the next queue decision, with a log line. A live waiter
+whose ticket was dropped writes it again under its original enqueue time, so a wrong drop costs
+it nothing. Tickets record the waiter's process start time next to its PID, so a reused PID is
+not mistaken for the waiter.
+
+**P5. The server is an ordinary member.** To open the device the server queues: its waiter is a
+child process that the kernel stops when the server dies (parent-death signal) and that the
+server stops with TERM when no request needs the card any more. The server never writes the
+holder record or the queue log itself; the queue does, at the grant.
+
+**P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
+server gives the card back by its own rules, which are a verified state machine
+(`gaudium/verified/card_share.bend`):
+
+- never while a request runs or a model loads;
+- with a job waiting, after `--idle-yield` seconds without a request; once the oldest waiting job
+  has waited `--card-fair-wait` seconds, at the next pause of `--card-fair-pause` seconds;
+- with nobody waiting, after `--idle-release` seconds (0: keep the card);
+- `hold` (from the engine endpoint) beats every idle rule; an explicit park does not;
+- every release ends with P2.
+
+**P7. Re-acquire queues, in the user lane.** A request that arrives while the server is not on
+the card queues for it. A chat is the owner asking, so its ticket goes in the user lane: it
+sorts before every other ticket and never interrupts the holder. While it waits, the request
+and the Web UI are told "waiting for the card, position N, about T s"; T is the holder's
+expected remaining time plus the expected time of every job ahead (from those owners' past
+jobs, else their leases) plus the server's own start time, and says which of the two it is.
+
+**P8. Order.** User lane first, then the express lane (short jobs with a hard cap, a shared time
+budget between two normal jobs), then normal jobs, which go round-robin across agents (the part
+of the owner name before `/`) and back to back when their configuration matches the previous
+job exactly. Ticket names are compared bytewise in every locale.
+
+**P9. Accounting.** Every grant and release is logged with owner, lane, time waited, time held
+and the device opens made during the hold (the change of `open_counter`). A change of
+`open_counter` while nobody holds the lock is logged as an unlocked open. A per-agent summary
+(card time, jobs, waiting, express use, unlocked opens) is available from the queue.
+
+## 4. The contract between the server and the queue
+
+The server uses four commands of the queue tool and reads three files. Nothing else is assumed.
+
+| Use | Command or file | Meaning |
+|---|---|---|
+| Join | `<tool> lock --owner O --lease M --note TEXT [--priority \| --express]` | Blocks until granted (exit 0) and writes the holder record with the caller's parent PID, which is the server. Exit 9: the card is STUCK. Other non-zero: refused. TERM leaves the queue. |
+| Renew | `<tool> renew --owner O --lease M` | Extends the lease and writes the heartbeat. |
+| Leave | `<tool> unlock --owner O` | Releases; called only after P2 holds. |
+| Look | `holder`, `queue/*`, `order` | `key=value` lines: owner, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`. Read-only; used for the waiting position and estimate and for "a job is waiting". |
+
+## 5. Threats
+
+| # | Threat | What happened before | Answer | Checked by |
+|---|---|---|---|---|
+| T1 | A job crashes or exits non-zero | `run` released once no process it could see held the device. | P2 with the control node: released only once the device is free, whoever looks. | queue tests |
+| T2 | The job's `run` wrapper gets SIGKILL | Its renewal loop kept the lease alive with nobody behind it. | P3: the loop renews only while the wrapper lives; the heartbeat goes stale; reaped once the device is free. | queue tests, stress harness |
+| T3 | A waiter gets SIGKILL | Its ticket stayed first and the queue stalled. | P4. | queue tests, stress harness |
+| T4 | The server gets SIGKILL while it holds the card | The holder record it had written itself stayed for its 30-minute lease; the kernel closed the device. Cleared by hand twice (a crash, a restart) in the week before this protocol. | P3: dead or quiet holder, device free, reaped. If launches were queued the card may reset: the device status is checked before the next grant. | stress harness |
+| T5 | The server gets SIGKILL while it waits | A waiter whose parent died kept waiting and later took the card with no process behind it (seen with a killed wrapper). | P5: the parent-death signal stops the waiter, which removes its ticket; P4 covers a waiter that cannot. | stress harness |
+| T6 | A hang in a host-memory pin (uninterruptible) | The job's wrapper gave up and the lock went FREE for 50 minutes while the engine still held the device. | P1 and P2 through the control node: no grant while a compute context exists, from any namespace; STUCK names it. | queue tests (a held fake device), card run |
+| T7 | A lease expires while its holder still works | The next waiter could break it and start on top. | P3: an expired lease over a busy device is never broken. | queue tests |
+| T8 | The SDK container restarts | Container processes die (their device handles close); their holder and tickets stay; PIDs are reused in the new namespace. | P3 and P4 through heartbeats and process start times, never PIDs alone. | queue tests (PID reuse) |
+| T9 | Two waiters enqueue in the same second from places with different locales | Each sorted the queue its own way and waited for the other. | P8: bytewise order everywhere. | queue tests |
+| T10 | Two waiters race for a free card | | The queue lock serialises decisions; only the first ticket of the run order is granted. | queue tests, stress harness |
+| T11 | The owner chats while an agent's job holds the card | The server did not queue: it could open the device beside the job, or the chat failed. | P7: user lane, next after the job, never interrupting it; position and estimate shown. | server tests, stress harness |
+| T12 | An agent waits while the owner chats | | P6: the card is yielded at the first idle gap of `--idle-yield`, shorter once the agent has waited `--card-fair-wait`. | verified laws, stress harness |
+| T13 | The owner's next message arrives just after a yield | | P7: queued at once in the user lane; the conversation's rows come back from host memory when the host-RAM tier holds them. | stress harness, card run |
+| T14 | Every request waiting for the card is cancelled | | P5: the waiter leaves the queue. | verified laws, server tests |
+| T15 | The grant arrives just after the last request was cancelled | | The server releases at once without opening the device. | verified laws |
+| T16 | The server wrote the holder record while another job held the card | It overwrote that job's record. | P5: in queue mode the server never writes it. | server tests |
+| T17 | A host-side wrapper of a container job is signalled | It could not see the container process holding the device and released. | P2 through the control node. | queue tests, card run |
+| T18 | A manual `lock` holder forgets to unlock | | Its lease ends (P3), never onto a busy device. | queue tests |
+| T19 | The device is in reset or not operational | | No grant (P1); the reason is shown. | queue tests |
+| T20 | Someone opens the device without the lock | Nothing noticed it. | P9: an unlocked open is logged. | queue tests |
+| T21 | The queue's lock file is held by a hung command | Every decision waits on it (60 s limit, then the command fails with a message). | Unchanged; heartbeats are written before the lock is taken, so a long wait does not make live waiters look stale. | queue tests |
+
+## 6. What is verified and what is not
+
+The server's membership state machine and its idle rules are Bend functions with laws
+(`gaudium/verified/card_share.bend`): it opens the device only after a grant, leaves the queue
+only after a confirmed release, never releases mid-request or mid-load, yields only to a waiter,
+an explicit park or the long idle limit, lets `hold` win over idle rules, and leaves the queue
+when nobody needs the card. The queue tool is a shell program with its own tests; the control
+node query, the child process and the file formats are Rust with Rust tests.
