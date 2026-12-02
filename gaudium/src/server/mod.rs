@@ -1695,6 +1695,12 @@ fn engine_config_of(
     (qcfg, drafter_dir)
 }
 
+/// Whether this server serves several models: the input of the NIC-core feature decision
+/// (`nic::options::set_several_models`), set the same way by the server and by its off-card build.
+fn serves_several_models(cfg: &ServerConfig) -> bool {
+    cfg.models.len() > 1
+}
+
 /// `--serve ... --build-cache`: compiles into the recipe cache every recipe the served models
 /// load, WITHOUT opening the card and without listening (safe beside a running server). `only`
 /// limits it to those model ids. Each model takes the engine configuration a load of it takes
@@ -1711,6 +1717,11 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
+    // the off-card build decides the NIC-core features as the server it prepares does: on a
+    // server of several models a feature a model cannot take is off for it (and its recipes are
+    // those of an engine without it), so it must not fail that model's build. The count is that
+    // of the served models, not of the ones `only` picks.
+    crate::nic::options::set_several_models(serves_several_models(cfg));
     let mut failed: Vec<String> = Vec::new();
     for entry in cfg
         .models
@@ -1997,7 +2008,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     let n_models = models.len();
     // a feature on the NIC cores that a model cannot take is off for that model on a server of
     // several models, and fails the load of a server of one (`nic::options::decide`)
-    crate::nic::options::set_several_models(n_models > 1);
+    crate::nic::options::set_several_models(serves_several_models(&cfg));
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         models,
