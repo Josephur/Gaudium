@@ -346,6 +346,14 @@ Serve options:
                         the position the lane kept. usage counts the prompt once.
                         n > 1 with thinking_budget_tokens is refused (400), and the
                         completion endpoints take n = 1 only
+  --turn-prefill        After a reply, prefill the opening of the conversation's next
+                        turn (the conversation with the reply, up to where the next
+                        message starts) while the card is idle, so the next request
+                        resumes after the previous reply instead of prefilling it
+                        again. A request that arrives stops it at the next prefill
+                        tile. The next request's output is that of a whole prefill.
+                        Engines with prefix reuse, one lane, conversations without
+                        images; default: off
   --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a
                         conversation: after another conversation, another model, or
                         the idle release (--idle-park). What a request could resume

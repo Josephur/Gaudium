@@ -78,6 +78,7 @@ mod lanes;
 mod mcp_client;
 mod multipart;
 mod outparse;
+mod turn_prefill;
 mod penalty_fields;
 mod proxy;
 mod readout;
@@ -217,6 +218,9 @@ pub struct ServerConfig {
     /// The file store of the Files API (`--files-dir`, `--files-quota-gb`, `--files-max-mb`,
     /// `--files-max-count`).
     pub files: file_store::FileStoreOptions,
+    /// `--turn-prefill`: after a reply, prefill the opening of the conversation's next turn while
+    /// the card is idle (`turn_prefill.rs`).
+    pub turn_prefill: bool,
 }
 
 /// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
@@ -483,6 +487,8 @@ struct AppState {
     responses: response_store::ResponseStore,
     /// The file store of the Files API; `None`: off (no `--files-dir`).
     files: Option<Arc<file_store::FileStore>>,
+    /// The pending and running turn prefill (`--turn-prefill`, `turn_prefill.rs`).
+    turn: turn_prefill::TurnPrefill,
 }
 
 impl AppState {
@@ -1216,6 +1222,12 @@ impl AppState {
     /// request still holds the card finds the card busy and changes nothing; the request's own
     /// connection, or whichever ends next, then does the work.
     fn idle_work(&self) {
+        // the next turn's opening first (`--turn-prefill`), then the host-RAM tier's save of it
+        if self.cfg.turn_prefill {
+            if let Ok(_op) = self.card_op.try_lock() {
+                turn_prefill::run(self);
+            }
+        }
         if self.host_cache.is_none() {
             return;
         }
@@ -1245,6 +1257,7 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
+        self.turn.cancel.store(true, Ordering::SeqCst);
         let _op = self.card_op.lock().unwrap();
         let mut s = self.slot.lock().unwrap();
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {
@@ -2049,6 +2062,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         tls,
         host_cache,
         files,
+        turn: turn_prefill::TurnPrefill::default(),
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
@@ -3467,8 +3481,13 @@ struct WaitTicket<'a> {
 
 impl<'a> WaitTicket<'a> {
     fn enter(state: &'a AppState, idx: usize) -> Self {
-        if let Some(w) = state.slot.lock().unwrap().waiting.get_mut(idx) {
-            *w += 1;
+        {
+            let mut s = state.slot.lock().unwrap();
+            if let Some(w) = s.waiting.get_mut(idx) {
+                *w += 1;
+            }
+            // a running turn prefill gives way (set under the slot lock: `turn_prefill::run`)
+            state.turn.cancel.store(true, Ordering::SeqCst);
         }
         state.publish_engine_event();
         Self {
@@ -5990,6 +6009,12 @@ fn run_prompt(
         ),
     );
 
+    // the next turn's opening (`--turn-prefill`): a reply of one choice on a chat-shaped API whose
+    // turns the client sends (not a round of the server's own tool loop)
+    let turn_offer = state.cfg.turn_prefill
+        && n_out == 1
+        && rounds.is_none()
+        && !matches!(api, Api::Completion { .. });
     if api == Api::Responses {
         // (one choice: the Responses API has no `n`)
         let mut out = outs[0].lock().unwrap();
@@ -6207,6 +6232,10 @@ fn run_prompt(
             choices_json.join(","),
         );
         write_json(stream, 200, &resp);
+    }
+    if turn_offer {
+        let ended = matches!(end, GenEnd::GeEos | GenEnd::GeStopString | GenEnd::GeCallLimit);
+        turn_prefill::offer(state, idx, val, &gens[0].parser, ended, n_prompt, n_images > 0);
     }
 }
 
