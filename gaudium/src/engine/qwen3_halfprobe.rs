@@ -244,7 +244,22 @@ pub(super) fn compile_only(
     Ok(())
 }
 
+/// The probe reuses the last tile's live attention position. Its independent scratch
+/// layouts require V to be prepared from chunk zero in every probe recipe.
+fn probe_cursor(live_position: [u8; 4]) -> [u8; 8] {
+    let mut cursor = [0; 8];
+    cursor[..4].copy_from_slice(&live_position);
+    cursor
+}
+
 pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
+    let mut live_position = [0; 4];
+    eng.dev
+        .copy_d2h_sync(eng.pf_cursor, &mut live_position)
+        .map_err(|e| format!("read halfprobe attention cursor: {e}"))?;
+    eng.dev
+        .copy_h2d_sync(&probe_cursor(live_position), eng.pf_cursor)
+        .map_err(|e| format!("initialise halfprobe tile cursor: {e}"))?;
     let t = eng.prefill_tile;
     let spec = eng.spec.clone();
     if spec.n_heads * spec.head_dim != spec.gdn_v_heads * spec.gdn_v_dim && spec.n_linear_layers() > 0
@@ -297,9 +312,6 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
             if let Some(&a) = eng.weights_addr.get(name) {
                 pool.insert(name.to_string(), a);
             }
-        }
-        if let Some(a) = eng.pf.const_one_addr() {
-            pool.insert("fp8_one".into(), a);
         }
         pool.insert("x_in".into(), eng.pf_x0);
         pool.insert("L_out".into(), g_out);
@@ -431,4 +443,19 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::probe_cursor;
+
+    #[test]
+    fn full_history_halfprobe_preserves_attention_position_and_rebuilds_v() {
+        for position in [0_i32, 4096, 63 * 4096, 261_120] {
+            let cursor = probe_cursor(position.to_le_bytes());
+            assert_eq!(&cursor[..4], &position.to_le_bytes());
+            assert_eq!(&cursor[4..], &0_i32.to_le_bytes());
+        }
+    }
 }

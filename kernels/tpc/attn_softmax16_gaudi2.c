@@ -10,7 +10,7 @@
 //                              V chunks (gaudium_attn_vnat), not the V cache with its interleaved rows
 //  out1 stats f32 {64, 2, R, B} [lane][0] = m in natural units (row-chunk max x ln 2 / 512), [lane][1] = s (sum of the row's P as
 //                              stored): the format of gaudium_attn_softmax_chunk, so gaudium_attn_combine takes both kinds of chunk
-// The exp of a bf16 difference, 8 VPU operations per 128 scores:
+// The exp of a bf16 difference. The FP8-P build looks up the same BF16 polynomial result:
 //   d = x - m (bf16; exact near the maximum, where the two exponents agree)
 //   t = rint(d) as int16, SATURATING: d below -64 octaves gives t = -32768, i.e. P = 2^-64 (the clamp costs no operation).
 //       z = t >> 9 (floor, the octave), f = t & 511
@@ -42,10 +42,7 @@
     _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-// q(f) = 2^(f / 512) ~ 1 + f (Q1 + f Q2): bf16-representable coefficients found by a scan of the neighbours of the end-point quadratic
-// (q stays below 2 with and without a fused MAC; tests/sim/sim_softmax16.cpp checks the card's arithmetic)
-#define S16_Q1 0.00130462646484375f
-#define S16_Q2 1.2367963790893555e-06f
+#include "attn_softmax16_coeffs.h"
 #define S16_LN2U 0.0013538030870311432f   // ln 2 / 512: the stats' m in natural units
 #ifdef VPERM_OUT
 // Permute natural bfloat128 [0..63, 64..127] -> interleaved [0, 64, 1, 65, ..., 63, 127] (VPERM)
@@ -80,15 +77,35 @@ static inline bfloat128 vperm_bf16(bfloat128 a, uchar256 pswap, uchar256 pint)
 #else
 #define S16_D(x_, m_) v_bf16_sub_b((x_), (m_))
 #endif
+#ifdef PF8
+// Each table word holds two BF16 mantissas. LOOKUP uses the low eight bits of t;
+// the ninth bit selects fractions 256..511 from the high half of the word.
+#define S16_MANTISSA(t_, q_) \
+    ushort128 _index = (ushort128)(t_); \
+    ushort256 _pair = v_u16_lookup_2c(_index, 0, SW_LUT_PTR | SW_BV16, {}); \
+    bfloat128 q_ = (bfloat128)v_u16_sel_eq_u16_b(_index & (ushort128)256, 0, _pair.v1, _pair.v2);
+__local__ bfloat128 XP[64];   // two 4096-score rows use the 16 KiB VLM available with LOOKUP
+#else
+#define S16_MANTISSA(t_, q_) \
+    bfloat128 _f = v_convert_i16_to_bf16_b(v_i16_and_b((t_), (short128)511), SW_RHNE); \
+    bfloat128 q_ = v_bf16_mac_b(_f, (bfloat128)S16_Q2, (bfloat128)S16_Q1); \
+    q_ = v_bf16_mac_b(q_, _f, (bfloat128)1.0f);
+__local__ bfloat128 XP[128];   // four rows: one pair in its exp sweep, one pair being loaded
+#endif
 #define EXP16(x_, m_) ({ short128 _t = v_convert_bf16_to_i16_b(S16_D((x_), (m_)), SW_RHNE); \
-    bfloat128 _f = v_convert_i16_to_bf16_b(v_i16_and_b(_t, (short128)511), SW_RHNE); \
-    bfloat128 _q = v_bf16_mac_b(_f, (bfloat128)S16_Q2, (bfloat128)S16_Q1); _q = v_bf16_mac_b(_q, _f, (bfloat128)1.0f); \
+    S16_MANTISSA(_t, _q) \
     short128 _z = v_i16_ash_b(S16_ZB(_t), (char256)-9); \
     v_bf16_form_fp_num_ie_b((char256)_z, _q, _q, SW_ADD_BIAS); })
-__local__ bfloat128 XP[128];   // four rows of C <= 4096 bf16 scores (32 KB): the pair in its exp sweep and the pair being loaded
 
-void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, int coff, int pbase)
+void main(tensor scores, tensor cursor, tensor P, tensor stats,
+#ifdef PF8
+          tensor mantissas,
+#endif
+          int T, int nch, int coff, int pbase)
 {
+#ifdef PF8
+    set_lut_256(mantissas);
+#endif
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const uchar256 lid8 = read_lane_id_1b_b();
@@ -149,10 +166,24 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
                 const bfloat128 mbA = TO16(mfA), mbB = TO16(mfB);
                 float128 aA, bA, aB, bB; aA.v1 = 0.f; aA.v2 = 0.f; bA = aA; aB = aA; bB = aA;
                 if (row + 3 < row1) {   // the next pair's sweep 1 inside this pair's sweep 2
+#ifdef PF8
+                    const int nx = xb;      // consume each staged group before its slots supply the next pair
+#else
                     const int nx = xb ^ 64;
+#endif
                     int5 cA = {0, row + 2, b, 0, 0}, cB = {0, row + 3, b, 0, 0};
                     bfloat128 nA0 = -3.0e38f, nA1 = -3.0e38f, nB0 = -3.0e38f, nB1 = -3.0e38f;
-                    for (int j = 0; j < C; j += 512) { S16_L4(nx, nA0, nA1, cA, j) S16_L4(nx + 32, nB0, nB1, cB, j) S16_E4(xb, mbA, aA, bA, row, j) S16_E4(xb + 32, mbB, aB, bB, row + 1, j) }
+                    for (int j = 0; j < C; j += 512) {
+#ifdef PF8
+                        S16_E4(xb, mbA, aA, bA, row, j)
+                        S16_L4(nx, nA0, nA1, cA, j)
+                        S16_E4(xb + 32, mbB, aB, bB, row + 1, j)
+                        S16_L4(nx + 32, nB0, nB1, cB, j)
+#else
+                        S16_L4(nx, nA0, nA1, cA, j) S16_L4(nx + 32, nB0, nB1, cB, j)
+                        S16_E4(xb, mbA, aA, bA, row, j) S16_E4(xb + 32, mbB, aB, bB, row + 1, j)
+#endif
+                    }
                     // four reductions in one block: independent latency chains that the scheduler interleaves
                     const float64 sA = SUM2(aA, bA), sB = SUM2(aB, bB);
                     const float64 mnA = ROWMAX2(nA0, nA1), mnB = ROWMAX2(nB0, nB1);

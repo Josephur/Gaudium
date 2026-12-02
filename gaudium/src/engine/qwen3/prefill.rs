@@ -25,9 +25,9 @@
 //! Every lever is a field of [`PrefillOpts`] (`--prefill k=v,..` or `GAUDIUM_PREFILL`); with all
 //! of them off the engine builds the plain per-layer recipes of `qwen3.rs`, bit for bit.
 //!
-//! Scratch: a tile recipe's activations are persistent tensors (the compiler never has to place
-//! them), and only one tile recipe runs at a time, so all of them are laid out in ONE planned
-//! region sized by the largest recipe ([`TileRt::plan_bytes`]): nothing is allocated per recipe.
+//! Tile recipes share a planned region for their persistent scratch tensors, sized by
+//! [`TileRt::plan_bytes`]. The graph compiler places intermediate tensors. In grouped
+//! attention it can place the group results directly in slices of the joined outputs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -41,9 +41,9 @@ use crate::kernels::KernelEnv;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, u32_params, ConvertToFp8Params, TransposeParams};
+use crate::synapse::ops::{as_param_bytes, u32_params, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::align_up;
+use crate::verified::{align_up, AttnGroupOutputPlan};
 
 /// Rows of one DeltaNet chunk of the MME recurrence (the solve kernel's blocks are 16 rows; 64
 /// rows is the largest chunk whose coefficient rows fit the TPC's local memory beside a table).
@@ -57,9 +57,6 @@ const TILE_CANDIDATES: [u64; 2] = [512, 256];
 /// than one cache chunk (any softmax build, with or without chunk groups); 256-row tiles are
 /// correct at every chunk count.
 pub const KV8_TILE_MAX: u64 = 256;
-/// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
-const CAST_ROUND_HALF_NE: u32 = 0;
-
 /// The prefill levers as the user sets them (`--prefill`, `GAUDIUM_PREFILL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillOpts {
@@ -70,7 +67,7 @@ pub struct PrefillOpts {
     /// Conv prep / gated norm kernels of the MME form: 0 = one point per channel block,
     /// 1 = row-parallel (two tables per kernel), 2 = row-parallel, one table per kernel.
     pub rows: u32,
-    /// Tile attention recipes use the fast-`exp` chunk softmax and the unrolled combine.
+    /// Tile attention recipes use the fast-`exp` chunk softmax and the paired-row combine.
     pub fastexp: bool,
     /// Chunk groups of a tile attention layer (1 = one QK / softmax / PV node each).
     pub groups: u64,
@@ -294,9 +291,9 @@ impl TileForm {
         if self.fastexp {
             v.push("GAUDIUM_ASOFTCX_ELF");
             v.push(if spec.head_dim == 128 {
-                "GAUDIUM_A128COMBX_ELF"
+                "GAUDIUM_A128COMB_PAIR_ELF"
             } else {
-                "GAUDIUM_ACOMBX_ELF"
+                "GAUDIUM_ACOMB_PAIR_ELF"
             });
         }
         if self.s16 > 0 {
@@ -305,7 +302,12 @@ impl TileForm {
             } else {
                 "GAUDIUM_ASOFT16_ELF"
             });
-            v.extend(["GAUDIUM_AVNAT_ELF", "GAUDIUM_AQS16_ELF", "GAUDIUM_APREPQ_ELF"]);
+            v.push(if self.s16 >= 2 {
+                "GAUDIUM_AVAPPEND8_ELF"
+            } else {
+                "GAUDIUM_AVNAT_ELF"
+            });
+            v.extend(["GAUDIUM_AQS16_ELF", "GAUDIUM_APREPQ_ELF"]);
         }
         v
     }
@@ -446,6 +448,13 @@ fn append_attn_first_tile(
     nch: u64,
     form: &TileForm,
 ) -> TensorId {
+    let gsz = chunk_groups(nch, form.groups);
+    let output_plan = crate::verified::attn_group_output_plan(gsz.len() as u64);
+    let join_outputs = match output_plan {
+        AttnGroupOutputPlan::NoGroupOutputs => panic!("prefill attention needs at least one KV chunk"),
+        AttnGroupOutputPlan::DirectGroupOutput => false,
+        AttnGroupOutputPlan::JoinGroupOutputs(_) => true,
+    };
     let hid = spec.hidden;
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
@@ -501,16 +510,18 @@ fn append_attn_first_tile(
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lpfx}kn_w"), SynDataType::Float, &[dh]);
     // [kv8] the cache dtype of this layer (q block, caches and P) and its scale table
     let kv = super::kv8::AttnKv::of(gb, spec, lpfx);
-    let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, b]);
+    // The scaled BF16-cache prep can reuse a window of query copies across groups.
+    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
+    let query = crate::verified::prefill_query_layout(nch, s16, form.groups);
+    let q_batches = crate::verified::prefill_query_batches(query, nkv);
+    let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, q_batches]);
     let kcache =
         gb.add_persistent_tensor(format!("{lpfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
     let vcache =
         gb.add_persistent_tensor(format!("{lpfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
-    // the prep writes the tile's rows; the earlier rows are context (`GraphBuilder::mark_kept`)
+    // The prep writes the tile's rows; the earlier rows are context (GraphBuilder::mark_kept).
     gb.mark_kept(kcache);
     gb.mark_kept(vcache);
-    // The existing verified half-core decision also selects the prep variant that scales Q.
-    let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
     gb.add_node(
         if s16 { "gaudium_attn_prepq" } else { g_aprep },
         format!("{lpfx}attn_prep"),
@@ -522,8 +533,9 @@ fn append_attn_first_tile(
     let ao = gb.add_persistent_tensor(format!("{lpfx}ao"), SynDataType::Float, &[dh, r, nkv]);
     // the half-width core reads BF16 caches: an FP8 layer never takes it, whatever the form
     // (`kv_half_core_taken`)
-    let gsz = chunk_groups(nch, form.groups);
-    if gsz.len() == 1 && !s16 {
+    // Mode 2 selects the paired-row kernel for tile prefill.
+    let comb = u32_params(&[nch as u32, 2]);
+    if !join_outputs && !s16 {
         // one group: the plain node chain with the tile builds of the softmax and the combine
         let scores = gb.add_persistent_tensor(
             format!("{lpfx}scores"),
@@ -549,51 +561,37 @@ fn append_attn_first_tile(
             format!("{lpfx}combine"),
             &[ao_part, stats],
             &[ao],
-            &u32_params(&[nch as u32, 1]),
+            &comb,
         );
     } else {
         // half-width core: queries in the score unit of the 128-lane softmax, V chunks in the
         // key order of its P. Kept persistent (scratch) so no recipe's workspace grows with the
         // context.
         let p8 = s16 && form.s16 >= 2;
-        let (qsrc, vsrc, vdt) = if s16 {
-            let qs = qb;
-            let vn = gb.add_persistent_tensor(
-                format!("{lpfx}vnat"),
-                SynDataType::Bf16,
-                &[dh, KV_CHUNK, b],
+        let (vsrc, vdt) = if p8 {
+            // Pack V directly in the FP8 probability matrix's key order. The
+            // kernel preserves the BF16 half, unit-scale multiply and clipped cast.
+            let packed = gb.add_persistent_tensor(
+                format!("{lpfx}vnat8"), SynDataType::Fp8_143, &[dh, KV_CHUNK, b],
             );
+            // Earlier chunks survive subsequent tile launches when this layer owns the view.
+            gb.mark_kept(packed);
             gb.add_node(
-                "gaudium_attn_vnat",
+                "gaudium_attn_vnat8",
                 format!("{lpfx}vnat"),
-                &[vcache],
-                &[vn],
-                &u32_params(&[u32::from(p8)]),
+                &[vcache, cursor],
+                &[packed],
+                &u32_params(&[nkv as u32]),
             );
-            if p8 {
-                // P and the PV GEMM's V as FP8: V / 2 through the vendor cast (unit scale)
-                let v8 = gb.add_persistent_tensor(
-                    format!("{lpfx}vnat8"),
-                    SynDataType::Fp8_143,
-                    &[dh, KV_CHUNK, b],
-                );
-                let one = gb.get_or_add_persistent_tensor("fp8_one", SynDataType::Float, &[1]);
-                let cp = ConvertToFp8Params {
-                    round_mode: CAST_ROUND_HALF_NE,
-                };
-                gb.add_node(
-                    "convert_to_fp8_bf16",
-                    format!("{lpfx}vnat_cast"),
-                    &[vn, one],
-                    &[v8],
-                    as_param_bytes(&cp),
-                );
-                (qs, v8, SynDataType::Fp8_143)
-            } else {
-                (qs, vn, SynDataType::Bf16)
-            }
+            (packed, SynDataType::Fp8_143)
+        } else if s16 {
+            let packed = gb.add_persistent_tensor(
+                format!("{lpfx}vnat"), SynDataType::Bf16, &[dh, KV_CHUNK, b],
+            );
+            gb.add_node("gaudium_attn_vnat", format!("{lpfx}vnat"), &[vcache], &[packed], &u32_params(&[0]));
+            (packed, SynDataType::Bf16)
         } else {
-            (qb, vcache, kv.dt)
+            (vcache, kv.dt)
         };
         let sdt = if s16 {
             SynDataType::Bf16
@@ -605,16 +603,26 @@ fn append_attn_first_tile(
         } else {
             kv.dt
         };
-        let qv = group_views(
-            gb,
-            qsrc,
-            &format!("{lpfx}qb"),
-            if s16 { SynDataType::Bf16 } else { kv.dt },
-            dh,
-            r,
-            nkv,
-            &gsz,
-        );
+        let qv = match query {
+            crate::verified::PrefillQueryLayout::ChunkQueries(_) => {
+                group_views(gb, qb, &format!("{lpfx}qb"), kv.dt, dh, r, nkv, &gsz)
+            }
+            crate::verified::PrefillQueryLayout::WindowQueries(copies) => gsz
+                .iter()
+                .enumerate()
+                .map(|(group, &width)| match crate::verified::prefill_query_view(copies, width) {
+                    crate::verified::PrefillQueryView::QueryPrefix(0) => qb,
+                    crate::verified::PrefillQueryView::QueryPrefix(suffix) => {
+                        // A shorter group reads the first complete head sets in the window.
+                        let name = format!("{lpfx}qb_prefix{group}");
+                        group_views(gb, qb, &name, kv.dt, dh, r, nkv, &[width, suffix])[0]
+                    }
+                    crate::verified::PrefillQueryView::NoQueryView => {
+                        panic!("prefill attention group {group} exceeds its query window")
+                    }
+                })
+                .collect(),
+        };
         let kvw = group_views(
             gb,
             kcache,
@@ -628,6 +636,14 @@ fn append_attn_first_tile(
         let vv = group_views(gb, vsrc, &format!("{lpfx}vc"), vdt, dh, KV_CHUNK, nkv, &gsz);
         let mut aops = Vec::with_capacity(gsz.len());
         let mut sts = Vec::with_capacity(gsz.len());
+        // Let concat place each group directly in the joined output. A single group
+        // feeds combine directly and keeps its own planned scratch buffer.
+        let group_output: fn(&mut GraphBuilder, String, SynDataType, &[u64]) -> TensorId =
+            if crate::verified::attn_group_omit_part_buffers(output_plan) {
+                GraphBuilder::add_intermediate
+            } else {
+                GraphBuilder::add_persistent_tensor
+            };
         let mut c0 = 0u64;
         for (g, &n) in gsz.iter().enumerate() {
             let gp = format!("{lpfx}g{g}_");
@@ -635,8 +651,7 @@ fn append_attn_first_tile(
             let sc = gb.add_persistent_tensor(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
             gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
             let pg = gb.add_persistent_tensor(format!("{gp}P"), pdt, &[KV_CHUNK, r, bg]);
-            let stg =
-                gb.add_persistent_tensor(format!("{gp}stats"), SynDataType::Float, &[64, 2, r, bg]);
+            let stg = group_output(gb, format!("{gp}stats"), SynDataType::Float, &[64, 2, r, bg]);
             let base = (c0 * KV_CHUNK) as u32;
             if s16 {
                 gb.add_node(
@@ -655,15 +670,13 @@ fn append_attn_first_tile(
                     &u32_params(&[t as u32, n as u32, 0, 0, 1, base]),
                 );
             }
-            let ag =
-                gb.add_persistent_tensor(format!("{gp}ao_part"), SynDataType::Float, &[dh, r, bg]);
+            let ag = group_output(gb, format!("{gp}ao_part"), SynDataType::Float, &[dh, r, bg]);
             gb.op_batch_gemm(format!("{gp}pv"), pg, vv[g], ag, false, false);
             aops.push(ag);
             sts.push(stg);
             c0 += n;
         }
-        let comb = u32_params(&[nch as u32, 1]);
-        if gsz.len() > 1 {
+        if join_outputs {
             let ao_part =
                 gb.add_persistent_tensor(format!("{lpfx}ao_part"), SynDataType::Float, &[dh, r, b]);
             let stats = gb.add_persistent_tensor(
@@ -1127,7 +1140,7 @@ pub fn build_attn_tile_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[2]);
     let rope_c = gb.add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
     let rope_s = gb.add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
     let _ = append_attn_layer_tile(
@@ -1429,7 +1442,7 @@ pub fn build_half_graph(
         }
         Some(FirstHalf::Attn(nch)) => {
             let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-            let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+            let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[2]);
             let rope_c = gb.add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
             let rope_s = gb.add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
             let _ = append_attn_first_tile(
@@ -1544,15 +1557,15 @@ fn wave_seq(gb: &GraphBuilder, first: FirstHalf) -> Result<String, String> {
                 let pre = pre.map(|n| format!("F:{n},")).unwrap_or_default();
                 Ok(format!("{head},{pre}F={qk},F={sm},G:*,F:*"))
             } else {
-                // several chunk groups: the compiler's own order of the core (every QK GEMM,
-                // then the softmaxes, then the PV GEMMs) pipelines the groups, and a full order
-                // would serialise them (card, 4 groups: 1914 us against 1806 us apart). So only
-                // the second body and a few nodes of the first get a position: the cluster
-                // follows the softmaxes of up to 8 groups (card, 4 groups: 1686 us after all
-                // four, 1705 us after two, 1789 us after one) and of half of them beyond that
-                // (a 131072-token prefill, up to 16 groups: 32.7 s after half, 33.6 s after
-                // all, 34.2 s with one tile in flight).
-                let after = if groups <= 8 { groups } else { groups / 2 };
+                // Keep the compiler's pipeline across QK, softmax and PV groups. With up
+                // to eight groups, the second body's last GEMMs follow all the softmaxes.
+                // With more groups, the shorter FP8 value conversion leaves room for those
+                // GEMMs at the head. Placing them midway stalls the remaining softmaxes.
+                let after = match groups {
+                    0..=8 => groups,
+                    _ if gb.node_io_views().iter().any(|node| node.guid == "gaudium_attn_vnat8") => 0,
+                    _ => groups / 2,
+                };
                 let mid: String = (0..after).map(|g| format!("F=g{g}_softmax,")).collect();
                 Ok(format!("~{head},{mid}G=up_gemm,G:*"))
             }
@@ -1620,7 +1633,6 @@ fn is_loop_bound(name: &str) -> bool {
             | "rope_s"
             | "norm_ones"
             | "zero_slot"
-            | "fp8_one"
             | "L_kcache"
             | "L_vcache"
             | "L_S_in"
@@ -1657,6 +1669,17 @@ fn scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
         off += align_up(bytes.max(256), 256);
     }
     (map, off)
+}
+
+/// Returns the aligned bytes per prepared V tensor and the all-layer storage grant.
+pub(super) fn retained_v_storage(graph: &GraphBuilder, layers: u64, committed: u64, usable: u64) -> (u64, u64) {
+    let layer_bytes = graph
+        .persistent_tensor_specs()
+        .into_iter()
+        .find(|(name, ..)| name == "L_vnat8")
+        .map_or(0, |(_, _, _, bytes)| align_up(bytes, 256));
+    let request = crate::verified::prefill_v_requested_bytes(layers, layer_bytes).unwrap_or(0);
+    (layer_bytes, crate::verified::prefill_v_grant_bytes(request, committed, usable))
 }
 
 /// Per-request timers of the tile loop.
@@ -1696,8 +1719,6 @@ pub(super) struct TileRt {
     elf_tile: Vec<(String, String)>,
     scratch_base: u64,
     scratch_bytes: u64,
-    /// Device address of the f32 constant 1.0 the FP8 cast of the half-width core reads.
-    const_one: u64,
     attn_layout: HashMap<(u64, u64), BTreeMap<String, u64>>,
     lin_layout: HashMap<u64, BTreeMap<String, u64>>,
     pub timers: TileTimers,
@@ -1708,6 +1729,8 @@ pub(super) struct TileRt {
     wave_on: bool,
     wave_layout: HashMap<WaveKey, BTreeMap<String, u64>>,
     pub(super) wave_bufs: Option<WaveBufs>,
+    /// Dedicated prepared V tensors, indexed by full attention layer, when the entire set fits.
+    pub(super) vshadows: BTreeMap<usize, u64>,
 }
 
 impl TileRt {
@@ -1746,7 +1769,6 @@ impl TileRt {
             elf_tile,
             scratch_base: 0,
             scratch_bytes: 0,
-            const_one: 0,
             attn_layout: HashMap::new(),
             lin_layout: HashMap::new(),
             timers: TileTimers::default(),
@@ -1754,6 +1776,7 @@ impl TileRt {
             wave_on: false,
             wave_layout: HashMap::new(),
             wave_bufs: None,
+            vshadows: BTreeMap::new(),
         })
     }
 
@@ -1849,7 +1872,7 @@ impl TileRt {
         self.wave_on && self.wave_bufs.is_some()
     }
 
-    /// Scratch bindings (and the cast constant) of the wavefront recipe `key`.
+    /// Scratch bindings of the wavefront recipe `key`.
     pub(super) fn wave_pool(&self, key: WaveKey) -> BTreeMap<String, u64> {
         self.pool_of(self.wave_layout.get(&key))
     }
@@ -1867,20 +1890,6 @@ impl TileRt {
     /// Hashes of the kernels the tile forms add to the engine's base set.
     pub(super) fn elf_tile(&self) -> &[(String, String)] {
         &self.elf_tile
-    }
-
-    /// Device address of the f32 constant 1.0 (None: no recipe of this form reads it).
-    pub(super) fn const_one_addr(&self) -> Option<u64> {
-        (self.const_one != 0).then_some(self.const_one)
-    }
-
-    /// Bytes of the `fp8_one` constant buffer (0 when no recipe reads it).
-    pub(super) fn const_bytes(&self) -> u64 {
-        if self.form.s16 >= 2 {
-            256
-        } else {
-            0
-        }
     }
 
     pub(super) fn attn_graph(
@@ -2147,22 +2156,9 @@ impl TileRt {
         Ok((scratch, ws))
     }
 
-    /// Records where the planned scratch region (and the constant buffer) were allocated.
-    pub(super) fn set_addresses(&mut self, scratch_base: u64, const_one: u64) {
-        self.scratch_base = scratch_base;
-        self.const_one = const_one;
-    }
-
-    /// Fills the constant buffer after the allocations are sealed.
-    pub(super) fn finish_load(
-        &self,
-        dev: &crate::synapse::device::HpuDevice,
-    ) -> Result<(), String> {
-        if self.const_one != 0 {
-            dev.copy_h2d_sync(&1.0f32.to_le_bytes(), self.const_one)
-                .map_err(|e| format!("upload prefill constant: {e}"))?;
-        }
-        Ok(())
+    /// Records where the planned scratch for tile recipes was allocated.
+    pub(super) fn set_scratch_base(&mut self, base: u64) {
+        self.scratch_base = base;
     }
 
     /// Registers the scratch layout of a newly built attention tile recipe; refuses a recipe
@@ -2203,9 +2199,6 @@ impl TileRt {
             for (name, &off) in l {
                 pool.insert(name.clone(), self.scratch_base + off);
             }
-        }
-        if self.const_one != 0 {
-            pool.insert("fp8_one".to_string(), self.const_one);
         }
         pool
     }
@@ -2285,6 +2278,51 @@ mod tests {
           }
         }"#;
         ModelSpec::from_config_json(cfg).unwrap()
+    }
+
+    #[test]
+    fn retained_v_refresh_at_request_and_chunk_boundaries() {
+        use crate::verified::prefill_v_first_chunk;
+        let resumed = 63 * KV_CHUNK;
+        for pos in [0, resumed - 1, resumed] {
+            assert_eq!(prefill_v_first_chunk(true, pos, resumed, KV_CHUNK), 0);
+        }
+        for pos in [resumed + 1, resumed + 511, resumed + KV_CHUNK] {
+            assert_eq!(prefill_v_first_chunk(true, pos, resumed, KV_CHUNK), pos / KV_CHUNK);
+            assert_eq!(prefill_v_first_chunk(false, pos, resumed, KV_CHUNK), 0);
+        }
+    }
+
+    #[test]
+    fn retained_v_storage_keeps_prior_grants_and_binds_only_complete_models() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let chunks = 64;
+        let max_ctx = KV_CHUNK * chunks;
+        let offered = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &form, &[], &[]);
+        let layers = spec.n_full_attention_layers() as u64;
+        let layer_bytes = max_ctx * spec.n_kv_heads * spec.head_dim;
+        let whole = layers * layer_bytes;
+        assert_eq!(whole, 4 << 30);
+        let committed = 70 << 30;
+        for (available, expected) in [
+            (committed - 1, 0),
+            (committed, 0),
+            (committed + whole - 1, 0),
+            (committed + whole, whole),
+            (committed + whole + layer_bytes, whole),
+        ] {
+            assert_eq!(retained_v_storage(&offered, layers, committed, available), (layer_bytes, expected));
+        }
+        assert_eq!(retained_v_storage(&offered, u64::MAX, 0, u64::MAX), (layer_bytes, 0));
+        for s16 in [0, 1] {
+            let graph = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &TileForm { s16, ..form }, &[], &[]);
+            assert_eq!(retained_v_storage(&graph, layers, 0, u64::MAX), (0, 0));
+        }
+        spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+        let graph = build_attn_tile_graph(&spec, 512, max_ctx, chunks, &form, &[], &[]);
+        assert_eq!(retained_v_storage(&graph, layers, 0, u64::MAX), (0, 0));
     }
 
     #[test]
@@ -2433,6 +2471,23 @@ mod tests {
     }
 
     #[test]
+    fn fast_attention_tiles_require_the_paired_combine_for_their_head_width() {
+        let mut spec = dense_spec();
+        let fast = TileForm { fastexp: true, ..TileForm::PLAIN };
+        for (head_dim, elf) in [
+            (128, "GAUDIUM_A128COMB_PAIR_ELF"),
+            (256, "GAUDIUM_ACOMB_PAIR_ELF"),
+        ] {
+            spec.head_dim = head_dim;
+            let combines: Vec<_> = fast.extra_elfs(&spec).into_iter()
+                .filter(|name| name.contains("COMB"))
+                .collect();
+            assert_eq!(combines, [elf]);
+            assert!(!TileForm::PLAIN.extra_elfs(&spec).contains(&elf));
+        }
+    }
+
+    #[test]
     fn scaled_query_is_produced_once_by_the_half_core_prep() {
         let spec = dense_spec();
         for s16 in [0, 1, 2] {
@@ -2503,22 +2558,112 @@ mod tests {
                 .count(),
             16
         );
-        // grouping never changes the scratch a chunk count needs by more than the concat copies
+        let (_, grouped) = scratch_layout(&att);
         let one = TileForm { groups: 1, ..form };
         let att1 = build_attn_tile_graph(&spec, 256, 262144, 64, &one, &[], &[]);
-        let (_, grouped) = scratch_layout(&att);
         let (_, single) = scratch_layout(&att1);
-        assert!(grouped >= single && grouped < single + single / 8);
+        assert_eq!(grouped, single);
 
         // half-width core: BF16 scores and FP8 P halve the big buffers
         let h8 = TileForm { s16: 2, ..form };
         let att8 = build_attn_tile_graph(&spec, 256, 262144, 64, &h8, &[], &[]);
         assert!(scratch_layout(&att8).1 < grouped * 3 / 4);
-        assert!(att8
-            .persistent_tensor_specs()
-            .iter()
-            .any(|s| s.0 == "fp8_one"));
+        assert!(att8.kept_names().iter().any(|name| name == "L_vnat8"));
+        assert!(scratch_layout(&att8).0.contains_key("L_vnat8")); // fallback has a full shared view
+        let specs = att8.persistent_tensor_specs();
+        assert!(specs.iter().any(|(name, _, dims, bytes)| name == "cursor" && dims == &[2] && *bytes == 8));
+        assert!(att8.node_io_views().iter().any(|n| n.guid == "gaudium_attn_vnat8" && n.inputs.len() == 2));
+        assert!(!att8.persistent_tensor_specs().iter().any(|s| s.0 == "fp8_one" || s.0 == "L_vnat"));
         assert!(!scratch_layout(&att8).0.contains_key("fp8_one"));
+    }
+
+    #[test]
+    fn prefill_query_windows_cover_each_group_and_keep_complete_caches() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let fast = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let nkv = spec.n_kv_heads;
+        let rows = 511;
+        let dh = spec.head_dim;
+        let r = rows * (spec.n_heads / nkv);
+        for (chunks, groups) in [(1, 2), (4, 1), (3, 2), (5, 2), (64, 16)] {
+            let form = TileForm { groups, ..fast };
+            let graph = build_attn_tile_graph(&spec, rows, KV_CHUNK * chunks, chunks, &form, &[], &[]);
+            let nodes = graph.node_io_views();
+            let prep = nodes.iter().find(|n| n.guid == "gaudium_attn_prepq").unwrap();
+            let widths = chunk_groups(chunks, groups);
+            let widest = *widths.iter().max().unwrap();
+            assert_eq!(prep.outputs[0].dims, [dh, r, nkv * widest]);
+            for cache in &prep.outputs[1..] {
+                assert_eq!(cache.dims, [dh, KV_CHUNK, nkv * chunks]);
+            }
+            for (g, width) in widths.into_iter().enumerate() {
+                let qk = nodes.iter().find(|n| n.name == format!("L_g{g}_qk")).unwrap();
+                let batch = nkv * width;
+                assert_eq!(qk.inputs[0].dims, [dh, r, batch]);
+                assert_eq!(qk.inputs[1].dims, [dh, KV_CHUNK, batch]);
+                assert_eq!(qk.outputs[0].dims, [KV_CHUNK, r, batch]);
+                if width == widest {
+                    assert_eq!(qk.inputs[0].id, prep.outputs[0].id);
+                } else {
+                    let split = nodes.iter().find(|n| n.name == format!("L_qb_prefix{g}_split")).unwrap();
+                    assert_eq!(split.inputs[0].id, prep.outputs[0].id);
+                    assert_eq!(split.outputs[0].id, qk.inputs[0].id);
+                    assert_eq!(split.outputs[1].dims, [dh, r, nkv * (widest - width)]);
+                }
+            }
+        }
+        // An FP8 KV cache or a full-width BF16 core still reads chunk-major query views.
+        let chunks = 4;
+        for kv8 in [false, true] {
+            let form = TileForm { groups: 2, s16: if kv8 { 2 } else { 0 }, ..fast };
+            if kv8 {
+                spec.kv_dtype = crate::verified::KvDtype::KvFp8;
+            }
+            let graph = build_attn_tile_graph(&spec, rows, KV_CHUNK * chunks, chunks, &form, &[], &[]);
+            let nodes = graph.node_io_views();
+            let prep = nodes.iter().find(|n| n.guid == "gaudium_attn_prep").unwrap();
+            assert_eq!(prep.outputs[0].dims, [dh, r, nkv * chunks]);
+            assert!(nodes.iter().any(|n| n.name == "L_qb_split"));
+        }
+    }
+
+    #[test]
+    fn grouped_attention_plans_only_the_joined_outputs_for_tails_and_wavefronts() {
+        let mut spec = dense_spec();
+        spec.fp8_weights = true;
+        let form = TileForm::resolve(&PrefillOpts::default(), &spec);
+        let tail = build_attn_tile_graph(&spec, 511, 262144, 64, &form, &[], &[]);
+        let key = WaveKey { first: Some(FirstHalf::Attn(64)), second: true };
+        let wave = build_wave_graph(&spec, 512, 262144, key, &form, &[], &[]).unwrap();
+        let single = build_attn_tile_graph(&spec, 511, 262144, 1, &form, &[], &[]);
+        let direct = scratch_layout(&single).0;
+        let single_nodes = single.node_io_views();
+        let combine = single_nodes.iter().find(|n| n.name == "L_combine").unwrap();
+        assert_eq!(
+            combine.inputs.iter().map(|t| t.name).collect::<Vec<_>>(),
+            ["L_g0_ao_part", "L_g0_stats"]
+        );
+        for output in ["stats", "ao_part"] {
+            assert!(direct.contains_key(&format!("L_g0_{output}")));
+            assert!(!direct.contains_key(&format!("L_{output}")));
+        }
+        for graph in [tail, wave] {
+            let layout = scratch_layout(&graph).0;
+            let nodes = graph.node_io_views();
+            for (output, join) in [("stats", "L_st_cat"), ("ao_part", "L_ao_cat")] {
+                let target = format!("L_{output}");
+                let concat = nodes.iter().find(|n| n.name == join).unwrap();
+                assert!(layout.contains_key(&target));
+                assert_eq!(concat.outputs[0].name, target);
+                assert_eq!(concat.inputs.len(), 16);
+                for (group, input) in concat.inputs.iter().enumerate() {
+                    let part = format!("L_g{group}_{output}");
+                    assert_eq!(input.name, part);
+                    assert!(!layout.contains_key(&part));
+                }
+            }
+        }
     }
 }
 

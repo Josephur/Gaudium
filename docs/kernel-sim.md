@@ -2,7 +2,7 @@
 
 `make -C kernels sim-run` runs Gaudium TPC kernels on the TPC simulator of the Intel Gaudi SDK
 (`habanalabs-tools`: `libtpc_tests_core_ext.so` and its headers under `/usr/lib/habanatools`),
-without a card, and compares their outputs with host references.
+without a card, and compares their outputs with host references and SDK kernels.
 
 ```bash
 make -C kernels -j"$(nproc)" sim-run                  # builds what it needs, then runs every case
@@ -19,6 +19,9 @@ simulated cycle count, or what differed.
 | Case | Kernel | Checks |
 |---|---|---|
 | `zero` | `gaudium_zero` (`zero_gaudi2.c`) | a `{64, 2048}` block filled with other values is all zero afterwards |
+| `attn_softmax16_fp8` | `gaudium_attn_softmax16` | all 512 lookup mantissas match the original rounded BF16 polynomial, and FP8 probabilities and FP32 statistics match the BF16-polynomial kernel on whole, partially visible and empty chunks |
+| `attn_vnat8` | `gaudium_attn_vnat8` | every BF16 input encoding goes through the original V row reorder and the SDK cast kernels; the FP8 output matches byte for byte at 128 and 256 channels, and a retained update leaves preceding chunks untouched |
+| `attn_combine_pair` | `gaudium_attn_combine` and `gaudium_attn128_combine` | plain, unrolled and paired prefill modes select their respective kernels and agree byte for byte for five rows, masked chunks and lane-dependent sums |
 | `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
 | `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
 | `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |

@@ -195,7 +195,7 @@ jobs:
           echo "7237958be81ecd54139b9e4bcad1ebdb628fcd54a4052aa5bf0d20669c2f0501  habanalabs-graph_${SDK_VERSION}_amd64.deb" | sha256sum -c -
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends "./habanalabs-tools_${SDK_VERSION}_amd64.deb"
-          dpkg-deb --fsys-tarfile "habanalabs-graph_${SDK_VERSION}_amd64.deb" | tar -x --wildcards './usr/include/habanalabs/*'
+          dpkg-deb --fsys-tarfile "habanalabs-graph_${SDK_VERSION}_amd64.deb" | tar -x --wildcards './usr/include/habanalabs/*' './usr/lib/habanalabs/libtpc_kernels.so'
           rm ./*.deb
           test -f usr/include/habanalabs/tpc_kernel_lib_interface.h
           tpc-clang --version
@@ -208,7 +208,7 @@ jobs:
       # A few kernels run on the SDK's TPC simulator against host references (docs/kernel-sim.md): no card.
       - name: Kernels on the TPC simulator
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        run: make -C kernels sim-run HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
+        run: LD_LIBRARY_PATH="$RUNNER_TEMP/sdk/usr/lib/habanalabs" make -C kernels sim-run HABANA_INC="$RUNNER_TEMP/sdk/usr/include/habanalabs"
 
       - name: Package (binary, Web UI and kernel sources; no compiled kernel)
         run: |
