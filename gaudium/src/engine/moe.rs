@@ -732,7 +732,7 @@ pub(crate) fn append_moe_mlp_as(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::qwen3::{
         build_decode_step_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
