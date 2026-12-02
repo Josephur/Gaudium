@@ -2017,8 +2017,11 @@ impl SpecRuntime {
             } => {
                 // (the lookup rows are the last of the widest step's)
                 let rows = opts.draft_lookup.unwrap_or(0);
-                let kd = (t_max - 1).saturating_sub(rows);
-                if rows > 0 && (kd == 0 || !crate::verified::ds_width_in_step(t_max, kd + 1, rows)) {
+                let block = crate::verified::ds_chain_block(t_max, rows);
+                if rows > 0
+                    && !(crate::verified::ds_step_rows_fit(block, rows, t_max)
+                        && crate::verified::ds_width_in_step(t_max, block, rows))
+                {
                     return Err(format!(
                         "--draft-lookup {rows}: the widest step (--draft-k {}) must have more drafts than lookup rows",
                         t_max - 1
@@ -2026,11 +2029,11 @@ impl SpecRuntime {
                 }
                 let mut m = mtp::Mtp::new(
                     spec,
-                    shape.as_ref().map_or(kd, |s| s.spine() as u64),
+                    shape.as_ref().map_or(block.saturating_sub(1), |s| s.spine() as u64),
                     *draft_vocab,
                     shape.as_ref(),
                 )?;
-                m.lookup = lookup::LookupOpts::of(opts, kd + 1)?;
+                m.lookup = lookup::LookupOpts::of(opts, block)?;
                 Some(m)
             }
             _ => None,

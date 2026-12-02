@@ -234,6 +234,93 @@ def ds_width_in_step_takes_all_ids(b, l):
   %Equal.sym(Nat, Nat.sub(Nat.add(b, l), b), l, L.nat_add_sub_cancel_l(b, l)) : {Nat.is_le(_, l) == True{} : Bool}
   L.nat_le_refl(l)
 
+# Rows of a drafted block (the root and its drafts) in a step of `t` rows whose last `lookup` rows
+# are lookup rows. The Rust shell calls this where it sizes a chain's drafts (a model's own MTP
+# head, which drafts the same number of tokens whatever rows a step verifies), and admits the
+# result with `ds_step_rows_fit` and `ds_width_in_step`.
+def ds_chain_block(t: Nat, lookup: Nat) -> Nat:
+  Nat.sub(t, lookup)
+
+def dl_sub_le(+t: Nat, +r: Nat) -> {Nat.is_le(Nat.sub(t, r), t) == True{} : Bool}:
+  match t r:
+    case 0n 0n:
+      {==}
+    case 0n 1n+s:
+      {==}
+    case 1n+q 0n:
+      L.nat_le_refl(q)
+    case 1n+q 1n+s:
+      L.nat_le_succ_r(Nat.sub(q, s), q, dl_sub_le(q, s))
+
+def dl_sub_succ(+q: Nat, +d: Nat, h: {Nat.is_le(d, q) == True{} : Bool}) -> {Nat.sub(1n+q, d) == 1n+Nat.sub(q, d) : Nat}:
+  match q d:
+    case 0n 0n:
+      {==}
+    case 0n 1n+e:
+      L.bool_absurd({Nat.sub(1n, 1n+e) == 1n+Nat.sub(0n, 1n+e) : Nat}, h)
+    case 1n+p 0n:
+      {==}
+    case 1n+p 1n+e:
+      dl_sub_succ(p, e, h)
+
+def dl_rest_le(+t: Nat, +r: Nat) -> {Nat.is_le(Nat.sub(t, Nat.sub(t, r)), r) == True{} : Bool}:
+  match t r:
+    case 0n 0n:
+      {==}
+    case 0n 1n+s:
+      {==}
+    case 1n+q 0n:
+      %Equal.sym(Nat, Nat.sub(q, q), 0n, L.nat_sub_self(q)) : {Nat.is_le(_, 0n) == True{} : Bool}
+      {==}
+    case 1n+q 1n+s:
+      %Equal.sym(Nat, Nat.sub(1n+q, Nat.sub(q, s)), 1n+Nat.sub(q, Nat.sub(q, s)), dl_sub_succ(q, Nat.sub(q, s), dl_sub_le(q, s))) : {Nat.is_le(_, 1n+s) == True{} : Bool}
+      dl_rest_le(q, s)
+
+def dl_rest_ge(+t: Nat, +r: Nat, h: {Nat.is_le(1n, Nat.sub(t, r)) == True{} : Bool}) -> {Nat.is_le(r, Nat.sub(t, Nat.sub(t, r))) == True{} : Bool}:
+  match t r:
+    case 0n 0n:
+      {==}
+    case 0n 1n+s:
+      L.bool_absurd({Nat.is_le(1n+s, 0n) == True{} : Bool}, h)
+    case 1n+q 0n:
+      L.nat_le_zero(Nat.sub(1n+q, 1n+q))
+    case 1n+q 1n+s:
+      %Equal.sym(Nat, Nat.sub(1n+q, Nat.sub(q, s)), 1n+Nat.sub(q, Nat.sub(q, s)), dl_sub_succ(q, Nat.sub(q, s), dl_sub_le(q, s))) : {Nat.is_le(1n+s, _) == True{} : Bool}
+      dl_rest_ge(q, s, h)
+
+# promise: a step's rows beyond a chain's block are all lookup rows, so every row a step verifies has an id the step before it wrote.
+# harm: the row left over verifies a draft id no step wrote, in an id tensor sized for the block and its lookup rows.
+# catches: one row too few for the block (Nat.sub(Nat.sub(t, 1n), lookup)): the widest step is wider than the ids
+law ds_chain_block_covers_step:
+  for +t: Nat
+  for +l: Nat
+  {ds_width_in_step(t, ds_chain_block(t, l), l) == True{} : Bool}
+
+def ds_chain_block_covers_step(t, l):
+  dl_rest_le(t, l)
+
+def dl_ge_one(+b: Nat, h: {Nat.is_le(2n, b) == True{} : Bool}) -> {Nat.is_le(1n, b) == True{} : Bool}:
+  match b:
+    case 0n:
+      h
+    case 1n+p:
+      L.nat_le_zero(p)
+
+# promise: whenever a chain is left a draft, its block and the lookup rows together are admitted for the step they share.
+# harm: the state rings, the emitted record and the id buffers are sized for the widest step; a longer block names rows no step has.
+# catches: the lookup rows not taken from the block (ds_chain_block returns t)
+law ds_chain_block_fits_step:
+  for +t: Nat
+  for +l: Nat
+  for +ok: {Nat.is_le(2n, ds_chain_block(t, l)) == True{} : Bool}
+  {ds_step_rows_fit(ds_chain_block(t, l), l, t) == True{} : Bool}
+
+def ds_chain_block_fits_step(t, l, ok):
+  %Equal.sym(Bool, Nat.is_le(l, Nat.sub(t, Nat.sub(t, l))), True{}, dl_rest_ge(t, l, dl_ge_one(Nat.sub(t, l), ok))) : {Bool.and(Nat.is_le(2n, Nat.sub(t, l)), Bool.and(Nat.is_le(Nat.sub(t, l), t), _)) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.sub(t, l), t), True{}, dl_sub_le(t, l)) : {Bool.and(Nat.is_le(2n, Nat.sub(t, l)), Bool.and(_, True{})) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(2n, Nat.sub(t, l)), True{}, ok) : {Bool.and(_, True{}) == True{} : Bool}
+  {==}
+
 # Rows a step may have at a cursor: `room` = the context's positions from the cursor on (the
 # context's positions minus the cursor), `history` = the step keeps the request's token history
 # (it has lookup rows). The history has one element per context position, and the step's tail
