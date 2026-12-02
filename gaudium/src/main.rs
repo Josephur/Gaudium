@@ -387,6 +387,14 @@ fn print_usage() {
          \x20                       the position the lane kept. usage counts the prompt once.\n\
          \x20                       n > 1 with thinking_budget_tokens is refused (400), and the\n\
          \x20                       completion endpoints take n = 1 only\n\
+         \x20 --turn-prefill        After a reply, prefill the opening of the conversation's next\n\
+         \x20                       turn (the conversation with the reply, up to where the next\n\
+         \x20                       message starts) while the card is idle, so the next request\n\
+         \x20                       resumes after the previous reply instead of prefilling it\n\
+         \x20                       again. A request that arrives stops it at the next prefill\n\
+         \x20                       tile. The next request's output is that of a whole prefill.\n\
+         \x20                       Engines with prefix reuse, one lane, conversations without\n\
+         \x20                       images; default: off\n\
          \x20 --cache-ram <GB>      Host memory for prefix reuse when the card no longer holds a\n\
          \x20                       conversation: after another conversation, another model, or\n\
          \x20                       the idle release (--idle-park). What a request could resume\n\
@@ -3420,6 +3428,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut lazy = false;
+    let mut turn_prefill = false;
     let mut mock_engine = false;
     let mut mock_speed: Option<f64> = None;
     let mut idle_park_secs = 300u64;
@@ -3682,6 +3691,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 )?)?)
             }
             "--lazy" => lazy = true,
+            "--turn-prefill" => turn_prefill = true,
             "--mock-engine" => mock_engine = true,
             "--mock-speed" => {
                 let s = next_val(&mut i, "--mock-speed")?;
@@ -4034,6 +4044,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         profile,
         response_store,
         files,
+        turn_prefill,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
