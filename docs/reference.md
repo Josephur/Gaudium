@@ -287,6 +287,18 @@ Serve options:
                         (the others load from the recipe cache); a profiled run is
                         not a timing result
   --lazy                Start without holding Gaudi 2; load on first chat/start
+  --mock-engine         Test tool, never for serving: every model is served by a
+                        card-free stand-in engine (the card is never opened, nothing
+                        is compiled, no card-lock record is written; no --kernels).
+                        A model needs only its config.json and tokenizer.json (and
+                        its image settings for image input); every request gets a fixed
+                        Markdown reply, after a closing reasoning block when the
+                        prompt opened one, streamed through the real server. A request
+                        that offers tools (Qwen form) gets a call of the first tool, and
+                        the turn after a tool result an answer quoting it.
+                        Sampling settings are accepted, not applied
+  --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
+                        100000); the prefill takes 20 ms + 4000 prompt tokens a second
   --build-cache         With --serve: compile every recipe the served models load into
                         the recipe cache and exit, without opening the card and without
                         listening (safe beside a running server). Each model takes the

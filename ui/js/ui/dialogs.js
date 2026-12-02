@@ -169,7 +169,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
       ${st === 'ready' ? html`<button class="btn" onClick=${() => onAction('release')} title="Free the card now; the next message takes it again">Release the card</button>` : null}
       ${st === 'parked' || st === 'failed' ? html`<button class="btn primary" onClick=${() => onAction('start')}>Start the engine</button>` : null}` : null}>
     <div class="card-state"><span class=${cx('dot', cls, (st === 'queued' || st === 'loading') && 'pulse')}></span>${label}</div>
-    <p class="notice" style="margin:0">${e.mock ? 'Mock backend: recorded card runs replayed with their step timing; no card is used.' : `The engine gives the card to other jobs after ${Math.round(e.idle_yield_s || 60)} s idle while one waits${(e.expected_ready_s || e.last_start_to_ready_s) ? `, and takes about ${Math.round(e.expected_ready_s || e.last_start_to_ready_s)} s to come back (this model, measured at its last start)` : ''}.`}</p>
+    <p class="notice" style="margin:0">${e.mock ? 'Mock engine (--mock-engine): a fixed reply streamed through the real server; no model runs and no card is used.' : `The engine gives the card to other jobs after ${Math.round(e.idle_yield_s || 60)} s idle while one waits${(e.expected_ready_s || e.last_start_to_ready_s) ? `, and takes about ${Math.round(e.expected_ready_s || e.last_start_to_ready_s)} s to come back (this model, measured at its last start)` : ''}.`}</p>
     <div class="card-sec"><h3>Card</h3><dl class="kv">
       <dt>state</dt><dd>${st} for ${fmtInt(elapsed)} s${e.detail ? ` · ${e.detail}` : ''}</dd>
       <dt>holder</dt><dd>${e.holder || 'nobody'}${e.owner && e.holder === e.owner ? ' (this server)' : ''}</dd>

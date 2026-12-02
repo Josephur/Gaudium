@@ -263,15 +263,18 @@ fn harness() -> Harness {
 
 /// The harness with a host-RAM tier store in the server (`--cache-ram`), or without one.
 fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) -> Harness {
-    let spec = ModelSpec::from_config_json(
-        r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text",
+    harness_with(host_cache, None)
+}
+
+/// The harness's model description (`config.json`).
+const HARNESS_CONFIG: &str = r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text",
             "hidden_size": 5120, "intermediate_size": 17408, "vocab_size": 248320,
             "num_hidden_layers": 64, "num_attention_heads": 24, "num_key_value_heads": 4,
             "head_dim": 256, "full_attention_interval": 4,
-            "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_conv_kernel_dim": 4}}"#,
-    )
-    .unwrap();
-    let tok = Arc::new(crate::tokenizer::test_tokenizer(&[
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_conv_kernel_dim": 4}}"#;
+
+/// The harness's added tokens.
+const HARNESS_TOKENS: &[(&str, bool)] = &[
         ("<|im_start|>", true),
         ("<|im_end|>", true),
         ("<bos>", true),
@@ -302,14 +305,25 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
         ("<|end_message|>", true),
         ("<|content_model_end_sampling|>", true),
         ("<|unused_200054|>", true),
-    ]));
+];
+
+/// The harness; `mock`: a server started with `--mock-engine <tok/s>` whose model lives in that
+/// directory, with no engine loaded yet (the first request loads the mock engine).
+fn harness_with(
+    host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
+    mock: Option<(PathBuf, f64)>,
+) -> Harness {
+    let spec = ModelSpec::from_config_json(HARNESS_CONFIG).unwrap();
+    let tok = Arc::new(crate::tokenizer::test_tokenizer(HARNESS_TOKENS));
     let model = |id: &str, template: &str, config: Option<&str>| {
         let config = config.map(|c| json::parse_json(c).unwrap());
         let (chat, note) = ChatTemplate::from_parts(template, config.as_ref()).unwrap();
         assert!(note.is_none(), "{note:?}");
         RegisteredModel {
             id: id.into(),
-            dir: PathBuf::from("/nonexistent"),
+            dir: mock
+                .as_ref()
+                .map_or_else(|| PathBuf::from("/nonexistent"), |m| m.0.clone()),
             spec: spec.clone(),
             format: chat.format.clone(),
             chat: Some(chat),
@@ -353,6 +367,7 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
             cache_dir: None,
             no_cache: true,
             lazy: true,
+            mock_engine: mock.as_ref().map(|m| m.1),
             idle_park_secs: 0,
             queue_config: None,
             api_key: None,
@@ -385,9 +400,17 @@ fn harness_with_cache(host_cache: Option<Arc<crate::cache_ram::SharedCache>>) ->
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
-            engine: Some(Box::new(engine)),
-            resident_idx: Some(0),
-            lifecycle: Lifecycle::Ready(0),
+            engine: if mock.is_some() {
+                None
+            } else {
+                Some(Box::new(engine) as Box<dyn GenEngine>)
+            },
+            resident_idx: if mock.is_some() { None } else { Some(0) },
+            lifecycle: if mock.is_some() {
+                Lifecycle::Parked
+            } else {
+                Lifecycle::Ready(0)
+            },
             detail: String::new(),
             since: Instant::now(),
             last_activity: Instant::now(),
@@ -1743,6 +1766,7 @@ fn served_engine_configuration_follows_the_server_options() {
         cache_dir: Some(PathBuf::from("/cache")),
         no_cache: false,
         lazy: true,
+        mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
         api_key: None,
@@ -2330,6 +2354,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         cache_dir: None,
         no_cache: false,
         lazy: true,
+        mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
         api_key: None,
@@ -4015,6 +4040,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         cache_dir: None,
         no_cache: false,
         lazy: true,
+        mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
         api_key: None,
@@ -5808,4 +5834,38 @@ fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
     let entries = logprob_entries(&choices);
     assert!(!entries.is_empty(), "expected streamed logprobs entries: {text}");
     assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 3);
+}
+
+/// `--mock-engine`: the first request loads the card-free stand-in from the model's own files
+/// and gets its fixed reply through the real server (template, reasoning split, readout).
+#[test]
+fn the_mock_engine_serves_without_the_card() {
+    let dir = std::env::temp_dir().join(format!("gaudium-mock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS),
+    )
+    .unwrap();
+    let h = harness_with(None, Some((dir.clone(), 100_000.0)));
+    let (status, r) = h.chat("");
+    assert_eq!(status, 200, "{}", r.dump());
+    let msg = at(&r, &["choices", "0", "message"]);
+    // the harness's prompt opens a reasoning block: the mock closes it first
+    assert!(s(msg, &["reasoning_content"]).contains("does not reason"), "{}", r.dump());
+    assert!(s(msg, &["content"]).starts_with("## Mock reply"), "{}", r.dump());
+    assert!(s(msg, &["content"]).contains("prompt: "), "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "stop");
+    // the engine record says it is the mock, and that it holds no card
+    let (_, engine) = h.get("/gaudium/engine");
+    let e = json::parse_json(&engine).unwrap();
+    assert_eq!(at(&e, &["mock"]).as_bool(), Some(true), "{engine}");
+    assert_eq!(s(&e, &["state"]), "ready", "{engine}");
+    assert!(matches!(at(&e, &["card", "holder"]), JsonValue::Null), "{engine}");
+    // a token cap ends the reply early
+    let (status, r) = h.chat(",\"max_tokens\":5");
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    let _ = std::fs::remove_dir_all(&dir);
 }

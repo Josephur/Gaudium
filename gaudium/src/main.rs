@@ -316,6 +316,18 @@ fn print_usage() {
          \x20                       (the others load from the recipe cache); a profiled run is\n\
          \x20                       not a timing result\n\
          \x20 --lazy                Start without holding Gaudi 2; load on first chat/start\n\
+         \x20 --mock-engine         Test tool, never for serving: every model is served by a\n\
+         \x20                       card-free stand-in engine (the card is never opened, nothing\n\
+         \x20                       is compiled, no card-lock record is written; no --kernels).\n\
+         \x20                       A model needs only its config.json and tokenizer.json (and\n\
+         \x20                       its image settings for image input); every request gets a fixed\n\
+         \x20                       Markdown reply, after a closing reasoning block when the\n\
+         \x20                       prompt opened one, streamed through the real server. A request\n\
+         \x20                       that offers tools (Qwen form) gets a call of the first tool, and\n\
+         \x20                       the turn after a tool result an answer quoting it.\n\
+         \x20                       Sampling settings are accepted, not applied\n\
+         \x20 --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to\n\
+         \x20                       100000); the prefill takes 20 ms + 4000 prompt tokens a second\n\
          \x20 --build-cache         With --serve: compile every recipe the served models load into\n\
          \x20                       the recipe cache and exit, without opening the card and without\n\
          \x20                       listening (safe beside a running server). Each model takes the\n\
@@ -3331,6 +3343,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut lazy = false;
+    let mut mock_engine = false;
+    let mut mock_speed: Option<f64> = None;
     let mut idle_park_secs = 300u64;
     // the card-queue settings file: flag, then env, then `queue.conf` in the card-lock state directory
     let mut queue_config: Option<PathBuf> = env::var_os("GAUDIUM_QUEUE_CONFIG")
@@ -3591,6 +3605,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 )?)?)
             }
             "--lazy" => lazy = true,
+            "--mock-engine" => mock_engine = true,
+            "--mock-speed" => {
+                let s = next_val(&mut i, "--mock-speed")?;
+                mock_speed = Some(gaudium::engine::mock::parse_speed(&s)?);
+            }
             "--build-cache" => build_cache = true,
             "--build-cache-only" => {
                 build_cache = true;
@@ -3821,7 +3840,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let kernels_dir = kernels_dir.ok_or("missing --kernels <dir> (or GAUDIUM_KERNELS)")?;
+    // the mock engine (`--mock-engine`) runs no kernel
+    let kernels_dir = match kernels_dir {
+        Some(d) => d,
+        None if mock_engine => PathBuf::new(),
+        None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS)".into()),
+    };
     if ui_dir.is_none() {
         let default_ui = PathBuf::from("ui");
         if default_ui.is_dir() {
@@ -3861,6 +3885,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
+    if mock_speed.is_some() && !mock_engine {
+        return Err("--mock-speed needs --mock-engine".into());
+    }
+    if mock_engine && build_cache {
+        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
+    }
+    let mock_engine = mock_engine
+        .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
+
     if files_dir.is_none()
         && (files_quota_gb.is_some() || files_max_mb.is_some() || files_max_count.is_some())
     {
@@ -3894,6 +3927,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         cache_dir,
         no_cache,
         lazy,
+        mock_engine,
         idle_park_secs,
         queue_config,
         api_key,

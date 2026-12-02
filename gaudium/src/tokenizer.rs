@@ -1128,6 +1128,12 @@ pub fn gemma4_template_closes_thought(chat_template: &str) -> bool {
 /// tokens `(content, special)` from id 256 on.
 #[cfg(test)]
 pub(crate) fn test_tokenizer(added: &[(&str, bool)]) -> Tokenizer {
+    Tokenizer::from_json_str(&test_tokenizer_json(added)).unwrap()
+}
+
+/// The `tokenizer.json` text of [`test_tokenizer`].
+#[cfg(test)]
+pub(crate) fn test_tokenizer_json(added: &[(&str, bool)]) -> String {
     let (b2cp, _) = byte_level_tables();
     let vocab: Vec<String> = b2cp
         .iter()
@@ -1155,7 +1161,7 @@ pub(crate) fn test_tokenizer(added: &[(&str, bool)]) -> Tokenizer {
         vocab.join(", "),
         added.join(", ")
     );
-    Tokenizer::from_json_str(&json).unwrap()
+    json
 }
 
 #[cfg(test)]
