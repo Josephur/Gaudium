@@ -52,7 +52,7 @@ use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
-    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
+    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
     ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
 };
 
@@ -112,8 +112,11 @@ const GATE_RELEASED: i32 = -2;
 
 /// Bytes of one expert in each stacked tensor: `EW12` (gate and up rows) and `EW3` (down).
 pub fn expert_bytes(spec: &ModelSpec) -> (u64, u64) {
-    let (hid, ef) = (spec.hidden, spec.moe_intermediate);
-    (2 * ef * hid * 2, ef * hid * 2)
+    let (h, f) = (spec.hidden, spec.moe_intermediate);
+    (
+        mp_mat_bf16(h, f.saturating_mul(2)).unwrap_or(u64::MAX),
+        mp_mat_bf16(f, h).unwrap_or(u64::MAX),
+    )
 }
 
 /// The plan of a load: the verified `ms_plan` and the sizes it was made from.
