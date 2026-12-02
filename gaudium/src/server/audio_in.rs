@@ -9,14 +9,16 @@
 use std::path::Path;
 
 use crate::audio::{ClipFeatures, AUDIO_TOKEN};
-use crate::engine::gemma4::audio::{is_gemma4_audio, processor_limits, AudioBudget};
+use crate::engine::gemma4::audio::{audio_model, clip_from_wav, AudioBudget, G4aDims};
 use crate::core::vision::MediaLimits;
 use crate::vision::media::{inline_bytes, MediaRef};
 
 /// What a served model takes of audio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioServe {
     pub budget: AudioBudget,
+    /// The model's audio path (encoder or raw frames).
+    pub dims: G4aDims,
 }
 
 impl AudioServe {
@@ -30,18 +32,10 @@ impl AudioServe {
 /// tokens a request (`--audio-max-tokens`; 0: none) and its image path is loaded (the clips' soft
 /// tokens land in its feature buffer). `None`: the model takes no audio.
 pub fn audio_serve_of(dir: &Path, request_tokens: u64, image_path: bool) -> Result<Option<AudioServe>, String> {
-    if request_tokens == 0 || !image_path {
+    if !image_path {
         return Ok(None);
     }
-    let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
-        return Ok(None);
-    };
-    if !is_gemma4_audio(&cfg) {
-        return Ok(None);
-    }
-    let proc_text = std::fs::read_to_string(dir.join("processor_config.json")).ok();
-    let (cut, _mel) = processor_limits(proc_text.as_deref())?;
-    Ok(AudioBudget::new(request_tokens, cut).map(|budget| AudioServe { budget }))
+    Ok(audio_model(dir, request_tokens)?.map(|(dims, budget)| AudioServe { budget, dims }))
 }
 
 /// The features of a request's clips (in prompt order), checked against what the model takes.
@@ -53,7 +47,7 @@ pub fn prepare_clips(refs: &[&MediaRef], serve: &AudioServe, limits: &MediaLimit
         };
         let named = |e: String| format!("audio clip {}: {e}", k + 1);
         let bytes = inline_bytes(url, limits).map_err(named)?;
-        clips.push(crate::audio::from_wav(&bytes).map_err(named)?);
+        clips.push(clip_from_wav(&serve.dims, &serve.budget, &bytes).map_err(named)?);
         // the request's clips so far against the plan: a request over it stops at its first
         // clip past the budget, before the rest are decoded
         let tokens: Vec<u64> = clips.iter().map(|c| c.tokens as u64).collect();
@@ -118,10 +112,38 @@ pub(crate) mod tests {
         s
     }
 
+    pub(crate) fn e4b_dims() -> G4aDims {
+        let cfg = r#"{"text_config":{"hidden_size":2560},"audio_config":{"model_type":"gemma4_audio","hidden_size":1024,
+            "num_attention_heads":8,"num_hidden_layers":12,"attention_context_left":13,"conv_kernel_size":5,
+            "output_proj_dims":1536,"subsampling_conv_channels":[128,32]}}"#;
+        G4aDims::from_config_json(cfg, 128).unwrap()
+    }
+
+    #[test]
+    fn the_raw_form_takes_frames_of_samples_and_refuses_a_clip_past_its_limit() {
+        let cfg = r#"{"text_config":{"hidden_size":3840},"audio_config":{"model_type":"gemma4_unified_audio","audio_embed_dim":640,"audio_samples_per_token":640,"hidden_size":640,"output_proj_dims":640}}"#;
+        let dims = G4aDims::raw_from_config_json(cfg, None).unwrap();
+        let serve = AudioServe {
+            budget: AudioBudget::new_raw(100).unwrap(),
+            dims,
+        };
+        let l = MediaLimits::default();
+        // 3.5 s: 87.5 frames of 640 samples, the last padded: 88 tokens, as the processor counts
+        let a = MediaRef::Audio(format!("data:audio/wav;base64,{}", b64(&wav(56_000, 16_000))));
+        let c = &prepare_clips(&[&a], &serve, &l).unwrap()[0];
+        assert_eq!((c.frames, c.tokens, c.mel.len()), (56_000, 88, 88 * 640));
+        assert!(c.mel[56_000..].iter().all(|&v| v == 0.0));
+        // 5 s is 125 tokens: past the 100 this engine takes, refused (the processor cuts nothing)
+        let long = MediaRef::Audio(format!("data:audio/wav;base64,{}", b64(&wav(80_000, 16_000))));
+        let e = prepare_clips(&[&long], &serve, &l).unwrap_err();
+        assert!(e.contains("125") && e.contains("100"), "{e}");
+    }
+
     #[test]
     fn clips_are_decoded_counted_and_admitted() {
         let serve = AudioServe {
             budget: AudioBudget::new(750, 750).unwrap(),
+            dims: e4b_dims(),
         };
         let l = MediaLimits::default();
         // 3.5 s at 16 kHz: 88 soft tokens (the processor's count)
@@ -134,6 +156,7 @@ pub(crate) mod tests {
         // a request over the budget is refused with the numbers
         let small = AudioServe {
             budget: AudioBudget::new(100, 750).unwrap(),
+            dims: e4b_dims(),
         };
         let e = prepare_clips(&[&a, &a], &small, &l).unwrap_err();
         assert!(e.contains("176") && e.contains("100"), "{e}");
@@ -168,6 +191,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("processor_config.json"), r#"{"audio_seq_length":750,"feature_extractor":{"feature_size":128}}"#).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"audio_config":{"model_type":"gemma4_audio","hidden_size":1024,"num_attention_heads":8,"num_hidden_layers":12,"attention_context_left":13,"conv_kernel_size":5,"output_proj_dims":1536,"subsampling_conv_channels":[128,32]},"text_config":{"hidden_size":2560}}"#,
+        )
+        .unwrap();
         let s = audio_serve_of(&dir, 750, true).unwrap().unwrap();
         assert_eq!(s.budget.clip_tokens, 750);
         assert!((s.max_clip_s() - 30.0).abs() < 1e-9);

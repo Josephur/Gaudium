@@ -32,7 +32,7 @@ pub mod run;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
-    af_tokens, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in,
+    af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in,
     g4a_write_col, g4a_zero_row, vis_rows_fit,
 };
 
@@ -51,10 +51,26 @@ pub const DEFAULT_CLIP_TOKENS: u64 = 750;
 /// context, it keeps the budget's sums inside 64 bits).
 pub const MAX_REQUEST_TOKENS: u64 = 1 << 24;
 
-/// Geometry of the audio encoder, from `audio_config`, the decoder's width and the feature
-/// extractor's mel bins.
+/// Which of the two audio paths a checkpoint has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum G4aKind {
+    /// The E sizes: an encoder over log-mel frames (`gemma4_audio`).
+    Encoder,
+    /// The 12B: one soft token per frame of `spt` raw samples, a weightless RMS norm and the
+    /// embedder's projection (`gemma4_unified_audio`), no encoder.
+    Raw,
+}
+
+/// Rows of the raw form's one recipe (a clip runs it once per this many soft tokens).
+pub const RAW_ROWS: u64 = 256;
+
+/// Geometry of the audio path, from `audio_config`, the decoder's width and the feature
+/// extractor's mel bins (encoder) or samples per soft token (raw).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct G4aDims {
+    pub kind: G4aKind,
+    /// Raw form: samples per soft token (the width of its input rows); 0 for the encoder.
+    pub spt: u64,
     /// Encoder width.
     pub hid: u64,
     pub nh: u64,
@@ -88,12 +104,81 @@ fn audio_config(root: &JsonValue) -> Option<&JsonValue> {
 
 /// Whether a `config.json` describes the E sizes' audio encoder.
 pub fn is_gemma4_audio(config_json: &str) -> bool {
-    parse_json(config_json).ok().is_some_and(|root| {
-        audio_config(&root)
-            .and_then(|a| a.get("model_type"))
-            .and_then(JsonValue::as_str)
-            == Some("gemma4_audio")
+    audio_kind(config_json) == Some(G4aKind::Encoder)
+}
+
+/// The audio path a `config.json` describes (`None`: no audio path this engine runs).
+pub fn audio_kind(config_json: &str) -> Option<G4aKind> {
+    let root = parse_json(config_json).ok()?;
+    match audio_config(&root)?.get("model_type")?.as_str()? {
+        "gemma4_audio" => Some(G4aKind::Encoder),
+        "gemma4_unified_audio" => Some(G4aKind::Raw),
+        _ => None,
+    }
+}
+
+/// The audio path of the model in `model_dir` and what it is planned for with `request_tokens`
+/// audio soft tokens a request (`None`: no audio path, or no budget).
+pub fn audio_model(model_dir: &std::path::Path, request_tokens: u64) -> Result<Option<(G4aDims, AudioBudget)>, String> {
+    if request_tokens == 0 {
+        return Ok(None);
+    }
+    let Ok(cfg) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return Ok(None);
+    };
+    let Some(kind) = audio_kind(&cfg) else {
+        return Ok(None);
+    };
+    let proc_text = std::fs::read_to_string(model_dir.join("processor_config.json")).ok();
+    Ok(match kind {
+        G4aKind::Encoder => {
+            let (cut, mel) = processor_limits(proc_text.as_deref())?;
+            let d = G4aDims::from_config_json(&cfg, mel)?;
+            AudioBudget::new(request_tokens, cut).map(|b| (d, b))
+        }
+        G4aKind::Raw => {
+            let d = G4aDims::raw_from_config_json(&cfg, proc_text.as_deref())?;
+            AudioBudget::new_raw(request_tokens).map(|b| (d, b))
+        }
     })
+}
+
+/// The frontend's output for a WAV file on the audio path `d`: the encoder's log-mel frames (cut
+/// at 30 s, as its processor cuts), or the raw form's frames of samples (no cut in its processor:
+/// a clip longer than the budget's clip limit is refused with both lengths).
+pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<crate::audio::ClipFeatures, String> {
+    match d.kind {
+        G4aKind::Encoder => crate::audio::from_wav(bytes),
+        G4aKind::Raw => {
+            let w = crate::audio::wav::decode(bytes)?;
+            let rate = u64::from(crate::audio::RATE);
+            let n = af_rate_len(w.samples.len() as u64, u64::from(w.rate), rate);
+            let tokens = g4a_raw_tokens(n, d.spt);
+            if !vis_rows_fit(0, tokens, budget.clip_tokens) {
+                return Err(format!(
+                    "a clip of {:.1} s ({tokens} soft tokens) is longer than the {:.1} s ({} soft tokens) this engine takes (--audio-max-tokens)",
+                    n as f64 / rate as f64,
+                    budget.clip_tokens as f64 * d.spt as f64 / rate as f64,
+                    budget.clip_tokens
+                ));
+            }
+            let samples = crate::audio::wav::resample(&w.samples, w.rate, crate::audio::RATE, n as usize);
+            Ok(raw_frames(&samples, d.spt))
+        }
+    }
+}
+
+/// The raw form's frames of a clip of 16 kHz samples: `tokens` rows of `spt` samples (the last
+/// zero-padded, as the processor pads it); `frames` holds the sample count.
+pub fn raw_frames(samples: &[f32], spt: u64) -> crate::audio::ClipFeatures {
+    let tokens = g4a_raw_tokens(samples.len() as u64, spt) as usize;
+    let mut mel = vec![0f32; tokens * spt as usize];
+    mel[..samples.len()].copy_from_slice(samples);
+    crate::audio::ClipFeatures {
+        frames: samples.len(),
+        tokens,
+        mel,
+    }
 }
 
 impl G4aDims {
@@ -134,6 +219,8 @@ impl G4aDims {
         }
         let f0 = g4a_half(mel);
         let d = Self {
+            kind: G4aKind::Encoder,
+            spt: 0,
             hid: need("hidden_size")?,
             nh: need("num_attention_heads")?,
             layers: need("num_hidden_layers")?,
@@ -156,6 +243,76 @@ impl G4aDims {
                 .unwrap_or(false),
         };
         d.validate()?;
+        Ok(d)
+    }
+
+    /// The raw form of `config_json` (`gemma4_unified_audio`), checked against the feature
+    /// extractor of `processor_json`.
+    pub fn raw_from_config_json(config_json: &str, processor_json: Option<&str>) -> Result<Self, String> {
+        let root = parse_json(config_json).map_err(|e| format!("config.json: {e}"))?;
+        let ac = audio_config(&root).ok_or("config.json has no audio_config")?;
+        if ac.get("model_type").and_then(JsonValue::as_str) != Some("gemma4_unified_audio") {
+            return Err("audio_config.model_type is not gemma4_unified_audio".into());
+        }
+        let text = root.get("text_config").unwrap_or(&root);
+        let dec_hid = text
+            .get("hidden_size")
+            .and_then(JsonValue::as_u64)
+            .ok_or("text_config.hidden_size is missing")?;
+        let u = |key: &str| ac.get(key).and_then(JsonValue::as_u64);
+        let spt = u("audio_samples_per_token").ok_or("audio_config.audio_samples_per_token is missing")?;
+        let emb = u("audio_embed_dim").or_else(|| u("hidden_size")).unwrap_or(spt);
+        let out = u("output_proj_dims").unwrap_or(emb);
+        // a soft token's input is its frame of samples, and the embedder normalises and projects
+        // that row itself
+        if emb != spt || out != spt {
+            return Err(format!(
+                "audio_config: audio_embed_dim {emb} and output_proj_dims {out} must be audio_samples_per_token ({spt})"
+            ));
+        }
+        if let Some(text) = processor_json {
+            let p = parse_json(text).map_err(|e| format!("processor_config.json: {e}"))?;
+            if let Some(fe) = p.get("feature_extractor") {
+                let ty = fe.get("feature_extractor_type").and_then(JsonValue::as_str).unwrap_or("");
+                if ty != "Gemma4UnifiedAudioFeatureExtractor" {
+                    return Err(format!("processor_config.json feature_extractor_type {ty:?}: the raw form reads frames of samples"));
+                }
+                if fe.get("audio_samples_per_token").and_then(JsonValue::as_u64).is_some_and(|v| v != spt) {
+                    return Err("processor_config.json audio_samples_per_token disagrees with audio_config".into());
+                }
+                if fe.get("sampling_rate").and_then(JsonValue::as_u64).is_some_and(|r| r != u64::from(crate::audio::RATE)) {
+                    return Err(format!("processor_config.json sampling_rate: the frontend makes {} Hz", crate::audio::RATE));
+                }
+                if fe.get("padding_value").and_then(JsonValue::as_f64).is_some_and(|v| v != 0.0) {
+                    return Err("processor_config.json padding_value: the raw form pads with zeros".into());
+                }
+            }
+        }
+        let d = Self {
+            kind: G4aKind::Raw,
+            spt,
+            hid: spt,
+            nh: 0,
+            layers: 0,
+            band: 0,
+            kw: 0,
+            c0: 0,
+            c1: 0,
+            mel: 0,
+            f0: 0,
+            f1: 0,
+            out,
+            dec_hid,
+            eps: ac.get("rms_norm_eps").and_then(JsonValue::as_f64).unwrap_or(1e-6) as f32,
+            cap: 0.0,
+            resw: 0.0,
+            clipped: false,
+        };
+        if spt == 0 || spt % HEAD_CHANNELS != 0 || dec_hid == 0 || dec_hid % HEAD_CHANNELS != 0 {
+            return Err(format!(
+                "raw audio rows of {spt} samples and a decoder of {dec_hid}: the norm kernel takes whole blocks of {HEAD_CHANNELS}"
+            ));
+        }
         Ok(d)
     }
 
@@ -315,6 +472,9 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
 /// What the plan holds for audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioBudget {
+    /// Rows a clip's recipe rows are rounded up to (the encoder's bucket, or the raw recipe's
+    /// rows).
+    pub bucket: u64,
     /// Soft tokens of the longest clip taken: the processor's cut, lowered to the request budget.
     pub clip_tokens: u64,
     /// Audio soft tokens one request may hold (`--audio-max-tokens`).
@@ -334,7 +494,23 @@ impl AudioBudget {
             return None;
         }
         Some(Self {
+            bucket: BUCKET,
             clip_tokens,
+            request_tokens,
+            max_rows,
+        })
+    }
+
+    /// The raw form's budget: `request_tokens` a request, and a clip up to all of them (its
+    /// processor cuts no clip); the recipe runs `RAW_ROWS` rows at a time.
+    pub fn new_raw(request_tokens: u64) -> Option<Self> {
+        let max_rows = g4a_recipe_rows(request_tokens, RAW_ROWS, u64::MAX)?;
+        if max_rows == 0 {
+            return None;
+        }
+        Some(Self {
+            bucket: RAW_ROWS,
+            clip_tokens: request_tokens,
             request_tokens,
             max_rows,
         })
@@ -342,12 +518,12 @@ impl AudioBudget {
 
     /// Recipe rows of a clip of `tokens` soft tokens (at most `max_rows`; `None` on overflow).
     pub fn rows(&self, tokens: u64) -> Option<u64> {
-        g4a_recipe_rows(tokens, BUCKET, self.max_rows)
+        g4a_recipe_rows(tokens, self.bucket, self.max_rows)
     }
 
     /// Feature columns behind a clip's tokens that its recipe may write (less than one bucket).
     pub fn pad_cols(&self) -> u64 {
-        g4a_pad_cols(BUCKET)
+        g4a_pad_cols(self.bucket)
     }
 
     /// Checks a request's clips (their soft tokens, in prompt order) against the plan and returns

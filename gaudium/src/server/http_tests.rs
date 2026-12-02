@@ -5806,6 +5806,7 @@ fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
 fn audio_clips_reach_the_engine_as_the_processors_runs() {
     let serve = audio_in::AudioServe {
         budget: crate::engine::gemma4::audio::AudioBudget::new(100, 750).unwrap(),
+        dims: audio_in::tests::e4b_dims(),
     };
     let h = media_harness(4096, 16384, Some(serve));
     let (_, props) = h.get("/props");

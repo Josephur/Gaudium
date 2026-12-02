@@ -1958,9 +1958,17 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     // Audio input (request 0): the frontend's features of every clip, and their placeholder runs
     // in a text prompt (token-ID prompts carry them already).
     let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
-    for path in &audio_args {
-        let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-        audio_clips.push(gaudium::audio::from_wav(&bytes).map_err(|e| format!("{path}: {e}"))?);
+    if !audio_args.is_empty() {
+        let tokens = audio_max_tokens.unwrap_or(gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS);
+        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&model_dir, tokens)?
+            .ok_or("--audio: this model has no audio input")?;
+        for path in &audio_args {
+            let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+            audio_clips.push(
+                gaudium::engine::gemma4::audio::clip_from_wav(&dims, &budget, &bytes)
+                    .map_err(|e| format!("{path}: {e}"))?,
+            );
+        }
     }
     let prompt = match prompt {
         // a clip without a prompt is asked for its transcription (as an image is described)

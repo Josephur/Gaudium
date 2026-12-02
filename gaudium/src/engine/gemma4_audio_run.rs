@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::graphs::{graphs, is_weight, BOUNDS, CHAIN_TENSORS, CLAMPED, LAYER_WEIGHTS};
-use super::{encoder_inputs, processor_limits, AudioBudget, G4aDims};
+use super::{audio_model, encoder_inputs, AudioBudget, G4aDims, G4aKind, RAW_ROWS};
 use crate::audio::ClipFeatures;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
@@ -35,20 +35,7 @@ impl G4aGeo {
     /// The encoder of the model at `cfg.model_dir` when the engine is loaded with audio input
     /// (`cfg.audio_max_tokens > 0` and a checkpoint with the encoder), else `None`.
     pub fn plan(cfg: &crate::engine::EngineConfig) -> Result<Option<Self>, String> {
-        if cfg.audio_max_tokens == 0 {
-            return Ok(None);
-        }
-        let cfg_text = std::fs::read_to_string(cfg.model_dir.join("config.json"))
-            .map_err(|e| format!("read config.json: {e}"))?;
-        if !super::is_gemma4_audio(&cfg_text) {
-            return Ok(None);
-        }
-        let proc_text = std::fs::read_to_string(cfg.model_dir.join("processor_config.json")).ok();
-        let (clip_cut, mel) = processor_limits(proc_text.as_deref())?;
-        let d = G4aDims::from_config_json(&cfg_text, mel)?;
-        let budget = AudioBudget::new(cfg.audio_max_tokens, clip_cut)
-            .ok_or("the audio budget holds no soft token")?;
-        Ok(Some(Self { d, budget }))
+        Ok(audio_model(&cfg.model_dir, cfg.audio_max_tokens)?.map(|(d, budget)| Self { d, budget }))
     }
 
     /// The encoder's recipes for clips of `rows` soft tokens.
@@ -57,9 +44,17 @@ impl G4aGeo {
     }
 
     /// Exact device bytes of the encoder, from its largest recipes.
+    /// Rows of the recipes the plan is sized for (the longest clip's; the raw form's one recipe).
+    pub fn planned_rows(&self) -> u64 {
+        match self.d.kind {
+            G4aKind::Encoder => self.budget.max_rows,
+            G4aKind::Raw => RAW_ROWS,
+        }
+    }
+
     pub fn plan_bytes(&self) -> G4aPlan {
         let mut p = G4aPlan::default();
-        for gb in self.graphs(self.budget.max_rows, &[]) {
+        for gb in self.graphs(self.planned_rows(), &[]) {
             for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
                 if CHAIN_TENSORS.contains(&name.as_str()) {
                     continue;
@@ -78,7 +73,10 @@ impl G4aGeo {
                 }
             }
         }
-        p.x_bytes = self.d.hid * self.budget.max_rows * 2;
+        p.x_bytes = match self.d.kind {
+            G4aKind::Encoder => self.d.hid * self.budget.max_rows * 2,
+            G4aKind::Raw => 0,
+        };
         p
     }
 }
@@ -98,9 +96,12 @@ impl G4aPlan {
         self.weights.values().fold(0, |t, &b| g4v_add_part(t, b))
     }
 
-    /// Arena bytes of the activations and the two chain buffers.
+    /// Arena bytes of the activations and the two chain buffers (none for the raw form).
     pub fn act_bytes(&self) -> u64 {
         let acts = self.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
+        if self.x_bytes == 0 {
+            return acts;
+        }
         g4v_add_part(g4v_add_part(acts, self.x_bytes), self.x_bytes)
     }
 }
@@ -248,7 +249,8 @@ pub fn pack_weight(store: &SafetensorsStore, d: &G4aDims, name: &str) -> Result<
         "A_oneo_w" => u16_bytes(std::iter::repeat_n(one, d.out as usize)),
         "A_out_W" => bf16_of(store, &t("output_proj.weight"), d.out * h)?.into_owned(),
         "A_out_b" => f32_bytes(bf16_vals(&bf16_of(store, &t("output_proj.bias"), d.out)?).into_iter().map(bf16_to_f32)),
-        "A_proj_W" => bf16_of(store, "model.embed_audio.embedding_projection.weight", d.dec_hid * d.out)?.into_owned(),
+        "A_proj_W" | "A_rawproj_W" => bf16_of(store, "model.embed_audio.embedding_projection.weight", d.dec_hid * d.out)?.into_owned(),
+        "A_raw_one" => u16_bytes(std::iter::repeat_n(one, d.spt as usize)),
         _ => {
             // A<l>_<kind>: one layer's weight or clamp bound
             let rest = name
@@ -403,7 +405,7 @@ impl G4Audio {
     /// Compiles the recipes of the largest planned clip before the workspace is sized (returns
     /// their largest workspace).
     pub fn compile_planned(&mut self, api: &Arc<SynapseApi>, cache: &RecipeCache, driver: &str) -> Result<u64, String> {
-        let rows = self.geo.budget.max_rows;
+        let rows = self.geo.planned_rows();
         let v = self.compile_rows(rows, api, cache, driver)?;
         let ws = v.iter().map(|r| r.ws_size).max().unwrap_or(0);
         self.recipes.insert(rows, v);
@@ -484,6 +486,9 @@ impl G4Audio {
     ) -> Result<(), String> {
         let tokens = clip.tokens as u64;
         let rows = self.geo.budget.admit(&[tokens])?[0];
+        if self.geo.d.kind == G4aKind::Raw {
+            return self.encode_raw(dev, clip, col, rows);
+        }
         let t0 = Instant::now();
         if !self.recipes.contains_key(&rows) {
             let mut v = self.compile_rows(rows, api, cache, driver)?;
@@ -523,6 +528,58 @@ impl G4Audio {
         rep.tokens += tokens;
         rep.compile_ms += compile_ms;
         rep.prep_ms += prep_ms;
+        rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
+        self.last.push((col, tokens));
+        Ok(())
+    }
+
+    /// The raw form: the clip's frames in pieces of `RAW_ROWS` rows (the last zero-filled), each
+    /// run of the one recipe writing its rows at the next `RAW_ROWS` columns; `rows` (the clip's
+    /// tokens rounded up to whole pieces) columns in all.
+    fn encode_raw(&mut self, dev: &HpuDevice, clip: &ClipFeatures, col: u64, rows: u64) -> Result<(), String> {
+        let d = self.geo.d;
+        let spt = d.spt as usize;
+        let tokens = clip.tokens as u64;
+        if clip.mel.len() as u64 != tokens * d.spt {
+            return Err(format!("a raw audio clip of {tokens} tokens has {} samples, not {} x {spt}", clip.mel.len(), tokens));
+        }
+        if !ikv_feat_write_safe(col, rows, self.feat_cols) {
+            return Err(format!(
+                "audio features at column {col} (+{rows}) leave the feature buffer of {} columns",
+                self.feat_cols
+            ));
+        }
+        let t2 = Instant::now();
+        let r = RAW_ROWS as usize;
+        let mut piece = vec![0u16; r * spt];
+        let mut at = 0u64;
+        while at < rows {
+            let first = at as usize;
+            let have = (tokens.saturating_sub(at) as usize).min(r);
+            piece.fill(0);
+            for (k, v) in clip.mel[first * spt..(first + have) * spt].iter().enumerate() {
+                piece[k] = crate::fp8::f32_to_bf16_rne(*v);
+            }
+            if !ikv_feat_write_safe(col + at, RAW_ROWS, self.feat_cols) {
+                return Err(format!(
+                    "audio features at column {} (+{RAW_ROWS}) leave the feature buffer of {} columns",
+                    col + at,
+                    self.feat_cols
+                ));
+            }
+            self.upload("a_raw", &u16_bytes(piece.iter().copied()), dev)?;
+            let rs = &self.recipes[&RAW_ROWS];
+            let feat = self.feat + (col + at) * d.dec_hid * 2;
+            self.launch(dev, &rs[0], &self.pool_for(&[("a_feat", feat)]))?;
+            // the next piece reuses the input buffer
+            // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
+            unsafe { dev.sync_stream(dev.compute_stream()) }
+                .map_err(|e| format!("sync audio embedder: {e}"))?;
+            at += RAW_ROWS;
+        }
+        let rep = self.report.get_or_insert_with(AudioReport::default);
+        rep.clips += 1;
+        rep.tokens += tokens;
         rep.encode_ms += t2.elapsed().as_secs_f64() * 1000.0;
         self.last.push((col, tokens));
         Ok(())

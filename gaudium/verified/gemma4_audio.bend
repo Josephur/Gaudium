@@ -607,3 +607,34 @@ law g4a_feat_cols_hold:
 def g4a_feat_cols_hold(i, a, ip, ap):
   %Equal.sym(Bool, Nat.is_le(Nat.add(1n+Nat.add(i, a), ap), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap))), True{}, L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ap, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_r(ip, ap))) : {Bool.and(_, Nat.is_le(Nat.add(1n+Nat.add(i, a), ip), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap)))) == True{} : Bool}
   L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ip, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_l(ip, ap))
+
+# ============================================================================
+# 6. The raw form (the 12B): one soft token per frame of samples
+# ============================================================================
+
+# Soft tokens of a clip of `n` samples in frames of `spt` samples, the last zero-padded:
+# ceil(n / spt) (0 for frames of 0 samples).
+def g4a_raw_tokens(+n: Nat, +spt: Nat) -> Nat:
+  Nat.div(Nat.add(n, g4a_prev(spt)), spt)
+
+# promise: the raw form's soft tokens cover every sample of the clip.
+# harm: the last samples of a clip get no soft token, and the model hears a clip cut short.
+# catches: g4a_raw_tokens rounds down (Nat.div(n, spt)), so the zero-padded last frame is dropped
+law g4a_raw_tokens_cover:
+  for +n: Nat
+  for +sp: Nat
+  {Nat.is_le(n, Nat.mul(g4a_raw_tokens(n, 1n+sp), 1n+sp)) == True{} : Bool}
+
+def g4a_raw_tokens_cover(n, sp):
+  G.g_nat_ceil_div_covers(n, sp)
+
+# promise: the raw form makes no soft token without a sample in its frame: less than one frame of padding.
+# harm: the prompt reserves placeholder rows for frames of padding alone, more than the model's processor makes.
+# catches: g4a_raw_tokens adds a whole frame (Nat.div(Nat.add(n, spt), spt)), so a clip of whole frames gets an extra token
+law g4a_raw_tokens_tight:
+  for +n: Nat
+  for +sp: Nat
+  {Nat.is_le(Nat.mul(g4a_raw_tokens(n, 1n+sp), 1n+sp), Nat.add(n, sp)) == True{} : Bool}
+
+def g4a_raw_tokens_tight(n, sp):
+  L.nat_align_down_le(Nat.add(n, sp), sp)
