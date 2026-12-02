@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::engine::moe;
+use crate::vision::PromptLayout;
 
 /// Routed-experts prefill recipes by padded row count. Empty and inert unless the engine runs
 /// the routed MoE form.
@@ -26,7 +27,60 @@ pub(super) struct RoutedPrefill {
     /// The staged form of the spilled layers (`engine/moe_slots.rs`), by padded row count;
     /// empty when every expert is on the card.
     staged: HashMap<u64, CompiledRecipe>,
+    /// The super-tile form of the spilled layers (every expert in no slot staged, ids turned
+    /// into indices on the card), for the full tile only: `(rows, recipe)`.
+    staged_all: Option<(u64, CompiledRecipe)>,
+    /// Buffers of the super-tile prefill (`None`: the load does not spill).
+    sup: Option<SuperBufs>,
     max_ws: u64,
+}
+
+/// Full tiles a super-tile prefill runs layer by layer (see [`run_super`]).
+pub(super) const SUPER_TILES: u64 = 16;
+/// Fewest full tiles a super-tile takes: below that the tile loop's staging of the routed
+/// experts only is cheaper than staging every expert in no slot.
+const SUPER_MIN_TILES: u64 = 2;
+/// Bytes of one tile's cursor in the super-tile cursor buffer.
+const SUPER_CURSOR_BYTES: u64 = 256;
+
+/// Device buffers of the super-tile prefill: every buffer holds [`SUPER_TILES`] tiles' parts
+/// laid end to end (`ms_part_off`), the prefill tables one part per spilled layer.
+#[derive(Debug, Clone, Copy)]
+struct SuperBufs {
+    x: [u64; 2],
+    h2: u64,
+    x2: u64,
+    mo: u64,
+    rid: u64,
+    rwb: u64,
+    ids: u64,
+    cur: u64,
+    ptab: u64,
+    pblk: u64,
+}
+
+/// Names and bytes of the super-tile prefill buffers of a load whose routed experts spill, for
+/// tiles of at most `tile` rows (`n_spilled` spilled layers); empty otherwise.
+pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result<Vec<(String, u64)>, String> {
+    if !(spec.is_moe() && spec.moe_routed) || !spills(spec) || tile == 0 {
+        return Ok(Vec::new());
+    }
+    let parts = |each: u64, n: u64| {
+        crate::verified::ms_part_off(n, each).ok_or_else(|| format!("super-tile prefill buffer of {n} parts of {each} bytes overflows"))
+    };
+    let (hid, ek, ne) = (spec.hidden, spec.experts_per_tok, spec.n_experts);
+    let rows_bytes = parts(hid * 2, tile)?;
+    let mut v = Vec::new();
+    for name in ["msp_x0", "msp_x1", "msp_h2", "msp_x2", "msp_mo"] {
+        v.push((name.to_string(), parts(rows_bytes, SUPER_TILES)?));
+    }
+    v.push(("msp_rid".to_string(), parts(parts(ek * 4, tile)?, SUPER_TILES)?));
+    v.push(("msp_rwb".to_string(), parts(parts(ek * 2, tile)?, SUPER_TILES)?));
+    v.push(("msp_ids".to_string(), parts(parts(4, tile)?, SUPER_TILES)?));
+    v.push(("msp_cur".to_string(), parts(SUPER_CURSOR_BYTES, SUPER_TILES)?));
+    v.push(("msp_ptab".to_string(), parts(ne * 4, n_spilled.max(1))?));
+    v.push(("msp_pblk".to_string(), moe::prefill_table_block_elems(spec, tile) * 4));
+    Ok(v)
 }
 
 /// Whether the load spills experts: the spilled layers' prefill runs the staged recipe.
@@ -81,7 +135,45 @@ impl RoutedPrefill {
                 rt.recipes.insert(rows, r);
             }
         }
+        if spills(spec) {
+            let t0 = Instant::now();
+            let r = moe::build_prefill_routed_all_graph(spec, prefill_tile)
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile super-tile routed-experts prefill T={prefill_tile}: {e}"))?;
+            if verbose {
+                eprintln!(
+                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
+                    r.name,
+                    r.from_cache,
+                    r.ws_size as f64 / (1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            rt.max_ws = rt.max_ws.max(r.ws_size);
+            rt.staged_all = Some((prefill_tile, r));
+        }
         Ok(rt)
+    }
+
+    /// After the activation arena is placed: the super-tile prefill buffers (see
+    /// [`super_specs`]); a load without them runs the tile loop only.
+    pub(super) fn set_super(&mut self, addr: &BTreeMap<String, u64>) {
+        let get = |n: &str| addr.get(n).copied();
+        self.sup = (|| {
+            Some(SuperBufs {
+                x: [get("msp_x0")?, get("msp_x1")?],
+                h2: get("msp_h2")?,
+                x2: get("msp_x2")?,
+                mo: get("msp_mo")?,
+                rid: get("msp_rid")?,
+                rwb: get("msp_rwb")?,
+                ids: get("msp_ids")?,
+                cur: get("msp_cur")?,
+                ptab: get("msp_ptab")?,
+                pblk: get("msp_pblk")?,
+            })
+        })()
+        .filter(|_| self.staged_all.is_some());
     }
 
     /// After the allocation seal: binds the workspace and zeroes the layer scratch rows the
@@ -97,7 +189,12 @@ impl RoutedPrefill {
         if !self.on {
             return Ok(());
         }
-        for r in self.recipes.values_mut().chain(self.staged.values_mut()) {
+        for r in self
+            .recipes
+            .values_mut()
+            .chain(self.staged.values_mut())
+            .chain(self.staged_all.iter_mut().map(|(_, r)| r))
+        {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
         }
@@ -127,6 +224,19 @@ impl RoutedPrefill {
 pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String> {
     if !eng.moe_rx.on {
         return Ok(());
+    }
+    // the super-tile form exists for the full tile only (the width may have settled below the
+    // candidate it was prepared for)
+    if tile_len == eng.prefill_tile
+        && spills(&eng.spec)
+        && eng.moe_rx.staged_all.as_ref().is_some_and(|(t, _)| *t != tile_len)
+    {
+        let mut r = moe::build_prefill_routed_all_graph(&eng.spec, tile_len)
+            .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+            .map_err(|e| format!("compile super-tile routed-experts prefill T={tile_len}: {e}"))?;
+        r.bind_shared_workspace(&eng.dev)
+            .map_err(|e| format!("bind super-tile routed-experts prefill T={tile_len} ws: {e}"))?;
+        eng.moe_rx.staged_all = Some((tile_len, r));
     }
     let rows = moe::routed_prefill_rows(tile_len, eng.prefill_tile);
     for stage in [false, true] {
@@ -229,4 +339,334 @@ impl RoutedPrefill {
             .launch_checked(dev, &bind)
             .map_err(|e| format!("launch routed experts of prefill layer {l} T={rows}: {e}"))
     }
+}
+
+/// Address of tile `t`'s part of `each` bytes in a super-tile buffer at `base` (`ms_part_off`),
+/// refused past the buffer's [`SUPER_TILES`] parts (`ms_part_room`).
+fn tile_part(base: u64, t: u64, each: u64) -> Result<u64, String> {
+    if !crate::verified::ms_part_room(t, SUPER_TILES) {
+        return Err(format!("super-tile prefill: tile {t} of {SUPER_TILES}"));
+    }
+    crate::verified::ms_part_off(t, each)
+        .and_then(|o| base.checked_add(o))
+        .ok_or_else(|| format!("super-tile prefill: part {t} of {each} bytes overflows"))
+}
+
+/// How a super-tile prefill ended.
+pub(super) struct SuperEnd {
+    /// Prompt position after the last finished super-tile.
+    pub pos: usize,
+    /// Full tiles finished.
+    pub tiles: u64,
+    /// The last finished tile's output rows (its part of the final layer's buffer).
+    pub final_x: u64,
+    pub cancelled: bool,
+}
+
+/// The prefill of a load whose routed experts spill, for prompts of at least
+/// [`SUPER_MIN_TILES`] full tiles: up to [`SUPER_TILES`] full tiles at a time run layer by layer
+/// instead of tile by tile. Per spilled layer, every expert in no slot is copied into the staging
+/// tensors ONCE for all the super-tile's tiles (`SlotRt::stage_all`), while the card runs the
+/// layer's attention or DeltaNet part of every tile; the layer's routed experts then run tile
+/// after tile, their ids turned into slot or staging indices on the card through the layer's
+/// prefill table (`build_prefill_routed_all_graph`). The tile loop instead stages, per tile and
+/// spilled layer, the experts the tile routes to, after reading its routing back: the copies
+/// stall the card and the same experts cross PCIe once per tile.
+///
+/// The arithmetic is the tile loop's: every tile runs the same recipes on the same rows (the
+/// layer recipes bound to the tile's parts of the super-tile buffers), so the rows of a tile
+/// are bit for bit the tile loop's. `None` when the load does not spill, the prompt is short,
+/// or a mode needs the tile loop (calibration, prefill profile, drafter taps, lanes).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_super(
+    eng: &mut Qwen3Engine,
+    prompt_ids: &[i32],
+    start: usize,
+    resume: usize,
+    gdn_parity: &mut usize,
+    vis_layout: Option<&PromptLayout>,
+    is_cancelled: &dyn Fn() -> bool,
+    pf_launch: &mut u64,
+) -> Result<Option<SuperEnd>, String> {
+    let tile = eng.prefill_tile;
+    let n_layers = eng.spec.n_layers as usize;
+    let Some(sb) = eng.moe_rx.sup else {
+        return Ok(None);
+    };
+    let taps = eng.specdec.as_ref().is_some_and(|sd| {
+        (0..n_layers).any(|l| sd.prefill_io(l, 1, 2) != (1, 2))
+    });
+    let ready = eng.moe_slots.is_some()
+        && eng.calib.is_none()
+        && !eng.pf.opts.profile
+        && eng.lanes.is_none()
+        && !taps
+        && tile > 0
+        && eng.moe_rx.staged_all.is_some();
+    if !ready || ((prompt_ids.len().saturating_sub(start)) as u64) / tile.max(1) < SUPER_MIN_TILES {
+        return Ok(None);
+    }
+    let has_gdn = !eng.gdn_state.is_empty();
+    let row_bytes = eng.spec.hidden * 2;
+    let x_each = row_bytes * tile;
+    let ek = eng.spec.experts_per_tok;
+    let ne = eng.spec.n_experts;
+    let mut pos = start;
+    let mut done_tiles = 0u64;
+    let mut final_x = 0u64;
+    let rx_done = eng
+        .dev
+        .create_event(false)
+        .map_err(|e| format!("super-tile prefill: event: {e}"))?;
+    let mut rx_pending = false;
+    while ((prompt_ids.len() - pos) as u64) / tile >= SUPER_MIN_TILES {
+        if is_cancelled() {
+            return Ok(Some(SuperEnd {
+                pos,
+                tiles: done_tiles,
+                final_x,
+                cancelled: true,
+            }));
+        }
+        let n_tiles = (((prompt_ids.len() - pos) as u64) / tile).min(SUPER_TILES);
+        let t_super = prefill::now();
+        // recipes of every tile (the last tiles of a long prompt read more cache chunks)
+        let (p0s, maxc) = (pos as u64, eng.max_chunks);
+        let nch_of = move |t: u64| (p0s + (t + 1) * tile).div_ceil(KV_CHUNK).clamp(1, maxc);
+        eng.ensure_embed_recipe(tile)?;
+        for t in 0..n_tiles {
+            eng.ensure_attn_layer_recipe(tile, nch_of(t))?;
+        }
+        if has_gdn {
+            eng.ensure_lin_layer_recipe(tile)?;
+        }
+        ensure(eng, tile)?;
+        // every tile's ids and cursor in one synchronised upload
+        let ids_bytes = (tile * 4) as usize;
+        let cur_base = (n_tiles as usize * ids_bytes).next_multiple_of(64);
+        let mut xfers = vec![(0usize, n_tiles as usize * ids_bytes, sb.ids)];
+        for t in 0..n_tiles as usize {
+            let p0 = pos + t * tile as usize;
+            for (k, &id) in prompt_ids[p0..p0 + tile as usize].iter().enumerate() {
+                let at = t * ids_bytes + k * 4;
+                eng.stage_io.as_mut_slice()[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            }
+            eng.stage_prefill_cursor(cur_base + t * 64, p0, resume)?;
+            xfers.push((cur_base + t * 64, 8, tile_part(sb.cur, t as u64, SUPER_CURSOR_BYTES)?));
+        }
+        eng.dev
+            .copy_h2d_pinned_batch_sync(&eng.stage_io, &xfers)
+            .map_err(|e| format!("upload super-tile ids / cursors: {e}"))?;
+        // embeddings of every tile, then the image rows the tiles hold
+        for t in 0..n_tiles {
+            let mut pool = BTreeMap::new();
+            pool.insert("embed_table".to_string(), eng.weights_addr["embed_table"]);
+            pool.insert("ids".to_string(), tile_part(sb.ids, t, tile * 4)?);
+            let x0 = tile_part(sb.x[0], t, x_each)?;
+            pool.insert("x0".to_string(), x0);
+            let r = &eng.embed_recipes[&tile];
+            let bind = select_exact_bindings(r, &pool)?;
+            prof_rt::before_prefill_launch(&mut eng.prof, &eng.dev, *pf_launch)?;
+            *pf_launch += 1;
+            r.launch_checked(&eng.dev, &bind)
+                .map_err(|e| format!("launch super-tile embed: {e}"))?;
+            if let Some(layout) = vis_layout {
+                eng.vision_splice_tile(layout, pos + (t * tile) as usize, tile as usize, x0)?;
+            }
+        }
+        for l in 0..n_layers {
+            let (xin, xout) = (sb.x[l % 2], sb.x[(l + 1) % 2]);
+            let attn = eng.spec.is_full_attention_layer(l);
+            let spilled = eng.spec.moe_slots.layer_slots(l as u64, eng.spec.n_layers, ne) < ne;
+            // the layer's own part of every tile, its routed-expert inputs kept per tile
+            for t in 0..n_tiles {
+                let tile_idx = (pos as u64) / tile + t;
+                let mut pool = if attn {
+                    eng.pf.attn_pool(tile, nch_of(t))
+                } else {
+                    eng.pf.lin_pool(tile)
+                };
+                pool.insert("x_in".to_string(), tile_part(xin, t, x_each)?);
+                pool.insert("L_out".to_string(), tile_part(xout, t, x_each)?);
+                for (name, base, each) in [
+                    ("L_h2", sb.h2, x_each),
+                    ("L_x2", sb.x2, x_each),
+                    ("L_mo", sb.mo, x_each),
+                    ("L_rid", sb.rid, ek * 4 * tile),
+                    ("L_rwb", sb.rwb, ek * 2 * tile),
+                ] {
+                    pool.insert(name.to_string(), tile_part(base, t, each)?);
+                }
+                if let Some(&ones) = eng.weights_addr.get("norm_ones") {
+                    pool.insert("norm_ones".to_string(), ones);
+                }
+                let suffixes: &[&str] = if attn {
+                    &["w_in", "w_post", "W_qg", "W_k", "W_v", "qn_w", "kn_w", "W_o", "W_gate", "W_up", "W_down"]
+                } else {
+                    &[
+                        "w_in", "w_post", "W_qkvz", "W_ba", "conv_w", "conv_b", "A_log", "dt_bias", "norm_w",
+                        "W_o", "W_gate", "W_up", "W_down",
+                    ]
+                };
+                for suffix in suffixes {
+                    pool.insert(format!("L_{suffix}"), eng.weights_addr[&format!("L{l}_{suffix}")]);
+                }
+                crate::engine::moe::bind_ext_layer_weights(&eng.weights_addr, l, &mut pool);
+                let recipe = if attn {
+                    pool.insert("cursor".to_string(), tile_part(sb.cur, t, SUPER_CURSOR_BYTES)?);
+                    pool.insert("rope_c".to_string(), eng.weights_addr["rope_c"]);
+                    pool.insert("rope_s".to_string(), eng.weights_addr["rope_s"]);
+                    if let Some(&addr) = eng.pf.vshadows.get(&l) {
+                        pool.insert("L_vnat8".to_string(), addr);
+                    }
+                    pool.insert("L_kcache".to_string(), eng.kv_addr[&format!("L{l}_kcache")].0);
+                    pool.insert("L_vcache".to_string(), eng.kv_addr[&format!("L{l}_vcache")].0);
+                    &eng.attn_layer_recipes[&(tile, nch_of(t))]
+                } else {
+                    let io = prefix_cache::state_io(
+                        &eng.gdn_state[&l],
+                        &eng.prefix_slots,
+                        &eng.prefix_plan,
+                        tile,
+                        l,
+                        tile_idx,
+                        (*gdn_parity + t as usize) % 2,
+                    )?;
+                    pool.insert("zero_slot".to_string(), eng.weights_addr["zero_slot"]);
+                    pool.insert("L_S_in".to_string(), io.s_in);
+                    pool.insert("L_S_out".to_string(), io.s_out);
+                    pool.insert("L_cs_in".to_string(), io.cs_in);
+                    pool.insert("L_cs_out".to_string(), io.cs_out);
+                    &eng.lin_layer_recipes[&tile]
+                };
+                let bind = select_exact_bindings(recipe, &pool)?;
+                prof_rt::before_prefill_launch(&mut eng.prof, &eng.dev, *pf_launch)?;
+                *pf_launch += 1;
+                recipe
+                    .launch_checked(&eng.dev, &bind)
+                    .map_err(|e| format!("launch super-tile layer {l} tile {t}: {e}"))?;
+            }
+            // a spilled layer: every expert in no slot to the staging tensors and the layer's
+            // prefill table, once the previous spilled layer's experts have been read
+            let rx = if spilled {
+                if rx_pending {
+                    rx_done
+                        .synchronize()
+                        .map_err(|e| format!("super-tile prefill: wait for the staged experts' readers: {e}"))?;
+                }
+                let rt = eng
+                    .moe_slots
+                    .as_mut()
+                    .ok_or("super-tile prefill: a spilled layer without the slot runtime")?;
+                rt.stage_all(&eng.dev, l, sb.ptab)?;
+                eng.moe_rx
+                    .staged_all
+                    .as_ref()
+                    .filter(|(t, _)| *t == tile)
+                    .map(|(_, r)| r)
+                    .ok_or("super-tile prefill: no super-tile recipe of the tile's width")?
+            } else {
+                eng.moe_rx
+                    .recipes
+                    .get(&tile)
+                    .ok_or_else(|| format!("routed-experts prefill recipe T={tile} was not prepared"))?
+            };
+            let mut pool = BTreeMap::new();
+            for key in ["EW12", "EW3"] {
+                pool.insert(format!("L_{key}"), eng.weights_addr[&format!("L{l}_{key}")]);
+                pool.insert(
+                    format!("{}{key}", moe::STAGE_PFX),
+                    eng.weights_addr.get(&format!("{}{key}", moe::STAGE_PFX)).copied().unwrap_or(0),
+                );
+            }
+            if spilled {
+                let li = eng
+                    .moe_slots
+                    .as_ref()
+                    .and_then(|rt| rt.layers().iter().position(|&x| x == l))
+                    .ok_or("super-tile prefill: layer not in the slot runtime")?;
+                let n_sp = eng.moe_slots.as_ref().map_or(0, |rt| rt.layers().len()) as u64;
+                let ptab = if crate::verified::ms_part_room(li as u64, n_sp) {
+                    crate::verified::ms_part_off(li as u64, ne * 4).and_then(|o| sb.ptab.checked_add(o))
+                } else {
+                    None
+                }
+                .ok_or("super-tile prefill: prefill table past its buffer")?;
+                pool.insert("rx_ptab".to_string(), ptab);
+                pool.insert("rx_pblk".to_string(), sb.pblk);
+                pool.insert(moe::GATE_CTL.to_string(), eng.weights_addr[moe::GATE_CTL]);
+            }
+            for t in 0..n_tiles {
+                for (name, base, each) in [
+                    ("rx_h2", sb.h2, x_each),
+                    ("rx_x2", sb.x2, x_each),
+                    ("rx_mo", sb.mo, x_each),
+                    ("rx_rid", sb.rid, ek * 4 * tile),
+                    ("rx_rwb", sb.rwb, ek * 2 * tile),
+                ] {
+                    pool.insert(name.to_string(), tile_part(base, t, each)?);
+                }
+                pool.insert("L_out".to_string(), tile_part(xout, t, x_each)?);
+                let bind = select_exact_bindings(rx, &pool)?;
+                rx.launch_checked(&eng.dev, &bind)
+                    .map_err(|e| format!("launch super-tile routed experts of layer {l} tile {t}: {e}"))?;
+            }
+            if spilled {
+                rx_done
+                    .record_compute(&eng.dev)
+                    .map_err(|e| format!("super-tile prefill: record: {e}"))?;
+                rx_pending = true;
+            }
+        }
+        // the drafter's context of every tile, from the tile's final rows and cursor
+        let x_final = sb.x[n_layers % 2];
+        if eng.specdec.is_some() {
+            let keep = (eng.pf_x0, eng.pf_x1, eng.pf_cursor);
+            let mut res = Ok(());
+            for t in 0..n_tiles {
+                let xf = tile_part(x_final, t, x_each)?;
+                eng.pf_x0 = xf;
+                eng.pf_x1 = xf;
+                eng.pf_cursor = tile_part(sb.cur, t, SUPER_CURSOR_BYTES)?;
+                res = spec::prefill_tile_hook(eng, (pos as u64) + t * tile, tile);
+                if res.is_err() {
+                    break;
+                }
+            }
+            (eng.pf_x0, eng.pf_x1, eng.pf_cursor) = keep;
+            res?;
+        }
+        eng.pf.timers.submit_ms += prefill::ms_since(t_super);
+        let t_wait = prefill::now();
+        unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
+            .map_err(|e| format!("sync super-tile prefill at pos={pos}: {e}"))?;
+        rx_pending = false;
+        eng.pf.timers.wait_ms += prefill::ms_since(t_wait);
+        eng.pf.timers.tiles += n_tiles;
+        eng.pf.timers.launches += n_tiles * (2 * n_layers as u64 + 1);
+        final_x = tile_part(x_final, n_tiles - 1, x_each)?;
+        for t in 0..n_tiles {
+            let nch = nch_of(t);
+            if has_gdn {
+                *gdn_parity ^= 1;
+            }
+            pos += tile as usize;
+            done_tiles += 1;
+            ins_rt::prefill_rows(eng, pos as u64);
+            eng.prefix
+                .tiles_done(prompt_ids, &eng.prefix_images, pos as u64 / tile);
+            let (spec, pf, max_ctx) = (&eng.spec, &eng.pf, eng.max_ctx);
+            eng.live.prefill_tile(pos as u64, n_layers as u64 + 1, (tile << 16) | nch, || {
+                let attn = (spec.n_full_attention_layers() > 0).then(|| pf.attn_graph(spec, tile, max_ctx, nch, &[]));
+                let lin = has_gdn.then(|| pf.lin_graph(spec, tile, &[]));
+                qwen3_traffic::prefill_tile_of(spec, tile, nch, attn.as_ref(), lin.as_ref())
+            });
+        }
+    }
+    Ok(Some(SuperEnd {
+        pos,
+        tiles: done_tiles,
+        final_x,
+        cancelled: false,
+    }))
 }

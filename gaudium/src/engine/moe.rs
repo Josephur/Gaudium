@@ -388,6 +388,75 @@ pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64, stage: bool) -> Grap
     gb
 }
 
+/// Name of the routed-experts recipe of a spilled layer's super-tile prefill (see
+/// [`build_prefill_routed_all_graph`]).
+pub fn prefill_routed_all_name(spec: &ModelSpec, t: u64) -> Option<String> {
+    spec.moe_slots
+        .spill(spec.n_experts)
+        .map(|(s, x)| format!("g_moe_rxa_T{t}_S{s}_X{x}"))
+}
+
+/// The routed experts and layer tail of one tile of a spilled layer when every expert in no slot
+/// is staged (`engine/moe_rt.rs`, super-tile prefill): the tile's expert ids are turned into slot
+/// or staging indices on the card through the layer's prefill table `rx_ptab` (i32 `{E}`, every
+/// expert named: its slot, or `S + j` for the `j`-th staged expert) by the slot gate kernel with
+/// `S + X` views, so no routing is read back to the host. The table names every expert, so the
+/// gate never waits; its block `rx_pblk` is written and never read.
+pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
+    let name = prefill_routed_all_name(spec, t).expect("a super-tile prefill recipe for a model whose experts all fit");
+    let (s, x) = spec.moe_slots.spill(spec.n_experts).expect("checked above");
+    let mut gb = GraphBuilder::new(name);
+    let hid = spec.hidden;
+    let ek = spec.experts_per_tok;
+    let ef = spec.moe_intermediate;
+    let h2 = gb.add_persistent_tensor("rx_h2", SynDataType::Bf16, &[hid, t]);
+    let rid = gb.add_persistent_tensor("rx_rid", SynDataType::Int32, &[ek, t]);
+    let rwb = gb.add_persistent_tensor("rx_rwb", SynDataType::Bf16, &[ek, t]);
+    let x2 = gb.add_persistent_tensor("rx_x2", SynDataType::Bf16, &[hid, t]);
+    let mo = gb.add_persistent_tensor("rx_mo", SynDataType::Bf16, &[hid, t]);
+    let table = gb.add_persistent_tensor("rx_ptab", SynDataType::Int32, &[spec.n_experts]);
+    let ctl = gb.get_or_add_persistent_tensor(GATE_CTL, SynDataType::Int32, &[GATE_FLAG_LANES]);
+    let blk = gb.add_persistent_tensor("rx_pblk", SynDataType::Int32, &[prefill_table_block_elems(spec, t)]);
+    let sid = gb.add_intermediate("rx_sid", SynDataType::Int32, &[ek, t]);
+    gb.add_node(
+        "gaudium_moe_slot_gate",
+        "rx_ptrans",
+        &[rid, table, ctl],
+        &[sid, blk],
+        &u32_params(&[(s + x) as u32]),
+    );
+    let mut experts = stacked_views(&mut gb, "L_", "EW12", hid, 2 * ef, s);
+    experts.extend(stacked_views(&mut gb, STAGE_PFX, "EW12", hid, 2 * ef, x));
+    experts.extend(stacked_views(&mut gb, "L_", "EW3", ef, hid, s));
+    experts.extend(stacked_views(&mut gb, STAGE_PFX, "EW3", ef, hid, x));
+    let mp = MoeParamsV4 {
+        activation: MOE_ACTIVATION_MODE_SILU,
+        experts_min: 0,
+        experts_max: (s + x) as u32 - 1,
+        flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
+        ..MoeParamsV4::default()
+    };
+    let r = gb.add_intermediate("rx_r", SynDataType::Bf16, &[hid, t]);
+    let mut inputs = vec![h2, sid, rwb];
+    inputs.extend_from_slice(&experts);
+    gb.add_node("moe_bf16", "rx_moe", &inputs, &[r], crate::synapse::ops::as_param_bytes(&mp));
+    let sr = gb.add_intermediate("rx_sr", SynDataType::Bf16, &[hid, t]);
+    gb.op_add_bf16("rx_sr_add", mo, r, sr);
+    let out = gb.add_persistent_tensor("L_out", SynDataType::Bf16, &[hid, t]);
+    gb.op_add_bf16("rx_out_add", x2, sr, out);
+    gb
+}
+
+/// i32 elements of the translation block of a super-tile prefill tile of `t` rows: the flag
+/// vector and room for the tile's ids, in whole 64-lane vectors (what the slot gate writes).
+/// (`ms_gate_ids` of the tile's assignments: `ms_gate_ids_covers`, `ms_gate_ids_whole`).
+pub fn prefill_table_block_elems(spec: &ModelSpec, t: u64) -> u64 {
+    let ids = crate::verified::ms_need(spec.experts_per_tok, t)
+        .and_then(crate::verified::ms_gate_ids)
+        .expect("a prefill tile's expert ids overflow");
+    GATE_FLAG_LANES + ids
+}
+
 /// Binds layer `l`'s extra weights (see [`is_ext_layer_weight`]) under their generic per-layer
 /// prefill names: `L<l>_<suffix>` -> `L_<suffix>`.
 pub(crate) fn bind_ext_layer_weights(
@@ -993,6 +1062,22 @@ mod tests {
         let rv = rx.node_io_views();
         let n = rv.iter().find(|n| n.guid == "moe_bf16").unwrap();
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
+        // super-tile prefill of a spilled layer: the tile's ids turned into slot or staging
+        // indices on the card through the layer's prefill table, then the slots and the staging
+        let ra = build_prefill_routed_all_graph(&spec, 256);
+        assert_eq!(ra.recipe_name(), "g_moe_rxa_T256_S239_X17");
+        let ras = ra.persistent_tensor_specs();
+        let aget = |n: &str| ras.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(aget("rx_ptab").unwrap().2, vec![256]);
+        assert_eq!(aget("rx_pblk").unwrap().2, vec![64 + 8 * 256]);
+        assert_eq!(aget("L_EW12").unwrap().2, vec![2048, 1024, 239]);
+        assert_eq!(aget("MS_EW3").unwrap().2, vec![512, 2048, 17]);
+        let rav = ra.node_io_views();
+        let tr = rav.iter().find(|n| n.guid == "gaudium_moe_slot_gate").unwrap();
+        let mo = rav.iter().find(|n| n.guid == "moe_bf16").unwrap();
+        assert_eq!(mo.inputs.len(), 3 + 2 * 256);
+        assert_eq!(mo.inputs[1].id, tr.outputs[0].id);
+        assert_eq!(prefill_table_block_elems(&spec, 5), 64 + 64);
         // a cap that holds every expert spills nothing
         let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
         assert_eq!(all.plan, crate::verified::MsPlan::MsAll);
