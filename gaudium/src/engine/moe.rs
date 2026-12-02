@@ -1000,7 +1000,23 @@ mod tests {
         let half = crate::engine::moe_slots::SlotPlan::new(&spec, budget, 20 * per_layer, 5).unwrap();
         assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 222));
         assert_eq!(half.spilled_layers(), (20..40).collect::<Vec<_>>());
-        // too little host memory for the spill: refused with the numbers
-        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, budget, per_layer, 5).is_err());
+        // too little host memory for the spill: refused with the numbers, and with the cap this
+        // host memory allows and the host memory this cap needs
+        let e = crate::engine::moe_slots::SlotPlan::new(&spec, budget, per_layer, 5).unwrap_err();
+        assert!(e.contains("the smallest cap is") && e.contains("--moe-cache-mb "), "{e}");
+        assert!(e.contains("This cap needs") && e.contains("--moe-cache-host-mb "), "{e}");
+        let mib = |s: &str, flag: &str| -> u64 {
+            let at = s.find(flag).unwrap() + flag.len();
+            s[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap()
+        };
+        let cap = mib(&e, "--moe-cache-mb ") << 20;
+        let host = mib(&e, "--moe-cache-host-mb ") << 20;
+        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, cap, per_layer, 5).is_ok());
+        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, cap - (1 << 20), per_layer, 5).is_err());
+        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, budget, host, 5).is_ok());
+        assert!(crate::engine::moe_slots::SlotPlan::new(&spec, budget, host - per_layer, 5).is_err());
+        // a cap no host memory can make work says so
+        let e = crate::engine::moe_slots::SlotPlan::new(&spec, per_layer, u64::MAX / 2, 5).unwrap_err();
+        assert!(e.contains("No host memory makes this cap work"), "{e}");
     }
 }
