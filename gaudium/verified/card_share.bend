@@ -10,6 +10,8 @@ import lemmas.bend as G
 #     granted it the card, gives the lock back only after a release whose device check passed,
 #     leaves the queue when no request needs the card any more, and gives back a grant that came
 #     after it stopped waiting;
+#   - a model switch keeps the lock: the old engine is dropped, the device check passes, the new
+#     one is opened (`CsEvReopen`);
 #   - what each transition asks of the shell (`cs_may_open`, `cs_joins_queue`,
 #     `cs_leaves_queue`, `cs_unlocks`);
 #   - the idle rules (`cs_idle_action`): never release while a request runs or a model loads;
@@ -58,6 +60,8 @@ type CsEvent is Data:
   CsEvReleaseStuck{}
   # look at the device again
   CsEvRecheck{}
+  # the engine was dropped to load another model and the device check passed (the lock is kept)
+  CsEvReopen{}
 
 type CsAction is Data:
   CsKeep{}
@@ -85,6 +89,8 @@ def cs_step(s: CsState, ev: CsEvent) -> CsState:
       CsYielding{}
     case CsHeld{} CsEvYield{}:
       CsYielding{}
+    case CsHeld{} CsEvReopen{}:
+      CsOpening{}
     case CsYielding{} CsEvReleased{}:
       CsOff{}
     case CsYielding{} CsEvReleaseStuck{}:
@@ -141,6 +147,13 @@ def cs_is_held(s: CsState) -> Bool:
 def cs_ev_is_grant(ev: CsEvent) -> Bool:
   match ev:
     case CsEvGranted{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_is_reopen(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvReopen{}:
       True{}
     case _:
       False{}
@@ -263,13 +276,13 @@ def cs_after_le(+yield_s: Nat, +pause_s: Nat, +waited_s: Nat, +fair_s: Nat) -> {
 # 5. Laws: the state machine
 # ============================================================================
 
-# promise: the device is opened only on the transition from waiting in the queue to the queue's grant.
+# promise: the device is opened only on the queue's grant to a waiting server, or to load another model while the server keeps the lock it was granted.
 # harm: a server that opens the device without a grant can start beside another job and crash both.
 # catches: CsOff + CsEvWant goes straight to CsOpening (re-acquire without queueing)
 law cs_open_only_from_grant:
   for +s: CsState
   for +ev: CsEvent
-  {Bool.and(cs_starts_open(s, ev), Bool.not(Bool.and(cs_has_ticket(s), cs_ev_is_grant(ev)))) == False{} : Bool}
+  {Bool.and(cs_starts_open(s, ev), Bool.not(Bool.or(Bool.and(cs_has_ticket(s), cs_ev_is_grant(ev)), Bool.and(cs_is_held(s), cs_ev_is_reopen(ev))))) == False{} : Bool}
 
 def cs_open_only_from_grant(s, ev):
   match s ev:
@@ -283,6 +296,7 @@ def cs_open_only_from_grant(s, ev):
     case CsOff{} CsEvReleased{}: {==}
     case CsOff{} CsEvReleaseStuck{}: {==}
     case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
     case CsQueued{} CsEvWant{}: {==}
     case CsQueued{} CsEvGranted{}: {==}
     case CsQueued{} CsEvRefused{}: {==}
@@ -293,6 +307,7 @@ def cs_open_only_from_grant(s, ev):
     case CsQueued{} CsEvReleased{}: {==}
     case CsQueued{} CsEvReleaseStuck{}: {==}
     case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
     case CsOpening{} CsEvWant{}: {==}
     case CsOpening{} CsEvGranted{}: {==}
     case CsOpening{} CsEvRefused{}: {==}
@@ -303,6 +318,7 @@ def cs_open_only_from_grant(s, ev):
     case CsOpening{} CsEvReleased{}: {==}
     case CsOpening{} CsEvReleaseStuck{}: {==}
     case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
     case CsHeld{} CsEvWant{}: {==}
     case CsHeld{} CsEvGranted{}: {==}
     case CsHeld{} CsEvRefused{}: {==}
@@ -313,6 +329,7 @@ def cs_open_only_from_grant(s, ev):
     case CsHeld{} CsEvReleased{}: {==}
     case CsHeld{} CsEvReleaseStuck{}: {==}
     case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
     case CsYielding{} CsEvWant{}: {==}
     case CsYielding{} CsEvGranted{}: {==}
     case CsYielding{} CsEvRefused{}: {==}
@@ -323,6 +340,7 @@ def cs_open_only_from_grant(s, ev):
     case CsYielding{} CsEvReleased{}: {==}
     case CsYielding{} CsEvReleaseStuck{}: {==}
     case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
     case CsStuck{} CsEvWant{}: {==}
     case CsStuck{} CsEvGranted{}: {==}
     case CsStuck{} CsEvRefused{}: {==}
@@ -333,6 +351,7 @@ def cs_open_only_from_grant(s, ev):
     case CsStuck{} CsEvReleased{}: {==}
     case CsStuck{} CsEvReleaseStuck{}: {==}
     case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
 
 # promise: the queue's lock is given back only when a release finishes with its device check passed.
 # harm: giving the lock back while the engine may still hold the device lets the next job open it on top.
@@ -354,6 +373,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsOff{} CsEvReleased{}: {==}
     case CsOff{} CsEvReleaseStuck{}: {==}
     case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
     case CsQueued{} CsEvWant{}: {==}
     case CsQueued{} CsEvGranted{}: {==}
     case CsQueued{} CsEvRefused{}: {==}
@@ -364,6 +384,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsQueued{} CsEvReleased{}: {==}
     case CsQueued{} CsEvReleaseStuck{}: {==}
     case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
     case CsOpening{} CsEvWant{}: {==}
     case CsOpening{} CsEvGranted{}: {==}
     case CsOpening{} CsEvRefused{}: {==}
@@ -374,6 +395,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsOpening{} CsEvReleased{}: {==}
     case CsOpening{} CsEvReleaseStuck{}: {==}
     case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
     case CsHeld{} CsEvWant{}: {==}
     case CsHeld{} CsEvGranted{}: {==}
     case CsHeld{} CsEvRefused{}: {==}
@@ -384,6 +406,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsHeld{} CsEvReleased{}: {==}
     case CsHeld{} CsEvReleaseStuck{}: {==}
     case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
     case CsYielding{} CsEvWant{}: {==}
     case CsYielding{} CsEvGranted{}: {==}
     case CsYielding{} CsEvRefused{}: {==}
@@ -394,6 +417,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsYielding{} CsEvReleased{}: {==}
     case CsYielding{} CsEvReleaseStuck{}: {==}
     case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
     case CsStuck{} CsEvWant{}: {==}
     case CsStuck{} CsEvGranted{}: {==}
     case CsStuck{} CsEvRefused{}: {==}
@@ -404,6 +428,7 @@ def cs_unlock_only_after_release(s, ev):
     case CsStuck{} CsEvReleased{}: {==}
     case CsStuck{} CsEvReleaseStuck{}: {==}
     case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
 
 # promise: the server never waits in the queue for a card it already holds.
 # harm: a ticket beside the lock would hand the server a second grant, or block every job behind it.
@@ -638,6 +663,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsOff{} CsEvReleased{}: {==}
     case CsOff{} CsEvReleaseStuck{}: {==}
     case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
     case CsQueued{} CsEvWant{}: {==}
     case CsQueued{} CsEvGranted{}: {==}
     case CsQueued{} CsEvRefused{}: {==}
@@ -648,6 +674,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsQueued{} CsEvReleased{}: {==}
     case CsQueued{} CsEvReleaseStuck{}: {==}
     case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
     case CsOpening{} CsEvWant{}: {==}
     case CsOpening{} CsEvGranted{}: {==}
     case CsOpening{} CsEvRefused{}: {==}
@@ -658,6 +685,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsOpening{} CsEvReleased{}: {==}
     case CsOpening{} CsEvReleaseStuck{}: {==}
     case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
     case CsHeld{} CsEvWant{}: {==}
     case CsHeld{} CsEvGranted{}: {==}
     case CsHeld{} CsEvRefused{}: {==}
@@ -668,6 +696,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsHeld{} CsEvReleased{}: {==}
     case CsHeld{} CsEvReleaseStuck{}: {==}
     case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
     case CsYielding{} CsEvWant{}: {==}
     case CsYielding{} CsEvGranted{}: {==}
     case CsYielding{} CsEvRefused{}: {==}
@@ -678,6 +707,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsYielding{} CsEvReleased{}: {==}
     case CsYielding{} CsEvReleaseStuck{}: {==}
     case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
     case CsStuck{} CsEvWant{}: {==}
     case CsStuck{} CsEvGranted{}: {==}
     case CsStuck{} CsEvRefused{}: {==}
@@ -688,6 +718,7 @@ def cs_lock_only_from_grant(s, ev):
     case CsStuck{} CsEvReleased{}: {==}
     case CsStuck{} CsEvReleaseStuck{}: {==}
     case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
 
 # promise: every path that ends the server's use of the card (a yield, a failed load, a grant that came too late, a repeated device check) gives the lock back once the device check passes.
 # harm: a path that never unlocks keeps every other job off the card with nothing running on it.
@@ -727,6 +758,7 @@ def cs_joins_only_new(s, ev):
     case CsOff{} CsEvReleased{}: {==}
     case CsOff{} CsEvReleaseStuck{}: {==}
     case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
     case CsQueued{} CsEvWant{}: {==}
     case CsQueued{} CsEvGranted{}: {==}
     case CsQueued{} CsEvRefused{}: {==}
@@ -737,6 +769,7 @@ def cs_joins_only_new(s, ev):
     case CsQueued{} CsEvReleased{}: {==}
     case CsQueued{} CsEvReleaseStuck{}: {==}
     case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
     case CsOpening{} CsEvWant{}: {==}
     case CsOpening{} CsEvGranted{}: {==}
     case CsOpening{} CsEvRefused{}: {==}
@@ -747,6 +780,7 @@ def cs_joins_only_new(s, ev):
     case CsOpening{} CsEvReleased{}: {==}
     case CsOpening{} CsEvReleaseStuck{}: {==}
     case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
     case CsHeld{} CsEvWant{}: {==}
     case CsHeld{} CsEvGranted{}: {==}
     case CsHeld{} CsEvRefused{}: {==}
@@ -757,6 +791,7 @@ def cs_joins_only_new(s, ev):
     case CsHeld{} CsEvReleased{}: {==}
     case CsHeld{} CsEvReleaseStuck{}: {==}
     case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
     case CsYielding{} CsEvWant{}: {==}
     case CsYielding{} CsEvGranted{}: {==}
     case CsYielding{} CsEvRefused{}: {==}
@@ -767,6 +802,7 @@ def cs_joins_only_new(s, ev):
     case CsYielding{} CsEvReleased{}: {==}
     case CsYielding{} CsEvReleaseStuck{}: {==}
     case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
     case CsStuck{} CsEvWant{}: {==}
     case CsStuck{} CsEvGranted{}: {==}
     case CsStuck{} CsEvRefused{}: {==}
@@ -777,6 +813,7 @@ def cs_joins_only_new(s, ev):
     case CsStuck{} CsEvReleased{}: {==}
     case CsStuck{} CsEvReleaseStuck{}: {==}
     case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
 
 # promise: the shell stops the waiter only when the server had a ticket and has none after the transition.
 # harm: a waiter stopped while the server still counts on its ticket leaves requests waiting for a grant that never comes.
@@ -798,6 +835,7 @@ def cs_leaves_only_gone(s, ev):
     case CsOff{} CsEvReleased{}: {==}
     case CsOff{} CsEvReleaseStuck{}: {==}
     case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
     case CsQueued{} CsEvWant{}: {==}
     case CsQueued{} CsEvGranted{}: {==}
     case CsQueued{} CsEvRefused{}: {==}
@@ -808,6 +846,7 @@ def cs_leaves_only_gone(s, ev):
     case CsQueued{} CsEvReleased{}: {==}
     case CsQueued{} CsEvReleaseStuck{}: {==}
     case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
     case CsOpening{} CsEvWant{}: {==}
     case CsOpening{} CsEvGranted{}: {==}
     case CsOpening{} CsEvRefused{}: {==}
@@ -818,6 +857,7 @@ def cs_leaves_only_gone(s, ev):
     case CsOpening{} CsEvReleased{}: {==}
     case CsOpening{} CsEvReleaseStuck{}: {==}
     case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
     case CsHeld{} CsEvWant{}: {==}
     case CsHeld{} CsEvGranted{}: {==}
     case CsHeld{} CsEvRefused{}: {==}
@@ -828,6 +868,7 @@ def cs_leaves_only_gone(s, ev):
     case CsHeld{} CsEvReleased{}: {==}
     case CsHeld{} CsEvReleaseStuck{}: {==}
     case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
     case CsYielding{} CsEvWant{}: {==}
     case CsYielding{} CsEvGranted{}: {==}
     case CsYielding{} CsEvRefused{}: {==}
@@ -838,6 +879,7 @@ def cs_leaves_only_gone(s, ev):
     case CsYielding{} CsEvReleased{}: {==}
     case CsYielding{} CsEvReleaseStuck{}: {==}
     case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
     case CsStuck{} CsEvWant{}: {==}
     case CsStuck{} CsEvGranted{}: {==}
     case CsStuck{} CsEvRefused{}: {==}
@@ -848,6 +890,7 @@ def cs_leaves_only_gone(s, ev):
     case CsStuck{} CsEvReleased{}: {==}
     case CsStuck{} CsEvReleaseStuck{}: {==}
     case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
 
 # ============================================================================
 # 8. Laws: the idle rules' two sides

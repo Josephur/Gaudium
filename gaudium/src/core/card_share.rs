@@ -196,6 +196,21 @@ mod tests {
     }
 
     #[test]
+    fn a_model_switch_keeps_the_lock_and_reopens() {
+        let mut m = CardMember::new();
+        run(
+            &mut m,
+            &[CsEvent::CsEvWant, CsEvent::CsEvGranted, CsEvent::CsEvLoaded],
+        );
+        let fx = run(&mut m, &[CsEvent::CsEvReopen]);
+        assert!(fx[0].open && !fx[0].unlock && !fx[0].join_queue && m.may_open());
+        // a reopen is not a way back in from outside the lock
+        let mut off = CardMember::new();
+        let fx = run(&mut off, &[CsEvent::CsEvReopen]);
+        assert!(!fx[0].open && off.state() == CsState::CsOff);
+    }
+
+    #[test]
     fn a_grant_after_the_cancel_is_given_back_without_opening() {
         let mut m = CardMember::new();
         let fx = run(&mut m, &[CsEvent::CsEvWant, CsEvent::CsEvCancel]);
