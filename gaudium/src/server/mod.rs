@@ -147,6 +147,9 @@ pub struct ServerConfig {
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
     pub lazy: bool,
+    /// `--mock-engine`: every model is served by the card-free stand-in engine
+    /// (`engine/mock.rs`) at this many tokens a second; `None`: the real engines.
+    pub mock_engine: Option<f64>,
     pub idle_park_secs: u64,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
@@ -767,12 +770,15 @@ impl AppState {
         drop(s);
 
         let info = self.engine_info_json(res_idx, last_warmup_s);
-        let holder_str = if state_str == "ready" || state_str == "loading" {
+        // the mock engine (`--mock-engine`) never holds the card
+        let mock = self.cfg.mock_engine.is_some();
+        let holds = !mock && (state_str == "ready" || state_str == "loading");
+        let holder_str = if holds {
             "\"server/gaudium-rust\""
         } else {
             "\"\""
         };
-        let card_holder_str = if state_str == "ready" || state_str == "loading" {
+        let card_holder_str = if holds {
             "\"server/gaudium-rust\""
         } else {
             "null"
@@ -795,7 +801,7 @@ impl AppState {
             out.push_str("\"type\":\"engine\",");
         }
         out.push_str(&format!(
-            "\"available\":true,\"mock\":false,\"state\":{},\"detail\":{},\"state_for_s\":{},\
+            "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},\
              \"holder\":{holder_str},\"owner\":\"server/gaudium-rust\",\"waiting_jobs\":{waiting_total},\
              \"idle_s\":{idle_for_s},\"idle_for_s\":{idle_for_s},{idle_yield}\
              \"idle_release_s\":{},\"idle_park_s\":{},\
@@ -1142,7 +1148,12 @@ impl AppState {
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
-        match load_engine(&qcfg) {
+        let loaded = match self.cfg.mock_engine {
+            Some(tok_s) => crate::engine::mock::MockEngine::load(&qcfg, tok_s)
+                .map(|e| Box::new(e) as Box<dyn GenEngine>),
+            None => load_engine(&qcfg),
+        };
+        match loaded {
             Ok(eng) => {
                 let dt = t0.elapsed().as_secs_f64();
                 let hbm = eng.hbm_bytes();
@@ -2121,6 +2132,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 cfg.host
             );
         }
+    }
+    if let Some(tok_s) = cfg.mock_engine {
+        eprintln!(
+            "[server] MOCK ENGINE (--mock-engine): no model runs and the card is never opened; every request gets a fixed reply at {tok_s} tokens a second"
+        );
     }
     eprintln!(
         "[server] listening on http://{0}/{1} (models: {2}, lazy={3}, idle_park={4}s, ui={5})",
