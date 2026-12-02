@@ -8,6 +8,7 @@ pub mod flight_recorder;
 pub mod graph;
 pub mod net_edma;
 pub mod ops;
+pub mod pin_watch;
 pub mod placement;
 pub mod profiler;
 pub mod recipe_cache;

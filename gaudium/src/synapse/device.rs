@@ -542,7 +542,8 @@ impl HpuDevice {
     }
 
     /// Maps host memory extents atomically for DMA using verified `HostPinGuard` (rolls back ALL
-    /// already-mapped extents if any single `synHostMap` fails!).
+    /// already-mapped extents if any single `synHostMap` fails!). Each extent's pin runs under the
+    /// stall watchdog ([`super::pin_watch`]); `what` names the region in its reports.
     ///
     /// # Safety
     /// `[base, base + sum(extents))` must point to valid, allocated host memory that remains
@@ -551,7 +552,11 @@ impl HpuDevice {
         &self,
         base: *const u8,
         extents: &[u64],
+        what: &str,
     ) -> Result<Vec<(*const u8, u64)>, SynapseError> {
+        let mut watch = super::pin_watch::Watch::new(what);
+        let count = extents.iter().filter(|&&sz| sz > 0).count();
+        let mut pinned = 0usize;
         let mut pin = HostPinGuard::new();
         let mut mapped: Vec<(*const u8, u64)> = Vec::with_capacity(extents.len());
         let mut offset = 0usize;
@@ -562,7 +567,10 @@ impl HpuDevice {
             }
             // SAFETY: Caller guarantees `[base, base + sum(extents))` is valid host memory.
             let ptr = unsafe { base.add(offset) };
-            let st = unsafe { (self.api.syn_host_map)(self.dev_id, sz, ptr as *const c_void) };
+            let st = watch.pin(pinned, count, sz, || unsafe {
+                (self.api.syn_host_map)(self.dev_id, sz, ptr as *const c_void)
+            });
+            pinned += 1;
             if st != SYN_SUCCESS {
                 pin.rollback();
                 self.host_unmap_extents(&mapped);
