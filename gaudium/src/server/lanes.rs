@@ -55,6 +55,12 @@ impl LaneHub {
         start
     }
 
+    /// Models whose lane session runs or is about to (its driver holds, or waits for, the
+    /// card's turn): requests that may need the card although none counts as waiting any more.
+    pub fn sessions(&self) -> u64 {
+        self.mu.lock().unwrap().iter().filter(|m| m.active).count() as u64
+    }
+
     /// Arrival of model `idx`'s oldest waiting request.
     pub fn oldest(&self, idx: usize) -> Option<Instant> {
         self.mu.lock().unwrap()[idx].queue.front().map(|(t, _)| *t)
