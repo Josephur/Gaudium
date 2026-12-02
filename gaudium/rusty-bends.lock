@@ -2720,6 +2720,18 @@ f08ab54b4cd2246e  ms_stage_sid_past_slots  law ms_stage_sid_past_slots : for + s
 9c3c0597764d1b51  ms_stage_sid_within  law ms_stage_sid_within : for + s : Nat for + j : Nat for + x : Nat { Bool.and ( Nat.is_lt ( j , x ) , Nat.is_le ( Nat.add ( s , x ) , ms_stage_sid ( s , j ) ) ) == False { } : Bool }
 # promise ms_stage_sid_within: the j-th of x staged experts is read inside the slots and staged experts the node is given.
 # harm ms_stage_sid_within: the expert-select node would read past its last expert view.
+224c783ce91a3a10  msp_bytes_no_more  law msp_bytes_no_more : for + parts : Nat for + tile : Nat for + width : Nat { Nat.is_lt ( msp_off ( parts , tile , width ) , msp_bytes ( parts , tile , width ) ) == False { } : Bool }
+# promise msp_bytes_no_more: a buffer ends where the part after its last planned one would start: the load allocates no bytes no part uses.
+# harm msp_bytes_no_more: the prefill buffers would take HBM the plan needs for context or experts.
+5af3dfc93efafb6c  msp_part_step  law msp_part_step : for + t : Nat for + rows : Nat for + width : Nat { Nat.is_lt ( msp_off ( 1n + t , rows , width ) , Nat.add ( msp_off ( t , rows , width ) , Nat.mul ( rows , width ) ) ) == False { } : Bool }
+# promise msp_part_step: consecutive parts never overlap: a tile's part ends where the next tile's part starts or before.
+# harm msp_part_step: a tile would overwrite the rows of the tile before it, which a later layer of that tile still reads.
+acb860b7506201e2  msp_part_within  law msp_part_within : for + t : Nat for + parts : Nat for + rows : Nat for + tile : Nat for + width : Nat { Bool.and ( msp_room ( t , parts , rows , tile ) , Nat.is_lt ( msp_bytes ( parts , tile , width ) , Nat.add ( msp_off ( t , rows , width ) , Nat.mul ( rows , width ) ) ) ) == False { } : Bool }
+# promise msp_part_within: a part of a tile no wider than the planned one ends inside the buffer the load sized, in every buffer.
+# harm msp_part_within: a tile's rows, routing or ids would be written past the buffer, into another tensor of the load.
+b62889318e3ce45b  msp_room_planned  law msp_room_planned : for + t : Nat for + x : Nat for + rows : Nat for + y : Nat { Bool.not ( msp_room ( t , Nat.add ( 1n + t , x ) , rows , Nat.add ( rows , y ) ) ) == False { } : Bool }
+# promise msp_room_planned: every part the load planned is admitted: any tile below the planned count, of any rows up to the planned tile.
+# harm msp_room_planned: a prompt whose tiles fit the buffers would be refused in the middle of its prefill.
 c27d0e7e0a739cda  mt_chat_template_needs_one  law mt_chat_template_needs_one : for + g : Bool for + b : Bool { mt_chat_is_template ( mt_cli_chat ( g , b , False { } ) ) == False { } : Bool }
 # promise mt_chat_template_needs_one: the command line never renders a chat prompt through a template the model does not have.
 4fa2d57c6e33a109  mt_checkpoint_never_file  law mt_checkpoint_never_file : for + f : Bool for + d : Bool { mt_is_file ( mt_source ( False { } , f , d ) ) == False { } : Bool }
