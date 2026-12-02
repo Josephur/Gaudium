@@ -244,4 +244,18 @@ mod tests {
         assert!(!tp_wanted(true, false, true, 1, 100, 10, 100), "no room for the readout");
         assert!(!tp_wanted(true, false, true, 0, 11, 10, 100), "no lanes is not one lane");
     }
+
+    #[test]
+    fn todays_offer_is_for_text_on_a_single_lane() {
+        use crate::verified::{tp_may_offer, tp_wanted};
+        for flag in [false, true] {
+            for ended in [false, true] {
+                for lanes in 0..=9 {
+                    assert!(!tp_may_offer(flag, true, ended, lanes), "media");
+                    assert!(!tp_wanted(flag, true, ended, lanes, 11, 10, 100), "media");
+                    assert_eq!(tp_may_offer(flag, false, ended, lanes), flag && ended && lanes == 1, "lanes {lanes}");
+                }
+            }
+        }
+    }
 }

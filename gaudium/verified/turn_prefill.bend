@@ -71,6 +71,7 @@ def tp_fits(+n_next: Nat, +n_prompt: Nat, +max_ctx: Nat) -> Bool:
 # ended:    the reply ended and was written whole (not cancelled, not failed): the client can send
 #           it back in its next turn
 # lanes:    the model's lanes (--parallel); the prefill runs on the single-stream engine only
+# Media and lanes are today's limits (pinned by a Rust test, not by laws): a later version may serve them.
 def tp_may_offer(flag: Bool, media: Bool, ended: Bool, lanes: Nat) -> Bool:
   Bool.and(flag, Bool.and(Bool.not(media), Bool.and(ended, Nat.is_eq(lanes, 1n))))
 
@@ -94,18 +95,6 @@ law tp_offer_needs_flag:
 def tp_offer_needs_flag(m, e, l):
   {==}
 
-# promise: a turn prefill never covers a conversation with images or videos.
-# harm: the prefill would write the image positions without the vision tower's embeddings, and the next request could take over wrong rows.
-# catches: tp_may_offer ignores media (Bool.not(media) replaced by True{}), so a conversation with an image is prefilled as text
-law tp_offer_refuses_media:
-  for +f: Bool
-  for +e: Bool
-  for +l: Nat
-  {tp_may_offer(f, True{}, e, l) == False{} : Bool}
-
-def tp_offer_refuses_media(f, e, l):
-  tp_and1_false(f)
-
 # promise: a reply that did not end whole (a cancel, an error) leaves no turn prefill.
 # harm: the opening of a turn that will not follow is prefilled, and a cancelled reply keeps the card busy after the client left.
 # catches: tp_may_offer ignores ended, so a cancelled reply still starts a prefill
@@ -117,19 +106,6 @@ law tp_offer_needs_an_ended_reply:
 
 def tp_offer_needs_an_ended_reply(f, m, l):
   tp_and2_false(f, Bool.not(m))
-
-# promise: a model served with several lanes never gets a turn prefill.
-# harm: the prefill would run on the single-stream path beside a lane session that owns the engine's state.
-# catches: tp_may_offer drops the lane test (Nat.is_eq(lanes, 1n) replaced by True{}), so a model with lanes is prefilled
-law tp_offer_one_lane_only:
-  for +f: Bool
-  for +m: Bool
-  for +e: Bool
-  for +l: Nat
-  {tp_may_offer(f, m, e, Nat.add(2n, l)) == False{} : Bool}
-
-def tp_offer_one_lane_only(f, m, e, l):
-  tp_and3_false(f, Bool.not(m), e)
 
 # promise: the whole decision never wants a turn prefill the first part would not offer.
 # harm: a conversation with images, a model with lanes, or a server without the flag gets a prefill after its opening is rendered.
