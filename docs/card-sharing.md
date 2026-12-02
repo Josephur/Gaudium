@@ -151,5 +151,3 @@ overlaps and nothing stands still.
 - A program that opens the device without the lock is noticed (P9), not stopped.
 - While the control node cannot be read (a reset, a driver reload) nothing is granted; an expired
   lease may then still be broken.
-- With several lanes (`--parallel`) a request that waits for the card gets no comment lines in its
-  stream; the engine endpoint and the Web UI say where it stands.
