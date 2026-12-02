@@ -109,12 +109,18 @@ pub const MAX_RATE: u32 = 192_000;
 /// lower of the two Nyquist rates. Only the input those output samples need is read.
 pub fn resample(samples: &[f32], from: u32, to: u32, max_out: usize) -> Vec<f32> {
     if from == to || samples.is_empty() {
-        return samples[..samples.len().min(max_out)].to_vec();
+        let n = crate::verified::af_samples(samples.len() as u64, max_out as u64) as usize;
+        return samples[..n].to_vec();
     }
     let ratio = f64::from(from) / f64::from(to);
     let fc = (1.0 / ratio).min(1.0);
     let half = 32.0 / fc;
-    let n_out = (((samples.len() as f64) / ratio).floor() as usize).min(max_out);
+    let n_out = crate::verified::af_resampled(
+        samples.len() as u64,
+        u64::from(from),
+        u64::from(to),
+        max_out as u64,
+    ) as usize;
     let mut out = Vec::with_capacity(n_out);
     for j in 0..n_out {
         let t = j as f64 * ratio;

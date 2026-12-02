@@ -55,6 +55,40 @@ law af_samples_covers:
 def af_samples_covers(n, c):
   af_samples_cover_go(n, c)
 
+# The samples a resampler makes from `len` samples at `from` Hz for `to` Hz: the whole clip at the
+# new rate (len * to / from, rounded down), at most `cap`. (0 for a rate of 0.)
+def af_rate_len(+len: Nat, +from: Nat, +to: Nat) -> Nat:
+  Nat.div(Nat.mul(len, to), from)
+
+def af_resampled(+len: Nat, +from: Nat, +to: Nat, +cap: Nat) -> Nat:
+  af_samples(af_rate_len(len, from, to), cap)
+
+# promise: a resampler never makes more samples than the clip lasts at the new rate or the cap allows.
+# harm: the output buffer is sized past the cap (memory a client controls), or samples are made past the end of the clip.
+# catches: af_resampled returns af_rate_len(len, from, to) (the cap ignored), so a long or low-rate file is resampled whole
+law af_resampled_within:
+  for +l: Nat
+  for +f: Nat
+  for +t: Nat
+  for +c: Nat
+  {Bool.and(Nat.is_le(af_resampled(l, f, t, c), af_rate_len(l, f, t)), Nat.is_le(af_resampled(l, f, t, c), c)) == True{} : Bool}
+
+def af_resampled_within(l, f, t, c):
+  af_samples_within(af_rate_len(l, f, t), c)
+
+# promise: a resampler makes the whole clip at the new rate unless it is longer than the cap, and then the cap's worth.
+# harm: the end of a resampled clip is dropped silently.
+# catches: af_resampled returns Nat.pred of the count, so the last sample of every resampled clip is dropped
+law af_resampled_covers:
+  for +l: Nat
+  for +f: Nat
+  for +t: Nat
+  for +c: Nat
+  {Bool.or(Nat.is_le(af_rate_len(l, f, t), af_resampled(l, f, t, c)), Nat.is_le(c, af_resampled(l, f, t, c))) == True{} : Bool}
+
+def af_resampled_covers(l, f, t, c):
+  af_samples_covers(af_rate_len(l, f, t), c)
+
 # ============================================================================
 # 2. Real frames
 # ============================================================================
