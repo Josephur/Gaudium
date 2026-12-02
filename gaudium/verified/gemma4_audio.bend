@@ -137,6 +137,17 @@ def g4a_tap_in_complete(o, k, l):
 def g4a_zero_row(+rows: Nat, +f0n: Nat) -> Nat:
   Nat.mul(Nat.mul(rows, 2n), f0n)
 
+# promise: a recipe holds no more stage-1 rows than two frames of bins a soft token, the zero row behind them.
+# harm: the tap table and stage 1's output hold rows no frame fills, and every clip's recipe grows with them.
+# catches: g4a_zero_row returns Nat.mul(Nat.mul(rows, 3n), f0n), so a recipe holds three stage-1 frames a soft token
+law g4a_zero_row_tight:
+  for +rows: Nat
+  for +f: Nat
+  {Nat.is_le(g4a_zero_row(rows, f), Nat.mul(Nat.mul(rows, 2n), f)) == True{} : Bool}
+
+def g4a_zero_row_tight(rows, f):
+  L.nat_le_refl(Nat.mul(Nat.mul(rows, 2n), f))
+
 # Whether a clip of `t0v` stage-1 frames fits a recipe of `rows` soft tokens (2 rows stage-1
 # frames).
 def g4a_clip_ok(+t0v: Nat, +rows: Nat) -> Bool:
@@ -554,9 +565,64 @@ law g4a_recipe_rows_covers:
 def g4a_recipe_rows_covers(n, bp, m):
   g4a_rows_cover.dec(n, bp, m, Nat.is_lt(m, n), {==})
 
+def g4a_min_l(+a: Nat, +b: Nat, +h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.min(a, b) == a : Nat}:
+  match a b:
+    case 0n _:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.min(1n+ap, 0n) == 1n+ap : Nat}, h)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.min(ap, bp), ap, g4a_min_l(ap, bp, h)) : {1n+_ == 1n+ap : Nat}
+      {==}
+
+def g4a_min_r(+a: Nat, +b: Nat, +h: {Nat.is_le(a, b) == False{} : Bool}) -> {Nat.min(a, b) == b : Nat}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      L.bool_absurd_tf({0n == 1n+bp : Nat}, h)
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.min(ap, bp), bp, g4a_min_r(ap, bp, h)) : {1n+_ == 1n+bp : Nat}
+      {==}
+
+def g4a_rows_whole.dec(+q: Nat, +bp: Nat, +m: Nat, c: Bool, +e: {c == Nat.is_le(Nat.mul(q, 1n+bp), m) : Bool}) -> {Bool.or(Nat.is_eq(Nat.min(Nat.mul(q, 1n+bp), m), m), Nat.is_eq(Nat.mod(Nat.min(Nat.mul(q, 1n+bp), m), 1n+bp), 0n)) == True{} : Bool}:
+  match c:
+    case True{}:
+      %Equal.sym(Nat, Nat.min(Nat.mul(q, 1n+bp), m), Nat.mul(q, 1n+bp), g4a_min_l(Nat.mul(q, 1n+bp), m, Equal.sym(Bool, True{}, Nat.is_le(Nat.mul(q, 1n+bp), m), e))) : {Bool.or(Nat.is_eq(_, m), Nat.is_eq(Nat.mod(_, 1n+bp), 0n)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.mod(Nat.mul(q, 1n+bp), 1n+bp), 0n, L.nat_mod_mul(q, bp)) : {Bool.or(Nat.is_eq(Nat.mul(q, 1n+bp), m), Nat.is_eq(_, 0n)) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(Nat.mul(q, 1n+bp), m))
+    case False{}:
+      %Equal.sym(Nat, Nat.min(Nat.mul(q, 1n+bp), m), m, g4a_min_r(Nat.mul(q, 1n+bp), m, Equal.sym(Bool, False{}, Nat.is_le(Nat.mul(q, 1n+bp), m), e))) : {Bool.or(Nat.is_eq(_, m), Nat.is_eq(Nat.mod(_, 1n+bp), 0n)) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_eq(m, m), True{}, G.g_nat_eq_refl(m)) : {Bool.or(_, Nat.is_eq(Nat.mod(m, 1n+bp), 0n)) == True{} : Bool}
+      {==}
+
+# promise: a clip's recipe holds a whole number of buckets, or it is the largest one the plan holds.
+# harm: a clip runs in a recipe of a length of its own, so each clip length compiles a new recipe and a raw piece of a whole bucket ends past the recipe's rows.
+# catches: g4a_round_up returns n (no rounding), so a clip of 9 tokens runs in a recipe of 9 rows
+law g4a_recipe_rows_whole:
+  for +n: Nat
+  for +bp: Nat
+  for +m: Nat
+  {Bool.or(Nat.is_eq(g4a_recipe_rows(n, 1n+bp, m), m), Nat.is_eq(Nat.mod(g4a_recipe_rows(n, 1n+bp, m), 1n+bp), 0n)) == True{} : Bool}
+
+def g4a_recipe_rows_whole(n, bp, m):
+  g4a_rows_whole.dec(Nat.div(Nat.add(n, bp), 1n+bp), bp, m, Nat.is_le(Nat.mul(Nat.div(Nat.add(n, bp), 1n+bp), 1n+bp), m), {==})
+
 # Feature columns behind a clip's tokens that its recipe may write: less than one bucket.
 def g4a_pad_cols(+b: Nat) -> Nat:
   g4a_prev(b)
+
+# promise: the feature buffer keeps less than one bucket of columns for the padding behind a clip.
+# harm: the padding allowance grows together with the rows a recipe may write behind its clip, and no bound holds either.
+# catches: g4a_pad_cols returns b, so the buffer keeps a whole bucket and a recipe may write one row too many
+law g4a_pad_cols_tight:
+  for +bp: Nat
+  {Nat.is_lt(g4a_pad_cols(1n+bp), 1n+bp) == True{} : Bool}
+
+def g4a_pad_cols_tight(bp):
+  L.nat_lt_succ_self(bp)
 
 # promise: a clip's recipe writes no more columns behind its tokens than the feature buffer keeps for them (less than one bucket).
 # harm: the recipe writes more padding columns behind the clip's tokens than the feature buffer keeps for them.
