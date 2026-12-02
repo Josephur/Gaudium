@@ -105,7 +105,11 @@ Every call gets `GAUDI_CARDLOCK_DIR`, the state directory the server reads.
 
 A lock the queue no longer lists as the server's (broken from outside, seen after a failed
 renewal or just before a load) is lost: the engine is released as soon as no request runs, and
-nothing is loaded on it.
+nothing is loaded on it. The release is then complete whatever the next job has on the device,
+and `unlock` is called only onto a free device.
+
+A server that is parked, or stops, loads nothing more: it leaves the queue, and a grant it has not
+started to load on goes back at once.
 
 ## 5. Threats
 
