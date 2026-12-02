@@ -740,6 +740,9 @@ b6cdf24d437ebd0b  g4a_clip_cap_within  law g4a_clip_cap_within : for + r : Nat f
 916bcad0d0d73030  g4a_clip_rows_inside  law g4a_clip_rows_inside : for + t : Nat for + n : Nat for + f : Nat { Bool.and ( g4a_clip_ok ( t , n ) , Nat.is_lt ( g4a_zero_row ( n , f ) , Nat.mul ( t , f ) ) ) == False { } : Bool }
 # promise g4a_clip_rows_inside: a clip the recipe takes has all its stage-1 rows in front of the zero row, inside the stage-1 buffer.
 # harm g4a_clip_rows_inside: a clip longer than its recipe gets stage-1 rows past the buffer, and the gather reads memory the plan gave to something else.
+61165ac04e262c5e  g4a_feat_cols_hold  law g4a_feat_cols_hold : for + i : Nat for + a : Nat for + ip : Nat for + ap : Nat { Bool.and ( Nat.is_le ( Nat.add ( 1n + Nat.add ( i , a ) , ap ) , g4a_feat_cols ( i , a , ip , ap ) ) , Nat.is_le ( Nat.add ( 1n + Nat.add ( i , a ) , ip ) , g4a_feat_cols ( i , a , ip , ap ) ) ) == True { } : Bool }
+# promise g4a_feat_cols_hold: the feature buffer holds the zero column, every image and audio soft token a request may bring, and the padding behind the last image's or the last clip's tokens.
+# harm g4a_feat_cols_hold: a request within both budgets is refused at its last write, or (were the check missing) a recipe writes past the buffer.
 6bf54c388578fa2e  g4a_half_covers  law g4a_half_covers : for + n : Nat { Nat.is_le ( n , Nat.mul ( g4a_half ( n ) , 2n ) ) == True { } : Bool }
 # promise g4a_half_covers: a stage's outputs cover every input: two inputs per output, none left out.
 # harm g4a_half_covers: the last frame or mel bin of a stage is dropped, and the encoder hears a shorter clip than the model's own processor.
