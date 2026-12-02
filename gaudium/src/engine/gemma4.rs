@@ -2861,7 +2861,7 @@ impl Gemma4Engine {
                         v.encode_at(&self.dev, self.dev.api(), &self.cache, &self.driver_version, im, *col)?;
                     }
                     MediaItem::Audio(clip) => {
-                        let a = self.audio.as_mut().expect("clips are taken by the encoder");
+                        let a = self.audio.as_mut().expect("clips are taken by the audio path");
                         a.encode_clip(&self.dev, self.dev.api(), &self.cache, &self.driver_version, clip, *col)?;
                     }
                 }

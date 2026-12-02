@@ -737,3 +737,98 @@ law g4a_feat_cols_tight:
 
 def g4a_feat_cols_tight(i, a, ip, ap):
   L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), Nat.max(ip, ap), Nat.add(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), g4a_max_le_add(ip, ap))
+
+# ============================================================================
+# 6. The raw form (the 12B): one soft token per frame of samples
+# ============================================================================
+
+# Soft tokens of a clip of `n` samples in frames of `spt` samples, the last zero-padded:
+# ceil(n / spt) (0 for frames of 0 samples).
+def g4a_raw_tokens(+n: Nat, +spt: Nat) -> Nat:
+  Nat.div(Nat.add(n, g4a_prev(spt)), spt)
+
+# promise: the raw form's soft tokens cover every sample of the clip.
+# harm: the last samples of a clip get no soft token, and the model hears a clip cut short.
+# catches: g4a_raw_tokens rounds down (Nat.div(n, spt)), so the zero-padded last frame is dropped
+law g4a_raw_tokens_cover:
+  for +n: Nat
+  for +sp: Nat
+  {Nat.is_le(n, Nat.mul(g4a_raw_tokens(n, 1n+sp), 1n+sp)) == True{} : Bool}
+
+def g4a_raw_tokens_cover(n, sp):
+  G.g_nat_ceil_div_covers(n, sp)
+
+# promise: the raw form makes no soft token without a sample in its frame: less than one frame of padding.
+# harm: the prompt reserves placeholder rows for frames of padding alone, more than the model's processor makes.
+# catches: g4a_raw_tokens adds a whole frame (Nat.div(Nat.add(n, spt), spt)), so a clip of whole frames gets an extra token
+law g4a_raw_tokens_tight:
+  for +n: Nat
+  for +sp: Nat
+  {Nat.is_le(Nat.mul(g4a_raw_tokens(n, 1n+sp), 1n+sp), Nat.add(n, sp)) == True{} : Bool}
+
+def g4a_raw_tokens_tight(n, sp):
+  L.nat_align_down_le(Nat.add(n, sp), sp)
+
+# Rows of the clip that the raw recipe's piece starting at clip row `at` holds: the clip's rows left
+# from `at`, at most the recipe's `r` rows (the rest of the piece is zero).
+def g4a_piece_have(+t: Nat, +at: Nat, +r: Nat) -> Nat:
+  Nat.min(Nat.sub(t, at), r)
+
+def g4a_piece_in.dec(+t: Nat, +a: Nat, +r: Nat, c: Bool, e: {c == Nat.is_lt(t, a) : Bool}) -> {Bool.or(c, Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t)) == True{} : Bool}:
+  match c:
+    case True{}:
+      {==}
+    case False{}:
+      +h = L.nat_not_lt_imp_le(t, a, Equal.sym(Bool, False{}, Nat.is_lt(t, a), e))
+      %L.nat_sub_add_cancel(t, a, h) : {Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), _) == True{} : Bool}
+      L.nat_add_le_mono(g4a_piece_have(t, a, r), Nat.sub(t, a), a, a, L.nat_min_le_l(Nat.sub(t, a), r), L.nat_le_refl(a))
+
+# promise: a piece of the raw recipe holds at most its rows, and reads only rows of the clip (none at or past its end).
+# harm: the host copies samples past the clip's frames into the piece, or more rows than the recipe's input buffer holds.
+# catches: g4a_piece_have returns r (a full piece always), so the last piece reads past the clip
+law g4a_piece_have_within:
+  for +t: Nat
+  for +a: Nat
+  for +r: Nat
+  {Bool.and(Nat.is_le(g4a_piece_have(t, a, r), r), Bool.or(Nat.is_lt(t, a), Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t))) == True{} : Bool}
+
+def g4a_piece_have_within(t, a, r):
+  %Equal.sym(Bool, Nat.is_le(g4a_piece_have(t, a, r), r), True{}, L.nat_min_le_r(Nat.sub(t, a), r)) : {Bool.and(_, Bool.or(Nat.is_lt(t, a), Nat.is_le(Nat.add(g4a_piece_have(t, a, r), a), t))) == True{} : Bool}
+  g4a_piece_in.dec(t, a, r, Nat.is_lt(t, a), {==})
+
+# promise: a piece takes a full piece of the clip's rows, or every row the clip has left from its start: no sample of the clip is skipped.
+# harm: samples in the middle or at the end of a clip are dropped (left zero), and the model hears gaps.
+# catches: g4a_piece_have returns Nat.min(Nat.sub(t, at), g4a_prev(r)), so every piece drops one row
+law g4a_piece_have_covers:
+  for +t: Nat
+  for +a: Nat
+  for +r: Nat
+  {Bool.or(Nat.is_le(Nat.sub(t, a), g4a_piece_have(t, a, r)), Nat.is_le(r, g4a_piece_have(t, a, r))) == True{} : Bool}
+
+def g4a_piece_have_covers(t, a, r):
+  g4a_cap_cover_go(Nat.sub(t, a), r)
+
+# Clip row the raw recipe's k-th piece of `r` rows starts at.
+def g4a_piece_at(+k: Nat, +r: Nat) -> Nat:
+  Nat.mul(k, r)
+
+# promise: the raw recipe's first piece starts at the clip's first row.
+# harm: the clip's first rows are never embedded, and the decoder reads stale columns at the clip's first placeholders.
+# catches: g4a_piece_at returns Nat.add(Nat.mul(k, r), 1n), so every piece starts one row late
+law g4a_piece_at_first:
+  for +r: Nat
+  {g4a_piece_at(0n, r) == 0n : Nat}
+
+def g4a_piece_at_first(r):
+  {==}
+
+# promise: each piece of the raw recipe starts where the previous piece's rows end: pieces neither overlap nor leave rows between them.
+# harm: a stride past the piece size skips clip rows (gaps the model hears as silence), a shorter one embeds rows twice and writes past the planned columns.
+# catches: g4a_piece_at returns Nat.mul(k, Nat.add(r, r)), a stride of two pieces, so every other piece of the clip is skipped
+law g4a_piece_at_abut:
+  for +k: Nat
+  for +r: Nat
+  {Nat.add(g4a_piece_at(k, r), r) == g4a_piece_at(1n+k, r) : Nat}
+
+def g4a_piece_at_abut(k, r):
+  L.nat_add_comm(Nat.mul(k, r), r)

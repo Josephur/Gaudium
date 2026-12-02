@@ -26,7 +26,7 @@
 //! their formula in f32. Not applied: the reference's clamps to +-`gradient_clipping` (1e10), which
 //! no finite activation reaches.
 
-use super::{G4aDims, TAPS};
+use super::{G4aDims, G4aKind, RAW_ROWS, TAPS};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
 use crate::synapse::ops::as_param_bytes;
@@ -298,11 +298,30 @@ pub fn build_out_graph(d: &G4aDims, rows: u64, elf: &[(String, String)]) -> Grap
     gb
 }
 
-/// The three recipes of a clip size, in launch order.
+/// `g_g4a_raw_R<r>`: the raw form (the 12B): `r` frames of samples `a_raw {spt, r}` -> the soft
+/// tokens `a_feat {decoder width, r}`: a weightless RMS norm (f32, one rounding) and the embedder's
+/// projection.
+pub fn build_raw_graph(d: &G4aDims, r: u64, elf: &[(String, String)]) -> GraphBuilder {
+    let mut gb = new_graph(format!("g_g4a_raw_R{r}"), elf);
+    let bf = SynDataType::Bf16;
+    let mut b = Ab { gb: &mut gb, d, n: r };
+    let x = b.act("a_raw", bf, &[d.spt, r]);
+    let nrm = b.norm(x, "A_raw_one", d.spt, r, "ar_n");
+    let wp = b.w("A_rawproj_W", bf, &[d.spt, d.dec_hid]);
+    let out = b.act("a_feat", bf, &[d.dec_hid, r]);
+    b.gb.op_gemm("ar_proj_gemm", nrm, wp, out, false, true);
+    gb
+}
+
+/// The recipes of a clip size, in launch order: the encoder's three, or the raw form's one
+/// recipe of `RAW_ROWS` rows (whatever the clip).
 pub fn graphs(d: &G4aDims, rows: u64, elf: &[(String, String)]) -> Vec<GraphBuilder> {
-    vec![
-        build_sub_graph(d, rows, elf),
-        build_block_graph(d, rows, elf),
-        build_out_graph(d, rows, elf),
-    ]
+    match d.kind {
+        G4aKind::Encoder => vec![
+            build_sub_graph(d, rows, elf),
+            build_block_graph(d, rows, elf),
+            build_out_graph(d, rows, elf),
+        ],
+        G4aKind::Raw => vec![build_raw_graph(d, RAW_ROWS, elf)],
+    }
 }

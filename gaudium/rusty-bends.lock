@@ -767,6 +767,24 @@ f755ca09a867e247  g4a_nb_row_reads_its_row  law g4a_nb_row_reads_its_row : for +
 7c83426999b0d3f5  g4a_pad_cols_tight  law g4a_pad_cols_tight : for + bp : Nat { Nat.is_lt ( g4a_pad_cols ( 1n + bp ) , 1n + bp ) == True { } : Bool }
 # promise g4a_pad_cols_tight: the feature buffer keeps less than one bucket of columns for the padding behind a clip.
 # harm g4a_pad_cols_tight: the padding allowance grows together with the rows a recipe may write behind its clip, and no bound holds either.
+38b0b0c8a7d740d4  g4a_piece_at_abut  law g4a_piece_at_abut : for + k : Nat for + r : Nat { Nat.add ( g4a_piece_at ( k , r ) , r ) == g4a_piece_at ( 1n + k , r ) : Nat }
+# promise g4a_piece_at_abut: each piece of the raw recipe starts where the previous piece's rows end: pieces neither overlap nor leave rows between them.
+# harm g4a_piece_at_abut: a stride past the piece size skips clip rows (gaps the model hears as silence), a shorter one embeds rows twice and writes past the planned columns.
+c401a9b6f8effb3d  g4a_piece_at_first  law g4a_piece_at_first : for + r : Nat { g4a_piece_at ( 0n , r ) == 0n : Nat }
+# promise g4a_piece_at_first: the raw recipe's first piece starts at the clip's first row.
+# harm g4a_piece_at_first: the clip's first rows are never embedded, and the decoder reads stale columns at the clip's first placeholders.
+45ce934b048749b9  g4a_piece_have_covers  law g4a_piece_have_covers : for + t : Nat for + a : Nat for + r : Nat { Bool.or ( Nat.is_le ( Nat.sub ( t , a ) , g4a_piece_have ( t , a , r ) ) , Nat.is_le ( r , g4a_piece_have ( t , a , r ) ) ) == True { } : Bool }
+# promise g4a_piece_have_covers: a piece takes a full piece of the clip's rows, or every row the clip has left from its start: no sample of the clip is skipped.
+# harm g4a_piece_have_covers: samples in the middle or at the end of a clip are dropped (left zero), and the model hears gaps.
+b40d0638d880e50d  g4a_piece_have_within  law g4a_piece_have_within : for + t : Nat for + a : Nat for + r : Nat { Bool.and ( Nat.is_le ( g4a_piece_have ( t , a , r ) , r ) , Bool.or ( Nat.is_lt ( t , a ) , Nat.is_le ( Nat.add ( g4a_piece_have ( t , a , r ) , a ) , t ) ) ) == True { } : Bool }
+# promise g4a_piece_have_within: a piece of the raw recipe holds at most its rows, and reads only rows of the clip (none at or past its end).
+# harm g4a_piece_have_within: the host copies samples past the clip's frames into the piece, or more rows than the recipe's input buffer holds.
+4b1ae9cbc2c0b673  g4a_raw_tokens_cover  law g4a_raw_tokens_cover : for + n : Nat for + sp : Nat { Nat.is_le ( n , Nat.mul ( g4a_raw_tokens ( n , 1n + sp ) , 1n + sp ) ) == True { } : Bool }
+# promise g4a_raw_tokens_cover: the raw form's soft tokens cover every sample of the clip.
+# harm g4a_raw_tokens_cover: the last samples of a clip get no soft token, and the model hears a clip cut short.
+934b126727b79cd0  g4a_raw_tokens_tight  law g4a_raw_tokens_tight : for + n : Nat for + sp : Nat { Nat.is_le ( Nat.mul ( g4a_raw_tokens ( n , 1n + sp ) , 1n + sp ) , Nat.add ( n , sp ) ) == True { } : Bool }
+# promise g4a_raw_tokens_tight: the raw form makes no soft token without a sample in its frame: less than one frame of padding.
+# harm g4a_raw_tokens_tight: the prompt reserves placeholder rows for frames of padding alone, more than the model's processor makes.
 0df7f8681b184bd8  g4a_recipe_rows_covers  law g4a_recipe_rows_covers : for + n : Nat for + bp : Nat for + m : Nat { Bool.or ( Nat.is_lt ( m , n ) , Nat.is_le ( n , g4a_recipe_rows ( n , 1n + bp , m ) ) ) == True { } : Bool }
 # promise g4a_recipe_rows_covers: a clip the plan holds runs in a recipe with a row for each of its tokens.
 # harm g4a_recipe_rows_covers: the clip's last soft tokens are never computed, and the decoder reads stale feature columns at its last placeholder rows.

@@ -49,11 +49,18 @@ pub enum MediaRef {
         fps: Option<f64>,
         times: Option<Vec<f64>>,
     },
+    /// An audio clip: a WAV file as a data URL (models with audio input; the server decodes it,
+    /// `server/audio_in.rs`, never the image path).
+    Audio(String),
 }
 
 impl MediaRef {
     pub fn is_video(&self) -> bool {
-        !matches!(self, Self::Image(_))
+        matches!(self, Self::Animation(_) | Self::Frames { .. })
+    }
+
+    pub fn is_audio(&self) -> bool {
+        matches!(self, Self::Audio(_))
     }
 }
 
@@ -576,6 +583,9 @@ impl RequestMedia {
                     .map_err(named)?;
                     items.push(MediaItem::Image(img));
                 }
+                MediaRef::Audio(_) => {
+                    return Err("an audio clip reached the image path".into());
+                }
                 MediaRef::Animation(_) | MediaRef::Frames { .. } => {
                     n_vid += 1;
                     let named = |e: String| format!("video {n_vid}: {e}");
@@ -588,7 +598,7 @@ impl RequestMedia {
                             fps: *fps,
                             times: times.as_deref(),
                         },
-                        MediaRef::Image(_) => unreachable!(),
+                        MediaRef::Image(_) | MediaRef::Audio(_) => unreachable!(),
                     };
                     let v =
                         prepare_one_video(src, serve, rows.left(), with_pixels).map_err(named)?;
