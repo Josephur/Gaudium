@@ -186,6 +186,61 @@ def cs_ev_is_released(ev: CsEvent) -> Bool:
     case _:
       False{}
 
+def cs_is_stuck(s: CsState) -> Bool:
+  match s:
+    case CsStuck{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_is_want(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvWant{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_is_loaded(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvLoaded{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_is_recheck(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvRecheck{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_is_release_stuck(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvReleaseStuck{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_ends_ticket(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvGranted{}:
+      True{}
+    case CsEvCancel{}:
+      True{}
+    case CsEvRefused{}:
+      True{}
+    case _:
+      False{}
+
+def cs_ev_ends_use(ev: CsEvent) -> Bool:
+  match ev:
+    case CsEvLoadFailed{}:
+      True{}
+    case CsEvYield{}:
+      True{}
+    case _:
+      False{}
+
 # This transition starts the server's waiter (a ticket appears).
 def cs_joins_queue(+s: CsState, +ev: CsEvent) -> Bool:
   Bool.and(Bool.not(cs_has_ticket(s)), cs_has_ticket(cs_step(s, ev)))
@@ -580,6 +635,640 @@ law cs_turn_of_granted_and_held:
   {Bool.and(cs_has_turn(cs_step(CsQueued{}, CsEvGranted{})), cs_has_turn(cs_step(CsOpening{}, CsEvLoaded{}))) == True{} : Bool}
 
 def cs_turn_of_granted_and_held():
+  {==}
+
+# promise: the server's turn starts only when the queue grants a waiting server the card.
+# harm: a server that counts as on the card after its engine was dropped serves on a device another job may open.
+# catches: CsYielding + CsEvReleaseStuck goes to CsHeld (a failed release counts as loaded)
+law cs_use_starts_only_at_grant:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(Bool.not(cs_has_turn(s)), cs_has_turn(cs_step(s, ev))), Bool.not(Bool.and(cs_has_ticket(s), cs_ev_is_grant(ev)))) == False{} : Bool}
+
+def cs_use_starts_only_at_grant(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: a server in its turn leaves it only when the load failed or the engine is given up.
+# harm: an engine dropped for an unrelated event interrupts a running reply.
+# catches: CsHeld + CsEvCancel goes to CsYielding (a cancelled request drops the loaded engine)
+law cs_use_ends_only_by_release:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(cs_has_turn(s), Bool.not(cs_has_turn(cs_step(s, ev)))), Bool.not(cs_ev_ends_use(ev))) == False{} : Bool}
+
+def cs_use_ends_only_by_release(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: an engine counts as held only once its load finished.
+# harm: the idle rules would drop an engine in the middle of its load.
+# catches: CsOpening + CsEvWant goes to CsHeld
+law cs_held_only_when_loaded:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(Bool.not(cs_is_held(s)), cs_is_held(cs_step(s, ev))), Bool.not(cs_ev_is_loaded(ev))) == False{} : Bool}
+
+def cs_held_only_when_loaded(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: the server joins the queue only when a request asks for the card.
+# harm: a ticket with nobody behind it takes the card from an agent.
+# catches: CsOff + CsEvCancel goes to CsQueued
+law cs_joins_only_on_want:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(cs_joins_queue(s, ev), Bool.not(cs_ev_is_want(ev))) == False{} : Bool}
+
+def cs_joins_only_on_want(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: a waiting server's ticket ends only with the grant, a refusal or a cancel.
+# harm: a request loses its place in line and starts again at the end.
+# catches: CsQueued + CsEvWant goes to CsOff (a second request drops the ticket)
+law cs_leaves_only_by_queue_events:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(cs_leaves_queue(s, ev), Bool.not(cs_ev_ends_ticket(ev))) == False{} : Bool}
+
+def cs_leaves_only_by_queue_events(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: whenever the server's ticket goes, its waiter is stopped.
+# harm: a waiter left running can be granted the card again behind the server's back.
+# catches: the waiter not stopped on the grant (cs_leaves_queue false for CsEvGranted)
+law cs_gone_ticket_stops_waiter:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.not(cs_leaves_queue(s, ev)), Bool.and(cs_has_ticket(s), Bool.not(cs_has_ticket(cs_step(s, ev))))) == False{} : Bool}
+
+def cs_gone_ticket_stops_waiter(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: the server is stuck only after a release that did not complete.
+# harm: a server that calls itself stuck refuses requests with the card free.
+# catches: CsHeld + CsEvWant goes to CsStuck
+law cs_stuck_only_after_failed_release:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(Bool.not(cs_is_stuck(s)), cs_is_stuck(cs_step(s, ev))), Bool.not(cs_ev_is_release_stuck(ev))) == False{} : Bool}
+
+def cs_stuck_only_after_failed_release(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: a stuck server goes on only after the device was looked at again.
+# harm: a release that goes on without a new look gives the card away over a busy device, or is never finished.
+# catches: CsStuck + CsEvWant goes to CsYielding
+law cs_stuck_left_only_by_recheck:
+  for +s: CsState
+  for +ev: CsEvent
+  {Bool.and(Bool.and(cs_is_stuck(s), Bool.not(cs_is_stuck(cs_step(s, ev)))), Bool.not(cs_ev_is_recheck(ev))) == False{} : Bool}
+
+def cs_stuck_left_only_by_recheck(s, ev):
+  match s ev:
+    case CsOff{} CsEvWant{}: {==}
+    case CsOff{} CsEvGranted{}: {==}
+    case CsOff{} CsEvRefused{}: {==}
+    case CsOff{} CsEvCancel{}: {==}
+    case CsOff{} CsEvLoaded{}: {==}
+    case CsOff{} CsEvLoadFailed{}: {==}
+    case CsOff{} CsEvYield{}: {==}
+    case CsOff{} CsEvReleased{}: {==}
+    case CsOff{} CsEvReleaseStuck{}: {==}
+    case CsOff{} CsEvRecheck{}: {==}
+    case CsOff{} CsEvReopen{}: {==}
+    case CsQueued{} CsEvWant{}: {==}
+    case CsQueued{} CsEvGranted{}: {==}
+    case CsQueued{} CsEvRefused{}: {==}
+    case CsQueued{} CsEvCancel{}: {==}
+    case CsQueued{} CsEvLoaded{}: {==}
+    case CsQueued{} CsEvLoadFailed{}: {==}
+    case CsQueued{} CsEvYield{}: {==}
+    case CsQueued{} CsEvReleased{}: {==}
+    case CsQueued{} CsEvReleaseStuck{}: {==}
+    case CsQueued{} CsEvRecheck{}: {==}
+    case CsQueued{} CsEvReopen{}: {==}
+    case CsOpening{} CsEvWant{}: {==}
+    case CsOpening{} CsEvGranted{}: {==}
+    case CsOpening{} CsEvRefused{}: {==}
+    case CsOpening{} CsEvCancel{}: {==}
+    case CsOpening{} CsEvLoaded{}: {==}
+    case CsOpening{} CsEvLoadFailed{}: {==}
+    case CsOpening{} CsEvYield{}: {==}
+    case CsOpening{} CsEvReleased{}: {==}
+    case CsOpening{} CsEvReleaseStuck{}: {==}
+    case CsOpening{} CsEvRecheck{}: {==}
+    case CsOpening{} CsEvReopen{}: {==}
+    case CsHeld{} CsEvWant{}: {==}
+    case CsHeld{} CsEvGranted{}: {==}
+    case CsHeld{} CsEvRefused{}: {==}
+    case CsHeld{} CsEvCancel{}: {==}
+    case CsHeld{} CsEvLoaded{}: {==}
+    case CsHeld{} CsEvLoadFailed{}: {==}
+    case CsHeld{} CsEvYield{}: {==}
+    case CsHeld{} CsEvReleased{}: {==}
+    case CsHeld{} CsEvReleaseStuck{}: {==}
+    case CsHeld{} CsEvRecheck{}: {==}
+    case CsHeld{} CsEvReopen{}: {==}
+    case CsYielding{} CsEvWant{}: {==}
+    case CsYielding{} CsEvGranted{}: {==}
+    case CsYielding{} CsEvRefused{}: {==}
+    case CsYielding{} CsEvCancel{}: {==}
+    case CsYielding{} CsEvLoaded{}: {==}
+    case CsYielding{} CsEvLoadFailed{}: {==}
+    case CsYielding{} CsEvYield{}: {==}
+    case CsYielding{} CsEvReleased{}: {==}
+    case CsYielding{} CsEvReleaseStuck{}: {==}
+    case CsYielding{} CsEvRecheck{}: {==}
+    case CsYielding{} CsEvReopen{}: {==}
+    case CsStuck{} CsEvWant{}: {==}
+    case CsStuck{} CsEvGranted{}: {==}
+    case CsStuck{} CsEvRefused{}: {==}
+    case CsStuck{} CsEvCancel{}: {==}
+    case CsStuck{} CsEvLoaded{}: {==}
+    case CsStuck{} CsEvLoadFailed{}: {==}
+    case CsStuck{} CsEvYield{}: {==}
+    case CsStuck{} CsEvReleased{}: {==}
+    case CsStuck{} CsEvReleaseStuck{}: {==}
+    case CsStuck{} CsEvRecheck{}: {==}
+    case CsStuck{} CsEvReopen{}: {==}
+
+# promise: after a release that did not complete the server keeps the lock, has no turn and waits for the next look at the device.
+# harm: a lock given back over a busy device lets the next job open it on top; one that is never looked at again is never given back.
+# catches: CsYielding + CsEvReleaseStuck stays CsYielding (nothing looks at the device again)
+law cs_failed_release_is_stuck:
+  {Bool.and(cs_is_stuck(cs_step(CsYielding{}, CsEvReleaseStuck{})), Bool.and(cs_holds_lock(cs_step(CsYielding{}, CsEvReleaseStuck{})), Bool.not(cs_has_turn(cs_step(CsYielding{}, CsEvReleaseStuck{}))))) == True{} : Bool}
+
+def cs_failed_release_is_stuck():
+  {==}
+
+# promise: a release that failed once is finished after a good look at the device.
+# harm: the card stays with a server that no longer uses it.
+# catches: CsYielding + CsEvReleaseStuck goes to CsHeld (the recheck then finds nothing to release)
+law cs_failed_release_recovers:
+  {cs_unlocks(cs_step(cs_step(CsYielding{}, CsEvReleaseStuck{}), CsEvRecheck{}), CsEvReleased{}) == True{} : Bool}
+
+def cs_failed_release_recovers():
   {==}
 
 # promise: a device with a compute context on it, or one still being released, never counts as free.
