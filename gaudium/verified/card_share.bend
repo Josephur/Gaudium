@@ -2035,7 +2035,7 @@ def cs_load_needs_lock_and_device(s, parked, stopping, lost, active, in_release)
     case CsStuck{} False{} False{} False{} False{} True{}: {==}
     case CsStuck{} False{} False{} False{} False{} False{}: {==}
 
-# promise: a granted server with its lock and a free device may load.
+# promise: a granted server with its lock and a free device, neither parked nor stopping, may load.
 # harm: a server that is never allowed to load keeps the card and answers nobody.
 # catches: the device check the wrong way round (a load only onto a busy device)
 law cs_granted_server_loads:
@@ -2251,7 +2251,7 @@ def cs_reopen_needs_lock_and_device(s, parked, stopping, lost, active, in_releas
     case CsStuck{} False{} False{} False{} False{} True{}: {==}
     case CsStuck{} False{} False{} False{} False{} False{}: {==}
 
-# promise: a server that holds the card with the device free may load another model without queueing again.
+# promise: a server that holds the card with its lock and a free device, neither parked nor stopping, may load another model without queueing again.
 # harm: every model switch would wait in the queue behind other jobs.
 # catches: the device check the wrong way round
 law cs_held_server_reopens:
