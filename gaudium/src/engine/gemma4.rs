@@ -2097,12 +2097,10 @@ impl Gemma4Engine {
             for (name, &bytes) in &ap.acts {
                 aud_act_addr.insert(name.clone(), arena_take(&mut act_arena, bytes)?);
             }
-            if ap.has_chain() {
-                aud_x = [
-                    arena_take(&mut act_arena, ap.x_bytes)?,
-                    arena_take(&mut act_arena, ap.x_bytes)?,
-                ];
-            }
+            aud_x = [
+                arena_take(&mut act_arena, ap.x_bytes)?,
+                arena_take(&mut act_arena, ap.x_bytes)?,
+            ];
         }
         let mut pf_unit = Vec::new();
         for _ in 0..plan.unit_extra {

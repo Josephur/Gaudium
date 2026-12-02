@@ -96,18 +96,11 @@ impl G4aPlan {
         self.weights.values().fold(0, |t, &b| g4v_add_part(t, b))
     }
 
-    /// Whether the plan has the two chain buffers of the encoder's layers (the raw form has
-    /// none). The plan's bytes and the load's allocation both follow this.
-    pub fn has_chain(&self) -> bool {
-        self.x_bytes > 0
-    }
-
-    /// Arena bytes of the activations and the two chain buffers (none for the raw form).
+    /// Arena bytes of the activations and the two chain buffers (the raw form's are empty and
+    /// take one arena step each: the plan and the load take them the same way, with no choice
+    /// between them).
     pub fn act_bytes(&self) -> u64 {
         let acts = self.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
-        if !self.has_chain() {
-            return acts;
-        }
         g4v_add_part(g4v_add_part(acts, self.x_bytes), self.x_bytes)
     }
 }
@@ -733,7 +726,9 @@ mod tests {
         assert_eq!(p.x_bytes, 0);
         assert_eq!(p.weights.keys().cloned().collect::<Vec<_>>(), vec!["A_raw_one".to_string(), "A_rawproj_W".to_string()]);
         assert_eq!(p.acts["a_raw"], 640 * RAW_ROWS * 2);
-        // the plan's activation bytes are exactly the buffers the load takes (no chain buffers)
-        assert_eq!(p.act_bytes(), p.acts.values().fold(0, |t, &b| g4v_add_part(t, b)));
+        // the plan's activation bytes are the buffers the load takes: the activations and two
+        // empty chain buffers of one arena step each
+        let acts = p.acts.values().fold(0, |t, &b| g4v_add_part(t, b));
+        assert_eq!(p.act_bytes(), g4v_add_part(g4v_add_part(acts, 0), 0));
     }
 }
