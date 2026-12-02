@@ -52,7 +52,7 @@ documents under `/usr/share/doc/gaudium/`), plus:
 
 `packaging/linux/` holds these files, the nfpm configuration and `PACKAGES.md` (the user's
 steps, installed as `/usr/share/doc/gaudium/PACKAGES.md`). The script checks each package's
-file list against the staged tree and that the engine is its only ELF file. The workflow then
+file list against the staged tree and that the engine is its only ELF file. For trusted branches and tags, the workflow then
 installs the `.deb` on the runner: the binary runs, `systemd-analyze verify` passes on the unit,
 and `gaudium-build-kernels` builds a kernel subset from the installed sources. Nothing is
 started: the runner has no card.
@@ -71,12 +71,39 @@ compiled against an SDK header. The SDK's licence does not allow redistribution.
 
 - a release has the kernel sources, and `INSTALL.md` tells users to install the driver, the
   firmware and the SDK from Intel and to run `make -C kernels` in the unpacked archive;
-- the workflow installs the SDK on the runner and compiles the kernels twice, from the
-  checkout and from the unpacked archive, only to check that they build. Nothing under
+- on trusted branches and tags the workflow installs the SDK on the runner and compiles the
+  kernels twice, from the checkout and from the unpacked archive, only to check that they build. Nothing under
   `build/kernels/` goes into the archive, an artifact, a cache or this repository, and the SDK
   is not cached between runs;
 - the packaging script refuses a staged tree that holds an object file, a library, a compiled
   recipe, an SDK file, or any ELF file other than `bin/gaudium`.
+
+## Private SDK mirror for CI
+
+CI downloads the `habanalabs-tools` and `habanalabs-graph` packages from an authenticated
+private mirror. Configure these repository Actions secrets:
+
+| Secret | Purpose |
+|---|---|
+| `GAUDIUM_SDK_MIRROR_URL` | HTTPS base URL of the mirror, without a trailing slash. |
+| `GAUDIUM_CF_ACCESS_CLIENT_ID` | Cloudflare Access service token client ID. |
+| `GAUDIUM_CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token client secret. |
+| `GAUDIUM_SDK_MIRROR_TOKEN` | Bearer token for the mirror origin. |
+
+For each package, CI requests `<base>/<SDK_VERSION>/habanalabs-<package>_<SDK_VERSION>_amd64.deb`,
+where `<package>` is `tools` or `graph`. Keep the mirror private and do not upload the SDK
+or compiled kernels as artifacts. The Access service token expires and must be rotated along
+with the corresponding GitHub secrets.
+
+When updating `SDK_VERSION`, place both original packages at the new versioned paths and
+update **both** SHA-256 checksums in the SDK step of `.github/workflows/ci.yml` from verified
+package copies. Update the tested SDK references in the release documentation and run the
+card validation described below. CI checks the hashes before installing or extracting either
+package.
+
+GitHub does not supply repository secrets to fork pull requests. Their workflow still builds,
+tests, and packages, but emits a warning and skips kernel compilation, simulator, unpacked
+kernel build, and installed-package checks. Run those checks on a trusted branch before merge.
 
 ## Pinned tool versions
 
