@@ -34,6 +34,27 @@ def af_samples_within(n, c):
   %Equal.sym(Bool, Nat.is_le(Nat.min(n, c), n), True{}, L.nat_min_le_l(n, c)) : {Bool.and(_, Nat.is_le(Nat.min(n, c), c)) == True{} : Bool}
   L.nat_min_le_r(n, c)
 
+# The whole clip is read, or the cap is reached.
+def af_samples_cover_go(+n: Nat, +c: Nat) -> {Bool.or(Nat.is_le(n, Nat.min(n, c)), Nat.is_le(c, Nat.min(n, c))) == True{} : Bool}:
+  match n c:
+    case 0n _:
+      {==}
+    case 1n+np 0n:
+      {==}
+    case 1n+np 1n+cp:
+      af_samples_cover_go(np, cp)
+
+# promise: a clip is read whole unless it is longer than the cap, and then the cap's worth is read.
+# harm: the end of a clip is dropped silently, and the model hears less than it was sent.
+# catches: af_samples returns Nat.pred(Nat.min(n, cap)), so the last sample of every clip is dropped
+law af_samples_covers:
+  for +n: Nat
+  for +c: Nat
+  {Bool.or(Nat.is_le(n, af_samples(n, c)), Nat.is_le(c, af_samples(n, c))) == True{} : Bool}
+
+def af_samples_covers(n, c):
+  af_samples_cover_go(n, c)
+
 # ============================================================================
 # 2. Real frames
 # ============================================================================
