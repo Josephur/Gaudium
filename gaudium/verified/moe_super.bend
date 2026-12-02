@@ -36,6 +36,13 @@ def msp_within_go(+t: Nat, +parts: Nat, +rows: Nat, +tile: Nat, +width: Nat, a: 
       %L.nat_add_comm(Nat.mul(rows, width), Nat.mul(t, Nat.mul(rows, width))) : {Nat.is_lt(Nat.mul(parts, Nat.mul(tile, width)), _) == False{} : Bool}
       L.nat_le_lt_false(Nat.mul(parts, Nat.mul(tile, width)), Nat.mul(1n+t, Nat.mul(rows, width)), L.nat_mul_le_mono(1n+t, parts, Nat.mul(rows, width), Nat.mul(tile, width), G.g_nat_lt_succ_le(t, parts, ea), L.nat_mul_le_mono_r(rows, tile, width, eb)))
 
+def msp_lt_succ_add(t: Nat, +x: Nat) -> {Nat.is_lt(t, Nat.add(1n+t, x)) == True{} : Bool}:
+  match t:
+    case 0n:
+      {==}
+    case 1n+tp:
+      msp_lt_succ_add(tp, x)
+
 # ============================================================================
 # Laws
 # ============================================================================
@@ -66,3 +73,18 @@ law msp_part_step:
 def msp_part_step(t, rows, width):
   %L.nat_add_comm(Nat.mul(rows, width), Nat.mul(t, Nat.mul(rows, width))) : {Nat.is_lt(Nat.add(Nat.mul(rows, width), Nat.mul(t, Nat.mul(rows, width))), _) == False{} : Bool}
   G.g_nat_lt_irrefl(Nat.add(Nat.mul(rows, width), Nat.mul(t, Nat.mul(rows, width))))
+
+# promise: every part the load planned is admitted: any tile below the planned count, of any rows up to the planned tile.
+# harm: a prompt whose tiles fit the buffers would be refused in the middle of its prefill.
+# catches: only a tile of exactly the planned rows admitted (msp_room compares rows with Nat.is_eq)
+law msp_room_planned:
+  for +t: Nat
+  for +x: Nat
+  for +rows: Nat
+  for +y: Nat
+  {Bool.not(msp_room(t, Nat.add(1n+t, x), rows, Nat.add(rows, y))) == False{} : Bool}
+
+def msp_room_planned(t, x, rows, y):
+  %Equal.sym(Bool, Nat.is_lt(t, Nat.add(1n+t, x)), True{}, msp_lt_succ_add(t, x)) : {Bool.not(Bool.and(_, Nat.is_le(rows, Nat.add(rows, y)))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(rows, Nat.add(rows, y)), True{}, L.nat_add_le_r(rows, y)) : {Bool.not(Bool.and(True{}, _)) == False{} : Bool}
+  {==}
