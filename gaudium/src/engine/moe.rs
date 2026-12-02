@@ -280,7 +280,7 @@ fn append_expand(
         "a packed pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
     );
     let u = crate::verified::mp_entries(ek, t).expect("checked above");
-    let sid = gb.add_intermediate(format!("{apfx}sid"), SynDataType::Int32, &[ek, t]);
+    let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
     let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
     let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
     gb.add_node("gaudium_moe_pack_ids", format!("{apfx}xids"), &[rid, cid], &[sid, src, who], &[]);
