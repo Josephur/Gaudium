@@ -6036,3 +6036,25 @@ fn the_mock_engine_serves_without_the_card() {
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_lane_rule_judges_the_method_a_load_runs() {
+    use crate::engine::qwen3::spec::SpecMethod;
+    use crate::verified::DraftKind;
+    let dir = || Some(PathBuf::from("d"));
+    let kind = |k: &str, d: Option<PathBuf>| planned_method(k, d).map(|m| m.lane_kind());
+    assert_eq!(kind("dspine", dir()), Some(DraftKind::DkDSpine));
+    assert_eq!(kind("dflash2", dir()), Some(DraftKind::DkDFlash2));
+    assert_eq!(kind("mtp", None), Some(DraftKind::DkMtp));
+    // (an assistant checkpoint is another family's drafter)
+    assert_eq!(kind("mtp", dir()), Some(DraftKind::DkOther));
+    // a draft tree has no batched steps, nor have the reference drafters
+    let tree = SpecMethod::Mtp {
+        tree: Some(crate::tree::make_shape(3, &[], "chain3")),
+        reference: Vec::new(),
+        draft_vocab: 0,
+    };
+    assert_eq!(tree.lane_kind(), DraftKind::DkOther);
+    let oracle = SpecMethod::Oracle { requests: Vec::new() };
+    assert_eq!(oracle.lane_kind(), DraftKind::DkOther);
+}

@@ -274,7 +274,7 @@ fn is_step_io(name: &str) -> bool {
 pub(super) enum LaneFamily {
     /// Plain decode, one row per slot ([`build_batched_step_graph`]; the kernels' hashes).
     K0 { hashes: Vec<(String, String)> },
-    /// Speculative: verify rows, accept and the DSpine draft per slot (`spec::lanes`).
+    /// Speculative: verify rows, accept and the drafter's next block per slot (`spec::lanes`).
     Spec(spec::lanes::SpecLaneGraph),
 }
 
@@ -307,7 +307,13 @@ impl LaneFamily {
         match self {
             Self::K0 { .. } => batched_step_name(ts.len() as u64, nch, sampled),
             Self::Spec(g) => {
-                spec::lanes::batched_spec_name(ts, nch, sampled, spec::replay::enabled(&g.hashes))
+                spec::lanes::batched_spec_name(
+                    g.draft.tag(),
+                    ts,
+                    nch,
+                    sampled,
+                    spec::replay::enabled(&g.hashes),
+                )
             }
         }
     }
@@ -1571,21 +1577,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
                 // of this parity (row 0 = the first token, at the cursor)
                 // (the first step's ids at the widest rows a lane may verify at)
                 let t = eng.lanes.as_ref().expect("lanes").family.rows().1 as usize;
-                let drafts = {
-                    let Qwen3Engine {
-                        specdec,
-                        dev,
-                        stage_io,
-                        ..
-                    } = eng;
-                    specdec.as_mut().expect("spec runtime").lane_block0(
-                        dev,
-                        stage_io,
-                        f.first_tok,
-                        run.cursor,
-                        run.sampled,
-                    )?
-                };
+                let drafts = spec::lane_block0(eng, f.first_tok, run.cursor, t, run.sampled)?;
                 let mut ids = vec![f.first_tok];
                 ids.extend_from_slice(&drafts);
                 ids.resize(t, 0);
@@ -1661,11 +1653,12 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
         draft_accepted: run.accepted,
         method: match (eng.lanes.as_ref().map(|rt| &rt.family), run.sampled) {
             (Some(LaneFamily::Spec(g)), true) => format!(
-                "dspine K={} {wprec} T={:.2}",
+                "{} K={} {wprec} T={:.2}",
+                g.draft.label(),
                 lane_ks(g),
                 run.params.temperature
             ),
-            (Some(LaneFamily::Spec(g)), false) => format!("dspine K={} {wprec} greedy", lane_ks(g)),
+            (Some(LaneFamily::Spec(g)), false) => format!("{} K={} {wprec} greedy", g.draft.label(), lane_ks(g)),
             (_, true) => format!("K=0 {wprec} T={:.2}", run.params.temperature),
             (_, false) => format!("K=0 {wprec} greedy"),
         },
@@ -1829,15 +1822,22 @@ fn prepare(
                 ("a_in", format!("sp_a{p}")),
                 ("a_out", format!("sp_a{q}")),
                 ("emitted", format!("sp_emit{p}")),
-                ("df_nofix", "df_nofix".to_string()),
             ] {
                 pool.insert(format!("{sp}{slot_name}"), own(&own_name));
+            }
+            // (a block drafter's; the MTP head has none)
+            if eng
+                .specdec
+                .as_ref()
+                .is_some_and(|sd| sd.shared_addrs().contains_key("df_nofix"))
+            {
+                pool.insert(format!("{sp}df_nofix"), own("df_nofix"));
             }
             let drafter_caches: Vec<(String, u64)> = if rt.active == lane {
                 let sd = eng.specdec.as_ref().expect("spec runtime");
                 sd.shared_addrs()
                     .iter()
-                    .filter(|(n, _)| spec::dspine::is_drafter_kv(n))
+                    .filter(|(n, _)| spec::is_drafter_cache(n))
                     .map(|(n, &a)| (n.clone(), a))
                     .collect()
             } else {
@@ -1847,7 +1847,7 @@ fn prepare(
                     .expect("lane spec buffers")
                     .addr
                     .iter()
-                    .filter(|(n, _)| spec::dspine::is_drafter_kv(n))
+                    .filter(|(n, _)| spec::is_drafter_cache(n))
                     .map(|(n, &a)| (n.clone(), a))
                     .collect()
             };

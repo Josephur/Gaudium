@@ -460,18 +460,23 @@ def ln_slot_fits(+cursor: Nat, +rows: Nat, +nch: Nat, +chunk: Nat, +lane_chunks:
 # 4b. Which models are served with lanes
 # ============================================================================
 
-# How a model decodes: plainly, with a DSpine drafter, or with another drafter.
+# How a model decodes: plainly, with a DSpine drafter, with another drafter that has batched
+# speculative steps (DFlash2, an MTP chain), or with one that has none.
 type LaneDrafter is Data:
   LdNone{}
   LdDSpine{}
+  LdBatched{}
   LdOther{}
 
-# Which kinds of decode have batched steps for several lanes: plain decode, and DSpine.
+# Which kinds of decode have batched steps for several lanes: plain decode, DSpine, and the other
+# drafters with batched steps.
 def ln_drafter_ok(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}:
       True{}
     case LdDSpine{}:
+      True{}
+    case LdBatched{}:
       True{}
     case LdOther{}:
       False{}
@@ -489,7 +494,7 @@ def ln_lane_width_pick(+a: Nat, +b: Nat) -> Nat:
 
 # The kind of drafter the lane rule judges, for a load with a drafter (`has`) or not, a DSpine
 # drafter (`dspine`) or another, whose verify rows are in a form the batched speculative steps are
-# built for (`batched_form`: today the checkpointed DeltaNet verify rows) or not.
+# built for (`batched_form`: today the checkpointed and the replayed DeltaNet verify rows) or not.
 def ln_lane_drafter_of(has: Bool, dspine: Bool, batched_form: Bool) -> LaneDrafter:
   match has:
     case False{}:
@@ -505,17 +510,66 @@ def ln_lane_drafter_of(has: Bool, dspine: Bool, batched_form: Bool) -> LaneDraft
         case False{}:
           LdOther{}
 
+# The drafter of a load.
+type DraftKind is Data:
+  DkDSpine{}
+  DkDFlash2{}
+  DkMtp{}
+  DkOther{}
+
+# A drafter with batched steps, by whether its verify rows are in a form those are built for.
+def ln_lane_batched(batched_form: Bool) -> LaneDrafter:
+  match batched_form:
+    case True{}:
+      LdBatched{}
+    case False{}:
+      ln_lane_drafter_of(True{}, False{}, False{})
+
+# The kind of drafter the lane rule judges, by the load's drafter: DFlash2 or an MTP chain
+# with verify rows in a form the batched steps are built for, else as `ln_lane_drafter_of` judges it.
+def ln_lane_kind(has: Bool, k: DraftKind, batched_form: Bool) -> LaneDrafter:
+  match has:
+    case False{}:
+      LdNone{}
+    case True{}:
+      match k:
+        case DkDSpine{}:
+          ln_lane_drafter_of(True{}, True{}, batched_form)
+        case DkDFlash2{}:
+          ln_lane_batched(batched_form)
+        case DkMtp{}:
+          ln_lane_batched(batched_form)
+        case DkOther{}:
+          ln_lane_drafter_of(True{}, False{}, batched_form)
+
 def ln_ld_is_none(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}: True{}
     case LdDSpine{}: False{}
+    case LdBatched{}: False{}
     case LdOther{}: False{}
 
 def ln_ld_is_dspine(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}: False{}
     case LdDSpine{}: True{}
+    case LdBatched{}: False{}
     case LdOther{}: False{}
+
+def ln_dk_is_dspine(k: DraftKind) -> Bool:
+  match k:
+    case DkDSpine{}: True{}
+    case DkDFlash2{}: False{}
+    case DkMtp{}: False{}
+    case DkOther{}: False{}
+
+# The drafters whose batched speculative steps the engine builds.
+def ln_dk_has_batched(k: DraftKind) -> Bool:
+  match k:
+    case DkDSpine{}: True{}
+    case DkDFlash2{}: True{}
+    case DkMtp{}: True{}
+    case DkOther{}: False{}
 
 # Does a load get lanes? Its engine has batched steps (`engine_ok`), its drafter has, and it is
 # not a calibration load (which runs one request at a time).
@@ -1078,6 +1132,7 @@ def ln_lanes_never_calibrating(e, d):
   match e d:
     case True{} LdNone{}: {==}
     case True{} LdDSpine{}: {==}
+    case True{} LdBatched{}: {==}
     case True{} LdOther{}: {==}
     case False{} _: {==}
 
@@ -1103,10 +1158,13 @@ def ln_lanes_need_drafter(e, d, c):
     case True{} LdNone{} False{}: {==}
     case True{} LdDSpine{} True{}: {==}
     case True{} LdDSpine{} False{}: {==}
+    case True{} LdBatched{} True{}: {==}
+    case True{} LdBatched{} False{}: {==}
     case True{} LdOther{} True{}: {==}
     case True{} LdOther{} False{}: {==}
     case False{} LdNone{} _: {==}
     case False{} LdDSpine{} _: {==}
+    case False{} LdBatched{} _: {==}
     case False{} LdOther{} _: {==}
 
 # promise: a slot's cursor in the host staging buffer never lies inside the step's token ids.
@@ -1754,6 +1812,91 @@ def ln_other_never_dspine(b):
   match b:
     case True{}: {==}
     case False{}: {==}
+
+# promise: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
+# catches: DFlash2 or MTP always LdBatched, whatever the verify form
+law ln_lane_kind_unbatched_no_lanes:
+  for +k: DraftKind
+  {ln_drafter_ok(ln_lane_kind(True{}, k, False{})) == False{} : Bool}
+
+def ln_lane_kind_unbatched_no_lanes(k):
+  match k:
+    case DkDSpine{}: {==}
+    case DkDFlash2{}: {==}
+    case DkMtp{}: {==}
+    case DkOther{}: {==}
+
+# promise: a load with a drafter is never judged as plain decode, whichever its drafter.
+# catches: an unknown drafter judged as LdNone (plain decode, whose lanes would run without its drafter's state)
+law ln_lane_kind_never_plain:
+  for +k: DraftKind
+  for +b: Bool
+  {ln_ld_is_none(ln_lane_kind(True{}, k, b)) == False{} : Bool}
+
+def ln_lane_kind_never_plain(k, b):
+  match k b:
+    case DkDSpine{} True{}: {==}
+    case DkDSpine{} False{}: {==}
+    case DkDFlash2{} True{}: {==}
+    case DkDFlash2{} False{}: {==}
+    case DkMtp{} True{}: {==}
+    case DkMtp{} False{}: {==}
+    case DkOther{} True{}: {==}
+    case DkOther{} False{}: {==}
+
+# promise: a load is judged as DSpine only when its drafter is DSpine.
+# catches: an unknown drafter judged as DSpine by the lane rule
+law ln_lane_kind_dspine_is_dspine:
+  for +h: Bool
+  for +k: DraftKind
+  for +b: Bool
+  {Bool.and(ln_ld_is_dspine(ln_lane_kind(h, k, b)), Bool.not(ln_dk_is_dspine(k))) == False{} : Bool}
+
+def ln_lane_kind_dspine_is_dspine(h, k, b):
+  match h k b:
+    case True{} DkDSpine{} True{}: {==}
+    case True{} DkDSpine{} False{}: {==}
+    case True{} DkDFlash2{} True{}: {==}
+    case True{} DkDFlash2{} False{}: {==}
+    case True{} DkMtp{} True{}: {==}
+    case True{} DkMtp{} False{}: {==}
+    case True{} DkOther{} True{}: {==}
+    case True{} DkOther{} False{}: {==}
+    case False{} _ _: {==}
+
+# promise: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+# catches: an unknown drafter judged by its verify form alone, as DFlash2 is
+law ln_lane_kind_other_no_lanes:
+  for +b: Bool
+  {ln_drafter_ok(ln_lane_kind(True{}, DkOther{}, b)) == False{} : Bool}
+
+def ln_lane_kind_other_no_lanes(b):
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a load without a drafter is judged as plain decode, whatever else is passed.
+# catches: every load judged as LdOther
+law ln_lane_kind_none_is_plain:
+  for +k: DraftKind
+  for +b: Bool
+  {ln_ld_is_none(ln_lane_kind(False{}, k, b)) == True{} : Bool}
+
+def ln_lane_kind_none_is_plain(k, b):
+  {==}
+
+# promise: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+# catches: every load with a drafter judged as LdOther
+law ln_lane_kind_known_gets_lanes:
+  for +k: DraftKind
+  {Bool.or(Bool.not(ln_dk_has_batched(k)), ln_drafter_ok(ln_lane_kind(True{}, k, True{}))) == True{} : Bool}
+
+def ln_lane_kind_known_gets_lanes(k):
+  match k:
+    case DkDSpine{}: {==}
+    case DkDFlash2{}: {==}
+    case DkMtp{}: {==}
+    case DkOther{}: {==}
 
 # ============================================================================
 # 7. A draft width per lane

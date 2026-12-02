@@ -3,6 +3,8 @@
 // recipe-cache keys.
 //   gaudium_df_softr   block softmax over a context ring and the whole block, both directions (ds_softr_gaudi2.c -DBIDIR)
 //                                                                                                                  ELF: GAUDIUM_DFSOFTR_ELF
+//   gaudium_df_convb   the DFlash2 convolution over several draft blocks side by side (df_conv_gaudi2.c -DBLOCKS)     ELF: GAUDIUM_DFCONVB_ELF
+// The graph compiler needs the GetShapeInference and GetLibVersion entry points or it skips the library.
 #include "tpc_kernel_lib_interface.h"
 #include <cstdio>
 #include <cstdlib>
@@ -63,7 +65,7 @@ extern "C" {
 uint64_t GetLibVersion() { return 78813002322618477ULL; }   // the interface version libgaudium_tpc.so reports
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
-static const char* GUIDS[] = {"gaudium_df_softr"};
+static const char* GUIDS[] = {"gaudium_df_softr", "gaudium_df_convb"};
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -95,6 +97,25 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < 2; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->kernel.paramsNr = 3; out->kernel.scalarParams[0] = T; out->kernel.scalarParams[1] = (uint32_t)RG; out->kernel.scalarParams[2] = W;
         return put_elf(out, "GAUDIUM_DFSOFTR_ELF");
+    }
+    if (g == "gaudium_df_convb") {
+        // x bf16 {H, T}; coef f32 {H/4, T}; base f32 {H, 2} -> y bf16 {H, T}; node params: foff, toff, blk (T = whole blocks)
+        if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[3] = {DATA_BF16, DATA_F32, DATA_F32}, ot[1] = {DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& x = p->inputTensors[0]; const Tensor& y = p->outputTensors[0];
+        const uint64_t H = x.geometry.maxSizes[0], T = x.geometry.maxSizes[1];
+        const uint32_t foff = node_u32(p, 0), toff = node_u32(p, 1), blk = node_u32(p, 2);
+        if (x.geometry.dims != 2 || H % 128 || T < 1 || blk < 1 || T % blk || toff == 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[1].geometry.maxSizes[1] != T || foff + 2 * (uint64_t)toff > p->inputTensors[1].geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[2].geometry.maxSizes[0] != H || p->inputTensors[2].geometry.maxSizes[1] != 2) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (y.geometry.maxSizes[0] != H || y.geometry.maxSizes[1] != T) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = H / 128;   // 128-channel blocks, every row
+        for (uint32_t i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], y, -1);
+        out->kernel.paramsNr = 4; out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = foff; out->kernel.scalarParams[2] = toff; out->kernel.scalarParams[3] = blk;
+        return put_elf(out, "GAUDIUM_DFCONVB_ELF");
     }
     return GLUE_NODE_NOT_FOUND;
 }

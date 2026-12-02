@@ -778,7 +778,7 @@ pub struct CtxSlot {
 
 /// `x {d, sum widths}` as one tensor per slot of `widths[j]` columns (intermediates named by
 /// `name(j)`); a single slot is `x` itself.
-fn split_slot_cols(
+pub fn split_slot_cols(
     gb: &mut GraphBuilder,
     x: TensorId,
     dt: SynDataType,
@@ -801,7 +801,7 @@ fn split_slot_cols(
 
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
 /// a single slot's is its own tensor.
-fn cat_slot_cols(
+pub fn cat_slot_cols(
     gb: &mut GraphBuilder,
     parts: &[TensorId],
     dt: SynDataType,
@@ -1841,7 +1841,7 @@ pub struct DSpine {
     lanes_on: bool,
 }
 
-/// [lanes] What one lane owns of the drafter: the addresses of its context caches and context
+/// [lanes] What one lane owns of a block drafter: the addresses of its context caches and context
 /// bound (by the pool's names), and the bound's value on the device.
 #[derive(Debug, Clone, Default)]
 pub struct DSpineLane {

@@ -102,6 +102,19 @@ pub enum SpecMethod {
     Assistant { draft_model: PathBuf },
 }
 
+impl SpecMethod {
+    /// The drafter the lane rule judges (`ln_lane_kind`).
+    pub fn lane_kind(&self) -> crate::verified::DraftKind {
+        use crate::verified::DraftKind;
+        match self {
+            SpecMethod::DSpine { .. } => DraftKind::DkDSpine,
+            SpecMethod::DFlash2 { .. } => DraftKind::DkDFlash2,
+            SpecMethod::Mtp { tree: None, .. } => DraftKind::DkMtp,
+            _ => DraftKind::DkOther,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpecConfig {
     pub method: SpecMethod,
@@ -1178,6 +1191,8 @@ pub struct SpecRuntime {
     sampled_steps: bool,
     /// `elf_hashes` plus the sampler kernels (and the coupled walk): the sampled family's.
     samp_elf_hashes: Vec<(String, String)>,
+    /// [lanes] Kernels only the batched steps use (beside `elf_hashes`).
+    lane_elf_hashes: Vec<(String, String)>,
     weight_specs: BTreeMap<String, u64>,
     kv_specs: BTreeMap<String, u64>,
     act_specs: BTreeMap<String, u64>,
@@ -1352,11 +1367,11 @@ impl SpecRuntime {
     /// [lanes] A lane's share of this runtime at the addresses `addr` (by the names of
     /// [`Self::lane_buffers`]); its context bound starts as loaded (none).
     pub(super) fn lane_at(&self, addr: BTreeMap<String, u64>) -> SpecLane {
-        let names = self
-            .drafter
-            .as_ref()
-            .map(|d| d.lane_pool_names())
-            .unwrap_or_default();
+        let names = match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.lane_pool_names(),
+            (None, Some(d)) => d.lane_pool_names(),
+            (None, None) => self.mtp.as_ref().map_or_else(Vec::new, |m| m.lane_pool_names()),
+        };
         let pool = names
             .into_iter()
             .filter_map(|n| addr.get(&n).map(|&a| (n, a)))
@@ -1382,8 +1397,14 @@ impl SpecRuntime {
             .iter()
             .map(|(n, &b)| (self.addr[n], b))
             .collect();
-        if let Some(d) = self.drafter.as_mut() {
-            d.swap_lane(&mut lane.ds);
+        match (self.drafter.as_mut(), self.dflash2.as_mut()) {
+            (Some(d), _) => d.swap_lane(&mut lane.ds),
+            (None, Some(d)) => d.swap_lane(&mut lane.ds),
+            (None, None) => {
+                if let Some(m) = self.mtp.as_mut() {
+                    m.swap_lane(&mut lane.ds);
+                }
+            }
         }
     }
 
@@ -1423,45 +1444,37 @@ impl SpecRuntime {
 
     /// [lanes] What the batched steps at the lanes' width are built from.
     pub(super) fn lane_graph(&self) -> lanes::SpecLaneGraph {
+        let with = |h: &[(String, String)]| [h, &self.lane_elf_hashes].concat();
         lanes::SpecLaneGraph {
             lmax: self.lmax,
             ns: self.ns,
             narrow: self.lane_rows().0,
             wide: self.lane_rows().1,
-            // (gated rows are single-stream: the lanes' steps keep the plain walk)
-            dc: dspine::DSpineCfg {
-                gate: None,
-                gate_cut: dspine::GATE_CUT,
-                gate_width: false,
-                lookup: 0,
-                lookup_match: 0,
-                lookup_branch: crate::verified::LookupMode::LookTail,
-                gate_fresh: false,
-                lookup_check: false,
-                ..self
-                    .drafter
-                    .as_ref()
-                    .expect("lanes need a DSpine drafter")
-                    .cfg
-                    .clone()
+            draft: match (&self.drafter, &self.dflash2) {
+                // (gated rows are single-stream: the lanes' steps keep the plain walk)
+                (Some(d), _) => lanes::LaneDraft::DSpine(dspine::DSpineCfg {
+                    gate: None,
+                    gate_cut: dspine::GATE_CUT,
+                    gate_width: false,
+                    lookup: 0,
+                    lookup_match: 0,
+                    lookup_branch: crate::verified::LookupMode::LookTail,
+                    gate_fresh: false,
+                    lookup_check: false,
+                    ..d.cfg.clone()
+                }),
+                (None, Some(d)) => lanes::LaneDraft::DFlash2(d.cfg.clone()),
+                (None, None) => {
+                    let m = self.mtp.as_ref().expect("speculative lanes have a drafter");
+                    lanes::LaneDraft::Mtp {
+                        kd: self.lane_rows().1 - 1,
+                        nvd: m.nvd,
+                    }
+                }
             },
-            hashes: self.elf_hashes.clone(),
-            samp_hashes: self.samp_elf_hashes.clone(),
+            hashes: with(&self.elf_hashes),
+            samp_hashes: with(&self.samp_elf_hashes),
         }
-    }
-
-    /// [lanes] The first block of a lane's request (anchor = the prefill's token at `cursor`):
-    /// its drafts.
-    pub(super) fn lane_block0(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        first: i32,
-        cursor: u64,
-        sampled: bool,
-    ) -> Result<Vec<i32>, String> {
-        let d = self.drafter.as_mut().expect("lanes need a DSpine drafter");
-        d.launch_block0(dev, stage_io, first, cursor as i32, sampled)
     }
 
     pub fn gdn_slots(&self) -> u64 {
@@ -2027,6 +2040,25 @@ impl SpecRuntime {
             }
         }
 
+        // [lanes] the DFlash2 drafter over several lanes' blocks: its own convolution kernel
+        let mut lane_elf_hashes = Vec::new();
+        if streams > 1 && df2.is_some() {
+            if !kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file() {
+                return Err(format!(
+                    "--parallel with a DFlash2 drafter: the speculation glue library {} is missing from the kernels directory",
+                    crate::kernels::SPEC_GLUE
+                ));
+            }
+            if !df2_ring {
+                lane_elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
+            }
+            lane_elf_hashes.extend(
+                kenv.fingerprint_hashes(dflash2::DFLASH2_LANE_ELFS)?
+                    .into_iter()
+                    .filter(|(k, _)| dflash2::DFLASH2_LANE_ELFS.contains(&k.as_str())),
+            );
+        }
+
         // The sampled step family: chain steps of a device drafter, when the engine carries the
         // on-card sampler. DSpine's sampled recipes walk coupled to the sampler's noise, so they
         // also need that kernel.
@@ -2074,6 +2106,7 @@ impl SpecRuntime {
             pending_ssteps: HashMap::new(),
             sampled_steps,
             samp_elf_hashes,
+            lane_elf_hashes,
             weight_specs: BTreeMap::new(),
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
@@ -2988,6 +3021,34 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
                     .map(|&t| if hidden(t) { -1 } else { t }),
             );
         }
+    }
+}
+
+/// [lanes] A drafter's context or K/V cache (a lane's own).
+pub(super) fn is_drafter_cache(name: &str) -> bool {
+    dspine::is_drafter_kv(name) || mtp::is_mtp_kv(name)
+}
+
+/// [lanes] The first drafts of a lane's request (anchor = the prefill's token at `cursor`, right
+/// after that prefill): at most `t - 1`.
+pub(super) fn lane_block0(
+    eng: &mut Qwen3Engine,
+    first: i32,
+    cursor: u64,
+    t: usize,
+    sampled: bool,
+) -> Result<Vec<i32>, String> {
+    let Qwen3Engine {
+        specdec,
+        dev,
+        stage_io,
+        ..
+    } = eng;
+    let rt = specdec.as_mut().expect("spec runtime");
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.launch_block0(dev, stage_io, first, cursor as i32, sampled),
+        (None, Some(d)) => d.launch_block0(dev, stage_io, first, cursor as i32),
+        (None, None) => Ok(mtp::first_block(eng, first, cursor, t)?.split_off(1)),
     }
 }
 
