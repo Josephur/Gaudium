@@ -54,9 +54,11 @@ pub fn prepare_clips(refs: &[&MediaRef], serve: &AudioServe, limits: &MediaLimit
         let named = |e: String| format!("audio clip {}: {e}", k + 1);
         let bytes = inline_bytes(url, limits).map_err(named)?;
         clips.push(crate::audio::from_wav(&bytes).map_err(named)?);
+        // the request's clips so far against the plan: a request over it stops at its first
+        // clip past the budget, before the rest are decoded
+        let tokens: Vec<u64> = clips.iter().map(|c| c.tokens as u64).collect();
+        serve.budget.admit(&tokens)?;
     }
-    let tokens: Vec<u64> = clips.iter().map(|c| c.tokens as u64).collect();
-    serve.budget.admit(&tokens)?;
     Ok(clips)
 }
 
