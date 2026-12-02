@@ -2309,13 +2309,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let st = Arc::clone(&state);
         // outside the card queue the server cannot see who waits: release after the idle time
         let limits = IdleLimits::release_only(cfg.idle_park_secs);
+        // a member of the queue looks every second: its pauses are short
+        let every = Duration::from_secs(if state.card.is_some() { 1 } else { 5 });
         thread::Builder::new()
             .name("gaudium-idle-park".into())
             .spawn(move || loop {
                 if crate::signals::term_requested() {
                     break;
                 }
-                thread::sleep(Duration::from_secs(5));
+                thread::sleep(every);
                 let (active, admitted, hold, idle_s, lifecycle_state) = {
                     let s = st.slot.lock().unwrap();
                     (
