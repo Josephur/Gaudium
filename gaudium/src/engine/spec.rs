@@ -1478,13 +1478,15 @@ impl SpecRuntime {
         }
     }
 
-    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? The
-    /// drafters whose context a resumed prefill provably leaves as a cold one would: none (the
-    /// oracle streams) and the block drafters (DSpine, DFlash2), whose context rows are
-    /// positional and written per tile. The MTP head keeps further per-request state and is not
-    /// validated for it.
+    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
+    /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
+    /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
+    /// of a tile is also computed from the next tile's first token, so a tile does not write its
+    /// rows alone; a draft tree carries its path from step to step.
     pub fn prefix_reuse_ok(&self) -> bool {
-        self.mtp.is_none() && self.tree.is_none()
+        let rows_by_tile = self.mtp.is_none();
+        let other_state = self.tree.is_some();
+        crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0

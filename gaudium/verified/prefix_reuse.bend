@@ -215,6 +215,13 @@ def pc_cap(lcp_tokens: Nat, image_limit: Nat) -> Nat:
 def pc_request_may_reuse(wanted: Bool, rows_zeroed: Bool, supported: Bool) -> Bool:
   Bool.and(wanted, Bool.and(Bool.not(rows_zeroed), supported))
 
+# May the drafter of an engine resume from held state? `rows_by_tile`: every context row it keeps
+# (none counts) is positional and was written by the prefill tile of its position, from that tile
+# alone, so the rows below a tile boundary are the ones a cold prefill writes. `other_state`: it
+# keeps request state that the prefill tiles do not write.
+def pc_draft_may_resume(rows_by_tile: Bool, other_state: Bool) -> Bool:
+  Bool.and(rows_by_tile, Bool.not(other_state))
+
 # ============================================================================
 # 3. State slots
 # ============================================================================
@@ -1081,4 +1088,36 @@ law pc_boundary_exact:
   {pc_boundary(t, 1n+tp) == Nat.mul(t, 1n+tp) : Nat}
 
 def pc_boundary_exact(t, tp):
+  {==}
+
+# LAW PC.49: a drafter whose context rows a resumed prefill would not leave as a cold one does
+# never resumes.
+# promise: pc_draft_may_resume returns False when rows_by_tile is False
+# catches: pc_draft_may_resume returns Bool.not(other_state) and drops rows_by_tile
+law pc_draft_unwritten_rows_refused:
+  for o: Bool
+  {pc_draft_may_resume(False{}, o) == False{} : Bool}
+
+def pc_draft_unwritten_rows_refused(o):
+  {==}
+
+# LAW PC.50: a drafter that keeps request state the prefill tiles do not write never resumes.
+# promise: pc_draft_may_resume returns False when other_state is True
+# catches: pc_draft_may_resume returns rows_by_tile and drops other_state
+law pc_draft_other_state_refused:
+  for r: Bool
+  {pc_draft_may_resume(r, True{}) == False{} : Bool}
+
+def pc_draft_other_state_refused(r):
+  match r:
+    case True{}: {==}
+    case False{}: {==}
+
+# LAW PC.51: a drafter whose every piece of state the prefill tiles write is not refused for it.
+# promise: pc_draft_may_resume(True, False) is True
+# catches: pc_draft_may_resume returns False for every drafter
+law pc_draft_complete_not_refused:
+  {pc_draft_may_resume(True{}, False{}) == True{} : Bool}
+
+def pc_draft_complete_not_refused():
   {==}
