@@ -643,16 +643,7 @@ def ms_part_off_step(j, each):
 #    layer keeps in no slot, and the host store covers every record its index can reach
 # ============================================================================
 
-# promise: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) unless the plan is refused.
-# harm: every load that spills would be refused although its layout is the plan's own.
-# catches: the slot sum compared with < instead of <= (ms_alloc_ok tests Nat.is_lt(sum, ...))
-law ms_alloc_accepts_plan:
-  for +p: MsPlan
-  for +n: Nat
-  for +ne: Nat
-  {ms_alloc_ok(Nat.add(Nat.mul(Nat.sub(n, ms_spill_layers(p)), ne), Nat.mul(ms_spill_layers(p), ms_spill_slots(p, ne))), ms_spill_layers(p), p, n, ne) == Bool.not(ms_is_refused(p)) : Bool}
-
-def ms_alloc_accepts_plan(p, n, ne):
+def ms_alloc_accepts_go(+p: MsPlan, +n: Nat, +ne: Nat) -> {ms_alloc_ok(Nat.add(Nat.mul(Nat.sub(n, ms_spill_layers(p)), ne), Nat.mul(ms_spill_layers(p), ms_spill_slots(p, ne))), ms_spill_layers(p), p, n, ne) == Bool.not(ms_is_refused(p)) : Bool}:
   match p:
     case MsAll{}:
       %Equal.sym(Bool, Nat.is_le(Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne)), Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne))), True{}, L.nat_le_refl(Nat.add(Nat.mul(Nat.sub(n, 0n), ne), Nat.mul(0n, ne)))) : {Bool.and(_, Nat.is_le(0n, 0n)) == True{} : Bool}
@@ -662,6 +653,21 @@ def ms_alloc_accepts_plan(p, n, ne):
       L.nat_le_refl(ls)
     case MsRefused{}:
       {==}
+
+# promise: the load check accepts the layout the plan counts (n - ls whole layers, ls layers of s slots, ls short layers) unless the plan is refused.
+# harm: every load that spills would be refused although its layout is the plan's own.
+# catches: the slot sum compared with < instead of <= (ms_alloc_ok tests Nat.is_lt(sum, ...))
+law ms_alloc_accepts_plan:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +budget: Nat
+  for +host: Nat
+  for +need: Nat
+  {ms_alloc_ok(Nat.add(Nat.mul(Nat.sub(n, ms_spill_layers(ms_plan(n, ne, eb, budget, host, need))), ne), Nat.mul(ms_spill_layers(ms_plan(n, ne, eb, budget, host, need)), ms_spill_slots(ms_plan(n, ne, eb, budget, host, need), ne))), ms_spill_layers(ms_plan(n, ne, eb, budget, host, need)), ms_plan(n, ne, eb, budget, host, need), n, ne) == Bool.not(ms_is_refused(ms_plan(n, ne, eb, budget, host, need))) : Bool}
+
+def ms_alloc_accepts_plan(n, ne, eb, budget, host, need):
+  ms_alloc_accepts_go(ms_plan(n, ne, eb, budget, host, need), n, ne)
 
 # `s + (ne - s)` is never below `ne`: what the slots and the staging hold together.
 def ms_slots_stage_go(+s: Nat, +ne: Nat) -> {Nat.is_lt(Nat.add(s, Nat.sub(ne, s)), ne) == False{} : Bool}:

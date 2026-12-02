@@ -110,46 +110,37 @@ fn refusal_hint(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> 
     const MIB: u64 = 1 << 20;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let all = n.saturating_mul(ne).saturating_mul(eb);
-    // the smallest cap in whole MiB that this host memory admits (a plan keeps more slots as
-    // the cap grows, so the first admitted cap is found by bisection and then confirmed)
-    let (mut lo, mut hi) = (budget / MIB, all.div_ceil(MIB));
-    let min_cap = if plan_kept(n, ne, eb, hi * MIB, host, need) {
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if plan_kept(n, ne, eb, mid * MIB, host, need) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        Some(hi)
+    let host_txt = if host == u64::MAX {
+        "unlimited host memory".to_string()
     } else {
-        None
+        format!("{:.2} GiB of host memory", gib(host))
     };
+    // the smallest cap in whole MiB that this host memory admits: a cap that holds every
+    // expert is always admitted (nothing spills), so bisect between the refused cap and that
+    // one, keeping only caps the plan admits
+    let at = |mib: u64| mib.saturating_mul(MIB);
+    let (mut lo, mut hi) = (budget / MIB, all.div_ceil(MIB));
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if plan_kept(n, ne, eb, at(mid), host, need) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let cap = format!(
+        "With {host_txt} the smallest cap is {:.2} GiB (--moe-cache-mb {hi}).",
+        gib(at(hi))
+    );
     // the host memory this cap needs, in whole spilled layers
     let layer = ne.saturating_mul(eb);
-    let min_host = (1..=n)
-        .map(|ls| ls.saturating_mul(layer))
-        .find(|&h| plan_kept(n, ne, eb, budget, h, need));
-    let cap = match min_cap {
-        Some(c) => format!(
-            "With {:.2} GiB of host memory the smallest cap is {:.2} GiB (--moe-cache-mb {c}).",
-            gib(host),
-            gib(c * MIB)
+    let mem = match (1..=n).find(|&ls| plan_kept(n, ne, eb, budget, ls.saturating_mul(layer), need)) {
+        Some(ls) => format!(
+            " This cap needs {:.2} GiB of host memory ({ls} spilled layers, --moe-cache-host-mb {}).",
+            gib(ls.saturating_mul(layer)),
+            ls.saturating_mul(layer).div_ceil(MIB)
         ),
-        None => format!("No cap works with {:.2} GiB of host memory.", gib(host)),
-    };
-    let mem = match min_host {
-        Some(h) => format!(
-            " This cap needs {:.2} GiB of host memory ({} spilled layers, --moe-cache-host-mb {}).",
-            gib(h),
-            h / layer.max(1),
-            h.div_ceil(MIB)
-        ),
-        None => format!(
-            " No host memory makes this cap work: even with all {n} layers spilled each would keep fewer than {} slots.",
-            need.min(ne)
-        ),
+        None => " No host memory makes this cap work: even with every layer spilled it leaves a spilled layer fewer slots than one pass needs.".to_string(),
     };
     cap + &mem
 }
