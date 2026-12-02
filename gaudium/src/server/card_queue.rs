@@ -779,7 +779,10 @@ impl CardQueue {
                 .0;
             // (outside the lock: the caller's check may ask this queue where it stands)
             drop(g);
-            if cancelled() || self.stopping() {
+            if self.stopping() {
+                return Err("the server stopped while the request waited for the card".into());
+            }
+            if cancelled() {
                 return Err("cancelled while waiting for the card".into());
             }
             g = self.lock();
