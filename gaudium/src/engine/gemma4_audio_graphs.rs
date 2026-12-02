@@ -26,10 +26,11 @@
 //! their formula in f32. Not applied: the reference's clamps to +-`gradient_clipping` (1e10), which
 //! no finite activation reaches.
 
-use super::{G4aDims, G4aKind, RAW_ROWS};
+use super::{G4aDims, G4aKind, RAW_ROWS, TAPS};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
 use crate::synapse::ops::as_param_bytes;
+use crate::verified::{g4a_s2_positions, g4a_tap_vals};
 
 /// Kernel ELFs the encoder's recipes may be handed (kept apart from the text recipes'
 /// fingerprints, so a load without audio keys its recipes exactly as before).
@@ -219,16 +220,19 @@ fn new_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
 pub fn build_sub_graph(d: &G4aDims, rows: u64, elf: &[(String, String)]) -> GraphBuilder {
     let mut gb = new_graph(format!("g_g4a_sub_R{rows}"), elf);
     let (bf, i32t) = (SynDataType::Bf16, SynDataType::Int32);
-    let (p0, p1) = (d.stage1_positions(rows) + 1, d.stage2_positions(rows));
+    // the host's tables have the same lengths (`encoder_inputs`)
+    let p0 = g4a_tap_vals(d.stage1_positions(rows), TAPS) / TAPS;
+    let p1 = d.stage2_positions(rows);
+    let nbs = g4a_s2_positions(p1, TAPS);
     let mut b = Ab { gb: &mut gb, d, n: rows };
-    let im = b.act("a_im", bf, &[9, p0]);
-    let idx = b.act("a_idx", i32t, &[9 * p1]);
-    let c0 = b.lin(im, "A_c0", 9, d.c0, p0, "as_c0");
+    let im = b.act("a_im", bf, &[TAPS, p0]);
+    let idx = b.act("a_idx", i32t, &[nbs]);
+    let c0 = b.lin(im, "A_c0", TAPS, d.c0, p0, "as_c0");
     let s0 = b.lnrelu(c0, "A_c0_g", d.c0, p0, "as_s0");
-    let nb = b.act("as_nb", bf, &[d.c0, 9 * p1]);
+    let nb = b.act("as_nb", bf, &[d.c0, nbs]);
     b.gb.op_gather_bf16("as_gather", s0, idx, nb, 1);
-    let nbv = b.view(nb, &[9 * d.c0, p1], bf, "as_nbv");
-    let c1 = b.lin(nbv, "A_c1", 9 * d.c0, d.c1, p1, "as_c1");
+    let nbv = b.view(nb, &[TAPS * d.c0, p1], bf, "as_nbv");
+    let c1 = b.lin(nbv, "A_c1", TAPS * d.c0, d.c1, p1, "as_c1");
     let s1 = b.lnrelu(c1, "A_c1_g", d.c1, p1, "as_s1");
     let s1v = b.view(s1, &[d.in_width(), rows], bf, "as_s1v");
     b.lin(s1v, "A_inproj", d.in_width(), d.hid, rows, "a_x0");
