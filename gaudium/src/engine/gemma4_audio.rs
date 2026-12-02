@@ -277,11 +277,11 @@ pub fn encoder_inputs(d: &G4aDims, mel: &[f32], frames: usize, rows: u64) -> Res
                 if !g4a_tap_in(t0, a, frames as u64) {
                     continue;
                 }
-                let t = g4a_prev(g4a_tap(t0, a)) as usize;
+                let t = g4a_prev(g4a_tap(t0, a));
                 for b in 0..KERNEL {
                     if g4a_tap_in(f0, b, d.mel) {
-                        let f = g4a_prev(g4a_tap(f0, b)) as usize;
-                        im[at(row, a, b)] = f32_to_bf16_rne(mel[t * nmel + f]);
+                        let f = g4a_prev(g4a_tap(f0, b));
+                        im[at(row, a, b)] = f32_to_bf16_rne(mel[g4a_s1_row(t, f, d.mel) as usize]);
                     }
                 }
             }
