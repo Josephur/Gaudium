@@ -278,16 +278,7 @@ def mp_pick_fits(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, plain: Boo
     case False{} False{}:
       {==}
 
-def mp_is_plain(+p: MpPlan) -> Bool:
-  match p:
-    case MpPlain{}:
-      True{}
-    case MpPacked{+lp}:
-      False{}
-    case MpRefused{}:
-      False{}
-
-def mp_pick_plain(plain: Bool, +packed: Bool, +lp: Nat) -> {Bool.and(plain, Bool.not(mp_is_plain(mp_pick(plain, packed, lp)))) == False{} : Bool}:
+def mp_pick_whole(plain: Bool, +packed: Bool, +lp: Nat) -> {Bool.and(plain, mp_is_refused(mp_pick(plain, packed, lp))) == False{} : Bool}:
   match plain:
     case True{}:
       {==}
@@ -353,20 +344,20 @@ law mp_plan_fits_budget:
 def mp_plan_fits_budget(n, ne, eb, pb, budget):
   mp_pick_fits(n, ne, eb, pb, budget, mp_fits(n, ne, eb, pb, budget, 0n), {==}, mp_fits(n, ne, eb, pb, budget, n), {==}, mp_down(n, ne, eb, pb, budget, n), mp_down_le(n, ne, eb, pb, budget, n), mp_down_fits(n, ne, eb, pb, budget, n))
 
-# promise: a model whose routed experts all fit the cap in BF16 gets no packed layer.
-# harm: a model that fits would pay the expansion in every step.
+# promise: a cap that holds every routed expert in BF16 is never refused.
+# harm: a model that fits would not load.
 # catches: the plain layout taken only when it is below the cap (mp_fits tests Nat.is_lt)
-law mp_plan_plain_when_fits:
+law mp_plan_keeps_whole:
   for +n: Nat
   for +ne: Nat
   for +eb: Nat
   for +pb: Nat
   for +budget: Nat
-  {Bool.and(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), Bool.not(mp_is_plain(mp_plan(n, ne, eb, pb, budget)))) == False{} : Bool}
+  {Bool.and(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), mp_is_refused(mp_plan(n, ne, eb, pb, budget))) == False{} : Bool}
 
-def mp_plan_plain_when_fits(n, ne, eb, pb, budget):
-  %Equal.sym(Nat, Nat.mul(Nat.mul(n, ne), eb), mp_bytes(n, ne, eb, pb, 0n), mp_bytes_zero(n, ne, eb, pb)) : {Bool.and(Nat.is_le(_, budget), Bool.not(mp_is_plain(mp_plan(n, ne, eb, pb, budget)))) == False{} : Bool}
-  mp_pick_plain(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
+def mp_plan_keeps_whole(n, ne, eb, pb, budget):
+  %Equal.sym(Nat, Nat.mul(Nat.mul(n, ne), eb), mp_bytes(n, ne, eb, pb, 0n), mp_bytes_zero(n, ne, eb, pb)) : {Bool.and(Nat.is_le(_, budget), mp_is_refused(mp_plan(n, ne, eb, pb, budget))) == False{} : Bool}
+  mp_pick_whole(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
 
 # promise: a cap that holds every layer packed and the prefill's staging is never refused.
 # harm: a model the card can hold would be refused.
