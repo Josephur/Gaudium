@@ -473,9 +473,80 @@ static std::string case_moe_pack_ids(Glue& g) {
     return "";
 }
 
+// the expansion into slots: the named experts in the named slots, the other slots as they were
+static std::string case_moe_expandd(Glue& g) {
+    std::mt19937 rng(36);
+    for (const auto [D0, D1] : {std::pair<uint64_t, uint64_t>{2048, 256}, {512, 384}}) {
+        constexpr uint64_t E = 11, U = 8, S = 6;
+        const int32_t src[U] = {-1, 10, -1, 3, -1, -1, 0, -1}, dst[U] = {0, 4, 0, 0, 0, 0, 5, 0};
+        Buf codes(DATA_U8, {D0, D1, E}), scales(DATA_BF16, {D0 / 128, D1 / 128, E}), ids(DATA_I32, {U}), to(DATA_I32, {U}), w(DATA_BF16, {D0, D1, S});
+        for (size_t i = 0; i < codes.count(); ++i) codes.bytes[i] = static_cast<uint8_t>(rng() & 0xf6);
+        for (size_t i = 0; i < scales.count(); ++i) scales.bf16()[i] = static_cast<uint16_t>((112 + rng() % 12) << 7 | (rng() & 127));
+        memcpy(ids.bytes.data(), src, sizeof(src));
+        memcpy(to.bytes.data(), dst, sizeof(dst));
+        for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = 0x7abc;
+        std::string err = simulate(g, "gaudium_moe_expandd", {&codes, &scales, &ids, &to}, {&w}, {});
+        if (!err.empty()) return err;
+        for (uint64_t s = 0; s < S; ++s) {
+            int32_t e = -1;
+            for (uint64_t u = 0; u < U; ++u) if (src[u] >= 0 && dst[u] == static_cast<int32_t>(s)) e = src[u];
+            for (uint64_t r = 0; r < D1; ++r)
+                for (uint64_t c = 0; c < D0; ++c) {
+                    const uint16_t got = w.bf16()[(s * D1 + r) * D0 + c];
+                    uint16_t want = 0x7abc;
+                    if (e >= 0) {
+                        const float sc = bf16_to_f32(scales.bf16()[(static_cast<uint64_t>(e) * (D1 / 128) + r / 128) * (D0 / 128) + c / 128]);
+                        want = f32_to_bf16(e4m3_to_f32(codes.bytes[(static_cast<uint64_t>(e) * D1 + r) * D0 + c]) * sc);
+                        if (want == 0x8000) want = 0;
+                    }
+                    if (got != want) return "slot " + std::to_string(s) + " row " + std::to_string(r) + " column " + std::to_string(c) + " differs";
+                }
+        }
+    }
+    return "";
+}
+
+// the hot-expert table over a run of passes against a model of it: every assignment points at a slot that holds its expert after the
+// pass's expansions, no expansion lands in a slot the pass reads another expert from, and nothing is expanded that had a slot
+static std::string case_moe_hot(Glue& g) {
+    std::mt19937 rng(9);
+    for (const auto [T, S] : {std::pair<uint64_t, uint32_t>{1, 8}, {1, 57}, {4, 33}, {4, 130}, {16, 128}, {16, 256}}) {
+        constexpr uint64_t K = 8;
+        Buf rid(DATA_I32, {K, T}), sid(DATA_I32, {K, T}), src(DATA_I32, {K * T}), dst(DATA_I32, {K * T}), state(DATA_I32, {576});
+        auto* st = reinterpret_cast<int32_t*>(state.bytes.data());
+        for (int i = 0; i < 576; ++i) st[i] = i < 512 ? -1 : 0;
+        std::vector<int32_t> slot(S, -1);                                       // what each slot holds
+        for (int pass = 0; pass < 30; ++pass) {
+            auto* r = reinterpret_cast<int32_t*>(rid.bytes.data());
+            for (size_t i = 0; i < rid.count(); ++i) r[i] = static_cast<int32_t>(rng() % (pass % 3 ? 40 : 256));
+            const std::vector<int32_t> before = slot;
+            std::string err = simulate(g, "gaudium_moe_hot", {&rid}, {&sid, &src, &dst, &state}, {S});
+            if (!err.empty()) return err;
+            const auto* s = reinterpret_cast<const int32_t*>(sid.bytes.data());
+            const auto* o = reinterpret_cast<const int32_t*>(src.bytes.data());
+            const auto* d = reinterpret_cast<const int32_t*>(dst.bytes.data());
+            std::vector<bool> written(S, false);
+            for (size_t u = 0; u < rid.count(); ++u) {
+                if (o[u] < 0) continue;
+                if (d[u] < 0 || d[u] >= static_cast<int32_t>(S) || written[d[u]]) return "expansion " + std::to_string(u) + " into slot " + std::to_string(d[u]);
+                for (int32_t h : before) if (h == o[u]) return "expert " + std::to_string(o[u]) + " expanded although it had a slot";
+                slot[d[u]] = o[u];
+                written[d[u]] = true;
+            }
+            for (size_t i = 0; i < rid.count(); ++i)
+                if (s[i] < 0 || s[i] >= static_cast<int32_t>(S) || slot[s[i]] != r[i]) return "pass " + std::to_string(pass) + ": assignment " + std::to_string(i) + " reads slot " + std::to_string(s[i]);
+            for (uint32_t h = 0; h < S; ++h)
+                if (slot[h] >= 0 && (st[256 + h] != slot[h] || st[slot[h]] != static_cast<int32_t>(h))) return "the table lost slot " + std::to_string(h);
+        }
+    }
+    return "";
+}
+
 static const Case CASES[] = {
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
+    {"moe_expandd", case_moe_expandd},
+    {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"zero", case_zero},
@@ -506,7 +577,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <kernel dir> [case...]\n", argv[0]); return 2; }
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
-    const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
+    const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},

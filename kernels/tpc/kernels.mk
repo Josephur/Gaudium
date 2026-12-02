@@ -553,10 +553,14 @@ $(KDIR)/moe_expand_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_expand2_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DTWO -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_expandd_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DDST -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_hot_gaudi2.o: $(TPC_SRC)/moe_hot_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/moe_pack_ids_gaudi2.o: $(TPC_SRC)/moe_pack_ids_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/moe_expand_gaudi2.o $(KDIR)/moe_expand2_gaudi2.o $(KDIR)/moe_pack_ids_gaudi2.o
-KERNEL_ASMS += $(KDIR)/moe_expand_gaudi2.asm $(KDIR)/moe_expand2_gaudi2.asm $(KDIR)/moe_pack_ids_gaudi2.asm
+KERNEL_OBJS += $(KDIR)/moe_expand_gaudi2.o $(KDIR)/moe_expand2_gaudi2.o $(KDIR)/moe_expandd_gaudi2.o $(KDIR)/moe_hot_gaudi2.o $(KDIR)/moe_pack_ids_gaudi2.o
+KERNEL_ASMS += $(KDIR)/moe_expand_gaudi2.asm $(KDIR)/moe_expand2_gaudi2.asm $(KDIR)/moe_expandd_gaudi2.asm $(KDIR)/moe_hot_gaudi2.asm $(KDIR)/moe_pack_ids_gaudi2.asm
 # the miss gate of a hybrid layer in a decode step (expert cache, docs/notes/moe-expert-cache.md); -DFIRST: no running totals in
 $(KDIR)/moe_w4_gate_gaudi2.o: $(TPC_SRC)/moe_w4_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@

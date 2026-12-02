@@ -438,9 +438,12 @@ pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
 /// [moe] Where the routed experts past `--moe-cache-mb` are kept (`--moe-cache-tier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoeCacheTier {
-    /// The first that the cap and the checkpoint allow: packed, packed slots, slots.
+    /// The first that the cap and the checkpoint allow: hot, packed slots, slots.
     #[default]
     Auto,
+    /// Packed on the card (FP8 codes), with hot slots that keep experts expanded between passes
+    /// where the cap has room for them.
+    Hot,
     /// Packed on the card (FP8 codes, expanded per pass): refused when they do not fit.
     Packed,
     /// FP8 codes in HBM slots, every expert's codes in host memory.
@@ -454,10 +457,11 @@ impl std::str::FromStr for MoeCacheTier {
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
             "auto" => Ok(Self::Auto),
+            "hot" => Ok(Self::Hot),
             "packed" => Ok(Self::Packed),
             "packed-slots" => Ok(Self::PackedSlots),
             "slots" => Ok(Self::Slots),
-            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, packed, packed-slots or slots)")),
+            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, hot, packed, packed-slots or slots)")),
         }
     }
 }
@@ -3134,6 +3138,16 @@ impl Qwen3Engine {
             // table of the whole-layer expansion
             if moe_cache.pack.is_some() {
                 if name.starts_with(crate::engine::moe::STAGE_PFX) {
+                    continue;
+                }
+                // hot slots start with no expert in them
+                if name.ends_with("_HW12") || name.ends_with("_HW3") {
+                    continue;
+                }
+                if name.ends_with("_HSTATE") {
+                    up.put(&crate::engine::moe_pack::hot_state_init(), addr)
+                        .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                    uploaded_bytes += expected;
                     continue;
                 }
                 if name == crate::engine::moe_pack::SRC_ALL {

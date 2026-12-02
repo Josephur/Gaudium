@@ -121,6 +121,7 @@ pub(crate) fn is_ext_layer_weight(suffix: &str) -> bool {
     matches!(
         suffix,
         "W_router" | "W_sgate" | "EW12" | "EW3" | "ESLOT" | "EGATE" | "EQ12" | "ES12" | "EQ3" | "ES3"
+            | "HW12" | "HW3" | "HSTATE"
     )
         || is_fp8_aux_suffix(suffix)
         || crate::engine::qwen3::kv8::is_kv8_suffix(suffix) // [kv8] the FP8 K/V scale tables
@@ -294,6 +295,49 @@ fn append_expand(
     (sid, experts)
 }
 
+/// The routed experts of one pass of a packed layer with hot slots (`engine/moe_pack.rs`): the
+/// router's ids `rid {K, t}` become slots of the layer's `hot` BF16 experts, and the experts of
+/// the pass in no slot are expanded into slots it gives up. Returns the slot of every assignment
+/// and the slots as matrices (all `EW12` entries, then all `EW3` entries).
+fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
+    use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS, PACKED_KEYS};
+    let (hid, ef, ek, s) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok, spec.moe_slots.hot);
+    // the slots hold the experts of one pass (`mp_hot_holds_pass`) and the kernel's table its
+    // assignments (`mp_pass_within_table`)
+    assert!(
+        crate::verified::ms_pass_ok(t, spec.moe_slots.hot_rows),
+        "hot experts of {t} rows: the slots hold passes of at most {} rows",
+        spec.moe_slots.hot_rows
+    );
+    assert!(
+        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        "a hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
+    );
+    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let state = gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
+    gb.mark_kept(state);
+    let sid = gb.add_intermediate(format!("{apfx}hsid"), SynDataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}hsrc"), SynDataType::Int32, &[u]);
+    let dst = gb.add_intermediate(format!("{apfx}hdst"), SynDataType::Int32, &[u]);
+    gb.add_node(
+        "gaudium_moe_hot",
+        format!("{apfx}hot"),
+        &[rid],
+        &[sid, src, dst, state],
+        &u32_params(&[s as u32]),
+    );
+    let mut experts = Vec::new();
+    for ((key, codes, scales), (d0, d1)) in PACKED_KEYS.into_iter().zip([(hid, 2 * ef), (ef, hid)]) {
+        let (c, sc) = packed_pair(gb, spec, wpfx, codes, scales, d0, d1, spec.n_experts);
+        let hkey = key.replace("EW", "HW");
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), SynDataType::Bf16, &[d0, d1, s]);
+        gb.mark_kept(w);
+        gb.add_node("gaudium_moe_expandd", format!("{apfx}h{key}_exp"), &[c, sc, src, dst], &[w], &[]);
+        experts.extend(views_of(gb, w, apfx, &format!("h{key}"), d0, d1, s));
+    }
+    (sid, experts)
+}
+
 /// The persistent codes (`{d0, d1, slots}`) and scales (every expert's) of one packed stacked
 /// matrix.
 #[allow(clippy::too_many_arguments)]
@@ -383,9 +427,15 @@ fn append_routed_experts(
         rid
     };
     let who = rid;
-    let rid = cid;
+    let mut rid = cid;
     let mut experts = Vec::new();
-    if !packed {
+    // hot slots hold the experts of the whole pass: every row group reads them
+    let hot = packed && ms.hot > 0;
+    if hot {
+        (rid, experts) = append_hot(gb, spec, who, wpfx, apfx, t);
+    }
+    let packed = packed && !hot;
+    if !packed && !hot {
         experts.extend(stacked_views(gb, wpfx, "EW12", hid, 2 * ef, sl));
         experts.extend(stacked_views(gb, STAGE_PFX, "EW12", hid, 2 * ef, staged));
         experts.extend(stacked_views(gb, wpfx, "EW3", ef, hid, sl));
@@ -1252,6 +1302,47 @@ pub(crate) mod tests {
         let same = build_prefill_routed_graph(&spec, 256, false);
         assert_eq!(same.recipe_name(), plain.recipe_name());
         assert_eq!(same.persistent_tensor_specs(), plain.persistent_tensor_specs());
+    }
+
+    #[test]
+    fn hot_slots_serve_every_row_group_of_a_pass() {
+        use crate::engine::qwen3::spec::build_spec_step_graph;
+        use crate::verified::MpPlan;
+        let mut spec = qwen36_moe_spec();
+        spec.moe_routed = true;
+        spec.moe_slots.pack = MpPlan::MpPacked(2);
+        (spec.moe_slots.hot, spec.moe_slots.hot_rows) = (100, 12);
+        // 12 rows: two row groups, one slot table pass of the layer
+        let gb = build_spec_step_graph(&spec, 4096, 1, 12, 12, None, &[]);
+        let views = gb.node_io_views();
+        let l38 = |guid: &str| {
+            views
+                .iter()
+                .filter(|n| n.guid == guid && n.name.starts_with("L38_"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let (hot, exp, sel) = (l38("gaudium_moe_hot"), l38("gaudium_moe_expandd"), l38("moe_bf16"));
+        assert_eq!((hot.len(), exp.len(), sel.len()), (1, 2, 2));
+        assert!(l38("gaudium_moe_pack_ids").is_empty() && l38("gaudium_moe_expand").is_empty());
+        let specs = gb.persistent_tensor_specs();
+        let get = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(get("L38_HW12").unwrap().2, vec![2048, 1024, 100]);
+        assert_eq!(get("L38_HW3").unwrap().2, vec![512, 2048, 100]);
+        assert_eq!(get("L38_HSTATE").unwrap().2, vec![crate::engine::moe_pack::HOT_STATE_ELEMS]);
+        assert_eq!(get("L38_EQ12").unwrap().2, vec![2048, 1024, 256]);
+        assert!(get("L38_EW12").is_none() && get("L37_HW12").is_none() && get("L37_EW12").is_some());
+        for e in &exp {
+            assert_eq!((e.inputs[2].id, e.inputs[3].id), (hot[0].outputs[1].id, hot[0].outputs[2].id));
+        }
+        let splits = l38("split");
+        for n in &sel {
+            // the slots are the node's experts, its ids are slots
+            assert_eq!(n.inputs.len(), 3 + 2 * 100);
+            let part = splits.iter().find(|s| s.outputs.iter().any(|o| o.id == n.inputs[1].id)).unwrap();
+            assert_eq!(part.inputs[0].id, hot[0].outputs[0].id);
+        }
+        assert!(gb.persistent_reuse_off());
     }
 
     #[test]

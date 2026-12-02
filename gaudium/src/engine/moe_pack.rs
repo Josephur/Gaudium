@@ -17,6 +17,11 @@
 //! weight is +0 whatever its code's sign), so where an expert is kept never changes what is
 //! computed.
 //!
+//! - **Hot experts**: with room to spare, each packed layer also has BF16 slots that keep experts
+//!   expanded between passes. A pass finds its experts' slots and expands only those in none, on
+//!   the card alone (`gaudium_moe_hot`, `gaudium_moe_expandd`). The slots hold at least one pass's
+//!   experts (`mp_hot_slots`), so a pass never gives up a slot it reads. The prefill does not read
+//!   them.
 //! - **Packed slots** are the tier below: for a cap that not even the packed layout fits, every
 //!   layer is packed and some hold only slots of codes, with every expert's codes in host memory
 //!   (`engine/moe_slots.rs` with code-sized parts: half the bytes per slot, per host expert and
@@ -27,14 +32,32 @@
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
-    mp_blocks, mp_bytes, mp_code_budget, mp_cols_ok, mp_layer_packed, mp_layers, mp_plan, mp_reserve,
-    mp_reserve_ok, mp_stage_count, mp_whole, MpPlan,
+    mp_blocks, mp_bytes, mp_code_budget, mp_cols_ok, mp_hot_bytes, mp_hot_slots, mp_layer_packed, mp_layers, mp_plan, mp_reserve,
+    mp_reserve_ok, mp_stage_count, mp_whole, ms_need, MpPlan,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
 pub const MAX_COL_BLOCKS: u64 = 32;
 /// Assignments the numbering kernel's table holds (`MAXN` of `moe_pack_ids_gaudi2.c`).
 pub const MAX_PASS_IDS: u64 = 128;
+/// Experts the hot slot table holds, and as many slots (`moe_hot_gaudi2.c`).
+pub const MAX_HOT_TABLE: u64 = 256;
+/// i32 elements of a layer's hot slot table (`<wpfx>HSTATE`): the slot of each expert, the expert
+/// of each slot (both -1: none), the hand and the reference bits.
+pub const HOT_STATE_ELEMS: u64 = 576;
+/// Hot slots per packed layer a layout asks for before it packs no further layer (a layer fewer
+/// in BF16 makes room for them). Measured; which experts are expanded decides no result.
+const HOT_SLOTS_GOAL: u64 = 64;
+/// Kernels of the hot slots.
+pub const HOT_ELFS: [&str; 2] = ["GAUDIUM_MOEEXPANDD_ELF", "GAUDIUM_MOEHOT_ELF"];
+
+/// The hot slot table of a load: no expert in any slot.
+pub fn hot_state_init() -> Vec<u8> {
+    (0..HOT_STATE_ELEMS as usize)
+        .flat_map(|i| (if i < 512 { -1i32 } else { 0 }).to_le_bytes())
+        .collect()
+}
+
 /// Kernels of the packed tier.
 pub const PACK_ELFS: [&str; 3] = ["GAUDIUM_MOEEXPAND_ELF", "GAUDIUM_MOEEXPAND2_ELF", "GAUDIUM_MOEPACKIDS_ELF"];
 /// The code tensors of one expert (`EQ12`, `EQ3`) and the BF16 ones it is expanded to.
@@ -77,16 +100,35 @@ pub struct PackPlan {
     ne: u64,
     eb: u64,
     pb: u64,
+    /// Hot slots per packed layer and the rows of the widest pass they hold (`0, 0`: none).
+    pub hot: u64,
+    pub hot_rows: u64,
 }
 
 impl PackPlan {
+    /// The layout with hot slots for passes of `rows` rows of `k` experts: the fewest packed layers, at least
+    /// those of the plan, that leave the goal of slots, or every layer packed with the slots that
+    /// are left. Unchanged when not even that holds one pass's experts.
+    fn with_hot(self, k: u64, budget: u64, rows: u64) -> Self {
+        let Some(need) = ms_need(k, rows) else { return self };
+        if crate::verified::mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
+            return self;
+        }
+        let slots = |lp| mp_hot_slots(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, lp).unwrap_or(0);
+        let lp = (self.layers()..=self.n).find(|&lp| slots(lp) >= HOT_SLOTS_GOAL).unwrap_or(self.n);
+        match slots(lp) {
+            0 => self,
+            s => Self { plan: MpPlan::MpPacked(lp), hot: s, hot_rows: rows, ..self },
+        }
+    }
+
     /// The packed layout for a cap of `budget` bytes: `Ok(None)` when every expert fits in BF16,
     /// an error that says what is missing when the tier cannot serve the cap.
     pub fn new(spec: &ModelSpec, budget: u64) -> Result<Option<Self>, String> {
         let (eb, pb) = expert_bytes(spec);
         let (n, ne) = (spec.n_layers, spec.n_experts);
         let plan = mp_plan(n, ne, eb, pb, budget).ok_or("moe cache: the expert sizes overflow")?;
-        let p = Self { plan, n, ne, eb, pb };
+        let p = Self { plan, n, ne, eb, pb, hot: 0, hot_rows: 0 };
         if plan == MpPlan::MpPlain {
             return Ok(None);
         }
@@ -142,6 +184,8 @@ impl PackPlan {
             ne,
             eb,
             pb,
+            hot: 0,
+            hot_rows: 0,
         };
         Ok((spills.then_some(s), pack))
     }
@@ -153,7 +197,7 @@ impl PackPlan {
 
     /// Bytes of routed experts on the card, staging included.
     pub fn device_bytes(&self) -> u64 {
-        mp_bytes(self.n, self.ne, self.eb, self.pb, mp_layers(self.plan)).unwrap_or(u64::MAX)
+        mp_hot_bytes(self.n, self.ne, self.eb, self.pb, self.layers(), self.hot).unwrap_or(u64::MAX)
     }
 }
 
@@ -192,15 +236,21 @@ impl CachePlan {
         let tier = cfg.moe_cache_tier;
         // the forms the tier allows, best first; each refusal is kept for the message
         let mut why = Vec::new();
-        if matches!(tier, MoeCacheTier::Auto | MoeCacheTier::Packed) {
+        let packed_only = matches!(tier, MoeCacheTier::Packed | MoeCacheTier::Hot);
+        if tier == MoeCacheTier::Auto || packed_only {
             match PackPlan::new(spec, budget) {
-                Ok(pack) => return Ok(Self { slots: None, pack }),
+                Ok(pack) => {
+                    // every lane's rows may share one pass
+                    let pass = rows.saturating_mul(lanes.max(1) as u64);
+                    let hot = |p: PackPlan| if tier == MoeCacheTier::Packed { p } else { p.with_hot(spec.experts_per_tok, budget, pass) };
+                    return Ok(Self { slots: None, pack: pack.map(hot) });
+                }
                 Err(e) => why.push(format!("packed: {e}")),
             }
         }
-        if tier != MoeCacheTier::Packed && lanes > 1 {
+        if !packed_only && lanes > 1 {
             why.push("slots serve one lane (the slot gates serve one step at a time)".into());
-        } else if tier != MoeCacheTier::Packed {
+        } else if !packed_only {
             if matches!(tier, MoeCacheTier::Auto | MoeCacheTier::PackedSlots) {
                 match PackPlan::for_slots(spec, budget, host, rows) {
                     Ok((s, pack)) => return Ok(Self { slots: s, pack: Some(pack) }),
@@ -232,6 +282,10 @@ impl CachePlan {
         if let Some(p) = &self.pack {
             spec.moe_slots.pack = p.plan; // beside the slots' plan when both are there
             elfs.extend_from_slice(&PACK_ELFS);
+            (spec.moe_slots.hot, spec.moe_slots.hot_rows) = (p.hot, p.hot_rows);
+            if p.hot > 0 {
+                elfs.extend_from_slice(&HOT_ELFS);
+            }
         }
     }
 
@@ -253,10 +307,11 @@ impl CachePlan {
         }
         self.pack.as_ref().map(|p| {
             format!(
-                "moe cache: {} of {} layers keep their {} experts packed (FP8 codes, expanded as a pass routes to them): {:.2} GiB of experts in HBM",
+                "moe cache: {} of {} layers keep their {} experts packed (FP8 codes, expanded as a pass routes to them){}: {:.2} GiB of experts in HBM",
                 p.layers(),
                 spec.n_layers,
                 spec.n_experts,
+                if p.hot > 0 { format!(", {} of them expanded at a time", p.hot) } else { String::new() },
                 gib(p.device_bytes())
             )
         })
@@ -289,6 +344,36 @@ mod tests {
         assert_eq!(mp_plan(N, NE, EB, PB, 31 * GIB), Some(MpPlan::MpRefused));
         // sizes past u64 are refused, not wrapped
         assert_eq!(mp_plan(u64::MAX, NE, EB, PB, GIB), None);
+    }
+
+    #[test]
+    fn hot_slots_at_the_caps_the_card_runs() {
+        let plan = |cap: u64, rows| {
+            let p = PackPlan {
+                plan: mp_plan(N, NE, EB, PB, cap * GIB).unwrap(),
+                n: N,
+                ne: NE,
+                eb: EB,
+                pb: PB,
+                hot: 0,
+                hot_rows: 0,
+            };
+            let h = p.with_hot(8, cap * GIB, rows);
+            assert!(h.device_bytes() <= cap * GIB);
+            assert!(h.hot == 0 || h.hot >= 8 * rows);
+            (h.layers(), h.hot)
+        };
+        assert_eq!(plan(54, 4), (21, 67));
+        assert_eq!(plan(45, 4), (40, 57));
+        assert_eq!(plan(40, 4), (40, 36));
+        // not one pass's experts: the plain layout, as small as it gets
+        assert_eq!(plan(38, 4), (32, 0));
+        assert_eq!(plan(38, 1), (40, 27));
+        // a pass wider than the kernel's table
+        assert_eq!(plan(54, 17), (11, 0));
+        let init = hot_state_init();
+        assert_eq!(init.len() as u64, 4 * HOT_STATE_ELEMS);
+        assert!(init[..2048].iter().all(|&b| b == 0xff) && init[2048..].iter().all(|&b| b == 0));
     }
 
     #[test]

@@ -151,6 +151,35 @@ def mp_reserve_ok(+budget: Nat, +reserve: Nat) -> Bool:
 def mp_code_budget(+budget: Nat, +reserve: Nat) -> Nat:
   Nat.sub(budget, reserve)
 
+# Hot experts (the packed layers of a layout with room to spare): `lp` of `n` layers packed, each with `s` BF16
+# slots that keep experts expanded between passes. Bytes on the card, staging included.
+# rusty-bends: total
+def mp_hot_bytes(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +lp: Nat, +s: Nat) -> Nat:
+  Nat.add(mp_bytes(n, ne, eb, pb, lp), Nat.mul(Nat.mul(lp, s), eb))
+
+def mp_hot_pick(ok: Bool, +s: Nat) -> Nat:
+  match ok:
+    case True{}:
+      s
+    case False{}:
+      0n
+
+# Slots of a packed layer the cap has room for: what is left beside the layout, over the packed layers, at most
+# one per expert.
+# rusty-bends: total
+def mp_hot_room(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +lp: Nat) -> Nat:
+  Nat.min(Nat.div(Nat.sub(budget, mp_bytes(n, ne, eb, pb, lp)), Nat.mul(lp, eb)), ne)
+
+# rusty-bends: total
+def mp_hot_ok(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +need: Nat, +cap: Nat, +lp: Nat, +s: Nat) -> Bool:
+  Bool.and(Bool.and(Nat.is_le(ne, cap), Nat.is_le(need, s)), Nat.is_le(mp_hot_bytes(n, ne, eb, pb, lp, s), budget))
+
+# The hot slots of each of the `lp` packed layers (0: none) for passes that need at most `need` experts; the
+# kernel's slot table takes `cap` experts and as many slots.
+# rusty-bends: total
+def mp_hot_slots(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +need: Nat, +cap: Nat, +lp: Nat) -> Nat:
+  mp_hot_pick(mp_hot_ok(n, ne, eb, pb, budget, need, cap, lp, mp_hot_room(n, ne, eb, pb, budget, lp)), mp_hot_room(n, ne, eb, pb, budget, lp))
+
 # ============================================================================
 # 4. Proof helpers
 # ============================================================================
@@ -357,6 +386,60 @@ def mp_code_fits(+b: Nat, +r: Nat, +u: Nat, f: Bool, ef: {f == Nat.is_le(r, b) :
     case True{} True{}:
       L.nat_le_lt_false(b, Nat.add(u, r), L.nat_le_subst_r(Nat.add(u, r), Nat.add(Nat.sub(b, r), r), b, L.nat_sub_add_cancel(b, r, Equal.sym(Bool, True{}, Nat.is_le(r, b), ef)), L.nat_add_le_mono(u, Nat.sub(b, r), r, r, Equal.sym(Bool, True{}, Nat.is_le(u, Nat.sub(b, r)), eg), L.nat_le_refl(r))))
 
+def mp_hot_fits.go(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +lp: Nat, +b: Nat, +s: Nat, o: Bool, f: Bool, ef: {f == Nat.is_le(mp_hot_bytes(n, ne, eb, pb, lp, s), b) : Bool}) -> {Bool.and(Nat.is_lt(0n, mp_hot_pick(Bool.and(o, f), s)), Nat.is_lt(b, mp_hot_bytes(n, ne, eb, pb, lp, mp_hot_pick(Bool.and(o, f), s)))) == False{} : Bool}:
+  match o f:
+    case False{} _:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      %Equal.sym(Bool, Nat.is_lt(b, mp_hot_bytes(n, ne, eb, pb, lp, s)), False{}, L.nat_le_lt_false(b, mp_hot_bytes(n, ne, eb, pb, lp, s), Equal.sym(Bool, True{}, Nat.is_le(mp_hot_bytes(n, ne, eb, pb, lp, s), b), ef))) : {Bool.and(Nat.is_lt(0n, s), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_lt(0n, s))
+
+def mp_hot_need.go(+need: Nat, +s: Nat, o: Bool, f: Bool, ef: {f == Nat.is_le(need, s) : Bool}, g: Bool) -> {Bool.and(Nat.is_lt(0n, mp_hot_pick(Bool.and(Bool.and(o, f), g), s)), Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(o, f), g), s), need)) == False{} : Bool}:
+  match o f g:
+    case False{} _ _:
+      {==}
+    case True{} False{} _:
+      {==}
+    case True{} True{} False{}:
+      {==}
+    case True{} True{} True{}:
+      %Equal.sym(Bool, Nat.is_lt(s, need), False{}, L.nat_le_lt_false(s, need, Equal.sym(Bool, True{}, Nat.is_le(need, s), ef))) : {Bool.and(Nat.is_lt(0n, s), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_lt(0n, s))
+
+def mp_hot_cap.go(+cap: Nat, +ne: Nat, +s: Nat, h: {Nat.is_le(s, ne) == True{} : Bool}, o: Bool, eo: {o == Nat.is_le(ne, cap) : Bool}, f: Bool, g: Bool) -> {Nat.is_lt(cap, mp_hot_pick(Bool.and(Bool.and(o, f), g), s)) == False{} : Bool}:
+  match o f g:
+    case False{} _ _:
+      L.nat_le_lt_false(cap, 0n, L.nat_le_zero(cap))
+    case True{} False{} _:
+      L.nat_le_lt_false(cap, 0n, L.nat_le_zero(cap))
+    case True{} True{} False{}:
+      L.nat_le_lt_false(cap, 0n, L.nat_le_zero(cap))
+    case True{} True{} True{}:
+      L.nat_le_lt_false(cap, s, L.nat_le_trans(s, ne, cap, h, Equal.sym(Bool, True{}, Nat.is_le(ne, cap), eo)))
+
+def mp_hot_swap(+l: Nat, +s: Nat, +e: Nat) -> {Nat.mul(s, Nat.mul(l, e)) == Nat.mul(Nat.mul(l, s), e) : Nat}:
+  %Equal.sym(Nat, Nat.mul(l, s), Nat.mul(s, l), L.nat_mul_comm(l, s)) : {Nat.mul(s, Nat.mul(l, e)) == Nat.mul(_, e) : Nat}
+  Equal.sym(Nat, Nat.mul(Nat.mul(s, l), e), Nat.mul(s, Nat.mul(l, e)), L.nat_mul_assoc(s, l, e))
+
+def mp_hot_bytes_le(+m: Nat, +r: Nat, +lq: Nat, +e: Nat, +ne: Nat) -> {Nat.is_le(Nat.add(m, Nat.mul(Nat.mul(1n+lq, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne)), 1n+e)), Nat.add(m, r)) == True{} : Bool}:
+  %mp_hot_swap(1n+lq, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne), 1n+e) : {Nat.is_le(Nat.add(m, _), Nat.add(m, r)) == True{} : Bool}
+  L.nat_add_le_mono(m, m, Nat.mul(Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne), Nat.mul(1n+lq, 1n+e)), r, L.nat_le_refl(m), L.nat_le_trans(Nat.mul(Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne), Nat.mul(1n+lq, 1n+e)), Nat.mul(Nat.div(r, Nat.mul(1n+lq, 1n+e)), Nat.mul(1n+lq, 1n+e)), r, L.nat_mul_le_mono_r(Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne), Nat.div(r, Nat.mul(1n+lq, 1n+e)), Nat.mul(1n+lq, 1n+e), L.nat_min_le_l(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne)), L.nat_align_down_le(r, Nat.add(e, Nat.mul(lq, 1n+e)))))
+
+def mp_hot_got(+need: Nat, +s: Nat, o: Bool, f: Bool, g: Bool, eo: {o == True{} : Bool}, +ef: {Nat.is_le(need, s) == True{} : Bool}, eff: {f == True{} : Bool}, eg: {g == True{} : Bool}) -> {Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(o, f), g), s), need) == False{} : Bool}:
+  %Equal.sym(Bool, o, True{}, eo) : {Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(_, f), g), s), need) == False{} : Bool}
+  %Equal.sym(Bool, f, True{}, eff) : {Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(True{}, _), g), s), need) == False{} : Bool}
+  %Equal.sym(Bool, g, True{}, eg) : {Nat.is_lt(mp_hot_pick(Bool.and(True{}, _), s), need) == False{} : Bool}
+  L.nat_le_lt_false(s, need, ef)
+
+def mp_hot_slots_need(+need: Nat, +x: Nat, +lq: Nat, +e: Nat, +ne: Nat, h: {Nat.is_le(need, ne) == True{} : Bool}) -> {Nat.is_le(need, Nat.min(Nat.div(Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x), Nat.mul(1n+lq, 1n+e)), ne)) == True{} : Bool}:
+  G.g_nat_le_min(Nat.div(Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x), Nat.mul(1n+lq, 1n+e)), ne, need, G.g_div_mul_add_ge(need, Nat.add(e, Nat.mul(lq, 1n+e)), x), h)
+
+def mp_hot_live.go(+m: Nat, +r: Nat, +lq: Nat, +e: Nat, +ne: Nat, +cap: Nat, +need: Nat, d: Nat, +ed: {r == d : Nat}, hc: {Nat.is_le(ne, cap) == True{} : Bool}, +hn: {Nat.is_le(need, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne)) == True{} : Bool}) -> {Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(Nat.is_le(ne, cap), Nat.is_le(need, Nat.min(Nat.div(d, Nat.mul(1n+lq, 1n+e)), ne))), Nat.is_le(Nat.add(m, Nat.mul(Nat.mul(1n+lq, Nat.min(Nat.div(d, Nat.mul(1n+lq, 1n+e)), ne)), 1n+e)), Nat.add(m, r))), Nat.min(Nat.div(d, Nat.mul(1n+lq, 1n+e)), ne)), need) == False{} : Bool}:
+  %ed : {Nat.is_lt(mp_hot_pick(Bool.and(Bool.and(Nat.is_le(ne, cap), Nat.is_le(need, Nat.min(Nat.div(_, Nat.mul(1n+lq, 1n+e)), ne))), Nat.is_le(Nat.add(m, Nat.mul(Nat.mul(1n+lq, Nat.min(Nat.div(_, Nat.mul(1n+lq, 1n+e)), ne)), 1n+e)), Nat.add(m, r))), Nat.min(Nat.div(_, Nat.mul(1n+lq, 1n+e)), ne)), need) == False{} : Bool}
+  mp_hot_got(need, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne), Nat.is_le(ne, cap), Nat.is_le(need, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne)), Nat.is_le(Nat.add(m, Nat.mul(Nat.mul(1n+lq, Nat.min(Nat.div(r, Nat.mul(1n+lq, 1n+e)), ne)), 1n+e)), Nat.add(m, r)), hc, hn, hn, mp_hot_bytes_le(m, r, lq, e, ne))
+
 # ============================================================================
 # 5. Laws
 # ============================================================================
@@ -452,3 +535,71 @@ law mp_code_budget_leaves_reserve:
 
 def mp_code_budget_leaves_reserve(n, ne, eb, sc, budget, used):
   mp_code_fits(budget, mp_reserve(n, ne, eb, sc), used, Nat.is_le(mp_reserve(n, ne, eb, sc), budget), {==}, Nat.is_le(used, Nat.sub(budget, mp_reserve(n, ne, eb, sc))), {==})
+
+# promise: the BF16 layers, the packed layers, their hot slots and the prefill's BF16 layer together stay within the cap.
+# harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+# catches: the slots of one layer counted once for all of them (mp_hot_bytes with Nat.mul(s, eb), mp_hot_room with Nat.div(.., eb))
+law mp_hot_fits_budget:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  for +need: Nat
+  for +cap: Nat
+  for +lq: Nat
+  {Bool.and(Nat.is_lt(0n, mp_hot_slots(n, ne, eb, pb, budget, need, cap, 1n+lq)), Nat.is_lt(budget, Nat.add(Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, 1n+lq), ne), eb), Nat.mul(Nat.mul(1n+lq, ne), pb)), Nat.mul(ne, eb)), Nat.mul(Nat.mul(1n+lq, mp_hot_slots(n, ne, eb, pb, budget, need, cap, 1n+lq)), eb)))) == False{} : Bool}
+
+def mp_hot_fits_budget(n, ne, eb, pb, budget, need, cap, lq):
+  mp_hot_fits.go(n, ne, eb, pb, 1n+lq, budget, mp_hot_room(n, ne, eb, pb, budget, 1n+lq), Bool.and(Nat.is_le(ne, cap), Nat.is_le(need, mp_hot_room(n, ne, eb, pb, budget, 1n+lq))), Nat.is_le(mp_hot_bytes(n, ne, eb, pb, 1n+lq, mp_hot_room(n, ne, eb, pb, budget, 1n+lq)), budget), {==})
+
+# promise: a layer with hot slots has at least as many as one pass needs experts, so a pass never gives away a slot it reads.
+# harm: an expert would be expanded over another one the same pass still reads, and the text would differ from K=0.
+# catches: the pass not checked (mp_hot_ok without Nat.is_le(need, s))
+law mp_hot_holds_pass:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  for +need: Nat
+  for +cap: Nat
+  for +lq: Nat
+  {Bool.and(Nat.is_lt(0n, mp_hot_slots(n, ne, eb, pb, budget, need, cap, 1n+lq)), Nat.is_lt(mp_hot_slots(n, ne, eb, pb, budget, need, cap, 1n+lq), need)) == False{} : Bool}
+
+def mp_hot_holds_pass(n, ne, eb, pb, budget, need, cap, lq):
+  mp_hot_need.go(need, mp_hot_room(n, ne, eb, pb, budget, 1n+lq), Nat.is_le(ne, cap), Nat.is_le(need, mp_hot_room(n, ne, eb, pb, budget, 1n+lq)), {==}, Nat.is_le(mp_hot_bytes(n, ne, eb, pb, 1n+lq, mp_hot_room(n, ne, eb, pb, budget, 1n+lq)), budget))
+
+# promise: the slots of a layer never outnumber the entries of the kernel's slot table.
+# harm: the kernel would keep a slot's expert past the end of its table and lose it, or write over the next layer's tensors.
+# catches: the slots not kept to one per expert (mp_hot_room without Nat.min)
+law mp_hot_within_table:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  for +need: Nat
+  for +cap: Nat
+  for +lq: Nat
+  {Nat.is_lt(cap, mp_hot_slots(n, ne, eb, pb, budget, need, cap, 1n+lq)) == False{} : Bool}
+
+def mp_hot_within_table(n, ne, eb, pb, budget, need, cap, lq):
+  mp_hot_cap.go(cap, ne, mp_hot_room(n, ne, eb, pb, budget, 1n+lq), L.nat_min_le_r(Nat.div(Nat.sub(budget, mp_bytes(n, ne, eb, pb, 1n+lq)), Nat.mul(1n+lq, eb)), ne), Nat.is_le(ne, cap), {==}, Nat.is_le(need, mp_hot_room(n, ne, eb, pb, budget, 1n+lq)), Nat.is_le(mp_hot_bytes(n, ne, eb, pb, 1n+lq, mp_hot_room(n, ne, eb, pb, budget, 1n+lq)), budget))
+
+# promise: a cap with room beside the layout for the experts of one pass in every packed layer gives each of them the slots for it.
+# harm: a cap that could keep the hot experts ready would expand every expert again in every pass.
+# catches: the slots of a layer sized by the experts of a layer, not of a pass (mp_hot_room with Nat.mul(Nat.mul(lp, ne), eb) as the divisor)
+law mp_hot_slots_when_room:
+  for +n: Nat
+  for +pb: Nat
+  for +need: Nat
+  for +x: Nat
+  for +e: Nat
+  for +y: Nat
+  for +z: Nat
+  for +lq: Nat
+  {Nat.is_lt(mp_hot_slots(n, Nat.add(need, y), 1n+e, pb, Nat.add(mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x)), need, Nat.add(Nat.add(need, y), z), 1n+lq), need) == False{} : Bool}
+
+def mp_hot_slots_when_room(n, pb, need, x, e, y, z, lq):
+  mp_hot_live.go(mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x), lq, e, Nat.add(need, y), Nat.add(Nat.add(need, y), z), need, Nat.sub(Nat.add(mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x)), mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq)), Equal.sym(Nat, Nat.sub(Nat.add(mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x)), mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq)), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x), L.nat_add_sub_cancel_l(mp_bytes(n, Nat.add(need, y), 1n+e, pb, 1n+lq), Nat.add(Nat.mul(need, Nat.mul(1n+lq, 1n+e)), x))), L.nat_add_le_r(Nat.add(need, y), z), mp_hot_slots_need(need, x, lq, e, Nat.add(need, y), L.nat_add_le_r(need, y)))
