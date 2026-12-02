@@ -475,10 +475,13 @@ pub fn prefill_routed_all_name(spec: &ModelSpec, t: u64) -> Option<String> {
 /// expert named: its slot, or `S + j` for the `j`-th staged expert) by the slot gate kernel with
 /// `S + X` views, so no routing is read back to the host. The table names every expert, so the
 /// gate never waits; its block `rx_pblk` is written and never read.
-pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
+pub fn build_prefill_routed_all_graph(spec: &ModelSpec, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let name = prefill_routed_all_name(spec, t).expect("a super-tile prefill recipe for a model whose experts all fit");
     let (s, x) = spec.moe_slots.spill(spec.n_experts).expect("checked above");
     let mut gb = GraphBuilder::new(name);
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
     let hid = spec.hidden;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
@@ -1137,7 +1140,13 @@ mod tests {
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
         // super-tile prefill of a spilled layer: the tile's ids turned into slot or staging
         // indices on the card through the layer's prefill table, then the slots and the staging
-        let ra = build_prefill_routed_all_graph(&spec, 256);
+        let ra = build_prefill_routed_all_graph(&spec, 256, &[]);
+        // the gate kernel's hash is in its recipe key
+        let elf = [("GAUDIUM_MOESGATE_ELF".to_string(), "00ff".to_string())];
+        assert_ne!(
+            ra.fingerprint("drv"),
+            build_prefill_routed_all_graph(&spec, 256, &elf).fingerprint("drv")
+        );
         assert_eq!(ra.recipe_name(), "g_moe_rxa_T256_S239_X17");
         let ras = ra.persistent_tensor_specs();
         let aget = |n: &str| ras.iter().find(|s| s.0 == n).cloned();

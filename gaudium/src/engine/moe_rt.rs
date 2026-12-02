@@ -106,6 +106,7 @@ impl RoutedPrefill {
     pub(super) fn prepare(
         spec: &ModelSpec,
         prefill_tile: u64,
+        elf_hashes: &[(String, String)],
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         driver_version: &str,
@@ -145,7 +146,7 @@ impl RoutedPrefill {
         }
         if spills(spec) {
             let t0 = Instant::now();
-            let r = moe::build_prefill_routed_all_graph(spec, prefill_tile)
+            let r = moe::build_prefill_routed_all_graph(spec, prefill_tile, elf_hashes)
                 .compile(Arc::clone(api), cache, driver_version)
                 .map_err(|e| format!("compile super-tile routed-experts prefill T={prefill_tile}: {e}"))?;
             if verbose {
@@ -248,7 +249,7 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
         && spills(&eng.spec)
         && eng.moe_rx.staged_all.as_ref().is_some_and(|(t, _)| *t != tile_len)
     {
-        let mut r = moe::build_prefill_routed_all_graph(&eng.spec, tile_len)
+        let mut r = moe::build_prefill_routed_all_graph(&eng.spec, tile_len, &eng.elf_hashes)
             .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
             .map_err(|e| format!("compile super-tile routed-experts prefill T={tile_len}: {e}"))?;
         r.bind_shared_workspace(&eng.dev)

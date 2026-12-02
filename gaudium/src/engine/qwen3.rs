@@ -1960,6 +1960,7 @@ impl Qwen3Engine {
         let mut moe_rx = moe_rt::RoutedPrefill::prepare(
             &spec,
             prefill_tile,
+            &elf_hashes,
             &api,
             &cache,
             &driver_version,
