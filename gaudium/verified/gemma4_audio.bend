@@ -677,3 +677,28 @@ law g4a_piece_have_covers:
 
 def g4a_piece_have_covers(t, a, r):
   g4a_cap_cover_go(Nat.sub(t, a), r)
+
+# Clip row the raw recipe's k-th piece of `r` rows starts at.
+def g4a_piece_at(+k: Nat, +r: Nat) -> Nat:
+  Nat.mul(k, r)
+
+# promise: the raw recipe's first piece starts at the clip's first row.
+# harm: the clip's first rows are never embedded, and the decoder reads stale columns at the clip's first placeholders.
+# catches: g4a_piece_at returns Nat.add(Nat.mul(k, r), 1n), so every piece starts one row late
+law g4a_piece_at_first:
+  for +r: Nat
+  {g4a_piece_at(0n, r) == 0n : Nat}
+
+def g4a_piece_at_first(r):
+  {==}
+
+# promise: each piece of the raw recipe starts where the previous piece's rows end: pieces neither overlap nor leave rows between them.
+# harm: a stride past the piece size skips clip rows (gaps the model hears as silence), a shorter one embeds rows twice and writes past the planned columns.
+# catches: g4a_piece_at returns Nat.mul(k, Nat.add(r, r)), a stride of two pieces, so every other piece of the clip is skipped
+law g4a_piece_at_abut:
+  for +k: Nat
+  for +r: Nat
+  {Nat.add(g4a_piece_at(k, r), r) == g4a_piece_at(1n+k, r) : Nat}
+
+def g4a_piece_at_abut(k, r):
+  L.nat_add_comm(Nat.mul(k, r), r)

@@ -19,7 +19,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4a_piece_have, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
+use crate::verified::{g4_lane, g4a_piece_at, g4a_piece_have, g4a_s1_row, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
 
 /// Pinned host stage for a clip's inputs (uploaded in pieces of this size).
 const STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -546,7 +546,7 @@ impl G4Audio {
         let d = self.geo.d;
         let spt = d.spt as usize;
         let tokens = clip.tokens as u64;
-        if clip.mel.len() as u64 != tokens * d.spt {
+        if Some(clip.mel.len() as u64) != tokens.checked_mul(d.spt) {
             return Err(format!("a raw audio clip of {tokens} tokens has {} samples, not {} x {spt}", clip.mel.len(), tokens));
         }
         if !ikv_feat_write_safe(col, rows, self.feat_cols) {
@@ -558,11 +558,16 @@ impl G4Audio {
         let t2 = Instant::now();
         let r = RAW_ROWS as usize;
         let mut piece = vec![0u16; r * spt];
-        let mut at = 0u64;
-        while at < rows {
-            // the clip's rows this piece holds (`g4a_piece_have_within` / `_covers`: inside the
-            // clip and the piece, none skipped); the piece's columns start at `col + at`, checked
-            // below
+        // pieces at the verified starts (`g4a_piece_at_first` / `_abut`: from the clip's first row,
+        // one after the other) while they start inside the clip; each holds the clip's rows
+        // `g4a_piece_have` gives (`_within` / `_covers`: inside the clip and the piece, none
+        // skipped); its columns start at `col + at`, checked below
+        let mut k = 0u64;
+        loop {
+            let at = g4a_piece_at(k, RAW_ROWS);
+            if at >= tokens {
+                break;
+            }
             let first = at as usize;
             let have = g4a_piece_have(tokens, at, RAW_ROWS) as usize;
             piece.fill(0);
@@ -584,7 +589,7 @@ impl G4Audio {
             // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
             unsafe { dev.sync_stream(dev.compute_stream()) }
                 .map_err(|e| format!("sync audio embedder: {e}"))?;
-            at += RAW_ROWS;
+            k += 1;
         }
         let rep = self.report.get_or_insert_with(AudioReport::default);
         rep.clips += 1;
