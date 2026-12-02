@@ -586,3 +586,24 @@ law g4a_clip_cap_covers:
 
 def g4a_clip_cap_covers(r, c):
   g4a_cap_cover_go(r, c)
+# Columns of the feature buffer of a request with images and clips: column 0 (what text rows read),
+# a column for each of `img` image and `aud` audio soft tokens, then room for the padding columns
+# the last recipe writes behind its tokens (`ip` an image's, `ap` a clip's). Refused on overflow:
+# every count comes from operator flags.
+# rusty-bends: total
+def g4a_feat_cols(img: Nat, aud: Nat, ip: Nat, ap: Nat) -> Nat:
+  IV.ikv_feat_cols(Nat.add(img, aud), Nat.max(ip, ap))
+
+# promise: the feature buffer holds the zero column, every image and audio soft token a request may bring, and the padding behind the last image's or the last clip's tokens.
+# harm: a request within both budgets is refused at its last write, or (were the check missing) a recipe writes past the buffer.
+# catches: g4a_feat_cols drops the audio tokens (IV.ikv_feat_cols(img, Nat.max(ip, ap))), so a request with images and clips runs out of columns
+law g4a_feat_cols_hold:
+  for +i: Nat
+  for +a: Nat
+  for +ip: Nat
+  for +ap: Nat
+  {Bool.and(Nat.is_le(Nat.add(1n+Nat.add(i, a), ap), g4a_feat_cols(i, a, ip, ap)), Nat.is_le(Nat.add(1n+Nat.add(i, a), ip), g4a_feat_cols(i, a, ip, ap))) == True{} : Bool}
+
+def g4a_feat_cols_hold(i, a, ip, ap):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(1n+Nat.add(i, a), ap), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap))), True{}, L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ap, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_r(ip, ap))) : {Bool.and(_, Nat.is_le(Nat.add(1n+Nat.add(i, a), ip), Nat.add(1n+Nat.add(i, a), Nat.max(ip, ap)))) == True{} : Bool}
+  L.nat_add_le_mono(1n+Nat.add(i, a), 1n+Nat.add(i, a), ip, Nat.max(ip, ap), L.nat_le_refl(1n+Nat.add(i, a)), L.nat_max_ge_l(ip, ap))

@@ -818,6 +818,16 @@ fn print_usage() {
          \x20 --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);\n\
          \x20                       slightly faster, slightly less accurate image embeddings\n\
          \x20 --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file\n\
+         \x20 --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s),\n\
+         \x20                       repeatable, in prompt order, for the first request; a text\n\
+         \x20                       prompt gets one placeholder run per clip (where it writes\n\
+         \x20                       <|audio|>, else in front). The clips' soft tokens land in the\n\
+         \x20                       image path's feature buffer, so the image path is planned too\n\
+         \x20                       (--vision-max-patches, default 4096)\n\
+         \x20 --audio-max-tokens <N>  Audio soft tokens one request may hold (default with --audio:\n\
+         \x20                       750, one 30 s clip; 0: no audio input); the encoder's buffers\n\
+         \x20                       are planned for the longest clip it allows\n\
+         \x20 --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)\n\
          \x20 --dump-prompt-ids     Print the final prompt token IDs to stderr and continue\n\
          \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
@@ -1408,6 +1418,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut dump_prompt_ids = false;
     let mut vision_gelu_bf16 = false;
     let mut dump_vision_emb: Option<String> = None;
+    // audio clips of request 0 (WAV files, in prompt order) and what the encoder is planned for
+    let mut audio_args: Vec<String> = Vec::new();
+    let mut audio_max_tokens: Option<u64> = None;
+    let mut dump_audio_emb: Option<String> = None;
     let mut repeat = 1usize;
     let mut after_ids_file: Option<String> = None;
     let mut after_prompt: Option<String> = None;
@@ -1580,6 +1594,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--dump-prompt-ids" => dump_prompt_ids = true,
             "--vision-gelu-bf16" => vision_gelu_bf16 = true,
             "--dump-vision-emb" => dump_vision_emb = Some(next_val(&mut i, "--dump-vision-emb")?),
+            "--audio" => audio_args.push(next_val(&mut i, "--audio")?),
+            "--audio-max-tokens" => {
+                audio_max_tokens = Some(
+                    next_val(&mut i, "--audio-max-tokens")?
+                        .parse()
+                        .map_err(|_| "invalid --audio-max-tokens".to_string())?,
+                );
+            }
+            "--dump-audio-emb" => dump_audio_emb = Some(next_val(&mut i, "--dump-audio-emb")?),
             "--repeat" => {
                 repeat = next_val(&mut i, "--repeat")?
                     .parse()
@@ -1925,6 +1948,20 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         (_, p) => p,
     };
+    // Audio input (request 0): the frontend's features of every clip, and their placeholder runs
+    // in a text prompt (token-ID prompts carry them already).
+    let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
+    for path in &audio_args {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        audio_clips.push(gaudium::audio::from_wav(&bytes).map_err(|e| format!("{path}: {e}"))?);
+    }
+    let prompt = match prompt {
+        Some(p) if !audio_clips.is_empty() && prompt_ids_raw.is_none() => {
+            let tokens: Vec<usize> = audio_clips.iter().map(|c| c.tokens).collect();
+            Some(gaudium::audio::with_placeholders(&p, &tokens))
+        }
+        p => p,
+    };
     let parse_ids_csv = |csv: &str| -> Result<Vec<i32>, String> {
         csv.split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.trim().is_empty())
@@ -1996,6 +2033,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
+    // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
+    cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
+        0
+    } else {
+        gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS
+    });
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
@@ -2096,6 +2139,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
         cfg.vision_gelu_bf16 = vision_gelu_bf16;
+    }
+    // audio soft tokens land in the image path's feature buffer: an audio run plans the image
+    // path too (the largest image of --vision-max-patches, else the server's default)
+    if cfg.audio_max_tokens > 0 && cfg.vision_max_patches == 0 {
+        cfg.vision_max_patches = if vision_max_patches > 0 {
+            vision_max_patches
+        } else {
+            gaudium::server::DEFAULT_VISION_MAX_PATCHES
+        };
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
@@ -2239,6 +2291,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;
     }
+    engine.set_request_audio(audio_clips.clone())?;
 
     // Sampler settings every request runs under (`--sampling`, else the single base setting).
     let mut settings: Vec<Qwen3GenParams> = Vec::new();
@@ -2334,6 +2387,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             if let Some(v) = &request_images[prompt_idx] {
                 engine.set_request_images(v.images.clone())?;
             }
+            if prompt_idx == 0 {
+                engine.set_request_audio(audio_clips.clone())?;
+            }
             // An engine that switches speculation per engine rather than per request (Gemma 4)
             // is switched around the reference run; the others honour `non_speculative`.
             let switched = engine.set_speculative(false).is_ok();
@@ -2365,9 +2421,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         } else {
             None
         };
-        // a request's images: every run of it gets them again
+        // a request's images and clips: every run of it gets them again
         if let Some(v) = &request_images[prompt_idx] {
             engine.set_request_images(v.images.clone())?;
+        }
+        if prompt_idx == 0 {
+            engine.set_request_audio(audio_clips.clone())?;
         }
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
@@ -2537,6 +2596,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                         if let Some(v) = &request_images[prompt_idx] {
                             engine.set_request_images(v.images.clone())?;
                         }
+                        if prompt_idx == 0 {
+                            engine.set_request_audio(audio_clips.clone())?;
+                        }
                         let rt = engine.generate_cancellable(
                             prompt_ids,
                             &pt,
@@ -2568,6 +2630,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                         }
                     }
                 }
+            }
+        }
+        if set_idx == 0 && prompt_idx == 0 && !audio_clips.is_empty() {
+            if let Some(path) = dump_audio_emb.as_ref() {
+                let emb = engine.read_audio_embeddings()?;
+                std::fs::write(path, &emb)
+                    .map_err(|e| format!("write --dump-audio-emb {path}: {e}"))?;
+                eprintln!("[gaudium] wrote {} bytes of audio embeddings to {path}", emb.len());
             }
         }
         // The vision report of each request with images (once, under its first sampler setting).

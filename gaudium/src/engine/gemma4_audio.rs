@@ -24,6 +24,11 @@
 //! `verified/gemma4_audio.bend`; the feature buffer's columns and the check before every write
 //! from `verified/inkling2_vision.bend`.
 
+#[path = "gemma4_audio_graphs.rs"]
+pub mod graphs;
+#[path = "gemma4_audio_run.rs"]
+pub mod run;
+
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
