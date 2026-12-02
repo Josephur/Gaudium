@@ -242,6 +242,8 @@ pub struct ModelRunOptions {
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
     pub moe_cache_host_mb: u64,
+    /// Where the experts past the cap are kept (`--moe-cache-tier`).
+    pub moe_cache_tier: crate::engine::qwen3::MoeCacheTier,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -1664,6 +1666,7 @@ fn engine_config_of(
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
+        qcfg.moe_cache_tier = opts.moe_cache_tier;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }

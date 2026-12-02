@@ -24,6 +24,8 @@ simulated cycle count, or what differed.
 | `attn_combine_pair` | `gaudium_attn_combine` and `gaudium_attn128_combine` | plain, unrolled and paired prefill modes select their respective kernels and agree byte for byte for five rows, masked chunks and lane-dependent sums |
 | `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
 | `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
+| `moe_expand` | `gaudium_moe_expand` (`moe_expand_gaudi2.c`) | every FP8 code times block scales of both expert matrix shapes matches the host expansion bit for bit (a zero weight is +0), and the entries no expert is named for are left alone |
+| `moe_pack_ids` | `gaudium_moe_pack_ids` (`moe_pack_ids_gaudi2.c`) | each routed expert gets one entry, the first assignment's, and every assignment points at its expert's entry |
 | `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |
 
 ## What it does not see

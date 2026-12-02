@@ -140,8 +140,7 @@ impl SlotPlan {
         // counts (`ms_alloc_fits_budget`, `ms_alloc_short_in_store`)
         let ms = MoeSlots {
             plan,
-            gate_ids: 0,
-            rows: 0,
+            ..MoeSlots::default()
         };
         let (mut sum, mut short) = (0u64, 0u64);
         let spill_slots = ms_spill_slots(plan, ne);
@@ -184,6 +183,7 @@ impl SlotPlan {
             plan: self.plan,
             gate_ids: ms_gate_ids(self.need).expect("checked in SlotPlan::new"),
             rows: self.rows,
+            ..MoeSlots::default()
         }
     }
 

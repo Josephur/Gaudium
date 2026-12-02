@@ -1,0 +1,417 @@
+# The packed expert tier of a mixture-of-experts model (`engine::moe_pack`): which trunk layers hold their
+# routed experts as the checkpoint's FP8 codes and block scales instead of BF16 matrices when the operator
+# caps the HBM of the routed expert tensors. A packed layer keeps every expert on the card; a pass expands
+# the experts it routes to into BF16 scratch matrices before it runs them.
+#
+# A plan is MpPlain (no layer packed), MpPacked{layers} (the last `layers` trunk layers) or MpRefused (not
+# even every layer packed fits the cap). Sizes come from the checkpoint and the operator's flags, so the
+# functions that multiply them are `# rusty-bends: total` (None on u64 overflow).
+# Every law is proved in Bend 2 + Lean (`--verdict`) and erased before Rust emission.
+
+import Base
+import nat_lemmas.bend as L
+import lemmas.bend as G
+
+type MpPlan is Data:
+  MpPlain{}
+  MpPacked{layers: Nat}
+  MpRefused{}
+
+# ============================================================================
+# 1. Sizes of a plan
+# ============================================================================
+
+def mp_layers(+p: MpPlan) -> Nat:
+  match p:
+    case MpPlain{}:
+      0n
+    case MpPacked{+lp}:
+      lp
+    case MpRefused{}:
+      0n
+
+def mp_is_refused(+p: MpPlan) -> Bool:
+  match p:
+    case MpPlain{}:
+      False{}
+    case MpPacked{+lp}:
+      False{}
+    case MpRefused{}:
+      True{}
+
+# Experts the staging tensors hold (BF16): one layer's, for the prefill of packed layers.
+def mp_stage_count(+lp: Nat, +ne: Nat) -> Nat:
+  match lp:
+    case 0n:
+      0n
+    case 1n+lq:
+      ne
+
+# Bytes of the routed expert tensors on the card with the experts of `lp` of `n` layers packed: `ne` experts
+# per layer of `eb` bytes in BF16 and `pb` bytes packed, staging included.
+# rusty-bends: total
+def mp_bytes(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +lp: Nat) -> Nat:
+  Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, lp), ne), eb), Nat.mul(Nat.mul(lp, ne), pb)), Nat.mul(mp_stage_count(lp, ne), eb))
+
+# rusty-bends: total
+def mp_fits(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +lp: Nat) -> Bool:
+  Nat.is_le(mp_bytes(n, ne, eb, pb, lp), budget)
+
+# Whether trunk layer `l` of `n` is packed: the packed layers are the last ones.
+def mp_layer_packed(+p: MpPlan, +l: Nat, +n: Nat) -> Bool:
+  match p:
+    case MpPlain{}:
+      False{}
+    case MpPacked{+lp}:
+      Nat.is_le(Nat.sub(n, lp), l)
+    case MpRefused{}:
+      False{}
+
+# ============================================================================
+# 2. The plan
+# ============================================================================
+
+def mp_step(fits: Bool, +below: Nat, +here: Nat) -> Nat:
+  match fits:
+    case True{}:
+      below
+    case False{}:
+      here
+
+# Packed layers of the layout: going down from `lp` (which fits) while one layer fewer still fits.
+# rusty-bends: total
+def mp_down(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +lp: Nat) -> Nat:
+  match lp:
+    case 0n:
+      0n
+    case 1n+lq:
+      mp_step(mp_fits(n, ne, eb, pb, budget, lq), mp_down(n, ne, eb, pb, budget, lq), 1n+lq)
+
+def mp_make(+lp: Nat) -> MpPlan:
+  match lp:
+    case 0n:
+      MpPlain{}
+    case 1n+lq:
+      MpPacked{1n+lq}
+
+def mp_pick(+plain: Bool, +packed: Bool, +lp: Nat) -> MpPlan:
+  match plain:
+    case True{}:
+      MpPlain{}
+    case False{}:
+      match packed:
+        case True{}:
+          mp_make(lp)
+        case False{}:
+          MpRefused{}
+
+# The plan for `n` trunk layers of `ne` experts of `eb` bytes in BF16 and `pb` bytes packed under an HBM cap
+# of `budget` bytes.
+# rusty-bends: total
+def mp_plan(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat) -> MpPlan:
+  mp_pick(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
+
+# ============================================================================
+# 3. One pass over a packed layer
+# ============================================================================
+
+# Entries of the expanded matrices of a pass of `t` rows that route to `k` experts each: one per assignment
+# (an expert named twice leaves the later entry unused).
+# rusty-bends: total
+def mp_entries(+k: Nat, +t: Nat) -> Nat:
+  Nat.mul(k, t)
+
+# A pass is admitted when its assignments fit the numbering kernel's table of `cap` entries.
+# rusty-bends: total
+def mp_pass_ok(+k: Nat, +t: Nat, +cap: Nat) -> Bool:
+  Nat.is_le(mp_entries(k, t), cap)
+
+# Scale blocks of 128 weights along a matrix side, and whether the side is whole blocks.
+def mp_blocks(+d: Nat) -> Nat:
+  Nat.div(d, 128n)
+
+def mp_whole(+d: Nat) -> Bool:
+  Nat.is_eq(Nat.mul(mp_blocks(d), 128n), d)
+
+# The matrix widths the expansion kernel takes: whole blocks, four of them or a multiple of eight, and at
+# most the kernel's `cap` (it keeps one scale vector per block of a row).
+def mp_cols_ok(+d: Nat, +cap: Nat) -> Bool:
+  Bool.and(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
+
+# ============================================================================
+# 4. Proof helpers
+# ============================================================================
+
+def mp_bit(b: Bool) -> Nat:
+  match b:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+# Packed layers among the first `k`, counted layer by layer (what the load's layers add up to).
+def mp_counted(+p: MpPlan, +n: Nat, +k: Nat) -> Nat:
+  match k:
+    case 0n:
+      0n
+    case 1n+kq:
+      Nat.add(mp_bit(mp_layer_packed(p, kq, n)), mp_counted(p, n, kq))
+
+def mp_sub_zero_l(m: Nat) -> {Nat.sub(0n, m) == 0n : Nat}:
+  match m:
+    case 0n:
+      {==}
+    case 1n+_:
+      {==}
+
+def mp_bit_sub(m: Nat, k: Nat) -> {Nat.add(mp_bit(Nat.is_le(m, k)), Nat.sub(k, m)) == Nat.sub(1n+k, m) : Nat}:
+  match m k:
+    case 0n 0n:
+      {==}
+    case 0n 1n+kp:
+      {==}
+    case 1n+mp 0n:
+      Equal.sym(Nat, Nat.sub(0n, mp), 0n, mp_sub_zero_l(mp))
+    case 1n+mp 1n+kp:
+      mp_bit_sub(mp, kp)
+
+def mp_counted_plain(+n: Nat, k: Nat) -> {mp_counted(MpPlain{}, n, k) == 0n : Nat}:
+  match k:
+    case 0n:
+      {==}
+    case 1n+kq:
+      mp_counted_plain(n, kq)
+
+def mp_counted_packed(+lp: Nat, +n: Nat, k: Nat) -> {mp_counted(MpPacked{lp}, n, k) == Nat.sub(k, Nat.sub(n, lp)) : Nat}:
+  match k:
+    case 0n:
+      Equal.sym(Nat, Nat.sub(0n, Nat.sub(n, lp)), 0n, mp_sub_zero_l(Nat.sub(n, lp)))
+    case 1n+kp:
+      +kq = {kp : Nat}
+      %Equal.sym(Nat, mp_counted(MpPacked{lp}, n, kq), Nat.sub(kq, Nat.sub(n, lp)), mp_counted_packed(lp, n, kq)) : {Nat.add(mp_bit(Nat.is_le(Nat.sub(n, lp), kq)), _) == Nat.sub(1n+kq, Nat.sub(n, lp)) : Nat}
+      mp_bit_sub(Nat.sub(n, lp), kq)
+
+def mp_sub_sub(+n: Nat, +lp: Nat, h: {Nat.is_le(lp, n) == True{} : Bool}) -> {Nat.sub(n, Nat.sub(n, lp)) == lp : Nat}:
+  %L.nat_sub_add_cancel(n, lp, h) : {Nat.sub(_, Nat.sub(n, lp)) == lp : Nat}
+  L.nat_add_sub_cancel_l(Nat.sub(n, lp), lp)
+
+# Layout of `c` packed layers out of `n` (staging of a plan of `lp`).
+def mp_lay(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +c: Nat, +st: Nat) -> Nat:
+  Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, c), ne), eb), Nat.mul(Nat.mul(c, ne), pb)), Nat.mul(st, eb))
+
+def mp_not_false(b: Bool, h: {Bool.not(b) == False{} : Bool}) -> {b == True{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      L.bool_absurd_tf({False{} == True{} : Bool}, h)
+
+# The search keeps "fits": a step down is taken only onto a layout that fits.
+def mp_down_go(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +below: Nat, +here: Nat, f: Bool, hb: {Bool.and(f, Bool.not(mp_fits(n, ne, eb, pb, budget, below))) == False{} : Bool}, hh: {mp_fits(n, ne, eb, pb, budget, here) == True{} : Bool}) -> {mp_fits(n, ne, eb, pb, budget, mp_step(f, below, here)) == True{} : Bool}:
+  match f:
+    case True{}:
+      mp_not_false(mp_fits(n, ne, eb, pb, budget, below), hb)
+    case False{}:
+      hh
+
+def mp_step_le(f: Bool, +below: Nat, +lq: Nat, h: {Nat.is_le(below, lq) == True{} : Bool}) -> {Nat.is_le(mp_step(f, below, 1n+lq), 1n+lq) == True{} : Bool}:
+  match f:
+    case True{}:
+      L.nat_le_succ_r(below, lq, h)
+    case False{}:
+      L.nat_le_refl(1n+lq)
+
+def mp_down_le(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, lp: Nat) -> {Nat.is_le(mp_down(n, ne, eb, pb, budget, lp), lp) == True{} : Bool}:
+  match lp:
+    case 0n:
+      {==}
+    case 1n+lq:
+      +q = {lq : Nat}
+      mp_step_le(mp_fits(n, ne, eb, pb, budget, q), mp_down(n, ne, eb, pb, budget, q), q, mp_down_le(n, ne, eb, pb, budget, q))
+
+# One step of the search, given what holds below.
+def mp_down_step(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, +d: Nat, +q: Nat, f: Bool, ih: {Bool.and(f, Bool.not(mp_fits(n, ne, eb, pb, budget, d))) == False{} : Bool}, g: Bool, eg: {g == mp_fits(n, ne, eb, pb, budget, 1n+q) : Bool}) -> {Bool.and(g, Bool.not(mp_fits(n, ne, eb, pb, budget, mp_step(f, d, 1n+q)))) == False{} : Bool}:
+  match g:
+    case False{}:
+      {==}
+    case True{}:
+      %Equal.sym(Bool, mp_fits(n, ne, eb, pb, budget, mp_step(f, d, 1n+q)), True{}, mp_down_go(n, ne, eb, pb, budget, d, 1n+q, f, ih, Equal.sym(Bool, True{}, mp_fits(n, ne, eb, pb, budget, 1n+q), eg))) : {Bool.not(_) == False{} : Bool}
+      {==}
+
+# "If `lp` fits, the layout the search ends on fits."
+def mp_down_fits(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, lp: Nat) -> {Bool.and(mp_fits(n, ne, eb, pb, budget, lp), Bool.not(mp_fits(n, ne, eb, pb, budget, mp_down(n, ne, eb, pb, budget, lp)))) == False{} : Bool}:
+  match lp:
+    case 0n:
+      G.g_and_not(mp_fits(n, ne, eb, pb, budget, 0n))
+    case 1n+lq:
+      +q = {lq : Nat}
+      mp_down_step(n, ne, eb, pb, budget, mp_down(n, ne, eb, pb, budget, q), q, mp_fits(n, ne, eb, pb, budget, q), mp_down_fits(n, ne, eb, pb, budget, q), mp_fits(n, ne, eb, pb, budget, 1n+q), {==})
+
+def mp_le_not_lt(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_lt(b, a) == False{} : Bool}:
+  L.nat_le_lt_false(b, a, h)
+
+# The bytes of a made plan, its packed layers counted layer by layer, stay within the cap.
+def mp_made_fits(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, lp: Nat, hle: {Nat.is_le(lp, n) == True{} : Bool}, hf: {mp_fits(n, ne, eb, pb, budget, lp) == True{} : Bool}) -> {Nat.is_lt(budget, mp_lay(n, ne, eb, pb, mp_counted(mp_make(lp), n, n), mp_stage_count(mp_layers(mp_make(lp)), ne))) == False{} : Bool}:
+  match lp:
+    case 0n:
+      %Equal.sym(Nat, mp_counted(MpPlain{}, n, n), 0n, mp_counted_plain(n, n)) : {Nat.is_lt(budget, mp_lay(n, ne, eb, pb, _, 0n)) == False{} : Bool}
+      mp_le_not_lt(mp_lay(n, ne, eb, pb, 0n, 0n), budget, hf)
+    case 1n+lq:
+      +q = {lq : Nat}
+      %Equal.sym(Nat, mp_counted(MpPacked{1n+q}, n, n), Nat.sub(n, Nat.sub(n, 1n+q)), mp_counted_packed(1n+q, n, n)) : {Nat.is_lt(budget, mp_lay(n, ne, eb, pb, _, ne)) == False{} : Bool}
+      %Equal.sym(Nat, Nat.sub(n, Nat.sub(n, 1n+q)), 1n+q, mp_sub_sub(n, 1n+q, hle)) : {Nat.is_lt(budget, mp_lay(n, ne, eb, pb, _, ne)) == False{} : Bool}
+      mp_le_not_lt(mp_lay(n, ne, eb, pb, 1n+q, ne), budget, hf)
+
+def mp_and_made(a: Bool, +b: Bool, h: {b == False{} : Bool}) -> {Bool.and(a, b) == False{} : Bool}:
+  match a:
+    case True{}:
+      h
+    case False{}:
+      {==}
+
+def mp_pick_fits(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat, +budget: Nat, plain: Bool, ep: {plain == mp_fits(n, ne, eb, pb, budget, 0n) : Bool}, packed: Bool, ek: {packed == mp_fits(n, ne, eb, pb, budget, n) : Bool}, +lp: Nat, hle: {Nat.is_le(lp, n) == True{} : Bool}, hd: {Bool.and(packed, Bool.not(mp_fits(n, ne, eb, pb, budget, lp))) == False{} : Bool}) -> {Bool.and(Bool.not(mp_is_refused(mp_pick(plain, packed, lp))), Nat.is_lt(budget, mp_lay(n, ne, eb, pb, mp_counted(mp_pick(plain, packed, lp), n, n), mp_stage_count(mp_layers(mp_pick(plain, packed, lp)), ne)))) == False{} : Bool}:
+  match plain packed:
+    case True{} _:
+      mp_made_fits(n, ne, eb, pb, budget, 0n, L.nat_le_zero(n), Equal.sym(Bool, True{}, mp_fits(n, ne, eb, pb, budget, 0n), ep))
+    case False{} True{}:
+      mp_and_made(Bool.not(mp_is_refused(mp_make(lp))), Nat.is_lt(budget, mp_lay(n, ne, eb, pb, mp_counted(mp_make(lp), n, n), mp_stage_count(mp_layers(mp_make(lp)), ne))), mp_made_fits(n, ne, eb, pb, budget, lp, hle, mp_not_false(mp_fits(n, ne, eb, pb, budget, lp), hd)))
+    case False{} False{}:
+      {==}
+
+def mp_is_plain(+p: MpPlan) -> Bool:
+  match p:
+    case MpPlain{}:
+      True{}
+    case MpPacked{+lp}:
+      False{}
+    case MpRefused{}:
+      False{}
+
+def mp_pick_plain(plain: Bool, +packed: Bool, +lp: Nat) -> {Bool.and(plain, Bool.not(mp_is_plain(mp_pick(plain, packed, lp)))) == False{} : Bool}:
+  match plain:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def mp_make_kept(lp: Nat) -> {mp_is_refused(mp_make(lp)) == False{} : Bool}:
+  match lp:
+    case 0n:
+      {==}
+    case 1n+_:
+      {==}
+
+def mp_pick_kept(plain: Bool, packed: Bool, +lp: Nat) -> {Bool.and(packed, mp_is_refused(mp_pick(plain, packed, lp))) == False{} : Bool}:
+  match plain packed:
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      mp_make_kept(lp)
+    case False{} False{}:
+      {==}
+
+def mp_bytes_zero(+n: Nat, +ne: Nat, +eb: Nat, +pb: Nat) -> {Nat.mul(Nat.mul(n, ne), eb) == mp_bytes(n, ne, eb, pb, 0n) : Nat}:
+  %Equal.sym(Nat, Nat.sub(n, 0n), n, L.nat_sub_zero_r(n)) : {Nat.mul(Nat.mul(n, ne), eb) == Nat.add(Nat.add(Nat.mul(Nat.mul(_, ne), eb), 0n), 0n) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), 0n), Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), L.nat_add_zero_r(Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n))) : {Nat.mul(Nat.mul(n, ne), eb) == _ : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.mul(Nat.mul(n, ne), eb), 0n), Nat.mul(Nat.mul(n, ne), eb), L.nat_add_zero_r(Nat.mul(Nat.mul(n, ne), eb))) : {Nat.mul(Nat.mul(n, ne), eb) == _ : Nat}
+  {==}
+
+def mp_stage_eq(lp: Nat, +ne: Nat) -> {Bool.and(Nat.is_lt(0n, lp), Bool.not(Nat.is_eq(mp_stage_count(lp, ne), ne))) == False{} : Bool}:
+  match lp:
+    case 0n:
+      {==}
+    case 1n+_:
+      %Equal.sym(Bool, Nat.is_eq(ne, ne), True{}, G.g_nat_eq_refl(ne)) : {Bool.not(_) == False{} : Bool}
+      {==}
+
+def mp_head_excl(a: Bool, b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == False{} : Bool}:
+  match a b:
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} _:
+      {==}
+
+# ============================================================================
+# 5. Laws
+# ============================================================================
+
+# promise: the routed experts a plan lays out (the layers it packs, counted one by one, the others in BF16, and the prefill's staging) never take more HBM than the cap.
+# harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+# catches: the staging tensors left out of the counted bytes (mp_bytes drops its last term)
+law mp_plan_fits_budget:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  {Bool.and(Bool.not(mp_is_refused(mp_plan(n, ne, eb, pb, budget))), Nat.is_lt(budget, Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, mp_counted(mp_plan(n, ne, eb, pb, budget), n, n)), ne), eb), Nat.mul(Nat.mul(mp_counted(mp_plan(n, ne, eb, pb, budget), n, n), ne), pb)), Nat.mul(mp_stage_count(mp_layers(mp_plan(n, ne, eb, pb, budget)), ne), eb)))) == False{} : Bool}
+
+def mp_plan_fits_budget(n, ne, eb, pb, budget):
+  mp_pick_fits(n, ne, eb, pb, budget, mp_fits(n, ne, eb, pb, budget, 0n), {==}, mp_fits(n, ne, eb, pb, budget, n), {==}, mp_down(n, ne, eb, pb, budget, n), mp_down_le(n, ne, eb, pb, budget, n), mp_down_fits(n, ne, eb, pb, budget, n))
+
+# promise: a model whose routed experts all fit the cap in BF16 gets no packed layer.
+# harm: a model that fits would pay the expansion in every step.
+# catches: the plain layout taken only when it is below the cap (mp_fits tests Nat.is_lt)
+law mp_plan_plain_when_fits:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  {Bool.and(Nat.is_le(Nat.mul(Nat.mul(n, ne), eb), budget), Bool.not(mp_is_plain(mp_plan(n, ne, eb, pb, budget)))) == False{} : Bool}
+
+def mp_plan_plain_when_fits(n, ne, eb, pb, budget):
+  %Equal.sym(Nat, Nat.mul(Nat.mul(n, ne), eb), mp_bytes(n, ne, eb, pb, 0n), mp_bytes_zero(n, ne, eb, pb)) : {Bool.and(Nat.is_le(_, budget), Bool.not(mp_is_plain(mp_plan(n, ne, eb, pb, budget)))) == False{} : Bool}
+  mp_pick_plain(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
+
+# promise: a cap that holds every layer packed and the prefill's staging is never refused.
+# harm: a model the card can hold would be refused.
+# catches: the search's layout checked instead of the all-packed one, one layer short (mp_plan tests mp_fits of Nat.pred(n))
+law mp_plan_keeps_all_packed:
+  for +n: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +pb: Nat
+  for +budget: Nat
+  {Bool.and(Nat.is_le(Nat.add(Nat.add(Nat.mul(Nat.mul(Nat.sub(n, n), ne), eb), Nat.mul(Nat.mul(n, ne), pb)), Nat.mul(mp_stage_count(n, ne), eb)), budget), mp_is_refused(mp_plan(n, ne, eb, pb, budget))) == False{} : Bool}
+
+def mp_plan_keeps_all_packed(n, ne, eb, pb, budget):
+  mp_pick_kept(mp_fits(n, ne, eb, pb, budget, 0n), mp_fits(n, ne, eb, pb, budget, n), mp_down(n, ne, eb, pb, budget, n))
+
+# promise: a plan that packs any layer stages a whole layer's experts for the prefill, and every staged expert is one of the layer's.
+# harm: the prefill of a packed layer would expand experts past the staging tensors' end.
+# catches: the staging dropped for a single packed layer (mp_stage_count gives 0 at lp = 1)
+law mp_stage_covers_layer:
+  for +lp: Nat
+  for +ne: Nat
+  {Bool.and(Nat.is_lt(0n, lp), Bool.not(Nat.is_eq(mp_stage_count(lp, ne), ne))) == False{} : Bool}
+
+def mp_stage_covers_layer(lp, ne):
+  mp_stage_eq(lp, ne)
+
+# promise: an admitted pass numbers no more assignments than the numbering kernel's table holds.
+# harm: the kernel would write past its table and expand the wrong experts.
+# catches: the experts per row left out of the check (mp_pass_ok compares the rows alone)
+law mp_pass_within_table:
+  for +k: Nat
+  for +t: Nat
+  for +cap: Nat
+  {Bool.and(mp_pass_ok(k, t, cap), Nat.is_lt(cap, Nat.mul(k, t))) == False{} : Bool}
+
+def mp_pass_within_table(k, t, cap):
+  G.g_le_lt_excl(Nat.mul(k, t), cap)
+
+# promise: an admitted matrix width is covered exactly by its scale blocks, and they fit the kernel's table of scale vectors.
+# harm: the last weights of every row would be expanded with no scale, or with one read past the table.
+# catches: the whole-block check dropped from mp_cols_ok
+law mp_cols_covered:
+  for +d: Nat
+  for +cap: Nat
+  {Bool.and(mp_cols_ok(d, cap), Bool.not(Bool.and(Nat.is_eq(Nat.mul(mp_blocks(d), 128n), d), Nat.is_le(mp_blocks(d), cap)))) == False{} : Bool}
+
+def mp_cols_covered(d, cap):
+  mp_head_excl(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), 4n), Nat.is_eq(Nat.mod(mp_blocks(d), 8n), 0n)))
