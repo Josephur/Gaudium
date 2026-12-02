@@ -19,7 +19,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{g4_lane, g4v_add_part, ikv_feat_write_safe};
+use crate::verified::{g4_lane, g4v_add_part, ikv_feat_write_safe, vis_rows_fit};
 
 /// Pinned host stage for a clip's inputs (uploaded in pieces of this size).
 const STAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -350,6 +350,8 @@ pub struct G4Audio {
     recipes: HashMap<u64, Vec<CompiledRecipe>>,
     w_addr: BTreeMap<String, u64>,
     act_addr: BTreeMap<String, u64>,
+    /// Planned bytes of each activation buffer (what an upload may fill).
+    act_size: BTreeMap<String, u64>,
     xbuf: [u64; 2],
     feat: u64,
     feat_cols: u64,
@@ -368,6 +370,7 @@ impl G4Audio {
             recipes: HashMap::new(),
             w_addr: BTreeMap::new(),
             act_addr: BTreeMap::new(),
+            act_size: BTreeMap::new(),
             xbuf: [0; 2],
             feat: 0,
             feat_cols: 0,
@@ -434,6 +437,7 @@ impl G4Audio {
     ) -> Result<(), String> {
         self.w_addr = w_addr;
         self.act_addr = act_addr;
+        self.act_size = self.geo.plan_bytes().acts;
         self.xbuf = xbuf;
         self.feat = feat;
         self.feat_cols = feat_cols;
@@ -525,6 +529,13 @@ impl G4Audio {
             .act_addr
             .get(name)
             .ok_or_else(|| format!("no audio buffer {name}"))?;
+        let planned = self.act_size.get(name).copied().unwrap_or(0);
+        if !vis_rows_fit(0, bytes.len() as u64, planned) {
+            return Err(format!(
+                "audio input {name} of {} bytes is larger than its planned buffer of {planned}",
+                bytes.len()
+            ));
+        }
         let stage = self.stage.as_mut().ok_or("audio stage missing")?;
         dev.upload_h2d_chunked(bytes, addr, stage)
             .map_err(|e| format!("upload {name}: {e}"))

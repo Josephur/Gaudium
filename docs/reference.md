@@ -789,6 +789,16 @@ Generate options:
   --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);
                         slightly faster, slightly less accurate image embeddings
   --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file
+  --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s),
+                        repeatable, in prompt order, for the first request; a text
+                        prompt gets one placeholder run per clip (where it writes
+                        <|audio|>, else in front). The clips' soft tokens land in the
+                        image path's feature buffer, so the image path is planned too
+                        (--vision-max-patches, default 4096)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold (default with --audio:
+                        750, one 30 s clip; 0: no audio input); the encoder's buffers
+                        are planned for the longest clip it allows
+  --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)
   --dump-prompt-ids     Print the final prompt token IDs to stderr and continue
   --repeat <N>          Run the same request N times in one process (warm timings)
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
