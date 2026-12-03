@@ -1368,7 +1368,7 @@ impl DFlash2 {
     /// already in place).
     ///
     /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are older (finite) tap rows, and the cache slots they write
+    /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
     /// lie at positions the prompt has not reached, which the block attention masks and the decode
     /// steps overwrite before they become visible (a ring holds a whole pass beside its window,
     /// so those slots are never inside one). That keeps one context recipe per engine instead of
