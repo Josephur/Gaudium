@@ -1,9 +1,9 @@
-// gaudium_ga_gelu: the Gemma 4 MLP activation and its product in one node (docs/notes/engine-gemma4.md).
+// gaudium_ga_gelu: the Gemma 4 MLP activation and its product in one node.
 //   m = bf16( bf16(gelu_tanh(g)) * u ),   gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))
 // (transformers Gemma4TextMLP: act_fn(gate_proj(x)) * up_proj(x), both in bf16: two roundings). The vendor gelu_fwd_bf16 is a
-// low-precision form (1.3e-2 relative against the formula, measured for the vision tower, src/vision/vit.hpp); this is the formula in f32,
+// low-precision form (1.3e-2 relative against the formula, measured for the vision tower); this is the formula in f32,
 // which is also how the reference computes it on bf16 tensors (every bf16 input checked against torch 2.15 CPU: f32 arithmetic, one
-// rounding; tests/ref/gemma4/bf16_ops.py, docs/notes/engine-gemma4.md). Far below zero the reference's 1 + tanh cancels in f32 (|gelu| < 1e-6 there); this form keeps its relative precision.
+// rounding). Far below zero the reference's 1 + tanh cancels in f32 (|gelu| < 1e-6 there); this form keeps its relative precision.
 //  in0 g bf16 {F, T}   in1 u bf16 {F, T}   out0 m bf16 {F, T}.   F a multiple of 256.   index space {F / 256, T}
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 // e^d for d <= 0: the Cody-Waite + degree-6 polynomial of gaudium_attn_softmax_chunk (max 1 ulp on [-87, 0])

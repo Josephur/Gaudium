@@ -95,7 +95,7 @@ pub struct PrefixReuseQuery {
     pub dflash_upto: u64,
 }
 
-/// Verified prefix-cache reuse rule (`prefix_cache.hpp`: `0 < s < lcp`, `s < P`, tile-aligned).
+/// Verified prefix-cache reuse rule (`0 < s < lcp`, `s < P`, tile-aligned).
 pub fn is_prefix_reuse_valid(q: PrefixReuseQuery) -> bool {
     pfx_reuse_valid(
         q.snap_pos,

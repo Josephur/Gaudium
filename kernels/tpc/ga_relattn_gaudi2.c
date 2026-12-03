@@ -1,4 +1,4 @@
-// gaudium_ga_relattn: the attention of a Gemma 4 audio encoder layer (docs/notes/engine-gemma4.md, section 14).
+// gaudium_ga_relattn: the attention of a Gemma 4 audio encoder layer.
 // A frame t sees itself and the W - 1 frames before it (W = attention_context_left - 1: 12 in the checkpoints), and every key carries a
 // term of its distance d = t - j:
 //   score(t, d) = (Q_t qs) . (ks K_{t-d}) + (Q_t qs) . R_d          d = 0 .. W - 1, t - d >= 0

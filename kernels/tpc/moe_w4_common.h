@@ -1,5 +1,5 @@
-// moe_w4_common.h: shared pieces of the W4L / W8 routed-expert kernels (moe_w4_*_gaudi2.c, docs/notes/moe-w4l.md).
-// Every f32 formula here is the one of src/engine/host/moe_w4.hpp (w4::ref), operation for operation: separate multiplies and adds
+// moe_w4_common.h: shared pieces of the W4L / W8 routed-expert kernels (moe_w4_*_gaudi2.c).
+// Every f32 formula here matches the host reference, operation for operation: separate multiplies and adds
 // (build with -ffp-contract=off), no special-function unit, no FMA. The TPC flushes f32 denormals (results and inputs); the host
 // twin runs with FTZ + DAZ.
 #pragma once

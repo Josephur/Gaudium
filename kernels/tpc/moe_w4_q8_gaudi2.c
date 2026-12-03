@@ -1,4 +1,4 @@
-// gaudium_moe_q8: the MoE block input quantised for the int8 expert MACs (docs/notes/moe-w4l.md 3.2). Index space {H/128, T}: one
+// gaudium_moe_q8: the MoE block input quantised for the int8 expert MACs. Index space {H/128, T}: one
 // point = 128 columns of one row = 4 blocks of 32.
 //   in0  x  bf16 {H, T}
 //   out0 xq i8  {256, H/32, T}   block b of row t: the same 64 bytes in each of the four dual groups (one UNIFORM u8 shuffle broadcasts

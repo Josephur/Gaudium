@@ -7,18 +7,14 @@ token-identical to plain one-token-at-a-time decoding, and an OpenAI-compatible 
 server with a bundled Web UI. The [terminal harness](cli/README.md) supports inline vision input,
 streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
-## Status: mid-port from C++ to Rust
+## Status
 
-> **Gaudium is in the middle of a port from C++ to Rust.** The project started as a C++
-> engine. Since November 2026 it is being rewritten in **Rust with a formally verified
-> Bend 2 core** (see [Architecture](#architecture)). The rewrite is not a line-by-line
-> translation: each part is redesigned and has to match or beat the C++ engine's measured
-> speed on the card before it replaces it.
->
-> This repository holds only the Rust engine. Some features of the C++ engine are not
-> ported yet, interfaces and flags still change, and nothing here is a stable release.
+> **Gaudium is under active development**, written in **Rust with a formally verified Bend 2
+> core** (see [Architecture](#architecture)). Each part is designed for the card and has to
+> earn its place by measured speed, memory or exactness there. Interfaces and flags still
+> change, and nothing here is a stable release.
 
-What the Rust engine does today:
+What the engine does today:
 
 - Runs Qwen3-family models (dense Qwen3, Qwen3.5 / Qwen3.8 hybrid DeltaNet + attention
   models, and Qwen3.6 MoE) and Gemma 4, in BF16 or FP8 weights.

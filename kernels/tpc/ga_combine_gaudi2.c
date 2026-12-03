@@ -1,4 +1,4 @@
-// gaudium_ga_combine: merge the per-chunk partial outputs of a Gemma 4 attention core (docs/notes/engine-gemma4.md). The arithmetic of
+// gaudium_ga_combine: merge the per-chunk partial outputs of a Gemma 4 attention core. The arithmetic of
 // gaudium_attn_combine for heads of any width the family has; built per head width (-DGA_NV2 = f32 vectors per head row: 4 = 256
 // channels, 8 = 512), because the accumulators live in registers.
 //  in0 ao_part f32 {64 GA_NV2, R, B}  unnormalised partial outputs, B = G nch, CHUNK-MAJOR b = ch G + g

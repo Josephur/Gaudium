@@ -1,4 +1,4 @@
-// Graph-compiler glue of the Gemma 4 kernels (docs/notes/engine-gemma4.md): its own plugin library, libgaudium_ga.so, beside
+// Graph-compiler glue of the Gemma 4 kernels: its own plugin library, libgaudium_ga.so, beside
 // libgaudium_tpc.so in GC_KERNEL_PATH. A model family's kernels and their glue are a separate library so that adding or changing them
 // cannot change what the graph compiler builds for another family: that library stays the same binary.
 //   gaudium_ga_prep          q / k norms + weights, the unweighted V norm, RoPE, cache write (ring or chunk-major), the q block
@@ -15,14 +15,14 @@
 //   gaudium_ga_copy          y = x (bf16): a rounding point the graph compiler cannot fuse away     ELF: GAUDIUM_GACOPY_ELF
 //   gaudium_ga_clamp         y = min(max(x, lo), hi) (bf16), the bounds as tensors                  ELF: GAUDIUM_GACLAMP_ELF
 //   gaudium_ga_argmax        index of each column's maximum, the lowest among equal ones, any sign   ELF: GAUDIUM_GAARGMAX_ELF
-// The audio encoder of the family's small sizes (docs/notes/engine-gemma4.md, section 14):
+// The audio encoder of the family's small sizes:
 //   gaudium_ga_relattn       banded attention with a distance term, soft-capped, f32                ELF: GAUDIUM_GARELATTN_ELF
 //   gaudium_ga_act           SiLU (node param 0) or GLU of the two halves of the rows (1)           ELF: GAUDIUM_GAACT_ELF
 //   gaudium_ga_dwconv        causal depthwise convolution over time                                 ELF: GAUDIUM_GADWCONV_ELF
 //   gaudium_ga_lnrelu        LayerNorm over the channels (a weight, no bias), then ReLU             ELF: GAUDIUM_GALNRELU_ELF
 //   gaudium_ga_lnorm         LayerNorm over a row of any width (a weight and a bias)                ELF: GAUDIUM_GALNORM_ELF
 //   gaudium_ga_rmsnorm       the family's RMS norm with a weight, one row per index-space member    ELF: GAUDIUM_GARMSNORM_ELF
-// A DFlash block drafter on a target of the family (heads of 128 channels, 32 / 8; docs/notes/engine-gemma4.md, section 19): the layers
+// A DFlash block drafter on a target of the family (heads of 128 channels, 32 / 8): the layers
 // with a sliding window keep their context keys in a ring. The other kernels of that drafter are libgaudium_tpc.so's (gaudium_df_*).
 //   gaudium_ga_dfctxr        context K / V rows into rings (the ring form of gaudium_df_ctx)        ELF: GAUDIUM_GADFCTXR_ELF
 //   gaudium_ga_dfsoftr       block softmax over a context ring, causal block (the ring form of gaudium_ds_softmax)   ELF: GAUDIUM_GADFSOFTR_ELF

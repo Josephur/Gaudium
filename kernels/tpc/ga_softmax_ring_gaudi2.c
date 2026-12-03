@@ -1,4 +1,4 @@
-// gaudium_ga_softmax_ring: masked softmax of a Gemma 4 SLIDING layer over its K / V ring (docs/notes/engine-gemma4.md).
+// gaudium_ga_softmax_ring: masked softmax of a Gemma 4 SLIDING layer over its K / V ring.
 // The layer keeps the keys of the last positions in a ring of RING slots (slot = position & (RING - 1), gaudium_ga_prep ring == 1).
 // A row at position p sees the positions (p - W, p]: its own and the W - 1 before it (transformers sliding_window_overlay).
 //  in0 scores f32 {RING, R, G}   G kv groups, R = GQ T rows per group, row = hl T + t

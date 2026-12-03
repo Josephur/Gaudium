@@ -1,12 +1,12 @@
 // samp_noise.h: the on-card sampler's position-keyed Gumbel noise and its exp / log polynomials, shared by the sampler kernels
 // (samp_gaudi2.c) and DSpine's coupled walk (ds_cwalk_gaudi2.c), so a coupled draft draws exactly the noise its verify row will.
-// CPU twin: src/engine/samp_ref.hpp (fmix32 / row_key / elem_hash / u01 / mlog / mexp / gumbel), operation for operation;
+// CPU twin: gaudium/src/sampler.rs (fmix32 / row_key / elem_hash / u01 / mlog / mexp / gumbel), operation for operation;
 // build with -ffp-contract=off semantics (no FMA: the expressions below never form a*b+c in one instruction).
 #pragma once
 static inline unsigned s_fmix32(unsigned h) { h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; return h; }
 static inline unsigned row_key(unsigned slo, unsigned shi, unsigned n) { return s_fmix32(s_fmix32(slo ^ s_fmix32(shi ^ 0x5bd1e995u)) + n * 0x9E3779B9u); }
 
-// ---- vector math, twins of samp_ref.hpp mlog / mexp ----
+// ---- vector math, twins of gaudium/src/sampler.rs mlog / mexp ----
 #define VLOG(y) ({ float64 _y = (y); int64 _b = as_int64(_y); int64 _e = (_b >> 23) - 127; int64 _mb = (_b & 0x7FFFFF) | 0x3F800000; \
     int64 _mh = _mb - 0x00800000; int64 _eh = _e + 1; \
     _mb = v_i32_sel_grt_i32_b(_mb, 0x3FB504F3, _mh, _mb); _e = v_i32_sel_grt_i32_b(_b & 0x7FFFFF | 0x3F800000, 0x3FB504F3, _eh, _e); \

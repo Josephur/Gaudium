@@ -1,4 +1,4 @@
-// gaudium_qsa_sp_softmax: gathered sparse attention core of QSA (docs/notes/flash-next-qsa-sparse.md), step 3 of 4: the softmax over
+// gaudium_qsa_sp_softmax: gathered sparse attention core of QSA, step 3 of 4: the softmax over
 // each row's gathered slots (gaudium_qsa_gather) with per-row statistics, in the form of gaudium_attn_softmax_chunk with one chunk.
 //  in0 scores f32 {G, GQ, BT}: q2 . kg^T per batch bt = g*T + t (batch GEMM), slot order of the gather
 //  in1 cursor int32 {1}

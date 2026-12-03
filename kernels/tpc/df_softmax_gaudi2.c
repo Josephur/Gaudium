@@ -43,7 +43,7 @@ void main(tensor sc, tensor sb, tensor cursor, tensor fix, tensor Pc, tensor Pb,
     // window-aware scan: row t's keys start at cur + t - (W-1), so no row has a valid key below cur - (W-1)
     // (the fix source slot aside). The sweeps start at jlo (a multiple of 128: the lanes of the max / sum accumulators see the
     // same positions as before, minus masked ones that contributed NEG / +0: bit-identical P) and P is zero below it. The scan
-    // was [0, cur): at a 250K context 30x the window, the drafter softmax was most of a DSpine step (docs/notes/engine-decode-cursor.md).
+    // was [0, cur): at a 250K context 30x the window, the drafter softmax was most of a DSpine step.
     int jlo = cur - (W - 1); if (jlo < 0) jlo = 0; if (fsrc >= 0 && fsrc < jlo) jlo = fsrc; jlo &= ~127;
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         const int row = p % R, g = p / R, t = row % T;

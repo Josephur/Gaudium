@@ -51,27 +51,27 @@ pub fn align_128(x: u64) -> u64 {
     align128(x)
 }
 
-/// Deinterleaved 128-lane channel permutation (`model_qwen35.hpp`).
+/// Deinterleaved 128-lane channel permutation.
 pub fn permute_lane128(c: u64) -> u64 {
     lane128(c)
 }
 
-/// Deinterleaved 256-channel head permutation (`model_qwen35.hpp`).
+/// Deinterleaved 256-channel head permutation.
 pub fn permute_lane256(c: u64) -> u64 {
     lane256(c)
 }
 
-/// FP8 KV V-row permutation within a 128-row block (`model_qwen35.hpp`).
+/// FP8 KV V-row permutation within a 128-row block.
 pub fn permute_kv8_vpos128(q: u64) -> u64 {
     kv8_vpos128(q)
 }
 
-/// FP8 KV V-row permutation across blocks (`model_qwen35.hpp`).
+/// FP8 KV V-row permutation across blocks.
 pub fn permute_kv8_vpos(q: u64) -> u64 {
     kv8_vpos(q)
 }
 
-/// Validates kernel-baked GQA attention dimensions (`adapter_qwen35.hpp`).
+/// Validates kernel-baked GQA attention dimensions.
 pub fn validate_gqa(n_heads: u64, n_kv_heads: u64, head_dim: u64) -> Result<(), ShapeError> {
     if gqa_dims_valid(n_heads, n_kv_heads, head_dim) {
         Ok(())
@@ -84,7 +84,7 @@ pub fn validate_gqa(n_heads: u64, n_kv_heads: u64, head_dim: u64) -> Result<(), 
     }
 }
 
-/// Validates kernel-baked Gated DeltaNet dimensions (`adapter_qwen35.hpp`).
+/// Validates kernel-baked Gated DeltaNet dimensions.
 pub fn validate_gdn(k_heads: u64, v_heads: u64, conv_k: u64) -> Result<(), ShapeError> {
     if gdn_dims_valid(k_heads, v_heads, conv_k) {
         Ok(())
@@ -97,7 +97,7 @@ pub fn validate_gdn(k_heads: u64, v_heads: u64, conv_k: u64) -> Result<(), Shape
     }
 }
 
-/// Validates hidden & vocabulary alignment bounds (`adapter_qwen35.hpp`).
+/// Validates hidden & vocabulary alignment bounds.
 pub fn validate_hidden(hidden: u64, vocab: u64) -> Result<(), ShapeError> {
     if hidden_dims_valid(hidden, vocab) {
         Ok(())
@@ -106,7 +106,7 @@ pub fn validate_hidden(hidden: u64, vocab: u64) -> Result<(), ShapeError> {
     }
 }
 
-/// Validates MoE expert counts and expert FF alignment (`adapter_qwen35.hpp`).
+/// Validates MoE expert counts and expert FF alignment.
 pub fn validate_moe(n_experts: u64, top_k: u64, expert_ff: u64) -> Result<(), ShapeError> {
     if moe_dims_valid(n_experts, top_k, expert_ff) {
         Ok(())

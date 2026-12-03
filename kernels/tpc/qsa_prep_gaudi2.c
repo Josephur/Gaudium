@@ -1,4 +1,4 @@
-// gaudium_qsa_prep: QSA indexer front end (Qwen3.8-Flash-Next, docs/notes/engine-qsa.md). One index point per row t.
+// gaudium_qsa_prep: QSA indexer front end (Qwen3.8-Flash-Next). One index point per row t.
 //  in0 iqk bf16 {640, T}: rows 0..511 the 4 indexer q heads (head h = rows 128h..128h+127), rows 512..639 the raw indexer key
 //  in1 iqn_w f32 {128}, in2 ikn_w f32 {128}: 1 + w of the indexer q / k RMSNorm, LANE ORDER (index j < 64: channel 2j, else 2(j-64)+1)
 //  in3 rope_c f32 {128, Lmax}, in4 rope_s f32 {128, Lmax}: the attention's RoPE tables (row = KV slot; see attn_prep_gaudi2.c)

@@ -1,4 +1,4 @@
-// gaudium_attn_softmax16: the HALF-WIDTH chunk softmax of the prefill attention core (GAUDIUM_PREFILL_S16, docs/notes/prefill-s16.md).
+// gaudium_attn_softmax16: the HALF-WIDTH chunk softmax of the prefill attention core (GAUDIUM_PREFILL_S16).
 // The chunk softmax is bound by the VPU (one operation per cycle); an f32 score fills a 32-bit lane, so a vector holds 64 scores.
 // Here the QK GEMM writes its scores in bf16 and the whole softmax runs on 128-lane vectors: half the vectors, half the HBM bytes.
 //  in0 scores bf16 {C, R, B}   in units of 1/512 OCTAVE: the QK GEMM runs on gaudium_attn_qs16's copy of the queries, q x 512 log2 e

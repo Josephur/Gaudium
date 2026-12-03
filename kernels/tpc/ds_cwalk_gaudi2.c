@@ -1,5 +1,5 @@
-// gaudium_ds_cwalk: DSpine's serial walk for sampled requests, COUPLED to the verify's sampler (study and design:
-// docs/notes/engine-dspine.md section 8). One TPC. The verify row that checks draft t of this block samples the token at sequence
+// gaudium_ds_cwalk: DSpine's serial walk for sampled requests, COUPLED to the verify's sampler.
+// One TPC. The verify row that checks draft t of this block samples the token at sequence
 // index n = base + t with argmax_{v in S} ((l_v - m) invT + g(seed, n, v)); the coupled draft takes the same argmax over the row's 16
 // candidates, with the drafter's calibrated scores in place of the target logits and the SAME noise g (samp_noise.h):
 //   y_k  = score[t-1, j, k] * cs_t,  cs_t = alpha / rms_t   (score = refined logit x RMS of the refined row; rms_t = the pre-write RMS)
@@ -10,7 +10,7 @@
 // spi flags without F_COUPLED (--coupled 0): the greedy walk on the raw scores, identical to gaudium_df_walk (same ties).
 // drafts[s] = cand[k*, s+1]; alts / alts2 = rank 2 / 3 of the same row (tree layouts; sampled requests run chains).
 //  in0 scores f32 {16, 16, S}  in1 cand i32 {16, T}  in2 rms f32 {64, T}  in3 spf f32 {8}  in4 spi i32 {8}  in5 base i32 {1}
-//  out0 drafts i32 {S}  out1 alts i32 {S}  out2 alts2 i32 {S}  out3 cs f32 {64, S} (the row scales, for the CPU twin in samp_ref.hpp)
+//  out0 drafts i32 {S}  out1 alts i32 {S}  out2 alts2 i32 {S}  out3 cs f32 {64, S} (the row scales, for the CPU twin in gaudium/src/sampler.rs)
 //  scalar: alpha (f32 bits)
 #include "samp_noise.h"
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)

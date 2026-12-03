@@ -1,5 +1,4 @@
-//! Unified model checkpoint spec parser & validator (`model_spec.hpp`, `adapter_qwen35.hpp`,
-//! `adapter_gemma4.hpp`).
+//! Unified model checkpoint spec parser & validator.
 //!
 //! Parses Hugging Face `config.json` for Qwen3, Qwen3.5/3.6/3.8 (dense, MoE, Gated DeltaNet,
 //! MTP, ViT) and Gemma 4 (E2B/E4B/12B/31B, sliding/global dual RoPE, K=V, PLE, KV-sharing,

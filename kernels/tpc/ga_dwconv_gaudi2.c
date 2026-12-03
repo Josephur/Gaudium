@@ -1,5 +1,5 @@
-// gaudium_ga_dwconv: the causal depthwise convolution over time of a Gemma 4 audio encoder layer's light-convolution block
-// (docs/notes/engine-gemma4.md, section 14):
+// gaudium_ga_dwconv: the causal depthwise convolution over time of a Gemma 4 audio encoder layer's light-convolution block:
+//
 //   y[c, t] = bf16( sum_{i < KW} w[c, i] x[c, t - (KW - 1) + i] )        frames before the first are zero
 // f32 accumulation in the reference's tap order, one rounding. A frame's row reads only frames at or before it.
 //  in0 x bf16 {C, T}   in1 w bf16 {C, KW} (column i = tap i)   out0 y bf16 {C, T}.   C a multiple of 128.   index space {C / 128, T}

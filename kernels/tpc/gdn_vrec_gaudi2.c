@@ -19,7 +19,7 @@
 //  in2 v    f32 {128, HV, T}      in3 eg f32 {64, T, 1} (decay g per head)      in4 beta f32 {64, T}
 //  out0 o   f32 {128, HV, T} (what gaudium_gdn_post reads)       out1 dl f32 {128, T, HV, 1}: row t = d_t (the commit GEMM's operand)
 //  scalars: T, NC, L: rows 0..NC-1 are the chain (parent = the row before), then L leaves on chain rows 0..L-1, then the rest on chain
-//  rows 0.. again (TreeShape, model_dflash2.hpp): the shape is static per recipe, so no parent table is read.
+//  rows 0.. again (TreeShape): the shape is static per recipe, so no parent table is read.
 //  One index-space point = one value head. NO scalar loads from global memory: on the card each costs ~0.2 us (a version that read
 //  the dot products and gates as scalars ran 112 us per layer at T = 16; libtpcsim does not show it). Every scalar is taken as lane 0
 //  of a vector load and broadcast with one shuffle + one dual-group move.

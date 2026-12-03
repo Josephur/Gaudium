@@ -1,7 +1,7 @@
-// gaudium_moe_mdq13 / gaudium_moe_mdq2: dequantise slots of a W4L / W8 expert pool to bf16 for the MME prefill path
-// (docs/notes/flash-next-prefill.md). Builds: -DGU (gate+up pool), default (down pool), -DW8 (int8 codes, no level table).
+// gaudium_moe_mdq13 / gaudium_moe_mdq2: dequantise slots of a W4L / W8 expert pool to bf16 for the MME prefill path.
+// Builds: -DGU (gate+up pool), default (down pool), -DW8 (int8 codes, no level table).
 //
-//   in0 codes  u8 {256, in/2, NT, S} (W4L) / i8 {256, in, NT, S} (W8)   (the pool, docs/notes/moe-w4l.md 2.2)
+//   in0 codes  u8 {256, in/2, NT, S} (W4L) / i8 {256, in, NT, S} (W8)   (the pool)
 //   in1 scales f16 {256, in/32, NT, S}
 //   in2 lut    i8 {256}                                                  (W4L only)
 //   in2/3 src  i32 {B}       pool slot of batch entry b, -1 = unused (nothing written)

@@ -26,24 +26,24 @@
 //   gaudium_fpos                window slot -> position tables (catch-up / draft views)   ELF: GAUDIUM_FPOS_ELF
 //   gaudium_pld_scan   prompt-lookup n-gram search over the device token history (NM members) ELF: GAUDIUM_PLDSCAN_ELF
 //   gaudium_pld_tail   longest/most recent match -> L tail ids after the MTP chain; history advance ELF: GAUDIUM_PLDTAIL_ELF (-DGATE: _PLDTAILG_)
-//   gaudium_accept_t / gaudium_df_*   DFlash2 drafter + tree acceptance (docs/notes/dflash2-spec.md)   ELF: GAUDIUM_ACCEPTT_ELF, GAUDIUM_DF*_ELF
-//   gaudium_ds_*      DSpine drafter (docs/notes/dspine-spec.md): causal block softmax, code bridge (read / codes /
+//   gaudium_accept_t / gaudium_df_*   DFlash2 drafter + tree acceptance   ELF: GAUDIUM_ACCEPTT_ELF, GAUDIUM_DF*_ELF
+//   gaudium_ds_*      DSpine drafter: causal block softmax, code bridge (read / codes /
 //                     msg / finish), serial-table tail (base / score)                                    ELF: GAUDIUM_DS{SOFT,READ,CODES,MSG,FINISH,BASE,SCORE}_ELF
 //   gaudium_attn_prep / gaudium_attn_softmax_chunk tree variants (depth/fix, anc inputs)   ELF: GAUDIUM_APREPT_ELF / GAUDIUM_ASOFTCT_ELF
-//   gaudium_cert_hq / _mark / _compact / _final   certified screening readout (docs/notes/engine-mtp-certified.md)  ELF: GAUDIUM_CERT{HQ,MARK,COMPACT,FINAL}_ELF
+//   gaudium_cert_hq / _mark / _compact / _final   certified screening readout  ELF: GAUDIUM_CERT{HQ,MARK,COMPACT,FINAL}_ELF
 //   gaudium_vtest_f32  ISA micro-test                                                     ELF: GAUDIUM_VTEST_ELF
 //   gaudium_gdn_f32 with 7 inputs (S_in {64,256,HV,NS} + slot) and gaudium_gdn_prep with 5 inputs (cs_in {10240,3,NS} + slot)
 //   are the slot-indexed engine variants                                                 ELF: GAUDIUM_GDNS_ELF / GAUDIUM_PREPS_ELF
 //   gaudium_accept_e   device-side speculative acceptance (a, cursor_out, emitted)        ELF: GAUDIUM_ACCEPT_ELF
 //   gaudium_sel        out{M} = tok{1,N}[0, idx + j]                                      ELF: GAUDIUM_SEL_ELF
 //   gaudium_next_ids   next verify ids from tokens, a, tokens_mtp, recursive drafts        ELF: GAUDIUM_NEXTIDS_ELF
-//   MME prefill path (Idea A, gdn_chunk.hpp): gaudium_gdn_gate with ONE output (gb {128,Tp}) ELF: GAUDIUM_GATEC_ELF;
+//   MME prefill path (chunked): gaudium_gdn_gate with ONE output (gb {128,Tp}) ELF: GAUDIUM_GATEC_ELF;
 //   gaudium_gdn_chunk (coefficients per head-chunk)                                       ELF: GAUDIUM_CHUNK_ELF;
 //   gaudium_gdn_relayout (state blob <-> matrix; 2 inputs = slotted)                       ELF: GAUDIUM_RELAY_ELF / GAUDIUM_RELAYS_ELF;
 //   gaudium_gdn_post takes a second scalar (flags; bit5 = read the chunked X tensor)
 //   flags bit6 on gaudium_gdn_prep / gaudium_gdn_post = the row-parallel, LUT-phase-batched prefill builds
 //   (gdn_prep2_gaudi2.c, gdn_post2_gaudi2.c; index space {blocks|heads, T/64})   ELF: GAUDIUM_PREP2_ELF / GAUDIUM_PREPS2_ELF / GAUDIUM_POST2_ELF
-//   gaudium_samp_{bmax,init,part,red,gumbel,final}  on-card sampler (samp_gaudi2.c, CPU twin samp_ref.hpp)
+//   gaudium_samp_{bmax,init,part,red,gumbel,final}  on-card sampler (samp_gaudi2.c, CPU twin gaudium/src/sampler.rs)
 //                                                   ELF: GAUDIUM_SBMAX_ELF / SINIT / SPART / SRED / SGUMBEL / SFINAL
 // feature/mtp-tree (draft-tree verify with the MTP drafter):
 //   gaudium_gdn_f32 with 8 inputs (+ parent) / gaudium_gdn_prep with 6 inputs (+ parent): tree rows (dflash2 -DTREE)  ELF: GAUDIUM_GDNT_ELF / GAUDIUM_PREPT_ELF
@@ -55,7 +55,7 @@
 //   gaudium_mtp_topk1/2  top-KTOP (4) per row of bf16 logits + their softmax probabilities, two stages                  ELF: GAUDIUM_MTOPK1_ELF / GAUDIUM_MTOPK2_ELF
 //   gaudium_tree_plan    device-planned caterpillar tree (N rows) from the drafter's candidate probabilities             ELF: GAUDIUM_TREEPLAN_ELF
 //   gaudium_accept_tree with 6 inputs (+ rank): also reports the planned spine length and the accepted leaf's rank       ELF: GAUDIUM_ACCEPTTRR_ELF
-// feature/flash-next-qsa (Qwen3.8-Flash-Next sparse attention, docs/notes/engine-qsa.md):
+// feature/flash-next-qsa (Qwen3.8-Flash-Next sparse attention):
 //   gaudium_qsa_prep     indexer q norm/rope, raw keys -> ikcache, block keys -> ibcache (7 inputs: the FRESH window build)  ELF: GAUDIUM_QSAPREP_ELF / _QSAPREPF_
 //   gaudium_qsa_commit   MTP step start: accepted raw-key window rows -> ikcache + block keys                              ELF: GAUDIUM_QSACOMMIT_ELF
 //   gaudium_qsa_score    per-block relu-sum of the 4 head scores                                                           ELF: GAUDIUM_QSASCORE_ELF
@@ -64,7 +64,7 @@
 //   gaudium_qsa_gather   per-row gather of the attended blocks + tail into kg / vg slots, q -> {256, GQ, NKV*T}       ELF: GAUDIUM_QSAGATHER_ELF
 //   gaudium_qsa_sp_softmax  softmax + stats over the gathered slots                                                  ELF: GAUDIUM_QSASPSOFT_ELF
 //   gaudium_qsa_sp_out   1/s normalisation into the combine layout (+ ao_d: the dense first-chunk rows copied)         ELF: GAUDIUM_QSASPOUT_ELF / _QSASPOUTD_
-//   (docs/notes/flash-next-qsa-sparse.md; attn_prep also accepts a one-chunk qb {256, GQ T, NKV} beside a multi-chunk cache there)
+//   (attn_prep also accepts a one-chunk qb {256, GQ T, NKV} beside a multi-chunk cache there)
 //   gaudium_attn_softmax_chunk with a 3-D int32 input after the cursor: the -DQSA builds (+ node param 6 = qfull)
 //                        ELF: GAUDIUM_ASOFTCQ_ELF / _ASOFTCXQ_ / _ASOFTCX4Q_ (bf16 P), GAUDIUM_ASOFTC8Q_ELF / _ASOFTCX8Q_ (fp8 P)
 // GC requires GetShapeInference and GetLibVersion entry points (KERNEL_DB log) or the library is skipped.
@@ -86,7 +86,7 @@ struct GdnParams { int write_ckpt; };
 
 // ELF cache. The engine compiles on GAUDIUM_COMPILE_THREADS threads (default 6), and a --serve start compiles the 12 g_zero_p* reset
 // recipes at once, so the graph compiler calls this glue concurrently. Unlocked, two first uses of one ELF filled the same map entry together
-// (synStatus 26 / heap corruption at serve start, 2026-11-09, tests/ref/ptpc_int/README.md). One mutex covers EVERY access to the cache: the
+// (synStatus 26 / heap corruption at serve start, 2026-11-09). One mutex covers EVERY access to the cache: the
 // lookup / insert, the file read, and put_elf's size check and copy (a failed read leaves the entry empty and the next call refills it, so a
 // reader outside the lock could see it change). The copy is at most a few hundred KB, once per node instantiation: no contention cost.
 static std::mutex& elf_mu() { static std::mutex mu; return mu; }
@@ -529,7 +529,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         return put_elf_tag(out, "GAUDIUM_APOST_ELF", att_tag(NKVs, NHs / NKVs));
     }
     // QSA builds: scores f32 {C,R,B}, cursor i32 {1}, qsel i32 {64, NW, T} [, kv8 f32 (fp8 P)] -> P, stats; node params T, nch, coff, mode,
-    // fast, pbase, qfull (docs/notes/engine-qsa.md). Chunk bases must be multiples of 2048 (C % 2048 == 0 or one chunk per node).
+    // fast, pbase, qfull. Chunk bases must be multiples of 2048 (C % 2048 == 0 or one chunk per node).
     if (g == "gaudium_attn_softmax_chunk" && p->inputTensorNr >= 3 && p->inputTensors[2].geometry.dataType == DATA_I32 && p->inputTensors[2].geometry.dims == 3) {
         const bool f8 = p->outputTensorNr == 2 && is_f8(p->outputTensors[0].geometry.dataType);
         if (p->inputTensorNr != (f8 ? 4u : 3u)) { p->inputTensorNr = f8 ? 4 : 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }

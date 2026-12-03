@@ -1,5 +1,5 @@
-// gaudium_ga_act: the two activations of a Gemma 4 audio encoder layer, the formula in f32 from bf16 inputs
-// (docs/notes/engine-gemma4.md, section 14):
+// gaudium_ga_act: the two activations of a Gemma 4 audio encoder layer, the formula in f32 from bf16 inputs:
+//
 //   mode 0 (SiLU):  y = bf16( x sigmoid(x) )                 x bf16 {C, T}  -> y bf16 {C, T}       one rounding (torch silu on a bf16 tensor)
 //   mode 1 (GLU):   y = bf16( a bf16(sigmoid(b)) )           x bf16 {2 C, T}: a = rows 0 .. C - 1, b = rows C .. 2 C - 1 -> y bf16 {C, T}
 //                   two roundings (torch glu: a * sigmoid(b), two bf16 operations).   C a multiple of 128

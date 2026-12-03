@@ -1,5 +1,5 @@
-// gaudium_moe_gate: the device-side miss gate of a hybrid routed-expert layer in a decode step (expert cache,
-// docs/notes/moe-expert-cache.md 3). The step is ONE recipe, launched ahead. A layer whose routed experts are all in device slots
+// gaudium_moe_gate: the device-side miss gate of a hybrid routed-expert layer in a decode step (expert cache).
+// The step is ONE recipe, launched ahead. A layer whose routed experts are all in device slots
 // passes here in three scalar loads; a layer with an expert that is not on the card stops here, tells the host, and waits until the
 // host has served the miss and acknowledged: it copies the expert into a free slot and rewrites this layer's plan to use it, or it
 // puts the expert's output rows (the host twin, bit-identical) into the layer's yh buffer.

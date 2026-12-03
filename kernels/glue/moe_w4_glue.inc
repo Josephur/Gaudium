@@ -1,8 +1,8 @@
-// moe_w4_glue.inc: glue for the W4L / W8 routed-expert kernels (feature/flash-next-moe, docs/notes/moe-w4l.md 1). Included by
+// moe_w4_glue.inc: glue for the W4L / W8 routed-expert kernels (feature/flash-next-moe). Included by
 // gdn_glue.cpp after its helpers (pattern, all_dtype, node_u32, put_elf). Every tensor is mapped whole (allRequired): the kernels
 // address experts and rows by data-dependent coordinates.
 #define MOE_W4_GUIDS "gaudium_moe_isa", "gaudium_moe_gate", "gaudium_moe_plan", "gaudium_moe_q8", "gaudium_moe_gu", "gaudium_moe_dn", "gaudium_moe_combine", \
-    "gaudium_moe_mdq13", "gaudium_moe_mdq2", "gaudium_moe_mswiglu", "gaudium_moe_mgather", "gaudium_moe_mcomb"   /* MME prefill path (docs/notes/flash-next-prefill.md) */
+    "gaudium_moe_mdq13", "gaudium_moe_mdq2", "gaudium_moe_mswiglu", "gaudium_moe_mgather", "gaudium_moe_mcomb"   /* MME prefill path */
 
 static GlueCodeReturn w4_whole(HabanaKernelParams* p, HabanaKernelInstantiation* out, uint32_t nin, uint32_t nout) {
     if (p->inputTensorNr != nin) { p->inputTensorNr = nin; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
@@ -108,7 +108,7 @@ static GlueCodeReturn moe_w4_glue_(const std::string& g, HabanaKernelParams* p, 
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = (uint32_t)K;
         return put_elf(out, add ? "GAUDIUM_W4COMBA_ELF" : "GAUDIUM_W4COMB_ELF");
     }
-    // ---- the MME prefill path (feature/flash-next-prefill, docs/notes/flash-next-prefill.md)
+    // ---- the MME prefill path (feature/flash-next-prefill)
     if (g == "gaudium_moe_mdq13" || g == "gaudium_moe_mdq2") {   // codes, scales [, lut], src i32 {B} -> W bf16 {256 NT, in, B}
         const bool gu = g == "gaudium_moe_mdq13", w8 = p->inputTensorNr == 3;
         if (p->inputTensorNr != 3 && p->inputTensorNr != 4) { p->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }

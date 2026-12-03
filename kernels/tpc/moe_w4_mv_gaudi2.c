@@ -1,5 +1,5 @@
 // gaudium_moe_gu / gaudium_moe_dn: routed-expert matrix-vector products on W4L (4-bit codes + 16-level table) or W8 (int8) slot
-// pools, experts selected on the device (docs/notes/moe-w4l.md 1.2, 2, 3). Builds: -DGU (gate+up, SwiGLU, Q8 of h), default (down),
+// pools, experts selected on the device. Builds: -DGU (gate+up, SwiGLU, Q8 of h), default (down),
 // -DW8 (int8 codes, no table).
 //
 // Index space {NT * M}: point m works on tile tt = m % NT (256 output lanes) of the plan entries j = m / NT, + M, + 2M, ... < U.
@@ -12,7 +12,7 @@
 //     out hq i8 {256, EF/16, K, T}, hs f32 {64, EF/32, K, T}         (NT = EF/128; tile tt = gate and up channels 128 tt .. +127)
 //     x operand: one vector per block (32 columns), column 32b + c' at index 4 (c' >> 1) + (c' & 1) of every dual group;
 //     hq: one vector per 16 channels, channel 16v + c' at index 4 c' of every dual group. Every broadcast is a UNIFORM u8 shuffle
-//     (non-uniform u8 / f32 shuffles that cross 16-byte halves do not follow the documented model: docs/notes/moe-w4l.md 2.4).
+//     (non-uniform u8 / f32 shuffles that cross 16-byte halves do not follow the documented model).
 // DN: in hq, hs, plan, codes u8 {256, EF/2, NT, S} (W8: i8 {256, EF, NT, S}), scales f16 {256, EF/32, NT, S}, lut (W4L only)
 //     out y f32 {H, K, T}, channels deinterleaved per 128 (position 64 h + p of chunk c = channel 128 c + 2p + h)   (NT = H/256)
 // scalars: NT, M, KT (K * T: where the plan's row list starts)

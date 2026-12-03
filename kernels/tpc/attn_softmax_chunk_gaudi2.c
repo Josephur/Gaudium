@@ -29,7 +29,7 @@
 //        r = d - z ln2 (two-part ln2), e^r by Horner (relative error 1.05e-7 on |r| <= ln2/2), 2^z added to the exponent
 //        bits: 13 VPU ops instead of v_exp_f32's 29 (tpc-special.h: "exp_f32 VPU ops = exp_fast_f32 VPU ops + 3 = 26+3"),
 //        max error 1.5 ulp (f32) on d in [-87, 0] (host emulation), the vendor function's class. P, m, s keep their meaning.
-//  -DQSA builds (Qwen3.8-Flash-Next sparse attention, docs/notes/engine-qsa.md): + in2 qsel int32 {64, NW, T} after the cursor (before
+//  -DQSA builds (Qwen3.8-Flash-Next sparse attention): + in2 qsel int32 {64, NW, T} after the cursor (before
 //  kv8 in the KV8 builds) and one more scalar qfull (last). Valid(pos, t) = the causal rule above AND bit ((pos % 2048) / 64) of
 //  qsel[pos % 64, pos / 2048, t] (the row's selected blocks + its tail, written by gaudium_qsa_select). Mode 0 rows with
 //  cursor + coff + t + 1 <= qfull (qfull != 0) are dense: they skip the mask and run exactly the non-QSA code (bit-identical);
@@ -68,7 +68,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 // f32 ln2 constant in the Cody-Waite step (|z| <= 126: r off by at most 2.4e-7) and a degree-4 minimax polynomial on |r| <= ln2/2
 // (relative error 2.6e-6 against exp, i.e. ~40 f32 ulp but 1/750 of a bf16 ulp): 11 VPU ops instead of EXPD's 14. P is stored in bf16, so
 // the stored values round the same way as EXPD's in all but ~0.1 % of the elements; s (f32) moves by ~1e-6 relative. NOT bit-identical:
-// token forks at bf16 near ties, to be traced like the FASTEXP forks were (docs/notes/engine-prefill.md 3).
+// token forks at bf16 near ties, to be traced like the FASTEXP forks were.
 #define EXP4(d_) ({ float64 _d = v_f32_max_b((d_), -87.0f);     float64 _z = v_f32_nearbyint_b(_d * 1.44269504088896341f, SW_RHNE, 0, 1, 0);     float64 _r = v_f32_mac_b(_z, -0.6931471824645996f, _d, 0, 1, 0);     float64 _p = v_f32_mac_b(_r, 0.041458321229633825f, (float64)0.16790863408841236f, 0, 1, 0);     _p = v_f32_mac_b(_p, _r, (float64)0.5000435895965287f, 0, 1, 0); _p = v_f32_mac_b(_p, _r, (float64)0.9999634315325933f, 0, 1, 0);     _p = v_f32_mac_b(_p, _r, (float64)0.9999992619064664f, 0, 1, 0);     int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0);     int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
 #if defined(USE_EXP4) && defined(FASTEXP)   // (the flag is USE_EXP4: `defined(EXP4)` would be true for every build once the macro above exists)
 #undef DEXP
@@ -109,7 +109,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define DEXP(x) EXP5(x)
 #endif
 // -DKV8 builds: the scores are the RAW fp8 GEMM sums (plain batch_gemm on fp8 q and K: no scale inputs, so the graph
-// compiler adds no scaling pass over the scores; research/probes/p24_fp8_kv.cpp) and this kernel applies the layer's pow2 score scale
+// compiler adds no scaling pass over the scores) and this kernel applies the layer's pow2 score scale
 // sqk = kv8[16] inside the exp: d = (x - m) * sqk (bit-identical to scaling the scores first: a pow2 commutes with the f32 rounding).
 // P is FP8 (fmt 0 = fp8_143, 1 = fp8_152; scalar after the others) for the fp8 PV GEMM: one 256-byte vector per 256 columns, byte 4l + k
 // <- column 64k + l of the block (the V cache rows follow: attn_prep VPERM8), scaled by the kv group's P multiplier kv8[12 + g]; the PV
@@ -507,7 +507,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
             float64 m0 = NEG, m1 = NEG, m2 = NEG, m3 = NEG;
             // VLM STAGING: sweep 1 keeps the row-chunk's scores in VLM (C <= 4096 f32 = 16 KB), sweep 2 reads them back from
             // VLM instead of HBM: the same values in the same order (bit-identical P and stats), half the global loads of this latency-bound
-            // kernel (decode at 32K: 80 us per verify layer at ~330 GB/s, docs/notes/engine-speed.md)
+            // kernel (decode at 32K: 80 us per verify layer at ~330 GB/s)
 #define SWEEP1(J0, J1, SEL) for (int j = (J0); j < (J1); j += 256) { \
                 c[0] = j;       float64 x0 = v_f32_ld_tnsr_b(c, scores); \
                 c[0] = j + 64;  float64 x1 = v_f32_ld_tnsr_b(c, scores); \

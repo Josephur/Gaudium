@@ -1,4 +1,4 @@
-// gaudium_ga_softcap: the Gemma 4 final logit soft cap (docs/notes/engine-gemma4.md).
+// gaudium_ga_softcap: the Gemma 4 final logit soft cap.
 //   y = bf16( bf16(tanh( bf16(x / cap) )) * cap )      (transformers Gemma4ForCausalLM: logits / cap; tanh; * cap, each a bf16 op)
 // tanh and the roundings are monotone, so the largest logit stays a largest one; but the cap MERGES neighbouring bf16 logits into exact
 // ties, and the reference's argmax then takes the lowest id among them. The readout (argmax, top-k, the sampler) therefore reads the

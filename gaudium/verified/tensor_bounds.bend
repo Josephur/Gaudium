@@ -76,7 +76,7 @@ def align_up(+x: Nat, +align: Nat) -> Nat:
 def align128(+x: Nat) -> Nat:
   align_up(x, 128n)
 
-# Deinterleaved 128-lane order (model_qwen35.hpp:41-42): even -> c/2, odd -> 64 + c/2.
+# Deinterleaved 128-lane order: even -> c/2, odd -> 64 + c/2.
 def lane128_if(half: Nat, is_even: Bool) -> Nat:
   match is_even:
     case True{}:
@@ -90,7 +90,7 @@ def lane128(+c: Nat) -> Nat:
 def lane256(+c: Nat) -> Nat:
   Nat.add(Nat.mul(Nat.div(c, 128n), 128n), lane128(c))
 
-# FP8 KV V-row permutation within each 128-row block (model_qwen35.hpp:48).
+# FP8 KV V-row permutation within each 128-row block.
 def kv8_vpos128_if(i: Nat, +j: Nat, low_pair: Bool) -> Nat:
   match low_pair:
     case True{}:
@@ -109,7 +109,7 @@ def kv8_vpos(+q: Nat) -> Nat:
   Nat.add(Nat.mul(Nat.div(q, 128n), 128n), kv8_vpos128(q))
 
 # ============================================================================
-# 3. Model / Kernel-Baked Dimension & ViT / Tree Guards (adapter_qwen35.hpp)
+# 3. Model / Kernel-Baked Dimension & ViT / Tree Guards
 # ============================================================================
 
 def gqa_dims_valid(+n_heads: Nat, +n_kv_heads: Nat, +head_dim: Nat) -> Bool:

@@ -1,5 +1,5 @@
 // gaudium_ga_qprep: the QUERY half of gaudium_ga_prep, for a pass that owns no keys or values: the layers of the Gemma 4 drafter, which
-// attend to the target's K / V ring and cache (docs/notes/engine-gemma4.md section 8).
+// attend to the target's K / V ring and cache.
 //   q heads (NKV x GQ):  q = rope(norm(q) w_q)  -> bf16 Q rows for the QK batch_gemm (no 1 / sqrt(d): Gemma scales by 1)
 //   norm(x) = x rsqrt(mean(x^2) + 1e-6) over the head's 128 NV channels, in f32; one rounding to bf16 at the store.
 //  in0 q bf16 {128 NV NH, T}   qn_w f32 {128 NV}   rope_c f32 {128 RV, Lpos}   rope_s f32 {128 RV, Lpos}   cursor int32 {1}

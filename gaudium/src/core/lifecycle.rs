@@ -24,7 +24,7 @@ pub enum LifecycleError {
     InvalidRequestTransition { from: ReqState, event: ReqEvent },
 }
 
-/// Checked HPU device lifecycle guard (mirrors `common.hpp` `Dev` + `AllocGuard`).
+/// Checked HPU device lifecycle guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceGuard {
     state: DevState,
@@ -89,7 +89,7 @@ impl DeviceGuard {
     }
 }
 
-/// Checked Synapse recipe lifecycle guard (mirrors `common.hpp` `Recipe` + `bind_workspace`).
+/// Checked Synapse recipe lifecycle guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecipeGuard {
     state: RecipeState,
@@ -161,7 +161,7 @@ impl RecipeGuard {
     }
 }
 
-/// Checked MoE hybrid expert HBM cache slot (mirrors `moe_cache.hpp` `mc::Slot`).
+/// Checked MoE hybrid expert HBM cache slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertSlotGuard {
     state: SlotState,
@@ -285,7 +285,7 @@ impl ExpertSlotGuard {
     }
 }
 
-/// Checked inference request lifecycle guard (mirrors `serve.hpp` / `gaudium_engine.cpp`).
+/// Checked inference request lifecycle guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestGuard {
     state: ReqState,

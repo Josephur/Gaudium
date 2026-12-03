@@ -188,7 +188,7 @@ def hbm_ledger_matches(l: HbmLedger, w: Nat, kv: Nat, ck: Nat, sc: Nat, ot: Nat)
         )
       )
 
-# Context ALWAYS comes before prefix-reuse snapshot slots (hbm_plan.hpp).
+# Context ALWAYS comes before prefix-reuse snapshot slots.
 def hbm_grant_prefix_if(+req_slots: Nat, slot_bytes: Nat, base_planned: Nat, usable: Nat, refuse: Bool) -> Nat:
   match refuse:
     case True{}:

@@ -101,7 +101,7 @@ def tb_lt_succ_add(+p: Nat, e: Nat) -> {Nat.is_lt(p, 1n+Nat.add(p, e)) == True{}
       tb_lt_succ_add(q, e)
 
 # ============================================================================
-# 2. Context & Token Budget Arithmetic (serve_proto.hpp, gaudium_engine.cpp)
+# 2. Context & Token Budget Arithmetic
 # ============================================================================
 
 def ctx_reserve() -> Nat:

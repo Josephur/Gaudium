@@ -1,6 +1,6 @@
 // gaudium_gdn_chunk: the per-row (independent) coefficient work of the chunked gated delta rule (Idea A, prefill path),
 // one index-space point per (value head h, chunk j), C <= 64 rows per chunk, fp32 throughout. The forward substitution
-// (the only part with a dependency between rows) is gaudium_gdn_solve; the GEMMs are on the MME (gdn_chunk.hpp).
+// (the only part with a dependency between rows) is gaudium_gdn_solve; the GEMMs are on the MME.
 //
 //  per head and chunk, rows t, u = 0..C-1, G[t] = chunk-local cumsum of the log decay, beta[t] = sigmoid(b):
 //     Gamma[t] = exp(G[t])     tail[t] = exp(G[C-1] - G[t])     gL = exp(G[C-1])
@@ -20,7 +20,7 @@
 //  out4 AK  {128, 2C, HV, NCH}: rows t < C = 0, rows C+t = -tail[t] k[t]       (A operand of the state update, transposed)
 //  out5 gL  {1, 1, HV, NCH}
 //  scalars: C (16, 32 or 64), HV.  Index space: HV*NCH points, point i -> (h = i % HV, j = i / HV).
-// exp (docs/notes/deltanet-exp.md): every exp argument here is <= 0 (cumulative log decays and their
+// exp: every exp argument here is <= 0 (cumulative log decays and their
 // differences), EXPD's validated domain; EXPD replaces the vendor v_exp_f32 (wrong by a factor ~2 at 42 inputs in [-104, 0],
 // research/exp_bug/vendor_bad_f32.txt). Lanes with a positive argument (u > t, lanes >= C) are masked or unused. EXPD clamps at
 // e^-87; the 1e-30 flush below turns that into 0 as before. -DVENDOR_EXP restores v_exp_f32 (A/B builds).
@@ -45,7 +45,7 @@
 static inline uchar256 pat_of(int e) { unsigned char b = (unsigned char)((e & 7) | ((e >> 3) << 5) | 0x80); uchar256 r = b; return r; }
 static inline float64 bcast(float64 a, int l) { float64 r; REP_ANY(r, a, (l >> 4) & 3); uchar256 p = pat_of(l & 15); return v_f32_shuffle_b(r, p, 0, r); }
 
-// -DCHAIN (gdn_chunk.hpp chain mode): one more output, gLI {128, 128, HV, NCH} = gL I (the chunk's decay times the
+// -DCHAIN (chain mode): one more output, gLI {128, 128, HV, NCH} = gL I (the chunk's decay times the
 // identity), the C operand of the batched transition matrices A_j = AK_j^T AX_j + gL_j I.
 #ifdef CHAIN
 void main(tensor gbT, tensor KK, tensor QK, tensor q, tensor k,

@@ -1,4 +1,4 @@
-// gaudium_ga_copy: y = x, bf16 {C, cols}: a node the graph compiler cannot see through (docs/notes/engine-gemma4.md, section 10).
+// gaudium_ga_copy: y = x, bf16 {C, cols}: a node the graph compiler cannot see through.
 // It stands after a cast to bf16 at a point where the model rounds. Measured on the Gemma 4 vision tower: when such a cast fed a
 // bf16 add or product directly, the compiler let that consumer read the unrounded f32 value (one rounding where the reference has
 // two): 23 % of a layer's residual sums and 27 % of its activation products came out one bf16 step away, and 27 layers turned that

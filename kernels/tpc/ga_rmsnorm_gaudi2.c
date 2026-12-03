@@ -3,8 +3,8 @@
 // in f32 with one rounding: the reference's `_norm(x.float()) * weight.float()`, cast back once.
 // One index-space member is one row, and a row's sum of squares is accumulated in one fixed order. So a row has the same values in
 // a pass of one row, in a pass of several rows and in a prefill tile of any size. The vendor rms_norm_fwd_bf16 does not have that
-// property: on the card its 1 / rms of one input row differed by one or two f32 steps between a pass of one row and a pass of five
-// (docs/notes/engine-gemma4.md, section 16), a few outputs then round to the next bf16 value, and behind an FP8 activation cast
+// property: on the card its 1 / rms of one input row differed by one or two f32 steps between a pass of one row and a pass of five,
+// a few outputs then round to the next bf16 value, and behind an FP8 activation cast
 // that is a whole FP8 step: the K = 0 stream and the drafter's streams parted.
 //  in0 x bf16 {C, P}   in1 w bf16 {C} (the checkpoint's order)   out0 y bf16 {C, P}.   index space {P}.
 //  scalar: eps (f32 bits)

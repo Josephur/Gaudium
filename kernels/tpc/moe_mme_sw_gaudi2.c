@@ -1,4 +1,4 @@
-// gaudium_moe_mswiglu: SwiGLU of the MME prefill path's gate+up GEMM output (docs/notes/flash-next-prefill.md).
+// gaudium_moe_mswiglu: SwiGLU of the MME prefill path's gate+up GEMM output.
 //   in0 G   f32 {2 EF, C, B}   N order of gaudium_moe_mdq13: per 256-block t, [0, 128) gate, [128, 256) up; position m = 2 l + h of
 //                              each half holds channel 128 t + 64 h + l
 //   in1 src i32 {B}            -1 = unused entry (skipped)

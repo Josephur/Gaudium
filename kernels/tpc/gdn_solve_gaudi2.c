@@ -1,6 +1,6 @@
 // gaudium_gdn_solve (block form): the diagonal 16x16 blocks of (I + A) are inverted on the TPC by forward substitution;
 // the MME finishes (I + A)^-1 = (I + D0 L)^-1 D0 with the exact 3-term Neumann series (D0 L is block-strictly-lower with
-// NB = C/16 blocks, so (D0 L)^NB = 0), see gdn_chunk.hpp. One index-space point per (value head, chunk), C <= 64.
+// NB = C/16 blocks, so (D0 L)^NB = 0). One index-space point per (value head, chunk), C <= 64.
 //     D0  = blockdiag((I + A_bb)^-1)           D = D0 diag(beta)        Mu = (I + D0 L)^-1 D,  L = A - blockdiag(A)
 //  in0 An {C, C, HV, NCH} f32 (-A, strictly lower)    in1 gb2 {C, 2, HV, NCH} (row 0 Gamma[u], row 1 beta[u])
 //  out0 D0n {C, C, HV, NCH} = -D0      out1 Dn = -D       out2 Dg = D diag(Gamma)      out3 Lp = +L      out4 Id = identity

@@ -1,5 +1,5 @@
 // gaudium_ga_lnorm: LayerNorm over the C channels of one row (a weight and a bias), C any multiple of 128: the three normalisations
-// of the Gemma 4 unified image embedder (docs/notes/engine-gemma4.md, section 15: a row is a merged patch of 6912 pixel values, or
+// of the Gemma 4 unified image embedder (a row is a merged patch of 6912 pixel values, or
 // its 3840-wide embedding).
 //   m = mean_c x,  s = 1 / sqrt(mean_c (x - m)^2 + eps):   y = bf16( (x s - m s) g + b )
 // in f32 in torch layer_norm's operation order, one rounding.
