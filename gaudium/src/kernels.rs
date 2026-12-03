@@ -80,6 +80,9 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     // a block drafter's context as rings of its sliding window (served by the step glue library)
     ("GAUDIUM_DSCTXR_ELF", "ds_ctxr_gaudi2.o"),
     ("GAUDIUM_DSSOFTR_ELF", "ds_softr_gaudi2.o"),
+    // speculation kernels (libgaudium_sp.so)
+    ("GAUDIUM_DFSOFTR_ELF", "df_softr_gaudi2.o"),
+    ("GAUDIUM_DFCONVB_ELF", "df_convb_gaudi2.o"),
     ("GAUDIUM_PREP_ELF", "gdn_prep_gaudi2.o"),
     ("GAUDIUM_PREPS_ELF", "gdn_preps_gaudi2.o"),
     ("GAUDIUM_PREPD_ELF", "gdn_prepd_gaudi2.o"),
@@ -154,6 +157,11 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"),
     ("GAUDIUM_MOEACT_ELF", "moe_act_gaudi2.o"),
     ("GAUDIUM_MOESGATE_ELF", "moe_slot_gate_gaudi2.o"),
+    ("GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"),
+    ("GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"),
+    ("GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"),
+    ("GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"),
+    ("GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"),
     ("GAUDIUM_W4GATE_ELF", "moe_w4_gate_gaudi2.o"),
     ("GAUDIUM_W4GATE0_ELF", "moe_w4_gate0_gaudi2.o"),
     ("GAUDIUM_W4PLAN_ELF", "moe_w4_plan_gaudi2.o"),
@@ -365,6 +373,9 @@ pub const STEP_GLUE: &str = "libgaudium_st.so";
 /// Glue plugin of the Inkling 2 kernels (`kernels/glue/ik_glue.cpp`).
 pub const INKLING2_GLUE: &str = "libgaudium_ik.so";
 
+/// Glue plugin of the speculation kernels added after the step glue (`kernels/glue/sp_glue.cpp`).
+pub const SPEC_GLUE: &str = "libgaudium_sp.so";
+
 /// Resolved kernel & glue environment for a Gaudium run.
 #[derive(Debug, Clone)]
 pub struct KernelEnv {
@@ -408,6 +419,10 @@ impl KernelEnv {
         let ik_glue = kernels_dir.join(INKLING2_GLUE);
         if ik_glue.is_file() {
             gc_parts.push(ik_glue.to_string_lossy().into_owned());
+        }
+        let sp_glue = kernels_dir.join(SPEC_GLUE);
+        if sp_glue.is_file() {
+            gc_parts.push(sp_glue.to_string_lossy().into_owned());
         }
         if let Ok(existing) = std::env::var("GC_KERNEL_PATH") {
             for part in existing.split(':').filter(|s| !s.is_empty()) {

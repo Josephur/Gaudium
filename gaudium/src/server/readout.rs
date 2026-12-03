@@ -8,7 +8,7 @@
 use crate::engine::qwen3::spec::readout::SpecInfo;
 use crate::engine::qwen3_traffic::StepDtypes;
 use crate::live_report::{LaunchRec, RequestSummary};
-use crate::model_spec::ModelSpec;
+use crate::model_spec::{ModelSpec, MoeSlots};
 use crate::synapse::ffi::SynDataType;
 
 /// The drafter of a served model.
@@ -60,6 +60,9 @@ pub(super) struct RunFacts {
     /// The projection / MLP matrices run as FP8.
     pub fp8_weights: bool,
     pub moe_routed: bool,
+    /// [moe] Where the loaded engine keeps its routed experts (`--moe-cache-mb`; the default when
+    /// the model is not resident: every expert on the card).
+    pub moe_slots: MoeSlots,
     /// [kv8] The K/V cache setting of the load (`--kv-cache`): the trunk's caches follow it.
     pub kv_dtype: crate::verified::KvDtype,
     pub drafter: Option<DrafterFacts>,
@@ -75,8 +78,47 @@ pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     let mut s = spec.clone();
     s.fp8_weights = facts.fp8_weights;
     s.moe_routed = facts.moe_routed;
+    s.moe_slots = facts.moe_slots;
     s.kv_dtype = facts.kv_dtype;
     s
+}
+
+/// [moe] Where a mixture-of-experts model keeps its experts: on the card (`card`; some layers may
+/// hold them packed as FP8 codes), or partly in card slots filled from host memory (`hybrid`).
+/// `card_gb` counts the MLP tensors of the step graph, without the prefill's staging tensors.
+fn placement_json(spec: &ModelSpec, ms: &MoeSlots, dt: Option<&StepDtypes>) -> String {
+    let (n, ne) = (spec.n_layers, spec.n_experts);
+    let packed = crate::verified::mp_layers(ms.pack);
+    let layers: Vec<(u64, u64)> = (0..n)
+        .map(|l| (l, ms.layer_slots(l, n, ne)))
+        .filter(|&(_, s)| s < ne)
+        .collect();
+    let (e12, e3) = if packed > 0 {
+        crate::engine::moe_pack::code_bytes(spec).unwrap_or_default()
+    } else {
+        crate::engine::moe_slots::expert_bytes(spec)
+    };
+    let host = layers.len() as u64 * ne * (e12 + e3);
+    let gb = |b: u64| b as f64 / 1e9;
+    let mut out = format!(
+        "{{\"mode\":{}",
+        jq(if layers.is_empty() { "card" } else { "hybrid" })
+    );
+    if let Some(b) = dt.map(|d| d.mlp_bytes).filter(|&b| b > 0) {
+        out.push_str(&format!(",\"card_gb\":{:.2},\"host_gb\":{:.2}", gb(b), gb(host)));
+    }
+    if packed > 0 {
+        out.push_str(&format!(",\"packed_layers\":{packed}"));
+    }
+    if !layers.is_empty() {
+        let rows: Vec<String> = layers.iter().map(|(l, s)| format!("[{l},{s}]")).collect();
+        out.push_str(&format!(
+            ",\"layers\":[{}],\"cache\":{{\"on\":true,\"policy\":\"lru\",\"gate\":true}}",
+            rows.join(",")
+        ));
+    }
+    out.push('}');
+    out
 }
 
 /// Run label of the method a request takes, in the readout's label grammar: `0` (no drafts),
@@ -243,14 +285,7 @@ pub(super) fn model_desc_json(
                 "dense-masked"
             }),
         ));
-        // every expert is a device tensor in this engine; its size comes from the step graph
-        match dt.map(|d| d.mlp_bytes).filter(|&b| b > 0) {
-            Some(b) => out.push_str(&format!(
-                ",\"placement\":{{\"mode\":\"card\",\"card_gb\":{:.2},\"host_gb\":0}}}}",
-                b as f64 / 1e9
-            )),
-            None => out.push_str(",\"placement\":{\"mode\":\"card\"}}"),
-        }
+        out.push_str(&format!(",\"placement\":{}}}", placement_json(spec, &facts.moe_slots, dt)));
     }
     let drafters: Vec<String> = facts
         .drafter
@@ -702,6 +737,7 @@ mod tests {
             from_engine: true,
             fp8_weights: true,
             moe_routed: false,
+            moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             drafter: Some(dspine(&[15, 7])),
             vision: false,
@@ -754,6 +790,7 @@ mod tests {
             from_engine: false,
             fp8_weights: false,
             moe_routed: false,
+            moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             drafter: None,
             vision: false,
@@ -850,5 +887,28 @@ mod tests {
         let rec = json::parse_json(&live_record_json("decode", "0", None, None, None)).unwrap();
         assert!(rec.get("decode_tok_s").is_none() && rec.get("hbm").is_none());
         assert!(matches!(rec.get("profile"), Some(json::JsonValue::Null)));
+    }
+
+    #[test]
+    fn the_expert_placement_says_what_is_on_the_card_and_what_in_host_memory() {
+        use crate::verified::{MpPlan, MsPlan};
+        let spec = crate::engine::moe::tests::qwen36_moe_spec();
+        let of = |ms: MoeSlots, b: u64| {
+            let dt = StepDtypes { matrix: None, head: None, kv: None, state: None, mlp_bytes: b };
+            placement_json(&spec, &ms, Some(&dt))
+        };
+        assert_eq!(of(MoeSlots::default(), 64_000_000_000), r#"{"mode":"card","card_gb":64.00,"host_gb":0.00}"#);
+        let packed = MoeSlots { pack: MpPlan::MpPacked(2), ..Default::default() };
+        assert_eq!(
+            of(packed, 62_000_000_000),
+            r#"{"mode":"card","card_gb":62.00,"host_gb":0.00,"packed_layers":2}"#
+        );
+        // two spilled layers of 100 BF16 slots; every packed layer's slots hold codes
+        let spill = MoeSlots { plan: MsPlan::MsSpill(2, 100), ..Default::default() };
+        let v = of(spill, 60_000_000_000);
+        assert!(v.starts_with(r#"{"mode":"hybrid","card_gb":60.00,"host_gb":3.22,"layers":[["#), "{v}");
+        assert!(v.ends_with(r#",100]],"cache":{"on":true,"policy":"lru","gate":true}}"#), "{v}");
+        let both = MoeSlots { pack: MpPlan::MpPacked(40), ..spill };
+        assert!(of(both, 30_000_000_000).contains(r#""host_gb":1.61,"packed_layers":40,"#));
     }
 }

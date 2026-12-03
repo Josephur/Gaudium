@@ -258,6 +258,10 @@ pub struct ModelRunOptions {
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
     pub moe_cache_host_mb: u64,
+    /// Where the experts past the cap are kept (`--moe-cache-tier`).
+    pub moe_cache_tier: crate::engine::qwen3::MoeCacheTier,
+    /// Lanes (`--parallel`) for this mixture-of-experts model (`--moe-lanes`).
+    pub moe_lanes: bool,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -490,9 +494,10 @@ struct AppState {
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
     next_req_id: AtomicU64,
     hub: EventHub,
-    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V)`.
-    dtypes:
-        Mutex<HashMap<(usize, bool, bool, bool), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
+    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V, where
+    /// the routed experts are)`.
+    #[allow(clippy::type_complexity)]
+    dtypes: Mutex<HashMap<(usize, bool, bool, bool, String), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
     /// Chat requests take turns on the card through this queue (model load + generation in one turn).
     turns: TurnQueue,
     /// The MCP proxy (off unless the server was started with `--mcp-proxy`).
@@ -609,6 +614,7 @@ impl AppState {
                     .and_then(|(_, o)| o.moe_form)
                     .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
             ),
+            moe_slots: Default::default(),
             kv_dtype: self
                 .cfg
                 .per_model
@@ -644,6 +650,7 @@ impl AppState {
             facts.fp8_weights,
             facts.moe_routed,
             crate::verified::kv_is_fp8(facts.kv_dtype),
+            format!("{:?}", facts.moe_slots),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -1285,6 +1292,7 @@ impl AppState {
                     from_engine: true,
                     fp8_weights: eng.spec().fp8_weights,
                     moe_routed: eng.spec().moe_routed,
+                    moe_slots: eng.spec().moe_slots,
                     kv_dtype: eng.spec().kv_dtype,
                     drafter: eng.spec_info().map(|i| {
                         DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
@@ -1532,6 +1540,26 @@ fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
+/// what the lane rule judges.
+fn planned_method(
+    kind: &str,
+    dir: Option<PathBuf>,
+) -> Option<crate::engine::qwen3::spec::SpecMethod> {
+    use crate::engine::qwen3::spec::SpecMethod;
+    Some(match (kind, dir) {
+        ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
+        ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
+        ("mtp", None) => SpecMethod::Mtp {
+            tree: None,
+            reference: Vec::new(),
+            draft_vocab: OWN_MTP_DRAFT_VOCAB,
+        },
+        (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
+        (_, None) => return None,
+    })
+}
+
 /// Lanes the configuration serves model `id` with (`--parallel`): its engine and its drafter must
 /// have batched steps (the dense Qwen3 / Qwen3.5 / Qwen3.8 engine), else one lane, with the
 /// reason.
@@ -1540,10 +1568,18 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
     // the lanes' rule
     let drafter = crate::engine::lane_drafter(
-        planned_drafter_of(cfg, id).map(|(_, kind, _)| kind == "dspine"),
+        planned_drafter_of(cfg, id)
+            .and_then(|(dir, kind, _)| planned_method(kind, dir))
+            .map(|m| m.lane_kind()),
         crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
     );
-    let engine_ok = crate::engine::lanes_supported(spec);
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let moe = own.map_or_else(Default::default, |o| crate::engine::MoeLanes {
+        asked: o.moe_lanes,
+        routed: matches!(o.moe_form, Some(crate::verified::IkMoeForm::IkMoeRouted)),
+        cached: o.moe_cache_mb > 0,
+    });
+    let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     // (the server never calibrates)
     let n = ln_served_lanes(
         cfg.parallel,
@@ -1552,6 +1588,9 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
+    } else if spec.family == ModelFamily::Qwen35Moe {
+        "a mixture-of-experts model takes lanes with --moe-lanes, --moe-form routed, its MTP head \
+         or a DFlash2 drafter, and no --moe-cache-mb"
     } else {
         "its engine has no batched steps"
     });
@@ -1770,9 +1809,6 @@ fn vision_serve_of(
 }
 
 /// The engine configuration the served model `id` is loaded with, and its drafter checkpoint.
-/// The one place that turns the server's options into an engine configuration: a model load and
-/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
-/// other looks up.
 /// The widths of `ks` (drafts per launch) a plain DSpine drafter of block `block` (rows: the
 /// anchor and its drafts) takes: those with a row for every draft. All of `ks` when none is left
 /// or the block is not known here (the load then reports what it refuses).
@@ -1792,6 +1828,19 @@ fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
     }
 }
 
+/// The widths of a chain drafter with `rows` lookup rows after its block: its own, and one that
+/// verifies the rows too.
+fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
+    if let (Some(&k), true) = (ks.iter().max(), rows > 0) {
+        // (the step that verifies the root, the widest width's drafts and every lookup row)
+        ks.push(crate::verified::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
+    }
+    ks
+}
+
+/// The one place that turns the server's options into an engine configuration: a model load and
+/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
+/// other looks up.
 fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -1838,6 +1887,8 @@ fn engine_config_of(
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
+        qcfg.moe_cache_tier = opts.moe_cache_tier;
+        qcfg.moe_lanes = opts.moe_lanes;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }
@@ -1848,24 +1899,12 @@ fn engine_config_of(
     }
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        let method = match (kind, dir.clone()) {
-            ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
-            ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
-            // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
-            // `ikr_mtp_width` identically for both CLI and server.
-            ("mtp", None) => {
-                if is_inkling2 {
-                    draft_k.clear();
-                }
-                SpecMethod::Mtp {
-                    tree: None,
-                    reference: Vec::new(),
-                    draft_vocab: OWN_MTP_DRAFT_VOCAB,
-                }
-            }
-            (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
-            (_, None) => return None,
-        };
+        let method = planned_method(kind, dir.clone())?;
+        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // `ikr_mtp_width` identically for both CLI and server.
+        if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
+            draft_k.clear();
+        }
         let mut draft_k = draft_k;
         if let SpecMethod::DSpine { draft_model } = &method {
             let hybrid = ModelText::open(dir_of_model)
@@ -1885,6 +1924,35 @@ fn engine_config_of(
                     .map(|c| c.block);
                 draft_k = widths_within_block(&draft_k, block);
             }
+        }
+        // the other chain drafters take the lookup rows: one wider step beside their own
+        let qwen = spec.as_ref().is_some_and(|s| {
+            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+        });
+        let chain = qwen
+            && match &method {
+                SpecMethod::DFlash2 { .. } => true,
+                SpecMethod::Mtp { tree, .. } => tree.is_none(),
+                _ => false,
+            };
+        if chain {
+            // the drafts before the rows: the widest width, or the checkpoint's whole block
+            let block = match &method {
+                SpecMethod::DFlash2 { draft_model } => {
+                    std::fs::read_to_string(draft_model.join("config.json"))
+                        .ok()
+                        .and_then(|t| {
+                            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&t).ok()
+                        })
+                        .map_or(0, |c| c.block.saturating_sub(1))
+                }
+                _ => 0,
+            };
+            let widest = draft_k.iter().copied().max().unwrap_or(1).max(block);
+            let rows = cfg
+                .draft_step
+                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, widest);
+            draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });
         dir
@@ -2131,7 +2199,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 })
             {
                 eprintln!(
-                    "[server] model '{}': served text only: its {kind} drafter is not validated with image input for this model family (plain decode, DSpine, a dense Qwen model's DFlash2 drafter and MTP head, Inkling 2's own drafter and Gemma 4's -assistant drafter are)",
+                    "[server] model '{}': served text only: its {kind} drafter is not validated with image input for this model family (plain decode, DSpine, a Qwen model's DFlash2 drafter and MTP head, Inkling 2's own drafter and Gemma 4's -assistant drafter are)",
                     entry.id
                 );
             }
