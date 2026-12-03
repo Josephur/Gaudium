@@ -29,7 +29,7 @@ export function modelDesc(hello, engine) {
     moe: m ? {
       experts: m.experts || 0, topK: m.top_k || 0, width: m.expert_width || 0, form: m.form || '', w8Layers: m.w8_layers || 0,
       placement: p ? {
-        mode: p.mode || 'card', cardGb: num(p.card_gb), hostGb: num(p.host_gb), promoteEvery: p.promote_every || 0,
+        mode: p.mode || 'card', cardGb: num(p.card_gb), hostGb: num(p.host_gb), packedLayers: p.packed_layers || 0, promoteEvery: p.promote_every || 0,
         // the expert cache (docs/notes/moe-expert-cache.md): device slots filled on a miss; null when the engine has no cache section
         cache: p.cache && typeof p.cache === 'object' ? { on: !!p.cache.on, policy: p.cache.policy || '', alloc: p.cache.alloc || '', gate: !!p.cache.gate, upload: !!p.cache.upload, reserve: p.cache.reserve || 0 } : null,
         layers: Array.isArray(p.layers) ? p.layers.filter((x) => Array.isArray(x) && x.length >= 2).map(([l, s]) => ({ layer: l, slots: s })) : [],
@@ -92,9 +92,10 @@ export function placementOf(desc) {
   const total = p.cardGb != null && p.hostGb != null ? p.cardGb + p.hostGb : null;
   const share = total ? p.cardGb / total : p.mode === 'card' ? 1 : null;
   let headline;
-  if (p.mode === 'hybrid' && cache) headline = `expert cache: ${plural(p.layers.length, 'layer')} keep part of their experts in card slots, filled from host RAM on a miss`;
+  if (p.mode === 'hybrid' && cache) headline = `expert cache: ${plural(p.layers.length, 'layer')} keep part of their experts in card slots${p.packedLayers ? ' (as FP8 codes)' : ''}, filled from host RAM on a miss`;
   else if (p.mode === 'hybrid') headline = `hybrid: ${plural(p.layers.length, 'layer')} share their experts with the host`;
   else if (p.mode === 'host') headline = `${plural(p.layers.length, 'layer')} with every expert on the host`;
+  else if (p.packedLayers) headline = `all ${m.experts} experts of every layer on the card (${plural(p.packedLayers, 'layer')} as FP8 codes)`;
   else headline = `all ${m.experts} experts of every layer on the card`;
   const layersText = p.layers.length ? p.layers.map((x) => (p.mode === 'host' ? `${x.layer}` : `${x.layer}:${x.slots}`)).join(' ') : '';
   const short = `${gb(p.cardGb)} card${p.hostGb ? ` · ${gb(p.hostGb)} host` : ''}`;

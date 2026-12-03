@@ -45,6 +45,7 @@
 use std::borrow::Cow;
 
 use super::super::*;
+use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
 use super::SpecRuntime;
 use crate::tree::TreeShape;
 
@@ -326,6 +327,46 @@ struct DraftOut {
     vf: TensorId,
 }
 
+/// The rest of a recursive draft after its attention, over `t` rows: the MTP layer's MLP and the
+/// MTP norm: `(layer output, normed output)`.
+fn append_draft_mlp(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    ap: &str,
+    x: TensorId,
+    attn: TensorId,
+    t: u64,
+) -> (TensorId, TensorId) {
+    let (hid, inter) = (spec.hidden, spec.intermediate);
+    let n = |s: &str| format!("{ap}{s}");
+    // residual + norm + SwiGLU MLP + residual, fused with the MTP output norm
+    let (x2, h2) = add_fused_add_norm(gb, spec, x, attn, "M_w_post", &n("x2"), &n("h2"), t);
+    if spec.is_moe() {
+        // a MoE target's MTP layer is a MoE layer too: the head's experts under this pass's names
+        let (out, hn) = crate::engine::moe::append_moe_mlp_as(
+            gb,
+            spec,
+            x2,
+            h2,
+            "M_",
+            ap,
+            t,
+            true,
+            Some(("mtp_w_norm", &n("hfin"))),
+        );
+        (out, hn.expect("fused MTP norm"))
+    } else {
+        let gate = add_linear_bf16(gb, h2, "M_W_gate", hid, inter, t, &n("gate"));
+        let up = add_linear_bf16(gb, h2, "M_W_up", hid, inter, t, &n("up"));
+        let act = gb.add_persistent_tensor(n("act"), SynDataType::Bf16, &[inter, t]);
+        gb.op_silu_bf16(n("silu"), gate, act);
+        let m = gb.add_persistent_tensor(n("m"), SynDataType::Bf16, &[inter, t]);
+        gb.op_mult_bf16(n("mul"), act, up, m);
+        let mo = add_linear_bf16(gb, m, "M_W_down", inter, hid, t, &n("mo"));
+        add_fused_add_norm(gb, spec, x2, mo, "mtp_w_norm", &n("out"), &n("hfin"), t)
+    }
+}
+
 /// One recursive draft (one row): fusion of `ids` and `h_in`, the MTP layer with the fresh-window
 /// attention (cache below the step's new cursor + the window of this step's earlier drafts), the
 /// MTP norm, `lm_head`, argmax.
@@ -342,7 +383,6 @@ fn append_draft_pass(
     nvd: u64,
 ) -> DraftOut {
     let hid = spec.hidden;
-    let inter = spec.intermediate;
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
@@ -442,32 +482,7 @@ fn append_draft_pass(
     );
     let attn = add_linear_bf16(gb, core, "M_W_o", nh * dh, hid, 1, &n("attn"));
 
-    // residual + norm + SwiGLU MLP + residual, fused with the MTP output norm
-    let (x2, h2) = add_fused_add_norm(gb, spec, x, attn, "M_w_post", &n("x2"), &n("h2"), 1);
-    let (out, hn) = if spec.is_moe() {
-        // a MoE target's MTP layer is a MoE layer too: the head's experts under this pass's names
-        let (out, hn) = crate::engine::moe::append_moe_mlp_as(
-            gb,
-            spec,
-            x2,
-            h2,
-            "M_",
-            ap,
-            1,
-            true,
-            Some(("mtp_w_norm", &n("hfin"))),
-        );
-        (out, hn.expect("fused MTP norm"))
-    } else {
-        let gate = add_linear_bf16(gb, h2, "M_W_gate", hid, inter, 1, &n("gate"));
-        let up = add_linear_bf16(gb, h2, "M_W_up", hid, inter, 1, &n("up"));
-        let act = gb.add_persistent_tensor(n("act"), SynDataType::Bf16, &[inter, 1]);
-        gb.op_silu_bf16(n("silu"), gate, act);
-        let m = gb.add_persistent_tensor(n("m"), SynDataType::Bf16, &[inter, 1]);
-        gb.op_mult_bf16(n("mul"), act, up, m);
-        let mo = add_linear_bf16(gb, m, "M_W_down", inter, hid, 1, &n("mo"));
-        add_fused_add_norm(gb, spec, x2, mo, "mtp_w_norm", &n("out"), &n("hfin"), 1)
-    };
+    let (out, hn) = append_draft_mlp(gb, spec, ap, x, attn, 1);
 
     let (lm_w, lm_rows) = draft_head(spec, nvd);
     let logits = add_linear_bf16(gb, hn, lm_w, hid, lm_rows, 1, &n("logits"));
@@ -479,6 +494,369 @@ fn append_draft_pass(
         kf,
         vf,
     }
+}
+
+/// The MTP section of a batched step (`slots` lanes side by side, `h_final` = the verify rows'
+/// final norm over every slot's rows, slot by slot): what [`append_mtp`] does per slot, with the
+/// fusion, the projections, the MLP and the readout run once over every slot's rows, so each
+/// weight of the head and the readout is read once per pass whatever the slots.
+///
+/// The catch-up rows of every slot are projected and written into the slot's lane cache, but
+/// only the slot's accepted row goes on past the attention core (the next step reads nothing
+/// else of them): draft 1 is that row's argmax, and the recursive passes continue from it.
+/// `{slot}next_ids {kd + 1}` = `[tokens[a], draft 1 .. draft kd]`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_step_drafter_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    kd: u64,
+    nvd: u64,
+    h_final: TensorId,
+    slots: &[StepSlot],
+    nch: u64,
+    lmax: u64,
+) {
+    let (hid, nh, nkv, dh) = (spec.hidden, spec.n_heads, spec.n_kv_heads, spec.head_dim);
+    let ts: Vec<u64> = slots.iter().map(|s| s.t).collect();
+    let ones = vec![1u64; slots.len()];
+    let b = packed_rows(&ones);
+    let rows = packed_rows(&ts);
+    let table =
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let zero = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+
+    // the catch-up rows: every slot's verify tokens and hidden rows
+    let c_ids: Vec<TensorId> = slots
+        .iter()
+        .map(|sl| {
+            let p = &sl.pfx;
+            let ids = gb.add_persistent_tensor(format!("{p}mtp_c_ids"), SynDataType::Int32, &[sl.t]);
+            gb.add_node(
+                "gaudium_sel",
+                format!("{p}mtp_c_ids_sel"),
+                &[sl.tokens, zero],
+                &[ids],
+                &[],
+            );
+            ids
+        })
+        .collect();
+    let all_ids = cat_slot_cols(gb, &c_ids, SynDataType::Int32, &[rows], 0, "mtp_c_ids_all");
+    let e = gb.add_persistent_tensor("M_e", SynDataType::Bf16, &[hid, rows]);
+    gb.op_gather_bf16("M_embed", table, all_ids, e, 1);
+    let (x, h64) = append_fuse(gb, spec, e, h_final, "M_", rows);
+    let (qg, k, v) = append_attn_proj(gb, spec, x, Some(h64), "M_", rows);
+    let split = |gb: &mut GraphBuilder, x: TensorId, d: u64, what: &str| {
+        split_slot_cols(
+            gb,
+            x,
+            SynDataType::Bf16,
+            d,
+            &ts,
+            &format!("M_{what}_split"),
+            |j| format!("{}M_{what}", slots[j].pfx),
+        )
+    };
+    let qgs = split(gb, qg, spec.qg_dim(), "qg");
+    let ks = split(gb, k, spec.kv_dim(), "k");
+    let vs = split(gb, v, spec.kv_dim(), "v");
+    let attn_slots: Vec<AttnSlot> = slots
+        .iter()
+        .enumerate()
+        .map(|(j, sl)| AttnSlot {
+            qg: qgs[j],
+            k: ks[j],
+            v: vs[j],
+            cursor: sl.cursor,
+            spfx: format!("{}M_", sl.pfx),
+            t: sl.t,
+        })
+        .collect();
+    let cores = append_attn_core_slots(gb, spec, &attn_slots, rope_c, rope_s, "M_", nch);
+
+    // the accepted row of every slot: its attention core and its fused input
+    let xs = split(gb, x, hid, "x");
+    let pick = |gb: &mut GraphBuilder, cols: &[TensorId], d: u64, what: &str| {
+        let picked: Vec<TensorId> = slots
+            .iter()
+            .zip(cols)
+            .map(|(sl, &c)| {
+                let name = format!("{}M_{what}_a", sl.pfx);
+                let o = gb.add_persistent_tensor(name.as_str(), SynDataType::Bf16, &[d, 1]);
+                gb.op_gather_bf16(format!("{name}_pick"), c, sl.a_out, o, 1);
+                o
+            })
+            .collect();
+        cat_slot_cols(
+            gb,
+            &picked,
+            SynDataType::Bf16,
+            &[d, b],
+            1,
+            &format!("M_{what}_a_all"),
+        )
+    };
+    let core = pick(gb, &cores, nh * dh, "core");
+    let x = pick(gb, &xs, hid, "x");
+    let attn = add_linear_bf16(gb, core, "M_W_o", nh * dh, hid, b, "M_attn");
+    let (mut out, hn) = append_post_and_mlp(
+        gb,
+        spec,
+        x,
+        attn,
+        "M_",
+        b,
+        true,
+        Some(("mtp_w_norm", "M_hfin")),
+    );
+    let readout = |gb: &mut GraphBuilder, hn: TensorId, ap: &str| {
+        let (lm_w, lm_rows) = draft_head(spec, nvd);
+        let logits = add_linear_bf16(gb, hn, lm_w, hid, lm_rows, b, &format!("{ap}logits"));
+        let tok = append_argmax(gb, logits, &format!("{ap}tok"), b, nvd);
+        let flat = gb.add_intermediate(format!("{ap}draft_ids"), SynDataType::Int32, &[b]);
+        gb.op_reshape(format!("{ap}draft_ids_rs"), tok, flat);
+        flat
+    };
+    // every draft's token, per slot (`drafts[d][slot]`)
+    let mut drafts = vec![readout(gb, hn.expect("fused MTP norm"), "M_")];
+
+    // the recursive drafts: one row per slot, the fresh-window attention per slot
+    let fpos = gb.get_or_add_persistent_tensor("mtp_fpos", SynDataType::Int32, &[NF]);
+    let zk = gb.get_or_add_persistent_tensor("mtp_fz_k", SynDataType::Bf16, &[dh, NF, nkv]);
+    let zv = gb.get_or_add_persistent_tensor("mtp_fz_v", SynDataType::Bf16, &[dh, NF, nkv]);
+    let mut win = vec![(zk, zv); slots.len()];
+    for d in 2..=kd {
+        let ap = format!("d{d}_");
+        let e = gb.add_persistent_tensor(format!("{ap}e"), SynDataType::Bf16, &[hid, b]);
+        let last = *drafts.last().expect("the draft before");
+        gb.op_gather_bf16(format!("{ap}embed"), table, last, e, 1);
+        let (x, h) = append_fuse(gb, spec, e, out, &ap, b);
+        let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
+            let p = add_linear_bf16(
+                gb,
+                h,
+                &format!("M_W_{what}"),
+                hid,
+                d,
+                b,
+                &format!("{ap}{what}"),
+            );
+            split_slot_cols(
+                gb,
+                p,
+                SynDataType::Bf16,
+                d,
+                &ones,
+                &format!("{ap}{what}_split"),
+                |j| format!("{}{ap}{what}", slots[j].pfx),
+            )
+        };
+        let qgs = proj(gb, "qg", spec.qg_dim());
+        let ks = proj(gb, "k", spec.kv_dim());
+        let vs = proj(gb, "v", spec.kv_dim());
+        let rows: Vec<DraftRow> = slots
+            .iter()
+            .enumerate()
+            .map(|(j, sl)| DraftRow {
+                qg: qgs[j],
+                k: ks[j],
+                v: vs[j],
+                kf_in: win[j].0,
+                vf_in: win[j].1,
+                pos_cursor: sl.cursor_out,
+                pfx: sl.pfx.clone(),
+            })
+            .collect();
+        let slot = (d - 2) as u32;
+        let o = append_draft_attn_slots(gb, spec, &ap, &rows, slot, rope_c, rope_s, zero, fpos, nch);
+        let cores: Vec<TensorId> = o.iter().map(|r| r.0).collect();
+        win = o.iter().map(|r| (r.1, r.2)).collect();
+        let core = cat_slot_cols(
+            gb,
+            &cores,
+            SynDataType::Bf16,
+            &[nh * dh, b],
+            1,
+            &format!("{ap}core_all"),
+        );
+        let attn = add_linear_bf16(gb, core, "M_W_o", nh * dh, hid, b, &format!("{ap}attn"));
+        let hn;
+        (out, hn) = append_draft_mlp(gb, spec, &ap, x, attn, b);
+        drafts.push(readout(gb, hn, &ap));
+    }
+
+    // the next step's ids per slot
+    let cols: Vec<Vec<TensorId>> = drafts
+        .iter()
+        .enumerate()
+        .map(|(d, &all)| {
+            if slots.len() == 1 {
+                return vec![all];
+            }
+            let parts: Vec<TensorId> = slots
+                .iter()
+                .map(|sl| {
+                    gb.add_intermediate(format!("{}draft{}", sl.pfx, d + 1), SynDataType::Int32, &[1])
+                })
+                .collect();
+            gb.op_split(format!("draft{}_split", d + 1), all, &parts, 0);
+            parts
+        })
+        .collect();
+    for (j, sl) in slots.iter().enumerate() {
+        let p = &sl.pfx;
+        let first = gb.add_intermediate(format!("{p}mtp_next0"), SynDataType::Int32, &[1]);
+        gb.add_node(
+            "gaudium_sel",
+            format!("{p}mtp_next0_sel"),
+            &[sl.tokens, sl.a_out],
+            &[first],
+            &[],
+        );
+        let mut ids = vec![first];
+        ids.extend(cols.iter().map(|c| c[j]));
+        let next = gb.add_persistent_tensor(format!("{p}next_ids"), SynDataType::Int32, &[kd + 1]);
+        gb.op_concat(format!("{p}mtp_next_ids"), &ids, next, 0);
+    }
+}
+
+/// One slot's row of a recursive draft pass over several lanes: its projections, the window so
+/// far, its position tensor and the prefix of its tensors (its lane's cache among them).
+struct DraftRow {
+    qg: TensorId,
+    k: TensorId,
+    v: TensorId,
+    kf_in: TensorId,
+    vf_in: TensorId,
+    pos_cursor: TensorId,
+    pfx: String,
+}
+
+/// The fresh-window attention of one recursive draft per slot ([`append_draft_pass`]'s, stage by
+/// stage across the slots): the draft in window slot `slot` at `pos_cursor + slot`. Per slot:
+/// the attention core and the window with the draft's row.
+#[allow(clippy::too_many_arguments)]
+fn append_draft_attn_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    ap: &str,
+    rows: &[DraftRow],
+    slot: u32,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    zero: TensorId,
+    fpos: TensorId,
+    nch: u64,
+) -> Vec<(TensorId, TensorId, TensorId)> {
+    let (nh, nkv, dh) = (spec.n_heads, spec.n_kv_heads, spec.head_dim);
+    let r = nh / nkv;
+    let b = nkv * nch;
+    let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", SynDataType::Float, &[dh]);
+    let kn_w = gb.get_or_add_persistent_tensor("M_kn_w", SynDataType::Float, &[dh]);
+    let n = |row: &DraftRow, s: &str| format!("{}{ap}{s}", row.pfx);
+    let mut st = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cache = |gb: &mut GraphBuilder, c: &str| {
+            gb.get_or_add_persistent_tensor(
+                format!("{}M_{c}", row.pfx),
+                SynDataType::Bf16,
+                &[dh, KV_CHUNK, b],
+            )
+        };
+        let (kbig, vbig) = (cache(gb, "kcache"), cache(gb, "vcache"));
+        let qb = gb.add_persistent_tensor(n(row, "qb"), SynDataType::Bf16, &[dh, r, b]);
+        let qb_f = gb.add_persistent_tensor(n(row, "qb_f"), SynDataType::Bf16, &[dh, r, nkv]);
+        let kf = gb.add_persistent_tensor(n(row, "kf"), SynDataType::Bf16, &[dh, NF, nkv]);
+        let vf = gb.add_persistent_tensor(n(row, "vf"), SynDataType::Bf16, &[dh, NF, nkv]);
+        gb.add_node(
+            "gaudium_attn_prep",
+            n(row, "attn_prep"),
+            &[
+                row.qg,
+                row.k,
+                row.v,
+                qn_w,
+                kn_w,
+                rope_c,
+                rope_s,
+                row.pos_cursor,
+                row.kf_in,
+                row.vf_in,
+            ],
+            &[qb, qb_f, kf, vf],
+            &u32_params(&[slot, slot, KV_CHUNK as u32]),
+        );
+        st.push((qb, qb_f, kf, vf, kbig, vbig));
+    }
+    // the cache below the new cursor, and the window of this step's earlier drafts
+    let mut scores = Vec::with_capacity(rows.len());
+    for (row, &(qb, qb_f, kf, _, kbig, _)) in rows.iter().zip(&st) {
+        let sc = gb.add_persistent_tensor(n(row, "scores"), SynDataType::Float, &[KV_CHUNK, r, b]);
+        gb.op_batch_gemm(n(row, "qk"), qb, kbig, sc, false, true);
+        let sf = gb.add_persistent_tensor(n(row, "scores_f"), SynDataType::Float, &[NF, r, nkv]);
+        gb.op_batch_gemm(n(row, "qk_f"), qb_f, kf, sf, false, true);
+        scores.push((sc, sf));
+    }
+    let mut probs = Vec::with_capacity(rows.len());
+    for (row, &(sc, sf)) in rows.iter().zip(&scores) {
+        let pm = gb.add_persistent_tensor(n(row, "P"), SynDataType::Bf16, &[KV_CHUNK, r, b]);
+        let stats = gb.add_persistent_tensor(n(row, "stats"), SynDataType::Float, &[64, 2, r, b]);
+        gb.add_node(
+            "gaudium_attn_softmax_chunk",
+            n(row, "softmax"),
+            &[sc, row.pos_cursor],
+            &[pm, stats],
+            &u32_params(&[1, nch as u32, 0, 1]),
+        );
+        let pf = gb.add_persistent_tensor(n(row, "P_f"), SynDataType::Bf16, &[NF, r, nkv]);
+        let stf = gb.add_persistent_tensor(n(row, "stats_f"), SynDataType::Float, &[64, 2, r, nkv]);
+        gb.add_node(
+            "gaudium_attn_softmax_fresh",
+            n(row, "softmax_f"),
+            &[sf, fpos, zero],
+            &[pf, stf],
+            &u32_params(&[1, slot]),
+        );
+        probs.push((pm, stats, pf, stf));
+    }
+    let mut parts = Vec::with_capacity(rows.len());
+    for ((row, &(_, _, _, vf, _, vbig)), &(pm, _, pf, _)) in rows.iter().zip(&st).zip(&probs) {
+        let ao_part = gb.add_persistent_tensor(n(row, "ao_part"), SynDataType::Float, &[dh, r, b]);
+        gb.op_batch_gemm(n(row, "pv"), pm, vbig, ao_part, false, false);
+        let aof = gb.add_persistent_tensor(n(row, "ao_f"), SynDataType::Float, &[dh, r, nkv]);
+        gb.op_batch_gemm(n(row, "pv_f"), pf, vf, aof, false, false);
+        parts.push((ao_part, aof));
+    }
+    rows.iter()
+        .zip(&st)
+        .zip(&probs)
+        .zip(&parts)
+        .map(
+            |(((row, &(_, _, kf, vf, _, _)), &(_, stats, _, stf)), &(ao_part, aof))| {
+                let ao =
+                    gb.add_persistent_tensor(n(row, "ao"), SynDataType::Float, &[dh, r, nkv]);
+                gb.add_node(
+                    "gaudium_attn_combine",
+                    n(row, "combine"),
+                    &[ao_part, stats, aof, stf],
+                    &[ao],
+                    &u32_params(&[nch as u32]),
+                );
+                let core =
+                    gb.add_persistent_tensor(n(row, "core"), SynDataType::Bf16, &[nh * dh, 1]);
+                gb.add_node(
+                    "gaudium_attn_post_f32",
+                    n(row, "attn_post"),
+                    &[ao, row.qg],
+                    &[core],
+                    &[],
+                );
+                (core, kf, vf)
+            },
+        )
+        .collect()
 }
 
 /// Inputs of the MTP section of a recipe.
@@ -746,13 +1124,15 @@ pub fn build_chain_step_graph_as(
         nvd,
         elf_hashes,
         sampled,
+        &super::lookup::LookupOpts::default(),
     )
 }
 
 /// [`build_chain_step_graph_as`] with the drafts for the next step (`kd`) chosen apart from this
 /// step's verify rows: a runtime with several verify widths drafts its widest block in every
 /// step, so the width of the next step can be chosen when that step is enqueued (recipes
-/// `g_spec_mtp*_T{t}_D{kd}_C{nch}`). `kd == t - 1` is the fixed-width step.
+/// `g_spec_mtp*_T{t}_D{kd}_C{nch}`). `kd == t - 1` is the fixed-width step. `lookup`: prompt-lookup
+/// rows after the drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chain_step_graph_kd(
     spec: &ModelSpec,
@@ -764,6 +1144,7 @@ pub fn build_chain_step_graph_kd(
     nvd: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
+    lookup: &super::lookup::LookupOpts,
 ) -> GraphBuilder {
     let mut gb = super::build_spec_step_graph_as(spec, lmax, nch, t, ns, None, elf_hashes, sampled);
     let fam = if sampled { "mtps" } else { "mtp" };
@@ -814,7 +1195,17 @@ pub fn build_chain_step_graph_kd(
             draft_off: 0,
         },
     );
-    append_chain_next_ids(&mut gb, tokens, a_out, &m, kd, "next_ids");
+    let tail = lookup.tail(kd + 1);
+    let next_name = if tail.is_some() {
+        super::dspine::LOOKUP_CHAIN
+    } else {
+        "next_ids"
+    };
+    append_chain_next_ids(&mut gb, tokens, a_out, &m, kd, next_name);
+    if let Some(lt) = tail {
+        let ids = gb.get_or_add_persistent_tensor("ids", SynDataType::Int32, &[t]);
+        super::dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, false);
+    }
     gb
 }
 
@@ -983,6 +1374,8 @@ pub struct Mtp {
     pub kd: u64,
     /// Rows of the draft readout (0 = the full `lm_head`).
     pub nvd: u64,
+    /// Prompt-lookup rows after the drafts of a chain step.
+    pub lookup: super::lookup::LookupOpts,
     tree: Option<TreeShape>,
     /// Ids of the first step (`kd + 1`, or the tree's nodes).
     n_first: usize,
@@ -994,6 +1387,16 @@ pub struct Mtp {
 }
 
 impl Mtp {
+    /// Drafts of a step whose key asks for `key_kd`: with lookup rows every step drafts the
+    /// block the load admitted (`ds_chain_block`), whatever rows it verifies.
+    pub fn step_drafts(&self, key_kd: u64) -> u64 {
+        if self.lookup.rows > 0 {
+            self.kd
+        } else {
+            key_kd
+        }
+    }
+
     /// Checks that the target can carry the MTP passes (the checkpoint itself is checked when
     /// its tensors are packed).
     pub fn new(
@@ -1027,6 +1430,7 @@ impl Mtp {
         Ok(Self {
             kd,
             nvd,
+            lookup: super::lookup::LookupOpts::default(),
             tree: tree.cloned(),
             n_first: tree.map_or(kd as usize + 1, |s| s.n_nodes()),
             ctx: HashMap::new(),
@@ -1034,6 +1438,20 @@ impl Mtp {
             first: HashMap::new(),
             pool: BTreeMap::new(),
         })
+    }
+
+    /// [lanes] Names of the pool entries a lane owns: its K/V cache.
+    pub fn lane_pool_names(&self) -> Vec<String> {
+        self.pool.keys().filter(|n| is_mtp_kv(n)).cloned().collect()
+    }
+
+    /// [lanes] Exchanges the lane-owned pool entries with `lane`.
+    pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
+        for (name, addr) in lane.pool.iter_mut() {
+            if let Some(a) = self.pool.get_mut(name) {
+                std::mem::swap(a, addr);
+            }
+        }
     }
 
     /// Graphs whose persistent tensors size this module's device plan.
@@ -1621,5 +2039,33 @@ mod tests {
         assert_eq!(draft_vocab_ids(&s2, 256), (0..256).collect::<Vec<i32>>());
         assert_eq!(dims(&g, "logits"), Some(vec![248320, 5]));
         assert!(Mtp::new(&spec, MTP_MAX_DRAFTS + 1, 0, None).is_err());
+    }
+
+    #[test]
+    fn lookup_rows_follow_the_drafts_of_a_chain_step() {
+        let spec = target_27b();
+        let lookup = super::super::lookup::LookupOpts { rows: 11, cap: 16 };
+        // the same four drafts, whatever rows the step verifies
+        for (t, s) in [(5, false), (16, false), (16, true)] {
+            let gb = build_chain_step_graph_kd(&spec, 4096, 1, t, 4, 16, 0, &[], s, &lookup);
+            let specs = gb.persistent_tensor_specs();
+
+            let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+            assert_eq!(dims(super::super::dspine::LOOKUP_CHAIN), Some(vec![5]));
+            assert_eq!(dims("next_ids"), Some(vec![16]));
+            assert_eq!(dims(super::super::dspine::LOOKUP_HIST_OUT), Some(vec![4096]));
+            let tail = gb
+                .node_io_views()
+                .iter()
+                .filter(|n| n.guid == "gaudium_pld_tailx")
+                .count();
+            assert_eq!(tail, 1);
+            assert!(!gb.node_io_views().iter().any(|n| n.guid == "gaudium_pld_tail"));
+        }
+        // a 1-row step drafts nothing
+        let one = build_chain_step_graph_kd(&spec, 4096, 1, 1, 4, 16, 0, &[], false, &lookup);
+        assert!(one.node_io_views().iter().all(|n| n.guid != "gaudium_pld_tailx"));
+        let plain = build_chain_step_graph_kd(&spec, 4096, 1, 5, 4, 16, 0, &[], false, &Default::default());
+        assert!(plain.persistent_tensor_specs().iter().all(|t| t.0 != super::super::dspine::LOOKUP_CHAIN));
     }
 }

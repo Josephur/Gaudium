@@ -164,6 +164,13 @@ pub struct MoeSlots {
     /// Rows of the widest pass the plan holds slots for: a wider gated pass is refused when its
     /// graph is built (its experts might not fit the slots at once).
     pub rows: u64,
+    /// The packed layers of a load that keeps some layers' experts as FP8 codes on the card
+    /// (`engine/moe_pack.rs`). With spilled layers every layer is packed: their slots hold codes.
+    pub pack: crate::verified::MpPlan,
+    /// BF16 slots of each packed layer that keep experts expanded between passes (`0`: none), and
+    /// the rows of the widest pass they hold.
+    pub hot: u64,
+    pub hot_rows: u64,
 }
 
 impl Default for MoeSlots {
@@ -172,6 +179,9 @@ impl Default for MoeSlots {
             plan: crate::verified::MsPlan::MsAll,
             gate_ids: 0,
             rows: 0,
+            pack: crate::verified::MpPlan::MpPlain,
+            hot: 0,
+            hot_rows: 0,
         }
     }
 }

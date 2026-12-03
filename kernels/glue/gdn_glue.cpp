@@ -172,7 +172,7 @@ static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gd
     "gaudium_gdn_chunk", "gaudium_gdn_relayout", "gaudium_gdn_solve", "gaudium_gdn_prepa", "gaudium_gdn_prepb", "gaudium_gdn_posta", "gaudium_gdn_postb",
     "gaudium_samp_bmax", "gaudium_samp_init", "gaudium_samp_part", "gaudium_samp_red", "gaudium_samp_gumbel", "gaudium_samp_final",
     "gaudium_accept_tree", "gaudium_tree_ids", "gaudium_tree_cand", "gaudium_mtp_topk1", "gaudium_mtp_topk2", "gaudium_tree_plan", "gaudium_zero", "gaudium_fused_add_norm", "gaudium_gdn_vrec", "gaudium_gdn_vcommit",
-    "gaudium_moe_route", "gaudium_moe_act", "gaudium_moe_slot_gate", MOE_W4_GUIDS, "gaudium_qsa_prep", "gaudium_qsa_commit", "gaudium_qsa_score", "gaudium_qsa_select", "gaudium_qsa_gather", "gaudium_qsa_sp_softmax", "gaudium_qsa_sp_out", "gaudium_attn128_prep", "gaudium_attn128_post", "gaudium_attn128_combine",
+    "gaudium_moe_route", "gaudium_moe_act", "gaudium_moe_slot_gate", "gaudium_moe_expand", "gaudium_moe_expand2", "gaudium_moe_expandd", "gaudium_moe_pack_ids", "gaudium_moe_hot", MOE_W4_GUIDS, "gaudium_qsa_prep", "gaudium_qsa_commit", "gaudium_qsa_score", "gaudium_qsa_select", "gaudium_qsa_gather", "gaudium_qsa_sp_softmax", "gaudium_qsa_sp_out", "gaudium_attn128_prep", "gaudium_attn128_post", "gaudium_attn128_combine",
     "gaudium_hc_norm", "gaudium_hc_mix", "gaudium_hc_combine", "gaudium_ple_gate", "gaudium_ple_conv", "gaudium_ple_sync"};   // qwen4_exp (Qwen3.8-Flash-Next)
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
@@ -1472,6 +1472,41 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 5; out->kernel.scalarParams[0] = (uint32_t)K; out->kernel.scalarParams[1] = (uint32_t)T;
         out->kernel.scalarParams[2] = (uint32_t)E; out->kernel.scalarParams[3] = S; out->kernel.scalarParams[4] = maxp;
         return put_elf(out, "GAUDIUM_MOESGATE_ELF");
+    }
+    if (g == "gaudium_moe_expand" || g == "gaudium_moe_expand2" || g == "gaudium_moe_expandd") {   // codes u8 {D0, D1, S}, scales bf16 {D0/128, D1/128, E}, src i32 {U}, who i32 {U} [, codes2 u8 {D0, D1, X}] -> W bf16 {D0, D1, U} (expandd: in3 dst i32 {U}, W {D0, D1, slots}); index space {D1/8}
+        const bool two = g == "gaudium_moe_expand2", dst = g == "gaudium_moe_expandd"; const uint32_t ni = two ? 5 : 4;
+        const TensorDataType in[5] = {DATA_U8, DATA_BF16, DATA_I32, DATA_I32, DATA_U8}, ot[1] = {DATA_BF16};
+        GlueCodeReturn r = w4_whole(p, out, ni, 1); if (r != GLUE_SUCCESS) return r;
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t D0 = w4_dim(p->inputTensors[0], 0), D1 = w4_dim(p->inputTensors[0], 1), S = w4_dim(p->inputTensors[0], 2), E = w4_dim(p->inputTensors[1], 2), U = w4_dim(p->inputTensors[2], 0);
+        if (D0 == 0 || (D0 != 512 && D0 % 1024) || D0 > 4096 || D1 == 0 || D1 % 128 || S == 0 || E == 0 || U == 0 || w4_dim(p->inputTensors[3], 0) != U) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (two && (w4_dim(p->inputTensors[4], 0) != D0 || w4_dim(p->inputTensors[4], 1) != D1 || w4_dim(p->inputTensors[4], 2) == 0)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (w4_dim(p->inputTensors[1], 0) != D0 / 128 || w4_dim(p->inputTensors[1], 1) != D1 / 128) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (w4_dim(p->outputTensors[0], 0) != D0 || w4_dim(p->outputTensors[0], 1) != D1 || (!dst && w4_dim(p->outputTensors[0], 2) != U)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = D1 / 8;
+        out->kernel.paramsNr = 0;
+        return put_elf(out, two ? "GAUDIUM_MOEEXPAND2_ELF" : dst ? "GAUDIUM_MOEEXPANDD_ELF" : "GAUDIUM_MOEEXPAND_ELF");
+    }
+    if (g == "gaudium_moe_pack_ids") {   // rid i32 {K, T}, cid i32 {K, T} -> sid i32 {K, T}, src i32 {K T}, who i32 {K T}; one index point
+        const TensorDataType in[2] = {DATA_I32, DATA_I32}, ot[3] = {DATA_I32, DATA_I32, DATA_I32};
+        GlueCodeReturn r = w4_whole(p, out, 2, 3); if (r != GLUE_SUCCESS) return r;
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t K = w4_dim(p->inputTensors[0], 0), T = w4_dim(p->inputTensors[0], 1);
+        if (K == 0 || K > 16 || T == 0 || K * T > 128 || w4_dim(p->inputTensors[1], 0) != K || w4_dim(p->inputTensors[1], 1) != T) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (w4_dim(p->outputTensors[0], 0) != K || w4_dim(p->outputTensors[0], 1) != T || w4_dim(p->outputTensors[1], 0) != K * T || w4_dim(p->outputTensors[2], 0) != K * T) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1; out->kernel.paramsNr = 0;
+        return put_elf(out, "GAUDIUM_MOEPACKIDS_ELF");
+    }
+    if (g == "gaudium_moe_hot") {   // rid i32 {K, T} -> sid i32 {K, T}, src i32 {K T}, dst i32 {K T}, state i32 {576}; param: S slots; one index point
+        const TensorDataType in[1] = {DATA_I32}, ot[4] = {DATA_I32, DATA_I32, DATA_I32, DATA_I32};
+        GlueCodeReturn r = w4_whole(p, out, 1, 4); if (r != GLUE_SUCCESS) return r;
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t K = w4_dim(p->inputTensors[0], 0), T = w4_dim(p->inputTensors[0], 1); const uint32_t S = node_u32(p, 0);
+        if (K == 0 || K > 16 || T == 0 || K * T > 128 || S < K * T || S > 256) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (w4_dim(p->outputTensors[0], 0) != K || w4_dim(p->outputTensors[0], 1) != T || w4_dim(p->outputTensors[1], 0) != K * T || w4_dim(p->outputTensors[2], 0) != K * T || w4_dim(p->outputTensors[3], 0) != 576) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1;
+        out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = S;
+        return put_elf(out, "GAUDIUM_MOEHOT_ELF");
     }
     if (g == "gaudium_moe_route") {   // logits bf16 {E, T} [, sgl bf16 {1, T}] -> ids i32 {K, T} (ascending), w f32 {K, T}, wd bf16 {E, T}, wd2 f32 {E/2 + 64, 2, T}, wb bf16 {K, T}; param: K
         const bool sg = p->inputTensorNr == 2;
