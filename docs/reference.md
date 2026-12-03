@@ -1045,7 +1045,8 @@ Generate options:
                         every layer packed, the codes in host memory and the ones in
                         use in HBM slots; slots = BF16 experts in host memory, copied
                         into HBM slots when a step routes to them; auto (default) =
-                        the first of these that the cap and the checkpoint allow
+                        the first of hot, packed-slots and slots that the cap and
+                        the checkpoint allow
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

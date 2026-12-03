@@ -6,6 +6,8 @@
 //   in0  codes  u8 {D0, D1, S}              D0 = columns (the GEMM's input), D1 = rows
 //   in1  scales bf16 {D0 / 128, D1 / 128, E}
 //   in2  src    i32 {U}                     where entry u's codes are: an index of `codes`, -1 = none (nothing is written)
+//                                           An entry whose expert is outside the scales (the router's id for a row of NaN logits) is
+//                                           skipped as well: a scalar load has no bounds, and would read past the tensor
 //   in3  who    i32 {U}                     the expert entry u holds: the index of its scales
 //   out0 W      bf16 {D0, D1, U}
 // -DTWO: a fifth input codes2 u8 {D0, D1, X}; a source index past S names its entry src - S (the prefill of a layer whose
@@ -69,6 +71,7 @@ void main(tensor codes, tensor scales, tensor src, tensor who, tensor W)
     const int U = get_dim_size(src, 0);
     const int D0 = get_dim_size(codes, 0);
     const int NB = D0 >> 7;
+    const int E = get_dim_size(scales, 2);
     bfloat128 sp[MAXB];
 #ifdef TWO
     const int S = get_dim_size(codes, 2);
@@ -81,6 +84,7 @@ void main(tensor codes, tensor scales, tensor src, tensor who, tensor W)
 #else
         const int x = s_i32_ld_g(gen_addr(((int5){u, 0, 0, 0, 0}), who));
 #endif
+        if (x < 0 || x >= E) continue;
 #ifdef TWO
         if (e0 >= S) {
             const int e = e0 - S;
