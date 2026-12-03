@@ -138,6 +138,19 @@ def mp_whole(+d: Nat) -> Bool:
 def mp_cols_ok(+d: Nat, +cap: Nat, +few: Nat, +step: Nat) -> Bool:
   Bool.and(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)))
 
+# The packed slots (a cap below the all-packed layout: every layer packed, some with only a share of their
+# experts' codes on the card): what they keep beside the codes, one layer's experts in BF16 for the prefill and
+# the scales of every expert (`sc` bytes each), whether the cap holds it, and the cap the codes then have.
+# rusty-bends: total
+def mp_reserve(+n: Nat, +ne: Nat, +eb: Nat, +sc: Nat) -> Nat:
+  Nat.add(Nat.mul(ne, eb), Nat.mul(Nat.mul(n, ne), sc))
+
+def mp_reserve_ok(+budget: Nat, +reserve: Nat) -> Bool:
+  Nat.is_le(reserve, budget)
+
+def mp_code_budget(+budget: Nat, +reserve: Nat) -> Nat:
+  Nat.sub(budget, reserve)
+
 # Bytes of one expert's matrix `{d0, d1}`: in BF16, and packed as one code per weight and one BF16 scale per
 # block of 128 x 128 (the tensors the graphs declare, per expert).
 # rusty-bends: total
@@ -349,6 +362,15 @@ def mp_head_excl(a: Bool, b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == 
       {==}
     case False{} _:
       {==}
+
+def mp_code_fits(+b: Nat, +r: Nat, +u: Nat, f: Bool, ef: {f == Nat.is_le(r, b) : Bool}, g: Bool, eg: {g == Nat.is_le(u, Nat.sub(b, r)) : Bool}) -> {Bool.and(Bool.and(f, g), Nat.is_lt(b, Nat.add(u, r))) == False{} : Bool}:
+  match f g:
+    case False{} _:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      L.nat_le_lt_false(b, Nat.add(u, r), L.nat_le_subst_r(Nat.add(u, r), Nat.add(Nat.sub(b, r), r), b, L.nat_sub_add_cancel(b, r, Equal.sym(Bool, True{}, Nat.is_le(r, b), ef)), L.nat_add_le_mono(u, Nat.sub(b, r), r, r, Equal.sym(Bool, True{}, Nat.is_le(u, Nat.sub(b, r)), eg), L.nat_le_refl(r))))
 
 def mp_two(+x: Nat) -> {Nat.mul(2n, x) == Nat.add(x, x) : Nat}:
   %Equal.sym(Nat, Nat.add(x, 0n), x, L.nat_add_zero_r(x)) : {Nat.add(x, _) == Nat.add(x, x) : Nat}
@@ -566,6 +588,41 @@ law mp_cols_covered:
 
 def mp_cols_covered(d, cap, few, step):
   mp_head_excl(Bool.and(mp_whole(d), Nat.is_le(mp_blocks(d), cap)), Bool.or(Nat.is_eq(mp_blocks(d), few), Nat.is_eq(Nat.mod(mp_blocks(d), step), 0n)))
+
+# promise: the codes of packed slots that keep to their share of the cap, the prefill's BF16 staging and every expert's scales together stay within the cap.
+# harm: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+# catches: the codes given the whole cap (mp_code_budget returns budget)
+law mp_code_budget_leaves_reserve:
+  for +nq: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +sc: Nat
+  for +budget: Nat
+  for +used: Nat
+  {Bool.and(Bool.and(mp_reserve_ok(budget, mp_reserve(1n+nq, ne, eb, sc)), Nat.is_le(used, mp_code_budget(budget, mp_reserve(1n+nq, ne, eb, sc)))), Nat.is_lt(budget, Nat.add(used, Nat.add(Nat.mul(mp_stage_count(1n+nq, ne), eb), Nat.mul(Nat.mul(1n+nq, ne), sc))))) == False{} : Bool}
+
+def mp_code_budget_leaves_reserve(nq, ne, eb, sc, budget, used):
+  mp_code_fits(budget, mp_reserve(1n+nq, ne, eb, sc), used, Nat.is_le(mp_reserve(1n+nq, ne, eb, sc), budget), {==}, Nat.is_le(used, Nat.sub(budget, mp_reserve(1n+nq, ne, eb, sc))), {==})
+
+def mp_rest_go(+r: Nat, +x: Nat) -> {Bool.and(mp_reserve_ok(Nat.add(r, x), r), Bool.not(Nat.is_lt(mp_code_budget(Nat.add(r, x), r), x))) == True{} : Bool}:
+  %Equal.sym(Nat, Nat.sub(Nat.add(r, x), r), x, L.nat_add_sub_cancel_l(r, x)) : {Bool.and(Nat.is_le(r, Nat.add(r, x)), Bool.not(Nat.is_lt(_, x))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(r, Nat.add(r, x)), True{}, L.nat_add_le_r(r, x)) : {Bool.and(_, Bool.not(Nat.is_lt(x, x))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(x, x), False{}, G.g_nat_lt_irrefl(x)) : {Bool.not(_) == True{} : Bool}
+  {==}
+
+# promise: a cap that holds the prefill's BF16 staging and every expert's scales is taken, and the codes get everything the cap has beyond them.
+# harm: a cap that can be served would be refused, or HBM the operator granted would stay unused and the passes would copy more experts.
+# catches: the packed slots refused at every cap (mp_reserve_ok always false)
+law mp_code_budget_gives_rest:
+  for +nq: Nat
+  for +ne: Nat
+  for +eb: Nat
+  for +sc: Nat
+  for +x: Nat
+  {Bool.and(mp_reserve_ok(Nat.add(Nat.add(Nat.mul(mp_stage_count(1n+nq, ne), eb), Nat.mul(Nat.mul(1n+nq, ne), sc)), x), mp_reserve(1n+nq, ne, eb, sc)), Bool.not(Nat.is_lt(mp_code_budget(Nat.add(Nat.add(Nat.mul(mp_stage_count(1n+nq, ne), eb), Nat.mul(Nat.mul(1n+nq, ne), sc)), x), mp_reserve(1n+nq, ne, eb, sc)), x))) == True{} : Bool}
+
+def mp_code_budget_gives_rest(nq, ne, eb, sc, x):
+  mp_rest_go(Nat.add(Nat.mul(mp_stage_count(1n+nq, ne), eb), Nat.mul(Nat.mul(1n+nq, ne), sc)), x)
 
 # promise: an admitted matrix width has one of the block counts the expansion kernel's loops are unrolled for.
 # harm: the kernel would read scale vectors it never loaded and write rows past the matrix.

@@ -2694,6 +2694,12 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+e559764091e63e8d  mp_code_budget_gives_rest  law mp_code_budget_gives_rest : for + nq : Nat for + ne : Nat for + eb : Nat for + sc : Nat for + x : Nat { Bool.and ( mp_reserve_ok ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , Bool.not ( Nat.is_lt ( mp_code_budget ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , x ) ) ) == True { } : Bool }
+# promise mp_code_budget_gives_rest: a cap that holds the prefill's BF16 staging and every expert's scales is taken, and the codes get everything the cap has beyond them.
+# harm mp_code_budget_gives_rest: a cap that can be served would be refused, or HBM the operator granted would stay unused and the passes would copy more experts.
+e73aa34be643d4ae  mp_code_budget_leaves_reserve  law mp_code_budget_leaves_reserve : for + nq : Nat for + ne : Nat for + eb : Nat for + sc : Nat for + budget : Nat for + used : Nat { Bool.and ( Bool.and ( mp_reserve_ok ( budget , mp_reserve ( 1n + nq , ne , eb , sc ) ) , Nat.is_le ( used , mp_code_budget ( budget , mp_reserve ( 1n + nq , ne , eb , sc ) ) ) ) , Nat.is_lt ( budget , Nat.add ( used , Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) ) ) ) == False { } : Bool }
+# promise mp_code_budget_leaves_reserve: the codes of packed slots that keep to their share of the cap, the prefill's BF16 staging and every expert's scales together stay within the cap.
+# harm mp_code_budget_leaves_reserve: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
 7edd1053a0aa3900  mp_cols_admitted  law mp_cols_admitted : for + few : Nat for + q : Nat for + sq : Nat for + x : Nat { Bool.and ( mp_cols_ok ( Nat.mul ( few , 128n ) , Nat.add ( few , x ) , few , 1n + sq ) , mp_cols_ok ( Nat.mul ( Nat.mul ( q , 1n + sq ) , 128n ) , Nat.add ( Nat.mul ( q , 1n + sq ) , x ) , few , 1n + sq ) ) == True { } : Bool }
 # promise mp_cols_admitted: a width of whole blocks in a count the kernel takes, within its table, is admitted.
 # harm mp_cols_admitted: a model the kernels can serve would be refused the packed tier.
@@ -2766,6 +2772,18 @@ b7689288842492ad  mp_plan_keeps_all_packed  law mp_plan_keeps_all_packed : for +
 f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for + t : Nat for + rows : Nat { Bool.and ( ms_pass_ok ( t , rows ) , Nat.is_lt ( ms_gate_ids ( ms_need ( k , rows ) ) , Nat.mul ( k , t ) ) ) == False { } : Bool }
 # promise ms_pass_fits_block: an admitted gated pass's expert ids fit the gate block of the plan's need.
 # harm ms_pass_fits_block: a wider pass would be admitted and its gate would write ids past its block.
+fa7d8a3b39fc3910  ms_place_keeps_resident  law ms_place_keeps_resident : for + slot : Nat for + s : Nat for + j : Nat for needed : Bool { ms_entry_staged ( ms_place ( True { } , slot , needed , s , j ) ) == False { } : Bool }
+# promise ms_place_keeps_resident: an expert in a slot is never staged, so it takes no staging position from one that is in none.
+# harm ms_place_keeps_resident: the prefill would copy experts the card already holds, run out of staging positions and be refused although the plan fits.
+9432467e34c9297d  ms_place_never_skips  law ms_place_never_skips : for + slot : Nat for + s : Nat for + j : Nat for held : Bool { ms_entry_absent ( ms_place ( held , slot , True { } , s , j ) ) == False { } : Bool }
+# promise ms_place_never_skips: an expert the prefill's rows route to always has an entry, in a slot or staged.
+# harm ms_place_never_skips: the expert would not be expanded and its rows computed with the weights an earlier layer left there.
+a92d0c469c36f001  ms_place_reads_its_own  law ms_place_reads_its_own : for + slot : Nat for + s : Nat for + j : Nat for needed : Bool { Bool.and ( Nat.is_eq ( ms_entry_index ( ms_place ( True { } , slot , needed , s , j ) ) , slot ) , Nat.is_eq ( ms_entry_index ( ms_place ( False { } , slot , True { } , s , j ) ) , ms_stage_sid ( s , j ) ) ) == True { } : Bool }
+# promise ms_place_reads_its_own: an expert in a slot is read from that slot, and one the rows route to that is in none from its own staged position.
+# harm ms_place_reads_its_own: the rows would be computed with another expert's weights.
+fea1c302ee67a2a6  ms_place_stages_missing  law ms_place_stages_missing : for + slot : Nat for + s : Nat for + j : Nat { ms_entry_staged ( ms_place ( False { } , slot , True { } , s , j ) ) == True { } : Bool }
+# promise ms_place_stages_missing: an expert the prefill's rows route to that is in no slot is staged, so the prefill copies its weights before it reads them.
+# harm ms_place_stages_missing: the rows would be computed with the codes an earlier layer or pass left at the staged position.
 8790802e1be518ce  ms_plan_all_when_fits  law ms_plan_all_when_fits : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , Bool.not ( ms_is_all ( ms_plan ( n , ne , eb , budget , host , need ) ) ) ) == False { } : Bool }
 # promise ms_plan_all_when_fits: when every expert fits under the cap, the plan keeps every expert on the card.
 # harm ms_plan_all_when_fits: a model that fits would be served with experts in host memory and every step would wait for copies it does not need.

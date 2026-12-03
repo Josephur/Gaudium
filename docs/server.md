@@ -228,8 +228,10 @@ time and the image tokens.
 The engine describes its model once it is loaded (`model_desc`, in the `hello` event and in
 `GET /gaudium/engine`'s `info`): `name`, `arch`, `kind` (`dense` or `moe`), layers and attention,
 `n_ctx`, the precision of each part (`weights`, `kv`, the drafter's), the drafters, and for a
-mixture-of-experts model `moe` (`experts`, `top_k`, `expert_width`, `form`, and the expert placement:
-card or host share, slot cache). The Web UI's readout shows a panel only for what the description or
+mixture-of-experts model `moe` (`experts`, `top_k`, `expert_width`, `form`, and the expert `placement`:
+`mode` `card` or `hybrid`, the gigabytes on the card and in host memory, `packed_layers` (layers that
+keep their experts as FP8 codes), and for a hybrid load `layers` (`[layer, slots]`) and the slot
+`cache`). The Web UI's readout shows a panel only for what the description or
 the request's sections carry.
 
 ## 8. Models and the engine

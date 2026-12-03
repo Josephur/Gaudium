@@ -440,12 +440,14 @@ pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
 /// [moe] Where the routed experts past `--moe-cache-mb` are kept (`--moe-cache-tier`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoeCacheTier {
-    /// Packed on the card when the cap and the checkpoint allow it, else in host memory.
+    /// The first that the cap and the checkpoint allow: packed, packed slots, slots.
     #[default]
     Auto,
     /// Packed on the card (FP8 codes, expanded per pass): refused when they do not fit.
     Packed,
-    /// In host memory behind HBM slots.
+    /// FP8 codes in HBM slots, every expert's codes in host memory.
+    PackedSlots,
+    /// BF16 experts in HBM slots, every expert in host memory.
     Slots,
 }
 
@@ -455,8 +457,9 @@ impl std::str::FromStr for MoeCacheTier {
         match s {
             "auto" => Ok(Self::Auto),
             "packed" => Ok(Self::Packed),
+            "packed-slots" => Ok(Self::PackedSlots),
             "slots" => Ok(Self::Slots),
-            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, packed or slots)")),
+            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, packed, packed-slots or slots)")),
         }
     }
 }
@@ -1872,8 +1875,10 @@ impl Qwen3Engine {
                 crate::engine::moe_slots::SlotRt::gate_region_bytes(&spec, n_spilled),
             );
             let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
-            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
-            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
+            // (codes for packed slots)
+            let (k12, k3) = if moe_cache.pack.is_some() { ("EQ12", "EQ3") } else { ("EW12", "EW3") };
+            weight_specs.insert(format!("{}{k12}", crate::engine::moe::STAGE_PFX), x * p.e12);
+            weight_specs.insert(format!("{}{k3}", crate::engine::moe::STAGE_PFX), x * p.e3);
         }
         // [moe] the packed tier: one layer's experts in BF16 for the prefill, and the identity
         // table its whole-layer expansion reads
@@ -3112,9 +3117,12 @@ impl Qwen3Engine {
                             uploaded_bytes += expected;
                             continue;
                         }
-                        "EW12" | "EW3" => {
+                        "EW12" | "EW3" | "EQ12" | "EQ3" => {
                             let t_pack = Instant::now();
-                            let full = packer.pack_weight(name)?;
+                            let full = match packer.concat_parts(name)? {
+                                Some(parts) => std::borrow::Cow::Owned(parts.concat()),
+                                None => packer.pack_weight(name)?,
+                            };
                             pack_s += t_pack.elapsed().as_secs_f64();
                             let part = rt.take_stacked(l, key, &full)?;
                             if part.len() as u64 != expected {
