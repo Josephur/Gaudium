@@ -112,6 +112,8 @@ pub struct Qwen3Config {
     /// [moe] Host memory the slot cache may keep spilled experts in, MiB
     /// (`--moe-cache-host-mb`); 0 = as many layers as the cap is spread over best.
     pub moe_cache_host_mb: u64,
+    /// [moe] Where the experts past the cap are kept (`--moe-cache-tier`).
+    pub moe_cache_tier: MoeCacheTier,
     /// Prompt-tail tile lengths `1..=N` whose prefill recipes are loaded (compiled on a recipe
     /// cache miss) while the engine loads, so the first request of a prompt length does not pay
     /// for them inside its time to first token. 0 = on first use (the default).
@@ -169,6 +171,7 @@ impl Qwen3Config {
             moe_routed: false,
             moe_cache_mb: 0,
             moe_cache_host_mb: 0,
+            moe_cache_tier: MoeCacheTier::Auto,
             prefill_warm_rows: 0,
             request_reset: None,
             step: crate::engine::step_opts::StepOpts::from_env(),
@@ -434,40 +437,51 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
 /// [moe] Name of the one region that holds the gate blocks of every spilled layer.
 pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
 
-/// [moe] The routed-expert slot cache of a load (`--moe-cache-mb`, `engine/moe_slots.rs`):
-/// `None` when no cap is set or every expert fits under it. The plan depends on the flags and
-/// the model alone (not on the host's free memory), so the off-card cache build makes the same
-/// graphs; the host memory is admitted when the load maps the store.
-fn moe_slot_plan(
+/// [moe] Where the routed experts past `--moe-cache-mb` are kept (`--moe-cache-tier`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoeCacheTier {
+    /// Packed on the card when the cap and the checkpoint allow it, else in host memory.
+    #[default]
+    Auto,
+    /// Packed on the card (FP8 codes, expanded per pass): refused when they do not fit.
+    Packed,
+    /// In host memory behind HBM slots.
+    Slots,
+}
+
+impl std::str::FromStr for MoeCacheTier {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "packed" => Ok(Self::Packed),
+            "slots" => Ok(Self::Slots),
+            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, packed or slots)")),
+        }
+    }
+}
+
+/// [moe] How a load keeps its routed experts under `--moe-cache-mb` (`engine/moe_pack.rs`): an
+/// empty plan when no cap is set or every expert fits under it. The plan depends on the flags
+/// and the model alone (not on the host's free memory), so the off-card cache build makes the
+/// same graphs; the host memory is admitted when the load maps the store.
+fn moe_cache_plan(
     cfg: &Qwen3Config,
     spec: &ModelSpec,
     n_lanes: usize,
-) -> Result<Option<crate::engine::moe_slots::SlotPlan>, String> {
+) -> Result<crate::engine::moe_pack::CachePlan, String> {
     if cfg.moe_cache_mb == 0 {
-        return Ok(None);
+        return Ok(Default::default());
     }
     if !(spec.is_moe() && spec.moe_routed) {
         return Err("--moe-cache-mb caps the routed form's expert tensors: give --moe-form routed".into());
-    }
-    if n_lanes > 1 {
-        return Err("--moe-cache-mb serves one lane (the slot gates serve one step at a time)".into());
     }
     // the widest pass of a trunk layer: one row, or a verify launch of the widest draft
     let rows = cfg
         .spec
         .as_ref()
         .map_or(1, |sc| sc.draft_k.iter().copied().max().unwrap_or(0) + 1);
-    let host = match cfg.moe_cache_host_mb {
-        0 => u64::MAX,
-        mb => mb.saturating_mul(1 << 20),
-    };
-    let p = crate::engine::moe_slots::SlotPlan::new(
-        spec,
-        cfg.moe_cache_mb.saturating_mul(1 << 20),
-        host,
-        rows,
-    )?;
-    Ok((p.plan != crate::verified::MsPlan::MsAll).then_some(p))
+    crate::engine::moe_pack::CachePlan::new(cfg, spec, rows, n_lanes)
 }
 
 // [moe hook] recipe pre-compilation without the card
@@ -1704,30 +1718,18 @@ impl Qwen3Engine {
         let max_chunks = max_ctx / KV_CHUNK;
         let pf_opts = prefill::PrefillOpts::from_config(cfg)?;
         // [moe] the routed-expert slot cache (`--moe-cache-mb`), before any graph is built
-        let moe_plan = moe_slot_plan(cfg, &spec, n_lanes)?;
-        if let Some(p) = &moe_plan {
-            spec.moe_slots = p.moe_slots();
-            if cfg.verbose || plan_only {
-                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-                let (s, _) = spec.moe_slots.spill(spec.n_experts).unwrap_or((spec.n_experts, 0));
-                eprintln!(
-                    "[gaudium] moe cache: {} of {} layers keep {s} of {} experts on the card: {:.2} GiB of experts in HBM, {:.2} GiB in host memory (one pass needs {} experts)",
-                    p.spilled_layers().len(),
-                    spec.n_layers,
-                    spec.n_experts,
-                    gib(p.device_bytes()),
-                    gib(p.host_bytes()),
-                    p.need
-                );
+        let moe_cache = moe_cache_plan(cfg, &spec, n_lanes)?;
+        let mut required_elfs: Vec<&'static str> = required_elfs.to_vec();
+        moe_cache.apply(&mut spec, &mut required_elfs);
+        let moe_plan = moe_cache.slots;
+        if cfg.verbose || plan_only {
+            if let Some(line) = moe_cache.describe(&spec) {
+                eprintln!("[gaudium] {line}");
             }
         }
 
         // 2. Configure TPC-C kernel ELFs & Synapse GC glue BEFORE opening SynapseAI
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        let mut required_elfs: Vec<&str> = required_elfs.to_vec();
-        if moe_plan.is_some() {
-            required_elfs.push("GAUDIUM_MOESGATE_ELF"); // [moe] the slot gate
-        }
         if crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(&spec)) {
             required_elfs.extend_from_slice(kv8::KV8_ELFS); // [kv8]
         }
@@ -1872,10 +1874,21 @@ impl Qwen3Engine {
             let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
             weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
             weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
-            // the super-tile prefill's buffers (tile parts of the widest tile candidate)
-            for (name, bytes) in moe_rt::super_specs(&spec, super_tile, n_spilled as u64)? {
-                step_act_specs.insert(name, bytes);
-            }
+        }
+        // [moe] the packed tier: one layer's experts in BF16 for the prefill, and the identity
+        // table its whole-layer expansion reads
+        if let Some(p) = &moe_cache.pack {
+            let x = crate::engine::moe_pack::stage_count(&spec);
+            let (e12, e3) = crate::engine::moe_slots::expert_bytes(&spec);
+            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * e12);
+            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * e3);
+            weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
+            debug_assert!(p.layers() > 0);
+        }
+        // [moe] the super-tile prefill's buffers (tile parts of the widest tile candidate)
+        let n_spilled = moe_plan.as_ref().map_or(0, |p| p.spilled_layers().len()) as u64;
+        for (name, bytes) in moe_rt::super_specs(&spec, super_tile, n_spilled)? {
+            step_act_specs.insert(name, bytes);
         }
         // step taps: the tapped tensors' further buffers and the radar's summaries, each with
         // the room to lie in one address window of the NIC cores
@@ -3117,6 +3130,20 @@ impl Qwen3Engine {
                         }
                         _ => {}
                     }
+                }
+            }
+            // [moe] packed tier: the staging tensors are written before every use; the identity
+            // table of the whole-layer expansion
+            if moe_cache.pack.is_some() {
+                if name.starts_with(crate::engine::moe::STAGE_PFX) {
+                    continue;
+                }
+                if name == crate::engine::moe_pack::SRC_ALL {
+                    let ids: Vec<u8> = (0..spec.n_experts as i32).flat_map(|e| e.to_le_bytes()).collect();
+                    up.put(&ids, addr)
+                        .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                    uploaded_bytes += expected;
+                    continue;
                 }
             }
             let t_pack = Instant::now();

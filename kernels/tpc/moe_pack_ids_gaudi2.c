@@ -1,0 +1,35 @@
+// gaudium_moe_pack_ids: which experts a pass over a packed layer expands, each once, and where each assignment then finds its
+// expert (the packed expert tier, gaudium/src/engine/moe.rs).
+//   in0  rid i32 {K, T}   the router's expert ids of the T rows
+//   out0 sid i32 {K, T}   the entry of the expanded matrices that holds the assignment's expert
+//   out1 src i32 {K T}    the expert entry u holds: the u-th assignment's (row-major) when no earlier assignment named it,
+//                         else -1 (that entry is not expanded and no assignment points at it)
+// Only vector stores write the outputs. At most 128 assignments. Index space: one point.
+#define MAXN 128
+#define SET(vec, idx, val) vec = v_i32_sel_eq_i32_b(lane, (idx), (int64)(val), vec)
+
+void main(tensor rid, tensor sid, tensor src)
+{
+    const uint64 lu = read_lane_id_4b_b(); const int64 lane = *(int64*)&lu;
+    const int K = get_dim_size(rid, 0), T = get_dim_size(rid, 1);
+    const int n = K * T;
+    int ids[MAXN], at[MAXN];
+    for (int t = 0, i = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k, ++i) ids[i] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+    for (int c0 = 0; c0 < n; c0 += 64) {
+        int64 v = -1;
+        for (int j = 0; j < 64 && c0 + j < n; ++j) {
+            const int i = c0 + j, e = ids[i];
+            int a = i;
+            for (int q = 0; q < i; ++q) if (ids[q] == e) { a = q; break; }
+            at[i] = a;
+            if (a == i) SET(v, j, e);
+        }
+        v_i32_st_tnsr(((int5){c0, 0, 0, 0, 0}), src, v);
+    }
+    for (int t = 0, i = 0; t < T; ++t) {
+        int64 v = 0;
+        for (int k = 0; k < K; ++k, ++i) SET(v, k, at[i]);
+        v_i32_st_tnsr(((int5){0, t, 0, 0, 0}), sid, v);
+    }
+}

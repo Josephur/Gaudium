@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::engine::moe;
+use crate::engine::moe_pack::{is_packed, packs};
 use crate::vision::PromptLayout;
 
 /// Routed-experts prefill recipes by padded row count. Empty and inert unless the engine runs
@@ -31,6 +32,8 @@ pub(super) struct RoutedPrefill {
     /// The super-tile form of the spilled layers (every expert in no slot staged, ids turned
     /// into indices on the card), for the full tile only: `(rows, recipe)`.
     staged_all: Option<(u64, CompiledRecipe)>,
+    /// The whole-layer expansion of a packed layer (`engine/moe_pack.rs`).
+    expand_all: Option<CompiledRecipe>,
     /// Buffers of the super-tile prefill (`None`: the load does not spill).
     sup: Option<SuperBufs>,
     max_ws: u64,
@@ -62,10 +65,10 @@ struct SuperBufs {
     tile: u64,
 }
 
-/// Names and bytes of the super-tile prefill buffers of a load whose routed experts spill, for
+/// Names and bytes of the super-tile prefill buffers of a load that spills or packs experts, for
 /// tiles of at most `tile` rows (`n_spilled` spilled layers); empty otherwise.
 pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result<Vec<(String, u64)>, String> {
-    if !(spec.is_moe() && spec.moe_routed) || !spills(spec) || tile == 0 {
+    if !(spec.is_moe() && spec.moe_routed) || !(spills(spec) || packs(spec)) || tile == 0 {
         return Ok(Vec::new());
     }
     let buf = |name: &str, parts: u64, rows: u64, width: u64| {
@@ -82,8 +85,10 @@ pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result
     v.push(buf("msp_rwb", SUPER_TILES, tile, ek * 2)?);
     v.push(buf("msp_ids", SUPER_TILES, tile, 4)?);
     v.push(buf("msp_cur", SUPER_TILES, 1, SUPER_CURSOR_BYTES)?);
-    v.push(buf("msp_ptab", n_spilled.max(1), 1, ne * 4)?);
-    v.push(("msp_pblk".to_string(), moe::prefill_table_block_elems(spec, tile) * 4));
+    if spills(spec) {
+        v.push(buf("msp_ptab", n_spilled.max(1), 1, ne * 4)?);
+        v.push(("msp_pblk".to_string(), moe::prefill_table_block_elems(spec, tile) * 4));
+    }
     Ok(v)
 }
 
@@ -167,6 +172,13 @@ impl RoutedPrefill {
             rt.max_ws = rt.max_ws.max(r.ws_size);
             rt.staged_all = Some((prefill_tile, r));
         }
+        if packs(spec) {
+            let r = moe::build_expand_all_graph(spec, elf_hashes)
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile whole-layer expert expansion: {e}"))?;
+            rt.max_ws = rt.max_ws.max(r.ws_size);
+            rt.expand_all = Some(r);
+        }
         Ok(rt)
     }
 
@@ -184,12 +196,12 @@ impl RoutedPrefill {
                 rwb: get("msp_rwb")?,
                 ids: get("msp_ids")?,
                 cur: get("msp_cur")?,
-                ptab: get("msp_ptab")?,
-                pblk: get("msp_pblk")?,
+                ptab: get("msp_ptab").unwrap_or(0),
+                pblk: get("msp_pblk").unwrap_or(0),
                 tile,
             })
         })()
-        .filter(|_| self.staged_all.is_some());
+        .filter(|_| self.staged_all.is_some() || self.expand_all.is_some());
     }
 
     /// After the allocation seal: binds the workspace and zeroes the layer scratch rows the
@@ -210,6 +222,7 @@ impl RoutedPrefill {
             .values_mut()
             .chain(self.staged.values_mut())
             .chain(self.staged_all.iter_mut().map(|(_, r)| r))
+            .chain(self.expand_all.iter_mut())
         {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
@@ -294,6 +307,51 @@ impl RoutedPrefill {
         }
     }
 
+    /// Expands packed layer `l` whole into the staging tensors (a launch on the compute stream:
+    /// the layer launches after it read what it wrote, the ones before it what was there).
+    fn expand_layer(&self, dev: &HpuDevice, weights_addr: &BTreeMap<String, u64>, l: usize) -> Result<(), String> {
+        let r = self
+            .expand_all
+            .as_ref()
+            .ok_or("routed prefill: a packed layer without its expansion recipe")?;
+        let mut pool = BTreeMap::new();
+        let mut put = |name: String, real: &str| -> Result<(), String> {
+            let &addr = weights_addr
+                .get(real)
+                .ok_or_else(|| format!("routed prefill: no packed expert tensor '{real}'"))?;
+            pool.insert(name, addr);
+            Ok(())
+        };
+        for (key, codes, scales) in crate::engine::moe_pack::PACKED_KEYS {
+            let stage = format!("{}{key}", moe::STAGE_PFX);
+            put(stage.clone(), &stage)?;
+            for k in [codes, scales] {
+                put(format!("L_{k}"), &format!("L{l}_{k}"))?;
+            }
+        }
+        put(
+            crate::engine::moe_pack::SRC_ALL.to_string(),
+            crate::engine::moe_pack::SRC_ALL,
+        )?;
+        let bind = select_exact_bindings(r, &pool)?;
+        r.launch_checked(dev, &bind)
+            .map_err(|e| format!("launch the expansion of packed layer {l}: {e}"))
+    }
+
+    /// Address of layer `l`'s stacked expert tensor `key` as the layer's routed-experts recipe
+    /// reads it: its own, or the staging tensor of a packed layer.
+    fn stacked_addr(spec: &ModelSpec, weights_addr: &BTreeMap<String, u64>, l: usize, key: &str) -> Result<u64, String> {
+        let real = if is_packed(spec, l as u64) {
+            format!("{}{key}", moe::STAGE_PFX)
+        } else {
+            format!("L{l}_{key}")
+        };
+        weights_addr
+            .get(&real)
+            .copied()
+            .ok_or_else(|| format!("routed prefill: no stacked expert tensor '{real}'"))
+    }
+
     /// After layer `l`'s prefill recipe of a tile: the layer's routed experts and tail, written
     /// to `xout`. `scratch` = the scratch table of the layer's kind. No-op unless the engine runs
     /// the routed MoE form. A spilled layer (`slots`) first has its missing experts staged and
@@ -335,6 +393,9 @@ impl RoutedPrefill {
                 .ok_or("routed prefill: layer scratch has no 'L_rid'")?;
             rt.stage_tile(dev, l, rid, spec.experts_per_tok, tile_len)?;
         }
+        if is_packed(spec, l as u64) {
+            self.expand_layer(dev, weights_addr, l)?;
+        }
         let recipe = if spilled { &self.staged } else { &self.recipes }
             .get(&rows)
             .ok_or_else(|| format!("routed-experts prefill recipe T={rows} was not prepared"))?;
@@ -346,11 +407,7 @@ impl RoutedPrefill {
             pool.insert(name.to_string(), addr);
         }
         for key in ["EW12", "EW3"] {
-            let real = format!("L{l}_{key}");
-            let &addr = weights_addr
-                .get(&real)
-                .ok_or_else(|| format!("routed prefill: no stacked expert tensor '{real}'"))?;
-            pool.insert(format!("L_{key}"), addr);
+            pool.insert(format!("L_{key}"), Self::stacked_addr(spec, weights_addr, l, key)?);
         }
         if spilled {
             for key in ["EW12", "EW3"] {
@@ -393,19 +450,20 @@ pub(super) struct SuperEnd {
     pub cancelled: bool,
 }
 
-/// The prefill of a load whose routed experts spill, for prompts of at least
+/// The prefill of a load that spills or packs experts, for prompts of at least
 /// [`SUPER_MIN_TILES`] full tiles: up to [`SUPER_TILES`] full tiles at a time run layer by layer
 /// instead of tile by tile. Per spilled layer, every expert in no slot is copied into the staging
 /// tensors ONCE for all the super-tile's tiles (`SlotRt::stage_all`), while the card runs the
 /// layer's attention or DeltaNet part of every tile; the layer's routed experts then run tile
 /// after tile, their ids turned into slot or staging indices on the card through the layer's
-/// prefill table (`build_prefill_routed_all_graph`). The tile loop instead stages, per tile and
+/// prefill table (`build_prefill_routed_all_graph`). A packed layer is expanded ONCE into the same
+/// staging tensors (`build_expand_all_graph`). The tile loop instead stages, per tile and
 /// spilled layer, the experts the tile routes to, after reading its routing back: the copies
 /// stall the card and the same experts cross PCIe once per tile.
 ///
 /// The arithmetic is the tile loop's: every tile runs the same recipes on the same rows (the
 /// layer recipes bound to the tile's parts of the super-tile buffers), so the rows of a tile
-/// are bit for bit the tile loop's. `None` when the load does not spill, the prompt is short,
+/// are bit for bit the tile loop's. `None` when the load keeps every expert in BF16, the prompt is short,
 /// or a mode needs the tile loop (calibration, prefill profile, drafter taps, lanes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_super(
@@ -426,13 +484,12 @@ pub(super) fn run_super(
     let taps = eng.specdec.as_ref().is_some_and(|sd| {
         (0..n_layers).any(|l| sd.prefill_io(l, 1, 2) != (1, 2))
     });
-    let ready = eng.moe_slots.is_some()
+    let ready = (eng.moe_slots.is_some() && eng.moe_rx.staged_all.is_some() || eng.moe_rx.expand_all.is_some())
         && eng.calib.is_none()
         && !eng.pf.opts.profile
         && eng.lanes.is_none()
         && !taps
-        && tile > 0
-        && eng.moe_rx.staged_all.is_some();
+        && tile > 0;
     if !ready || ((prompt_ids.len().saturating_sub(start)) as u64) / tile.max(1) < SUPER_MIN_TILES {
         return Ok(None);
     }
@@ -602,9 +659,15 @@ pub(super) fn run_super(
                     .get(&tile)
                     .ok_or_else(|| format!("routed-experts prefill recipe T={tile} was not prepared"))?
             };
+            if is_packed(&eng.spec, l as u64) {
+                eng.moe_rx.expand_layer(&eng.dev, &eng.weights_addr, l)?;
+            }
             let mut pool = BTreeMap::new();
             for key in ["EW12", "EW3"] {
-                pool.insert(format!("L_{key}"), eng.weights_addr[&format!("L{l}_{key}")]);
+                pool.insert(
+                    format!("L_{key}"),
+                    RoutedPrefill::stacked_addr(&eng.spec, &eng.weights_addr, l, key)?,
+                );
                 pool.insert(
                     format!("{}{key}", moe::STAGE_PFX),
                     eng.weights_addr.get(&format!("{}{key}", moe::STAGE_PFX)).copied().unwrap_or(0),

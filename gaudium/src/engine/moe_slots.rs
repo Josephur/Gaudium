@@ -52,7 +52,7 @@ use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
-    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
+    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
     ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
 };
 
@@ -112,8 +112,11 @@ const GATE_RELEASED: i32 = -2;
 
 /// Bytes of one expert in each stacked tensor: `EW12` (gate and up rows) and `EW3` (down).
 pub fn expert_bytes(spec: &ModelSpec) -> (u64, u64) {
-    let (hid, ef) = (spec.hidden, spec.moe_intermediate);
-    (2 * ef * hid * 2, ef * hid * 2)
+    let (h, f) = (spec.hidden, spec.moe_intermediate);
+    (
+        mp_mat_bf16(h, f.saturating_mul(2)).unwrap_or(u64::MAX),
+        mp_mat_bf16(f, h).unwrap_or(u64::MAX),
+    )
 }
 
 fn plan_kept(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> bool {
@@ -207,8 +210,7 @@ impl SlotPlan {
         // counts (`ms_alloc_fits_budget`, `ms_alloc_short_in_store`)
         let ms = MoeSlots {
             plan,
-            gate_ids: 0,
-            rows: 0,
+            ..MoeSlots::default()
         };
         let (mut sum, mut short) = (0u64, 0u64);
         let spill_slots = ms_spill_slots(plan, ne);
@@ -251,6 +253,7 @@ impl SlotPlan {
             plan: self.plan,
             gate_ids: ms_gate_ids(self.need).expect("checked in SlotPlan::new"),
             rows: self.rows,
+            ..MoeSlots::default()
         }
     }
 

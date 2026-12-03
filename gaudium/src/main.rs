@@ -465,12 +465,13 @@ fn print_usage() {
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
          \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
          \x20                       (faster decode, its own token stream)\n\
-         \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):\n\
-         \x20                       at most MB MiB of them on the card (slots and the prefill's\n\
-         \x20                       staging), the rest in host memory\n\
-         \x20                       and copied into a slot when a step routes to them (0 = off)\n\
+         \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at\n\
+         \x20                       most MB MiB of HBM, the prefill's staging included (0 = off);\n\
+         \x20                       --moe-cache-tier says where the rest is kept\n\
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
+         \x20 --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto\n\
+         \x20                       (default), packed or slots (see run --moe-cache-tier)\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -1061,12 +1062,16 @@ fn print_usage() {
          \x20                       geometry fits, else dense), dense (one masked wide MLP per\n\
          \x20                       layer) or routed (only the selected experts are read; its own\n\
          \x20                       token stream)\n\
-         \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of\n\
-         \x20                       them on the card (slots and the prefill's staging), the rest\n\
-         \x20                       in host memory and copied into a\n\
-         \x20                       slot when a step routes to them (0 = off, the default)\n\
+         \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,\n\
+         \x20                       the prefill's staging included (0 = off, the default)\n\
          \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\
          \x20                       fewer layers spill when it is lower)\n\
+         \x20 --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the\n\
+         \x20                       card as the FP8 checkpoint's own codes, expanded as a pass\n\
+         \x20                       routes to them (about half the HBM per layer); slots = in host\n\
+         \x20                       memory, copied into HBM slots when a step routes to them;\n\
+         \x20                       auto (default) = packed when the cap and the checkpoint allow\n\
+         \x20                       it, else slots\n\
          \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
          \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
          \x20                       dirty (also the KV rows earlier requests wrote) or full\n\
@@ -1441,6 +1446,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
+    let mut moe_cache_tier = gaudium::engine::qwen3::MoeCacheTier::Auto;
     let mut prefill_opts: Option<String> = None;
     let mut params = Qwen3GenParams::default();
     // (request, raw RGB8?, path / WxH:path): an image belongs to request 0 unless it follows a
@@ -1893,6 +1899,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
             }
+            "--moe-cache-tier" => moe_cache_tier = next_val(&mut i, "--moe-cache-tier")?.parse()?,
             "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -2098,6 +2105,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
     cfg.moe_cache_mb = moe_cache_mb;
     cfg.moe_cache_host_mb = moe_cache_host_mb;
+    cfg.moe_cache_tier = moe_cache_tier;
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
@@ -3562,6 +3570,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     opts.moe_cache_host_mb = mb;
                 }
+            }
+            "--moe-cache-tier" => {
+                let raw = next_val(&mut i, "--moe-cache-tier")?;
+                let (opts, t) = model_opt(&mut per_model, &raw, "--moe-cache-tier")?;
+                opts.moe_cache_tier = t.to_str().unwrap_or_default().parse()?;
             }
             "--precision" => {
                 let raw = next_val(&mut i, "--precision")?;
