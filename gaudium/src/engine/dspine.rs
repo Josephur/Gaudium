@@ -672,17 +672,54 @@ fn d_gemm_p(
     y_name: &str,
     site: &str,
 ) -> TensorId {
+    d_gemm_p_as(gb, pfx, dc, x, w_name, k, n, t, y_name, site, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn d_gemm_p_interm(
+    gb: &mut GraphBuilder,
+    pfx: &str,
+    dc: &DSpineCfg,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    site: &str,
+) -> TensorId {
+    d_gemm_p_as(gb, pfx, dc, x, w_name, k, n, t, y_name, site, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn d_gemm_p_as(
+    gb: &mut GraphBuilder,
+    pfx: &str,
+    dc: &DSpineCfg,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    site: &str,
+    y_persistent: bool,
+) -> TensorId {
     if !dc.fp8 {
-        return add_linear_bf16(gb, x, w_name, k, n, t, y_name);
+        return if y_persistent {
+            add_linear_bf16(gb, x, w_name, k, n, t, y_name)
+        } else {
+            super::super::add_linear_bf16_interm(gb, x, w_name, k, n, t, y_name)
+        };
     }
     use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
     let xq_name = format!("{pfx}{site}_xq8");
-    let xq = match gb.find_persistent_tensor(&xq_name) {
+    let xq = match gb.find_tensor(&xq_name) {
         Some(id) => id,
         None => {
             let cs =
                 gb.get_or_add_persistent_tensor(format!("ds_{site}_cs"), SynDataType::Float, &[1]);
-            let xq = gb.add_persistent_tensor(xq_name, SynDataType::Fp8_143, &[k, t]);
+            let xq = gb.add_intermediate(xq_name, SynDataType::Fp8_143, &[k, t]);
             // round half to even (`CAST_ROUND_HALF_NE`)
             let cp = ConvertToFp8Params { round_mode: 0 };
             gb.add_node(
@@ -698,7 +735,11 @@ fn d_gemm_p(
     let sa = gb.get_or_add_persistent_tensor(format!("ds_{site}_sa"), SynDataType::Float, &[1]);
     let w = gb.get_or_add_persistent_tensor(format!("{w_name}_f8"), SynDataType::Fp8_143, &[k, n]);
     let sb = gb.get_or_add_persistent_tensor(format!("{w_name}_f8s"), SynDataType::Float, &[n]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t]);
+    let y = if y_persistent {
+        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
+    } else {
+        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+    };
     let gp = Fp8GemmV2Params {
         transpose_a: 0,
         transpose_b: 1,
@@ -728,9 +769,25 @@ fn d_rmsnorm(
     hid: u64,
     t: u64,
 ) -> TensorId {
+    d_rmsnorm_as(gb, x, w_name, y_name, hid, t, true)
+}
+
+fn d_rmsnorm_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    y_name: &str,
+    hid: u64,
+    t: u64,
+    y_persistent: bool,
+) -> TensorId {
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t]);
-    let ir = gb.add_persistent_tensor(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
+    let y = if y_persistent {
+        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t])
+    } else {
+        gb.add_intermediate(y_name, SynDataType::Bf16, &[hid, t])
+    };
+    let ir = gb.add_intermediate(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
     gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, w, y, ir, 1e-6, false);
     y
 }
@@ -981,7 +1038,7 @@ fn append_spine_layer(
     let pfx = bpfx;
 
     let s_xin = fp8_site(l, "xin");
-    let q = d_gemm_p(
+    let q = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -993,7 +1050,7 @@ fn append_spine_layer(
         &format!("{ap}q"),
         &s_xin,
     );
-    let k = d_gemm_p(
+    let k = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1005,7 +1062,7 @@ fn append_spine_layer(
         &format!("{ap}k"),
         &s_xin,
     );
-    let v = d_gemm_p(
+    let v = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1035,7 +1092,7 @@ fn append_spine_layer(
     let mut prep = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let ap = sap(sl);
-        let qb = gb.add_persistent_tensor(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let qb = gb.add_intermediate(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
         let kblk =
             gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
         let vblk =
@@ -1067,7 +1124,7 @@ fn append_spine_layer(
             &[D_DH, rows, D_NKV],
         );
         let sc = gb.add_persistent_tensor(format!("{ap}sc"), SynDataType::Float, &[rows, r4, D_NKV]);
-        let sb = gb.add_persistent_tensor(format!("{ap}sb"), SynDataType::Float, &[128, r4, D_NKV]);
+        let sb = gb.add_intermediate(format!("{ap}sb"), SynDataType::Float, &[128, r4, D_NKV]);
         gb.op_batch_gemm(format!("{ap}qk_ctx"), qb, kcache, sc, false, true);
         gb.op_batch_gemm(format!("{ap}qk_blk"), qb, kblk, sb, false, true);
         scs.push((sc, sb, vcache));
@@ -1076,7 +1133,7 @@ fn append_spine_layer(
     for (sl, &(sc, sb, _)) in slots.iter().zip(&scs) {
         let ap = sap(sl);
         let pc = gb.add_persistent_tensor(format!("{ap}Pc"), SynDataType::Bf16, &[rows, r4, D_NKV]);
-        let pb = gb.add_persistent_tensor(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
+        let pb = gb.add_intermediate(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
         gb.add_node(
             if dc.ring > 0 {
                 "gaudium_ds_softr"
@@ -1093,9 +1150,9 @@ fn append_spine_layer(
     let mut aos = Vec::with_capacity(slots.len());
     for (((sl, &(pc, pb)), &(_, _, vcache)), &(_, _, vblk)) in slots.iter().zip(&ps).zip(&scs).zip(&prep) {
         let ap = sap(sl);
-        let aoc = gb.add_persistent_tensor(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-        let aob = gb.add_persistent_tensor(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-        let ao = gb.add_persistent_tensor(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let aoc = gb.add_intermediate(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let aob = gb.add_intermediate(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let ao = gb.add_intermediate(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
         gb.op_batch_gemm(format!("{ap}pv_ctx"), pc, vcache, aoc, false, false);
         gb.op_batch_gemm(format!("{ap}pv_blk"), pb, vblk, aob, false, false);
         gb.op_add_bf16(format!("{ap}ao_add"), aoc, aob, ao);
@@ -1104,7 +1161,11 @@ fn append_spine_layer(
     let mut cores = Vec::with_capacity(slots.len());
     for (sl, &ao) in slots.iter().zip(&aos) {
         let ap = sap(sl);
-        let core = gb.add_persistent_tensor(format!("{ap}core"), SynDataType::Bf16, &[D_QD, tb]);
+        let core = if dc.fp8 {
+            gb.add_intermediate(format!("{ap}core"), SynDataType::Bf16, &[D_QD, tb])
+        } else {
+            gb.add_persistent_tensor(format!("{ap}core"), SynDataType::Bf16, &[D_QD, tb])
+        };
         gb.add_node(
             "gaudium_df_post",
             format!("{ap}attn_post"),
@@ -1115,7 +1176,7 @@ fn append_spine_layer(
         cores.push(core);
     }
     let core = cat_slot_cols(gb, &cores, SynDataType::Bf16, &[D_QD, t], 1, &format!("{ap}core_all"));
-    let attn = d_gemm_p(
+    let attn = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1128,11 +1189,11 @@ fn append_spine_layer(
         &fp8_site(l, "core"),
     );
 
-    let h = gb.add_persistent_tensor(format!("{ap}x2"), SynDataType::Bf16, &[hid, t]);
+    let h = gb.add_intermediate(format!("{ap}x2"), SynDataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{ap}x2_add"), resid, attn, h);
-    let h2 = d_rmsnorm(gb, h, &format!("{lp}w_post"), &format!("{ap}h2"), hid, t);
+    let h2 = d_rmsnorm_as(gb, h, &format!("{lp}w_post"), &format!("{ap}h2"), hid, t, !dc.fp8);
     let s_h2 = fp8_site(l, "h2");
-    let gt = d_gemm_p(
+    let gt = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1144,7 +1205,7 @@ fn append_spine_layer(
         &format!("{ap}gate"),
         &s_h2,
     );
-    let up = d_gemm_p(
+    let up = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1156,11 +1217,15 @@ fn append_spine_layer(
         &format!("{ap}up"),
         &s_h2,
     );
-    let act = gb.add_persistent_tensor(format!("{ap}act"), SynDataType::Bf16, &[inter, t]);
+    let act = gb.add_intermediate(format!("{ap}act"), SynDataType::Bf16, &[inter, t]);
     gb.op_silu_bf16(format!("{ap}silu"), gt, act);
-    let m = gb.add_persistent_tensor(format!("{ap}m"), SynDataType::Bf16, &[inter, t]);
+    let m = if dc.fp8 {
+        gb.add_intermediate(format!("{ap}m"), SynDataType::Bf16, &[inter, t])
+    } else {
+        gb.add_persistent_tensor(format!("{ap}m"), SynDataType::Bf16, &[inter, t])
+    };
     gb.op_mult_bf16(format!("{ap}swiglu"), act, up, m);
-    let mo = d_gemm_p(
+    let mo = d_gemm_p_interm(
         gb,
         pfx,
         dc,
@@ -1172,15 +1237,15 @@ fn append_spine_layer(
         &format!("{ap}mlp"),
         &fp8_site(l, "m"),
     );
-    let raw = gb.add_persistent_tensor(format!("{ap}out"), SynDataType::Bf16, &[hid, t]);
+    let raw = gb.add_intermediate(format!("{ap}out"), SynDataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{ap}out_add"), h, mo, raw);
 
     // ---- code bridge ----
     // (the read, the three GEMMs and the norms run over every slot's rows; the code, message
     // and finish kernels treat row 0 of a block as its anchor, so they run per slot)
     let (c, r) = (dc.code_size, dc.rank);
-    let nrm = gb.add_persistent_tensor(format!("{ap}bn"), SynDataType::Bf16, &[hid, t]);
-    let rms = gb.add_persistent_tensor(format!("{ap}brms"), SynDataType::Float, &[64, t]);
+    let nrm = gb.add_intermediate(format!("{ap}bn"), SynDataType::Bf16, &[hid, t]);
+    let rms = gb.add_intermediate(format!("{ap}brms"), SynDataType::Float, &[64, t]);
     gb.add_node(
         "gaudium_ds_read",
         format!("{ap}bread"),
@@ -1188,7 +1253,7 @@ fn append_spine_layer(
         &[nrm, rms],
         &[],
     );
-    let z = add_linear_bf16(gb, nrm, &format!("ds_R{l}"), hid, c, t, &format!("{ap}bz"));
+    let z = super::super::add_linear_bf16_interm(gb, nrm, &format!("ds_R{l}"), hid, c, t, &format!("{ap}bz"));
     let cb = gb.get_or_add_persistent_tensor("ds_cb", SynDataType::Bf16, &[c, vocab]);
     let zs = split_slot_cols(gb, z, SynDataType::Bf16, c, &widths, &format!("{ap}bz_split"), |j| {
         format!("{}D{l}_bz", slots[j].pfx)
@@ -1196,7 +1261,7 @@ fn append_spine_layer(
     let mut codes_s = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let sp = format!("{}D{l}_", sl.pfx);
-        let codes = gb.add_persistent_tensor(format!("{sp}bcodes"), SynDataType::Bf16, &[c, tb]);
+        let codes = gb.add_intermediate(format!("{sp}bcodes"), SynDataType::Bf16, &[c, tb]);
         gb.add_node(
             "gaudium_ds_codes",
             format!("{sp}bcode"),
@@ -1207,7 +1272,7 @@ fn append_spine_layer(
         codes_s.push(codes);
     }
     let codes = cat_slot_cols(gb, &codes_s, SynDataType::Bf16, &[c, t], 1, &format!("{ap}bcodes_all"));
-    let pk = add_linear_bf16(gb, codes, "ds_PW", c, 3 * r, t, &format!("{ap}bpk"));
+    let pk = super::super::add_linear_bf16_interm(gb, codes, "ds_PW", c, 3 * r, t, &format!("{ap}bpk"));
     let gbias = gb.get_or_add_persistent_tensor("ds_gb", SynDataType::Float, &[r]);
     let pks = split_slot_cols(gb, pk, SynDataType::Bf16, 3 * r, &widths, &format!("{ap}bpk_split"), |j| {
         format!("{}D{l}_bpk", slots[j].pfx)
@@ -1215,7 +1280,7 @@ fn append_spine_layer(
     let mut msg_s = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let sp = format!("{}D{l}_", sl.pfx);
-        let msg = gb.add_persistent_tensor(format!("{sp}bmsg"), SynDataType::Bf16, &[r, tb]);
+        let msg = gb.add_intermediate(format!("{sp}bmsg"), SynDataType::Bf16, &[r, tb]);
         gb.add_node(
             "gaudium_ds_msg",
             format!("{sp}bmsgk"),
@@ -1391,8 +1456,8 @@ pub fn append_block_pass_slots(
     } else {
         add_linear_bf16(gb, hf, lm_name, hid, vocab, t, &format!("{pfx}blk_logits"))
     };
-    let pv = gb.add_persistent_tensor(format!("{pfx}blk_pv"), SynDataType::Float, &[64, TOPK, TOPK_CH, t]);
-    let pi = gb.add_persistent_tensor(format!("{pfx}blk_pi"), SynDataType::Int32, &[64, TOPK, TOPK_CH, t]);
+    let pv = gb.add_intermediate(format!("{pfx}blk_pv"), SynDataType::Float, &[64, TOPK_CH, t]);
+    let pi = gb.add_intermediate(format!("{pfx}blk_pi"), SynDataType::Int32, &[64, TOPK_CH, t]);
     gb.add_node("gaudium_df_topk1", format!("{pfx}blk_topk1"), &[logits], &[pv, pi], &[]);
     // a subset's row indices map back to token ids; every row in id order needs no map
     let mapped = ds_draft_mapped(dc.nvd, vocab);
@@ -3163,11 +3228,18 @@ pub(crate) mod tests {
             d1("D0_W_gate_f8s"),
             Some((SynDataType::Float, vec![17_408]))
         );
+        let all1 = g1.all_tensor_specs();
+        let d1_all = |n: &str| {
+            all1.iter()
+                .find(|t| t.0 == n)
+                .map(|t| (t.1, t.2.clone()))
+        };
         assert_eq!(
-            d1("D2_h2_xq8"),
+            d1_all("D2_h2_xq8"),
             Some((SynDataType::Fp8_143, vec![5120, 16]))
         );
-        assert_eq!(s1.iter().filter(|t| t.0 == "D2_h2_xq8").count(), 1);
+        assert_eq!(all1.iter().filter(|t| t.0 == "D2_h2_xq8").count(), 1);
+        assert_eq!(d1("D2_h2_xq8"), None);
         assert_eq!(d1("ds_D4_m_cs"), Some((SynDataType::Float, vec![1])));
         // the context pass keeps the BF16 key / value projections; the other BF16 layer
         // matrices are gone from the graph (and from the device plan)
@@ -3264,12 +3336,14 @@ pub(crate) mod tests {
         dc.block = 32;
         let gb = super::super::build_spec_step_graph(&spec, 4096, 1, 32, 32, Some(&dc), &[]);
         let specs = gb.persistent_tensor_specs();
+        let all = gb.all_tensor_specs();
         let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        let all_dims = |n: &str| all.iter().find(|t| t.0 == n).map(|t| t.2.clone());
         assert_eq!(dims("next_ids"), Some(vec![32]));
         assert_eq!(dims("blk_drafts"), Some(vec![31]));
         assert_eq!(dims("blk_scores"), Some(vec![16, 16, 31]));
         assert_eq!(dims("df_ids_blk"), Some(vec![32]));
-        assert_eq!(dims("D0_qb"), Some(vec![128, 128, 8]));
+        assert_eq!(all_dims("D0_qb"), Some(vec![128, 128, 8]));
         assert_eq!(dims("D0_kblk"), Some(vec![128, 128, 8]));
     }
 

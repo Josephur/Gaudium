@@ -827,8 +827,8 @@ pub fn append_block_pass_slots(
     } else {
         add_linear_bf16(gb, hf, lm_name, hid, vocab, t, "blk_logits")
     };
-    let pv = gb.add_persistent_tensor("blk_pv", SynDataType::Float, &[64, TOPK, TOPK_CH, t]);
-    let pi = gb.add_persistent_tensor("blk_pi", SynDataType::Int32, &[64, TOPK, TOPK_CH, t]);
+    let pv = gb.add_intermediate("blk_pv", SynDataType::Float, &[64, TOPK_CH, t]);
+    let pi = gb.add_intermediate("blk_pi", SynDataType::Int32, &[64, TOPK_CH, t]);
     gb.add_node("gaudium_df_topk1", "blk_topk1", &[logits], &[pv, pi], &[]);
     let cand_name = if dv { "blk_cand_l" } else { "blk_cand" };
     let mut cand = gb.add_persistent_tensor(cand_name, SynDataType::Int32, &[TOPK, t]);

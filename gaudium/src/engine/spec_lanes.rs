@@ -438,8 +438,10 @@ mod tests {
         // and so is the draft readout
         assert_eq!(count(&views, "gaudium_df_topk1"), count(&solo_views, "gaudium_df_topk1"));
         let specs = g.persistent_tensor_specs();
+        let all = g.all_tensor_specs();
         let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
-        assert_eq!(dims("L3_qg"), Some(vec![spec.qg_dim(), 24]));
+        let all_dims = |n: &str| all.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        assert_eq!(all_dims("L3_qg"), Some(vec![spec.qg_dim(), 24]));
         for j in 0..3 {
             assert_eq!(dims(&format!("s{j}_ids")), Some(vec![8]));
             assert_eq!(dims(&format!("s{j}_next_ids")), Some(vec![dc.block]));
@@ -482,8 +484,10 @@ mod tests {
         let m = build_batched_spec_step_graph(&spec, 16384, 1, &[16, 8, 8], 16, &draft, &rp, false);
         assert_eq!(m.recipe_name(), "g_spec_dsr_B3_T16x1_8x2_C1");
         let mspecs = m.persistent_tensor_specs();
+        let mall = m.all_tensor_specs();
         let mdims = |n: &str| mspecs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
-        assert_eq!(mdims("L3_qg"), Some(vec![spec.qg_dim(), 32]));
+        let mall_dims = |n: &str| mall.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        assert_eq!(mall_dims("L3_qg"), Some(vec![spec.qg_dim(), 32]));
         assert_eq!(mdims("s0_ids"), Some(vec![16]));
         assert_eq!(mdims("s1_ids"), Some(vec![8]));
         assert_eq!(mdims("s0_emitted"), Some(vec![16]));

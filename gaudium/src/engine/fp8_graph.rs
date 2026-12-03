@@ -120,14 +120,43 @@ pub fn add_linear_fp8(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    let site = gb.tensor_name(x).to_owned();
+    add_linear_fp8_as(gb, x, w_name, k, n, t, y_name, true)
+}
+
+pub fn add_linear_fp8_interm(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    add_linear_fp8_as(gb, x, w_name, k, n, t, y_name, false)
+}
+
+/// Resolves `(site, xq, sa)` for an FP8 GEMM input `x`.
+///
+/// `x` may be either the BF16 activation tensor `<site>` (in which case `<site>_xq` is reused if a
+/// fused producer already emitted it, or cast once via `convert_to_fp8_bf16`) or an already-cast
+/// FP8 tensor named `<site>_xq`.
+fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u64) -> (TensorId, TensorId) {
+    let raw_name = gb.tensor_name(x).to_owned();
+    if gb.tensor_dtype(x) == SynDataType::Fp8_143 {
+        if let Some(site) = raw_name.strip_suffix("_xq") {
+            let sa =
+                gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
+            return (x, sa);
+        }
+    }
+    let site = raw_name;
     let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
     let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
     let xq_name = format!("{site}_xq");
-    let xq = match gb.find_persistent_tensor(&xq_name) {
+    let xq = match gb.find_tensor(&xq_name) {
         Some(id) => id,
         None => {
-            let xq = gb.add_persistent_tensor(xq_name, SynDataType::Fp8_143, &[k, t]);
+            let xq = gb.add_intermediate(xq_name, SynDataType::Fp8_143, &[k, t]);
             let cp = ConvertToFp8Params {
                 round_mode: CAST_ROUND_HALF_NE,
             };
@@ -141,9 +170,28 @@ pub fn add_linear_fp8(
             xq
         }
     };
+    (xq, sa)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_linear_fp8_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    y_persistent: bool,
+) -> TensorId {
+    let (xq, sa) = resolve_fp8_input(gb, x, k, t);
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Fp8_143, &[k, n]);
     let sb = gb.get_or_add_persistent_tensor(format!("{w_name}_scale"), SynDataType::Float, &[n]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t]);
+    let y = if y_persistent {
+        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
+    } else {
+        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+    };
     let gp = Fp8GemmV2Params {
         transpose_a: 0,
         transpose_b: 1,
@@ -332,13 +380,16 @@ mod tests {
         let u = add_linear_fp8(&mut gb, h2, "L0_W_up", 64, 128, 4, "L0_up");
         assert_ne!(g, u);
         let specs = gb.persistent_tensor_specs();
-        let count = |n: &str| specs.iter().filter(|s| s.0 == n).count();
-        assert_eq!(count("L0_h2_xq"), 1);
-        assert_eq!(count("L0_h2_cs"), 1);
-        assert_eq!(count("L0_h2_sa"), 1);
-        assert_eq!(count("L0_W_gate_scale"), 1);
-        assert_eq!(count("L0_W_up_scale"), 1);
-        let xq = specs.iter().find(|s| s.0 == "L0_h2_xq").unwrap();
+        let all = gb.all_tensor_specs();
+        let count_p = |n: &str| specs.iter().filter(|s| s.0 == n).count();
+        let count_all = |n: &str| all.iter().filter(|s| s.0 == n).count();
+        assert_eq!(count_p("L0_h2_xq"), 0);
+        assert_eq!(count_all("L0_h2_xq"), 1);
+        assert_eq!(count_p("L0_h2_cs"), 1);
+        assert_eq!(count_p("L0_h2_sa"), 1);
+        assert_eq!(count_p("L0_W_gate_scale"), 1);
+        assert_eq!(count_p("L0_W_up_scale"), 1);
+        let xq = all.iter().find(|s| s.0 == "L0_h2_xq").unwrap();
         assert_eq!(xq.1, SynDataType::Fp8_143);
         assert_eq!(xq.3, 64 * 4);
         let w = specs.iter().find(|s| s.0 == "L0_W_gate").unwrap();

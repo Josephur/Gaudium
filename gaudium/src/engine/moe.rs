@@ -928,7 +928,8 @@ pub(crate) mod tests {
                 "layer recipe must leave {src} for the experts recipe"
             );
         }
-        assert_eq!(lin.declared_intermediate_bytes(), 0);
+        // Dead single-consumer activations and FP8 casts are compiler-placed intermediates.
+        assert!(lin.declared_intermediate_bytes() > 0);
         let att = build_prefill_attn_layer_graph(&spec, 4, 8192, 2, &elfs);
         let anames: Vec<String> = att
             .persistent_tensor_specs()
@@ -1130,10 +1131,13 @@ pub(crate) mod tests {
                 "L_h2_sa",
                 "L_m_cs",
                 "L_core_cs",
-                "L_h2_xq",
             ] {
                 assert!(names.iter().any(|x| x == n), "missing {n}");
             }
+            assert!(
+                gb.all_tensor_specs().iter().any(|s| s.0 == "L_h2_xq"),
+                "missing intermediate L_h2_xq"
+            );
         }
 
         let mut weights = BTreeMap::new();

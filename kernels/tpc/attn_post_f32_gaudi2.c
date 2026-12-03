@@ -7,10 +7,22 @@
 //  in1 qg bf16 {12288, T}   out0 core bf16 {6144, T}, natural channel order (interleaving conversion).   index space: 24 heads.  scalars: T
 //  -DATT_DH=128 (plain Qwen3, GUID gaudium_attn128_post): ao f32 {128, GQ T, NKV} (lane order), no output gate (qg is not read; the
 //  input stays so the node keeps one signature), core bf16 {128 NH, T} = the interleaving conversion of the f32 row.
+#ifdef FP8_OUT
+void main(tensor ao, tensor qg, tensor cs, tensor core, int T)
+#else
 void main(tensor ao, tensor qg, tensor core, int T)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
+#ifdef FP8_OUT
+    // Load scalar cast multiplier through the L2-cached tensor load path (avoids multi-TPC scalar ld_g contention).
+    float64 cs0 = v_f32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, cs);
+    cs0 = v_f32_shuffle_b(cs0, (uchar256)0x80, 0, cs0);
+    cs0 = v_f32_mov_dual_group_all_b(cs0, 0xFFFFFFFF, 0, 0, 0, 0, MkWrA(0b11, 0b11, 0b11, 0b11), cs0);
+    float128 cs_pair; cs_pair.v1 = cs0; cs_pair.v2 = cs0;
+    const bfloat128 cs_v = v_convert_f32_to_bf16_all_b(cs_pair);
+#endif
 #if ATT_DH == 128
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
         for (int t = 0; t < T; ++t) {
@@ -35,8 +47,15 @@ void main(tensor ao, tensor qg, tensor core, int T)
             r1.v1 = o1.v1 * v_sigmoid_f32(g1.v1); r1.v2 = o1.v2 * v_sigmoid_f32(g1.v2);
             r2.v1 = o2.v1 * v_sigmoid_f32(g2.v1); r2.v2 = o2.v2 * v_sigmoid_f32(g2.v2);
             int5 cc = {256 * h, t, 0, 0, 0};
+#ifdef FP8_OUT
+            bfloat256 qp;
+            qp.v1 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r1), cs_v);
+            qp.v2 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(r2), cs_v);
+            v_f8_st_tnsr(cc, core, convert_bfloat256_to_minifloat256(qp, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+#else
             v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(r1)); cc[0] = 256 * h + 128;
             v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(r2));
+#endif
         }
     }
 }
