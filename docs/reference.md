@@ -333,8 +333,9 @@ Serve options:
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
-                        Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine
-                        drafter whose verify rows are replayed or checkpointed:
+                        Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
+                        drafter, a DFlash2 drafter or their own MTP head, with verify
+                        rows that are replayed or checkpointed:
                         lanes take the replay form (no per-row state copies, about
                         2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY
                         names a form. With replay each lane verifies at a width of

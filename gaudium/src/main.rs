@@ -362,8 +362,9 @@ fn print_usage() {
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
-         \x20                       Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine\n\
-         \x20                       drafter whose verify rows are replayed or checkpointed:\n\
+         \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
+         \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
+         \x20                       rows that are replayed or checkpointed:\n\
          \x20                       lanes take the replay form (no per-row state copies, about\n\
          \x20                       2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY\n\
          \x20                       names a form. With replay each lane verifies at a width of\n\

@@ -620,6 +620,10 @@ $(KDIR)/libgaudium_st.so: $(GLUE_SRC)/st_glue.cpp $(GLUE_SRC)/elf_record.inc | $
 $(KDIR)/df_softr_gaudi2.o: $(TPC_SRC)/ds_softr_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBIDIR -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/df_softr_gaudi2.o
+# df_convb: the DFlash2 convolution over several lanes' draft blocks side by side
+$(KDIR)/df_convb_gaudi2.o: $(TPC_SRC)/df_conv_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBLOCKS -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/df_convb_gaudi2.o
 $(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 

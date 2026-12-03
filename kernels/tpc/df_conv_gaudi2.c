@@ -1,4 +1,6 @@
 // gaudium_df_conv: DFlash2 two-tap dynamic grouped convolution over the T rows of one draft block (block = the T rows).
+// -DBLOCKS (gaudium_df_convb): T rows = draft blocks of blk rows side by side (one per lane); the second tap is absent on every
+// block's first row.
 //   y[t, c] = (base[0][c] + delta[t, 0, g]) * x[t, c] + (base[1][c] + delta[t, 1, g]) * x[t-1, c] * [t >= 1],   g = c / 16
 //  in0 x    bf16 {H, T}             in1 coef f32 {H/4, T}: feature f = side*(H/8) + tap*toff + g, toff = H/16 (kernel_projection output;
 //                                   H = 5120: 1280 features, side 640, toff 320; H = 2560 (Qwen3.8-Flash-Next drafter): 640, 320, 160)
@@ -10,7 +12,11 @@
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REP_GROUP(a, gs) MOVDG_ALL((a), gs, gs, gs, gs, (a))
 
+#ifdef BLOCKS
+void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int toff, int blk)
+#else
 void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int toff)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -26,6 +32,9 @@ void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int tof
         float64 b0a = v_f32_ld_tnsr_b(bc, base); bc[0] = c0 + 64; float64 b0b = v_f32_ld_tnsr_b(bc, base);
         bc[1] = 1; bc[0] = c0; float64 b1a = v_f32_ld_tnsr_b(bc, base); bc[0] = c0 + 64; float64 b1b = v_f32_ld_tnsr_b(bc, base);
         float64 pa = 0.f, pb = 0.f;   // previous row
+#ifdef BLOCKS
+        int left = 0;                 // rows left in the current block
+#endif
         for (int t = 0; t < T; ++t) {
             int5 xc = {c0, t, 0, 0, 0};
             float128 xf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, x));
@@ -35,7 +44,16 @@ void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int tof
             d1 = v_f32_shuffle_b(REP_GROUP(d1, 0), pat, 0, d1);
             float128 o;
             o.v1 = (b0a + d0) * xf.v1; o.v2 = (b0b + d0) * xf.v2;
-            if (t >= 1) { o.v1 = v_f32_mac_b(b1a + d1, pa, o.v1); o.v2 = v_f32_mac_b(b1b + d1, pb, o.v2); }
+#ifdef BLOCKS
+            const int first = (left == 0);
+            if (first) left = blk;
+            left -= 1;
+            if (!first) {
+#else
+            if (t >= 1) {
+#endif
+                o.v1 = v_f32_mac_b(b1a + d1, pa, o.v1); o.v2 = v_f32_mac_b(b1b + d1, pb, o.v2);
+            }
             v_bf16_st_tnsr(xc, y, v_convert_f32_to_bf16_all_b(o));
             pa = xf.v1; pb = xf.v2;
         }
