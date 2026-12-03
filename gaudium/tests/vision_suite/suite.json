@@ -1,5 +1,5 @@
 {
-  "about": "Vision regression suite (gaudium --vision-suite). Each model x method row is one engine load that serves the text request, every image case, then the text request again, each under every sampler setting and each against its own K=0 reference. A further model family or drafter is one more models / methods entry here. Paths: relative model names and {models} resolve in --models <dir>; images are relative to this file.",
+  "about": "Vision regression suite (gaudium --vision-suite). Each model x method row is one engine load that serves the text request, every image case, then the text request again, each under every sampler setting and each against its own K=0 reference. A model's own 'images' replace a case's picture by the same one at another size, for a model that misreads the shared one in plain decode too. A further model family or drafter is one more models / methods entry here. Paths: relative model names and {models} resolve in --models <dir>; images are relative to this file.",
   "args": ["--chat", "--no-think", "--max-new", "48"],
   "samplings": ["0", "0.7:20:0.95:0:7"],
   "text": {
@@ -55,6 +55,7 @@
       "name": "qwen3.6-35b-a3b-fp8",
       "model": "Qwen3.6-35B-A3B-FP8",
       "args": ["--precision", "fp8", "--moe-form", "routed", "--fp8-act", "{models}/Qwen3.6-35B-A3B-FP8-gaudium-pc/act_scales_lc_v2.txt"],
+      "images": {"number.png": "number-960.png"},
       "methods": [
         {"name": "k0", "args": []},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen3.6-35B-A3B-DFlash2"]},
