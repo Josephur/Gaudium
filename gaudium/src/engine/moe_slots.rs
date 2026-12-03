@@ -52,7 +52,7 @@ use crate::moe_cache::LayerBook;
 use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
-    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room,
+    ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
     ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
 };
 
@@ -66,6 +66,22 @@ fn part_at(base: u64, j: u64, x: u64, each: u64) -> Result<u64, String> {
     ms_part_off(j, each)
         .and_then(|o| base.checked_add(o))
         .ok_or_else(|| format!("moe cache: part {j} of {each} bytes overflows"))
+}
+
+/// Address of part `t` of `rows` rows of `width` bytes in the buffer at `base`, which the load
+/// sized for `parts` parts of `tile` rows.
+pub(crate) fn super_part(base: u64, t: u64, parts: u64, rows: u64, tile: u64, width: u64) -> Result<u64, String> {
+    if !msp_room(t, parts, rows, tile) {
+        return Err(format!("super-tile prefill: no room for part {t} of {rows} rows in {parts} parts of {tile}"));
+    }
+    msp_off(t, rows, width)
+        .and_then(|o| base.checked_add(o))
+        .ok_or_else(|| format!("super-tile prefill: part {t} of {rows} x {width} bytes overflows"))
+}
+
+/// Address of spilled layer `li`'s prefill table (`ne` i32) of the super-tile's `n` tables at `ptab`.
+pub(crate) fn prefill_table_at(ptab: u64, li: u64, n: u64, ne: u64) -> Result<u64, String> {
+    super_part(ptab, li, n, 1, 1, ne * 4)
 }
 
 /// Address of an expert's `EW3` half inside its record of `e12 + e3` bytes at `rec` (host store):
@@ -484,7 +500,8 @@ impl SlotRt {
             dev.alloc_pinned(b.max(256))
                 .map_err(|e| format!("moe cache: pinned buffer: {e}"))
         };
-        let rid_buf = pin(dev, (spec.experts_per_tok * max_tile * 4) as usize)?;
+        // a tile's routing ids, or a layer's whole prefill table
+        let rid_buf = pin(dev, (spec.experts_per_tok * max_tile).max(spec.n_experts) as usize * 4)?;
         let ctl_buf = pin(dev, 256)?;
         let poll_buf = pin(dev, poll_bytes)?;
         let one_buf = pin(dev, blk)?;
@@ -714,6 +731,77 @@ impl SlotRt {
         self.rid_buf.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
         dev.copy_h2d_pinned_sync(&self.rid_buf, bytes.len(), rid_addr)
             .map_err(|e| format!("write the tile's slot indices: {e}"))?;
+        let st = &self.shared.stats;
+        st.staged.fetch_add(staged, Ordering::Relaxed);
+        st.stage_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(staged)
+    }
+}
+
+impl SlotRt {
+    /// Super-tile prefill of spilled layer `layer` (`engine/moe_rt.rs`): copies EVERY expert in
+    /// no slot into the staging tensors (the `j`-th of them to staging part `j`) and writes the
+    /// layer's prefill table, which names every expert's index for the expert-select node: its
+    /// slot, or `ms_stage_sid(s, j)` past the slots. `ptab` is the start of the tables, one part
+    /// of `E` entries per spilled layer. The copies run on the H2D stream and are synchronised
+    /// before it returns; the caller has made sure no launch still reads the staging tensors.
+    /// It changes no slot. Returns the number of staged experts.
+    pub fn stage_all(&mut self, dev: &HpuDevice, layer: usize, ptab: u64) -> Result<u64, String> {
+        let t0 = Instant::now();
+        let li = self
+            .layers
+            .iter()
+            .position(|&l| l == layer)
+            .ok_or_else(|| format!("moe cache: layer {layer} is not spilled"))?;
+        let (s, x) = self
+            .plan
+            .moe_slots()
+            .spill(self.plan.n_experts)
+            .ok_or("moe cache: nothing spills")?;
+        let ne = self.plan.n_experts;
+        let (e12, e3) = (self.plan.e12, self.plan.e3);
+        let ls = self.plan.store_layers();
+        let base = self.host.map.as_ptr();
+        let books = self.shared.books.lock().map_err(|_| "moe cache: book lock poisoned")?;
+        let book = &books[li];
+        let mut table = Vec::with_capacity(ne as usize);
+        let mut staged = 0u64;
+        for e in 0..ne {
+            let v = match book.resident(e as usize) {
+                Some(slot) => slot as u64,
+                None => {
+                    let src = store_off(li as u64, ls, e, ne, e12 + e3)?;
+                    let d12 = part_at(self.stage_ew12, staged, x, e12)
+                        .map_err(|err| format!("layer {layer} has more than {x} experts in no slot: {err}"))?;
+                    let d3 = part_at(self.stage_ew3, staged, x, e3)?;
+                    let src3 = ew3_at(src, e12, e3)?;
+                    // SAFETY: inside the mapped host store; the h2d stream is synchronised
+                    // below, before the store or the staging tensors are used again.
+                    unsafe {
+                        dev.enqueue_h2d_raw(base.add(src as usize), e12, d12)
+                            .and_then(|_| dev.enqueue_h2d_raw(base.add(src3 as usize), e3, d3))
+                    }
+                    .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
+                    let sid = ms_stage_sid(s, staged).ok_or("moe cache: staged index overflow")?;
+                    staged += 1;
+                    sid
+                }
+            };
+            table.push(i32::try_from(v).map_err(|_| "moe cache: table entry overflow")?);
+        }
+        drop(books);
+        let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if bytes.len() > self.rid_buf.len() {
+            return Err("moe cache: the prefill table exceeds its pinned buffer".into());
+        }
+        self.rid_buf.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+        let dst = prefill_table_at(ptab, li as u64, self.layers.len() as u64, ne)?;
+        // SAFETY: the pinned buffer of this runtime, untouched until the h2d stream is
+        // synchronised below.
+        unsafe { dev.enqueue_h2d_raw(self.rid_buf.as_mut_ptr(), bytes.len() as u64, dst) }
+            .map_err(|e| format!("write the prefill table of layer {layer}: {e}"))?;
+        // SAFETY: the h2d stream of this device.
+        unsafe { dev.sync_stream(dev.h2d_stream()) }.map_err(|e| format!("staging copies: {e}"))?;
         let st = &self.shared.stats;
         st.staged.fetch_add(staged, Ordering::Relaxed);
         st.stage_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);

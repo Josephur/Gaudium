@@ -113,7 +113,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 ))?;
             }
         }
-        moe_rt::RoutedPrefill::prepare(&spec, prefill_tile, &api, &cache, &driver_version, true)?;
+        moe_rt::RoutedPrefill::prepare(&spec, prefill_tile, &elf_hashes, &api, &cache, &driver_version, true)?;
         let samp_eager: Vec<u64> = if cfg.spec.is_none() && max_chunks <= 8 {
             (1..=max_chunks).collect()
         } else if max_chunks > 1 {

@@ -1736,6 +1736,7 @@ impl Qwen3Engine {
         // the HBM plan below settles the width
         let mut pf = prefill::TileRt::new(pf_opts, &spec, &kenv, &elf_hashes)?;
         let prefill_tile = pf.tile();
+        let super_tile = prefill_tile; // [moe hook] the tile the super-tile buffers are sized for
 
         // 3. Load SynapseAI & open Gaudi 2 device
         let api =
@@ -1871,6 +1872,10 @@ impl Qwen3Engine {
             let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
             weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * p.e12);
             weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * p.e3);
+            // the super-tile prefill's buffers (tile parts of the widest tile candidate)
+            for (name, bytes) in moe_rt::super_specs(&spec, super_tile, n_spilled as u64)? {
+                step_act_specs.insert(name, bytes);
+            }
         }
         // step taps: the tapped tensors' further buffers and the radar's summaries, each with
         // the room to lie in one address window of the NIC cores
@@ -1941,6 +1946,7 @@ impl Qwen3Engine {
         let mut moe_rx = moe_rt::RoutedPrefill::prepare(
             &spec,
             prefill_tile,
+            &elf_hashes,
             &api,
             &cache,
             &driver_version,
@@ -2878,6 +2884,7 @@ impl Qwen3Engine {
         for (name, &bytes) in &step_act_specs {
             step_act_addr.insert(name.clone(), suballoc(&mut act_arena, bytes)?);
         }
+        moe_rx.set_super(&step_act_addr, super_tile); // [moe hook] super-tile prefill buffers
         // step taps: each buffer a core reads is placed in its room, in one window
         ins_rt::place(&tap_lens, &mut step_act_addr)?;
         // [lanes] the batched step's buffers and its inputs / outputs
@@ -3244,7 +3251,10 @@ impl Qwen3Engine {
         );
 
         let logits_bytes = (spec.vocab as usize) * 2;
-        let stage_io_bytes = logits_bytes.max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8).max(4096);
+        let stage_io_bytes = logits_bytes
+            .max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8)
+            .max(moe_rt::super_host_bytes(&spec, super_tile)? as usize)
+            .max(4096);
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
@@ -4194,6 +4204,30 @@ impl Qwen3Engine {
                     // started from; an odd count would flip it like the single-tile loop does
                     if has_gdn && w.tiles % 2 == 1 {
                         gdn_parity ^= 1;
+                    }
+                }
+            }
+
+            // [moe hook] a load whose routed experts spill: full tiles run layer by layer in
+            // super-tiles (every expert in no slot staged once per spilled layer and super-tile)
+            if !stopped_by_cancel {
+                if let Some(end) = moe_rt::run_super(
+                    self,
+                    prompt_ids,
+                    pos,
+                    resume,
+                    &mut gdn_parity,
+                    vis_layout.as_ref(),
+                    is_cancelled,
+                    &mut pf_launch,
+                )? {
+                    pos = end.pos;
+                    if end.cancelled {
+                        stopped_by_cancel = true;
+                    }
+                    if end.tiles > 0 {
+                        last_tile_len = self.prefill_tile;
+                        wave_final_x = Some(end.final_x);
                     }
                 }
             }
