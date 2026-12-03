@@ -1242,6 +1242,9 @@ impl AppState {
             s.detail = format!("loading {} onto Gaudi 2", self.models[target_idx].id);
             s.since = Instant::now();
         }
+        if need_drop_prev {
+            crate::hostmem::trim_allocator_heap();
+        }
         self.publish_engine_event();
 
         // a member of the queue opens the device only where the verified state machine says
@@ -1318,6 +1321,7 @@ impl AppState {
                 s.prefix = prefix;
                 s.host_tier = host_tier;
                 drop(s);
+                crate::hostmem::trim_allocator_heap();
                 if let Some(cq) = &self.card {
                     cq.end_load(true);
                 }
@@ -1343,6 +1347,7 @@ impl AppState {
                 s.detail = format!("load failed: {e}");
                 s.since = Instant::now();
                 drop(s);
+                crate::hostmem::trim_allocator_heap();
                 if let Some(cq) = &self.card {
                     cq.end_load(false);
                 }
@@ -1448,6 +1453,9 @@ impl AppState {
         s.detail = reason.to_string();
         s.since = Instant::now();
         drop(s);
+        if had_engine {
+            crate::hostmem::trim_allocator_heap();
+        }
         if let Some(cq) = &self.card {
             if admin_parked {
                 cq.set_parked(true);

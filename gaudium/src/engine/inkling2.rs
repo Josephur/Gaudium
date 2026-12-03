@@ -2759,6 +2759,7 @@ impl Inkling2Engine {
         }
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
+        crate::hostmem::trim_allocator_heap();
         Ok(engine)
     }
 

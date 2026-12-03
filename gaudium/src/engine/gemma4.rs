@@ -2338,6 +2338,7 @@ impl Gemma4Engine {
         engine.step_recipes.insert(1, (step1, prepared));
         spec::finish(&mut engine)?;
         engine.live.set_phase("idle", "ready");
+        crate::hostmem::trim_allocator_heap();
         Ok(Some(engine))
     }
 

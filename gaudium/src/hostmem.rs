@@ -637,9 +637,34 @@ pub fn parse_cgroup(max: &str, current: &str, stat: &str) -> (Option<u64>, Optio
     (limit, cur.map(|c| c.saturating_sub(droppable)))
 }
 
+/// Asks the C allocator to return free pages across all arenas to the operating system.
+///
+/// Parallel recipe deserialization and weight loading spawn short-lived worker threads whose
+/// glibc non-main arenas otherwise hold freed 64 MiB sub-heaps in resident memory across model
+/// loads and releases. No-op on non-glibc targets.
+pub fn trim_allocator_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_allocator_heap_is_safe_after_threaded_allocations() {
+        let h = std::thread::spawn(|| {
+            let mut v: Vec<u8> = vec![0x5a; 4 * 1024 * 1024];
+            std::hint::black_box(&mut v);
+        });
+        h.join().unwrap();
+        trim_allocator_heap();
+    }
 
     #[test]
     fn a_mapping_is_whole_huge_pages_aligned_and_writable() {

@@ -1714,7 +1714,7 @@ pub(super) fn launch_one_row(
         samp_rt::launch_step_with(eng, 1, &pool)?;
         return Ok(ms);
     }
-    let r = &eng.step_recipes[0];
+    let r = &eng.step_recipes[&1];
     let exact = select_exact_bindings(r, &pool)?;
     r.launch_checked(&eng.dev, &exact)
         .map_err(|e| format!("launch step (prompt len 1, lane): {e}"))?;

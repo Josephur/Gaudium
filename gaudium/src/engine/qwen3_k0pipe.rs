@@ -34,7 +34,7 @@ pub(super) fn usable(eng: &Qwen3Engine, params: &Qwen3GenParams) -> bool {
         && !params.k0_plain
         && params.force_tokens.is_none()
         && !eng.spec.is_moe()
-        && eng.step_fb_launches.len() == eng.step_recipes.len()
+        && eng.step_k0_pipeline
         && !eng.step_fb_launches.is_empty()
 }
 
@@ -110,20 +110,21 @@ pub(super) fn decode(
                 break;
             }
             let cursor_val = (prompt_len + launched) as u64;
-            let nch = (cursor_val + 1).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks) as usize;
+            let nch = (cursor_val + 1).div_ceil(KV_CHUNK).clamp(1, eng.max_chunks);
+            tryd!(eng.ensure_step_recipe(nch));
             if launched > 0 {
                 // the last step that read this buffer (two launches back) has been collected
                 tryd!(eng.write_i32_scalar(cur_addr[p], cursor_val as i32));
             }
-            eng.live.launch_begin_with(nch as u64, || {
-                qwen3_traffic::decode_step(&eng.spec, eng.max_ctx, nch as u64)
+            eng.live.launch_begin_with(nch, || {
+                qwen3_traffic::decode_step(&eng.spec, eng.max_ctx, nch)
             });
             // [taps] counted before it is submitted; the second pair of four writes the tapped
             // tensors' other two buffers
             let tl = ins_rt::launch(eng, true, p);
             let table = if tl.second { &eng.step_fb_launches_b } else { &eng.step_fb_launches };
-            tryd!(eng.step_recipes[nch - 1]
-                .launch_prepared(&eng.dev, &table[nch - 1][p])
+            tryd!(eng.step_recipes[&nch]
+                .launch_prepared(&eng.dev, &table[&nch][p])
                 .map_err(|e| format!("launch decode step {launched} (cursor={cursor_val}): {e}")));
             eng.live.launch_submitted();
             if lp_rt::wanted(params) {

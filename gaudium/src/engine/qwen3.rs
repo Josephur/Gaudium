@@ -1521,7 +1521,7 @@ pub struct Qwen3Engine {
 
     // Recipes (must drop before `dev`)
     head_t1: CompiledRecipe,
-    step_recipes: Vec<CompiledRecipe>, // index = nch - 1
+    step_recipes: HashMap<u64, CompiledRecipe>, // keyed by nch (1..=max_chunks)
     embed_recipes: HashMap<u64, CompiledRecipe>,
     attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe>, // (T, nch)
     lin_layer_recipes: HashMap<u64, CompiledRecipe>,         // T
@@ -1549,14 +1549,16 @@ pub struct Qwen3Engine {
     pf_ids: u64,
     pf_cursor: u64,
     head_scratch: BTreeMap<String, u64>,
-    step_launches: Vec<[PreparedLaunch; 2]>, // [nch - 1][gdn_parity]
+    step_launches: HashMap<u64, [PreparedLaunch; 2]>, // nch -> [gdn_parity]
     /// [step] the same recipes bound for enqueue-ahead K=0 decode: parity `p` reads its token
     /// from `[step_ids, step_tokens][p]` and its cursor from `[step_cursor, step_cursor_b][p]`,
-    /// and writes its token to the other token buffer. Empty: the plain loop only.
-    step_fb_launches: Vec<[PreparedLaunch; 2]>,
-    /// [taps] the enqueue-ahead launches of the second pair of four (empty without step taps):
+    /// and writes its token to the other token buffer. Populated only when `step_k0_pipeline` is on.
+    step_fb_launches: HashMap<u64, [PreparedLaunch; 2]>,
+    /// [taps] the enqueue-ahead launches of the second pair of four (populated when step taps are on):
     /// the same bindings, with the tapped tensors' third and fourth buffers
-    step_fb_launches_b: Vec<[PreparedLaunch; 2]>,
+    step_fb_launches_b: HashMap<u64, [PreparedLaunch; 2]>,
+    step_k0_pipeline: bool,
+    step_tap_names: Vec<String>,
     step_cursor_b: u64,
     /// Every address a single-row decode step binds but the caches and states (the weights, the
     /// step's buffers): a lane's one-row prompt binds its own caches and states beside them.
@@ -1852,15 +1854,26 @@ impl Qwen3Engine {
 
         // 4. Build graph specs to calculate EXACT HBM layout up front
         let head_gb = build_head_t1_graph(&spec);
-        let step_gbs: Vec<GraphBuilder> = (1..=max_chunks)
-            .map(|nch| build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes))
+        // Eager plain decode-step chunks: all chunks for `--compile-only` or small non-spec
+        // contexts; otherwise the first chunk (short prompts) and the last chunk (exact HBM
+        // tensor layout & max workspace), loading 2..max_chunks-1 lazily on first use.
+        let step_eager: Vec<u64> = if plan_only || (cfg.spec.is_none() && max_chunks <= 8) {
+            (1..=max_chunks).collect()
+        } else if max_chunks > 1 {
+            vec![1, max_chunks]
+        } else {
+            vec![1]
+        };
+        let step_gbs: Vec<(u64, GraphBuilder)> = step_eager
+            .iter()
+            .map(|&nch| (nch, build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes)))
             .collect();
 
         let mut weight_specs: BTreeMap<String, u64> = BTreeMap::new();
         let mut kv_specs: BTreeMap<String, u64> = BTreeMap::new();
         let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
 
-        for (name, _dt, _dims, bytes) in step_gbs.last().unwrap().persistent_tensor_specs() {
+        for (name, _dt, _dims, bytes) in step_gbs.last().unwrap().1.persistent_tensor_specs() {
             if name.ends_with("_EGATE") {
                 continue; // [moe] the gate blocks live in one region (below)
             }
@@ -1941,7 +1954,7 @@ impl Qwen3Engine {
         let mut head_t1 = head_gb
             .compile(Arc::clone(&api), &cache, &driver_version)
             .map_err(|e| format!("compile head_T1: {e}"))?;
-        let mut step_recipes = Vec::with_capacity(step_gbs.len());
+        let mut step_recipes: HashMap<u64, CompiledRecipe> = HashMap::with_capacity(step_gbs.len());
         let mut max_ws = head_t1.ws_size;
         // Cached step recipes are loaded on several threads; the rest compile here in order.
         let mut step_cached = crate::synapse::graph::load_cached_parallel(
@@ -1950,16 +1963,17 @@ impl Qwen3Engine {
             &api,
             &cache,
             &driver_version,
-            |i| step_gbs[i].clone(),
+            |i| step_gbs[i].1.clone(),
         );
-        for (idx, gb) in step_gbs.iter().enumerate() {
+        for (idx, (nch, gb)) in step_gbs.iter().enumerate() {
+            let nch = *nch;
             let r = match std::mem::replace(&mut step_cached[idx], Ok(None)) {
                 Ok(Some(r)) => r,
                 _ => gb
                     .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile decode step (chunks={}): {e}", idx + 1))?,
+                    .map_err(|e| format!("compile decode step (chunks={nch}): {e}"))?,
             };
-            if cfg.verbose && (!r.from_cache || idx == 0 || idx + 1 == step_gbs.len()) {
+            if cfg.verbose && (!r.from_cache || nch == 1 || nch == max_chunks) {
                 eprintln!(
                     "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
                     r.name,
@@ -1968,7 +1982,7 @@ impl Qwen3Engine {
                 );
             }
             max_ws = max_ws.max(r.ws_size);
-            step_recipes.push(r);
+            step_recipes.insert(nch, r);
         }
 
         let mut attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe> = HashMap::new();
@@ -3019,7 +3033,7 @@ impl Qwen3Engine {
         head_t1
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind head_T1 ws: {e}"))?;
-        for r in &mut step_recipes {
+        for r in step_recipes.values_mut() {
             r.bind_shared_workspace(&dev)
                 .map_err(|e| format!("bind step ws: {e}"))?;
         }
@@ -3374,7 +3388,8 @@ impl Qwen3Engine {
             base_step_addrs.insert(k.clone(), v);
         }
 
-        let mut step_launches = Vec::with_capacity(step_recipes.len());
+        let mut step_launches: HashMap<u64, [PreparedLaunch; 2]> =
+            HashMap::with_capacity(step_recipes.len());
         // The binding pool of each parity is the same for every chunk count: built once.
         let parity_pool = |parity: usize| -> BTreeMap<String, u64> {
             let mut pool = base_step_addrs.clone();
@@ -3388,13 +3403,13 @@ impl Qwen3Engine {
             pool
         };
         let parity_pools = [parity_pool(0), parity_pool(1)];
-        for r in &step_recipes {
+        for (&nch, r) in &step_recipes {
             let build_for_parity = |parity: usize| -> Result<PreparedLaunch, String> {
                 let exact = select_exact_bindings(r, &parity_pools[parity])?;
                 r.prepare_launch(&exact)
                     .map_err(|e| format!("prepare decode step launch (parity={parity}): {e}"))
             };
-            step_launches.push([build_for_parity(0)?, build_for_parity(1)?]);
+            step_launches.insert(nch, [build_for_parity(0)?, build_for_parity(1)?]);
         }
 
         if let Some(s) = samp.as_mut() {
@@ -3408,11 +3423,11 @@ impl Qwen3Engine {
         let step_logits_bytes = step_act_specs["logits"];
         // [step] enqueue-ahead bindings of the same step recipes (`engine/qwen3_k0pipe.rs`)
         let step_cursor_b = step_act_addr["cursor_b"];
-        let mut step_fb_launches = Vec::new();
+        let mut step_fb_launches: HashMap<u64, [PreparedLaunch; 2]> = HashMap::new();
         // [taps] the same launches bound to the tapped tensors' second pair of buffers
-        let mut step_fb_launches_b = Vec::new();
+        let mut step_fb_launches_b: HashMap<u64, [PreparedLaunch; 2]> = HashMap::new();
         if cfg.step.k0_pipeline {
-            for r in &step_recipes {
+            for (&nch, r) in &step_recipes {
                 let build_for = |parity: usize, second: bool| -> Result<PreparedLaunch, String> {
                     let mut pool = base_step_addrs.clone();
                     for (&l, st) in &gdn_state {
@@ -3432,9 +3447,9 @@ impl Qwen3Engine {
                         format!("prepare enqueue-ahead decode step launch (parity={parity}): {e}")
                     })
                 };
-                step_fb_launches.push([build_for(0, false)?, build_for(1, false)?]);
+                step_fb_launches.insert(nch, [build_for(0, false)?, build_for(1, false)?]);
                 if !tap_names.is_empty() {
-                    step_fb_launches_b.push([build_for(0, true)?, build_for(1, true)?]);
+                    step_fb_launches_b.insert(nch, [build_for(0, true)?, build_for(1, true)?]);
                 }
             }
         }
@@ -3499,6 +3514,8 @@ impl Qwen3Engine {
             step_launches,
             step_fb_launches,
             step_fb_launches_b,
+            step_k0_pipeline: cfg.step.k0_pipeline,
+            step_tap_names: tap_names,
             step_cursor_b,
             step_base: base_step_addrs,
             step_ids,
@@ -3557,6 +3574,7 @@ impl Qwen3Engine {
         if let (Some(pp), Some(base), Some(pc)) = (park_plan, park_base, crate::prefix_park::config()) {
             eng.park = park_tier::attach(&mut eng, pp, base, &pc)?;
         }
+        crate::hostmem::trim_allocator_heap();
         Ok(Some(eng))
     }
 
@@ -3728,6 +3746,76 @@ impl Qwen3Engine {
             .map_err(|e| format!("bind embed T={t} ws: {e}"))?;
         self.note_late_recipe(&r, t0);
         self.embed_recipes.insert(t, r);
+        Ok(())
+    }
+
+    /// Ensures the plain single-row decode step recipe (and its prepared launches) for `nch`
+    /// chunks is loaded and bound to the shared workspace.
+    pub(super) fn ensure_step_recipe(&mut self, nch: u64) -> Result<(), String> {
+        if self.step_recipes.contains_key(&nch) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let gb = build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes);
+        let mut r = gb
+            .compile(
+                Arc::clone(self.dev.api()),
+                &self.cache,
+                &self.driver_version,
+            )
+            .map_err(|e| format!("compile decode step (chunks={nch}): {e}"))?;
+        r.bind_shared_workspace(&self.dev)
+            .map_err(|e| format!("bind decode step (chunks={nch}) ws: {e}"))?;
+        let build_plain = |parity: usize| -> Result<PreparedLaunch, String> {
+            let mut pool = self.step_base.clone();
+            for (&l, st) in &self.gdn_state {
+                pool.insert(format!("L{l}_S_in"), st.s[parity]);
+                pool.insert(format!("L{l}_S_out"), st.s[1 - parity]);
+                pool.insert(format!("L{l}_cs_in"), st.cs[parity]);
+                pool.insert(format!("L{l}_cs_out"), st.cs[1 - parity]);
+            }
+            ins_rt::bind(&self.step_tap_names, &self.step_base, parity, false, &mut pool);
+            let exact = select_exact_bindings(&r, &pool)?;
+            r.prepare_launch(&exact)
+                .map_err(|e| format!("prepare decode step launch (chunks={nch}, parity={parity}): {e}"))
+        };
+        let launches = [build_plain(0)?, build_plain(1)?];
+        let mut fb: Option<[PreparedLaunch; 2]> = None;
+        let mut fb_b: Option<[PreparedLaunch; 2]> = None;
+        if self.step_k0_pipeline {
+            let build_fb = |parity: usize, second: bool| -> Result<PreparedLaunch, String> {
+                let mut pool = self.step_base.clone();
+                for (&l, st) in &self.gdn_state {
+                    pool.insert(format!("L{l}_S_in"), st.s[parity]);
+                    pool.insert(format!("L{l}_S_out"), st.s[1 - parity]);
+                    pool.insert(format!("L{l}_cs_in"), st.cs[parity]);
+                    pool.insert(format!("L{l}_cs_out"), st.cs[1 - parity]);
+                }
+                if parity == 1 {
+                    pool.insert("ids".to_string(), self.step_tokens);
+                    pool.insert("tokens".to_string(), self.step_ids);
+                    pool.insert("cursor".to_string(), self.step_cursor_b);
+                }
+                ins_rt::bind(&self.step_tap_names, &self.step_base, parity, second, &mut pool);
+                let exact = select_exact_bindings(&r, &pool)?;
+                r.prepare_launch(&exact).map_err(|e| {
+                    format!("prepare enqueue-ahead decode step launch (chunks={nch}, parity={parity}): {e}")
+                })
+            };
+            fb = Some([build_fb(0, false)?, build_fb(1, false)?]);
+            if !self.step_tap_names.is_empty() {
+                fb_b = Some([build_fb(0, true)?, build_fb(1, true)?]);
+            }
+        }
+        self.note_late_recipe(&r, t0);
+        self.step_launches.insert(nch, launches);
+        if let Some(l) = fb {
+            self.step_fb_launches.insert(nch, l);
+        }
+        if let Some(l) = fb_b {
+            self.step_fb_launches_b.insert(nch, l);
+        }
+        self.step_recipes.insert(nch, r);
         Ok(())
     }
 
@@ -4213,8 +4301,8 @@ impl Qwen3Engine {
                 samp_rt::launch_step(self, 1, gdn_parity)?;
             } else {
                 ins_rt::stray(self);
-                self.step_recipes[0]
-                    .launch_prepared(&self.dev, &self.step_launches[0][gdn_parity])
+                self.step_recipes[&1]
+                    .launch_prepared(&self.dev, &self.step_launches[&1][gdn_parity])
                     .map_err(|e| format!("launch step (prompt len 1): {e}"))?;
             }
             unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
@@ -4867,9 +4955,10 @@ impl Qwen3Engine {
                     format!("decode step {decode_steps} (cursor={cursor_val}): {e}")
                 })?;
             } else {
+                self.ensure_step_recipe(nch as u64)?;
                 tap_launch = ins_rt::launch(self, false, gdn_parity);
-                self.step_recipes[nch - 1]
-                    .launch_prepared(&self.dev, &self.step_launches[nch - 1][gdn_parity])
+                self.step_recipes[&(nch as u64)]
+                    .launch_prepared(&self.dev, &self.step_launches[&(nch as u64)][gdn_parity])
                     .map_err(|e| {
                         format!("launch decode step {decode_steps} (cursor={cursor_val}): {e}")
                     })?;

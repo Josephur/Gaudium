@@ -2344,11 +2344,12 @@ impl SpecRuntime {
         rt.weight_specs.insert("sp_parent".into(), iota * 4);
         rt.weight_specs.insert("sp_depth".into(), iota * 4);
 
-        // Step recipes: every width at every chunk count, so no step compiles inside a request.
-        // A small context compiles them all here (as the engine does for its own step recipes).
-        // A large one compiles the first and the last chunk count and takes the ones between
-        // from the recipe cache when they are there (`Qwen3Engine::build_cache` fills it, with
-        // `compile_all`); one that is not cached compiles on first use.
+        // Step recipes: a small context compiles/loads every chunk count here; a large context
+        // loads only the first chunk (hot for short prompts) and the top chunk (to measure the
+        // largest workspace before the HBM seal), leaving intermediate chunks on disk for first
+        // use (`ensure_step_as`). Each deserialized 64-layer step recipe plus its prepared
+        // launches occupies ~11 MiB of host RAM, so keeping 2..top-1 on disk avoids multi-GiB
+        // host-RAM overhead at startup (`--build-cache` still compiles all of them to disk).
         const EAGER_ALL_CHUNKS: u64 = 8;
         let t_steps = Instant::now();
         let (mut hits, mut built, mut left) = (0u64, 0u64, 0u64);
@@ -2384,10 +2385,22 @@ impl SpecRuntime {
                 max_chunks
             }
         };
+        let is_eager = |t: u64, nch: u64| {
+            compile_all
+                || max_chunks <= EAGER_ALL_CHUNKS
+                || nch == 1
+                || nch == top_chunks(t)
+        };
         let mut jobs: Vec<(u64, u64, bool)> = Vec::new();
         for &sampled in families {
             for &t in &step_keys {
-                jobs.extend((1..=top_chunks(t)).map(|nch| (t, nch, sampled)));
+                for nch in 1..=top_chunks(t) {
+                    if is_eager(t, nch) {
+                        jobs.push((t, nch, sampled));
+                    } else {
+                        left += 1;
+                    }
+                }
             }
         }
         // Cached recipes first, on several threads (the chain graphs are plain data; the MTP and
@@ -2424,30 +2437,14 @@ impl SpecRuntime {
             jobs.iter().map(|_| None).collect()
         };
         for (i, &(t, nch, sampled)) in jobs.iter().enumerate() {
-            let must = compile_all
-                || max_chunks <= EAGER_ALL_CHUNKS
-                || nch == 1
-                || nch == top_chunks(t);
             let t0 = Instant::now();
             let r = match cached[i].take() {
-                Some(r) => Some(r),
-                None if must || !chain => {
+                Some(r) => r,
+                None => {
                     let gb = rt.family_step_graph(spec, nch, t, dcfg, df2cfg, sampled);
-                    if must {
-                        Some(
-                            gb.compile(Arc::clone(api), cache, driver_version)
-                                .map_err(|e| format!("compile spec step T={t} C={nch}: {e}"))?,
-                        )
-                    } else {
-                        gb.load_cached(api, cache, driver_version)
-                            .map_err(|e| format!("load spec step T={t} C={nch}: {e}"))?
-                    }
+                    gb.compile(Arc::clone(api), cache, driver_version)
+                        .map_err(|e| format!("compile spec step T={t} C={nch}: {e}"))?
                 }
-                None => None,
-            };
-            let Some(r) = r else {
-                left += 1;
-                continue;
             };
             if r.from_cache {
                 hits += 1;
