@@ -476,6 +476,15 @@ fn print_usage() {
          \x20 --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto\n\
          \x20                       (default), hot, packed, packed-slots or slots (see\n\
          \x20                       run --moe-cache-tier)\n\
+         \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
+         \x20                       --parallel (default: one lane; text only: it needs\n\
+         \x20                       --model-vision <id>=off). Needs --moe-form <id>=routed and\n\
+         \x20                       its MTP head or a DFlash2 drafter; with --moe-cache-mb the\n\
+         \x20                       model keeps one lane. Its batched steps take minutes each\n\
+         \x20                       to compile and a load or a request waits for them: run\n\
+         \x20                       --serve --build-cache with the same options first. Several\n\
+         \x20                       streams gain with MTP; with a DFlash2 drafter one lane\n\
+         \x20                       serves as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -3572,6 +3581,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     }
                 });
             }
+            "--moe-lanes" => {
+                let raw = next_val(&mut i, "--moe-lanes")?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--moe-lanes")?;
+                opts.moe_lanes = match v.to_str() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(format!("--moe-lanes expects <model id>=on|off, got '{raw}'")),
+                };
+            }
             "--moe-cache-mb" | "--moe-cache-host-mb" => {
                 let flag = args[i].clone();
                 let raw = next_val(&mut i, &flag)?;
@@ -4056,6 +4074,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         // as for --generate: the template before the device opens (the batched lane recipes
         // compile in the process, the others load from the recipe cache)
         gaudium::synapse::profiler::setup_env();
+    }
+    if let Some((id, _)) = per_model
+        .iter()
+        .find(|(_, o)| o.moe_lanes && o.vision_patches.map_or(vision, |p| p > 0))
+    {
+        return Err(format!(
+            "--moe-lanes {id}=on serves the model text only: add --model-vision {id}=off"
+        ));
     }
     let cfg = ServerConfig {
         host,

@@ -464,10 +464,26 @@ impl GenEngine for inkling2::Inkling2Engine {
 /// attention and recurrence subgraph per lane.
 pub const MAX_LANES: u64 = 16;
 
-/// Does the engine of this model have batched steps for several lanes (`--parallel`)? The dense
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; the others run one request at a time.
-pub fn lanes_supported(spec: &ModelSpec) -> bool {
-    matches!(spec.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) && !spec.is_moe()
+/// What the verified lane rule (`ln_moe_lanes_ok`) asks of a mixture-of-experts load.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoeLanes {
+    /// Lanes were asked for (`--moe-lanes`).
+    pub asked: bool,
+    /// The experts run routed (`--moe-form routed`).
+    pub routed: bool,
+    /// The experts are held to a cap (`--moe-cache-mb`), in whatever form.
+    pub cached: bool,
+}
+
+/// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
+/// with drafter `d` may run? The Qwen3 / Qwen3.5 / Qwen3.8 engine has; the others run one request
+/// at a time. A mixture-of-experts model's are judged by the verified `ln_moe_lanes_ok` (no form
+/// of the expert cache serves batched steps).
+pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
+    matches!(
+        spec.family,
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+    ) && crate::verified::ln_moe_lanes_ok(spec.is_moe(), moe.asked, moe.routed, moe.cached, false, d)
 }
 
 /// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine, DFlash2
