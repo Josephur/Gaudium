@@ -148,6 +148,7 @@ def media_source_allowed(s: MediaSource, allow_remote: Bool) -> Bool:
 #   VdBlock      a DFlash2 block drafter of a dense Qwen3.5 / 3.8 model
 #   VdMtp        the own MTP head of a dense Qwen3.5 / 3.8 model
 #   VdMtpMoe     the own MTP head of a mixture-of-experts Qwen3.5 / 3.6 model
+#   VdBlockMoe   a DFlash2 block drafter of a mixture-of-experts Qwen3.5 / 3.6 model
 #   VdStates     a block drafter that takes its context from the target model's hidden states
 #                (Inkling 2's own drafter)
 #   VdAssistant  a Gemma 4 model's own `-assistant` drafter checkpoint
@@ -159,19 +160,19 @@ type VisDrafter is Data:
   VdMtp{}
   VdStates{}
   VdMtpMoe{}
+  VdBlockMoe{}
   VdAssistant{}
   VdOther{}
 
 # Whether a model with this drafter may be loaded with its vision tower. Plain decode is the
 # exactness reference and always may. A drafter may once it reads vision embeddings (never
 # image-pad embeddings) at image positions AND has passed the vision regression suite on the card
-# (`gaudium --vision-suite`): today the DSpine and DFlash2 block drafters and the MTP head of a
-# dense model, whose context is the target model's hidden states or which embeds the image's own
-# rows (`engine/mtp.rs`), Inkling 2's own drafter (`VdStates`), and Gemma 4's `-assistant` drafter
+# (`gaudium --vision-suite`): today the DSpine block drafter of a dense model, the DFlash2 block
+# drafter and the MTP head of a dense or mixture-of-experts model, whose context is the target
+# model's hidden states or which embeds the image's own rows (`engine/mtp.rs`), Inkling 2's own drafter (`VdStates`), and Gemma 4's `-assistant` drafter
 # (`VdAssistant`: it embeds no prompt row, it reads the target's hidden state and keys only; token-
-# identical to K=0 with images on the card, its suite rows are in the suite file). The
-# mixture-of-experts MTP head is served text only until the suite has passed for it; a pairing this
-# table does not know (a Gemma 4 block drafter among them) always is.
+# identical to K=0 with images on the card, its suite rows are in the suite file). A pairing this
+# table does not know (a Gemma 4 block drafter among them) is always served text only.
 def vis_drafter_ok(d: VisDrafter) -> Bool:
   match d:
     case VdNone{}:
@@ -185,7 +186,9 @@ def vis_drafter_ok(d: VisDrafter) -> Bool:
     case VdStates{}:
       True{}
     case VdMtpMoe{}:
-      False{}
+      True{}
+    case VdBlockMoe{}:
+      True{}
     case VdAssistant{}:
       True{}
     case VdOther{}:

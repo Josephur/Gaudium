@@ -2491,8 +2491,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision_plan_of(&cfg, "big", &dir, 262_144),
         Some((8192, 16_384))
     );
-    // the mixture-of-experts family's own MTP head has not passed the suite: text only (its
-    // other drafters and plain decode keep the tower)
+    // the mixture-of-experts family keeps the tower with its own MTP head and in plain decode
     cfg.vision = true;
     let moe = std::fs::read_to_string(dir.join("config.json"))
         .unwrap()
@@ -2502,7 +2501,10 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         crate::vision::model_with_tower(&dir).map(|s| s.family),
         Some(crate::model_spec::ModelFamily::Qwen35Moe)
     );
-    assert_eq!(vision_plan_of(&cfg, "mtp", &dir, 262_144), None);
+    assert_eq!(
+        vision_plan_of(&cfg, "mtp", &dir, 262_144),
+        Some((4096, 16_384))
+    );
     assert_eq!(
         vision_plan_of(&cfg, "plain", &dir, 262_144),
         Some((4096, 16_384))

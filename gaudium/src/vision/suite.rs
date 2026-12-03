@@ -84,7 +84,20 @@ pub struct ModelRow {
     /// Model directory or file (relative: inside the models directory).
     pub model: String,
     pub args: Vec<String>,
+    /// Pictures this model gets in place of the cases' (`"images": {"a.png": "b.png"}`): the same
+    /// picture at another size, where the model itself misreads the shared one.
+    pub images: Vec<(PathBuf, PathBuf)>,
     pub methods: Vec<Method>,
+}
+
+impl ModelRow {
+    /// The file this model is shown for a case's image `img`.
+    pub fn image<'a>(&'a self, img: &'a Path) -> &'a Path {
+        self.images
+            .iter()
+            .find(|(of, _)| of == img)
+            .map_or(img, |(_, own)| own)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,7 +200,23 @@ impl Suite {
             if seen.windows(2).any(|w| w[0] == w[1]) {
                 return Err(format!("{what}: method names must be unique"));
             }
+            let mut images = Vec::new();
+            if let Some(v) = m.get("images") {
+                let JsonValue::Object(pairs) = v else {
+                    return Err(format!("{what}: 'images' maps a case's image to this model's"));
+                };
+                for (of, own) in pairs {
+                    let own = own
+                        .as_str()
+                        .ok_or_else(|| format!("{what}: 'images' maps names to names"))?;
+                    if !cases.iter().any(|c| c.images.iter().any(|i| i == Path::new(of))) {
+                        return Err(format!("{what}: no case shows the image '{of}'"));
+                    }
+                    images.push((PathBuf::from(of), PathBuf::from(own)));
+                }
+            }
             models.push(ModelRow {
+                images,
                 model: text(m, "model", &what)?,
                 args: strs(m.get("args"), &what)?,
                 methods,
@@ -606,6 +635,7 @@ pub fn child_args(
         let p = row_dir.join(format!("case{i}-{}.txt", c.name));
         a.extend(["--also-prompt-file".into(), p.display().to_string()]);
         for img in &c.images {
+            let img = row.image(img);
             a.extend(["--image".into(), suite.image_path(img).display().to_string()]);
         }
     }
@@ -729,9 +759,11 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
     let suite = Suite::load(&opts.suite)?;
     for c in &suite.cases {
         for img in &c.images {
-            let p = suite.image_path(img);
-            if !p.is_file() {
-                return Err(format!("case '{}': no image file {}", c.name, p.display()));
+            for row in &suite.models {
+                let p = suite.image_path(row.image(img));
+                if !p.is_file() {
+                    return Err(format!("case '{}': no image file {}", c.name, p.display()));
+                }
             }
         }
     }
@@ -889,18 +921,24 @@ mod tests {
         let s = tracked_suite();
         for c in &s.cases {
             for img in &c.images {
-                assert!(s.image_path(img).is_file(), "{}", img.display());
+                for m in &s.models {
+                    let p = s.image_path(m.image(img));
+                    assert!(p.is_file(), "{}", p.display());
+                }
             }
         }
         // greedy first (the after request's first setting), then a seeded sampled setting
         assert_eq!(s.samplings[0], "0");
         assert!(s.samplings.len() >= 2);
         // the methods every row of a model carries: each Qwen3.8-27B row every drafter of its
-        // family, each Gemma 4 row its size's -assistant drafter, all of them K=0
+        // family, the mixture-of-experts row both of its drafters, each Gemma 4 row its size's
+        // -assistant drafter, all of them K=0
         for m in &s.models {
             let names: Vec<&str> = m.methods.iter().map(|k| k.name.as_str()).collect();
             let wants: &[&str] = if m.model.starts_with("gemma-4-") {
                 &["k0", "assistant"]
+            } else if m.model == "Qwen3.6-35B-A3B-FP8" {
+                &["k0", "dflash2", "mtp-chain"]
             } else {
                 assert_eq!(m.model, "Qwen3.8-27B", "{}", m.name);
                 &["k0", "dspine", "dflash2", "mtp-chain", "mtp-tree"]
@@ -960,6 +998,12 @@ mod tests {
         assert!(pos("--also-prompt-file") < pos("--image"));
         assert_eq!(a[pos("--prompt-file") + 1], a[pos("--after-prompt-file") + 1]);
         assert!(a.contains(&"--compare-k0".to_string()) && a.contains(&"--dump-tokens".to_string()));
+        // a model's own picture replaces the case's, for that model only
+        assert!(a.iter().any(|x| x.ends_with("/number.png")));
+        let moe = s.models.iter().find(|m| m.name == "qwen3.6-35b-a3b-fp8").unwrap();
+        let b = child_args(&s, &opts, moe, &moe.methods[0], Path::new("/out/r")).unwrap();
+        assert!(b.iter().any(|x| x.ends_with("/number-960.png")));
+        assert!(!b.iter().any(|x| x.ends_with("/number.png")));
         // a relative model or {models} without a models directory is refused
         let none = SuiteOptions::default();
         assert!(child_args(&s, &none, row, k, Path::new("/out/r")).is_err());
