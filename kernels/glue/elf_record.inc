@@ -1,5 +1,5 @@
-// elf_record.inc: which kernel ELFs this glue library handed to the graph compiler, for the engine's recipe cache
-// (gaudium/src/synapse/recipe_cache.rs). Included by gdn_glue.cpp and ga_glue.cpp after their ELF cache
+// elf_record.inc: which kernel ELFs this glue library handed to the graph compiler, for an engine that keys
+// recipes on them (the Rust engine keys recipes on its own ELF hashes instead). Included by gdn_glue.cpp and ga_glue.cpp after their ELF cache
 // (elf_mu, elf_locked); each library has its own copy, so each answers for its own kernels.
 //
 // A compiled recipe embeds the kernels the glue gave the compiler, so the cache keys every recipe on exactly those ELFs. Only

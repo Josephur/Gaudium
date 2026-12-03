@@ -3,7 +3,7 @@
 //   ATT_GQ   query heads per kv group (GQA): NH = ATT_NKV * ATT_GQ query heads of 256 channels (two 128-lane halves)
 // Derived: ATT_NH, ATT_NPT = index points of attn_prep (one per q head, then one per kv head), ATT_GATE = channel of the output gate
 // inside qg (q is channels 0 .. 256 NH - 1, the gate follows).
-// Defaults: Qwen3.8-27B (24 q heads in 4 kv groups of 6). Other shapes are built as separate ELFs (src/kernels/tpc/kernels.mk), named by
+// Defaults: Qwen3.8-27B (24 q heads in 4 kv groups of 6). Other shapes are built as separate ELFs (kernels/tpc/kernels.mk), named by
 // the suffix _g<NKV>q<GQ>; the engine picks the GUID from the model's dims (qw::Model::attn_variant).
 // The FP8 KV scale table L<l>_kv8 {32} keeps 4 slots per kind (q / K / V / P), so ATT_NKV <= 4 in the KV8 builds.
 //   ATT_DH   channels per head: 256 (Qwen3.5: two 128-lane halves, partial RoPE on 64 dims, gated output) or 128 (plain Qwen3:

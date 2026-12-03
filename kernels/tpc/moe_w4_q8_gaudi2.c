@@ -4,7 +4,7 @@
 //   out0 xq i8  {256, H/32, T}   block b of row t: the same 64 bytes in each of the four dual groups (one UNIFORM u8 shuffle broadcasts
 //                                 any column to all 256 lanes); column 32b + c' at byte 4 (c' >> 1) + (c' & 1) of each dual group
 //   out1 xs f32 {64, H/32, T}    block b of row t: its scale in all 64 lanes
-// Per block of 32 columns (w4::ref::q8): denormal inputs -> 0; a = max(max |x|, 2^-100); q = clamp(RNE(x * (RECIP(a) * 127)), +-127);
+// Per block of 32 columns: denormal inputs -> 0; a = max(max |x|, 2^-100); q = clamp(RNE(x * (RECIP(a) * 127)), +-127);
 // scale = a * f32(1/127).
 #include "moe_w4_common.h"
 void main(tensor x, tensor xq, tensor xs)

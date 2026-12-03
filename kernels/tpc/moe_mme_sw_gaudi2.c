@@ -2,7 +2,7 @@
 //   in0 G   f32 {2 EF, C, B}   N order of gaudium_moe_mdq13: per 256-block t, [0, 128) gate, [128, 256) up; position m = 2 l + h of
 //                              each half holds channel 128 t + 64 h + l
 //   in1 src i32 {B}            -1 = unused entry (skipped)
-//   out0 M  bf16 {EF, C, B}    h = silu(g) * u (w4::ref::swiglu, f32, no FMA), written as one bf16 "all" conversion of the f32 vectors
+//   out0 M  bf16 {EF, C, B}    h = silu(g) * u (f32, no FMA), written as one bf16 "all" conversion of the f32 vectors
 //                              m in [0, 64) (even lanes) and [64, 128) (odd lanes): position 128 t + 2 p + s holds m = 64 s + p, i.e. channel
 //                              128 t + 64 (m & 1) + (m >> 1). gaudium_moe_mdq2 writes the down matrix's K rows in this order (kpos).
 // Index space {B}: one point = one entry, all C rows.

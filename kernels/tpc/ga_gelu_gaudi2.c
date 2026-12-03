@@ -20,7 +20,7 @@
 #define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
 // gelu_tanh(x) = 0.5 x (1 + tanh(y)) = x sigmoid(2 y), y = kBeta (x + kKappa x^3) in the reference's f32 operation order (torch
 // GeluKernelImpl). sigmoid(2 y) from t = e^(-2 |y|): 1 / (1 + t) for y >= 0, t / (1 + t) below. The vendor v_tanh_f32 is a table
-// approximation: with it 13 % of the bf16 activations were one step off the reference (tests/sim/sim_gemma4.cpp).
+// approximation: with it 13 % of the bf16 activations were one step off the reference.
 #define GELU(x_) ({ float64 _x = (x_); float64 _y = (_x + _x * _x * _x * 0.044715f) * 0.7978845608028654f; \
     float64 _t = EXPD(v_f32_abs_b(_y, 0, 0, 1, 0) * -2.0f); float64 _q = RECIP(_t + 1.0f); \
     _x * v_f32_sel_geq_f32_b(_y, 0.0f, _q, _t * _q, 0, 0, 1, 0); })

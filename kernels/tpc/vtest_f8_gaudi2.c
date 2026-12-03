@@ -1,4 +1,4 @@
-// gaudium_vtest_f32 with the vtest_f8 ELF (tests/sim/sim_kv8.cpp only): lane order and rounding of the Gaudi 2
+// gaudium_vtest_f32 with the vtest_f8 ELF: lane order and rounding of the Gaudi 2
 // f32 -> fp8 conversions the FP8 KV cache uses.
 // in: x f32 {64, 4} (four float64 vectors v0..v3) ; out: y u8 {256, 6}
 //   row0 = convert_f32_to_f8_all(float256 {v0, v1, v2, v3}), RHNE                (fp8_143)

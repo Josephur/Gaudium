@@ -6,7 +6,7 @@
 // An entry is one device expert with its rows (gaudium_moe_plan); its rows are processed in groups of up to 4, each group reads the
 // expert's tile once. Per column pair: W4L 2 unpacking loads (128 B -> 256 codes each), OR 0x80 + one u8 shuffle per column into the
 // 16-level table; per row 2 broadcast shuffles of the quantised input and one v_i8_mac_x2. Per block of 32 columns and row (the
-// numerics contract, w4::ref::matvec): A = A + float(int32 dot) * (w_scale * x_scale), separately rounded, blocks in ascending order.
+// numerics contract): A = A + float(int32 dot) * (w_scale * x_scale), separately rounded, blocks in ascending order.
 //
 // GU: in xq i8 {256, H/32, T}, xs f32 {64, H/32, T}, plan, codes u8 {256, H/2, NT, S}, scales f16 {256, H/32, NT, S}, lut i8 {256}
 //     out hq i8 {256, EF/16, K, T}, hs f32 {64, EF/32, K, T}         (NT = EF/128; tile tt = gate and up channels 128 tt .. +127)

@@ -14,7 +14,7 @@
 //                                           row sees the positions below the cursor.
 //  The normalisation (1 / s) is not applied here: the PV GEMM gives unnormalised outputs and gaudium_ga_combine scales them (nch = 1).
 //  Two sweeps per row (max; exp + sum + store) with the row's scores staged in VLM. exp(d), d <= 0: the Cody-Waite + degree-6 polynomial
-//  of gaudium_attn_softmax_chunk (EXPD: max 1 ulp on [-87, 0]; the vendor v_exp_f32 is wrong at 42 inputs, research/exp_bug).
+//  of gaudium_attn_softmax_chunk (EXPD: max 1 ulp on [-87, 0]; the vendor v_exp_f32 is wrong at 42 inputs).
 //  index space 1-D: point pp = g R + row.   scalars: T, coff, W, mode.   RING <= 4096 and a multiple of 256.
 //  -DEXT (gaudium_ga_softmax_ringx): one more input after the cursor, ext int32 {T}: row t also sees the ext[t] positions AFTER its own
 //      (the rest of its image block: inside a block of image or video soft tokens a sliding layer attends in both directions,

@@ -49,7 +49,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 //  1 = fp8_152 E5M2; scalar after the others), so the QK / PV GEMMs run as fp8_gemm_f32 (the Gaudi 2 MME takes no bf16 x fp8 operand pair).
 //  One more input after the others: kv8 f32 {16} = per kv group g: [g] q multiplier (1/16 and the q / k
 //  scales folded in), [4+g] K multiplier, [8+g] V multiplier, [12+g] P multiplier (read by the softmax kernels). Conversions round half to
-//  even and saturate (SW_CLIP_FP). A 256-channel row is ONE fp8 vector: byte 4l + j <- f32 vector j lane l (tests/sim/sim_kv8.cpp), the
+//  even and saturate (SW_CLIP_FP). A 256-channel row is ONE fp8 vector: byte 4l + j <- f32 vector j lane l, the
 //  vectors being the two deinterleaved halves {a.v1, a.v2, b.v1, b.v2} for q and k (they share that channel order: the dot product does
 //  not see it); V's vectors are regrouped per 128-position half (below) and the loader's W_v row order matches (the FP8 packer's 256-row order). V rows are permuted inside 256-row blocks to
 //  match the fp8 P bytes of the softmax: VPERM8(p) = 4 (p % 64) + (p / 64) % 4.

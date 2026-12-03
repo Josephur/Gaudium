@@ -21,8 +21,8 @@
 //  out5 gL  {1, 1, HV, NCH}
 //  scalars: C (16, 32 or 64), HV.  Index space: HV*NCH points, point i -> (h = i % HV, j = i / HV).
 // exp: every exp argument here is <= 0 (cumulative log decays and their
-// differences), EXPD's validated domain; EXPD replaces the vendor v_exp_f32 (wrong by a factor ~2 at 42 inputs in [-104, 0],
-// research/exp_bug/vendor_bad_f32.txt). Lanes with a positive argument (u > t, lanes >= C) are masked or unused. EXPD clamps at
+// differences), EXPD's validated domain; EXPD replaces the vendor v_exp_f32 (wrong by a factor ~2 at 42 inputs in [-104, 0]).
+// Lanes with a positive argument (u > t, lanes >= C) are masked or unused. EXPD clamps at
 // e^-87; the 1e-30 flush below turns that into 0 as before. -DVENDOR_EXP restores v_exp_f32 (A/B builds).
 #ifdef VENDOR_EXP
 #define DEXP(x) v_exp_f32(x)

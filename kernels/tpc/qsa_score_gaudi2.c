@@ -5,7 +5,7 @@
 //  (rows whose blocks all fit the budget are skipped: gaudium_qsa_select does not read them)
 //  Row t: p = cursor + coff + t; mode 0: nb = (p + 1) / 4, budget = nblk; mode 1: nb = cursor_big / 4, budget = nblk - ((p + 1) / 4 - nb).
 //  scalars: coff, mode, nblk.   Index space {ceil(NB / 1024), T}: 1024 blocks of one row per point.
-//  The relu-sum order is fixed (the host twin uses the same); a zero's sign may differ from the host's, which never
+//  The relu-sum order is fixed; a zero's sign may differ from the host's, which never
 //  matters: the selection compares |s| bit patterns.
 void main(tensor isc, tensor cursor, tensor cursor_big, tensor iss, int coff, int mode, int nblk)
 {

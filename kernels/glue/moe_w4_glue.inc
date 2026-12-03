@@ -25,7 +25,7 @@ static GlueCodeReturn moe_w4_glue(const std::string& g, HabanaKernelParams* p, H
 }
 static GlueCodeReturn moe_w4_glue_(const std::string& g, HabanaKernelParams* p, HabanaKernelInstantiation* out, bool& handled) {
     handled = true;
-    if (g == "gaudium_moe_isa") {   // ISA probe (tests/sim/sim_moe_isa.cpp): 3 inputs, 3 outputs, one index point
+    if (g == "gaudium_moe_isa") {   // ISA probe: 3 inputs, 3 outputs, one index point
         GlueCodeReturn r = w4_whole(p, out, 3, 3); if (r != GLUE_SUCCESS) return r;
         out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 1; out->kernel.paramsNr = 0;
         return put_elf(out, "GAUDIUM_MOEISA_ELF");

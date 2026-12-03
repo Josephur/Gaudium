@@ -113,7 +113,7 @@ static GlueCodeReturn put_elf(HabanaKernelInstantiation* out, const char* env) {
     memcpy(out->kernel.kernelElf, e.data(), e.size()); return GLUE_SUCCESS;
 }
 // ---- kernel shape variants (issue #7) ----
-// The DeltaNet and attention kernels are compiled per head-count shape (src/kernels/tpc/gdn_shape.h, attn_shape.h). The glue reads the
+// The DeltaNet and attention kernels are compiled per head-count shape (kernels/tpc/gdn_shape.h, attn_shape.h). The glue reads the
 // shape from the node's tensors and picks the ELF: the default shape (Qwen3.8-27B: 16 key heads x 3 value heads each; 4 kv groups x 6
 // query heads) uses GAUDIUM_<K>_ELF, any other shape GAUDIUM_<K>_<TAG>_ELF with TAG = K<hk>R<rep> or G<nkv>Q<gq> (env.sh exports the
 // variants kernels.mk builds). A shape without a built variant fails here, naming the missing variable.

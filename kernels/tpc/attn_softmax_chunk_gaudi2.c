@@ -45,7 +45,7 @@
     _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-// Decode exp (research/exp_bug): the vendor v_exp_f32 is off by a factor of ~2 at exactly 42 inputs in [-104, 0]
+// Decode exp: the vendor v_exp_f32 is off by a factor of ~2 at exactly 42 inputs in [-104, 0]
 // (one per odd k in -121..-1, x log2 e just below k; x = -0.693147182 gives 1.0; exhaustive card scan == libtpcsim). DEXP is the
 // FASTEXP formula of the prefill build (EXPD below: max 1 ulp on [-87, 0], none of those errors, 13 VPU ops instead of 29);
 // -DVENDOR_EXP restores v_exp_f32 (A/B builds).
@@ -171,7 +171,7 @@ __local__ float64 XV[64];   // VLM staging of one row-chunk's scores (C <= 4096;
 // loads, while sweep 2 (the exp) is VPU-bound and leaves the load and store pipes idle. Here the loads, the VLM staging and the max of
 // row r + 1 ride inside sweep 2 of row r (one more VPU op per vector), so only the first row of a TPC's range pays for a sweep of
 // its own. Per row-chunk the operations, their order and their accumulators are those of the unpipelined path: P and the stats are
-// bit-identical (tests/sim/sim_softmaxp.cpp). Two VLM buffers of C <= 4096 f32 (32 KB): a larger chunk takes the unpipelined path.
+// bit-identical. Two VLM buffers of C <= 4096 f32 (32 KB): a larger chunk takes the unpipelined path.
 #define PIPE_ON 1
 __local__ float64 XP[128];
 #endif
