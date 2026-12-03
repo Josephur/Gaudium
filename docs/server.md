@@ -253,11 +253,38 @@ the request's sections carry.
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
   (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
   the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
-  model's run facts and `model_desc`).
+  model's run facts and `model_desc`). A server started with `--card-queue` (8.1) adds the states
+  `queued` (waiting for the card) and `stuck`, and the object `card_queue`.
 - `POST /gaudium/engine` with `{"action": ..., "model"?}`: `start` (also `unpark`, `load`) loads the
   model in the background; `park` (also `stop`) frees the card but keeps the server's own state;
   `release` gives the card up entirely; `hold` keeps the engine resident through idle time; `unhold`
   ends that. The answer is `{"ok": true, "message", "status"}` or a 409.
+
+### 8.1 Sharing the card with other jobs (`--card-queue`)
+
+With `--card-queue <tool>` the server is an ordinary member of the site's card queue
+(`card-sharing.md`, the protocol): it opens the card only after the queue granted it, and gives it back
+by the idle rules (`--idle-yield`, `--card-fair-wait`, `--card-fair-pause`, `--idle-release`). Without
+the flag nothing changes (`--idle-park`).
+
+A request that finds the card with another job queues for it in the user lane: next after the running
+job, which is never interrupted. While it waits:
+
+- `GET /gaudium/engine` and the `engine` events say `state: "queued"` and, in `card_queue`, `member`
+  (`off`, `queued`, `opening`, `held`, `yielding`, `stuck`), `position`, `eta_s` with `eta_basis`
+  (`history`: every part comes from past jobs and a measured start; `lease`: at least one part is a
+  lease or an assumed start, so an upper figure), `waiters`, `oldest_wait_s`, `holder` (owner, note,
+  how long, lease left) and `limits`. `eta_s` is null while the card is stuck;
+- a streamed reply (`"stream": true`) gets SSE comment lines such as
+  `: waiting for the card, position 2, about 340 s; dev/sweep has it`, which clients ignore;
+- a client that closes its connection (its sending side included) stops waiting, and when no request waits the server leaves the
+  queue;
+- a refusal (the card is stuck, the queue tool failed) is a 503 (or an error event) with the reason.
+
+`park` gives the card back and keeps the server out of the queue until `start`; `release` only gives it
+back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the card once at start-up.
+A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
+waiter, and the queue reaps its lock once the device is free.
 
 ## 9. The live protocol
 

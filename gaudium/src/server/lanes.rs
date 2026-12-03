@@ -13,6 +13,7 @@
 //! requests staying queued. What a session does next is the verified `ln_session_next`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -66,6 +67,36 @@ impl LaneHub {
         self.mu.lock().unwrap()[idx].queue.front().map(|(t, _)| *t)
     }
 
+    /// Ends the waiting requests of model `idx` that were cancelled (while no engine serves them),
+    /// and says whether any request still waits.
+    pub fn drop_cancelled(&self, idx: usize) -> bool {
+        let (gone, left) = {
+            let mut g = self.mu.lock().unwrap();
+            let q = &mut g[idx].queue;
+            let (gone, keep): (VecDeque<_>, VecDeque<_>) = std::mem::take(q)
+                .into_iter()
+                .partition(|(_, j)| j.cancel.load(Ordering::Relaxed));
+            *q = keep;
+            let gone: Vec<LaneJob> = gone.into_iter().map(|(_, j)| j).collect();
+            (gone, !q.is_empty())
+        };
+        end_jobs(gone, "cancelled while waiting for the card");
+        left
+    }
+
+    /// Ends the session of model `idx` if nothing waits (the verified rule, with no lane busy):
+    /// the next arrival starts a new one.
+    pub fn end_if_empty(&self, idx: usize) -> bool {
+        let mut g = self.mu.lock().unwrap();
+        let m = &mut g[idx];
+        let next = crate::core::lanes::session_next(true, !m.queue.is_empty(), false);
+        if next != SessionMove::SmEnd {
+            return false;
+        }
+        m.active = false;
+        true
+    }
+
     /// The lanes of model `idx` as its session last reported them.
     pub fn view(&self, idx: usize) -> Vec<LaneView> {
         self.mu.lock().unwrap()[idx].view.clone()
@@ -81,14 +112,7 @@ impl LaneHub {
             m.view.iter_mut().for_each(|v| *v = LaneView::free());
             m.queue.drain(..).map(|(_, j)| j).collect()
         };
-        for mut j in jobs {
-            (j.out)(LaneOut::Done(Box::new(LaneDone {
-                report: Err(err.to_string()),
-                vision: None,
-                prefix: None,
-                host_tier: None,
-            })));
-        }
+        end_jobs(jobs, err);
     }
 
     /// The feed of a session of model `idx`.
@@ -102,6 +126,17 @@ impl LaneHub {
             blocks: None,
             on_admit: None,
         }
+    }
+}
+
+fn end_jobs(jobs: Vec<LaneJob>, err: &str) {
+    for mut j in jobs {
+        (j.out)(LaneOut::Done(Box::new(LaneDone {
+            report: Err(err.to_string()),
+            vision: None,
+            prefix: None,
+            host_tier: None,
+        })));
     }
 }
 
@@ -211,6 +246,27 @@ mod tests {
             }),
         };
         (j, rx)
+    }
+
+    #[test]
+    fn cancelled_requests_leave_while_nothing_serves_them_and_the_empty_session_ends() {
+        let hub = LaneHub::new(1);
+        let (a, ra) = job(1, false);
+        let (b, rb) = job(2, false);
+        let (ca, cb) = (Arc::clone(&a.cancel), Arc::clone(&b.cancel));
+        assert!(hub.submit_all(0, vec![a, b]));
+        assert!(hub.drop_cancelled(0), "both wait");
+        ca.store(true, Ordering::Relaxed);
+        assert!(hub.drop_cancelled(0), "one still waits");
+        assert!(matches!(ra.try_recv(), Ok(LaneOut::Done(d)) if d.report.is_err()));
+        assert!(rb.try_recv().is_err());
+        assert!(!hub.end_if_empty(0), "the session goes on for the other");
+        cb.store(true, Ordering::Relaxed);
+        assert!(!hub.drop_cancelled(0));
+        assert!(matches!(rb.try_recv(), Ok(LaneOut::Done(d)) if d.report.is_err()));
+        assert!(hub.end_if_empty(0));
+        let (c, _rc) = job(3, false);
+        assert!(hub.submit_all(0, vec![c]), "the next request starts a session");
     }
 
     #[test]

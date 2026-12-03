@@ -85,6 +85,17 @@ use crate::verified::{live_write_route, LiveWrite};
 /// Process-wide: reporters created without a live directory keep their state in memory.
 static IN_MEMORY: AtomicBool = AtomicBool::new(false);
 
+/// Process-wide: this process is a member of the card queue (`--card-queue`), so the queue's
+/// holder record, its log and its release stamp are the queue tool's alone.
+static QUEUE_MEMBER: AtomicBool = AtomicBool::new(false);
+
+/// Makes every reporter created from here on leave the card lock's files alone (no holder
+/// record, no lock log lines, no release stamp): the card queue writes them at its grant and
+/// release.
+pub fn set_queue_member() {
+    QUEUE_MEMBER.store(true, Ordering::Relaxed);
+}
+
 /// Makes every reporter created from here on keep its request state in memory even when no live
 /// directory is configured (or `GAUDI_LIVE=0`), so an in-process reader (`ProfileHandle`) gets
 /// the profile block and the launch feed. No file is written for such a reporter.
@@ -412,16 +423,20 @@ impl LiveReporter {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("server/{engine_str}"));
 
-        let lock_dir = env::var_os("GAUDI_CARDLOCK_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| {
-                if dir.file_name().and_then(|s| s.to_str()) == Some("live") {
-                    dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
-                } else {
-                    None
-                }
-            });
+        let lock_dir = if QUEUE_MEMBER.load(Ordering::Relaxed) {
+            None
+        } else {
+            env::var_os("GAUDI_CARDLOCK_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    if dir.file_name().and_then(|s| s.to_str()) == Some("live") {
+                        dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                    } else {
+                        None
+                    }
+                })
+        };
         let holder_path = lock_dir.as_ref().map(|d| d.join("holder"));
         let holder_tmp_path = lock_dir
             .as_ref()
