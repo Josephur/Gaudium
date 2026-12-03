@@ -10,11 +10,14 @@
 //! }
 
 pub mod coverage;
+pub mod diagnostics;
 pub mod emit;
+pub mod explain;
 pub mod law_test;
 pub mod lock;
 pub mod mutate;
 
+pub use diagnostics::DiagnosticsMode;
 pub use lock::LockUpdateMode;
 pub use mutate::MutateMode;
 
@@ -22,6 +25,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use diagnostics::Diagnostic;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerdictMode {
@@ -39,6 +44,29 @@ impl VerdictMode {
             "require" | "strict" | "1" | "true" | "on" => Self::Require,
             "off" | "0" | "false" | "skip" => Self::Off,
             _ => Self::Auto,
+        }
+    }
+}
+
+/// `RUSTY_BENDS_MAX_UNCHECKED`: how many new `# unchecked:` markers a build accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UncheckedLimit {
+    /// Unset or empty: no limit.
+    Unlimited,
+    /// Fail with `[E_UNCHECKED_LIMIT]` when more than this many new markers appear.
+    Max(usize),
+    /// Set to something that is not a whole number: no limit, and the build warns.
+    Invalid(String),
+}
+
+impl UncheckedLimit {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") => Self::Unlimited,
+            Some(v) => v
+                .parse::<usize>()
+                .map(Self::Max)
+                .unwrap_or_else(|_| Self::Invalid(v.to_string())),
         }
     }
 }
@@ -71,6 +99,17 @@ pub struct Config {
     /// `RUSTY_BENDS_NO_CACHE=1`: bypass the incremental build cache in `OUT_DIR`
     /// and re-run verification and code generation.
     pub no_cache: bool,
+    /// `RUSTY_BENDS_UPDATE_LAWS` is set to a non-empty value (even one that updates
+    /// nothing), recorded so `forbid_update` can refuse it.
+    pub update_requested: bool,
+    /// `RUSTY_BENDS_FORBID_UPDATE=1`: fail with `[E_LAW_UPDATE_FORBIDDEN]` whenever a lock
+    /// update is requested, so CI can never seal or re-accept laws on its own.
+    pub forbid_update: bool,
+    /// `RUSTY_BENDS_MAX_UNCHECKED=N`: cap on `# unchecked:` markers not yet in the lock.
+    pub max_unchecked: UncheckedLimit,
+    /// `RUSTY_BENDS_DIAGNOSTICS=json`: also write every error and warning to
+    /// `OUT_DIR/rusty-bends-diagnostics.jsonl` (see [`diagnostics`]).
+    pub diagnostics: DiagnosticsMode,
 }
 
 impl Default for Config {
@@ -96,10 +135,21 @@ impl Default for Config {
         let list_coverage = env_flag("RUSTY_BENDS_LIST_COVERAGE");
         let no_cache = env_flag("RUSTY_BENDS_NO_CACHE");
         let crate_root = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-        let lock_update = env::var("RUSTY_BENDS_UPDATE_LAWS")
-            .map(|v| LockUpdateMode::parse(&v))
+        let update_laws_raw = env::var("RUSTY_BENDS_UPDATE_LAWS").ok();
+        let update_requested = update_laws_raw
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        let lock_update = update_laws_raw
+            .as_deref()
+            .map(LockUpdateMode::parse)
             .unwrap_or(LockUpdateMode::None);
+        let forbid_update = env_flag("RUSTY_BENDS_FORBID_UPDATE");
+        let max_unchecked =
+            UncheckedLimit::parse(env::var("RUSTY_BENDS_MAX_UNCHECKED").ok().as_deref());
         let allow_lock_update = lock_update == LockUpdateMode::All;
+        let diagnostics = env::var("RUSTY_BENDS_DIAGNOSTICS")
+            .map(|v| DiagnosticsMode::parse(&v))
+            .unwrap_or_default();
         Self {
             verified_dir: PathBuf::from("verified"),
             bend_bin: resolve_bend_bin(
@@ -125,6 +175,10 @@ impl Default for Config {
             list_coverage,
             crate_root,
             no_cache,
+            update_requested,
+            forbid_update,
+            max_unchecked,
+            diagnostics,
         }
     }
 }
@@ -152,7 +206,10 @@ pub const BUILDER_HASH: &str = env!("RUSTY_BENDS_BUILD_HASH");
 /// the directory if needed. Only writes when the file is missing or differs, keeping
 /// mtime stable for Cargo incremental rebuilds.
 pub fn write_nat_lemmas(dir: impl AsRef<Path>) -> Result<PathBuf, String> {
-    let dir = dir.as_ref();
+    write_nat_lemmas_unexplained(dir.as_ref()).map_err(|e| explain::with_explain(&e))
+}
+
+fn write_nat_lemmas_unexplained(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| {
         format!(
             "[E_NAT_LEMMAS_WRITE] Failed to create '{}': {e}",
@@ -222,22 +279,56 @@ fn run_or_fail(cfg: &Config) {
     }
 }
 
+/// Every environment variable that changes what a build checks or prints; each one is
+/// declared with `cargo:rerun-if-env-changed` so Cargo reruns the build script when it changes.
+const RERUN_ENV_VARS: &[&str] = &[
+    "RUSTY_BENDS_UPDATE_LAWS",
+    "RUSTY_BENDS_MUTATE",
+    "RUSTY_BENDS_LIST_LAWS",
+    "RUSTY_BENDS_LIST_PANICS",
+    "RUSTY_BENDS_LIST_COVERAGE",
+    "RUSTY_BENDS_NO_CACHE",
+    "RUSTY_BENDS_FORBID_UPDATE",
+    "RUSTY_BENDS_MAX_UNCHECKED",
+    "RUSTY_BENDS_DIAGNOSTICS",
+    "BEND_BIN",
+    "BEND_PIN_VERSION",
+    "BEND_CHECK_FLAG",
+    "BEND_VERDICT_FLAG",
+    "BEND_VERDICT",
+    "BENDTT",
+];
+
+/// Runs the whole build check for `cfg`. Every error ends with an
+/// `explain: rusty-bends-laws --explain E_X` line for each error code it reports.
 pub fn run(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    run_unexplained(cfg).map_err(|e| explain::with_explain(&e))
+}
+
+fn run_unexplained(cfg: &Config) -> Result<Option<PathBuf>, String> {
+    collect_diagnostics(cfg, || run_with_bend_cli(cfg))
+}
+
+/// Runs `body` under the `RUSTY_BENDS_DIAGNOSTICS` collector of `cfg`.
+fn collect_diagnostics<T>(
+    cfg: &Config,
+    body: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    diagnostics::collect(
+        cfg.diagnostics,
+        &cfg.out_dir,
+        cfg.crate_root.as_deref(),
+        body,
+    )
+}
+
+fn run_with_bend_cli(cfg: &Config) -> Result<Option<PathBuf>, String> {
     println!("cargo:rerun-if-changed={}", cfg.verified_dir.display());
     println!("cargo:rerun-if-changed={}", cfg.lock_file.display());
     println!("cargo:rerun-if-changed={}", cfg.pin_file.display());
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_UPDATE_LAWS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_MUTATE");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_LAWS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_PANICS");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_LIST_COVERAGE");
-    println!("cargo:rerun-if-env-changed=RUSTY_BENDS_NO_CACHE");
-    println!("cargo:rerun-if-env-changed=BEND_BIN");
-    println!("cargo:rerun-if-env-changed=BEND_PIN_VERSION");
-    println!("cargo:rerun-if-env-changed=BEND_CHECK_FLAG");
-    println!("cargo:rerun-if-env-changed=BEND_VERDICT_FLAG");
-    println!("cargo:rerun-if-env-changed=BEND_VERDICT");
-    println!("cargo:rerun-if-env-changed=BENDTT");
+    for var in RERUN_ENV_VARS {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 
     // Verify Bend CLI version pin if bend.pin or BEND_PIN_VERSION is configured,
     // and capture the active Bend version so upgrades invalidate the build cache.
@@ -423,6 +514,60 @@ fn format_cache_stamp(
     )
 }
 
+/// `[E_LAW_UPDATE_FORBIDDEN]`: `RUSTY_BENDS_FORBID_UPDATE` refuses any requested lock update.
+fn check_update_forbidden(cfg: &Config, effective: &LockUpdateMode) -> Result<(), String> {
+    if !cfg.forbid_update || (!cfg.update_requested && *effective == LockUpdateMode::None) {
+        return Ok(());
+    }
+    Err("[E_LAW_UPDATE_FORBIDDEN] RUSTY_BENDS_UPDATE_LAWS is set, but RUSTY_BENDS_FORBID_UPDATE=1 forbids this build from sealing, re-accepting, removing, or rewording laws in the lock. Nothing was written.\nHint: unset RUSTY_BENDS_UPDATE_LAWS here. Update rusty-bends.lock locally (RUSTY_BENDS_UPDATE_LAWS=<name> cargo check), commit it, and have a human review the lock diff.".to_string())
+}
+
+fn unchecked_limit_warning(limit: &UncheckedLimit) -> Option<String> {
+    match limit {
+        UncheckedLimit::Invalid(raw) => Some(format!(
+            "RustyBends: RUSTY_BENDS_MAX_UNCHECKED='{raw}' is not a whole number; no limit on new '# unchecked:' markers is applied. Set it to 0 or a positive count."
+        )),
+        UncheckedLimit::Unlimited | UncheckedLimit::Max(_) => None,
+    }
+}
+
+/// `[E_UNCHECKED_LIMIT]`: more new `# unchecked:` markers than `RUSTY_BENDS_MAX_UNCHECKED`
+/// allows. Markers already recorded in the lock on disk are grandfathered.
+fn check_unchecked_limit(
+    cfg: &Config,
+    report: &lock::LockCheckReport,
+    bend_files: &[PathBuf],
+) -> Result<(), String> {
+    let UncheckedLimit::Max(limit) = cfg.max_unchecked else {
+        return Ok(());
+    };
+    let fresh = lock::new_unchecked_markers(report);
+    if fresh.len() <= limit {
+        return Ok(());
+    }
+    let mut sites: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for file in bend_files {
+        let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+        for (name, line) in lock::unchecked_marker_lines(&text) {
+            sites
+                .entry(name)
+                .or_insert_with(|| format!("{}:{line}", file.display()));
+        }
+    }
+    let listing = fresh
+        .iter()
+        .map(|name| match sites.get(name) {
+            Some(site) => format!("  {name} at {site}"),
+            None => format!("  {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "[E_UNCHECKED_LIMIT] {} new '# unchecked:' marker(s), but RUSTY_BENDS_MAX_UNCHECKED={limit} allows {limit}:\n{listing}\nHint: each marker exempts a law from the mutation check. Rewrite the law in a mutation-checkable form and drop the marker, or have a human accept it locally (RUSTY_BENDS_UPDATE_LAWS=<name>, or =comments for a law that is already locked) and review the rusty-bends.lock diff. Markers already recorded in the lock do not count.",
+        fresh.len()
+    ))
+}
+
 fn is_bend_cli_invocation_error(err: &str) -> bool {
     err.starts_with("[E_BEND_MISSING]")
         || is_missing_lean_error(err)
@@ -441,6 +586,7 @@ where
         checker(file, has_laws)?;
         Ok(expected)
     })
+    .map_err(|e| explain::with_explain(&e))
 }
 
 fn run_pipeline<F>(
@@ -466,11 +612,43 @@ fn run_pipeline_with_builder<F>(
     bend_version: Option<&str>,
     builder_hash: &str,
     verdict_runtime_available: bool,
+    checker: F,
+) -> Result<Option<PathBuf>, String>
+where
+    F: FnMut(&Path, bool) -> Result<VerdictApplied, String>,
+{
+    collect_diagnostics(cfg, || {
+        pipeline_steps(
+            cfg,
+            bend_version,
+            builder_hash,
+            verdict_runtime_available,
+            checker,
+        )
+    })
+}
+
+fn pipeline_steps<F>(
+    cfg: &Config,
+    bend_version: Option<&str>,
+    builder_hash: &str,
+    verdict_runtime_available: bool,
     mut checker: F,
 ) -> Result<Option<PathBuf>, String>
 where
     F: FnMut(&Path, bool) -> Result<VerdictApplied, String>,
 {
+    // RUSTY_BENDS_FORBID_UPDATE refuses before the lock is read, cached, or written.
+    let effective_lock_mode = cfg.effective_lock_update();
+    check_update_forbidden(cfg, &effective_lock_mode)?;
+    if let Some(warning) = unchecked_limit_warning(&cfg.max_unchecked) {
+        emit_cargo_warning(&warning);
+        diagnostics::warn(Diagnostic::warning(
+            diagnostics::W_UNCHECKED_LIMIT_INVALID,
+            &warning,
+        ));
+    }
+
     if !cfg.verified_dir.exists() {
         return Err(format!(
             "[E_NO_VERIFIED_DIR] Directory '{}' does not exist. Create verified/ with .bend files.",
@@ -481,6 +659,7 @@ where
     let mut bend_files = Vec::new();
     collect_bend_files(&cfg.verified_dir, &mut bend_files)?;
     bend_files.sort();
+    diagnostics::set_sources(&bend_files);
 
     if bend_files.is_empty() {
         return Err(format!(
@@ -505,10 +684,13 @@ where
     let pre_locked_laws = lock::read_locked_law_names(&cfg.lock_file);
 
     // 1. Check AST/token-canonical LAWS lock (defer writing until Bend & mutation checks pass)
-    let effective_lock_mode = cfg.effective_lock_update();
     let lock_report =
         lock::check_law_lock_with_mode(&cfg.lock_file, &bend_files, &effective_lock_mode)?;
     let law_count = lock_report.current.len();
+
+    // New `# unchecked:` markers are counted against the lock on disk on every build,
+    // before the cache check, so a cached pass never outlives a tighter limit.
+    check_unchecked_limit(cfg, &lock_report, &bend_files)?;
 
     for w in &lock_report.warnings {
         emit_cargo_warning(w);
@@ -544,6 +726,21 @@ where
         && !cfg.list_panics
         && !cfg.list_coverage
     {
+        if expected_verdict == VerdictApplied::Skipped && diagnostics::is_active() {
+            // The cached build skipped --verdict; its warnings belong in this run's file too.
+            for file in &bend_files {
+                let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
+                if file_has_laws(file, &text) {
+                    diagnostics::warn(
+                        Diagnostic::warning(
+                            diagnostics::W_VERDICT_SKIPPED,
+                            &verdict_skipped_no_lean_message(file),
+                        )
+                        .with_file(file),
+                    );
+                }
+            }
+        }
         return Ok(if cfg.emit_rust {
             Some(verified_rs)
         } else {
@@ -559,6 +756,12 @@ where
     for file in &bend_files {
         let text = fs::read_to_string(file).map_err(|e| e.to_string())?;
         if let Some(bad) = find_unchecked_defs(&text).first() {
+            diagnostics::note_error(
+                Diagnostic::detail("E_UNCHECKED_DEF")
+                    .with_file(file)
+                    .with_line(bad.line)
+                    .with_function(&bad.name),
+            );
             return Err(format!(
                 "[E_UNCHECKED_DEF] {}:{}: def '{}' is {} — Bend trusts its type without checking its code, so it cannot be part of a verified build.\nHint: move it out of '{}' or give it a checked body.",
                 file.display(),
@@ -576,14 +779,7 @@ where
 
     let mut saw_verdict_skipped = false;
     for (file, text) in &file_sources {
-        let is_laws_file = file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
-            .unwrap_or(false);
-        let has_laws = is_laws_file
-            || !lock::extract_laws_from_source(text).is_empty()
-            || has_equality_lemma(text);
+        let has_laws = file_has_laws(file, text);
 
         match checker(file, has_laws) {
             Ok(VerdictApplied::Skipped) => {
@@ -591,6 +787,7 @@ where
             }
             Ok(VerdictApplied::Ran | VerdictApplied::Off) => {}
             Err(err) => {
+                note_checker_error(file, text, &err);
                 if !is_bend_cli_invocation_error(&err) {
                     let file_laws = law_test::parse_laws(text);
                     if !file_laws.is_empty() {
@@ -605,6 +802,7 @@ where
                             &target_names,
                             &cfg.out_dir,
                         ) {
+                            note_counterexamples(&outcomes);
                             let diagnosis = law_test::format_counterexample_diagnosis(
                                 &outcomes,
                                 &pre_locked_laws,
@@ -706,23 +904,87 @@ fn verify_with_bend_cli(
         }
         VerdictMode::Auto => {
             if !has_verdict_runtime() {
-                println!(
-                    "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
-                    file.display()
+                let msg = verdict_skipped_no_lean_message(file);
+                println!("cargo:warning={msg}");
+                diagnostics::warn(
+                    Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                 );
                 return Ok(VerdictApplied::Skipped);
             }
             match run_bend_step(&cfg.bend_bin, &cfg.verdict_flag, file) {
                 Ok(()) => Ok(VerdictApplied::Ran),
                 Err(err) if is_missing_lean_error(&err) => {
-                    println!(
-                        "cargo:warning=RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
+                    let msg = format!(
+                        "RustyBends: {} passed --check-only; skipping optional --verdict (Lean kernel unavailable). Set BEND_VERDICT=require to enforce.",
                         file.display()
+                    );
+                    println!("cargo:warning={msg}");
+                    diagnostics::warn(
+                        Diagnostic::warning(diagnostics::W_VERDICT_SKIPPED, &msg).with_file(file),
                     );
                     Ok(VerdictApplied::Skipped)
                 }
                 Err(err) => Err(err),
             }
+        }
+    }
+}
+
+/// Warning printed when `--verdict` is skipped because no Lean runtime was found.
+fn verdict_skipped_no_lean_message(file: &Path) -> String {
+    format!(
+        "RustyBends: {} passed --check-only; skipping optional --verdict Lean cross-check (install Lean/elan or set BEND_VERDICT=require in CI).",
+        file.display()
+    )
+}
+
+/// Whether `file` needs `--verdict`: it is `LAWS.bend`, declares a `law`, or proves
+/// an equality lemma.
+fn file_has_laws(file: &Path, text: &str) -> bool {
+    let is_laws_file = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("LAWS.bend"))
+        .unwrap_or(false);
+    is_laws_file || !lock::extract_laws_from_source(text).is_empty() || has_equality_lemma(text)
+}
+
+/// Structured parts of a failed `bend` run on `file`: the file, and the law or def
+/// Bend names in its `Location:` line.
+fn note_checker_error(file: &Path, text: &str, err: &str) {
+    let Some(code) = diagnostics::code_of(err) else {
+        return;
+    };
+    let mut detail = Diagnostic::detail(code).with_file(file);
+    if let Some(failed) = law_test::extract_failed_def_name(err) {
+        detail = if lock::extract_laws_from_source(text)
+            .iter()
+            .any(|l| l.name == failed)
+        {
+            detail.with_law(&failed)
+        } else {
+            detail.with_function(&failed)
+        };
+    }
+    diagnostics::note_error(detail);
+}
+
+/// One `E_LAW_FALSE` detail per counterexample, in the order
+/// [`law_test::format_counterexample_diagnosis`] prints them.
+fn note_counterexamples(outcomes: &[law_test::LawEvalOutcome]) {
+    for outcome in outcomes {
+        if let law_test::LawEvalOutcome::Counterexample(ce) = outcome {
+            diagnostics::note_error(
+                Diagnostic::detail("E_LAW_FALSE")
+                    .with_law(&ce.law_name)
+                    .with_counterexample(diagnostics::CounterexampleInfo {
+                        binds: ce.bindings.clone(),
+                        lhs: ce.lhs_val.clone(),
+                        rhs: ce.rhs_val.clone(),
+                        lhs_expr: ce.lhs_display.clone(),
+                        rhs_expr: ce.rhs_display.clone(),
+                    }),
+            );
         }
     }
 }
@@ -1205,6 +1467,11 @@ pub fn check_import_paths(file: &Path, text: &str, verified_dir: &Path) -> Resul
             continue;
         }
         let fail = |why: &str| {
+            diagnostics::note_error(
+                Diagnostic::detail("E_IMPORT_OUTSIDE_VERIFIED")
+                    .with_file(file)
+                    .with_line(idx + 1),
+            );
             Err(format!(
                 "[E_IMPORT_OUTSIDE_VERIFIED] {}:{}: 'import {target}' {why}.\nHint: copy the file into '{}' and import it by a path inside that directory.",
                 file.display(),
@@ -1266,6 +1533,7 @@ fn record_top_level_names(
     }
     for (name, kind) in own {
         if let Some((other_kind, other_file)) = seen.get(&name) {
+            diagnostics::note_error(Diagnostic::detail("E_NAME_COLLISION").with_file(file));
             return Err(format!(
                 "[E_NAME_COLLISION] '{name}' is declared in both {} ({other_kind}) and {} ({kind}).\nHint: RustyBends emits all of verified/ into one Rust module; rename one of them.",
                 other_file.display(),
@@ -1357,7 +1625,501 @@ mod tests {
             list_coverage: false,
             crate_root: Some(root.to_path_buf()),
             no_cache: false,
+            update_requested: false,
+            forbid_update: false,
+            max_unchecked: UncheckedLimit::Unlimited,
+            diagnostics: DiagnosticsMode::Off,
         }
+    }
+
+    /// A checkable law and an existential law that needs an `# unchecked:` marker.
+    const AREA_SRC: &str = r#"import Base
+
+def area(+w: Nat, +h: Nat) -> Nat:
+  Nat.mul(w, h)
+
+# promise: a two by three plot has area six
+law fits_area_limit:
+  {area(2n, 3n) == 6n : Nat}
+
+# promise: some width reaches area twelve at height three
+# unchecked: the witness is proved by Bend, not sampled
+law area_reaches_twelve:
+  exs w: Nat
+  {area(w, 3n) == 12n : Nat}
+"#;
+
+    /// A second existential law, added after the lock was sealed.
+    const EXTRA_LAW_SRC: &str = r#"
+# promise: some width reaches area eight at height two
+# unchecked: the witness is proved by Bend, not sampled
+law area_reaches_eight:
+  exs d: Nat
+  {area(d, 2n) == 8n : Nat}
+"#;
+
+    #[test]
+    fn rerun_directives_cover_the_ci_limit_variables() {
+        for var in ["RUSTY_BENDS_FORBID_UPDATE", "RUSTY_BENDS_MAX_UNCHECKED"] {
+            assert!(RERUN_ENV_VARS.contains(&var), "{var} missing");
+        }
+    }
+
+    #[test]
+    fn forbid_update_refuses_any_lock_update_and_is_inert_alone() {
+        let root = temp_workspace("forbid_update");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+
+        // Alone, the flag changes nothing.
+        let mut cfg = make_cfg(&root);
+        cfg.forbid_update = true;
+        run_with_checker(&cfg, |_, _| Ok(())).expect("forbid alone passes");
+        let sealed = fs::read_to_string(&cfg.lock_file).unwrap();
+
+        // Any requested update fails before writing, whatever its mode.
+        fs::write(&core, format!("{AREA_SRC}{EXTRA_LAW_SRC}")).unwrap();
+        let requests = [
+            (LockUpdateMode::All, true),
+            (LockUpdateMode::CommentsOnly, true),
+            (
+                LockUpdateMode::Named(["area_reaches_eight".to_string()].into()),
+                true,
+            ),
+            // RUSTY_BENDS_UPDATE_LAWS=0 updates nothing, but is still set.
+            (LockUpdateMode::None, true),
+            // A caller that sets the mode directly without the env var.
+            (LockUpdateMode::All, false),
+        ];
+        for (mode, requested) in requests {
+            let mut upd = make_cfg(&root);
+            upd.forbid_update = true;
+            upd.lock_update = mode.clone();
+            upd.update_requested = requested;
+            let err = run_with_checker(&upd, |_, _| Ok(())).expect_err("update must be refused");
+            assert!(
+                err.starts_with("[E_LAW_UPDATE_FORBIDDEN]"),
+                "{mode:?}: {err}"
+            );
+            assert!(err.contains("RUSTY_BENDS_UPDATE_LAWS"), "{err}");
+            assert!(err.contains("RUSTY_BENDS_FORBID_UPDATE"), "{err}");
+            assert!(err.contains("review"), "{err}");
+            assert_eq!(fs::read_to_string(&cfg.lock_file).unwrap(), sealed);
+        }
+
+        // The legacy allow_lock_update switch is refused too.
+        let mut legacy = make_cfg(&root);
+        legacy.forbid_update = true;
+        legacy.allow_lock_update = true;
+        let err = run_with_checker(&legacy, |_, _| Ok(())).expect_err("legacy update refused");
+        assert!(err.contains("E_LAW_UPDATE_FORBIDDEN"), "{err}");
+
+        // Without the flag the same update goes through.
+        let mut ok = make_cfg(&root);
+        ok.lock_update = LockUpdateMode::Named(["area_reaches_eight".to_string()].into());
+        ok.update_requested = true;
+        run_with_checker(&ok, |_, _| Ok(())).expect("update allowed without forbid");
+        assert!(fs::read_to_string(&cfg.lock_file)
+            .unwrap()
+            .contains("area_reaches_eight"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchecked_limit_counts_only_markers_missing_from_the_lock() {
+        let root = temp_workspace("unchecked_limit");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+        let with_limit = |limit: usize| {
+            let mut cfg = make_cfg(&root);
+            cfg.max_unchecked = UncheckedLimit::Max(limit);
+            cfg
+        };
+
+        // Before any lock exists, every marker is new.
+        let err = run_with_checker(&with_limit(0), |_, _| Ok(())).expect_err("unlocked marker");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT]"), "{err}");
+        assert!(err.contains("area_reaches_twelve"), "{err}");
+
+        // Seal the lock; its marker is now grandfathered under a limit of 0.
+        run_with_checker(&make_cfg(&root), |_, _| Ok(())).expect("seal");
+        assert!(fs::read_to_string(root.join("rusty-bends.lock"))
+            .unwrap()
+            .contains("# unchecked area_reaches_twelve:"));
+        run_with_checker(&with_limit(0), |_, _| Ok(())).expect("grandfathered marker passes");
+
+        // Rewording a recorded marker's reason keeps it grandfathered.
+        let reworded = AREA_SRC.replace(
+            "# unchecked: the witness is proved by Bend, not sampled",
+            "# unchecked: Bend proves the witness; sampling cannot find it",
+        );
+        fs::write(&core, &reworded).unwrap();
+        run_with_checker(&with_limit(0), |_, _| Ok(())).expect("reworded marker passes");
+
+        // One new law with a marker: limit 0 fails and names it at file:line, limit 1 passes.
+        let grown = format!("{reworded}{EXTRA_LAW_SRC}");
+        fs::write(&core, &grown).unwrap();
+        let marker_line = grown
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("# unchecked:"))
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap();
+        let err = run_with_checker(&with_limit(0), |_, _| Ok(())).expect_err("new marker fails");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT] 1 new"), "{err}");
+        assert!(err.contains("RUSTY_BENDS_MAX_UNCHECKED=0"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "area_reaches_eight at {}:{marker_line}",
+                core.display()
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("area_reaches_twelve"), "grandfathered: {err}");
+        run_with_checker(&with_limit(1), |_, _| Ok(())).expect("one new marker within limit");
+
+        // Requesting a lock update in the same build does not launder the marker: the
+        // count is taken against the lock on disk, before anything is written.
+        let mut laundering = with_limit(0);
+        laundering.allow_lock_update = true;
+        let err = run_with_checker(&laundering, |_, _| Ok(())).expect_err("no laundering");
+        assert!(err.contains("area_reaches_eight"), "{err}");
+        assert!(!fs::read_to_string(root.join("rusty-bends.lock"))
+            .unwrap()
+            .contains("area_reaches_eight"));
+
+        // A locked law that gains a marker counts as new.
+        let gained = grown.replace(
+            "# promise: a two by three plot has area six\n",
+            "# promise: a two by three plot has area six\n# unchecked: added later\n",
+        );
+        fs::write(&core, &gained).unwrap();
+        let err = run_with_checker(&with_limit(1), |_, _| Ok(())).expect_err("gained marker");
+        assert!(err.starts_with("[E_UNCHECKED_LIMIT] 2 new"), "{err}");
+        assert!(err.contains("fits_area_limit at"), "{err}");
+        assert!(err.contains("area_reaches_eight at"), "{err}");
+
+        // An unparsable limit applies no limit.
+        let mut invalid = make_cfg(&root);
+        invalid.max_unchecked = UncheckedLimit::parse(Some("none"));
+        run_with_checker(&invalid, |_, _| Ok(())).expect("unparsable limit is no limit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_ci_limit_errors_and_invalid_limit_warning() {
+        let root = temp_workspace("diag_ci_limits");
+        fs::write(root.join("verified/core.bend"), AREA_SRC).unwrap();
+
+        let mut invalid = make_cfg(&root);
+        invalid.diagnostics = DiagnosticsMode::Json;
+        invalid.max_unchecked = UncheckedLimit::parse(Some("two"));
+        // Twice: the second run is a cache hit and must still record the warning.
+        for _ in 0..2 {
+            run_with_checker(&invalid, |_, _| Ok(())).expect("an invalid limit is no limit");
+            let warned = read_diagnostics(&invalid)
+                .iter()
+                .filter(|r| field(r, "code") == Some(diagnostics::W_UNCHECKED_LIMIT_INVALID))
+                .inspect(|r| assert_eq!(field(r, "severity"), Some("warning")))
+                .count();
+            assert_eq!(warned, 1);
+        }
+
+        let mut forbidden = make_cfg(&root);
+        forbidden.diagnostics = DiagnosticsMode::Json;
+        forbidden.forbid_update = true;
+        forbidden.update_requested = true;
+        run_with_checker(&forbidden, |_, _| Ok(())).expect_err("update is forbidden");
+        let records = read_diagnostics(&forbidden);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_LAW_UPDATE_FORBIDDEN"));
+
+        // A fresh workspace: the marker is not in any lock yet.
+        let limit_root = temp_workspace("diag_unchecked_limit");
+        fs::write(limit_root.join("verified/core.bend"), AREA_SRC).unwrap();
+        let mut limited = make_cfg(&limit_root);
+        limited.diagnostics = DiagnosticsMode::Json;
+        limited.max_unchecked = UncheckedLimit::Max(0);
+        run_with_checker(&limited, |_, _| Ok(())).expect_err("one new marker exceeds 0");
+        let records = read_diagnostics(&limited);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_LIMIT"));
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .contains("RUSTY_BENDS_MAX_UNCHECKED=0"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&limit_root);
+    }
+
+    #[test]
+    fn unchecked_limit_parses_and_warns_on_garbage() {
+        assert_eq!(UncheckedLimit::parse(None), UncheckedLimit::Unlimited);
+        assert_eq!(UncheckedLimit::parse(Some("  ")), UncheckedLimit::Unlimited);
+        assert_eq!(UncheckedLimit::parse(Some(" 0 ")), UncheckedLimit::Max(0));
+        assert_eq!(UncheckedLimit::parse(Some("3")), UncheckedLimit::Max(3));
+        for raw in ["-1", "two", "1.5"] {
+            let limit = UncheckedLimit::parse(Some(raw));
+            assert_eq!(limit, UncheckedLimit::Invalid(raw.to_string()));
+            let warning = unchecked_limit_warning(&limit).expect("warns");
+            assert!(warning.contains(&format!("RUSTY_BENDS_MAX_UNCHECKED='{raw}'")));
+            assert!(warning.contains("no limit"), "{warning}");
+        }
+        assert!(unchecked_limit_warning(&UncheckedLimit::Max(0)).is_none());
+        assert!(unchecked_limit_warning(&UncheckedLimit::Unlimited).is_none());
+    }
+
+    #[test]
+    fn tightening_the_unchecked_limit_misses_the_cache() {
+        let root = temp_workspace("unchecked_limit_cache");
+        let core = root.join("verified/core.bend");
+        fs::write(&core, AREA_SRC).unwrap();
+        run_with_checker(&make_cfg(&root), |_, _| Ok(())).expect("seal");
+
+        // The locked, checkable law gains a marker: still a locked law, so the
+        // source-hash cache can serve the next build.
+        fs::write(
+            &core,
+            AREA_SRC.replace(
+                "# promise: a two by three plot has area six\n",
+                "# promise: a two by three plot has area six\n# unchecked: added later\n",
+            ),
+        )
+        .unwrap();
+        let mut calls = 0usize;
+        run_with_checker(&make_cfg(&root), |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("no limit passes");
+        assert_eq!(calls, 1);
+
+        let mut loose = make_cfg(&root);
+        loose.max_unchecked = UncheckedLimit::Max(1);
+        run_with_checker(&loose, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("within limit");
+        assert_eq!(calls, 1, "a limit that is met keeps the cache hit");
+
+        let mut strict = make_cfg(&root);
+        strict.max_unchecked = UncheckedLimit::Max(0);
+        let err = run_with_checker(&strict, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect_err("a cached pass must not outlive a tighter limit");
+        assert!(err.contains("E_UNCHECKED_LIMIT"), "{err}");
+        assert!(err.contains("fits_area_limit"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    const FALSE_LAW_SRC: &str = r#"import Base
+
+def double(+n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+# promise: doubling a number adds it to itself
+law double_is_sum:
+  for +n: Nat
+  {double(n) == Nat.add(n, n) : Nat}
+
+def double_is_sum(n):
+  {==}
+"#;
+
+    const FALSE_LAW_BEND_ERR: &str = "[E_BEND_CHECK_FAILED] 'bend verified/core.bend --check-only' failed:\n\u{2717} double_is_sum\nLocation: double_is_sum\n\"mismatch\"\tC:\\x\n";
+
+    fn read_diagnostics(cfg: &Config) -> Vec<diagnostics::json_test::Json> {
+        let text = fs::read_to_string(cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE))
+            .expect("diagnostics file written");
+        text.lines()
+            .map(|line| {
+                diagnostics::json_test::parse(line)
+                    .unwrap_or_else(|e| panic!("invalid JSON line ({e}): {line}"))
+            })
+            .collect()
+    }
+
+    fn field<'a>(record: &'a diagnostics::json_test::Json, key: &str) -> Option<&'a str> {
+        record.get(key).and_then(|v| v.str())
+    }
+
+    #[test]
+    fn diagnostics_json_reports_false_law_with_counterexample() {
+        use diagnostics::json_test::Json;
+        let root = temp_workspace("diag_false_law");
+        fs::write(root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+
+        let err = run_with_checker(&cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert!(
+            err.starts_with("[E_LAW_FALSE] law double_is_sum is FALSE"),
+            "{err}"
+        );
+
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 2, "{records:?}");
+        let law_false = &records[0];
+        assert_eq!(law_false.get("version"), Some(&Json::Num(1.0)));
+        assert_eq!(field(law_false, "severity"), Some("error"));
+        assert_eq!(field(law_false, "code"), Some("E_LAW_FALSE"));
+        assert_eq!(field(law_false, "law"), Some("double_is_sum"));
+        assert_eq!(field(law_false, "file"), Some("verified/core.bend"));
+        assert_eq!(law_false.get("line"), Some(&Json::Num(7.0)));
+        let message = field(law_false, "message").unwrap();
+        assert!(err.starts_with(message), "message must be the printed text");
+        assert!(message.contains("\n  lhs double("), "{message}");
+
+        let ce = law_false.get("counterexample").expect("counterexample");
+        let Some(Json::Arr(binds)) = ce.get("binds") else {
+            panic!("binds: {ce:?}");
+        };
+        assert_eq!(binds.len(), 1, "{binds:?}");
+        assert_eq!(field(&binds[0], "name"), Some("n"));
+        let n: u64 = field(&binds[0], "value").unwrap().parse().unwrap();
+        let (lhs, rhs) = (field(ce, "lhs").unwrap(), field(ce, "rhs").unwrap());
+        assert_eq!(lhs, (n + 1).to_string());
+        assert_eq!(rhs, (n + n).to_string());
+        assert!(field(ce, "lhs_expr").unwrap().starts_with("double("));
+        assert!(field(ce, "rhs_expr").unwrap().starts_with("Nat.add("));
+
+        // The Bend error itself, with its quote, tab, backslash and non-ASCII intact.
+        let bend = &records[1];
+        assert_eq!(field(bend, "code"), Some("E_BEND_CHECK_FAILED"));
+        assert_eq!(field(bend, "law"), Some("double_is_sum"));
+        assert_eq!(field(bend, "file"), Some("verified/core.bend"));
+        assert_eq!(field(bend, "message"), Some(FALSE_LAW_BEND_ERR.trim_end()));
+        // The printed text adds `explain:` lines after the blocks; JSON messages omit them.
+        assert!(err.contains(FALSE_LAW_BEND_ERR.trim_end()), "{err}");
+        assert!(err.ends_with("--explain E_BEND_CHECK_FAILED"), "{err}");
+
+        // With diagnostics off the error text is identical and no file is written.
+        let off_root = temp_workspace("diag_false_law_off");
+        fs::write(off_root.join("verified/core.bend"), FALSE_LAW_SRC).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        let off_err = run_with_checker(&off_cfg, |_, _| Err(FALSE_LAW_BEND_ERR.to_string()))
+            .expect_err("false law must fail");
+        assert_eq!(
+            off_err,
+            err.replace(&*root.to_string_lossy(), &off_root.to_string_lossy())
+        );
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_is_empty_on_clean_build_and_never_stale() {
+        let root = temp_workspace("diag_clean");
+        let core = root.join("verified/core.bend");
+        let good = "def inc(+n: Nat) -> Nat:\n  n + 1n\n\n# promise: inc(2n) returns 3n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n";
+        fs::write(&core, good).unwrap();
+        let mut cfg = make_cfg(&root);
+        cfg.diagnostics = DiagnosticsMode::Json;
+        // Without Lean, Auto would rightly record W_VERDICT_SKIPPED; keep this build warning-free.
+        cfg.verdict_mode = VerdictMode::Off;
+        let diag_file = cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE);
+
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean build");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // A failure fills the file; the next clean (cached-hash) build empties it again.
+        fs::write(
+            &core,
+            good.replace("refl\n", "refl\n\ndef bad?(n: Nat) -> Nat:\n  n\n"),
+        )
+        .unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect_err("unchecked def fails");
+        let records = read_diagnostics(&cfg);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(field(&records[0], "code"), Some("E_UNCHECKED_DEF"));
+        assert_eq!(field(&records[0], "function"), Some("bad"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(11.0))
+        );
+
+        fs::write(&core, good).unwrap();
+        run_with_checker(&cfg, |_, _| Ok(())).expect("clean again");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+        let mut calls = 0;
+        run_with_checker(&cfg, |_, _| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("cache hit");
+        assert_eq!(calls, 0, "expected a cache hit");
+        assert_eq!(fs::read_to_string(&diag_file).unwrap(), "");
+
+        // Env unset (mode off): nothing is written, and an old file is left alone.
+        let off_root = temp_workspace("diag_clean_off");
+        fs::write(off_root.join("verified/core.bend"), good).unwrap();
+        let off_cfg = make_cfg(&off_root);
+        run_with_checker(&off_cfg, |_, _| Ok(())).expect("clean build");
+        assert!(!off_cfg.out_dir.join(diagnostics::DIAGNOSTICS_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&off_root);
+    }
+
+    #[test]
+    fn diagnostics_json_records_warnings_including_on_cache_hits() {
+        let root = temp_workspace("diag_warnings");
+        let core = root.join("verified/core.bend");
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\n  n + 1n\n\n# promise: inc(2n) returns 3n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n",
+        )
+        .unwrap();
+        let mut cfg = make_cfg(&root);
+        run_with_checker(&cfg, |_, _| Ok(())).expect("seal the law");
+        // Drop the promise of the now-locked law: a warning, not an error.
+        fs::write(
+            &core,
+            "def inc(+n: Nat) -> Nat:\n  n + 1n\n\nlaw inc_two:\n  inc(2n) == 3n\n\nproof inc_two:\n  refl\n",
+        )
+        .unwrap();
+        cfg.diagnostics = DiagnosticsMode::Json;
+        cfg.verdict_mode = VerdictMode::Auto;
+        let mut calls = 0;
+        for _ in 0..2 {
+            run_pipeline(&cfg, Some("bend 2.0.40"), false, |_, _| {
+                calls += 1;
+                Ok(VerdictApplied::Skipped)
+            })
+            .expect("warnings do not fail the build");
+        }
+        assert_eq!(calls, 1, "second run must hit the cache");
+        let records = read_diagnostics(&cfg);
+        let codes: Vec<_> = records.iter().map(|r| field(r, "code")).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some(diagnostics::W_LAW_PROMISE_REMOVED),
+                Some(diagnostics::W_VERDICT_SKIPPED)
+            ],
+            "{records:?}"
+        );
+        assert_eq!(field(&records[0], "severity"), Some("warning"));
+        assert_eq!(field(&records[0], "law"), Some("inc_two"));
+        assert_eq!(field(&records[0], "file"), Some("verified/core.bend"));
+        assert_eq!(
+            records[0].get("line"),
+            Some(&diagnostics::json_test::Json::Num(4.0))
+        );
+        assert!(field(&records[0], "message")
+            .unwrap()
+            .starts_with("RustyBends [law inc_two]: promise removed"));
+        assert_eq!(field(&records[1], "file"), Some("verified/core.bend"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1423,6 +2185,11 @@ mod tests {
 
         let err = run_with_checker(&cfg, |_, _| Ok(())).expect_err("must fail on tampered law");
         assert!(err.contains("E_LAW_LOCK_TAMPERED"));
+        assert_eq!(
+            err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_LOCK_TAMPERED"),
+            "{err}"
+        );
 
         // Even with RUSTY_BENDS_UPDATE_LAWS=1, sealing a vacuous law is blocked with E_LAW_VACUOUS
         // and the existing lock file must remain untouched.
@@ -1431,6 +2198,12 @@ mod tests {
         let vacuous_err =
             run_with_checker(&approved_cfg, |_, _| Ok(())).expect_err("vacuous update blocked");
         assert!(vacuous_err.contains("E_LAW_VACUOUS"));
+        assert_eq!(
+            vacuous_err.lines().last(),
+            Some("  explain: rusty-bends-laws --explain E_LAW_VACUOUS"),
+            "{vacuous_err}"
+        );
+        assert_eq!(vacuous_err.matches("explain:").count(), 1, "{vacuous_err}");
         assert_eq!(fs::read_to_string(&cfg.lock_file).unwrap(), original_lock);
 
         // Updating to a non-vacuous law with RUSTY_BENDS_UPDATE_LAWS=1 succeeds and updates the lock.
@@ -1928,6 +2701,12 @@ def release_conserves_total(a, f, rel):
         assert!(err_false.contains("lhs ledger_total(ledger_release(Ledger{"));
         assert!(err_false.contains("rhs Nat.add("));
         assert!(err_false.contains("stop: the law is locked"));
+        assert!(
+            err_false
+                .lines()
+                .any(|l| l == "  explain: rusty-bends-laws --explain E_LAW_FALSE"),
+            "{err_false}"
+        );
 
         // 2. True law with an incomplete proof -> no counterexample found, reports proof failure.
         let root2 = temp_workspace("issue7_proof_only");

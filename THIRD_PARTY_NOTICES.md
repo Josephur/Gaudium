@@ -18,3 +18,9 @@ This repository vendors the following open-source libraries under `ui/vendor/` f
 | Component | Path | License |
 |---|---|---|
 | ggml grid codebooks of the GGUF IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S block types (data tables, copied value for value; included by `gaudium/src/gguf/dequant.rs`) | `third_party/gguf-iq-grids/` | MIT (`third_party/gguf-iq-grids/LICENSE`) |
+
+## Build-time tools
+
+| Component | Path | License |
+|---|---|---|
+| [RustyBends](https://github.com/Josephur/RustyBends/tree/c4b745439786840d5ac6158b035169da55a2f08d) | `rusty-bends-build/` | Apache-2.0 (`third_party/rusty-bends/LICENSE`) |
