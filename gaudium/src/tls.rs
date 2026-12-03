@@ -536,6 +536,11 @@ impl TlsStream {
         self.tcp.set_write_timeout(t)
     }
 
+    /// The socket the stream runs on.
+    pub fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+
     /// Ends the connection at once: the socket is shut down and no TLS goodbye is sent when the
     /// stream is dropped (a peer that stopped reading could hold that write).
     pub fn abandon(&mut self) {

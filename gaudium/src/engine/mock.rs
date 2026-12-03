@@ -47,6 +47,29 @@ pub struct MockEngine {
     pending_images: usize,
     last_images: usize,
     requests: u64,
+    /// The fake device, held open while this engine is loaded (`GAUDIUM_MOCK_DEVICE`).
+    _device: Option<std::fs::File>,
+}
+
+/// `GAUDIUM_MOCK_DEVICE=<file>[,<seconds>]`: a fake device for card-sharing tests. The engine
+/// holds the file open from its load to its release, as a real engine holds the device, and its
+/// load takes that many seconds more.
+fn open_fake_device() -> Result<Option<std::fs::File>, String> {
+    let Some(v) = std::env::var("GAUDIUM_MOCK_DEVICE")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(None);
+    };
+    let (path, secs) = v.rsplit_once(',').unwrap_or((v.as_str(), "0"));
+    let secs: f64 = secs
+        .parse()
+        .ok()
+        .filter(|s: &f64| (0.0..=600.0).contains(s))
+        .ok_or_else(|| format!("GAUDIUM_MOCK_DEVICE: '{v}' (expected <file>[,<seconds>])"))?;
+    let f = std::fs::File::open(path).map_err(|e| format!("GAUDIUM_MOCK_DEVICE {path}: {e}"))?;
+    std::thread::sleep(Duration::from_secs_f64(secs));
+    Ok(Some(f))
 }
 
 impl MockEngine {
@@ -74,6 +97,7 @@ impl MockEngine {
             pending_images: 0,
             last_images: 0,
             requests: 0,
+            _device: open_fake_device()?,
         })
     }
 
