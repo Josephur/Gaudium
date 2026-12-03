@@ -2491,8 +2491,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision_plan_of(&cfg, "big", &dir, 262_144),
         Some((8192, 16_384))
     );
-    // the mixture-of-experts family's own MTP head has not passed the suite: text only (its
-    // other drafters and plain decode keep the tower)
+    // the mixture-of-experts family keeps the tower with its own MTP head and in plain decode
     cfg.vision = true;
     let moe = std::fs::read_to_string(dir.join("config.json"))
         .unwrap()
@@ -2502,7 +2501,10 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         crate::vision::model_with_tower(&dir).map(|s| s.family),
         Some(crate::model_spec::ModelFamily::Qwen35Moe)
     );
-    assert_eq!(vision_plan_of(&cfg, "mtp", &dir, 262_144), None);
+    assert_eq!(
+        vision_plan_of(&cfg, "mtp", &dir, 262_144),
+        Some((4096, 16_384))
+    );
     assert_eq!(
         vision_plan_of(&cfg, "plain", &dir, 262_144),
         Some((4096, 16_384))
@@ -6035,4 +6037,42 @@ fn the_mock_engine_serves_without_the_card() {
     assert_eq!(status, 200, "{}", r.dump());
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_lane_rule_judges_the_method_a_load_runs() {
+    use crate::engine::qwen3::spec::SpecMethod;
+    use crate::verified::DraftKind;
+    let dir = || Some(PathBuf::from("d"));
+    let kind = |k: &str, d: Option<PathBuf>| planned_method(k, d).map(|m| m.lane_kind());
+    assert_eq!(kind("dspine", dir()), Some(DraftKind::DkDSpine));
+    assert_eq!(kind("dflash2", dir()), Some(DraftKind::DkDFlash2));
+    assert_eq!(kind("mtp", None), Some(DraftKind::DkMtp));
+    // (an assistant checkpoint is another family's drafter)
+    assert_eq!(kind("mtp", dir()), Some(DraftKind::DkOther));
+    // a draft tree has no batched steps, nor have the reference drafters
+    let tree = SpecMethod::Mtp {
+        tree: Some(crate::tree::make_shape(3, &[], "chain3")),
+        reference: Vec::new(),
+        draft_vocab: 0,
+    };
+    assert_eq!(tree.lane_kind(), DraftKind::DkOther);
+    let oracle = SpecMethod::Oracle { requests: Vec::new() };
+    assert_eq!(oracle.lane_kind(), DraftKind::DkOther);
+}
+
+#[test]
+fn a_chain_drafter_with_lookup_rows_gets_one_wider_step() {
+    assert_eq!(widths_with_lookup(vec![7], 8), vec![7, 15]);
+    assert_eq!(widths_with_lookup(vec![2, 4], 11), vec![2, 4, 15]);
+    assert_eq!(widths_with_lookup(vec![7], 0), vec![7]);
+    let mut asked = crate::engine::step_opts::StepOpts::default();
+    asked.set_draft_option("--draft-lookup", "8").unwrap();
+    let mut to = crate::engine::step_opts::StepOpts::default();
+    // (the lanes' steps keep no token history)
+    assert_eq!(asked.apply_lookup_options(&mut to, false, 7), 0);
+    assert_eq!(to.draft_lookup, None);
+    assert_eq!(asked.apply_lookup_options(&mut to, true, 24), 0);
+    assert_eq!(asked.apply_lookup_options(&mut to, true, 7), 8);
+    assert_eq!(to.draft_lookup, Some(8));
 }

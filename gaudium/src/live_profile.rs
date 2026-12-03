@@ -212,7 +212,7 @@ impl Traffic {
                 let last = t.dims.last().copied().unwrap_or(1).max(1) as f64;
                 let is_routed_expert = rules.experts_per_row > 0
                     && ((t.dims.len() == 3
-                        && (t.name.ends_with("EW12") || t.name.ends_with("EW3")))
+                        && ["EW12", "EW3", "EQ12", "EQ3", "ES12", "ES3"].iter().any(|k| t.name.ends_with(k)))
                         || (t.dims.len() == 4
                             && (t.name.ends_with("W13_c")
                                 || t.name.ends_with("W13_s")
