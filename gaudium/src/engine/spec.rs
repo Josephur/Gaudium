@@ -2807,7 +2807,7 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
-/// After a prefill tile's layers: zeroes the tap rows the trunk wrote past the tile's own (the
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
 /// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
 /// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
 /// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
