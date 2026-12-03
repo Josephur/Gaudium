@@ -1101,7 +1101,7 @@ pub fn build_block0_graph(
 /// A DFlash2 checkpoint opened for one target model: config, mapped weights, and its own recipes.
 pub struct DFlash2 {
     pub cfg: DFlash2Cfg,
-    store: SafetensorsStore,
+    store: Option<SafetensorsStore>,
     ctx_recipes: HashMap<u64, CompiledRecipe>,
     blk0: Option<CompiledRecipe>,
     blk0_launch: Option<PreparedLaunch>,
@@ -1132,7 +1132,7 @@ impl DFlash2 {
         cfg.check_target(spec)?;
         Ok(Self {
             cfg,
-            store,
+            store: Some(store),
             ctx_recipes: HashMap::new(),
             blk0: None,
             blk0_launch: None,
@@ -1143,11 +1143,22 @@ impl DFlash2 {
         })
     }
 
+    fn store(&self) -> Result<&SafetensorsStore, String> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| "dflash2: weight store already closed".to_string())
+    }
+
+    /// Releases the mapped checkpoint files once all weights have been uploaded to the device.
+    fn close_store(&mut self) {
+        self.store = None;
+    }
+
     /// A BF16 drafter tensor of `shape`: borrowed from the mapping, or produced on read (a
     /// GGUF drafter's tensor).
     fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'_, [u8]>, String> {
-        let meta = self
-            .store
+        let store = self.store()?;
+        let meta = store
             .get(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
         if meta.dtype != "BF16" || meta.shape != shape {
@@ -1156,7 +1167,7 @@ impl DFlash2 {
                 meta.dtype, meta.shape
             ));
         }
-        self.store
+        store
             .tensor_data(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))
     }
@@ -1326,6 +1337,7 @@ impl DFlash2 {
                 .map_err(|e| format!("upload drafter weight '{name}': {e}"))?;
             uploaded += bytes;
         }
+        self.close_store();
         if verbose {
             eprintln!(
                 "[gaudium] dflash2: uploaded {:.2} GiB drafter weights + tables in {:.2}s",

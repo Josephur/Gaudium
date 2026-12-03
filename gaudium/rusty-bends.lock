@@ -4435,6 +4435,16 @@ a7ddf0cb7323bd51  slot_unbound_never_quiesces  law slot_unbound_never_quiesces :
 # promise spec_disabled_allows_pipeline: Disabling deferral leaves the caller's normal scheduling permission intact.
 2aa900ad92ea7249  spec_empty_can_submit  law spec_empty_can_submit : for defer : Bool { spec_submit_ready ( defer , False { } ) == True { } : Bool }
 # promise spec_empty_can_submit: An empty flight queue can make progress under either submission mode.
+3bdf9d158149fd0e  step_eager_above_top_refused  law step_eager_above_top_refused : for + top : Nat for + extra : Nat for ca : Bool for sa : Bool { step_chunk_eager ( Nat.add ( top , 1n + extra ) , top , ca , sa ) == False { } : Bool }
+# promise step_eager_above_top_refused: No chunk count past top_chunks is ever eagerly selected.
+66cc80eb56f993d4  step_eager_compile_all_covers_range  law step_eager_compile_all_covers_range : for + k : Nat for + extra : Nat for sa : Bool { step_chunk_eager ( 1n + k , Nat.add ( 1n + k , extra ) , True { } , sa ) == True { } : Bool }
+# promise step_eager_compile_all_covers_range: When compile_all is set, every valid chunk count from 1 to top_chunks is eagerly selected.
+21e17fc660a28db1  step_eager_includes_first  law step_eager_includes_first : for + rem : Nat for ca : Bool for sa : Bool { step_chunk_eager ( 1n , 1n + rem , ca , sa ) == True { } : Bool }
+# promise step_eager_includes_first: Every non-empty chunk range eagerly selects chunk 1.
+e788677de17fa3c1  step_eager_includes_top  law step_eager_includes_top : for + rem : Nat for ca : Bool for sa : Bool { step_chunk_eager ( 1n + rem , 1n + rem , ca , sa ) == True { } : Bool }
+# promise step_eager_includes_top: Every non-empty chunk range eagerly selects its top chunk for HBM workspace and layout planning.
+008c5a0f7f022770  step_eager_zero_refused  law step_eager_zero_refused : for + top : Nat for ca : Bool for sa : Bool { step_chunk_eager ( 0n , top , ca , sa ) == False { } : Bool }
+# promise step_eager_zero_refused: Chunk count 0 is never eagerly selected.
 d2f1459314d3bf87  stop_length_is_max_tokens  law stop_length_is_max_tokens : for c : Bool { stop_reason ( GeLength { } , c ) == SrMaxTokens { } : StopReason }
 e06afa1753839470  stop_sequence_needs_stop_string  law stop_sequence_needs_stop_string : for + e : GenEnd for c : Bool { Bool.or ( Bool.not ( sr_is_stop_sequence ( stop_reason ( e , c ) ) ) , ge_is_stop_string ( e ) ) == True { } : Bool }
 02fd1bd807dd2f14  stop_tool_use_needs_calls  law stop_tool_use_needs_calls : for e : GenEnd { sr_is_tool_use ( stop_reason ( e , False { } ) ) == False { } : Bool }

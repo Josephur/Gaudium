@@ -1838,7 +1838,7 @@ pub fn build_block0_graph(
 /// A DSpine checkpoint opened for one target model: config, mapped weights, and its own recipes.
 pub struct DSpine {
     pub cfg: DSpineCfg,
-    store: SafetensorsStore,
+    store: Option<SafetensorsStore>,
     ctx_recipes: HashMap<u64, CompiledRecipe>,
     blk0: Option<CompiledRecipe>,
     blk0_launch: Option<PreparedLaunch>,
@@ -2078,7 +2078,7 @@ impl DSpine {
             .map_err(|e| format!("open drafter safetensors in {}: {e}", dir.display()))?;
         let d = Self {
             cfg,
-            store,
+            store: Some(store),
             ctx_recipes: HashMap::new(),
             blk0: None,
             blk0_launch: None,
@@ -2096,15 +2096,27 @@ impl DSpine {
         Ok(d)
     }
 
+    fn store(&self) -> Result<&SafetensorsStore, String> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| "dspine: weight store already closed".to_string())
+    }
+
+    /// Releases the mapped checkpoint files once all weights have been uploaded to the device.
+    fn close_store(&mut self) {
+        self.store = None;
+    }
+
     /// The parts of the contract only the tensors can confirm.
     fn check_checkpoint(&self) -> Result<(), String> {
+        let store = self.store()?;
         for k in [
             "draft_block_causal_version",
             "last_write_refine_version",
             "selected_prefix_bridge.independent_write_version",
             "selected_prefix_bridge.terminal_disabled_version",
         ] {
-            let Some(meta) = self.store.find(k) else {
+            let Some(meta) = store.find(k) else {
                 continue;
             };
             let bytes = self.bytes(k)?;
@@ -2112,8 +2124,7 @@ impl DSpine {
                 return Err(format!("dspine: unsupported {k}"));
             }
         }
-        if self
-            .store
+        if store
             .find("selected_prefix_bridge.out.weight")
             .is_some()
             && self
@@ -2131,7 +2142,7 @@ impl DSpine {
     }
 
     fn bytes(&self, name: &str) -> Result<&[u8], String> {
-        self.store
+        self.store()?
             .tensor_bytes(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))?
             .ok_or_else(|| format!("drafter tensor '{name}' is not mapped"))
@@ -2139,7 +2150,7 @@ impl DSpine {
 
     fn need(&self, name: &str, shape: &[u64]) -> Result<&[u8], String> {
         let meta = self
-            .store
+            .store()?
             .get(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
         if meta.dtype != "BF16" || meta.shape != shape {
@@ -2439,6 +2450,7 @@ impl DSpine {
                 .map_err(|e| format!("upload drafter weight '{name}': {e}"))?;
             uploaded += bytes;
         }
+        self.close_store();
         if verbose {
             eprintln!(
                 "[gaudium] dspine: serial tables {:.2}s, uploaded {:.2} GiB drafter weights + tables in {:.2}s",
