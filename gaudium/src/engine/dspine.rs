@@ -399,6 +399,19 @@ impl DSpineCfg {
         }
     }
 
+    /// How a step appends its lookup rows (`None` without any).
+    pub fn lookup_tail(&self, gated: bool) -> Option<super::lookup::LookupTail> {
+        (self.lookup > 0).then(|| super::lookup::LookupTail {
+            x: self.lookup_x(),
+            ids: self.step_ids(),
+            cap: self.lookup_cap(),
+            nmin: self.lookup_nmin(gated),
+            branch: self.lookup_branch,
+            branch_min: self.lookup_branch_min,
+            branch_rows: self.lookup_branch_rows,
+        })
+    }
+
     pub fn from_json(text: &str) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("dspine config: {e}"))?;
         let fail = |m: &str| format!("dspine config: {m}");
@@ -1667,13 +1680,13 @@ pub fn append_step_drafter_slots(
 }
 
 /// The block's ids before the lookup rows are appended (single stream, [`DSpineCfg::lookup`]).
-const LOOKUP_CHAIN: &str = "next_chain";
+pub const LOOKUP_CHAIN: &str = "next_chain";
 /// The token history of the request on the card, read / written by the lookup kernels: the two
 /// alternate by step parity like the step's other state.
 pub const LOOKUP_HIST_IN: &str = "pl_hist_in";
 pub const LOOKUP_HIST_OUT: &str = "pl_hist_out";
 
-/// Prompt-lookup rows after the block (single stream; after [`append_step_drafter`]): the scan
+/// Prompt-lookup rows after the block (single stream; after the drafter section, which names the block's ids [`LOOKUP_CHAIN`]): the scan
 /// finds, per n-gram length 1..4, the most recent earlier position where the last tokens of the
 /// sequence (history, this step's accepted drafts, the next block's ids) occurred; the tail kernel
 /// takes the longest and appends the `lookup` tokens that followed to the block's ids as
@@ -1683,7 +1696,7 @@ pub const LOOKUP_HIST_OUT: &str = "pl_hist_out";
 /// row and the valid rows with the lookup rows counted when the chain is whole and a match exists.
 pub fn append_lookup_tail(
     gb: &mut GraphBuilder,
-    dc: &DSpineCfg,
+    lt: &super::lookup::LookupTail,
     ids: TensorId,
     cursor: TensorId,
     a_out: TensorId,
@@ -1695,19 +1708,19 @@ pub fn append_lookup_tail(
         .expect("the drafter section built the block's ids");
     let hist_in = gb.add_persistent_tensor(LOOKUP_HIST_IN, SynDataType::Int32, &[lmax]);
     let hist_out = gb.add_persistent_tensor(LOOKUP_HIST_OUT, SynDataType::Int32, &[lmax]);
-    if dc.lookup_x() {
+    if lt.x {
         // the `x` kernels: a match of up to `lookup_match` tokens, and with the gate the rows may
         // start where the walk cut its chain (`lookup_branch`)
-        let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[dc.step_ids()]);
+        let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[lt.ids]);
         let part = gb.add_persistent_tensor("pl_part", SynDataType::Int32, &[2, LOOKUP_MEMBERS_X]);
-        let mode = lookup_mode_code(if gated { dc.lookup_branch } else { LookupMode::LookTail });
+        let mode = lookup_mode_code(if gated { lt.branch } else { LookupMode::LookTail });
         let tail_params = u32_params(&[
             mode,
-            dc.lookup_nmin(gated) as u32,
-            dc.lookup_branch_min as u32,
-            dc.lookup_branch_rows as u32,
+            lt.nmin as u32,
+            lt.branch_min as u32,
+            lt.branch_rows as u32,
         ]);
-        let scan_params = u32_params(&[dc.lookup_cap() as u32, mode]);
+        let scan_params = u32_params(&[lt.cap as u32, mode]);
         if gated {
             let walk = gb
                 .find_persistent_tensor(GATE_WALK)
@@ -1755,7 +1768,7 @@ pub fn append_lookup_tail(
         &[part],
         &[],
     );
-    let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[dc.step_ids()]);
+    let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[lt.ids]);
     assert!(!gated, "a gated step's lookup rows come from the x kernels (DSpineCfg::lookup_x)");
     gb.add_node(
         "gaudium_pld_tail",

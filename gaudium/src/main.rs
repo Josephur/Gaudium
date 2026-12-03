@@ -494,7 +494,11 @@ fn print_usage() {
          \x20                       DSpine drafter. A model takes the options it can: the gate\n\
          \x20                       and the lookup branch need a hybrid model, the row limit and\n\
          \x20                       the shared scratch one stream (no --parallel); the others are\n\
-         \x20                       dropped for that model. The output is unchanged\n\
+         \x20                       dropped for that model. --draft-lookup and\n\
+         \x20                       --draft-lookup-match also apply to DFlash2 drafters and\n\
+         \x20                       Qwen MTP heads (one stream, when a step of 32 rows has room\n\
+         \x20                       for the block and the rows): they get one more step width\n\
+         \x20                       that verifies the lookup rows. The output is unchanged\n\
          \x20 --no-vision           Load no vision tower: every model is served text only. By default\n\
          \x20                       a model whose checkpoint has a vision tower takes images (JPEG,\n\
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
@@ -968,8 +972,10 @@ fn print_usage() {
          \x20                       N - 1 drafts, 2..32) instead of the checkpoint's block_size, so\n\
          \x20                       --draft-k may list widths up to N - 1. Rows past the trained\n\
          \x20                       length are extrapolation. Drafts only: the output is unchanged\n\
-         \x20 --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block\n\
-         \x20                       (block rows + L <= 32). The card finds the most recent earlier\n\
+         \x20 --draft-lookup <L>    Experiment: L prompt-lookup drafts after each block of a chain\n\
+         \x20                       drafter (DSpine, DFlash2, an MTP head without --tree; block\n\
+         \x20                       rows + L <= 32). An MTP head then drafts the widest\n\
+         \x20                       --draft-k minus L tokens in every step. The card finds the most recent earlier\n\
          \x20                       place where the block's last tokens (up to 4) occurred in the\n\
          \x20                       prompt or the output so far and proposes the L tokens that\n\
          \x20                       followed; --draft-k may then list widths up to block - 1 + L.\n\
@@ -982,6 +988,7 @@ fn print_usage() {
          \x20 --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a\n\
          \x20                       match of up to N tokens (2..16) instead of 4, so the longest\n\
          \x20                       earlier occurrence wins over a more recent short one\n\
+         \x20                       (DFlash2 and MTP always count up to 16 unless told otherwise)\n\
          \x20 --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and\n\
          \x20                       --draft-gate: when the walk does not trust its whole block,\n\
          \x20                       the lookup rows take the rows after the drafts it trusts (cut) or after the\n\

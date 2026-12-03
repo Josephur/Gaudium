@@ -1677,9 +1677,6 @@ fn vision_serve_of(
 }
 
 /// The engine configuration the served model `id` is loaded with, and its drafter checkpoint.
-/// The one place that turns the server's options into an engine configuration: a model load and
-/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
-/// other looks up.
 /// The widths of `ks` (drafts per launch) a plain DSpine drafter of block `block` (rows: the
 /// anchor and its drafts) takes: those with a row for every draft. All of `ks` when none is left
 /// or the block is not known here (the load then reports what it refuses).
@@ -1699,6 +1696,19 @@ fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
     }
 }
 
+/// The widths of a chain drafter with `rows` lookup rows after its block: its own, and one that
+/// verifies the rows too.
+fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
+    if let (Some(&k), true) = (ks.iter().max(), rows > 0) {
+        // (the step that verifies the root, the widest width's drafts and every lookup row)
+        ks.push(crate::verified::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
+    }
+    ks
+}
+
+/// The one place that turns the server's options into an engine configuration: a model load and
+/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
+/// other looks up.
 fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -1781,6 +1791,35 @@ fn engine_config_of(
                     .map(|c| c.block);
                 draft_k = widths_within_block(&draft_k, block);
             }
+        }
+        // the other chain drafters take the lookup rows: one wider step beside their own
+        let qwen = spec.as_ref().is_some_and(|s| {
+            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+        });
+        let chain = qwen
+            && match &method {
+                SpecMethod::DFlash2 { .. } => true,
+                SpecMethod::Mtp { tree, .. } => tree.is_none(),
+                _ => false,
+            };
+        if chain {
+            // the drafts before the rows: the widest width, or the checkpoint's whole block
+            let block = match &method {
+                SpecMethod::DFlash2 { draft_model } => {
+                    std::fs::read_to_string(draft_model.join("config.json"))
+                        .ok()
+                        .and_then(|t| {
+                            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&t).ok()
+                        })
+                        .map_or(0, |c| c.block.saturating_sub(1))
+                }
+                _ => 0,
+            };
+            let widest = draft_k.iter().copied().max().unwrap_or(1).max(block);
+            let rows = cfg
+                .draft_step
+                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, widest);
+            draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });
         dir

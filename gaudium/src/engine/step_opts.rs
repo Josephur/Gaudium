@@ -97,7 +97,7 @@ pub struct StepOpts {
     /// checkpoint's `block_size`. The block pass is the same per row at any length, so a
     /// checkpoint can be run past the length it was trained with. Drafts only.
     pub draft_block: Option<u64>,
-    /// Experiment: prompt-lookup rows after a DSpine block. Every step searches the token
+    /// Experiment: prompt-lookup rows after a drafter's block (DSpine, DFlash2, an MTP chain). Every step searches the token
     /// history on the card for the most recent earlier occurrence of the block's last tokens and
     /// appends the tokens that followed it as this many further drafts (0 / `None` = off).
     pub draft_lookup: Option<u64>,
@@ -245,6 +245,27 @@ impl StepOpts {
         to.draft_full_rows = self.draft_full_rows;
         to.draft_share_scratch = self.draft_share_scratch;
         true
+    }
+
+    /// [`Self::apply_draft_options`] for a chain drafter without a gate (DFlash2, an MTP chain):
+    /// the lookup rows alone, on one stream, when a step has room for them after a block of
+    /// `widest` drafts. Returns the rows applied (0 = none; a drop for want of room is logged).
+    pub fn apply_lookup_options(&self, to: &mut StepOpts, single: bool, widest: u64) -> u64 {
+        let max = crate::engine::qwen3::spec::SPEC_MAX_ROWS;
+        let rows = self
+            .draft_lookup
+            .filter(|&r| single && crate::verified::ds_step_rows_fit(widest.saturating_add(1), r, max))
+            .unwrap_or(0);
+        if let Some(asked) = self.draft_lookup.filter(|&r| single && r > 0 && rows == 0) {
+            eprintln!(
+                "[server] --draft-lookup {asked} dropped: no room beside a block of {widest} drafts in a step of {max} rows"
+            );
+        }
+        if rows > 0 {
+            to.draft_lookup = Some(rows);
+            to.draft_lookup_match = self.draft_lookup_match;
+        }
+        rows
     }
 
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
