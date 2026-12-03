@@ -1854,16 +1854,14 @@ impl Qwen3Engine {
 
         // 4. Build graph specs to calculate EXACT HBM layout up front
         let head_gb = build_head_t1_graph(&spec);
-        // Eager plain decode-step chunks: all chunks for `--compile-only` or small non-spec
-        // contexts; otherwise the first chunk (short prompts) and the last chunk (exact HBM
-        // tensor layout & max workspace), loading 2..max_chunks-1 lazily on first use.
-        let step_eager: Vec<u64> = if plan_only || (cfg.spec.is_none() && max_chunks <= 8) {
-            (1..=max_chunks).collect()
-        } else if max_chunks > 1 {
-            vec![1, max_chunks]
-        } else {
-            vec![1]
-        };
+        // Eager plain decode-step chunks: decided by the verified core (`step_chunk_eager`),
+        // which guarantees chunk 1, `max_chunks` (exact HBM layout and max workspace), and all
+        // chunks when `plan_only` is set; intermediate chunks load lazily on first use.
+        let step_eager: Vec<u64> = (1..=max_chunks)
+            .filter(|&nch| {
+                crate::verified::step_chunk_eager(nch, max_chunks, plan_only, cfg.spec.is_none())
+            })
+            .collect();
         let step_gbs: Vec<(u64, GraphBuilder)> = step_eager
             .iter()
             .map(|&nch| (nch, build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes)))
@@ -2001,15 +1999,12 @@ impl Qwen3Engine {
         )?;
         max_ws = max_ws.max(moe_rx.max_ws());
         // Sampled recipe families (separate from the greedy ones above, which stay as they are).
-        // The step of every chunk count is compiled now for a small context of a non-speculative
-        // engine; otherwise the first and the last, the others on first use.
-        let samp_eager: Vec<u64> = if cfg.spec.is_none() && max_chunks <= 8 {
-            (1..=max_chunks).collect()
-        } else if max_chunks > 1 {
-            vec![1, max_chunks]
-        } else {
-            vec![1]
-        };
+        // Decided by the same verified `step_chunk_eager` rule.
+        let samp_eager: Vec<u64> = (1..=max_chunks)
+            .filter(|&nch| {
+                crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none())
+            })
+            .collect();
         let mut samp = samp_rt::SampRt::prepare(
             &spec,
             &kenv,
