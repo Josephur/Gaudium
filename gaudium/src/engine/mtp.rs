@@ -1124,13 +1124,15 @@ pub fn build_chain_step_graph_as(
         nvd,
         elf_hashes,
         sampled,
+        &super::lookup::LookupOpts::default(),
     )
 }
 
 /// [`build_chain_step_graph_as`] with the drafts for the next step (`kd`) chosen apart from this
 /// step's verify rows: a runtime with several verify widths drafts its widest block in every
 /// step, so the width of the next step can be chosen when that step is enqueued (recipes
-/// `g_spec_mtp*_T{t}_D{kd}_C{nch}`). `kd == t - 1` is the fixed-width step.
+/// `g_spec_mtp*_T{t}_D{kd}_C{nch}`). `kd == t - 1` is the fixed-width step. `lookup`: prompt-lookup
+/// rows after the drafts.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chain_step_graph_kd(
     spec: &ModelSpec,
@@ -1142,6 +1144,7 @@ pub fn build_chain_step_graph_kd(
     nvd: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
+    lookup: &super::lookup::LookupOpts,
 ) -> GraphBuilder {
     let mut gb = super::build_spec_step_graph_as(spec, lmax, nch, t, ns, None, elf_hashes, sampled);
     let fam = if sampled { "mtps" } else { "mtp" };
@@ -1192,7 +1195,17 @@ pub fn build_chain_step_graph_kd(
             draft_off: 0,
         },
     );
-    append_chain_next_ids(&mut gb, tokens, a_out, &m, kd, "next_ids");
+    let tail = lookup.tail(kd + 1);
+    let next_name = if tail.is_some() {
+        super::dspine::LOOKUP_CHAIN
+    } else {
+        "next_ids"
+    };
+    append_chain_next_ids(&mut gb, tokens, a_out, &m, kd, next_name);
+    if let Some(lt) = tail {
+        let ids = gb.get_or_add_persistent_tensor("ids", SynDataType::Int32, &[t]);
+        super::dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, false);
+    }
     gb
 }
 
@@ -1361,6 +1374,8 @@ pub struct Mtp {
     pub kd: u64,
     /// Rows of the draft readout (0 = the full `lm_head`).
     pub nvd: u64,
+    /// Prompt-lookup rows after the drafts of a chain step.
+    pub lookup: super::lookup::LookupOpts,
     tree: Option<TreeShape>,
     /// Ids of the first step (`kd + 1`, or the tree's nodes).
     n_first: usize,
@@ -1372,6 +1387,16 @@ pub struct Mtp {
 }
 
 impl Mtp {
+    /// Drafts of a step whose key asks for `key_kd`: with lookup rows every step drafts the
+    /// block the load admitted (`ds_chain_block`), whatever rows it verifies.
+    pub fn step_drafts(&self, key_kd: u64) -> u64 {
+        if self.lookup.rows > 0 {
+            self.kd
+        } else {
+            key_kd
+        }
+    }
+
     /// Checks that the target can carry the MTP passes (the checkpoint itself is checked when
     /// its tensors are packed).
     pub fn new(
@@ -1405,6 +1430,7 @@ impl Mtp {
         Ok(Self {
             kd,
             nvd,
+            lookup: super::lookup::LookupOpts::default(),
             tree: tree.cloned(),
             n_first: tree.map_or(kd as usize + 1, |s| s.n_nodes()),
             ctx: HashMap::new(),
@@ -2013,5 +2039,33 @@ mod tests {
         assert_eq!(draft_vocab_ids(&s2, 256), (0..256).collect::<Vec<i32>>());
         assert_eq!(dims(&g, "logits"), Some(vec![248320, 5]));
         assert!(Mtp::new(&spec, MTP_MAX_DRAFTS + 1, 0, None).is_err());
+    }
+
+    #[test]
+    fn lookup_rows_follow_the_drafts_of_a_chain_step() {
+        let spec = target_27b();
+        let lookup = super::super::lookup::LookupOpts { rows: 11, cap: 16 };
+        // the same four drafts, whatever rows the step verifies
+        for (t, s) in [(5, false), (16, false), (16, true)] {
+            let gb = build_chain_step_graph_kd(&spec, 4096, 1, t, 4, 16, 0, &[], s, &lookup);
+            let specs = gb.persistent_tensor_specs();
+
+            let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+            assert_eq!(dims(super::super::dspine::LOOKUP_CHAIN), Some(vec![5]));
+            assert_eq!(dims("next_ids"), Some(vec![16]));
+            assert_eq!(dims(super::super::dspine::LOOKUP_HIST_OUT), Some(vec![4096]));
+            let tail = gb
+                .node_io_views()
+                .iter()
+                .filter(|n| n.guid == "gaudium_pld_tailx")
+                .count();
+            assert_eq!(tail, 1);
+            assert!(!gb.node_io_views().iter().any(|n| n.guid == "gaudium_pld_tail"));
+        }
+        // a 1-row step drafts nothing
+        let one = build_chain_step_graph_kd(&spec, 4096, 1, 1, 4, 16, 0, &[], false, &lookup);
+        assert!(one.node_io_views().iter().all(|n| n.guid != "gaudium_pld_tailx"));
+        let plain = build_chain_step_graph_kd(&spec, 4096, 1, 5, 4, 16, 0, &[], false, &Default::default());
+        assert!(plain.persistent_tensor_specs().iter().all(|t| t.0 != super::super::dspine::LOOKUP_CHAIN));
     }
 }

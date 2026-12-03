@@ -289,6 +289,22 @@ d4693a8dd7591b7b  ds_accept_cap_inside_step  law ds_accept_cap_inside_step : for
 46b9f5bc99d7fc08  ds_area_chunks_in_context  law ds_area_chunks_in_context : for + t : Nat for + area : Nat for + max_chunks : Nat { Nat.is_le ( ds_area_chunks ( t , area , max_chunks ) , max_chunks ) == True { } : Bool }
 # promise ds_area_chunks_in_context: the chunk count a width is sized at is one of the context's.
 # harm ds_area_chunks_in_context: a step graph over more chunks than the context has names K / V cache chunks that do not exist.
+3d0e56987fbd3e0c  ds_chain_block_covers_step  law ds_chain_block_covers_step : for + t : Nat for + l : Nat { ds_width_in_step ( t , ds_chain_block ( t , l ) , l ) == True { } : Bool }
+# promise ds_chain_block_covers_step: a step's rows beyond a chain's block are all lookup rows, so every row a step verifies has an id the step before it wrote.
+# harm ds_chain_block_covers_step: the row left over verifies a draft id no step wrote, in an id tensor sized for the block and its lookup rows.
+a3731236a8ff7d49  ds_chain_block_fits_step  law ds_chain_block_fits_step : for + t : Nat for + l : Nat for + ok : { Nat.is_le ( 2n , ds_chain_block ( t , l ) ) == True { } : Bool } { ds_step_rows_fit ( ds_chain_block ( t , l ) , l , t ) == True { } : Bool }
+# promise ds_chain_block_fits_step: whenever a chain is left a draft, its block and the lookup rows together are admitted for the step they share.
+# harm ds_chain_block_fits_step: the state rings, the emitted record and the id buffers are sized for the widest step; a longer block names rows no step has.
+ce1e99b81feb7483  ds_chain_left_keeps_some  law ds_chain_left_keeps_some : for + k : Nat for + f : Nat for + tail : Bool { Nat.is_le ( 1n , ds_chain_left ( 1n + k , 1n + f , tail ) ) == True { } : Bool }
+# promise ds_chain_left_keeps_some: after a step that wrote drafts, the next step may verify at least one when a full step hands one on.
+28439847ca62d762  ds_chain_left_keeps_tail  law ds_chain_left_keeps_tail : for + f : Nat { Nat.is_le ( 1n , ds_chain_left ( 0n , 1n + f , True { } ) ) == True { } : Bool }
+# promise ds_chain_left_keeps_tail: after a one-row step that ran the drafter and the lookup tail, the next step may verify at least one draft.
+1c09f6adee6d05b7  ds_chain_left_nothing_written  law ds_chain_left_nothing_written : for + full : Nat { ds_chain_left ( 0n , full , False { } ) == 0n : Nat }
+# promise ds_chain_left_nothing_written: after a step that wrote no drafts, the next step verifies none.
+# harm ds_chain_left_nothing_written: the next step verifies draft ids of an older step and searches a token history with rows never written, whose values become embedding indices.
+44bf41b0955d7157  ds_chain_left_within_full  law ds_chain_left_within_full : for + k : Nat for + full : Nat for + tail : Bool { Nat.is_le ( ds_chain_left ( k , full , tail ) , full ) == True { } : Bool }
+# promise ds_chain_left_within_full: the next step never verifies more drafts than a full step hands on.
+# harm ds_chain_left_within_full: the rows past them verify ids no step wrote.
 33b5711274c7c96f  ds_ctx_rows_linear_without_ring  law ds_ctx_rows_linear_without_ring : for l : Nat { ds_ctx_rows ( 0n , l ) == l : Nat }
 89f184e7cd33ee14  ds_ctx_rows_never_exceed_linear  law ds_ctx_rows_never_exceed_linear : for + ring : Nat for + l : Nat { Nat.is_le ( ds_ctx_rows ( ring , l ) , l ) == True { } : Bool }
 b48c8a581f14cf08  ds_draft_rows_inside_vocab  law ds_draft_rows_inside_vocab : for + a : Nat for + v : Nat for h : Bool { Nat.is_le ( ds_draft_rows ( Nat.min ( a , v ) , v , h ) , v ) == True { } : Bool }
