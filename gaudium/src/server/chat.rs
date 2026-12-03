@@ -289,6 +289,46 @@ fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
     Ok(MediaRef::Frames { frames, fps, times })
 }
 
+/// An audio part's clip, as a data URL of a WAV file: `input_audio` (`{data: <base64>, format}`,
+/// the chat-completions form; a format other than WAV is refused), `audio_url` (a string or
+/// `{url}`), `audio` (a data URL), or a `source` block (`{type: "base64", media_type, data}`).
+fn audio_ref(p: &JsonValue) -> Result<MediaRef, String> {
+    if let Some(ia) = p.get("input_audio") {
+        let data = ia
+            .get("data")
+            .and_then(JsonValue::as_str)
+            .ok_or("an input_audio part needs input_audio.data (a WAV file as base64)")?;
+        if let Some(f) = ia.get("format").and_then(JsonValue::as_str) {
+            if !f.eq_ignore_ascii_case("wav") {
+                return Err(format!("input_audio.format '{f}': this server takes WAV files"));
+            }
+        }
+        return Ok(MediaRef::Audio(if data.starts_with("data:") {
+            data.to_string()
+        } else {
+            format!("data:audio/wav;base64,{data}")
+        }));
+    }
+    if let Some(src) = p.get("source").filter(|s| s.as_object().is_some()) {
+        if src.get("type").and_then(JsonValue::as_str) != Some("base64") {
+            return Err("an audio source must be of type base64 (a WAV file)".into());
+        }
+        let data = src
+            .get("data")
+            .and_then(JsonValue::as_str)
+            .ok_or("an audio source of type base64 needs a string 'data'")?;
+        let mt = src.get("media_type").and_then(JsonValue::as_str).unwrap_or("audio/wav");
+        return Ok(MediaRef::Audio(format!("data:{mt};base64,{data}")));
+    }
+    ["audio_url", "audio"]
+        .iter()
+        .find_map(|k| p.get(k).and_then(media_url))
+        .map(|u| MediaRef::Audio(u.to_string()))
+        .ok_or_else(|| {
+            "an audio content part needs input_audio.data (a WAV file as base64) or audio_url.url (a data: URL)".to_string()
+        })
+}
+
 /// A message's content parts as the template gets them. Text-only parts become one string (as
 /// before image input). With an image or a video the parts stay a list, each media part reduced
 /// to its type (the template writes its placeholder; the bytes stay out of the context) and
@@ -330,7 +370,9 @@ fn convert_parts(
                 out.push(object(vec![("type", JsonValue::Str("video".into()))]));
             }
             "input_audio" | "audio" | "audio_url" => {
-                return Err("audio input is not supported by this model".into())
+                media.push(audio_ref(p)?);
+                has_media = true;
+                out.push(object(vec![("type", JsonValue::Str("audio".into()))]));
             }
             "file" => {
                 // parts with file_data were turned into text before (`documents.rs`)
@@ -354,7 +396,17 @@ pub fn has_media_parts(body: &JsonValue) -> bool {
     let media = |p: &JsonValue| {
         matches!(
             p.get("type").and_then(JsonValue::as_str),
-            Some("image_url" | "image" | "input_image" | "input_video" | "video" | "video_url")
+            Some(
+                "image_url"
+                    | "image"
+                    | "input_image"
+                    | "input_video"
+                    | "video"
+                    | "video_url"
+                    | "input_audio"
+                    | "audio"
+                    | "audio_url"
+            )
         )
     };
     body.get("messages")
@@ -364,6 +416,24 @@ pub fn has_media_parts(body: &JsonValue) -> bool {
                 m.get("content")
                     .and_then(JsonValue::as_array)
                     .is_some_and(|parts| parts.iter().any(media))
+            })
+        })
+}
+
+/// Whether any message of a request body holds an audio part.
+pub fn has_audio_parts(body: &JsonValue) -> bool {
+    body.get("messages")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("content").and_then(JsonValue::as_array).is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        matches!(
+                            p.get("type").and_then(JsonValue::as_str),
+                            Some("input_audio" | "audio" | "audio_url")
+                        )
+                    })
+                })
             })
         })
 }

@@ -340,7 +340,7 @@ fn append_routed_experts(
 }
 
 /// Row counts the routed-experts prefill recipe is built for: a tile of `tile_len` rows runs at
-/// the smallest listed count that holds it (the rows past the tile are computed and never read),
+/// the smallest listed count that holds it (the rows past the tile are computed, their contents are undefined),
 /// so a new prompt-tail length never compiles a new expert-select recipe.
 pub fn routed_prefill_rows(tile_len: u64, prefill_tile: u64) -> u64 {
     let mut t = MOE_GROUP_ROWS;

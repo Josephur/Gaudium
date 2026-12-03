@@ -81,6 +81,8 @@ pub struct Qwen3Config {
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (0 = the tokens of one largest image).
     pub vision_max_tokens: u64,
+    /// Audio soft tokens one request may hold (models with an audio encoder); 0 = no audio input.
+    pub audio_max_tokens: u64,
     /// Patch counts whose tower recipes are compiled at start-up (others on first use).
     pub vision_precompile: Vec<u64>,
     /// Further patch counts whose tower recipes `build_cache` compiles into the recipe cache
@@ -154,6 +156,7 @@ impl Qwen3Config {
             verbose: false,
             vision_max_patches: 0,
             vision_max_tokens: 0,
+            audio_max_tokens: 0,
             vision_precompile: Vec::new(),
             vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,
@@ -385,11 +388,6 @@ pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;
-/// [lanes] The lanes a load of `cfg` serves: the lanes asked for when this engine and its drafter
-/// have batched steps for them (the verified choice the server makes too), else one. A
-/// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
-/// (The batched speculative steps are DSpine's with the checkpoint form of the verify rows.)
-/// The load and the off-card cache build both ask here, so they plan for the same streams.
 /// The weight store of a load: the checkpoint directory's safetensors, or a GGUF model's tensors
 /// under the checkpoint names (`gguf::qwen35::open_store`). A GGUF model asked to draft with an
 /// MTP head that it neither carries nor finds beside it (`verified::qgm_has_head`) is refused
@@ -414,11 +412,15 @@ fn open_weights(
     Ok(store)
 }
 
+/// [lanes] The lanes a load of `cfg` serves: the lanes asked for when this engine and its drafter
+/// have batched steps for them (the verified choice the server makes too), else one. A
+/// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
+/// (The drafters with batched speculative steps: DSpine, DFlash2 and an MTP chain, with the
+/// checkpoint or the replay form of the verify rows.)
+/// The load and the off-card cache build both ask here, so they plan for the same streams.
 fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
     let lane_drafter = crate::engine::lane_drafter(
-        cfg.spec
-            .as_ref()
-            .map(|sc| matches!(sc.method, spec::SpecMethod::DSpine { .. })),
+        cfg.spec.as_ref().map(|sc| sc.method.lane_kind()),
         crate::engine::lane_verify(&cfg.step, cfg.lanes),
     );
     let lanes_ok = crate::verified::ln_lanes_ok(
@@ -2401,6 +2403,12 @@ impl Qwen3Engine {
         // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
         let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
             None => None,
+            Some(_) if specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) => {
+                eprintln!(
+                    "[gaudium] prefix park: off (a copy of a prompt's rows leaves this drafter's context behind)"
+                );
+                None
+            }
             Some(pc) => {
                 let planned = park_tier::plan(
                     &pc,

@@ -345,7 +345,7 @@ fn print_usage() {
          \x20                       context is planned first: a load keeps as many as fit beside\n\
          \x20                       it and says so. A request with cache_prompt: false prefills\n\
          \x20                       its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a\n\
-         \x20                       drafter or with DSpine\n\
+         \x20                       drafter, with DSpine or with DFlash2\n\
          \x20                       (N positions), and Inkling 2 (any N > 0: the rows on the card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
@@ -362,8 +362,9 @@ fn print_usage() {
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
-         \x20                       Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine\n\
-         \x20                       drafter whose verify rows are replayed or checkpointed:\n\
+         \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
+         \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
+         \x20                       rows that are replayed or checkpointed:\n\
          \x20                       lanes take the replay form (no per-row state copies, about\n\
          \x20                       2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY\n\
          \x20                       names a form. With replay each lane verifies at a width of\n\
@@ -510,6 +511,12 @@ fn print_usage() {
          \x20                       grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)\n\
          \x20 --vision-max-tokens <N>  Image tokens one request may hold, all images and video\n\
          \x20                       frames together (default: 16384; 10 KiB of device memory each)\n\
+         \x20 --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio\n\
+         \x20                       input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where\n\
+         \x20                       the E sizes' processor cuts a clip; 0: no audio input). The E\n\
+         \x20                       sizes' encoder (about 0.6 GB of weights) and its buffers are\n\
+         \x20                       planned for the longest clip this allows; it needs the model's\n\
+         \x20                       image path\n\
          \x20 --model-vision <id=N|off>  The vision tower of model <id> instead of the two options\n\
          \x20                       above: its largest image in patches, or off for text only\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
@@ -843,6 +850,17 @@ fn print_usage() {
          \x20 --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);\n\
          \x20                       slightly faster, slightly less accurate image embeddings\n\
          \x20 --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file\n\
+         \x20 --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;\n\
+         \x20                       the 12B: frames of 640 samples, a clip past the budget refused),\n\
+         \x20                       repeatable, in prompt order, for the first request; a text\n\
+         \x20                       prompt gets one placeholder run per clip (where it writes\n\
+         \x20                       <|audio|>, else in front). The clips' soft tokens land in the\n\
+         \x20                       image path's feature buffer, so the image path is planned too\n\
+         \x20                       (--vision-max-patches, default 4096)\n\
+         \x20 --audio-max-tokens <N>  Audio soft tokens one request may hold (default with --audio:\n\
+         \x20                       750, one 30 s clip; 0: no audio input); the encoder's buffers\n\
+         \x20                       are planned for the longest clip it allows\n\
+         \x20 --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)\n\
          \x20 --dump-prompt-ids     Print the final prompt token IDs to stderr and continue\n\
          \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
@@ -903,11 +921,11 @@ fn print_usage() {
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\
          \x20                       launch at a time, its GEMM input sites are read back after every\n\
          \x20                       launch and the table is written to <f> after each request\n\
-         \x20 --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window\n\
+         \x20 --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window\n\
          \x20                       instead of one row per context position: the drafter's share of\n\
          \x20                       a step then does not grow with --max-ctx (default, or\n\
-         \x20                       GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue\n\
-         \x20                       library are in the kernels directory). Drafts only: the output\n\
+         \x20                       GAUDIUM_DRAFT_RING: on when the ring kernels and their glue\n\
+         \x20                       libraries are in the kernels directory). Drafts only: the output\n\
          \x20                       is unchanged\n\
          \x20 --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are\n\
          \x20                       worth computing: those whose chain it believes right with\n\
@@ -1433,6 +1451,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut dump_prompt_ids = false;
     let mut vision_gelu_bf16 = false;
     let mut dump_vision_emb: Option<String> = None;
+    // audio clips of request 0 (WAV files, in prompt order) and what the encoder is planned for
+    let mut audio_args: Vec<String> = Vec::new();
+    let mut audio_max_tokens: Option<u64> = None;
+    let mut dump_audio_emb: Option<String> = None;
     let mut repeat = 1usize;
     let mut after_ids_file: Option<String> = None;
     let mut after_prompt: Option<String> = None;
@@ -1605,6 +1627,17 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--dump-prompt-ids" => dump_prompt_ids = true,
             "--vision-gelu-bf16" => vision_gelu_bf16 = true,
             "--dump-vision-emb" => dump_vision_emb = Some(next_val(&mut i, "--dump-vision-emb")?),
+            "--audio" => audio_args.push(next_val(&mut i, "--audio")?),
+            "--audio-max-tokens" => {
+                audio_max_tokens = Some(
+                    next_val(&mut i, "--audio-max-tokens")?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
+                        .ok_or("invalid --audio-max-tokens (0 to 16777216)")?,
+                );
+            }
+            "--dump-audio-emb" => dump_audio_emb = Some(next_val(&mut i, "--dump-audio-emb")?),
             "--repeat" => {
                 repeat = next_val(&mut i, "--repeat")?
                     .parse()
@@ -1950,6 +1983,32 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         (_, p) => p,
     };
+    // Audio input (request 0): the frontend's features of every clip, and their placeholder runs
+    // in a text prompt (token-ID prompts carry them already).
+    let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
+    if !audio_args.is_empty() {
+        let tokens = audio_max_tokens.unwrap_or(gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS);
+        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&model_dir, tokens)?
+            .ok_or("--audio: this model has no audio input")?;
+        for path in &audio_args {
+            let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+            audio_clips.push(
+                gaudium::engine::gemma4::audio::clip_from_wav(&dims, &budget, &bytes)
+                    .map_err(|e| format!("{path}: {e}"))?,
+            );
+        }
+    }
+    let prompt = match prompt {
+        // a clip without a prompt is asked for its transcription (as an image is described)
+        p if !audio_clips.is_empty() && prompt_ids_raw.is_none() => {
+            let tokens: Vec<usize> = audio_clips.iter().map(|c| c.tokens).collect();
+            Some(gaudium::audio::with_placeholders(
+                p.as_deref().unwrap_or("Transcribe this audio clip."),
+                &tokens,
+            ))
+        }
+        p => p,
+    };
     let parse_ids_csv = |csv: &str| -> Result<Vec<i32>, String> {
         csv.split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.trim().is_empty())
@@ -2021,6 +2080,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
+    // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
+    cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
+        0
+    } else {
+        gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS
+    });
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
@@ -2121,6 +2186,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
         cfg.vision_gelu_bf16 = vision_gelu_bf16;
+    }
+    // audio soft tokens land in the image path's feature buffer: an audio run plans the image
+    // path too (the largest image of --vision-max-patches, else the server's default)
+    if cfg.audio_max_tokens > 0 && cfg.vision_max_patches == 0 {
+        cfg.vision_max_patches = if vision_max_patches > 0 {
+            vision_max_patches
+        } else {
+            gaudium::server::DEFAULT_VISION_MAX_PATCHES
+        };
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
@@ -2264,6 +2338,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;
     }
+    engine.set_request_audio(audio_clips.clone())?;
 
     // Sampler settings every request runs under (`--sampling`, else the single base setting).
     let mut settings: Vec<Qwen3GenParams> = Vec::new();
@@ -2359,6 +2434,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             if let Some(v) = &request_images[prompt_idx] {
                 engine.set_request_images(v.images.clone())?;
             }
+            if prompt_idx == 0 {
+                engine.set_request_audio(audio_clips.clone())?;
+            }
             // An engine that switches speculation per engine rather than per request (Gemma 4)
             // is switched around the reference run; the others honour `non_speculative`.
             let switched = engine.set_speculative(false).is_ok();
@@ -2390,9 +2468,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         } else {
             None
         };
-        // a request's images: every run of it gets them again
+        // a request's images and clips: every run of it gets them again
         if let Some(v) = &request_images[prompt_idx] {
             engine.set_request_images(v.images.clone())?;
+        }
+        if prompt_idx == 0 {
+            engine.set_request_audio(audio_clips.clone())?;
         }
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
@@ -2562,6 +2643,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                         if let Some(v) = &request_images[prompt_idx] {
                             engine.set_request_images(v.images.clone())?;
                         }
+                        if prompt_idx == 0 {
+                            engine.set_request_audio(audio_clips.clone())?;
+                        }
                         let rt = engine.generate_cancellable(
                             prompt_ids,
                             &pt,
@@ -2595,6 +2679,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        if set_idx == 0 && prompt_idx == 0 && !audio_clips.is_empty() {
+            if let Some(path) = dump_audio_emb.as_ref() {
+                let emb = engine.read_audio_embeddings()?;
+                std::fs::write(path, &emb)
+                    .map_err(|e| format!("write --dump-audio-emb {path}: {e}"))?;
+                eprintln!("[gaudium] wrote {} bytes of audio embeddings to {path}", emb.len());
+            }
+        }
         // The vision report of each request with images (once, under its first sampler setting).
         if set_idx == 0 && request_images[prompt_idx].is_some() {
             if let Some(v) = engine.last_vision_report() {
@@ -2617,6 +2709,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     gaudium::vision::cli::run_extra_requests(
         engine.as_mut(),
         vision_in.map(|v| v.images.as_slice()),
+        &audio_clips,
         &all_prompts[0],
         &settings,
         repeat,
@@ -3391,6 +3484,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
+    let mut audio_max_tokens = gaudium::server::DEFAULT_AUDIO_MAX_TOKENS;
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut cache_ram_bytes: Option<u64> = None;
@@ -3513,6 +3607,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("invalid --vision-max-tokens '{s}'"))?;
+            }
+            "--audio-max-tokens" => {
+                let s = next_val(&mut i, "--audio-max-tokens")?;
+                audio_max_tokens = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
+                    .ok_or_else(|| format!("invalid --audio-max-tokens '{s}' (0 to 16777216)"))?;
             }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
@@ -3953,6 +4055,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         vision,
         vision_max_patches,
         vision_max_tokens,
+        audio_max_tokens,
         prefix_slots,
         mcp_proxy,
         pdf,

@@ -316,7 +316,7 @@ Serve options:
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
                         its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter or with DSpine
+                        drafter, with DSpine or with DFlash2
                         (N positions), and Inkling 2 (any N > 0: the rows on the card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
@@ -333,8 +333,9 @@ Serve options:
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
-                        Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine
-                        drafter whose verify rows are replayed or checkpointed:
+                        Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
+                        drafter, a DFlash2 drafter or their own MTP head, with verify
+                        rows that are replayed or checkpointed:
                         lanes take the replay form (no per-row state copies, about
                         2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY
                         names a form. With replay each lane verifies at a width of
@@ -481,6 +482,12 @@ Serve options:
                         grows with N^2 (about 160 bytes x N^2: 2.5 GiB at 4096)
   --vision-max-tokens <N>  Image tokens one request may hold, all images and video
                         frames together (default: 16384; 10 KiB of device memory each)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold on a model with audio
+                        input (Gemma 4 E2B / E4B / 12B; default 750: one 30 s clip, where
+                        the E sizes' processor cuts a clip; 0: no audio input). The E
+                        sizes' encoder (about 0.6 GB of weights) and its buffers are
+                        planned for the longest clip this allows; it needs the model's
+                        image path
   --model-vision <id=N|off>  The vision tower of model <id> instead of the two options
                         above: its largest image in patches, or off for text only
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
@@ -814,6 +821,17 @@ Generate options:
   --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);
                         slightly faster, slightly less accurate image embeddings
   --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file
+  --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;
+                        the 12B: frames of 640 samples, a clip past the budget refused),
+                        repeatable, in prompt order, for the first request; a text
+                        prompt gets one placeholder run per clip (where it writes
+                        <|audio|>, else in front). The clips' soft tokens land in the
+                        image path's feature buffer, so the image path is planned too
+                        (--vision-max-patches, default 4096)
+  --audio-max-tokens <N>  Audio soft tokens one request may hold (default with --audio:
+                        750, one 30 s clip; 0: no audio input); the encoder's buffers
+                        are planned for the longest clip it allows
+  --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)
   --dump-prompt-ids     Print the final prompt token IDs to stderr and continue
   --repeat <N>          Run the same request N times in one process (warm timings)
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
@@ -874,11 +892,11 @@ Generate options:
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
                         launch at a time, its GEMM input sites are read back after every
                         launch and the table is written to <f> after each request
-  --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window
+  --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window
                         instead of one row per context position: the drafter's share of
                         a step then does not grow with --max-ctx (default, or
-                        GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue
-                        library are in the kernels directory). Drafts only: the output
+                        GAUDIUM_DRAFT_RING: on when the ring kernels and their glue
+                        libraries are in the kernels directory). Drafts only: the output
                         is unchanged
   --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are
                         worth computing: those whose chain it believes right with

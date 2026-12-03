@@ -436,6 +436,10 @@ c56db214000114fc  ds_width_in_step_bound  law ds_width_in_step_bound : for + t :
 # harm ds_width_in_step_bound: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
 cd93126fa37e0813  ds_width_in_step_takes_all_ids  law ds_width_in_step_takes_all_ids : for + b : Nat for + l : Nat { ds_width_in_step ( Nat.add ( b , l ) , b , l ) == True { } : Bool }
 # promise ds_width_in_step_takes_all_ids: a step with exactly the rows of the block and its lookup rows is listed.
+649e4d88ecd41c7f  dt_pad_covers_padded_rows  law dt_pad_covers_padded_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( dt_pad_from ( rows , tile , row ) , Nat.mul ( rows , row ) ) , Nat.is_le ( Nat.mul ( tile , row ) , Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) ) ) == True { } : Bool }
+# promise dt_pad_covers_padded_rows: Every row written to a tap buffer past the tile's own rows lies in the range that is zeroed.
+350fd8c358b69cb1  dt_pad_keeps_own_rows  law dt_pad_keeps_own_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.min ( rows , tile ) , row ) , dt_pad_from ( rows , tile , row ) ) , Nat.is_le ( Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) , Nat.mul ( tile , row ) ) ) == True { } : Bool }
+# promise dt_pad_keeps_own_rows: The zeroed range of a tap buffer keeps every one of the tile's own rows and ends with the written rows.
 a09474b00bc19d2b  effective_max_new_le_room  law effective_max_new_le_room : for unb : Bool for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( unb , req , p , lmax ) , prompt_room ( p , lmax ) ) == True { } : Bool }
 8295eac7f6a6dfeb  effective_max_new_respects_req  law effective_max_new_respects_req : for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( False { } , req , p , lmax ) , req ) == True { } : Bool }
 # promise effective_max_new_respects_req: effective_max_new with req_unbounded=False never exceeds req_max_new
@@ -728,6 +732,105 @@ ef09582ee291aefb  g4_lane_nat_roundtrip_hi  law g4_lane_nat_roundtrip_hi : for +
 b71f1c2f74e8a2ef  g4_nat_in_block_lo  law g4_nat_in_block_lo : for + j : Nat for hj : { Nat.is_lt ( j , 64n ) == True { } : Bool } { Nat.is_lt ( g4_nat ( 0n , j ) , 128n ) == True { } : Bool }
 # promise g4_nat_in_block_lo: g4_nat for half 0 and any lane j < 64 stays strictly below 128
 c53430ffbf275392  g4_ple_off_always_valid  law g4_ple_off_always_valid : for pv : Nat for v : Nat { g4_ple_valid ( 0n , pv , v ) == True { } : Bool }
+9314ee2e3976467e  g4a_clip_cap_covers  law g4a_clip_cap_covers : for + r : Nat for + c : Nat { Bool.or ( Nat.is_le ( r , g4a_clip_cap ( r , c ) ) , Nat.is_le ( c , g4a_clip_cap ( r , c ) ) ) == True { } : Bool }
+# promise g4a_clip_cap_covers: the plan takes clips up to the request budget, or up to the processor's cut when that is shorter.
+# harm g4a_clip_cap_covers: clips the model's processor makes and the budget allows are refused.
+b6cdf24d437ebd0b  g4a_clip_cap_within  law g4a_clip_cap_within : for + r : Nat for + c : Nat { Bool.and ( Nat.is_le ( g4a_clip_cap ( r , c ) , r ) , Nat.is_le ( g4a_clip_cap ( r , c ) , c ) ) == True { } : Bool }
+# promise g4a_clip_cap_within: the plan never takes a clip longer than the request budget or the processor's cut.
+# harm g4a_clip_cap_within: the encoder is planned (and a clip admitted) past what a request may bring or what the model's processor makes, and the prompt holds more audio than the context budget counted.
+92f19f300db17908  g4a_clip_ok_takes  law g4a_clip_ok_takes : for + t : Nat for + n : Nat { Bool.or ( Nat.is_lt ( Nat.mul ( n , 2n ) , t ) , g4a_clip_ok ( t , n ) ) == True { } : Bool }
+# promise g4a_clip_ok_takes: a clip whose stage-1 frames fit the recipe's positions is taken.
+# harm g4a_clip_ok_takes: a clip that fits is refused, or runs in a larger recipe than it needs.
+916bcad0d0d73030  g4a_clip_rows_inside  law g4a_clip_rows_inside : for + t : Nat for + n : Nat for + f : Nat { Bool.and ( g4a_clip_ok ( t , n ) , Nat.is_lt ( g4a_zero_row ( n , f ) , Nat.mul ( t , f ) ) ) == False { } : Bool }
+# promise g4a_clip_rows_inside: a clip the recipe takes has all its stage-1 rows in front of the zero row, inside the stage-1 buffer.
+# harm g4a_clip_rows_inside: a clip longer than its recipe gets stage-1 rows past the buffer, and the gather reads memory the plan gave to something else.
+61165ac04e262c5e  g4a_feat_cols_hold  law g4a_feat_cols_hold : for + i : Nat for + a : Nat for + ip : Nat for + ap : Nat { Bool.and ( Nat.is_le ( Nat.add ( 1n + Nat.add ( i , a ) , ap ) , g4a_feat_cols ( i , a , ip , ap ) ) , Nat.is_le ( Nat.add ( 1n + Nat.add ( i , a ) , ip ) , g4a_feat_cols ( i , a , ip , ap ) ) ) == True { } : Bool }
+# promise g4a_feat_cols_hold: the feature buffer holds the zero column, every image and audio soft token a request may bring, and the padding behind the last image's or the last clip's tokens.
+# harm g4a_feat_cols_hold: a request within both budgets is refused at its last write, or (were the check missing) a recipe writes past the buffer.
+ea85f2cad15e82ea  g4a_feat_cols_tight  law g4a_feat_cols_tight : for + i : Nat for + a : Nat for + ip : Nat for + ap : Nat { Nat.is_le ( g4a_feat_cols ( i , a , ip , ap ) , Nat.add ( 1n + Nat.add ( i , a ) , Nat.add ( ip , ap ) ) ) == True { } : Bool }
+# promise g4a_feat_cols_tight: the feature buffer holds at most the zero column, the request's soft tokens and the padding of one image and one clip.
+# harm g4a_feat_cols_tight: the buffer grows past what its writes can reach, and card memory the context needs is held by columns nobody writes.
+6bf54c388578fa2e  g4a_half_covers  law g4a_half_covers : for + n : Nat { Nat.is_le ( n , Nat.mul ( g4a_half ( n ) , 2n ) ) == True { } : Bool }
+# promise g4a_half_covers: a stage's outputs cover every input: two inputs per output, none left out.
+# harm g4a_half_covers: the last frame or mel bin of a stage is dropped, and the encoder hears a shorter clip than the model's own processor.
+a16227456feede24  g4a_half_tight  law g4a_half_tight : for + n : Nat { Nat.is_le ( Nat.mul ( g4a_half ( n ) , 2n ) , Nat.add ( n , 1n ) ) == True { } : Bool }
+# promise g4a_half_tight: a stage makes no output without an input under its centre tap: at most one more than half the inputs.
+# harm g4a_half_tight: the stage's buffers are sized for positions the clip does not have, and the index table points past the clip's rows.
+85fc2fe9231eb121  g4a_nb_row_outside  law g4a_nb_row_outside : for + t1 : Nat for + f1 : Nat for + a : Nat for + b : Nat for + t0v : Nat for + f0n : Nat for + z : Nat { Bool.or ( Bool.and ( g4a_tap_in ( t1 , a , t0v ) , g4a_tap_in ( f1 , b , f0n ) ) , Nat.is_eq ( g4a_nb_row ( t1 , f1 , a , b , t0v , f0n , z ) , z ) ) == True { } : Bool }
+# promise g4a_nb_row_outside: a neighbour outside the clip gathers exactly the zero row: the convolution's padding and the frames after the clip read silence.
+# harm g4a_nb_row_outside: out-of-clip neighbours read a real stage-1 row (sound where the clip has none), or a row past the zero row.
+f755ca09a867e247  g4a_nb_row_reads_its_row  law g4a_nb_row_reads_its_row : for + t1 : Nat for + f1 : Nat for + a : Nat for + b : Nat for + t0v : Nat for + f0n : Nat for + z : Nat { Bool.or ( Bool.not ( Bool.and ( g4a_in_range ( Nat.add ( Nat.mul ( t1 , 2n ) , a ) , t0v ) , g4a_in_range ( Nat.add ( Nat.mul ( f1 , 2n ) , b ) , f0n ) ) ) , Nat.is_eq ( g4a_nb_row ( t1 , f1 , a , b , t0v , f0n , z ) , g4a_s1_row ( g4a_prev ( Nat.add ( Nat.mul ( t1 , 2n ) , a ) ) , g4a_prev ( Nat.add ( Nat.mul ( f1 , 2n ) , b ) ) , f0n ) ) ) == True { } : Bool }
+# promise g4a_nb_row_reads_its_row: a neighbour inside the clip gathers exactly the stage-1 row the host filled for that position (time 2 t1 + a - 1, bin 2 f1 + b - 1).
+# harm g4a_nb_row_reads_its_row: the second stage combines the wrong neighbours (a shifted or mirrored convolution), and the encoder hears a distorted clip.
+04334bd80ba72dea  g4a_nb_row_real  law g4a_nb_row_real : for + t1 : Nat for + f1 : Nat for + a : Nat for + b : Nat for + t0v : Nat for + f0n : Nat for + z : Nat { Bool.and ( Bool.and ( g4a_tap_in ( t1 , a , t0v ) , g4a_tap_in ( f1 , b , f0n ) ) , Nat.is_le ( Nat.mul ( t0v , f0n ) , g4a_nb_row ( t1 , f1 , a , b , t0v , f0n , z ) ) ) == False { } : Bool }
+# promise g4a_nb_row_real: a neighbour inside the clip gathers one of the clip's own stage-1 rows, never the zero row or a row behind the clip.
+# harm g4a_nb_row_real: the encoder's second stage sees zeros (or padding rows) where the clip has sound, and the model hears silence or garbage.
+5ebcfc6f58a4ac0c  g4a_nb_row_within  law g4a_nb_row_within : for + t1 : Nat for + f1 : Nat for + a : Nat for + b : Nat for + t0v : Nat for + f0n : Nat for + z : Nat { Bool.or ( Nat.is_lt ( z , Nat.mul ( t0v , f0n ) ) , Nat.is_le ( g4a_nb_row ( t1 , f1 , a , b , t0v , f0n , z ) , z ) ) == True { } : Bool }
+# promise g4a_nb_row_within: every index of the stage-2 gather table stays inside the stage-1 buffer (its rows and the zero row behind them) whenever the clip's rows fit in front of the zero row.
+# harm g4a_nb_row_within: the device gather reads past the stage-1 buffer into memory the plan gave to another tensor, and the encoder's rows are garbage.
+7c83426999b0d3f5  g4a_pad_cols_tight  law g4a_pad_cols_tight : for + bp : Nat { Nat.is_lt ( g4a_pad_cols ( 1n + bp ) , 1n + bp ) == True { } : Bool }
+# promise g4a_pad_cols_tight: the feature buffer keeps less than one bucket of columns for the padding behind a clip.
+# harm g4a_pad_cols_tight: the padding allowance grows together with the rows a recipe may write behind its clip, and no bound holds either.
+38b0b0c8a7d740d4  g4a_piece_at_abut  law g4a_piece_at_abut : for + k : Nat for + r : Nat { Nat.add ( g4a_piece_at ( k , r ) , r ) == g4a_piece_at ( 1n + k , r ) : Nat }
+# promise g4a_piece_at_abut: each piece of the raw recipe starts where the previous piece's rows end: pieces neither overlap nor leave rows between them.
+# harm g4a_piece_at_abut: a stride past the piece size skips clip rows (gaps the model hears as silence), a shorter one embeds rows twice and writes past the planned columns.
+c401a9b6f8effb3d  g4a_piece_at_first  law g4a_piece_at_first : for + r : Nat { g4a_piece_at ( 0n , r ) == 0n : Nat }
+# promise g4a_piece_at_first: the raw recipe's first piece starts at the clip's first row.
+# harm g4a_piece_at_first: the clip's first rows are never embedded, and the decoder reads stale columns at the clip's first placeholders.
+45ce934b048749b9  g4a_piece_have_covers  law g4a_piece_have_covers : for + t : Nat for + a : Nat for + r : Nat { Bool.or ( Nat.is_le ( Nat.sub ( t , a ) , g4a_piece_have ( t , a , r ) ) , Nat.is_le ( r , g4a_piece_have ( t , a , r ) ) ) == True { } : Bool }
+# promise g4a_piece_have_covers: a piece takes a full piece of the clip's rows, or every row the clip has left from its start: no sample of the clip is skipped.
+# harm g4a_piece_have_covers: samples in the middle or at the end of a clip are dropped (left zero), and the model hears gaps.
+b40d0638d880e50d  g4a_piece_have_within  law g4a_piece_have_within : for + t : Nat for + a : Nat for + r : Nat { Bool.and ( Nat.is_le ( g4a_piece_have ( t , a , r ) , r ) , Bool.or ( Nat.is_lt ( t , a ) , Nat.is_le ( Nat.add ( g4a_piece_have ( t , a , r ) , a ) , t ) ) ) == True { } : Bool }
+# promise g4a_piece_have_within: a piece of the raw recipe holds at most its rows, and reads only rows of the clip (none at or past its end).
+# harm g4a_piece_have_within: the host copies samples past the clip's frames into the piece, or more rows than the recipe's input buffer holds.
+4b1ae9cbc2c0b673  g4a_raw_tokens_cover  law g4a_raw_tokens_cover : for + n : Nat for + sp : Nat { Nat.is_le ( n , Nat.mul ( g4a_raw_tokens ( n , 1n + sp ) , 1n + sp ) ) == True { } : Bool }
+# promise g4a_raw_tokens_cover: the raw form's soft tokens cover every sample of the clip.
+# harm g4a_raw_tokens_cover: the last samples of a clip get no soft token, and the model hears a clip cut short.
+934b126727b79cd0  g4a_raw_tokens_tight  law g4a_raw_tokens_tight : for + n : Nat for + sp : Nat { Nat.is_le ( Nat.mul ( g4a_raw_tokens ( n , 1n + sp ) , 1n + sp ) , Nat.add ( n , sp ) ) == True { } : Bool }
+# promise g4a_raw_tokens_tight: the raw form makes no soft token without a sample in its frame: less than one frame of padding.
+# harm g4a_raw_tokens_tight: the prompt reserves placeholder rows for frames of padding alone, more than the model's processor makes.
+0df7f8681b184bd8  g4a_recipe_rows_covers  law g4a_recipe_rows_covers : for + n : Nat for + bp : Nat for + m : Nat { Bool.or ( Nat.is_lt ( m , n ) , Nat.is_le ( n , g4a_recipe_rows ( n , 1n + bp , m ) ) ) == True { } : Bool }
+# promise g4a_recipe_rows_covers: a clip the plan holds runs in a recipe with a row for each of its tokens.
+# harm g4a_recipe_rows_covers: the clip's last soft tokens are never computed, and the decoder reads stale feature columns at its last placeholder rows.
+84d81fabf793504c  g4a_recipe_rows_tight  law g4a_recipe_rows_tight : for + n : Nat for + bp : Nat for + m : Nat { Nat.is_le ( g4a_recipe_rows ( n , 1n + bp , m ) , Nat.add ( n , g4a_pad_cols ( 1n + bp ) ) ) == True { } : Bool }
+# promise g4a_recipe_rows_tight: a clip's recipe writes no more columns behind its tokens than the feature buffer keeps for them (less than one bucket).
+# harm g4a_recipe_rows_tight: the recipe writes more padding columns behind the clip's tokens than the feature buffer keeps for them.
+62f1a908fba56737  g4a_recipe_rows_whole  law g4a_recipe_rows_whole : for + n : Nat for + bp : Nat for + m : Nat { Bool.or ( Nat.is_eq ( g4a_recipe_rows ( n , 1n + bp , m ) , m ) , Nat.is_eq ( Nat.mod ( g4a_recipe_rows ( n , 1n + bp , m ) , 1n + bp ) , 0n ) ) == True { } : Bool }
+# promise g4a_recipe_rows_whole: a clip's recipe holds a whole number of buckets, or it is the largest one the plan holds.
+# harm g4a_recipe_rows_whole: a clip runs in a recipe of a length of its own, so each clip length compiles a new recipe and a raw piece of a whole bucket ends past the recipe's rows.
+17613a3ef96c0a0e  g4a_recipe_rows_within  law g4a_recipe_rows_within : for + n : Nat for + b : Nat for + m : Nat { Nat.is_le ( g4a_recipe_rows ( n , b , m ) , m ) == True { } : Bool }
+# promise g4a_recipe_rows_within: a clip never runs in a recipe larger than the plan holds.
+# harm g4a_recipe_rows_within: the clip's recipe has tensors larger than the buffers planned for them, and its launches write past them.
+fc58423191eb3f1d  g4a_s1_row_distinct  law g4a_s1_row_distinct : for + t0 : Nat for + f0 : Nat for + t1 : Nat for + f1 : Nat for + fn : Nat { Bool.or ( Bool.not ( Bool.and ( Bool.and ( Nat.is_lt ( f0 , fn ) , Nat.is_lt ( f1 , fn ) ) , Nat.is_eq ( g4a_s1_row ( t0 , f0 , fn ) , g4a_s1_row ( t1 , f1 , fn ) ) ) ) , Bool.and ( Nat.is_eq ( t0 , t1 ) , Nat.is_eq ( f0 , f1 ) ) ) == True { } : Bool }
+# promise g4a_s1_row_distinct: two stage-1 positions with bins inside the stage hold different rows: no row of the stage-1 buffer serves two positions.
+# harm g4a_s1_row_distinct: two positions' taps land in one row, one overwrites the other, and the gather reads the wrong frame's values.
+8df5c22dbb32449e  g4a_s1_row_inside  law g4a_s1_row_inside : for + t0 : Nat for + f0 : Nat for + t0v : Nat for + f0n : Nat { Bool.and ( Bool.and ( Nat.is_lt ( t0 , t0v ) , Nat.is_lt ( f0 , f0n ) ) , Nat.is_le ( Nat.mul ( t0v , f0n ) , g4a_s1_row ( t0 , f0 , f0n ) ) ) == False { } : Bool }
+# promise g4a_s1_row_inside: a stage-1 position of the clip has its row in front of the clip's last row, never on the zero row behind them.
+# harm g4a_s1_row_inside: the host's tap rows overwrite the zero row, and every out-of-clip neighbour of stage 2 reads sound instead of silence.
+1aed3405267c2827  g4a_s2_positions_cover  law g4a_s2_positions_cover : for + t : Nat for + f : Nat for + rows : Nat for + fn : Nat { Bool.and ( Bool.and ( Nat.is_lt ( t , rows ) , Nat.is_lt ( f , fn ) ) , Nat.is_le ( g4a_s2_positions ( rows , fn ) , g4a_s1_row ( t , f , fn ) ) ) == False { } : Bool }
+# promise g4a_s2_positions_cover: every stage-2 position of a recipe has its row of the gather table and of stage 2's output inside the buffers sized for the recipe.
+# harm g4a_s2_positions_cover: the host writes gather indices past the table, or the second stage's output runs past its planned buffer.
+a44bb3f03bb54384  g4a_s2_positions_tight  law g4a_s2_positions_tight : for + rows : Nat for + fn : Nat { Nat.is_le ( g4a_s2_positions ( rows , fn ) , Nat.mul ( rows , fn ) ) == True { } : Bool }
+# promise g4a_s2_positions_tight: a recipe has no more stage-2 positions than its soft tokens have bins, and a soft token's input row has no more values than its bins have channels.
+# harm g4a_s2_positions_tight: the gather table and stage 2's output hold rows no position fills, and the input width disagrees with the checkpoint's first linear layer.
+6cf9fd43abc06a01  g4a_tap_in_complete  law g4a_tap_in_complete : for + o : Nat for + k : Nat for + l : Nat { Bool.or ( g4a_tap_in ( o , k , l ) , Bool.or ( Nat.is_eq ( g4a_tap ( o , k ) , 0n ) , Nat.is_lt ( l , g4a_tap ( o , k ) ) ) ) == True { } : Bool }
+# promise g4a_tap_in_complete: every tap that lies inside the axis is read: only the padding and positions past the end read zero.
+# harm g4a_tap_in_complete: real mel values or stage-1 rows are replaced by zeros, and the encoder hears a damaged clip.
+2965cbf6946e09df  g4a_tap_in_inside  law g4a_tap_in_inside : for + o : Nat for + k : Nat for + l : Nat { Bool.and ( g4a_tap_in ( o , k , l ) , Bool.or ( Nat.is_eq ( g4a_tap ( o , k ) , 0n ) , Nat.is_lt ( l , g4a_tap ( o , k ) ) ) ) == False { } : Bool }
+# promise g4a_tap_in_inside: a tap counted as inside the axis reads a real position: never the padding before it, never a position at or past its end.
+# harm g4a_tap_in_inside: the host reads a mel value past the clip's frames, or the index table names a stage-1 row the clip does not have.
+0d2edd67d92eb08f  g4a_tap_vals_cover  law g4a_tap_vals_cover : for + r : Nat for + c : Nat for + zero : Nat for + k : Nat { Bool.and ( Bool.and ( Nat.is_lt ( r , 1n + zero ) , Nat.is_lt ( c , k ) ) , Nat.is_le ( g4a_tap_vals ( zero , k ) , g4a_s1_row ( r , c , k ) ) ) == False { } : Bool }
+# promise g4a_tap_vals_cover: every tap of every stage-1 row, the zero row included, has its value inside the tap table.
+# harm g4a_tap_vals_cover: the host writes taps past the table, or the card reads the zero row past the uploaded buffer.
+b69ea178e2047908  g4a_tap_vals_tight  law g4a_tap_vals_tight : for + zero : Nat for + k : Nat { Nat.is_le ( g4a_tap_vals ( zero , k ) , Nat.mul ( 1n + zero , k ) ) == True { } : Bool }
+# promise g4a_tap_vals_tight: the tap table holds the taps of the stage-1 rows and the one zero row, and nothing behind them.
+# harm g4a_tap_vals_tight: the table is uploaded past the planned buffer of its recipe.
+330cb7887eab8d49  g4a_write_col_reads  law g4a_write_col_reads : for before : Nat for r : Nat { Nat.add ( g4a_write_col ( before ) , r ) == ikv_feat_row ( True { } , Nat.add ( before , r ) ) : Nat }
+# promise g4a_write_col_reads: the column a clip's encoder writes its r-th row to is the column the decoder reads at the clip's r-th placeholder row.
+# harm g4a_write_col_reads: a clip's rows are read at another clip's or an image's placeholders, or one column off, and the model hears the wrong sound.
+cf63f54895af1664  g4a_zero_row_tight  law g4a_zero_row_tight : for + rows : Nat for + f : Nat { Nat.is_le ( g4a_zero_row ( rows , f ) , Nat.mul ( Nat.mul ( rows , 2n ) , f ) ) == True { } : Bool }
+# promise g4a_zero_row_tight: a recipe holds no more stage-1 rows than two frames of bins a soft token, the zero row behind them.
+# harm g4a_zero_row_tight: the tap table and stage 1's output hold rows no frame fills, and every clip's recipe grows with them.
 fdd5c6e325f099b2  g4c_build_step_drafts_within  law g4c_build_step_drafts_within : for + t : Nat for + kd : Nat for + kmax : Nat for l : Bool for tp : Bool { Bool.and ( g4c_build_step ( t , kd , kmax , l , tp ) , Nat.is_lt ( kmax , kd ) ) == False { } : Bool }
 # promise g4c_build_step_drafts_within: --build-cache never asks for a drafter step that drafts more tokens than the widest width.
 # harm g4c_build_step_drafts_within: the off-card build would compile steps that draft past the drafter's planned width.
@@ -2081,6 +2184,18 @@ dd0df277e44fd2b1  ln_lane_io_counts_each  law ln_lane_io_counts_each : for + c :
 # promise ln_lane_io_counts_each: the plan counts every io scalar of the batched steps.
 ceb04216f442329f  ln_lane_io_counts_rounded  law ln_lane_io_counts_rounded : for + c : Nat for + e : Nat { Nat.is_le ( Nat.mul ( c , ln_lane_buf_bytes ( e ) ) , ln_lane_io_bytes ( c , e ) ) == True { } : Bool }
 # promise ln_lane_io_counts_rounded: the plan counts every io buffer of the batched steps as the arena allocates it.
+3b12921b2ffc6c21  ln_lane_kind_dspine_is_dspine  law ln_lane_kind_dspine_is_dspine : for + h : Bool for + k : DraftKind for + b : Bool { Bool.and ( ln_ld_is_dspine ( ln_lane_kind ( h , k , b ) ) , Bool.not ( ln_dk_is_dspine ( k ) ) ) == False { } : Bool }
+# promise ln_lane_kind_dspine_is_dspine: a load is judged as DSpine only when its drafter is DSpine.
+9258e254e3ba3755  ln_lane_kind_known_gets_lanes  law ln_lane_kind_known_gets_lanes : for + k : DraftKind { Bool.or ( Bool.not ( ln_dk_has_batched ( k ) ) , ln_drafter_ok ( ln_lane_kind ( True { } , k , True { } ) ) ) == True { } : Bool }
+# promise ln_lane_kind_known_gets_lanes: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+3fd45a4c7a1e679a  ln_lane_kind_never_plain  law ln_lane_kind_never_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( True { } , k , b ) ) == False { } : Bool }
+# promise ln_lane_kind_never_plain: a load with a drafter is never judged as plain decode, whichever its drafter.
+c68dfdd510d28d07  ln_lane_kind_none_is_plain  law ln_lane_kind_none_is_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( False { } , k , b ) ) == True { } : Bool }
+# promise ln_lane_kind_none_is_plain: a load without a drafter is judged as plain decode, whatever else is passed.
+0e548c37d2c5a3f8  ln_lane_kind_other_no_lanes  law ln_lane_kind_other_no_lanes : for + b : Bool { ln_drafter_ok ( ln_lane_kind ( True { } , DkOther { } , b ) ) == False { } : Bool }
+# promise ln_lane_kind_other_no_lanes: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+86215115c441144d  ln_lane_kind_unbatched_no_lanes  law ln_lane_kind_unbatched_no_lanes : for + k : DraftKind { ln_drafter_ok ( ln_lane_kind ( True { } , k , False { } ) ) == False { } : Bool }
+# promise ln_lane_kind_unbatched_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
 f8d87289b37f0fcf  ln_lane_ring_rows_is_asked  law ln_lane_ring_rows_is_asked : for + n : Nat for + w : Nat for + r : Bool { Bool.or ( Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , n ) , Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , w ) ) == True { } : Bool }
 # promise ln_lane_ring_rows_is_asked: a lane's state rings hold the rows of one of the widths it may verify at.
 6ab9c7ea747fc212  ln_lane_verify_keeps_asked  law ln_lane_verify_keeps_asked : for f : VerifyForm for + n : Nat { ln_lane_verify ( True { } , f , n ) == f : VerifyForm }
@@ -2127,6 +2242,12 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
+6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }
+# promise ln_pack_end_apart: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s : Nat for + r : Nat for + i : Nat { Bool.and ( Nat.is_lt ( i , r ) , Bool.not ( Nat.is_lt ( Nat.add ( s , i ) , ln_pack_end ( s , r ) ) ) ) == False { } : Bool }
+# promise ln_pack_end_holds_rows: every row of a slot lies inside the packed tensor, whatever slots come before it
+6af656129750a80d  ln_pack_end_no_gap  law ln_pack_end_no_gap : for + s : Nat for + r : Nat { Nat.sub ( ln_pack_end ( s , r ) , s ) == r : Nat }
+# promise ln_pack_end_no_gap: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
 29f0b746463b60c9  ln_parity_alternates  law ln_parity_alternates : for + p : Nat { Bool.or ( Nat.is_gt ( p , 1n ) , Nat.is_ne ( ln_lane_parity_next ( p ) , p ) ) == True { } : Bool }
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
@@ -3114,6 +3235,12 @@ f46d8606685ae8e8  pc_commit_done_keeps_held  law pc_commit_done_keeps_held : for
 b16b3ed89d59481e  pc_commit_done_keeps_position  law pc_commit_done_keeps_position : for + s : PcSlot for + t : Nat for + d : Nat { pc_slot_tiles ( pc_commit_done ( pc_begin_write ( s , t ) , d ) ) == t : Nat }
 49ad8741d4297be9  pc_commit_empty_stays_empty  law pc_commit_empty_stays_empty : for u : Unit { pc_readable ( pc_commit ( PcEmpty { } ) ) == False { } : Bool }
 abf47b25bae0ca28  pc_commit_holds_what_was_written  law pc_commit_holds_what_was_written : for + s : PcSlot for + t : Nat { pc_slot_tiles ( pc_commit ( pc_begin_write ( s , t ) ) ) == t : Nat }
+f9c37efe68ed5932  pc_draft_complete_not_refused  law pc_draft_complete_not_refused : { pc_draft_may_resume ( True { } , False { } ) == True { } : Bool }
+# promise pc_draft_complete_not_refused: pc_draft_may_resume(True, False) is True
+457c2078da6f8860  pc_draft_other_state_refused  law pc_draft_other_state_refused : for r : Bool { pc_draft_may_resume ( r , True { } ) == False { } : Bool }
+# promise pc_draft_other_state_refused: pc_draft_may_resume returns False when other_state is True
+0c01ebe6242a80af  pc_draft_unwritten_rows_refused  law pc_draft_unwritten_rows_refused : for o : Bool { pc_draft_may_resume ( False { } , o ) == False { } : Bool }
+# promise pc_draft_unwritten_rows_refused: pc_draft_may_resume returns False when rows_by_tile is False
 df47dd1eff7d111d  pc_free_slot_first  law pc_free_slot_first : for + t : Nat for + r : Bool for + m : Bool for + ca : Nat for + r2 : Bool for + m2 : Bool for + cb : Nat { pc_victim_better ( pc_victim_class ( PcHeld { t } , r , m ) , ca , pc_victim_class ( PcEmpty { } , r2 , m2 ) , cb ) == False { } : Bool }
 814eddf55918b0c8  pc_grant_none_when_over  law pc_grant_none_when_over : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Bool.or ( pc_plan_fits ( g , sb , bp , u ) , Nat.is_eq ( pc_grant_checked ( g , sb , bp , u ) , 0n ) ) == True { } : Bool }
 831b6b69c65f6b9f  pc_grant_within_request  law pc_grant_within_request : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Nat.is_le ( pc_grant_checked ( g , sb , bp , u ) , g ) == True { } : Bool }

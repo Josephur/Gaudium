@@ -52,6 +52,49 @@ pub fn features(samples: &[f32]) -> ClipFeatures {
     }
 }
 
+/// The chat template's placeholder of one clip, and the markers the processor puts around the
+/// clip's soft tokens.
+pub const AUDIO_TOKEN: &str = "<|audio|>";
+pub const BOA_TOKEN: &str = "<|audio>";
+pub const EOA_TOKEN: &str = "<audio|>";
+
+/// The processor's text of a clip of `tokens` soft tokens: the begin marker, one placeholder per
+/// soft token, the end marker.
+pub fn clip_text(tokens: usize) -> String {
+    let mut s = String::with_capacity(BOA_TOKEN.len() + EOA_TOKEN.len() + tokens * AUDIO_TOKEN.len());
+    s.push_str(BOA_TOKEN);
+    for _ in 0..tokens {
+        s.push_str(AUDIO_TOKEN);
+    }
+    s.push_str(EOA_TOKEN);
+    s
+}
+
+/// A text with the processor's run for each clip (`tokens` per clip, in order): every placeholder
+/// the text writes becomes the next clip's run (a placeholder past the last clip stays, and the
+/// engine refuses the mismatch); a text without one gets every clip's run in front, as the
+/// template places a message's clips before its text.
+pub fn with_placeholders(text: &str, tokens: &[usize]) -> String {
+    if !text.contains(AUDIO_TOKEN) {
+        let mut s: String = tokens.iter().map(|&t| clip_text(t)).collect();
+        s.push_str(text);
+        return s;
+    }
+    let mut out = String::new();
+    let mut clips = tokens.iter();
+    let mut parts = text.split(AUDIO_TOKEN).peekable();
+    while let Some(part) = parts.next() {
+        out.push_str(part);
+        if parts.peek().is_some() {
+            match clips.next() {
+                Some(&t) => out.push_str(&clip_text(t)),
+                None => out.push_str(AUDIO_TOKEN),
+            }
+        }
+    }
+    out
+}
+
 /// The features of a WAV file: decoded, its channels averaged, resampled to `RATE` when it is
 /// at another rate.
 pub fn from_wav(bytes: &[u8]) -> Result<ClipFeatures, String> {
@@ -117,6 +160,17 @@ mod tests {
             assert_eq!(features(&vec![0.0; len]).tokens, tokens, "{len} samples");
         }
         let _ = JsonValue::Null;
+    }
+
+    #[test]
+    fn placeholders_become_the_processors_runs() {
+        assert_eq!(clip_text(2), "<|audio><|audio|><|audio|><audio|>");
+        assert_eq!(with_placeholders("Hi", &[1]), "<|audio><|audio|><audio|>Hi");
+        assert_eq!(
+            with_placeholders("a <|audio|> b <|audio|>", &[1, 2]),
+            "a <|audio><|audio|><audio|> b <|audio><|audio|><|audio|><audio|>"
+        );
+        assert_eq!(with_placeholders("<|audio|><|audio|>", &[1]), "<|audio><|audio|><audio|><|audio|>");
     }
 
     #[test]
