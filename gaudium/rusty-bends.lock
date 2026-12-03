@@ -436,6 +436,10 @@ c56db214000114fc  ds_width_in_step_bound  law ds_width_in_step_bound : for + t :
 # harm ds_width_in_step_bound: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
 cd93126fa37e0813  ds_width_in_step_takes_all_ids  law ds_width_in_step_takes_all_ids : for + b : Nat for + l : Nat { ds_width_in_step ( Nat.add ( b , l ) , b , l ) == True { } : Bool }
 # promise ds_width_in_step_takes_all_ids: a step with exactly the rows of the block and its lookup rows is listed.
+649e4d88ecd41c7f  dt_pad_covers_padded_rows  law dt_pad_covers_padded_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( dt_pad_from ( rows , tile , row ) , Nat.mul ( rows , row ) ) , Nat.is_le ( Nat.mul ( tile , row ) , Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) ) ) == True { } : Bool }
+# promise dt_pad_covers_padded_rows: Every row written to a tap buffer past the tile's own rows lies in the range that is zeroed.
+350fd8c358b69cb1  dt_pad_keeps_own_rows  law dt_pad_keeps_own_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.min ( rows , tile ) , row ) , dt_pad_from ( rows , tile , row ) ) , Nat.is_le ( Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) , Nat.mul ( tile , row ) ) ) == True { } : Bool }
+# promise dt_pad_keeps_own_rows: The zeroed range of a tap buffer keeps every one of the tile's own rows and ends with the written rows.
 a09474b00bc19d2b  effective_max_new_le_room  law effective_max_new_le_room : for unb : Bool for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( unb , req , p , lmax ) , prompt_room ( p , lmax ) ) == True { } : Bool }
 8295eac7f6a6dfeb  effective_max_new_respects_req  law effective_max_new_respects_req : for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( False { } , req , p , lmax ) , req ) == True { } : Bool }
 # promise effective_max_new_respects_req: effective_max_new with req_unbounded=False never exceeds req_max_new
@@ -2180,6 +2184,18 @@ dd0df277e44fd2b1  ln_lane_io_counts_each  law ln_lane_io_counts_each : for + c :
 # promise ln_lane_io_counts_each: the plan counts every io scalar of the batched steps.
 ceb04216f442329f  ln_lane_io_counts_rounded  law ln_lane_io_counts_rounded : for + c : Nat for + e : Nat { Nat.is_le ( Nat.mul ( c , ln_lane_buf_bytes ( e ) ) , ln_lane_io_bytes ( c , e ) ) == True { } : Bool }
 # promise ln_lane_io_counts_rounded: the plan counts every io buffer of the batched steps as the arena allocates it.
+3b12921b2ffc6c21  ln_lane_kind_dspine_is_dspine  law ln_lane_kind_dspine_is_dspine : for + h : Bool for + k : DraftKind for + b : Bool { Bool.and ( ln_ld_is_dspine ( ln_lane_kind ( h , k , b ) ) , Bool.not ( ln_dk_is_dspine ( k ) ) ) == False { } : Bool }
+# promise ln_lane_kind_dspine_is_dspine: a load is judged as DSpine only when its drafter is DSpine.
+9258e254e3ba3755  ln_lane_kind_known_gets_lanes  law ln_lane_kind_known_gets_lanes : for + k : DraftKind { Bool.or ( Bool.not ( ln_dk_has_batched ( k ) ) , ln_drafter_ok ( ln_lane_kind ( True { } , k , True { } ) ) ) == True { } : Bool }
+# promise ln_lane_kind_known_gets_lanes: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+3fd45a4c7a1e679a  ln_lane_kind_never_plain  law ln_lane_kind_never_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( True { } , k , b ) ) == False { } : Bool }
+# promise ln_lane_kind_never_plain: a load with a drafter is never judged as plain decode, whichever its drafter.
+c68dfdd510d28d07  ln_lane_kind_none_is_plain  law ln_lane_kind_none_is_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( False { } , k , b ) ) == True { } : Bool }
+# promise ln_lane_kind_none_is_plain: a load without a drafter is judged as plain decode, whatever else is passed.
+0e548c37d2c5a3f8  ln_lane_kind_other_no_lanes  law ln_lane_kind_other_no_lanes : for + b : Bool { ln_drafter_ok ( ln_lane_kind ( True { } , DkOther { } , b ) ) == False { } : Bool }
+# promise ln_lane_kind_other_no_lanes: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+86215115c441144d  ln_lane_kind_unbatched_no_lanes  law ln_lane_kind_unbatched_no_lanes : for + k : DraftKind { ln_drafter_ok ( ln_lane_kind ( True { } , k , False { } ) ) == False { } : Bool }
+# promise ln_lane_kind_unbatched_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
 f8d87289b37f0fcf  ln_lane_ring_rows_is_asked  law ln_lane_ring_rows_is_asked : for + n : Nat for + w : Nat for + r : Bool { Bool.or ( Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , n ) , Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , w ) ) == True { } : Bool }
 # promise ln_lane_ring_rows_is_asked: a lane's state rings hold the rows of one of the widths it may verify at.
 6ab9c7ea747fc212  ln_lane_verify_keeps_asked  law ln_lane_verify_keeps_asked : for f : VerifyForm for + n : Nat { ln_lane_verify ( True { } , f , n ) == f : VerifyForm }
@@ -2226,6 +2242,12 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
+6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }
+# promise ln_pack_end_apart: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s : Nat for + r : Nat for + i : Nat { Bool.and ( Nat.is_lt ( i , r ) , Bool.not ( Nat.is_lt ( Nat.add ( s , i ) , ln_pack_end ( s , r ) ) ) ) == False { } : Bool }
+# promise ln_pack_end_holds_rows: every row of a slot lies inside the packed tensor, whatever slots come before it
+6af656129750a80d  ln_pack_end_no_gap  law ln_pack_end_no_gap : for + s : Nat for + r : Nat { Nat.sub ( ln_pack_end ( s , r ) , s ) == r : Nat }
+# promise ln_pack_end_no_gap: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
 29f0b746463b60c9  ln_parity_alternates  law ln_parity_alternates : for + p : Nat { Bool.or ( Nat.is_gt ( p , 1n ) , Nat.is_ne ( ln_lane_parity_next ( p ) , p ) ) == True { } : Bool }
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
@@ -2717,6 +2739,9 @@ b7689288842492ad  mp_plan_keeps_all_packed  law mp_plan_keeps_all_packed : for +
 31f04aa722ce1794  mp_stage_covers_layer  law mp_stage_covers_layer : for + ne : Nat for + l : Nat for + n : Nat for + p : MpPlan { Bool.and ( Nat.is_lt ( l , n ) , Bool.and ( mp_layer_packed ( p , l , n ) , Nat.is_lt ( mp_stage_count ( mp_layers ( p ) , ne ) , ne ) ) ) == False { } : Bool }
 # promise mp_stage_covers_layer: a plan that packs a layer of the model stages at least a whole layer's experts for the prefill.
 # harm mp_stage_covers_layer: the prefill of a packed layer would expand experts past the staging tensors' end.
+58005cb4d0b2d00a  ms_alloc_accepts_plan  law ms_alloc_accepts_plan : for + p : MsPlan for + n : Nat for + ne : Nat for + need : Nat { Bool.and ( Bool.not ( ms_alloc_ok ( Nat.add ( Nat.mul ( Nat.sub ( n , ms_spill_layers ( p ) ) , ne ) , Nat.mul ( ms_spill_layers ( p ) , ms_spill_slots ( p , ne ) ) ) , ms_spill_layers ( p ) , p , n , ne ) ) , Bool.and ( Bool.not ( ms_is_refused ( p ) ) , ms_shape_ok ( n , ne , need , p ) ) ) == False { } : Bool }
+# promise ms_alloc_accepts_plan: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan that is not refused and passes the plan's shape checks.
+# harm ms_alloc_accepts_plan: every load that spills would be refused although its layout is the plan's own.
 100a1d3f2ba1f370  ms_alloc_fits_budget  law ms_alloc_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + sum : Nat for + short : Nat { Bool.and ( ms_alloc_ok ( sum , short , ms_plan ( n , ne , eb , budget , host , need ) , n , ne ) , Nat.is_lt ( budget , Nat.add ( Nat.mul ( sum , eb ) , Nat.mul ( ms_stage_count ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) , eb ) ) ) ) == False { } : Bool }
 # promise ms_alloc_fits_budget: a layout the load accepts (its slots over every layer, whichever layers spill, and the staging) takes no more HBM than the cap.
 # harm ms_alloc_fits_budget: a placement that gives some layer more slots than the plan counts would allocate past the operator's cap.
@@ -2756,6 +2781,9 @@ f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for
 6cf39dbe6836cbd4  ms_plan_slots_within  law ms_plan_slots_within : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + l : Nat { Nat.is_le ( ms_layer_slots ( ms_plan ( n , ne , eb , budget , host , need ) , l , n , ne ) , ne ) == True { } : Bool }
 # promise ms_plan_slots_within: no layer of a plan has more slots than experts.
 # harm ms_plan_slots_within: the stacked expert tensors would be larger than the experts they hold, and the gate would accept slot numbers no expert fills.
+9e0fb75d340ad4e9  ms_stage_covers_missing  law ms_stage_covers_missing : for + p : MsPlan for + ne : Nat { Nat.is_lt ( Nat.add ( ms_spill_slots ( p , ne ) , ms_stage_count ( p , ne ) ) , ne ) == False { } : Bool }
+# promise ms_stage_covers_missing: a spilled layer's slots and the prefill's staging tensors together hold at least all of the layer's experts.
+# harm ms_stage_covers_missing: a tile that routes to every expert in no slot would need one staged expert more than the staging tensors hold, and its prefill would fail.
 70391e40cfa891f9  ms_stage_sid_distinct  law ms_stage_sid_distinct : for + s : Nat for + j : Nat { Nat.sub ( ms_stage_sid ( s , j ) , s ) == j : Nat }
 # promise ms_stage_sid_distinct: every staged position is read at its own index past the slots, so no two staged experts share a view.
 # harm ms_stage_sid_distinct: two staged experts would read the same weights and one of them would compute its rows with the other's.
@@ -2765,6 +2793,9 @@ f08ab54b4cd2246e  ms_stage_sid_past_slots  law ms_stage_sid_past_slots : for + s
 9c3c0597764d1b51  ms_stage_sid_within  law ms_stage_sid_within : for + s : Nat for + j : Nat for + x : Nat { Bool.and ( Nat.is_lt ( j , x ) , Nat.is_le ( Nat.add ( s , x ) , ms_stage_sid ( s , j ) ) ) == False { } : Bool }
 # promise ms_stage_sid_within: the j-th of x staged experts is read inside the slots and staged experts the node is given.
 # harm ms_stage_sid_within: the expert-select node would read past its last expert view.
+ce4fa652cfd553b7  ms_store_rec_within  law ms_store_rec_within : for + ne : Nat for + eb : Nat for + p : MsPlan for + li : Nat for + e : Nat { Bool.and ( Bool.and ( Nat.is_lt ( li , ms_spill_layers ( p ) ) , Nat.is_lt ( e , ne ) ) , Nat.is_lt ( ms_host_bytes ( ne , eb , p ) , Nat.add ( Nat.add ( ms_part_off ( li , Nat.mul ( ne , eb ) ) , ms_part_off ( e , eb ) ) , eb ) ) ) == False { } : Bool }
+# promise ms_store_rec_within: every record the host store's index reaches (layer li of the spilled layers, expert e of its ne) ends inside the store a plan sizes.
+# harm ms_store_rec_within: a fill or a staged copy of the last spilled layer's experts would read past the end of the host store.
 224c783ce91a3a10  msp_bytes_no_more  law msp_bytes_no_more : for + parts : Nat for + tile : Nat for + width : Nat { Nat.is_lt ( msp_off ( parts , tile , width ) , msp_bytes ( parts , tile , width ) ) == False { } : Bool }
 # promise msp_bytes_no_more: a buffer ends where the part after its last planned one would start: the load allocates no bytes no part uses.
 # harm msp_bytes_no_more: the prefill buffers would take HBM the plan needs for context or experts.
@@ -3261,6 +3292,12 @@ f46d8606685ae8e8  pc_commit_done_keeps_held  law pc_commit_done_keeps_held : for
 b16b3ed89d59481e  pc_commit_done_keeps_position  law pc_commit_done_keeps_position : for + s : PcSlot for + t : Nat for + d : Nat { pc_slot_tiles ( pc_commit_done ( pc_begin_write ( s , t ) , d ) ) == t : Nat }
 49ad8741d4297be9  pc_commit_empty_stays_empty  law pc_commit_empty_stays_empty : for u : Unit { pc_readable ( pc_commit ( PcEmpty { } ) ) == False { } : Bool }
 abf47b25bae0ca28  pc_commit_holds_what_was_written  law pc_commit_holds_what_was_written : for + s : PcSlot for + t : Nat { pc_slot_tiles ( pc_commit ( pc_begin_write ( s , t ) ) ) == t : Nat }
+f9c37efe68ed5932  pc_draft_complete_not_refused  law pc_draft_complete_not_refused : { pc_draft_may_resume ( True { } , False { } ) == True { } : Bool }
+# promise pc_draft_complete_not_refused: pc_draft_may_resume(True, False) is True
+457c2078da6f8860  pc_draft_other_state_refused  law pc_draft_other_state_refused : for r : Bool { pc_draft_may_resume ( r , True { } ) == False { } : Bool }
+# promise pc_draft_other_state_refused: pc_draft_may_resume returns False when other_state is True
+0c01ebe6242a80af  pc_draft_unwritten_rows_refused  law pc_draft_unwritten_rows_refused : for o : Bool { pc_draft_may_resume ( False { } , o ) == False { } : Bool }
+# promise pc_draft_unwritten_rows_refused: pc_draft_may_resume returns False when rows_by_tile is False
 df47dd1eff7d111d  pc_free_slot_first  law pc_free_slot_first : for + t : Nat for + r : Bool for + m : Bool for + ca : Nat for + r2 : Bool for + m2 : Bool for + cb : Nat { pc_victim_better ( pc_victim_class ( PcHeld { t } , r , m ) , ca , pc_victim_class ( PcEmpty { } , r2 , m2 ) , cb ) == False { } : Bool }
 814eddf55918b0c8  pc_grant_none_when_over  law pc_grant_none_when_over : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Bool.or ( pc_plan_fits ( g , sb , bp , u ) , Nat.is_eq ( pc_grant_checked ( g , sb , bp , u ) , 0n ) ) == True { } : Bool }
 831b6b69c65f6b9f  pc_grant_within_request  law pc_grant_within_request : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Nat.is_le ( pc_grant_checked ( g , sb , bp , u ) , g ) == True { } : Bool }

@@ -10,9 +10,10 @@
 //! per KV chunk count: a 262,144-token context has 64 of those and one routed-experts recipe.
 //!
 //! The recipe is built for a few padded row counts (`engine::moe::routed_prefill_rows`), so a new
-//! prompt-tail length compiles nothing. Rows past the tile hold whatever an earlier tile left in
-//! the layer scratch (zeroed once at load, so they are always valid ids and finite values); their
-//! results are written past the tile's rows of the output buffer and never read.
+//! prompt-tail length compiles nothing. Rows past the tile hold whatever an earlier launch left in
+//! the layer scratch; their results are written past the tile's rows of the output buffer. They
+//! need not be finite and nothing may read them: the next layer does not, and the drafter's tap
+//! buffers have them zeroed (`spec::zero_padded_taps`).
 
 use super::*;
 use crate::engine::moe;
@@ -294,6 +295,18 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
 }
 
 impl RoutedPrefill {
+    /// Rows of a layer output buffer that hold no defined row after a tile of `tile_len` rows end
+    /// here: with routed experts the recipe of a short tile also writes padded rows, computed from
+    /// whatever the layer scratch held (they need not be finite), up to a whole tile when an
+    /// earlier tile failed on the way.
+    pub(super) fn rows_written(&self, tile_len: u64, prefill_tile: u64) -> u64 {
+        if self.on {
+            prefill_tile
+        } else {
+            tile_len
+        }
+    }
+
     /// Expands packed layer `l` whole into the staging tensors (a launch on the compute stream:
     /// the layer launches after it read what it wrote, the ones before it what was there).
     fn expand_layer(&self, dev: &HpuDevice, weights_addr: &BTreeMap<String, u64>, l: usize) -> Result<(), String> {

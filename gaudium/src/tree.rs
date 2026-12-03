@@ -440,6 +440,9 @@ pub struct TreeCost {
     pub draft_ms: f64,
     pub tree_ms: f64,
     pub measured: BTreeMap<String, (f64, usize)>,
+    /// Launches observed so far, and the number each key was last seen at.
+    seen: u64,
+    last: BTreeMap<String, u64>,
 }
 
 impl Default for TreeCost {
@@ -450,11 +453,24 @@ impl Default for TreeCost {
             draft_ms: 1.6,
             tree_ms: 0.6,
             measured: BTreeMap::new(),
+            seen: 0,
+            last: BTreeMap::new(),
         }
     }
 }
 
 impl TreeCost {
+    /// Launches of other shapes after which a shape's time is out of date (the context has grown
+    /// or another request runs at another one): it is launched once more and its time replaced.
+    pub const STALE: u64 = 256;
+
+    /// A timed shape that has not been launched for [`Self::STALE`] launches.
+    pub fn stale(&self, key: &str) -> bool {
+        self.last
+            .get(key)
+            .is_some_and(|&at| self.seen - at > Self::STALE)
+    }
+
     pub fn model_ms(&self, rows: usize, drafted: usize, has_leaves: bool) -> f64 {
         self.base_ms
             + self.row_ms * (rows as f64)
@@ -471,10 +487,18 @@ impl TreeCost {
         self.model_ms(shape.n_nodes(), drafted, shape.leaves() > 0)
     }
 
+    /// A launch of `key` took `ms`. The first launches of a recipe also load it (several times a
+    /// step's time) and a time that is too high is never corrected, because the shape is not
+    /// chosen again: the least of the first three stands, then the running mean.
     pub fn observe(&mut self, key: &str, ms: f64) {
-        let entry = self.measured.entry(key.to_owned()).or_insert((0.0, 0));
-        if entry.1 == 0 {
+        let stale = self.stale(key);
+        self.seen += 1;
+        self.last.insert(key.to_owned(), self.seen);
+        let entry = self.measured.entry(key.to_owned()).or_insert((ms, 0));
+        if stale {
             entry.0 = ms;
+        } else if entry.1 < 3 {
+            entry.0 = entry.0.min(ms);
         } else {
             entry.0 += 0.2 * (ms - entry.0);
         }
