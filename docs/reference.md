@@ -315,9 +315,12 @@ Serve options:
                         model). The
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
-                        its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter, with DSpine or with DFlash2
-                        (N positions), and Inkling 2 (any N > 0: the rows on the card
+                        its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of
+                        experts with all of them on the card) without a drafter,
+                        with DSpine, with DFlash2 or with an MTP chain (N positions;
+                        with MTP they stay on the card: no --cache-ram, no
+                        --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the
+                        card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
