@@ -515,10 +515,11 @@ fn print_usage() {
          \x20                       A GGUF model's tower is a projector file (mmproj*.gguf) beside\n\
          \x20                       it (it takes images, no video); with none there it is served\n\
          \x20                       text only.\n\
-         \x20                       Drafters that run with image input: DSpine, a dense Qwen\n\
-         \x20                       model's DFlash2 drafter and MTP head, Inkling 2's own drafter\n\
-         \x20                       and Gemma 4's -assistant drafter; a model with another drafter\n\
-         \x20                       is served text only (Gemma 4 takes images, no video)\n\
+         \x20                       Drafters that run with image input: DSpine, a Qwen model's\n\
+         \x20                       DFlash2 drafter and MTP head (dense or mixture-of-experts),\n\
+         \x20                       Inkling 2's own drafter and Gemma 4's -assistant drafter; a\n\
+         \x20                       model with another drafter is served text only (Gemma 4 takes\n\
+         \x20                       images, no video)\n\
          \x20 --vision-max-patches <N>  Largest image the vision tower is planned for, in the\n\
          \x20                       model's patches (default: 4096; 16x16 pixels for Qwen3.5 / 3.8:\n\
          \x20                       1024x1024 pixels, larger images are resized down to it; 20x20\n\
