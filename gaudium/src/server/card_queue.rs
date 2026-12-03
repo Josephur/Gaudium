@@ -1787,7 +1787,8 @@ esac
         drop(w);
         fs::write(d.join("grant"), "").unwrap();
         until("given back", || calls(&d).contains("unlock"));
-        assert_eq!(q.state(), CsState::CsOff);
+        // (the state leaves CsYielding once the unlock has returned)
+        until("off again", || q.state() == CsState::CsOff);
         assert!(!d.join("holder").exists());
         q.shutdown();
         let _ = fs::remove_dir_all(&d);
