@@ -2404,6 +2404,12 @@ impl Qwen3Engine {
         // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
         let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
             None => None,
+            Some(_) if specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) => {
+                eprintln!(
+                    "[gaudium] prefix park: off (a copy of a prompt's rows leaves this drafter's context behind)"
+                );
+                None
+            }
             Some(pc) => {
                 let planned = park_tier::plan(
                     &pc,

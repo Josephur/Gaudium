@@ -32,6 +32,7 @@ use std::path::Path;
 
 use super::super::*;
 use crate::json::{parse_json, JsonValue};
+use crate::verified::{ds_ctx_rows, ds_ring_pick};
 
 #[path = "packer_dflash2.rs"]
 pub(crate) mod packer_dflash2;
@@ -50,6 +51,11 @@ pub const DFLASH2_ELFS: &[&str] = &[
     "GAUDIUM_DFIDS_ELF",
     "GAUDIUM_DFNEXT_ELF",
 ];
+
+/// Kernel ELFs of the ring form of the context caches ([`DFlash2Cfg::ring`]): the ring write it
+/// shares with the other block drafter (step glue library) and its own block softmax
+/// (speculation glue library).
+pub const DFLASH2_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DFSOFTR_ELF"];
 
 /// Drafter attention shape fixed by the block-attention kernels: 32 query / 8 KV heads x 128.
 const D_DH: u64 = 128;
@@ -97,6 +103,10 @@ pub struct DFlash2Cfg {
     /// Run option, not part of the checkpoint: rows of the block readout's draft vocabulary
     /// (`df_W_lmd`, a copy of those `lm_head` rows; 0 = the full `lm_head`).
     pub nvd: u64,
+    /// Run option, not part of the checkpoint: rows of the context caches' rings (slot =
+    /// position mod `ring`; 0 = linear caches with one row per context position). A ring makes
+    /// the drafter's block attention cost what its window costs, whatever the engine's context.
+    pub ring: u64,
 }
 
 impl DFlash2Cfg {
@@ -189,11 +199,26 @@ impl DFlash2Cfg {
             intermediate: num(&j, "intermediate_size")?,
             vocab: num(&j, "vocab_size")?,
             nvd: 0,
+            ring: 0,
         };
         if cfg.taps.is_empty() || cfg.nl == 0 || cfg.window <= cfg.block {
             return Err(fail("taps / layers / window layout"));
         }
         Ok(cfg)
+    }
+
+    /// Rows of a context cache in an engine of `lmax` context positions: the ring's when the
+    /// context is kept as rings, else one row per position.
+    pub fn ctx_rows(&self, lmax: u64) -> u64 {
+        ds_ctx_rows(self.ring, lmax)
+    }
+
+    /// Chooses the form of the context caches for an engine of `lmax` positions whose context
+    /// passes write at most `pass_rows` rows: rings when the checkpoint's window is bounded, the
+    /// ring kernels are there (`have_ring`) and a ring is smaller than a linear cache.
+    pub fn plan_context(&mut self, lmax: u64, pass_rows: u64, have_ring: bool) {
+        let rows = super::dspine::ring_rows(self.window.min(lmax), pass_rows.max(self.block));
+        self.ring = ds_ring_pick(have_ring, self.window, lmax, rows);
     }
 
     /// The drafter reads the target's hidden states and shares its embedding table and `lm_head`.
@@ -373,6 +398,7 @@ pub fn append_ctx_pass(
     gb.op_concat("ctx_concat", hs, cat, 0);
     let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
     let cn = d_rmsnorm(gb, f, "df_w_hn", "ctx_cn", hid, t);
+    let rows = dc.ctx_rows(lmax);
     for l in 0..dc.nl {
         let lp = format!("D{l}_");
         let kc = add_linear_bf16(
@@ -398,18 +424,22 @@ pub fn append_ctx_pass(
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{lp}kcache"),
             SynDataType::Bf16,
-            &[D_DH, lmax, D_NKV],
+            &[D_DH, rows, D_NKV],
         );
         let vcache = gb.get_or_add_persistent_tensor(
             format!("{lp}vcache"),
             SynDataType::Bf16,
-            &[D_DH, lmax, D_NKV],
+            &[D_DH, rows, D_NKV],
         );
         // the context write fills the rows at the cursor; the earlier rows are context
         gb.mark_kept(kcache);
         gb.mark_kept(vcache);
         gb.add_node(
-            "gaudium_df_ctx",
+            if dc.ring > 0 {
+                "gaudium_ds_ctxr"
+            } else {
+                "gaudium_df_ctx"
+            },
             format!("ctx_{lp}kv"),
             &[kc, vc, kn_w, rope_c, rope_s, cursor, depth, fix],
             &[kcache, vcache],
@@ -435,6 +465,7 @@ fn append_layer(
     let hid = dc.hidden;
     let inter = dc.intermediate;
     let r4 = (D_NQ / D_NKV) * t;
+    let rows = dc.ctx_rows(lmax);
     let lp = format!("D{l}_");
 
     // ---- attention, between the two sides of its convolution ----
@@ -489,21 +520,25 @@ fn append_layer(
     let kcache = gb.get_or_add_persistent_tensor(
         format!("{lp}kcache"),
         SynDataType::Bf16,
-        &[D_DH, lmax, D_NKV],
+        &[D_DH, rows, D_NKV],
     );
     let vcache = gb.get_or_add_persistent_tensor(
         format!("{lp}vcache"),
         SynDataType::Bf16,
-        &[D_DH, lmax, D_NKV],
+        &[D_DH, rows, D_NKV],
     );
-    let sc = gb.add_persistent_tensor(format!("{lp}sc"), SynDataType::Float, &[lmax, r4, D_NKV]);
+    let sc = gb.add_persistent_tensor(format!("{lp}sc"), SynDataType::Float, &[rows, r4, D_NKV]);
     let sb = gb.add_persistent_tensor(format!("{lp}sb"), SynDataType::Float, &[128, r4, D_NKV]);
     gb.op_batch_gemm(format!("{lp}qk_ctx"), qb, kcache, sc, false, true);
     gb.op_batch_gemm(format!("{lp}qk_blk"), qb, kblk, sb, false, true);
-    let pc = gb.add_persistent_tensor(format!("{lp}Pc"), SynDataType::Bf16, &[lmax, r4, D_NKV]);
+    let pc = gb.add_persistent_tensor(format!("{lp}Pc"), SynDataType::Bf16, &[rows, r4, D_NKV]);
     let pb = gb.add_persistent_tensor(format!("{lp}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
     gb.add_node(
-        "gaudium_df_softmax",
+        if dc.ring > 0 {
+            "gaudium_df_softr"
+        } else {
+            "gaudium_df_softmax"
+        },
         format!("{lp}softmax"),
         &[sc, sb, cur_blk, fix],
         &[pc, pb],
@@ -854,6 +889,8 @@ pub struct DFlash2 {
     pool: BTreeMap<String, u64>,
     /// Rows of the eagerly compiled context recipe (the engine's prefill tile).
     full_tile: u64,
+    /// First valid ring position the card holds (`df_nofix[0]`, ring form; -1 = no bound).
+    ctx_floor: i32,
 }
 
 impl DFlash2 {
@@ -880,6 +917,7 @@ impl DFlash2 {
             blk0_launch: None,
             pool: BTreeMap::new(),
             full_tile: 0,
+            ctx_floor: -1,
         })
     }
 
@@ -1128,8 +1166,12 @@ impl DFlash2 {
     /// A short last tile runs through the full-tile recipe when its rows fit below the context
     /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
     /// lie at positions the prompt has not reached, which the block attention masks and the decode
-    /// steps overwrite before they become visible. That keeps one context recipe per engine
-    /// instead of one per prompt length.
+    /// steps overwrite before they become visible (a ring holds a whole pass beside its window,
+    /// so those slots are never inside one). That keeps one context recipe per engine instead of
+    /// one per prompt length.
+    ///
+    /// `over` (tensor name -> address) replaces the pass's own buffers: the tap rows and cursor
+    /// of a tile that the two-tile prefill loop keeps on its second buffer set.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_ctx(
         &mut self,
@@ -1141,6 +1183,7 @@ impl DFlash2 {
         lmax: u64,
         pos: u64,
         tile_len: u64,
+        over: Option<&BTreeMap<String, u64>>,
     ) -> Result<(), String> {
         let tile_len = if pos + self.full_tile <= lmax {
             self.full_tile
@@ -1156,9 +1199,40 @@ impl DFlash2 {
             self.ctx_recipes.insert(tile_len, r);
         }
         let r = &self.ctx_recipes[&tile_len];
-        let exact = select_exact_bindings(r, &self.pool)?;
+        let mut exact = select_exact_bindings(r, &self.pool)?;
+        for (name, &addr) in over.into_iter().flatten() {
+            if let Some(a) = exact.get_mut(name) {
+                *a = addr;
+            }
+        }
         r.launch_checked(dev, &exact)
             .map_err(|e| format!("launch dflash2 ctx T={tile_len}: {e}"))
+    }
+
+    /// Sets the first position whose context ring row is valid for the request that follows
+    /// (`gaudium_df_softr` reads it as `lim[0]`; a position below it is never attended). Only the
+    /// ring form has this bound: the linear kernels read the same tensor as a tree fix-up pair
+    /// that must stay `(-1, -1)`. The value is uploaded when it changes.
+    pub fn set_context_floor(
+        &mut self,
+        dev: &HpuDevice,
+        stage_io: &mut PinnedBuf,
+        floor: u64,
+    ) -> Result<(), String> {
+        if self.cfg.ring == 0 {
+            return Ok(());
+        }
+        let v = super::dspine::floor_word(floor)?;
+        if self.ctx_floor == v {
+            return Ok(());
+        }
+        let &addr = self
+            .pool
+            .get("df_nofix")
+            .ok_or("dflash2: no context bound tensor")?;
+        super::dspine::upload_floor(dev, stage_io, addr, v)?;
+        self.ctx_floor = v;
+        Ok(())
     }
 
     /// Drafts the first block: anchor `t0` at position `cur`. Returns `block - 1` drafts.
@@ -1363,6 +1437,49 @@ mod tests {
             gb.fingerprint("x"),
             build_step_graph(&spec, &dc, 4096, 1, 6, 8, &[]).fingerprint("x")
         );
+    }
+
+    #[test]
+    fn a_ring_bounds_the_context_attention_by_the_window() {
+        let spec = target_27b();
+        let linear = DFlash2Cfg::from_json(CFG_27B).unwrap();
+        let mut dc = linear.clone();
+        // a ring holds the window, a prefill tile and the guard, in 128-row blocks, whatever the
+        // context; without its kernels, or in a context it does not shorten, the caches stay linear
+        for lmax in [8192u64, 262_144] {
+            dc.plan_context(lmax, 512, true);
+            assert!(dc.ring >= 2048 + 512 + super::super::dspine::RING_GUARD);
+            assert!(dc.ring.is_multiple_of(128));
+            assert_eq!(dc.ctx_rows(lmax), dc.ring);
+        }
+        let ring = dc.ring;
+        dc.plan_context(262_144, 512, false);
+        assert_eq!((dc.ring, dc.ctx_rows(262_144)), (0, 262_144));
+        dc.plan_context(ring, 512, true);
+        assert_eq!(dc.ring, 0);
+        // a full-attention checkpoint has no window to keep
+        let mut full = linear.clone();
+        full.window = NO_WINDOW;
+        full.plan_context(262_144, 512, true);
+        assert_eq!(full.ring, 0);
+
+        dc.plan_context(262_144, 512, true);
+        let gb = build_step_graph(&spec, &dc, 262_144, 64, 8, 8, &[]);
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        assert_eq!(dims("D0_kcache"), Some(vec![128, ring, 8]));
+        assert_eq!(dims("D4_sc"), Some(vec![ring, 32, 8]));
+        assert_eq!(dims("D4_Pc"), Some(vec![ring, 32, 8]));
+        // the rotary tables still reach every position of the context
+        assert_eq!(dims("rope128_c"), Some(vec![128, 262_144 + ROPE_PAD]));
+        assert_ne!(
+            gb.fingerprint("x"),
+            build_step_graph(&spec, &linear, 262_144, 64, 8, 8, &[]).fingerprint("x")
+        );
+        // the words of a context bound: a cold request keeps the load-time value
+        assert_eq!(super::super::dspine::floor_word(0), Ok(-1));
+        assert_eq!(super::super::dspine::floor_word(4096), Ok(4096));
+        assert!(super::super::dspine::floor_word(1 << 40).is_err());
     }
 
     #[test]
