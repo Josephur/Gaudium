@@ -474,7 +474,8 @@ fn print_usage() {
          \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
          \x20                       --parallel (default: one lane). Its batched steps take\n\
          \x20                       minutes each to compile the first time (--build-cache);\n\
-         \x20                       not with --moe-cache-mb\n\
+         \x20                       not with --moe-cache-mb. Several streams gain with MTP;\n\
+         \x20                       with a DFlash2 drafter one lane serves as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\

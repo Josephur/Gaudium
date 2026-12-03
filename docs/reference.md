@@ -445,7 +445,8 @@ Serve options:
   --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
                         --parallel (default: one lane). Its batched steps take
                         minutes each to compile the first time (--build-cache);
-                        not with --moe-cache-mb
+                        not with --moe-cache-mb. Several streams gain with MTP;
+                        with a DFlash2 drafter one lane serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
