@@ -581,9 +581,22 @@ mod tests {
     #[test]
     fn batched_moe_steps_run_the_experts_once_over_every_slots_rows() {
         let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
-        assert!(!crate::engine::lanes_supported(&spec, false));
-        assert!(crate::engine::lanes_supported(&spec, true));
-        assert!(crate::engine::lanes_supported(&target_27b(), false));
+        use crate::engine::{lanes_supported, MoeLanes};
+        use crate::verified::LaneDrafter;
+        let on = MoeLanes { asked: true, routed: true, cached: false };
+        assert!(lanes_supported(&spec, on, LaneDrafter::LdBatched));
+        // the forms no card run has covered get one lane
+        for d in [LaneDrafter::LdNone, LaneDrafter::LdDSpine, LaneDrafter::LdOther] {
+            assert!(!lanes_supported(&spec, on, d));
+            assert!(lanes_supported(&target_27b(), MoeLanes::default(), d));
+        }
+        for m in [
+            MoeLanes { asked: false, ..on },
+            MoeLanes { routed: false, ..on },
+            MoeLanes { cached: true, ..on },
+        ] {
+            assert!(!lanes_supported(&spec, m, LaneDrafter::LdBatched), "{m:?}");
+        }
         for routed in [false, true] {
             spec.moe_routed = routed;
             let draft = LaneDraft::Mtp { kd: 3, nvd: 98304 };

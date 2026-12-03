@@ -361,7 +361,7 @@ fn print_usage() {
          \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
-         \x20                       least of another conversation's rows. Qwen3 /\n\
+         \x20                       least of another conversation's rows. Dense Qwen3 /\n\
          \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
          \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
          \x20                       rows that are replayed or checkpointed:\n\
@@ -472,10 +472,14 @@ fn print_usage() {
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
          \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
-         \x20                       --parallel (default: one lane). Its batched steps take\n\
-         \x20                       minutes each to compile the first time (--build-cache);\n\
-         \x20                       not with --moe-cache-mb. Several streams gain with MTP;\n\
-         \x20                       with a DFlash2 drafter one lane serves as many tokens\n\
+         \x20                       --parallel (default: one lane; text only: it needs\n\
+         \x20                       --model-vision <id>=off). Needs --moe-form <id>=routed and\n\
+         \x20                       its MTP head or a DFlash2 drafter; with --moe-cache-mb the\n\
+         \x20                       model keeps one lane. Its batched steps take minutes each\n\
+         \x20                       to compile and a load or a request waits for them: run\n\
+         \x20                       --serve --build-cache with the same options first. Several\n\
+         \x20                       streams gain with MTP; with a DFlash2 drafter one lane\n\
+         \x20                       serves as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -4042,6 +4046,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         // as for --generate: the template before the device opens (the batched lane recipes
         // compile in the process, the others load from the recipe cache)
         gaudium::synapse::profiler::setup_env();
+    }
+    if let Some((id, _)) = per_model
+        .iter()
+        .find(|(_, o)| o.moe_lanes && vision && o.vision_patches != Some(0))
+    {
+        return Err(format!(
+            "--moe-lanes {id}=on serves the model text only: add --model-vision {id}=off"
+        ));
     }
     let cfg = ServerConfig {
         host,

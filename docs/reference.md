@@ -332,7 +332,7 @@ Serve options:
                         context (--max-ctx / --model-ctx): a load that cannot plan N
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
-                        least of another conversation's rows. Qwen3 /
+                        least of another conversation's rows. Dense Qwen3 /
                         Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
                         drafter, a DFlash2 drafter or their own MTP head, with verify
                         rows that are replayed or checkpointed:
@@ -443,10 +443,14 @@ Serve options:
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
   --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
-                        --parallel (default: one lane). Its batched steps take
-                        minutes each to compile the first time (--build-cache);
-                        not with --moe-cache-mb. Several streams gain with MTP;
-                        with a DFlash2 drafter one lane serves as many tokens
+                        --parallel (default: one lane; text only: it needs
+                        --model-vision <id>=off). Needs --moe-form <id>=routed and
+                        its MTP head or a DFlash2 drafter; with --moe-cache-mb the
+                        model keeps one lane. Its batched steps take minutes each
+                        to compile and a load or a request waits for them: run
+                        --serve --build-cache with the same options first. Several
+                        streams gain with MTP; with a DFlash2 drafter one lane
+                        serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders

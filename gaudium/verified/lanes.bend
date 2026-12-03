@@ -571,6 +571,29 @@ def ln_dk_has_batched(k: DraftKind) -> Bool:
     case DkMtp{}: True{}
     case DkOther{}: False{}
 
+# The drafters whose batched steps a mixture-of-experts load runs (an MTP chain or DFlash2).
+def ln_moe_drafter_ok(d: LaneDrafter) -> Bool:
+  match d:
+    case LdNone{}: False{}
+    case LdDSpine{}: False{}
+    case LdBatched{}: True{}
+    case LdOther{}: False{}
+
+# May the experts of a load be read by a batched step? Not when they are kept behind an expert
+# cache (`cached`), unless that cache serves batched steps (`cache_batches`).
+def ln_experts_batch(cached: Bool, cache_batches: Bool) -> Bool:
+  Bool.or(Bool.not(cached), cache_batches)
+
+# Are the batched steps of this load's engine ones it may run? A dense model's always; a
+# mixture-of-experts model's when they were asked for, its experts are routed and may be read by
+# a batched step, and its drafter is one they run with.
+def ln_moe_lanes_ok(is_moe: Bool, asked: Bool, routed: Bool, cached: Bool, cache_batches: Bool, d: LaneDrafter) -> Bool:
+  match is_moe:
+    case False{}:
+      True{}
+    case True{}:
+      Bool.and(ln_experts_batch(cached, cache_batches), Bool.and(asked, Bool.and(routed, ln_moe_drafter_ok(d))))
+
 # Does a load get lanes? Its engine has batched steps (`engine_ok`), its drafter has, and it is
 # not a calibration load (which runs one request at a time).
 def ln_lanes_ok(engine_ok: Bool, d: LaneDrafter, calibrating: Bool) -> Bool:
@@ -1135,6 +1158,30 @@ def ln_lanes_never_calibrating(e, d):
     case True{} LdBatched{}: {==}
     case True{} LdOther{}: {==}
     case False{} _: {==}
+
+# promise: a mixture-of-experts load whose experts are kept behind a cache that serves one step at a time is never given lanes.
+# catches: the cache ignored (ln_experts_batch always true)
+law ln_moe_cached_no_lanes:
+  for +a: Bool
+  for +r: Bool
+  for +d: LaneDrafter
+  {ln_moe_lanes_ok(True{}, a, r, True{}, False{}, d) == False{} : Bool}
+
+def ln_moe_cached_no_lanes(a, r, d):
+  {==}
+
+# promise: the rule for mixture-of-experts models never takes a dense model's lanes away.
+# catches: the request flag asked of a dense model as well
+law ln_dense_keeps_lanes:
+  for +a: Bool
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  for +d: LaneDrafter
+  {ln_moe_lanes_ok(False{}, a, r, c, b, d) == True{} : Bool}
+
+def ln_dense_keeps_lanes(a, r, c, b, d):
+  {==}
 
 # promise: an engine without batched steps is never given lanes, whatever its drafter.
 law ln_lanes_need_engine:

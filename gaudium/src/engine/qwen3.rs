@@ -427,7 +427,15 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
         crate::engine::lane_verify(&cfg.step, cfg.lanes),
     );
     let lanes_ok = crate::verified::ln_lanes_ok(
-        crate::engine::lanes_supported(spec, cfg.moe_lanes),
+        crate::engine::lanes_supported(
+            spec,
+            crate::engine::MoeLanes {
+                asked: cfg.moe_lanes,
+                routed: cfg.moe_routed,
+                cached: cfg.moe_cache_mb > 0,
+            },
+            lane_drafter,
+        ),
         lane_drafter,
         cfg.fp8_calibrate || cfg.kv_calibrate,
     );
