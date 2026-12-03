@@ -1478,18 +1478,33 @@ impl SpecRuntime {
         }
     }
 
-    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? The
-    /// drafters whose context a resumed prefill provably leaves as a cold one would: none (the
-    /// oracle streams) and DSpine, whose context rows are positional and written per tile.
-    /// The MTP head and DFlash2 keep further per-request state and are not validated for it.
+    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
+    /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
+    /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
+    /// of a tile is also computed from the next tile's first token, so a tile does not write its
+    /// rows alone; a draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
-        self.mtp.is_none() && self.dflash2.is_none() && self.tree.is_none()
+        let rows_by_tile = self.mtp.is_none();
+        let other_state = self.tree.is_some();
+        crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
+    }
+
+    /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
+    /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
+    /// at the floor it is given. DFlash2's linear context has no floor: it would draft from rows
+    /// of another prompt (verification keeps the output exact, the drafts would be of no use).
+    pub fn copied_rows_ok(&self) -> bool {
+        self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0
     /// without a drafter that keeps context rows.
     pub fn context_rows(&self) -> u64 {
-        self.drafter.as_ref().map_or(0, |d| d.cfg.ctx_rows(self.lmax))
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.cfg.ctx_rows(self.lmax),
+            (None, Some(d)) => d.cfg.ctx_rows(self.lmax),
+            (None, None) => 0,
+        }
     }
 
     pub fn max_ws(&self) -> u64 {
@@ -1829,7 +1844,35 @@ impl SpecRuntime {
                         d.cfg.block - 1
                     ));
                 }
+                // context caches: rings of the sliding window when the ring kernels are there
+                let have_ring = dflash2::DFLASH2_RING_ELFS
+                    .iter()
+                    .all(|e| kenv.present_elfs.contains_key(*e))
+                    && kenv.step_glue_hash().is_some()
+                    && kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file();
+                if opts.draft_ring == Some(true) && !have_ring {
+                    return Err(format!(
+                        "--draft-ring 1: the ring kernels ({}) or the glue libraries {} and {} are missing from the kernels directory",
+                        dflash2::DFLASH2_RING_ELFS.join(", "),
+                        crate::kernels::STEP_GLUE,
+                        crate::kernels::SPEC_GLUE
+                    ));
+                }
+                d.cfg.plan_context(
+                    max_ctx,
+                    prefill_tile.max(t_max),
+                    opts.draft_ring.unwrap_or(have_ring),
+                );
+                if verbose && d.cfg.ring > 0 {
+                    eprintln!(
+                        "[gaudium] dflash2 drafter: context rings of {} rows (window {}) instead of {} rows per cache",
+                        d.cfg.ring, d.cfg.window, max_ctx
+                    );
+                }
                 extra.extend_from_slice(dflash2::DFLASH2_ELFS);
+                if d.cfg.ring > 0 {
+                    extra.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
+                }
                 df2 = Some(d);
                 None
             }
@@ -1965,7 +2008,8 @@ impl SpecRuntime {
         // the `x` lookup kernels are the step glue library's too
         let lookup_x = drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
         let mut elf_hashes = trunk_elf_hashes.to_vec();
-        let ring_ctx = drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let df2_ring = df2.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let ring_ctx = df2_ring || drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
         if gdn_replay || gdn_fast || ring_ctx || gate_on || lookup_x {
             elf_hashes.push(kenv.step_glue_hash().ok_or_else(|| {
                 format!(
@@ -1973,6 +2017,9 @@ impl SpecRuntime {
                     crate::kernels::STEP_GLUE
                 )
             })??);
+        }
+        if df2_ring {
+            elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
         }
         for (k, h) in kenv.fingerprint_hashes(&extra)? {
             if !elf_hashes.iter().any(|(n, _)| *n == k) {
@@ -2747,25 +2794,31 @@ impl SpecRuntime {
         Ok(())
     }
 
+    /// Target layers a block drafter's context reads (none without one).
+    fn tap_layers(&self) -> &[usize] {
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => &d.cfg.taps,
+            (None, Some(d)) => &d.cfg.taps,
+            (None, None) => &[],
+        }
+    }
+
     /// Drafter tap rows a prefill tile carries when two tiles are in flight (the wavefront keeps
     /// a second set of them); `None`: this drafter's prefill hook reads buffers the two-tile
     /// loop does not duplicate, so its prompts stay with the single-tile loop.
     pub(super) fn wave_taps(&self) -> Option<usize> {
-        if self.mtp.is_some() || self.dflash2.is_some() {
+        if self.mtp.is_some() {
             return None;
         }
-        Some(self.drafter.as_ref().map_or(0, |d| d.cfg.taps.len()))
+        Some(self.tap_layers().len())
     }
 
     /// [`Self::prefill_io`] for a tile on the wavefront's second buffer set: `taps` are that
     /// set's tap rows, in tap order.
     pub(super) fn prefill_io_set1(&self, l: usize, xin: u64, xout: u64, taps: &[u64]) -> (u64, u64) {
-        let Some(d) = &self.drafter else {
-            return (xin, xout);
-        };
+        let layers = self.tap_layers();
         let tap = |layer: usize| {
-            d.cfg
-                .taps
+            layers
                 .iter()
                 .position(|&t| t == layer)
                 .and_then(|i| taps.get(i).copied())
@@ -2866,6 +2919,7 @@ pub(super) fn prefill_tile_hook(
             rt.lmax,
             pos,
             tile_len,
+            None,
         );
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2902,7 +2956,20 @@ pub(super) fn prefill_tile_hook_set1(
     let Some(rt) = specdec.as_mut() else {
         return Ok(());
     };
-    if rt.mtp.is_some() || rt.dflash2.is_some() {
+    if let Some(d) = rt.dflash2.as_mut() {
+        return d.launch_ctx(
+            dev,
+            spec,
+            cache,
+            driver_version,
+            &rt.elf_hashes,
+            rt.lmax,
+            pos,
+            tile_len,
+            Some(over),
+        );
+    }
+    if rt.mtp.is_some() {
         return Err("the wavefront has no second buffer set for this drafter".into());
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2962,9 +3029,13 @@ pub(super) fn set_context_floor(eng: &mut Qwen3Engine, floor: u64) -> Result<(),
         stage_io,
         ..
     } = eng;
-    match specdec.as_mut().and_then(|rt| rt.drafter.as_mut()) {
-        Some(d) => d.set_context_floor(dev, stage_io, floor),
-        None => Ok(()),
+    let Some(rt) = specdec.as_mut() else {
+        return Ok(());
+    };
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.set_context_floor(dev, stage_io, floor),
+        (None, Some(d)) => d.set_context_floor(dev, stage_io, floor),
+        (None, None) => Ok(()),
     }
 }
 
