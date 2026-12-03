@@ -344,9 +344,12 @@ fn print_usage() {
          \x20                       model). The\n\
          \x20                       context is planned first: a load keeps as many as fit beside\n\
          \x20                       it and says so. A request with cache_prompt: false prefills\n\
-         \x20                       its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a\n\
-         \x20                       drafter, with DSpine or with DFlash2\n\
-         \x20                       (N positions), and Inkling 2 (any N > 0: the rows on the card\n\
+         \x20                       its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of\n\
+         \x20                       experts with --moe-cache-mb too) without a drafter,\n\
+         \x20                       with DSpine, with DFlash2 or with an MTP chain (N positions;\n\
+         \x20                       with MTP they stay on the card: no --cache-ram, no\n\
+         \x20                       --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the\n\
+         \x20                       card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\
@@ -465,12 +468,14 @@ fn print_usage() {
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
          \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
          \x20                       (faster decode, its own token stream)\n\
-         \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):\n\
-         \x20                       at most MB MiB of them on the card (slots and the prefill's\n\
-         \x20                       staging), the rest in host memory\n\
-         \x20                       and copied into a slot when a step routes to them (0 = off)\n\
+         \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at\n\
+         \x20                       most MB MiB of HBM, the prefill's staging included (0 = off);\n\
+         \x20                       --moe-cache-tier says where the rest is kept\n\
          \x20 --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take\n\
          \x20                       (default: no cap; fewer layers spill when it is lower)\n\
+         \x20 --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto\n\
+         \x20                       (default), hot, packed, packed-slots or slots (see\n\
+         \x20                       run --moe-cache-tier)\n\
          \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
          \x20                       --parallel (default: one lane; text only: it needs\n\
          \x20                       --model-vision <id>=off). Needs --moe-form <id>=routed and\n\
@@ -498,7 +503,11 @@ fn print_usage() {
          \x20                       DSpine drafter. A model takes the options it can: the gate\n\
          \x20                       and the lookup branch need a hybrid model, the row limit and\n\
          \x20                       the shared scratch one stream (no --parallel); the others are\n\
-         \x20                       dropped for that model. The output is unchanged\n\
+         \x20                       dropped for that model. --draft-lookup and\n\
+         \x20                       --draft-lookup-match also apply to DFlash2 drafters and\n\
+         \x20                       Qwen MTP heads (one stream, when a step of 32 rows has room\n\
+         \x20                       for the block and the rows): they get one more step width\n\
+         \x20                       that verifies the lookup rows. The output is unchanged\n\
          \x20 --no-vision           Load no vision tower: every model is served text only. By default\n\
          \x20                       a model whose checkpoint has a vision tower takes images (JPEG,\n\
          \x20                       PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /\n\
@@ -972,8 +981,10 @@ fn print_usage() {
          \x20                       N - 1 drafts, 2..32) instead of the checkpoint's block_size, so\n\
          \x20                       --draft-k may list widths up to N - 1. Rows past the trained\n\
          \x20                       length are extrapolation. Drafts only: the output is unchanged\n\
-         \x20 --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block\n\
-         \x20                       (block rows + L <= 32). The card finds the most recent earlier\n\
+         \x20 --draft-lookup <L>    Experiment: L prompt-lookup drafts after each block of a chain\n\
+         \x20                       drafter (DSpine, DFlash2, an MTP head without --tree; block\n\
+         \x20                       rows + L <= 32). An MTP head then drafts the widest\n\
+         \x20                       --draft-k minus L tokens in every step. The card finds the most recent earlier\n\
          \x20                       place where the block's last tokens (up to 4) occurred in the\n\
          \x20                       prompt or the output so far and proposes the L tokens that\n\
          \x20                       followed; --draft-k may then list widths up to block - 1 + L.\n\
@@ -986,6 +997,7 @@ fn print_usage() {
          \x20 --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a\n\
          \x20                       match of up to N tokens (2..16) instead of 4, so the longest\n\
          \x20                       earlier occurrence wins over a more recent short one\n\
+         \x20                       (DFlash2 and MTP always count up to 16 unless told otherwise)\n\
          \x20 --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and\n\
          \x20                       --draft-gate: when the walk does not trust its whole block,\n\
          \x20                       the lookup rows take the rows after the drafts it trusts (cut) or after the\n\
@@ -1070,12 +1082,20 @@ fn print_usage() {
          \x20                       geometry fits, else dense), dense (one masked wide MLP per\n\
          \x20                       layer) or routed (only the selected experts are read; its own\n\
          \x20                       token stream)\n\
-         \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of\n\
-         \x20                       them on the card (slots and the prefill's staging), the rest\n\
-         \x20                       in host memory and copied into a\n\
-         \x20                       slot when a step routes to them (0 = off, the default)\n\
+         \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,\n\
+         \x20                       the prefill's staging included (0 = off, the default)\n\
          \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\
          \x20                       fewer layers spill when it is lower)\n\
+         \x20 --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the\n\
+         \x20                       card as the FP8 checkpoint's own codes, expanded as a pass\n\
+         \x20                       routes to them (about half the HBM per layer); hot = packed,\n\
+         \x20                       and what the cap leaves keeps experts expanded between passes\n\
+         \x20                       (packed, where that is too little for a pass); packed-slots =\n\
+         \x20                       every layer packed, the codes in host memory and the ones in\n\
+         \x20                       use in HBM slots; slots = BF16 experts in host memory, copied\n\
+         \x20                       into HBM slots when a step routes to them; auto (default) =\n\
+         \x20                       the first of hot, packed-slots and slots that the cap and\n\
+         \x20                       the checkpoint allow\n\
          \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
          \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
          \x20                       dirty (also the KV rows earlier requests wrote) or full\n\
@@ -1450,6 +1470,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
+    let mut moe_cache_tier = gaudium::engine::qwen3::MoeCacheTier::Auto;
     let mut prefill_opts: Option<String> = None;
     let mut params = Qwen3GenParams::default();
     // (request, raw RGB8?, path / WxH:path): an image belongs to request 0 unless it follows a
@@ -1902,6 +1923,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
             }
+            "--moe-cache-tier" => moe_cache_tier = next_val(&mut i, "--moe-cache-tier")?.parse()?,
             "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -2107,6 +2129,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
     cfg.moe_cache_mb = moe_cache_mb;
     cfg.moe_cache_host_mb = moe_cache_host_mb;
+    cfg.moe_cache_tier = moe_cache_tier;
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
@@ -3580,6 +3603,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     opts.moe_cache_host_mb = mb;
                 }
+            }
+            "--moe-cache-tier" => {
+                let raw = next_val(&mut i, "--moe-cache-tier")?;
+                let (opts, t) = model_opt(&mut per_model, &raw, "--moe-cache-tier")?;
+                opts.moe_cache_tier = t.to_str().unwrap_or_default().parse()?;
             }
             "--precision" => {
                 let raw = next_val(&mut i, "--precision")?;

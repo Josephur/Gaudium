@@ -57,6 +57,9 @@ pub mod vmme;
 pub mod lanes;
 #[path = "spec_readout.rs"]
 pub mod readout;
+// --- lookup: prompt-lookup rows of the chain drafters, and the host's own search ---
+#[path = "spec_lookup.rs"]
+pub mod lookup;
 
 /// Most verify rows a step may carry (the decode builds of the DeltaNet kernels handle `T <= 32`).
 pub const SPEC_MAX_ROWS: u64 = 32;
@@ -278,6 +281,13 @@ impl WidthPolicy {
         {
             return self.shapes[i].spine() as u64;
         }
+        // a width not launched for long is timed once more: the context it was timed at is gone
+        if let Some(&i) = to_time
+            .iter()
+            .find(|&&i| self.cost.stale(&self.keys[i]) && in_flight(i) == 0)
+        {
+            return self.shapes[i].spine() as u64;
+        }
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
@@ -436,6 +446,10 @@ impl BranchThreshold {
 
 /// Kinds of report [`SignalPolicy`] keeps an acceptance record for.
 pub const SIGNAL_CLASSES: usize = 7;
+
+/// The kinds of a step whose walk trusts its whole block, without and with lookup rows after it.
+const CLASS_WHOLE_BLOCK: usize = 4;
+const CLASS_LOOKUP_TAIL: usize = 6;
 
 /// The kind of a report for a block of `k` drafts: how far the walk trusts its block (classes
 /// 0..=3: up to 1, 3, 7 drafts, more; 4: the whole block), or that lookup rows were laid out
@@ -1100,8 +1114,8 @@ pub fn build_spec_step_graph_as(
         dspine::append_step_drafter(
             &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax, sampled,
         );
-        if dc.lookup > 0 {
-            dspine::append_lookup_tail(&mut gb, dc, ids, cursor, a_out, lmax, gate);
+        if let Some(lt) = dc.lookup_tail(gate) {
+            dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, gate);
         }
     }
     gb
@@ -1221,6 +1235,8 @@ pub struct SpecRuntime {
     tree: Option<tree_step::TreeRt>,
     /// Prompt of the running request (the MTP prefill feeds each row its next token).
     prompt: Vec<i32>,
+    /// [lookup] The prompt's tokens the lookup may match: -1 at image and video positions.
+    history: Vec<i32>,
     /// [step] the step families run the DeltaNet verify rows in the replay form.
     gdn_replay: bool,
     /// [step] MME verify rows: the per-request conversion of the prefill's state blobs.
@@ -1466,7 +1482,10 @@ impl SpecRuntime {
                     lookup_check: false,
                     ..d.cfg.clone()
                 }),
-                (None, Some(d)) => lanes::LaneDraft::DFlash2(d.cfg.clone()),
+                (None, Some(d)) => lanes::LaneDraft::DFlash2(dflash2::DFlash2Cfg {
+                    lookup: Default::default(),
+                    ..d.cfg.clone()
+                }),
                 (None, None) => {
                     let m = self.mtp.as_ref().expect("speculative lanes have a drafter");
                     lanes::LaneDraft::Mtp {
@@ -1495,22 +1514,24 @@ impl SpecRuntime {
     }
 
     /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
-    /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
-    /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
-    /// of a tile is also computed from the next tile's first token, so a tile does not write its
-    /// rows alone; a draft tree is not validated for it.
+    /// drafter keeps is stated here; the rule is the verified one. Every drafter's prefill rows are
+    /// positional and written with the tile of their position: a block drafter's (DSpine, DFlash2)
+    /// from the tile's rows, the MTP head's from those and the token after each, which a resumed
+    /// prompt shares because a resume point lies strictly inside the shared rows
+    /// (`pfx_reuse_within_common_prefix`). A draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
-        let rows_by_tile = self.mtp.is_none();
+        let rows_by_tile = true;
         let other_state = self.tree.is_some();
         crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
     }
 
     /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
     /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
-    /// at the floor it is given. DFlash2's linear context has no floor: it would draft from rows
-    /// of another prompt (verification keeps the output exact, the drafts would be of no use).
+    /// at the floor it is given. DFlash2's linear context and the MTP head's rows (one per
+    /// position, in no copy) have no floor: the drafter would draft from rows of another prompt
+    /// (verification keeps the output exact, the drafts would be of no use).
     pub fn copied_rows_ok(&self) -> bool {
-        self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
+        self.mtp.is_none() && self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0
@@ -1583,6 +1604,7 @@ impl SpecRuntime {
     ) -> Option<GraphBuilder> {
         // an MTP chain step's key may carry its draft count ([`mtp_step_key`])
         let (t, kd) = mtp_key_parts(t);
+        let kd = |m: &mtp::Mtp| m.step_drafts(kd);
         if sampled {
             // tree steps are greedy-only; a sampled request of an MTP chain runs its own family
             return self.mtp.as_ref().filter(|_| self.tree.is_none()).map(|m| {
@@ -1591,11 +1613,12 @@ impl SpecRuntime {
                     self.lmax,
                     nch,
                     t,
-                    kd,
+                    kd(m),
                     self.ns,
                     m.nvd,
                     &self.samp_elf_hashes,
                     true,
+                    &m.lookup,
                 )
             });
         }
@@ -1616,11 +1639,12 @@ impl SpecRuntime {
                 self.lmax,
                 nch,
                 t,
-                kd,
+                kd(m),
                 self.ns,
                 m.nvd,
                 &self.elf_hashes,
                 false,
+                &m.lookup,
             )
         })
     }
@@ -1693,7 +1717,17 @@ impl SpecRuntime {
     /// tail writes one history element past the step's last row, and the history is one
     /// stream's.
     pub fn keeps_history(&self) -> bool {
-        self.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0)
+        self.lookup_rows() > 0
+    }
+
+    /// [lookup] Prompt-lookup rows a step appends to the next block's ids.
+    fn lookup_rows(&self) -> u64 {
+        match (&self.drafter, &self.dflash2, &self.mtp) {
+            (Some(d), ..) => d.cfg.lookup,
+            (None, Some(d), _) => d.cfg.lookup.rows,
+            (None, None, Some(m)) => m.lookup.rows,
+            (None, None, None) => 0,
+        }
     }
 
     /// [area] Do the widest steps stop before the full context (`--draft-full-rows`)?
@@ -1853,11 +1887,17 @@ impl SpecRuntime {
                         d.cfg.nvd, spec.vocab
                     );
                 }
-                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, 0) {
+                d.cfg.lookup = lookup::LookupOpts::of(opts, d.cfg.block)?;
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, d.cfg.lookup.rows) {
                     return Err(format!(
-                        "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block",
+                        "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block{}",
                         t_max - 1,
-                        d.cfg.block - 1
+                        d.cfg.block - 1,
+                        if d.cfg.lookup.rows > 0 {
+                            format!(" and {} lookup rows follow", d.cfg.lookup.rows)
+                        } else {
+                            String::new()
+                        }
                     ));
                 }
                 // context caches: rings of the sliding window when the ring kernels are there
@@ -1886,6 +1926,9 @@ impl SpecRuntime {
                     );
                 }
                 extra.extend_from_slice(dflash2::DFLASH2_ELFS);
+                if d.cfg.lookup.rows > 0 {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
+                }
                 if d.cfg.ring > 0 {
                     extra.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
                 }
@@ -1949,7 +1992,13 @@ impl SpecRuntime {
                 if tree.is_some() && cfg.draft_k.len() != 1 {
                     return Err("--spec mtp --tree: one tree shape per engine".into());
                 }
+                if tree.is_some() && opts.draft_lookup.is_some_and(|l| l > 0) {
+                    return Err("--draft-lookup: a draft tree's steps carry no lookup rows".into());
+                }
                 extra.extend(mtp::mtp_elfs(spec));
+                if opts.draft_lookup.is_some_and(|l| l > 0) {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
+                }
                 if tree.is_some() {
                     extra.extend_from_slice(mtp::MTP_TREE_ELFS);
                 }
@@ -1973,12 +2022,27 @@ impl SpecRuntime {
                 tree: shape,
                 draft_vocab,
                 ..
-            } => Some(mtp::Mtp::new(
-                spec,
-                shape.as_ref().map_or(t_max - 1, |s| s.spine() as u64),
-                *draft_vocab,
-                shape.as_ref(),
-            )?),
+            } => {
+                // (the lookup rows are the last of the widest step's)
+                let rows = opts.draft_lookup.unwrap_or(0);
+                let block = crate::verified::ds_chain_block(t_max, rows);
+                if !(crate::verified::ds_step_rows_fit(block, rows, t_max)
+                    && crate::verified::ds_width_in_step(t_max, block, rows))
+                {
+                    return Err(format!(
+                        "--draft-k {}: the widest step must have a draft beside its {rows} lookup rows",
+                        t_max.saturating_sub(1)
+                    ));
+                }
+                let mut m = mtp::Mtp::new(
+                    spec,
+                    shape.as_ref().map_or(block.saturating_sub(1), |s| s.spine() as u64),
+                    *draft_vocab,
+                    shape.as_ref(),
+                )?;
+                m.lookup = lookup::LookupOpts::of(opts, block)?;
+                Some(m)
+            }
             _ => None,
         };
         // [step] DeltaNet verify rows without per-row state checkpoints (chain steps only: a
@@ -2022,7 +2086,10 @@ impl SpecRuntime {
             }
         }
         // the `x` lookup kernels are the step glue library's too
-        let lookup_x = drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
+        let lookup_chain = df2.as_ref().is_some_and(|d| d.cfg.lookup.rows > 0)
+            || mtp.as_ref().is_some_and(|m| m.lookup.rows > 0);
+        let lookup_x = lookup_chain || drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
+        let keeps_history = lookup_chain || drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0);
         let mut elf_hashes = trunk_elf_hashes.to_vec();
         let df2_ring = df2.as_ref().is_some_and(|d| d.cfg.ring > 0);
         let ring_ctx = df2_ring || drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
@@ -2125,6 +2192,7 @@ impl SpecRuntime {
             mtp,
             tree,
             prompt: Vec::new(),
+            history: Vec::new(),
             gdn_replay,
             vmconv: None,
             width_cost: [TreeCost::default(), TreeCost::default()],
@@ -2250,12 +2318,12 @@ impl SpecRuntime {
         }
         // step-parity pairs, the chain tables, and the host-written first block
         let blk = drafter.as_ref().map_or(t_max, |d| d.cfg.step_ids()).max(t_max);
-        let blk = df2.as_ref().map_or(blk, |d| d.cfg.block.max(blk));
+        let blk = df2.as_ref().map_or(blk, |d| d.cfg.step_ids().max(blk));
         for name in ["sp_ids0", "sp_ids1"] {
             rt.act_specs.insert(name.into(), blk * 4);
         }
         // prompt-lookup rows: the request's token history, one buffer per step parity
-        if drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
+        if keeps_history {
             for name in ["sp_hist0", "sp_hist1"] {
                 rt.act_specs.insert(name.into(), max_ctx * 4);
             }
@@ -2292,7 +2360,7 @@ impl SpecRuntime {
         };
         // An MTP chain with several widths also runs its "widen" steps (`mtp_next_drafts`).
         let mut step_keys: Vec<u64> = rt.widths.clone();
-        if rt.mtp.is_some() && rt.tree.is_none() && rt.widths.len() > 2 {
+        if rt.mtp.is_some() && rt.tree.is_none() && rt.lookup_rows() == 0 && rt.widths.len() > 2 {
             let ks: Vec<u64> = rt
                 .widths
                 .iter()
@@ -2896,6 +2964,33 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
+/// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
+/// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
+/// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
+/// P x V GEMM), so no row with undefined contents stays in a tap buffer.
+fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
+    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    let row = eng.spec.hidden * 2;
+    let bytes = dt_pad_bytes(tile_len, written, row);
+    let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {
+        return Ok(());
+    };
+    let taps = match (&rt.dflash2, &rt.drafter) {
+        (Some(d), _) => d.cfg.taps.len(),
+        (None, Some(d)) => d.cfg.taps.len(),
+        (None, None) => 0,
+    };
+    for i in 0..taps {
+        let addr = rt.addr[&format!("df_tap{i}")] + dt_pad_from(tile_len, written, row);
+        eng.dev
+            .zero_hbm_compute(addr, bytes)
+            .map_err(|e| format!("zero the padded rows of drafter tap {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// After the trunk layers of one prefill tile: the drafter's context K/V for the tile's rows.
 pub(super) fn prefill_tile_hook(
     eng: &mut Qwen3Engine,
@@ -2906,6 +3001,7 @@ pub(super) fn prefill_tile_hook(
     if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         return mtp::prefill_tile(eng, pos, tile_len);
     }
+    zero_padded_taps(eng, tile_len)?;
     let Qwen3Engine {
         specdec,
         dev,
@@ -3016,9 +3112,10 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
         if rt.mtp.is_some() {
             rt.prompt.clear();
             rt.prompt.extend_from_slice(prompt_ids);
-        } else if rt.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
-            rt.prompt.clear();
-            rt.prompt.extend(
+        }
+        if rt.keeps_history() {
+            rt.history.clear();
+            rt.history.extend(
                 prompt_ids
                     .iter()
                     .map(|&t| if hidden(t) { -1 } else { t }),
@@ -3336,9 +3433,15 @@ pub(super) fn decode(
     let kmax = ks.iter().copied().max().unwrap_or(0) as usize;
     // a request may pin one of the engine's widths (measurement runs)
     let force_k = params.spec_k.filter(|k| ks.contains(k));
+    // (the one-row step of an MTP chain runs neither the drafter nor the lookup tail)
+    let one_row_tail = eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_none());
     // MTP chain: a step verifies drafts the step before it produced (the first block drafts the
     // widest), and the width chosen at its enqueue is also what IT drafts for the next step
-    let is_mtp = eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some());
+    // (an MTP step's drafts follow the width chosen next; with lookup rows its block is fixed)
+    let is_mtp = eng
+        .specdec
+        .as_ref()
+        .is_some_and(|rt| rt.mtp.is_some() && rt.lookup_rows() == 0);
     let mut mtp_avail = kmax as u64;
     stats.accept_hist = vec![0; kmax + 1];
     stats.verified = vec![0; kmax];
@@ -3410,7 +3513,7 @@ pub(super) fn decode(
         .into_iter()
         .collect();
     if !hist_addrs.is_empty() {
-        let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().prompt.clone();
+        let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().history.clone();
         if hist.len() != prompt_len {
             return Err(format!(
                 "prompt lookup: the history holds {} tokens for a prompt of {prompt_len}",
@@ -3518,8 +3621,15 @@ pub(super) fn decode(
     // [lookup] the steps keep the request's token history (they have lookup rows): their tail
     // writes one history element past the step's last row
     let keeps_history = eng.specdec.as_ref().is_some_and(|rt| rt.keeps_history());
+    let mut host_lookup = (keeps_history
+        && eng.specdec.as_ref().is_some_and(|rt| rt.drafter.is_none()))
+    .then(|| {
+        let mut h = lookup::HostLookup::new(&eng.specdec.as_ref().unwrap().history);
+        h.push(first_tok);
+        h
+    });
     // (with reports to choose from, a wide step is not launched just to be timed)
-    policy.lazy_wide = gate_by_rows;
+    policy.lazy_wide = gate_by_rows || host_lookup.is_some();
     let mut gate_rows: u64 = dspine::GATE_ALL_ROWS as u64;
     // the last report read (it describes the rows of the step collected next; the width chosen
     // from it is the step's after that)
@@ -3616,7 +3726,12 @@ pub(super) fn decode(
                 crate::verified::ds_step_in_area(k + 1, nch, row_area)
             };
             // [gate] the kind of the last report selects the acceptance record the policy uses
-            let class = if gate_by_rows && force_k.is_none() && ks.len() > 1 {
+            // [lookup] without a gate, the host's own search of the tokens read back is the signal
+            let class = if force_k.is_some() || ks.len() <= 1 {
+                None
+            } else if let Some(h) = &host_lookup {
+                Some(if h.matches() { CLASS_LOOKUP_TAIL } else { CLASS_WHOLE_BLOCK })
+            } else if gate_by_rows {
                 report.map(|r| signal_class(&r, kblk))
             } else {
                 None
@@ -3639,6 +3754,11 @@ pub(super) fn decode(
                 let k = mtp_avail.min(want);
                 let kd = mtp_next_drafts(&ks, k, want);
                 (k, mtp_step_key(k + 1, kd), kd)
+            } else if keeps_history {
+                // (a drafter whose one-row step writes neither drafts nor history leaves none to
+                // verify, and stays at one row: the gap in the history is never filled)
+                let k = mtp_avail.min(want);
+                (k, k + 1, crate::verified::ds_chain_left(k, kmax as u64, one_row_tail))
             } else {
                 (want, want + 1, want)
             };
@@ -3844,6 +3964,9 @@ pub(super) fn decode(
             }
             budget.record_emitted(1);
             generated.push(tok);
+            if let Some(h) = host_lookup.as_mut() {
+                h.push(tok);
+            }
             step_emitted += 1;
             lp_rt::push(params, lps.next());
             on_token(tok);
@@ -4037,7 +4160,7 @@ fn check_lookup_rows(
             rt.addr[&format!("sp_a{q}")],
             chain,
             rt.addr.get(dspine::GATE_WALK).copied(),
-            rt.prompt.clone(),
+            rt.history.clone(),
         )
     };
     seq.extend_from_slice(gen);
@@ -4485,6 +4608,41 @@ mod tests {
     }
 
     #[test]
+    fn a_width_whose_first_launch_loads_its_recipe_is_not_priced_out() {
+        // every width's first launch loads its recipe (60 ms); the wide step is the best one
+        let ms = |k: u64| 10.0 + 0.5 * k as f64;
+        let mut p = WidthPolicy::new(&[3, 5, 7]);
+        let mut cold = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            last = p.choose(64);
+            p.observe(last, last as usize, if cold.insert(last) { 60.0 } else { ms(last) });
+        }
+        assert_eq!(last, 7);
+    }
+
+    #[test]
+    fn a_width_timed_at_another_context_is_timed_again() {
+        // timed at a long context, where a row is dear
+        let mut p = WidthPolicy::new(&[3, 7]);
+        for _ in 0..40 {
+            let k = p.choose(64);
+            p.observe(k, 2, if k == 7 { 80.0 } else { 30.0 });
+        }
+        // the next request runs at a short one, and its drafts hold
+        let mut p = WidthPolicy::with_cost(&[3, 7], p.into_cost());
+        let mut ks = Vec::new();
+        for _ in 0..600 {
+            let k = p.choose(64);
+            p.observe(k, k as usize, if k == 7 { 14.0 } else { 12.0 });
+            ks.push(k);
+        }
+        // and the best width is left only to time the other one
+        let probes = ks[300..].iter().filter(|&&k| k != 7).count();
+        assert!(probes <= 3, "{probes}");
+    }
+
+    #[test]
     fn a_lazy_policy_times_the_two_narrowest_widths_and_draws_a_line_for_the_wider() {
         let all = |_: u64| true;
         let mut p = SignalPolicy::new(WidthPolicy::new(&[7, 15, 31]));
@@ -4540,6 +4698,16 @@ mod tests {
             p.observe(Some(5), k, 1, ms(k));
         }
         assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn the_padded_rows_of_a_tap_buffer() {
+        use crate::verified::{dt_pad_bytes, dt_pad_from};
+        // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
+        assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
+        assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
+        // nothing past the tile's own rows: nothing to zero
+        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
     }
 
     #[test]
