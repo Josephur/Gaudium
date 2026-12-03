@@ -31,7 +31,9 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::super::*;
+use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, CtxSlot, StepSlot};
 use crate::json::{parse_json, JsonValue};
+use crate::verified::{ds_ctx_rows, ds_ring_pick};
 
 #[path = "packer_dflash2.rs"]
 pub(crate) mod packer_dflash2;
@@ -50,6 +52,15 @@ pub const DFLASH2_ELFS: &[&str] = &[
     "GAUDIUM_DFIDS_ELF",
     "GAUDIUM_DFNEXT_ELF",
 ];
+
+/// Kernel ELFs of the ring form of the context caches ([`DFlash2Cfg::ring`]): the ring write it
+/// shares with the other block drafter (step glue library) and its own block softmax
+/// (speculation glue library).
+pub const DFLASH2_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DFSOFTR_ELF"];
+
+/// Kernel ELFs of the batched steps of several lanes: the convolution over blocks side by side
+/// (speculation glue library).
+pub const DFLASH2_LANE_ELFS: &[&str] = &["GAUDIUM_DFCONVB_ELF"];
 
 /// Drafter attention shape fixed by the block-attention kernels: 32 query / 8 KV heads x 128.
 const D_DH: u64 = 128;
@@ -97,9 +108,20 @@ pub struct DFlash2Cfg {
     /// Run option, not part of the checkpoint: rows of the block readout's draft vocabulary
     /// (`df_W_lmd`, a copy of those `lm_head` rows; 0 = the full `lm_head`).
     pub nvd: u64,
+    /// Run option, not part of the checkpoint: rows of the context caches' rings (slot =
+    /// position mod `ring`; 0 = linear caches with one row per context position). A ring makes
+    /// the drafter's block attention cost what its window costs, whatever the engine's context.
+    pub ring: u64,
+    /// Run option, not part of the checkpoint: prompt-lookup rows a step appends to the block's ids.
+    pub lookup: super::lookup::LookupOpts,
 }
 
 impl DFlash2Cfg {
+    /// Ids a step hands to the next one: the block's, then the lookup rows.
+    pub fn step_ids(&self) -> u64 {
+        crate::verified::ds_step_ids(self.block, self.lookup.rows)
+    }
+
     pub fn from_json(text: &str) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("dflash2 config: {e}"))?;
         let fail = |m: &str| format!("dflash2 config: {m}");
@@ -189,11 +211,27 @@ impl DFlash2Cfg {
             intermediate: num(&j, "intermediate_size")?,
             vocab: num(&j, "vocab_size")?,
             nvd: 0,
+            ring: 0,
+            lookup: Default::default(),
         };
         if cfg.taps.is_empty() || cfg.nl == 0 || cfg.window <= cfg.block {
             return Err(fail("taps / layers / window layout"));
         }
         Ok(cfg)
+    }
+
+    /// Rows of a context cache in an engine of `lmax` context positions: the ring's when the
+    /// context is kept as rings, else one row per position.
+    pub fn ctx_rows(&self, lmax: u64) -> u64 {
+        ds_ctx_rows(self.ring, lmax)
+    }
+
+    /// Chooses the form of the context caches for an engine of `lmax` positions whose context
+    /// passes write at most `pass_rows` rows: rings when the checkpoint's window is bounded, the
+    /// ring kernels are there (`have_ring`) and a ring is smaller than a linear cache.
+    pub fn plan_context(&mut self, lmax: u64, pass_rows: u64, have_ring: bool) {
+        let rows = super::dspine::ring_rows(self.window.min(lmax), pass_rows.max(self.block));
+        self.ring = ds_ring_pick(have_ring, self.window, lmax, rows);
     }
 
     /// The drafter reads the target's hidden states and shares its embedding table and `lm_head`.
@@ -324,7 +362,7 @@ fn conv_coef(
 
 /// `y = conv(x)` with side `side` of the coefficients (0 = before the sublayer, 1 = after it):
 /// `y[t, c] = (base[0][c] + coef[t, 0, c / 16]) x[t, c] + (base[1][c] + coef[t, 1, c / 16]) x[t - 1, c]`,
-/// the second tap absent on the block's first row.
+/// the second tap absent on a block's first row (`t` rows are blocks of [`DFlash2Cfg::block`]).
 #[allow(clippy::too_many_arguments)]
 fn conv(
     gb: &mut GraphBuilder,
@@ -336,19 +374,30 @@ fn conv(
     y_name: &str,
     t: u64,
 ) -> TensorId {
+    // several blocks side by side: the kernel that starts a block every `dc.block` rows
+    let blocks = t > dc.block;
     let base = gb.get_or_add_persistent_tensor(
         format!("{base_name}{side}"),
         SynDataType::Float,
         &[dc.hidden, 2],
     );
     let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[dc.hidden, t]);
-    // scalars: coefficient offset of this side, offset of the second tap inside a side
+    // scalars: coefficient offset of this side, offset of the second tap inside a side (and the
+    // rows of a block)
+    let mut params = vec![(side * dc.kp / 2) as u32, (dc.kp / 4) as u32];
+    if blocks {
+        params.push(dc.block as u32);
+    }
     gb.add_node(
-        "gaudium_df_conv",
+        if blocks {
+            "gaudium_df_convb"
+        } else {
+            "gaudium_df_conv"
+        },
         format!("{y_name}_conv"),
         &[x, coef, base],
         &[y],
-        &u32_params(&[(side * dc.kp / 2) as u32, (dc.kp / 4) as u32]),
+        &u32_params(&params),
     );
     y
 }
@@ -367,74 +416,128 @@ pub fn append_ctx_pass(
     rope_s: TensorId,
     lmax: u64,
 ) {
+    let slot = CtxSlot {
+        pfx: String::new(),
+        t,
+        cursor,
+        fix,
+    };
+    append_ctx_pass_slots(gb, dc, hs, &[slot], depth, rope_c, rope_s, lmax);
+}
+
+/// The context pass of several slots in one launch (`hs[i]` = tap `i` over every slot's rows,
+/// slot by slot): the projections run once over all rows, so each weight is read once; each
+/// slot's K/V rows are then written to its own lane's caches at its own cursor. With one slot
+/// without a prefix this is the single-stream pass.
+#[allow(clippy::too_many_arguments)]
+pub fn append_ctx_pass_slots(
+    gb: &mut GraphBuilder,
+    dc: &DFlash2Cfg,
+    hs: &[TensorId],
+    slots: &[CtxSlot],
+    depth: TensorId,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    lmax: u64,
+) {
     let hid = dc.hidden;
     let fci = hid * hs.len() as u64;
+    let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
+    let t = packed_rows(&widths);
     let cat = gb.add_persistent_tensor("ctx_cat", SynDataType::Bf16, &[fci, t]);
     gb.op_concat("ctx_concat", hs, cat, 0);
     let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
     let cn = d_rmsnorm(gb, f, "df_w_hn", "ctx_cn", hid, t);
+    let rows = dc.ctx_rows(lmax);
     for l in 0..dc.nl {
         let lp = format!("D{l}_");
-        let kc = add_linear_bf16(
-            gb,
-            cn,
-            &format!("{lp}W_k"),
-            hid,
-            D_KVD,
-            t,
-            &format!("ctx_{lp}k"),
-        );
-        let vc = add_linear_bf16(
-            gb,
-            cn,
-            &format!("{lp}W_v"),
-            hid,
-            D_KVD,
-            t,
-            &format!("ctx_{lp}v"),
-        );
+        let proj = |gb: &mut GraphBuilder, what: &str| {
+            let x = add_linear_bf16(
+                gb,
+                cn,
+                &format!("{lp}W_{what}"),
+                hid,
+                D_KVD,
+                t,
+                &format!("ctx_{lp}{what}"),
+            );
+            split_slot_cols(
+                gb,
+                x,
+                SynDataType::Bf16,
+                D_KVD,
+                &widths,
+                &format!("ctx_{lp}{what}_split"),
+                |j| format!("{}ctx_{lp}{what}", slots[j].pfx),
+            )
+        };
+        let kcs = proj(gb, "k");
+        let vcs = proj(gb, "v");
         let kn_w =
             gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
-        let kcache = gb.get_or_add_persistent_tensor(
-            format!("{lp}kcache"),
-            SynDataType::Bf16,
-            &[D_DH, lmax, D_NKV],
-        );
-        let vcache = gb.get_or_add_persistent_tensor(
-            format!("{lp}vcache"),
-            SynDataType::Bf16,
-            &[D_DH, lmax, D_NKV],
-        );
-        // the context write fills the rows at the cursor; the earlier rows are context
-        gb.mark_kept(kcache);
-        gb.mark_kept(vcache);
-        gb.add_node(
-            "gaudium_df_ctx",
-            format!("ctx_{lp}kv"),
-            &[kc, vc, kn_w, rope_c, rope_s, cursor, depth, fix],
-            &[kcache, vcache],
-            &[],
-        );
+        for (j, s) in slots.iter().enumerate() {
+            let pfx = &s.pfx;
+            let kcache = gb.get_or_add_persistent_tensor(
+                format!("{pfx}{lp}kcache"),
+                SynDataType::Bf16,
+                &[D_DH, rows, D_NKV],
+            );
+            let vcache = gb.get_or_add_persistent_tensor(
+                format!("{pfx}{lp}vcache"),
+                SynDataType::Bf16,
+                &[D_DH, rows, D_NKV],
+            );
+            // the context write fills the rows at the cursor; the earlier rows are context
+            gb.mark_kept(kcache);
+            gb.mark_kept(vcache);
+            gb.add_node(
+                if dc.ring > 0 {
+                    "gaudium_ds_ctxr"
+                } else {
+                    "gaudium_df_ctx"
+                },
+                format!("{pfx}ctx_{lp}kv"),
+                &[kcs[j], vcs[j], kn_w, rope_c, rope_s, s.cursor, depth, s.fix],
+                &[kcache, vcache],
+                &[],
+            );
+        }
     }
 }
 
-/// One drafter layer over the block: residual `x {hid, block}` -> the layer's output residual.
+/// One slot of a block pass over several lanes in one launch: the prefix of its own tensors
+/// (which also names its lane's context caches), its block's ids and position, and its context
+/// bound.
+#[derive(Debug, Clone)]
+pub struct BlkSlot {
+    pub pfx: String,
+    pub ids_blk: TensorId,
+    pub cur_blk: TensorId,
+    pub fix: TensorId,
+}
+
+/// One drafter layer over the slots' blocks side by side: residual `x {hid, block * slots}` ->
+/// the layer's output residual. The projections, the convolutions and the MLP run once over every
+/// slot's rows (each weight read once); each slot's attention runs on its own block and its
+/// lane's context caches. With one slot without a prefix this is the single-stream layer.
 #[allow(clippy::too_many_arguments)]
 fn append_layer(
     gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
+    slots: &[BlkSlot],
     x: TensorId,
     l: usize,
-    cur_blk: TensorId,
-    fix: TensorId,
     rope_c: TensorId,
     rope_s: TensorId,
     lmax: u64,
 ) -> TensorId {
-    let t = dc.block;
+    let tb = dc.block;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let inter = dc.intermediate;
-    let r4 = (D_NQ / D_NKV) * t;
+    let r4 = (D_NQ / D_NKV) * tb;
+    let rows = dc.ctx_rows(lmax);
     let lp = format!("D{l}_");
 
     // ---- attention, between the two sides of its convolution ----
@@ -450,78 +553,126 @@ fn append_layer(
         &format!("{lp}hc"),
         t,
     );
-    let q = add_linear_bf16(gb, hc, &format!("{lp}W_q"), hid, D_QD, t, &format!("{lp}q"));
-    let k = add_linear_bf16(
-        gb,
-        hc,
-        &format!("{lp}W_k"),
-        hid,
-        D_KVD,
-        t,
-        &format!("{lp}k"),
-    );
-    let v = add_linear_bf16(
-        gb,
-        hc,
-        &format!("{lp}W_v"),
-        hid,
-        D_KVD,
-        t,
-        &format!("{lp}v"),
-    );
+    // a projection of the block rows, and its columns per slot
+    let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
+        let p = add_linear_bf16(
+            gb,
+            hc,
+            &format!("{lp}W_{what}"),
+            hid,
+            d,
+            t,
+            &format!("{lp}{what}"),
+        );
+        split_slot_cols(
+            gb,
+            p,
+            SynDataType::Bf16,
+            d,
+            &widths,
+            &format!("{lp}{what}_split"),
+            |j| format!("{}{lp}{what}", slots[j].pfx),
+        )
+    };
+    let qs = proj(gb, "q", D_QD);
+    let ks = proj(gb, "k", D_KVD);
+    let vs = proj(gb, "v", D_KVD);
     let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), SynDataType::Float, &[D_DH]);
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
-    let qb = gb.add_persistent_tensor(format!("{lp}qb"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-    let kblk =
-        gb.add_persistent_tensor(format!("{lp}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
-    let vblk =
-        gb.add_persistent_tensor(format!("{lp}vblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
-    // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
-    gb.mark_kept(kblk);
-    gb.mark_kept(vblk);
-    gb.add_node(
-        "gaudium_df_attn_prep",
-        format!("{lp}attn_prep"),
-        &[q, k, v, qn_w, kn_w, rope_c, rope_s, cur_blk],
-        &[qb, kblk, vblk],
-        &[],
-    );
-    let kcache = gb.get_or_add_persistent_tensor(
-        format!("{lp}kcache"),
+    // each slot's attention, stage by stage across the slots (one slot's matrix stage beside
+    // another's vector stage)
+    let sap = |sl: &BlkSlot| format!("{}{lp}", sl.pfx);
+    let mut prep = Vec::with_capacity(slots.len());
+    for (j, sl) in slots.iter().enumerate() {
+        let ap = sap(sl);
+        let qb = gb.add_persistent_tensor(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let kblk =
+            gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+        let vblk =
+            gb.add_persistent_tensor(format!("{ap}vblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+        // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
+        gb.mark_kept(kblk);
+        gb.mark_kept(vblk);
+        gb.add_node(
+            "gaudium_df_attn_prep",
+            format!("{ap}attn_prep"),
+            &[qs[j], ks[j], vs[j], qn_w, kn_w, rope_c, rope_s, sl.cur_blk],
+            &[qb, kblk, vblk],
+            &[],
+        );
+        prep.push((qb, kblk, vblk));
+    }
+    let mut scs = Vec::with_capacity(slots.len());
+    for (sl, &(qb, kblk, _)) in slots.iter().zip(&prep) {
+        let ap = sap(sl);
+        // the context keys: one row per position, or the ring of the window (`dc.ring`)
+        let kcache = gb.get_or_add_persistent_tensor(
+            format!("{ap}kcache"),
+            SynDataType::Bf16,
+            &[D_DH, rows, D_NKV],
+        );
+        let vcache = gb.get_or_add_persistent_tensor(
+            format!("{ap}vcache"),
+            SynDataType::Bf16,
+            &[D_DH, rows, D_NKV],
+        );
+        let sc = gb.add_persistent_tensor(format!("{ap}sc"), SynDataType::Float, &[rows, r4, D_NKV]);
+        let sb = gb.add_persistent_tensor(format!("{ap}sb"), SynDataType::Float, &[128, r4, D_NKV]);
+        gb.op_batch_gemm(format!("{ap}qk_ctx"), qb, kcache, sc, false, true);
+        gb.op_batch_gemm(format!("{ap}qk_blk"), qb, kblk, sb, false, true);
+        scs.push((sc, sb, vcache));
+    }
+    let mut ps = Vec::with_capacity(slots.len());
+    for (sl, &(sc, sb, _)) in slots.iter().zip(&scs) {
+        let ap = sap(sl);
+        let pc = gb.add_persistent_tensor(format!("{ap}Pc"), SynDataType::Bf16, &[rows, r4, D_NKV]);
+        let pb = gb.add_persistent_tensor(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
+        gb.add_node(
+            if dc.ring > 0 {
+                "gaudium_df_softr"
+            } else {
+                "gaudium_df_softmax"
+            },
+            format!("{ap}softmax"),
+            &[sc, sb, sl.cur_blk, sl.fix],
+            &[pc, pb],
+            &u32_params(&[tb as u32, dc.window as u32]),
+        );
+        ps.push((pc, pb));
+    }
+    let mut aos = Vec::with_capacity(slots.len());
+    for (((sl, &(pc, pb)), &(_, _, vcache)), &(_, _, vblk)) in
+        slots.iter().zip(&ps).zip(&scs).zip(&prep)
+    {
+        let ap = sap(sl);
+        let aoc = gb.add_persistent_tensor(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let aob = gb.add_persistent_tensor(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let ao = gb.add_persistent_tensor(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        gb.op_batch_gemm(format!("{ap}pv_ctx"), pc, vcache, aoc, false, false);
+        gb.op_batch_gemm(format!("{ap}pv_blk"), pb, vblk, aob, false, false);
+        gb.op_add_bf16(format!("{ap}ao_add"), aoc, aob, ao);
+        aos.push(ao);
+    }
+    let mut cores = Vec::with_capacity(slots.len());
+    for (sl, &ao) in slots.iter().zip(&aos) {
+        let ap = sap(sl);
+        let core = gb.add_persistent_tensor(format!("{ap}core"), SynDataType::Bf16, &[D_QD, tb]);
+        gb.add_node(
+            "gaudium_df_post",
+            format!("{ap}attn_post"),
+            &[ao],
+            &[core],
+            &[],
+        );
+        cores.push(core);
+    }
+    let core = cat_slot_cols(
+        gb,
+        &cores,
         SynDataType::Bf16,
-        &[D_DH, lmax, D_NKV],
-    );
-    let vcache = gb.get_or_add_persistent_tensor(
-        format!("{lp}vcache"),
-        SynDataType::Bf16,
-        &[D_DH, lmax, D_NKV],
-    );
-    let sc = gb.add_persistent_tensor(format!("{lp}sc"), SynDataType::Float, &[lmax, r4, D_NKV]);
-    let sb = gb.add_persistent_tensor(format!("{lp}sb"), SynDataType::Float, &[128, r4, D_NKV]);
-    gb.op_batch_gemm(format!("{lp}qk_ctx"), qb, kcache, sc, false, true);
-    gb.op_batch_gemm(format!("{lp}qk_blk"), qb, kblk, sb, false, true);
-    let pc = gb.add_persistent_tensor(format!("{lp}Pc"), SynDataType::Bf16, &[lmax, r4, D_NKV]);
-    let pb = gb.add_persistent_tensor(format!("{lp}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
-    gb.add_node(
-        "gaudium_df_softmax",
-        format!("{lp}softmax"),
-        &[sc, sb, cur_blk, fix],
-        &[pc, pb],
-        &u32_params(&[t as u32, dc.window as u32]),
-    );
-    let aoc = gb.add_persistent_tensor(format!("{lp}aoc"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-    let aob = gb.add_persistent_tensor(format!("{lp}aob"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-    let ao = gb.add_persistent_tensor(format!("{lp}ao"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-    gb.op_batch_gemm(format!("{lp}pv_ctx"), pc, vcache, aoc, false, false);
-    gb.op_batch_gemm(format!("{lp}pv_blk"), pb, vblk, aob, false, false);
-    gb.op_add_bf16(format!("{lp}ao_add"), aoc, aob, ao);
-    let core = gb.add_persistent_tensor(format!("{lp}core"), SynDataType::Bf16, &[D_QD, t]);
-    gb.add_node(
-        "gaudium_df_post",
-        format!("{lp}attn_post"),
-        &[ao],
-        &[core],
-        &[],
+        &[D_QD, t],
+        1,
+        &format!("{lp}core_all"),
     );
     let attn = add_linear_bf16(
         gb,
@@ -623,15 +774,42 @@ pub fn append_block_pass(
     rope_s: TensorId,
     lmax: u64,
 ) -> BlockOut {
-    let t = dc.block;
-    let s = t - 1;
+    let slot = BlkSlot {
+        pfx: String::new(),
+        ids_blk,
+        cur_blk,
+        fix,
+    };
+    append_block_pass_slots(gb, spec, dc, &[slot], rope_c, rope_s, lmax)
+        .pop()
+        .expect("one slot drafts one block")
+}
+
+/// The blocks of several slots in one launch, side by side (`block` rows each): the embedding,
+/// the layers' matrices, the readout and the top-16 run once over every slot's rows; each slot
+/// scores and walks its own lattice. One block's drafts per slot.
+pub fn append_block_pass_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    slots: &[BlkSlot],
+    rope_c: TensorId,
+    rope_s: TensorId,
+    lmax: u64,
+) -> Vec<BlockOut> {
+    let tb = dc.block;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
+    let s = tb - 1;
     let hid = dc.hidden;
     let vocab = spec.vocab;
     let table = gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, vocab]);
+    let ids: Vec<TensorId> = slots.iter().map(|sl| sl.ids_blk).collect();
+    let ids = cat_slot_cols(gb, &ids, SynDataType::Int32, &[t], 0, "blk_ids_all");
     let mut x = gb.add_persistent_tensor("blk_x0", SynDataType::Bf16, &[hid, t]);
-    gb.op_gather_bf16("blk_embed", table, ids_blk, x, 1);
+    gb.op_gather_bf16("blk_embed", table, ids, x, 1);
     for l in 0..dc.nl {
-        x = append_layer(gb, dc, x, l, cur_blk, fix, rope_c, rope_s, lmax);
+        x = append_layer(gb, dc, slots, x, l, rope_c, rope_s, lmax);
     }
     let hf = d_rmsnorm(gb, x, "df_w_final", "blk_hf", hid, t);
 
@@ -669,29 +847,40 @@ pub fn append_block_pass(
     let hp = add_linear_bf16(gb, hf, "df_W_hp", hid, RANK, t, "blk_hproj");
     let pred = gb.get_or_add_persistent_tensor("df_pred", SynDataType::Bf16, &[RANK, vocab]);
     let succ = gb.get_or_add_persistent_tensor("df_succ", SynDataType::Bf16, &[RANK, vocab]);
-    let scores = gb.add_persistent_tensor("blk_scores", SynDataType::Float, &[TOPK, TOPK, s]);
-    gb.add_node(
-        "gaudium_df_score",
-        "blk_score",
-        &[cand, unary, hp, pred, succ, ids_blk],
-        &[scores],
-        &[],
-    );
-    let drafts = gb.add_persistent_tensor("blk_drafts", SynDataType::Int32, &[s]);
-    let alts = gb.add_persistent_tensor("blk_alts", SynDataType::Int32, &[s]);
-    let alts2 = gb.add_persistent_tensor("blk_alts2", SynDataType::Int32, &[s]);
-    gb.add_node(
-        "gaudium_df_walk",
-        "blk_walk",
-        &[scores, cand],
-        &[drafts, alts, alts2],
-        &[],
-    );
-    BlockOut {
-        drafts,
-        alts,
-        alts2,
+    // the candidates, their logits and the projection of each slot's own rows
+    let name = |what: &'static str| move |j: usize| format!("{}{what}", slots[j].pfx);
+    let cands = split_slot_cols(gb, cand, SynDataType::Int32, TOPK, &widths, "blk_cand_split", name("blk_cand"));
+    let unaries = split_slot_cols(gb, unary, SynDataType::Float, TOPK, &widths, "blk_unary_split", name("blk_unary"));
+    let hps = split_slot_cols(gb, hp, SynDataType::Bf16, RANK, &widths, "blk_hproj_split", name("blk_hproj"));
+    let mut out = Vec::with_capacity(slots.len());
+    for (j, sl) in slots.iter().enumerate() {
+        let p = &sl.pfx;
+        let scores =
+            gb.add_persistent_tensor(format!("{p}blk_scores"), SynDataType::Float, &[TOPK, TOPK, s]);
+        gb.add_node(
+            "gaudium_df_score",
+            format!("{p}blk_score"),
+            &[cands[j], unaries[j], hps[j], pred, succ, sl.ids_blk],
+            &[scores],
+            &[],
+        );
+        let drafts = gb.add_persistent_tensor(format!("{p}blk_drafts"), SynDataType::Int32, &[s]);
+        let alts = gb.add_persistent_tensor(format!("{p}blk_alts"), SynDataType::Int32, &[s]);
+        let alts2 = gb.add_persistent_tensor(format!("{p}blk_alts2"), SynDataType::Int32, &[s]);
+        gb.add_node(
+            "gaudium_df_walk",
+            format!("{p}blk_walk"),
+            &[scores, cands[j]],
+            &[drafts, alts, alts2],
+            &[],
+        );
+        out.push(BlockOut {
+            drafts,
+            alts,
+            alts2,
+        });
     }
+    out
 }
 
 fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
@@ -718,26 +907,87 @@ pub fn append_step_drafter(
     cursor_out: TensorId,
     lmax: u64,
 ) {
+    let slot = StepSlot {
+        pfx: String::new(),
+        samp: Default::default(),
+        t,
+        cursor,
+        tokens,
+        a_out,
+        cursor_out,
+    };
+    append_step_drafter_slots(gb, spec, dc, taps, &[slot], depth, lmax);
+}
+
+/// [`append_step_drafter`] for several slots in one launch: the context pass over every slot's
+/// verify rows and the next blocks of every slot side by side, each drafter weight read once
+/// (`taps[i]` = tap `i` over every slot's rows, slot by slot). With one slot without a prefix
+/// this is the single-stream drafter section.
+pub fn append_step_drafter_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    taps: &[TensorId],
+    slots: &[StepSlot],
+    depth: TensorId,
+    lmax: u64,
+) {
     let (rc, rs) = rope_tables(gb, lmax);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    append_ctx_pass(gb, dc, taps, t, cursor, depth, nofix, rc, rs, lmax);
-    let ids_blk = gb.add_persistent_tensor("df_ids_blk", SynDataType::Int32, &[dc.block]);
-    gb.add_node(
-        "gaudium_df_ids",
-        "df_ids",
-        &[tokens, a_out],
-        &[ids_blk],
-        &u32_params(&[dc.mask_id as u32]),
-    );
-    let out = append_block_pass(gb, spec, dc, ids_blk, cursor_out, nofix, rc, rs, lmax);
-    let next_ids = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[dc.block]);
-    gb.add_node(
-        "gaudium_df_next",
-        "next_ids",
-        &[tokens, a_out, out.drafts, out.alts, out.alts2],
-        &[next_ids],
-        &u32_params(&[(dc.block - 1) as u32]),
-    );
+    let ctx: Vec<CtxSlot> = slots
+        .iter()
+        .map(|sl| CtxSlot {
+            pfx: sl.pfx.clone(),
+            t: sl.t,
+            cursor: sl.cursor,
+            fix: gb.get_or_add_persistent_tensor(
+                format!("{}df_nofix", sl.pfx),
+                SynDataType::Int32,
+                &[2],
+            ),
+        })
+        .collect();
+    append_ctx_pass_slots(gb, dc, taps, &ctx, depth, rc, rs, lmax);
+    let mut blk = Vec::with_capacity(slots.len());
+    for (sl, c) in slots.iter().zip(&ctx) {
+        let pfx = &sl.pfx;
+        let ids_blk = gb.add_persistent_tensor(
+            format!("{pfx}df_ids_blk"),
+            SynDataType::Int32,
+            &[dc.block],
+        );
+        gb.add_node(
+            "gaudium_df_ids",
+            format!("{pfx}df_ids"),
+            &[sl.tokens, sl.a_out],
+            &[ids_blk],
+            &u32_params(&[dc.mask_id as u32]),
+        );
+        blk.push(BlkSlot {
+            pfx: pfx.clone(),
+            ids_blk,
+            cur_blk: sl.cursor_out,
+            fix: c.fix,
+        });
+    }
+    let outs = append_block_pass_slots(gb, spec, dc, &blk, rc, rs, lmax);
+    for (sl, out) in slots.iter().zip(outs) {
+        let pfx = &sl.pfx;
+        // (lookup rows are one stream's: the tail appended after the block makes `next_ids`)
+        let next_name = if dc.lookup.rows > 0 {
+            super::dspine::LOOKUP_CHAIN
+        } else {
+            "next_ids"
+        };
+        let next_ids =
+            gb.add_persistent_tensor(format!("{pfx}{next_name}"), SynDataType::Int32, &[dc.block]);
+        gb.add_node(
+            "gaudium_df_next",
+            format!("{pfx}next_ids"),
+            &[sl.tokens, sl.a_out, out.drafts, out.alts, out.alts2],
+            &[next_ids],
+            &u32_params(&[(dc.block - 1) as u32]),
+        );
+    }
 }
 
 /// The speculative step recipe with this drafter: the verify + accept graph of the core, then the
@@ -793,6 +1043,10 @@ pub fn build_step_graph_as(
     append_step_drafter(
         &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax,
     );
+    if let Some(lt) = dc.lookup.tail(dc.block) {
+        let ids = gb.get_or_add_persistent_tensor("ids", i32s, &[t]);
+        super::dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, false);
+    }
     gb
 }
 
@@ -854,6 +1108,10 @@ pub struct DFlash2 {
     pool: BTreeMap<String, u64>,
     /// Rows of the eagerly compiled context recipe (the engine's prefill tile).
     full_tile: u64,
+    /// First valid ring position the card holds (`df_nofix[0]`, ring form; -1 = no bound).
+    ctx_floor: i32,
+    /// [lanes] The pool's lane-owned entries change owner between launches.
+    lanes_on: bool,
 }
 
 impl DFlash2 {
@@ -880,6 +1138,8 @@ impl DFlash2 {
             blk0_launch: None,
             pool: BTreeMap::new(),
             full_tile: 0,
+            ctx_floor: -1,
+            lanes_on: false,
         })
     }
 
@@ -1126,10 +1386,14 @@ impl DFlash2 {
     /// already in place).
     ///
     /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are older (finite) tap rows, and the cache slots they write
+    /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
     /// lie at positions the prompt has not reached, which the block attention masks and the decode
-    /// steps overwrite before they become visible. That keeps one context recipe per engine
-    /// instead of one per prompt length.
+    /// steps overwrite before they become visible (a ring holds a whole pass beside its window,
+    /// so those slots are never inside one). That keeps one context recipe per engine instead of
+    /// one per prompt length.
+    ///
+    /// `over` (tensor name -> address) replaces the pass's own buffers: the tap rows and cursor
+    /// of a tile that the two-tile prefill loop keeps on its second buffer set.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_ctx(
         &mut self,
@@ -1141,6 +1405,7 @@ impl DFlash2 {
         lmax: u64,
         pos: u64,
         tile_len: u64,
+        over: Option<&BTreeMap<String, u64>>,
     ) -> Result<(), String> {
         let tile_len = if pos + self.full_tile <= lmax {
             self.full_tile
@@ -1156,9 +1421,64 @@ impl DFlash2 {
             self.ctx_recipes.insert(tile_len, r);
         }
         let r = &self.ctx_recipes[&tile_len];
-        let exact = select_exact_bindings(r, &self.pool)?;
+        let mut exact = select_exact_bindings(r, &self.pool)?;
+        for (name, &addr) in over.into_iter().flatten() {
+            if let Some(a) = exact.get_mut(name) {
+                *a = addr;
+            }
+        }
         r.launch_checked(dev, &exact)
             .map_err(|e| format!("launch dflash2 ctx T={tile_len}: {e}"))
+    }
+
+    /// Sets the first position whose context ring row is valid for the request that follows
+    /// (`gaudium_df_softr` reads it as `lim[0]`; a position below it is never attended). Only the
+    /// ring form has this bound: the linear kernels read the same tensor as a tree fix-up pair
+    /// that must stay `(-1, -1)`. The value is uploaded when it changes.
+    pub fn set_context_floor(
+        &mut self,
+        dev: &HpuDevice,
+        stage_io: &mut PinnedBuf,
+        floor: u64,
+    ) -> Result<(), String> {
+        if self.cfg.ring == 0 {
+            return Ok(());
+        }
+        let v = super::dspine::floor_word(floor)?;
+        if self.ctx_floor == v {
+            return Ok(());
+        }
+        let &addr = self
+            .pool
+            .get("df_nofix")
+            .ok_or("dflash2: no context bound tensor")?;
+        super::dspine::upload_floor(dev, stage_io, addr, v)?;
+        self.ctx_floor = v;
+        Ok(())
+    }
+
+    /// [lanes] Names of the pool entries a lane owns: its context caches and context bound.
+    pub fn lane_pool_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .pool
+            .keys()
+            .filter(|n| is_drafter_kv(n))
+            .cloned()
+            .collect();
+        v.push("df_nofix".to_string());
+        v
+    }
+
+    /// [lanes] Exchanges the lane-owned pool entries and the cached context bound with `lane`
+    /// (the active lane's values go into `lane`, `lane`'s become the drafter's).
+    pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
+        self.lanes_on = true;
+        for (name, addr) in lane.pool.iter_mut() {
+            if let Some(a) = self.pool.get_mut(name) {
+                std::mem::swap(a, addr);
+            }
+        }
+        std::mem::swap(&mut self.ctx_floor, &mut lane.ctx_floor);
     }
 
     /// Drafts the first block: anchor `t0` at position `cur`. Returns `block - 1` drafts.
@@ -1186,8 +1506,14 @@ impl DFlash2 {
         )
         .map_err(|e| format!("dflash2 block0 H2D: {e}"))?;
         let r = self.blk0.as_ref().expect("block0 recipe");
-        r.launch_prepared(dev, self.blk0_launch.as_ref().expect("block0 launch"))
-            .map_err(|e| format!("launch dflash2 block0: {e}"))?;
+        if self.lanes_on {
+            // the active lane's context caches (its addresses are the pool's current ones)
+            let exact = select_exact_bindings(r, &self.pool)?;
+            r.launch_checked(dev, &exact)
+        } else {
+            r.launch_prepared(dev, self.blk0_launch.as_ref().expect("block0 launch"))
+        }
+        .map_err(|e| format!("launch dflash2 block0: {e}"))?;
         unsafe { dev.sync_stream(dev.compute_stream()) }
             .map_err(|e| format!("sync dflash2 block0: {e}"))?;
         let n = blk - 1;
@@ -1203,10 +1529,10 @@ impl DFlash2 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const CFG_27B: &str = r#"{
+    pub const CFG_27B: &str = r#"{
       "architectures": ["DFlash2DraftModel"], "is_causal": false,
       "dflash_config": {
         "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
@@ -1366,6 +1692,49 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_bounds_the_context_attention_by_the_window() {
+        let spec = target_27b();
+        let linear = DFlash2Cfg::from_json(CFG_27B).unwrap();
+        let mut dc = linear.clone();
+        // a ring holds the window, a prefill tile and the guard, in 128-row blocks, whatever the
+        // context; without its kernels, or in a context it does not shorten, the caches stay linear
+        for lmax in [8192u64, 262_144] {
+            dc.plan_context(lmax, 512, true);
+            assert!(dc.ring >= 2048 + 512 + super::super::dspine::RING_GUARD);
+            assert!(dc.ring.is_multiple_of(128));
+            assert_eq!(dc.ctx_rows(lmax), dc.ring);
+        }
+        let ring = dc.ring;
+        dc.plan_context(262_144, 512, false);
+        assert_eq!((dc.ring, dc.ctx_rows(262_144)), (0, 262_144));
+        dc.plan_context(ring, 512, true);
+        assert_eq!(dc.ring, 0);
+        // a full-attention checkpoint has no window to keep
+        let mut full = linear.clone();
+        full.window = NO_WINDOW;
+        full.plan_context(262_144, 512, true);
+        assert_eq!(full.ring, 0);
+
+        dc.plan_context(262_144, 512, true);
+        let gb = build_step_graph(&spec, &dc, 262_144, 64, 8, 8, &[]);
+        let specs = gb.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        assert_eq!(dims("D0_kcache"), Some(vec![128, ring, 8]));
+        assert_eq!(dims("D4_sc"), Some(vec![ring, 32, 8]));
+        assert_eq!(dims("D4_Pc"), Some(vec![ring, 32, 8]));
+        // the rotary tables still reach every position of the context
+        assert_eq!(dims("rope128_c"), Some(vec![128, 262_144 + ROPE_PAD]));
+        assert_ne!(
+            gb.fingerprint("x"),
+            build_step_graph(&spec, &linear, 262_144, 64, 8, 8, &[]).fingerprint("x")
+        );
+        // the words of a context bound: a cold request keeps the load-time value
+        assert_eq!(super::super::dspine::floor_word(0), Ok(-1));
+        assert_eq!(super::super::dspine::floor_word(4096), Ok(4096));
+        assert!(super::super::dspine::floor_word(1 << 40).is_err());
+    }
+
+    #[test]
     fn every_weight_of_the_graphs_has_a_packing_rule_name() {
         let spec = target_27b();
         let dc = DFlash2Cfg::from_json(CFG_27B).unwrap();
@@ -1383,5 +1752,34 @@ mod tests {
         }
         // 9 global tensors + 17 per layer
         assert_eq!(names.len(), 9 + 17 * 5);
+    }
+
+    #[test]
+    fn lookup_rows_follow_the_block() {
+        let spec = target_27b();
+        let mut dc = DFlash2Cfg::from_json(CFG_27B).unwrap();
+        let step = |dc: &DFlash2Cfg, t: u64, s: bool| build_step_graph_as(&spec, dc, 4096, 1, t, 16, &[], s);
+        let plain = step(&dc, 8, false);
+        dc.lookup = super::super::lookup::LookupOpts { rows: 8, cap: 16 };
+        assert_eq!(dc.step_ids(), dc.block + 8);
+        // (a one-row step runs the drafter and the tail as well: `ds_chain_left`)
+        for (t, s) in [(1, false), (8, false), (16, false), (16, true)] {
+            let gb = step(&dc, t, s);
+            let specs = gb.persistent_tensor_specs();
+
+            let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+            assert_eq!(dims(super::super::dspine::LOOKUP_CHAIN), Some(vec![dc.block]));
+            assert_eq!(dims("next_ids"), Some(vec![dc.block + 8]));
+            assert_eq!(dims(super::super::dspine::LOOKUP_HIST_OUT), Some(vec![4096]));
+            let tail = gb
+                .node_io_views()
+                .iter()
+                .filter(|n| n.guid == "gaudium_pld_tailx")
+                .count();
+            assert_eq!(tail, 1);
+            assert!(!gb.node_io_views().iter().any(|n| n.guid == "gaudium_pld_tail"));
+        }
+        dc.lookup = Default::default();
+        assert_eq!(step(&dc, 8, false).fingerprint("x"), plain.fingerprint("x"));
     }
 }

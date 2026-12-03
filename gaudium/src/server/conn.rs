@@ -117,6 +117,18 @@ impl Conn {
         }
     }
 
+    /// The client closed its side of the connection (also seen while unread bytes wait, so a TLS
+    /// client's goodbye counts). Asked only while a request waits in the card queue. A client
+    /// that closes only its sending side looks the same as one that went away, and is taken for
+    /// one (as common HTTP servers do): the card is not taken from a job for a reply that nobody
+    /// may read.
+    pub fn peer_closed(&self) -> bool {
+        match &self.io {
+            Io::Plain(s) => hung_up(s),
+            Io::Tls(s) => hung_up(lock(s).tcp()),
+        }
+    }
+
     /// Ends the connection at once, without a goodbye that could wait on a client that stopped
     /// reading: every later write fails at once.
     pub fn abandon(&self) {
@@ -127,6 +139,33 @@ impl Conn {
             Io::Tls(s) => lock(s).abandon(),
         }
     }
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
+const POLLRDHUP: i16 = 0x2000;
+
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+}
+
+#[allow(unsafe_code)]
+fn hung_up(tcp: &TcpStream) -> bool {
+    let mut p = PollFd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(tcp),
+        events: POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: `p` is one valid entry for the length of the call, which does not block.
+    let n = unsafe { poll(&mut p, 1, 0) };
+    n > 0 && p.revents & (POLLRDHUP | POLLHUP | POLLERR) != 0
 }
 
 fn lock(s: &Mutex<TlsStream>) -> std::sync::MutexGuard<'_, TlsStream> {

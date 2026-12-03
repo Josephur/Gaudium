@@ -14,6 +14,7 @@ pub mod inkling2;
 pub mod mem_report;
 pub mod mock;
 pub mod moe;
+pub mod moe_pack;
 pub mod moe_slots;
 pub mod packer;
 pub mod qwen3;
@@ -463,24 +464,40 @@ impl GenEngine for inkling2::Inkling2Engine {
 /// attention and recurrence subgraph per lane.
 pub const MAX_LANES: u64 = 16;
 
-/// Does the engine of this model have batched steps for several lanes (`--parallel`)? The dense
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; the others run one request at a time.
-pub fn lanes_supported(spec: &ModelSpec) -> bool {
-    matches!(spec.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) && !spec.is_moe()
+/// What the verified lane rule (`ln_moe_lanes_ok`) asks of a mixture-of-experts load.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoeLanes {
+    /// Lanes were asked for (`--moe-lanes`).
+    pub asked: bool,
+    /// The experts run routed (`--moe-form routed`).
+    pub routed: bool,
+    /// The experts are held to a cap (`--moe-cache-mb`), in whatever form.
+    pub cached: bool,
 }
 
-/// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine with the
-/// checkpoint or the replay form of the verify rows (the forms the batched speculative steps are
-/// built for), or another. `dspine`: whether the load has a drafter, and whether it is DSpine. The engine and the
-/// server both ask this, so they agree on which loads get lanes.
+/// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
+/// with drafter `d` may run? The Qwen3 / Qwen3.5 / Qwen3.8 engine has; the others run one request
+/// at a time. A mixture-of-experts model's are judged by the verified `ln_moe_lanes_ok` (no form
+/// of the expert cache serves batched steps).
+pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
+    matches!(
+        spec.family,
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+    ) && crate::verified::ln_moe_lanes_ok(spec.is_moe(), moe.asked, moe.routed, moe.cached, false, d)
+}
+
+/// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine, DFlash2
+/// or an MTP chain with the checkpoint or the replay form of the verify rows (the forms the batched speculative
+/// steps are built for), or another. `kind`: the load's drafter, if it has one. The engine and
+/// the server both ask this, so they agree on which loads get lanes.
 pub fn lane_drafter(
-    dspine: Option<bool>,
+    kind: Option<crate::verified::DraftKind>,
     verify: step_opts::GdnVerify,
 ) -> crate::verified::LaneDrafter {
     // (the batched speculative steps are built for the checkpointed and the replayed verify rows)
-    crate::verified::ln_lane_drafter_of(
-        dspine.is_some(),
-        dspine == Some(true),
+    crate::verified::ln_lane_kind(
+        kind.is_some(),
+        kind.unwrap_or(crate::verified::DraftKind::DkOther),
         matches!(
             verify,
             step_opts::GdnVerify::Checkpoint | step_opts::GdnVerify::Replay
@@ -671,11 +688,20 @@ mod lane_drafter_tests {
     use crate::verified::LaneDrafter;
 
     #[test]
-    fn only_dspine_with_checkpointed_or_replayed_verify_rows_counts_as_a_lane_drafter() {
-        assert!(matches!(lane_drafter(None, GdnVerify::Checkpoint), LaneDrafter::LdNone));
-        assert!(matches!(lane_drafter(Some(true), GdnVerify::Checkpoint), LaneDrafter::LdDSpine));
-        assert!(matches!(lane_drafter(Some(true), GdnVerify::Replay), LaneDrafter::LdDSpine));
-        assert!(matches!(lane_drafter(Some(true), GdnVerify::Mme), LaneDrafter::LdOther));
+    fn the_batched_drafters_with_checkpointed_or_replayed_verify_rows_count_as_lane_drafters() {
+        use crate::verified::DraftKind;
+        for (kind, want) in [
+            (DraftKind::DkDSpine, LaneDrafter::LdDSpine),
+            (DraftKind::DkDFlash2, LaneDrafter::LdBatched),
+            (DraftKind::DkMtp, LaneDrafter::LdBatched),
+            (DraftKind::DkOther, LaneDrafter::LdOther),
+        ] {
+            for form in [GdnVerify::Checkpoint, GdnVerify::Replay] {
+                assert_eq!(lane_drafter(Some(kind), form), want);
+            }
+            assert_eq!(lane_drafter(Some(kind), GdnVerify::Mme), LaneDrafter::LdOther);
+        }
+        assert_eq!(lane_drafter(None, GdnVerify::Checkpoint), LaneDrafter::LdNone);
     }
 
     #[test]
@@ -688,6 +714,5 @@ mod lane_drafter_tests {
         assert_eq!(lane_verify(&o, 4), GdnVerify::Checkpoint);
         o.gdn_verify = GdnVerify::Mme;
         assert_eq!(lane_verify(&o, 4), GdnVerify::Mme);
-        assert!(matches!(lane_drafter(Some(false), GdnVerify::Checkpoint), LaneDrafter::LdOther));
     }
 }

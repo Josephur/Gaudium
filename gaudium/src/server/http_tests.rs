@@ -365,6 +365,7 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        card: None,
         cfg: ServerConfig {
             host: "127.0.0.1".into(),
             port: 0,
@@ -378,6 +379,7 @@ fn harness_with(
             mock_engine: mock.as_ref().map(|m| m.1),
             idle_park_secs: 0,
             queue_config: None,
+            card_queue: None,
             api_key: None,
             a2ui: true,
             ghost_drafts: false,
@@ -510,6 +512,7 @@ fn model_harness_with(
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        card: None,
         cfg: server_cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -643,6 +646,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        card: None,
         cfg: h.state.cfg.clone(),
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -1804,6 +1808,7 @@ fn served_engine_configuration_follows_the_server_options() {
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -2394,6 +2399,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -2491,8 +2497,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision_plan_of(&cfg, "big", &dir, 262_144),
         Some((8192, 16_384))
     );
-    // the mixture-of-experts family's own MTP head has not passed the suite: text only (its
-    // other drafters and plain decode keep the tower)
+    // the mixture-of-experts family keeps the tower with its own MTP head and in plain decode
     cfg.vision = true;
     let moe = std::fs::read_to_string(dir.join("config.json"))
         .unwrap()
@@ -2502,7 +2507,10 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         crate::vision::model_with_tower(&dir).map(|s| s.family),
         Some(crate::model_spec::ModelFamily::Qwen35Moe)
     );
-    assert_eq!(vision_plan_of(&cfg, "mtp", &dir, 262_144), None);
+    assert_eq!(
+        vision_plan_of(&cfg, "mtp", &dir, 262_144),
+        Some((4096, 16_384))
+    );
     assert_eq!(
         vision_plan_of(&cfg, "plain", &dir, 262_144),
         Some((4096, 16_384))
@@ -3083,6 +3091,7 @@ fn lane_harness(n: usize) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        card: None,
         cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
@@ -4085,6 +4094,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         mock_engine: None,
         idle_park_secs: 0,
         queue_config: None,
+        card_queue: None,
         api_key: None,
         a2ui: false,
         ghost_drafts: false,
@@ -6034,5 +6044,158 @@ fn the_mock_engine_serves_without_the_card() {
     let (status, r) = h.chat(",\"max_tokens\":5");
     assert_eq!(status, 200, "{}", r.dump());
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_lane_rule_judges_the_method_a_load_runs() {
+    use crate::engine::qwen3::spec::SpecMethod;
+    use crate::verified::DraftKind;
+    let dir = || Some(PathBuf::from("d"));
+    let kind = |k: &str, d: Option<PathBuf>| planned_method(k, d).map(|m| m.lane_kind());
+    assert_eq!(kind("dspine", dir()), Some(DraftKind::DkDSpine));
+    assert_eq!(kind("dflash2", dir()), Some(DraftKind::DkDFlash2));
+    assert_eq!(kind("mtp", None), Some(DraftKind::DkMtp));
+    // (an assistant checkpoint is another family's drafter)
+    assert_eq!(kind("mtp", dir()), Some(DraftKind::DkOther));
+    // a draft tree has no batched steps, nor have the reference drafters
+    let tree = SpecMethod::Mtp {
+        tree: Some(crate::tree::make_shape(3, &[], "chain3")),
+        reference: Vec::new(),
+        draft_vocab: 0,
+    };
+    assert_eq!(tree.lane_kind(), DraftKind::DkOther);
+    let oracle = SpecMethod::Oracle { requests: Vec::new() };
+    assert_eq!(oracle.lane_kind(), DraftKind::DkOther);
+}
+
+#[test]
+fn a_chain_drafter_with_lookup_rows_gets_one_wider_step() {
+    assert_eq!(widths_with_lookup(vec![7], 8), vec![7, 15]);
+    assert_eq!(widths_with_lookup(vec![2, 4], 11), vec![2, 4, 15]);
+    assert_eq!(widths_with_lookup(vec![7], 0), vec![7]);
+    let mut asked = crate::engine::step_opts::StepOpts::default();
+    asked.set_draft_option("--draft-lookup", "8").unwrap();
+    let mut to = crate::engine::step_opts::StepOpts::default();
+    // (the lanes' steps keep no token history)
+    assert_eq!(asked.apply_lookup_options(&mut to, false, 7), 0);
+    assert_eq!(to.draft_lookup, None);
+    assert_eq!(asked.apply_lookup_options(&mut to, true, 24), 0);
+    assert_eq!(asked.apply_lookup_options(&mut to, true, 7), 8);
+    assert_eq!(to.draft_lookup, Some(8));
+}
+
+/// `--card-queue`: a request that finds the card elsewhere queues for it, the engine record and
+/// the reply's own stream say so, a client that goes away leaves the queue, and the server serves
+/// once the queue granted the card.
+#[test]
+fn a_member_of_the_card_queue_waits_says_so_and_serves_after_the_grant() {
+    use super::card_queue::tests::test_config;
+    let dir = std::env::temp_dir().join(format!("gaudium-cardq-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("queue")).unwrap();
+    std::fs::write(dir.join("config.json"), HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS),
+    )
+    .unwrap();
+    let mut h = harness_with(None, Some((dir.clone(), 100_000.0)));
+    {
+        let st = Arc::get_mut(&mut h.state).unwrap();
+        let cfg = test_config(&dir);
+        st.cfg.card_queue = Some(cfg.clone());
+        st.card = Some(card_queue::CardQueue::new(cfg));
+    }
+    let cq = Arc::clone(h.state.card.as_ref().unwrap());
+    cq.start();
+    let tickets = || std::fs::read_dir(dir.join("queue")).unwrap().count();
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let t0 = Instant::now();
+        while !f() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4}"#;
+
+    // a streamed request waits: its stream says where, and so does the engine record
+    let mut c = send_raw(&h.state, "/v1/chat/completions", body);
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, ": waiting for the card, position 1", 1);
+    let (_, engine) = h.get("/gaudium/engine");
+    let e = json::parse_json(&engine).unwrap();
+    assert_eq!(s(&e, &["state"]), "queued", "{engine}");
+    assert_eq!(at(&e, &["card_queue", "position"]).as_f64(), Some(1.0), "{engine}");
+    assert_eq!(s(&e, &["card_queue", "member"]), "queued", "{engine}");
+    assert!(s(&e, &["detail"]).starts_with("waiting for the card, position 1"), "{engine}");
+
+    // its client goes away: the ticket leaves the queue (a plain request's client, too)
+    drop(c);
+    until("the streamed client's ticket is gone", &|| tickets() == 0);
+    let plain = send_raw(
+        &h.state,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#,
+    );
+    until("the plain request queued", &|| tickets() == 1);
+    drop(plain);
+    until("the plain client's ticket is gone", &|| tickets() == 0);
+
+    // the same with lanes: the request waits in the model's lane session
+    let lanes_of = |h: &mut Harness, n: usize| {
+        until("the last request ended", &|| Arc::strong_count(&h.state) == 1);
+        Arc::get_mut(&mut h.state).unwrap().models[0].lanes = n;
+    };
+    lanes_of(&mut h, 2);
+    for body in [body, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#] {
+        let c = send_raw(&h.state, "/v1/chat/completions", body);
+        until("the lane request queued", &|| tickets() == 1);
+        drop(c);
+        until("the lane request's ticket is gone", &|| tickets() == 0);
+    }
+
+    // a cancelled response ends as cancelled and is kept, with lanes and without
+    for n in [2, 1] {
+        lanes_of(&mut h, n);
+        for body in [r#"{"input":"Hi"}"#, r#"{"input":"Hi","stream":true}"#] {
+            let (h, body) = (&h, body);
+            thread::scope(|sc| {
+                let run = sc.spawn(|| h.post("/v1/responses", body));
+                until("the response queued", &|| tickets() == 1);
+                let id = h.queued_request("");
+                let (status, text) = h.post(&format!("/v1/responses/{id}/cancel"), "");
+                assert_eq!(status, 200, "{text}");
+                let r = json::parse_json(&text).unwrap();
+                assert_eq!(s(&r, &["status"]), "cancelled", "{text}");
+                let (status, text) = run.join().unwrap();
+                assert_eq!(status, 200, "{text}");
+                assert!(text.contains("cancelled") && !text.contains("response.failed"), "{text}");
+                let (status, kept) = h.get(&format!("/v1/responses/{id}"));
+                assert_eq!(status, 200, "{kept}");
+                let kept = json::parse_json(&kept).unwrap();
+                assert_eq!(s(&kept, &["status"]), "cancelled");
+            });
+            until("the response's ticket is gone", &|| tickets() == 0);
+        }
+    }
+
+    // granted: the request is served, and the server holds the card
+    std::fs::write(dir.join("grant"), "").unwrap();
+    let (status, r) = h.chat("");
+    assert_eq!(status, 200, "{}", r.dump());
+    let (_, engine) = h.get("/gaudium/engine");
+    let e = json::parse_json(&engine).unwrap();
+    assert_eq!(s(&e, &["state"]), "ready", "{engine}");
+    assert_eq!(s(&e, &["card", "holder"]), "server/test", "{engine}");
+
+    // park gives the lock back, and the next request is refused until the engine is started
+    let (status, _) = h.post("/gaudium/engine", r#"{"action":"park"}"#);
+    assert_eq!(status, 200);
+    assert!(!dir.join("holder").exists(), "the park gives the card back");
+    let (status, r) = h.chat("");
+    assert_eq!(status, 503, "{}", r.dump());
+    assert_eq!(tickets(), 0, "a parked server does not queue");
+    cq.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

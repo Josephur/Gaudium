@@ -315,9 +315,12 @@ Serve options:
                         model). The
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
-                        its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter or with DSpine
-                        (N positions), and Inkling 2 (any N > 0: the rows on the card
+                        its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of
+                        experts with --moe-cache-mb too) without a drafter,
+                        with DSpine, with DFlash2 or with an MTP chain (N positions;
+                        with MTP they stay on the card: no --cache-ram, no
+                        --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the
+                        card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
@@ -333,8 +336,9 @@ Serve options:
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
-                        Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine
-                        drafter whose verify rows are replayed or checkpointed:
+                        Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
+                        drafter, a DFlash2 drafter or their own MTP head, with verify
+                        rows that are replayed or checkpointed:
                         lanes take the replay form (no per-row state copies, about
                         2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY
                         names a form. With replay each lane verifies at a width of
@@ -413,6 +417,35 @@ Serve options:
                         that many times (a request a --parallel lane session admits
                         counts too: the session then lets its lanes drain and hands
                         the card on)
+  --card-queue <tool>   Join the card queue like any job (docs/card-sharing.md): the
+                        server opens the card only after the queue's tool <tool>
+                        ('<tool> lock' exits 0) granted it, never writes the queue's
+                        holder record itself, gives the card back by the verified
+                        idle rules below, and gives the lock back only once the
+                        card's control node shows no compute context. A request while
+                        the card is elsewhere waits in the queue; /gaudium/engine and
+                        the Web UI show 'waiting for the card, position N, about T s'.
+                        Replaces --idle-park (refused together). Off by default
+  --card-queue-dir <dir> The queue's state directory (default: GAUDI_CARDLOCK_DIR, else
+                        the parent of the directory <tool> lives in)
+  --card-owner <name>   The server's owner name in the queue (default: GAUDI_CARD_OWNER,
+                        else server/gaudium)
+  --card-lease <min>    Minutes each renewal asks for (default 10, at most 10 in the user
+                        and express lanes); renewals, each also a
+                        heartbeat, run every 30 s while the server holds the card
+  --card-lane <lane>    user (default; the queue's priority lane: first in line, never
+                        interrupting the holder), express or normal. user needs a queue
+                        tool whose 'version' is 2 or later; with an older one chats go
+                        in the normal lane
+  --idle-yield <secs>   With --card-queue: give the card to a waiting job after this
+                        many seconds without a request (default 60)
+  --card-fair-wait <secs> Once the oldest waiting job has waited this long, a pause of
+                        --card-fair-pause seconds is enough to yield (default 600; 0 =
+                        off)
+  --card-fair-pause <secs> See --card-fair-wait (default 10)
+  --idle-release <secs> With --card-queue: give the card back after this many idle
+                        seconds when nobody waits (default 1800; 0 = keep it). hold
+                        (POST /gaudium/engine) beats every idle rule
   --draft-model <id=dir> Drafter checkpoint for model <id>: speculative decoding, output
                         token-identical to K=0 (repeatable, one per model). The kind
                         follows the directory name: a block drafter when it contains
@@ -435,12 +468,23 @@ Serve options:
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
-  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
-                        at most MB MiB of them on the card (slots and the prefill's
-                        staging), the rest in host memory
-                        and copied into a slot when a step routes to them (0 = off)
+  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at
+                        most MB MiB of HBM, the prefill's staging included (0 = off);
+                        --moe-cache-tier says where the rest is kept
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
+  --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
+                        (default), hot, packed, packed-slots or slots (see
+                        run --moe-cache-tier)
+  --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
+                        --parallel (default: one lane; text only: it needs
+                        --model-vision <id>=off). Needs --moe-form <id>=routed and
+                        its MTP head or a DFlash2 drafter; with --moe-cache-mb the
+                        model keeps one lane. Its batched steps take minutes each
+                        to compile and a load or a request waits for them: run
+                        --serve --build-cache with the same options first. Several
+                        streams gain with MTP; with a DFlash2 drafter one lane
+                        serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -459,7 +503,11 @@ Serve options:
                         DSpine drafter. A model takes the options it can: the gate
                         and the lookup branch need a hybrid model, the row limit and
                         the shared scratch one stream (no --parallel); the others are
-                        dropped for that model. The output is unchanged
+                        dropped for that model. --draft-lookup and
+                        --draft-lookup-match also apply to DFlash2 drafters and
+                        Qwen MTP heads (one stream, when a step of 32 rows has room
+                        for the block and the rows): they get one more step width
+                        that verifies the lookup rows. The output is unchanged
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
@@ -467,10 +515,11 @@ Serve options:
                         A GGUF model's tower is a projector file (mmproj*.gguf) beside
                         it (it takes images, no video); with none there it is served
                         text only.
-                        Drafters that run with image input: DSpine, a dense Qwen
-                        model's DFlash2 drafter and MTP head, Inkling 2's own drafter
-                        and Gemma 4's -assistant drafter; a model with another drafter
-                        is served text only (Gemma 4 takes images, no video)
+                        Drafters that run with image input: DSpine, a Qwen model's
+                        DFlash2 drafter and MTP head (dense or mixture-of-experts),
+                        Inkling 2's own drafter and Gemma 4's -assistant drafter; a
+                        model with another drafter is served text only (Gemma 4 takes
+                        images, no video)
   --vision-max-patches <N>  Largest image the vision tower is planned for, in the
                         model's patches (default: 4096; 16x16 pixels for Qwen3.5 / 3.8:
                         1024x1024 pixels, larger images are resized down to it; 20x20
@@ -652,6 +701,15 @@ Live status environment variables:
                         the host name)
   GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder
                         file (default: server/<engine>)
+  GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a
+                        compute context exists (default /dev/accel/accel_controlD0), or
+                        scan:<file> to look for processes holding <file> (tests)
+  GAUDI_CARD_BEAT, GAUDI_CARD_YIELDS  Set by the server for the queue tool it runs
+                        (--card-queue): the renewals are heartbeats, and the holder
+                        gives the card back by itself when a job waits
+  GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake
+                        device while the mock engine is loaded, and take that many
+                        seconds to load (card-sharing tests)
   GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log
                         (default: the parent of a records directory named `live`)
   GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to
@@ -891,11 +949,11 @@ Generate options:
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
                         launch at a time, its GEMM input sites are read back after every
                         launch and the table is written to <f> after each request
-  --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window
+  --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window
                         instead of one row per context position: the drafter's share of
                         a step then does not grow with --max-ctx (default, or
-                        GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue
-                        library are in the kernels directory). Drafts only: the output
+                        GAUDIUM_DRAFT_RING: on when the ring kernels and their glue
+                        libraries are in the kernels directory). Drafts only: the output
                         is unchanged
   --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are
                         worth computing: those whose chain it believes right with
@@ -933,8 +991,10 @@ Generate options:
                         N - 1 drafts, 2..32) instead of the checkpoint's block_size, so
                         --draft-k may list widths up to N - 1. Rows past the trained
                         length are extrapolation. Drafts only: the output is unchanged
-  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block
-                        (block rows + L <= 32). The card finds the most recent earlier
+  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each block of a chain
+                        drafter (DSpine, DFlash2, an MTP head without --tree; block
+                        rows + L <= 32). An MTP head then drafts the widest
+                        --draft-k minus L tokens in every step. The card finds the most recent earlier
                         place where the block's last tokens (up to 4) occurred in the
                         prompt or the output so far and proposes the L tokens that
                         followed; --draft-k may then list widths up to block - 1 + L.
@@ -947,6 +1007,7 @@ Generate options:
   --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a
                         match of up to N tokens (2..16) instead of 4, so the longest
                         earlier occurrence wins over a more recent short one
+                        (DFlash2 and MTP always count up to 16 unless told otherwise)
   --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and
                         --draft-gate: when the walk does not trust its whole block,
                         the lookup rows take the rows after the drafts it trusts (cut) or after the
@@ -1031,12 +1092,20 @@ Generate options:
                         geometry fits, else dense), dense (one masked wide MLP per
                         layer) or routed (only the selected experts are read; its own
                         token stream)
-  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
-                        them on the card (slots and the prefill's staging), the rest
-                        in host memory and copied into a
-                        slot when a step routes to them (0 = off, the default)
+  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,
+                        the prefill's staging included (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
                         fewer layers spill when it is lower)
+  --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the
+                        card as the FP8 checkpoint's own codes, expanded as a pass
+                        routes to them (about half the HBM per layer); hot = packed,
+                        and what the cap leaves keeps experts expanded between passes
+                        (packed, where that is too little for a pass); packed-slots =
+                        every layer packed, the codes in host memory and the ones in
+                        use in HBM slots; slots = BF16 experts in host memory, copied
+                        into HBM slots when a step routes to them; auto (default) =
+                        the first of hot, packed-slots and slots that the cap and
+                        the checkpoint allow
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

@@ -263,6 +263,249 @@ db9679d164c7f9c2  ch_steps_done_after_all  law ch_steps_done_after_all : for + r
 # promise ch_think_rest_ok: a request with one choice, or without a thinking budget, is never refused by this rule.
 96f409b922e6e3d4  clamp_top_k_within_input  law clamp_top_k_within_input : for + k : Nat for + v : Nat { Nat.is_le ( clamp_top_k ( k , v ) , k ) == True { } : Bool }
 # promise clamp_top_k_within_input: clamp_top_k never exceeds the input top_k
+231edc18f232bae7  cs_broken_lock_is_lost  law cs_broken_lock_is_lost : { cs_lock_lost ( False { } , False { } ) == True { } : Bool }
+# promise cs_broken_lock_is_lost: a lock that cannot be renewed and is not listed as this server's is lost.
+# harm cs_broken_lock_is_lost: a server that keeps a broken lock's card can meet the next job on the device.
+502e2f56e36e0c12  cs_busy_device_not_free  law cs_busy_device_not_free : for active : Bool for in_release : Bool { Bool.and ( cs_device_free ( active , in_release ) , Bool.or ( active , in_release ) ) == False { } : Bool }
+# promise cs_busy_device_not_free: a device with a compute context on it, or one still being released, never counts as free.
+# harm cs_busy_device_not_free: an engine opened beside another job's context crashes both.
+32070a27a0770d1f  cs_cancel_leaves_queue  law cs_cancel_leaves_queue : { Bool.and ( cs_leaves_queue ( CsQueued { } , CsEvCancel { } ) , cs_leaves_queue ( CsQueued { } , CsEvRefused { } ) ) == True { } : Bool }
+# promise cs_cancel_leaves_queue: when no request needs the card any more, or the queue refuses the ticket, a waiting server leaves the queue.
+# harm cs_cancel_leaves_queue: a cancelled start that keeps its ticket takes the card later with nobody to serve.
+6482c83d2c584133  cs_clear_device_is_free  law cs_clear_device_is_free : { cs_device_free ( False { } , False { } ) == True { } : Bool }
+# promise cs_clear_device_is_free: a device without a context counts as free.
+# harm cs_clear_device_is_free: a check that never passes keeps the card from everybody.
+e5b28b78e9f6f3c9  cs_closing_returns_grant  law cs_closing_returns_grant : for + w : Nat for + t : Nat for + g : Nat for parked : Bool for stopping : Bool for lost : Bool { Bool.or ( cs_abandons_open ( False { } , w , t , g , parked , stopping , lost ) , Bool.not ( Bool.or ( parked , Bool.or ( stopping , lost ) ) ) ) == True { } : Bool }
+# promise cs_closing_returns_grant: a server that is parked, stopping or has lost its lock gives a grant it does not load on back.
+# harm cs_closing_returns_grant: a stopping server leaves the card locked behind it.
+37cd97a364d4518c  cs_ev_ends_held_means  law cs_ev_ends_held_means : { Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvLoadFailed { } ) ) , Bool.and ( cs_ev_ends_held ( CsEvYield { } ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_held ( CsEvRecheck { } ) ) , cs_ev_ends_held ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_ends_held_means: `cs_ev_ends_held` holds for the events CsEvYield, CsEvReopen and for nothing else.
+# harm cs_ev_ends_held_means: a wider or narrower predicate quietly weakens every law stated with it.
+e05d0985b06d102c  cs_ev_ends_load_means  law cs_ev_ends_load_means : { Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvCancel { } ) ) , Bool.and ( cs_ev_ends_load ( CsEvLoaded { } ) , Bool.and ( cs_ev_ends_load ( CsEvLoadFailed { } ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_load ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_ends_load ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_ends_load_means: `cs_ev_ends_load` holds for the events CsEvLoaded, CsEvLoadFailed and for nothing else.
+# harm cs_ev_ends_load_means: a wider or narrower predicate quietly weakens every law stated with it.
+0ab0c22c5ea618e6  cs_ev_ends_ticket_means  law cs_ev_ends_ticket_means : { Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvWant { } ) ) , Bool.and ( cs_ev_ends_ticket ( CsEvGranted { } ) , Bool.and ( cs_ev_ends_ticket ( CsEvRefused { } ) , Bool.and ( cs_ev_ends_ticket ( CsEvCancel { } ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_ticket ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_ends_ticket ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_ends_ticket_means: `cs_ev_ends_ticket` holds for the events CsEvGranted, CsEvCancel, CsEvRefused and for nothing else.
+# harm cs_ev_ends_ticket_means: a wider or narrower predicate quietly weakens every law stated with it.
+08f892472d623490  cs_ev_ends_use_means  law cs_ev_ends_use_means : { Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvLoaded { } ) ) , Bool.and ( cs_ev_ends_use ( CsEvLoadFailed { } ) , Bool.and ( cs_ev_ends_use ( CsEvYield { } ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_ends_use ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_ends_use ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_ends_use_means: `cs_ev_ends_use` holds for the events CsEvLoadFailed, CsEvYield and for nothing else.
+# harm cs_ev_ends_use_means: a wider or narrower predicate quietly weakens every law stated with it.
+f0637b88109c4940  cs_ev_is_grant_means  law cs_ev_is_grant_means : { Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvWant { } ) ) , Bool.and ( cs_ev_is_grant ( CsEvGranted { } ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_is_grant ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_is_grant ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_grant_means: `cs_ev_is_grant` holds for the event CsEvGranted and for nothing else.
+# harm cs_ev_is_grant_means: a wider or narrower predicate quietly weakens every law stated with it.
+8458dbc6c409f6f2  cs_ev_is_loaded_means  law cs_ev_is_loaded_means : { Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvCancel { } ) ) , Bool.and ( cs_ev_is_loaded ( CsEvLoaded { } ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_is_loaded ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_is_loaded ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_loaded_means: `cs_ev_is_loaded` holds for the event CsEvLoaded and for nothing else.
+# harm cs_ev_is_loaded_means: a wider or narrower predicate quietly weakens every law stated with it.
+20f1f9ff1a1d6038  cs_ev_is_recheck_means  law cs_ev_is_recheck_means : { Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_is_recheck ( CsEvReleaseStuck { } ) ) , Bool.and ( cs_ev_is_recheck ( CsEvRecheck { } ) , Bool.not ( cs_ev_is_recheck ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_recheck_means: `cs_ev_is_recheck` holds for the event CsEvRecheck and for nothing else.
+# harm cs_ev_is_recheck_means: a wider or narrower predicate quietly weakens every law stated with it.
+18310b013f7a2a42  cs_ev_is_release_stuck_means  law cs_ev_is_release_stuck_means : { Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvReleased { } ) ) , Bool.and ( cs_ev_is_release_stuck ( CsEvReleaseStuck { } ) , Bool.and ( Bool.not ( cs_ev_is_release_stuck ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_is_release_stuck ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_release_stuck_means: `cs_ev_is_release_stuck` holds for the event CsEvReleaseStuck and for nothing else.
+# harm cs_ev_is_release_stuck_means: a wider or narrower predicate quietly weakens every law stated with it.
+b48e229176dee7a0  cs_ev_is_released_means  law cs_ev_is_released_means : { Bool.and ( Bool.not ( cs_ev_is_released ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvYield { } ) ) , Bool.and ( cs_ev_is_released ( CsEvReleased { } ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_is_released ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_is_released ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_released_means: `cs_ev_is_released` holds for the event CsEvReleased and for nothing else.
+# harm cs_ev_is_released_means: a wider or narrower predicate quietly weakens every law stated with it.
+2f1c99395d20f8cc  cs_ev_is_reopen_means  law cs_ev_is_reopen_means : { Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvWant { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_is_reopen ( CsEvRecheck { } ) ) , cs_ev_is_reopen ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_reopen_means: `cs_ev_is_reopen` holds for the event CsEvReopen and for nothing else.
+# harm cs_ev_is_reopen_means: a wider or narrower predicate quietly weakens every law stated with it.
+4ab40f7fd52668e6  cs_ev_is_want_means  law cs_ev_is_want_means : { Bool.and ( cs_ev_is_want ( CsEvWant { } ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvGranted { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvRefused { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvCancel { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvLoaded { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvLoadFailed { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvYield { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvReleased { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvReleaseStuck { } ) ) , Bool.and ( Bool.not ( cs_ev_is_want ( CsEvRecheck { } ) ) , Bool.not ( cs_ev_is_want ( CsEvReopen { } ) ) ) ) ) ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_ev_is_want_means: `cs_ev_is_want` holds for the event CsEvWant and for nothing else.
+# harm cs_ev_is_want_means: a wider or narrower predicate quietly weakens every law stated with it.
+55a8ce6cff9aa7fb  cs_failed_release_is_stuck  law cs_failed_release_is_stuck : { Bool.and ( cs_is_stuck ( cs_step ( CsYielding { } , CsEvReleaseStuck { } ) ) , Bool.and ( cs_holds_lock ( cs_step ( CsYielding { } , CsEvReleaseStuck { } ) ) , Bool.not ( cs_has_turn ( cs_step ( CsYielding { } , CsEvReleaseStuck { } ) ) ) ) ) == True { } : Bool }
+# promise cs_failed_release_is_stuck: after a release that did not complete the server keeps the lock, has no turn and waits for the next look at the device.
+# harm cs_failed_release_is_stuck: a lock given back over a busy device lets the next job open it on top; one that is never looked at again is never given back.
+5be749e088d01e9d  cs_failed_release_recovers  law cs_failed_release_recovers : { cs_unlocks ( cs_step ( cs_step ( CsYielding { } , CsEvReleaseStuck { } ) , CsEvRecheck { } ) , CsEvReleased { } ) == True { } : Bool }
+# promise cs_failed_release_recovers: a release that failed once is finished after a good look at the device.
+# harm cs_failed_release_recovers: the card stays with a server that no longer uses it.
+169f1ae128f20e75  cs_fair_waiter_gets_card  law cs_fair_waiter_gets_card : for + w : Nat for + e : Nat for + f : Nat for + g : Nat for + ys : Nat for + ps : Nat for + rs : Nat { cs_idle_action ( CsHeld { } , 0n , False { } , False { } , 1n + w , Nat.add ( ps , e ) , Nat.add ( 1n + f , g ) , ys , ps , 1n + f , rs ) == CsRelease { } : CsAction }
+# promise cs_fair_waiter_gets_card: with the fairness rule on, a job that has waited the fairness time gets the card once the server has idled the fairness pause, unless hold is set.
+# harm cs_fair_waiter_gets_card: a fairness rule that never shortens the wait leaves an agent waiting behind a chat that keeps going.
+9194dfdf616aad99  cs_finished_release_unlocks  law cs_finished_release_unlocks : { cs_may_unlock ( CsYielding { } , True { } ) == True { } : Bool }
+# promise cs_finished_release_unlocks: a release whose device is free may give the lock back.
+# harm cs_finished_release_unlocks: a lock that is never given back keeps the card from everybody.
+afa899bc241adba2  cs_fresh_grant_stays  law cs_fresh_grant_stays : for loading : Bool for + w : Nat for + t : Nat for + d : Nat { cs_abandons_open ( loading , w , t , Nat.add ( t , 1n + d ) , False { } , False { } , False { } ) == False { } : Bool }
+# promise cs_fresh_grant_stays: a fresh grant is kept for the grace time, unless the server is closing, so the request it was made for can start its load.
+# harm cs_fresh_grant_stays: a grant given back at once sends the server round the queue without ever loading.
+a0a32cd5b9fd9016  cs_gone_ticket_stops_waiter  law cs_gone_ticket_stops_waiter : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.not ( cs_leaves_queue ( s , ev ) ) , Bool.and ( cs_has_ticket ( s ) , Bool.not ( cs_has_ticket ( cs_step ( s , ev ) ) ) ) ) == False { } : Bool }
+# promise cs_gone_ticket_stops_waiter: whenever the server's ticket goes, its waiter is stopped.
+# harm cs_gone_ticket_stops_waiter: a waiter left running can be granted the card again behind the server's back.
+477c7a1408e17c4c  cs_grant_is_seen  law cs_grant_is_seen : for exit_ok : Bool for listed : Bool { Bool.or ( cs_granted ( exit_ok , listed ) , Bool.not ( Bool.or ( exit_ok , listed ) ) ) == True { } : Bool }
+# promise cs_grant_is_seen: a grant that the waiter's exit or the holder record shows is always noticed.
+# harm cs_grant_is_seen: a granted lock that nobody knows about keeps the card from everybody until its lease ends.
+6686426d984b6f67  cs_grant_opens  law cs_grant_opens : { cs_starts_open ( CsQueued { } , CsEvGranted { } ) == True { } : Bool }
+# promise cs_grant_opens: the queue's grant to a waiting server lets it open the device.
+# harm cs_grant_opens: a grant that never opens leaves the card locked and unused.
+e2205f43fd377d2a  cs_granted_server_loads  law cs_granted_server_loads : { cs_may_load ( CsOpening { } , False { } , False { } , False { } , False { } , False { } ) == True { } : Bool }
+# promise cs_granted_server_loads: a granted server with its lock and a free device, neither parked nor stopping, may load.
+# harm cs_granted_server_loads: a server that is never allowed to load keeps the card and answers nobody.
+7cf271f5b7a689b3  cs_held_ends_only_by_release  law cs_held_ends_only_by_release : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( cs_is_held ( s ) , Bool.not ( cs_is_held ( cs_step ( s , ev ) ) ) ) , Bool.not ( cs_ev_ends_held ( ev ) ) ) == False { } : Bool }
+# promise cs_held_ends_only_by_release: a loaded engine's hold ends only when the engine is given up or another model is loaded.
+# harm cs_held_ends_only_by_release: an event about something else drops a loaded engine.
+c24d1a4118b6fdb7  cs_held_only_when_loaded  law cs_held_only_when_loaded : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( Bool.not ( cs_is_held ( s ) ) , cs_is_held ( cs_step ( s , ev ) ) ) , Bool.not ( cs_ev_is_loaded ( ev ) ) ) == False { } : Bool }
+# promise cs_held_only_when_loaded: an engine counts as held only once its load finished.
+# harm cs_held_only_when_loaded: the idle rules would drop an engine in the middle of its load.
+df60f6ad39047faf  cs_held_server_reopens  law cs_held_server_reopens : { cs_may_reopen ( CsHeld { } , False { } , False { } , False { } , False { } , False { } ) == True { } : Bool }
+# promise cs_held_server_reopens: a server that holds the card with its lock and a free device, neither parked nor stopping, may load another model without queueing again.
+# harm cs_held_server_reopens: every model switch would wait in the queue behind other jobs.
+349ba7a44d84ce81  cs_hold_wins  law cs_hold_wins : for + st : CsState for + a : Nat for + w : Nat for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + rs : Nat { cs_idle_action ( st , a , True { } , False { } , w , i , ws , ys , ps , fs , rs ) == CsKeep { } : CsAction }
+# promise cs_hold_wins: hold keeps the card through every idle rule, a waiting job included (only a park or a lost lock releases it).
+# harm cs_hold_wins: a server that yields during a demo while hold is set drops the owner's conversation.
+274df351ef750c2b  cs_is_held_means  law cs_is_held_means : { Bool.and ( Bool.not ( cs_is_held ( CsOff { } ) ) , Bool.and ( Bool.not ( cs_is_held ( CsQueued { } ) ) , Bool.and ( Bool.not ( cs_is_held ( CsOpening { } ) ) , Bool.and ( cs_is_held ( CsHeld { } ) , Bool.and ( Bool.not ( cs_is_held ( CsYielding { } ) ) , Bool.not ( cs_is_held ( CsStuck { } ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_is_held_means: `cs_is_held` holds for the state CsHeld and for nothing else.
+# harm cs_is_held_means: a wider or narrower predicate quietly weakens every law stated with it.
+9dc4da8a6716c248  cs_is_opening_means  law cs_is_opening_means : { Bool.and ( Bool.not ( cs_is_opening ( CsOff { } ) ) , Bool.and ( Bool.not ( cs_is_opening ( CsQueued { } ) ) , Bool.and ( cs_is_opening ( CsOpening { } ) , Bool.and ( Bool.not ( cs_is_opening ( CsHeld { } ) ) , Bool.and ( Bool.not ( cs_is_opening ( CsYielding { } ) ) , Bool.not ( cs_is_opening ( CsStuck { } ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_is_opening_means: `cs_is_opening` holds for the state CsOpening and for nothing else.
+# harm cs_is_opening_means: a wider or narrower predicate quietly weakens every law stated with it.
+dd8d27bc440b5651  cs_is_release_means  law cs_is_release_means : { Bool.and ( Bool.not ( cs_is_release ( CsKeep { } ) ) , cs_is_release ( CsRelease { } ) ) == True { } : Bool }
+# promise cs_is_release_means: `cs_is_release` holds for the action CsRelease and for nothing else.
+# harm cs_is_release_means: a wider or narrower predicate quietly weakens every law stated with it.
+0e59447f32a758be  cs_is_stuck_means  law cs_is_stuck_means : { Bool.and ( Bool.not ( cs_is_stuck ( CsOff { } ) ) , Bool.and ( Bool.not ( cs_is_stuck ( CsQueued { } ) ) , Bool.and ( Bool.not ( cs_is_stuck ( CsOpening { } ) ) , Bool.and ( Bool.not ( cs_is_stuck ( CsHeld { } ) ) , Bool.and ( Bool.not ( cs_is_stuck ( CsYielding { } ) ) , cs_is_stuck ( CsStuck { } ) ) ) ) ) ) == True { } : Bool }
+# promise cs_is_stuck_means: `cs_is_stuck` holds for the state CsStuck and for nothing else.
+# harm cs_is_stuck_means: a wider or narrower predicate quietly weakens every law stated with it.
+b93b252ebb037b3f  cs_is_yielding_means  law cs_is_yielding_means : { Bool.and ( Bool.not ( cs_is_yielding ( CsOff { } ) ) , Bool.and ( Bool.not ( cs_is_yielding ( CsQueued { } ) ) , Bool.and ( Bool.not ( cs_is_yielding ( CsOpening { } ) ) , Bool.and ( Bool.not ( cs_is_yielding ( CsHeld { } ) ) , Bool.and ( cs_is_yielding ( CsYielding { } ) , Bool.not ( cs_is_yielding ( CsStuck { } ) ) ) ) ) ) ) == True { } : Bool }
+# promise cs_is_yielding_means: `cs_is_yielding` holds for the state CsYielding and for nothing else.
+# harm cs_is_yielding_means: a wider or narrower predicate quietly weakens every law stated with it.
+53e7b2070b506455  cs_joins_only_new  law cs_joins_only_new : for + s : CsState for + ev : CsEvent { Bool.and ( cs_joins_queue ( s , ev ) , Bool.not ( Bool.and ( Bool.not ( cs_has_ticket ( s ) ) , cs_has_ticket ( cs_step ( s , ev ) ) ) ) ) == False { } : Bool }
+# promise cs_joins_only_new: the shell starts a waiter only when the server had no ticket and has one after the transition.
+# harm cs_joins_only_new: a second waiter puts the server in the queue twice and takes a second grant.
+0e6b5e2b296fd3f6  cs_joins_only_on_want  law cs_joins_only_on_want : for + s : CsState for + ev : CsEvent { Bool.and ( cs_joins_queue ( s , ev ) , Bool.not ( cs_ev_is_want ( ev ) ) ) == False { } : Bool }
+# promise cs_joins_only_on_want: the server joins the queue only when a request asks for the card.
+# harm cs_joins_only_on_want: a ticket with nobody behind it takes the card from an agent.
+831a271c0a558373  cs_leaves_only_by_queue_events  law cs_leaves_only_by_queue_events : for + s : CsState for + ev : CsEvent { Bool.and ( cs_leaves_queue ( s , ev ) , Bool.not ( cs_ev_ends_ticket ( ev ) ) ) == False { } : Bool }
+# promise cs_leaves_only_by_queue_events: a waiting server's ticket ends only with the grant, a refusal or a cancel.
+# harm cs_leaves_only_by_queue_events: a request loses its place in line and starts again at the end.
+56e61f5a9423a02c  cs_leaves_only_gone  law cs_leaves_only_gone : for + s : CsState for + ev : CsEvent { Bool.and ( cs_leaves_queue ( s , ev ) , Bool.not ( Bool.and ( cs_has_ticket ( s ) , Bool.not ( cs_has_ticket ( cs_step ( s , ev ) ) ) ) ) ) == False { } : Bool }
+# promise cs_leaves_only_gone: the shell stops the waiter only when the server had a ticket and has none after the transition.
+# harm cs_leaves_only_gone: a waiter stopped while the server still counts on its ticket leaves requests waiting for a grant that never comes.
+81695152e5d51535  cs_listed_lock_not_released  law cs_listed_lock_not_released : for free : Bool { cs_release_done ( free , True { } ) == False { } : Bool }
+# promise cs_listed_lock_not_released: a release is not complete while the queue still lists this server as the holder.
+# harm cs_listed_lock_not_released: a server that forgets a lock it still holds queues behind itself and the card idles.
+3c26a045a55b01f5  cs_listed_or_renewed_not_lost  law cs_listed_or_renewed_not_lost : for renewed : Bool for listed : Bool { Bool.and ( cs_lock_lost ( renewed , listed ) , Bool.or ( renewed , listed ) ) == False { } : Bool }
+# promise cs_listed_or_renewed_not_lost: a lock that was renewed, or that the queue still lists as this server's, is not lost.
+# harm cs_listed_or_renewed_not_lost: one failed renewal drops a loaded engine and the conversation's cache.
+842861c8926af091  cs_load_ends_only_by_result  law cs_load_ends_only_by_result : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( cs_is_opening ( s ) , Bool.not ( cs_is_opening ( cs_step ( s , ev ) ) ) ) , Bool.not ( cs_ev_ends_load ( ev ) ) ) == False { } : Bool }
+# promise cs_load_ends_only_by_result: a load in progress ends only when the engine is loaded or the load has failed.
+# harm cs_load_ends_only_by_result: a load cut off by an idle rule drops an engine that is opening the device.
+db89a78b449d61b4  cs_load_needs_lock_and_device  law cs_load_needs_lock_and_device : for + s : CsState for + parked : Bool for + stopping : Bool for + lost : Bool for + active : Bool for + in_release : Bool { Bool.and ( cs_may_load ( s , parked , stopping , lost , active , in_release ) , Bool.or ( Bool.or ( parked , Bool.or ( stopping , lost ) ) , Bool.not ( cs_device_free ( active , in_release ) ) ) ) == False { } : Bool }
+# promise cs_load_needs_lock_and_device: the engine never loads on a server that is parked or stopping, once its lock is lost, or while the device is not free.
+# harm cs_load_needs_lock_and_device: an engine opened beside another job crashes both.
+565c4667f832208a  cs_load_only_on_turn  law cs_load_only_on_turn : for + s : CsState for + parked : Bool for + stopping : Bool for + lost : Bool for + active : Bool for + in_release : Bool { Bool.and ( cs_may_load ( s , parked , stopping , lost , active , in_release ) , Bool.not ( cs_may_open ( s ) ) ) == False { } : Bool }
+# promise cs_load_only_on_turn: the engine loads only in the state that may open the device.
+# harm cs_load_only_on_turn: an engine opened without the grant can start beside another job.
+8a40c21bcf15db7c  cs_loaded_is_held  law cs_loaded_is_held : { cs_is_held ( cs_step ( CsOpening { } , CsEvLoaded { } ) ) == True { } : Bool }
+# promise cs_loaded_is_held: an engine that finished loading is the held engine the idle rules look after.
+# harm cs_loaded_is_held: a loaded engine in any other state is never yielded, or is dropped as soon as it is ready.
+b521cc4194f13d51  cs_lock_only_from_grant  law cs_lock_only_from_grant : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( Bool.not ( cs_holds_lock ( s ) ) , cs_holds_lock ( cs_step ( s , ev ) ) ) , Bool.not ( cs_ev_is_grant ( ev ) ) ) == False { } : Bool }
+# promise cs_lock_only_from_grant: the server counts the queue's lock as its own only from the queue's grant on.
+# harm cs_lock_only_from_grant: a server that thinks it holds a lock it was never granted gives back another job's lock when it unlocks.
+50d4427f9d518d7f  cs_may_open_only_opening  law cs_may_open_only_opening : for + s : CsState { Bool.and ( cs_may_open ( s ) , Bool.not ( Bool.and ( cs_is_opening ( s ) , cs_holds_lock ( s ) ) ) ) == False { } : Bool }
+# promise cs_may_open_only_opening: the device may be opened only while the server loads the engine under the queue's lock.
+# harm cs_may_open_only_opening: a server allowed to open the device in any other state opens it beside another job, or twice.
+35d1fd4361ad5da7  cs_never_abandons_under_load  law cs_never_abandons_under_load : for + w : Nat for + t : Nat for + g : Nat for parked : Bool for stopping : Bool for lost : Bool { cs_abandons_open ( True { } , w , t , g , parked , stopping , lost ) == False { } : Bool }
+# promise cs_never_abandons_under_load: a granted card is never given back while an engine loads.
+# harm cs_never_abandons_under_load: giving the grant back under a load ends the queue's protection while the device is being opened.
+580f78c6206527e4  cs_never_releases_busy  law cs_never_releases_busy : for + st : CsState for + a : Nat for hold : Bool for park : Bool for + w : Nat for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + rs : Nat { cs_idle_action ( st , 1n + a , hold , park , w , i , ws , ys , ps , fs , rs ) == CsKeep { } : CsAction }
+# promise cs_never_releases_busy: the idle rules never release the card while a request runs.
+# harm cs_never_releases_busy: releasing mid-request drops the request and closes the device with launches queued.
+19c6c42ae7e2426b  cs_never_unlocks_busy  law cs_never_unlocks_busy : for + s : CsState { cs_may_unlock ( s , False { } ) == False { } : Bool }
+# promise cs_never_unlocks_busy: the lock is never given back while the device is not free.
+# harm cs_never_unlocks_busy: the lock given back over a busy device lets the next job open it on top.
+a1a329210b8e1d6a  cs_no_early_yield  law cs_no_early_yield : for + st : CsState for + a : Nat for hold : Bool for + w : Nat for + i : Nat for + ws : Nat for + y : Nat for + ps : Nat for + off : Bool for + d : Nat { cs_idle_action ( st , a , hold , False { } , w , i , ws , Nat.add ( i , 1n + y ) , ps , 0n , Bool.pick ( Nat , off , 0n , Nat.add ( i , 1n + d ) ) ) == CsKeep { } : CsAction }
+# promise cs_no_early_yield: with the fairness rule off, a waiting job does not take the card before the server has idled the yield time.
+# harm cs_no_early_yield: a yield in the middle of a conversation costs the owner a full engine start between two messages.
+33976cc22be630dd  cs_no_grant_without_sign  law cs_no_grant_without_sign : { cs_granted ( False { } , False { } ) == False { } : Bool }
+# promise cs_no_grant_without_sign: without the waiter's success and without the holder record there is no grant.
+# harm cs_no_grant_without_sign: a refused server that opens the device can start beside another job.
+b0d09c123c2a229c  cs_no_pause_before_fair_wait  law cs_no_pause_before_fair_wait : for + st : CsState for + a : Nat for hold : Bool for + w : Nat for + i : Nat for + ws : Nat for + k : Nat for + y : Nat for + ps : Nat for + off : Bool for + d : Nat { cs_idle_action ( st , a , hold , False { } , w , i , ws , Nat.add ( i , 1n + y ) , ps , Nat.add ( ws , 1n + k ) , Bool.pick ( Nat , off , 0n , Nat.add ( i , 1n + d ) ) ) == CsKeep { } : CsAction }
+# promise cs_no_pause_before_fair_wait: a job that has not yet waited the fairness time does not take the card before the server has idled the full yield time.
+# harm cs_no_pause_before_fair_wait: a fairness rule that applies from the start makes the yield time of the conversation meaningless.
+5c6b9859ca09b4ed  cs_no_ticket_after_refusal  law cs_no_ticket_after_refusal : for + w : Nat for leaving : Bool for parked : Bool for stopping : Bool { cs_wants_ticket ( w , True { } , leaving , parked , stopping ) == False { } : Bool }
+# promise cs_no_ticket_after_refusal: in the pause after a refusal the server wants no ticket, so the requests that met the refusal fail with its reason first.
+# harm cs_no_ticket_after_refusal: a server that queues again at once runs the queue tool in a loop against a card that a person has to look at.
+3c9ddfb201c871f0  cs_no_ticket_when_parked  law cs_no_ticket_when_parked : for + w : Nat for + blocked : Bool for + leaving : Bool for + b : Bool { Bool.or ( cs_wants_ticket ( w , blocked , leaving , True { } , b ) , cs_wants_ticket ( w , blocked , leaving , b , True { } ) ) == False { } : Bool }
+# promise cs_no_ticket_when_parked: a server that is parked or stopping wants no ticket, however many requests wait.
+# harm cs_no_ticket_when_parked: a server that queues after the owner parked it takes the card back from the job it was parked for.
+39a61d0f9e2f183e  cs_no_ticket_while_leaving  law cs_no_ticket_while_leaving : for + w : Nat for blocked : Bool for parked : Bool for stopping : Bool { cs_wants_ticket ( w , blocked , True { } , parked , stopping ) == False { } : Bool }
+# promise cs_no_ticket_while_leaving: while its last waiter is still ending, the server starts no other.
+# harm cs_no_ticket_while_leaving: a grant to the old waiter would reach the server with the new one still in the queue, and the card be held for nobody.
+e7e8ab4c0b4b6dca  cs_no_ticket_without_request  law cs_no_ticket_without_request : for blocked : Bool for leaving : Bool for parked : Bool for stopping : Bool { cs_wants_ticket ( 0n , blocked , leaving , parked , stopping ) == False { } : Bool }
+# promise cs_no_ticket_without_request: a server that no request waits for wants no ticket, so it neither joins nor stays in the queue.
+# harm cs_no_ticket_without_request: a ticket with nobody behind it takes the card from an agent and serves no one.
+78164fd4008d511e  cs_no_waiter_no_yield  law cs_no_waiter_no_yield : for + st : CsState for + a : Nat for hold : Bool for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + d : Nat { cs_idle_action ( st , a , hold , False { } , 0n , i , ws , ys , ps , fs , Nat.add ( i , 1n + d ) ) == CsKeep { } : CsAction }
+# promise cs_no_waiter_no_yield: with nobody waiting, no park asked for and the lock not lost, the card is not released before the long release time.
+# harm cs_no_waiter_no_yield: a server that drops the card with nobody waiting costs the owner a full engine start for nothing.
+6e0cb97ff63e039a  cs_no_yield_before_pause  law cs_no_yield_before_pause : for + st : CsState for + a : Nat for hold : Bool for + w : Nat for + i : Nat for + ws : Nat for + y : Nat for + p : Nat for + fs : Nat for + off : Bool for + d : Nat { cs_idle_action ( st , a , hold , False { } , w , i , ws , Nat.add ( i , 1n + y ) , Nat.add ( i , 1n + p ) , fs , Bool.pick ( Nat , off , 0n , Nat.add ( i , 1n + d ) ) ) == CsKeep { } : CsAction }
+# promise cs_no_yield_before_pause: however long a job has waited, it does not take the card before the server has idled the shorter of the yield time and the fairness pause.
+# harm cs_no_yield_before_pause: a yield right after every reply interrupts the owner's conversation at each turn.
+9b185617ff68b2a1  cs_open_only_from_grant  law cs_open_only_from_grant : for + s : CsState for + ev : CsEvent { Bool.and ( cs_starts_open ( s , ev ) , Bool.not ( Bool.or ( Bool.and ( cs_has_ticket ( s ) , cs_ev_is_grant ( ev ) ) , Bool.and ( cs_is_held ( s ) , cs_ev_is_reopen ( ev ) ) ) ) ) == False { } : Bool }
+# promise cs_open_only_from_grant: the device is opened only on the queue's grant to a waiting server, or to load another model while the server keeps the lock it was granted.
+# harm cs_open_only_from_grant: a server that opens the device without a grant can start beside another job and crash both.
+ce889cd22e6d3a32  cs_park_releases  law cs_park_releases : for hold : Bool for + w : Nat for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + rs : Nat { cs_idle_action ( CsHeld { } , 0n , hold , True { } , w , i , ws , ys , ps , fs , rs ) == CsRelease { } : CsAction }
+# promise cs_park_releases: a park or a lost lock releases an engine that runs no request.
+# harm cs_park_releases: a server whose lock was broken, or that was asked to park, keeps its engine on a card that is no longer its own.
+50296d52d4c92135  cs_release_off_keeps  law cs_release_off_keeps : for + st : CsState for + a : Nat for hold : Bool for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat { cs_idle_action ( st , a , hold , False { } , 0n , i , ws , ys , ps , fs , 0n ) == CsKeep { } : CsAction }
+# promise cs_release_off_keeps: with the long release time 0 and nobody waiting, the idle rules keep the card however long it idles.
+# harm cs_release_off_keeps: a 0 that is read as "release at once" drops the card after every request.
+80d3ec62fd925c77  cs_release_paths_unlock  law cs_release_paths_unlock : { Bool.and ( Bool.and ( cs_unlocks ( cs_step ( CsHeld { } , CsEvYield { } ) , CsEvReleased { } ) , cs_unlocks ( cs_step ( CsOpening { } , CsEvLoadFailed { } ) , CsEvReleased { } ) ) , Bool.and ( cs_unlocks ( cs_step ( CsOff { } , CsEvGranted { } ) , CsEvReleased { } ) , cs_unlocks ( cs_step ( CsStuck { } , CsEvRecheck { } ) , CsEvReleased { } ) ) ) == True { } : Bool }
+# promise cs_release_paths_unlock: every path that ends the server's use of the card (a yield, a failed load, a grant that came too late, a repeated device check) gives the lock back once the device check passes.
+# harm cs_release_paths_unlock: a path that never unlocks keeps every other job off the card with nothing running on it.
+d3aaa1b16484f5d4  cs_released_by_release_time  law cs_released_by_release_time : for + w : Nat for + r : Nat for + e : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat { cs_idle_action ( CsHeld { } , 0n , False { } , False { } , w , Nat.add ( 1n + r , e ) , ws , ys , ps , fs , 1n + r ) == CsRelease { } : CsAction }
+# promise cs_released_by_release_time: with the long release time set, an idle engine with no hold releases the card once it has idled that long, whoever waits.
+# harm cs_released_by_release_time: a release rule that never fires keeps the card through the night when an agent could have used it.
+bc9c59963ec8ec7f  cs_releases_only_held  law cs_releases_only_held : for + st : CsState for + a : Nat for hold : Bool for park : Bool for + w : Nat for + i : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + rs : Nat { Bool.and ( Bool.not ( cs_is_held ( st ) ) , cs_is_release ( cs_idle_action ( st , a , hold , park , w , i , ws , ys , ps , fs , rs ) ) ) == False { } : Bool }
+# promise cs_releases_only_held: only a server with the engine on the card releases on an idle rule (never while it loads, waits or releases).
+# harm cs_releases_only_held: a release during the load closes the device in the middle of its set-up.
+57b3eb3bf9b90589  cs_reopen_needs_lock_and_device  law cs_reopen_needs_lock_and_device : for + s : CsState for + parked : Bool for + stopping : Bool for + lost : Bool for + active : Bool for + in_release : Bool { Bool.and ( cs_may_reopen ( s , parked , stopping , lost , active , in_release ) , Bool.or ( Bool.not ( cs_is_held ( s ) ) , Bool.or ( Bool.or ( parked , Bool.or ( stopping , lost ) ) , Bool.not ( cs_device_free ( active , in_release ) ) ) ) ) == False { } : Bool }
+# promise cs_reopen_needs_lock_and_device: another model is loaded without queueing only by a server that holds the card, is neither parked nor stopping, with its lock not lost and the device free.
+# harm cs_reopen_needs_lock_and_device: a server whose lock was broken reopens the device beside the next job.
+41482699dfe45a23  cs_reopen_opens  law cs_reopen_opens : { Bool.and ( cs_starts_open ( CsHeld { } , CsEvReopen { } ) , cs_may_open ( cs_step ( CsHeld { } , CsEvReopen { } ) ) ) == True { } : Bool }
+# promise cs_reopen_opens: a server that holds the card can load another model without giving the lock back.
+# harm cs_reopen_opens: a model switch that cannot reopen leaves the request without an engine, or the lock held by none.
+a0c43e8c4fe35591  cs_request_wants_ticket  law cs_request_wants_ticket : for + w : Nat { cs_wants_ticket ( 1n + w , False { } , False { } , False { } , False { } ) == True { } : Bool }
+# promise cs_request_wants_ticket: a waiting request gets a ticket when the server is neither parked, nor stopping, nor in the pause after a refusal, nor still ending its last waiter.
+# harm cs_request_wants_ticket: a request with no ticket waits forever.
+7c9bddaad0be1933  cs_stuck_left_only_by_recheck  law cs_stuck_left_only_by_recheck : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( cs_is_stuck ( s ) , Bool.not ( cs_is_stuck ( cs_step ( s , ev ) ) ) ) , Bool.not ( cs_ev_is_recheck ( ev ) ) ) == False { } : Bool }
+# promise cs_stuck_left_only_by_recheck: a stuck server goes on only after the device was looked at again.
+# harm cs_stuck_left_only_by_recheck: a release that goes on without a new look gives the card away over a busy device, or is never finished.
+b272638ee1e7179b  cs_stuck_only_after_failed_release  law cs_stuck_only_after_failed_release : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( Bool.not ( cs_is_stuck ( s ) ) , cs_is_stuck ( cs_step ( s , ev ) ) ) , Bool.not ( cs_ev_is_release_stuck ( ev ) ) ) == False { } : Bool }
+# promise cs_stuck_only_after_failed_release: the server is stuck only after a release that did not complete.
+# harm cs_stuck_only_after_failed_release: a server that calls itself stuck refuses requests with the card free.
+aef4d9c873baad90  cs_ticket_or_lock  law cs_ticket_or_lock : for + s : CsState { Bool.and ( cs_has_ticket ( s ) , cs_holds_lock ( s ) ) == False { } : Bool }
+# promise cs_ticket_or_lock: the server never waits in the queue for a card it already holds.
+# harm cs_ticket_or_lock: a ticket beside the lock would hand the server a second grant, or block every job behind it.
+54e6cc0b70d0f9c4  cs_turn_of_granted_and_held  law cs_turn_of_granted_and_held : { Bool.and ( cs_has_turn ( cs_step ( CsQueued { } , CsEvGranted { } ) ) , cs_has_turn ( cs_step ( CsOpening { } , CsEvLoaded { } ) ) ) == True { } : Bool }
+# promise cs_turn_of_granted_and_held: a server that was granted the card, and one whose engine is on it, have the turn.
+# harm cs_turn_of_granted_and_held: a granted server that never gets its turn keeps its requests waiting with the card in hand.
+ea9b96567a9a79fa  cs_turn_only_in_use  law cs_turn_only_in_use : for + s : CsState { Bool.and ( cs_has_turn ( s ) , Bool.not ( Bool.and ( cs_holds_lock ( s ) , Bool.or ( cs_is_opening ( s ) , cs_is_held ( s ) ) ) ) ) == False { } : Bool }
+# promise cs_turn_only_in_use: the server has the card's turn only while it loads or holds the engine under the queue's lock.
+# harm cs_turn_only_in_use: a request that goes on without the turn opens the device beside another job, or beside a release that has not finished.
+6e07b93c58440531  cs_unlisted_lock_released  law cs_unlisted_lock_released : { cs_release_done ( True { } , False { } ) == True { } : Bool }
+# promise cs_unlisted_lock_released: with the device free and the server no longer listed as the holder, the release is complete.
+# harm cs_unlisted_lock_released: a release that never completes leaves the server stuck with the card free.
+87967860455d0e5d  cs_unlock_only_after_release  law cs_unlock_only_after_release : for + s : CsState for + ev : CsEvent { Bool.and ( cs_unlocks ( s , ev ) , Bool.not ( Bool.and ( cs_is_yielding ( s ) , cs_ev_is_released ( ev ) ) ) ) == False { } : Bool }
+# promise cs_unlock_only_after_release: the queue's lock is given back only when a release finishes with its device check passed.
+# harm cs_unlock_only_after_release: giving the lock back while the engine may still hold the device lets the next job open it on top.
+079178bd221bc4aa  cs_unlocks_only_in_release  law cs_unlocks_only_in_release : for + s : CsState for + free : Bool { Bool.and ( cs_may_unlock ( s , free ) , Bool.not ( cs_unlocks ( s , CsEvReleased { } ) ) ) == False { } : Bool }
+# promise cs_unlocks_only_in_release: the lock is given back only where that ends the release.
+# harm cs_unlocks_only_in_release: a lock given back under a loaded engine lets the next job open the device on top.
+a3f9a0be952b0a5e  cs_unused_grant_returns  law cs_unused_grant_returns : for + g : Nat for + e : Nat { cs_abandons_open ( False { } , 0n , Nat.add ( g , e ) , g , False { } , False { } , False { } ) == True { } : Bool }
+# promise cs_unused_grant_returns: a granted card that no load and no request uses is given back once the grace time has passed.
+# harm cs_unused_grant_returns: a grant nobody uses keeps every other job off the card.
+2198b07e879ff5b3  cs_use_ends_only_by_release  law cs_use_ends_only_by_release : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( cs_has_turn ( s ) , Bool.not ( cs_has_turn ( cs_step ( s , ev ) ) ) ) , Bool.not ( cs_ev_ends_use ( ev ) ) ) == False { } : Bool }
+# promise cs_use_ends_only_by_release: a server in its turn leaves it only when the load failed or the engine is given up.
+# harm cs_use_ends_only_by_release: an engine dropped for an unrelated event interrupts a running reply.
+e3e8871bd409a782  cs_use_starts_only_at_grant  law cs_use_starts_only_at_grant : for + s : CsState for + ev : CsEvent { Bool.and ( Bool.and ( Bool.not ( cs_has_turn ( s ) ) , cs_has_turn ( cs_step ( s , ev ) ) ) , Bool.not ( Bool.and ( cs_has_ticket ( s ) , cs_ev_is_grant ( ev ) ) ) ) == False { } : Bool }
+# promise cs_use_starts_only_at_grant: the server's turn starts only when the queue grants a waiting server the card.
+# harm cs_use_starts_only_at_grant: a server that counts as on the card after its engine was dropped serves on a device another job may open.
+e3c3372272c681f6  cs_waiter_gets_card  law cs_waiter_gets_card : for + w : Nat for + e : Nat for + ws : Nat for + ys : Nat for + ps : Nat for + fs : Nat for + rs : Nat { cs_idle_action ( CsHeld { } , 0n , False { } , False { } , 1n + w , Nat.add ( ys , e ) , ws , ys , ps , fs , rs ) == CsRelease { } : CsAction }
+# promise cs_waiter_gets_card: a waiting job gets the card once the server has idled the yield time, unless hold is set.
+# harm cs_waiter_gets_card: a yield rule that never fires lets one chat keep every agent off the card.
+07a18db410c726df  cs_want_joins_queue  law cs_want_joins_queue : { cs_joins_queue ( CsOff { } , CsEvWant { } ) == True { } : Bool }
+# promise cs_want_joins_queue: a request that finds the server off the card puts it in the queue.
+# harm cs_want_joins_queue: a request that never queues waits forever, or opens the device without a grant.
+f9ac557cbb1d8988  cs_wanted_grant_stays  law cs_wanted_grant_stays : for loading : Bool for + w : Nat for + t : Nat for + g : Nat { cs_abandons_open ( loading , 1n + w , t , g , False { } , False { } , False { } ) == False { } : Bool }
+# promise cs_wanted_grant_stays: a granted card is not given back while a request waits for it, unless the server is closing.
+# harm cs_wanted_grant_stays: the request the card was granted for would queue again.
 f63d6f88affafb04  ctx_for_prompt_admits  law ctx_for_prompt_admits : for + p : Nat for + extra : Nat { prompt_admitted ( 1n + p , Nat.add ( ctx_for_prompt ( 1n + p ) , extra ) ) == True { } : Bool }
 # promise ctx_for_prompt_admits: a capacity of at least ctx_for_prompt(p) admits a non-empty prompt of p tokens, also after it is rounded up to whole cache chunks
 # harm ctx_for_prompt_admits: a calibration load would refuse its own longest prompt after the engine had loaded
@@ -289,6 +532,22 @@ d4693a8dd7591b7b  ds_accept_cap_inside_step  law ds_accept_cap_inside_step : for
 46b9f5bc99d7fc08  ds_area_chunks_in_context  law ds_area_chunks_in_context : for + t : Nat for + area : Nat for + max_chunks : Nat { Nat.is_le ( ds_area_chunks ( t , area , max_chunks ) , max_chunks ) == True { } : Bool }
 # promise ds_area_chunks_in_context: the chunk count a width is sized at is one of the context's.
 # harm ds_area_chunks_in_context: a step graph over more chunks than the context has names K / V cache chunks that do not exist.
+3d0e56987fbd3e0c  ds_chain_block_covers_step  law ds_chain_block_covers_step : for + t : Nat for + l : Nat { ds_width_in_step ( t , ds_chain_block ( t , l ) , l ) == True { } : Bool }
+# promise ds_chain_block_covers_step: a step's rows beyond a chain's block are all lookup rows, so every row a step verifies has an id the step before it wrote.
+# harm ds_chain_block_covers_step: the row left over verifies a draft id no step wrote, in an id tensor sized for the block and its lookup rows.
+a3731236a8ff7d49  ds_chain_block_fits_step  law ds_chain_block_fits_step : for + t : Nat for + l : Nat for + ok : { Nat.is_le ( 2n , ds_chain_block ( t , l ) ) == True { } : Bool } { ds_step_rows_fit ( ds_chain_block ( t , l ) , l , t ) == True { } : Bool }
+# promise ds_chain_block_fits_step: whenever a chain is left a draft, its block and the lookup rows together are admitted for the step they share.
+# harm ds_chain_block_fits_step: the state rings, the emitted record and the id buffers are sized for the widest step; a longer block names rows no step has.
+ce1e99b81feb7483  ds_chain_left_keeps_some  law ds_chain_left_keeps_some : for + k : Nat for + f : Nat for + tail : Bool { Nat.is_le ( 1n , ds_chain_left ( 1n + k , 1n + f , tail ) ) == True { } : Bool }
+# promise ds_chain_left_keeps_some: after a step that wrote drafts, the next step may verify at least one when a full step hands one on.
+28439847ca62d762  ds_chain_left_keeps_tail  law ds_chain_left_keeps_tail : for + f : Nat { Nat.is_le ( 1n , ds_chain_left ( 0n , 1n + f , True { } ) ) == True { } : Bool }
+# promise ds_chain_left_keeps_tail: after a one-row step that ran the drafter and the lookup tail, the next step may verify at least one draft.
+1c09f6adee6d05b7  ds_chain_left_nothing_written  law ds_chain_left_nothing_written : for + full : Nat { ds_chain_left ( 0n , full , False { } ) == 0n : Nat }
+# promise ds_chain_left_nothing_written: after a step that wrote no drafts, the next step verifies none.
+# harm ds_chain_left_nothing_written: the next step verifies draft ids of an older step and searches a token history with rows never written, whose values become embedding indices.
+44bf41b0955d7157  ds_chain_left_within_full  law ds_chain_left_within_full : for + k : Nat for + full : Nat for + tail : Bool { Nat.is_le ( ds_chain_left ( k , full , tail ) , full ) == True { } : Bool }
+# promise ds_chain_left_within_full: the next step never verifies more drafts than a full step hands on.
+# harm ds_chain_left_within_full: the rows past them verify ids no step wrote.
 33b5711274c7c96f  ds_ctx_rows_linear_without_ring  law ds_ctx_rows_linear_without_ring : for l : Nat { ds_ctx_rows ( 0n , l ) == l : Nat }
 89f184e7cd33ee14  ds_ctx_rows_never_exceed_linear  law ds_ctx_rows_never_exceed_linear : for + ring : Nat for + l : Nat { Nat.is_le ( ds_ctx_rows ( ring , l ) , l ) == True { } : Bool }
 b48c8a581f14cf08  ds_draft_rows_inside_vocab  law ds_draft_rows_inside_vocab : for + a : Nat for + v : Nat for h : Bool { Nat.is_le ( ds_draft_rows ( Nat.min ( a , v ) , v , h ) , v ) == True { } : Bool }
@@ -436,6 +695,10 @@ c56db214000114fc  ds_width_in_step_bound  law ds_width_in_step_bound : for + t :
 # harm ds_width_in_step_bound: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
 cd93126fa37e0813  ds_width_in_step_takes_all_ids  law ds_width_in_step_takes_all_ids : for + b : Nat for + l : Nat { ds_width_in_step ( Nat.add ( b , l ) , b , l ) == True { } : Bool }
 # promise ds_width_in_step_takes_all_ids: a step with exactly the rows of the block and its lookup rows is listed.
+649e4d88ecd41c7f  dt_pad_covers_padded_rows  law dt_pad_covers_padded_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( dt_pad_from ( rows , tile , row ) , Nat.mul ( rows , row ) ) , Nat.is_le ( Nat.mul ( tile , row ) , Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) ) ) == True { } : Bool }
+# promise dt_pad_covers_padded_rows: Every row written to a tap buffer past the tile's own rows lies in the range that is zeroed.
+350fd8c358b69cb1  dt_pad_keeps_own_rows  law dt_pad_keeps_own_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.min ( rows , tile ) , row ) , dt_pad_from ( rows , tile , row ) ) , Nat.is_le ( Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) , Nat.mul ( tile , row ) ) ) == True { } : Bool }
+# promise dt_pad_keeps_own_rows: The zeroed range of a tap buffer keeps every one of the tile's own rows and ends with the written rows.
 a09474b00bc19d2b  effective_max_new_le_room  law effective_max_new_le_room : for unb : Bool for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( unb , req , p , lmax ) , prompt_room ( p , lmax ) ) == True { } : Bool }
 8295eac7f6a6dfeb  effective_max_new_respects_req  law effective_max_new_respects_req : for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( False { } , req , p , lmax ) , req ) == True { } : Bool }
 # promise effective_max_new_respects_req: effective_max_new with req_unbounded=False never exceeds req_max_new
@@ -2126,6 +2389,8 @@ c385df6ef65fb240  ln_cost_own_kept  law ln_cost_own_kept : for + b : Nat for + c
 # promise ln_cursor_never_past_emitted: a step moves a lane's cursor at most over the rows it accepted.
 e6ce37735cf24bee  ln_cursor_never_past_rows  law ln_cursor_never_past_rows : for + c : Nat for + e : Nat for + r : Nat { Nat.is_le ( ln_lane_cursor_next ( c , e , r ) , Nat.add ( c , r ) ) == True { } : Bool }
 # promise ln_cursor_never_past_rows: a step moves a lane's cursor only over rows the step wrote.
+7b36732c9f42b125  ln_dense_keeps_lanes  law ln_dense_keeps_lanes : for + a : Bool for + r : Bool for + c : Bool for + b : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( False { } , a , r , c , b , d ) == True { } : Bool }
+# promise ln_dense_keeps_lanes: the rule for mixture-of-experts models never takes a dense model's lanes away.
 ae7e697de821a522  ln_drafter_never_plain  law ln_drafter_never_plain : for + d : Bool for + b : Bool { ln_ld_is_none ( ln_lane_drafter_of ( True { } , d , b ) ) == False { } : Bool }
 # promise ln_drafter_never_plain: a load with a drafter is never judged as plain decode by the lane rule.
 04929caaa3dc95e3  ln_drain_left_only_by_release  law ln_drain_left_only_by_release : for + ev : LaneEvent { Bool.or ( ln_ev_is_release ( ev ) , ln_is_drain ( ln_step ( LnDrain { } , ev ) ) ) == True { } : Bool }
@@ -2180,6 +2445,18 @@ dd0df277e44fd2b1  ln_lane_io_counts_each  law ln_lane_io_counts_each : for + c :
 # promise ln_lane_io_counts_each: the plan counts every io scalar of the batched steps.
 ceb04216f442329f  ln_lane_io_counts_rounded  law ln_lane_io_counts_rounded : for + c : Nat for + e : Nat { Nat.is_le ( Nat.mul ( c , ln_lane_buf_bytes ( e ) ) , ln_lane_io_bytes ( c , e ) ) == True { } : Bool }
 # promise ln_lane_io_counts_rounded: the plan counts every io buffer of the batched steps as the arena allocates it.
+3b12921b2ffc6c21  ln_lane_kind_dspine_is_dspine  law ln_lane_kind_dspine_is_dspine : for + h : Bool for + k : DraftKind for + b : Bool { Bool.and ( ln_ld_is_dspine ( ln_lane_kind ( h , k , b ) ) , Bool.not ( ln_dk_is_dspine ( k ) ) ) == False { } : Bool }
+# promise ln_lane_kind_dspine_is_dspine: a load is judged as DSpine only when its drafter is DSpine.
+9258e254e3ba3755  ln_lane_kind_known_gets_lanes  law ln_lane_kind_known_gets_lanes : for + k : DraftKind { Bool.or ( Bool.not ( ln_dk_has_batched ( k ) ) , ln_drafter_ok ( ln_lane_kind ( True { } , k , True { } ) ) ) == True { } : Bool }
+# promise ln_lane_kind_known_gets_lanes: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+3fd45a4c7a1e679a  ln_lane_kind_never_plain  law ln_lane_kind_never_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( True { } , k , b ) ) == False { } : Bool }
+# promise ln_lane_kind_never_plain: a load with a drafter is never judged as plain decode, whichever its drafter.
+c68dfdd510d28d07  ln_lane_kind_none_is_plain  law ln_lane_kind_none_is_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( False { } , k , b ) ) == True { } : Bool }
+# promise ln_lane_kind_none_is_plain: a load without a drafter is judged as plain decode, whatever else is passed.
+0e548c37d2c5a3f8  ln_lane_kind_other_no_lanes  law ln_lane_kind_other_no_lanes : for + b : Bool { ln_drafter_ok ( ln_lane_kind ( True { } , DkOther { } , b ) ) == False { } : Bool }
+# promise ln_lane_kind_other_no_lanes: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+86215115c441144d  ln_lane_kind_unbatched_no_lanes  law ln_lane_kind_unbatched_no_lanes : for + k : DraftKind { ln_drafter_ok ( ln_lane_kind ( True { } , k , False { } ) ) == False { } : Bool }
+# promise ln_lane_kind_unbatched_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
 f8d87289b37f0fcf  ln_lane_ring_rows_is_asked  law ln_lane_ring_rows_is_asked : for + n : Nat for + w : Nat for + r : Bool { Bool.or ( Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , n ) , Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , w ) ) == True { } : Bool }
 # promise ln_lane_ring_rows_is_asked: a lane's state rings hold the rows of one of the widths it may verify at.
 6ab9c7ea747fc212  ln_lane_verify_keeps_asked  law ln_lane_verify_keeps_asked : for f : VerifyForm for + n : Nat { ln_lane_verify ( True { } , f , n ) == f : VerifyForm }
@@ -2204,6 +2481,8 @@ c3fa29078370a38d  ln_lanes_need_engine  law ln_lanes_need_engine : for + d : Lan
 # promise ln_lanes_need_engine: an engine without batched steps is never given lanes, whatever its drafter.
 640e1ce3eba53008  ln_lanes_never_calibrating  law ln_lanes_never_calibrating : for + e : Bool for + d : LaneDrafter { ln_lanes_ok ( e , d , True { } ) == False { } : Bool }
 # promise ln_lanes_never_calibrating: a calibration load is never given lanes.
+eabe8653eabd2888  ln_moe_cached_no_lanes  law ln_moe_cached_no_lanes : for + a : Bool for + r : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( True { } , a , r , True { } , False { } , d ) == False { } : Bool }
+# promise ln_moe_cached_no_lanes: a mixture-of-experts load whose experts are kept behind a cache that serves one step at a time is never given lanes.
 9077088cb191c7e0  ln_never_passes_younger  law ln_never_passes_younger : for + r : Nat for + e : Nat { ln_passes_over ( Nat.add ( r , e ) , r ) == False { } : Bool }
 # promise ln_never_passes_younger: a request never counts as passing over a waiter for the card that arrived after it.
 ec1806058792e6c2  ln_next_admits_only_waiting  law ln_next_admits_only_waiting : for + i : Bool for + b : Bool { ln_sm_admits ( ln_session_next ( i , False { } , b ) ) == False { } : Bool }
@@ -2226,6 +2505,12 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
+6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }
+# promise ln_pack_end_apart: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s : Nat for + r : Nat for + i : Nat { Bool.and ( Nat.is_lt ( i , r ) , Bool.not ( Nat.is_lt ( Nat.add ( s , i ) , ln_pack_end ( s , r ) ) ) ) == False { } : Bool }
+# promise ln_pack_end_holds_rows: every row of a slot lies inside the packed tensor, whatever slots come before it
+6af656129750a80d  ln_pack_end_no_gap  law ln_pack_end_no_gap : for + s : Nat for + r : Nat { Nat.sub ( ln_pack_end ( s , r ) , s ) == r : Nat }
+# promise ln_pack_end_no_gap: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
 29f0b746463b60c9  ln_parity_alternates  law ln_parity_alternates : for + p : Nat { Bool.or ( Nat.is_gt ( p , 1n ) , Nat.is_ne ( ln_lane_parity_next ( p ) , p ) ) == True { } : Bool }
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
@@ -2672,6 +2957,81 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+e559764091e63e8d  mp_code_budget_gives_rest  law mp_code_budget_gives_rest : for + nq : Nat for + ne : Nat for + eb : Nat for + sc : Nat for + x : Nat { Bool.and ( mp_reserve_ok ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , Bool.not ( Nat.is_lt ( mp_code_budget ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , x ) ) ) == True { } : Bool }
+# promise mp_code_budget_gives_rest: a cap that holds the prefill's BF16 staging and every expert's scales is taken, and the codes get everything the cap has beyond them.
+# harm mp_code_budget_gives_rest: a cap that can be served would be refused, or HBM the operator granted would stay unused and the passes would copy more experts.
+e73aa34be643d4ae  mp_code_budget_leaves_reserve  law mp_code_budget_leaves_reserve : for + nq : Nat for + ne : Nat for + eb : Nat for + sc : Nat for + budget : Nat for + used : Nat { Bool.and ( Bool.and ( mp_reserve_ok ( budget , mp_reserve ( 1n + nq , ne , eb , sc ) ) , Nat.is_le ( used , mp_code_budget ( budget , mp_reserve ( 1n + nq , ne , eb , sc ) ) ) ) , Nat.is_lt ( budget , Nat.add ( used , Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) ) ) ) == False { } : Bool }
+# promise mp_code_budget_leaves_reserve: the codes of packed slots that keep to their share of the cap, the prefill's BF16 staging and every expert's scales together stay within the cap.
+# harm mp_code_budget_leaves_reserve: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+7edd1053a0aa3900  mp_cols_admitted  law mp_cols_admitted : for + few : Nat for + q : Nat for + sq : Nat for + x : Nat { Bool.and ( mp_cols_ok ( Nat.mul ( few , 128n ) , Nat.add ( few , x ) , few , 1n + sq ) , mp_cols_ok ( Nat.mul ( Nat.mul ( q , 1n + sq ) , 128n ) , Nat.add ( Nat.mul ( q , 1n + sq ) , x ) , few , 1n + sq ) ) == True { } : Bool }
+# promise mp_cols_admitted: a width of whole blocks in a count the kernel takes, within its table, is admitted.
+# harm mp_cols_admitted: a model the kernels can serve would be refused the packed tier.
+744f2925bdd2b8b9  mp_cols_covered  law mp_cols_covered : for + d : Nat for + cap : Nat for + few : Nat for + step : Nat { Bool.and ( mp_cols_ok ( d , cap , few , step ) , Bool.not ( Bool.and ( Nat.is_eq ( Nat.mul ( mp_blocks ( d ) , 128n ) , d ) , Nat.is_le ( mp_blocks ( d ) , cap ) ) ) ) == False { } : Bool }
+# promise mp_cols_covered: an admitted matrix width is covered exactly by its scale blocks, and they fit the kernel's table of scale vectors.
+# harm mp_cols_covered: the last weights of every row would be expanded with no scale, or with one read past the table.
+256288b3ee249b12  mp_cols_unrolled  law mp_cols_unrolled : for + d : Nat for + cap : Nat for + few : Nat for + step : Nat { Bool.and ( mp_cols_ok ( d , cap , few , step ) , Bool.not ( Bool.or ( Nat.is_eq ( mp_blocks ( d ) , few ) , Nat.is_eq ( Nat.mod ( mp_blocks ( d ) , step ) , 0n ) ) ) ) == False { } : Bool }
+# promise mp_cols_unrolled: an admitted matrix width has one of the block counts the expansion kernel's loops are unrolled for.
+# harm mp_cols_unrolled: the kernel would read scale vectors it never loaded and write rows past the matrix.
+7003255d6787d253  mp_entries_cover_pass  law mp_entries_cover_pass : for + k : Nat for + t : Nat { Nat.is_lt ( mp_entries ( k , t ) , Nat.mul ( k , t ) ) == False { } : Bool }
+# promise mp_entries_cover_pass: the expanded matrices of a pass have an entry for every assignment of its rows.
+# harm mp_entries_cover_pass: two experts of a pass would share an entry and one row would be computed with the other's weights.
+805caa22b8c8675e  mp_expert_bf16_covers  law mp_expert_bf16_covers : for + h : Nat for + f : Nat { Nat.is_lt ( mp_expert_bf16 ( h , f ) , Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) ) == False { } : Bool }
+# promise mp_expert_bf16_covers: the bytes a plan counts for an expert in BF16 cover two bytes per weight of both matrices.
+# harm mp_expert_bf16_covers: the BF16 layers would take more HBM than the plan counted, past the operator's cap.
+54d3b18f6ca9d6e3  mp_expert_bf16_no_more  law mp_expert_bf16_no_more : for + h : Nat for + f : Nat { Nat.is_lt ( Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) , mp_expert_bf16 ( h , f ) ) == False { } : Bool }
+# promise mp_expert_bf16_no_more: the bytes a plan counts for an expert in BF16 are no more than two per weight of both matrices.
+# harm mp_expert_bf16_no_more: a cap that holds the experts would be refused, or layers packed for nothing.
+4ed2a4a1ae969b26  mp_expert_covers_tensors  law mp_expert_covers_tensors : for + h : Nat for + f : Nat { Nat.is_lt ( mp_expert_packed ( h , f ) , Nat.add ( Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) , Nat.add ( Nat.mul ( 2n , Nat.mul ( Nat.div ( h , 128n ) , Nat.div ( Nat.mul ( 2n , f ) , 128n ) ) ) , Nat.mul ( 2n , Nat.mul ( Nat.div ( f , 128n ) , Nat.div ( h , 128n ) ) ) ) ) ) == False { } : Bool }
+# promise mp_expert_covers_tensors: the bytes a plan counts for a packed expert cover its codes and the scales of every block of both matrices.
+# harm mp_expert_covers_tensors: the packed layers would take more HBM than the plan counted, past the operator's cap.
+1037db5517fff946  mp_expert_packed_smaller  law mp_expert_packed_smaller : for + h : Nat for + f : Nat { Nat.is_lt ( Nat.mul ( 2n , Nat.add ( Nat.mul ( h , Nat.mul ( 2n , f ) ) , Nat.mul ( f , h ) ) ) , mp_expert_packed ( h , f ) ) == False { } : Bool }
+# promise mp_expert_packed_smaller: a packed expert never counts for more than the same weights in BF16, two bytes each.
+# harm mp_expert_packed_smaller: packing layers would take HBM instead of making room, and a cap that fits would be refused.
+3b5fb99a19e6182c  mp_hot_experts_in_table  law mp_hot_experts_in_table : for + need : Nat for + x : Nat for + eb : Nat for + y : Nat for + pb : Nat for + cap : Nat for + goal : Nat for + lq : Nat for + lp0 : Nat { Nat.is_eq ( mp_hot_each ( mp_hot_plan ( 1n + lq , Nat.add ( 1n + cap , y ) , eb , pb , Nat.add ( mp_bytes ( 1n + lq , Nat.add ( 1n + cap , y ) , eb , pb , 1n + lq ) , x ) , need , cap , goal , lp0 ) ) , 0n ) == True { } : Bool }
+# promise mp_hot_experts_in_table: a layer has hot slots only when the kernel's slot table has an entry for every expert of the layer.
+# harm mp_hot_experts_in_table: the kernel would read and write the entry of a later expert past the end of its table.
+cf3754e2a0732b5e  mp_hot_fits_budget  law mp_hot_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Bool.and ( Nat.is_lt ( 0n , mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) , Nat.is_lt ( budget , Nat.add ( mp_bytes ( n , ne , eb , pb , mp_hot_layers ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) , Nat.mul ( Nat.mul ( mp_hot_layers ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) , mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) , eb ) ) ) ) == False { } : Bool }
+# promise mp_hot_fits_budget: the BF16 layers, the packed layers, their hot slots and the prefill's BF16 layer together stay within the cap.
+# harm mp_hot_fits_budget: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+75e28d357b7e2f57  mp_hot_holds_pass  law mp_hot_holds_pass : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Bool.and ( Nat.is_lt ( 0n , mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) , Nat.is_lt ( mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) , need ) ) == False { } : Bool }
+# promise mp_hot_holds_pass: a layer with hot slots has at least as many as one pass needs experts, so a pass never gives away a slot it reads.
+# harm mp_hot_holds_pass: an expert would be expanded over another one the same pass still reads, and the text would differ from K=0.
+ab0ae19a9c0880f3  mp_hot_layers_within  law mp_hot_layers_within : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Bool.and ( Nat.is_le ( lp0 , n ) , Nat.is_lt ( n , mp_hot_layers ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) ) == False { } : Bool }
+# promise mp_hot_layers_within: a plan never packs more layers than the model has.
+# harm mp_hot_layers_within: the plan would count bytes of layers that do not exist and pack the wrong ones.
+3f7a0a208cf56eaa  mp_hot_none_unchanged  law mp_hot_none_unchanged : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Bool.and ( Nat.is_eq ( mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) , 0n ) , Bool.not ( Nat.is_eq ( mp_hot_layers ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) , lp0 ) ) ) == False { } : Bool }
+# promise mp_hot_none_unchanged: a plan without hot slots packs the layers the plan before it packed.
+# harm mp_hot_none_unchanged: layers that fit in BF16 would be packed and expanded in every pass for nothing.
+0c8f1c95c315788e  mp_hot_slots_when_room  law mp_hot_slots_when_room : for + pb : Nat for + need : Nat for + x : Nat for + e : Nat for + y : Nat for + z : Nat for + g : Nat for + lq : Nat for + d : Nat { Nat.is_lt ( mp_hot_each ( mp_hot_plan ( Nat.add ( 1n + lq , d ) , Nat.add ( need , y ) , 1n + e , pb , Nat.add ( mp_bytes ( Nat.add ( 1n + lq , d ) , Nat.add ( need , y ) , 1n + e , pb , Nat.add ( 1n + lq , d ) ) , Nat.add ( Nat.mul ( need , Nat.mul ( Nat.add ( 1n + lq , d ) , 1n + e ) ) , x ) ) , need , Nat.add ( Nat.add ( need , y ) , z ) , 1n + g , 1n + lq ) ) , need ) == False { } : Bool }
+# promise mp_hot_slots_when_room: a cap with room beside the all-packed layout for the experts of one pass in every layer gives the packed layers at least that many slots.
+# harm mp_hot_slots_when_room: a cap that could keep the hot experts ready would expand every expert again in every pass.
+4cae53612bf0aa38  mp_hot_within_table  law mp_hot_within_table : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Nat.is_lt ( cap , mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) == False { } : Bool }
+# promise mp_hot_within_table: the slots of a layer never outnumber the entries of the kernel's slot table.
+# harm mp_hot_within_table: the kernel would keep a slot's expert past the end of its table and lose it, or write over the next layer's tensors.
+0a48b8ff1484dd9a  mp_pass_row_admitted  law mp_pass_row_admitted : for + k : Nat for + x : Nat { mp_pass_ok ( k , 1n , Nat.add ( k , x ) ) == True { } : Bool }
+# promise mp_pass_row_admitted: a pass of one row whose experts fit the table is admitted.
+# harm mp_pass_row_admitted: every model would be refused the packed tier.
+ca201d859ab92be8  mp_pass_within_table  law mp_pass_within_table : for + k : Nat for + t : Nat for + cap : Nat { Bool.and ( mp_pass_ok ( k , t , cap ) , Nat.is_lt ( cap , Nat.mul ( k , t ) ) ) == False { } : Bool }
+# promise mp_pass_within_table: an admitted pass numbers no more assignments than the numbering kernel's table holds.
+# harm mp_pass_within_table: the kernel would write past its table and expand the wrong experts.
+af64d60ffeca8111  mp_plan_fits_budget  law mp_plan_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Bool.not ( mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) , Nat.is_lt ( budget , Nat.add ( Nat.add ( Nat.mul ( Nat.mul ( Nat.sub ( n , mp_counted ( mp_plan ( n , ne , eb , pb , budget ) , n , n ) ) , ne ) , eb ) , Nat.mul ( Nat.mul ( mp_counted ( mp_plan ( n , ne , eb , pb , budget ) , n , n ) , ne ) , pb ) ) , Nat.mul ( mp_stage_count ( mp_layers ( mp_plan ( n , ne , eb , pb , budget ) ) , ne ) , eb ) ) ) ) == False { } : Bool }
+# promise mp_plan_fits_budget: the routed experts a plan lays out (the layers it packs, counted one by one, the others in BF16, and the prefill's staging) never take more HBM than the cap.
+# harm mp_plan_fits_budget: the load would allocate past the operator's cap and take the HBM it was meant to leave for context.
+b7689288842492ad  mp_plan_keeps_all_packed  law mp_plan_keeps_all_packed : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Nat.is_le ( Nat.add ( Nat.add ( Nat.mul ( Nat.mul ( Nat.sub ( n , n ) , ne ) , eb ) , Nat.mul ( Nat.mul ( n , ne ) , pb ) ) , Nat.mul ( mp_stage_count ( n , ne ) , eb ) ) , budget ) , mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) == False { } : Bool }
+# promise mp_plan_keeps_all_packed: a cap that holds every layer packed and the prefill's staging is never refused.
+# harm mp_plan_keeps_all_packed: a model the card can hold would be refused.
+1a0516920f0eb336  mp_plan_keeps_whole  law mp_plan_keeps_whole : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) == False { } : Bool }
+# promise mp_plan_keeps_whole: a cap that holds every routed expert in BF16 is never refused.
+# harm mp_plan_keeps_whole: a model that fits would not load.
+61e6bf44283d71fe  mp_stage_at_most  law mp_stage_at_most : for + ne : Nat for + p : MpPlan { Nat.is_lt ( Nat.mul ( mp_layers ( p ) , ne ) , mp_stage_count ( mp_layers ( p ) , ne ) ) == False { } : Bool }
+# promise mp_stage_at_most: the staging never holds more than the experts of the packed layers, so a plan that packs none stages none.
+# harm mp_stage_at_most: the staging tensors would take HBM no prefill reads.
+31f04aa722ce1794  mp_stage_covers_layer  law mp_stage_covers_layer : for + ne : Nat for + l : Nat for + n : Nat for + p : MpPlan { Bool.and ( Nat.is_lt ( l , n ) , Bool.and ( mp_layer_packed ( p , l , n ) , Nat.is_lt ( mp_stage_count ( mp_layers ( p ) , ne ) , ne ) ) ) == False { } : Bool }
+# promise mp_stage_covers_layer: a plan that packs a layer of the model stages at least a whole layer's experts for the prefill.
+# harm mp_stage_covers_layer: the prefill of a packed layer would expand experts past the staging tensors' end.
+58005cb4d0b2d00a  ms_alloc_accepts_plan  law ms_alloc_accepts_plan : for + p : MsPlan for + n : Nat for + ne : Nat for + need : Nat { Bool.and ( Bool.not ( ms_alloc_ok ( Nat.add ( Nat.mul ( Nat.sub ( n , ms_spill_layers ( p ) ) , ne ) , Nat.mul ( ms_spill_layers ( p ) , ms_spill_slots ( p , ne ) ) ) , ms_spill_layers ( p ) , p , n , ne ) ) , Bool.and ( Bool.not ( ms_is_refused ( p ) ) , ms_shape_ok ( n , ne , need , p ) ) ) == False { } : Bool }
+# promise ms_alloc_accepts_plan: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan that is not refused and passes the plan's shape checks.
+# harm ms_alloc_accepts_plan: every load that spills would be refused although its layout is the plan's own.
 100a1d3f2ba1f370  ms_alloc_fits_budget  law ms_alloc_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + sum : Nat for + short : Nat { Bool.and ( ms_alloc_ok ( sum , short , ms_plan ( n , ne , eb , budget , host , need ) , n , ne ) , Nat.is_lt ( budget , Nat.add ( Nat.mul ( sum , eb ) , Nat.mul ( ms_stage_count ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) , eb ) ) ) ) == False { } : Bool }
 # promise ms_alloc_fits_budget: a layout the load accepts (its slots over every layer, whichever layers spill, and the staging) takes no more HBM than the cap.
 # harm ms_alloc_fits_budget: a placement that gives some layer more slots than the plan counts would allocate past the operator's cap.
@@ -2696,6 +3056,18 @@ ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for
 f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for + t : Nat for + rows : Nat { Bool.and ( ms_pass_ok ( t , rows ) , Nat.is_lt ( ms_gate_ids ( ms_need ( k , rows ) ) , Nat.mul ( k , t ) ) ) == False { } : Bool }
 # promise ms_pass_fits_block: an admitted gated pass's expert ids fit the gate block of the plan's need.
 # harm ms_pass_fits_block: a wider pass would be admitted and its gate would write ids past its block.
+fa7d8a3b39fc3910  ms_place_keeps_resident  law ms_place_keeps_resident : for + slot : Nat for + s : Nat for + j : Nat for needed : Bool { ms_entry_staged ( ms_place ( True { } , slot , needed , s , j ) ) == False { } : Bool }
+# promise ms_place_keeps_resident: an expert in a slot is never staged, so it takes no staging position from one that is in none.
+# harm ms_place_keeps_resident: the prefill would copy experts the card already holds, run out of staging positions and be refused although the plan fits.
+9432467e34c9297d  ms_place_never_skips  law ms_place_never_skips : for + slot : Nat for + s : Nat for + j : Nat for held : Bool { ms_entry_absent ( ms_place ( held , slot , True { } , s , j ) ) == False { } : Bool }
+# promise ms_place_never_skips: an expert the prefill's rows route to always has an entry, in a slot or staged.
+# harm ms_place_never_skips: the expert would not be expanded and its rows computed with the weights an earlier layer left there.
+a92d0c469c36f001  ms_place_reads_its_own  law ms_place_reads_its_own : for + slot : Nat for + s : Nat for + j : Nat for needed : Bool { Bool.and ( Nat.is_eq ( ms_entry_index ( ms_place ( True { } , slot , needed , s , j ) ) , slot ) , Nat.is_eq ( ms_entry_index ( ms_place ( False { } , slot , True { } , s , j ) ) , ms_stage_sid ( s , j ) ) ) == True { } : Bool }
+# promise ms_place_reads_its_own: an expert in a slot is read from that slot, and one the rows route to that is in none from its own staged position.
+# harm ms_place_reads_its_own: the rows would be computed with another expert's weights.
+fea1c302ee67a2a6  ms_place_stages_missing  law ms_place_stages_missing : for + slot : Nat for + s : Nat for + j : Nat { ms_entry_staged ( ms_place ( False { } , slot , True { } , s , j ) ) == True { } : Bool }
+# promise ms_place_stages_missing: an expert the prefill's rows route to that is in no slot is staged, so the prefill copies its weights before it reads them.
+# harm ms_place_stages_missing: the rows would be computed with the codes an earlier layer or pass left at the staged position.
 8790802e1be518ce  ms_plan_all_when_fits  law ms_plan_all_when_fits : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , Bool.not ( ms_is_all ( ms_plan ( n , ne , eb , budget , host , need ) ) ) ) == False { } : Bool }
 # promise ms_plan_all_when_fits: when every expert fits under the cap, the plan keeps every expert on the card.
 # harm ms_plan_all_when_fits: a model that fits would be served with experts in host memory and every step would wait for copies it does not need.
@@ -2711,6 +3083,9 @@ f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for
 6cf39dbe6836cbd4  ms_plan_slots_within  law ms_plan_slots_within : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + l : Nat { Nat.is_le ( ms_layer_slots ( ms_plan ( n , ne , eb , budget , host , need ) , l , n , ne ) , ne ) == True { } : Bool }
 # promise ms_plan_slots_within: no layer of a plan has more slots than experts.
 # harm ms_plan_slots_within: the stacked expert tensors would be larger than the experts they hold, and the gate would accept slot numbers no expert fills.
+9e0fb75d340ad4e9  ms_stage_covers_missing  law ms_stage_covers_missing : for + p : MsPlan for + ne : Nat { Nat.is_lt ( Nat.add ( ms_spill_slots ( p , ne ) , ms_stage_count ( p , ne ) ) , ne ) == False { } : Bool }
+# promise ms_stage_covers_missing: a spilled layer's slots and the prefill's staging tensors together hold at least all of the layer's experts.
+# harm ms_stage_covers_missing: a tile that routes to every expert in no slot would need one staged expert more than the staging tensors hold, and its prefill would fail.
 70391e40cfa891f9  ms_stage_sid_distinct  law ms_stage_sid_distinct : for + s : Nat for + j : Nat { Nat.sub ( ms_stage_sid ( s , j ) , s ) == j : Nat }
 # promise ms_stage_sid_distinct: every staged position is read at its own index past the slots, so no two staged experts share a view.
 # harm ms_stage_sid_distinct: two staged experts would read the same weights and one of them would compute its rows with the other's.
@@ -2720,6 +3095,21 @@ f08ab54b4cd2246e  ms_stage_sid_past_slots  law ms_stage_sid_past_slots : for + s
 9c3c0597764d1b51  ms_stage_sid_within  law ms_stage_sid_within : for + s : Nat for + j : Nat for + x : Nat { Bool.and ( Nat.is_lt ( j , x ) , Nat.is_le ( Nat.add ( s , x ) , ms_stage_sid ( s , j ) ) ) == False { } : Bool }
 # promise ms_stage_sid_within: the j-th of x staged experts is read inside the slots and staged experts the node is given.
 # harm ms_stage_sid_within: the expert-select node would read past its last expert view.
+ce4fa652cfd553b7  ms_store_rec_within  law ms_store_rec_within : for + ne : Nat for + eb : Nat for + p : MsPlan for + li : Nat for + e : Nat { Bool.and ( Bool.and ( Nat.is_lt ( li , ms_spill_layers ( p ) ) , Nat.is_lt ( e , ne ) ) , Nat.is_lt ( ms_host_bytes ( ne , eb , p ) , Nat.add ( Nat.add ( ms_part_off ( li , Nat.mul ( ne , eb ) ) , ms_part_off ( e , eb ) ) , eb ) ) ) == False { } : Bool }
+# promise ms_store_rec_within: every record the host store's index reaches (layer li of the spilled layers, expert e of its ne) ends inside the store a plan sizes.
+# harm ms_store_rec_within: a fill or a staged copy of the last spilled layer's experts would read past the end of the host store.
+224c783ce91a3a10  msp_bytes_no_more  law msp_bytes_no_more : for + parts : Nat for + tile : Nat for + width : Nat { Nat.is_lt ( msp_off ( parts , tile , width ) , msp_bytes ( parts , tile , width ) ) == False { } : Bool }
+# promise msp_bytes_no_more: a buffer ends where the part after its last planned one would start: the load allocates no bytes no part uses.
+# harm msp_bytes_no_more: the prefill buffers would take HBM the plan needs for context or experts.
+5af3dfc93efafb6c  msp_part_step  law msp_part_step : for + t : Nat for + rows : Nat for + width : Nat { Nat.is_lt ( msp_off ( 1n + t , rows , width ) , Nat.add ( msp_off ( t , rows , width ) , Nat.mul ( rows , width ) ) ) == False { } : Bool }
+# promise msp_part_step: consecutive parts never overlap: a tile's part ends where the next tile's part starts or before.
+# harm msp_part_step: a tile would overwrite the rows of the tile before it, which a later layer of that tile still reads.
+acb860b7506201e2  msp_part_within  law msp_part_within : for + t : Nat for + parts : Nat for + rows : Nat for + tile : Nat for + width : Nat { Bool.and ( msp_room ( t , parts , rows , tile ) , Nat.is_lt ( msp_bytes ( parts , tile , width ) , Nat.add ( msp_off ( t , rows , width ) , Nat.mul ( rows , width ) ) ) ) == False { } : Bool }
+# promise msp_part_within: a part of a tile no wider than the planned one ends inside the buffer the load sized, in every buffer.
+# harm msp_part_within: a tile's rows, routing or ids would be written past the buffer, into another tensor of the load.
+b62889318e3ce45b  msp_room_planned  law msp_room_planned : for + t : Nat for + x : Nat for + rows : Nat for + y : Nat { Bool.not ( msp_room ( t , Nat.add ( 1n + t , x ) , rows , Nat.add ( rows , y ) ) ) == False { } : Bool }
+# promise msp_room_planned: every part the load planned is admitted: any tile below the planned count, of any rows up to the planned tile.
+# harm msp_room_planned: a prompt whose tiles fit the buffers would be refused in the middle of its prefill.
 c27d0e7e0a739cda  mt_chat_template_needs_one  law mt_chat_template_needs_one : for + g : Bool for + b : Bool { mt_chat_is_template ( mt_cli_chat ( g , b , False { } ) ) == False { } : Bool }
 # promise mt_chat_template_needs_one: the command line never renders a chat prompt through a template the model does not have.
 4fa2d57c6e33a109  mt_checkpoint_never_file  law mt_checkpoint_never_file : for + f : Bool for + d : Bool { mt_is_file ( mt_source ( False { } , f , d ) ) == False { } : Bool }
@@ -3204,6 +3594,12 @@ f46d8606685ae8e8  pc_commit_done_keeps_held  law pc_commit_done_keeps_held : for
 b16b3ed89d59481e  pc_commit_done_keeps_position  law pc_commit_done_keeps_position : for + s : PcSlot for + t : Nat for + d : Nat { pc_slot_tiles ( pc_commit_done ( pc_begin_write ( s , t ) , d ) ) == t : Nat }
 49ad8741d4297be9  pc_commit_empty_stays_empty  law pc_commit_empty_stays_empty : for u : Unit { pc_readable ( pc_commit ( PcEmpty { } ) ) == False { } : Bool }
 abf47b25bae0ca28  pc_commit_holds_what_was_written  law pc_commit_holds_what_was_written : for + s : PcSlot for + t : Nat { pc_slot_tiles ( pc_commit ( pc_begin_write ( s , t ) ) ) == t : Nat }
+f9c37efe68ed5932  pc_draft_complete_not_refused  law pc_draft_complete_not_refused : { pc_draft_may_resume ( True { } , False { } ) == True { } : Bool }
+# promise pc_draft_complete_not_refused: pc_draft_may_resume(True, False) is True
+457c2078da6f8860  pc_draft_other_state_refused  law pc_draft_other_state_refused : for r : Bool { pc_draft_may_resume ( r , True { } ) == False { } : Bool }
+# promise pc_draft_other_state_refused: pc_draft_may_resume returns False when other_state is True
+0c01ebe6242a80af  pc_draft_unwritten_rows_refused  law pc_draft_unwritten_rows_refused : for o : Bool { pc_draft_may_resume ( False { } , o ) == False { } : Bool }
+# promise pc_draft_unwritten_rows_refused: pc_draft_may_resume returns False when rows_by_tile is False
 df47dd1eff7d111d  pc_free_slot_first  law pc_free_slot_first : for + t : Nat for + r : Bool for + m : Bool for + ca : Nat for + r2 : Bool for + m2 : Bool for + cb : Nat { pc_victim_better ( pc_victim_class ( PcHeld { t } , r , m ) , ca , pc_victim_class ( PcEmpty { } , r2 , m2 ) , cb ) == False { } : Bool }
 814eddf55918b0c8  pc_grant_none_when_over  law pc_grant_none_when_over : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Bool.or ( pc_plan_fits ( g , sb , bp , u ) , Nat.is_eq ( pc_grant_checked ( g , sb , bp , u ) , 0n ) ) == True { } : Bool }
 831b6b69c65f6b9f  pc_grant_within_request  law pc_grant_within_request : for + g : Nat for + sb : Nat for + bp : Nat for + u : Nat { Nat.is_le ( pc_grant_checked ( g , sb , bp , u ) , g ) == True { } : Bool }

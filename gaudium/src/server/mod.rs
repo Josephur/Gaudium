@@ -45,6 +45,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::budget::SequenceBudget;
+use crate::core::card_share::{idle_releases, IdleFacts, IdleLimits};
 use crate::core::think_budget::{ThinkBudget, ThinkStep};
 use crate::core::effort::EffortLevels;
 use crate::core::lifecycle::{can_switch_resident_model, is_backend_card_released, RequestGuard};
@@ -56,11 +57,13 @@ use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
-use crate::verified::{BackendState, ReqEvent};
+use crate::verified::{BackendState, CsState, ReqEvent};
 use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
 mod a2ui;
+mod card_queue;
+pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
 mod audio_in;
 mod documents;
@@ -158,6 +161,9 @@ pub struct ServerConfig {
     pub idle_park_secs: u64,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
+    /// Membership in the card queue (`--card-queue`): the server queues for the card like any
+    /// job and gives it back by the verified idle rules. `None`: the old `--idle-park` rule.
+    pub card_queue: Option<CardQueueConfig>,
     pub api_key: Option<String>,
     /// Offer A2UI: a request that declares renderer capabilities (`gaudium_a2ui`) gets the
     /// instructions that teach the model to write interface blocks.
@@ -252,6 +258,10 @@ pub struct ModelRunOptions {
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
     pub moe_cache_host_mb: u64,
+    /// Where the experts past the cap are kept (`--moe-cache-tier`).
+    pub moe_cache_tier: crate::engine::qwen3::MoeCacheTier,
+    /// Lanes (`--parallel`) for this mixture-of-experts model (`--moe-lanes`).
+    pub moe_lanes: bool,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -350,6 +360,17 @@ impl Lifecycle {
             Self::Ready(_) => "ready",
             Self::Stopping => "stopping",
             Self::Failed(_) => "failed",
+        }
+    }
+
+    /// Where the engine stands, in the card-sharing state machine's terms (what its idle rules
+    /// look at).
+    fn as_card_state(&self) -> CsState {
+        match self {
+            Self::Parked | Self::Failed(_) => CsState::CsOff,
+            Self::Loading(_) => CsState::CsOpening,
+            Self::Ready(_) => CsState::CsHeld,
+            Self::Stopping => CsState::CsYielding,
         }
     }
 
@@ -466,14 +487,17 @@ struct AppState {
     slot: Mutex<EngineSlot>,
     /// Serializes device-level load/generate/unload operations without blocking status reads.
     card_op: Mutex<()>,
+    /// The server's membership in the card queue (`--card-queue`); `None`: not a member.
+    card: Option<Arc<card_queue::CardQueue>>,
     /// What a cancel by reply id reaches (`POST /v1/chat/completions/control`, a DELETE or a
     /// cancel of a response): every generation the reply runs.
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
     next_req_id: AtomicU64,
     hub: EventHub,
-    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V)`.
-    dtypes:
-        Mutex<HashMap<(usize, bool, bool, bool), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
+    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V, where
+    /// the routed experts are)`.
+    #[allow(clippy::type_complexity)]
+    dtypes: Mutex<HashMap<(usize, bool, bool, bool, String), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
     /// Chat requests take turns on the card through this queue (model load + generation in one turn).
     turns: TurnQueue,
     /// The MCP proxy (off unless the server was started with `--mcp-proxy`).
@@ -590,6 +614,7 @@ impl AppState {
                     .and_then(|(_, o)| o.moe_form)
                     .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
             ),
+            moe_slots: Default::default(),
             kv_dtype: self
                 .cfg
                 .per_model
@@ -625,6 +650,7 @@ impl AppState {
             facts.fp8_weights,
             facts.moe_routed,
             crate::verified::kv_is_fp8(facts.kv_dtype),
+            format!("{:?}", facts.moe_slots),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -786,25 +812,44 @@ impl AppState {
         let info = self.engine_info_json(res_idx, last_warmup_s);
         // the mock engine (`--mock-engine`) never holds the card
         let mock = self.cfg.mock_engine.is_some();
+        let mut state_str = state_str;
+        let mut detail = detail;
         let holds = !mock && (state_str == "ready" || state_str == "loading");
-        let holder_str = if holds {
-            "\"server/gaudium-rust\""
-        } else {
-            "\"\""
-        };
-        let card_holder_str = if holds {
-            "\"server/gaudium-rust\""
-        } else {
-            "null"
-        };
+        let owner = self
+            .cfg
+            .card_queue
+            .as_ref()
+            .map_or("server/gaudium-rust", |c| c.owner.as_str());
+        let mut holder = if holds { Some(owner.to_string()) } else { None };
+        // jobs that wait: this server's own requests, or (in the card queue) the other tickets
+        let mut waiting_jobs = waiting_total;
+        // a member of the card queue: where it stands there, and who has the card
+        let mut card_queue = String::new();
+        if let Some(cq) = &self.card {
+            let q = cq.status(last_warmup_s);
+            if let Some((st, d)) = q.show {
+                state_str = st;
+                detail = d;
+            }
+            holder = q.other_holder.or(q.holds.then(|| owner.to_string()));
+            waiting_jobs = q.waiters;
+            card_queue = format!(",\"card_queue\":{}", q.json);
+        }
+        let holder_str = jq(holder.as_deref().unwrap_or(""));
+        let card_holder_str = holder.as_deref().map_or("null".into(), jq);
+        let owner = jq(owner);
         let warmup_val = last_warmup_s
             .map(|v| format!("{v:.1}"))
             .unwrap_or_else(|| "null".into());
         // the last measured start of this process; unknown (null) before the first one
         let expected_ready = warmup_val.clone();
-        // this server's only idle rule: it releases the card after `--idle-park` seconds idle
-        let idle_yield = if self.cfg.idle_park_secs > 0 {
-            format!("\"idle_yield_s\":{},", self.cfg.idle_park_secs)
+        // outside the queue the only idle rule: release after `--idle-park` seconds idle
+        let (yield_s, release_s) = match &self.cfg.card_queue {
+            Some(c) => (c.limits.yield_s, c.limits.release_s),
+            None => (self.cfg.idle_park_secs, self.cfg.idle_park_secs),
+        };
+        let idle_yield = if yield_s > 0 {
+            format!("\"idle_yield_s\":{yield_s},")
         } else {
             String::new()
         };
@@ -816,18 +861,18 @@ impl AppState {
         }
         out.push_str(&format!(
             "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},\
-             \"holder\":{holder_str},\"owner\":\"server/gaudium-rust\",\"waiting_jobs\":{waiting_total},\
+             \"holder\":{holder_str},\"owner\":{owner},\"waiting_jobs\":{waiting_jobs},\
              \"idle_s\":{idle_for_s},\"idle_for_s\":{idle_for_s},{idle_yield}\
              \"idle_release_s\":{},\"idle_park_s\":{},\
              \"expected_ready_s\":{expected_ready},\"last_warmup_s\":{warmup_val},\"last_start_to_ready_s\":{warmup_val},\
              \"last_error\":{},\"info\":{info},\
              \"hold\":{hold},\"admin_parked\":{admin_parked},\"running\":{active_reqs},\"residency\":\"swap\",\"resident\":{},\
              \"switching_to\":{},\"switches\":{switches},\"last_switch_s\":{},\"models\":{models_arr},\
-             \"card\":{{\"owner\":\"server/gaudium-rust\",\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_total}}}}}",
+             \"card\":{{\"owner\":{owner},\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_jobs}}}{card_queue}}}",
             jq(state_str),
             jq(&detail),
             state_for_s,
-            self.cfg.idle_park_secs,
+            release_s,
             self.cfg.idle_park_secs,
             jq(&last_error),
             jq(&resident_id),
@@ -1114,8 +1159,43 @@ impl AppState {
 
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
+        self.ensure_loaded_with(target_idx, force_unpark, &|| false)
+    }
+
+    /// [`Self::ensure_loaded`], for a caller that may give up while the server waits for the
+    /// card (`cancelled`).
+    fn ensure_loaded_with(
+        &self,
+        target_idx: usize,
+        force_unpark: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        // a member of the card queue waits for its turn before it takes the card's operations; a
+        // turn that went again in between (the idle rules, a park) is waited for once more
         let _claim = self.cancel_turn_prefill();
-        let _op = self.card_op.lock().unwrap();
+        let _want = self.card.as_ref().map(|cq| cq.want());
+        let _op = loop {
+            if let Some(cq) = &self.card {
+                let ready = {
+                    let s = self.slot.lock().unwrap();
+                    if s.admin_parked && !force_unpark {
+                        return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
+                    }
+                    matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
+                        && s.engine.is_some()
+                };
+                if force_unpark {
+                    cq.set_parked(false);
+                }
+                if !ready {
+                    cq.wait_turn(cancelled)?;
+                }
+            }
+            let op = self.card_op.lock().unwrap();
+            if self.card.as_ref().map_or(true, |cq| cq.has_turn()) {
+                break op;
+            }
+        };
         let need_drop_prev;
         {
             let mut s = self.slot.lock().unwrap();
@@ -1164,9 +1244,29 @@ impl AppState {
         }
         self.publish_engine_event();
 
-        if need_drop_prev {
-            // Brief grace interval for the accelerator driver's post-release reset cycle.
-            thread::sleep(Duration::from_millis(1200));
+        // a member of the queue opens the device only where the verified state machine says
+        // (after the grant, or a reopen that keeps the lock) and only onto a free device
+        let card_ready = match &self.card {
+            Some(cq) => cq.reopen_if_held().and_then(|()| cq.begin_load()),
+            None => {
+                if need_drop_prev {
+                    // Brief grace interval for the accelerator driver's post-release reset cycle.
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = card_ready {
+            if let Some(cq) = &self.card {
+                cq.end_load(false);
+            }
+            let mut s = self.slot.lock().unwrap();
+            s.lifecycle = Lifecycle::Failed(e.clone());
+            s.detail = format!("load refused: {e}");
+            s.since = Instant::now();
+            drop(s);
+            self.publish_engine_event();
+            return Err(e);
         }
 
         let m = &self.models[target_idx];
@@ -1192,6 +1292,7 @@ impl AppState {
                     from_engine: true,
                     fp8_weights: eng.spec().fp8_weights,
                     moe_routed: eng.spec().moe_routed,
+                    moe_slots: eng.spec().moe_slots,
                     kv_dtype: eng.spec().kv_dtype,
                     drafter: eng.spec_info().map(|i| {
                         DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
@@ -1217,6 +1318,9 @@ impl AppState {
                 s.prefix = prefix;
                 s.host_tier = host_tier;
                 drop(s);
+                if let Some(cq) = &self.card {
+                    cq.end_load(true);
+                }
                 self.publish_engine_event();
                 if self.cfg.verbose {
                     eprintln!("[server] model '{}' ready on Gaudi 2 in {:.2}s", m.id, dt);
@@ -1239,6 +1343,9 @@ impl AppState {
                 s.detail = format!("load failed: {e}");
                 s.since = Instant::now();
                 drop(s);
+                if let Some(cq) = &self.card {
+                    cq.end_load(false);
+                }
                 self.publish_engine_event();
                 Err(e)
             }
@@ -1297,8 +1404,21 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
+        self.park_when(admin_parked, &|| Some(reason.to_string()))
+    }
+
+    /// [`Self::park`] if `why`, asked while no other card operation runs, gives a reason.
+    fn park_when(
+        &self,
+        admin_parked: bool,
+        why: &dyn Fn() -> Option<String>,
+    ) -> Result<(), String> {
         let _claim = self.cancel_turn_prefill();
         let _op = self.card_op.lock().unwrap();
+        let Some(reason) = why() else {
+            return Ok(());
+        };
+        let reason = reason.as_str();
         let mut s = self.slot.lock().unwrap();
         if !can_switch_resident_model(s.active_requests, BackendState::BeParked) {
             return Err("cannot release card while a request is active".into());
@@ -1328,6 +1448,15 @@ impl AppState {
         s.detail = reason.to_string();
         s.since = Instant::now();
         drop(s);
+        if let Some(cq) = &self.card {
+            if admin_parked {
+                cq.set_parked(true);
+            }
+            // the lock goes back only once the device check passes (verified `cs_unlocks`)
+            if had_engine {
+                cq.released_engine(reason);
+            }
+        }
         self.publish_engine_event();
         if had_engine && self.cfg.verbose {
             eprintln!("[server] card released ({reason})");
@@ -1411,6 +1540,26 @@ fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
+/// what the lane rule judges.
+fn planned_method(
+    kind: &str,
+    dir: Option<PathBuf>,
+) -> Option<crate::engine::qwen3::spec::SpecMethod> {
+    use crate::engine::qwen3::spec::SpecMethod;
+    Some(match (kind, dir) {
+        ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
+        ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
+        ("mtp", None) => SpecMethod::Mtp {
+            tree: None,
+            reference: Vec::new(),
+            draft_vocab: OWN_MTP_DRAFT_VOCAB,
+        },
+        (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
+        (_, None) => return None,
+    })
+}
+
 /// Lanes the configuration serves model `id` with (`--parallel`): its engine and its drafter must
 /// have batched steps (the dense Qwen3 / Qwen3.5 / Qwen3.8 engine), else one lane, with the
 /// reason.
@@ -1419,10 +1568,18 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
     // the lanes' rule
     let drafter = crate::engine::lane_drafter(
-        planned_drafter_of(cfg, id).map(|(_, kind, _)| kind == "dspine"),
+        planned_drafter_of(cfg, id)
+            .and_then(|(dir, kind, _)| planned_method(kind, dir))
+            .map(|m| m.lane_kind()),
         crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
     );
-    let engine_ok = crate::engine::lanes_supported(spec);
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let moe = own.map_or_else(Default::default, |o| crate::engine::MoeLanes {
+        asked: o.moe_lanes,
+        routed: matches!(o.moe_form, Some(crate::verified::IkMoeForm::IkMoeRouted)),
+        cached: o.moe_cache_mb > 0,
+    });
+    let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     // (the server never calibrates)
     let n = ln_served_lanes(
         cfg.parallel,
@@ -1431,6 +1588,9 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
+    } else if spec.family == ModelFamily::Qwen35Moe {
+        "a mixture-of-experts model takes lanes with --moe-lanes, --moe-form routed, its MTP head \
+         or a DFlash2 drafter, and no --moe-cache-mb"
     } else {
         "its engine has no batched steps"
     });
@@ -1649,9 +1809,6 @@ fn vision_serve_of(
 }
 
 /// The engine configuration the served model `id` is loaded with, and its drafter checkpoint.
-/// The one place that turns the server's options into an engine configuration: a model load and
-/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
-/// other looks up.
 /// The widths of `ks` (drafts per launch) a plain DSpine drafter of block `block` (rows: the
 /// anchor and its drafts) takes: those with a row for every draft. All of `ks` when none is left
 /// or the block is not known here (the load then reports what it refuses).
@@ -1671,6 +1828,19 @@ fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
     }
 }
 
+/// The widths of a chain drafter with `rows` lookup rows after its block: its own, and one that
+/// verifies the rows too.
+fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
+    if let (Some(&k), true) = (ks.iter().max(), rows > 0) {
+        // (the step that verifies the root, the widest width's drafts and every lookup row)
+        ks.push(crate::verified::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
+    }
+    ks
+}
+
+/// The one place that turns the server's options into an engine configuration: a model load and
+/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
+/// other looks up.
 fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -1717,6 +1887,8 @@ fn engine_config_of(
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
+        qcfg.moe_cache_tier = opts.moe_cache_tier;
+        qcfg.moe_lanes = opts.moe_lanes;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }
@@ -1727,24 +1899,12 @@ fn engine_config_of(
     }
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        let method = match (kind, dir.clone()) {
-            ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
-            ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
-            // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
-            // `ikr_mtp_width` identically for both CLI and server.
-            ("mtp", None) => {
-                if is_inkling2 {
-                    draft_k.clear();
-                }
-                SpecMethod::Mtp {
-                    tree: None,
-                    reference: Vec::new(),
-                    draft_vocab: OWN_MTP_DRAFT_VOCAB,
-                }
-            }
-            (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
-            (_, None) => return None,
-        };
+        let method = planned_method(kind, dir.clone())?;
+        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // `ikr_mtp_width` identically for both CLI and server.
+        if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
+            draft_k.clear();
+        }
         let mut draft_k = draft_k;
         if let SpecMethod::DSpine { draft_model } = &method {
             let hybrid = ModelText::open(dir_of_model)
@@ -1764,6 +1924,35 @@ fn engine_config_of(
                     .map(|c| c.block);
                 draft_k = widths_within_block(&draft_k, block);
             }
+        }
+        // the other chain drafters take the lookup rows: one wider step beside their own
+        let qwen = spec.as_ref().is_some_and(|s| {
+            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+        });
+        let chain = qwen
+            && match &method {
+                SpecMethod::DFlash2 { .. } => true,
+                SpecMethod::Mtp { tree, .. } => tree.is_none(),
+                _ => false,
+            };
+        if chain {
+            // the drafts before the rows: the widest width, or the checkpoint's whole block
+            let block = match &method {
+                SpecMethod::DFlash2 { draft_model } => {
+                    std::fs::read_to_string(draft_model.join("config.json"))
+                        .ok()
+                        .and_then(|t| {
+                            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&t).ok()
+                        })
+                        .map_or(0, |c| c.block.saturating_sub(1))
+                }
+                _ => 0,
+            };
+            let widest = draft_k.iter().copied().max().unwrap_or(1).max(block);
+            let rows = cfg
+                .draft_step
+                .apply_lookup_options(&mut qcfg.step, qcfg.lanes <= 1, widest);
+            draft_k = widths_with_lookup(draft_k, rows);
         }
         qcfg.spec = Some(SpecConfig { method, draft_k });
         dir
@@ -2010,7 +2199,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 })
             {
                 eprintln!(
-                    "[server] model '{}': served text only: its {kind} drafter is not validated with image input for this model family (plain decode, DSpine, a dense Qwen model's DFlash2 drafter and MTP head, Inkling 2's own drafter and Gemma 4's -assistant drafter are)",
+                    "[server] model '{}': served text only: its {kind} drafter is not validated with image input for this model family (plain decode, DSpine, a Qwen model's DFlash2 drafter and MTP head, Inkling 2's own drafter and Gemma 4's -assistant drafter are)",
                     entry.id
                 );
             }
@@ -2128,6 +2317,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             insight_off: vec![None; n_models],
         }),
         card_op: Mutex::new(()),
+        card: cfg.card_queue.clone().map(card_queue::CardQueue::new),
         cancels: Mutex::new(HashMap::new()),
         next_req_id: AtomicU64::new(1),
         hub: EventHub::new(),
@@ -2144,6 +2334,31 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
     });
+    if cfg.card_queue.is_some() {
+        // the queue's holder record and log are the queue's own: the live record writes neither
+        crate::live_report::set_queue_member();
+    }
+    if let Some(cq) = &state.card {
+        let weak = Arc::downgrade(&state);
+        cq.set_on_change(Box::new(move || {
+            if let Some(st) = weak.upgrade() {
+                st.publish_engine_event();
+            }
+        }));
+        cq.start();
+        let c = cq.config();
+        eprintln!(
+            "[server] card queue: {} (state {}), owner {}, lease {} min per renewal, idle yield {} s, fair wait {} s / pause {} s, idle release {} s",
+            c.tool.display(),
+            c.dir.display(),
+            c.owner,
+            c.lease_min,
+            c.limits.yield_s,
+            c.limits.fair_s,
+            c.limits.pause_s,
+            c.limits.release_s
+        );
+    }
 
     // The recipe-cache trim starts once the first load has taken (and marked) its recipes, so it
     // never races that load for an entry; with --lazy it starts now.
@@ -2171,25 +2386,50 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Idle auto-park watchdog thread (keeps card free when unused!).
-    if cfg.idle_park_secs > 0 {
+    if cfg.idle_park_secs > 0 || state.card.is_some() {
         let st = Arc::clone(&state);
-        let limit = Duration::from_secs(cfg.idle_park_secs);
+        // outside the card queue the server cannot see who waits: release after the idle time
+        let limits = IdleLimits::release_only(cfg.idle_park_secs);
+        // a member of the queue looks every second: its pauses are short
+        let every = Duration::from_secs(if state.card.is_some() { 1 } else { 5 });
         thread::Builder::new()
             .name("gaudium-idle-park".into())
             .spawn(move || loop {
                 if crate::signals::term_requested() {
                     break;
                 }
-                thread::sleep(Duration::from_secs(5));
-                let should_park = {
-                    let s = st.slot.lock().unwrap();
-                    matches!(s.lifecycle, Lifecycle::Ready(_))
-                        && !s.hold
-                        && s.active_requests == 0
-                        && s.last_activity.elapsed() >= limit
+                thread::sleep(every);
+                let verdict = || {
+                    let (active, admitted, hold, idle_s, lifecycle_state) = {
+                        let s = st.slot.lock().unwrap();
+                        (
+                            s.active_requests,
+                            // admitted requests that wait for their turn run next: busy, too
+                            s.active_requests + s.waiting.iter().sum::<u64>(),
+                            s.hold,
+                            s.last_activity.elapsed().as_secs(),
+                            s.lifecycle.as_card_state(),
+                        )
+                    };
+                    match &st.card {
+                        // a member of the queue: the verified idle rules over what the queue shows
+                        Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
+                        None => {
+                            let facts = IdleFacts {
+                                active,
+                                hold,
+                                idle_s,
+                                ..IdleFacts::default()
+                            };
+                            idle_releases(lifecycle_state, &facts, &limits)
+                                .then(|| "idle auto-release (will reload on next chat)".to_string())
+                        }
+                    }
                 };
-                if should_park {
-                    let _ = st.park(false, "idle auto-release (will reload on next chat)");
+                if verdict().is_some() {
+                    // asked again once no other card operation runs: a load that came first is not
+                    // undone
+                    let _ = st.park_when(false, &verdict);
                 }
             })
             .ok();
@@ -2268,7 +2508,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     state.hub.close();
+    if let Some(cq) = &state.card {
+        // no load starts from here on (the park below waits for one that runs)
+        cq.stop();
+    }
     let _ = state.park(false, "server shutdown");
+    if let Some(cq) = &state.card {
+        cq.shutdown();
+    }
     Ok(())
 }
 
@@ -2981,6 +3228,9 @@ fn handle_models_sse(state: &AppState, stream: &mut Conn) {
 /// How long an event stream goes without a write before a comment line keeps it open.
 const SSE_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// How often a streamed reply that waits in the card queue gets a new estimate.
+const CARD_WAIT_NOTICE: Duration = Duration::from_secs(5);
+
 /// [`SSE_HEARTBEAT`] in milliseconds, the start value of `AppState::stream_heartbeat_ms`.
 const SSE_HEARTBEAT_MS: u64 = SSE_HEARTBEAT.as_secs() * 1000;
 
@@ -3618,8 +3868,21 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         let turn = state
             .turns
             .acquire_from(idx, since, || state.ready_model(), limits);
-        if let Err(e) = state.ensure_loaded(idx, false) {
+        // a member of the card queue stops waiting once no lane request waits any more
+        let gave_up = std::cell::Cell::new(false);
+        let cancelled = || {
+            gave_up.set(!state.lanes.drop_cancelled(idx));
+            gave_up.get()
+        };
+        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled) {
             drop(turn);
+            if gave_up.get() {
+                // every request was cancelled: the session ends, unless one has just arrived
+                if state.lanes.end_if_empty(idx) {
+                    return;
+                }
+                continue;
+            }
             state.lanes.fail_waiting(idx, &e);
             return;
         }
@@ -4426,13 +4689,15 @@ impl LaneEvents {
 /// when it is not running, and waits for the first one's lane: the jobs' events then come tagged
 /// by generation. Each job's `out` is replaced by the channel's sender. A session that can not
 /// start ends them all here; with `group` (the jobs are its generations, counted there) the
-/// others are told to stop, and the error comes once each one delivered its end.
+/// others are told to stop, and the error comes once each one delivered its end. The error says
+/// beside its text whether the request had been cancelled before.
 fn join_lanes(
     state: &Arc<AppState>,
     idx: usize,
     jobs: Vec<LaneJob>,
     group: Option<&choices::ChoiceGroup>,
-) -> Result<LaneEvents, String> {
+    gave_up: &dyn Fn() -> bool,
+) -> Result<LaneEvents, (String, bool)> {
     let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
     let jobs: Vec<LaneJob> = jobs
         .into_iter()
@@ -4457,10 +4722,28 @@ fn join_lanes(
                 .fail_waiting(idx, &format!("start the lane session: {e}"));
         }
     }
-    // the request waits for its first job's lane; a session that cannot start ends it here
+    // the request waits for its first job's lane; a session that cannot start ends it here. While
+    // the server waits in the card queue, a request whose client went away is cancelled (its
+    // queued jobs then leave, `drop_cancelled`).
     let mut early = VecDeque::new();
+    let next = || match &state.card {
+        None => rx.recv(),
+        Some(cq) => loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(ev) => break Ok(ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(std::sync::mpsc::RecvError)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(g) = group.filter(|_| !cq.has_turn() && gave_up()) {
+                        g.cancel_all();
+                    }
+                }
+            }
+        },
+    };
     let err = loop {
-        match rx.recv() {
+        match next() {
             Ok((0, LaneOut::Started { .. })) => break None,
             Ok((0, LaneOut::Done(d))) => {
                 if let Some(g) = group {
@@ -4475,6 +4758,7 @@ fn join_lanes(
     let Some(e) = err else {
         return Ok(LaneEvents { rx, early });
     };
+    let cancelled = group.is_some_and(choices::ChoiceGroup::cancelled);
     if let Some(g) = group {
         // the other generations are stopped, and the request answers once each has ended
         g.cancel_all();
@@ -4491,7 +4775,7 @@ fn join_lanes(
             }
         }
     }
-    Err(e)
+    Err((e, cancelled))
 }
 
 /// A request refused before the engine takes it: a status and an error body, or, for a later round
@@ -5174,11 +5458,43 @@ fn run_prompt(
         return;
     }
 
-    // Ensure target model is loaded on Gaudi 2 before starting generation.
+    // Ensure target model is loaded on Gaudi 2 before starting generation. While the server waits
+    // in the card queue, a streamed reply says where it stands (an SSE comment), and a client
+    // that went away stops waiting.
+    let peer = stream.try_clone().ok();
+    let told = std::cell::RefCell::new((Instant::now(), None::<(Option<usize>, String)>));
+    let gave_up = || {
+        if let (Some(cq), Some(sk)) = (&state.card, &sink) {
+            let mut told = told.borrow_mut();
+            let start_s = state.slot.lock().unwrap().last_warmup_s;
+            let due = told.0.elapsed() >= CARD_WAIT_NOTICE;
+            // a new place in line at once, a new estimate now and then
+            let news = cq.waiting_text(start_s).filter(|now| match &told.1 {
+                None => true,
+                Some(old) => old.0 != now.0 || (due && old != now),
+            });
+            if let Some(now) = news {
+                let line = now.1.replace(['\r', '\n'], " ");
+                let _ = sk.write(format!(": {line}\n\n").as_bytes());
+                *told = (Instant::now(), Some(now));
+            }
+        }
+        group.cancelled()
+            || sink.as_ref().is_some_and(SseSink::failed)
+            || peer.as_ref().is_some_and(Conn::peer_closed)
+    };
     if let Err(e) = (!lane_mode)
-        .then(|| state.ensure_loaded(idx, false))
+        .then(|| state.ensure_loaded_with(idx, false, &gave_up))
         .unwrap_or(Ok(()))
     {
+        // a request cancelled while the server waited for the card ends as cancelled
+        if state.card.is_some() && gave_up() {
+            drop(turn);
+            rguard.cancel();
+            debug_assert!(rguard.is_terminal());
+            end_cancelled(&mut resp_start, stream);
+            return;
+        }
         step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
         state.publish_request(
             req_num,
@@ -5268,13 +5584,20 @@ fn run_prompt(
                 out: Box::new(|_| {}),
             })
             .collect();
-        let started = join_lanes(state, idx, jobs, Some(&group));
+        let started = join_lanes(state, idx, jobs, Some(&group), &gave_up);
         let (feed, err) = match started {
             Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
         };
-        if let Some(e) = err {
+        if let Some((e, cancelled)) = err {
             release_cancel();
+            // a request cancelled while the server waited for the card ends as cancelled
+            if state.card.is_some() && cancelled {
+                rguard.cancel();
+                debug_assert!(rguard.is_terminal());
+                end_cancelled(&mut resp_start, stream);
+                return;
+            }
             step_request_guard(&mut rguard, ReqEvent::EvReqFail, &req_id);
             debug_assert!(rguard.is_terminal());
             state.publish_request(
@@ -5685,9 +6008,9 @@ fn run_prompt(
                         cancel: flag,
                         out: Box::new(|_| {}),
                     };
-                    let mut feed = match join_lanes(state, idx, vec![job], None) {
+                    let mut feed = match join_lanes(state, idx, vec![job], None, &|| false) {
                         Ok(f) => f,
-                        Err(e) => return (Err(e), None),
+                        Err((e, _)) => return (Err(e), None),
                     };
                     loop {
                         match feed.recv() {
