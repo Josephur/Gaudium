@@ -447,6 +447,15 @@ Serve options:
   --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
                         (default), hot, packed, packed-slots or slots (see
                         run --moe-cache-tier)
+  --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
+                        --parallel (default: one lane; text only: it needs
+                        --model-vision <id>=off). Needs --moe-form <id>=routed and
+                        its MTP head or a DFlash2 drafter; with --moe-cache-mb the
+                        model keeps one lane. Its batched steps take minutes each
+                        to compile and a load or a request waits for them: run
+                        --serve --build-cache with the same options first. Several
+                        streams gain with MTP; with a DFlash2 drafter one lane
+                        serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders

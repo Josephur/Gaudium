@@ -579,6 +579,55 @@ mod tests {
     }
 
     #[test]
+    fn batched_moe_steps_run_the_experts_once_over_every_slots_rows() {
+        let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
+        use crate::engine::{lanes_supported, MoeLanes};
+        use crate::verified::LaneDrafter;
+        let on = MoeLanes { asked: true, routed: true, cached: false };
+        assert!(lanes_supported(&spec, on, LaneDrafter::LdBatched));
+        // the forms no card run has covered get one lane
+        for d in [LaneDrafter::LdNone, LaneDrafter::LdDSpine, LaneDrafter::LdOther] {
+            assert!(!lanes_supported(&spec, on, d));
+            assert!(lanes_supported(&target_27b(), MoeLanes::default(), d));
+        }
+        for m in [
+            MoeLanes { asked: false, ..on },
+            MoeLanes { routed: false, ..on },
+            MoeLanes { cached: true, ..on },
+        ] {
+            assert!(!lanes_supported(&spec, m, LaneDrafter::LdBatched), "{m:?}");
+        }
+        for routed in [false, true] {
+            spec.moe_routed = routed;
+            let draft = LaneDraft::Mtp { kd: 3, nvd: 98304 };
+            let step = |ts: &[u64]| build_batched_spec_step_graph(&spec, 8192, 2, ts, 8, &draft, &[], false);
+            let (one, two) = (step(&[4]), step(&[4, 4]));
+            let mut written = std::collections::BTreeSet::new();
+            for n in two.node_io_views() {
+                for o in &n.outputs {
+                    let kept = o.name.ends_with("_kcache") || o.name.ends_with("_vcache");
+                    assert!(written.insert(o.name.to_string()) || kept, "{} (routed {routed})", o.name);
+                }
+            }
+            // a layer's experts are read as often as in the one-lane step
+            let readers = |g: &GraphBuilder, w: &str| {
+                g.node_io_views()
+                    .iter()
+                    .filter(|n| n.inputs.iter().any(|t| t.name == w))
+                    .count()
+            };
+            let mut weights = 0;
+            for (n, ..) in one.persistent_tensor_specs() {
+                if n.starts_with("L3_W_") || n.starts_with("M_W_") {
+                    assert_eq!(readers(&two, &n), readers(&one, &n), "{n} (routed {routed})");
+                    weights += 1;
+                }
+            }
+            assert!(weights > 8, "{weights}");
+        }
+    }
+
+    #[test]
     fn batched_mtp_step_reads_each_weight_once_and_drafts_per_slot() {
         let spec = target_27b();
         let draft = LaneDraft::Mtp { kd: 4, nvd: 0 };
