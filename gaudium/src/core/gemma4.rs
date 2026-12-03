@@ -197,7 +197,7 @@ pub fn validate_gemma4_vision_heads(
     }
 }
 
-/// Atomic chunked host-pinning guard (mirrors `common.hpp` `HugeMem` / `pin_extents`).
+/// Atomic chunked host-pinning guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostPinGuard {
     state: PinState,

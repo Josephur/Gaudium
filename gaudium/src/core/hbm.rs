@@ -36,7 +36,7 @@ pub fn check_hbm_fit(planned: u64, usable: u64) -> Result<u64, HbmError> {
     }
 }
 
-/// Grants prefix-reuse HBM snapshot slots after reserving base context (`hbm_plan.hpp`).
+/// Grants prefix-reuse HBM snapshot slots after reserving base context.
 /// Context ALWAYS wins: returns 0 if `base_planned > usable` or `slot_bytes == 0`.
 pub fn grant_prefix_slots(
     requested_slots: u64,
@@ -47,7 +47,7 @@ pub fn grant_prefix_slots(
     hbm_grant_prefix_slots(requested_slots, slot_bytes, base_planned, usable)
 }
 
-/// Checked 5-category HBM allocation ledger (mirrors `hbm_ledger.hpp`).
+/// Checked 5-category HBM allocation ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HbmLedgerGuard {
     ledger: HbmLedger,

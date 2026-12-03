@@ -1,4 +1,4 @@
-// gaudium_ga_dfsoftr: the block attention softmax of a DFlash drafter's WINDOWED layer (docs/notes/engine-gemma4.md, section 19): one
+// gaudium_ga_dfsoftr: the block attention softmax of a DFlash drafter's WINDOWED layer: one
 // softmax over two key sets, the layer's context RING and the block itself. The ring build of gaudium_ds_softmax (df_softmax_gaudi2.c,
 // -DCAUSAL), as a source of its own so that the kernels of the other families stay the same binaries.
 // The context keys of a windowed layer live in a ring of RG slots (a power of two; slot = position & (RG - 1), written by

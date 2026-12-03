@@ -30,7 +30,7 @@ export function modelDesc(hello, engine) {
       experts: m.experts || 0, topK: m.top_k || 0, width: m.expert_width || 0, form: m.form || '', w8Layers: m.w8_layers || 0,
       placement: p ? {
         mode: p.mode || 'card', cardGb: num(p.card_gb), hostGb: num(p.host_gb), packedLayers: p.packed_layers || 0, promoteEvery: p.promote_every || 0,
-        // the expert cache (docs/notes/moe-expert-cache.md): device slots filled on a miss; null when the engine has no cache section
+        // the expert cache: device slots filled on a miss; null when the engine has no cache section
         cache: p.cache && typeof p.cache === 'object' ? { on: !!p.cache.on, policy: p.cache.policy || '', alloc: p.cache.alloc || '', gate: !!p.cache.gate, upload: !!p.cache.upload, reserve: p.cache.reserve || 0 } : null,
         layers: Array.isArray(p.layers) ? p.layers.filter((x) => Array.isArray(x) && x.length >= 2).map(([l, s]) => ({ layer: l, slots: s })) : [],
       } : null,

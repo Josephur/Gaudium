@@ -113,7 +113,7 @@ def pool_can_evict(pins: Nat, busy: Bool) -> Bool:
   Bool.and(Nat.is_eq(pins, 0n), Bool.not(busy))
 
 # ============================================================================
-# 3. Prefix-Cache Tile-Boundary Reuse Rule (prefix_cache.hpp)
+# 3. Prefix-Cache Tile-Boundary Reuse Rule
 # ============================================================================
 # Strict < on lcp and prompt_len expresses `snap_pos <= lcp - 1` and `snap_pos <= P - 1`
 # with ZERO unsigned underflow when lcp == 0 or prompt_len == 0.

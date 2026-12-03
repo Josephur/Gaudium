@@ -1,4 +1,4 @@
-// gaudium_qsa_select: exact top-K block selection of each query row -> the softmax's mask words (docs/notes/engine-qsa.md).
+// gaudium_qsa_select: exact top-K block selection of each query row -> the softmax's mask words.
 //  in0 iss f32 {NB, T}: block scores of gaudium_qsa_score   in1 cursor int32 {1}   in2 cursor_big int32 {1} (mode 1; mode 0: unread)
 //  out0 qsel int32 {64, NW, T}: word (lane l, w, t) bit k = 1 iff position 2048 w + 64 k + l is in row t's tail or in a selected block
 //  Row t: p = cursor + coff + t. mode 0: nb = (p + 1) / 4 blocks, K = nblk; dense rows (nb <= K) are skipped (the softmax does not read
@@ -14,7 +14,7 @@
 //  The count loop runs 4 VLM vectors per iteration into 4 int16 accumulators (VPU-bound: 2 ops per 128 keys per bisection step).
 //  Counts are summed in int16 lanes (<= NVV per lane) and reduced in f32 (exact below 2^24).
 //  scalars: coff, mode, nblk.   Index space {T}: one row per point (rows spread over the TPCs).
-//  -DBITMAP build (gathered sparse core, docs/notes/flash-next-qsa-sparse.md): + out1 qbm int32 {64, NBW, T}, the row's SELECTED BLOCKS
+//  -DBITMAP build (gathered sparse core): + out1 qbm int32 {64, NBW, T}, the row's SELECTED BLOCKS
 //  (tail and blocks >= nb excluded) as a block bitmap a scalar loop can scan in ascending block order: for the 2048-block group s,
 //  lane i (0..31) of vector {., s, t} holds blocks 2048 s + 64 i + k (bit k, k < 32) and lane 32 + i blocks 2048 s + 64 i + 32 + k.
 //  Written for the computed rows only (mode 0 rows with nb > K), vectors s < ceil(nwr * 512 / 2048); qsel is unchanged.

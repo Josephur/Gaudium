@@ -1,5 +1,5 @@
 // gaudium_ga_kv: the key / value half of gaudium_ga_prep for rows that bring no queries: the context rows of a block drafter whose
-// layers have Gemma-shaped heads (docs/notes/engine-gemma4.md, the DFlash2 slice).
+// layers have Gemma-shaped heads.
 //   K = rope(norm(k) w_k)  -> K cache row;   V = v as it is (no norm) -> V cache row perm(.)
 //   norm(x) = x rsqrt(mean(x^2) + 1e-6) over the head's 128 NV channels, in f32; one rounding to bf16 at the store.
 //  in0 k bf16 {128 NV NKV, T}   in1 v bf16 {128 NV NKV, T}   kn_w f32 {128 NV}   rope_c f32 {128 RV, Lpos}   rope_s f32 {128 RV, Lpos}

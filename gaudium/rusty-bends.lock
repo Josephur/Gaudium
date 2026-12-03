@@ -2502,7 +2502,7 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 555750e9182df8c0  ln_next_never_yields_unblocked  law ln_next_never_yields_unblocked : for + i : Bool for + w : Bool { ln_sm_yields ( ln_session_next ( i , w , False { } ) ) == False { } : Bool }
 # promise ln_next_never_yields_unblocked: a lane session hands the card's turn back only when its next admission would pass over a due waiter.
 575524d345a31039  ln_other_drafter_no_lanes  law ln_other_drafter_no_lanes : { ln_drafter_ok ( LdOther { } ) == False { } : Bool }
-# promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
+# promise ln_other_drafter_no_lanes: a drafter that has no batched steps never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
 6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }

@@ -3,7 +3,7 @@
 // previous row chose; the anchor for t = 1):
 //   score[k, j, s] = base[k, t] + rms_t * sum_r sigmoid(q_t[r] + TSV[sid_j][r] + b[r]) * TSV[sid_j][R + r] * TG[cand_{k,t}][r]
 //   base[k, t] = sum_h raw_t[h] w_norm[h] lm_head[cand_{k,t}][h]    (f32: the last write's pre-write state through the head)
-// = the argmax-equivalent logits of the row refined with the EXACT code of the sender token (docs/notes/dspine-spec.md section 2).
+// = the argmax-equivalent logits of the row refined with the EXACT code of the sender token.
 // The greedy walk over scores is gaudium_df_walk (same {16, 16, S} layout as DFlash2's selector).
 //  BASE   in0 raw bf16 {H, T}, in1 w_norm f32 {H} (lane order), in2 cand i32 {16, T}, in3 W_lm bf16 {H, V}  -> out0 base f32 {16, T}
 //         index space S = T - 1 (point s -> row s + 1); scalar H

@@ -1,11 +1,11 @@
-// gaudium_qsa_score: QSA block scores of each query row (docs/notes/engine-qsa.md).
+// gaudium_qsa_score: QSA block scores of each query row.
 //  in0 isc f32 {NB, 4T}: the MME's per-head dot products, column 4t + h = q_h(row t) . blockkey(b)
 //  in1 cursor int32 {1}, in2 cursor_big int32 {1} (mode 1: the big cache's limit; mode 0: any, unread)
 //  out0 iss f32 {NB, T}: s(b, t) = ((relu(x0) + relu(x1)) + relu(x2)) + relu(x3), for b < nb(t) of every row that needs a selection
 //  (rows whose blocks all fit the budget are skipped: gaudium_qsa_select does not read them)
 //  Row t: p = cursor + coff + t; mode 0: nb = (p + 1) / 4, budget = nblk; mode 1: nb = cursor_big / 4, budget = nblk - ((p + 1) / 4 - nb).
 //  scalars: coff, mode, nblk.   Index space {ceil(NB / 1024), T}: 1024 blocks of one row per point.
-//  The relu-sum order is fixed (the host twin in qsa_ref.hpp uses the same); a zero's sign may differ from the host's, which never
+//  The relu-sum order is fixed; a zero's sign may differ from the host's, which never
 //  matters: the selection compares |s| bit patterns.
 void main(tensor isc, tensor cursor, tensor cursor_big, tensor iss, int coff, int mode, int nblk)
 {

@@ -1,6 +1,6 @@
 //! Binary Unix-socket wire protocol between the HTTP server and the Gaudi 2 engine worker.
 //!
-//! Wire-compatible with `serve_proto.hpp`: every frame is little-endian
+//! Every frame is little-endian
 //! `[u32 length (1 + payload.len())][u8 msg_type][payload bytes]`, bounded by `MAX_FRAME = 1 GiB`.
 
 use std::io::{self, Read, Write};

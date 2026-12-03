@@ -1,5 +1,5 @@
 //! Compiled-recipe cache, zero-dependency SHA-256, build-path-independent TPC ELF hashing,
-//! and recipe placement / binding guards (`recipe_cache.hpp`).
+//! and recipe placement / binding guards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

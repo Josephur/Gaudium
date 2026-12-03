@@ -1,4 +1,4 @@
-// gaudium_moe_plan: the work list of one routed-expert call (docs/notes/moe-w4l.md 1.2, 3). One index point (a scalar program:
+// gaudium_moe_plan: the work list of one routed-expert call. One index point (a scalar program:
 // the TPC cannot turn vector lanes into addresses, so the lists the expert kernels read with scalar loads are built here).
 //   in0 ids     i32 {K, T}   the router's ids (ascending per row)
 //   in1 slot_of i32 {E}      device slot of each expert, -1 = on the host

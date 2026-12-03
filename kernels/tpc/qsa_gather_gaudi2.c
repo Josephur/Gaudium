@@ -1,4 +1,4 @@
-// gaudium_qsa_gather: gathered sparse attention core of QSA (Qwen3.8-Flash-Next, docs/notes/flash-next-qsa-sparse.md), step 1 of 4:
+// gaudium_qsa_gather: gathered sparse attention core of QSA (Qwen3.8-Flash-Next), step 1 of 4:
 // copy each query row's attended keys / values (its selected 4-token blocks + its tail) out of the layer's caches into a fixed-size,
 // per-row buffer the MME can read with plain batch GEMMs.
 //  in0 qb bf16 {256, GQ*T, NKV}: the pass's q block (attn_prep, one chunk: row hl*T + t of batch g)

@@ -1,5 +1,5 @@
 // gaudium_ga_argmax: the index of the largest value of each column, the LOWEST index among equal maxima: the greedy readout of the
-// Gemma 4 family (docs/notes/engine-gemma4.md, section 12). The logit soft cap merges neighbouring logits into exact ties and the
+// Gemma 4 family. The logit soft cap merges neighbouring logits into exact ties and the
 // reference's argmax takes the lowest id among them, so the rule is part of the stream; and it must hold for any sign: after an
 // end-of-turn token every capped logit of the small sizes is negative, and the vendor argmax_fwd_bf16 then returned values that
 // are no token ids for a one-column readout (the K = 0 step; the same rows in a five-column verify pass came out right).

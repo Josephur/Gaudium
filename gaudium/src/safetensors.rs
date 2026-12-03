@@ -1,4 +1,4 @@
-//! Zero-copy memory-mapped Safetensors multi-shard reader (`safetensors.hpp`).
+//! Zero-copy memory-mapped Safetensors multi-shard reader.
 //!
 //! Reads either `model.safetensors.index.json` (multi-shard) or a single `model.safetensors`,
 //! validates every JSON header and `[begin, end]` byte range strictly, and exposes zero-copy

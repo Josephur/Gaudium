@@ -1,4 +1,4 @@
-//! Bit-exact CPU reference of the Gaudium on-card Gumbel-max sampler (`samp_ref.hpp`).
+//! Bit-exact CPU reference of the Gaudium on-card Gumbel-max sampler.
 //!
 //! Uses identical IEEE-754 single-precision arithmetic order, identical murmur3 position-keyed
 //! Gumbel noise, identical `mlog`/`mexp` polynomials, identical 16-ary 4-round BF16 order-key

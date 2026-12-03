@@ -1,4 +1,4 @@
-// gaudium_ga_softcap: the Gemma 4 final logit soft cap (docs/notes/engine-gemma4.md).
+// gaudium_ga_softcap: the Gemma 4 final logit soft cap.
 //   y = bf16( bf16(tanh( bf16(x / cap) )) * cap )      (transformers Gemma4ForCausalLM: logits / cap; tanh; * cap, each a bf16 op)
 // tanh and the roundings are monotone, so the largest logit stays a largest one; but the cap MERGES neighbouring bf16 logits into exact
 // ties, and the reference's argmax then takes the lowest id among them. The readout (argmax, top-k, the sampler) therefore reads the
@@ -19,7 +19,7 @@
 #define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
 // tanh(d) to f32 accuracy: (1 - t) / (1 + t) with t = e^(-2 |d|) for |d| >= 1/64, the odd series d (1 - d^2 / 3 + 2 d^4 / 15) below
 // (there 1 - t would cancel); the sign of d. The vendor v_tanh_f32 is a table approximation: with it 4 % of the capped logits were one
-// bf16 step off the reference, and the cap's ties decide the argmax (tests/sim/sim_gemma4.cpp).
+// bf16 step off the reference, and the cap's ties decide the argmax.
 #define TANH(d_) ({ float64 _d = (d_); float64 _a = v_f32_abs_b(_d, 0, 0, 1, 0); float64 _t = EXPD(_a * -2.0f); \
     float64 _big = (1.0f - _t) * RECIP(_t + 1.0f); float64 _d2 = _a * _a; \
     float64 _small = _a * ((_d2 * 0.13333333333f - 0.33333333333f) * _d2 + 1.0f); \

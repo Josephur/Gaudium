@@ -1,4 +1,4 @@
-// gaudium_ga_clamp: y = min(max(x, lo), hi), bf16 {C, cols} (docs/notes/engine-gemma4.md, section 12).
+// gaudium_ga_clamp: y = min(max(x, lo), hi), bf16 {C, cols}.
 // The towers of the Gemma 4 E sizes bound the input and the output of every projection of an encoder layer by four stored scalars
 // (Gemma4ClippableLinear). One recipe serves every layer of a tower, so the bounds are tensors bound per layer, not node parameters:
 // lo and hi are bf16 {128}, the bound repeated in every lane (the loader makes them), read once per index-space member.

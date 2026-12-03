@@ -1,9 +1,9 @@
-// gaudium_ga_gelu: the Gemma 4 MLP activation and its product in one node (docs/notes/engine-gemma4.md).
+// gaudium_ga_gelu: the Gemma 4 MLP activation and its product in one node.
 //   m = bf16( bf16(gelu_tanh(g)) * u ),   gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))
 // (transformers Gemma4TextMLP: act_fn(gate_proj(x)) * up_proj(x), both in bf16: two roundings). The vendor gelu_fwd_bf16 is a
-// low-precision form (1.3e-2 relative against the formula, measured for the vision tower, src/vision/vit.hpp); this is the formula in f32,
+// low-precision form (1.3e-2 relative against the formula, measured for the vision tower); this is the formula in f32,
 // which is also how the reference computes it on bf16 tensors (every bf16 input checked against torch 2.15 CPU: f32 arithmetic, one
-// rounding; tests/ref/gemma4/bf16_ops.py, docs/notes/engine-gemma4.md). Far below zero the reference's 1 + tanh cancels in f32 (|gelu| < 1e-6 there); this form keeps its relative precision.
+// rounding). Far below zero the reference's 1 + tanh cancels in f32 (|gelu| < 1e-6 there); this form keeps its relative precision.
 //  in0 g bf16 {F, T}   in1 u bf16 {F, T}   out0 m bf16 {F, T}.   F a multiple of 256.   index space {F / 256, T}
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 // e^d for d <= 0: the Cody-Waite + degree-6 polynomial of gaudium_attn_softmax_chunk (max 1 ulp on [-87, 0])
@@ -20,7 +20,7 @@
 #define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
 // gelu_tanh(x) = 0.5 x (1 + tanh(y)) = x sigmoid(2 y), y = kBeta (x + kKappa x^3) in the reference's f32 operation order (torch
 // GeluKernelImpl). sigmoid(2 y) from t = e^(-2 |y|): 1 / (1 + t) for y >= 0, t / (1 + t) below. The vendor v_tanh_f32 is a table
-// approximation: with it 13 % of the bf16 activations were one step off the reference (tests/sim/sim_gemma4.cpp).
+// approximation: with it 13 % of the bf16 activations were one step off the reference.
 #define GELU(x_) ({ float64 _x = (x_); float64 _y = (_x + _x * _x * _x * 0.044715f) * 0.7978845608028654f; \
     float64 _t = EXPD(v_f32_abs_b(_y, 0, 0, 1, 0) * -2.0f); float64 _q = RECIP(_t + 1.0f); \
     _x * v_f32_sel_geq_f32_b(_y, 0.0f, _q, _t * _q, 0, 0, 1, 0); })

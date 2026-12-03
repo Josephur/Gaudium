@@ -1,4 +1,4 @@
-//! Model-agnostic speculative draft-tree manager (`tree_manager.hpp`).
+//! Model-agnostic speculative draft-tree manager.
 //!
 //! Parses static caterpillar specs (`"4"`, `"4:1-4@2"`, `"5:1-2@2-3,3-5@2"`) and device-planned
 //! specs (`"d9@4"`), validates structural bounds via `core::shapes::validate_draft_tree`, builds

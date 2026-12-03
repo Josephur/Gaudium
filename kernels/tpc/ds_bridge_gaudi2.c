@@ -1,4 +1,4 @@
-// gaudium_ds_read / _codes / _msg / _finish: the DSpine code bridge after each drafter layer (docs/notes/dspine-spec.md section 2).
+// gaudium_ds_read / _codes / _msg / _finish: the DSpine code bridge after each drafter layer.
 // One index point = one block row t (index space T). Activations {features, T} bf16; per-channel f32 parameters in the
 // deinterleaved lane order (lane_) per 128-channel block, matching v_convert_bf16_to_f32_all_b's {v1 = even, v2 = odd} split.
 //  READ   in0 x bf16 {H, T} (the layer output = raw)  -> out0 n bf16 {H, T} = bf16(x / (rms + eps)), out1 rms f32 {64, T} (broadcast)

@@ -33,8 +33,8 @@ export function methodInfo(label) {
   return { label: base, short: base, family: 'mtp', base };
 }
 
-// Greedy-only runs. `list`: the server's hello.methods.greedy_only, which the engine computes from its own rule (gaudium_engine.cpp
-// sampled_ok; the server's label rule only for an older engine or the mock): with a list, a run is greedy-only exactly when the list
+// Greedy-only runs. `list`: the server's hello.methods.greedy_only, which the engine computes from its own rule
+// (the server's label rule only for an older engine or the mock): with a list, a run is greedy-only exactly when the list
 // names it (a Gemma 4 engine's df0p / df7p sample). Without one (no hello yet), the old label rule: only the plain MTP chain ("<K>")
 // and MTP adaptive sample.
 export function greedyOnly(label, list) {

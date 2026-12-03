@@ -80,7 +80,7 @@ static inline void W4_CAT(body, N)(tensor xq, tensor xs, tensor codes, tensor sc
             s = w23.v2 * dx; p = v_convert_i32_to_f32_b(acc[i][0].v4, SW_RHNE) * s; A[i][3] = A[i][3] + p;
         }
     }
-#if defined(GU) && defined(GU_RAW)   // debug build (tests/sim): the raw gate/up accumulators into hs {64, 4 NT, K, T}
+#if defined(GU) && defined(GU_RAW)   // debug build: the raw gate/up accumulators into hs {64, 4 NT, K, T}
     #pragma unroll
     for (int i = 0; i < N; ++i) { v_f32_st_tnsr(OCO(4 * tt, Kr[i], Tr[i]), hs, A[i][0]); v_f32_st_tnsr(OCO(4 * tt + 1, Kr[i], Tr[i]), hs, A[i][1]);
         v_f32_st_tnsr(OCO(4 * tt + 2, Kr[i], Tr[i]), hs, A[i][2]); v_f32_st_tnsr(OCO(4 * tt + 3, Kr[i], Tr[i]), hs, A[i][3]); }

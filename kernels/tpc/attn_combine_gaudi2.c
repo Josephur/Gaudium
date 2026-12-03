@@ -9,7 +9,7 @@
 //  index space 2-D: dim0 = R, dim1 = G.   scalars: nch
 //  -DUNROLL (node param 1 = 1) overlaps independent chunks, preserving their accumulation order.
 //  -DROW_PAIR with -DUNROLL (prefill, param 1 = 2) also overlaps adjacent rows; an odd final row uses the one-row loop.
-// Decode exp (research/exp_bug): the vendor v_exp_f32 is off by a factor of ~2 at exactly 42 inputs in [-104, 0]
+// Decode exp: the vendor v_exp_f32 is off by a factor of ~2 at exactly 42 inputs in [-104, 0]
 // (one per odd k in -121..-1, x log2 e just below k; x = -0.693147182 gives 1.0; exhaustive card scan == libtpcsim). DEXP is the
 // FASTEXP formula of the prefill build (EXPD below: max 1 ulp on [-87, 0], none of those errors, 13 VPU ops instead of 29);
 // Every build (plain, -DFRESH, the -DUNROLL prefill build: still bit-identical to the plain one); -DVENDOR_EXP restores v_exp_f32 (A/B builds).

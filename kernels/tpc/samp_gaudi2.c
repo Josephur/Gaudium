@@ -1,6 +1,6 @@
 // Gaudium on-card sampler (Gumbel-max over an exactly searched top-k / top-p / min-p support). One source, six kernels
-// selected by -D; the CPU mirror is tools/probes/samp_ref.hpp (read it first: it states the math and the support).
-// Every float operation below has a twin in samp_ref.hpp in the same order (no FMA: build with -ffp-contract=off).
+// selected by -D; the CPU mirror is gaudium/src/sampler.rs (read it first: it states the math and the support).
+// Every float operation below has a twin in gaudium/src/sampler.rs in the same order (no FMA: build with -ffp-contract=off).
 //   SAMP_BMAX   gaudium_samp_bmax    {NB, R}  logits bf16 {V, RL}, rsel {1}                    -> bm f32 {64, NB, R} (block max, all lanes)
 //   SAMP_INIT   gaudium_samp_init    {R}      bm                                               -> st f32 {64, 8, R}   (field 4 = m)
 //   SAMP_PART   gaudium_samp_part    {NB, R}  logits, rsel, spf, spi, st_prev, bm              -> part f32 {64, NB, R} (lanes 0..15)

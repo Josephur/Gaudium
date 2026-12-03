@@ -1,4 +1,4 @@
-//! Model weight packer & RoPE table generator (`pack_qwen35.hpp`).
+//! Model weight packer & RoPE table generator.
 //!
 //! Reads Safetensors shards via zero-copy mmap (`SafetensorsStore`), applies Gaudi 2
 //! deinterleaved lane permutations verified in `gaudium/verified/tensor_bounds.bend`

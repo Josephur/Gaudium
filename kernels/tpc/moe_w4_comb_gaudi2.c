@@ -1,6 +1,6 @@
 // gaudium_moe_combine: out bf16 {H, T} = bf16_rne(add + sum over k = 0 .. K-1 of p_k), p_k = (w[k, t] == 0) ? 0 : w[k, t] * y_k,
 // y_k = dev[k, t] ? yd[:, k, t] : yh[:, k, t]; f32, separate multiply and add, k ascending (= ascending expert id: the router's ids are
-// sorted), one rounding (docs/notes/moe-w4l.md 1.2). y is deinterleaved per 128 channels (gaudium_moe_dn), so a 128-channel chunk is one
+// sorted), one rounding. y is deinterleaved per 128 channels (gaudium_moe_dn), so a 128-channel chunk is one
 // even and one odd vector and the f32 -> bf16 "all" conversion writes natural order. -DADD: a 5th input add bf16 {H, T} starts the sum.
 // Index space {H/128, T}. Scalar: K (<= 16).
 #include "moe_w4_common.h"

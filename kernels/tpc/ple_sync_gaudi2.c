@@ -1,4 +1,4 @@
-// gaudium_ple_sync: the device-side gate of the n-gram (PLE) rows of a decode step (qwen4_exp; docs/notes/flash-next.md 4.3.1).
+// gaudium_ple_sync: the device-side gate of the n-gram (PLE) rows of a decode step (qwen4_exp).
 //   The step is launched before the host has gathered its n-gram rows. This node waits until the host says they are on the card,
 //   then hands them to the n-gram layer; every node that does not depend on the rows runs meanwhile.
 //   in0  e    bf16 {PE, T}  the host-uploaded table rows of this step's verify tokens (PE a multiple of 128)

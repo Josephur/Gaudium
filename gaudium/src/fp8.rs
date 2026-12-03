@@ -1,6 +1,6 @@
 //! Gaudi 2 FP8 (`fp8_143` = E4M3, bias 7, max finite 240.0, exp 15 = NaN/Inf) & BF16 numerics.
 //!
-//! Mirrors `fp8_quant.hpp`: per-output-channel symmetric power-of-two weight quantization,
+//! Per-output-channel symmetric power-of-two weight quantization,
 //! static activation scale tables, and atomic disk cache persistence.
 
 use std::collections::BTreeMap;

@@ -1,5 +1,5 @@
 //! Centralized SynapseAI graph builder, deterministic recipe fingerprinter, immediate
-//! `synGraphDestroy` compiler, and checked launcher (`common.hpp` + `recipe_cache.hpp`).
+//! `synGraphDestroy` compiler, and checked launcher.
 //!
 //! Routing ALL graph construction (tensors, sections, nodes, compiler attributes) through
 //! `GraphBuilder` guarantees 100% fingerprint coverage and enforces `synGraphDestroy`

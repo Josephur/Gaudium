@@ -9,7 +9,7 @@
 import Base
 
 # ============================================================================
-# 1. HPU Device & AllocGuard Lifecycle (common.hpp)
+# 1. HPU Device & AllocGuard Lifecycle
 # ============================================================================
 
 type DevState is Data:
@@ -159,7 +159,7 @@ def dev_drain_blocks_all(s):
     case DevClosed{}: {==}
 
 # ============================================================================
-# 2. SynapseAI Graph & Recipe Lifecycle (common.hpp: Recipe, bind_workspace)
+# 2. SynapseAI Graph & Recipe Lifecycle
 # ============================================================================
 
 type RecipeState is Data:
@@ -319,7 +319,7 @@ def recipe_shared_fit_binds(sealed):
     case False{}: {==}
 
 # ============================================================================
-# 3. MoE Hybrid Expert HBM Slot Lifecycle (moe_cache.hpp: mc::State + epoch)
+# 3. MoE Hybrid Expert HBM Slot Lifecycle
 # ============================================================================
 
 type SlotState is Data:
@@ -581,7 +581,7 @@ def slot_take_only_free_or_ready(s, needed, quiet):
     case SlotRetiringEpoch{_}: {==}
 
 # ============================================================================
-# 4. Request Lifecycle, LaneGate & Multi-Model Router (serve.hpp, server/)
+# 4. Request Lifecycle, LaneGate & Multi-Model Router
 # ============================================================================
 
 type ReqState is Data:
@@ -737,7 +737,7 @@ def req_terminal_absorbing(s, ev):
     case ReqFailed{} EvReqCancel{}: {==}
     case ReqFailed{} EvReqFail{}: {==}
 
-# Multi-lane LaneGate admission (gaudium_engine.cpp: exclusive vision vs shared decode).
+# Multi-lane LaneGate admission (exclusive vision vs shared decode).
 def lane_can_admit(busy: Nat, max_lanes: Nat, exclusive_active: Bool, want_exclusive: Bool) -> Bool:
   match exclusive_active:
     case True{}:

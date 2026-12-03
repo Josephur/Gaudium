@@ -3,14 +3,14 @@
 //  in0 ba bf16 {128, T}: channel 2j = b_j, 2j+1 = a_j (pack_qwen35 W_ba); the "all" bf16->f32 conversion gives v1 = b, v2 = a
 //  in1 A_log f32 {64} (48 used)   in2 dt_bias f32 {64}   out0 eg f32 {64, T}   out1 beta f32 {64, T}   scalar: T
 //
-// exp (docs/notes/deltanet-exp.md): EXPD, the Cody-Waite + degree-6 formula of the attention kernels, not the
-// vendor v_exp_f32 (wrong by a factor ~2 at isolated inputs just below odd multiples of ln 2, on both signs:
-// research/exp_bug/vendor_bad_f32.txt). Every exp argument here is brought into EXPD's validated domains:
+// exp: EXPD, the Cody-Waite + degree-6 formula of the attention kernels, not the
+// vendor v_exp_f32 (wrong by a factor ~2 at isolated inputs just below odd multiples of ln 2, on both signs).
+// Every exp argument here is brought into EXPD's validated domains:
 //   softplus(x) = max(x, 0) + log1p(exp(-|x|))        exp argument <= 0, log argument in (1, 2] (+ its exact rounding error)
 //   exp(A_log)  per-head constant, A_log in [-5.6, 4.9] on Qwen3.8-27B: EXPD with the upper clamp at 88 (validated exhaustively on [-87, 88])
 //   exp(g), g <= 0: EXPD; g < -87 gives 0 (the vendor exp and f32 underflow there too; EXPD alone would clamp at e^-87)
 // -DVENDOR_EXP restores the old code (v_exp_f32 and softplus = log(1 + exp(x))) for A/B builds.
-// -DPROBE (research/deltanet_exp, decode variant only): eg <- g (the decay exp's argument), beta <- x = a + dt_bias.
+// -DPROBE (decode variant only): eg <- g (the decay exp's argument), beta <- x = a + dt_bias.
 #define EXPD(d_) ({ float64 _d = v_f32_min_b(v_f32_max_b((d_), -87.0f), 88.0f); \
     float64 _z = v_f32_nearbyint_b(_d * 1.44269504088896341f, SW_RHNE, 0, 1, 0); \
     float64 _r = v_f32_mac_b(_z, -0.693359375f, _d, 0, 1, 0); _r = v_f32_mac_b(_z, 2.12194440e-4f, _r, 0, 1, 0); \
@@ -32,7 +32,7 @@ static inline float64 softplus(float64 x) {
 // log1p(e) for e = exp(-|x|) in (0, 1]: u = 1 + e rounds; c = e - (u - 1) is that rounding error EXACTLY (u in [1, 2], Sterbenz), and
 // log1p(e) = log(u) + c/u + O(c^2) ~ log(u) + c (|c (1 - 1/u)| <= |c| e: below 1 ulp of log1p(e)). Without c, log(1 + e) is 0 for
 // e < 2^-25 (x < -17.3) and loses relative precision below e ~ 2^-12, where HF's softplus (log1p) does not: with A = exp(A_log) up to
-// 139 that left exp(g) = 1 instead of 1 - A e (research/deltanet_exp, sim_gdnexp gate). -DNO_LOG1P drops c (A/B).
+// 139 that left exp(g) = 1 instead of 1 - A e. -DNO_LOG1P drops c (A/B).
 static inline float64 softplus(float64 x) {
     float64 e = EXPD(-v_f32_abs_b(x));
     float64 u = e + 1.f;
@@ -48,7 +48,7 @@ static inline float64 softplus(float64 x) {
 #define EXPG(g) ({ float64 _g = (g); v_f32_sel_less_f32_b(_g, -87.f, 0.f, EXPD(_g)); })
 #endif
 #ifdef CHUNK
-// CHUNK variant (prefill on the MME, gdn_chunk.hpp): out0 gb f32 {128, Tp}, Tp = NCH*C >= T: lanes 0..63 = G[t] = sum of the
+// CHUNK variant (prefill on the MME): out0 gb f32 {128, Tp}, Tp = NCH*C >= T: lanes 0..63 = G[t] = sum of the
 // log decays g over the rows of t's chunk up to t (restarted every C rows), lanes 64..127 = beta[t]; pad rows t >= T get
 // G = G of the last real row of that chunk and beta = 0 (identity rows: they contribute nothing to the chunk).
 // index space = NCH chunks (was 1 point for all Tp rows): the cumsum restarts every C rows, so one point per

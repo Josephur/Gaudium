@@ -1,4 +1,4 @@
-// gaudium_ga_prep: Gemma 4 attention front end for T new tokens at device cursor (+ coff). docs/notes/engine-gemma4.md.
+// gaudium_ga_prep: Gemma 4 attention front end for T new tokens at device cursor (+ coff).
 // SHAPE-GENERIC: the head counts and widths are scalars the glue reads from the tensors, so one ELF serves every layer kind and
 // every size of the family. A head is NV vectors of 128 channels (NV = 2: 256-channel heads; NV = 4: 512).
 //   q heads (NKV x GQ):  q = rope(norm(q) w_q)                         -> bf16 Q rows for the QK batch_gemm (no 1 / sqrt(d): Gemma scales by 1)

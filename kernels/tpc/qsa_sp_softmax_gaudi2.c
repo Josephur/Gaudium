@@ -1,4 +1,4 @@
-// gaudium_qsa_sp_softmax: gathered sparse attention core of QSA (docs/notes/flash-next-qsa-sparse.md), step 3 of 4: the softmax over
+// gaudium_qsa_sp_softmax: gathered sparse attention core of QSA, step 3 of 4: the softmax over
 // each row's gathered slots (gaudium_qsa_gather) with per-row statistics, in the form of gaudium_attn_softmax_chunk with one chunk.
 //  in0 scores f32 {G, GQ, BT}: q2 . kg^T per batch bt = g*T + t (batch GEMM), slot order of the gather
 //  in1 cursor int32 {1}
@@ -77,7 +77,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int coff,
         // first form took one block per iteration with a branch and three selects per vector and sweep: latency-bound at ~80 cycles
         // per vector on the card, level-1 profile 2026-11-16). Same operations on the same values in the same order per
         // accumulator (m0 / s0: the even 64-lane halves, m1 / s1: the odd ones), so P and the stats are bit-identical to that form
-        // (-DSP_BASE; tests/sim/sim_spsoftp.cpp).
+        // (-DSP_BASE).
         const int jF = va & ~127;
 #define SP_M1(j_)  { c[0] = (j_); float64 x0 = v_f32_ld_tnsr_b(c, scores); c[0] = (j_) + 64; float64 x1 = v_f32_ld_tnsr_b(c, scores); \
                      m0 = v_f32_max_b(m0, x0); m1 = v_f32_max_b(m1, x1); }

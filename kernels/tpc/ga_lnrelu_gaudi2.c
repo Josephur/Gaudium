@@ -1,5 +1,5 @@
 // gaudium_ga_lnrelu: LayerNorm over the channels of one position (a weight, no bias), then ReLU: the normalisation of the two
-// subsampling stages of the Gemma 4 audio encoder (docs/notes/engine-gemma4.md, section 14).
+// subsampling stages of the Gemma 4 audio encoder.
 //   m = mean_c x,  s = 1 / sqrt(mean_c (x - m)^2 + eps):   y = max(0, bf16( (x s - m s) g ))
 // in f32 in torch layer_norm's operation order, one rounding. A position whose channels are all zero stays zero (the padding row).
 //  in0 x bf16 {C, P}   in1 g f32 {128}: the weight in the lane order of a converted bf16 block (f32 lane i < 64 is channel 2 i, lane

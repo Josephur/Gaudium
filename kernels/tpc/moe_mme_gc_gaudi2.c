@@ -1,4 +1,4 @@
-// The row movers of the MME prefill path (docs/notes/flash-next-prefill.md). Builds: -DGATHER (gaudium_moe_mgather), default
+// The row movers of the MME prefill path. Builds: -DGATHER (gaudium_moe_mgather), default
 // (gaudium_moe_mcomb). pos i32 {K, T}: pos[k, t] = the row (b C + c) of the expert batch that holds assignment (k, t) (planned on the
 // host); pos[0, t] < 0 marks a row with nothing to do (beyond the valid rows of the super-tile).
 //

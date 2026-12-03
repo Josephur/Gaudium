@@ -33,7 +33,7 @@ def g4_bool_and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
     case False{}: {==}
 
 # ============================================================================
-# 2. Gemma 4 Deinterleaved Layout & RoPE Vector Count (g4_layout.hpp)
+# 2. Gemma 4 Deinterleaved Layout & RoPE Vector Count
 # ============================================================================
 
 # Position of channel c inside its 128-channel block: even -> c/2, odd -> 64 + c/2.
@@ -59,7 +59,7 @@ def g4_nat(+h: Nat, +j: Nat) -> Nat:
   g4_nat_if(Nat.add(Nat.mul(2n, j), h), Nat.is_lt(Nat.add(Nat.mul(2n, j), h), 64n))
 
 # ============================================================================
-# 3. Gemma 4 Dimension & Multimodal Guards (adapter_gemma4.hpp)
+# 3. Gemma 4 Dimension & Multimodal Guards
 # ============================================================================
 
 # Gemma 4 attention head guard: ga_* kernels take 256 or 512 channels (2 or 4 128-lane vectors),
@@ -124,7 +124,7 @@ def g4_vision_heads_valid(+v_heads: Nat, +v_head_dim: Nat, v_hidden: Nat) -> Boo
   )
 
 # ============================================================================
-# 4. Atomic Chunked Host-Pinning State Machine (common.hpp: HugeMem / pin_extents)
+# 4. Atomic Chunked Host-Pinning State Machine
 # ============================================================================
 
 type PinState is Data:

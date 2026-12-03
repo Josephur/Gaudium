@@ -1,4 +1,4 @@
-// gaudium_ga_dfctxr: the context K / V rows of a DFlash drafter's WINDOWED layer into RINGS (docs/notes/engine-gemma4.md, section 19).
+// gaudium_ga_dfctxr: the context K / V rows of a DFlash drafter's WINDOWED layer into RINGS.
 // The ring build of gaudium_df_ctx (df_ctx_gaudi2.c), as a source of its own so that the kernels of the other families stay the same
 // binaries. For T verified rows: the layer's K / V projections of hidden_norm(fc(target features)) -> k_norm -> RoPE at position
 // cur + depth[t] -> K ring slot (cur + t) & (C - 1), V ring row perm(slot). C = the rings' second dimension, a power of two: a layer

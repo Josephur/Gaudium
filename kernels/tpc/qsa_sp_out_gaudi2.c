@@ -1,4 +1,4 @@
-// gaudium_qsa_sp_out: gathered sparse attention core of QSA (docs/notes/flash-next-qsa-sparse.md), step 4 of 4: normalise the PV
+// gaudium_qsa_sp_out: gathered sparse attention core of QSA, step 4 of 4: normalise the PV
 // partials and lay them out as the chunk core's combine output (what gaudium_attn_post_f32 reads).
 //  in0 ao_part f32 {256, GQ, BT}: P . vg per batch bt = g*T + t (unnormalised)
 //  in1 stats f32 {64, 2, GQ, BT} (gaudium_qsa_sp_softmax)   in2 cursor int32 {1}
