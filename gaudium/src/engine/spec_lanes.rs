@@ -1,8 +1,8 @@
-//! Batched speculative steps of the lanes (`--parallel N` with a DSpine drafter).
+//! Batched speculative steps of the lanes (`--parallel N` with a DSpine, DFlash2 or MTP drafter).
 //!
 //! This is a child module of `engine::qwen3::spec` (declared there with `#[path]`).
 //!
-//! One launch of `g_spec_ds{fam}_B{b}_T{t}_C{nch}` does, for `b` lanes in slots `0..b`, what
+//! One launch of `g_spec_{ds|df2|mtp}{fam}_B{b}_T{t}_C{nch}` does, for `b` lanes in slots `0..b`, what
 //! `b` single-stream steps of `t = K + 1` rows do:
 //! - **verify**: the trunk (norms, projections, MLPs, readout GEMM) runs once over all `b * t`
 //!   rows, so each weight is read once for every lane; per slot, on its own rows, the attention
@@ -19,10 +19,48 @@
 use super::*;
 use crate::engine::qwen3::lanes_rt::slot_pfx;
 
-/// Name of a batched speculative step recipe of slots of `ts` rows (widest first; `r`: the
+/// The drafter of the batched speculative steps.
+#[derive(Debug, Clone)]
+pub enum LaneDraft {
+    DSpine(dspine::DSpineCfg),
+    DFlash2(dflash2::DFlash2Cfg),
+    /// The target's own MTP head: `kd` drafts per step, read out over `nvd` rows of the `lm_head`
+    /// (0 = all).
+    Mtp { kd: u64, nvd: u64 },
+}
+
+impl LaneDraft {
+    /// The recipe names' word for it, and the method label's.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::DSpine(_) => "ds",
+            Self::DFlash2(_) => "df2",
+            Self::Mtp { .. } => "mtp",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::DSpine(_) => "dspine",
+            Self::DFlash2(_) => "dflash2",
+            Self::Mtp { .. } => "mtp",
+        }
+    }
+
+    /// Target layers whose output rows its context reads.
+    fn taps(&self) -> &[usize] {
+        match self {
+            Self::DSpine(dc) => &dc.taps,
+            Self::DFlash2(dc) => &dc.taps,
+            Self::Mtp { .. } => &[],
+        }
+    }
+}
+
+/// Name of a batched speculative step recipe of drafter `tag` and slots of `ts` rows (widest first; `r`: the
 /// replay form of the DeltaNet verify rows): `..._B3_T8_C1` when every slot has the same rows,
 /// `..._B3_T16x1_8x2_C1` otherwise.
-pub fn batched_spec_name(ts: &[u64], nch: u64, sampled: bool, replay: bool) -> String {
+pub fn batched_spec_name(tag: &str, ts: &[u64], nch: u64, sampled: bool, replay: bool) -> String {
     let b = ts.len();
     let mut runs: Vec<(u64, usize)> = Vec::new();
     for &t in ts {
@@ -40,7 +78,7 @@ pub fn batched_spec_name(ts: &[u64], nch: u64, sampled: bool, replay: bool) -> S
             .join("_")
     };
     format!(
-        "g_spec_ds{}{}_B{b}_T{rows}_C{nch}",
+        "g_spec_{tag}{}{}_B{b}_T{rows}_C{nch}",
         if sampled { "s" } else { "" },
         if replay { "r" } else { "" }
     )
@@ -66,7 +104,7 @@ fn split_groups(
 }
 
 /// The batched speculative step over `nch` KV chunks of one slot per entry of `ts` (`ts[j]` =
-/// the verify rows of slot `j`, widest first) with a DSpine drafter (`ns` = rows of the DeltaNet
+/// the verify rows of slot `j`, widest first) with the drafter `draft` (`ns` = rows of the DeltaNet
 /// state rings and update buffers, at least every slot's). `elf_hashes` must include the
 /// drafter's kernels (and the sampler's for `sampled`); they also select the form of the
 /// DeltaNet verify rows (checkpoint or replay).
@@ -77,7 +115,7 @@ pub fn build_batched_spec_step_graph(
     nch: u64,
     ts: &[u64],
     ns: u64,
-    dc: &dspine::DSpineCfg,
+    draft: &LaneDraft,
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> GraphBuilder {
@@ -85,7 +123,7 @@ pub fn build_batched_spec_step_graph(
     // the replay form of the DeltaNet verify rows (no per-row state checkpoints) when the step
     // family carries its kernel, as in the single-stream steps
     let gdn_replay = replay::enabled(elf_hashes);
-    let mut gb = GraphBuilder::new(batched_spec_name(ts, nch, sampled, gdn_replay));
+    let mut gb = GraphBuilder::new(batched_spec_name(draft.tag(), ts, nch, sampled, gdn_replay));
     gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -93,7 +131,7 @@ pub fn build_batched_spec_step_graph(
     let b = ts.len() as u64;
     let t_max = ts.iter().copied().max().unwrap_or(1);
     let hid = spec.hidden;
-    let rows: u64 = ts.iter().sum();
+    let rows = dspine::packed_rows(ts);
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
@@ -258,8 +296,18 @@ pub fn build_batched_spec_step_graph(
     // the drafter over every slot at once: its context pass over all verify rows and the next
     // blocks side by side (each drafter weight read once per step); per slot only its context
     // caches, its block attention and its walk
-    let taps: Vec<TensorId> = dc.taps.iter().map(|&l| layer_out[l]).collect();
-    dspine::append_step_drafter_slots(&mut gb, "", spec, dc, &taps, &draft_slots, depth, lmax, sampled);
+    let taps: Vec<TensorId> = draft.taps().iter().map(|&l| layer_out[l]).collect();
+    match draft {
+        LaneDraft::DSpine(dc) => dspine::append_step_drafter_slots(
+            &mut gb, "", spec, dc, &taps, &draft_slots, depth, lmax, sampled,
+        ),
+        LaneDraft::DFlash2(dc) => {
+            dflash2::append_step_drafter_slots(&mut gb, spec, dc, &taps, &draft_slots, depth, lmax)
+        }
+        &LaneDraft::Mtp { kd, nvd } => mtp::append_step_drafter_slots(
+            &mut gb, spec, kd, nvd, h_final, &draft_slots, nch, lmax,
+        ),
+    }
     gb
 }
 
@@ -274,7 +322,7 @@ pub struct SpecLaneGraph {
     pub narrow: u64,
     /// Verify rows of a lane at its wide width (`narrow` when lanes have one width).
     pub wide: u64,
-    pub dc: dspine::DSpineCfg,
+    pub draft: LaneDraft,
     pub hashes: Vec<(String, String)>,
     pub samp_hashes: Vec<(String, String)>,
 }
@@ -287,7 +335,7 @@ impl SpecLaneGraph {
         } else {
             &self.hashes
         };
-        build_batched_spec_step_graph(spec, self.lmax, nch, ts, self.ns, &self.dc, hashes, sampled)
+        build_batched_spec_step_graph(spec, self.lmax, nch, ts, self.ns, &self.draft, hashes, sampled)
     }
 
     /// The slot rows of every step of `b` slots: `k` wide slots, then `b - k` narrow ones.
@@ -349,7 +397,8 @@ mod tests {
     fn batched_spec_step_gives_each_slot_its_verify_accept_and_drafter() {
         let spec = target_27b();
         let dc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
-        let g = build_batched_spec_step_graph(&spec, 16384, 1, &[8, 8, 8], 16, &dc, &[], false);
+        let draft = LaneDraft::DSpine(dc.clone());
+        let g = build_batched_spec_step_graph(&spec, 16384, 1, &[8, 8, 8], 16, &draft, &[], false);
         assert_eq!(g.recipe_name(), "g_spec_ds_B3_T8_C1");
         let solo = build_spec_step_graph(&spec, 16384, 1, 8, 16, Some(&dc), &[]);
         let views = g.node_io_views();
@@ -401,7 +450,7 @@ mod tests {
         }
         assert_eq!(spec_slot_bound("s1_blk_scores"), None);
         // the output norm in calls of at most 32 rows: 8 slots of 8 rows are two calls a layer
-        let g8 = build_batched_spec_step_graph(&spec, 16384, 1, &[8; 8], 16, &dc, &[], false);
+        let g8 = build_batched_spec_step_graph(&spec, 16384, 1, &[8; 8], 16, &draft, &[], false);
         assert_eq!(count(&g8.node_io_views(), "gaudium_gdn_post"), 2 * 48);
         for n in g8.node_io_views().iter().filter(|n| n.guid == "gaudium_gdn_post") {
             assert_eq!(n.inputs[0].dims[2], 32, "{}", n.name);
@@ -411,7 +460,7 @@ mod tests {
             ("GAUDIUM_ACCEPTT_ELF".into(), "00".into()),
             (super::replay::GDNR_ELF.into(), "11".into()),
         ];
-        let r = build_batched_spec_step_graph(&spec, 16384, 1, &[8, 8, 8], 16, &dc, &rp, false);
+        let r = build_batched_spec_step_graph(&spec, 16384, 1, &[8, 8, 8], 16, &draft, &rp, false);
         assert_eq!(r.recipe_name(), "g_spec_dsr_B3_T8_C1");
         let rspecs = r.persistent_tensor_specs();
         let rdims = |n: &str| rspecs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
@@ -430,7 +479,7 @@ mod tests {
         assert_eq!(count(&rviews, "gaudium_gdn_f32r"), 3 * 48);
         assert_eq!(count(&rviews, "gaudium_gdn_post"), 48);
         // slots of their own widths: the trunk over every slot's rows, each slot on its own
-        let m = build_batched_spec_step_graph(&spec, 16384, 1, &[16, 8, 8], 16, &dc, &rp, false);
+        let m = build_batched_spec_step_graph(&spec, 16384, 1, &[16, 8, 8], 16, &draft, &rp, false);
         assert_eq!(m.recipe_name(), "g_spec_dsr_B3_T16x1_8x2_C1");
         let mspecs = m.persistent_tensor_specs();
         let mdims = |n: &str| mspecs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
@@ -444,13 +493,13 @@ mod tests {
         assert_eq!(mdims("sp_depth"), Some(vec![16]));
         // the output norm: 16 + 8 + 8 rows in one call
         assert_eq!(count(&m.node_io_views(), "gaudium_gdn_post"), 48);
-        assert_eq!(batched_spec_name(&[16, 16, 8], 2, true, false), "g_spec_dss_B3_T16x2_8x1_C2");
+        assert_eq!(batched_spec_name("ds", &[16, 16, 8], 2, true, false), "g_spec_dss_B3_T16x2_8x1_C2");
         let lg = SpecLaneGraph {
             lmax: 16384,
             ns: 16,
             narrow: 8,
             wide: 16,
-            dc: dc.clone(),
+            draft: draft.clone(),
             hashes: Vec::new(),
             samp_hashes: Vec::new(),
         };
@@ -463,5 +512,129 @@ mod tests {
                 assert!(solo.find_persistent_tensor(name).is_some(), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn batched_dflash2_step_reads_each_weight_once_and_drafts_per_slot() {
+        let spec = target_27b();
+        let mut dc = dflash2::DFlash2Cfg::from_json(dflash2::tests::CFG_27B).unwrap();
+        dc.plan_context(262_144, 512, true);
+        let draft = LaneDraft::DFlash2(dc.clone());
+        let g = build_batched_spec_step_graph(&spec, 262_144, 1, &[8, 8, 8], 8, &draft, &[], false);
+        assert_eq!(g.recipe_name(), "g_spec_df2_B3_T8_C1");
+        let solo = dflash2::build_step_graph(&spec, &dc, 262_144, 1, 8, 8, &[]);
+        let views = g.node_io_views();
+        let solo_views = solo.node_io_views();
+        let count = |v: &[crate::synapse::graph::NodeIoView<'_>], guid: &str| {
+            v.iter().filter(|n| n.guid == guid).count()
+        };
+        // every per-slot kernel of the solo step, three times
+        for guid in [
+            "gaudium_accept_t", "gaudium_attn_prep", "gaudium_df_attn_prep", "gaudium_df_softr",
+            "gaudium_ds_ctxr", "gaudium_df_post", "gaudium_df_score", "gaudium_df_walk",
+            "gaudium_df_ids", "gaudium_df_next",
+        ] {
+            assert!(count(&solo_views, guid) > 0, "{guid}");
+            assert_eq!(count(&views, guid), 3 * count(&solo_views, guid), "{guid}");
+        }
+        // the convolutions run once over the blocks side by side, each block from its own first
+        // row; the top-16 and the argmax once over every row
+        assert_eq!(count(&views, "gaudium_df_conv"), 0);
+        assert_eq!(count(&views, "gaudium_df_convb"), count(&solo_views, "gaudium_df_conv"));
+        for guid in ["gaudium_df_topk1", "gaudium_df_topk2", "argmax_fwd_bf16"] {
+            assert_eq!(count(&views, guid), count(&solo_views, guid), "{guid}");
+        }
+        // each drafter weight is read as often as in the solo step
+        let readers = |v: &[crate::synapse::graph::NodeIoView<'_>], w: &str| {
+            v.iter().filter(|n| n.inputs.iter().any(|t| t.name == w)).count()
+        };
+        let mut weights = 0;
+        for (n, ..) in solo.persistent_tensor_specs() {
+            if dflash2::is_drafter_weight(&n) && (n.contains("_W_") || n.starts_with("df_W")) {
+                assert_eq!(readers(&views, &n), readers(&solo_views, &n), "{n}");
+                weights += 1;
+            }
+        }
+        assert_eq!(weights, 2 + 9 * dc.nl);
+        // the slots' own buffers, bound to their lanes
+        let specs = g.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        for j in 0..3 {
+            assert_eq!(dims(&format!("s{j}_next_ids")), Some(vec![8]));
+            assert_eq!(dims(&format!("s{j}_D0_kcache")), Some(vec![128, dc.ring, 8]));
+            assert_eq!(dims(&format!("s{j}_df_nofix")), Some(vec![2]));
+            for own in ["D4_vcache", "df_nofix", "ids", "next_ids"] {
+                assert_eq!(spec_slot_bound(&format!("s{j}_{own}")), Some((j, own)));
+            }
+        }
+        assert_eq!(dims("D0_acoef"), Some(vec![1280, 24]));
+        assert!(dims("D0_kcache").is_none());
+    }
+
+    #[test]
+    fn the_packed_rows_of_several_slots_are_all_their_rows() {
+        assert_eq!(dspine::packed_rows(&[16, 8, 8]), 32);
+        assert_eq!(dspine::packed_rows(&[8]), 8);
+        assert_eq!(dspine::packed_rows(&[]), 0);
+    }
+
+    #[test]
+    fn batched_mtp_step_reads_each_weight_once_and_drafts_per_slot() {
+        let spec = target_27b();
+        let draft = LaneDraft::Mtp { kd: 4, nvd: 0 };
+        let g = build_batched_spec_step_graph(&spec, 16384, 2, &[5, 5, 5], 8, &draft, &[], false);
+        assert_eq!(g.recipe_name(), "g_spec_mtp_B3_T5_C2");
+        // (the graph compiler refuses two tensors of one name)
+        for (b, nvd) in [(1, 0), (3, 0), (1, 32768), (3, 32768)] {
+            let draft = LaneDraft::Mtp { kd: 4, nvd };
+            let g = build_batched_spec_step_graph(&spec, 16384, 2, &vec![5; b], 8, &draft, &[], true);
+            let mut written = std::collections::BTreeSet::new();
+            for n in g.node_io_views() {
+                for o in &n.outputs {
+                    let kept = o.name.ends_with("_kcache") || o.name.ends_with("_vcache");
+                    assert!(written.insert(o.name.to_string()) || kept, "{} ({b} slots)", o.name);
+                }
+            }
+        }
+        let solo = mtp::build_chain_step_graph(&spec, 16384, 2, 5, 8, 0, &[]);
+        let (views, solo_views) = (g.node_io_views(), solo.node_io_views());
+        let count = |v: &[crate::synapse::graph::NodeIoView<'_>], guid: &str| {
+            v.iter().filter(|n| n.guid == guid).count()
+        };
+        // each slot's accept, trunk and head attention (the catch-up's and every recursive draft's)
+        for guid in [
+            "gaudium_accept_t", "gaudium_attn_prep", "gaudium_attn_softmax_chunk",
+            "gaudium_attn_softmax_fresh", "gaudium_attn_combine", "gaudium_attn_post_f32",
+        ] {
+            assert!(count(&solo_views, guid) > 0, "{guid}");
+            assert_eq!(count(&views, guid), 3 * count(&solo_views, guid), "{guid}");
+        }
+        assert_eq!(count(&views, "argmax_fwd_bf16"), count(&solo_views, "argmax_fwd_bf16"));
+        // each matrix of the head, the readout and the trunk is read as often as in the solo step
+        let readers = |v: &[crate::synapse::graph::NodeIoView<'_>], w: &str| {
+            v.iter().filter(|n| n.inputs.iter().any(|t| t.name == w)).count()
+        };
+        let mut weights = 0;
+        for (n, ..) in solo.persistent_tensor_specs() {
+            if n.starts_with("M_W_") || n.starts_with("mtp_W_") || n == "W_lm" || n.starts_with("L3_W_") {
+                assert_eq!(readers(&views, &n), readers(&solo_views, &n), "{n}");
+                weights += 1;
+            }
+        }
+        assert_eq!(weights, 7 + 2 + 1 + 7);
+        // the slots' own buffers, bound to their lanes
+        let specs = g.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        for j in 0..3 {
+            assert_eq!(dims(&format!("s{j}_next_ids")), Some(vec![5]));
+            assert_eq!(dims(&format!("s{j}_M_kcache")), Some(vec![256, KV_CHUNK, 8]));
+            for own in ["M_kcache", "M_vcache", "ids", "next_ids"] {
+                assert_eq!(spec_slot_bound(&format!("s{j}_{own}")), Some((j, own)));
+            }
+        }
+        assert!(dims("M_kcache").is_none());
+        // past the catch-up's projections and attention the head runs one row per slot
+        assert_eq!(dims("M_logits"), Some(vec![248_320, 3]));
+        assert_eq!(dims("d4_logits"), Some(vec![248_320, 3]));
     }
 }

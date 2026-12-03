@@ -1,10 +1,11 @@
 // gaudium_ds_softr: block attention softmax of a block drafter over two key sets, the layer's context RING and the block itself
-// (causal inside the block), sweeping only the ring slots a row can see.
+// (causal inside the block; -DBIDIR (gaudium_df_softr, the DFlash2 drafter): both directions), sweeping only the ring slots a
+// row can see.
 //
 // The context keys live in a ring of RG slots (RG a multiple of 128; slot = position mod RG, written by gaudium_ds_ctxr).
 // Row r of group g: t = r % T is the query row at position cur + t. It sees
 //   the context positions p with max(cur + t - (W - 1), flo) <= p < cur: the nv = min(W - 1 - t, cur - flo) newest slots;
-//   the block keys 0 .. t.
+//   the block keys 0 .. t (-DBIDIR: 0 .. T-1).
 // With hi1 = ((cur - 1) mod RG) + 1, the slot after the newest context row, those context slots are
 //   A = [hi1 - nv, hi1)                           while the window does not wrap (nv <= hi1), else
 //   A = [0, hi1) and B = [RG - (nv - hi1), RG).
@@ -59,7 +60,11 @@ void main(tensor sc, tensor sb, tensor cursor, tensor lim, tensor Pc, tensor Pb,
         const int loB = RG - ov;                    // B = [loB, RG)
         int5 c = {0, row, g, 0, 0};
         float64 xb = v_f32_ld_tnsr_b(c, sb);
+#ifdef BIDIR
+        const int nb = T;       // gaudium_df_softr: every block row sees the whole block
+#else
         const int nb = t + 1;   // block row t sees block keys 0..t
+#endif
         xb = v_f32_sel_less_i32_b(lane, nb, xb, NEG);
         float64 m = xb;
         for (int j = a0; j < a1; j += 64) { c[0] = j; m = v_f32_max_b(m, SMASK(v_f32_ld_tnsr_b(c, sc), lane + j, loA, hi1, NEG)); }
