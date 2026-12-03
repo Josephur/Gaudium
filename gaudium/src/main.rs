@@ -345,7 +345,7 @@ fn print_usage() {
          \x20                       context is planned first: a load keeps as many as fit beside\n\
          \x20                       it and says so. A request with cache_prompt: false prefills\n\
          \x20                       its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a\n\
-         \x20                       drafter or with DSpine\n\
+         \x20                       drafter, with DSpine or with DFlash2\n\
          \x20                       (N positions), and Inkling 2 (any N > 0: the rows on the card\n\
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
@@ -362,8 +362,9 @@ fn print_usage() {
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
-         \x20                       Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine\n\
-         \x20                       drafter whose verify rows are replayed or checkpointed:\n\
+         \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
+         \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
+         \x20                       rows that are replayed or checkpointed:\n\
          \x20                       lanes take the replay form (no per-row state copies, about\n\
          \x20                       2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY\n\
          \x20                       names a form. With replay each lane verifies at a width of\n\
@@ -922,11 +923,11 @@ fn print_usage() {
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\
          \x20                       launch at a time, its GEMM input sites are read back after every\n\
          \x20                       launch and the table is written to <f> after each request\n\
-         \x20 --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window\n\
+         \x20 --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window\n\
          \x20                       instead of one row per context position: the drafter's share of\n\
          \x20                       a step then does not grow with --max-ctx (default, or\n\
-         \x20                       GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue\n\
-         \x20                       library are in the kernels directory). Drafts only: the output\n\
+         \x20                       GAUDIUM_DRAFT_RING: on when the ring kernels and their glue\n\
+         \x20                       libraries are in the kernels directory). Drafts only: the output\n\
          \x20                       is unchanged\n\
          \x20 --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are\n\
          \x20                       worth computing: those whose chain it believes right with\n\

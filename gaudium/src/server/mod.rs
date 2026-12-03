@@ -1417,6 +1417,26 @@ fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
+/// what the lane rule judges.
+fn planned_method(
+    kind: &str,
+    dir: Option<PathBuf>,
+) -> Option<crate::engine::qwen3::spec::SpecMethod> {
+    use crate::engine::qwen3::spec::SpecMethod;
+    Some(match (kind, dir) {
+        ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
+        ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
+        ("mtp", None) => SpecMethod::Mtp {
+            tree: None,
+            reference: Vec::new(),
+            draft_vocab: OWN_MTP_DRAFT_VOCAB,
+        },
+        (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
+        (_, None) => return None,
+    })
+}
+
 /// Lanes the configuration serves model `id` with (`--parallel`): its engine and its drafter must
 /// have batched steps (the dense Qwen3 / Qwen3.5 / Qwen3.8 engine), else one lane, with the
 /// reason.
@@ -1425,7 +1445,9 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
     // the lanes' rule
     let drafter = crate::engine::lane_drafter(
-        planned_drafter_of(cfg, id).map(|(_, kind, _)| kind == "dspine"),
+        planned_drafter_of(cfg, id)
+            .and_then(|(dir, kind, _)| planned_method(kind, dir))
+            .map(|m| m.lane_kind()),
         crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
     );
     let engine_ok = crate::engine::lanes_supported(spec);
@@ -1734,24 +1756,12 @@ fn engine_config_of(
     }
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        let method = match (kind, dir.clone()) {
-            ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
-            ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
-            // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
-            // `ikr_mtp_width` identically for both CLI and server.
-            ("mtp", None) => {
-                if is_inkling2 {
-                    draft_k.clear();
-                }
-                SpecMethod::Mtp {
-                    tree: None,
-                    reference: Vec::new(),
-                    draft_vocab: OWN_MTP_DRAFT_VOCAB,
-                }
-            }
-            (_, Some(draft_model)) => SpecMethod::DSpine { draft_model },
-            (_, None) => return None,
-        };
+        let method = planned_method(kind, dir.clone())?;
+        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // `ikr_mtp_width` identically for both CLI and server.
+        if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
+            draft_k.clear();
+        }
         let mut draft_k = draft_k;
         if let SpecMethod::DSpine { draft_model } = &method {
             let hybrid = ModelText::open(dir_of_model)
