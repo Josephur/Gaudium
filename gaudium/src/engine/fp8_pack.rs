@@ -716,6 +716,50 @@ impl<'a> ExtPacker<'a> {
         Ok(out)
     }
 
+    /// The experts of layer `l`'s packed stacked matrix `key` (`EW12` / `EW3`) as the checkpoint
+    /// holds them, in the stacked order: one source matrix after the other, each with its codes
+    /// and its scales. Refuses a source that is not block-scaled FP8 or holds a NaN code.
+    fn packed_sources(&self, l: usize, key: &str) -> Result<Vec<Src<'a>>, String> {
+        let m = self.spec;
+        let (hid, ef) = (m.hidden, m.moe_intermediate);
+        let (kinds, rows, cols): (&[&str], u64, u64) = match key {
+            "EW12" => (&["gate_proj", "up_proj"], ef, hid),
+            _ => (&["down_proj"], hid, ef),
+        };
+        let mut v = Vec::new();
+        for e in 0..m.n_experts {
+            for pj in kinds {
+                let full = format!("{}layers.{l}.mlp.experts.{e}.{pj}.weight", m.text_prefix);
+                let s = self.src(&full, rows, cols)?;
+                if !s.is_fp8() {
+                    return Err(format!(
+                        "'{full}' is not block-scaled FP8: the packed expert tier keeps the checkpoint's FP8 codes (--moe-cache-tier slots serves this checkpoint)"
+                    ));
+                }
+                v.push(s);
+            }
+        }
+        Ok(v)
+    }
+
+    /// The codes of a packed stacked expert matrix (`L<l>_EQ12`, `L<l>_EQ3`) as parts laid end to
+    /// end, straight from the mapped checkpoint; `None` for every other tensor.
+    pub fn packed_parts(&self, name: &str) -> Result<Option<Vec<&'a [u8]>>, String> {
+        let Some((Some(l), suffix)) = split_layer_name(name) else {
+            return Ok(None);
+        };
+        let Some((key, ..)) = crate::engine::moe_pack::PACKED_KEYS.into_iter().find(|k| k.1 == suffix) else {
+            return Ok(None);
+        };
+        let parts: Vec<&'a [u8]> = self.packed_sources(l, key)?.iter().map(|s| s.data).collect();
+        // the load-time expansion refuses a NaN code (exponent and mantissa all ones); so does this
+        let nan = parts.iter().any(|p| p.chunks(4096).any(|c| c.iter().fold(false, |a, &b| a | (b & 0x7f == 0x7f))));
+        if nan {
+            return Err(format!("NaN FP8 codes in the checkpoint rows of {name}"));
+        }
+        Ok(Some(parts))
+    }
+
     /// The FP8 codes and scales of `name`, from the cache directory when it holds them.
     ///
     /// A cached matrix is mapped, not read: its codes stay in the page cache until the upload
@@ -843,6 +887,15 @@ impl<'a> ExtPacker<'a> {
                 .map(|(_, sc)| Cow::Owned(to_bytes(&sc)));
             self.stats.borrow_mut().pack_seconds += t0.elapsed().as_secs_f64();
             return Some(res);
+        }
+
+        // packed expert tier: the block scales of a stacked expert matrix, in the codes' order
+        if m.is_moe() {
+            if let Some((key, ..)) = crate::engine::moe_pack::PACKED_KEYS.into_iter().find(|k| k.2 == suffix) {
+                return Some(self.packed_sources(layer, key).map(|v| {
+                    Cow::Owned(v.iter().flat_map(|s| s.scale.unwrap_or(&[]).iter().copied()).collect())
+                }));
+            }
         }
 
         // routed MoE form: the stacked expert tensors are always BF16
@@ -1241,6 +1294,23 @@ mod tests {
         assert!(p.pack("embed_table", true).is_none());
         assert_eq!(p.stats().dequantised_matrices, 2);
 
+        // ---- packed expert tier: the checkpoint's codes and scales, in the stacked order, give
+        // the stacked BF16 matrices back (a weight = code x scale of its 128 x 128 block) ----
+        for (key, codes, scales, d1) in [("L0_EW12", "L0_EQ12", "L0_ES12", 2 * ef), ("L0_EW3", "L0_EQ3", "L0_ES3", hid)] {
+            let w = p.pack(key, true).unwrap().unwrap();
+            let q: Vec<u8> = p.packed_parts(codes).unwrap().unwrap().concat();
+            let sc = p.pack(scales, true).unwrap().unwrap();
+            assert_eq!(q.len() * 2, w.len());
+            assert_eq!(sc.len(), q.len() / (128 * 128) * 2);
+            for (i, &c) in q.iter().enumerate() {
+                let (row, e) = ((i / hid) % d1, i / hid / d1);
+                let s = bf(&sc, e * (d1 / 128) + row / 128);
+                assert_eq!(bf(&w, i), want(c, s), "{key} weight {i}");
+            }
+        }
+        assert!(p.packed_parts("L0_EW12").unwrap().is_none());
+        assert!(p.packed_parts("L0_W_gate").unwrap().is_none());
+
         // ---- FP8 graphs: per-output-channel requantisation, cached ----
         let mut spec8 = tiny_moe_spec();
         spec8.fp8_weights = true;
@@ -1321,6 +1391,23 @@ mod tests {
         assert_eq!(w8c.as_ref(), &other[..]);
         assert_ne!(p8c.cache_files_id(), id);
         drop(w8c);
+        // a NaN code is refused as the load-time expansion refuses it
+        let nan_dir = dir.join("nan");
+        fs::create_dir_all(&nan_dir).unwrap();
+        for (n, _, _, b) in entries.iter_mut() {
+            if n.ends_with("experts.1.down_proj.weight") {
+                b[77] = 0xFF;
+            }
+        }
+        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+            .collect();
+        fs::write(nan_dir.join("model.safetensors"), st_bytes(&refs)).unwrap();
+        let nan_store = SafetensorsStore::open(&nan_dir).unwrap();
+        let p = ExtPacker::new(&nan_store, &spec, BTreeMap::new(), None);
+        assert!(p.packed_parts("L0_EQ3").unwrap_err().contains("NaN"));
+        assert!(p.packed_parts("L0_EQ12").unwrap().is_some());
         fs::remove_dir_all(&dir).unwrap();
     }
 

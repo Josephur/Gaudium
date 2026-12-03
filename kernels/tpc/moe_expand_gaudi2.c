@@ -1,0 +1,54 @@
+// gaudium_moe_expand: the routed experts a pass reads, expanded from the layer's packed expert store into BF16 matrices (the
+// packed expert tier, gaudium/src/engine/moe.rs). The store keeps an FP8 checkpoint's own codes and block scales, one byte per
+// weight; the expert-select node reads BF16. The expansion is the load-time one bit for bit:
+// W = bf16_rne(code * scale), a zero as +0, with code = e4m3 (bias 7, largest finite 448, the checkpoint's format), scale = the BF16 scale of
+// the code's 128 x 128 block.
+//   in0  codes  u8 {D0, D1, E}              D0 = columns (the GEMM's input), D1 = rows
+//   in1  scales bf16 {D0 / 128, D1 / 128, E}
+//   in2  src    i32 {U}                     the expert entry u holds, -1 = none (nothing is written)
+//   out0 W      bf16 {D0, D1, U}
+// A code has 4 significant bits and a scale 8, so the BF16 multiply rounds an exact 12-bit product once. Index space {D1 / 128, U}: one point = 128 rows of one entry. D0 is 512 or a multiple of 1024, at most 4096.
+#define MAXB 32   // blocks along D0 (VLM: one splat per block)
+
+// 128 codes (zero-extended, one per lane) of one block: magnitude in bf16, exactly, then the product with the scale, negated
+// for the codes with the sign bit (a zero weight is +0 whatever its code's sign: the multiplier drops a zero's sign).
+static inline bfloat128 expand(ushort128 c, bfloat128 s)
+{
+    const ushort128 mag = (c << 4) & 0x7f0;                 // exponent and mantissa at their bf16 places, bias 7
+    const ushort128 nb = mag + 0x3c00;                      // bias 7 -> 127
+    const bfloat128 n = *(const bfloat128*)&nb;
+    const bfloat128 d = v_bf16_mac_b(n, (bfloat128)2.0bf, (bfloat128)-0.015625bf);   // a subnormal code m is 2^-7 (1 + m / 8) here: 2 (that - 2^-7)
+    const bfloat128 v = v_bf16_sel_less_u16_b(mag, 0x80, d, n);
+    const bfloat128 ss = v_bf16_sel_geq_u16_b(c, 0x80, -s, s);
+    return v_bf16_mul_b(v, ss);
+}
+
+#define PAIR_LD(q, j, r) const ushort256 w##q = convert_uchar256_to_ushort256(v_u8_ld_tnsr_b(((int5){128 * (j), r, e, 0, 0}), codes), SW_LINEAR);
+#define PAIR_ST(q, j, r) { int5 oc = {128 * (j), r, u, 0, 0}; v_bf16_st_tnsr(oc, W, expand(w##q.v1, sp[j])); oc[0] += 128; v_bf16_st_tnsr(oc, W, expand(w##q.v2, sp[(j) + 1])); }
+#define STEP4(j0, j1, j2, j3, ra, rb) { PAIR_LD(0, j0, ra) PAIR_LD(1, j1, ra) PAIR_LD(2, j2, rb) PAIR_LD(3, j3, rb) \
+                                        PAIR_ST(0, j0, ra) PAIR_ST(1, j1, ra) PAIR_ST(2, j2, rb) PAIR_ST(3, j3, rb) }
+
+void main(tensor codes, tensor scales, tensor src, tensor W)
+{
+    const int5 off = get_index_space_offset(), sz = get_index_space_size();
+    const int D0 = get_dim_size(codes, 0);
+    const int NB = D0 >> 7;
+    bfloat128 sp[MAXB];
+    for (int u = off[1]; u < off[1] + sz[1]; ++u) {
+        const int e = s_i32_ld_g(gen_addr(((int5){u, 0, 0, 0, 0}), src));
+        if (e < 0) continue;
+        for (int b = off[0]; b < off[0] + sz[0]; ++b) {
+            for (int j = 0; j < NB; ++j) {
+                const bf16 s = s_bf16_ld_g(gen_addr(((int5){j, b, e, 0, 0}), scales));
+                sp[j] = (bfloat128)s;
+            }
+            // four loads (eight 128-column blocks) at a time: half of a 2048-column row, or two rows of 512 columns
+            if (NB >= 8) {
+                for (int r = 128 * b; r < 128 * b + 128; ++r)
+                    for (int j = 0; j < NB; j += 8) STEP4(j, j + 2, j + 4, j + 6, r, r)
+            } else {
+                for (int r = 128 * b; r < 128 * b + 128; r += 2) STEP4(0, 2, 0, 2, r, r + 1)
+            }
+        }
+    }
+}
