@@ -315,9 +315,12 @@ Serve options:
                         model). The
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
-                        its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter or with DSpine
-                        (N positions), and Inkling 2 (any N > 0: the rows on the card
+                        its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of
+                        experts with --moe-cache-mb too) without a drafter,
+                        with DSpine, with DFlash2 or with an MTP chain (N positions;
+                        with MTP they stay on the card: no --cache-ram, no
+                        --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the
+                        card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
@@ -333,8 +336,9 @@ Serve options:
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
-                        Qwen3.5 / Qwen3.8 models without a drafter or with a DSpine
-                        drafter whose verify rows are replayed or checkpointed:
+                        Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
+                        drafter, a DFlash2 drafter or their own MTP head, with verify
+                        rows that are replayed or checkpointed:
                         lanes take the replay form (no per-row state copies, about
                         2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY
                         names a form. With replay each lane verifies at a width of
@@ -435,12 +439,23 @@ Serve options:
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
-  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
-                        at most MB MiB of them on the card (slots and the prefill's
-                        staging), the rest in host memory
-                        and copied into a slot when a step routes to them (0 = off)
+  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at
+                        most MB MiB of HBM, the prefill's staging included (0 = off);
+                        --moe-cache-tier says where the rest is kept
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
+  --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
+                        (default), hot, packed, packed-slots or slots (see
+                        run --moe-cache-tier)
+  --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
+                        --parallel (default: one lane; text only: it needs
+                        --model-vision <id>=off). Needs --moe-form <id>=routed and
+                        its MTP head or a DFlash2 drafter; with --moe-cache-mb the
+                        model keeps one lane. Its batched steps take minutes each
+                        to compile and a load or a request waits for them: run
+                        --serve --build-cache with the same options first. Several
+                        streams gain with MTP; with a DFlash2 drafter one lane
+                        serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -459,7 +474,11 @@ Serve options:
                         DSpine drafter. A model takes the options it can: the gate
                         and the lookup branch need a hybrid model, the row limit and
                         the shared scratch one stream (no --parallel); the others are
-                        dropped for that model. The output is unchanged
+                        dropped for that model. --draft-lookup and
+                        --draft-lookup-match also apply to DFlash2 drafters and
+                        Qwen MTP heads (one stream, when a step of 32 rows has room
+                        for the block and the rows): they get one more step width
+                        that verifies the lookup rows. The output is unchanged
   --no-vision           Load no vision tower: every model is served text only. By default
                         a model whose checkpoint has a vision tower takes images (JPEG,
                         PNG, GIF, WebP, BMP as data: URLs) and videos (an animated GIF /
@@ -892,11 +911,11 @@ Generate options:
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
                         launch at a time, its GEMM input sites are read back after every
                         launch and the table is written to <f> after each request
-  --draft-ring <0|1>    DSpine context caches as rings of the checkpoint's sliding window
+  --draft-ring <0|1>    DSpine / DFlash2 context caches as rings of the checkpoint's sliding window
                         instead of one row per context position: the drafter's share of
                         a step then does not grow with --max-ctx (default, or
-                        GAUDIUM_DRAFT_RING: on when the ring kernels and the step glue
-                        library are in the kernels directory). Drafts only: the output
+                        GAUDIUM_DRAFT_RING: on when the ring kernels and their glue
+                        libraries are in the kernels directory). Drafts only: the output
                         is unchanged
   --draft-gate <p>      Experiment: the DSpine walk marks how many of its drafts are
                         worth computing: those whose chain it believes right with
@@ -934,8 +953,10 @@ Generate options:
                         N - 1 drafts, 2..32) instead of the checkpoint's block_size, so
                         --draft-k may list widths up to N - 1. Rows past the trained
                         length are extrapolation. Drafts only: the output is unchanged
-  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each DSpine block
-                        (block rows + L <= 32). The card finds the most recent earlier
+  --draft-lookup <L>    Experiment: L prompt-lookup drafts after each block of a chain
+                        drafter (DSpine, DFlash2, an MTP head without --tree; block
+                        rows + L <= 32). An MTP head then drafts the widest
+                        --draft-k minus L tokens in every step. The card finds the most recent earlier
                         place where the block's last tokens (up to 4) occurred in the
                         prompt or the output so far and proposes the L tokens that
                         followed; --draft-k may then list widths up to block - 1 + L.
@@ -948,6 +969,7 @@ Generate options:
   --draft-lookup-match <N>  Experiment, with --draft-lookup: the search counts a
                         match of up to N tokens (2..16) instead of 4, so the longest
                         earlier occurrence wins over a more recent short one
+                        (DFlash2 and MTP always count up to 16 unless told otherwise)
   --draft-lookup-branch <off|cut|root>  Experiment, with --draft-lookup and
                         --draft-gate: when the walk does not trust its whole block,
                         the lookup rows take the rows after the drafts it trusts (cut) or after the
@@ -1032,12 +1054,20 @@ Generate options:
                         geometry fits, else dense), dense (one masked wide MLP per
                         layer) or routed (only the selected experts are read; its own
                         token stream)
-  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
-                        them on the card (slots and the prefill's staging), the rest
-                        in host memory and copied into a
-                        slot when a step routes to them (0 = off, the default)
+  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,
+                        the prefill's staging included (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
                         fewer layers spill when it is lower)
+  --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the
+                        card as the FP8 checkpoint's own codes, expanded as a pass
+                        routes to them (about half the HBM per layer); hot = packed,
+                        and what the cap leaves keeps experts expanded between passes
+                        (packed, where that is too little for a pass); packed-slots =
+                        every layer packed, the codes in host memory and the ones in
+                        use in HBM slots; slots = BF16 experts in host memory, copied
+                        into HBM slots when a step routes to them; auto (default) =
+                        the first of hot, packed-slots and slots that the cap and
+                        the checkpoint allow
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

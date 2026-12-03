@@ -32,16 +32,16 @@ struct Buf {
     TensorDataType dt;
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
-    size_t esize() const { return dt == DATA_F8_143 ? 1 : dt == DATA_BF16 ? 2 : 4; }
+    size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 ? 1 : dt == DATA_BF16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
     float* f32() { return reinterpret_cast<float*>(bytes.data()); }
     uint16_t* bf16() { return reinterpret_cast<uint16_t*>(bytes.data()); }
 };
 
-// Gaudi tensor descriptor configuration: data type in bits 2:0 (INT32 2, BF16 6, FP32 7), the valid-dimension mask in bits
+// Gaudi tensor descriptor configuration: data type in bits 2:0 (INT32 2, UINT8 3, BF16 6, FP32 7), the valid-dimension mask in bits
 // 12:8 and the last dimension in bits 18:16; strides in elements.
-static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : 2; }
+static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t == DATA_U8 ? 3 : t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : 2; }
 
 static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     tpc_tests::TensorDesc2 d;
@@ -396,7 +396,159 @@ static std::string case_attn_vnat8(Glue& g) {
     return "";
 }
 
+// The checkpoint's FP8 value (e4m3, bias 7, no infinities: largest finite 448).
+static float e4m3_to_f32(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -9) : std::ldexp(1.0f + m / 8.0f, e - 7);
+    return (c & 0x80) ? -v : v;
+}
+
+// The packed experts' expansion: bf16_rne(code * scale of the code's 128 x 128 block), every code against every block's own
+// scale, bit for bit; an entry with source -1 keeps what it held. The codes and the scales of an entry have their own indices
+// (codes in slots), and the form with two code tensors reads the second one past the first one's end.
+static std::string case_moe_expand(Glue& g) {
+    std::mt19937 rng(35);
+    for (const auto [D0, D1, two] : {std::tuple<uint64_t, uint64_t, bool>{2048, 256, false}, {512, 384, false}, {2048, 128, true}, {512, 128, true}}) {
+        constexpr uint64_t S = 5, X = 3, E = 11, U = 7;
+        const int32_t src[U] = {3, -1, 0, two ? 7 : 4, 2, 0x7fffffff, 1}, who[U] = {10, -1, 3, 4, 0x7fffffff, 0x7fffffff, 11};   // the last three: no such expert
+        Buf codes(DATA_U8, {D0, D1, S}), codes2(DATA_U8, {D0, D1, X}), scales(DATA_BF16, {D0 / 128, D1 / 128, E}), ids(DATA_I32, {U}), whos(DATA_I32, {U}), w(DATA_BF16, {D0, D1, U});
+        for (size_t i = 0; i < codes2.count(); ++i) codes2.bytes[i] = static_cast<uint8_t>(rng() & 0xf6);
+        for (size_t i = 0; i < codes.count(); ++i) {
+            uint8_t c = static_cast<uint8_t>(rng());
+            if ((c & 0x7f) == 0x7f) c ^= 1;                                 // NaN codes are refused at load
+            codes.bytes[i] = c;
+        }
+        for (size_t i = 0; i < 256; ++i) if ((i & 0x7f) != 0x7f) codes.bytes[i] = static_cast<uint8_t>(i);
+        // scales as a checkpoint has them (any significand, small exponents) and some far from them
+        for (size_t i = 0; i < scales.count(); ++i) scales.bf16()[i] = static_cast<uint16_t>((i % 3 ? 112 + rng() % 12 : 64 + rng() % 120) << 7 | (rng() & 127));
+        memcpy(ids.bytes.data(), src, sizeof(src));
+        memcpy(whos.bytes.data(), who, sizeof(who));
+        for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = 0x7abc;        // garbage the kernel must overwrite, or leave in entry 1
+        std::string err = two ? simulate(g, "gaudium_moe_expand2", {&codes, &scales, &ids, &whos, &codes2}, {&w}, {})
+                              : simulate(g, "gaudium_moe_expand", {&codes, &scales, &ids, &whos}, {&w}, {});
+        if (!err.empty()) return err;
+        for (uint64_t u = 0; u < U; ++u)
+            for (uint64_t r = 0; r < D1; ++r)
+                for (uint64_t c = 0; c < D0; ++c) {
+                    const uint16_t got = w.bf16()[(u * D1 + r) * D0 + c];
+                    uint16_t want = 0x7abc;
+                    if (src[u] >= 0 && who[u] < static_cast<int32_t>(E)) {
+                        const uint64_t e = static_cast<uint64_t>(src[u]), x = static_cast<uint64_t>(who[u]);
+                        const uint8_t code = e < S ? codes.bytes[(e * D1 + r) * D0 + c] : codes2.bytes[((e - S) * D1 + r) * D0 + c];
+                        const float sc = bf16_to_f32(scales.bf16()[(x * (D1 / 128) + r / 128) * (D0 / 128) + c / 128]);
+                        want = f32_to_bf16(e4m3_to_f32(code) * sc);
+                        if (want == 0x8000) want = 0;                 // a zero weight is +0, whatever its code's sign
+                    }
+                    if (got != want) {
+                        char msg[200];
+                        snprintf(msg, sizeof(msg), "D0 %u: entry %u row %u column %u is %04x, not %04x", unsigned(D0), unsigned(u), unsigned(r), unsigned(c), got, want);
+                        return msg;
+                    }
+                }
+    }
+    return "";
+}
+
+// The experts a pass expands: each once, every assignment pointing at the first entry that names its expert.
+static std::string case_moe_pack_ids(Glue& g) {
+    std::mt19937 rng(8);
+    for (uint64_t T : {1u, 4u, 9u, 16u}) {
+        constexpr uint64_t K = 8;
+        Buf rid(DATA_I32, {K, T}), cid(DATA_I32, {K, T}), sid(DATA_I32, {K, T}), src(DATA_I32, {K * T}), who(DATA_I32, {K * T});
+        auto* r = reinterpret_cast<int32_t*>(rid.bytes.data());
+        auto* cs = reinterpret_cast<int32_t*>(cid.bytes.data());
+        for (size_t i = 0; i < rid.count(); ++i) { r[i] = static_cast<int32_t>(rng() % 24); cs[i] = 100 - r[i]; }
+        std::string err = simulate(g, "gaudium_moe_pack_ids", {&rid, &cid}, {&sid, &src, &who}, {});
+        if (!err.empty()) return err;
+        const auto* s = reinterpret_cast<const int32_t*>(sid.bytes.data());
+        const auto* o = reinterpret_cast<const int32_t*>(src.bytes.data());
+        for (size_t i = 0; i < rid.count(); ++i) {
+            size_t first = 0;
+            while (r[first] != r[i]) ++first;
+            if (s[i] != static_cast<int32_t>(first)) return "assignment " + std::to_string(i) + " points at " + std::to_string(s[i]);
+            if (reinterpret_cast<const int32_t*>(who.bytes.data())[i] != (first == i ? r[i] : -1)) return "entry " + std::to_string(i) + " names another expert";
+            if (o[i] != (first == i ? cs[i] : -1)) return "entry " + std::to_string(i) + " expands " + std::to_string(o[i]);
+        }
+    }
+    return "";
+}
+
+// the expansion into slots: the named experts in the named slots, the other slots as they were
+static std::string case_moe_expandd(Glue& g) {
+    std::mt19937 rng(36);
+    for (const auto [D0, D1] : {std::pair<uint64_t, uint64_t>{2048, 256}, {512, 384}}) {
+        constexpr uint64_t E = 11, U = 8, S = 6;
+        const int32_t src[U] = {-1, 10, 0x7fffffff, 3, -1, 11, 0, -1}, dst[U] = {0, 4, 1, 0, 0, 2, 5, 0};   // 11 and above: no such expert
+        Buf codes(DATA_U8, {D0, D1, E}), scales(DATA_BF16, {D0 / 128, D1 / 128, E}), ids(DATA_I32, {U}), to(DATA_I32, {U}), w(DATA_BF16, {D0, D1, S});
+        for (size_t i = 0; i < codes.count(); ++i) codes.bytes[i] = static_cast<uint8_t>(rng() & 0xf6);
+        for (size_t i = 0; i < scales.count(); ++i) scales.bf16()[i] = static_cast<uint16_t>((112 + rng() % 12) << 7 | (rng() & 127));
+        memcpy(ids.bytes.data(), src, sizeof(src));
+        memcpy(to.bytes.data(), dst, sizeof(dst));
+        for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = 0x7abc;
+        std::string err = simulate(g, "gaudium_moe_expandd", {&codes, &scales, &ids, &to}, {&w}, {});
+        if (!err.empty()) return err;
+        for (uint64_t s = 0; s < S; ++s) {
+            int32_t e = -1;
+            for (uint64_t u = 0; u < U; ++u) if (src[u] >= 0 && src[u] < static_cast<int32_t>(E) && dst[u] == static_cast<int32_t>(s)) e = src[u];
+            for (uint64_t r = 0; r < D1; ++r)
+                for (uint64_t c = 0; c < D0; ++c) {
+                    const uint16_t got = w.bf16()[(s * D1 + r) * D0 + c];
+                    uint16_t want = 0x7abc;
+                    if (e >= 0) {
+                        const float sc = bf16_to_f32(scales.bf16()[(static_cast<uint64_t>(e) * (D1 / 128) + r / 128) * (D0 / 128) + c / 128]);
+                        want = f32_to_bf16(e4m3_to_f32(codes.bytes[(static_cast<uint64_t>(e) * D1 + r) * D0 + c]) * sc);
+                        if (want == 0x8000) want = 0;
+                    }
+                    if (got != want) return "slot " + std::to_string(s) + " row " + std::to_string(r) + " column " + std::to_string(c) + " differs";
+                }
+        }
+    }
+    return "";
+}
+
+// the hot-expert table over a run of passes against a model of it: every assignment points at a slot that holds its expert after the
+// pass's expansions, no expansion lands in a slot the pass reads another expert from, and nothing is expanded that had a slot
+static std::string case_moe_hot(Glue& g) {
+    std::mt19937 rng(9);
+    for (const auto [T, S] : {std::pair<uint64_t, uint32_t>{1, 8}, {1, 57}, {4, 33}, {4, 130}, {16, 128}, {16, 256}}) {
+        constexpr uint64_t K = 8;
+        Buf rid(DATA_I32, {K, T}), sid(DATA_I32, {K, T}), src(DATA_I32, {K * T}), dst(DATA_I32, {K * T}), state(DATA_I32, {576});
+        auto* st = reinterpret_cast<int32_t*>(state.bytes.data());
+        for (int i = 0; i < 576; ++i) st[i] = i < 512 ? -1 : 0;
+        std::vector<int32_t> slot(S, -1);                                       // what each slot holds
+        for (int pass = 0; pass < 30; ++pass) {
+            auto* r = reinterpret_cast<int32_t*>(rid.bytes.data());
+            for (size_t i = 0; i < rid.count(); ++i) r[i] = static_cast<int32_t>(rng() % (pass % 3 ? 40 : 256));
+            // a row of NaN logits routes to no expert: the pass reads expert 0 there and the table stays whole
+            if (pass % 5 == 4) r[rng() % rid.count()] = pass % 2 ? 0x7fffffff : -7;
+            const std::vector<int32_t> before = slot;
+            std::string err = simulate(g, "gaudium_moe_hot", {&rid}, {&sid, &src, &dst, &state}, {S});
+            if (!err.empty()) return err;
+            const auto* s = reinterpret_cast<const int32_t*>(sid.bytes.data());
+            const auto* o = reinterpret_cast<const int32_t*>(src.bytes.data());
+            const auto* d = reinterpret_cast<const int32_t*>(dst.bytes.data());
+            std::vector<bool> written(S, false);
+            for (size_t u = 0; u < rid.count(); ++u) {
+                if (o[u] < 0) continue;
+                if (d[u] < 0 || d[u] >= static_cast<int32_t>(S) || written[d[u]]) return "expansion " + std::to_string(u) + " into slot " + std::to_string(d[u]);
+                for (int32_t h : before) if (h == o[u]) return "expert " + std::to_string(o[u]) + " expanded although it had a slot";
+                slot[d[u]] = o[u];
+                written[d[u]] = true;
+            }
+            for (size_t i = 0; i < rid.count(); ++i)
+                if (s[i] < 0 || s[i] >= static_cast<int32_t>(S) || slot[s[i]] != (r[i] < 0 || r[i] >= 256 ? 0 : r[i])) return "pass " + std::to_string(pass) + ": assignment " + std::to_string(i) + " reads slot " + std::to_string(s[i]);
+            for (uint32_t h = 0; h < S; ++h)
+                if (slot[h] >= 0 && (st[256 + h] != slot[h] || st[slot[h]] != static_cast<int32_t>(h))) return "the table lost slot " + std::to_string(h);
+        }
+    }
+    return "";
+}
+
 static const Case CASES[] = {
+    {"moe_expand", case_moe_expand},
+    {"moe_pack_ids", case_moe_pack_ids},
+    {"moe_expandd", case_moe_expandd},
+    {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"zero", case_zero},
@@ -427,7 +579,8 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <kernel dir> [case...]\n", argv[0]); return 2; }
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
-    const char* elfs[][2] = {{"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
+    const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
+                             {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
                              {"GAUDIUM_ASOFT16_ELF", "attn_softmax16_gaudi2.o"}, {"GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"},

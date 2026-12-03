@@ -548,6 +548,19 @@ $(KDIR)/moe_slot_gate_gaudi2.o: $(TPC_SRC)/moe_slot_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/moe_slot_gate_gaudi2.o
 KERNEL_ASMS += $(KDIR)/moe_slot_gate_gaudi2.asm
+# the packed expert tier of a routed-expert layer: FP8 experts of the pass expanded to BF16 (gaudium/src/engine/moe.rs)
+$(KDIR)/moe_expand_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_expand2_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DTWO -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_expandd_gaudi2.o: $(TPC_SRC)/moe_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DDST -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_hot_gaudi2.o: $(TPC_SRC)/moe_hot_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_pack_ids_gaudi2.o: $(TPC_SRC)/moe_pack_ids_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/moe_expand_gaudi2.o $(KDIR)/moe_expand2_gaudi2.o $(KDIR)/moe_expandd_gaudi2.o $(KDIR)/moe_hot_gaudi2.o $(KDIR)/moe_pack_ids_gaudi2.o
+KERNEL_ASMS += $(KDIR)/moe_expand_gaudi2.asm $(KDIR)/moe_expand2_gaudi2.asm $(KDIR)/moe_expandd_gaudi2.asm $(KDIR)/moe_hot_gaudi2.asm $(KDIR)/moe_pack_ids_gaudi2.asm
 # the miss gate of a hybrid layer in a decode step (expert cache, docs/notes/moe-expert-cache.md); -DFIRST: no running totals in
 $(KDIR)/moe_w4_gate_gaudi2.o: $(TPC_SRC)/moe_w4_gate_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -612,6 +625,19 @@ $(KDIR)/pld_tailxg_gaudi2.o: $(TPC_SRC)/pld_tailx_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGATE -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/pld_tailxg_gaudi2.o
 $(KDIR)/libgaudium_st.so: $(GLUE_SRC)/st_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
+
+# speculation kernels added after the step glue was installed, with their own glue plugin (libgaudium_sp.so), so the recipes of the
+# step library's kernels keep their recipe-cache keys
+# df_softr: the DFlash2 block attention over a context ring (ds_softr with the block rows seen in both directions)
+$(KDIR)/df_softr_gaudi2.o: $(TPC_SRC)/ds_softr_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBIDIR -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/df_softr_gaudi2.o
+# df_convb: the DFlash2 convolution over several lanes' draft blocks side by side
+$(KDIR)/df_convb_gaudi2.o: $(TPC_SRC)/df_conv_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBLOCKS -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/df_convb_gaudi2.o
+$(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
 # ---- Inkling 2 (looped MoE decoder without rotary positions): block-residual mix, message gates, short convolutions with their

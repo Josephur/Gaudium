@@ -36,7 +36,8 @@ What the Rust engine does today:
 - Several requests at once (`--parallel N`): each in a lane of its own (its own K/V rows,
   recurrent state and prefix reuse), the decoding lanes stepped together in one launch that
   reads the weights once, every stream token-identical to the same request run alone. Dense
-  Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, for now.
+  Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, DFlash2 or their own MTP
+  head, and Qwen3.6 mixture-of-experts models (text only) with `--moe-lanes`, for now.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the

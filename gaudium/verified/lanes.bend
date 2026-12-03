@@ -460,18 +460,23 @@ def ln_slot_fits(+cursor: Nat, +rows: Nat, +nch: Nat, +chunk: Nat, +lane_chunks:
 # 4b. Which models are served with lanes
 # ============================================================================
 
-# How a model decodes: plainly, with a DSpine drafter, or with another drafter.
+# How a model decodes: plainly, with a DSpine drafter, with another drafter that has batched
+# speculative steps (DFlash2, an MTP chain), or with one that has none.
 type LaneDrafter is Data:
   LdNone{}
   LdDSpine{}
+  LdBatched{}
   LdOther{}
 
-# Which kinds of decode have batched steps for several lanes: plain decode, and DSpine.
+# Which kinds of decode have batched steps for several lanes: plain decode, DSpine, and the other
+# drafters with batched steps.
 def ln_drafter_ok(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}:
       True{}
     case LdDSpine{}:
+      True{}
+    case LdBatched{}:
       True{}
     case LdOther{}:
       False{}
@@ -489,7 +494,7 @@ def ln_lane_width_pick(+a: Nat, +b: Nat) -> Nat:
 
 # The kind of drafter the lane rule judges, for a load with a drafter (`has`) or not, a DSpine
 # drafter (`dspine`) or another, whose verify rows are in a form the batched speculative steps are
-# built for (`batched_form`: today the checkpointed DeltaNet verify rows) or not.
+# built for (`batched_form`: today the checkpointed and the replayed DeltaNet verify rows) or not.
 def ln_lane_drafter_of(has: Bool, dspine: Bool, batched_form: Bool) -> LaneDrafter:
   match has:
     case False{}:
@@ -505,17 +510,89 @@ def ln_lane_drafter_of(has: Bool, dspine: Bool, batched_form: Bool) -> LaneDraft
         case False{}:
           LdOther{}
 
+# The drafter of a load.
+type DraftKind is Data:
+  DkDSpine{}
+  DkDFlash2{}
+  DkMtp{}
+  DkOther{}
+
+# A drafter with batched steps, by whether its verify rows are in a form those are built for.
+def ln_lane_batched(batched_form: Bool) -> LaneDrafter:
+  match batched_form:
+    case True{}:
+      LdBatched{}
+    case False{}:
+      ln_lane_drafter_of(True{}, False{}, False{})
+
+# The kind of drafter the lane rule judges, by the load's drafter: DFlash2 or an MTP chain
+# with verify rows in a form the batched steps are built for, else as `ln_lane_drafter_of` judges it.
+def ln_lane_kind(has: Bool, k: DraftKind, batched_form: Bool) -> LaneDrafter:
+  match has:
+    case False{}:
+      LdNone{}
+    case True{}:
+      match k:
+        case DkDSpine{}:
+          ln_lane_drafter_of(True{}, True{}, batched_form)
+        case DkDFlash2{}:
+          ln_lane_batched(batched_form)
+        case DkMtp{}:
+          ln_lane_batched(batched_form)
+        case DkOther{}:
+          ln_lane_drafter_of(True{}, False{}, batched_form)
+
 def ln_ld_is_none(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}: True{}
     case LdDSpine{}: False{}
+    case LdBatched{}: False{}
     case LdOther{}: False{}
 
 def ln_ld_is_dspine(d: LaneDrafter) -> Bool:
   match d:
     case LdNone{}: False{}
     case LdDSpine{}: True{}
+    case LdBatched{}: False{}
     case LdOther{}: False{}
+
+def ln_dk_is_dspine(k: DraftKind) -> Bool:
+  match k:
+    case DkDSpine{}: True{}
+    case DkDFlash2{}: False{}
+    case DkMtp{}: False{}
+    case DkOther{}: False{}
+
+# The drafters whose batched speculative steps the engine builds.
+def ln_dk_has_batched(k: DraftKind) -> Bool:
+  match k:
+    case DkDSpine{}: True{}
+    case DkDFlash2{}: True{}
+    case DkMtp{}: True{}
+    case DkOther{}: False{}
+
+# The drafters whose batched steps a mixture-of-experts load runs (an MTP chain or DFlash2).
+def ln_moe_drafter_ok(d: LaneDrafter) -> Bool:
+  match d:
+    case LdNone{}: False{}
+    case LdDSpine{}: False{}
+    case LdBatched{}: True{}
+    case LdOther{}: False{}
+
+# May the experts of a load be read by a batched step? Not when they are kept behind an expert
+# cache (`cached`), unless that cache serves batched steps (`cache_batches`).
+def ln_experts_batch(cached: Bool, cache_batches: Bool) -> Bool:
+  Bool.or(Bool.not(cached), cache_batches)
+
+# Are the batched steps of this load's engine ones it may run? A dense model's always; a
+# mixture-of-experts model's when they were asked for, its experts are routed and may be read by
+# a batched step, and its drafter is one they run with.
+def ln_moe_lanes_ok(is_moe: Bool, asked: Bool, routed: Bool, cached: Bool, cache_batches: Bool, d: LaneDrafter) -> Bool:
+  match is_moe:
+    case False{}:
+      True{}
+    case True{}:
+      Bool.and(ln_experts_batch(cached, cache_batches), Bool.and(asked, Bool.and(routed, ln_moe_drafter_ok(d))))
 
 # Does a load get lanes? Its engine has batched steps (`engine_ok`), its drafter has, and it is
 # not a calibration load (which runs one request at a time).
@@ -1078,8 +1155,33 @@ def ln_lanes_never_calibrating(e, d):
   match e d:
     case True{} LdNone{}: {==}
     case True{} LdDSpine{}: {==}
+    case True{} LdBatched{}: {==}
     case True{} LdOther{}: {==}
     case False{} _: {==}
+
+# promise: a mixture-of-experts load whose experts are kept behind a cache that serves one step at a time is never given lanes.
+# catches: the cache ignored (ln_experts_batch always true)
+law ln_moe_cached_no_lanes:
+  for +a: Bool
+  for +r: Bool
+  for +d: LaneDrafter
+  {ln_moe_lanes_ok(True{}, a, r, True{}, False{}, d) == False{} : Bool}
+
+def ln_moe_cached_no_lanes(a, r, d):
+  {==}
+
+# promise: the rule for mixture-of-experts models never takes a dense model's lanes away.
+# catches: the request flag asked of a dense model as well
+law ln_dense_keeps_lanes:
+  for +a: Bool
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  for +d: LaneDrafter
+  {ln_moe_lanes_ok(False{}, a, r, c, b, d) == True{} : Bool}
+
+def ln_dense_keeps_lanes(a, r, c, b, d):
+  {==}
 
 # promise: an engine without batched steps is never given lanes, whatever its drafter.
 law ln_lanes_need_engine:
@@ -1103,10 +1205,13 @@ def ln_lanes_need_drafter(e, d, c):
     case True{} LdNone{} False{}: {==}
     case True{} LdDSpine{} True{}: {==}
     case True{} LdDSpine{} False{}: {==}
+    case True{} LdBatched{} True{}: {==}
+    case True{} LdBatched{} False{}: {==}
     case True{} LdOther{} True{}: {==}
     case True{} LdOther{} False{}: {==}
     case False{} LdNone{} _: {==}
     case False{} LdDSpine{} _: {==}
+    case False{} LdBatched{} _: {==}
     case False{} LdOther{} _: {==}
 
 # promise: a slot's cursor in the host staging buffer never lies inside the step's token ids.
@@ -1754,6 +1859,91 @@ def ln_other_never_dspine(b):
   match b:
     case True{}: {==}
     case False{}: {==}
+
+# promise: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
+# catches: DFlash2 or MTP always LdBatched, whatever the verify form
+law ln_lane_kind_unbatched_no_lanes:
+  for +k: DraftKind
+  {ln_drafter_ok(ln_lane_kind(True{}, k, False{})) == False{} : Bool}
+
+def ln_lane_kind_unbatched_no_lanes(k):
+  match k:
+    case DkDSpine{}: {==}
+    case DkDFlash2{}: {==}
+    case DkMtp{}: {==}
+    case DkOther{}: {==}
+
+# promise: a load with a drafter is never judged as plain decode, whichever its drafter.
+# catches: an unknown drafter judged as LdNone (plain decode, whose lanes would run without its drafter's state)
+law ln_lane_kind_never_plain:
+  for +k: DraftKind
+  for +b: Bool
+  {ln_ld_is_none(ln_lane_kind(True{}, k, b)) == False{} : Bool}
+
+def ln_lane_kind_never_plain(k, b):
+  match k b:
+    case DkDSpine{} True{}: {==}
+    case DkDSpine{} False{}: {==}
+    case DkDFlash2{} True{}: {==}
+    case DkDFlash2{} False{}: {==}
+    case DkMtp{} True{}: {==}
+    case DkMtp{} False{}: {==}
+    case DkOther{} True{}: {==}
+    case DkOther{} False{}: {==}
+
+# promise: a load is judged as DSpine only when its drafter is DSpine.
+# catches: an unknown drafter judged as DSpine by the lane rule
+law ln_lane_kind_dspine_is_dspine:
+  for +h: Bool
+  for +k: DraftKind
+  for +b: Bool
+  {Bool.and(ln_ld_is_dspine(ln_lane_kind(h, k, b)), Bool.not(ln_dk_is_dspine(k))) == False{} : Bool}
+
+def ln_lane_kind_dspine_is_dspine(h, k, b):
+  match h k b:
+    case True{} DkDSpine{} True{}: {==}
+    case True{} DkDSpine{} False{}: {==}
+    case True{} DkDFlash2{} True{}: {==}
+    case True{} DkDFlash2{} False{}: {==}
+    case True{} DkMtp{} True{}: {==}
+    case True{} DkMtp{} False{}: {==}
+    case True{} DkOther{} True{}: {==}
+    case True{} DkOther{} False{}: {==}
+    case False{} _ _: {==}
+
+# promise: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+# catches: an unknown drafter judged by its verify form alone, as DFlash2 is
+law ln_lane_kind_other_no_lanes:
+  for +b: Bool
+  {ln_drafter_ok(ln_lane_kind(True{}, DkOther{}, b)) == False{} : Bool}
+
+def ln_lane_kind_other_no_lanes(b):
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a load without a drafter is judged as plain decode, whatever else is passed.
+# catches: every load judged as LdOther
+law ln_lane_kind_none_is_plain:
+  for +k: DraftKind
+  for +b: Bool
+  {ln_ld_is_none(ln_lane_kind(False{}, k, b)) == True{} : Bool}
+
+def ln_lane_kind_none_is_plain(k, b):
+  {==}
+
+# promise: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+# catches: every load with a drafter judged as LdOther
+law ln_lane_kind_known_gets_lanes:
+  for +k: DraftKind
+  {Bool.or(Bool.not(ln_dk_has_batched(k)), ln_drafter_ok(ln_lane_kind(True{}, k, True{}))) == True{} : Bool}
+
+def ln_lane_kind_known_gets_lanes(k):
+  match k:
+    case DkDSpine{}: {==}
+    case DkDFlash2{}: {==}
+    case DkMtp{}: {==}
+    case DkOther{}: {==}
 
 # ============================================================================
 # 7. A draft width per lane
@@ -3037,3 +3227,52 @@ law ln_fork_pick_some:
 def ln_fork_pick_some(k, tp, m):
   %Equal.sym(Nat, Nat.div(Nat.mul(1n+k, 1n+tp), 1n+tp), 1n+k, L.nat_div_mul(1n+k, tp)) : {Bool.or(Nat.is_lt(1n+k, m), Bool.and(Bool.and(Nat.is_gt(Nat.mul(1n+k, 1n+tp), 0n), Nat.is_le(Nat.mul(_, 1n+tp), Nat.mul(1n+k, 1n+tp))), Nat.is_ge(_, m))) == True{} : Bool}
   ln_fork_pick_some_aux(1n+k, m, Nat.mul(1n+k, 1n+tp))
+
+# ============================================================================
+# 9. The packed rows of a batched step
+# ============================================================================
+# A batched step keeps its slots' rows side by side in one tensor, slot by slot, and splits it
+# back into the slots' parts; a split's parts fill their tensor without a gap.
+
+# Where a slot's rows end in the packed tensor: they start at `start` and there are `rows`. The
+# packed tensor of several slots ends where its last slot does.
+def ln_pack_end(start: Nat, rows: Nat) -> Nat:
+  Nat.add(start, rows)
+
+def ln_pack_and_not(b: Bool) -> {Bool.and(b, Bool.not(b)) == False{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: every row of a slot lies inside the packed tensor, whatever slots come before it
+# catches: the packed rows are the widest slot's alone (Nat.max(start, rows)): a later slot's rows lie past the tensor
+law ln_pack_end_holds_rows:
+  for +s: Nat
+  for +r: Nat
+  for +i: Nat
+  {Bool.and(Nat.is_lt(i, r), Bool.not(Nat.is_lt(Nat.add(s, i), ln_pack_end(s, r)))) == False{} : Bool}
+
+def ln_pack_end_holds_rows(s, r, i):
+  match s:
+    case 0n: ln_pack_and_not(Nat.is_lt(i, r))
+    case 1n+sp: ln_pack_end_holds_rows(sp, r, i)
+
+# promise: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+# catches: the end is the slot's own row count alone (rows): the next slot starts inside an earlier one
+law ln_pack_end_apart:
+  for +s: Nat
+  for +r: Nat
+  {Nat.is_le(s, ln_pack_end(s, r)) == True{} : Bool}
+
+def ln_pack_end_apart(s, r):
+  L.nat_add_le_r(s, r)
+
+# promise: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
+# catches: one row of padding per slot (Nat.add(start, 1n+rows)): the parts of the split no longer fill the tensor
+law ln_pack_end_no_gap:
+  for +s: Nat
+  for +r: Nat
+  {Nat.sub(ln_pack_end(s, r), s) == r : Nat}
+
+def ln_pack_end_no_gap(s, r):
+  L.nat_add_sub_cancel_l(s, r)

@@ -57,6 +57,9 @@ pub mod vmme;
 pub mod lanes;
 #[path = "spec_readout.rs"]
 pub mod readout;
+// --- lookup: prompt-lookup rows of the chain drafters, and the host's own search ---
+#[path = "spec_lookup.rs"]
+pub mod lookup;
 
 /// Most verify rows a step may carry (the decode builds of the DeltaNet kernels handle `T <= 32`).
 pub const SPEC_MAX_ROWS: u64 = 32;
@@ -100,6 +103,19 @@ pub enum SpecMethod {
     /// A Gemma 4 size's own drafter checkpoint (`-assistant`): a small decoder that attends the
     /// target's K / V state, run on the card inside the step recipe (`engine/gemma4_spec.rs`).
     Assistant { draft_model: PathBuf },
+}
+
+impl SpecMethod {
+    /// The drafter the lane rule judges (`ln_lane_kind`).
+    pub fn lane_kind(&self) -> crate::verified::DraftKind {
+        use crate::verified::DraftKind;
+        match self {
+            SpecMethod::DSpine { .. } => DraftKind::DkDSpine,
+            SpecMethod::DFlash2 { .. } => DraftKind::DkDFlash2,
+            SpecMethod::Mtp { tree: None, .. } => DraftKind::DkMtp,
+            _ => DraftKind::DkOther,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +281,13 @@ impl WidthPolicy {
         {
             return self.shapes[i].spine() as u64;
         }
+        // a width not launched for long is timed once more: the context it was timed at is gone
+        if let Some(&i) = to_time
+            .iter()
+            .find(|&&i| self.cost.stale(&self.keys[i]) && in_flight(i) == 0)
+        {
+            return self.shapes[i].spine() as u64;
+        }
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
@@ -423,6 +446,10 @@ impl BranchThreshold {
 
 /// Kinds of report [`SignalPolicy`] keeps an acceptance record for.
 pub const SIGNAL_CLASSES: usize = 7;
+
+/// The kinds of a step whose walk trusts its whole block, without and with lookup rows after it.
+const CLASS_WHOLE_BLOCK: usize = 4;
+const CLASS_LOOKUP_TAIL: usize = 6;
 
 /// The kind of a report for a block of `k` drafts: how far the walk trusts its block (classes
 /// 0..=3: up to 1, 3, 7 drafts, more; 4: the whole block), or that lookup rows were laid out
@@ -707,7 +734,7 @@ pub(crate) fn append_gdn_ckpt_slots(
     let dl = spec.gdn_v_dim;
     let qkv = spec.gdn_qkv_dim();
     let hvp = spec.gdn_hvp();
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let f32t = SynDataType::Float;
     let split = |gb: &mut GraphBuilder, x: TensorId, dims: &[u64], axis: usize, name: &str| -> Vec<TensorId> {
         let parts: Vec<TensorId> = widths
@@ -837,7 +864,7 @@ pub(crate) fn append_gdn_post_groups(
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     let f32t = SynDataType::Float;
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let groups = post_call_groups(widths, GDN_POST_ROWS);
     let norm_w = gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), f32t, &[dl]);
     let core = gb.add_persistent_tensor(format!("{wpfx}core"), SynDataType::Bf16, &[hv * dl, rows]);
@@ -853,7 +880,10 @@ pub(crate) fn append_gdn_post_groups(
         );
         return core;
     }
-    let g_rows: Vec<u64> = groups.iter().map(|g| widths[g.clone()].iter().sum()).collect();
+    let g_rows: Vec<u64> = groups
+        .iter()
+        .map(|g| dspine::packed_rows(&widths[g.clone()]))
+        .collect();
     let qkvz_dim = spec.gdn_qkvz_dim();
     let zs: Vec<TensorId> = g_rows
         .iter()
@@ -1084,8 +1114,8 @@ pub fn build_spec_step_graph_as(
         dspine::append_step_drafter(
             &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax, sampled,
         );
-        if dc.lookup > 0 {
-            dspine::append_lookup_tail(&mut gb, dc, ids, cursor, a_out, lmax, gate);
+        if let Some(lt) = dc.lookup_tail(gate) {
+            dspine::append_lookup_tail(&mut gb, &lt, ids, cursor, a_out, lmax, gate);
         }
     }
     gb
@@ -1178,6 +1208,8 @@ pub struct SpecRuntime {
     sampled_steps: bool,
     /// `elf_hashes` plus the sampler kernels (and the coupled walk): the sampled family's.
     samp_elf_hashes: Vec<(String, String)>,
+    /// [lanes] Kernels only the batched steps use (beside `elf_hashes`).
+    lane_elf_hashes: Vec<(String, String)>,
     weight_specs: BTreeMap<String, u64>,
     kv_specs: BTreeMap<String, u64>,
     act_specs: BTreeMap<String, u64>,
@@ -1203,6 +1235,8 @@ pub struct SpecRuntime {
     tree: Option<tree_step::TreeRt>,
     /// Prompt of the running request (the MTP prefill feeds each row its next token).
     prompt: Vec<i32>,
+    /// [lookup] The prompt's tokens the lookup may match: -1 at image and video positions.
+    history: Vec<i32>,
     /// [step] the step families run the DeltaNet verify rows in the replay form.
     gdn_replay: bool,
     /// [step] MME verify rows: the per-request conversion of the prefill's state blobs.
@@ -1352,11 +1386,11 @@ impl SpecRuntime {
     /// [lanes] A lane's share of this runtime at the addresses `addr` (by the names of
     /// [`Self::lane_buffers`]); its context bound starts as loaded (none).
     pub(super) fn lane_at(&self, addr: BTreeMap<String, u64>) -> SpecLane {
-        let names = self
-            .drafter
-            .as_ref()
-            .map(|d| d.lane_pool_names())
-            .unwrap_or_default();
+        let names = match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.lane_pool_names(),
+            (None, Some(d)) => d.lane_pool_names(),
+            (None, None) => self.mtp.as_ref().map_or_else(Vec::new, |m| m.lane_pool_names()),
+        };
         let pool = names
             .into_iter()
             .filter_map(|n| addr.get(&n).map(|&a| (n, a)))
@@ -1382,8 +1416,14 @@ impl SpecRuntime {
             .iter()
             .map(|(n, &b)| (self.addr[n], b))
             .collect();
-        if let Some(d) = self.drafter.as_mut() {
-            d.swap_lane(&mut lane.ds);
+        match (self.drafter.as_mut(), self.dflash2.as_mut()) {
+            (Some(d), _) => d.swap_lane(&mut lane.ds),
+            (None, Some(d)) => d.swap_lane(&mut lane.ds),
+            (None, None) => {
+                if let Some(m) = self.mtp.as_mut() {
+                    m.swap_lane(&mut lane.ds);
+                }
+            }
         }
     }
 
@@ -1423,45 +1463,40 @@ impl SpecRuntime {
 
     /// [lanes] What the batched steps at the lanes' width are built from.
     pub(super) fn lane_graph(&self) -> lanes::SpecLaneGraph {
+        let with = |h: &[(String, String)]| [h, &self.lane_elf_hashes].concat();
         lanes::SpecLaneGraph {
             lmax: self.lmax,
             ns: self.ns,
             narrow: self.lane_rows().0,
             wide: self.lane_rows().1,
-            // (gated rows are single-stream: the lanes' steps keep the plain walk)
-            dc: dspine::DSpineCfg {
-                gate: None,
-                gate_cut: dspine::GATE_CUT,
-                gate_width: false,
-                lookup: 0,
-                lookup_match: 0,
-                lookup_branch: crate::verified::LookupMode::LookTail,
-                gate_fresh: false,
-                lookup_check: false,
-                ..self
-                    .drafter
-                    .as_ref()
-                    .expect("lanes need a DSpine drafter")
-                    .cfg
-                    .clone()
+            draft: match (&self.drafter, &self.dflash2) {
+                // (gated rows are single-stream: the lanes' steps keep the plain walk)
+                (Some(d), _) => lanes::LaneDraft::DSpine(dspine::DSpineCfg {
+                    gate: None,
+                    gate_cut: dspine::GATE_CUT,
+                    gate_width: false,
+                    lookup: 0,
+                    lookup_match: 0,
+                    lookup_branch: crate::verified::LookupMode::LookTail,
+                    gate_fresh: false,
+                    lookup_check: false,
+                    ..d.cfg.clone()
+                }),
+                (None, Some(d)) => lanes::LaneDraft::DFlash2(dflash2::DFlash2Cfg {
+                    lookup: Default::default(),
+                    ..d.cfg.clone()
+                }),
+                (None, None) => {
+                    let m = self.mtp.as_ref().expect("speculative lanes have a drafter");
+                    lanes::LaneDraft::Mtp {
+                        kd: self.lane_rows().1 - 1,
+                        nvd: m.nvd,
+                    }
+                }
             },
-            hashes: self.elf_hashes.clone(),
-            samp_hashes: self.samp_elf_hashes.clone(),
+            hashes: with(&self.elf_hashes),
+            samp_hashes: with(&self.samp_elf_hashes),
         }
-    }
-
-    /// [lanes] The first block of a lane's request (anchor = the prefill's token at `cursor`):
-    /// its drafts.
-    pub(super) fn lane_block0(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        first: i32,
-        cursor: u64,
-        sampled: bool,
-    ) -> Result<Vec<i32>, String> {
-        let d = self.drafter.as_mut().expect("lanes need a DSpine drafter");
-        d.launch_block0(dev, stage_io, first, cursor as i32, sampled)
     }
 
     pub fn gdn_slots(&self) -> u64 {
@@ -1478,18 +1513,35 @@ impl SpecRuntime {
         }
     }
 
-    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? The
-    /// drafters whose context a resumed prefill provably leaves as a cold one would: none (the
-    /// oracle streams) and DSpine, whose context rows are positional and written per tile.
-    /// The MTP head and DFlash2 keep further per-request state and are not validated for it.
+    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
+    /// drafter keeps is stated here; the rule is the verified one. Every drafter's prefill rows are
+    /// positional and written with the tile of their position: a block drafter's (DSpine, DFlash2)
+    /// from the tile's rows, the MTP head's from those and the token after each, which a resumed
+    /// prompt shares because a resume point lies strictly inside the shared rows
+    /// (`pfx_reuse_within_common_prefix`). A draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
-        self.mtp.is_none() && self.dflash2.is_none() && self.tree.is_none()
+        let rows_by_tile = true;
+        let other_state = self.tree.is_some();
+        crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
+    }
+
+    /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
+    /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
+    /// at the floor it is given. DFlash2's linear context and the MTP head's rows (one per
+    /// position, in no copy) have no floor: the drafter would draft from rows of another prompt
+    /// (verification keeps the output exact, the drafts would be of no use).
+    pub fn copied_rows_ok(&self) -> bool {
+        self.mtp.is_none() && self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0
     /// without a drafter that keeps context rows.
     pub fn context_rows(&self) -> u64 {
-        self.drafter.as_ref().map_or(0, |d| d.cfg.ctx_rows(self.lmax))
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.cfg.ctx_rows(self.lmax),
+            (None, Some(d)) => d.cfg.ctx_rows(self.lmax),
+            (None, None) => 0,
+        }
     }
 
     pub fn max_ws(&self) -> u64 {
@@ -1552,6 +1604,7 @@ impl SpecRuntime {
     ) -> Option<GraphBuilder> {
         // an MTP chain step's key may carry its draft count ([`mtp_step_key`])
         let (t, kd) = mtp_key_parts(t);
+        let kd = |m: &mtp::Mtp| m.step_drafts(kd);
         if sampled {
             // tree steps are greedy-only; a sampled request of an MTP chain runs its own family
             return self.mtp.as_ref().filter(|_| self.tree.is_none()).map(|m| {
@@ -1560,11 +1613,12 @@ impl SpecRuntime {
                     self.lmax,
                     nch,
                     t,
-                    kd,
+                    kd(m),
                     self.ns,
                     m.nvd,
                     &self.samp_elf_hashes,
                     true,
+                    &m.lookup,
                 )
             });
         }
@@ -1585,11 +1639,12 @@ impl SpecRuntime {
                 self.lmax,
                 nch,
                 t,
-                kd,
+                kd(m),
                 self.ns,
                 m.nvd,
                 &self.elf_hashes,
                 false,
+                &m.lookup,
             )
         })
     }
@@ -1662,7 +1717,17 @@ impl SpecRuntime {
     /// tail writes one history element past the step's last row, and the history is one
     /// stream's.
     pub fn keeps_history(&self) -> bool {
-        self.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0)
+        self.lookup_rows() > 0
+    }
+
+    /// [lookup] Prompt-lookup rows a step appends to the next block's ids.
+    fn lookup_rows(&self) -> u64 {
+        match (&self.drafter, &self.dflash2, &self.mtp) {
+            (Some(d), ..) => d.cfg.lookup,
+            (None, Some(d), _) => d.cfg.lookup.rows,
+            (None, None, Some(m)) => m.lookup.rows,
+            (None, None, None) => 0,
+        }
     }
 
     /// [area] Do the widest steps stop before the full context (`--draft-full-rows`)?
@@ -1822,14 +1887,51 @@ impl SpecRuntime {
                         d.cfg.nvd, spec.vocab
                     );
                 }
-                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, 0) {
+                d.cfg.lookup = lookup::LookupOpts::of(opts, d.cfg.block)?;
+                if !crate::verified::ds_width_in_step(t_max, d.cfg.block, d.cfg.lookup.rows) {
                     return Err(format!(
-                        "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block",
+                        "--draft-k {}: the DFlash2 checkpoint drafts {} tokens per block{}",
                         t_max - 1,
-                        d.cfg.block - 1
+                        d.cfg.block - 1,
+                        if d.cfg.lookup.rows > 0 {
+                            format!(" and {} lookup rows follow", d.cfg.lookup.rows)
+                        } else {
+                            String::new()
+                        }
                     ));
                 }
+                // context caches: rings of the sliding window when the ring kernels are there
+                let have_ring = dflash2::DFLASH2_RING_ELFS
+                    .iter()
+                    .all(|e| kenv.present_elfs.contains_key(*e))
+                    && kenv.step_glue_hash().is_some()
+                    && kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file();
+                if opts.draft_ring == Some(true) && !have_ring {
+                    return Err(format!(
+                        "--draft-ring 1: the ring kernels ({}) or the glue libraries {} and {} are missing from the kernels directory",
+                        dflash2::DFLASH2_RING_ELFS.join(", "),
+                        crate::kernels::STEP_GLUE,
+                        crate::kernels::SPEC_GLUE
+                    ));
+                }
+                d.cfg.plan_context(
+                    max_ctx,
+                    prefill_tile.max(t_max),
+                    opts.draft_ring.unwrap_or(have_ring),
+                );
+                if verbose && d.cfg.ring > 0 {
+                    eprintln!(
+                        "[gaudium] dflash2 drafter: context rings of {} rows (window {}) instead of {} rows per cache",
+                        d.cfg.ring, d.cfg.window, max_ctx
+                    );
+                }
                 extra.extend_from_slice(dflash2::DFLASH2_ELFS);
+                if d.cfg.lookup.rows > 0 {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
+                }
+                if d.cfg.ring > 0 {
+                    extra.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
+                }
                 df2 = Some(d);
                 None
             }
@@ -1890,7 +1992,13 @@ impl SpecRuntime {
                 if tree.is_some() && cfg.draft_k.len() != 1 {
                     return Err("--spec mtp --tree: one tree shape per engine".into());
                 }
+                if tree.is_some() && opts.draft_lookup.is_some_and(|l| l > 0) {
+                    return Err("--draft-lookup: a draft tree's steps carry no lookup rows".into());
+                }
                 extra.extend(mtp::mtp_elfs(spec));
+                if opts.draft_lookup.is_some_and(|l| l > 0) {
+                    extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
+                }
                 if tree.is_some() {
                     extra.extend_from_slice(mtp::MTP_TREE_ELFS);
                 }
@@ -1914,12 +2022,27 @@ impl SpecRuntime {
                 tree: shape,
                 draft_vocab,
                 ..
-            } => Some(mtp::Mtp::new(
-                spec,
-                shape.as_ref().map_or(t_max - 1, |s| s.spine() as u64),
-                *draft_vocab,
-                shape.as_ref(),
-            )?),
+            } => {
+                // (the lookup rows are the last of the widest step's)
+                let rows = opts.draft_lookup.unwrap_or(0);
+                let block = crate::verified::ds_chain_block(t_max, rows);
+                if !(crate::verified::ds_step_rows_fit(block, rows, t_max)
+                    && crate::verified::ds_width_in_step(t_max, block, rows))
+                {
+                    return Err(format!(
+                        "--draft-k {}: the widest step must have a draft beside its {rows} lookup rows",
+                        t_max.saturating_sub(1)
+                    ));
+                }
+                let mut m = mtp::Mtp::new(
+                    spec,
+                    shape.as_ref().map_or(block.saturating_sub(1), |s| s.spine() as u64),
+                    *draft_vocab,
+                    shape.as_ref(),
+                )?;
+                m.lookup = lookup::LookupOpts::of(opts, block)?;
+                Some(m)
+            }
             _ => None,
         };
         // [step] DeltaNet verify rows without per-row state checkpoints (chain steps only: a
@@ -1963,9 +2086,13 @@ impl SpecRuntime {
             }
         }
         // the `x` lookup kernels are the step glue library's too
-        let lookup_x = drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
+        let lookup_chain = df2.as_ref().is_some_and(|d| d.cfg.lookup.rows > 0)
+            || mtp.as_ref().is_some_and(|m| m.lookup.rows > 0);
+        let lookup_x = lookup_chain || drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
+        let keeps_history = lookup_chain || drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0);
         let mut elf_hashes = trunk_elf_hashes.to_vec();
-        let ring_ctx = drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let df2_ring = df2.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let ring_ctx = df2_ring || drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
         if gdn_replay || gdn_fast || ring_ctx || gate_on || lookup_x {
             elf_hashes.push(kenv.step_glue_hash().ok_or_else(|| {
                 format!(
@@ -1974,10 +2101,32 @@ impl SpecRuntime {
                 )
             })??);
         }
+        if df2_ring {
+            elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
+        }
         for (k, h) in kenv.fingerprint_hashes(&extra)? {
             if !elf_hashes.iter().any(|(n, _)| *n == k) {
                 elf_hashes.push((k, h));
             }
+        }
+
+        // [lanes] the DFlash2 drafter over several lanes' blocks: its own convolution kernel
+        let mut lane_elf_hashes = Vec::new();
+        if streams > 1 && df2.is_some() {
+            if !kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file() {
+                return Err(format!(
+                    "--parallel with a DFlash2 drafter: the speculation glue library {} is missing from the kernels directory",
+                    crate::kernels::SPEC_GLUE
+                ));
+            }
+            if !df2_ring {
+                lane_elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
+            }
+            lane_elf_hashes.extend(
+                kenv.fingerprint_hashes(dflash2::DFLASH2_LANE_ELFS)?
+                    .into_iter()
+                    .filter(|(k, _)| dflash2::DFLASH2_LANE_ELFS.contains(&k.as_str())),
+            );
         }
 
         // The sampled step family: chain steps of a device drafter, when the engine carries the
@@ -2027,6 +2176,7 @@ impl SpecRuntime {
             pending_ssteps: HashMap::new(),
             sampled_steps,
             samp_elf_hashes,
+            lane_elf_hashes,
             weight_specs: BTreeMap::new(),
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
@@ -2042,6 +2192,7 @@ impl SpecRuntime {
             mtp,
             tree,
             prompt: Vec::new(),
+            history: Vec::new(),
             gdn_replay,
             vmconv: None,
             width_cost: [TreeCost::default(), TreeCost::default()],
@@ -2167,12 +2318,12 @@ impl SpecRuntime {
         }
         // step-parity pairs, the chain tables, and the host-written first block
         let blk = drafter.as_ref().map_or(t_max, |d| d.cfg.step_ids()).max(t_max);
-        let blk = df2.as_ref().map_or(blk, |d| d.cfg.block.max(blk));
+        let blk = df2.as_ref().map_or(blk, |d| d.cfg.step_ids().max(blk));
         for name in ["sp_ids0", "sp_ids1"] {
             rt.act_specs.insert(name.into(), blk * 4);
         }
         // prompt-lookup rows: the request's token history, one buffer per step parity
-        if drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
+        if keeps_history {
             for name in ["sp_hist0", "sp_hist1"] {
                 rt.act_specs.insert(name.into(), max_ctx * 4);
             }
@@ -2209,7 +2360,7 @@ impl SpecRuntime {
         };
         // An MTP chain with several widths also runs its "widen" steps (`mtp_next_drafts`).
         let mut step_keys: Vec<u64> = rt.widths.clone();
-        if rt.mtp.is_some() && rt.tree.is_none() && rt.widths.len() > 2 {
+        if rt.mtp.is_some() && rt.tree.is_none() && rt.lookup_rows() == 0 && rt.widths.len() > 2 {
             let ks: Vec<u64> = rt
                 .widths
                 .iter()
@@ -2747,25 +2898,31 @@ impl SpecRuntime {
         Ok(())
     }
 
+    /// Target layers a block drafter's context reads (none without one).
+    fn tap_layers(&self) -> &[usize] {
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => &d.cfg.taps,
+            (None, Some(d)) => &d.cfg.taps,
+            (None, None) => &[],
+        }
+    }
+
     /// Drafter tap rows a prefill tile carries when two tiles are in flight (the wavefront keeps
     /// a second set of them); `None`: this drafter's prefill hook reads buffers the two-tile
     /// loop does not duplicate, so its prompts stay with the single-tile loop.
     pub(super) fn wave_taps(&self) -> Option<usize> {
-        if self.mtp.is_some() || self.dflash2.is_some() {
+        if self.mtp.is_some() {
             return None;
         }
-        Some(self.drafter.as_ref().map_or(0, |d| d.cfg.taps.len()))
+        Some(self.tap_layers().len())
     }
 
     /// [`Self::prefill_io`] for a tile on the wavefront's second buffer set: `taps` are that
     /// set's tap rows, in tap order.
     pub(super) fn prefill_io_set1(&self, l: usize, xin: u64, xout: u64, taps: &[u64]) -> (u64, u64) {
-        let Some(d) = &self.drafter else {
-            return (xin, xout);
-        };
+        let layers = self.tap_layers();
         let tap = |layer: usize| {
-            d.cfg
-                .taps
+            layers
                 .iter()
                 .position(|&t| t == layer)
                 .and_then(|i| taps.get(i).copied())
@@ -2807,6 +2964,33 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
+/// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
+/// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
+/// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
+/// P x V GEMM), so no row with undefined contents stays in a tap buffer.
+fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
+    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    let row = eng.spec.hidden * 2;
+    let bytes = dt_pad_bytes(tile_len, written, row);
+    let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {
+        return Ok(());
+    };
+    let taps = match (&rt.dflash2, &rt.drafter) {
+        (Some(d), _) => d.cfg.taps.len(),
+        (None, Some(d)) => d.cfg.taps.len(),
+        (None, None) => 0,
+    };
+    for i in 0..taps {
+        let addr = rt.addr[&format!("df_tap{i}")] + dt_pad_from(tile_len, written, row);
+        eng.dev
+            .zero_hbm_compute(addr, bytes)
+            .map_err(|e| format!("zero the padded rows of drafter tap {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// After the trunk layers of one prefill tile: the drafter's context K/V for the tile's rows.
 pub(super) fn prefill_tile_hook(
     eng: &mut Qwen3Engine,
@@ -2817,6 +3001,7 @@ pub(super) fn prefill_tile_hook(
     if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         return mtp::prefill_tile(eng, pos, tile_len);
     }
+    zero_padded_taps(eng, tile_len)?;
     let Qwen3Engine {
         specdec,
         dev,
@@ -2838,6 +3023,7 @@ pub(super) fn prefill_tile_hook(
             rt.lmax,
             pos,
             tile_len,
+            None,
         );
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2874,7 +3060,20 @@ pub(super) fn prefill_tile_hook_set1(
     let Some(rt) = specdec.as_mut() else {
         return Ok(());
     };
-    if rt.mtp.is_some() || rt.dflash2.is_some() {
+    if let Some(d) = rt.dflash2.as_mut() {
+        return d.launch_ctx(
+            dev,
+            spec,
+            cache,
+            driver_version,
+            &rt.elf_hashes,
+            rt.lmax,
+            pos,
+            tile_len,
+            Some(over),
+        );
+    }
+    if rt.mtp.is_some() {
         return Err("the wavefront has no second buffer set for this drafter".into());
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2913,14 +3112,43 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
         if rt.mtp.is_some() {
             rt.prompt.clear();
             rt.prompt.extend_from_slice(prompt_ids);
-        } else if rt.drafter.as_ref().is_some_and(|d| d.cfg.lookup > 0) {
-            rt.prompt.clear();
-            rt.prompt.extend(
+        }
+        if rt.keeps_history() {
+            rt.history.clear();
+            rt.history.extend(
                 prompt_ids
                     .iter()
                     .map(|&t| if hidden(t) { -1 } else { t }),
             );
         }
+    }
+}
+
+/// [lanes] A drafter's context or K/V cache (a lane's own).
+pub(super) fn is_drafter_cache(name: &str) -> bool {
+    dspine::is_drafter_kv(name) || mtp::is_mtp_kv(name)
+}
+
+/// [lanes] The first drafts of a lane's request (anchor = the prefill's token at `cursor`, right
+/// after that prefill): at most `t - 1`.
+pub(super) fn lane_block0(
+    eng: &mut Qwen3Engine,
+    first: i32,
+    cursor: u64,
+    t: usize,
+    sampled: bool,
+) -> Result<Vec<i32>, String> {
+    let Qwen3Engine {
+        specdec,
+        dev,
+        stage_io,
+        ..
+    } = eng;
+    let rt = specdec.as_mut().expect("spec runtime");
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.launch_block0(dev, stage_io, first, cursor as i32, sampled),
+        (None, Some(d)) => d.launch_block0(dev, stage_io, first, cursor as i32),
+        (None, None) => Ok(mtp::first_block(eng, first, cursor, t)?.split_off(1)),
     }
 }
 
@@ -2934,9 +3162,13 @@ pub(super) fn set_context_floor(eng: &mut Qwen3Engine, floor: u64) -> Result<(),
         stage_io,
         ..
     } = eng;
-    match specdec.as_mut().and_then(|rt| rt.drafter.as_mut()) {
-        Some(d) => d.set_context_floor(dev, stage_io, floor),
-        None => Ok(()),
+    let Some(rt) = specdec.as_mut() else {
+        return Ok(());
+    };
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.set_context_floor(dev, stage_io, floor),
+        (None, Some(d)) => d.set_context_floor(dev, stage_io, floor),
+        (None, None) => Ok(()),
     }
 }
 
@@ -3201,9 +3433,15 @@ pub(super) fn decode(
     let kmax = ks.iter().copied().max().unwrap_or(0) as usize;
     // a request may pin one of the engine's widths (measurement runs)
     let force_k = params.spec_k.filter(|k| ks.contains(k));
+    // (the one-row step of an MTP chain runs neither the drafter nor the lookup tail)
+    let one_row_tail = eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_none());
     // MTP chain: a step verifies drafts the step before it produced (the first block drafts the
     // widest), and the width chosen at its enqueue is also what IT drafts for the next step
-    let is_mtp = eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some());
+    // (an MTP step's drafts follow the width chosen next; with lookup rows its block is fixed)
+    let is_mtp = eng
+        .specdec
+        .as_ref()
+        .is_some_and(|rt| rt.mtp.is_some() && rt.lookup_rows() == 0);
     let mut mtp_avail = kmax as u64;
     stats.accept_hist = vec![0; kmax + 1];
     stats.verified = vec![0; kmax];
@@ -3275,7 +3513,7 @@ pub(super) fn decode(
         .into_iter()
         .collect();
     if !hist_addrs.is_empty() {
-        let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().prompt.clone();
+        let mut hist: Vec<i32> = eng.specdec.as_ref().unwrap().history.clone();
         if hist.len() != prompt_len {
             return Err(format!(
                 "prompt lookup: the history holds {} tokens for a prompt of {prompt_len}",
@@ -3383,8 +3621,15 @@ pub(super) fn decode(
     // [lookup] the steps keep the request's token history (they have lookup rows): their tail
     // writes one history element past the step's last row
     let keeps_history = eng.specdec.as_ref().is_some_and(|rt| rt.keeps_history());
+    let mut host_lookup = (keeps_history
+        && eng.specdec.as_ref().is_some_and(|rt| rt.drafter.is_none()))
+    .then(|| {
+        let mut h = lookup::HostLookup::new(&eng.specdec.as_ref().unwrap().history);
+        h.push(first_tok);
+        h
+    });
     // (with reports to choose from, a wide step is not launched just to be timed)
-    policy.lazy_wide = gate_by_rows;
+    policy.lazy_wide = gate_by_rows || host_lookup.is_some();
     let mut gate_rows: u64 = dspine::GATE_ALL_ROWS as u64;
     // the last report read (it describes the rows of the step collected next; the width chosen
     // from it is the step's after that)
@@ -3481,7 +3726,12 @@ pub(super) fn decode(
                 crate::verified::ds_step_in_area(k + 1, nch, row_area)
             };
             // [gate] the kind of the last report selects the acceptance record the policy uses
-            let class = if gate_by_rows && force_k.is_none() && ks.len() > 1 {
+            // [lookup] without a gate, the host's own search of the tokens read back is the signal
+            let class = if force_k.is_some() || ks.len() <= 1 {
+                None
+            } else if let Some(h) = &host_lookup {
+                Some(if h.matches() { CLASS_LOOKUP_TAIL } else { CLASS_WHOLE_BLOCK })
+            } else if gate_by_rows {
                 report.map(|r| signal_class(&r, kblk))
             } else {
                 None
@@ -3504,6 +3754,11 @@ pub(super) fn decode(
                 let k = mtp_avail.min(want);
                 let kd = mtp_next_drafts(&ks, k, want);
                 (k, mtp_step_key(k + 1, kd), kd)
+            } else if keeps_history {
+                // (a drafter whose one-row step writes neither drafts nor history leaves none to
+                // verify, and stays at one row: the gap in the history is never filled)
+                let k = mtp_avail.min(want);
+                (k, k + 1, crate::verified::ds_chain_left(k, kmax as u64, one_row_tail))
             } else {
                 (want, want + 1, want)
             };
@@ -3709,6 +3964,9 @@ pub(super) fn decode(
             }
             budget.record_emitted(1);
             generated.push(tok);
+            if let Some(h) = host_lookup.as_mut() {
+                h.push(tok);
+            }
             step_emitted += 1;
             lp_rt::push(params, lps.next());
             on_token(tok);
@@ -3902,7 +4160,7 @@ fn check_lookup_rows(
             rt.addr[&format!("sp_a{q}")],
             chain,
             rt.addr.get(dspine::GATE_WALK).copied(),
-            rt.prompt.clone(),
+            rt.history.clone(),
         )
     };
     seq.extend_from_slice(gen);
@@ -4350,6 +4608,41 @@ mod tests {
     }
 
     #[test]
+    fn a_width_whose_first_launch_loads_its_recipe_is_not_priced_out() {
+        // every width's first launch loads its recipe (60 ms); the wide step is the best one
+        let ms = |k: u64| 10.0 + 0.5 * k as f64;
+        let mut p = WidthPolicy::new(&[3, 5, 7]);
+        let mut cold = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            last = p.choose(64);
+            p.observe(last, last as usize, if cold.insert(last) { 60.0 } else { ms(last) });
+        }
+        assert_eq!(last, 7);
+    }
+
+    #[test]
+    fn a_width_timed_at_another_context_is_timed_again() {
+        // timed at a long context, where a row is dear
+        let mut p = WidthPolicy::new(&[3, 7]);
+        for _ in 0..40 {
+            let k = p.choose(64);
+            p.observe(k, 2, if k == 7 { 80.0 } else { 30.0 });
+        }
+        // the next request runs at a short one, and its drafts hold
+        let mut p = WidthPolicy::with_cost(&[3, 7], p.into_cost());
+        let mut ks = Vec::new();
+        for _ in 0..600 {
+            let k = p.choose(64);
+            p.observe(k, k as usize, if k == 7 { 14.0 } else { 12.0 });
+            ks.push(k);
+        }
+        // and the best width is left only to time the other one
+        let probes = ks[300..].iter().filter(|&&k| k != 7).count();
+        assert!(probes <= 3, "{probes}");
+    }
+
+    #[test]
     fn a_lazy_policy_times_the_two_narrowest_widths_and_draws_a_line_for_the_wider() {
         let all = |_: u64| true;
         let mut p = SignalPolicy::new(WidthPolicy::new(&[7, 15, 31]));
@@ -4405,6 +4698,16 @@ mod tests {
             p.observe(Some(5), k, 1, ms(k));
         }
         assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn the_padded_rows_of_a_tap_buffer() {
+        use crate::verified::{dt_pad_bytes, dt_pad_from};
+        // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
+        assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
+        assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
+        // nothing past the tile's own rows: nothing to zero
+        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
     }
 
     #[test]
