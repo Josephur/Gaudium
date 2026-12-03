@@ -278,6 +278,13 @@ impl WidthPolicy {
         {
             return self.shapes[i].spine() as u64;
         }
+        // a width not launched for long is timed once more: the context it was timed at is gone
+        if let Some(&i) = to_time
+            .iter()
+            .find(|&&i| self.cost.stale(&self.keys[i]) && in_flight(i) == 0)
+        {
+            return self.shapes[i].spine() as u64;
+        }
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
@@ -2898,6 +2905,33 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
+/// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
+/// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
+/// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
+/// P x V GEMM), so no row with undefined contents stays in a tap buffer.
+fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
+    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    let row = eng.spec.hidden * 2;
+    let bytes = dt_pad_bytes(tile_len, written, row);
+    let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {
+        return Ok(());
+    };
+    let taps = match (&rt.dflash2, &rt.drafter) {
+        (Some(d), _) => d.cfg.taps.len(),
+        (None, Some(d)) => d.cfg.taps.len(),
+        (None, None) => 0,
+    };
+    for i in 0..taps {
+        let addr = rt.addr[&format!("df_tap{i}")] + dt_pad_from(tile_len, written, row);
+        eng.dev
+            .zero_hbm_compute(addr, bytes)
+            .map_err(|e| format!("zero the padded rows of drafter tap {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// After the trunk layers of one prefill tile: the drafter's context K/V for the tile's rows.
 pub(super) fn prefill_tile_hook(
     eng: &mut Qwen3Engine,
@@ -2908,6 +2942,7 @@ pub(super) fn prefill_tile_hook(
     if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         return mtp::prefill_tile(eng, pos, tile_len);
     }
+    zero_padded_taps(eng, tile_len)?;
     let Qwen3Engine {
         specdec,
         dev,
@@ -4487,6 +4522,41 @@ mod tests {
     }
 
     #[test]
+    fn a_width_whose_first_launch_loads_its_recipe_is_not_priced_out() {
+        // every width's first launch loads its recipe (60 ms); the wide step is the best one
+        let ms = |k: u64| 10.0 + 0.5 * k as f64;
+        let mut p = WidthPolicy::new(&[3, 5, 7]);
+        let mut cold = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            last = p.choose(64);
+            p.observe(last, last as usize, if cold.insert(last) { 60.0 } else { ms(last) });
+        }
+        assert_eq!(last, 7);
+    }
+
+    #[test]
+    fn a_width_timed_at_another_context_is_timed_again() {
+        // timed at a long context, where a row is dear
+        let mut p = WidthPolicy::new(&[3, 7]);
+        for _ in 0..40 {
+            let k = p.choose(64);
+            p.observe(k, 2, if k == 7 { 80.0 } else { 30.0 });
+        }
+        // the next request runs at a short one, and its drafts hold
+        let mut p = WidthPolicy::with_cost(&[3, 7], p.into_cost());
+        let mut ks = Vec::new();
+        for _ in 0..600 {
+            let k = p.choose(64);
+            p.observe(k, k as usize, if k == 7 { 14.0 } else { 12.0 });
+            ks.push(k);
+        }
+        // and the best width is left only to time the other one
+        let probes = ks[300..].iter().filter(|&&k| k != 7).count();
+        assert!(probes <= 3, "{probes}");
+    }
+
+    #[test]
     fn a_lazy_policy_times_the_two_narrowest_widths_and_draws_a_line_for_the_wider() {
         let all = |_: u64| true;
         let mut p = SignalPolicy::new(WidthPolicy::new(&[7, 15, 31]));
@@ -4542,6 +4612,16 @@ mod tests {
             p.observe(Some(5), k, 1, ms(k));
         }
         assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn the_padded_rows_of_a_tap_buffer() {
+        use crate::verified::{dt_pad_bytes, dt_pad_from};
+        // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
+        assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
+        assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
+        // nothing past the tile's own rows: nothing to zero
+        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
     }
 
     #[test]
