@@ -34,6 +34,8 @@ pub(super) struct RoutedPrefill {
     staged_all: Option<(u64, CompiledRecipe)>,
     /// The whole-layer expansion of a packed layer (`engine/moe_pack.rs`).
     expand_all: Option<CompiledRecipe>,
+    /// The whole-layer expansion of a layer of packed slots: its slots and the staged codes.
+    expand_slots: Option<CompiledRecipe>,
     /// Buffers of the super-tile prefill (`None`: the load does not spill).
     sup: Option<SuperBufs>,
     max_ws: u64,
@@ -102,9 +104,25 @@ pub(super) fn super_host_bytes(spec: &ModelSpec, tile: u64) -> Result<u64, Strin
         .sum())
 }
 
-/// Whether the load spills experts: the spilled layers' prefill runs the staged recipe.
+/// Whether the load spills experts.
 fn spills(spec: &ModelSpec) -> bool {
     spec.moe_slots.spill(spec.n_experts).is_some()
+}
+
+/// Whether the spilled layers' prefill runs the staged recipes (BF16 slots): a layer of packed
+/// slots is expanded whole instead and runs the plain recipe.
+fn staged_form(spec: &ModelSpec) -> bool {
+    spills(spec) && !packs(spec)
+}
+
+/// Address of spilled layer `l`'s prefill table in the tables at `base`.
+fn table_part(rt: &crate::engine::moe_slots::SlotRt, base: u64, l: usize, ne: u64) -> Result<u64, String> {
+    let li = rt
+        .layers()
+        .iter()
+        .position(|&x| x == l)
+        .ok_or("routed prefill: layer not in the slot runtime")? as u64;
+    crate::engine::moe_slots::prefill_table_at(base, li, rt.layers().len() as u64, ne)
 }
 
 impl RoutedPrefill {
@@ -132,7 +150,7 @@ impl RoutedPrefill {
         };
         let rows = moe::routed_prefill_rows(prefill_tile, prefill_tile);
         for stage in [false, true] {
-            if stage && !spills(spec) {
+            if stage && !staged_form(spec) {
                 continue;
             }
             let t0 = Instant::now();
@@ -155,7 +173,7 @@ impl RoutedPrefill {
                 rt.recipes.insert(rows, r);
             }
         }
-        if spills(spec) {
+        if staged_form(spec) {
             let t0 = Instant::now();
             let r = moe::build_prefill_routed_all_graph(spec, prefill_tile, elf_hashes)
                 .compile(Arc::clone(api), cache, driver_version)
@@ -173,11 +191,21 @@ impl RoutedPrefill {
             rt.staged_all = Some((prefill_tile, r));
         }
         if packs(spec) {
-            let r = moe::build_expand_all_graph(spec, elf_hashes)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile whole-layer expert expansion: {e}"))?;
-            rt.max_ws = rt.max_ws.max(r.ws_size);
-            rt.expand_all = Some(r);
+            let sp = spec.moe_slots.spill(spec.n_experts);
+            // the layers that hold every expert, and the ones that hold slots
+            let holds_all = |l| spec.moe_slots.layer_slots(l, spec.n_layers, spec.n_experts) == spec.n_experts;
+            let all = (0..spec.n_layers).any(holds_all);
+            for slots in [(sp.is_none() || all).then_some(None), sp.map(Some)].into_iter().flatten() {
+                let r = moe::build_expand_all_graph(spec, slots, elf_hashes)
+                    .compile(Arc::clone(api), cache, driver_version)
+                    .map_err(|e| format!("compile whole-layer expert expansion: {e}"))?;
+                rt.max_ws = rt.max_ws.max(r.ws_size);
+                if slots.is_some() {
+                    rt.expand_slots = Some(r);
+                } else {
+                    rt.expand_all = Some(r);
+                }
+            }
         }
         Ok(rt)
     }
@@ -201,7 +229,7 @@ impl RoutedPrefill {
                 tile,
             })
         })()
-        .filter(|_| self.staged_all.is_some() || self.expand_all.is_some());
+        .filter(|_| self.staged_all.is_some() || self.expand_all.is_some() || self.expand_slots.is_some());
     }
 
     /// After the allocation seal: binds the workspace and zeroes the layer scratch rows the
@@ -223,6 +251,7 @@ impl RoutedPrefill {
             .chain(self.staged.values_mut())
             .chain(self.staged_all.iter_mut().map(|(_, r)| r))
             .chain(self.expand_all.iter_mut())
+            .chain(self.expand_slots.iter_mut())
         {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
@@ -257,7 +286,7 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
     // the super-tile form exists for the full tile only (the width may have settled below the
     // candidate it was prepared for)
     if tile_len == eng.prefill_tile
-        && spills(&eng.spec)
+        && staged_form(&eng.spec)
         && eng.moe_rx.staged_all.as_ref().is_some_and(|(t, _)| *t != tile_len)
     {
         let mut r = moe::build_prefill_routed_all_graph(&eng.spec, tile_len, &eng.elf_hashes)
@@ -269,7 +298,7 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
     }
     let rows = moe::routed_prefill_rows(tile_len, eng.prefill_tile);
     for stage in [false, true] {
-        if stage && !spills(&eng.spec) {
+        if stage && !staged_form(&eng.spec) {
             continue;
         }
         let have = if stage {
@@ -309,9 +338,10 @@ impl RoutedPrefill {
 
     /// Expands packed layer `l` whole into the staging tensors (a launch on the compute stream:
     /// the layer launches after it read what it wrote, the ones before it what was there).
-    fn expand_layer(&self, dev: &HpuDevice, weights_addr: &BTreeMap<String, u64>, l: usize) -> Result<(), String> {
-        let r = self
-            .expand_all
+    /// `table`: the prefill table of a layer of packed slots, whose missing experts' codes are
+    /// in the code staging tensors.
+    fn expand_layer(&self, dev: &HpuDevice, weights_addr: &BTreeMap<String, u64>, l: usize, table: Option<u64>) -> Result<(), String> {
+        let r = if table.is_some() { &self.expand_slots } else { &self.expand_all }
             .as_ref()
             .ok_or("routed prefill: a packed layer without its expansion recipe")?;
         let mut pool = BTreeMap::new();
@@ -328,11 +358,18 @@ impl RoutedPrefill {
             for k in [codes, scales] {
                 put(format!("L_{k}"), &format!("L{l}_{k}"))?;
             }
+            if table.is_some() {
+                let stage = format!("{}{codes}", moe::STAGE_PFX);
+                put(stage.clone(), &stage)?;
+            }
         }
         put(
             crate::engine::moe_pack::SRC_ALL.to_string(),
             crate::engine::moe_pack::SRC_ALL,
         )?;
+        if let Some(addr) = table {
+            pool.insert("rx_ptab".to_string(), addr);
+        }
         let bind = select_exact_bindings(r, &pool)?;
         r.launch_checked(dev, &bind)
             .map_err(|e| format!("launch the expansion of packed layer {l}: {e}"))
@@ -355,7 +392,8 @@ impl RoutedPrefill {
     /// After layer `l`'s prefill recipe of a tile: the layer's routed experts and tail, written
     /// to `xout`. `scratch` = the scratch table of the layer's kind. No-op unless the engine runs
     /// the routed MoE form. A spilled layer (`slots`) first has its missing experts staged and
-    /// its tile's ids rewritten to slot and staging indices (`engine/moe_slots.rs`).
+    /// its tile's ids rewritten to slot and staging indices (`engine/moe_slots.rs`); one of packed
+    /// slots has them expanded whole instead, its ids kept.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_layer(
         &self,
@@ -386,17 +424,26 @@ impl RoutedPrefill {
             .moe_slots
             .layer_slots(l as u64, spec.n_layers, spec.n_experts)
             < spec.n_experts;
+        let packed = is_packed(spec, l as u64);
+        let mut table = None;
         if spilled {
             let rt = slots.ok_or("routed prefill: a spilled layer without the slot runtime")?;
             let &rid = scratch
                 .get("L_rid")
                 .ok_or("routed prefill: layer scratch has no 'L_rid'")?;
-            rt.stage_tile(dev, l, rid, spec.experts_per_tok, tile_len)?;
+            if packed {
+                let base = self.sup.ok_or("routed prefill: no prefill tables")?.ptab;
+                rt.stage_routed(dev, l, base, rid, spec.experts_per_tok, rows)?;
+                table = Some(table_part(rt, base, l, spec.n_experts)?);
+            } else {
+                rt.stage_tile(dev, l, rid, spec.experts_per_tok, tile_len)?;
+            }
         }
-        if is_packed(spec, l as u64) {
-            self.expand_layer(dev, weights_addr, l)?;
+        if packed {
+            self.expand_layer(dev, weights_addr, l, table)?;
         }
-        let recipe = if spilled { &self.staged } else { &self.recipes }
+        let staged = spilled && !packed;
+        let recipe = if staged { &self.staged } else { &self.recipes }
             .get(&rows)
             .ok_or_else(|| format!("routed-experts prefill recipe T={rows} was not prepared"))?;
         let mut pool = BTreeMap::new();
@@ -409,7 +456,7 @@ impl RoutedPrefill {
         for key in ["EW12", "EW3"] {
             pool.insert(format!("L_{key}"), Self::stacked_addr(spec, weights_addr, l, key)?);
         }
-        if spilled {
+        if staged {
             for key in ["EW12", "EW3"] {
                 let name = format!("{}{key}", moe::STAGE_PFX);
                 let &addr = weights_addr
@@ -457,7 +504,8 @@ pub(super) struct SuperEnd {
 /// layer's attention or DeltaNet part of every tile; the layer's routed experts then run tile
 /// after tile, their ids turned into slot or staging indices on the card through the layer's
 /// prefill table (`build_prefill_routed_all_graph`). A packed layer is expanded ONCE into the same
-/// staging tensors (`build_expand_all_graph`). The tile loop instead stages, per tile and
+/// staging tensors (`build_expand_all_graph`), one of packed slots from its slots and the staged
+/// codes. The tile loop instead stages, per tile and
 /// spilled layer, the experts the tile routes to, after reading its routing back: the copies
 /// stall the card and the same experts cross PCIe once per tile.
 ///
@@ -484,7 +532,8 @@ pub(super) fn run_super(
     let taps = eng.specdec.as_ref().is_some_and(|sd| {
         (0..n_layers).any(|l| sd.prefill_io(l, 1, 2) != (1, 2))
     });
-    let ready = (eng.moe_slots.is_some() && eng.moe_rx.staged_all.is_some() || eng.moe_rx.expand_all.is_some())
+    let ready = (eng.moe_slots.is_some() && (eng.moe_rx.staged_all.is_some() || eng.moe_rx.expand_slots.is_some())
+        || eng.moe_rx.expand_all.is_some())
         && eng.calib.is_none()
         && !eng.pf.opts.profile
         && eng.lanes.is_none()
@@ -636,7 +685,8 @@ pub(super) fn run_super(
             }
             // a spilled layer: every expert in no slot to the staging tensors and the layer's
             // prefill table, once the previous spilled layer's experts have been read
-            let rx = if spilled {
+            let mut table = None;
+            if spilled {
                 if rx_pending {
                     rx_done
                         .synchronize()
@@ -647,6 +697,10 @@ pub(super) fn run_super(
                     .as_mut()
                     .ok_or("super-tile prefill: a spilled layer without the slot runtime")?;
                 rt.stage_all(&eng.dev, l, sb.ptab)?;
+                table = Some(table_part(rt, sb.ptab, l, ne)?);
+            }
+            let packed = is_packed(&eng.spec, l as u64);
+            let rx = if spilled && !packed {
                 eng.moe_rx
                     .staged_all
                     .as_ref()
@@ -659,8 +713,15 @@ pub(super) fn run_super(
                     .get(&tile)
                     .ok_or_else(|| format!("routed-experts prefill recipe T={tile} was not prepared"))?
             };
-            if is_packed(&eng.spec, l as u64) {
-                eng.moe_rx.expand_layer(&eng.dev, &eng.weights_addr, l)?;
+            if packed {
+                eng.moe_rx.expand_layer(&eng.dev, &eng.weights_addr, l, table)?;
+            }
+            // the staged codes have their one reader: the next layer's may be copied when it is done
+            if spilled && packed {
+                rx_done
+                    .record_compute(&eng.dev)
+                    .map_err(|e| format!("super-tile prefill: record: {e}"))?;
+                rx_pending = true;
             }
             let mut pool = BTreeMap::new();
             for key in ["EW12", "EW3"] {
@@ -673,14 +734,7 @@ pub(super) fn run_super(
                     eng.weights_addr.get(&format!("{}{key}", moe::STAGE_PFX)).copied().unwrap_or(0),
                 );
             }
-            if spilled {
-                let li = eng
-                    .moe_slots
-                    .as_ref()
-                    .and_then(|rt| rt.layers().iter().position(|&x| x == l))
-                    .ok_or("super-tile prefill: layer not in the slot runtime")?;
-                let n_sp = eng.moe_slots.as_ref().map_or(0, |rt| rt.layers().len()) as u64;
-                let ptab = crate::engine::moe_slots::prefill_table_at(sb.ptab, li as u64, n_sp, ne)?;
+            if let Some(ptab) = table.filter(|_| !packed) {
                 pool.insert("rx_ptab".to_string(), ptab);
                 pool.insert("rx_pblk".to_string(), sb.pblk);
                 pool.insert(moe::GATE_CTL.to_string(), eng.weights_addr[moe::GATE_CTL]);
@@ -700,7 +754,7 @@ pub(super) fn run_super(
                 rx.launch_checked(&eng.dev, &bind)
                     .map_err(|e| format!("launch super-tile routed experts of layer {l} tile {t}: {e}"))?;
             }
-            if spilled {
+            if spilled && !packed {
                 rx_done
                     .record_compute(&eng.dev)
                     .map_err(|e| format!("super-tile prefill: record: {e}"))?;

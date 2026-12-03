@@ -53,7 +53,7 @@ use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi};
 use crate::verified::{
     mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_part_off, ms_part_room, msp_off, msp_room,
-    ms_plan, ms_spill_layers, ms_spill_slots, ms_stage_sid, MsPlan,
+    ms_place, ms_plan, ms_spill_layers, ms_spill_slots, MsEntry, MsPlan,
 };
 
 /// Address of part `j` of `each` bytes in a buffer of `x` parts at `base` (`ms_part_off`), refused
@@ -185,7 +185,12 @@ impl SlotPlan {
     /// The plan for a cap of `budget` bytes on the routed expert tensors, `host` bytes of host
     /// memory for spilled experts, and steps of at most `rows` rows per pass.
     pub fn new(spec: &ModelSpec, budget: u64, host: u64, rows: u64) -> Result<Self, String> {
-        let (e12, e3) = expert_bytes(spec);
+        Self::sized(spec, expert_bytes(spec), budget, host, rows)
+    }
+
+    /// [`Self::new`] for experts kept as two parts of `(e12, e3)` bytes each (BF16 matrices, or
+    /// the packed tier's codes).
+    pub fn sized(spec: &ModelSpec, (e12, e3): (u64, u64), budget: u64, host: u64, rows: u64) -> Result<Self, String> {
         let (n, ne) = (spec.n_layers, spec.n_experts);
         let need = ms_need(spec.experts_per_tok, rows.max(1))
             .ok_or("moe cache: experts per pass overflow")?;
@@ -434,8 +439,8 @@ impl SlotRt {
         crate::engine::moe::gate_block_elems(spec) * 4 * n_spilled as u64
     }
 
-    /// Fills the host store from `pack` (the full stacked tensor of a spilled layer's key
-    /// `EW12` / `EW3`, all `E` experts) and returns the bytes of the first `S` experts, which go
+    /// Fills the host store from `full` (the full stacked tensor of a spilled layer's key
+    /// `EW12` / `EW3`, or the codes `EQ12` / `EQ3` of packed slots; all `E` experts) and returns the bytes of the first `S` experts, which go
     /// into the slots. Called once per spilled layer and key during the load, before
     /// [`Self::start`].
     pub fn take_stacked<'b>(&mut self, layer: usize, key: &str, full: &'b [u8]) -> Result<&'b [u8], String> {
@@ -446,8 +451,8 @@ impl SlotRt {
             .ok_or_else(|| format!("moe cache: layer {layer} is not spilled"))?;
         let (ne, e12, e3) = (self.plan.n_experts, self.plan.e12, self.plan.e3);
         let (each, ew3) = match key {
-            "EW12" => (e12, false),
-            "EW3" => (e3, true),
+            "EW12" | "EQ12" => (e12, false),
+            "EW3" | "EQ3" => (e3, true),
             _ => return Err(format!("moe cache: no stacked tensor '{key}'")),
         };
         if full.len() as u64 != ne * each {
@@ -564,19 +569,21 @@ impl SlotRt {
                 .copied()
                 .ok_or_else(|| format!("moe cache: no device buffer '{name}'"))
         };
+        // packed slots hold (and stage) codes
+        let (k12, k3) = if crate::engine::moe_pack::packs(spec) { ("EQ12", "EQ3") } else { ("EW12", "EW3") };
         self.addr = self
             .layers
             .iter()
             .map(|&l| {
                 Ok(LayerAddr {
-                    ew12: get(&format!("L{l}_EW12"))?,
-                    ew3: get(&format!("L{l}_EW3"))?,
+                    ew12: get(&format!("L{l}_{k12}"))?,
+                    ew3: get(&format!("L{l}_{k3}"))?,
                     table: get(&format!("L{l}_ESLOT"))?,
                 })
             })
             .collect::<Result<_, String>>()?;
-        self.stage_ew12 = get(&format!("{}EW12", crate::engine::moe::STAGE_PFX))?;
-        self.stage_ew3 = get(&format!("{}EW3", crate::engine::moe::STAGE_PFX))?;
+        self.stage_ew12 = get(&format!("{}{k12}", crate::engine::moe::STAGE_PFX))?;
+        self.stage_ew3 = get(&format!("{}{k3}", crate::engine::moe::STAGE_PFX))?;
         self.ctl = get(crate::engine::moe::GATE_CTL)?;
         let blk_elems = crate::engine::moe::gate_block_elems(spec) as usize;
         let io = ThreadIo {
@@ -702,28 +709,33 @@ impl SlotRt {
                 .ok()
                 .filter(|&e| e < ne)
                 .ok_or_else(|| format!("moe cache: layer {layer} routed to expert {id}"))?;
-            let v = if let Some(slot) = book.resident(e) {
-                slot as u64
-            } else {
-                if stage_of[e] < 0 {
-                    let ls = self.plan.store_layers();
-                    let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
-                    let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
-                        .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
-                    let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
-                    let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
-                    // SAFETY: inside the mapped host store; the h2d stream is synchronized
-                    // below, before the store or the staging tensors are used again.
-                    unsafe {
-                        dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
-                            dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
-                        })
+            let slot = book.resident(e).map(|s| s as u64);
+            // a second row of the same expert reads the copy the first one staged
+            let j = if stage_of[e] < 0 { staged } else { stage_of[e] as u64 };
+            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), true, s, j).ok_or("moe cache: staged index overflow")? {
+                MsEntry::MsInSlot(slot) => slot,
+                MsEntry::MsAbsent => return Err(format!("moe cache: routed expert {e} of layer {layer} has no place")),
+                MsEntry::MsStaged(sid) => {
+                    if stage_of[e] < 0 {
+                        let ls = self.plan.store_layers();
+                        let src = store_off(li as u64, ls, e as u64, ne as u64, stride)?;
+                        let d12 = part_at(self.stage_ew12, staged, x, self.plan.e12)
+                            .map_err(|err| format!("layer {layer} needs more than {x} staged experts: {err}"))?;
+                        let d3 = part_at(self.stage_ew3, staged, x, self.plan.e3)?;
+                        let src3 = ew3_at(src, self.plan.e12, self.plan.e3)?;
+                        // SAFETY: inside the mapped host store; the h2d stream is synchronized
+                        // below, before the store or the staging tensors are used again.
+                        unsafe {
+                            dev.enqueue_h2d_raw(base.add(src as usize), self.plan.e12, d12).and_then(|_| {
+                                dev.enqueue_h2d_raw(base.add(src3 as usize), self.plan.e3, d3)
+                            })
+                        }
+                        .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
+                        stage_of[e] = staged as i64;
+                        staged += 1;
                     }
-                    .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                    stage_of[e] = staged as i64;
-                    staged += 1;
+                    sid
                 }
-                ms_stage_sid(s, stage_of[e] as u64).ok_or("moe cache: staged index overflow")?
             };
             sid.push(v as i32);
         }
@@ -750,6 +762,42 @@ impl SlotRt {
     /// before it returns; the caller has made sure no launch still reads the staging tensors.
     /// It changes no slot. Returns the number of staged experts.
     pub fn stage_all(&mut self, dev: &HpuDevice, layer: usize, ptab: u64) -> Result<u64, String> {
+        self.stage_table(dev, layer, ptab, None)
+    }
+
+    /// The tile loop's staging of a spilled layer of packed slots, after its layer recipe (the
+    /// compute stream is synchronised here): reads the tile's `rows` rows of routing at `rid_addr`
+    /// and stages the experts they route to that are in no slot, with the prefill table of
+    /// [`Self::stage_all`] (an expert the tile does not route to may have no entry: `-1`).
+    pub fn stage_routed(&mut self, dev: &HpuDevice, layer: usize, ptab: u64, rid_addr: u64, ek: u64, rows: u64) -> Result<u64, String> {
+        // SAFETY: the compute stream of this device; the layer recipe that wrote the ids and every
+        // earlier reader of the staging tensors must be done.
+        unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync before staging: {e}"))?;
+        let n = (ek * rows) as usize;
+        if n * 4 > self.rid_buf.len() {
+            return Err(format!("moe cache: {rows} rows of routing exceed the staging buffer"));
+        }
+        dev.copy_d2h_pinned_sync(rid_addr, &mut self.rid_buf, n * 4)
+            .map_err(|e| format!("read the tile's routing: {e}"))?;
+        let ids = read_i32s(self.rid_buf.as_mut_ptr(), n);
+        let mut need = vec![false; self.plan.n_experts as usize];
+        for &id in &ids {
+            *usize::try_from(id)
+                .ok()
+                .and_then(|e| need.get_mut(e))
+                .ok_or_else(|| format!("moe cache: layer {layer} routed to expert {id}"))? = true;
+        }
+        if let Some(li) = self.layers.iter().position(|&l| l == layer) {
+            let tick = self.shared.stats.polls.load(Ordering::Relaxed) + 1;
+            let mut books = self.shared.books.lock().map_err(|_| "moe cache: book lock poisoned")?;
+            books[li].touch(&ids, tick);
+        }
+        self.stage_table(dev, layer, ptab, Some(&need))
+    }
+
+    /// Stages the experts of `layer` in no slot (those `need` names; all of them without it) and
+    /// writes the layer's prefill table.
+    fn stage_table(&mut self, dev: &HpuDevice, layer: usize, ptab: u64, need: Option<&[bool]>) -> Result<u64, String> {
         let t0 = Instant::now();
         let li = self
             .layers
@@ -770,9 +818,17 @@ impl SlotRt {
         let mut table = Vec::with_capacity(ne as usize);
         let mut staged = 0u64;
         for e in 0..ne {
-            let v = match book.resident(e as usize) {
-                Some(slot) => slot as u64,
-                None => {
+            let slot = book.resident(e as usize).map(|s| s as u64);
+            let needed = need.is_none_or(|n| n[e as usize]);
+            let v = match ms_place(slot.is_some(), slot.unwrap_or(0), needed, s, staged)
+                .ok_or("moe cache: staged index overflow")?
+            {
+                MsEntry::MsInSlot(slot) => slot,
+                MsEntry::MsAbsent => {
+                    table.push(-1);
+                    continue;
+                }
+                MsEntry::MsStaged(sid) => {
                     let src = store_off(li as u64, ls, e, ne, e12 + e3)?;
                     let d12 = part_at(self.stage_ew12, staged, x, e12)
                         .map_err(|err| format!("layer {layer} has more than {x} experts in no slot: {err}"))?;
@@ -785,7 +841,6 @@ impl SlotRt {
                             .and_then(|_| dev.enqueue_h2d_raw(base.add(src3 as usize), e3, d3))
                     }
                     .map_err(|err| format!("stage expert {e} of layer {layer}: {err}"))?;
-                    let sid = ms_stage_sid(s, staged).ok_or("moe cache: staged index overflow")?;
                     staged += 1;
                     sid
                 }

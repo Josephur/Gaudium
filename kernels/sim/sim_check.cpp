@@ -404,13 +404,15 @@ static float e4m3_to_f32(uint8_t c) {
 }
 
 // The packed experts' expansion: bf16_rne(code * scale of the code's 128 x 128 block), every code against every block's own
-// scale, bit for bit; an entry with source -1 keeps what it held.
+// scale, bit for bit; an entry with source -1 keeps what it held. The codes and the scales of an entry have their own indices
+// (codes in slots), and the form with two code tensors reads the second one past the first one's end.
 static std::string case_moe_expand(Glue& g) {
     std::mt19937 rng(35);
-    for (const auto [D0, D1] : {std::pair<uint64_t, uint64_t>{2048, 256}, {512, 384}}) {
-        constexpr uint64_t E = 5, U = 4;
-        const int32_t src[U] = {3, -1, 0, 4};
-        Buf codes(DATA_U8, {D0, D1, E}), scales(DATA_BF16, {D0 / 128, D1 / 128, E}), ids(DATA_I32, {U}), w(DATA_BF16, {D0, D1, U});
+    for (const auto [D0, D1, two] : {std::tuple<uint64_t, uint64_t, bool>{2048, 256, false}, {512, 384, false}, {2048, 128, true}, {512, 128, true}}) {
+        constexpr uint64_t S = 5, X = 3, E = 11, U = 4;
+        const int32_t src[U] = {3, -1, 0, two ? 7 : 4}, who[U] = {10, -1, 3, 4};
+        Buf codes(DATA_U8, {D0, D1, S}), codes2(DATA_U8, {D0, D1, X}), scales(DATA_BF16, {D0 / 128, D1 / 128, E}), ids(DATA_I32, {U}), whos(DATA_I32, {U}), w(DATA_BF16, {D0, D1, U});
+        for (size_t i = 0; i < codes2.count(); ++i) codes2.bytes[i] = static_cast<uint8_t>(rng() & 0xf6);
         for (size_t i = 0; i < codes.count(); ++i) {
             uint8_t c = static_cast<uint8_t>(rng());
             if ((c & 0x7f) == 0x7f) c ^= 1;                                 // NaN codes are refused at load
@@ -420,8 +422,10 @@ static std::string case_moe_expand(Glue& g) {
         // scales as a checkpoint has them (any significand, small exponents) and some far from them
         for (size_t i = 0; i < scales.count(); ++i) scales.bf16()[i] = static_cast<uint16_t>((i % 3 ? 112 + rng() % 12 : 64 + rng() % 120) << 7 | (rng() & 127));
         memcpy(ids.bytes.data(), src, sizeof(src));
+        memcpy(whos.bytes.data(), who, sizeof(who));
         for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = 0x7abc;        // garbage the kernel must overwrite, or leave in entry 1
-        std::string err = simulate(g, "gaudium_moe_expand", {&codes, &scales, &ids}, {&w}, {});
+        std::string err = two ? simulate(g, "gaudium_moe_expand2", {&codes, &scales, &ids, &whos, &codes2}, {&w}, {})
+                              : simulate(g, "gaudium_moe_expand", {&codes, &scales, &ids, &whos}, {&w}, {});
         if (!err.empty()) return err;
         for (uint64_t u = 0; u < U; ++u)
             for (uint64_t r = 0; r < D1; ++r)
@@ -429,9 +433,10 @@ static std::string case_moe_expand(Glue& g) {
                     const uint16_t got = w.bf16()[(u * D1 + r) * D0 + c];
                     uint16_t want = 0x7abc;
                     if (src[u] >= 0) {
-                        const uint64_t e = static_cast<uint64_t>(src[u]);
-                        const float sc = bf16_to_f32(scales.bf16()[(e * (D1 / 128) + r / 128) * (D0 / 128) + c / 128]);
-                        want = f32_to_bf16(e4m3_to_f32(codes.bytes[(e * D1 + r) * D0 + c]) * sc);
+                        const uint64_t e = static_cast<uint64_t>(src[u]), x = static_cast<uint64_t>(who[u]);
+                        const uint8_t code = e < S ? codes.bytes[(e * D1 + r) * D0 + c] : codes2.bytes[((e - S) * D1 + r) * D0 + c];
+                        const float sc = bf16_to_f32(scales.bf16()[(x * (D1 / 128) + r / 128) * (D0 / 128) + c / 128]);
+                        want = f32_to_bf16(e4m3_to_f32(code) * sc);
                         if (want == 0x8000) want = 0;                 // a zero weight is +0, whatever its code's sign
                     }
                     if (got != want) {
@@ -449,10 +454,11 @@ static std::string case_moe_pack_ids(Glue& g) {
     std::mt19937 rng(8);
     for (uint64_t T : {1u, 4u, 9u, 16u}) {
         constexpr uint64_t K = 8;
-        Buf rid(DATA_I32, {K, T}), sid(DATA_I32, {K, T}), src(DATA_I32, {K * T});
+        Buf rid(DATA_I32, {K, T}), cid(DATA_I32, {K, T}), sid(DATA_I32, {K, T}), src(DATA_I32, {K * T}), who(DATA_I32, {K * T});
         auto* r = reinterpret_cast<int32_t*>(rid.bytes.data());
-        for (size_t i = 0; i < rid.count(); ++i) r[i] = static_cast<int32_t>(rng() % 24);
-        std::string err = simulate(g, "gaudium_moe_pack_ids", {&rid}, {&sid, &src}, {});
+        auto* cs = reinterpret_cast<int32_t*>(cid.bytes.data());
+        for (size_t i = 0; i < rid.count(); ++i) { r[i] = static_cast<int32_t>(rng() % 24); cs[i] = 100 - r[i]; }
+        std::string err = simulate(g, "gaudium_moe_pack_ids", {&rid, &cid}, {&sid, &src, &who}, {});
         if (!err.empty()) return err;
         const auto* s = reinterpret_cast<const int32_t*>(sid.bytes.data());
         const auto* o = reinterpret_cast<const int32_t*>(src.bytes.data());
@@ -460,7 +466,8 @@ static std::string case_moe_pack_ids(Glue& g) {
             size_t first = 0;
             while (r[first] != r[i]) ++first;
             if (s[i] != static_cast<int32_t>(first)) return "assignment " + std::to_string(i) + " points at " + std::to_string(s[i]);
-            if (o[i] != (first == i ? r[i] : -1)) return "entry " + std::to_string(i) + " expands " + std::to_string(o[i]);
+            if (reinterpret_cast<const int32_t*>(who.bytes.data())[i] != (first == i ? r[i] : -1)) return "entry " + std::to_string(i) + " names another expert";
+            if (o[i] != (first == i ? cs[i] : -1)) return "entry " + std::to_string(i) + " expands " + std::to_string(o[i]);
         }
     }
     return "";
@@ -499,7 +506,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <kernel dir> [case...]\n", argv[0]); return 2; }
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
-    const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
+    const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},

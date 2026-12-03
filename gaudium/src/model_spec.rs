@@ -165,7 +165,7 @@ pub struct MoeSlots {
     /// graph is built (its experts might not fit the slots at once).
     pub rows: u64,
     /// The packed layers of a load that keeps some layers' experts as FP8 codes on the card
-    /// (`engine/moe_pack.rs`); never together with spilled layers.
+    /// (`engine/moe_pack.rs`). With spilled layers every layer is packed: their slots hold codes.
     pub pack: crate::verified::MpPlan,
 }
 
