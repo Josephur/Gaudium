@@ -2352,8 +2352,8 @@ impl Qwen3Engine {
         let pfx_slot_bytes = n_lin * (align256(s_one_bytes) + align256(cs_one_bytes));
         let pfx_why_not = if !has_gdn {
             Some("this model has no recurrent layers to keep a state of")
-        } else if spec.is_moe() {
-            Some("not validated for mixture-of-experts models")
+        } else if moe_plan.is_some() {
+            Some("not validated with experts outside the card")
         } else if cfg.fp8_calibrate {
             Some("a calibration load prefills every row")
         } else if reset_mode != request_reset::ResetMode::Auto {
