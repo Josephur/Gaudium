@@ -102,6 +102,19 @@ pub enum SpecMethod {
     Assistant { draft_model: PathBuf },
 }
 
+impl SpecMethod {
+    /// The drafter the lane rule judges (`ln_lane_kind`).
+    pub fn lane_kind(&self) -> crate::verified::DraftKind {
+        use crate::verified::DraftKind;
+        match self {
+            SpecMethod::DSpine { .. } => DraftKind::DkDSpine,
+            SpecMethod::DFlash2 { .. } => DraftKind::DkDFlash2,
+            SpecMethod::Mtp { tree: None, .. } => DraftKind::DkMtp,
+            _ => DraftKind::DkOther,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpecConfig {
     pub method: SpecMethod,
@@ -714,7 +727,7 @@ pub(crate) fn append_gdn_ckpt_slots(
     let dl = spec.gdn_v_dim;
     let qkv = spec.gdn_qkv_dim();
     let hvp = spec.gdn_hvp();
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let f32t = SynDataType::Float;
     let split = |gb: &mut GraphBuilder, x: TensorId, dims: &[u64], axis: usize, name: &str| -> Vec<TensorId> {
         let parts: Vec<TensorId> = widths
@@ -844,7 +857,7 @@ pub(crate) fn append_gdn_post_groups(
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     let f32t = SynDataType::Float;
-    let rows: u64 = widths.iter().sum();
+    let rows = dspine::packed_rows(widths);
     let groups = post_call_groups(widths, GDN_POST_ROWS);
     let norm_w = gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), f32t, &[dl]);
     let core = gb.add_persistent_tensor(format!("{wpfx}core"), SynDataType::Bf16, &[hv * dl, rows]);
@@ -860,7 +873,10 @@ pub(crate) fn append_gdn_post_groups(
         );
         return core;
     }
-    let g_rows: Vec<u64> = groups.iter().map(|g| widths[g.clone()].iter().sum()).collect();
+    let g_rows: Vec<u64> = groups
+        .iter()
+        .map(|g| dspine::packed_rows(&widths[g.clone()]))
+        .collect();
     let qkvz_dim = spec.gdn_qkvz_dim();
     let zs: Vec<TensorId> = g_rows
         .iter()
@@ -1185,6 +1201,8 @@ pub struct SpecRuntime {
     sampled_steps: bool,
     /// `elf_hashes` plus the sampler kernels (and the coupled walk): the sampled family's.
     samp_elf_hashes: Vec<(String, String)>,
+    /// [lanes] Kernels only the batched steps use (beside `elf_hashes`).
+    lane_elf_hashes: Vec<(String, String)>,
     weight_specs: BTreeMap<String, u64>,
     kv_specs: BTreeMap<String, u64>,
     act_specs: BTreeMap<String, u64>,
@@ -1359,11 +1377,11 @@ impl SpecRuntime {
     /// [lanes] A lane's share of this runtime at the addresses `addr` (by the names of
     /// [`Self::lane_buffers`]); its context bound starts as loaded (none).
     pub(super) fn lane_at(&self, addr: BTreeMap<String, u64>) -> SpecLane {
-        let names = self
-            .drafter
-            .as_ref()
-            .map(|d| d.lane_pool_names())
-            .unwrap_or_default();
+        let names = match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.lane_pool_names(),
+            (None, Some(d)) => d.lane_pool_names(),
+            (None, None) => self.mtp.as_ref().map_or_else(Vec::new, |m| m.lane_pool_names()),
+        };
         let pool = names
             .into_iter()
             .filter_map(|n| addr.get(&n).map(|&a| (n, a)))
@@ -1389,8 +1407,14 @@ impl SpecRuntime {
             .iter()
             .map(|(n, &b)| (self.addr[n], b))
             .collect();
-        if let Some(d) = self.drafter.as_mut() {
-            d.swap_lane(&mut lane.ds);
+        match (self.drafter.as_mut(), self.dflash2.as_mut()) {
+            (Some(d), _) => d.swap_lane(&mut lane.ds),
+            (None, Some(d)) => d.swap_lane(&mut lane.ds),
+            (None, None) => {
+                if let Some(m) = self.mtp.as_mut() {
+                    m.swap_lane(&mut lane.ds);
+                }
+            }
         }
     }
 
@@ -1430,45 +1454,37 @@ impl SpecRuntime {
 
     /// [lanes] What the batched steps at the lanes' width are built from.
     pub(super) fn lane_graph(&self) -> lanes::SpecLaneGraph {
+        let with = |h: &[(String, String)]| [h, &self.lane_elf_hashes].concat();
         lanes::SpecLaneGraph {
             lmax: self.lmax,
             ns: self.ns,
             narrow: self.lane_rows().0,
             wide: self.lane_rows().1,
-            // (gated rows are single-stream: the lanes' steps keep the plain walk)
-            dc: dspine::DSpineCfg {
-                gate: None,
-                gate_cut: dspine::GATE_CUT,
-                gate_width: false,
-                lookup: 0,
-                lookup_match: 0,
-                lookup_branch: crate::verified::LookupMode::LookTail,
-                gate_fresh: false,
-                lookup_check: false,
-                ..self
-                    .drafter
-                    .as_ref()
-                    .expect("lanes need a DSpine drafter")
-                    .cfg
-                    .clone()
+            draft: match (&self.drafter, &self.dflash2) {
+                // (gated rows are single-stream: the lanes' steps keep the plain walk)
+                (Some(d), _) => lanes::LaneDraft::DSpine(dspine::DSpineCfg {
+                    gate: None,
+                    gate_cut: dspine::GATE_CUT,
+                    gate_width: false,
+                    lookup: 0,
+                    lookup_match: 0,
+                    lookup_branch: crate::verified::LookupMode::LookTail,
+                    gate_fresh: false,
+                    lookup_check: false,
+                    ..d.cfg.clone()
+                }),
+                (None, Some(d)) => lanes::LaneDraft::DFlash2(d.cfg.clone()),
+                (None, None) => {
+                    let m = self.mtp.as_ref().expect("speculative lanes have a drafter");
+                    lanes::LaneDraft::Mtp {
+                        kd: self.lane_rows().1 - 1,
+                        nvd: m.nvd,
+                    }
+                }
             },
-            hashes: self.elf_hashes.clone(),
-            samp_hashes: self.samp_elf_hashes.clone(),
+            hashes: with(&self.elf_hashes),
+            samp_hashes: with(&self.samp_elf_hashes),
         }
-    }
-
-    /// [lanes] The first block of a lane's request (anchor = the prefill's token at `cursor`):
-    /// its drafts.
-    pub(super) fn lane_block0(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        first: i32,
-        cursor: u64,
-        sampled: bool,
-    ) -> Result<Vec<i32>, String> {
-        let d = self.drafter.as_mut().expect("lanes need a DSpine drafter");
-        d.launch_block0(dev, stage_io, first, cursor as i32, sampled)
     }
 
     pub fn gdn_slots(&self) -> u64 {
@@ -1485,18 +1501,33 @@ impl SpecRuntime {
         }
     }
 
-    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? The
-    /// drafters whose context a resumed prefill provably leaves as a cold one would: none (the
-    /// oracle streams) and DSpine, whose context rows are positional and written per tile.
-    /// The MTP head and DFlash2 keep further per-request state and are not validated for it.
+    /// Can a request of this runtime resume its prefill from held state (prefix reuse)? What each
+    /// drafter keeps is stated here; the rule is the verified one. The block drafters (DSpine,
+    /// DFlash2) write positional context rows per prefill tile and nothing else. The last MTP row
+    /// of a tile is also computed from the next tile's first token, so a tile does not write its
+    /// rows alone; a draft tree is not validated for it.
     pub fn prefix_reuse_ok(&self) -> bool {
-        self.mtp.is_none() && self.dflash2.is_none() && self.tree.is_none()
+        let rows_by_tile = self.mtp.is_none();
+        let other_state = self.tree.is_some();
+        crate::verified::pc_draft_may_resume(rows_by_tile, other_state)
+    }
+
+    /// Does a prompt's rows copied from elsewhere (a tier's entry, another lane's rows) leave this
+    /// runtime's drafter a context it may read? Rings travel with the copy, or the drafter starts
+    /// at the floor it is given. DFlash2's linear context has no floor: it would draft from rows
+    /// of another prompt (verification keeps the output exact, the drafts would be of no use).
+    pub fn copied_rows_ok(&self) -> bool {
+        self.dflash2.as_ref().is_none_or(|d| d.cfg.ring > 0)
     }
 
     /// Rows of the drafter's context caches: a ring's rows, or one per context position; 0
     /// without a drafter that keeps context rows.
     pub fn context_rows(&self) -> u64 {
-        self.drafter.as_ref().map_or(0, |d| d.cfg.ctx_rows(self.lmax))
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => d.cfg.ctx_rows(self.lmax),
+            (None, Some(d)) => d.cfg.ctx_rows(self.lmax),
+            (None, None) => 0,
+        }
     }
 
     pub fn max_ws(&self) -> u64 {
@@ -1836,7 +1867,35 @@ impl SpecRuntime {
                         d.cfg.block - 1
                     ));
                 }
+                // context caches: rings of the sliding window when the ring kernels are there
+                let have_ring = dflash2::DFLASH2_RING_ELFS
+                    .iter()
+                    .all(|e| kenv.present_elfs.contains_key(*e))
+                    && kenv.step_glue_hash().is_some()
+                    && kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file();
+                if opts.draft_ring == Some(true) && !have_ring {
+                    return Err(format!(
+                        "--draft-ring 1: the ring kernels ({}) or the glue libraries {} and {} are missing from the kernels directory",
+                        dflash2::DFLASH2_RING_ELFS.join(", "),
+                        crate::kernels::STEP_GLUE,
+                        crate::kernels::SPEC_GLUE
+                    ));
+                }
+                d.cfg.plan_context(
+                    max_ctx,
+                    prefill_tile.max(t_max),
+                    opts.draft_ring.unwrap_or(have_ring),
+                );
+                if verbose && d.cfg.ring > 0 {
+                    eprintln!(
+                        "[gaudium] dflash2 drafter: context rings of {} rows (window {}) instead of {} rows per cache",
+                        d.cfg.ring, d.cfg.window, max_ctx
+                    );
+                }
                 extra.extend_from_slice(dflash2::DFLASH2_ELFS);
+                if d.cfg.ring > 0 {
+                    extra.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
+                }
                 df2 = Some(d);
                 None
             }
@@ -1972,7 +2031,8 @@ impl SpecRuntime {
         // the `x` lookup kernels are the step glue library's too
         let lookup_x = drafter.as_ref().is_some_and(|d| d.cfg.lookup_x());
         let mut elf_hashes = trunk_elf_hashes.to_vec();
-        let ring_ctx = drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let df2_ring = df2.as_ref().is_some_and(|d| d.cfg.ring > 0);
+        let ring_ctx = df2_ring || drafter.as_ref().is_some_and(|d| d.cfg.ring > 0);
         if gdn_replay || gdn_fast || ring_ctx || gate_on || lookup_x {
             elf_hashes.push(kenv.step_glue_hash().ok_or_else(|| {
                 format!(
@@ -1981,10 +2041,32 @@ impl SpecRuntime {
                 )
             })??);
         }
+        if df2_ring {
+            elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
+        }
         for (k, h) in kenv.fingerprint_hashes(&extra)? {
             if !elf_hashes.iter().any(|(n, _)| *n == k) {
                 elf_hashes.push((k, h));
             }
+        }
+
+        // [lanes] the DFlash2 drafter over several lanes' blocks: its own convolution kernel
+        let mut lane_elf_hashes = Vec::new();
+        if streams > 1 && df2.is_some() {
+            if !kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file() {
+                return Err(format!(
+                    "--parallel with a DFlash2 drafter: the speculation glue library {} is missing from the kernels directory",
+                    crate::kernels::SPEC_GLUE
+                ));
+            }
+            if !df2_ring {
+                lane_elf_hashes.push(kenv.glue_hash(crate::kernels::SPEC_GLUE)?);
+            }
+            lane_elf_hashes.extend(
+                kenv.fingerprint_hashes(dflash2::DFLASH2_LANE_ELFS)?
+                    .into_iter()
+                    .filter(|(k, _)| dflash2::DFLASH2_LANE_ELFS.contains(&k.as_str())),
+            );
         }
 
         // The sampled step family: chain steps of a device drafter, when the engine carries the
@@ -2034,6 +2116,7 @@ impl SpecRuntime {
             pending_ssteps: HashMap::new(),
             sampled_steps,
             samp_elf_hashes,
+            lane_elf_hashes,
             weight_specs: BTreeMap::new(),
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
@@ -2754,25 +2837,31 @@ impl SpecRuntime {
         Ok(())
     }
 
+    /// Target layers a block drafter's context reads (none without one).
+    fn tap_layers(&self) -> &[usize] {
+        match (&self.drafter, &self.dflash2) {
+            (Some(d), _) => &d.cfg.taps,
+            (None, Some(d)) => &d.cfg.taps,
+            (None, None) => &[],
+        }
+    }
+
     /// Drafter tap rows a prefill tile carries when two tiles are in flight (the wavefront keeps
     /// a second set of them); `None`: this drafter's prefill hook reads buffers the two-tile
     /// loop does not duplicate, so its prompts stay with the single-tile loop.
     pub(super) fn wave_taps(&self) -> Option<usize> {
-        if self.mtp.is_some() || self.dflash2.is_some() {
+        if self.mtp.is_some() {
             return None;
         }
-        Some(self.drafter.as_ref().map_or(0, |d| d.cfg.taps.len()))
+        Some(self.tap_layers().len())
     }
 
     /// [`Self::prefill_io`] for a tile on the wavefront's second buffer set: `taps` are that
     /// set's tap rows, in tap order.
     pub(super) fn prefill_io_set1(&self, l: usize, xin: u64, xout: u64, taps: &[u64]) -> (u64, u64) {
-        let Some(d) = &self.drafter else {
-            return (xin, xout);
-        };
+        let layers = self.tap_layers();
         let tap = |layer: usize| {
-            d.cfg
-                .taps
+            layers
                 .iter()
                 .position(|&t| t == layer)
                 .and_then(|i| taps.get(i).copied())
@@ -2814,6 +2903,33 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
+/// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
+/// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
+/// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
+/// P x V GEMM), so no row with undefined contents stays in a tap buffer.
+fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
+    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    let row = eng.spec.hidden * 2;
+    let bytes = dt_pad_bytes(tile_len, written, row);
+    let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {
+        return Ok(());
+    };
+    let taps = match (&rt.dflash2, &rt.drafter) {
+        (Some(d), _) => d.cfg.taps.len(),
+        (None, Some(d)) => d.cfg.taps.len(),
+        (None, None) => 0,
+    };
+    for i in 0..taps {
+        let addr = rt.addr[&format!("df_tap{i}")] + dt_pad_from(tile_len, written, row);
+        eng.dev
+            .zero_hbm_compute(addr, bytes)
+            .map_err(|e| format!("zero the padded rows of drafter tap {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// After the trunk layers of one prefill tile: the drafter's context K/V for the tile's rows.
 pub(super) fn prefill_tile_hook(
     eng: &mut Qwen3Engine,
@@ -2824,6 +2940,7 @@ pub(super) fn prefill_tile_hook(
     if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         return mtp::prefill_tile(eng, pos, tile_len);
     }
+    zero_padded_taps(eng, tile_len)?;
     let Qwen3Engine {
         specdec,
         dev,
@@ -2845,6 +2962,7 @@ pub(super) fn prefill_tile_hook(
             rt.lmax,
             pos,
             tile_len,
+            None,
         );
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2881,7 +2999,20 @@ pub(super) fn prefill_tile_hook_set1(
     let Some(rt) = specdec.as_mut() else {
         return Ok(());
     };
-    if rt.mtp.is_some() || rt.dflash2.is_some() {
+    if let Some(d) = rt.dflash2.as_mut() {
+        return d.launch_ctx(
+            dev,
+            spec,
+            cache,
+            driver_version,
+            &rt.elf_hashes,
+            rt.lmax,
+            pos,
+            tile_len,
+            Some(over),
+        );
+    }
+    if rt.mtp.is_some() {
         return Err("the wavefront has no second buffer set for this drafter".into());
     }
     let Some(d) = rt.drafter.as_mut() else {
@@ -2931,6 +3062,34 @@ pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32]) {
     }
 }
 
+/// [lanes] A drafter's context or K/V cache (a lane's own).
+pub(super) fn is_drafter_cache(name: &str) -> bool {
+    dspine::is_drafter_kv(name) || mtp::is_mtp_kv(name)
+}
+
+/// [lanes] The first drafts of a lane's request (anchor = the prefill's token at `cursor`, right
+/// after that prefill): at most `t - 1`.
+pub(super) fn lane_block0(
+    eng: &mut Qwen3Engine,
+    first: i32,
+    cursor: u64,
+    t: usize,
+    sampled: bool,
+) -> Result<Vec<i32>, String> {
+    let Qwen3Engine {
+        specdec,
+        dev,
+        stage_io,
+        ..
+    } = eng;
+    let rt = specdec.as_mut().expect("spec runtime");
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.launch_block0(dev, stage_io, first, cursor as i32, sampled),
+        (None, Some(d)) => d.launch_block0(dev, stage_io, first, cursor as i32),
+        (None, None) => Ok(mtp::first_block(eng, first, cursor, t)?.split_off(1)),
+    }
+}
+
 /// Start of a request, after its prefix plan: tells a drafter that keeps its context in rings
 /// the first position whose ring row is valid for this request (`floor`, from the verified
 /// `pc_ring_flo`). A cold request reads from position 0.
@@ -2941,9 +3100,13 @@ pub(super) fn set_context_floor(eng: &mut Qwen3Engine, floor: u64) -> Result<(),
         stage_io,
         ..
     } = eng;
-    match specdec.as_mut().and_then(|rt| rt.drafter.as_mut()) {
-        Some(d) => d.set_context_floor(dev, stage_io, floor),
-        None => Ok(()),
+    let Some(rt) = specdec.as_mut() else {
+        return Ok(());
+    };
+    match (rt.drafter.as_mut(), rt.dflash2.as_mut()) {
+        (Some(d), _) => d.set_context_floor(dev, stage_io, floor),
+        (None, Some(d)) => d.set_context_floor(dev, stage_io, floor),
+        (None, None) => Ok(()),
     }
 }
 
@@ -4447,6 +4610,16 @@ mod tests {
             p.observe(Some(5), k, 1, ms(k));
         }
         assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn the_padded_rows_of_a_tap_buffer() {
+        use crate::verified::{dt_pad_bytes, dt_pad_from};
+        // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
+        assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
+        assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
+        // nothing past the tile's own rows: nothing to zero
+        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
     }
 
     #[test]
