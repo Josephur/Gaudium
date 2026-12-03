@@ -1078,7 +1078,8 @@ fn print_usage() {
          \x20                       every layer packed, the codes in host memory and the ones in\n\
          \x20                       use in HBM slots; slots = BF16 experts in host memory, copied\n\
          \x20                       into HBM slots when a step routes to them; auto (default) =\n\
-         \x20                       the first of these that the cap and the checkpoint allow\n\
+         \x20                       the first of hot, packed-slots and slots that the cap and\n\
+         \x20                       the checkpoint allow\n\
          \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
          \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
          \x20                       dirty (also the KV rows earlier requests wrote) or full\n\

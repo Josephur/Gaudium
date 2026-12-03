@@ -39,7 +39,8 @@ void main(tensor rid, tensor sid, tensor src, tensor dst, tensor state, int S)
     // the slots the pass already has (-2: the expert of an earlier assignment)
     for (int t = 0, i = 0; t < T; ++t)
         for (int k = 0; k < K; ++k, ++i) {
-            const int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            if (e < 0 || e >= 256) e = 0;        // a row of NaN logits routes to no expert: expert 0 rather than outside the table
             ids[i] = e;
             const int s = LDS(e);
             at[i] = (s >= 0 && s < S) ? s : -1;
