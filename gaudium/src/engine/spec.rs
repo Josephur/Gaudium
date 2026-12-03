@@ -278,6 +278,13 @@ impl WidthPolicy {
         {
             return self.shapes[i].spine() as u64;
         }
+        // a width not launched for long is timed once more: the context it was timed at is gone
+        if let Some(&i) = to_time
+            .iter()
+            .find(|&&i| self.cost.stale(&self.keys[i]) && in_flight(i) == 0)
+        {
+            return self.shapes[i].spine() as u64;
+        }
         let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
         let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
         // expired per-position estimates count as untested (the pooled rate stands in)
@@ -4510,6 +4517,41 @@ mod tests {
             assert_eq!(c.observe(&rows(8, 8), 15, 31, 2), None);
         }
         assert_eq!((c.now, c.changes), (8, 1));
+    }
+
+    #[test]
+    fn a_width_whose_first_launch_loads_its_recipe_is_not_priced_out() {
+        // every width's first launch loads its recipe (60 ms); the wide step is the best one
+        let ms = |k: u64| 10.0 + 0.5 * k as f64;
+        let mut p = WidthPolicy::new(&[3, 5, 7]);
+        let mut cold = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            last = p.choose(64);
+            p.observe(last, last as usize, if cold.insert(last) { 60.0 } else { ms(last) });
+        }
+        assert_eq!(last, 7);
+    }
+
+    #[test]
+    fn a_width_timed_at_another_context_is_timed_again() {
+        // timed at a long context, where a row is dear
+        let mut p = WidthPolicy::new(&[3, 7]);
+        for _ in 0..40 {
+            let k = p.choose(64);
+            p.observe(k, 2, if k == 7 { 80.0 } else { 30.0 });
+        }
+        // the next request runs at a short one, and its drafts hold
+        let mut p = WidthPolicy::with_cost(&[3, 7], p.into_cost());
+        let mut ks = Vec::new();
+        for _ in 0..600 {
+            let k = p.choose(64);
+            p.observe(k, k as usize, if k == 7 { 14.0 } else { 12.0 });
+            ks.push(k);
+        }
+        // and the best width is left only to time the other one
+        let probes = ks[300..].iter().filter(|&&k| k != 7).count();
+        assert!(probes <= 3, "{probes}");
     }
 
     #[test]
