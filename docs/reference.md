@@ -315,9 +315,12 @@ Serve options:
                         model). The
                         context is planned first: a load keeps as many as fit beside
                         it and says so. A request with cache_prompt: false prefills
-                        its whole prompt. Dense Qwen3.5 / Qwen3.8 models without a
-                        drafter, with DSpine or with DFlash2
-                        (N positions), and Inkling 2 (any N > 0: the rows on the card
+                        its whole prompt. Qwen3.5 / Qwen3.8 models (a mixture of
+                        experts with --moe-cache-mb too) without a drafter,
+                        with DSpine, with DFlash2 or with an MTP chain (N positions;
+                        with MTP they stay on the card: no --cache-ram, no
+                        --prefix-park-gb), and Inkling 2 (any N > 0: the rows on the
+                        card
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
@@ -436,12 +439,14 @@ Serve options:
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 when supported, dense otherwise), dense or routed
                         (faster decode, its own token stream)
-  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed):
-                        at most MB MiB of them on the card (slots and the prefill's
-                        staging), the rest in host memory
-                        and copied into a slot when a step routes to them (0 = off)
+  --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at
+                        most MB MiB of HBM, the prefill's staging included (0 = off);
+                        --moe-cache-tier says where the rest is kept
   --moe-cache-host-mb <id=MB>  Host memory model <id>'s spilled experts may take
                         (default: no cap; fewer layers spill when it is lower)
+  --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
+                        (default), hot, packed, packed-slots or slots (see
+                        run --moe-cache-tier)
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -1039,12 +1044,20 @@ Generate options:
                         geometry fits, else dense), dense (one masked wide MLP per
                         layer) or routed (only the selected experts are read; its own
                         token stream)
-  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of
-                        them on the card (slots and the prefill's staging), the rest
-                        in host memory and copied into a
-                        slot when a step routes to them (0 = off, the default)
+  --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,
+                        the prefill's staging included (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
                         fewer layers spill when it is lower)
+  --moe-cache-tier <t>  Where the experts past --moe-cache-mb are kept: packed = on the
+                        card as the FP8 checkpoint's own codes, expanded as a pass
+                        routes to them (about half the HBM per layer); hot = packed,
+                        and what the cap leaves keeps experts expanded between passes
+                        (packed, where that is too little for a pass); packed-slots =
+                        every layer packed, the codes in host memory and the ones in
+                        use in HBM slots; slots = BF16 experts in host memory, copied
+                        into HBM slots when a step routes to them; auto (default) =
+                        the first of hot, packed-slots and slots that the cap and
+                        the checkpoint allow
   --request-reset <m>   Device state zeroed before each request: auto (default: the
                         DeltaNet start state; KV rows past the cursor are masked),
                         dirty (also the KV rows earlier requests wrote) or full

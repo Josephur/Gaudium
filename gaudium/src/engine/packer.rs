@@ -145,6 +145,9 @@ impl<'a> WeightPacker<'a> {
     /// plain BF16 checkpoint run in BF16 (the largest tensor `pack_weight` has to build); the
     /// concatenated bytes are exactly what `pack_weight` returns for it.
     pub fn concat_parts(&self, name: &str) -> Result<Option<Vec<&'a [u8]>>, String> {
+        if let Some(parts) = self.ext.map_or(Ok(None), |e| e.packed_parts(name))? {
+            return Ok(Some(parts));
+        }
         let m = self.spec;
         if m.fp8_quantized || m.fp8_weights || m.is_moe() {
             return Ok(None); // the extension packer owns the matrices of those models

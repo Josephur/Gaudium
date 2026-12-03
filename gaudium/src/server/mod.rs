@@ -252,6 +252,8 @@ pub struct ModelRunOptions {
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
     pub moe_cache_host_mb: u64,
+    /// Where the experts past the cap are kept (`--moe-cache-tier`).
+    pub moe_cache_tier: crate::engine::qwen3::MoeCacheTier,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
     pub max_ctx: Option<u64>,
@@ -471,9 +473,10 @@ struct AppState {
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
     next_req_id: AtomicU64,
     hub: EventHub,
-    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V)`.
-    dtypes:
-        Mutex<HashMap<(usize, bool, bool, bool), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
+    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V, where
+    /// the routed experts are)`.
+    #[allow(clippy::type_complexity)]
+    dtypes: Mutex<HashMap<(usize, bool, bool, bool, String), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
     /// Chat requests take turns on the card through this queue (model load + generation in one turn).
     turns: TurnQueue,
     /// The MCP proxy (off unless the server was started with `--mcp-proxy`).
@@ -590,6 +593,7 @@ impl AppState {
                     .and_then(|(_, o)| o.moe_form)
                     .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
             ),
+            moe_slots: Default::default(),
             kv_dtype: self
                 .cfg
                 .per_model
@@ -625,6 +629,7 @@ impl AppState {
             facts.fp8_weights,
             facts.moe_routed,
             crate::verified::kv_is_fp8(facts.kv_dtype),
+            format!("{:?}", facts.moe_slots),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -1192,6 +1197,7 @@ impl AppState {
                     from_engine: true,
                     fp8_weights: eng.spec().fp8_weights,
                     moe_routed: eng.spec().moe_routed,
+                    moe_slots: eng.spec().moe_slots,
                     kv_dtype: eng.spec().kv_dtype,
                     drafter: eng.spec_info().map(|i| {
                         DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
@@ -1749,6 +1755,7 @@ fn engine_config_of(
         qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
+        qcfg.moe_cache_tier = opts.moe_cache_tier;
         if let Some(d) = opts.kv_dtype {
             qcfg.kv_dtype = d;
         }

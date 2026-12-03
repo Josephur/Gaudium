@@ -32,3 +32,11 @@ test('a dense model or no description has no placement', () => {
   assert.equal(expertsSplit(null), false);
   assert.equal(expertsSplit(undefined), false);
 });
+
+test('packed experts are named', () => {
+  const packed = placementOf(moe({ mode: 'card', card_gb: 46, host_gb: 0, packed_layers: 23 }));
+  assert.equal(packed.split, false);
+  assert.match(packed.headline, /on the card \(23 layers as FP8 codes\)/);
+  const slots = placementOf(moe({ mode: 'hybrid', card_gb: 18, host_gb: 30, packed_layers: 40, cache: { on: true, policy: 'lru' }, layers: [[0, 155]] }));
+  assert.match(slots.headline, /card slots \(as FP8 codes\)/);
+});
