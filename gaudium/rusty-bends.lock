@@ -2694,6 +2694,9 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+58005cb4d0b2d00a  ms_alloc_accepts_plan  law ms_alloc_accepts_plan : for + p : MsPlan for + n : Nat for + ne : Nat for + need : Nat { Bool.and ( Bool.not ( ms_alloc_ok ( Nat.add ( Nat.mul ( Nat.sub ( n , ms_spill_layers ( p ) ) , ne ) , Nat.mul ( ms_spill_layers ( p ) , ms_spill_slots ( p , ne ) ) ) , ms_spill_layers ( p ) , p , n , ne ) ) , Bool.and ( Bool.not ( ms_is_refused ( p ) ) , ms_shape_ok ( n , ne , need , p ) ) ) == False { } : Bool }
+# promise ms_alloc_accepts_plan: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan that is not refused and passes the plan's shape checks.
+# harm ms_alloc_accepts_plan: every load that spills would be refused although its layout is the plan's own.
 100a1d3f2ba1f370  ms_alloc_fits_budget  law ms_alloc_fits_budget : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + sum : Nat for + short : Nat { Bool.and ( ms_alloc_ok ( sum , short , ms_plan ( n , ne , eb , budget , host , need ) , n , ne ) , Nat.is_lt ( budget , Nat.add ( Nat.mul ( sum , eb ) , Nat.mul ( ms_stage_count ( ms_plan ( n , ne , eb , budget , host , need ) , ne ) , eb ) ) ) ) == False { } : Bool }
 # promise ms_alloc_fits_budget: a layout the load accepts (its slots over every layer, whichever layers spill, and the staging) takes no more HBM than the cap.
 # harm ms_alloc_fits_budget: a placement that gives some layer more slots than the plan counts would allocate past the operator's cap.
@@ -2733,6 +2736,9 @@ f910ba55615d50ed  ms_pass_fits_block  law ms_pass_fits_block : for + k : Nat for
 6cf39dbe6836cbd4  ms_plan_slots_within  law ms_plan_slots_within : for + n : Nat for + ne : Nat for + eb : Nat for + budget : Nat for + host : Nat for + need : Nat for + l : Nat { Nat.is_le ( ms_layer_slots ( ms_plan ( n , ne , eb , budget , host , need ) , l , n , ne ) , ne ) == True { } : Bool }
 # promise ms_plan_slots_within: no layer of a plan has more slots than experts.
 # harm ms_plan_slots_within: the stacked expert tensors would be larger than the experts they hold, and the gate would accept slot numbers no expert fills.
+9e0fb75d340ad4e9  ms_stage_covers_missing  law ms_stage_covers_missing : for + p : MsPlan for + ne : Nat { Nat.is_lt ( Nat.add ( ms_spill_slots ( p , ne ) , ms_stage_count ( p , ne ) ) , ne ) == False { } : Bool }
+# promise ms_stage_covers_missing: a spilled layer's slots and the prefill's staging tensors together hold at least all of the layer's experts.
+# harm ms_stage_covers_missing: a tile that routes to every expert in no slot would need one staged expert more than the staging tensors hold, and its prefill would fail.
 70391e40cfa891f9  ms_stage_sid_distinct  law ms_stage_sid_distinct : for + s : Nat for + j : Nat { Nat.sub ( ms_stage_sid ( s , j ) , s ) == j : Nat }
 # promise ms_stage_sid_distinct: every staged position is read at its own index past the slots, so no two staged experts share a view.
 # harm ms_stage_sid_distinct: two staged experts would read the same weights and one of them would compute its rows with the other's.
@@ -2742,6 +2748,9 @@ f08ab54b4cd2246e  ms_stage_sid_past_slots  law ms_stage_sid_past_slots : for + s
 9c3c0597764d1b51  ms_stage_sid_within  law ms_stage_sid_within : for + s : Nat for + j : Nat for + x : Nat { Bool.and ( Nat.is_lt ( j , x ) , Nat.is_le ( Nat.add ( s , x ) , ms_stage_sid ( s , j ) ) ) == False { } : Bool }
 # promise ms_stage_sid_within: the j-th of x staged experts is read inside the slots and staged experts the node is given.
 # harm ms_stage_sid_within: the expert-select node would read past its last expert view.
+ce4fa652cfd553b7  ms_store_rec_within  law ms_store_rec_within : for + ne : Nat for + eb : Nat for + p : MsPlan for + li : Nat for + e : Nat { Bool.and ( Bool.and ( Nat.is_lt ( li , ms_spill_layers ( p ) ) , Nat.is_lt ( e , ne ) ) , Nat.is_lt ( ms_host_bytes ( ne , eb , p ) , Nat.add ( Nat.add ( ms_part_off ( li , Nat.mul ( ne , eb ) ) , ms_part_off ( e , eb ) ) , eb ) ) ) == False { } : Bool }
+# promise ms_store_rec_within: every record the host store's index reaches (layer li of the spilled layers, expert e of its ne) ends inside the store a plan sizes.
+# harm ms_store_rec_within: a fill or a staged copy of the last spilled layer's experts would read past the end of the host store.
 c27d0e7e0a739cda  mt_chat_template_needs_one  law mt_chat_template_needs_one : for + g : Bool for + b : Bool { mt_chat_is_template ( mt_cli_chat ( g , b , False { } ) ) == False { } : Bool }
 # promise mt_chat_template_needs_one: the command line never renders a chat prompt through a template the model does not have.
 4fa2d57c6e33a109  mt_checkpoint_never_file  law mt_checkpoint_never_file : for + f : Bool for + d : Bool { mt_is_file ( mt_source ( False { } , f , d ) ) == False { } : Bool }
