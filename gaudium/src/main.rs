@@ -4049,7 +4049,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     if let Some((id, _)) = per_model
         .iter()
-        .find(|(_, o)| o.moe_lanes && vision && o.vision_patches != Some(0))
+        .find(|(_, o)| o.moe_lanes && o.vision_patches.map_or(vision, |p| p > 0))
     {
         return Err(format!(
             "--moe-lanes {id}=on serves the model text only: add --model-vision {id}=off"
