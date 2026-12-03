@@ -2860,6 +2860,33 @@ impl SpecRuntime {
 // Engine hooks (the engine's private fields are visible here)
 // ============================================================================
 
+/// After a prefill tile's layers: zeroes the tap rows past the tile's own that may be undefined (the
+/// padded rows of the routed-experts recipe), in the order of the compute stream. A context pass
+/// may read every row of the tap buffers, of this tile or of a later one, and writes the K / V of
+/// each into the context caches. A masked cache row must still be a finite number (0 x NaN in the
+/// P x V GEMM), so no row with undefined contents stays in a tap buffer.
+fn zero_padded_taps(eng: &Qwen3Engine, tile_len: u64) -> Result<(), String> {
+    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    let written = eng.moe_rx.rows_written(tile_len, eng.prefill_tile);
+    let row = eng.spec.hidden * 2;
+    let bytes = dt_pad_bytes(tile_len, written, row);
+    let Some(rt) = eng.specdec.as_ref().filter(|_| bytes > 0) else {
+        return Ok(());
+    };
+    let taps = match (&rt.dflash2, &rt.drafter) {
+        (Some(d), _) => d.cfg.taps.len(),
+        (None, Some(d)) => d.cfg.taps.len(),
+        (None, None) => 0,
+    };
+    for i in 0..taps {
+        let addr = rt.addr[&format!("df_tap{i}")] + dt_pad_from(tile_len, written, row);
+        eng.dev
+            .zero_hbm_compute(addr, bytes)
+            .map_err(|e| format!("zero the padded rows of drafter tap {i}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// After the trunk layers of one prefill tile: the drafter's context K/V for the tile's rows.
 pub(super) fn prefill_tile_hook(
     eng: &mut Qwen3Engine,
@@ -2870,6 +2897,7 @@ pub(super) fn prefill_tile_hook(
     if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         return mtp::prefill_tile(eng, pos, tile_len);
     }
+    zero_padded_taps(eng, tile_len)?;
     let Qwen3Engine {
         specdec,
         dev,
@@ -4476,6 +4504,16 @@ mod tests {
             p.observe(Some(5), k, 1, ms(k));
         }
         assert_eq!(wide, 0, "the prior is unlearned within twenty steps");
+    }
+
+    #[test]
+    fn the_padded_rows_of_a_tap_buffer() {
+        use crate::verified::{dt_pad_bytes, dt_pad_from};
+        // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
+        assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
+        assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
+        // nothing past the tile's own rows: nothing to zero
+        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
     }
 
     #[test]

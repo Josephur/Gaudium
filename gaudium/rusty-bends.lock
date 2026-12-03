@@ -436,6 +436,10 @@ c56db214000114fc  ds_width_in_step_bound  law ds_width_in_step_bound : for + t :
 # harm ds_width_in_step_bound: the rows past the ids verify draft ids no step wrote, in an id tensor sized for the block and its lookup rows.
 cd93126fa37e0813  ds_width_in_step_takes_all_ids  law ds_width_in_step_takes_all_ids : for + b : Nat for + l : Nat { ds_width_in_step ( Nat.add ( b , l ) , b , l ) == True { } : Bool }
 # promise ds_width_in_step_takes_all_ids: a step with exactly the rows of the block and its lookup rows is listed.
+649e4d88ecd41c7f  dt_pad_covers_padded_rows  law dt_pad_covers_padded_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( dt_pad_from ( rows , tile , row ) , Nat.mul ( rows , row ) ) , Nat.is_le ( Nat.mul ( tile , row ) , Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) ) ) == True { } : Bool }
+# promise dt_pad_covers_padded_rows: Every row written to a tap buffer past the tile's own rows lies in the range that is zeroed.
+350fd8c358b69cb1  dt_pad_keeps_own_rows  law dt_pad_keeps_own_rows : for + rows : Nat for + tile : Nat for + row : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.min ( rows , tile ) , row ) , dt_pad_from ( rows , tile , row ) ) , Nat.is_le ( Nat.add ( dt_pad_from ( rows , tile , row ) , dt_pad_bytes ( rows , tile , row ) ) , Nat.mul ( tile , row ) ) ) == True { } : Bool }
+# promise dt_pad_keeps_own_rows: The zeroed range of a tap buffer keeps every one of the tile's own rows and ends with the written rows.
 a09474b00bc19d2b  effective_max_new_le_room  law effective_max_new_le_room : for unb : Bool for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( unb , req , p , lmax ) , prompt_room ( p , lmax ) ) == True { } : Bool }
 8295eac7f6a6dfeb  effective_max_new_respects_req  law effective_max_new_respects_req : for + req : Nat for + p : Nat for + lmax : Nat { Nat.is_le ( effective_max_new ( False { } , req , p , lmax ) , req ) == True { } : Bool }
 # promise effective_max_new_respects_req: effective_max_new with req_unbounded=False never exceeds req_max_new
