@@ -33,7 +33,7 @@ use crate::synapse::recipe_cache::Sha256;
 use crate::verified::{
     ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_lookup_cut, ds_lookup_extends,
     ds_lookup_used, ds_lookup_valid, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, ds_walk_whole,
-    dt_pad_bytes, dt_pad_from, lane256, LookupMode,
+    lane256, LookupMode,
 };
 
 #[path = "packer_dspine.rs"]
@@ -250,35 +250,6 @@ pub const GATE_ALL_ROWS: i32 = 64;
 /// Slots a context ring keeps beyond a window and the rows of one context pass: the softmax
 /// kernel sweeps 128-aligned slot ranges, and the two ranges of a wrapped window must not meet.
 pub const RING_GUARD: u64 = 256;
-
-/// Before a context pass of `pass` rows over a tile that filled only `rows` of them: zeroes the
-/// other rows of the `taps` tap buffers (`df_tap{i}` in `addrs`), in the order of the compute
-/// stream. The pass reads every row of its recipe and writes the K / V of each into the context
-/// caches, and a masked cache row must still be a finite number (0 x NaN in the P x V GEMM): what
-/// the rows held before need not be, because the routed-experts recipe pads a short tile and
-/// computes the padded rows from whatever its scratch held.
-pub(super) fn zero_unfilled_rows(
-    dev: &HpuDevice,
-    addrs: &BTreeMap<String, u64>,
-    taps: usize,
-    hidden: u64,
-    rows: u64,
-    pass: u64,
-) -> Result<(), String> {
-    if pass == rows {
-        return Ok(());
-    }
-    let row = hidden * 2;
-    let (from, bytes) = (dt_pad_from(rows, pass, row), dt_pad_bytes(rows, pass, row));
-    for i in 0..taps {
-        let addr = addrs
-            .get(&format!("df_tap{i}"))
-            .ok_or_else(|| format!("context pass without its tap buffer {i}"))?;
-        dev.zero_hbm_compute(addr + from, bytes)
-            .map_err(|e| format!("zero the unfilled rows of drafter tap {i}: {e}"))?;
-    }
-    Ok(())
-}
 
 /// Rows of a context ring for a sliding window of `window` positions when one context pass
 /// writes at most `pass_rows` rows: a whole number of 128-row blocks holding the window, the
@@ -2622,9 +2593,9 @@ impl DSpine {
     /// already in place).
     ///
     /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are zeroed first (`zero_unfilled_rows`), and the cache slots
-    /// they write lie at positions the prompt has not reached, which the block attention masks and
-    /// the decode steps overwrite before they become visible. That keeps one context recipe per engine
+    /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
+    /// lie at positions the prompt has not reached, which the block attention masks and the decode
+    /// steps overwrite before they become visible. That keeps one context recipe per engine
     /// instead of one per prompt length.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_ctx(
@@ -2667,7 +2638,6 @@ impl DSpine {
         tile_len: u64,
         over: Option<&BTreeMap<String, u64>>,
     ) -> Result<(), String> {
-        let rows = tile_len;
         let tile_len = if pos + self.full_tile <= lmax {
             self.full_tile
         } else {
@@ -2688,7 +2658,6 @@ impl DSpine {
                 *a = addr;
             }
         }
-        zero_unfilled_rows(dev, &exact, self.cfg.taps.len(), spec.hidden, rows, tile_len)?;
         r.launch_checked(dev, &exact)
             .map_err(|e| format!("launch dspine ctx T={tile_len}: {e}"))
     }
@@ -2941,16 +2910,6 @@ pub(crate) mod tests {
         }
         assert!(n == 0 || gb.persistent_reuse_off(), "{}", gb.recipe_name());
         n
-    }
-
-    #[test]
-    fn the_unfilled_rows_of_a_tap_buffer() {
-        // 46 rows of a 256-row tile, 2048 features of two bytes
-        assert_eq!(dt_pad_from(46, 256, 4096), 46 * 4096);
-        assert_eq!(dt_pad_bytes(46, 256, 4096), 210 * 4096);
-        // a full tile, and a tile longer than the buffer: nothing to zero
-        assert_eq!(dt_pad_bytes(256, 256, 4096), 0);
-        assert_eq!((dt_pad_from(300, 256, 4096), dt_pad_bytes(300, 256, 4096)), (256 * 4096, 0));
     }
 
     #[test]

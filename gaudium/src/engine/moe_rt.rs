@@ -156,6 +156,17 @@ pub(super) fn ensure(eng: &mut Qwen3Engine, tile_len: u64) -> Result<(), String>
 }
 
 impl RoutedPrefill {
+    /// Rows of a layer's output the prefill of a tile of `tile_len` rows writes: the tile's own, and
+    /// with routed experts also the padded rows of its recipe, whose contents are undefined (they
+    /// come from whatever the layer scratch held and need not be finite).
+    pub(super) fn rows_written(&self, tile_len: u64, prefill_tile: u64) -> u64 {
+        if self.on {
+            moe::routed_prefill_rows(tile_len, prefill_tile)
+        } else {
+            tile_len
+        }
+    }
+
     /// After layer `l`'s prefill recipe of a tile: the layer's routed experts and tail, written
     /// to `xout`. `scratch` = the scratch table of the layer's kind. No-op unless the engine runs
     /// the routed MoE form. A spilled layer (`slots`) first has its missing experts staged and

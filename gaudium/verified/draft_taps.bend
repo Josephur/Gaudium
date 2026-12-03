@@ -1,24 +1,23 @@
-# The rows of a drafter's tap buffers that a prefill tile did not fill (`engine::dflash2` and
-# `engine::dspine`, `launch_ctx`).
+# The rows of a drafter's tap buffers that hold no row of the prompt (`engine::spec`, `zero_padded_taps`).
 #
-# A block drafter's context pass of a short last tile runs the recipe of a whole tile, so it also reads the
-# tap rows past the tile's own. Those rows hold whatever was there before: rows of an earlier tile, or the
-# rows a padded recipe computed from uninitialised scratch memory, which need not be finite. The pass
-# writes their K / V into cache slots the attention masks, but a masked slot still takes part in the
-# P x V product as 0 times its value, and 0 times a NaN is a NaN. The engine therefore zeroes these rows
-# first. The two functions are the zeroed byte range of one tap buffer of `tile` rows of `row` bytes
-# after a tile of `rows` rows. Sizes come from the checkpoint's hidden width and the engine's tile.
+# The prefill writes the tapped layers' outputs to the tap buffers of a block drafter. With routed experts
+# the layers of a short tile run padded, and the padded rows are computed from uninitialised scratch memory,
+# which need not be finite. The drafter's context pass may read every row of the buffers and writes the K / V
+# of each into cache slots; the attention masks the slots past the prompt, but a masked slot still takes part
+# in the P x V product as 0 times its value, and 0 times a NaN is a NaN. The engine therefore zeroes the
+# padded rows after the tile's layers. The two functions are the zeroed byte range of one tap buffer when a
+# tile of `rows` rows was written as `tile` rows of `row` bytes.
 # Every law is proved in Bend 2 + Lean (`--verdict`) and erased before Rust emission.
 
 import Base
 import nat_lemmas.bend as L
 import lemmas.bend as G
 
-# First byte of the range: the end of the rows the tile filled.
+# First byte of the range: the end of the tile's own rows.
 def dt_pad_from(+rows: Nat, +tile: Nat, +row: Nat) -> Nat:
   Nat.mul(Nat.min(rows, tile), row)
 
-# Its bytes: the rows of the buffer the tile did not fill.
+# Its bytes: the written rows past the tile's own.
 def dt_pad_bytes(+rows: Nat, +tile: Nat, +row: Nat) -> Nat:
   Nat.mul(Nat.sub(tile, rows), row)
 
@@ -36,13 +35,13 @@ def dt_pad_end(+rows: Nat, +tile: Nat, +row: Nat) -> {Nat.add(dt_pad_from(rows, 
   %dt_min_add_sub(rows, tile) : {Nat.mul(Nat.add(Nat.min(rows, tile), Nat.sub(tile, rows)), row) == Nat.mul(_, row) : Nat}
   {==}
 
-# promise: Every row of a tap buffer that the tile did not fill lies in the range that is zeroed before the context pass.
+# promise: Every row written to a tap buffer past the tile's own rows lies in the range that is zeroed.
 # catches: the range starts one row late: Nat.mul(Nat.min(Nat.succ(rows), tile), row)
-law dt_pad_covers_unfilled_rows:
+law dt_pad_covers_padded_rows:
   for +rows: Nat for +tile: Nat for +row: Nat
   {Bool.and(Nat.is_le(dt_pad_from(rows, tile, row), Nat.mul(rows, row)), Nat.is_le(Nat.mul(tile, row), Nat.add(dt_pad_from(rows, tile, row), dt_pad_bytes(rows, tile, row)))) == True{} : Bool}
 
-def dt_pad_covers_unfilled_rows(rows, tile, row):
+def dt_pad_covers_padded_rows(rows, tile, row):
   G.g_bool_and_tt(
     Nat.is_le(dt_pad_from(rows, tile, row), Nat.mul(rows, row)),
     Nat.is_le(Nat.mul(tile, row), Nat.add(dt_pad_from(rows, tile, row), dt_pad_bytes(rows, tile, row))),
@@ -54,13 +53,13 @@ def dt_pad_covers_unfilled_rows(rows, tile, row):
       Equal.sym(Nat, Nat.add(dt_pad_from(rows, tile, row), dt_pad_bytes(rows, tile, row)), Nat.mul(tile, row), dt_pad_end(rows, tile, row)),
       L.nat_le_refl(Nat.mul(tile, row))))
 
-# promise: The range zeroed before the context pass keeps every row the tile filled and ends inside the tap buffer.
-# catches: the whole buffer's bytes from the first unfilled row on: Nat.mul(tile, row)
-law dt_pad_keeps_filled_rows:
+# promise: The zeroed range of a tap buffer keeps every one of the tile's own rows and ends with the written rows.
+# catches: the bytes of all written rows, from the first padded row on: Nat.mul(tile, row)
+law dt_pad_keeps_own_rows:
   for +rows: Nat for +tile: Nat for +row: Nat
   {Bool.and(Nat.is_le(Nat.mul(Nat.min(rows, tile), row), dt_pad_from(rows, tile, row)), Nat.is_le(Nat.add(dt_pad_from(rows, tile, row), dt_pad_bytes(rows, tile, row)), Nat.mul(tile, row))) == True{} : Bool}
 
-def dt_pad_keeps_filled_rows(rows, tile, row):
+def dt_pad_keeps_own_rows(rows, tile, row):
   G.g_bool_and_tt(
     Nat.is_le(Nat.mul(Nat.min(rows, tile), row), dt_pad_from(rows, tile, row)),
     Nat.is_le(Nat.add(dt_pad_from(rows, tile, row), dt_pad_bytes(rows, tile, row)), Nat.mul(tile, row)),
