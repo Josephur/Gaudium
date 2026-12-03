@@ -181,8 +181,8 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
 struct Case { const char* name; std::function<std::string(Glue&)> run; };
 
 static std::string case_gdn_relayout(Glue& g) {
-    const uint64_t heads = 2;
-    Buf matrix(DATA_F32, {128, 128, heads}), blob(DATA_F32, {64, 256, heads});
+    const uint64_t heads = 48;
+    Buf matrix(DATA_F32, {128, 128, heads, 1}), blob(DATA_F32, {64, 256, heads});
     for (size_t head = 0; head < heads; ++head) {
         for (size_t key = 0; key < 128; ++key) {
             for (size_t value = 0; value < 128; ++value) {
@@ -198,21 +198,28 @@ static std::string case_gdn_relayout(Glue& g) {
         }
     }
     Buf as_blob(DATA_F32, blob.sizes), as_matrix(DATA_F32, matrix.sizes);
+    std::fill(as_blob.bytes.begin(), as_blob.bytes.end(), 0x5a);
+    std::fill(as_matrix.bytes.begin(), as_matrix.bytes.end(), 0x5a);
     std::string err = simulate(g, "gaudium_gdn_relayout", {&matrix}, {&as_blob}, {1}, "GAUDIUM_RELAY_ELF");
     if (!err.empty()) return err;
+    const auto out_cycles = g_cycles;
     if (as_blob.bytes != blob.bytes) return "matrix to blob changed a state word";
     err = simulate(g, "gaudium_gdn_relayout", {&blob}, {&as_matrix}, {0}, "GAUDIUM_RELAY_ELF");
     if (!err.empty()) return err;
     if (as_matrix.bytes != matrix.bytes) return "blob to matrix changed a state word";
 
+    const auto in_cycles = g_cycles;
     Buf slots(DATA_F32, {64, 256, heads, 2}), slot(DATA_I32, {1});
     const int32_t selected = 1;
     memcpy(slot.bytes.data(), &selected, sizeof(selected));
+    for (size_t i = 0; i < blob.bytes.size(); ++i) slots.bytes[i] = ~blob.bytes[i];
     memcpy(slots.bytes.data() + blob.bytes.size(), blob.bytes.data(), blob.bytes.size());
-    as_matrix.bytes.assign(as_matrix.bytes.size(), 0);
+    std::fill(as_matrix.bytes.begin(), as_matrix.bytes.end(), 0x5a);
     err = simulate(g, "gaudium_gdn_relayout", {&slots, &slot}, {&as_matrix}, {0}, "GAUDIUM_RELAYS_ELF");
     if (!err.empty()) return err;
     if (as_matrix.bytes != matrix.bytes) return "blob to matrix changed a state word in slot 1";
+    g_note = "matrix to blob " + std::to_string(out_cycles) + ", blob to matrix " + std::to_string(in_cycles)
+        + ", slotted blob to matrix " + std::to_string(g_cycles);
     return "";
 }
 
