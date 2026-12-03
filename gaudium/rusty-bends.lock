@@ -2184,6 +2184,18 @@ dd0df277e44fd2b1  ln_lane_io_counts_each  law ln_lane_io_counts_each : for + c :
 # promise ln_lane_io_counts_each: the plan counts every io scalar of the batched steps.
 ceb04216f442329f  ln_lane_io_counts_rounded  law ln_lane_io_counts_rounded : for + c : Nat for + e : Nat { Nat.is_le ( Nat.mul ( c , ln_lane_buf_bytes ( e ) ) , ln_lane_io_bytes ( c , e ) ) == True { } : Bool }
 # promise ln_lane_io_counts_rounded: the plan counts every io buffer of the batched steps as the arena allocates it.
+3b12921b2ffc6c21  ln_lane_kind_dspine_is_dspine  law ln_lane_kind_dspine_is_dspine : for + h : Bool for + k : DraftKind for + b : Bool { Bool.and ( ln_ld_is_dspine ( ln_lane_kind ( h , k , b ) ) , Bool.not ( ln_dk_is_dspine ( k ) ) ) == False { } : Bool }
+# promise ln_lane_kind_dspine_is_dspine: a load is judged as DSpine only when its drafter is DSpine.
+9258e254e3ba3755  ln_lane_kind_known_gets_lanes  law ln_lane_kind_known_gets_lanes : for + k : DraftKind { Bool.or ( Bool.not ( ln_dk_has_batched ( k ) ) , ln_drafter_ok ( ln_lane_kind ( True { } , k , True { } ) ) ) == True { } : Bool }
+# promise ln_lane_kind_known_gets_lanes: the lane rule never refuses a load because of its drafter, when the engine builds batched steps for that drafter and it verifies in a batched form.
+3fd45a4c7a1e679a  ln_lane_kind_never_plain  law ln_lane_kind_never_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( True { } , k , b ) ) == False { } : Bool }
+# promise ln_lane_kind_never_plain: a load with a drafter is never judged as plain decode, whichever its drafter.
+c68dfdd510d28d07  ln_lane_kind_none_is_plain  law ln_lane_kind_none_is_plain : for + k : DraftKind for + b : Bool { ln_ld_is_none ( ln_lane_kind ( False { } , k , b ) ) == True { } : Bool }
+# promise ln_lane_kind_none_is_plain: a load without a drafter is judged as plain decode, whatever else is passed.
+0e548c37d2c5a3f8  ln_lane_kind_other_no_lanes  law ln_lane_kind_other_no_lanes : for + b : Bool { ln_drafter_ok ( ln_lane_kind ( True { } , DkOther { } , b ) ) == False { } : Bool }
+# promise ln_lane_kind_other_no_lanes: a load whose drafter is none of those the engine builds batched steps for never gets lanes.
+86215115c441144d  ln_lane_kind_unbatched_no_lanes  law ln_lane_kind_unbatched_no_lanes : for + k : DraftKind { ln_drafter_ok ( ln_lane_kind ( True { } , k , False { } ) ) == False { } : Bool }
+# promise ln_lane_kind_unbatched_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
 f8d87289b37f0fcf  ln_lane_ring_rows_is_asked  law ln_lane_ring_rows_is_asked : for + n : Nat for + w : Nat for + r : Bool { Bool.or ( Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , n ) , Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , w ) ) == True { } : Bool }
 # promise ln_lane_ring_rows_is_asked: a lane's state rings hold the rows of one of the widths it may verify at.
 6ab9c7ea747fc212  ln_lane_verify_keeps_asked  law ln_lane_verify_keeps_asked : for f : VerifyForm for + n : Nat { ln_lane_verify ( True { } , f , n ) == f : VerifyForm }
@@ -2230,6 +2242,12 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_other_drafter_no_lanes: a drafter without batched steps (any kind other than plain decode and DSpine with checkpointed verify rows) never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
 # promise ln_other_never_dspine: a drafter other than DSpine is never judged as DSpine by the lane rule.
+6b467893074faf2c  ln_pack_end_apart  law ln_pack_end_apart : for + s : Nat for + r : Nat { Nat.is_le ( s , ln_pack_end ( s , r ) ) == True { } : Bool }
+# promise ln_pack_end_apart: a slot never ends before it starts, so a slot without rows takes none back from the slots before it
+cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s : Nat for + r : Nat for + i : Nat { Bool.and ( Nat.is_lt ( i , r ) , Bool.not ( Nat.is_lt ( Nat.add ( s , i ) , ln_pack_end ( s , r ) ) ) ) == False { } : Bool }
+# promise ln_pack_end_holds_rows: every row of a slot lies inside the packed tensor, whatever slots come before it
+6af656129750a80d  ln_pack_end_no_gap  law ln_pack_end_no_gap : for + s : Nat for + r : Nat { Nat.sub ( ln_pack_end ( s , r ) , s ) == r : Nat }
+# promise ln_pack_end_no_gap: a slot's part of the packed tensor has exactly the slot's rows, so the parts fill the tensor
 29f0b746463b60c9  ln_parity_alternates  law ln_parity_alternates : for + p : Nat { Bool.or ( Nat.is_gt ( p , 1n ) , Nat.is_ne ( ln_lane_parity_next ( p ) , p ) ) == True { } : Bool }
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }

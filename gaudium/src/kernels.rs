@@ -82,6 +82,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_DSSOFTR_ELF", "ds_softr_gaudi2.o"),
     // speculation kernels (libgaudium_sp.so)
     ("GAUDIUM_DFSOFTR_ELF", "df_softr_gaudi2.o"),
+    ("GAUDIUM_DFCONVB_ELF", "df_convb_gaudi2.o"),
     ("GAUDIUM_PREP_ELF", "gdn_prep_gaudi2.o"),
     ("GAUDIUM_PREPS_ELF", "gdn_preps_gaudi2.o"),
     ("GAUDIUM_PREPD_ELF", "gdn_prepd_gaudi2.o"),

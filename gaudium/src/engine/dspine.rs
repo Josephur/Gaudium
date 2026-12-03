@@ -778,7 +778,7 @@ pub struct CtxSlot {
 
 /// `x {d, sum widths}` as one tensor per slot of `widths[j]` columns (intermediates named by
 /// `name(j)`); a single slot is `x` itself.
-fn split_slot_cols(
+pub fn split_slot_cols(
     gb: &mut GraphBuilder,
     x: TensorId,
     dt: SynDataType,
@@ -799,9 +799,16 @@ fn split_slot_cols(
     parts
 }
 
+/// The rows of several slots side by side, slot by slot (`ln_pack_end`): what a packed tensor has.
+pub fn packed_rows(widths: &[u64]) -> u64 {
+    widths
+        .iter()
+        .fold(0, |end, &rows| crate::verified::ln_pack_end(end, rows))
+}
+
 /// The slots' tensors `{d, w_j}` side by side as one `{d, sum w_j}` (an intermediate `name`);
 /// a single slot's is its own tensor.
-fn cat_slot_cols(
+pub fn cat_slot_cols(
     gb: &mut GraphBuilder,
     parts: &[TensorId],
     dt: SynDataType,
@@ -837,7 +844,7 @@ pub fn append_ctx_pass_slots(
     let hid = dc.hidden;
     let fci = hid * hs.len() as u64;
     let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
-    let t: u64 = widths.iter().sum();
+    let t = packed_rows(&widths);
     let cat = gb.add_persistent_tensor(format!("{bpfx}ctx_cat"), SynDataType::Bf16, &[fci, t]);
     gb.op_concat(format!("{bpfx}ctx_concat"), hs, cat, 0);
     let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, &format!("{bpfx}ctx_f"));
@@ -950,7 +957,8 @@ fn append_spine_layer(
     vocab: u64,
 ) -> (TensorId, TensorId, Stash) {
     let tb = dc.block;
-    let t = tb * slots.len() as u64;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let inter = dc.intermediate;
     let r4 = 4 * tb;
@@ -998,7 +1006,6 @@ fn append_spine_layer(
     );
     let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), SynDataType::Float, &[D_DH]);
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
-    let widths = vec![tb; slots.len()];
     let qs = split_slot_cols(gb, q, SynDataType::Bf16, D_QD, &widths, &format!("{ap}q_split"), |j| {
         format!("{}D{l}_q", slots[j].pfx)
     });
@@ -1329,11 +1336,11 @@ pub fn append_block_pass_slots(
 ) -> Vec<BlockOut> {
     let tb = dc.block;
     let s = tb - 1;
-    let t = tb * slots.len() as u64;
+    let widths = vec![tb; slots.len()];
+    let t = packed_rows(&widths);
     let hid = dc.hidden;
     let vocab = spec.vocab;
     let pfx = bpfx;
-    let widths = vec![tb; slots.len()];
     let ids_s: Vec<TensorId> = slots.iter().map(|sl| sl.ids_blk).collect();
     let ids_all = cat_slot_cols(gb, &ids_s, SynDataType::Int32, &[t], 0, &format!("{pfx}blk_ids_all"));
     let table = gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, vocab]);
@@ -1841,7 +1848,7 @@ pub struct DSpine {
     lanes_on: bool,
 }
 
-/// [lanes] What one lane owns of the drafter: the addresses of its context caches and context
+/// [lanes] What one lane owns of a block drafter: the addresses of its context caches and context
 /// bound (by the pool's names), and the bound's value on the device.
 #[derive(Debug, Clone, Default)]
 pub struct DSpineLane {
