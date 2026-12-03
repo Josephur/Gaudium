@@ -180,6 +180,49 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
 // ---- cases ------------------------------------------------------------------------------------------------------------
 struct Case { const char* name; std::function<std::string(Glue&)> run; };
 
+static std::string case_gdn_relayout(Glue& g) {
+    const uint64_t heads = 48;
+    Buf matrix(DATA_F32, {128, 128, heads, 1}), blob(DATA_F32, {64, 256, heads});
+    for (size_t head = 0; head < heads; ++head) {
+        for (size_t key = 0; key < 128; ++key) {
+            for (size_t value = 0; value < 128; ++value) {
+                const size_t m = (head * 128 + key) * 128 + value;
+                const size_t row = ((key % 16) * 8 + value / 16) * 2 + key / 64;
+                const size_t lane = ((key / 16) % 4) * 16 + value % 16;
+                const size_t b = (head * 256 + row) * 64 + lane;
+                // The odd multiplier gives every coordinate a distinct bit pattern.
+                const uint32_t bits = static_cast<uint32_t>(m) * 0x9e3779b1u + 0x80000000u;
+                memcpy(matrix.bytes.data() + 4 * m, &bits, 4);
+                memcpy(blob.bytes.data() + 4 * b, &bits, 4);
+            }
+        }
+    }
+    Buf as_blob(DATA_F32, blob.sizes), as_matrix(DATA_F32, matrix.sizes);
+    std::fill(as_blob.bytes.begin(), as_blob.bytes.end(), 0x5a);
+    std::fill(as_matrix.bytes.begin(), as_matrix.bytes.end(), 0x5a);
+    std::string err = simulate(g, "gaudium_gdn_relayout", {&matrix}, {&as_blob}, {1}, "GAUDIUM_RELAY_ELF");
+    if (!err.empty()) return err;
+    const auto out_cycles = g_cycles;
+    if (as_blob.bytes != blob.bytes) return "matrix to blob changed a state word";
+    err = simulate(g, "gaudium_gdn_relayout", {&blob}, {&as_matrix}, {0}, "GAUDIUM_RELAY_ELF");
+    if (!err.empty()) return err;
+    if (as_matrix.bytes != matrix.bytes) return "blob to matrix changed a state word";
+
+    const auto in_cycles = g_cycles;
+    Buf slots(DATA_F32, {64, 256, heads, 2}), slot(DATA_I32, {1});
+    const int32_t selected = 1;
+    memcpy(slot.bytes.data(), &selected, sizeof(selected));
+    for (size_t i = 0; i < blob.bytes.size(); ++i) slots.bytes[i] = ~blob.bytes[i];
+    memcpy(slots.bytes.data() + blob.bytes.size(), blob.bytes.data(), blob.bytes.size());
+    std::fill(as_matrix.bytes.begin(), as_matrix.bytes.end(), 0x5a);
+    err = simulate(g, "gaudium_gdn_relayout", {&slots, &slot}, {&as_matrix}, {0}, "GAUDIUM_RELAYS_ELF");
+    if (!err.empty()) return err;
+    if (as_matrix.bytes != matrix.bytes) return "blob to matrix changed a state word in slot 1";
+    g_note = "matrix to blob " + std::to_string(out_cycles) + ", blob to matrix " + std::to_string(in_cycles)
+        + ", slotted blob to matrix " + std::to_string(g_cycles);
+    return "";
+}
+
 static std::string case_zero(Glue& g) {
     Buf out(DATA_F32, {64, 2048});
     for (size_t i = 0; i < out.count(); ++i) out.f32()[i] = 1.0f + static_cast<float>(i % 97);   // garbage the kernel must clear
@@ -551,6 +594,7 @@ static const Case CASES[] = {
     {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
+    {"gdn_relayout", case_gdn_relayout},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
     {"attn_combine_pair", case_attn_combine_pair},
@@ -580,6 +624,7 @@ int main(int argc, char** argv) {
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
     const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
+                             {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
