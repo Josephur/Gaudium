@@ -1298,6 +1298,10 @@ pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), Str
         }
         return Ok(());
     }
+    if eng.specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) {
+        eprintln!("[cache-ram] off for this engine: a copy of a prompt's rows leaves this drafter's context behind");
+        return Ok(());
+    }
     let (cache_names, rows, slots, ring) = match layout_of_active(eng) {
         Ok(l) => l,
         Err(why) => {
