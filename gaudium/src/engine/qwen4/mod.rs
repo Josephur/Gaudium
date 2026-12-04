@@ -59,7 +59,7 @@ use packer::{is_q4_weight_or_table, Qwen4Packer};
 
 /// Widest prefill tile.
 pub const Q4_MAX_PREFILL_TILE: u64 = 64;
-/// Prefill tile widths, widest first.
+/// Prefill tile widths a prompt runs with (`verified::q4_tile_take`), widest first.
 const Q4_TILE_LADDER: &[u64] = &[64, 32, 16, 8, 4, 1];
 /// Floor of the shared recipe workspace, so tiles compiled after the seal fit in it.
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
@@ -80,30 +80,31 @@ fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
 }
 
-/// Splits `n` prompt rows into ladder tiles no wider than `max_tile`, widest first.
-pub fn decompose_prefill_tiles(mut n: u64, max_tile: u64) -> Vec<u64> {
+/// Splits `n` prompt rows into prefill tiles of at most `max_tile` rows
+/// (`verified::q4_tile_take`: never past the rows left or the planned tile, at least one row
+/// while rows are left).
+pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String> {
     let mut out = Vec::new();
-    let cap = max_tile.max(1);
-    for &t in Q4_TILE_LADDER {
-        if t > cap {
-            continue;
+    let mut left = n;
+    while left > 0 {
+        let t = crate::verified::q4_tile_take(left, max_tile);
+        if t == 0 {
+            return Err(format!("qwen4: a prefill tile of {max_tile} rows takes no row"));
         }
-        while n >= t {
-            out.push(t);
-            n -= t;
-        }
+        out.push(t);
+        left -= t;
     }
-    out
+    Ok(out)
 }
 
-/// The ladder tile no wider than `requested` (at least 1) and [`Q4_MAX_PREFILL_TILE`].
+/// The planned prefill tile for a requested width (`0`: the widest).
 fn ladder_tile(requested: u64) -> u64 {
-    let want = requested.clamp(1, Q4_MAX_PREFILL_TILE);
-    Q4_TILE_LADDER
-        .iter()
-        .copied()
-        .find(|&t| t <= want)
-        .unwrap_or(1)
+    let want = if requested == 0 {
+        Q4_MAX_PREFILL_TILE
+    } else {
+        requested
+    };
+    crate::verified::q4_tile_take(want, Q4_MAX_PREFILL_TILE)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -303,36 +304,60 @@ impl Q4Plan {
         plan
     }
 
-    fn weights_bytes(&self, unit: &dyn Fn(u64) -> Result<u64, String>) -> Result<u64, String> {
-        sum_planned(self.weights.values().copied(), unit)
+    fn weights_bytes(&self) -> Result<u64, String> {
+        sum_planned(self.weights.values().copied())
     }
 
-    fn kv_bytes(&self, unit: &dyn Fn(u64) -> Result<u64, String>) -> Result<u64, String> {
-        sum_planned(self.kv.values().copied(), unit)
+    fn kv_bytes(&self) -> Result<u64, String> {
+        sum_planned(self.kv.values().copied())
     }
 
-    fn state_bytes(&self, unit: &dyn Fn(u64) -> Result<u64, String>) -> Result<u64, String> {
-        let pairs = sum_planned(self.pairs.values().flat_map(|&b| [b, b]), unit)?;
-        let ckpts = sum_planned(self.ckpts.values().copied(), unit)?;
+    fn state_bytes(&self) -> Result<u64, String> {
+        let pairs = sum_planned(self.pairs.values().flat_map(|&b| [b, b]))?;
+        let ckpts = sum_planned(self.ckpts.values().copied())?;
         pairs
             .checked_add(ckpts)
             .ok_or_else(|| "state plan overflows u64".to_owned())
     }
 
-    fn scratch_bytes(&self, unit: &dyn Fn(u64) -> Result<u64, String>) -> Result<u64, String> {
-        sum_planned(self.scratch.values().copied(), unit)
+    fn scratch_bytes(&self) -> Result<u64, String> {
+        sum_planned(self.scratch.values().copied())
+    }
+
+    /// Refuses a plan that files a weight-named buffer as scratch: scratch is zero-filled, not
+    /// uploaded, so a weight name the packer does not know would run as zeros instead of failing.
+    fn check_scratch_names(&self) -> Result<(), String> {
+        let bad: Vec<&str> = self
+            .scratch
+            .keys()
+            .map(String::as_str)
+            .filter(|n| weight_named(n))
+            .collect();
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "qwen4: the graphs bind weight-named buffers the packer does not know (they would \
+                 run as zeros): {}",
+                bad.join(", ")
+            ))
+        }
     }
 }
 
-/// The arena bytes of buffers of `sizes` bytes, each rounded as [`planned_bytes`] rounds it.
-fn sum_planned(
-    sizes: impl Iterator<Item = u64>,
-    unit: &dyn Fn(u64) -> Result<u64, String>,
-) -> Result<u64, String> {
+/// A buffer name in the weight convention: a `W_` matrix (`L3_ahc_W_dn`, `F_hc_W_up`) or a
+/// `_w` vector (`F_hc_norm_w`).
+fn weight_named(name: &str) -> bool {
+    let mut parts = name.split('_');
+    parts.clone().any(|p| p == "W") || parts.next_back() == Some("w")
+}
+
+/// The arena bytes of buffers of `sizes` bytes, each as the arena hands it out
+/// (`verified::ikh_plan_add`).
+fn sum_planned(sizes: impl Iterator<Item = u64>) -> Result<u64, String> {
     let mut total = 0u64;
     for b in sizes {
-        total = total
-            .checked_add(unit(b)?)
+        total = crate::verified::ikh_plan_add(total, b)
             .ok_or_else(|| "memory plan overflows u64".to_owned())?;
     }
     Ok(total)
@@ -526,12 +551,16 @@ impl Addrs {
         Ok(a)
     }
 
-    /// The address of `name` in a pass that reads state side `parity`.
-    fn get(&self, name: &str, parity: usize) -> Option<u64> {
+    /// The address of `name` in a pass at state parity `parity`
+    /// (`verified::q4_pair_slot` picks the buffer of a state pair).
+    fn get(&self, name: &str, parity: bool) -> Option<u64> {
         match classify(name) {
             BufKind::Weight => self.weights.get(name).copied(),
             BufKind::Kv => self.kv.get(name).copied(),
-            BufKind::Pair { pair, side } => self.pairs.get(&pair).map(|p| p[side ^ parity]),
+            BufKind::Pair { pair, side } => self
+                .pairs
+                .get(&pair)
+                .map(|p| p[usize::from(crate::verified::q4_pair_slot(side == 1, parity))]),
             BufKind::Ckpt => self.ckpts.get(name).copied(),
             BufKind::Scratch => self.scratch.get(name).copied(),
         }
@@ -549,7 +578,7 @@ impl Addrs {
         &self,
         label: &str,
         names: impl Iterator<Item = &'a str>,
-        parity: usize,
+        parity: bool,
     ) -> Result<BTreeMap<String, u64>, String> {
         let mut out = BTreeMap::new();
         for n in names {
@@ -568,7 +597,7 @@ impl Addrs {
         label: &str,
         names: impl Iterator<Item = &'a str>,
         l: usize,
-        parity: usize,
+        parity: bool,
         fixed: &[(&str, u64)],
     ) -> Result<BTreeMap<String, u64>, String> {
         let mut out = BTreeMap::new();
@@ -592,7 +621,7 @@ impl Addrs {
     fn model_bindings(
         &self,
         recipe: &CompiledRecipe,
-        parity: usize,
+        parity: bool,
     ) -> Result<BTreeMap<String, u64>, String> {
         self.model_names(&recipe.name, recipe.tensors().iter().map(|t| t.name.as_str()), parity)
     }
@@ -601,7 +630,7 @@ impl Addrs {
         &self,
         recipe: &CompiledRecipe,
         l: usize,
-        parity: usize,
+        parity: bool,
         fixed: &[(&str, u64)],
     ) -> Result<BTreeMap<String, u64>, String> {
         self.layer_names(
@@ -638,6 +667,8 @@ pub struct Qwen4Engine {
     hbm_bytes: [u64; 5],
     vocab: u64,
     last_reset_ms: f64,
+    /// `--sample-check` of the current request: rows checked, rows where card and host differ.
+    check: (u64, u64),
 
     _arenas: Vec<HbmArena>,
     dev: HpuDevice,
@@ -787,6 +818,7 @@ impl Qwen4Engine {
             [&step_g, &head_g],
             &tile_g,
         );
+        plan.check_scratch_names()?;
 
         // ---- compile ----
         let t_comp = Instant::now();
@@ -831,11 +863,10 @@ impl Qwen4Engine {
         }
 
         // ---- the ledger and the fit check ----
-        let unit: &dyn Fn(u64) -> Result<u64, String> = &planned_bytes;
-        let weights_bytes = plan.weights_bytes(unit)?;
-        let kv_bytes = plan.kv_bytes(unit)?;
-        let state_bytes = plan.state_bytes(unit)?;
-        let scratch_bytes = plan.scratch_bytes(unit)?;
+        let weights_bytes = plan.weights_bytes()?;
+        let kv_bytes = plan.kv_bytes()?;
+        let state_bytes = plan.state_bytes()?;
+        let scratch_bytes = plan.scratch_bytes()?;
         let mut ledger = HbmLedgerGuard::new();
         ledger.record(HbmCat::CatWeights, weights_bytes);
         ledger.record(HbmCat::CatKv, kv_bytes);
@@ -944,10 +975,10 @@ impl Qwen4Engine {
 
         let decode_launches = [
             decode_step
-                .prepare_launch(&addrs.model_bindings(&decode_step, 0)?)
+                .prepare_launch(&addrs.model_bindings(&decode_step, false)?)
                 .map_err(|e| format!("prepare decode step (parity 0): {e}"))?,
             decode_step
-                .prepare_launch(&addrs.model_bindings(&decode_step, 1)?)
+                .prepare_launch(&addrs.model_bindings(&decode_step, true)?)
                 .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
         ];
         let stage_io = dev
@@ -988,6 +1019,7 @@ impl Qwen4Engine {
             hbm_bytes,
             vocab,
             last_reset_ms: 0.0,
+            check: (0, 0),
             _arenas: arenas,
             dev,
             api,
@@ -1033,13 +1065,14 @@ impl Qwen4Engine {
     }
 
 
-    /// Zeroes the side of every state pair that a request's first pass reads (side 0).
+    /// Zeroes the buffer of every state pair that a request's first pass (parity `false`) reads.
     fn reset_state(&mut self) -> Result<(), String> {
         let t0 = Instant::now();
+        let first = usize::from(crate::verified::q4_pair_slot(false, false));
         for (name, a) in &self.addrs.pairs {
             let bytes = self.addrs.pair_bytes.get(name).copied().unwrap_or(0);
             self.dev
-                .zero_hbm_compute(a[0], bytes & !3)
+                .zero_hbm_compute(a[first], bytes & !3)
                 .map_err(|e| format!("zero state {name}: {e}"))?;
         }
         self.last_reset_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1098,29 +1131,24 @@ impl Qwen4Engine {
             .map_err(|e| format!("launch {}: {e}", r.name))
     }
 
-    /// The token after the row whose logits the last launch wrote: the device argmax, or a host
-    /// sample of the logits at sequence position `seq_pos`.
-    fn pick(&mut self, params: &GenParams, seq_pos: u64) -> Result<i32, String> {
-        if params.temperature <= 0.0 {
-            let a = self.addrs.scratch("tokens")?;
-            self.dev
-                .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
-                .map_err(|e| format!("read token D2H: {e}"))?;
-            let s = self.stage_io.as_slice();
-            return Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]));
-        }
+    /// The BF16 logits row the last launch wrote, read back to the host.
+    fn logits_row(&mut self) -> Result<Vec<u16>, String> {
         let vocab = self.vocab as usize;
         let a = self.addrs.scratch("logits")?;
         self.dev
             .copy_d2h_pinned_sync(a, &mut self.stage_io, vocab * 2)
             .map_err(|e| format!("read logits D2H: {e}"))?;
-        let bf16: Vec<u16> = self.stage_io.as_slice()[..vocab * 2]
+        Ok(self.stage_io.as_slice()[..vocab * 2]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        let dev_sp = SampleParams {
+            .collect())
+    }
+
+    /// The request's sampler parameters in the device layout (`row_logprobs` and `sample_row`).
+    fn dev_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
+        SampleParams {
             temperature: params.temperature,
             top_k: params.top_k,
             top_p: params.top_p,
@@ -1129,8 +1157,127 @@ impl Qwen4Engine {
             coupled: params.coupled,
             draft_trunc: params.draft_trunc,
         }
-        .to_dev(self.vocab);
-        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos as u32, true).token as i32)
+        .to_dev(self.vocab)
+    }
+
+    /// The token after the row whose logits the last launch wrote: the device argmax, or a host
+    /// sample of the logits at sequence position `seq_pos`. Also returns the logits row when it
+    /// was read.
+    fn pick(&mut self, params: &GenParams, seq_pos: u64) -> Result<(i32, Option<Vec<u16>>), String> {
+        if params.temperature <= 0.0 {
+            let a = self.addrs.scratch("tokens")?;
+            self.dev
+                .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
+                .map_err(|e| format!("read token D2H: {e}"))?;
+            let s = self.stage_io.as_slice();
+            return Ok((i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None));
+        }
+        let bf16 = self.logits_row()?;
+        let dev_sp = self.dev_params(params);
+        let token = sample_row(&bf16, &dev_sp, 0, seq_pos as u32, true).token as i32;
+        if params.sample_check {
+            self.check_row(&bf16, params.temperature)?;
+        }
+        Ok((token, Some(bf16)))
+    }
+
+    /// The token generated position `gen_pos` emits, from the engine's own `picked` token and
+    /// its logits row (`row`, when `pick` read it): under teacher forcing the forced token
+    /// (a disagreement is recorded in `forks` with both logits), and with a log-probability tap
+    /// the emitted token's entry pushed before it is handed over.
+    fn emit(
+        &mut self,
+        params: &GenParams,
+        gen_pos: usize,
+        picked: (i32, Option<Vec<u16>>),
+        forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
+    ) -> Result<i32, String> {
+        let (engine_tok, mut row) = picked;
+        let forced = params
+            .force_tokens
+            .as_ref()
+            .and_then(|f| f.get(gen_pos).copied());
+        let token = forced.unwrap_or(engine_tok);
+        // `--verbose` under teacher forcing prints every position's top logits, for comparing a
+        // forced run with a reference position by position
+        let trace = self.verbose && forced.is_some();
+        let need_row =
+            trace || params.logprobs.is_some() || forced.is_some_and(|f| f != engine_tok);
+        if need_row && row.is_none() {
+            row = Some(self.logits_row()?);
+        }
+        if let (true, Some(r)) = (trace, row.as_deref()) {
+            let logits: Vec<f32> = r.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            let k = 20.min(order.len());
+            order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
+                logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
+            });
+            order.truncate(k);
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+            let top: Vec<String> = order.iter().map(|&i| format!("{i}:{}", logits[i])).collect();
+            eprintln!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
+        }
+        if let (Some(f), Some(r)) = (forced, row.as_deref()) {
+            if f != engine_tok {
+                let logit_of = |t: i32| -> f32 {
+                    r.get(t as usize)
+                        .filter(|_| t >= 0)
+                        .map_or(f32::NAN, |&b| crate::fp8::bf16_to_f32(b))
+                };
+                forks.push(crate::engine::qwen3::ForkRecord {
+                    pos: gen_pos,
+                    engine_token: engine_tok,
+                    forced_token: f,
+                    engine_logit: logit_of(engine_tok),
+                    forced_logit: logit_of(f),
+                });
+            }
+        }
+        if let (Some(tap), Some(r)) = (params.logprobs.as_ref(), row.as_deref()) {
+            let dev_sp = self.dev_params(params);
+            tap.push(crate::logprobs::row_logprobs_u16(r, &dev_sp, token, tap.top));
+        }
+        Ok(token)
+    }
+
+    /// `--sample-check` on a sampled row: the card's argmax of the row against the host's argmax
+    /// of the logits read back (they must agree, or the host samples from other logits than the
+    /// card computed), and with `--verbose` the shape of the first rows' distribution.
+    fn check_row(&mut self, bf16: &[u16], temperature: f32) -> Result<(), String> {
+        let logits: Vec<f32> = bf16.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        let k = 20.min(order.len());
+        order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
+            logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
+        });
+        order.truncate(k);
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let a = self.addrs.scratch("tokens")?;
+        self.dev
+            .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
+            .map_err(|e| format!("read token D2H: {e}"))?;
+        let s = self.stage_io.as_slice();
+        let card = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        self.check.0 += 1;
+        if order.first().map(|&i| i as i32) != Some(card) {
+            self.check.1 += 1;
+        }
+        if self.verbose && self.check.0 <= 8 {
+            let t = temperature.max(1e-6) as f64;
+            let m = logits[order[0]] as f64;
+            let z: f64 = logits.iter().map(|&x| ((x as f64 - m) / t).exp()).sum();
+            let top: f64 = order.iter().map(|&i| ((logits[i] as f64 - m) / t).exp()).sum::<f64>() / z;
+            eprintln!(
+                "[gaudium] qwen4 sample check row {}: card argmax {card}, host top {:?} logits {:?}, p(top1)={:.3} p(top20)={:.3} at T={temperature}",
+                self.check.0,
+                &order[..3.min(order.len())],
+                order[..3.min(order.len())].iter().map(|&i| logits[i]).collect::<Vec<_>>(),
+                1.0 / z,
+                top
+            );
+        }
+        Ok(())
     }
 
     /// Runs the prompt through every layer in ladder tiles and the last row through the readout.
@@ -1141,12 +1288,12 @@ impl Qwen4Engine {
         prompt: &[i32],
         ctx: &mut Option<PleContext>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(usize, f64, u64, bool), String> {
-        let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile);
+    ) -> Result<(bool, f64, u64, bool), String> {
+        let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile)?;
         let rw = hc_stream_width(&self.spec);
         let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
         let n_layers = self.spec.n_layers as usize;
-        let (mut parity, mut pos, mut compile_ms, mut launches) = (0usize, 0usize, 0.0f64, 0u64);
+        let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
         let mut last = (r_bufs[0], 1u64);
         for &t in &tiles {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1198,11 +1345,11 @@ impl Qwen4Engine {
                 launches += 1;
             }
             last = (r_bufs[cur], t);
-            parity = 1 - parity;
+            parity = crate::verified::q4_next_parity(parity);
             pos += t as usize;
         }
         // the readout of the last prompt row
-        let r_last = last.0 + (last.1 - 1) * rw * 2;
+        let r_last = last.0 + crate::verified::q4_last_row_off(last.1, rw * 2);
         let m = self
             .addrs
             .layer_bindings(&self.head_t1, 0, parity, &[("R_last", r_last)])?;
@@ -1234,8 +1381,16 @@ impl Qwen4Engine {
         if !crate::verified::pen_path_allowed(params.host_picked(), false) {
             return Err("sampling penalties, logit_bias and structured output are not applied by the Qwen4-MoE engine yet".into());
         }
-        if params.force_tokens.is_some() {
-            return Err("teacher forcing is not wired up for the Qwen4-MoE engine yet".into());
+        if let Some(&bad) = params
+            .force_tokens
+            .iter()
+            .flatten()
+            .find(|&&id| id < 0 || (id as u64) >= self.vocab)
+        {
+            return Err(format!(
+                "forced token id {bad} is outside the vocabulary (0..{})",
+                self.vocab
+            ));
         }
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
@@ -1249,6 +1404,7 @@ impl Qwen4Engine {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
         self.reset_state()?;
+        self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
         let (mut parity, compile_ms, mut launches, cancelled) =
@@ -1265,7 +1421,9 @@ impl Qwen4Engine {
             return Ok(report);
         }
         let prompt_len = prompt_ids.len() as u64;
-        let first = self.pick(params, prompt_len - 1)?;
+        let mut forks = Vec::new();
+        let picked = self.pick(params, prompt_len - 1)?;
+        let first = self.emit(params, 0, picked, &mut forks)?;
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let pf_ms = (ttft_ms - compile_ms).max(1e-9);
         report.ttft_ms = ttft_ms;
@@ -1288,19 +1446,17 @@ impl Qwen4Engine {
                 break;
             }
             let cursor = decode_input(&generated);
-            if cursor >= self.max_ctx {
-                break;
-            }
             let pieces = self.step_inputs(&[cur], cursor, &mut ctx)?;
             self.copy_in(&pieces)?;
             self.decode_step
-                .launch_prepared(&self.dev, &self.decode_launches[parity])
+                .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;
             self.sync()?;
-            parity = 1 - parity;
+            parity = crate::verified::q4_next_parity(parity);
             launches += 1;
             steps += 1;
-            let next = self.pick(params, cursor)?;
+            let picked = self.pick(params, cursor)?;
+            let next = self.emit(params, generated.len(), picked, &mut forks)?;
             budget.record_emitted(1);
             generated.push(next);
             on_token(next);
@@ -1320,6 +1476,8 @@ impl Qwen4Engine {
         report.stopped_by_eos = stopped_by_eos;
         report.stopped_by_cancel = stopped_by_cancel;
         report.generated_tokens = generated;
+        report.forks = forks;
+        (report.sample_check_rows, report.sample_check_mismatches) = self.check;
         if self.verbose {
             eprintln!(
                 "[gaudium] qwen4: prompt {} tok, TTFT {:.1} ms ({:.1} tok/s, {:.1} ms compiling), decode {} steps at {:.2} ms/step",
@@ -1456,18 +1614,22 @@ mod tests {
     fn prefill_tiles_cover_every_length_widest_first() {
         for max in [1u64, 4, 16, 64] {
             for n in [1u64, 2, 3, 5, 7, 15, 31, 63, 64, 65, 100, 255, 1025] {
-                let t = decompose_prefill_tiles(n, max);
+                let t = decompose_prefill_tiles(n, max).unwrap();
                 assert_eq!(t.iter().sum::<u64>(), n, "n={n} max={max}");
                 assert!(t.iter().all(|&w| Q4_TILE_LADDER.contains(&w) && w <= max));
                 assert!(t.windows(2).all(|w| w[0] >= w[1]), "n={n}: {t:?}");
             }
         }
-        assert_eq!(decompose_prefill_tiles(0, 64), Vec::<u64>::new());
+        assert_eq!(decompose_prefill_tiles(0, 64).unwrap(), Vec::<u64>::new());
+        assert!(decompose_prefill_tiles(5, 0).is_err());
+        // today's ladder: 100 rows run as 64 + 32 + 4
+        assert_eq!(decompose_prefill_tiles(100, 64).unwrap(), vec![64, 32, 4]);
+        assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
     }
 
     #[test]
     fn ladder_tile_rounds_down_into_the_ladder() {
-        assert_eq!(ladder_tile(0), 1);
+        assert_eq!(ladder_tile(0), Q4_MAX_PREFILL_TILE);
         assert_eq!(ladder_tile(3), 1);
         assert_eq!(ladder_tile(48), 32);
         assert_eq!(ladder_tile(512), Q4_MAX_PREFILL_TILE);
@@ -1495,8 +1657,8 @@ mod tests {
     fn decode_step_binds_both_parities() {
         let (spec, _, _, addrs, step, _) = planned(64);
         let n = names(&step);
-        let m0 = addrs.model_names("step", n.iter().map(String::as_str), 0).unwrap();
-        let m1 = addrs.model_names("step", n.iter().map(String::as_str), 1).unwrap();
+        let m0 = addrs.model_names("step", n.iter().map(String::as_str), false).unwrap();
+        let m1 = addrs.model_names("step", n.iter().map(String::as_str), true).unwrap();
         assert!(distinct(&m0) && distinct(&m1));
         for l in (0..spec.n_layers as usize).filter(|&l| !spec.is_full_attention_layer(l)) {
             for (i, o) in [("cs_in", "cs_out"), ("S_in", "S_out")] {
@@ -1516,7 +1678,7 @@ mod tests {
         let (spec, ple_layers, _, addrs, step, tg) = planned(64);
         let sn = names(&step);
         let fixed = [("R_in", 9_000_001u64), ("R_out", 9_000_002u64), ("ple_emb", 9_000_003u64)];
-        for parity in 0..2 {
+        for parity in [false, true] {
             let dec = addrs.model_names("step", sn.iter().map(String::as_str), parity).unwrap();
             for l in 0..spec.n_layers as usize {
                 let mut recipes = vec![if spec.is_full_attention_layer(l) { &tg.qsa } else { &tg.gdn }];
@@ -1542,13 +1704,40 @@ mod tests {
         }
     }
 
+    /// Every weight the graphs bind is one the packer uploads: none is left in zero-filled
+    /// scratch (the final mixer's projections once were, which halved every logit).
+    #[test]
+    fn no_weight_is_planned_as_scratch() {
+        for tile in [1, 64] {
+            let (_, _, plan, ..) = planned(tile);
+            plan.check_scratch_names().unwrap();
+            for n in ["F_hc_norm_w", "F_hc_W_dn", "F_hc_W_up", "W_lm"] {
+                assert!(plan.weights.contains_key(n), "{n} is not planned as a weight");
+            }
+        }
+        assert!(weight_named("F_hc_W_dn") && weight_named("L3_ahc_W_inj"));
+        assert!(weight_named("F_hc_norm_w") && weight_named("L0_ple_nk_w"));
+        for n in ["R_in", "L1_ple_emb", "logits", "L3_rw", "L3_mlp_r", "x0"] {
+            assert!(!weight_named(n), "{n}");
+        }
+        let mut p = Q4Plan::default();
+        p.scratch.insert("F_hc_W_bogus".into(), 2);
+        assert!(p.check_scratch_names().is_err());
+    }
+
     #[test]
     fn plan_counts_two_buffers_per_state_pair() {
         let (spec, ple_layers, plan, _, _, _) = planned(64);
         let linear = layers_of(&spec, &ple_layers, LayerSet::Linear).len();
         assert_eq!(plan.pairs.len(), 2 * linear + ple_layers.len());
-        let one = |_b: u64| Ok(1u64);
-        assert_eq!(plan.state_bytes(&one).unwrap(), 2 * plan.pairs.len() as u64 + plan.ckpts.len() as u64);
+        let unit = crate::verified::ikh_buf_unit();
+        let fits_unit = plan.pairs.values().chain(plan.ckpts.values()).all(|&b| b <= unit);
+        if fits_unit {
+            assert_eq!(plan.state_bytes().unwrap(), unit * (2 * plan.pairs.len() + plan.ckpts.len()) as u64);
+        }
+        let pairs: u64 = plan.pairs.values().map(|&b| planned_bytes(b).unwrap()).sum();
+        let ckpts: u64 = plan.ckpts.values().map(|&b| planned_bytes(b).unwrap()).sum();
+        assert_eq!(plan.state_bytes().unwrap(), 2 * pairs + ckpts);
         // the prefill residual pair holds a full tile, the readout's row is bound into it
         assert_eq!(plan.scratch["R_in"], hc_stream_width(&spec) * 64 * 2);
         assert!(!plan.scratch.contains_key("R_last"));

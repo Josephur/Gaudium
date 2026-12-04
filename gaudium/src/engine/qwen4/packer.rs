@@ -10,8 +10,8 @@
 //! | device name          | checkpoint tensor (under the text prefix)                    | device form |
 //! |----------------------|--------------------------------------------------------------|-------------|
 //! | `F_hc_norm_w`        | `hyper_connection_mixer.hc_norm.weight` `[RW]`               | BF16 as stored (Synapse `{H, S}`; the kernel adds `1`) |
-//! | `F_W_hc_dn`          | `hyper_connection_mixer.input_mix_weight_down.weight` `[LR, RW]` | BF16, every element times `1 / S` |
-//! | `F_W_hc_up`          | `hyper_connection_mixer.input_mix_weight_up.weight` `[RW, LR]` | BF16 as stored |
+//! | `F_hc_W_dn`          | `hyper_connection_mixer.input_mix_weight_down.weight` `[LR, RW]` | BF16, every element times `1 / S` |
+//! | `F_hc_W_up`          | `hyper_connection_mixer.input_mix_weight_up.weight` `[RW, LR]` | BF16 as stored |
 //! | `q4_quarter`         | (constant)                                                   | one BF16 `1 / S` |
 //! | `L<l>_{a,m}hc_norm_w`| `layers.<l>.{attn,mlp}_hyper_connection.hc_norm.weight` `[RW]` | BF16 as stored |
 //! | `L<l>_{a,m}hc_W_dn`  | `....input_mix_weight_down.weight` `[LR, RW]`                | BF16 times `1 / S` |
@@ -60,7 +60,7 @@ const Q4_LAYER_SUFFIXES: [&str; 17] = [
 ];
 
 /// Global Qwen4 device tensors this packer builds.
-const Q4_GLOBALS: [&str; 4] = ["F_hc_norm_w", "F_W_hc_dn", "F_W_hc_up", "q4_quarter"];
+const Q4_GLOBALS: [&str; 4] = ["F_hc_norm_w", "F_hc_W_dn", "F_hc_W_up", "q4_quarter"];
 
 /// Device weight or table of a Qwen4 model: the Qwen4 tensors of this packer, the RoPE tables
 /// and every tensor of the shared packer.
@@ -310,8 +310,8 @@ impl<'a> Qwen4Packer<'a> {
         let pfx_mixer = "hyper_connection_mixer.";
         match name {
             "F_hc_norm_w" => return self.hc_tensor(pfx_mixer, "norm_w"),
-            "F_W_hc_dn" => return self.hc_tensor(pfx_mixer, "W_dn"),
-            "F_W_hc_up" => return self.hc_tensor(pfx_mixer, "W_up"),
+            "F_hc_W_dn" => return self.hc_tensor(pfx_mixer, "W_dn"),
+            "F_hc_W_up" => return self.hc_tensor(pfx_mixer, "W_up"),
             "q4_quarter" => {
                 let v = f32_to_bf16_rne(self.inv_streams()?);
                 return Ok(Cow::Owned(v.to_le_bytes().to_vec()));
@@ -459,8 +459,8 @@ mod tests {
     fn names_are_q4_weights() {
         for n in [
             "F_hc_norm_w",
-            "F_W_hc_dn",
-            "F_W_hc_up",
+            "F_hc_W_dn",
+            "F_hc_W_up",
             "q4_quarter",
             "rope_c",
             "rope_s",
@@ -530,13 +530,13 @@ mod tests {
         // -- globals
         assert_eq!(pk("F_hc_norm_w"), raw("hyper_connection_mixer.hc_norm.weight"));
         assert_eq!(pk("F_hc_norm_w").len() as u64, rw * 2);
-        let dn = pk("F_W_hc_dn");
+        let dn = pk("F_hc_W_dn");
         assert_eq!(dn.len() as u64, lr * rw * 2);
         let src = rd_bf16(&raw("hyper_connection_mixer.input_mix_weight_down.weight"));
         for (a, b) in rd_bf16(&dn).iter().zip(&src) {
             assert_eq!(*a, *b / 4.0);
         }
-        assert_eq!(pk("F_W_hc_up"), raw("hyper_connection_mixer.input_mix_weight_up.weight"));
+        assert_eq!(pk("F_hc_W_up"), raw("hyper_connection_mixer.input_mix_weight_up.weight"));
         assert_eq!(pk("q4_quarter"), 0x3E80u16.to_le_bytes());
         assert_eq!(
             pk("embed_table"),

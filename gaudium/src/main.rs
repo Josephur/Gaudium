@@ -499,8 +499,8 @@ fn print_usage() {
          \x20                       answer token is masked to what the schema admits;\n\
          \x20                       the reasoning stays free\n\
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
-         \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
-         \x20                       (faster decode, its own token stream)\n\
+         \x20                       Inkling 2 and Qwen4-MoE when supported, dense otherwise),\n\
+         \x20                       dense or routed (faster decode, its own token stream)\n\
          \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at\n\
          \x20                       most MB MiB of HBM, the prefill's staging included (0 = off);\n\
          \x20                       --moe-cache-tier says where the rest is kept\n\
@@ -1121,10 +1121,10 @@ fn print_usage() {
          \x20                       its prefill runs 256-row tiles)\n\
          \x20 --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt)\n\
-         \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 when\n\
-         \x20                       geometry fits, else dense), dense (one masked wide MLP per\n\
-         \x20                       layer) or routed (only the selected experts are read; its own\n\
-         \x20                       token stream)\n\
+         \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and\n\
+         \x20                       Qwen4-MoE when the geometry fits, else dense), dense (one\n\
+         \x20                       masked wide MLP per layer) or routed (only the selected experts\n\
+         \x20                       are read; its own token stream)\n\
          \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,\n\
          \x20                       the prefill's staging included (0 = off, the default)\n\
          \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\

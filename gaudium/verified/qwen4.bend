@@ -754,3 +754,111 @@ law q4_qsa_gather_slots_tight:
 
 def q4_qsa_gather_slots_tight(nblk):
   L.nat_align_down_le(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 127n)
+
+# ============================================================================
+# Engine runtime: prefill tiles, the readout row, recurrent-state pairs
+# ============================================================================
+
+# One less than the ladder tile for `n` rows: the widest of 64, 32, 16, 8 and 4 rows that is not
+# above `n`, else 1 row. The ladder keeps the set of compiled tile widths small; any width runs.
+def q4_ladder_pred(+n: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))))
+
+# Prompt rows the next prefill tile carries: the ladder tile for the rows `left`, at most `cap`
+# (the planned tile). Exact rows, never padded: the recurrent state would take the padding in.
+def q4_tile_take(+left: Nat, +cap: Nat) -> Nat:
+  Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap))))
+
+# Byte offset of the last row of a tile of `rows` rows of `row_bytes` bytes each (the activation
+# buffers are row-major `{width, rows}`).
+def q4_last_row_off(+rows: Nat, +row_bytes: Nat) -> Nat:
+  Nat.mul(Nat.sub(rows, 1n), row_bytes)
+
+# The buffer of a recurrent-state pair a pass binds: side `out` (False: the pass's input, True:
+# its output) at state parity `p` (False: buffer 0 is the input).
+def q4_pair_slot(out: Bool, p: Bool) -> Bool:
+  Bool.xor(out, p)
+
+# The state parity of the pass after a pass at parity `p`.
+def q4_next_parity(p: Bool) -> Bool:
+  Bool.not(p)
+
+# promise: a prefill tile never carries more prompt rows than are left.
+# harm: a tile past the prompt's end reads ids past the prompt and writes KV and recurrent state for tokens that do not exist.
+# catches: the rows-left bound dropped (the ladder tile of the cap alone)
+law q4_tile_take_le_left:
+  for +left: Nat
+  for +cap: Nat
+  {Nat.is_le(q4_tile_take(left, cap), left) == True{} : Bool}
+
+def q4_tile_take_le_left(left, cap):
+  L.nat_le_trans(Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), Nat.min(left, cap), left, L.nat_min_le_l(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), L.nat_min_le_l(left, cap))
+
+# promise: a prefill tile never carries more rows than the planned tile, whose row buffers it writes.
+# harm: a wider tile writes its activations past the end of the planned row buffers.
+# catches: the cap dropped (the ladder tile of the rows left alone)
+law q4_tile_take_le_cap:
+  for +left: Nat
+  for +cap: Nat
+  {Nat.is_le(q4_tile_take(left, cap), cap) == True{} : Bool}
+
+def q4_tile_take_le_cap(left, cap):
+  L.nat_le_trans(Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), Nat.min(left, cap), cap, L.nat_min_le_l(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), L.nat_min_le_r(left, cap))
+
+# promise: while prompt rows are left and the planned tile holds a row, the next prefill tile carries at least one row, so prefill ends.
+# harm: a tile of zero rows loops forever without moving through the prompt.
+# catches: the one-row step of the ladder returning 0 rows (the succ dropped)
+law q4_tile_take_progress:
+  for +lp: Nat
+  for +cp: Nat
+  {Nat.is_gt(q4_tile_take(1n+lp, 1n+cp), 0n) == True{} : Bool}
+
+def q4_tile_take_progress(lp, cp):
+  {==}
+
+# promise: the readout reads the tile's last row: the row ends exactly where the tile's rows end.
+# harm: a row past the tile (or an earlier row) is not the last prompt token, and the first generated token is picked from it.
+# catches: the offset of row `rows` instead of row `rows - 1`
+law q4_last_row_ends_tile:
+  for +k: Nat
+  for +b: Nat
+  {Nat.add(q4_last_row_off(1n+k, b), b) == Nat.mul(1n+k, b) : Nat}
+
+def q4_sub_zero_rev(+a: Nat) -> {a == Nat.sub(a, 0n) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def q4_last_row_ends_tile(k, b):
+  %q4_sub_zero_rev(k) : {Nat.add(Nat.mul(_, b), b) == Nat.add(b, Nat.mul(k, b)) : Nat}
+  L.nat_add_comm(Nat.mul(k, b), b)
+
+# promise: a pass writes the other buffer of a recurrent-state pair than the one it reads.
+# harm: the state kernels read state they are overwriting in the same launch, and the launch check refuses a buffer bound twice.
+# catches: the output side bound to the parity's buffer (xor replaced by the parity alone)
+law q4_pair_in_out_differ:
+  for p: Bool
+  {q4_pair_slot(True{}, p) == Bool.not(q4_pair_slot(False{}, p)) : Bool}
+
+def q4_pair_in_out_differ(p):
+  match p:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: the pass after a pass reads the buffer that pass wrote.
+# harm: decode resumes from the recurrent state before the last pass, and the stream leaves the K=0 reference.
+# catches: the parity not flipped between passes (q4_next_parity returning p)
+law q4_next_pass_reads_written:
+  for p: Bool
+  {q4_pair_slot(False{}, q4_next_parity(p)) == q4_pair_slot(True{}, p) : Bool}
+
+def q4_next_pass_reads_written(p):
+  match p:
+    case True{}:
+      {==}
+    case False{}:
+      {==}

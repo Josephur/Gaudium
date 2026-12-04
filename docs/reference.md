@@ -470,8 +470,8 @@ Serve options:
                         answer token is masked to what the schema admits;
                         the reasoning stays free
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
-                        Inkling 2 when supported, dense otherwise), dense or routed
-                        (faster decode, its own token stream)
+                        Inkling 2 and Qwen4-MoE when supported, dense otherwise),
+                        dense or routed (faster decode, its own token stream)
   --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at
                         most MB MiB of HBM, the prefill's staging included (0 = off);
                         --moe-cache-tier says where the rest is kept
@@ -1092,10 +1092,10 @@ Generate options:
                         its prefill runs 256-row tiles)
   --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:
                         <model_dir>-gaudium-pc/kv_scales.txt)
-  --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 when
-                        geometry fits, else dense), dense (one masked wide MLP per
-                        layer) or routed (only the selected experts are read; its own
-                        token stream)
+  --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and
+                        Qwen4-MoE when the geometry fits, else dense), dense (one
+                        masked wide MLP per layer) or routed (only the selected experts
+                        are read; its own token stream)
   --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,
                         the prefill's staging included (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
