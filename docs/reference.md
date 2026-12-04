@@ -486,8 +486,11 @@ Serve options:
                         (default: on for Qwen3.5-MoE with K=0, its MTP head, or a
                         DFlash2 drafter, dense or routed, text or vision, and
                         uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
-                        to force one lane). Host-spilled expert slots stay at one
-                        lane. Its batched steps take minutes each to compile and a
+                        to force one lane). Compatibility: because it defaults to on,
+                        existing --parallel > 1 loads reject host-picked sampling
+                        penalties, logit_bias, and structured output with HTTP 400
+                        unless <id>=off is set. Host-spilled expert slots stay at
+                        one lane. Its batched steps take minutes each to compile and a
                         load or a request waits for them: run --serve --build-cache
                         with the same options first. Several streams gain with K=0
                         or MTP; with a DFlash2 drafter one lane serves as many tokens
@@ -1082,11 +1085,12 @@ Generate options:
                         full-tile prefill of every chunk count, and what the given
                         prompts and images launch (their last tiles, image tiles and
                         image sizes); it plans the widest prefill tile
-  --build-cache-chunks <csv>  With --build-cache on a mixture-of-experts model (--spec or
-                        --parallel): compile the speculative or batched step recipes
-                        of exactly these KV chunk counts (ceil(position / 4096))
-                        instead of all of them; routed-form steps take tens of
-                        seconds each
+  --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
+                        --generate load with --spec: compile the speculative step
+                        recipes of exactly these KV chunk counts (ceil(position /
+                        4096)) instead of all of them (use --serve --build-cache to
+                        precompile --parallel lane recipes); routed-form steps take
+                        tens of seconds each
   --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 included, is quantised at load per

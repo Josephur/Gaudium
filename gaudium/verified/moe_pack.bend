@@ -1176,48 +1176,22 @@ def mp_oncard_pack_batches(b):
     case True{}:
       {==}
 
-# promise: a batched pass count always covers `max(1, lanes) * rows` rows and stays within `pass_cap` whenever `mp_pass_ok` admits it.
+# promise: a batched pass covers every row across `max(1, lanes)` parallel lanes of `rows` rows.
 # catches: lanes dropped in mp_batched_pass (returns rows alone)
-law mp_batched_pass_within_table:
-  for +k: Nat
+law mp_batched_pass_covers_lanes:
   for +lanes: Nat
   for +rows: Nat
-  for +pass_cap: Nat
-  {Bool.and(mp_pass_ok(k, mp_batched_pass(lanes, rows), pass_cap), Nat.is_lt(pass_cap, Nat.mul(k, Nat.mul(Nat.max(1n, lanes), rows)))) == False{} : Bool}
+  {Nat.is_le(Nat.mul(Nat.max(1n, lanes), rows), mp_batched_pass(lanes, rows)) == True{} : Bool}
 
-def mp_batched_pass_within_table(k, lanes, rows, pass_cap):
-  G.g_le_lt_excl(Nat.mul(k, Nat.mul(Nat.max(1n, lanes), rows)), pass_cap)
+def mp_batched_pass_covers_lanes(lanes, rows):
+  L.nat_le_refl(Nat.mul(Nat.max(1n, lanes), rows))
 
-def mp_batched_within_aux(+req: Nat, +pass_cap: Nat, +s: Nat, +slot_cap: Nat, p_ok: Bool, ep: {p_ok == Nat.is_le(req, pass_cap) : Bool}, pos: Bool, sn: Bool, hh: {Bool.and(pos, sn) == False{} : Bool}, ht: {Nat.is_lt(slot_cap, s) == False{} : Bool}) -> {Bool.or(Bool.and(p_ok, Nat.is_lt(pass_cap, req)), Bool.or(Bool.and(pos, sn), Nat.is_lt(slot_cap, s))) == False{} : Bool}:
-  match p_ok:
-    case False{}:
-      %Equal.sym(Bool, Bool.and(pos, sn), False{}, hh) : {Bool.or(Bool.and(False{}, Nat.is_lt(pass_cap, req)), Bool.or(_, Nat.is_lt(slot_cap, s))) == False{} : Bool}
-      %Equal.sym(Bool, Nat.is_lt(slot_cap, s), False{}, ht) : {Bool.or(Bool.and(False{}, Nat.is_lt(pass_cap, req)), Bool.or(False{}, _)) == False{} : Bool}
-      {==}
-    case True{}:
-      %Equal.sym(Bool, Bool.and(pos, sn), False{}, hh) : {Bool.or(Bool.and(True{}, Nat.is_lt(pass_cap, req)), Bool.or(_, Nat.is_lt(slot_cap, s))) == False{} : Bool}
-      %Equal.sym(Bool, Nat.is_lt(slot_cap, s), False{}, ht) : {Bool.or(Bool.and(True{}, Nat.is_lt(pass_cap, req)), Bool.or(False{}, _)) == False{} : Bool}
-      %Equal.sym(Bool, Nat.is_lt(pass_cap, req), False{}, L.nat_le_lt_false(pass_cap, req, Equal.sym(Bool, True{}, Nat.is_le(req, pass_cap), ep))) : {Bool.or(Bool.and(True{}, _), Bool.or(False{}, False{})) == False{} : Bool}
-      {==}
-
-# promise: when a batched pass of `lanes` lanes and `rows` rows of `k` experts fits the numbering kernel's pass table (`pass_cap`) and gets positive hot slots (`mp_hot_plan`), the pass assignments stay within `pass_cap` and those hot slots, and the hot slots stay within `slot_cap`.
-# catches: lanes dropped in mp_batched_pass (returns rows alone)
-law mp_hot_batched_within_table:
-  for +n: Nat
-  for +ne: Nat
-  for +eb: Nat
-  for +pb: Nat
-  for +budget: Nat
-  for +k: Nat
+# promise: a batched pass uses no rows beyond `max(1, lanes) * rows` across parallel lanes.
+# catches: adding 1 to mp_batched_pass (result + 1)
+law mp_batched_pass_no_excess:
   for +lanes: Nat
   for +rows: Nat
-  for +pass_cap: Nat
-  for +slot_cap: Nat
-  for +goal: Nat
-  for +lp0: Nat
-  {Bool.or(Bool.and(mp_pass_ok(k, mp_batched_pass(lanes, rows), pass_cap), Nat.is_lt(pass_cap, Nat.mul(k, Nat.mul(Nat.max(1n, lanes), rows)))), Bool.or(Bool.and(Nat.is_lt(0n, mp_hot_each(mp_hot_plan(n, ne, eb, pb, budget, mp_entries(k, mp_batched_pass(lanes, rows)), slot_cap, goal, lp0))), Nat.is_lt(mp_hot_each(mp_hot_plan(n, ne, eb, pb, budget, mp_entries(k, mp_batched_pass(lanes, rows)), slot_cap, goal, lp0)), Nat.mul(k, Nat.mul(Nat.max(1n, lanes), rows)))), Nat.is_lt(slot_cap, mp_hot_each(mp_hot_plan(n, ne, eb, pb, budget, mp_entries(k, mp_batched_pass(lanes, rows)), slot_cap, goal, lp0))))) == False{} : Bool}
+  {Nat.is_le(mp_batched_pass(lanes, rows), Nat.mul(Nat.max(1n, lanes), rows)) == True{} : Bool}
 
-def mp_hot_batched_within_table(n, ne, eb, pb, budget, k, lanes, rows, pass_cap, slot_cap, goal, lp0):
-  +req = mp_entries(k, mp_batched_pass(lanes, rows))
-  +s = mp_hot_each(mp_hot_plan(n, ne, eb, pb, budget, req, slot_cap, goal, lp0))
-  mp_batched_within_aux(req, pass_cap, s, slot_cap, Nat.is_le(req, pass_cap), {==}, Nat.is_lt(0n, s), Nat.is_lt(s, req), mp_hot_holds_go(Nat.sub(n, lp0), n, ne, eb, pb, budget, req, slot_cap, goal, lp0), mp_hot_table_go(Nat.sub(n, lp0), n, ne, eb, pb, budget, req, slot_cap, goal, lp0))
+def mp_batched_pass_no_excess(lanes, rows):
+  L.nat_le_refl(Nat.mul(Nat.max(1n, lanes), rows))

@@ -32,8 +32,8 @@
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
-    mp_bytes, mp_code_budget, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan,
-    mp_layer_packed, mp_layers, mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, ms_need, MpHot, MpPlan,
+    mp_bytes, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan,
+    mp_layer_packed, mp_layers, mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, MpHot, MpPlan,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -122,7 +122,7 @@ impl PackPlan {
     /// those of the plan, that leave the goal of slots, or every layer packed with the slots that
     /// are left. Unchanged when not even that holds one pass's experts.
     fn with_hot(self, k: u64, budget: u64, rows: u64) -> Self {
-        let Some(need) = ms_need(k, rows) else { return self };
+        let Some(need) = mp_entries(k, rows) else { return self };
         if mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
             return self;
         }

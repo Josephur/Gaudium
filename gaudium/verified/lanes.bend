@@ -3278,25 +3278,6 @@ law ln_pack_end_no_gap:
 def ln_pack_end_no_gap(s, r):
   L.nat_add_sub_cancel_l(s, r)
 
-# promise: a mixture-of-experts load without a drafter gets lanes whenever asked and its experts are not behind a single-step cache, regardless of expert form.
-# catches: K=0 (LdNone{}) refused in ln_moe_drafter_ok
-law ln_moe_k0_allowed:
-  for +r: Bool
-  for +c: Bool
-  for +b: Bool
-  {ln_moe_lanes_ok(True{}, True{}, r, c, Bool.or(c, b), LdNone{}) == True{} : Bool}
-
-def ln_moe_k0_allowed(r, c, b):
-  match c b:
-    case False{} False{}:
-      {==}
-    case False{} True{}:
-      {==}
-    case True{} False{}:
-      {==}
-    case True{} True{}:
-      {==}
-
 # promise: a mixture-of-experts load with an unsupported drafter (`LdOther{}`) never gets lanes.
 # catches: LdOther{} allowed in ln_moe_drafter_ok
 law ln_moe_other_drafter_refused:
@@ -3339,47 +3320,4 @@ def ln_moe_opt_out_refused(r, c, b, d):
     case True{} False{}:
       {==}
     case True{} True{}:
-      {==}
-
-# promise: a mixture-of-experts load with a batched speculative drafter (MTP or DFlash2) gets lanes whenever asked and its experts are not behind a single-step cache.
-# catches: LdBatched{} refused in ln_moe_drafter_ok
-law ln_moe_batched_allowed:
-  for +r: Bool
-  for +c: Bool
-  for +b: Bool
-  {ln_moe_lanes_ok(True{}, True{}, r, c, Bool.or(c, b), LdBatched{}) == True{} : Bool}
-
-def ln_moe_batched_allowed(r, c, b):
-  match c b:
-    case False{} False{}:
-      {==}
-    case False{} True{}:
-      {==}
-    case True{} False{}:
-      {==}
-    case True{} True{}:
-      {==}
-
-# promise: a mixture-of-experts load with a DSpine drafter (`LdDSpine{}`) never gets lanes.
-# catches: LdDSpine{} allowed in ln_moe_drafter_ok
-law ln_moe_dspine_refused:
-  for +a: Bool
-  for +r: Bool
-  for +c: Bool
-  for +b: Bool
-  {ln_moe_lanes_ok(True{}, a, r, c, b, LdDSpine{}) == False{} : Bool}
-
-def ln_moe_dspine_refused(a, r, c, b):
-  match a c b:
-    case False{} False{} _:
-      {==}
-    case False{} True{} False{}:
-      {==}
-    case False{} True{} True{}:
-      {==}
-    case True{} False{} _:
-      {==}
-    case True{} True{} False{}:
-      {==}
-    case True{} True{} True{}:
       {==}

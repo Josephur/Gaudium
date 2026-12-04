@@ -515,8 +515,11 @@ fn print_usage() {
          \x20                       (default: on for Qwen3.5-MoE with K=0, its MTP head, or a\n\
          \x20                       DFlash2 drafter, dense or routed, text or vision, and\n\
          \x20                       uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off\n\
-         \x20                       to force one lane). Host-spilled expert slots stay at one\n\
-         \x20                       lane. Its batched steps take minutes each to compile and a\n\
+         \x20                       to force one lane). Compatibility: because it defaults to on,\n\
+         \x20                       existing --parallel > 1 loads reject host-picked sampling\n\
+         \x20                       penalties, logit_bias, and structured output with HTTP 400\n\
+         \x20                       unless <id>=off is set. Host-spilled expert slots stay at\n\
+         \x20                       one lane. Its batched steps take minutes each to compile and a\n\
          \x20                       load or a request waits for them: run --serve --build-cache\n\
          \x20                       with the same options first. Several streams gain with K=0\n\
          \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
@@ -1111,11 +1114,12 @@ fn print_usage() {
          \x20                       full-tile prefill of every chunk count, and what the given\n\
          \x20                       prompts and images launch (their last tiles, image tiles and\n\
          \x20                       image sizes); it plans the widest prefill tile\n\
-         \x20 --build-cache-chunks <csv>  With --build-cache on a mixture-of-experts model (--spec or\n\
-         \x20                       --parallel): compile the speculative or batched step recipes\n\
-         \x20                       of exactly these KV chunk counts (ceil(position / 4096))\n\
-         \x20                       instead of all of them; routed-form steps take tens of\n\
-         \x20                       seconds each\n\
+         \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
+         \x20                       --generate load with --spec: compile the speculative step\n\
+         \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
+         \x20                       4096)) instead of all of them (use --serve --build-cache to\n\
+         \x20                       precompile --parallel lane recipes); routed-form steps take\n\
+         \x20                       tens of seconds each\n\
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 included, is quantised at load per\n\
