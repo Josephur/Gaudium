@@ -4,6 +4,7 @@
 
 import Base
 import nat_lemmas.bend as L
+import lemmas.bend as G
 
 # ============================================================================
 # 1. Helper lemmas (erased before Rust codegen)
@@ -833,3 +834,137 @@ def q4_next_pass_reads_written(p):
       {==}
     case False{}:
       {==}
+
+# ============================================================================
+# Speculative decoding with a block drafter (DFlash2)
+# ============================================================================
+
+# Context positions the caches, the RoPE tables and the graphs are planned for: the served
+# context `max_ctx`, plus the rows a speculative step may write past the last admitted position
+# (`step_rows`; 0 without a drafter). Admission stays on `max_ctx`: a step starts at a cursor
+# below it and writes `step_rows` rows from there.
+def q4_spec_rows(+max_ctx: Nat, +step_rows: Nat) -> Nat:
+  Nat.add(max_ctx, step_rows)
+
+# Whether the next speculative step may read state checkpoint `a` (the row the card's verify
+# accepted) of the `slots` checkpoints the step wrote.
+def q4_slot_ok(+a: Nat, +slots: Nat) -> Bool:
+  Nat.is_lt(a, slots)
+
+# Whether a request decodes with the speculative step: the drafter is on for it (`on`), and the
+# request is greedy (the verify keeps the card's argmax), asks for no log-probabilities (the step
+# has no readout of them) and forces no tokens (teacher forcing reads every row of the K = 0 run).
+def q4_spec_path(on: Bool, greedy: Bool, logprobs: Bool, forced: Bool) -> Bool:
+  Bool.and(Bool.and(on, greedy), Bool.not(Bool.or(logprobs, forced)))
+
+# promise: the planned positions hold every row a speculative step writes from a cursor inside the served context.
+# harm: the last steps of a long reply write KV and RoPE rows past the end of their buffers.
+# catches: the step rows dropped (the served context alone)
+law q4_spec_rows_cover_step:
+  for +m: Nat
+  for +s: Nat
+  {Nat.is_le(Nat.add(m, s), q4_spec_rows(m, s)) == True{} : Bool}
+
+def q4_spec_rows_cover_step(m, s):
+  L.nat_le_refl(Nat.add(m, s))
+
+# promise: a checkpoint slot at or past the slots the step wrote is never read.
+# harm: the next step resumes from state no pass wrote, and the stream leaves the K=0 reference.
+# catches: the bound compared with is_le (slot `slots` accepted)
+law q4_slot_ok_refuses_past:
+  for +s: Nat
+  for +e: Nat
+  {q4_slot_ok(Nat.add(s, e), s) == False{} : Bool}
+
+def q4_slot_ok_refuses_past(s, e):
+  G.g_nat_lt_add_r_false(s, e)
+
+# promise: the first checkpoint of a step that wrote any is readable.
+# catches: a constant False (no step ever continues)
+law q4_slot_ok_first:
+  for +sp: Nat
+  {q4_slot_ok(0n, 1n+sp) == True{} : Bool}
+
+def q4_slot_ok_first(sp):
+  {==}
+
+# promise: a request with the drafter off never takes the speculative step.
+# harm: a request that turned speculation off still runs the drafter.
+# catches: the drafter switch ignored
+law q4_spec_path_off:
+  for g: Bool
+  for lp: Bool
+  for f: Bool
+  {q4_spec_path(False{}, g, lp, f) == False{} : Bool}
+
+def q4_spec_path_off(g, lp, f):
+  {==}
+
+# promise: a sampled request never takes the speculative step.
+# harm: the greedy verify replaces sampled tokens with argmax tokens.
+# catches: the greedy check dropped
+law q4_spec_path_greedy_only:
+  for on: Bool
+  for lp: Bool
+  for f: Bool
+  {q4_spec_path(on, False{}, lp, f) == False{} : Bool}
+
+def q4_spec_path_greedy_only(on, lp, f):
+  match on:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: a request that asks for log-probabilities never takes the speculative step.
+# harm: the reply comes back without the log-probabilities it asked for.
+# catches: the log-probability check dropped
+law q4_spec_path_no_logprobs:
+  for on: Bool
+  for g: Bool
+  for f: Bool
+  {q4_spec_path(on, g, True{}, f) == False{} : Bool}
+
+def q4_spec_path_no_logprobs(on, g, f):
+  match on:
+    case True{}:
+      match g:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      {==}
+
+# promise: a teacher-forced request never takes the speculative step.
+# harm: the forced tokens are ignored and the forks against the reference are never recorded.
+# catches: the forced-token check dropped
+law q4_spec_path_no_forced:
+  for on: Bool
+  for g: Bool
+  for lp: Bool
+  {q4_spec_path(on, g, lp, True{}) == False{} : Bool}
+
+def q4_spec_path_no_forced(on, g, lp):
+  match on:
+    case True{}:
+      match g:
+        case True{}:
+          match lp:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case False{}:
+          {==}
+    case False{}:
+      {==}
+
+# promise: a greedy request with the drafter on, no log-probabilities and no forced tokens takes the speculative step.
+# catches: a constant False (the drafter never runs)
+law q4_spec_path_runs:
+  for w: Bool
+  {q4_spec_path(True{}, True{}, False{}, False{}) == True{} : Bool}
+
+def q4_spec_path_runs(w):
+  {==}

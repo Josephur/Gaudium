@@ -20,6 +20,12 @@
 //!   sealed with the shared workspace.
 //! - **PLE rows** are looked up on the host (positioned reads of the checkpoint shards) and copied
 //!   in with the step's ids and cursor.
+//! - **Speculative decoding** (`--draft-model` with a DFlash2 drafter): each prefill tile also
+//!   averages the four residual streams of every tapped layer into the drafter's tap rows and runs
+//!   the drafter's context pass. Decode is the drafter's first block, then one launch per step
+//!   that verifies the block (every layer with a state checkpoint per row), accepts the longest
+//!   matching prefix on the card and drafts the next block. The next step reads the state
+//!   checkpoint of the accepted row, so a rejected draft never reaches the state.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -30,10 +36,12 @@ use std::time::Instant;
 use crate::core::budget::SequenceBudget;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::engine::fp8_graph::WeightPrecision;
+use crate::engine::qwen3::spec::dflash2::{self, DFlash2};
 use crate::engine::fp8_pack::{cache_dir_of, ExtPacker};
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3::KV_CHUNK;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, PleContext, Qwen4Ple};
+use crate::engine::qwen3::spec::SpecMethod;
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::json::parse_json;
 use crate::kernels::KernelEnv;
@@ -52,8 +60,9 @@ pub mod ref_twin;
 
 use graphs::{
     build_q4_decode_step_graph, build_q4_embed_graph, build_q4_hc_expand_graph,
-    build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph, build_q4_prefill_ple_graph,
-    build_q4_prefill_qsa_layer_graph, hc_stream_width, qwen4_required_elfs, validated_ple_layers,
+    build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
+    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
+    build_q4_spec_dflash2_step_graph, hc_stream_width, qwen4_required_elfs, validated_ple_layers,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
@@ -149,8 +158,11 @@ enum BufKind {
 }
 
 fn classify(name: &str) -> BufKind {
-    if is_q4_weight_or_table(name) {
+    if is_q4_weight_or_table(name) || is_drafter_table(name) {
         return BufKind::Weight;
+    }
+    if dflash2::is_drafter_kv(name) {
+        return BufKind::Kv;
     }
     if let Some((l, sfx)) = split_layer(name) {
         if KV_SUFFIXES.contains(&sfx) {
@@ -169,6 +181,46 @@ fn classify(name: &str) -> BufKind {
         }
     }
     BufKind::Scratch
+}
+
+/// The drafter's weights and tables and the speculative step's chain tables: planned as weights,
+/// uploaded by the drafter (`DFlash2::finish`) and [`chain_table`], not by the packer.
+fn is_drafter_table(name: &str) -> bool {
+    dflash2::is_drafter_weight(name) || is_chain_table(name)
+}
+
+/// The chain tables of the verify (`sp_parent[i] = i - 1`, `sp_depth[i] = i`).
+fn is_chain_table(name: &str) -> bool {
+    matches!(name, "sp_parent" | "sp_depth")
+}
+
+/// The bytes of a chain table of `bytes` bytes (`i32` rows; `sp_depth[i] = i`,
+/// `sp_parent[i] = i - 1`).
+fn chain_table(name: &str, bytes: u64) -> Vec<u8> {
+    let parent = name == "sp_parent";
+    (0..(bytes / 4) as i32)
+        .flat_map(|i| (if parent { i - 1 } else { i }).to_le_bytes())
+        .collect()
+}
+
+/// Where a speculative step's tensor lives. Its per-row state checkpoints (`S_ckpt`, `cs_ckpt`,
+/// `ps_ck`) are the output side of the layer's state pair: the next step reads them at the row
+/// the verify accepted, as its input side. Its final-row state outputs (`S_out`, `cs_out`,
+/// `ps_out`), which nothing reads, go to the one-row checkpoint buffer the `K = 0` passes bind.
+/// Every other tensor lives where [`classify`] puts it. Returns the kind and the planned name.
+fn classify_step(name: &str) -> (BufKind, String) {
+    if let Some((l, sfx)) = split_layer(name) {
+        for ((_, o, p), ck) in STATE_PAIRS.iter().zip(STATE_CKPTS) {
+            if sfx == ck {
+                let pair = format!("L{l}_{p}");
+                return (BufKind::Pair { pair, side: 1 }, name.to_owned());
+            }
+            if sfx == *o {
+                return (BufKind::Ckpt, format!("L{l}_{ck}"));
+            }
+        }
+    }
+    (classify(name), name.to_owned())
 }
 
 /// Which layers a generic per-layer prefill recipe serves.
@@ -210,7 +262,7 @@ fn grow(m: &mut BTreeMap<String, u64>, name: &str, bytes: u64) {
 }
 
 /// Names the prefill and readout recipes bind to something else at launch.
-const LAUNCH_BOUND: [&str; 4] = ["R_last", "R_in", "R_out", "ple_emb"];
+const LAUNCH_BOUND: [&str; 5] = ["R_last", "R_in", "R_out", "ple_emb", "tap_out"];
 
 impl Q4Plan {
     fn add(&mut self, name: &str, bytes: u64) {
@@ -240,6 +292,17 @@ impl Q4Plan {
                 continue;
             }
             self.add(&name, bytes);
+        }
+    }
+
+    /// Every persistent tensor of the speculative step ([`classify_step`]).
+    fn add_step_graph(&mut self, gb: &GraphBuilder) {
+        for (name, _, _, bytes) in gb.persistent_tensor_specs() {
+            match classify_step(&name) {
+                (BufKind::Pair { pair, .. }, _) => grow(&mut self.pairs, &pair, bytes),
+                (BufKind::Ckpt, planned) => grow(&mut self.ckpts, &planned, bytes),
+                _ => self.add(&name, bytes),
+            }
         }
     }
 
@@ -292,6 +355,9 @@ impl Q4Plan {
         plan.add_layer_graph(&tile.qsa, &layers_of(spec, ple_layers, LayerSet::Full));
         if let Some(g) = &tile.ple {
             plan.add_layer_graph(g, &layers_of(spec, ple_layers, LayerSet::Ple));
+        }
+        if let Some(g) = &tile.tap {
+            plan.add_layer_graph(g, &[]);
         }
         let r_tile = hc_stream_width(spec) * prefill_tile * 2;
         grow(&mut plan.scratch, "R_in", r_tile);
@@ -387,6 +453,8 @@ struct TileGraphs {
     ple: Option<GraphBuilder>,
     gdn: GraphBuilder,
     qsa: GraphBuilder,
+    /// With a drafter: the stream mean of a tapped layer's output into a drafter tap.
+    tap: Option<GraphBuilder>,
 }
 
 impl TileGraphs {
@@ -396,6 +464,7 @@ impl TileGraphs {
         lmax: u64,
         nch: u64,
         has_ple: bool,
+        taps: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
         Self {
@@ -404,6 +473,7 @@ impl TileGraphs {
             ple: has_ple.then(|| build_q4_prefill_ple_graph(spec, t, elf_hashes)),
             gdn: build_q4_prefill_gdn_layer_graph(spec, t, elf_hashes),
             qsa: build_q4_prefill_qsa_layer_graph(spec, t, lmax, nch, elf_hashes),
+            tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
         }
     }
 
@@ -423,6 +493,7 @@ impl TileGraphs {
             ple: self.ple.as_ref().map(|g| c(g, "PLE")).transpose()?,
             gdn: c(&self.gdn, "linear-attention layer")?,
             qsa: c(&self.qsa, "full-attention layer")?,
+            tap: self.tap.as_ref().map(|g| c(g, "drafter tap")).transpose()?,
         })
     }
 }
@@ -434,6 +505,7 @@ struct TileRecipes {
     ple: Option<CompiledRecipe>,
     gdn: CompiledRecipe,
     qsa: CompiledRecipe,
+    tap: Option<CompiledRecipe>,
 }
 
 impl TileRecipes {
@@ -441,6 +513,7 @@ impl TileRecipes {
         [&self.embed, &self.hc_expand, &self.gdn, &self.qsa]
             .into_iter()
             .chain(self.ple.as_ref())
+            .chain(self.tap.as_ref())
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut CompiledRecipe> {
@@ -452,6 +525,7 @@ impl TileRecipes {
         ]
         .into_iter()
         .chain(self.ple.as_mut())
+        .chain(self.tap.as_mut())
     }
 
     fn max_ws(&self) -> u64 {
@@ -566,6 +640,53 @@ impl Addrs {
         }
     }
 
+    /// The address of a speculative step's tensor `name` at state parity `parity`
+    /// ([`classify_step`]; `verified::q4_pair_slot` picks the buffer of a state pair).
+    fn step_get(&self, name: &str, parity: bool) -> Option<u64> {
+        match classify_step(name) {
+            (BufKind::Pair { pair, side }, _) => self
+                .pairs
+                .get(&pair)
+                .map(|p| p[usize::from(crate::verified::q4_pair_slot(side == 1, parity))]),
+            (BufKind::Ckpt, planned) => self.ckpts.get(&planned).copied(),
+            _ => self.get(name, parity),
+        }
+    }
+
+    /// Bindings of the speculative step's tensors `names` at state parity `parity`.
+    fn step_names<'a>(
+        &self,
+        label: &str,
+        names: impl Iterator<Item = &'a str>,
+        parity: bool,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let mut out = BTreeMap::new();
+        for n in names {
+            let a = self
+                .step_get(n, parity)
+                .ok_or_else(|| format!("recipe {label}: no buffer for tensor '{n}'"))?;
+            out.insert(n.to_owned(), a);
+        }
+        Ok(out)
+    }
+
+    fn step_bindings(
+        &self,
+        recipe: &CompiledRecipe,
+        parity: bool,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        self.step_names(&recipe.name, recipe.tensors().iter().map(|t| t.name.as_str()), parity)
+    }
+
+    /// Every single buffer by name (the drafter's recipes bind from it; they bind no state pair).
+    fn pool(&self) -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for m in [&self.weights, &self.kv, &self.ckpts, &self.scratch] {
+            out.extend(m.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        out
+    }
+
     fn scratch(&self, name: &str) -> Result<u64, String> {
         self.scratch
             .get(name)
@@ -643,10 +764,35 @@ impl Addrs {
     }
 }
 
+/// The DFlash2 drafter and the speculative step it runs in.
+struct Q4Spec {
+    /// The step prepared at state parity 0 and 1.
+    step_launches: [PreparedLaunch; 2],
+    step: CompiledRecipe,
+    dflash2: DFlash2,
+    /// Rows of a step: the anchor and the drafts of one block.
+    block: u64,
+    /// Requests take the step only while on (`set_speculative`).
+    on: bool,
+}
+
+/// What a speculative decode did.
+#[derive(Debug, Default)]
+struct SpecRun {
+    steps: u64,
+    drafted: u64,
+    accepted: u64,
+    /// `hist[a]`: steps that accepted exactly `a` drafts.
+    hist: Vec<u64>,
+    stopped_by_eos: bool,
+    stopped_by_cancel: bool,
+}
+
 /// Intel Gaudi 2 engine for Qwen4-MoE checkpoints.
 ///
 /// Field order is drop order: the recipes and pinned buffers go before the device.
 pub struct Qwen4Engine {
+    spec_rt: Option<Q4Spec>,
     tiles: HashMap<u64, TileRecipes>,
     head_t1: CompiledRecipe,
     decode_step: CompiledRecipe,
@@ -654,7 +800,11 @@ pub struct Qwen4Engine {
     stage_io: PinnedBuf,
 
     spec: ModelSpec,
+    /// The served context: what admission allows.
     max_ctx: u64,
+    /// Positions the caches, RoPE tables and graphs are planned for (`verified::q4_spec_rows`:
+    /// the served context and the rows a speculative step may write past it).
+    lmax: u64,
     nch: u64,
     prefill_tile: u64,
     ple_layers: Vec<usize>,
@@ -716,11 +866,13 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
 
 /// What load refuses before touching the card: options this engine does not run yet.
 fn check_options(cfg: &EngineConfig) -> Result<(), String> {
-    if cfg.spec.is_some() {
-        return Err(
-            "Qwen4Engine: speculative decoding is not wired up for Qwen4-MoE yet (drop the drafter)"
-                .into(),
-        );
+    if let Some(sc) = &cfg.spec {
+        if !matches!(sc.method, SpecMethod::DFlash2 { .. }) {
+            return Err(
+                "Qwen4Engine: only a DFlash2 drafter is wired up for Qwen4-MoE (--draft-model with a DFlash2 checkpoint)"
+                    .into(),
+            );
+        }
     }
     if matches!(cfg.precision, WeightPrecision::Fp8) {
         return Err("Qwen4Engine: FP8 weights are not wired up for Qwen4-MoE yet (BF16 only)".into());
@@ -749,8 +901,18 @@ impl Qwen4Engine {
         let (spec, cfg_text) = load_spec(cfg)?;
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
-        let nch = max_ctx / KV_CHUNK;
         let prefill_tile = ladder_tile(cfg.prefill_tile);
+        // the drafter (its checkpoint is checked against the model before the card is touched)
+        let mut df2 = match cfg.spec.as_ref().map(|sc| &sc.method) {
+            Some(SpecMethod::DFlash2 { draft_model }) => Some(DFlash2::open(draft_model, &spec)?),
+            _ => None,
+        };
+        let block = df2.as_ref().map_or(0, |d| d.cfg.block);
+        let lmax = crate::verified::align_up(
+            crate::verified::q4_spec_rows(max_ctx, block),
+            KV_CHUNK,
+        );
+        let nch = lmax / KV_CHUNK;
         if spec.has_vision && cfg.vision_max_patches > 0 {
             eprintln!(
                 "[gaudium] qwen4: the vision tower is not wired up for Qwen4-MoE yet; serving text only (image requests are refused)"
@@ -766,7 +928,8 @@ impl Qwen4Engine {
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        let elf_hashes = kenv.fingerprint_hashes(&qwen4_required_elfs(&spec, None))?;
+        let elf_hashes =
+            kenv.fingerprint_hashes(&qwen4_required_elfs(&spec, df2.as_ref().map(|d| &d.cfg)))?;
 
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
@@ -798,19 +961,23 @@ impl Qwen4Engine {
 
         // ---- graphs and the memory plan ----
         let head_g = build_q4_head_t1_graph(&spec, &elf_hashes);
-        let step_g = build_q4_decode_step_graph(&spec, max_ctx, nch, &elf_hashes);
+        let step_g = build_q4_decode_step_graph(&spec, lmax, nch, &elf_hashes);
         let tile_g = TileGraphs::build(
             &spec,
             prefill_tile,
-            max_ctx,
+            lmax,
             nch,
             !ple_layers.is_empty(),
+            df2.is_some(),
             &elf_hashes,
         );
+        let spec_g = df2.as_ref().map(|d| {
+            build_q4_spec_dflash2_step_graph(&spec, &d.cfg, lmax, nch, block, block, &elf_hashes)
+        });
         let ple_rows = ple
             .as_ref()
             .map(|p| (p.tables.iter().map(|(l, _)| *l).collect::<Vec<_>>(), p.dim as u64));
-        let plan = Q4Plan::build(
+        let mut plan = Q4Plan::build(
             &spec,
             &ple_layers,
             ple_rows.as_ref().map(|(l, d)| (&l[..], *d)),
@@ -818,6 +985,17 @@ impl Qwen4Engine {
             [&step_g, &head_g],
             &tile_g,
         );
+        if let (Some(d), Some(g)) = (&df2, &spec_g) {
+            plan.add_step_graph(g);
+            plan.add_model_graph(&dflash2::build_block0_graph(&spec, &d.cfg, lmax, &elf_hashes));
+            plan.add_model_graph(&dflash2::build_ctx_graph(
+                &spec,
+                &d.cfg,
+                prefill_tile,
+                lmax,
+                &elf_hashes,
+            ));
+        }
         plan.check_scratch_names()?;
 
         // ---- compile ----
@@ -845,11 +1023,37 @@ impl Qwen4Engine {
             .ws_size
             .max(decode_step.ws_size)
             .max(full_tile.max_ws());
+        let mut spec_step = spec_g
+            .as_ref()
+            .map(|g| compile(g, "speculative step"))
+            .transpose()?;
+        drop(spec_g);
+        if let (Some(d), Some(r)) = (df2.as_mut(), &spec_step) {
+            let ws = d.compile_eager(
+                &spec,
+                lmax,
+                prefill_tile,
+                &elf_hashes,
+                &api,
+                &cache,
+                &driver_version,
+                cfg.verbose || plan_only,
+            )?;
+            max_ws = max_ws.max(ws).max(r.ws_size);
+        }
         if plan_only {
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
-                let r = TileGraphs::build(&spec, t, max_ctx, nch, !ple_layers.is_empty(), &elf_hashes)
-                    .compile(&api, &cache, &driver_version)?;
+                let r = TileGraphs::build(
+                    &spec,
+                    t,
+                    lmax,
+                    nch,
+                    !ple_layers.is_empty(),
+                    df2.is_some(),
+                    &elf_hashes,
+                )
+                .compile(&api, &cache, &driver_version)?;
                 max_ws = max_ws.max(r.max_ws());
             }
         }
@@ -875,8 +1079,9 @@ impl Qwen4Engine {
         ledger.record(HbmCat::CatScratch, ws_bytes);
         let total = ledger.total_bytes();
         let plan_line = format!(
-            "qwen4 HBM plan (max_ctx={max_ctx}, tile={prefill_tile}, moe={}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
+            "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
             if spec.moe_routed { "routed" } else { "dense" },
+            if df2.is_some() { "dflash2" } else { "none" },
             gib(total),
             gib(weights_bytes),
             gib(kv_bytes),
@@ -924,6 +1129,10 @@ impl Qwen4Engine {
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind workspace of {}: {e}", decode_step.name))?;
         full_tile.bind_ws(&dev)?;
+        if let Some(r) = spec_step.as_mut() {
+            r.bind_shared_workspace(&dev)
+                .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
+        }
 
         // ---- upload the weights and tables ----
         let t_up = Instant::now();
@@ -934,13 +1143,16 @@ impl Qwen4Engine {
         let mut base = WeightPacker::new(&store, &spec);
         base.ext = Some(&ext);
         let q4p = Qwen4Packer::with_base(base, &spec);
-        let (rope_c, rope_s) = q4p.build_rope_tables(max_ctx as usize);
+        let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
         let mut uploaded = 0u64;
         for (name, &addr) in &addrs.weights {
             let want = plan.weights[name];
             let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
                 "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
                 "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
+                n if is_chain_table(n) => std::borrow::Cow::Owned(chain_table(n, want)),
+                // the drafter uploads its own (`DFlash2::finish`, after the zero fill)
+                n if is_drafter_table(n) => continue,
                 _ => q4p.pack_weight(name)?,
             };
             if data.len() as u64 != want {
@@ -963,6 +1175,26 @@ impl Qwen4Engine {
         // SAFETY: the compute stream belongs to `dev`.
         unsafe { dev.sync_stream(dev.compute_stream()) }
             .map_err(|e| format!("sync after zero fill: {e}"))?;
+        let spec_rt = match (df2, spec_step) {
+            (Some(mut d), Some(step)) => {
+                let pool = addrs.pool();
+                d.finish(&dev, &spec, &mut stage, &plan.weights, &pool, &pool, lmax, cfg.verbose)?;
+                let step_launches = [
+                    step.prepare_launch(&addrs.step_bindings(&step, false)?)
+                        .map_err(|e| format!("prepare speculative step (parity 0): {e}"))?,
+                    step.prepare_launch(&addrs.step_bindings(&step, true)?)
+                        .map_err(|e| format!("prepare speculative step (parity 1): {e}"))?,
+                ];
+                Some(Q4Spec {
+                    step_launches,
+                    step,
+                    dflash2: d,
+                    block,
+                    on: true,
+                })
+            }
+            _ => None,
+        };
         drop(stage);
         crate::hostmem::trim_allocator_heap();
         if cfg.verbose {
@@ -1000,6 +1232,7 @@ impl Qwen4Engine {
         }
         let vocab = spec.vocab;
         Ok(Some(Self {
+            spec_rt,
             tiles,
             head_t1,
             decode_step,
@@ -1007,6 +1240,7 @@ impl Qwen4Engine {
             stage_io,
             spec,
             max_ctx,
+            lmax,
             nch,
             prefill_tile,
             ple_layers,
@@ -1047,9 +1281,10 @@ impl Qwen4Engine {
         let mut r = TileGraphs::build(
             &self.spec,
             t,
-            self.max_ctx,
+            self.lmax,
             self.nch,
             !self.ple_layers.is_empty(),
+            self.spec_rt.is_some(),
             &self.elf_hashes,
         )
         .compile(&self.api, &self.cache, &self.driver_version)?;
@@ -1280,7 +1515,8 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Runs the prompt through every layer in ladder tiles and the last row through the readout.
+    /// Runs the prompt through every layer in ladder tiles and the last row through the readout;
+    /// with `drafter`, also the drafter's taps and context pass of every tile.
     /// Returns the state parity the first decode step reads, the milliseconds spent compiling
     /// tile recipes, the launches, and whether the request was cancelled between tiles.
     fn prefill(
@@ -1288,11 +1524,20 @@ impl Qwen4Engine {
         prompt: &[i32],
         ctx: &mut Option<PleContext>,
         cancel: Option<&AtomicBool>,
+        drafter: bool,
     ) -> Result<(bool, f64, u64, bool), String> {
         let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile)?;
         let rw = hc_stream_width(&self.spec);
         let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
         let n_layers = self.spec.n_layers as usize;
+        // `(tapped layer, tap buffer)` of the drafter's context
+        let mut taps = Vec::new();
+        if drafter {
+            let sr = self.spec_rt.as_ref().ok_or("qwen4: no drafter loaded")?;
+            for (i, &l) in sr.dflash2.cfg.taps.iter().enumerate() {
+                taps.push((l, self.addrs.scratch(&format!("df_tap{i}"))?));
+            }
+        }
         let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
         let mut last = (r_bufs[0], 1u64);
         for &t in &tiles {
@@ -1304,7 +1549,10 @@ impl Qwen4Engine {
             let slice = &prompt[pos..pos + t as usize];
             // the previous tile's launches read these buffers
             self.sync()?;
-            let pieces = self.step_inputs(slice, pos as u64, ctx)?;
+            let mut pieces = self.step_inputs(slice, pos as u64, ctx)?;
+            if drafter {
+                pieces.push((i32_bytes(&[pos as i32]), self.addrs.scratch("ctx_cursor")?));
+            }
             self.copy_in(&pieces)?;
 
             let tr = &self.tiles[&t];
@@ -1343,6 +1591,32 @@ impl Qwen4Engine {
                 self.launch(r, &m)?;
                 cur = 1 - cur;
                 launches += 1;
+                if let Some(&(_, tap)) = taps.iter().find(|(tl, _)| *tl == l) {
+                    let r = tr.tap.as_ref().ok_or("qwen4: drafter tap recipe missing")?;
+                    let m = self.addrs.layer_bindings(
+                        r,
+                        l,
+                        parity,
+                        &[("R_in", r_bufs[cur]), ("tap_out", tap)],
+                    )?;
+                    self.launch(r, &m)?;
+                    launches += 1;
+                }
+            }
+            if drafter {
+                let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
+                sr.dflash2.launch_ctx(
+                    &self.dev,
+                    &self.spec,
+                    &self.cache,
+                    &self.driver_version,
+                    &self.elf_hashes,
+                    self.lmax,
+                    pos as u64,
+                    t,
+                    None,
+                )?;
+                launches += 1;
             }
             last = (r_bufs[cur], t);
             parity = crate::verified::q4_next_parity(parity);
@@ -1356,6 +1630,121 @@ impl Qwen4Engine {
         self.launch(&self.head_t1, &m)?;
         self.sync()?;
         Ok((parity, compile_ms, launches + 1, false))
+    }
+
+    /// Speculative decode after the prefill's token `first`, at state parity `parity`: the
+    /// drafter's first block, then one launch per step that verifies the block, accepts on the
+    /// card and drafts the next, until the budget, an end token or `cancel`. Every emitted token
+    /// is counted in `budget` and handed to `emit_tok`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_spec(
+        &mut self,
+        prompt_len: u64,
+        first: i32,
+        mut parity: bool,
+        ctx: &mut Option<PleContext>,
+        budget: &mut SequenceBudget,
+        eos_ids: &[i32],
+        params: &GenParams,
+        cancel: Option<&AtomicBool>,
+        emit_tok: &mut dyn FnMut(i32),
+    ) -> Result<SpecRun, String> {
+        let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
+        let block = sr.block as usize;
+        let drafts = sr
+            .dflash2
+            .launch_block0(&self.dev, &mut self.stage_io, first, prompt_len as i32)?;
+        let mut ids = vec![first];
+        ids.extend_from_slice(&drafts);
+        ids.resize(block, *ids.last().expect("the anchor"));
+        let a_bufs = (
+            self.addrs.scratch("a_out")?,
+            self.addrs.scratch("emitted")?,
+            self.addrs.scratch("next_ids")?,
+        );
+        let mut run = SpecRun {
+            hist: vec![0; block],
+            ..SpecRun::default()
+        };
+        let (mut cursor, mut a_in) = (prompt_len, 0i32);
+        while budget.remaining() > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                run.stopped_by_cancel = true;
+                break;
+            }
+            // the block's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
+            // n-gram context moves only past the rows the verify keeps)
+            let mut pieces = vec![
+                (i32_bytes(&ids), self.addrs.scratch("ids")?),
+                (i32_bytes(&[cursor as i32]), self.addrs.scratch("cursor")?),
+                (i32_bytes(&[a_in]), self.addrs.scratch("a_in")?),
+            ];
+            if let (Some(p), Some(c)) = (&self.ple, ctx.as_ref()) {
+                let mut rows = vec![0u16; block * p.dim];
+                for (l, table) in &p.tables {
+                    table.lookup_bf16(c, &ids, &mut rows)?;
+                    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    pieces.push((bytes, self.addrs.scratch(&format!("L{l}_ple_emb"))?));
+                }
+            }
+            self.copy_in(&pieces)?;
+            let sr = self.spec_rt.as_ref().expect("drafter");
+            sr.step
+                .launch_prepared(&self.dev, &sr.step_launches[usize::from(parity)])
+                .map_err(|e| format!("launch {}: {e}", sr.step.name))?;
+            self.sync()?;
+            run.steps += 1;
+
+            let a = self.read_i32s(a_bufs.0, 1)?[0];
+            let ok = u64::try_from(a)
+                .is_ok_and(|a| crate::verified::q4_slot_ok(a, block as u64));
+            if !ok {
+                return Err(format!(
+                    "qwen4: the verify accepted row {a} of a {block}-row step"
+                ));
+            }
+            let a = a as usize;
+            let emitted = self.read_i32s(a_bufs.1, block)?;
+            let next = self.read_i32s(a_bufs.2, block)?;
+            if let Some(c) = ctx.as_mut() {
+                c.advance(&ids[..=a]);
+            }
+            run.drafted += block as u64 - 1;
+            run.accepted += a as u64;
+            run.hist[a] += 1;
+            for &tok in &emitted[..=a] {
+                if budget.remaining() == 0 {
+                    break;
+                }
+                budget.record_emitted(1);
+                emit_tok(tok);
+                if params.stop_on_eos && eos_ids.contains(&tok) {
+                    run.stopped_by_eos = true;
+                    break;
+                }
+            }
+            if run.stopped_by_eos {
+                break;
+            }
+            parity = crate::verified::q4_next_parity(parity);
+            a_in = a as i32;
+            cursor += a as u64 + 1;
+            ids = next;
+        }
+        Ok(run)
+    }
+
+    /// `n` `i32` values at device address `addr`, read back to the host.
+    fn read_i32s(&mut self, addr: u64, n: usize) -> Result<Vec<i32>, String> {
+        self.dev
+            .copy_d2h_pinned_sync(addr, &mut self.stage_io, n * 4)
+            .map_err(|e| format!("qwen4: read step output D2H: {e}"))?;
+        Ok(self.stage_io.as_slice()[..n * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect())
     }
 
     /// Prefill, then one decode launch per token until the budget, an end token or `cancel`.
@@ -1403,15 +1792,25 @@ impl Qwen4Engine {
         }
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
+        // the speculative step for this request (`verified::q4_spec_path`)
+        let use_spec = crate::verified::q4_spec_path(
+            self.spec_rt.as_ref().is_some_and(|s| s.on)
+                && !params.non_speculative
+                && crate::circuit_breaker::fast_paths_kept(),
+            params.temperature <= 0.0,
+            params.logprobs.is_some(),
+            params.force_tokens.is_some(),
+        );
+
         self.reset_state()?;
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
         let (mut parity, compile_ms, mut launches, cancelled) =
-            self.prefill(prompt_ids, &mut ctx, cancel)?;
+            self.prefill(prompt_ids, &mut ctx, cancel, use_spec)?;
         let mut report = GenReport {
             prompt_tokens: prompt_ids.len(),
-            method: "qwen4-k0".into(),
+            method: if use_spec { "qwen4-dflash2" } else { "qwen4-k0" }.into(),
             ttft_recipe_ms: compile_ms,
             ..GenReport::default()
         };
@@ -1439,8 +1838,38 @@ impl Qwen4Engine {
         let t_decode = Instant::now();
         let mut cur = first;
         let mut steps = 0u64;
+        let mut emitted_tokens = 0u64;
+        if use_spec && !stopped_by_eos && budget.remaining() > 0 {
+            let run = self.decode_spec(
+                prompt_len,
+                first,
+                parity,
+                &mut ctx,
+                &mut budget,
+                &eos_ids,
+                params,
+                cancel,
+                &mut |tok| {
+                    generated.push(tok);
+                    on_token(tok);
+                },
+            )?;
+            steps = run.steps;
+            launches += run.steps + 1;
+            emitted_tokens = generated.len() as u64 - 1;
+            stopped_by_eos = run.stopped_by_eos;
+            stopped_by_cancel = run.stopped_by_cancel;
+            report.drafted = run.drafted;
+            report.draft_accepted = run.accepted;
+            // every step verifies every draft position; draft `i` is accepted in the steps that
+            // accepted more than `i` drafts
+            for i in 0..run.hist.len().saturating_sub(1) {
+                let hits: u64 = run.hist.iter().skip(i + 1).sum();
+                report.accept_per_pos.push(hits as f64 / steps.max(1) as f64);
+            }
+        }
         let decode_input = |gen: &Vec<i32>| prompt_len + gen.len() as u64 - 1;
-        while !stopped_by_eos && budget.remaining() > 0 {
+        while !use_spec && !stopped_by_eos && budget.remaining() > 0 {
             if is_cancelled() {
                 stopped_by_cancel = true;
                 break;
@@ -1460,6 +1889,7 @@ impl Qwen4Engine {
             budget.record_emitted(1);
             generated.push(next);
             on_token(next);
+            emitted_tokens += 1;
             cur = next;
             if params.stop_on_eos && eos_ids.contains(&next) {
                 stopped_by_eos = true;
@@ -1468,11 +1898,11 @@ impl Qwen4Engine {
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         report.decode_ms = decode_ms;
         if steps > 0 {
-            report.decode_tok_s = steps as f64 / (decode_ms / 1000.0).max(1e-9);
+            report.decode_tok_s = emitted_tokens as f64 / (decode_ms / 1000.0).max(1e-9);
             report.ms_per_step = decode_ms / steps as f64;
+            report.tokens_per_launch = emitted_tokens as f64 / steps as f64;
         }
         report.launches = launches;
-        report.tokens_per_launch = if steps > 0 { 1.0 } else { 0.0 };
         report.stopped_by_eos = stopped_by_eos;
         report.stopped_by_cancel = stopped_by_cancel;
         report.generated_tokens = generated;
@@ -1480,14 +1910,31 @@ impl Qwen4Engine {
         (report.sample_check_rows, report.sample_check_mismatches) = self.check;
         if self.verbose {
             eprintln!(
-                "[gaudium] qwen4: prompt {} tok, TTFT {:.1} ms ({:.1} tok/s, {:.1} ms compiling), decode {} steps at {:.2} ms/step",
+                "[gaudium] qwen4 ({}): prompt {} tok, TTFT {:.1} ms ({:.1} tok/s, {:.1} ms compiling), decode {} tok in {} steps at {:.2} ms/step ({:.2} tok/step, {:.1} tok/s)",
+                report.method,
                 report.prompt_tokens,
                 report.ttft_ms,
                 report.prefill_tok_s,
                 compile_ms,
+                emitted_tokens,
                 steps,
-                report.ms_per_step
+                report.ms_per_step,
+                report.tokens_per_launch,
+                report.decode_tok_s
             );
+            if report.drafted > 0 {
+                eprintln!(
+                    "[gaudium] qwen4 dflash2: accepted {}/{} drafts ({:.2} per step), P(accept | position) {:?}",
+                    report.draft_accepted,
+                    report.drafted,
+                    report.draft_accepted as f64 / steps.max(1) as f64,
+                    report
+                        .accept_per_pos
+                        .iter()
+                        .map(|p| (p * 1000.0).round() / 1000.0)
+                        .collect::<Vec<_>>()
+                );
+            }
         }
         Ok(report)
     }
@@ -1530,10 +1977,13 @@ impl GenEngine for Qwen4Engine {
         }
     }
     fn set_speculative(&mut self, on: bool) -> Result<(), String> {
-        if on {
-            Err("Qwen4Engine was loaded without a drafter".into())
-        } else {
-            Ok(())
+        match self.spec_rt.as_mut() {
+            Some(s) => {
+                s.on = on;
+                Ok(())
+            }
+            None if on => Err("Qwen4Engine was loaded without a drafter".into()),
+            None => Ok(()),
         }
     }
 }
@@ -1595,7 +2045,7 @@ mod tests {
         let (lmax, nch) = (KV_CHUNK, 1);
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, &[]);
         let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let mut next = 0u64;
         let addrs = Addrs::assign(&plan, &mut |_, _| {
@@ -1723,6 +2173,158 @@ mod tests {
         let mut p = Q4Plan::default();
         p.scratch.insert("F_hc_W_bogus".into(), 2);
         assert!(p.check_scratch_names().is_err());
+    }
+
+    /// The released DFlash2 drafter's config (its geometry; no weights are read).
+    fn drafter_cfg() -> dflash2::DFlash2Cfg {
+        dflash2::DFlash2Cfg::from_json(
+            r#"{
+          "architectures": ["DFlash2DraftModel"], "is_causal": true,
+          "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5,
+          "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2,
+          "head_dim": 128, "rms_norm_eps": 1e-06, "sliding_window": 2048,
+          "use_sliding_window": true,
+          "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                          "sliding_attention", "sliding_attention"],
+          "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+          "dflash_config": {
+            "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35], "mask_token_id": 248077,
+            "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
+            "selector_top_k": 16
+          }
+        }"#,
+        )
+        .unwrap()
+    }
+
+    /// The plan with the drafter: the tile, the K = 0 recipes, the speculative step and the
+    /// drafter's own recipes, with addresses `1, 2, 3, ...`.
+    fn planned_spec() -> (ModelSpec, dflash2::DFlash2Cfg, Q4Plan, Addrs, [GraphBuilder; 4], TileGraphs) {
+        let spec = spec_35b();
+        let dc = drafter_cfg();
+        dc.check_target(&spec).unwrap();
+        let ple_layers = validated_ple_layers(&spec).unwrap();
+        let tile = 64;
+        let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(KV_CHUNK, dc.block), KV_CHUNK);
+        let nch = lmax / KV_CHUNK;
+        let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
+        let head = build_q4_head_t1_graph(&spec, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, &[]);
+        let mut plan =
+            Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
+        let sg = build_q4_spec_dflash2_step_graph(&spec, &dc, lmax, nch, dc.block, dc.block, &[]);
+        let b0 = dflash2::build_block0_graph(&spec, &dc, lmax, &[]);
+        let ctx = dflash2::build_ctx_graph(&spec, &dc, tile, lmax, &[]);
+        plan.add_step_graph(&sg);
+        plan.add_model_graph(&b0);
+        plan.add_model_graph(&ctx);
+        let mut next = 0u64;
+        let addrs = Addrs::assign(&plan, &mut |_, _| {
+            next += 1;
+            Ok(next)
+        })
+        .unwrap();
+        (spec, dc, plan, addrs, [sg, b0, ctx, step], tg)
+    }
+
+    /// The speculative step binds every tensor at both parities, no buffer twice. It reads the
+    /// state side the other parity writes its checkpoints to (the next step resumes from them),
+    /// and its unread final-row state goes to the one-row buffer, not into a state pair.
+    #[test]
+    fn spec_step_binds_both_parities() {
+        let (spec, _, plan, addrs, [sg, ..], _) = planned_spec();
+        let n = names(&sg);
+        let m0 = addrs.step_names("spec", n.iter().map(String::as_str), false).unwrap();
+        let m1 = addrs.step_names("spec", n.iter().map(String::as_str), true).unwrap();
+        assert!(distinct(&m0) && distinct(&m1));
+        let pair_bufs: BTreeSet<u64> = addrs.pairs.values().flatten().copied().collect();
+        for l in (0..spec.n_layers as usize).filter(|&l| !spec.is_full_attention_layer(l)) {
+            for (i, ck, o) in [("S_in", "S_ckpt", "S_out"), ("cs_in", "cs_ckpt", "cs_out")] {
+                let (i, ck, o) = (format!("L{l}_{i}"), format!("L{l}_{ck}"), format!("L{l}_{o}"));
+                assert_eq!(m0[&ck], m1[&i], "layer {l}: {ck}");
+                assert_eq!(m1[&ck], m0[&i], "layer {l}: {ck}");
+                assert_eq!(m0[&o], addrs.ckpts[&ck]);
+                assert!(!pair_bufs.contains(&m0[&o]));
+            }
+        }
+        assert_eq!(m0["L1_ps_ck"], m1["L1_ps_in"]);
+        assert_eq!(m0["L1_ps_out"], addrs.ckpts["L1_ps_ck"]);
+        // the pair buffers hold one checkpoint per step row
+        let s_row = 64 * 256 * spec.gdn_v_heads * 4;
+        assert!(plan.pairs["L0_S"] >= s_row * 8);
+        assert!(plan.ckpts["L0_S_ckpt"] >= s_row);
+    }
+
+    /// The `K = 0` step and the prefill still bind state at slot 0 of the same pairs.
+    #[test]
+    fn spec_plan_keeps_the_k0_bindings() {
+        let (_, _, _, addrs, [sg, _, _, step], _) = planned_spec();
+        let sn = names(&step);
+        let gn = names(&sg);
+        for parity in [false, true] {
+            let k0 = addrs.model_names("step", sn.iter().map(String::as_str), parity).unwrap();
+            let sp = addrs.step_names("spec", gn.iter().map(String::as_str), parity).unwrap();
+            assert!(distinct(&k0));
+            assert_eq!(k0["L0_S_in"], sp["L0_S_in"]);
+            assert_eq!(k0["L0_S_out"], sp["L0_S_ckpt"]);
+            assert_eq!(k0["L0_S_ckpt"], sp["L0_S_out"]);
+        }
+    }
+
+    /// Every tensor of the drafter's recipes and of the tap recipe has a buffer; the drafter's
+    /// weights and the chain tables are planned as weights (uploaded beside the packer), its
+    /// context caches as caches.
+    #[test]
+    fn drafter_recipes_bind_from_the_pool() {
+        let (_, dc, plan, addrs, [_, b0, ctx, _], tg) = planned_spec();
+        let pool = addrs.pool();
+        for gb in [&b0, &ctx] {
+            for n in names(gb) {
+                assert!(pool.contains_key(&n), "{}: no buffer for {n}", gb.recipe_name());
+            }
+        }
+        let tap = tg.tap.as_ref().unwrap();
+        let fixed = [("R_in", 9_000_001u64), ("tap_out", 9_000_002u64)];
+        let n = names(tap);
+        addrs.layer_names("tap", n.iter().map(String::as_str), 0, false, &fixed).unwrap();
+        for i in 0..dc.taps.len() {
+            assert!(plan.scratch[&format!("df_tap{i}")] >= 2048 * 64 * 2);
+        }
+        assert!(plan.weights.contains_key("df_W_fc") && plan.weights.contains_key("D0_W_q"));
+        assert!(plan.weights.contains_key("sp_depth") && plan.weights.contains_key("sp_parent"));
+        assert!(plan.kv.contains_key("D0_kcache"));
+        assert!(plan.weights.keys().filter(|n| !is_drafter_table(n)).all(|n| is_q4_weight_or_table(n)));
+        plan.check_scratch_names().unwrap();
+        // the depth table covers the context pass's tile
+        assert!(plan.weights["sp_depth"] >= 64 * 4);
+    }
+
+    #[test]
+    fn chain_tables_count_rows() {
+        let d: Vec<i32> = chain_table("sp_depth", 16).as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+        let p: Vec<i32> = chain_table("sp_parent", 16).as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+        assert_eq!(d, vec![0, 1, 2, 3]);
+        assert_eq!(p, vec![-1, 0, 1, 2]);
+        assert_eq!(classify("D3_kcache"), BufKind::Kv);
+        assert_eq!(classify("rope128_c"), BufKind::Weight);
+        assert_eq!(classify("df_tap0"), BufKind::Scratch);
+        assert_eq!(classify_step("L0_S_ckpt"), (BufKind::Pair { pair: "L0_S".into(), side: 1 }, "L0_S_ckpt".into()));
+        assert_eq!(classify_step("L1_ps_out"), (BufKind::Ckpt, "L1_ps_ck".into()));
+        assert_eq!(classify_step("L0_S_in"), (classify("L0_S_in"), "L0_S_in".into()));
+    }
+
+    /// The planned positions hold the rows the last step writes past the served context.
+    #[test]
+    fn spec_positions_cover_the_last_step() {
+        for m in [KV_CHUNK, 4 * KV_CHUNK, 131_072] {
+            let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(m, 8), KV_CHUNK);
+            assert!(lmax >= m - 1 + 8 && lmax.is_multiple_of(KV_CHUNK));
+            assert_eq!(crate::verified::q4_spec_rows(m, 0), m);
+        }
+        assert!(crate::verified::q4_spec_path(true, true, false, false));
+        assert!(!crate::verified::q4_spec_path(true, false, false, false));
+        assert!(!crate::verified::q4_spec_path(false, true, false, false));
+        assert!(crate::verified::q4_slot_ok(7, 8) && !crate::verified::q4_slot_ok(8, 8));
     }
 
     #[test]

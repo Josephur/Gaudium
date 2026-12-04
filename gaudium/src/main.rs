@@ -937,6 +937,10 @@ fn print_usage() {
          \x20                       A Gemma 4 model reads the drafter kind from the checkpoint:\n\
          \x20                       --spec dflash2 --draft-model <dir> runs a DFlashDraftModel\n\
          \x20                       block drafter (one --draft-k width, default 7).\n\
+         \x20                       A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a\n\
+         \x20                       DFlash2DraftModel block drafter on greedy requests (one block\n\
+         \x20                       per step; sampled, logprob and teacher-forced requests decode\n\
+         \x20                       at K=0).\n\
          \x20                       An Inkling 2 model: mtp drafts with the checkpoint's block\n\
          \x20                       drafter (mtp.safetensors beside the model; up to 7 drafts per\n\
          \x20                       block, pass --draft-k 7 for all of them). A GGUF model reads\n\

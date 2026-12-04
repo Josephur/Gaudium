@@ -908,6 +908,10 @@ Generate options:
                         A Gemma 4 model reads the drafter kind from the checkpoint:
                         --spec dflash2 --draft-model <dir> runs a DFlashDraftModel
                         block drafter (one --draft-k width, default 7).
+                        A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a
+                        DFlash2DraftModel block drafter on greedy requests (one block
+                        per step; sampled, logprob and teacher-forced requests decode
+                        at K=0).
                         An Inkling 2 model: mtp drafts with the checkpoint's block
                         drafter (mtp.safetensors beside the model; up to 7 drafts per
                         block, pass --draft-k 7 for all of them). A GGUF model reads
