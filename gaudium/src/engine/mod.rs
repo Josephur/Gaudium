@@ -460,6 +460,12 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         inkling2::Inkling2Engine::hbm_bytes(self)
     }
+    fn lanes(&self) -> usize {
+        inkling2::Inkling2Engine::lanes(self)
+    }
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
+        inkling2::Inkling2Engine::serve_lanes(self, feed)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -521,6 +527,15 @@ pub struct MoeLanes {
 /// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
+    if spec.family == ModelFamily::Inkling2 {
+        use crate::verified::{ikl_lanes_ok, LaneDrafter::*};
+        let (has_mtp, mtp_batches) = match d {
+            LdNone => (false, false),
+            LdBatched => (true, true),
+            LdDSpine | LdOther => (true, false),
+        };
+        return ikl_lanes_ok(false, has_mtp, mtp_batches);
+    }
     matches!(
         spec.family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
@@ -676,13 +691,15 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
             | ModelFamily::Qwen35Moe
             | ModelFamily::Gemma4
             | ModelFamily::Qwen4Moe
+            | ModelFamily::Inkling2
     )
 }
 
 /// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card
-/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`). Available for the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine and the Gemma 4 engine; the Gemma 4 build also compiles
-/// the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
+/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`,
+/// `inkling2::Inkling2Engine::build_cache`). Available for the
+/// Qwen3 / Qwen3.5 / Qwen3.8 engine, Gemma 4, Qwen4-MoE, and Inkling 2; the Gemma 4 and Inkling 2
+/// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
     match spec.family {
@@ -698,6 +715,7 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
             crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
             qwen4::Qwen4Engine::build_cache(cfg)
         }
+        ModelFamily::Inkling2 => inkling2::Inkling2Engine::build_cache(cfg, requests),
         other => Err(format!(
             "--build-cache is not available for model family {other:?} yet"
         )),
@@ -751,7 +769,33 @@ mod tests {
         assert!(has_offcard_build(ModelFamily::Qwen4Moe));
         assert!(has_offcard_build(ModelFamily::Qwen3));
         assert!(has_offcard_build(ModelFamily::Gemma4));
-        assert!(!has_offcard_build(ModelFamily::Inkling2));
+        assert!(has_offcard_build(ModelFamily::Inkling2));
+    }
+
+    #[test]
+    fn inkling2_lanes_supported_covers_k0_and_mtp_only() {
+        use crate::verified::LaneDrafter;
+        let json = r#"{
+          "architectures":["Inkling2LoopForConditionalGeneration"],
+          "model_type":"inkling2_loop",
+          "text_config":{
+            "model_type":"inkling2_loop_text","hidden_size":2304,"num_hidden_layers":24,
+            "vocab_size":201024,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,
+            "d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,
+            "rms_norm_eps":1e-06,"local_layer_ids":[0],"sconv_kernel_size":4,
+            "sliding_window_size":1024,"n_layers_per_attn_res_block":6,"n_routed_experts":128,
+            "num_experts_per_tok":8,"intermediate_size":1152,
+            "loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(json).unwrap();
+        for routed in [false, true] {
+            spec.moe_routed = routed;
+            assert!(lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdNone));
+            assert!(lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdBatched));
+            assert!(!lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdDSpine));
+            assert!(!lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdOther));
+        }
     }
 }
 

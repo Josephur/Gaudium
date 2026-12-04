@@ -62,11 +62,11 @@ pub(super) const MTP_ELFS: &[&str] = &[
 pub(super) const MTP_SAMP_ELFS: &[&str] = &["GAUDIUM_IKMCAP_ELF"];
 
 /// Channels of a head (fixed in the drafter kernels).
-const DH: u64 = 128;
+pub(super) const DH: u64 = 128;
 /// Rows of one level of the rotary tables (`pos = 256 hi + lo`).
 const ROPE_LO: u64 = 256;
 /// Main-model tensors a drafter graph reads by their own names.
-const MAIN_SHARED: &[&str] = &["W_head", "embed", "w_embed"];
+pub(super) const MAIN_SHARED: &[&str] = &["W_head", "embed", "w_embed"];
 
 /// Where the drafter's weights are read from.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,7 +235,7 @@ pub enum MtpTap {
 
 impl MtpTap {
     /// The decode step's tensor that holds this tap.
-    fn step_name(self) -> String {
+    pub(super) fn step_name(self) -> String {
         match self {
             MtpTap::Source(0) => "x0".into(),
             MtpTap::Source(s) => format!("A{}_out", s - 1),
@@ -310,7 +310,7 @@ impl MtpGeom {
     }
 
     /// `(rows, cols)` of a layer's linear weight `w` (verified: `mtp_w_rows`, `mtp_w_cols`).
-    fn w_shape(&self, w: MtpW) -> (u64, u64) {
+    pub(super) fn w_shape(&self, w: MtpW) -> (u64, u64) {
         let c = &self.c;
         (
             mtp_w_rows(w, c.hid, c.nh, c.nkv, c.ff),
@@ -318,7 +318,7 @@ impl MtpGeom {
         )
     }
 
-    fn gq(&self) -> u64 {
+    pub(super) fn gq(&self) -> u64 {
         self.c.nh / self.c.nkv
     }
 
@@ -332,7 +332,7 @@ impl MtpGeom {
 // Graph builders (host-testable without the card)
 // ============================================================================
 
-fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
+pub(super) fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
     let f = SynDataType::Float;
     (
         gb.get_or_add_persistent_tensor("mtw_rope_hi", f, &[DH, 2, g.rope_hi]),
@@ -356,6 +356,32 @@ fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64) -> (TensorId, T
     )
 }
 
+pub(super) fn rms_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w: &str,
+    y: &str,
+    hid: u64,
+    t: u64,
+    eps: f32,
+    persistent: bool,
+) -> TensorId {
+    let w = gb.get_or_add_persistent_tensor(w, SynDataType::Bf16, &[hid]);
+    let out = if persistent {
+        gb.add_persistent_tensor(y, SynDataType::Bf16, &[hid, t])
+    } else {
+        gb.add_intermediate(y, SynDataType::Bf16, &[hid, t])
+    };
+    gb.add_node(
+        "gaudium_ga_rmsnorm",
+        format!("{y}_norm"),
+        &[x, w],
+        &[out],
+        &eps.to_le_bytes(),
+    );
+    out
+}
+
 fn rms(
     gb: &mut GraphBuilder,
     x: TensorId,
@@ -365,16 +391,29 @@ fn rms(
     t: u64,
     eps: f32,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w, SynDataType::Bf16, &[hid]);
-    let out = gb.add_persistent_tensor(y, SynDataType::Bf16, &[hid, t]);
-    gb.add_node(
-        "gaudium_ga_rmsnorm",
-        format!("{y}_norm"),
-        &[x, w],
-        &[out],
-        &eps.to_le_bytes(),
-    );
-    out
+    rms_as(gb, x, w, y, hid, t, eps, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mtp_linear_as(
+    gb: &mut GraphBuilder,
+    use_fp8: bool,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    persistent: bool,
+) -> TensorId {
+    match (use_fp8, persistent) {
+        (true, true) => crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name),
+        (true, false) => {
+            crate::engine::fp8_graph::add_linear_fp8_interm(gb, x, w_name, k, n, t, y_name)
+        }
+        (false, true) => ik_linear(gb, x, w_name, k, n, t, y_name),
+        (false, false) => ik_linear_as(gb, x, w_name, k, n, t, y_name, false),
+    }
 }
 
 fn mtp_linear(
@@ -387,11 +426,22 @@ fn mtp_linear(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    if use_fp8 {
-        crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
-    } else {
-        ik_linear(gb, x, w_name, k, n, t, y_name)
-    }
+    mtp_linear_as(gb, use_fp8, x, w_name, k, n, t, y_name, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layer_linear_as(
+    gb: &mut GraphBuilder,
+    g: &MtpGeom,
+    x: TensorId,
+    w_name: &str,
+    w: MtpW,
+    t: u64,
+    y_name: &str,
+    persistent: bool,
+) -> TensorId {
+    let (n, k) = g.w_shape(w);
+    mtp_linear_as(gb, g.fp8_layers, x, w_name, k, n, t, y_name, persistent)
 }
 
 /// The linear of a layer's weight `w` over `t` rows, in the drafter layers' precision.
@@ -404,8 +454,7 @@ fn layer_linear(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    let (n, k) = g.w_shape(w);
-    mtp_linear(gb, g.fp8_layers, x, w_name, k, n, t, y_name)
+    layer_linear_as(gb, g, x, w_name, w, t, y_name, true)
 }
 
 /// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
@@ -1418,14 +1467,15 @@ pub struct MtpStats {
 pub(super) struct MtpState {
     pub g: MtpGeom,
     pub taps: [MtpTap; 4],
-    elf_hashes: Vec<(String, String)>,
-    samp_elf_hashes: Vec<(String, String)>,
+    pub(super) elf_hashes: Vec<(String, String)>,
+    pub(super) samp_elf_hashes: Vec<(String, String)>,
     pub plan: MtpPlan,
-    addr: BTreeMap<String, u64>,
+    pub(super) addr: BTreeMap<String, u64>,
+    pub(super) lane: usize,
     ctx_recipes: HashMap<u64, CompiledRecipe>,
-    /// Prepared context launches: `(rows, decode)` (a decode launch reads the verify's taps, a
-    /// prefill launch the tile's row buffers).
-    ctx_prepared: HashMap<(u64, bool), PreparedLaunch>,
+    /// Prepared context launches: `(lane, rows, decode)` (a decode launch reads the verify's taps,
+    /// a prefill launch the tile's row buffers).
+    ctx_prepared: HashMap<(usize, u64, bool), PreparedLaunch>,
     blk: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
     blk_samp: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
     /// Column of `mt_c3` that holds the Markov context of the next block (the last committed
@@ -1452,6 +1502,7 @@ impl MtpState {
             samp_elf_hashes,
             plan,
             addr: BTreeMap::new(),
+            lane: 0,
             ctx_recipes: HashMap::new(),
             ctx_prepared: HashMap::new(),
             blk: BTreeMap::new(),
@@ -1617,7 +1668,8 @@ impl Inkling2Engine {
             let r = self.compile(&gb, &format!("drafter context T={t}"))?;
             self.mtp_mut().ctx_recipes.insert(t, r);
         }
-        if self.mtp_ref().ctx_prepared.contains_key(&(t, decode)) {
+        let lane = self.mtp_ref().lane;
+        if self.mtp_ref().ctx_prepared.contains_key(&(lane, t, decode)) {
             return Ok(());
         }
         let mut pool = self.mtp_pool();
@@ -1646,7 +1698,7 @@ impl Inkling2Engine {
         let prepared = r
             .prepare_launch(&exact)
             .map_err(|e| format!("prepare drafter context T={t}: {e}"))?;
-        self.mtp_mut().ctx_prepared.insert((t, decode), prepared);
+        self.mtp_mut().ctx_prepared.insert((lane, t, decode), prepared);
         Ok(())
     }
 
@@ -1659,7 +1711,7 @@ impl Inkling2Engine {
         let compile_ms = tc.elapsed().as_secs_f64() * 1000.0;
         let st = self.mtp_ref();
         st.ctx_recipes[&t]
-            .launch_prepared(&self.dev, &st.ctx_prepared[&(t, decode)])
+            .launch_prepared(&self.dev, &st.ctx_prepared[&(st.lane, t, decode)])
             .map_err(|e| format!("launch drafter context T={t}: {e}"))?;
         Ok(compile_ms)
     }

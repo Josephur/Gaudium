@@ -7309,3 +7309,123 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
     let _ = cfg.parallel;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("gaudium-ik-lanes-{}", std::process::id()));
+    let dir = root.join("ik-model");
+    let oracle_dir = root.join("dspine-drafter");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&oracle_dir).unwrap();
+    let _guard = Guard(root);
+
+    let cfg_json = r#"{
+      "architectures": ["Inkling2LoopForConditionalGeneration"],
+      "model_type": "inkling2_loop",
+      "eos_token_id": 200006,
+      "text_config": {
+        "model_type": "inkling2_loop_text",
+        "hidden_size": 2304, "num_hidden_layers": 24, "vocab_size": 201024,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+        "d_rel": 16, "rel_extent": 1024, "log_scaling_n_floor": 8192,
+        "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-06,
+        "qk_l2_clip_threshold": 22.6, "rel_l2_clip_threshold": 8.0,
+        "local_layer_ids": [0, 1], "sconv_kernel_size": 4,
+        "unpadded_vocab_size": 200058, "final_logit_softcapping": 30.0,
+        "sliding_window_size": 1024, "n_layers_per_attn_res_block": 6,
+        "n_routed_experts": 128, "num_experts_per_tok": 8,
+        "intermediate_size": 1152, "mlp_gate_softcap": 4.0,
+        "mlp_up_softcap": 25.0, "route_scale": 8.0,
+        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
+      },
+      "mtp_config": {
+        "hidden_size": 2304, "num_hidden_layers": 2,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+        "intermediate_size": 1152, "local_layer_ids": [0],
+        "sliding_window_size": 1024, "block_size": 8,
+        "markov_rank": 128, "markov_head_type": "rnn_hidden",
+        "rope_theta": 10000.0, "target_layer_ids": [0, 1, 2, 3]
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+    std::fs::write(
+        oracle_dir.join("config.json"),
+        r#"{"architectures":["DSpineForCausalLM"],"model_type":"dspine"}"#,
+    )
+    .unwrap();
+    let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
+    assert!(crate::engine::has_offcard_build(ModelFamily::Inkling2));
+
+    let mut cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 8192,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: Vec::new(),
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        cache_ram_bytes: Some(0),
+        parallel: 4,
+        cache_trim: None,
+        profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+    };
+
+    // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.
+    assert_eq!(served_lanes(&cfg, "ik", &spec), (4, None));
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 4);
+
+    // Checkpoint MTP drafter also supports parallel lanes cleanly.
+    let mut mtp_own = ModelRunOptions::default();
+    mtp_own.own_mtp = true;
+    cfg.per_model = vec![("ik".into(), mtp_own)];
+    assert_eq!(served_lanes(&cfg, "ik", &spec), (4, None));
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 4);
+
+    // Unsupported external drafter falls back to 1 lane with the drafter message (not --moe-lanes).
+    let mut dspine_own = ModelRunOptions::default();
+    dspine_own.draft_model = Some(oracle_dir);
+    cfg.per_model = vec![("ik".into(), dspine_own)];
+    assert_eq!(
+        served_lanes(&cfg, "ik", &spec),
+        (1, Some("its drafter has no batched steps yet"))
+    );
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+}

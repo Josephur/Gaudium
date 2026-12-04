@@ -90,6 +90,9 @@ pub mod fp8;
 // readout: the drafter facts and the byte model of the launches for the live profile
 #[path = "inkling2_readout.rs"]
 mod readout;
+// Parallel lanes (`--parallel N`) batched step / MTP runtime and per-lane arenas.
+#[path = "inkling2_lanes.rs"]
+mod lanes;
 
 /// Largest expert count and top-K supported by the Inkling 2 routed MoE kernels.
 pub const IK_RO_MAX_NE: u64 = 512;
@@ -470,6 +473,28 @@ fn f32_bits(v: f32) -> u32 {
 }
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
+fn ik_attn_linear_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    persistent: bool,
+) -> TensorId {
+    if gb.fp8_weights() {
+        if persistent {
+            crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
+        } else {
+            crate::engine::fp8_graph::add_linear_fp8_interm(gb, x, w_name, k, n, t, y_name)
+        }
+    } else {
+        ik_linear_as(gb, x, w_name, k, n, t, y_name, persistent)
+    }
+}
+
+/// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear(
     gb: &mut GraphBuilder,
     x: TensorId,
@@ -479,11 +504,28 @@ fn ik_attn_linear(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    if gb.fp8_weights() {
-        crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
+    ik_attn_linear_as(gb, x, w_name, k, n, t, y_name, true)
+}
+
+/// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
+fn ik_linear_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    persistent: bool,
+) -> TensorId {
+    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
+    let y = if persistent {
+        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
     } else {
-        ik_linear(gb, x, w_name, k, n, t, y_name)
-    }
+        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+    };
+    gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
+    y
 }
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
@@ -496,10 +538,7 @@ fn ik_linear(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t]);
-    gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
-    y
+    ik_linear_as(gb, x, w_name, k, n, t, y_name, true)
 }
 
 /// A second view of `x` with other dims (no data moves: a workspace tensor behind a reshape).
@@ -517,6 +556,29 @@ fn ik_view(
 
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
+fn ik_linear_f32_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    persistent: bool,
+) -> TensorId {
+    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n, 1]);
+    let x3 = ik_view(gb, x, &format!("{y_name}_x3"), SynDataType::Bf16, &[k, t, 1]);
+    let y3 = if persistent {
+        gb.add_persistent_tensor(format!("{y_name}3"), SynDataType::Float, &[n, t, 1])
+    } else {
+        gb.add_intermediate(format!("{y_name}3"), SynDataType::Float, &[n, t, 1])
+    };
+    gb.op_batch_gemm(format!("{y_name}_gemm"), x3, w, y3, false, true);
+    ik_view(gb, y3, y_name, SynDataType::Float, &[n, t])
+}
+
+/// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
+/// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32(
     gb: &mut GraphBuilder,
     x: TensorId,
@@ -526,11 +588,7 @@ fn ik_linear_f32(
     t: u64,
     y_name: &str,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n, 1]);
-    let x3 = ik_view(gb, x, &format!("{y_name}_x3"), SynDataType::Bf16, &[k, t, 1]);
-    let y3 = gb.add_persistent_tensor(format!("{y_name}3"), SynDataType::Float, &[n, t, 1]);
-    gb.op_batch_gemm(format!("{y_name}_gemm"), x3, w, y3, false, true);
-    ik_view(gb, y3, y_name, SynDataType::Float, &[n, t])
+    ik_linear_f32_as(gb, x, w_name, k, n, t, y_name, true)
 }
 
 fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
@@ -1533,13 +1591,79 @@ fn build_mem_report(
     prefill_tile: u64,
     step_rows: u64,
 ) -> crate::engine::mem_report::MemReport {
+    build_mem_report_with_lanes(
+        p,
+        ws,
+        vision,
+        drafter,
+        ring_copy,
+        model_name,
+        d,
+        max_ctx,
+        prefill_tile,
+        step_rows,
+        None,
+    )
+}
+
+/// Itemised device-memory report for one Inkling 2 load with optional multi-lane plan.
+#[allow(clippy::too_many_arguments)]
+fn build_mem_report_with_lanes(
+    p: &IkPlan,
+    ws: u64,
+    vision: Option<&vision::IkvPlan>,
+    drafter: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
+    ring_copy: bool,
+    model_name: &str,
+    d: &IkDims,
+    max_ctx: u64,
+    prefill_tile: u64,
+    step_rows: u64,
+    lane_plan: Option<&lanes::IkLanePlan>,
+) -> crate::engine::mem_report::MemReport {
     use crate::engine::mem_report::{
         inkling2_kv_part, inkling2_ring_part, inkling2_weight_part, MemReport,
     };
+    let lanes_n = lane_plan.map_or(1, |lp| lp.lanes);
     let mut r = MemReport::new();
     r.add_classified_map(HbmCat::CatWeights, &p.weights, inkling2_weight_part);
-    r.add_classified_map(HbmCat::CatKv, &p.kv, inkling2_kv_part);
-    r.add_classified_map(HbmCat::CatCheckpoints, &p.rings, inkling2_ring_part);
+    for lane in 0..lanes_n {
+        r.add_classified_map(HbmCat::CatKv, &p.kv, inkling2_kv_part);
+        r.add_classified_map(HbmCat::CatCheckpoints, &p.rings, inkling2_ring_part);
+        if ring_copy {
+            for (name, &bytes) in &p.rings {
+                r.add(HbmCat::CatCheckpoints, "prefix", name, align256(bytes));
+            }
+            if let Some((mp, g)) = drafter {
+                for (name, bytes) in mp.rings(g) {
+                    r.add(HbmCat::CatCheckpoints, "prefix", &name, align256(bytes));
+                }
+            }
+        }
+        if let Some((mp, _)) = drafter {
+            let kv_part = if lane == 0 {
+                "kv-drafter"
+            } else {
+                "kv-drafter-lanes"
+            };
+            r.add_map(HbmCat::CatKv, &mp.state, |_| kv_part);
+            if let Some(lp) = lane_plan {
+                if lp.mt_c3_bytes > 0 {
+                    let act_part = if lane == 0 {
+                        "drafter"
+                    } else {
+                        "kv-drafter-lanes"
+                    };
+                    r.add(HbmCat::CatOther, act_part, "mt_c3", lp.mt_c3_bytes);
+                }
+            }
+        }
+        if let Some(lp) = lane_plan {
+            for (name, bytes) in &lp.io_items {
+                r.add(HbmCat::CatOther, "lanes", name, align256(*bytes));
+            }
+        }
+    }
     r.add_map(HbmCat::CatScratch, &p.pf_scratch, |_| "prefill-scratch");
     let has_spec = drafter.is_some() || step_rows > 1;
     let step_part = if has_spec { "verify" } else { "activations" };
@@ -1559,8 +1683,17 @@ fn build_mem_report(
     }
     if let Some((mp, g)) = drafter {
         r.add_map(HbmCat::CatWeights, &mp.weights, |_| "drafter");
-        r.add_map(HbmCat::CatKv, &mp.state, |_| "kv-drafter");
-        r.add_map(HbmCat::CatOther, &mp.acts, |_| "drafter");
+        if let Some(lp) = lane_plan {
+            r.add_map(HbmCat::CatOther, &lp.mtp_shared_acts, |_| "drafter");
+            if lanes_n > 1 {
+                r.set_source(
+                    "kv-drafter-lanes",
+                    format!("{} additional MTP drafter lane context states", lanes_n - 1),
+                );
+            }
+        } else {
+            r.add_map(HbmCat::CatOther, &mp.acts, |_| "drafter");
+        }
         r.set_source(
             "drafter",
             format!(
@@ -1570,18 +1703,19 @@ fn build_mem_report(
             ),
         );
     }
+    if let Some(lp) = lane_plan {
+        r.add_map(HbmCat::CatOther, &lp.batched_shared_acts, |_| "lanes");
+        r.set_source(
+            "lanes",
+            format!(
+                "{lanes_n} parallel lanes: batched decode buffers & per-lane I/O at max_ctx={max_ctx}"
+            ),
+        );
+    }
     if ring_copy {
-        for (name, &bytes) in &p.rings {
-            r.add(HbmCat::CatCheckpoints, "prefix", name, align256(bytes));
-        }
-        if let Some((mp, g)) = drafter {
-            for (name, bytes) in mp.rings(g) {
-                r.add(HbmCat::CatCheckpoints, "prefix", &name, bytes);
-            }
-        }
         r.set_source(
             "prefix",
-            "prefix reuse: copy of sliding and convolution rings",
+            format!("{lanes_n} lane(s): prefix reuse copy of sliding and convolution rings"),
         );
     }
     r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws);
@@ -1594,10 +1728,16 @@ fn build_mem_report(
             if d.kv_fp8 { "FP8" } else { "BF16" },
         ),
     );
+    if lanes_n > 1 {
+        r.set_source("kv-target", format!("{lanes_n} lane(s) global K/V caches"));
+    }
     if !p.rings.is_empty() {
         r.set_source(
             "rings",
-            format!("sliding-window K/V rings ({} slots for window {})", d.ring, d.window),
+            format!(
+                "{lanes_n} lane(s) sliding-window K/V rings ({} slots for window {})",
+                d.ring, d.window
+            ),
         );
     }
     r.set_source(
@@ -2038,6 +2178,8 @@ pub struct Inkling2Engine {
     mtp: Option<mtp::MtpState>,
     /// FP8 activation-scale calibrator (`--fp8-calibrate`, BF16 graphs only).
     cal: Option<crate::engine::fp8_graph::ActCalibrator>,
+    /// Multi-lane batched decode runtime (`None` when `--parallel 1`).
+    lanes: Option<lanes::IkLaneRt>,
 
     // Reusable pinned host staging buffer (must drop before `dev`)
     stage_io: PinnedBuf,
@@ -2072,6 +2214,23 @@ unsafe impl Send for Inkling2Engine {}
 impl Inkling2Engine {
     /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
+        Self::load_or_plan(cfg, None).map(|o| o.expect("live Inkling 2 engine"))
+    }
+
+    /// Compiles every load-time, prefill, decode, drafter, vision, and batched-lane recipe for
+    /// `cfg` and `requests` into the recipe cache without opening a Gaudi 2 device.
+    pub fn build_cache(
+        cfg: &EngineConfig,
+        requests: &[crate::engine::BuildRequest<'_>],
+    ) -> Result<(), String> {
+        Self::load_or_plan(cfg, Some(requests)).map(|_| ())
+    }
+
+    fn load_or_plan(
+        cfg: &EngineConfig,
+        build_requests: Option<&[crate::engine::BuildRequest<'_>]>,
+    ) -> Result<Option<Self>, String> {
+        let plan_only = build_requests.is_some();
         let t_start = Instant::now();
         let live =
             LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true);
@@ -2349,14 +2508,49 @@ impl Inkling2Engine {
             Vec::new()
         };
 
+        let lanes_n = cfg.lanes.max(1).min(crate::engine::MAX_LANES) as usize;
+        let calibrating =
+            cfg.fp8_calibrate || cfg.step.draft_fp8_calibrate.is_some() || step_prefill || verify_check > 0;
+        let has_mtp = spec_cfg.is_some();
+        let mtp_batches = mtp_cfg.is_some();
+        if lanes_n > 1 && !crate::verified::ikl_lanes_ok(calibrating, has_mtp, mtp_batches) {
+            return Err(if calibrating {
+                "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, or GAUDIUM_IK_VERIFY_CHECK".into()
+            } else {
+                "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
+            });
+        }
+
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
         let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-        let mut dev = HpuDevice::open_gaudi2(Arc::clone(&api))
-            .map_err(|e| format!("open Gaudi 2 device: {e}"))?;
-        let (free_hbm, total_hbm) = dev
-            .memory_info()
-            .map_err(|e| format!("query HBM info: {e}"))?;
+        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
+        // recipes drop before the session closes.
+        let _compile_session = if plan_only {
+            Some(
+                crate::synapse::device::CompileSession::open(Arc::clone(&api))
+                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
+            )
+        } else {
+            None
+        };
+        let dev_opt = if plan_only {
+            eprintln!(
+                "[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened"
+            );
+            None
+        } else {
+            Some(
+                HpuDevice::open_gaudi2(Arc::clone(&api))
+                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
+            )
+        };
+        let (free_hbm, total_hbm) = match &dev_opt {
+            Some(dev) => dev
+                .memory_info()
+                .map_err(|e| format!("query HBM info: {e}"))?,
+            None => (0, 0),
+        };
 
         let cache = if cfg.no_cache {
             RecipeCache::disabled()
@@ -2364,7 +2558,8 @@ impl Inkling2Engine {
             RecipeCache::at_dir(dir)
         } else {
             RecipeCache::from_env()
-        };
+        }
+        .for_offcard_build(plan_only);
 
         // vision: the image tower's share of the plan (none without image input; a GGUF
         // model's tower is the projector file beside it, none there: text only)
@@ -2375,17 +2570,20 @@ impl Inkling2Engine {
         )?;
 
         // reuse: on with `--prefix-cache` > 0 (the debug modes that write rows out of order
-        // keep it off)
+        // keep it off); on multi-lane, HBM fallback may turn the second ring copy (`snap_on`)
+        // off while keeping live-ring prefix reuse enabled.
         let reuse_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
+        let mut snap_on = reuse_on;
 
         // ---- Plan: the largest prefill tile whose exact plan fits the card ----
-        let mut tile = crate::verified::ikr_prefill_tile(
+        let init_tile = crate::verified::ikr_prefill_tile(
             cfg.prefill_tile,
             routed,
             IK_ROUTED_MAX_PREFILL_TILE,
             IK_MAX_PREFILL_TILE,
         );
-        let (dims, plan, mtp_geo, mtp_plan) = loop {
+        let mut tile = init_tile;
+        let (dims, plan, mtp_geo, mtp_plan, lane_plan_ws0) = loop {
             // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
             let mut d = IkDims::from_spec(&spec, tile.max(step_rows))?
                 .with_routed(routed, layer_fmt.clone())
@@ -2416,17 +2614,55 @@ impl Inkling2Engine {
             let p = IkPlan::try_build(&d, max_ctx, max_chunks, tile, step_rows)?;
             let mp = mtp_geo.as_ref().map(|(g, _)| mtp::MtpPlan::build(g));
             let mtp_bytes = mp.as_ref().map_or(0, mtp::MtpPlan::total);
-            let total = try_load_ledger(
-                &p,
-                MIN_SHARED_WORKSPACE_BYTES,
-                vision.as_ref().map(vision::IkVision::memory_plan),
-                mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                reuse_on,
-            )?
-            .total_bytes();
-            match dev.check_plan_fits(total, HBM_HEADROOM_BYTES) {
-                Ok(_) => break (d, p, mtp_geo, mp),
+            let lp_opt = if lanes_n > 1 {
+                Some(lanes::IkLanePlan::try_build(
+                    &d,
+                    &p,
+                    max_ctx,
+                    max_chunks,
+                    MIN_SHARED_WORKSPACE_BYTES,
+                    vision.as_ref(),
+                    mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    samp_ready,
+                    step_rows,
+                    lanes_n,
+                    snap_on,
+                )?)
+            } else {
+                None
+            };
+            let total = match &lp_opt {
+                Some(lp) => lp.total_bytes()?,
+                None => try_load_ledger(
+                    &p,
+                    MIN_SHARED_WORKSPACE_BYTES,
+                    vision.as_ref().map(vision::IkVision::memory_plan),
+                    mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    snap_on,
+                )?
+                .total_bytes(),
+            };
+            let fit_res = match &dev_opt {
+                Some(dev) => dev.check_plan_fits(total, HBM_HEADROOM_BYTES).map(|_| ()),
+                None => Ok(()),
+            };
+            match fit_res {
+                Ok(()) => break (d, p, mtp_geo, mp, lp_opt),
                 Err(e) if tile <= IK_MIN_PREFILL_TILE => {
+                    if lanes_n > 1 && snap_on {
+                        snap_on = false;
+                        tile = init_tile;
+                        if cfg.verbose {
+                            eprintln!(
+                                "[gaudium] inkling2: parallel={lanes_n} disables prefix snapshot ring copy to fit HBM (live prefix reuse remains active)"
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(lp) = lp_opt {
+                        let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
+                        lp.check_fit(usable, max_ctx)?;
+                    }
                     return Err(format!(
                         "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, drafter {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
                         gib(total),
@@ -2542,35 +2778,309 @@ impl Inkling2Engine {
         let kv_bytes = plan.kv_bytes();
         let ring_bytes = plan.ring_bytes();
         let act_bytes = plan.act_bytes();
-        // the whole load in the verified ledger: what the fit check, the ring arena (rings and
-        // their copy) and the live report use
-        let ledger = try_load_ledger(
-            &plan,
-            ws_bytes,
-            vision.as_ref().map(vision::IkVision::memory_plan),
-            mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-            reuse_on,
-        )?;
+        let lane_plan = match lane_plan_ws0 {
+            Some(_) => Some(lanes::IkLanePlan::try_build(
+                &dims,
+                &plan,
+                max_ctx,
+                max_chunks,
+                ws_bytes,
+                vision.as_ref(),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                samp_ready,
+                step_rows,
+                lanes_n,
+                snap_on,
+            )?),
+            None => None,
+        };
+        let ledger = match &lane_plan {
+            Some(lp) => lp.record_ledger(
+                &plan,
+                ws_bytes,
+                vision.as_ref().map(vision::IkVision::memory_plan),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+            ),
+            None => try_load_ledger(
+                &plan,
+                ws_bytes,
+                vision.as_ref().map(vision::IkVision::memory_plan),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                snap_on,
+            )?,
+        };
         let planned_total = ledger.total_bytes();
         let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
-        let mem_report = build_mem_report(
+
+        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
+        let hbm_bytes = [lw, lkv, lck, lsc, lot];
+        let mem_report = build_mem_report_with_lanes(
             &plan,
             ws_bytes,
             vision.as_ref().map(vision::IkVision::memory_plan),
             mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-            reuse_on,
+            snap_on,
             &model_name,
             &dims,
             max_ctx,
             prefill_tile,
             step_rows,
+            lane_plan.as_ref(),
         );
         let mem_report_ok = mem_report.matches_plan(planned_total);
-        if cfg.verbose && mem_report_ok {
-            mem_report.log_plan();
+
+        let Some(mut dev) = dev_opt else {
+            eprintln!(
+                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
+                gib(planned_total),
+                gib(hbm_bytes[0]),
+                gib(hbm_bytes[1]),
+                gib(hbm_bytes[2]),
+                gib(hbm_bytes[3]),
+                mib(hbm_bytes[4]),
+            );
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
+            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
+            let mut built = 2u64 - hits;
+            let mut off_ws = max_ws;
+            let mut vis_ws_off = 0u64;
+            let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
+                let r = gb
+                    .compile(Arc::clone(&api), &cache, &driver_version)
+                    .map_err(|e| format!("compile {what}: {e}"))?;
+                if r.from_cache {
+                    hits += 1;
+                } else {
+                    built += 1;
+                }
+                off_ws = off_ws.max(r.ws_size);
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                        r.name,
+                        r.from_cache,
+                        mib(r.ws_size)
+                    );
+                }
+                Ok(())
+            };
+            drop(head);
+            drop(step1);
+
+            if samp_ready {
+                compile_only(
+                    build_head_graph_samp(&dims, &samp_elf_hashes),
+                    "sampled head",
+                )?;
+            }
+            let buckets = super::gemma4::recipes::step_buckets(max_chunks);
+            let reqs = build_requests.unwrap_or(&[]);
+            let mut tiles = std::collections::BTreeSet::from([prefill_tile]);
+            let mut vis_tok_counts = Vec::new();
+            for req in reqs {
+                let mut pos = 0usize;
+                while pos < req.prompt.len() {
+                    let tv = ik_tile_take((req.prompt.len() - pos) as u64, prefill_tile);
+                    let t = ik_tile_rows(tv, prefill_tile, max_ctx.saturating_sub(pos as u64));
+                    tiles.insert(t);
+                    pos += tv as usize;
+                }
+                for im in req.images {
+                    if let Some(v) = vision.as_ref() {
+                        let m = v.merge();
+                        vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
+                    }
+                }
+            }
+            let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
+            let kinds = dims.kinds();
+            for &t in &tiles_vec {
+                compile_only(build_embed_graph(&dims, t, &elf_hashes), &format!("embed T={t}"))?;
+                compile_only(build_final_graph(&dims, t, &elf_hashes), &format!("final T={t}"))?;
+                for &kind in &kinds {
+                    if kind.sliding {
+                        compile_only(
+                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
+                            &format!("prefill {} T={t}", kind.tag()),
+                        )?;
+                    } else {
+                        for &b in &buckets {
+                            compile_only(
+                                try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
+                                &format!("prefill {} T={t} C={b}", kind.tag()),
+                            )?;
+                        }
+                    }
+                }
+            }
+            if let Some(v) = vision.as_ref() {
+                vis_ws_off = v.compile_offcard(
+                    &api,
+                    &cache,
+                    &driver_version,
+                    &cfg.vision_cache_sizes,
+                    &vis_tok_counts,
+                    &dims,
+                    &tiles_vec,
+                    &elf_hashes,
+                    cfg.verbose,
+                )?;
+            }
+            let mut widths = vec![1, step_rows.max(1)];
+            widths.dedup();
+            for &b in &buckets {
+                for &rows in &widths {
+                    compile_only(
+                        try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
+                        &format!("step ({rows} rows, {b} chunks)"),
+                    )?;
+                    if samp_ready {
+                        compile_only(
+                            try_build_step_graph_samp(&dims, max_ctx, b, rows, &samp_elf_hashes)?,
+                            &format!("sampled step ({rows} rows, {b} chunks)"),
+                        )?;
+                    }
+                }
+            }
+            if let Some((ref g, _)) = mtp_geo {
+                let mut ctx_rows: Vec<u64> = tiles_vec.clone();
+                ctx_rows.push(spec_rows);
+                ctx_rows.sort_unstable();
+                ctx_rows.dedup();
+                for t in ctx_rows {
+                    compile_only(
+                        mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
+                        &format!("drafter ctx T={t}"),
+                    )?;
+                }
+                for &b in &buckets {
+                    compile_only(
+                        mtp::build_block_graph(g, b, &mtp_elf_hashes),
+                        &format!("drafter block C={b}"),
+                    )?;
+                    if samp_ready && !mtp_samp_elf_hashes.is_empty() {
+                        compile_only(
+                            mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
+                            &format!("drafter sampled block C={b}"),
+                        )?;
+                    }
+                }
+            }
+            if let Some(lp) = &lane_plan {
+                let routed_cap = dims.routed.then_some(lp.routed_plan_cap);
+                for b in 1..=lanes_n {
+                    let ts_k0 = vec![1u64; b];
+                    for &nch in &buckets {
+                        compile_only(
+                            lanes::try_build_batched_step_graph_with_cap(
+                                &dims,
+                                max_ctx,
+                                nch,
+                                &ts_k0,
+                                &elf_hashes,
+                                false,
+                                false,
+                                routed_cap,
+                            )?,
+                            &format!("batched step B={b} C={nch}"),
+                        )?;
+                        if samp_ready {
+                            compile_only(
+                                lanes::try_build_batched_step_graph_with_cap(
+                                    &dims,
+                                    max_ctx,
+                                    nch,
+                                    &ts_k0,
+                                    &samp_elf_hashes,
+                                    true,
+                                    false,
+                                    routed_cap,
+                                )?,
+                                &format!("batched sampled step B={b} C={nch}"),
+                            )?;
+                        }
+                    }
+                    if let Some((ref g, _)) = mtp_geo {
+                        let ts_mtp = vec![spec_rows; b];
+                        compile_only(
+                            lanes::try_build_batched_mtp_ctx_graph(g, &ts_mtp, &mtp_elf_hashes)?,
+                            &format!("batched MTP ctx B={b}"),
+                        )?;
+                        for &nch in &buckets {
+                            compile_only(
+                                lanes::try_build_batched_step_graph_with_cap(
+                                    &dims,
+                                    max_ctx,
+                                    nch,
+                                    &ts_mtp,
+                                    &elf_hashes,
+                                    false,
+                                    true,
+                                    routed_cap,
+                                )?,
+                                &format!("batched verify B={b} C={nch}"),
+                            )?;
+                            if samp_ready {
+                                compile_only(
+                                    lanes::try_build_batched_step_graph_with_cap(
+                                        &dims,
+                                        max_ctx,
+                                        nch,
+                                        &ts_mtp,
+                                        &samp_elf_hashes,
+                                        true,
+                                        true,
+                                        routed_cap,
+                                    )?,
+                                    &format!("batched sampled verify B={b} C={nch}"),
+                                )?;
+                            }
+                            compile_only(
+                                lanes::try_build_batched_mtp_block_graph(
+                                    g,
+                                    b,
+                                    nch,
+                                    &mtp_elf_hashes,
+                                    false,
+                                )?,
+                                &format!("batched MTP block B={b} C={nch}"),
+                            )?;
+                            if samp_ready && !mtp_samp_elf_hashes.is_empty() {
+                                compile_only(
+                                    lanes::try_build_batched_mtp_block_graph(
+                                        g,
+                                        b,
+                                        nch,
+                                        &mtp_samp_elf_hashes,
+                                        true,
+                                    )?,
+                                    &format!("batched MTP sampled block B={b} C={nch}"),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            drop(compile_only);
+            off_ws = off_ws.max(vis_ws_off);
+            eprintln!(
+                "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
+                hits + built,
+                mib(off_ws),
+                t_start.elapsed().as_secs_f64()
+            );
+            return Ok(None);
+        };
+
+        if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
+            if let Some(lp) = &lane_plan {
+                let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
+                lp.check_fit(usable, max_ctx)?;
+            }
+            return Err(format!("HBM plan check failed: {e}"));
         }
-        dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
-            .map_err(|e| format!("HBM plan check failed: {e}"))?;
         if cfg.verbose {
             eprintln!(
                 "[gaudium] HBM plan fits: total={:.2} GiB of {:.2} GiB free | weights={:.2} GiB, global_kv={:.2} GiB, rings={:.2} GiB, acts={:.2} GiB (step {:.1} MiB, prefill scratch {:.1} MiB), ws={:.2} MiB",
@@ -2584,20 +3094,12 @@ impl Inkling2Engine {
                 mib(IkPlan::sum(&plan.pf_scratch)),
                 mib(ws_bytes),
             );
+            if mem_report_ok {
+                for line in mem_report.log_lines() {
+                    eprintln!("[gaudium] {line}");
+                }
+            }
         }
-
-        let mut weights_arena = dev
-            .alloc_arena(weights_bytes, HbmCat::CatWeights, "ik_weights_arena")
-            .map_err(|e| format!("alloc weights arena: {e}"))?;
-        let mut kv_arena = dev
-            .alloc_arena(kv_bytes.max(256), HbmCat::CatKv, "ik_global_kv_arena")
-            .map_err(|e| format!("alloc global KV arena: {e}"))?;
-        let mut ring_arena = dev
-            .alloc_arena(ring_arena_bytes.max(256), HbmCat::CatKv, "ik_ring_arena")
-            .map_err(|e| format!("alloc ring arena: {e}"))?;
-        let mut act_arena = dev
-            .alloc_arena(act_bytes, HbmCat::CatScratch, "ik_act_arena")
-            .map_err(|e| format!("alloc act arena: {e}"))?;
 
         // each buffer as the plan counted it (`verified::ikh_buf_bytes`, in the same unit)
         let unit = crate::verified::ikh_buf_unit();
@@ -2610,34 +3112,16 @@ impl Inkling2Engine {
             Ok(addr)
         };
 
+        let mut weights_arena = dev
+            .alloc_arena(weights_bytes, HbmCat::CatWeights, "ik_weights_arena")
+            .map_err(|e| format!("alloc weights arena: {e}"))?;
         let mut weights_addr = BTreeMap::new();
         for (name, &bytes) in &plan.weights {
             weights_addr.insert(name.clone(), suballoc(&mut weights_arena, bytes)?);
         }
-        let mut kv_addr = BTreeMap::new();
-        for (name, &bytes) in &plan.kv {
-            kv_addr.insert(name.clone(), (suballoc(&mut kv_arena, bytes)?, bytes));
-        }
-        for (name, &bytes) in &plan.rings {
-            kv_addr.insert(name.clone(), (suballoc(&mut ring_arena, bytes)?, bytes));
-        }
-        // reuse: the copy of the rings lies behind them
-        let mut reuse = reuse::IkReuse::new(
-            reuse_on,
-            dims.ring,
-            dims.window,
-            dims.hist,
-            dims.taps,
-        );
-        if reuse_on {
-            let (lo, used) = (ring_arena.base(), ring_arena.used());
-            if used != ring_bytes {
-                return Err(format!(
-                    "ring arena holds {used} bytes where the plan has {ring_bytes}"
-                ));
-            }
-            reuse.bind(lo, ring_bytes, suballoc(&mut ring_arena, ring_bytes)?);
-        }
+        let mut act_arena = dev
+            .alloc_arena(act_bytes, HbmCat::CatScratch, "ik_act_arena")
+            .map_err(|e| format!("alloc act arena: {e}"))?;
         let mut step_act_addr = BTreeMap::new();
         for (name, &bytes) in &plan.step_acts {
             step_act_addr.insert(name.clone(), (suballoc(&mut act_arena, bytes)?, bytes));
@@ -2660,58 +3144,320 @@ impl Inkling2Engine {
         let (buf_of_src, _) =
             source_buffers_keep(&dims.wires[..dims.n_apps], dims.fin_states(), &dims.keep_srcs);
 
-        // the drafter's weights, context state and activations: arenas of their own
-        let mtp_state = match (mtp_geo, mtp_plan) {
-            (Some((g, taps)), Some(mp)) => {
-                let mut st = mtp::MtpState::new(
-                    g,
-                    taps,
-                    mtp_elf_hashes,
-                    mtp_samp_elf_hashes,
-                    mp.clone(),
-                );
-                let mut arenas = [
-                    dev.alloc_arena(mp.weights_bytes().max(256), HbmCat::CatWeights, "ikd_weights_arena")
-                        .map_err(|e| format!("alloc drafter weights arena: {e}"))?,
-                    dev.alloc_arena(mp.state_bytes().max(256), HbmCat::CatKv, "ikd_state_arena")
-                        .map_err(|e| format!("alloc drafter state arena: {e}"))?,
-                    dev.alloc_arena(mp.act_bytes().max(256), HbmCat::CatScratch, "ikd_act_arena")
-                        .map_err(|e| format!("alloc drafter act arena: {e}"))?,
-                ];
-                for (arena, map) in arenas.iter_mut().zip([&mp.weights, &mp.state, &mp.acts]) {
-                    for (name, &bytes) in map {
-                        st.set_addr(name, suballoc(arena, bytes)?);
+        let n_apps = dims.n_apps;
+        let (kv_addr, reuse, mtp_state, lanes_rt) = if let Some(lp) = lane_plan {
+            let mut mtp_base_addr = BTreeMap::new();
+            if let Some((_, _)) = &mtp_geo {
+                let mp = mtp_plan.as_ref().expect("mtp_plan");
+                let mut mwa = dev
+                    .alloc_arena(
+                        mp.weights_bytes().max(256),
+                        HbmCat::CatWeights,
+                        "ikd_weights_arena",
+                    )
+                    .map_err(|e| format!("alloc drafter weights arena: {e}"))?;
+                for (name, &bytes) in &mp.weights {
+                    mtp_base_addr.insert(name.clone(), suballoc(&mut mwa, bytes)?);
+                }
+                let shared_act_sz = lanes::sum_aligned(lp.mtp_shared_acts.values().copied())?;
+                if shared_act_sz > 0 {
+                    let mut msa = dev
+                        .alloc_arena(shared_act_sz, HbmCat::CatScratch, "ikd_shared_act_arena")
+                        .map_err(|e| format!("alloc drafter shared act arena: {e}"))?;
+                    for (name, &bytes) in &lp.mtp_shared_acts {
+                        mtp_base_addr.insert(name.clone(), suballoc(&mut msa, bytes)?);
                     }
                 }
-                if cfg.verbose {
-                    eprintln!(
-                        "[gaudium] inkling2 drafter: {} layers, block {}, ring {} slots; HBM weights {:.1} MiB, context state {:.1} MiB, activations {:.1} MiB",
-                        st.g.c.local.len(),
-                        st.g.c.block,
-                        st.g.ring,
-                        mib(mp.weights_bytes()),
-                        mib(mp.state_bytes()),
-                        mib(mp.act_bytes())
+            }
+
+            let batched_shared_sz = lanes::sum_aligned(lp.batched_shared_acts.values().copied())?;
+            let mut shared_acts = BTreeMap::new();
+            if batched_shared_sz > 0 {
+                let mut bsa = dev
+                    .alloc_arena(
+                        batched_shared_sz,
+                        HbmCat::CatScratch,
+                        "ik_lanes_shared_arena",
+                    )
+                    .map_err(|e| format!("alloc batched shared arena: {e}"))?;
+                for (name, &bytes) in &lp.batched_shared_acts {
+                    shared_acts.insert(name.clone(), (suballoc(&mut bsa, bytes)?, bytes));
+                }
+            }
+
+            let mut bufs = Vec::with_capacity(lanes_n);
+            for lane in 0..lanes_n {
+                let mut lane_kv_addr = BTreeMap::new();
+                let mut kva = dev
+                    .alloc_arena(
+                        kv_bytes.max(256),
+                        HbmCat::CatKv,
+                        &format!("ik_global_kv_l{lane}"),
+                    )
+                    .map_err(|e| format!("alloc lane {lane} global KV arena: {e}"))?;
+                for (name, &bytes) in &plan.kv {
+                    lane_kv_addr.insert(name.clone(), (suballoc(&mut kva, bytes)?, bytes));
+                }
+
+                let ring_cap = ring_bytes
+                    .saturating_add(if lp.snap_on { lp.rings_bytes } else { 0 })
+                    .max(256);
+                let mut ra = dev
+                    .alloc_arena(
+                        ring_cap,
+                        HbmCat::CatCheckpoints,
+                        &format!("ik_ring_l{lane}"),
+                    )
+                    .map_err(|e| format!("alloc lane {lane} ring arena: {e}"))?;
+                for (name, &bytes) in &plan.rings {
+                    lane_kv_addr.insert(name.clone(), (suballoc(&mut ra, bytes)?, bytes));
+                }
+                let mut lane_reuse = reuse::IkReuse::new_with_snap(
+                    reuse_on,
+                    lp.snap_on,
+                    dims.ring,
+                    dims.window,
+                    dims.hist,
+                    dims.taps,
+                );
+                if reuse_on {
+                    let (lo, used) = (ra.base(), ra.used());
+                    if used != ring_bytes {
+                        return Err(format!(
+                            "lane {lane} ring arena holds {used} bytes where the plan has {ring_bytes}"
+                        ));
+                    }
+                    let copy = if lp.snap_on {
+                        suballoc(&mut ra, ring_bytes)?
+                    } else {
+                        0
+                    };
+                    lane_reuse.bind(lo, ring_bytes, copy);
+                }
+
+                let mut lane_mtp_addr = BTreeMap::new();
+                if let Some((ref g, _)) = mtp_geo {
+                    let mp = mtp_plan.as_ref().expect("mtp_plan");
+                    let mut mka = dev
+                        .alloc_arena(
+                            mp.state_bytes().max(256),
+                            HbmCat::CatKv,
+                            &format!("ikd_kv_l{lane}"),
+                        )
+                        .map_err(|e| format!("alloc lane {lane} drafter state arena: {e}"))?;
+                    for (name, &bytes) in &mp.state {
+                        lane_mtp_addr.insert(name.clone(), suballoc(&mut mka, bytes)?);
+                    }
+                    if reuse_on {
+                        lane_reuse.with_drafter(g.ring, g.c.window);
+                        for (name, bytes) in mp.rings(g) {
+                            let copy = if lp.snap_on {
+                                suballoc(&mut ra, bytes)?
+                            } else {
+                                0
+                            };
+                            lane_reuse.bind(lane_mtp_addr[&name], bytes, copy);
+                        }
+                    }
+                }
+
+                let io_arena_sz = lp.mt_c3_bytes.saturating_add(lp.io_bytes).max(256);
+                let mut ioa = dev
+                    .alloc_arena(
+                        io_arena_sz,
+                        HbmCat::CatScratch,
+                        &format!("ik_lane_io_l{lane}"),
+                    )
+                    .map_err(|e| format!("alloc lane {lane} I/O arena: {e}"))?;
+                if lp.mt_c3_bytes > 0 {
+                    let mp = mtp_plan.as_ref().expect("mtp_plan");
+                    lane_mtp_addr.insert(
+                        "mt_c3".to_string(),
+                        suballoc(&mut ioa, mp.acts["mt_c3"])?,
                     );
                 }
-                Some(st)
+                let mut cursor = 0u64;
+                let mut samp_f = 0u64;
+                let mut samp_i = 0u64;
+                for (name, bytes) in &lp.io_items {
+                    let addr = suballoc(&mut ioa, *bytes)?;
+                    match name.as_str() {
+                        "cursor" => cursor = addr,
+                        crate::engine::sampler::SAMP_F => samp_f = addr,
+                        crate::engine::sampler::SAMP_I => samp_i = addr,
+                        _ => {
+                            lane_mtp_addr.insert(name.clone(), addr);
+                        }
+                    }
+                }
+                bufs.push(lanes::IkLaneBufs {
+                    kv_addr: lane_kv_addr,
+                    reuse: lane_reuse,
+                    pf_prepared: (0..n_apps).map(|_| None).collect(),
+                    cursor,
+                    samp_f,
+                    samp_i,
+                    mtp_addr: lane_mtp_addr,
+                    mtp_fidx: 0,
+                });
             }
-            _ => None,
+
+            let active_kv = std::mem::take(&mut bufs[0].kv_addr);
+            let active_reuse = std::mem::replace(
+                &mut bufs[0].reuse,
+                reuse::IkReuse::new_with_snap(
+                    false,
+                    false,
+                    dims.ring,
+                    dims.window,
+                    dims.hist,
+                    dims.taps,
+                ),
+            );
+            let mtp_state = match (mtp_geo, mtp_plan) {
+                (Some((g, taps)), Some(mp)) => {
+                    let mut st = mtp::MtpState::new(
+                        g,
+                        taps,
+                        mtp_elf_hashes,
+                        mtp_samp_elf_hashes,
+                        mp,
+                    );
+                    for (name, addr) in mtp_base_addr {
+                        st.set_addr(&name, addr);
+                    }
+                    for (name, lane_addr) in &mut bufs[0].mtp_addr {
+                        let v = *lane_addr;
+                        *lane_addr = 0;
+                        st.set_addr(name, v);
+                    }
+                    Some(st)
+                }
+                _ => None,
+            };
+            let rt = lanes::IkLaneRt {
+                n: lanes_n,
+                active: 0,
+                table: crate::core::lanes::LaneTable::new(lanes_n),
+                plan: lp,
+                bufs,
+                shared_acts,
+                step_recipes: HashMap::new(),
+                mtp_ctx_recipes: HashMap::new(),
+                mtp_blk_recipes: HashMap::new(),
+            };
+            (active_kv, active_reuse, mtp_state, Some(rt))
+        } else {
+            let mut kv_arena = dev
+                .alloc_arena(kv_bytes.max(256), HbmCat::CatKv, "ik_global_kv_arena")
+                .map_err(|e| format!("alloc global KV arena: {e}"))?;
+            let mut ring_arena = dev
+                .alloc_arena(
+                    ring_arena_bytes.max(256),
+                    HbmCat::CatCheckpoints,
+                    "ik_ring_arena",
+                )
+                .map_err(|e| format!("alloc ring arena: {e}"))?;
+            let mut kv_addr = BTreeMap::new();
+            for (name, &bytes) in &plan.kv {
+                kv_addr.insert(name.clone(), (suballoc(&mut kv_arena, bytes)?, bytes));
+            }
+            for (name, &bytes) in &plan.rings {
+                kv_addr.insert(name.clone(), (suballoc(&mut ring_arena, bytes)?, bytes));
+            }
+            // reuse: the copy of the rings lies behind them
+            let mut reuse = reuse::IkReuse::new_with_snap(
+                reuse_on,
+                snap_on,
+                dims.ring,
+                dims.window,
+                dims.hist,
+                dims.taps,
+            );
+            if reuse_on {
+                let (lo, used) = (ring_arena.base(), ring_arena.used());
+                if used != ring_bytes {
+                    return Err(format!(
+                        "ring arena holds {used} bytes where the plan has {ring_bytes}"
+                    ));
+                }
+                let copy = if snap_on {
+                    suballoc(&mut ring_arena, ring_bytes)?
+                } else {
+                    0
+                };
+                reuse.bind(lo, ring_bytes, copy);
+            }
+            // the drafter's weights, context state and activations: arenas of their own
+            let mtp_state = match (mtp_geo, mtp_plan) {
+                (Some((g, taps)), Some(mp)) => {
+                    let mut st = mtp::MtpState::new(
+                        g,
+                        taps,
+                        mtp_elf_hashes,
+                        mtp_samp_elf_hashes,
+                        mp.clone(),
+                    );
+                    let mut arenas = [
+                        dev.alloc_arena(
+                            mp.weights_bytes().max(256),
+                            HbmCat::CatWeights,
+                            "ikd_weights_arena",
+                        )
+                        .map_err(|e| format!("alloc drafter weights arena: {e}"))?,
+                        dev.alloc_arena(
+                            mp.state_bytes().max(256),
+                            HbmCat::CatKv,
+                            "ikd_state_arena",
+                        )
+                        .map_err(|e| format!("alloc drafter state arena: {e}"))?,
+                        dev.alloc_arena(
+                            mp.act_bytes().max(256),
+                            HbmCat::CatScratch,
+                            "ikd_act_arena",
+                        )
+                        .map_err(|e| format!("alloc drafter act arena: {e}"))?,
+                    ];
+                    for (arena, map) in arenas.iter_mut().zip([&mp.weights, &mp.state, &mp.acts]) {
+                        for (name, &bytes) in map {
+                            st.set_addr(name, suballoc(arena, bytes)?);
+                        }
+                    }
+                    if cfg.verbose {
+                        eprintln!(
+                            "[gaudium] inkling2 drafter: {} layers, block {}, ring {} slots; HBM weights {:.1} MiB, context state {:.1} MiB, activations {:.1} MiB",
+                            st.g.c.local.len(),
+                            st.g.c.block,
+                            st.g.ring,
+                            mib(mp.weights_bytes()),
+                            mib(mp.state_bytes()),
+                            mib(mp.act_bytes())
+                        );
+                    }
+                    Some(st)
+                }
+                _ => None,
+            };
+            // reuse: a drafter's context rings are bounded state too
+            if let (true, Some(st)) = (reuse_on, mtp_state.as_ref()) {
+                reuse.with_drafter(st.g.ring, st.g.c.window);
+                for (name, bytes) in st.plan.rings(&st.g) {
+                    let copy = if snap_on {
+                        suballoc(&mut ring_arena, bytes)?
+                    } else {
+                        0
+                    };
+                    reuse.bind(st.addr(&name), bytes, copy);
+                }
+            }
+            (kv_addr, reuse, mtp_state, None)
         };
-        // reuse: a drafter's context rings are bounded state too
-        if let (true, Some(st)) = (reuse_on, mtp_state.as_ref()) {
-            reuse.with_drafter(st.g.ring, st.g.c.window);
-            for (name, bytes) in st.plan.rings(&st.g) {
-                reuse.bind(st.addr(&name), bytes, suballoc(&mut ring_arena, bytes)?);
-            }
-        }
         if let Some(v) = vision.as_mut() {
             v.allocate(&mut dev)?;
         }
 
         dev.seal_with_shared_workspace(ws_bytes)
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
-
         // the five ledger categories: weights, global K / V, rings, activations, workspace
         let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
         let hbm_bytes = [lw, lkv, lck, lsc, lot];
@@ -2795,10 +3541,19 @@ impl Inkling2Engine {
             dev.zero_hbm_chunked(addr, bytes, &stage_zero)
                 .map_err(|e| format!("zero K/V state: {e}"))?;
         }
+        if let Some(rt) = &lanes_rt {
+            for b in &rt.bufs[1..] {
+                for &(addr, bytes) in b.kv_addr.values() {
+                    dev.zero_hbm_chunked(addr, bytes, &stage_zero)
+                        .map_err(|e| format!("zero lane K/V state: {e}"))?;
+                }
+            }
+        }
         if cfg.verbose {
             eprintln!(
-                "[gaudium] zeroed {:.2} GiB of K/V state in {:.2}s; total init {:.2}s",
-                gib(kv_bytes + ring_bytes),
+                "[gaudium] zeroed {:.2} GiB of K/V state across {} lane(s) in {:.2}s; total init {:.2}s",
+                gib((kv_bytes + ring_bytes) * (lanes_n as u64)),
+                lanes_n,
                 t_zero.elapsed().as_secs_f64(),
                 t_start.elapsed().as_secs_f64()
             );
@@ -2813,7 +3568,6 @@ impl Inkling2Engine {
             .alloc_pinned(stage_io_bytes)
             .map_err(|e| format!("alloc pinned io stage: {e}"))?;
 
-        let n_apps = dims.n_apps;
         let mut engine = Self {
             spec,
             dims,
@@ -2846,6 +3600,7 @@ impl Inkling2Engine {
             cal: cfg
                 .fp8_calibrate
                 .then(crate::engine::fp8_graph::ActCalibrator::new),
+            lanes: lanes_rt,
             stage_io,
             vision,
             weights_addr,
@@ -2890,6 +3645,25 @@ impl Inkling2Engine {
                 cache_dir.as_deref(),
                 Some(&trunk_head),
             )?;
+            if engine.lanes.is_some() {
+                let mut zero_extents = Vec::new();
+                {
+                    let rt = engine.lanes.as_ref().expect("lanes");
+                    let st = engine.mtp_ref();
+                    for b in &rt.bufs[1..] {
+                        for (name, &bytes) in &st.plan.state {
+                            zero_extents.push((b.mtp_addr[name], bytes));
+                        }
+                    }
+                }
+                stage_keep.as_mut_slice().fill(0);
+                for (addr, bytes) in zero_extents {
+                    engine
+                        .dev
+                        .zero_hbm_chunked(addr, bytes, &stage_keep)
+                        .map_err(|e| format!("zero lane drafter state: {e}"))?;
+                }
+            }
             if cfg.verbose {
                 eprintln!(
                     "[gaudium] inkling2 drafter weights uploaded and folded in {:.2}s",
@@ -2900,7 +3674,7 @@ impl Inkling2Engine {
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
-        Ok(engine)
+        Ok(Some(engine))
     }
 
     pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
@@ -2929,6 +3703,18 @@ impl Inkling2Engine {
         self.hbm_bytes
     }
 
+    pub fn lanes(&self) -> usize {
+        self.lanes.as_ref().map_or(1, |rt| rt.n)
+    }
+
+    pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
+        if self.lanes.is_some() {
+            lanes::serve(self, feed)
+        } else {
+            crate::engine::serve_lanes_serially(self, feed)
+        }
+    }
+
     pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         use super::DecodeRecipe::*;
         let mut jobs = Vec::new();
@@ -2950,6 +3736,32 @@ impl Inkling2Engine {
                 }
             }
             jobs.extend(self.mtp_block_jobs(bucket));
+            if let Some(rt) = &self.lanes {
+                for b in 2..=rt.n {
+                    for &rows in &widths {
+                        let ts = vec![rows; b];
+                        let keep_taps = self.mtp.is_some() && rows > 1;
+                        if !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
+                            ts: ts.clone(),
+                            nch: bucket,
+                            sampled: false,
+                            keep_taps,
+                        }) {
+                            jobs.push(Lane(ts.clone(), bucket, false));
+                        }
+                        if self.samp_ready
+                            && !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
+                                ts: ts.clone(),
+                                nch: bucket,
+                                sampled: true,
+                                keep_taps,
+                            })
+                        {
+                            jobs.push(Lane(ts, bucket, true));
+                        }
+                    }
+                }
+            }
         }
         jobs
     }
@@ -2968,15 +3780,38 @@ impl Inkling2Engine {
 
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
-        Ok(match *job {
+        Ok(match job {
             InklingStep { rows, bucket, sampled: true } => {
-                try_build_step_graph_samp(&self.dims, self.max_ctx, bucket, rows, &self.samp_elf_hashes)?
+                try_build_step_graph_samp(&self.dims, self.max_ctx, *bucket, *rows, &self.samp_elf_hashes)?
             }
             InklingStep { rows, bucket, sampled: false } => {
-                try_build_step_graph(&self.dims, self.max_ctx, bucket, rows, &self.elf_hashes)?
+                try_build_step_graph(&self.dims, self.max_ctx, *bucket, *rows, &self.elf_hashes)?
             }
-            InklingDraft(bucket, sampled) => self.mtp_block_graph(bucket, sampled),
-            InklingDraftContext(rows) => self.mtp_ctx_graph(rows),
+            Lane(ts, bucket, sampled) => {
+                let hashes = if *sampled {
+                    &self.samp_elf_hashes
+                } else {
+                    &self.elf_hashes
+                };
+                let keep_taps =
+                    self.mtp.is_some() && ts.first().copied().unwrap_or(1) > 1;
+                let cap = self
+                    .lanes
+                    .as_ref()
+                    .and_then(|rt| self.dims.routed.then_some(rt.plan.routed_plan_cap));
+                lanes::try_build_batched_step_graph_with_cap(
+                    &self.dims,
+                    self.max_ctx,
+                    *bucket,
+                    ts,
+                    hashes,
+                    *sampled,
+                    keep_taps,
+                    cap,
+                )?
+            }
+            InklingDraft(bucket, sampled) => self.mtp_block_graph(*bucket, *sampled),
+            InklingDraftContext(rows) => self.mtp_ctx_graph(*rows),
             InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
             _ => return Err("invalid Inkling 2 decode recipe key".into()),
         })
@@ -3637,6 +4472,7 @@ impl Inkling2Engine {
         cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(i32),
     ) -> Result<GenReport, String> {
+        lanes::activate(self, 0);
         // vision: the request's images (taken even when the request fails) against its
         // placeholder rows
         if let Some(v) = self.vision.as_mut() {

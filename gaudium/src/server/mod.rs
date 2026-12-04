@@ -1681,7 +1681,7 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
+    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok || spec.family == ModelFamily::Inkling2 {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
