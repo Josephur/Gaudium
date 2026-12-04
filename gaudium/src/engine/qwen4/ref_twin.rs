@@ -487,7 +487,8 @@ impl<'a> Qwen4RefTwin<'a> {
         };
         let h = spec.hidden;
         let s = q4.hc_count;
-        let rw = s * h;
+        let rw = crate::verified::q4_hc_stream_dim(s, h)
+            .ok_or_else(|| format!("Qwen4 HC stream dim overflow: hc_count={s}, hidden={h}"))?;
         let lr = q4.hc_lowrank;
         let v = spec.vocab;
         let embed = ld.mat("embed_tokens.weight", &[v, h])?;
@@ -659,8 +660,11 @@ impl<'a> Qwen4RefTwin<'a> {
     pub fn new_state(&self) -> Qwen4RefState {
         let rw = crate::verified::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
             .expect("ModelSpec::validate already checked Qwen4 HC dims") as usize;
-        let ple_rows =
-            (self.q4.ple_conv_kernel_size.saturating_sub(1) * self.q4.ngram_size) as usize;
+        let ple_rows = crate::verified::q4_ple_conv_state_len(
+            self.q4.ple_conv_kernel_size,
+            self.q4.ngram_size,
+        )
+        .expect("ModelSpec::validate already checked Qwen4 PLE conv dims") as usize;
         let ple_ctx = self
             .layers
             .iter()
@@ -859,7 +863,8 @@ impl<'a> Qwen4RefTwin<'a> {
     fn ple(&self, w: &PleW, hist: &mut [f32], emb: &[f32], x: &mut [Vec<f32>]) {
         let h = self.spec.hidden as usize;
         let s = self.q4.hc_count as usize;
-        let rw = s * h;
+        let rw = crate::verified::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
+            .expect("ModelSpec::validate already checked Qwen4 HC dims") as usize;
         let pe = self.q4.ple_embed_dim as usize;
         let k = self.q4.ple_conv_kernel_size as usize;
         let dil = self.q4.ngram_size as usize;

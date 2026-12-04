@@ -279,14 +279,32 @@ impl<'a> Qwen4Packer<'a> {
         let (_, _, rw) = self.hc_dims()?;
         let k = self.q4()?.ple_conv_kernel_size;
         let (full, t) = self.tensor(&format!("{lpfx}ple.conv1d.weight"))?;
-        if t.dtype != "BF16" || t.shape != [rw, 1, k] {
+        if t.shape != [rw, 1, k] {
             return Err(format!(
-                "weight '{full}' has dtype {} shape {:?}, expected BF16 [{rw}, 1, {k}]",
-                t.dtype, t.shape
+                "weight '{full}' has shape {:?}, expected [{rw}, 1, {k}]",
+                t.shape
             ));
         }
         let src = self.bytes(&full)?;
-        let elems = src.as_chunks::<2>().0;
+        let vals: Vec<f32> = match t.dtype.as_str() {
+            "BF16" => src
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+                .collect(),
+            "F32" => src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect(),
+            other => {
+                return Err(format!(
+                    "weight '{full}' has dtype {other}, expected BF16 or F32"
+                ));
+            }
+        };
         let (rw, k) = (rw as usize, k as usize);
         let mut out = vec![0.0f32; rw * k];
         for c in 0..rw {
@@ -297,7 +315,7 @@ impl<'a> Qwen4Packer<'a> {
                 ));
             }
             for tap in 0..k {
-                out[tap * rw + cd] = bf16_to_f32(u16::from_le_bytes(elems[c * k + tap]));
+                out[tap * rw + cd] = vals[c * k + tap];
             }
         }
         Ok(Cow::Owned(f32_bytes(&out)))
@@ -704,6 +722,49 @@ mod tests {
         assert!(e.contains("128-lane"), "{e}");
         // the hyper-connection tensors of the same model pack
         assert!(p.pack_weight("L3_ahc_W_dn").is_ok());
+        syn.cleanup();
+    }
+
+    #[test]
+    fn ple_conv_accepts_f32_weights() {
+        let syn = Synth::write("packer-ple-f32", Dims::lanes(), false);
+        let rw = (syn.spec.qwen4.as_ref().unwrap().hc_count * syn.spec.hidden) as usize;
+        let k = syn.spec.qwen4.as_ref().unwrap().ple_conv_kernel_size as usize;
+        let f32_vals: Vec<f32> = (0..rw * k).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        let f32_raw: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-packer-ple-f32-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "model.language_model.layers.1.ple.conv1d.weight";
+        let header = format!(
+            "{{\"{key}\":{{\"dtype\":\"F32\",\"shape\":[{rw},1,{k}],\"data_offsets\":[0,{}]}}}}\n",
+            f32_raw.len()
+        );
+        let mut file = Vec::new();
+        file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        file.extend_from_slice(header.as_bytes());
+        file.extend_from_slice(&f32_raw);
+        std::fs::write(dir.join("model.safetensors"), &file).unwrap();
+        let store = SafetensorsStore::open(&dir).unwrap();
+        let p = Qwen4Packer::new(&store, &syn.spec);
+        let packed = p.pack_weight("L1_ple_conv_w").unwrap();
+        assert_eq!(packed.len(), rw * k * 4);
+        let got: Vec<f32> = packed
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        for c in 0..rw {
+            let cd = lane256(c as u64) as usize;
+            for tap in 0..k {
+                assert_eq!(got[tap * rw + cd], f32_vals[c * k + tap]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         syn.cleanup();
     }
 }
