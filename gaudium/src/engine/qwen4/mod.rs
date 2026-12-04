@@ -65,6 +65,7 @@ use graphs::{
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
     build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
     build_q4_spec_dflash2_step_graph, hc_stream_width, qwen4_required_elfs, validated_ple_layers,
+    QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
@@ -857,6 +858,12 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
             spec.shared_expert_intermediate
         ));
     }
+    let ratio = spec.qwen4.as_ref().map_or(0, |q| q.indexer_compress_ratio);
+    if ratio != QSA_KERNEL_GROUP {
+        return Err(format!(
+            "Qwen4Engine: the sparse-attention kernels group {QSA_KERNEL_GROUP} tokens per index block, the checkpoint asks for {ratio}"
+        ));
+    }
     // routed experts by default; `--moe-form dense` runs the dense-masked reference
     spec.moe_routed = match crate::verified::ikr_decide_moe(true, cfg.moe_form, true) {
         crate::verified::IkMoeDecision::IkDecRouted => true,
@@ -929,6 +936,17 @@ impl Qwen4Engine {
             KV_CHUNK,
         );
         let nch = lmax / KV_CHUNK;
+        if !crate::verified::q4_qsa_blocks_fit(lmax, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS) {
+            // (the message only: positions are planned in whole KV chunks, less the drafter's rows)
+            let top = (QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP) / KV_CHUNK * KV_CHUNK;
+            return Err(format!(
+                "Qwen4Engine: --max-ctx {max_ctx} plans {lmax} positions{}, {} index blocks of {QSA_KERNEL_GROUP} tokens; the sparse-attention block selection ranks at most {QSA_SELECT_MAX_BLOCKS} ({} positions): use --max-ctx {} or less",
+                if block > 0 { format!(" (with {block} rows of drafter slack)") } else { String::new() },
+                lmax.div_ceil(QSA_KERNEL_GROUP),
+                QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP,
+                top - block
+            ));
+        }
         if spec.has_vision && cfg.vision_max_patches > 0 {
             eprintln!(
                 "[gaudium] qwen4: the vision tower is not wired up for Qwen4-MoE yet; serving text only (image requests are refused)"
@@ -1710,6 +1728,9 @@ impl Qwen4Engine {
             ..SpecRun::default()
         };
         let (mut cursor, mut a_in) = (prompt_len, 0i32);
+        // `--verbose`: tokens per step over windows of the reply, to see acceptance move with it
+        const WINDOW: u64 = 32;
+        let mut window = (cursor, 0u64);
         while budget.remaining() > 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 run.stopped_by_cancel = true;
@@ -1773,6 +1794,17 @@ impl Qwen4Engine {
                 }
             }
             self.live.step(n_out, block as u64 - 1, a as u64);
+            if self.verbose && run.steps.is_multiple_of(WINDOW) {
+                let toks = cursor + a as u64 + 1 - window.0;
+                eprintln!(
+                    "[gaudium] qwen4 dflash2 positions {}..{}: {:.2} tok/step, P(first draft) {:.2}",
+                    window.0,
+                    window.0 + toks,
+                    toks as f64 / WINDOW as f64,
+                    (run.hist.iter().skip(1).sum::<u64>() - window.1) as f64 / WINDOW as f64
+                );
+                window = (window.0 + toks, run.hist.iter().skip(1).sum());
+            }
             if run.stopped_by_eos {
                 break;
             }
@@ -2435,6 +2467,24 @@ mod tests {
         assert!(!crate::verified::q4_spec_path(true, false, false, false));
         assert!(!crate::verified::q4_spec_path(false, true, false, false));
         assert!(crate::verified::q4_slot_ok(7, 8) && !crate::verified::q4_slot_ok(8, 8));
+    }
+
+    /// The block selection ranks at most 65,535 index blocks of 4 tokens: 63 KV chunks of
+    /// positions fit and 64 (256K) do not, so `--max-ctx 262144` is refused with or without the
+    /// drafter's rows, and a partial last block counts.
+    #[test]
+    fn qsa_block_limit_refuses_256k() {
+        let fit = |p| crate::verified::q4_qsa_blocks_fit(p, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS);
+        assert!(fit(63 * KV_CHUNK));
+        assert!(!fit(64 * KV_CHUNK));
+        assert!(fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP));
+        assert!(!fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP + 1));
+        for block in [0, 8] {
+            let rows = crate::verified::q4_spec_rows(262_144, block);
+            assert!(!fit(crate::verified::align_up(rows, KV_CHUNK)));
+            let rows = crate::verified::q4_spec_rows(63 * KV_CHUNK - block, block);
+            assert!(fit(crate::verified::align_up(rows, KV_CHUNK)));
+        }
     }
 
     /// The dashboard's byte models: a `K = 0` step reads the active experts, not the whole

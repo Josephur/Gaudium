@@ -968,3 +968,33 @@ law q4_spec_path_runs:
 
 def q4_spec_path_runs(w):
   {==}
+
+# Whether the QSA block selection can rank every index block of `positions` planned positions in
+# groups of `ratio` tokens (a partial last block is a block): its block keys are 16-bit, so it ranks
+# at most `max_blocks` blocks (a property of the kernel build, passed in by the Rust shell). The
+# product is of the two kernel constants, never of a value a client sets.
+def q4_qsa_blocks_fit(+positions: Nat, +ratio: Nat, +max_blocks: Nat) -> Bool:
+  Nat.is_le(positions, Nat.mul(max_blocks, ratio))
+
+# promise: a plan with a position past the last index block the block selection can rank is refused.
+# harm: the selection's 16-bit block keys wrap past the limit and the last positions attend to the wrong blocks.
+# catches: a partial last block not counted (positions floor-divided by the ratio)
+law q4_qsa_blocks_fit_refuses_past:
+  for +rp: Nat
+  for +mb: Nat
+  for +e: Nat
+  {q4_qsa_blocks_fit(Nat.add(Nat.mul(mb, 1n+rp), 1n+e), 1n+rp, mb) == False{} : Bool}
+
+def q4_qsa_blocks_fit_refuses_past(rp, mb, e):
+  G.g_nat_le_add_succ_false(Nat.mul(mb, 1n+rp), e)
+
+# promise: a plan whose positions all fall in index blocks the block selection can rank is accepted.
+# catches: the ratio dropped (positions compared with the block limit)
+law q4_qsa_blocks_fit_within:
+  for +rp: Nat
+  for +mb: Nat
+  for +d: Nat
+  {q4_qsa_blocks_fit(Nat.sub(Nat.mul(mb, 1n+rp), d), 1n+rp, mb) == True{} : Bool}
+
+def q4_qsa_blocks_fit_within(rp, mb, d):
+  G.g_nat_sub_le_self(Nat.mul(mb, 1n+rp), d)

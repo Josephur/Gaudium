@@ -26,6 +26,13 @@ use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
 use crate::synapse::ops::u32_params;
 
+/// Tokens per QSA index block the QSA kernels are built for (`gaudium_qsa_prep`,
+/// `gaudium_qsa_gather` and `gaudium_qsa_select` group 4 cache rows per block).
+pub const QSA_KERNEL_GROUP: u64 = 4;
+/// Index blocks `gaudium_qsa_select` can rank in one row: its block keys are 16-bit
+/// (`nb - 32768 - b` must stay above the -32768 that marks a block out of the tie).
+pub const QSA_SELECT_MAX_BLOCKS: u64 = 65_535;
+
 /// Base TPC kernel ELFs required by every Qwen4-MoE graph.
 pub const QWEN4_BASE_ELFS: &[&str] = &[
     // Hyper-Connections
