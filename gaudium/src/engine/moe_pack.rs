@@ -235,6 +235,27 @@ pub struct CachePlan {
     pub pack: Option<PackPlan>,
 }
 
+/// Whether `--moe-cache-mb` with `tier` relies on host-spilled expert slots rather than keeping
+/// every expert on the card (`mp_tier_batches` rules out slots across parallel lanes).
+pub fn tier_has_slots(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool {
+    if cache_mb == 0 {
+        return false;
+    }
+    match tier {
+        MoeCacheTier::Packed | MoeCacheTier::Hot => false,
+        MoeCacheTier::Slots | MoeCacheTier::PackedSlots => true,
+        MoeCacheTier::Auto => {
+            let budget = cache_mb.saturating_mul(1 << 20);
+            PackPlan::new(spec, budget).is_err()
+        }
+    }
+}
+
+/// Whether `--moe-cache-mb` with `tier` may run batched decode steps across parallel lanes.
+pub fn tier_batches(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool {
+    crate::verified::mp_tier_batches(tier_has_slots(spec, tier, cache_mb))
+}
+
 impl CachePlan {
     /// The cache form of the cap: the first of packed, packed slots and BF16 slots that
     /// `cfg.moe_cache_tier` allows and that can serve it. `rows` = rows of the widest decode pass.
@@ -253,14 +274,16 @@ impl CachePlan {
             match PackPlan::new(spec, budget) {
                 Ok(pack) => {
                     // every lane's rows may share one pass
-                    let pass = rows.saturating_mul(lanes.max(1) as u64);
+                    let pass = crate::verified::mp_batched_pass(lanes as u64, rows)
+                        .ok_or_else(|| "moe cache: the batched pass rows overflow".to_string())?;
                     let hot = |p: PackPlan| if tier == MoeCacheTier::Packed { p } else { p.with_hot(spec.experts_per_tok, budget, pass) };
                     return Ok(Self { slots: None, pack: pack.map(hot) });
                 }
                 Err(e) => why.push(format!("packed: {e}")),
             }
         }
-        if !packed_only && lanes > 1 {
+        let slots_batch = lanes <= 1 || crate::verified::mp_tier_batches(true);
+        if !packed_only && !slots_batch {
             why.push("slots serve one lane (the slot gates serve one step at a time)".into());
         } else if !packed_only {
             if matches!(tier, MoeCacheTier::Auto | MoeCacheTier::PackedSlots) {
@@ -414,5 +437,70 @@ mod tests {
         }
         assert!(crate::verified::mp_pass_ok(8, 16, MAX_PASS_IDS).unwrap());
         assert!(!crate::verified::mp_pass_ok(8, 17, MAX_PASS_IDS).unwrap());
+    }
+
+    #[test]
+    fn tier_batches_and_cache_plan_enforce_parallel_rules() {
+        let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
+        spec.fp8_quantized = true;
+        spec.fp8_weights = true;
+        spec.moe_routed = true;
+
+        // With 0 cache cap, every tier leaves batches enabled.
+        for tier in [
+            MoeCacheTier::Auto,
+            MoeCacheTier::Hot,
+            MoeCacheTier::Packed,
+            MoeCacheTier::PackedSlots,
+            MoeCacheTier::Slots,
+        ] {
+            assert!(!tier_has_slots(&spec, tier, 0), "{tier:?}");
+            assert!(tier_batches(&spec, tier, 0), "{tier:?}");
+        }
+
+        // On-card tiers batch; host-spilled tiers do not.
+        let large_mb = 40 * 1024; // 40 GiB easily holds all-packed Qwen3.6-35B-A3B
+        for tier in [MoeCacheTier::Hot, MoeCacheTier::Packed] {
+            assert!(!tier_has_slots(&spec, tier, large_mb), "{tier:?}");
+            assert!(tier_batches(&spec, tier, large_mb), "{tier:?}");
+        }
+        for tier in [MoeCacheTier::Slots, MoeCacheTier::PackedSlots] {
+            assert!(tier_has_slots(&spec, tier, large_mb), "{tier:?}");
+            assert!(!tier_batches(&spec, tier, large_mb), "{tier:?}");
+        }
+        // Auto batches when PackPlan fits on card, falls back to 1-lane slots when too small or unquantized.
+        assert!(tier_batches(&spec, MoeCacheTier::Auto, large_mb));
+        assert!(!tier_batches(&spec, MoeCacheTier::Auto, 8 * 1024));
+        let mut bf16_spec = spec.clone();
+        bf16_spec.fp8_quantized = false;
+        assert!(!tier_batches(&bf16_spec, MoeCacheTier::Auto, large_mb));
+
+        // CachePlan::new accepts Packed and Hot across parallel lanes; refuses host-spilled tiers at lanes > 1.
+        let mut cfg = Qwen3Config::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        cfg.moe_cache_mb = large_mb;
+        cfg.moe_cache_tier = MoeCacheTier::Hot;
+        let hot = CachePlan::new(&cfg, &spec, 1, 4).unwrap();
+        assert!(hot.slots.is_none());
+        let p = hot.pack.unwrap();
+        assert!(p.hot >= spec.experts_per_tok * 4);
+        assert_eq!(p.hot_rows, 4);
+
+        // When batched rows * k > MAX_PASS_IDS (e.g. 4 rows * 8 lanes * 8 experts = 256 > 128),
+        // Hot gracefully falls back to plain Packed (hot = 0) instead of failing or overflowing table.
+        let wide_hot = CachePlan::new(&cfg, &spec, 4, 8).unwrap();
+        assert!(wide_hot.slots.is_none());
+        assert_eq!(wide_hot.pack.unwrap().hot, 0);
+
+        cfg.moe_cache_tier = MoeCacheTier::Packed;
+        let packed = CachePlan::new(&cfg, &spec, 4, 4).unwrap();
+        assert!(packed.slots.is_none());
+        assert_eq!(packed.pack.unwrap().hot, 0);
+
+        for tier in [MoeCacheTier::Slots, MoeCacheTier::PackedSlots] {
+            cfg.moe_cache_tier = tier;
+            let err = CachePlan::new(&cfg, &spec, 1, 4).unwrap_err();
+            assert!(err.contains("slots serve one lane"), "{tier:?}: {err}");
+            assert!(CachePlan::new(&cfg, &spec, 1, 1).is_ok(), "{tier:?}");
+        }
     }
 }

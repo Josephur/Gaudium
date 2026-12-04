@@ -571,10 +571,10 @@ def ln_dk_has_batched(k: DraftKind) -> Bool:
     case DkMtp{}: True{}
     case DkOther{}: False{}
 
-# The drafters whose batched steps a mixture-of-experts load runs (an MTP chain or DFlash2).
+# The drafters whose batched steps a mixture-of-experts load runs (none, an MTP chain, or DFlash2).
 def ln_moe_drafter_ok(d: LaneDrafter) -> Bool:
   match d:
-    case LdNone{}: False{}
+    case LdNone{}: True{}
     case LdDSpine{}: False{}
     case LdBatched{}: True{}
     case LdOther{}: False{}
@@ -585,14 +585,15 @@ def ln_experts_batch(cached: Bool, cache_batches: Bool) -> Bool:
   Bool.or(Bool.not(cached), cache_batches)
 
 # Are the batched steps of this load's engine ones it may run? A dense model's always; a
-# mixture-of-experts model's when they were asked for, its experts are routed and may be read by
-# a batched step, and its drafter is one they run with.
+# mixture-of-experts model's when they were asked for, its experts may be read by a batched step
+# (uncached or held on-card without host slots), and its drafter is one they run with (regardless of
+# whether the experts run routed or dense-masked).
 def ln_moe_lanes_ok(is_moe: Bool, asked: Bool, routed: Bool, cached: Bool, cache_batches: Bool, d: LaneDrafter) -> Bool:
   match is_moe:
     case False{}:
       True{}
     case True{}:
-      Bool.and(ln_experts_batch(cached, cache_batches), Bool.and(asked, Bool.and(routed, ln_moe_drafter_ok(d))))
+      Bool.and(ln_experts_batch(cached, cache_batches), Bool.and(asked, ln_moe_drafter_ok(d)))
 
 # Does a load get lanes? Its engine has batched steps (`engine_ok`), its drafter has, and it is
 # not a calibration load (which runs one request at a time).
@@ -3276,3 +3277,109 @@ law ln_pack_end_no_gap:
 
 def ln_pack_end_no_gap(s, r):
   L.nat_add_sub_cancel_l(s, r)
+
+# promise: a mixture-of-experts load without a drafter gets lanes whenever asked and its experts are not behind a single-step cache, regardless of expert form.
+# catches: K=0 (LdNone{}) refused in ln_moe_drafter_ok
+law ln_moe_k0_allowed:
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  {ln_moe_lanes_ok(True{}, True{}, r, c, Bool.or(c, b), LdNone{}) == True{} : Bool}
+
+def ln_moe_k0_allowed(r, c, b):
+  match c b:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: a mixture-of-experts load with an unsupported drafter (`LdOther{}`) never gets lanes.
+# catches: LdOther{} allowed in ln_moe_drafter_ok
+law ln_moe_other_drafter_refused:
+  for +a: Bool
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  {ln_moe_lanes_ok(True{}, a, r, c, b, LdOther{}) == False{} : Bool}
+
+def ln_moe_other_drafter_refused(a, r, c, b):
+  match a c b:
+    case False{} False{} _:
+      {==}
+    case False{} True{} False{}:
+      {==}
+    case False{} True{} True{}:
+      {==}
+    case True{} False{} _:
+      {==}
+    case True{} True{} False{}:
+      {==}
+    case True{} True{} True{}:
+      {==}
+
+# promise: a mixture-of-experts load whose request opts out (`asked = False{}`) never gets lanes, regardless of expert form, cache, or drafter.
+# catches: asked ignored in ln_moe_lanes_ok (returns True{} when opted out)
+law ln_moe_opt_out_refused:
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  for +d: LaneDrafter
+  {ln_moe_lanes_ok(True{}, False{}, r, c, b, d) == False{} : Bool}
+
+def ln_moe_opt_out_refused(r, c, b, d):
+  match c b:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: a mixture-of-experts load with a batched speculative drafter (MTP or DFlash2) gets lanes whenever asked and its experts are not behind a single-step cache.
+# catches: LdBatched{} refused in ln_moe_drafter_ok
+law ln_moe_batched_allowed:
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  {ln_moe_lanes_ok(True{}, True{}, r, c, Bool.or(c, b), LdBatched{}) == True{} : Bool}
+
+def ln_moe_batched_allowed(r, c, b):
+  match c b:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+# promise: a mixture-of-experts load with a DSpine drafter (`LdDSpine{}`) never gets lanes.
+# catches: LdDSpine{} allowed in ln_moe_drafter_ok
+law ln_moe_dspine_refused:
+  for +a: Bool
+  for +r: Bool
+  for +c: Bool
+  for +b: Bool
+  {ln_moe_lanes_ok(True{}, a, r, c, b, LdDSpine{}) == False{} : Bool}
+
+def ln_moe_dspine_refused(a, r, c, b):
+  match a c b:
+    case False{} False{} _:
+      {==}
+    case False{} True{} False{}:
+      {==}
+    case False{} True{} True{}:
+      {==}
+    case True{} False{} _:
+      {==}
+    case True{} True{} False{}:
+      {==}
+    case True{} True{} True{}:
+      {==}

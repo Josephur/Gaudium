@@ -31,9 +31,10 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             spec.family
         ));
     }
+    let n_lanes = served_lanes(cfg, &spec) as usize;
     let mut required_elfs = crate::engine::moe::QWEN35_MOE_ELFS.to_vec();
     // [moe] the slot cache's graphs (`--moe-cache-mb`), as a load of this configuration makes them
-    moe_cache_plan(cfg, &spec, 1)?.apply(&mut spec, &mut required_elfs);
+    moe_cache_plan(cfg, &spec, n_lanes)?.apply(&mut spec, &mut required_elfs);
     let has_gdn = spec.n_linear_layers() > 0;
     let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     let max_chunks = max_ctx / KV_CHUNK;
@@ -53,9 +54,15 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         None => RecipeCache::from_env(),
     }.for_offcard_build(true);
     eprintln!(
-        "[gaudium] build-cache: no device opened; driver={driver_version} family={:?} max_ctx={max_ctx} ({max_chunks} chunks)",
+        "[gaudium] build-cache: no device opened; driver={driver_version} family={:?} max_ctx={max_ctx} ({max_chunks} chunks) lanes={n_lanes}",
         spec.family
     );
+    if (n_lanes as u64) < cfg.lanes {
+        eprintln!(
+            "[gaudium] lanes: {n_lanes} of the {} asked for (this engine, drafter or load has no batched steps for more)",
+            cfg.lanes
+        );
+    }
 
     let mut n = [0usize; 2]; // [compiled, already cached]
     let res = (|| -> Result<(), String> {
@@ -129,58 +136,132 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             &driver_version,
             true,
         )?;
-        if let Some(sc) = &cfg.spec {
-            // (a load of several lanes takes the lanes' verify form)
-            let step_opts = {
-                let mut o = cfg.step.clone();
-                o.gdn_verify = crate::engine::lane_verify(&cfg.step, cfg.lanes);
-                o
+        for &nch in spec_chunks {
+            if nch == 0 || nch > max_chunks {
+                return Err(format!(
+                    "--build-cache-chunks {nch}: this context has 1..={max_chunks} chunks"
+                ));
+            }
+        }
+        let specdec = match &cfg.spec {
+            Some(sc) => {
+                // (a load of several lanes takes the lanes' verify form and ring-held widths)
+                let step_opts = {
+                    let mut o = cfg.step.clone();
+                    o.gdn_verify = crate::engine::lane_verify(&cfg.step, n_lanes as u64);
+                    o
+                };
+                let effective = if n_lanes > 1 {
+                    let mut lw = sc.clone();
+                    let narrow =
+                        crate::core::lanes::lane_width(sc.draft_k.iter().copied()).unwrap_or(1);
+                    let wide =
+                        crate::core::lanes::lane_width_wide(sc.draft_k.iter().copied())
+                            .unwrap_or(narrow);
+                    let replay =
+                        step_opts.gdn_verify == crate::engine::step_opts::GdnVerify::Replay;
+                    let ring = crate::core::lanes::lane_ring_rows(narrow + 1, wide + 1, replay);
+                    lw.draft_k = vec![narrow, crate::core::lanes::lane_wide_held(narrow, wide, ring)];
+                    lw.draft_k.dedup();
+                    lw
+                } else {
+                    sc.clone()
+                };
+                let rt = spec::SpecRuntime::prepare(
+                    &effective,
+                    &spec,
+                    &kenv,
+                    &elf_hashes,
+                    max_ctx,
+                    max_chunks,
+                    prefill_tile,
+                    &api,
+                    &cache,
+                    &driver_version,
+                    true,
+                    samp.is_some(),
+                    // the chunk counts between the first and the last are chosen below
+                    false,
+                    &step_opts,
+                    n_lanes as u64,
+                )?;
+                // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
+                // with the image forms when the load plans a vision tower
+                let image = cfg.vision_plan_patches() > 0;
+                for nch in 1..=max_chunks {
+                    for gb in rt.lazy_drafter_graphs(&spec, prefill_tile, nch, image) {
+                        one(gb)?;
+                    }
+                }
+                // later chunk counts of the speculative steps (a load compiles them on first use)
+                let (keys, sampled_family) = rt.loaded_step_keys();
+                for &nch in spec_chunks {
+                    for &key in &keys {
+                        // (a wide step under --draft-full-rows does not run at this chunk count)
+                        if !rt.step_runs_at(key, nch) {
+                            continue;
+                        }
+                        one(rt.lazy_step_graph(&spec, nch, key, false))?;
+                        if sampled_family {
+                            one(rt.lazy_step_graph(&spec, nch, key, true))?;
+                        }
+                    }
+                }
+                Some(rt)
+            }
+            None => None,
+        };
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.keeps_history()) {
+            return Err(
+                "--draft-lookup: the lanes' steps keep no token history; use it with one stream".into(),
+            );
+        }
+        if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
+            return Err(
+                "--draft-full-rows: the lanes' batched steps have no row limit by context length; use it with one stream"
+                    .into(),
+            );
+        }
+        if n_lanes > 1 {
+            let (family, lane_sampler) = match specdec.as_ref() {
+                Some(sd) => (
+                    lanes_rt::LaneFamily::Spec(sd.lane_graph()),
+                    samp.is_some() && sd.handles_sampled(),
+                ),
+                None => (
+                    lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some())?,
+                    samp.is_some(),
+                ),
             };
-            let rt = spec::SpecRuntime::prepare(
-                sc,
+            let lane_plan = lanes_rt::LanePlan::prepare(
+                n_lanes,
                 &spec,
-                &kenv,
-                &elf_hashes,
                 max_ctx,
                 max_chunks,
-                prefill_tile,
+                family,
+                lane_sampler,
+                &|name| {
+                    is_weight_or_table(name)
+                        || specdec.as_ref().is_some_and(|sd| sd.is_weight(name))
+                },
                 &api,
                 &cache,
                 &driver_version,
                 true,
-                samp.is_some(),
-                // the chunk counts between the first and the last are chosen below
+                spec_chunks.is_empty(),
                 false,
-                &step_opts,
-                // (the streams the load of these options serves)
-                served_lanes(cfg, &spec),
             )?;
-            // the drafter's own recipes of every chunk count (cheap; first use is inside a request),
-            // with the image forms when the load plans a vision tower
-            let image = cfg.vision_plan_patches() > 0;
-            for nch in 1..=max_chunks {
-                for gb in rt.lazy_drafter_graphs(&spec, prefill_tile, nch, image) {
-                    one(gb)?;
-                }
-            }
-            // later chunk counts of the speculative steps (a load compiles them on first use)
-            let (keys, sampled_family) = rt.loaded_step_keys();
-            for &nch in spec_chunks {
-                if nch == 0 || nch > max_chunks {
-                    return Err(format!(
-                        "--build-cache-chunks {nch}: this context has 1..={max_chunks} chunks"
-                    ));
-                }
-                for &key in &keys {
-                    // (a wide step under --draft-full-rows does not run at this chunk count)
-                    if !rt.step_runs_at(key, nch) {
-                        continue;
-                    }
-                    one(rt.lazy_step_graph(&spec, nch, key, false))?;
-                    if sampled_family {
-                        one(rt.lazy_step_graph(&spec, nch, key, true))?;
-                    }
-                }
+            if !spec_chunks.is_empty() {
+                lane_plan.compile_chunks(
+                    &spec,
+                    max_ctx,
+                    max_chunks,
+                    spec_chunks,
+                    &api,
+                    &cache,
+                    &driver_version,
+                    true,
+                )?;
             }
         }
         Ok(())

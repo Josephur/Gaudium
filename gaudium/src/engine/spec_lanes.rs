@@ -590,18 +590,37 @@ mod tests {
         let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
         use crate::engine::{lanes_supported, MoeLanes};
         use crate::verified::LaneDrafter;
-        let on = MoeLanes { asked: true, routed: true, cached: false };
-        assert!(lanes_supported(&spec, on, LaneDrafter::LdBatched));
-        // the forms no card run has covered get one lane
-        for d in [LaneDrafter::LdNone, LaneDrafter::LdDSpine, LaneDrafter::LdOther] {
-            assert!(!lanes_supported(&spec, on, d));
+        let on = MoeLanes {
+            asked: true,
+            routed: true,
+            cached: false,
+            cache_batches: true,
+        };
+        // K=0 and batched drafters (MTP / DFlash2) get lanes on MoE; DSpine and Other do not.
+        for d in [LaneDrafter::LdNone, LaneDrafter::LdBatched] {
+            assert!(lanes_supported(&spec, on, d), "{d:?}");
+            assert!(
+                lanes_supported(&spec, MoeLanes { routed: false, ..on }, d),
+                "dense-masked {d:?}"
+            );
+            assert!(
+                lanes_supported(
+                    &spec,
+                    MoeLanes { cached: true, cache_batches: true, ..on },
+                    d
+                ),
+                "on-card Packed/Hot cache {d:?}"
+            );
+        }
+        for d in [LaneDrafter::LdDSpine, LaneDrafter::LdOther] {
+            assert!(!lanes_supported(&spec, on, d), "{d:?}");
             assert!(lanes_supported(&target_27b(), MoeLanes::default(), d));
         }
         for m in [
             MoeLanes { asked: false, ..on },
-            MoeLanes { routed: false, ..on },
-            MoeLanes { cached: true, ..on },
+            MoeLanes { cached: true, cache_batches: false, ..on },
         ] {
+            assert!(!lanes_supported(&spec, m, LaneDrafter::LdNone), "{m:?}");
             assert!(!lanes_supported(&spec, m, LaneDrafter::LdBatched), "{m:?}");
         }
         for routed in [false, true] {
@@ -692,5 +711,107 @@ mod tests {
         // past the catch-up's projections and attention the head runs one row per slot
         assert_eq!(dims("M_logits"), Some(vec![248_320, 3]));
         assert_eq!(dims("d4_logits"), Some(vec![248_320, 3]));
+    }
+
+    #[test]
+    fn batched_moe_spec_steps_support_packed_and_hot_tiers() {
+        use crate::model_spec::MoeSlots;
+        use crate::verified::MpPlan;
+
+        let mut base = crate::engine::moe::tests::qwen36_moe_spec();
+        base.moe_routed = true;
+        base.fp8_weights = true;
+
+        let mut dc = dflash2::DFlash2Cfg::from_json(
+            r#"{
+              "architectures": ["DFlash2DraftModel"], "is_causal": false,
+              "dflash_config": {
+                "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
+                "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [4, 14, 24, 34]
+              },
+              "head_dim": 128, "hidden_size": 2048, "intermediate_size": 6144,
+              "layer_types": ["sliding_attention", "sliding_attention"],
+              "num_attention_heads": 16, "num_hidden_layers": 2, "num_key_value_heads": 2,
+              "num_target_layers": 40, "rms_norm_eps": 1e-06,
+              "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+              "sliding_window": 2048, "tie_word_embeddings": false, "use_sliding_window": true,
+              "vocab_size": 248320
+            }"#,
+        )
+        .unwrap();
+        dc.plan_context(8192, 512, true);
+
+        for (label, pack, hot, hot_rows) in [
+            ("packed", MpPlan::MpPacked(base.n_layers), 0u64, 0u64),
+            ("hot", MpPlan::MpPacked(base.n_layers), 64u64, 16u64),
+        ] {
+            let mut spec = base.clone();
+            spec.moe_slots = MoeSlots {
+                pack,
+                hot,
+                hot_rows,
+                ..Default::default()
+            };
+            for (dname, draft, ts) in [
+                ("mtp", LaneDraft::Mtp { kd: 3, nvd: 98304 }, vec![4u64, 4]),
+                ("dflash2", LaneDraft::DFlash2(dc.clone()), vec![8u64, 8]),
+            ] {
+                let g = build_batched_spec_step_graph(&spec, 8192, 2, &ts, 8, &draft, &[], false);
+                let solo = match &draft {
+                    LaneDraft::Mtp { kd, nvd } => {
+                        mtp::build_chain_step_graph(&spec, 8192, 2, kd + 1, 8, *nvd, &[])
+                    }
+                    LaneDraft::DFlash2(c) => {
+                        dflash2::build_step_graph(&spec, c, 8192, 2, ts[0], 8, &[])
+                    }
+                    LaneDraft::DSpine(_) => unreachable!(),
+                };
+                let mut written = std::collections::BTreeSet::new();
+                for n in g.node_io_views() {
+                    for o in &n.outputs {
+                        let kept = o.name.ends_with("_kcache")
+                            || o.name.ends_with("_vcache")
+                            || o.name.ends_with("_HSTATE");
+                        assert!(
+                            written.insert(o.name.to_string()) || kept,
+                            "{label}/{dname}: duplicate write {}",
+                            o.name
+                        );
+                    }
+                }
+                let specs = g.persistent_tensor_specs();
+                let mut saw_eq = false;
+                let mut saw_hw = false;
+                for (name, ..) in &specs {
+                    if name.starts_with("L39_EQ") || name.starts_with("L39_ES") {
+                        saw_eq = true;
+                        assert!(crate::engine::qwen3::is_weight_or_table(name));
+                    }
+                    if name.starts_with("L39_HW") || name == "L39_HSTATE" {
+                        saw_hw = true;
+                        assert!(crate::engine::qwen3::is_weight_or_table(name));
+                    }
+                }
+                assert!(saw_eq, "{label}/{dname}");
+                assert_eq!(saw_hw, hot > 0, "{label}/{dname}");
+                let readers = |gb: &GraphBuilder, w: &str| {
+                    gb.node_io_views()
+                        .iter()
+                        .filter(|n| n.inputs.iter().any(|t| t.name == w))
+                        .count()
+                };
+                let ng = ts.iter().sum::<u64>().div_ceil(crate::engine::moe::MOE_GROUP_ROWS) as usize;
+                for (name, ..) in solo.persistent_tensor_specs() {
+                    if name.starts_with("L39_EQ") || name.starts_with("L39_ES") {
+                        // Hot tier runs append_hot once across all row groups; plain Packed runs
+                        // append_expand once per MOE_GROUP_ROWS=8 group.
+                        let want = if hot > 0 { 1 } else { ng } * readers(&solo, &name);
+                        assert_eq!(readers(&g, &name), want, "{label}/{dname} {name}");
+                    } else if name.starts_with("L39_HW") || name.starts_with("L3_W_") {
+                        assert_eq!(readers(&g, &name), readers(&solo, &name), "{label}/{dname} {name}");
+                    }
+                }
+            }
+        }
     }
 }
