@@ -162,6 +162,12 @@ def q4_qsa_complete_groups(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
 def q4_qsa_tail_len(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
   Nat.mod(valid_tokens, compress_ratio)
 
+# Width of the QSA indexer's joint query/key projection (`index_qk_proj`): n_heads query heads
+# and kv_heads key heads of head_dim channels each.
+# rusty-bends: total
+def q4_qsa_proj_dim(+n_heads: Nat, +kv_heads: Nat, +head_dim: Nat) -> Nat:
+  Nat.mul(Nat.add(n_heads, kv_heads), head_dim)
+
 # Sparse selection is only active once the visible causal prefix exceeds the token budget.
 def q4_qsa_use_sparse(+valid_tokens: Nat, +budget: Nat) -> Bool:
   Nat.is_gt(valid_tokens, budget)
@@ -215,8 +221,9 @@ def q4_dflash2_tap_in_bounds(+tap_id: Nat, +n_layers: Nat) -> Bool:
 def q4_dflash2_proj_dim(+heads: Nat, +dh: Nat) -> Nat:
   Nat.mul(heads, dh)
 
-# Query heads sharing one KV head in a DFlash2 drafter (nh / nkv).
-def q4_dflash2_group(+nh: Nat, +nkv: Nat) -> Nat:
+# Query heads sharing one KV head (nh / nkv): the trunk's and the MTP head's grouped attention,
+# and the DFlash2 drafter's.
+def q4_attn_group(+nh: Nat, +nkv: Nat) -> Nat:
   Nat.div(nh, nkv)
 
 # ============================================================================
@@ -680,28 +687,52 @@ law q4_dflash2_proj_dim_within:
 def q4_dflash2_proj_dim_within(n, d):
   L.nat_le_refl(Nat.mul(n, d))
 
-# promise: a DFlash2 query group times the KV head count never exceeds the query heads.
+# promise: a query group times the KV head count never exceeds the query heads.
 # harm: an oversized group would lay out more query rows per KV head than the projection holds, reading past it.
 # catches: the group rounded up (ceil(nh / nkv)) instead of down
-law q4_dflash2_group_within:
+law q4_attn_group_within:
   for +nh: Nat
   for +kp: Nat
-  {Nat.is_le(Nat.mul(q4_dflash2_group(nh, 1n+kp), 1n+kp), nh) == True{} : Bool}
+  {Nat.is_le(Nat.mul(q4_attn_group(nh, 1n+kp), 1n+kp), nh) == True{} : Bool}
 
-def q4_dflash2_group_within(nh, kp):
+def q4_attn_group_within(nh, kp):
   L.nat_align_down_le(nh, kp)
 
 # promise: when the query heads are a multiple of the KV heads, the groups cover every query head.
 # harm: an undersized group would drop query heads from attention, changing the drafts.
 # catches: the group fixed at 1 query head per KV head
-law q4_dflash2_group_covers:
+law q4_attn_group_covers:
   for +g: Nat
   for +kp: Nat
-  {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(q4_dflash2_group(Nat.mul(g, 1n+kp), 1n+kp), 1n+kp)) == True{} : Bool}
+  {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(q4_attn_group(Nat.mul(g, 1n+kp), 1n+kp), 1n+kp)) == True{} : Bool}
 
-def q4_dflash2_group_covers(g, kp):
+def q4_attn_group_covers(g, kp):
   %Equal.sym(Nat, Nat.div(Nat.mul(g, 1n+kp), 1n+kp), g, L.nat_div_mul(g, kp)) : {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(_, 1n+kp)) == True{} : Bool}
   L.nat_le_refl(Nat.mul(g, 1n+kp))
+
+# promise: the QSA indexer projection width holds every query and key head of the indexer.
+# harm: a narrowed projection would make the indexer's split read past its tensor or the packer refuse the checkpoint's index_qk_proj.
+# catches: the key heads dropped (n_heads * head_dim)
+law q4_qsa_proj_dim_covers_heads:
+  for +n: Nat
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(Nat.mul(Nat.add(n, k), d), q4_qsa_proj_dim(n, k, d)) == True{} : Bool}
+
+def q4_qsa_proj_dim_covers_heads(n, k, d):
+  L.nat_le_refl(Nat.mul(Nat.add(n, k), d))
+
+# promise: the QSA indexer projection width never exceeds (n_heads + kv_heads) * head_dim.
+# harm: a wider projection would no longer match the checkpoint's index_qk_proj shape and would waste HBM.
+# catches: an extra head added ((n_heads + kv_heads + 1) * head_dim)
+law q4_qsa_proj_dim_within:
+  for +n: Nat
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(q4_qsa_proj_dim(n, k, d), Nat.mul(Nat.add(n, k), d)) == True{} : Bool}
+
+def q4_qsa_proj_dim_within(n, k, d):
+  L.nat_le_refl(Nat.mul(Nat.add(n, k), d))
 
 # promise: any DFlash2 target layer tap index at or past n_layers is rejected.
 # harm: tapping a non-existent target layer would index past the target layer array during context capture.

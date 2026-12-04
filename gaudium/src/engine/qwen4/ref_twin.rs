@@ -549,7 +549,12 @@ impl<'a> Qwen4RefTwin<'a> {
                 let a = format!("{lp}self_attn.");
                 let indexer = if ld.has(&format!("{a}indexer.index_qk_proj.weight")) {
                     let id = q4.indexer_head_dim;
-                    let n = (q4.indexer_n_heads + q4.indexer_kv_heads) * id;
+                    let n = crate::core::qwen4::qsa_proj_dim(
+                        q4.indexer_n_heads,
+                        q4.indexer_kv_heads,
+                        id,
+                    )
+                    .ok_or("QSA indexer projection width overflow")?;
                     Some(IndexerW {
                         qk: ld.mat(&format!("{a}indexer.index_qk_proj.weight"), &[n, h])?,
                         qn: ld.vecf(&format!("{a}indexer.q_layernorm.weight"), &[id])?,

@@ -132,9 +132,9 @@ impl DFlash2Cfg {
             .expect("DFlash2 head counts are checked in from_json")
     }
 
-    /// Query heads per KV group (`n_heads / n_kv_heads`, verified `q4_dflash2_group`).
+    /// Query heads per KV group (`n_heads / n_kv_heads`, verified `q4_attn_group`).
     pub fn gq(&self) -> u64 {
-        crate::core::qwen4::dflash2_group(self.n_heads, self.n_kv_heads)
+        crate::core::qwen4::attn_group(self.n_heads, self.n_kv_heads)
     }
 
     /// Extra kernel ELFs required beyond [`DFLASH2_ELFS`] for this drafter's head geometry or

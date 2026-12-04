@@ -2,12 +2,12 @@
 //! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`verified/qwen4.bend`).
 
 use crate::verified::{
-    q4_dflash2_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim, q4_dflash2_tap_in_bounds,
+    q4_attn_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim, q4_dflash2_tap_in_bounds,
     q4_hc_dims_valid, q4_hc_fold_exact, q4_hc_stream_dim,
     q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_mtp_draft_vocab_ok,
     q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
-    q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
+    q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_proj_dim,
     q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse, q4_vision_rope_hi,
 };
 
@@ -141,9 +141,15 @@ pub fn dflash2_proj_dim(heads: u64, head_dim: u64) -> Option<u64> {
     q4_dflash2_proj_dim(heads, head_dim)
 }
 
-/// Verified count of query heads sharing one KV head in a DFlash2 drafter.
-pub fn dflash2_group(n_heads: u64, n_kv_heads: u64) -> u64 {
-    q4_dflash2_group(n_heads, n_kv_heads)
+/// Verified count of query heads sharing one KV head (the trunk, the MTP head and the DFlash2
+/// drafter).
+pub fn attn_group(n_heads: u64, n_kv_heads: u64) -> u64 {
+    q4_attn_group(n_heads, n_kv_heads)
+}
+
+/// Verified width of the QSA indexer's joint query/key projection (`None` on overflow).
+pub fn qsa_proj_dim(n_heads: u64, kv_heads: u64, head_dim: u64) -> Option<u64> {
+    q4_qsa_proj_dim(n_heads, kv_heads, head_dim)
 }
 
 /// Validates every DFlash2 target layer tap index is strictly below `n_layers`.

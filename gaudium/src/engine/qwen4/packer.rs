@@ -371,11 +371,12 @@ impl<'a> Qwen4Packer<'a> {
             "ple_nc_w" => self.bf16(&format!("{lpfx}ple.norm_conv.weight"), &[rw]),
             "ple_conv_w" => self.ple_conv(&lpfx),
             "W_iqk" => {
-                let heads = q4
-                    .indexer_n_heads
-                    .checked_add(q4.indexer_kv_heads)
-                    .and_then(|n| n.checked_mul(id))
-                    .ok_or("QSA indexer projection width overflow")?;
+                let heads = crate::core::qwen4::qsa_proj_dim(
+                    q4.indexer_n_heads,
+                    q4.indexer_kv_heads,
+                    id,
+                )
+                .ok_or("QSA indexer projection width overflow")?;
                 self.bf16(
                     &format!("{lpfx}self_attn.indexer.index_qk_proj.weight"),
                     &[heads, h],

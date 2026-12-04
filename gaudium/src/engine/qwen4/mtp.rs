@@ -479,10 +479,11 @@ fn append_q4_mtp_qsa_prep(
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = nh / nkv;
-    let iqk_dim = (q4.indexer_n_heads + q4.indexer_kv_heads) * q4.indexer_head_dim;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, q4.indexer_head_dim)
+        .expect("QSA indexer dims are checked at load");
     let id = q4.indexer_head_dim;
-    let nb = lmax / q4.indexer_compress_ratio;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let cache_b = nkv * nch;
 
     let qg = add_linear_bf16_interm(gb, x, "M_W_qg", hid, spec.qg_dim(), t, &format!("{spfx}qg"));
@@ -693,11 +694,12 @@ fn append_q4_mtp_rec_draft(
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = nh / nkv;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
     let id = q4.indexer_head_dim;
-    let iqk_dim = (q4.indexer_n_heads + q4.indexer_kv_heads) * id;
-    let nblk = q4.indexer_budget / q4.indexer_compress_ratio;
-    let nb = lmax / q4.indexer_compress_ratio;
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, id)
+        .expect("QSA indexer dims are checked at load");
+    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let nw = lmax.div_ceil(2048);
     let nf = Q4_MTP_FRESH_SLOTS;
     let cache_b = nkv * nch;
@@ -1191,10 +1193,10 @@ pub(super) fn append_q4_mtp_catchup_d1(
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = nh / nkv;
-    let nblk = q4.indexer_budget / q4.indexer_compress_ratio;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
+    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
     let g_slots = crate::core::qwen4::qsa_gather_slots_checked(nblk).expect("QSA gather slots");
-    let nb = lmax / q4.indexer_compress_ratio;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let nw = lmax.div_ceil(2048);
     let nbw = nb.div_ceil(2048);
     let bt = nkv * t;

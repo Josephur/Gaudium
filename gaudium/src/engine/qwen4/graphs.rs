@@ -643,12 +643,13 @@ pub fn append_q4_qsa_sublayer(
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = nh / nkv;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
     let qg_dim = spec.qg_dim();
     let kvd = spec.kv_dim();
-    let iqk_dim = (q4.indexer_n_heads + q4.indexer_kv_heads) * q4.indexer_head_dim;
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, q4.indexer_head_dim)
+        .expect("QSA indexer dims are checked at load");
     let id = q4.indexer_head_dim;
-    let nb = lmax / q4.indexer_compress_ratio;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let cache_b = nkv * nch;
 
     // 1. Q+gate, K, V, and indexer QK projections
@@ -775,10 +776,10 @@ pub(super) fn append_q4_qsa_core_at(
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = nh / nkv;
-    let nblk = q4.indexer_budget / q4.indexer_compress_ratio;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
+    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
     let g_slots = qsa_gather_slots_checked(nblk).expect("QSA gather slots overflow");
-    let nb = lmax / q4.indexer_compress_ratio;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let nw = lmax.div_ceil(2048);
     let nbw = nb.div_ceil(2048);
     let bt = nkv * t;
