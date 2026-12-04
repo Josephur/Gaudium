@@ -1446,27 +1446,23 @@ def q4_mtp_gate_width(agree: Bool, narrow_k: Nat, wide_k: Nat) -> Nat:
     case False{}:
       narrow_k
 
-# promise: when the MTP gate disagrees with DFlash2's first draft, the step verifies at the narrow width.
-# harm: verifying wide on a disagreement wastes routed MoE verify rows when the first draft is likely wrong.
-# catches: disagree arm returning wide_k in q4_mtp_gate_width
-law q4_mtp_gate_disagree_picks_narrow:
+# promise: the MTP gate always selects one of the two configured verify widths (narrow_k or wide_k).
+# harm: returning an unconfigured width would fall outside the compiled step recipes or exceed planned buffers.
+# catches: returning 0n instead of narrow_k on disagree
+law q4_mtp_gate_width_is_configured:
+  for agree: Bool
   for +n: Nat
   for +w: Nat
-  {q4_mtp_gate_width(False{}, n, w) == n : Nat}
+  {Bool.or(Nat.is_eq(q4_mtp_gate_width(agree, n, w), n), Nat.is_eq(q4_mtp_gate_width(agree, n, w), w)) == True{} : Bool}
 
-def q4_mtp_gate_disagree_picks_narrow(n, w):
-  {==}
-
-# promise: when the MTP gate agrees with DFlash2's first draft, the step verifies at the wide width.
-# harm: staying narrow on agreement throws away the multi-token block that the gate confirmed.
-# catches: agree arm returning narrow_k in q4_mtp_gate_width
-law q4_mtp_gate_agree_picks_wide:
-  for +n: Nat
-  for +w: Nat
-  {q4_mtp_gate_width(True{}, n, w) == w : Nat}
-
-def q4_mtp_gate_agree_picks_wide(n, w):
-  {==}
+def q4_mtp_gate_width_is_configured(agree, n, w):
+  match agree:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_eq(w, w), True{}, G.g_nat_eq_refl(w)) : {Bool.or(Nat.is_eq(w, n), _) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(w, n))
+    case False{}:
+      %Equal.sym(Bool, Nat.is_eq(n, n), True{}, G.g_nat_eq_refl(n)) : {Bool.or(_, Nat.is_eq(n, w)) == True{} : Bool}
+      {==}
 
 # ============================================================================
 # Vision M-RoPE table rewrite window

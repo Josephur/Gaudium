@@ -375,6 +375,9 @@ impl Q4Plan {
         if let Some(g) = &tile.mtp_ctx {
             plan.add_layer_graph(g, &[]);
         }
+        if let Some(g) = &tile.mtp_ctxi {
+            plan.add_layer_graph(g, &[]);
+        }
         let r_tile = hc_stream_width(spec) * prefill_tile * 2;
         grow(&mut plan.scratch, "R_in", r_tile);
         grow(&mut plan.scratch, "R_out", r_tile);
@@ -473,6 +476,9 @@ struct TileGraphs {
     tap: Option<GraphBuilder>,
     /// With native MTP: writes the MTP layer's K/V and QSA indexer caches for the tile.
     mtp_ctx: Option<GraphBuilder>,
+    /// Image form of `mtp_ctx` (when loaded with a vision tower): reads pre-spliced `x0`
+    /// embeddings instead of gathering `mtp_ctx_ids` inside the graph.
+    mtp_ctxi: Option<GraphBuilder>,
 }
 
 impl TileGraphs {
@@ -485,6 +491,7 @@ impl TileGraphs {
         has_ple: bool,
         taps: bool,
         mtp_ctx: bool,
+        with_vision: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
         Self {
@@ -495,6 +502,8 @@ impl TileGraphs {
             qsa: build_q4_prefill_qsa_layer_graph(spec, t, lmax, nch, elf_hashes),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
             mtp_ctx: mtp_ctx.then(|| mtp::build_q4_mtp_ctx_graph(spec, t, lmax, nch, elf_hashes)),
+            mtp_ctxi: (mtp_ctx && with_vision)
+                .then(|| mtp::build_q4_mtp_ctx_graph_image(spec, t, lmax, nch, elf_hashes)),
         }
     }
 
@@ -520,6 +529,11 @@ impl TileGraphs {
                 .as_ref()
                 .map(|g| c(g, "MTP context"))
                 .transpose()?,
+            mtp_ctxi: self
+                .mtp_ctxi
+                .as_ref()
+                .map(|g| c(g, "MTP image context"))
+                .transpose()?,
         })
     }
 }
@@ -533,6 +547,7 @@ struct TileRecipes {
     qsa: CompiledRecipe,
     tap: Option<CompiledRecipe>,
     mtp_ctx: Option<CompiledRecipe>,
+    mtp_ctxi: Option<CompiledRecipe>,
 }
 
 impl TileRecipes {
@@ -542,6 +557,7 @@ impl TileRecipes {
             .chain(self.ple.as_ref())
             .chain(self.tap.as_ref())
             .chain(self.mtp_ctx.as_ref())
+            .chain(self.mtp_ctxi.as_ref())
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut CompiledRecipe> {
@@ -555,6 +571,7 @@ impl TileRecipes {
         .chain(self.ple.as_mut())
         .chain(self.tap.as_mut())
         .chain(self.mtp_ctx.as_mut())
+        .chain(self.mtp_ctxi.as_mut())
     }
 
     fn max_ws(&self) -> u64 {
@@ -1271,6 +1288,7 @@ impl Qwen4Engine {
             !ple_layers.is_empty(),
             df2.is_some(),
             mtp_cfg.is_some() || mtp_gate,
+            vision.is_some(),
             &elf_hashes,
         );
         // one speculative step per verify width, every one with the block's checkpoint slots
@@ -1460,6 +1478,7 @@ impl Qwen4Engine {
                     !ple_layers.is_empty(),
                     df2.is_some(),
                     mtp_cfg.is_some() || mtp_gate,
+                    vision.is_some(),
                     &elf_hashes,
                 )
                 .compile(&api, &cache, &driver_version)?;
@@ -1835,6 +1854,7 @@ impl Qwen4Engine {
             !self.ple_layers.is_empty(),
             self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2),
             self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx),
+            self.vision.is_some(),
             &self.elf_hashes,
         )
         .compile(&self.api, &self.cache, &self.driver_version)?;
@@ -2216,12 +2236,47 @@ impl Qwen4Engine {
                 }
             }
             if is_mtp {
-                let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
-                let m = self
-                    .addrs
-                    .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
-                self.launch(r, &m)?;
-                launches += 1;
+                let has_img = vis_layout.is_some_and(|layout| {
+                    layout
+                        .overlaps_shifted(pos, pos + t as usize, 1)
+                        .next()
+                        .is_some()
+                });
+                if has_img {
+                    let layout = vis_layout.expect("checked above");
+                    let x0_addr = self.addrs.scratch("x0")?;
+                    let mtp_ids_addr = self.addrs.scratch("mtp_ctx_ids")?;
+                    let em = self.addrs.layer_bindings(
+                        &tr.embed,
+                        0,
+                        parity,
+                        &[("ids", mtp_ids_addr)],
+                    )?;
+                    self.launch(&tr.embed, &em)?;
+                    let rows =
+                        self.vision_splice_tile_shifted(layout, pos, t as usize, 1, x0_addr)?;
+                    if self.verbose {
+                        eprintln!(
+                            "[gaudium] qwen4 mtp: prefill tile at row {pos} ({t} rows): {rows} rows embed image tokens (image form of the context pass)"
+                        );
+                    }
+                    let r = tr
+                        .mtp_ctxi
+                        .as_ref()
+                        .ok_or("qwen4: image MTP context recipe missing")?;
+                    let m = self
+                        .addrs
+                        .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
+                    self.launch(r, &m)?;
+                    launches += 2;
+                } else {
+                    let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
+                    let m = self
+                        .addrs
+                        .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
+                    self.launch(r, &m)?;
+                    launches += 1;
+                }
             }
             last = (r_bufs[cur], t);
             parity = crate::verified::q4_next_parity(parity);
@@ -2983,7 +3038,7 @@ mod tests {
         let (lmax, nch) = (KV_CHUNK, 1);
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, false, &[]);
         let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let mut next = 0u64;
         let addrs = Addrs::assign(&plan, &mut |_, _| {
@@ -3147,7 +3202,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, false, &[]);
         let mut plan =
             Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let sg = build_q4_spec_dflash2_step_graph(&spec, &dc, lmax, nch, dc.block, dc.block, &[]);
@@ -3511,7 +3566,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, true, &[]);
         let s1 = mtp::build_q4_spec_mtp_step_graph_with(
             &spec,
             lmax,
@@ -3594,6 +3649,25 @@ mod tests {
             .layer_names("mtp_ctx", cn.iter().map(String::as_str), 0, false, &[("R_in", 9_000_002)])
             .unwrap();
         assert!(distinct(&cm));
+        let cni = names(tg.mtp_ctxi.as_ref().unwrap());
+        assert!(cni.iter().any(|n| n == "x0"));
+        assert!(!cni.iter().any(|n| n == "mtp_ctx_ids" || n == "embed_table"));
+        let cmi = addrs
+            .layer_names("mtp_ctxi", cni.iter().map(String::as_str), 0, false, &[("R_in", 9_000_003)])
+            .unwrap();
+        assert!(distinct(&cmi));
+        let emb_n = names(&tg.embed);
+        let emb_m = addrs
+            .layer_names(
+                "mtp_emb",
+                emb_n.iter().map(String::as_str),
+                0,
+                false,
+                &[("ids", addrs.scratch("mtp_ctx_ids").unwrap())],
+            )
+            .unwrap();
+        assert!(distinct(&emb_m));
+        assert_eq!(emb_m["x0"], cmi["x0"]);
 
         // Byte model & tile launches
         let m2 = readout::spec_mtp_step(&spec, 2, mcfg.kd, mcfg.nvd, lmax, nch);
@@ -3663,7 +3737,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, true, &[]);
         let sg = graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
             &spec, &dc, lmax, nch, 4, dc.block, true, &[],
         );

@@ -930,26 +930,57 @@ pub fn build_q4_mtp_ctx_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_mtp_ctx_graph_inner(spec, t, lmax, nch, elf_hashes, false)
+}
+
+/// Image form of [`build_q4_mtp_ctx_graph`]: takes pre-spliced 1-stream embeddings `x0 {H, t}`
+/// (gathered from `mtp_ctx_ids` with vision embeddings overwritten at shifted image-pad rows)
+/// instead of embedding `mtp_ctx_ids` inside the graph.
+pub fn build_q4_mtp_ctx_graph_image(
+    spec: &ModelSpec,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    build_q4_mtp_ctx_graph_inner(spec, t, lmax, nch, elf_hashes, true)
+}
+
+fn build_q4_mtp_ctx_graph_inner(
+    spec: &ModelSpec,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+    image: bool,
+) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
 
-    let mut gb = GraphBuilder::new(format!("g_q4_mtp_ctx_T{t}_C{nch}"));
+    let form = if image { "ctxi" } else { "ctx" };
+    let mut gb = GraphBuilder::new(format!("g_q4_mtp_{form}_T{t}_C{nch}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
     let r_in = gb.add_persistent_tensor("R_in", SynDataType::Bf16, &[rw, t]);
-    let ids = gb.add_persistent_tensor("mtp_ctx_ids", SynDataType::Int32, &[t]);
+    let ids = (!image).then(|| gb.add_persistent_tensor("mtp_ctx_ids", SynDataType::Int32, &[t]));
     let cursor = gb.add_persistent_tensor("ctx_cursor", SynDataType::Int32, &[1]);
-    let table =
-        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+    let table = (!image).then(|| {
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab])
+    });
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
     let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
 
-    let e = gb.add_intermediate("mc_e", SynDataType::Bf16, &[hid, t]);
-    gb.op_gather_bf16("mc_embed", table, ids, e, 1);
+    let e = if let (Some(table), Some(ids)) = (table, ids) {
+        let e = gb.add_intermediate("mc_e", SynDataType::Bf16, &[hid, t]);
+        gb.op_gather_bf16("mc_embed", table, ids, e, 1);
+        e
+    } else {
+        gb.add_persistent_tensor("x0", SynDataType::Bf16, &[hid, t])
+    };
     let r_mtp = append_q4_mtp_fuse(&mut gb, spec, e, r_in, "mc_", t);
     let (x_attn, _) = append_hc_read(&mut gb, r_mtp, "M_ahc_", "mc_ahc_", hid, hc, lr, false, t);
     let _ = append_q4_mtp_qsa_prep(&mut gb, spec, x_attn, cursor, rope_c, rope_s, "mc_", t, nch, lmax);

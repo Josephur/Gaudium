@@ -149,7 +149,9 @@ def media_source_allowed(s: MediaSource, allow_remote: Bool) -> Bool:
 #   VdMtp        the own MTP head of a dense Qwen3.5 / 3.8 model
 #   VdMtpMoe     the own MTP head of a mixture-of-experts Qwen3.5 / 3.6 model
 #   VdBlockMoe   a DFlash2 block drafter of a mixture-of-experts Qwen3.5 / 3.6 model
-#   VdBlockQwen4 a DFlash2 block drafter of a Qwen4-MoE model
+#   VdBlockQwen4    a DFlash2 block drafter of a Qwen4-MoE model
+#   VdMtpQwen4      the own MTP head of a Qwen4-MoE model
+#   VdBlockMtpQwen4 a DFlash2 block drafter with native MTP gate of a Qwen4-MoE model
 #   VdStates     a block drafter that takes its context from the target model's hidden states
 #                (Inkling 2's own drafter)
 #   VdAssistant  a Gemma 4 model's own `-assistant` drafter checkpoint
@@ -163,6 +165,8 @@ type VisDrafter is Data:
   VdMtpMoe{}
   VdBlockMoe{}
   VdBlockQwen4{}
+  VdMtpQwen4{}
+  VdBlockMtpQwen4{}
   VdAssistant{}
   VdOther{}
 
@@ -192,6 +196,10 @@ def vis_drafter_ok(d: VisDrafter) -> Bool:
     case VdBlockMoe{}:
       True{}
     case VdBlockQwen4{}:
+      True{}
+    case VdMtpQwen4{}:
+      True{}
+    case VdBlockMtpQwen4{}:
       True{}
     case VdAssistant{}:
       True{}

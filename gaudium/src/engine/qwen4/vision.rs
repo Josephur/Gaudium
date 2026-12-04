@@ -14,9 +14,12 @@
 //! overwritten on the device right after `embed` and BEFORE `hc_expand`, so all four
 //! hyper-connection streams start from the vision embeddings. Meanwhile, host PLE n-gram hashing
 //! runs over the raw expanded `prompt_ids` (containing `image_token_id` / `video_token_id`),
-//! matching `Qwen4MoeModel.forward`. Decode and DFlash2 need nothing extra: the target reads
-//! `rope_c` / `rope_s` by KV slot, and DFlash2 captures the 4-stream mean taps computed from the
-//! vision embeddings.
+//! matching `Qwen4MoeModel.forward`. For native MTP (`--spec mtp`) and the DFlash2 MTP gate
+//! (`--spec dflash2 --mtp-gate`), prefill tiles whose shifted next-token window (`p + 1`) hits a
+//! vision span gather `mtp_ctx_ids` into `x0`, splice vision embeddings with `shift = 1`
+//! (`PromptLayout::overlaps_shifted`, verified `vis_run_*` arithmetic), and run the image-form
+//! MTP context recipe (`g_q4_mtp_ctxi_*`). Decode, DFlash2, MTP first-block, and MTP catch-up
+//! rows all run at `pos >= prompt_len` (generated tokens) reading the rewritten M-RoPE tables.
 
 use std::time::Instant;
 
@@ -54,6 +57,7 @@ pub(super) fn plan_vision(
         );
     }
     let drafter_kind = cfg.spec.as_ref().map(|s| match &s.method {
+        SpecMethod::DFlash2 { .. } if cfg.step.mtp_gate => "dflash2+mtpgate",
         SpecMethod::DFlash2 { .. } => "dflash2",
         SpecMethod::DSpine { .. } => "dspine",
         SpecMethod::Mtp { .. } => "mtp",
@@ -262,22 +266,39 @@ impl Qwen4Engine {
         tile_len: usize,
         x0_addr: u64,
     ) -> Result<(), String> {
+        self.vision_splice_tile_shifted(layout, pos, tile_len, 0, x0_addr)
+            .map(|_| ())
+    }
+
+    /// Overwrites rows of `x0_addr` (`{HID, T}` BF16, 1-stream) whose shifted prompt slot
+    /// `pos + r + shift` lies in an image/video span (`shift = 0` for the trunk, `shift = 1` for
+    /// the MTP fusion whose row `r` embeds token `pos + r + 1`), returning total spliced rows.
+    pub(super) fn vision_splice_tile_shifted(
+        &self,
+        layout: &PromptLayout,
+        pos: usize,
+        tile_len: usize,
+        shift: usize,
+        x0_addr: u64,
+    ) -> Result<usize, String> {
         let Some(tower) = self.vision.as_ref() else {
-            return Ok(());
+            return Ok(0);
         };
         let row_bytes = self.spec.hidden * 2;
-        for (emb_row, slot, n) in layout.overlaps(pos, pos + tile_len) {
+        let mut total = 0usize;
+        for (emb_row, first, n) in layout.overlaps_shifted(pos, pos + tile_len, shift) {
             let src = tower.embeddings_addr() + (emb_row as u64) * row_bytes;
-            let dst = x0_addr + ((slot - pos) as u64) * row_bytes;
+            let dst = x0_addr + ((first - pos) as u64) * row_bytes;
             if let Err(e) = self.dev.copy_d2d_compute(src, (n as u64) * row_bytes, dst) {
                 // the tile's embedding gather is already queued: drain before reporting
                 // SAFETY: the compute stream belongs to `self.dev`.
                 let _ = unsafe { self.dev.sync_stream(self.dev.compute_stream()) };
                 return Err(format!(
-                    "copy image embeddings into prefill tile at slot {slot}: {e}"
+                    "copy image embeddings into prefill tile at slot {first} (shift {shift}): {e}"
                 ));
             }
+            total += n;
         }
-        Ok(())
+        Ok(total)
     }
 }

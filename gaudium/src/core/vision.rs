@@ -106,6 +106,8 @@ pub fn drafter_runs_with_vision(kind: Option<&str>, family: ModelFamily) -> bool
         (Some("mtp"), F::Qwen35Moe) => VisDrafter::VdMtpMoe,
         (Some("dflash2"), F::Qwen35Moe) => VisDrafter::VdBlockMoe,
         (Some("dflash2"), F::Qwen4Moe) => VisDrafter::VdBlockQwen4,
+        (Some("mtp"), F::Qwen4Moe) => VisDrafter::VdMtpQwen4,
+        (Some("dflash2+mtpgate"), F::Qwen4Moe) => VisDrafter::VdBlockMtpQwen4,
         (Some("mtp"), F::Inkling2) => VisDrafter::VdStates,
         (Some("mtp"), F::Gemma4) => VisDrafter::VdAssistant,
         _ => VisDrafter::VdOther,
@@ -285,6 +287,11 @@ mod tests {
         assert!(drafter_runs_with_vision(Some("mtp"), F::Qwen35Moe));
         assert!(drafter_runs_with_vision(Some("dflash2"), F::Qwen35Moe));
         assert!(drafter_runs_with_vision(Some("dflash2"), F::Qwen4Moe));
+        assert!(drafter_runs_with_vision(Some("mtp"), F::Qwen4Moe));
+        assert!(drafter_runs_with_vision(Some("dflash2+mtpgate"), F::Qwen4Moe));
+        for f in [F::Qwen3, F::Qwen35Dense, F::Qwen35Moe, F::Gemma4, F::Inkling2] {
+            assert!(!drafter_runs_with_vision(Some("dflash2+mtpgate"), f), "{f:?}");
+        }
         // a Gemma 4 block drafter embeds prompt rows of its own and is not implemented with images
         assert!(!drafter_runs_with_vision(Some("dflash2"), F::Gemma4));
         assert!(!drafter_runs_with_vision(Some("dflash2"), F::Inkling2));
