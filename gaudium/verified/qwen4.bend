@@ -160,11 +160,6 @@ def q4_qsa_tail_len(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
 def q4_qsa_use_sparse(+valid_tokens: Nat, +budget: Nat) -> Bool:
   Nat.is_gt(valid_tokens, budget)
 
-# Upper bound on the number of KV tokens attended by one query (complete budget + unfinished tail).
-# rusty-bends: total
-def q4_qsa_selected_cap(+valid_tokens: Nat, +budget: Nat, +compress_ratio: Nat) -> Nat:
-  Nat.min(valid_tokens, Nat.add(budget, Nat.sub(compress_ratio, 1n)))
-
 # ============================================================================
 # 5. General MoE independent shared-expert width accounting
 # ============================================================================
@@ -500,30 +495,6 @@ law q4_qsa_sparse_above_budget:
 
 def q4_qsa_sparse_above_budget(b, extra):
   q4_gt_add_succ_true(b, extra)
-
-# promise: the QSA selected-token cap never exceeds the number of visible causal tokens.
-# harm: sizing sparse gather wider than valid_tokens would read uninitialized KV slots.
-# catches: Nat.min replaced by Nat.max in q4_qsa_selected_cap
-law q4_qsa_selected_cap_le_tokens:
-  for +n: Nat
-  for +b: Nat
-  for +r: Nat
-  {Nat.is_le(q4_qsa_selected_cap(n, b, r), n) == True{} : Bool}
-
-def q4_qsa_selected_cap_le_tokens(n, b, r):
-  L.nat_min_le_l(n, Nat.add(b, Nat.sub(r, 1n)))
-
-# promise: the QSA selected-token cap never exceeds budget + (compress_ratio - 1).
-# harm: selecting more keys than the pre-allocated sparse scratch buffer holds would overflow device HBM.
-# catches: budget + (compress_ratio - 1) replaced by valid_tokens alone
-law q4_qsa_selected_cap_le_budget_tail:
-  for +n: Nat
-  for +b: Nat
-  for +r: Nat
-  {Nat.is_le(q4_qsa_selected_cap(n, b, r), Nat.add(b, Nat.sub(r, 1n))) == True{} : Bool}
-
-def q4_qsa_selected_cap_le_budget_tail(n, b, r):
-  L.nat_min_le_r(n, Nat.add(b, Nat.sub(r, 1n)))
 
 # promise: a zero shared-expert width is accepted for MoE models without a shared expert.
 # harm: refusing sf == 0 would block Qwen3-30B-A3B and other shared-expert-free MoE checkpoints.

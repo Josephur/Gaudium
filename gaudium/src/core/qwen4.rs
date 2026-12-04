@@ -6,7 +6,7 @@ use crate::verified::{
     q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
-    q4_qsa_gather_slots, q4_qsa_selected_cap, q4_qsa_tail_len, q4_qsa_use_sparse,
+    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -91,11 +91,6 @@ pub fn qsa_partition(valid_tokens: u64, compress_ratio: u64) -> (u64, u64) {
 /// Returns `true` iff the visible causal prefix exceeds the QSA token budget and requires sparse pruning.
 pub fn qsa_use_sparse(valid_tokens: u64, budget: u64) -> bool {
     q4_qsa_use_sparse(valid_tokens, budget)
-}
-
-/// Upper bound on KV tokens selected by one QSA query (complete budget + unfinished tail).
-pub fn qsa_selected_cap(valid_tokens: u64, budget: u64, compress_ratio: u64) -> Option<u64> {
-    q4_qsa_selected_cap(valid_tokens, budget, compress_ratio)
 }
 
 /// Validates independent MoE shared-expert intermediate width (`0` = no shared expert, else multiple of 128).
