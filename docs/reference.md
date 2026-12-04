@@ -334,8 +334,8 @@ Serve options:
                         reads the weights once. Every stream is token-identical to the
                         same request run alone. Further requests wait in arrival order;
                         a request with images runs alone; one with sampling penalties,
-                        logit_bias or structured output is refused (they apply one
-                        request at a time, at K = 0). Each lane holds the full
+                        logit_bias, structured output or logprobs decodes in its lane
+                        at K = 0 alongside other lanes. Each lane holds the full
                         context (--max-ctx / --model-ctx): a load that cannot plan N
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the

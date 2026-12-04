@@ -363,8 +363,8 @@ fn print_usage() {
          \x20                       reads the weights once. Every stream is token-identical to the\n\
          \x20                       same request run alone. Further requests wait in arrival order;\n\
          \x20                       a request with images runs alone; one with sampling penalties,\n\
-         \x20                       logit_bias or structured output is refused (they apply one\n\
-         \x20                       request at a time, at K = 0). Each lane holds the full\n\
+         \x20                       logit_bias, structured output or logprobs decodes in its lane\n\
+         \x20                       at K = 0 alongside other lanes. Each lane holds the full\n\
          \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\

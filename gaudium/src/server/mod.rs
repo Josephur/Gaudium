@@ -5409,10 +5409,10 @@ fn run_prompt(
 
     // The method this request takes follows from the model's drafter and from greedy / sampled;
     // a request may name it (`gaudium_method`) but can not pick another one. A penalised request
-    // decodes at K = 0 (its tokens are picked on the host).
+    // or a logprobs request in lanes decodes at K = 0 (its tokens are picked or read back there).
     let (m_greedy, m_sampled, m_loaded, _) =
         readout::method_set(state.run_facts(idx).drafter.as_ref());
-    let method = if penalised {
+    let method = if penalised || (m.lanes > 1 && lp_top.is_some()) {
         readout::method_label(None, !is_greedy)
     } else if is_greedy {
         m_greedy
@@ -5824,8 +5824,7 @@ fn run_prompt(
     };
     // Each generation's own log-probability tap (the engine pushes one entry per token it
     // emits, so a tap follows one stream of tokens): the choices that read generation `r` take
-    // their entries from `taps[r]`. (Lanes have no readout yet, `has_logprob_readout`: a request
-    // that asks runs its generations one after the other on the engine.)
+    // their entries from `taps[r]` (both single-stream and in lanes).
     let taps: Vec<Option<crate::logprobs::LogprobTap>> = (0..runs)
         .map(|_| lp_top.map(crate::logprobs::LogprobTap::new))
         .collect();

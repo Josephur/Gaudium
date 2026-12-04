@@ -3321,3 +3321,305 @@ def ln_moe_opt_out_refused(r, c, b, d):
       {==}
     case True{} True{}:
       {==}
+
+# ============================================================================
+# 17. Host-picked slots, speculative eligibility, and logits columns
+# ============================================================================
+
+# Whether a batched K=0 decode slot requires D2H logits readout on the host
+# (either because penalties/logit_bias/grammar pick the token on host, or
+# because the client requested per-token log-probabilities).
+def ln_slot_needs_host_pick(penalised: Bool, want_logprobs: Bool) -> Bool:
+  Bool.or(penalised, want_logprobs)
+
+# promise: a slot with penalties, logit_bias, or structured output always reads logits to the host
+# harm: host penalties or grammar constraints are silently skipped on a lane slot
+# catches: Bool.or replaced by Bool.and in ln_slot_needs_host_pick (drops penalised-only slots)
+law ln_penalised_needs_host_pick:
+  for want_logprobs: Bool
+  {ln_slot_needs_host_pick(True{}, want_logprobs) == True{} : Bool}
+
+def ln_penalised_needs_host_pick(want_logprobs):
+  {==}
+
+# promise: a slot requesting log-probabilities always reads logits to the host
+# harm: logprobs tokens are emitted without log-probability data in a lane
+# catches: ln_slot_needs_host_pick returns penalised alone (drops logprobs-only slots)
+law ln_logprobs_needs_host_pick:
+  for penalised: Bool
+  {ln_slot_needs_host_pick(penalised, True{}) == True{} : Bool}
+
+def ln_logprobs_needs_host_pick(penalised):
+  match penalised:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a plain lane slot without host penalties, grammar, or logprobs skips the D2H logits copy
+# harm: every lane token pays an unnecessary HBM-to-host logits copy
+# catches: ln_slot_needs_host_pick returns constant True{}
+law ln_plain_skips_host_pick:
+  {ln_slot_needs_host_pick(False{}, False{}) == False{} : Bool}
+
+def ln_plain_skips_host_pick():
+  {==}
+
+# Whether a lane slot runs a speculative verify step (`True`) or batched K=0 (`False`).
+# A `host_picked` slot (penalties, logit_bias, or grammar) never runs speculative verify.
+def ln_slot_uses_spec(
+  drafter_loaded: Bool,
+  host_picked: Bool,
+  spec_sampled_ok: Bool,
+  sampled: Bool
+) -> Bool:
+  Bool.and(
+    drafter_loaded,
+    Bool.and(
+      Bool.not(host_picked),
+      Bool.or(Bool.not(sampled), spec_sampled_ok)
+    )
+  )
+
+# promise: a host-picked slot (penalties, logit_bias, or grammar) never enters a speculative verify step
+# harm: speculative draft acceptance diverges from host penalties/grammar or breaks K=0 token identity
+# catches: Bool.not(host_picked) dropped in ln_slot_uses_spec
+law ln_host_picked_never_spec:
+  for drafter_loaded: Bool
+  for spec_sampled_ok: Bool
+  for sampled: Bool
+  {ln_slot_uses_spec(drafter_loaded, True{}, spec_sampled_ok, sampled) == False{} : Bool}
+
+def ln_host_picked_never_spec(drafter_loaded, spec_sampled_ok, sampled):
+  match drafter_loaded:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a slot without a loaded drafter never enters a speculative verify step
+# harm: engine attempts speculative execution without compiled drafter state
+# catches: drafter_loaded dropped in ln_slot_uses_spec
+law ln_no_drafter_never_spec:
+  for host_picked: Bool
+  for spec_sampled_ok: Bool
+  for sampled: Bool
+  {ln_slot_uses_spec(False{}, host_picked, spec_sampled_ok, sampled) == False{} : Bool}
+
+def ln_no_drafter_never_spec(host_picked, spec_sampled_ok, sampled):
+  {==}
+
+# promise: a sampled slot never enters a speculative verify step when speculative sampling is unavailable
+# harm: sampled slot runs greedy speculative verify instead of K=0 sampling
+# catches: spec_sampled_ok check omitted when sampled is True{} in ln_slot_uses_spec
+law ln_unsampled_spec_blocked:
+  for drafter_loaded: Bool
+  for host_picked: Bool
+  {ln_slot_uses_spec(drafter_loaded, host_picked, False{}, True{}) == False{} : Bool}
+
+def ln_unsampled_spec_blocked(drafter_loaded, host_picked):
+  match drafter_loaded:
+    case True{}:
+      match host_picked:
+        case True{}: {==}
+        case False{}: {==}
+    case False{}:
+      {==}
+
+# promise: a plain greedy slot with a drafter keeps its speculative verify path
+# harm: greedy requests regress to K=0 when no host penalty or grammar applies
+# catches: spec_sampled_ok required even when sampled is False{} in ln_slot_uses_spec
+law ln_plain_slot_uses_spec:
+  for spec_sampled_ok: Bool
+  {ln_slot_uses_spec(True{}, False{}, spec_sampled_ok, False{}) == True{} : Bool}
+
+def ln_plain_slot_uses_spec(spec_sampled_ok):
+  {==}
+
+# promise: a plain sampled slot with speculative sampling supported keeps its speculative verify path
+# harm: sampled requests without penalties or logprobs lose speculative speedup
+# catches: sampled slots always rejected in ln_slot_uses_spec (Bool.not(sampled) alone)
+law ln_sampled_slot_uses_spec:
+  {ln_slot_uses_spec(True{}, False{}, True{}, True{}) == True{} : Bool}
+
+def ln_sampled_slot_uses_spec():
+  {==}
+
+# Byte offset of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`.
+# rusty-bends: total
+def ln_logits_col_offset(slot: Nat, vocab: Nat) -> Nat:
+  Nat.mul(slot, Nat.mul(vocab, 2n))
+
+# Whether column `slot` lies within a `batch`-column persistent BF16 logits buffer of non-empty `vocab`.
+def ln_logits_col_fits(slot: Nat, batch: Nat, vocab: Nat) -> Bool:
+  Bool.and(Nat.is_lt(slot, batch), Nat.is_gt(vocab, 0n))
+
+def ln_col_lt_imp_succ_le(+a: Nat, +b: Nat, h: {Nat.is_lt(a, b) == True{} : Bool}) -> {Nat.is_le(1n+a, b) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      L.bool_absurd({Nat.is_le(1n, 0n) == True{} : Bool}, h)
+    case 0n 1n+bp:
+      L.nat_le_zero(bp)
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.is_le(1n+1n+ap, 0n) == True{} : Bool}, h)
+    case 1n+ap 1n+bp:
+      ln_col_lt_imp_succ_le(ap, bp, h)
+
+def ln_col_fits_at_batch_go(
+  +slot: Nat,
+  +batch: Nat,
+  +vocab: Nat,
+  le_b: Bool,
+  +e: {le_b == Nat.is_le(batch, slot) : Bool}
+) -> {Bool.and(Nat.is_le(batch, slot), ln_logits_col_fits(slot, batch, vocab)) == False{} : Bool}:
+  match le_b:
+    case False{}:
+      %e : {Bool.and(_, ln_logits_col_fits(slot, batch, vocab)) == False{} : Bool}
+      {==}
+    case True{}:
+      h_le = Equal.sym(Bool, True{}, Nat.is_le(batch, slot), e)
+      h_lt_f = L.nat_le_lt_false(slot, batch, h_le)
+      %Equal.sym(Bool, Nat.is_lt(slot, batch), False{}, h_lt_f) : {Bool.and(Nat.is_le(batch, slot), Bool.and(_, Nat.is_gt(vocab, 0n))) == False{} : Bool}
+      %e : {Bool.and(_, False{}) == False{} : Bool}
+      {==}
+
+# promise: a column index at or past the batch width is refused before computing a logits slice
+# harm: out-of-bounds D2H read past the end of the persistent logits buffer
+# catches: slot < batch check dropped in ln_logits_col_fits (returns Nat.is_gt(vocab, 0n))
+law ln_logits_col_at_batch_refused:
+  for +slot: Nat
+  for +batch: Nat
+  for +vocab: Nat
+  {Bool.and(Nat.is_le(batch, slot), ln_logits_col_fits(slot, batch, vocab)) == False{} : Bool}
+
+def ln_logits_col_at_batch_refused(slot, batch, vocab):
+  +s2 = {slot : Nat}
+  +b2 = {batch : Nat}
+  +v2 = {vocab : Nat}
+  ln_col_fits_at_batch_go(s2, b2, v2, Nat.is_le(b2, s2), {==})
+
+# promise: a zero-vocab column is refused before reading logits bytes
+# harm: host readout runs with a degenerate zero-length logits row
+# catches: vocab > 0 check dropped in ln_logits_col_fits (returns Nat.is_lt(slot, batch))
+law ln_logits_col_zero_vocab_refused:
+  for slot: Nat
+  for batch: Nat
+  {ln_logits_col_fits(slot, batch, 0n) == False{} : Bool}
+
+def ln_col_zero_vocab_go(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def ln_logits_col_zero_vocab_refused(slot, batch):
+  ln_col_zero_vocab_go(Nat.is_lt(slot, batch))
+
+def ln_col_below_batch_go(
+  b_lt: Bool,
+  +slot: Nat,
+  +batch: Nat,
+  +vocab: Nat,
+  +e_lt: {b_lt == Nat.is_lt(slot, batch) : Bool}
+) -> {Bool.or(Bool.or(Bool.not(Nat.is_lt(slot, batch)), Nat.is_eq(vocab, 0n)), ln_logits_col_fits(slot, batch, vocab)) == True{} : Bool}:
+  match b_lt:
+    case False{}:
+      %e_lt : {Bool.or(Bool.or(Bool.not(_), Nat.is_eq(vocab, 0n)), Bool.and(_, Nat.is_gt(vocab, 0n))) == True{} : Bool}
+      {==}
+    case True{}:
+      match vocab:
+        case 0n:
+          %e_lt : {Bool.or(Bool.or(Bool.not(_), True{}), Bool.and(_, False{})) == True{} : Bool}
+          {==}
+        case 1n+vp:
+          %e_lt : {Bool.or(Bool.or(Bool.not(_), False{}), Bool.and(_, True{})) == True{} : Bool}
+          {==}
+
+# promise: every column strictly below batch with positive vocab is admitted
+# harm: valid lanes fail to locate or read their logits column
+# catches: ln_logits_col_fits returns constant False{}
+law ln_logits_col_below_batch_ok:
+  for +slot: Nat
+  for +batch: Nat
+  for +vocab: Nat
+  {Bool.or(Bool.or(Bool.not(Nat.is_lt(slot, batch)), Nat.is_eq(vocab, 0n)), ln_logits_col_fits(slot, batch, vocab)) == True{} : Bool}
+
+def ln_logits_col_below_batch_ok(slot, batch, vocab):
+  +s2 = {slot : Nat}
+  +b2 = {batch : Nat}
+  +v2 = {vocab : Nat}
+  ln_col_below_batch_go(Nat.is_lt(s2, b2), s2, b2, v2, {==})
+
+def ln_col_within_batch_go(
+  +slot: Nat,
+  +batch: Nat,
+  +vocab: Nat,
+  b_lt: Bool,
+  +e_lt: {b_lt == Nat.is_lt(slot, batch) : Bool},
+  b_v: Bool,
+  +e_v: {b_v == Nat.is_gt(vocab, 0n) : Bool}
+) -> {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}:
+  match b_lt:
+    case False{}:
+      %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+      {==}
+    case True{}:
+      match b_v:
+        case False{}:
+          %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+          %e_v : {Bool.or(Bool.not(Bool.and(True{}, _)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+          {==}
+        case True{}:
+          +stride = {Nat.mul(vocab, 2n) : Nat}
+          h_lt = Equal.sym(Bool, True{}, Nat.is_lt(slot, batch), e_lt)
+          h_le = ln_col_lt_imp_succ_le(slot, batch, h_lt)
+          h_mul = L.nat_mul_le_mono_r(1n+slot, batch, stride, h_le)
+          %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(Nat.mul(slot, stride), stride), Nat.mul(batch, stride))) == True{} : Bool}
+          %e_v : {Bool.or(Bool.not(Bool.and(True{}, _)), Nat.is_le(Nat.add(Nat.mul(slot, stride), stride), Nat.mul(batch, stride))) == True{} : Bool}
+          %L.nat_add_comm(stride, Nat.mul(slot, stride)) : {Nat.is_le(_, Nat.mul(batch, stride)) == True{} : Bool}
+          h_mul
+
+# promise: every fitting column's vocab*2 byte span lies inside the batch*vocab*2 logits buffer
+# harm: host logits read crosses past the allocated persistent logits buffer
+# catches: slot < batch relaxed to slot <= batch in ln_logits_col_fits
+law ln_logits_col_within_batch:
+  for +slot: Nat
+  for +batch: Nat
+  for +vocab: Nat
+  {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+
+def ln_logits_col_within_batch(slot, batch, vocab):
+  +s2 = {slot : Nat}
+  +b2 = {batch : Nat}
+  +v2 = {vocab : Nat}
+  ln_col_within_batch_go(s2, b2, v2, Nat.is_lt(s2, b2), {==}, Nat.is_gt(v2, 0n), {==})
+
+def ln_col_disjoint_go(
+  +s1: Nat,
+  +s2: Nat,
+  +vocab: Nat,
+  b_lt: Bool,
+  +e_lt: {b_lt == Nat.is_lt(s1, s2) : Bool}
+) -> {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}:
+  match b_lt:
+    case False{}:
+      %e_lt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
+      {==}
+    case True{}:
+      +stride = {Nat.mul(vocab, 2n) : Nat}
+      h_lt = Equal.sym(Bool, True{}, Nat.is_lt(s1, s2), e_lt)
+      h_le = ln_col_lt_imp_succ_le(s1, s2, h_lt)
+      h_mul = L.nat_mul_le_mono_r(1n+s1, s2, stride, h_le)
+      %e_lt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(Nat.mul(s1, stride), stride), Nat.mul(s2, stride))) == True{} : Bool}
+      %L.nat_add_comm(stride, Nat.mul(s1, stride)) : {Nat.is_le(_, Nat.mul(s2, stride)) == True{} : Bool}
+      h_mul
+
+# promise: distinct column byte ranges (slot * vocab * 2, +vocab * 2) never overlap
+# harm: host logprobs or penalties for one lane read logits belonging to another lane
+# catches: byte factor 2 dropped in ln_logits_col_offset (Nat.mul(slot, vocab))
+law ln_logits_col_disjoint:
+  for +s1: Nat
+  for +s2: Nat
+  for +vocab: Nat
+  {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
+
+def ln_logits_col_disjoint(s1, s2, vocab):
+  +a2 = {s1 : Nat}
+  +b2 = {s2 : Nat}
+  +v2 = {vocab : Nat}
+  ln_col_disjoint_go(a2, b2, v2, Nat.is_lt(a2, b2), {==})
