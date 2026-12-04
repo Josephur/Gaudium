@@ -120,19 +120,21 @@ pub struct DFlash2Cfg {
 }
 
 impl DFlash2Cfg {
-    /// Query projection width (`n_heads * 128`).
+    /// Query projection width (`n_heads * 128`, verified `q4_dflash2_proj_dim`).
     pub fn q_dim(&self) -> u64 {
-        self.n_heads * D_DH
+        crate::core::qwen4::dflash2_proj_dim(self.n_heads, D_DH)
+            .expect("DFlash2 head counts are checked in from_json")
     }
 
-    /// Key/value projection width (`n_kv_heads * 128`).
+    /// Key/value projection width (`n_kv_heads * 128`, verified `q4_dflash2_proj_dim`).
     pub fn kv_dim(&self) -> u64 {
-        self.n_kv_heads * D_DH
+        crate::core::qwen4::dflash2_proj_dim(self.n_kv_heads, D_DH)
+            .expect("DFlash2 head counts are checked in from_json")
     }
 
-    /// Query heads per KV group (`n_heads / n_kv_heads`).
+    /// Query heads per KV group (`n_heads / n_kv_heads`, verified `q4_dflash2_group`).
     pub fn gq(&self) -> u64 {
-        self.n_heads / self.n_kv_heads
+        crate::core::qwen4::dflash2_group(self.n_heads, self.n_kv_heads)
     }
 
     /// Extra kernel ELFs required beyond [`DFLASH2_ELFS`] for this drafter's head geometry or
@@ -208,6 +210,11 @@ impl DFlash2Cfg {
             return Err(fail(
                 "drafter attention head build must be 32/8 (default) or 16/2 (g2q8)",
             ));
+        }
+        if crate::core::qwen4::dflash2_proj_dim(n_heads, head_dim).is_none()
+            || crate::core::qwen4::dflash2_proj_dim(n_kv_heads, head_dim).is_none()
+        {
+            return Err(fail("attention projection width overflows"));
         }
         let eps = j
             .get("rms_norm_eps")

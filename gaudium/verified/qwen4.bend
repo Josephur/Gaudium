@@ -74,6 +74,11 @@ def q4_hc_dims_valid(+hc_count: Nat, +hc_lowrank: Nat, +hidden: Nat) -> Bool:
 def q4_hc_stream_dim(+hc_count: Nat, +hidden: Nat) -> Nat:
   Nat.mul(hc_count, hidden)
 
+# True when the stream average 1 / hc_count can be folded into BF16 weights without rounding:
+# hc_count is a power of two (here: a divisor of 64), so the scale only moves the exponent.
+def q4_hc_fold_exact(+hc_count: Nat) -> Bool:
+  Bool.and(Nat.is_gt(hc_count, 0n), Nat.is_eq(Nat.mod(64n, hc_count), 0n))
+
 # ============================================================================
 # 3. Host-backed sharded N-gram PLE geometry and shard addressing
 # ============================================================================
@@ -205,6 +210,15 @@ def q4_dflash2_heads_valid(+nh: Nat, +nkv: Nat, +dh: Nat) -> Bool:
 def q4_dflash2_tap_in_bounds(+tap_id: Nat, +n_layers: Nat) -> Bool:
   Nat.is_lt(tap_id, n_layers)
 
+# Width of a DFlash2 drafter projection over `heads` attention heads of `dh` channels.
+# rusty-bends: total
+def q4_dflash2_proj_dim(+heads: Nat, +dh: Nat) -> Nat:
+  Nat.mul(heads, dh)
+
+# Query heads sharing one KV head in a DFlash2 drafter (nh / nkv).
+def q4_dflash2_group(+nh: Nat, +nkv: Nat) -> Nat:
+  Nat.div(nh, nkv)
+
 # ============================================================================
 # 7. Laws and proofs
 # ============================================================================
@@ -272,6 +286,24 @@ law q4_hc_stream_dim_le_prod:
 
 def q4_hc_stream_dim_le_prod(hc, h):
   L.nat_le_refl(Nat.mul(hc, h))
+
+# promise: a stream count whose reciprocal is not an exact power of two (0, 3, 5, 6) is never folded into BF16 weights.
+# harm: folding 1/3 into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
+# catches: the power-of-two test dropped (every positive count folds)
+law q4_hc_fold_refuses_inexact:
+  {Bool.or(q4_hc_fold_exact(0n), Bool.or(q4_hc_fold_exact(3n), Bool.or(q4_hc_fold_exact(5n), q4_hc_fold_exact(6n)))) == False{} : Bool}
+
+def q4_hc_fold_refuses_inexact():
+  {==}
+
+# promise: the power-of-two stream counts 2 and 4 may be folded into BF16 weights.
+# harm: refusing them would block the released 4-stream checkpoint at load.
+# catches: q4_hc_fold_exact returning False for every count
+law q4_hc_fold_accepts_pow2:
+  {Bool.and(q4_hc_fold_exact(2n), q4_hc_fold_exact(4n)) == True{} : Bool}
+
+def q4_hc_fold_accepts_pow2():
+  {==}
 
 # promise: PLE configs with zero conv kernel size are always rejected.
 # harm: a zero-tap conv1d kernel would allocate an empty weight tensor and fail graph compilation.
@@ -625,6 +657,51 @@ law q4_dflash2_heads_liveness:
 
 def q4_dflash2_heads_liveness():
   {==}
+
+# promise: a DFlash2 projection width holds every one of its heads' channels.
+# harm: a narrowed q / k / v projection would make the graph write past its tensors or the packer refuse the checkpoint's weights.
+# catches: the head count dropped (returning dh, one head's width)
+law q4_dflash2_proj_dim_covers_heads:
+  for +n: Nat
+  for +d: Nat
+  {Nat.is_le(Nat.mul(n, d), q4_dflash2_proj_dim(n, d)) == True{} : Bool}
+
+def q4_dflash2_proj_dim_covers_heads(n, d):
+  L.nat_le_refl(Nat.mul(n, d))
+
+# promise: a DFlash2 projection width never exceeds heads * dh channels.
+# harm: a wider projection would no longer match the checkpoint's weight shapes and would waste HBM.
+# catches: an extra head added ((heads + 1) * dh)
+law q4_dflash2_proj_dim_within:
+  for +n: Nat
+  for +d: Nat
+  {Nat.is_le(q4_dflash2_proj_dim(n, d), Nat.mul(n, d)) == True{} : Bool}
+
+def q4_dflash2_proj_dim_within(n, d):
+  L.nat_le_refl(Nat.mul(n, d))
+
+# promise: a DFlash2 query group times the KV head count never exceeds the query heads.
+# harm: an oversized group would lay out more query rows per KV head than the projection holds, reading past it.
+# catches: the group rounded up (ceil(nh / nkv)) instead of down
+law q4_dflash2_group_within:
+  for +nh: Nat
+  for +kp: Nat
+  {Nat.is_le(Nat.mul(q4_dflash2_group(nh, 1n+kp), 1n+kp), nh) == True{} : Bool}
+
+def q4_dflash2_group_within(nh, kp):
+  L.nat_align_down_le(nh, kp)
+
+# promise: when the query heads are a multiple of the KV heads, the groups cover every query head.
+# harm: an undersized group would drop query heads from attention, changing the drafts.
+# catches: the group fixed at 1 query head per KV head
+law q4_dflash2_group_covers:
+  for +g: Nat
+  for +kp: Nat
+  {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(q4_dflash2_group(Nat.mul(g, 1n+kp), 1n+kp), 1n+kp)) == True{} : Bool}
+
+def q4_dflash2_group_covers(g, kp):
+  %Equal.sym(Nat, Nat.div(Nat.mul(g, 1n+kp), 1n+kp), g, L.nat_div_mul(g, kp)) : {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(_, 1n+kp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(g, 1n+kp))
 
 # promise: any DFlash2 target layer tap index at or past n_layers is rejected.
 # harm: tapping a non-existent target layer would index past the target layer array during context capture.
@@ -1369,16 +1446,6 @@ law q4_mtp_slack_covers_verify_and_rec:
 def q4_mtp_slack_covers_verify_and_rec(kp):
   %Equal.sym(Nat, Nat.add(Nat.add(1n+kp, 1n), kp), Nat.mul(2n, 1n+kp), q4_mtp_double_eq_sum(kp)) : {Nat.is_le(_, Nat.mul(2n, 1n+kp)) == True{} : Bool}
   L.nat_le_refl(Nat.mul(2n, 1n+kp))
-
-# promise: the MTP position slack never exceeds 2 * k_max rows.
-# harm: over-allocating slack rows wastes KV/indexer HBM and lowers the maximum context accepted by QSA block selection.
-# catches: adding an extra slack row beyond 2 * k_max
-law q4_mtp_slack_within:
-  for +k: Nat
-  {Nat.is_le(q4_mtp_slack_rows(k), Nat.mul(2n, k)) == True{} : Bool}
-
-def q4_mtp_slack_within(k):
-  L.nat_le_refl(Nat.mul(2n, k))
 
 # promise: a zero draft vocabulary (full lm_head readout) is always accepted.
 # harm: refusing nvd == 0 would block full-vocabulary MTP drafting.

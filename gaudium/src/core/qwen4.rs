@@ -2,7 +2,8 @@
 //! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`verified/qwen4.bend`).
 
 use crate::verified::{
-    q4_dflash2_heads_valid, q4_dflash2_tap_in_bounds, q4_hc_dims_valid, q4_hc_stream_dim,
+    q4_dflash2_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim, q4_dflash2_tap_in_bounds,
+    q4_hc_dims_valid, q4_hc_fold_exact, q4_hc_stream_dim,
     q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_mtp_draft_vocab_ok,
     q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
@@ -15,6 +16,11 @@ pub fn validate_q4_hc(hc_count: u64, hc_lowrank: u64, hidden: u64) -> Result<u64
     if !q4_hc_dims_valid(hc_count, hc_lowrank, hidden) {
         return Err(format!(
             "invalid Qwen4 hyper-connection dims: hc_count={hc_count}, hc_lowrank={hc_lowrank}, hidden={hidden}"
+        ));
+    }
+    if !q4_hc_fold_exact(hc_count) {
+        return Err(format!(
+            "unsupported Qwen4 hc_count={hc_count}: the packer folds 1/hc_count into BF16 weights, which is exact only for a power of two (at most 64)"
         ));
     }
     q4_hc_stream_dim(hc_count, hidden)
@@ -127,6 +133,17 @@ pub fn validate_dflash2_heads(n_heads: u64, n_kv_heads: u64, head_dim: u64) -> R
         ));
     }
     Ok(())
+}
+
+/// Verified width of a DFlash2 drafter projection over `heads` heads of `head_dim` channels
+/// (`None` on overflow).
+pub fn dflash2_proj_dim(heads: u64, head_dim: u64) -> Option<u64> {
+    q4_dflash2_proj_dim(heads, head_dim)
+}
+
+/// Verified count of query heads sharing one KV head in a DFlash2 drafter.
+pub fn dflash2_group(n_heads: u64, n_kv_heads: u64) -> u64 {
+    q4_dflash2_group(n_heads, n_kv_heads)
 }
 
 /// Validates every DFlash2 target layer tap index is strictly below `n_layers`.

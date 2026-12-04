@@ -156,11 +156,15 @@ impl<'a> Qwen4Packer<'a> {
         Ok((h, q4.hc_count, rw))
     }
 
-    /// `1 / hc_count` as the scale folded into the mixer-down and injection matrices.
+    /// `1 / hc_count` as the scale folded into the mixer-down and injection matrices. Folding is
+    /// exact only for a power-of-two count (verified `q4_hc_fold_exact`); any other count is
+    /// refused, because the reference divides after the projection.
     fn inv_streams(&self) -> Result<f32, String> {
         let s = self.q4()?.hc_count;
-        if s == 0 {
-            return Err("Qwen4 hc_count is 0".to_owned());
+        if !crate::verified::q4_hc_fold_exact(s) {
+            return Err(format!(
+                "Qwen4 hc_count {s}: 1/{s} is not an exact power of two, so it cannot be folded into BF16 weights"
+            ));
         }
         Ok(1.0 / s as f32)
     }

@@ -1285,6 +1285,9 @@ mod tests {
             b.validate()
         };
         assert!(with(&|q| q.hc_count = 1).is_err());
+        // 1/3 cannot be folded into BF16 weights exactly (q4_hc_fold_exact); 2 can
+        assert!(with(&|q| q.hc_count = 3).is_err());
+        assert!(with(&|q| q.hc_count = 2).is_ok());
         assert!(with(&|q| q.hc_lowrank = 100).is_err());
         assert!(with(&|q| q.ple_embed_dim = 2050).is_err());
         assert!(with(&|q| q.indexer_kv_heads = 2).is_err());
