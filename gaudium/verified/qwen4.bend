@@ -74,8 +74,15 @@ def q4_hc_dims_valid(+hc_count: Nat, +hc_lowrank: Nat, +hidden: Nat) -> Bool:
 def q4_hc_stream_dim(+hc_count: Nat, +hidden: Nat) -> Nat:
   Nat.mul(hc_count, hidden)
 
+# Bytes of a block of `rows` rows of `width` elements of `elem` bytes each (a prefill tile's
+# residual or PLE staging buffer).
+# rusty-bends: total
+def q4_rows_bytes(+width: Nat, +rows: Nat, +elem: Nat) -> Nat:
+  Nat.mul(Nat.mul(width, rows), elem)
+
 # True when the stream average 1 / hc_count can be folded into BF16 weights without rounding:
-# hc_count is a power of two (here: a divisor of 64), so the scale only moves the exponent.
+# hc_count is a power of two (here: a divisor of 64), so the scale only moves the exponent. A
+# larger count would not be folded: the graph would divide after the projection instead.
 def q4_hc_fold_exact(+hc_count: Nat) -> Bool:
   Bool.and(Nat.is_gt(hc_count, 0n), Nat.is_eq(Nat.mod(64n, hc_count), 0n))
 
@@ -294,14 +301,46 @@ law q4_hc_stream_dim_le_prod:
 def q4_hc_stream_dim_le_prod(hc, h):
   L.nat_le_refl(Nat.mul(hc, h))
 
-# promise: a stream count whose reciprocal is not an exact power of two (0, 3, 5, 6, 7, 12) is never folded into BF16 weights.
-# harm: folding 1/3 into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
-# catches: the power-of-two test dropped (every positive count folds); also a multiple-of-4 test (folds 12) and a divisor-of-448 test (folds 7)
-law q4_hc_fold_refuses_inexact:
-  {Bool.or(q4_hc_fold_exact(0n), Bool.or(q4_hc_fold_exact(3n), Bool.or(q4_hc_fold_exact(5n), Bool.or(q4_hc_fold_exact(6n), Bool.or(q4_hc_fold_exact(7n), q4_hc_fold_exact(12n)))))) == False{} : Bool}
+# promise: a row block's byte count holds every element of every row.
+# harm: an undersized prefill residual or PLE staging buffer would let a tile's launch write past its suballocation into the next buffer.
+# catches: the element size dropped (width * rows)
+law q4_rows_bytes_covers:
+  for +w: Nat
+  for +r: Nat
+  for +e: Nat
+  {Nat.is_le(Nat.mul(Nat.mul(w, r), e), q4_rows_bytes(w, r, e)) == True{} : Bool}
 
-def q4_hc_fold_refuses_inexact():
-  {==}
+def q4_rows_bytes_covers(w, r, e):
+  L.nat_le_refl(Nat.mul(Nat.mul(w, r), e))
+
+# promise: a row block's byte count never exceeds width * rows * elem bytes.
+# harm: an oversized staging buffer wastes HBM and lowers the largest context the plan admits.
+# catches: one extra row planned (width * (rows + 1) * elem)
+law q4_rows_bytes_within:
+  for +w: Nat
+  for +r: Nat
+  for +e: Nat
+  {Nat.is_le(q4_rows_bytes(w, r, e), Nat.mul(Nat.mul(w, r), e)) == True{} : Bool}
+
+def q4_rows_bytes_within(w, r, e):
+  L.nat_le_refl(Nat.mul(Nat.mul(w, r), e))
+
+def q4_bool_and_and_not(+g: Bool, +x: Bool) -> {Bool.and(Bool.and(g, x), Bool.not(x)) == False{} : Bool}:
+  match g x:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a stream count that folds divides 64, so it is a power of two and 1 / hc_count is exact in BF16.
+# harm: folding 1/3 (or any other non-power-of-two) into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
+# catches: the power-of-two test dropped (folds 3); also a multiple-of-4 test (folds 100) and an even-and-not-a-multiple-of-3 test (folds 10)
+law q4_hc_fold_only_pow2:
+  for +hc: Nat
+  {Bool.and(q4_hc_fold_exact(hc), Bool.not(Nat.is_eq(Nat.mod(64n, hc), 0n))) == False{} : Bool}
+
+def q4_hc_fold_only_pow2(hc):
+  q4_bool_and_and_not(Nat.is_gt(hc, 0n), Nat.is_eq(Nat.mod(64n, hc), 0n))
 
 # promise: the power-of-two stream counts 2 and 4 may be folded into BF16 weights.
 # harm: refusing them would block the released 4-stream checkpoint at load.

@@ -70,7 +70,7 @@ use graphs::{
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
     build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
     build_q4_spec_dflash2_step_graph_with, hc_stream_width, qwen4_required_elfs_with,
-    validated_ple_layers, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP,
+    validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP,
     QSA_SELECT_MAX_BLOCKS,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
@@ -378,12 +378,17 @@ impl Q4Plan {
         if let Some(g) = &tile.mtp_ctxi {
             plan.add_layer_graph(g, &[]);
         }
-        let r_tile = hc_stream_width(spec) * prefill_tile * 2;
+        // BF16 rows: the verified `q4_rows_bytes` (a tile's sizes are far below u64::MAX)
+        let rows_bytes = |width: u64| {
+            crate::verified::q4_rows_bytes(width, prefill_tile, 2)
+                .expect("prefill tile buffer size overflows u64")
+        };
+        let r_tile = rows_bytes(hc_stream_width(spec));
         grow(&mut plan.scratch, "R_in", r_tile);
         grow(&mut plan.scratch, "R_out", r_tile);
         if let Some((layers, dim)) = ple {
             for &l in layers {
-                grow(&mut plan.scratch, &format!("L{l}_ple_emb"), dim * prefill_tile * 2);
+                grow(&mut plan.scratch, &format!("L{l}_ple_emb"), rows_bytes(dim));
             }
         }
         plan
@@ -1015,6 +1020,12 @@ fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
             "Qwen4Engine: the checkpoint routes with unnormalised top-K weights (norm_topk_prob: false); the routing kernel renormalises the selected experts' weights"
                 .into(),
         );
+    }
+    if (spec.rms_eps - HC_NORM_EPS).abs() > 1e-12 {
+        return Err(format!(
+            "Qwen4Engine: the hyper-connection norm kernels use rms_norm_eps {HC_NORM_EPS:e}, the checkpoint asks for {:e}",
+            spec.rms_eps
+        ));
     }
     let ratio = spec.qwen4.as_ref().map_or(0, |q| q.indexer_compress_ratio);
     if ratio != QSA_KERNEL_GROUP {
@@ -3378,6 +3389,9 @@ mod tests {
         let mut unnormalised = spec.clone();
         unnormalised.norm_topk_prob = false;
         assert!(check_kernels(&unnormalised).unwrap_err().contains("norm_topk_prob"));
+        let mut eps5 = spec.clone();
+        eps5.rms_eps = 1e-5;
+        assert!(check_kernels(&eps5).unwrap_err().contains("rms_norm_eps"));
         let mut ratio8 = spec.clone();
         ratio8.qwen4.as_mut().unwrap().indexer_compress_ratio = 8;
         assert!(check_kernels(&ratio8).is_err());

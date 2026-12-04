@@ -36,6 +36,8 @@ pub const QSA_SELECT_MAX_BLOCKS: u64 = 65_535;
 pub const PLE_CONV_TAPS: u64 = 4;
 /// Dilation of the PLE conv `gaudium_ple_conv` is built for (its taps read `t - 9`, `t - 6`, `t - 3`, `t`).
 pub const PLE_CONV_DILATION: u64 = 3;
+/// RMSNorm epsilon `gaudium_hc_norm` and `gaudium_hc_comb_norm` are built with.
+pub const HC_NORM_EPS: f64 = 1e-6;
 
 /// History rows of the PLE conv state for the kernel's geometry (`verified::q4_ple_conv_state_len`).
 pub fn ple_state_rows() -> u64 {

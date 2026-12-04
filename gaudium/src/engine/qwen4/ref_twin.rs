@@ -454,7 +454,7 @@ pub(crate) fn qsa_tokens(
         return (0..=p).collect();
     }
     let (complete, _tail) = qsa_partition(valid, ratio);
-    let group_budget = budget.checked_div(ratio).unwrap_or(0);
+    let group_budget = qsa_partition(budget, ratio).0;
     if complete <= group_budget {
         return (0..=p).collect();
     }
@@ -1158,7 +1158,7 @@ impl<'a> Qwen4RefTwin<'a> {
             }
         }
         let scale = 1.0 / (dh as f64).sqrt();
-        let rep = nh / nkv.max(1);
+        let rep = crate::core::qwen4::attn_group(nh as u64, nkv as u64) as usize;
         let mut outs = Vec::with_capacity(xs.len());
         for t in 0..xs.len() {
             let p = p0 + t;
