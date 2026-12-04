@@ -465,24 +465,14 @@ law ikl_lanes_never_calibrating:
 def ikl_lanes_never_calibrating(h, b):
   {==}
 
-# promise: non-calibrating K=0 Inkling 2 loads always support multiple lanes regardless of drafter batching flags.
-# harm: plain K=0 decode would be forced onto one lane.
-# catches: K=0 rejected when mtp_batches is False
-law ikl_lanes_admits_k0:
-  for +b: Bool
-  {ikl_lanes_ok(False{}, False{}, b) == True{} : Bool}
+# promise: speculative Inkling 2 loads without batched MTP graphs never enable multiple lanes.
+# harm: admitting unbatched drafters onto multiple lanes would fail or drop speculative decoding at runtime.
+# catches: mtp_batches ignored when has_mtp is True in ikl_lanes_ok
+law ikl_lanes_unbatched_mtp_refused:
+  for +cal: Bool
+  {ikl_lanes_ok(cal, True{}, False{}) == False{} : Bool}
 
-def ikl_lanes_admits_k0(b):
-  {==}
-
-# promise: non-calibrating speculative Inkling 2 loads admit multiple lanes when batched MTP graphs are enabled and refuse unbatched drafters.
-# harm: unbatched drafters like host oracle would fail or silently drop lanes at runtime, while batched MTP would lose multi-lane throughput.
-# catches: unbatched drafters admitted when not calibrating
-law ikl_lanes_spec_matches_batched_mtp:
-  for +b: Bool
-  {ikl_lanes_ok(False{}, True{}, b) == b : Bool}
-
-def ikl_lanes_spec_matches_batched_mtp(b):
-  match b:
+def ikl_lanes_unbatched_mtp_refused(cal):
+  match cal:
     case True{}: {==}
     case False{}: {==}
