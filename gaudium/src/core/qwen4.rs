@@ -1,0 +1,134 @@
+//! Safe Rust Shell wrappers around the verified Qwen4-MoE, general MoE shared-expert,
+//! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`verified/qwen4.bend`).
+
+use crate::verified::{
+    q4_dflash2_heads_valid, q4_dflash2_tap_in_bounds, q4_hc_dims_valid, q4_hc_stream_dim,
+    q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_ple_bounds_ok,
+    q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_shard_of,
+    q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_selected_cap, q4_qsa_tail_len,
+    q4_qsa_use_sparse,
+};
+
+/// Validated hyper-connection stream width (`hc_count * hidden`).
+pub fn validate_q4_hc(hc_count: u64, hc_lowrank: u64, hidden: u64) -> Result<u64, String> {
+    if !q4_hc_dims_valid(hc_count, hc_lowrank, hidden) {
+        return Err(format!(
+            "invalid Qwen4 hyper-connection dims: hc_count={hc_count}, hc_lowrank={hc_lowrank}, hidden={hidden}"
+        ));
+    }
+    q4_hc_stream_dim(hc_count, hidden)
+        .ok_or_else(|| format!("Qwen4 hyper-connection stream width overflow: {hc_count} * {hidden}"))
+}
+
+/// Validates Qwen4 PLE n-gram & dilated-conv geometry and returns the rolling conv state length.
+pub fn validate_q4_ple(
+    ple_embed_dim: u64,
+    ngram_size: u64,
+    heads_per_ngram: u64,
+    conv_k: u64,
+) -> Result<u64, String> {
+    let ok = q4_ple_dims_valid(ple_embed_dim, ngram_size, heads_per_ngram, conv_k).unwrap_or(false);
+    if !ok {
+        return Err(format!(
+            "invalid Qwen4 PLE dims: ple_embed_dim={ple_embed_dim}, ngram_size={ngram_size}, heads_per_ngram={heads_per_ngram}, conv_k={conv_k}"
+        ));
+    }
+    q4_ple_conv_state_len(conv_k, ngram_size).ok_or_else(|| {
+        format!("Qwen4 PLE conv state length overflow: ({conv_k}-1) * {ngram_size}")
+    })
+}
+
+/// Verified shard index and within-shard row offset for a flat n-gram row index.
+pub fn resolve_q4_ple_shard(row: u64, split_parts: u64, shard_rows: u64) -> Result<(u64, u64), String> {
+    if !q4_ple_bounds_ok(row, split_parts, shard_rows) {
+        return Err(format!(
+            "PLE n-gram row {row} out of shard bounds (split_parts={split_parts}, shard_rows={shard_rows})"
+        ));
+    }
+    Ok((q4_ple_shard_of(row, shard_rows), q4_ple_in_shard(row, shard_rows)))
+}
+
+/// Validates Qwen Sparse Attention (QSA) indexer dimensions.
+pub fn validate_q4_qsa(
+    n_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    rotary_dim: u64,
+    budget: u64,
+    compress_ratio: u64,
+) -> Result<(), String> {
+    if !q4_qsa_dims_valid(n_heads, kv_heads, head_dim, rotary_dim, budget, compress_ratio) {
+        return Err(format!(
+            "invalid Qwen4 QSA dims: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}, rotary_dim={rotary_dim}, budget={budget}, compress_ratio={compress_ratio}"
+        ));
+    }
+    Ok(())
+}
+
+/// Verified QSA compression partition: `(complete_groups, tail_len)`.
+pub fn qsa_partition(valid_tokens: u64, compress_ratio: u64) -> (u64, u64) {
+    (
+        q4_qsa_complete_groups(valid_tokens, compress_ratio),
+        q4_qsa_tail_len(valid_tokens, compress_ratio),
+    )
+}
+
+/// Returns `true` iff the visible causal prefix exceeds the QSA token budget and requires sparse pruning.
+pub fn qsa_use_sparse(valid_tokens: u64, budget: u64) -> bool {
+    q4_qsa_use_sparse(valid_tokens, budget)
+}
+
+/// Upper bound on KV tokens selected by one QSA query (complete budget + unfinished tail).
+pub fn qsa_selected_cap(valid_tokens: u64, budget: u64, compress_ratio: u64) -> Option<u64> {
+    q4_qsa_selected_cap(valid_tokens, budget, compress_ratio)
+}
+
+/// Validates independent MoE shared-expert intermediate width (`0` = no shared expert, else multiple of 128).
+pub fn validate_moe_shared(shared_inter: u64) -> Result<(), String> {
+    if !q4_moe_shared_valid(shared_inter) {
+        return Err(format!(
+            "invalid MoE shared_expert_intermediate_size={shared_inter} (must be 0 or a multiple of 128)"
+        ));
+    }
+    Ok(())
+}
+
+/// Verified wide MoE MLP channel count (`n_experts * moe_inter + shared_inter`).
+pub fn moe_wide_inter_checked(n_experts: u64, moe_inter: u64, shared_inter: u64) -> Option<u64> {
+    q4_moe_wide_inter(n_experts, moe_inter, shared_inter)
+}
+
+/// Verified device dense-GEMM MLP channel count (`shared_inter` when routed, else wide).
+pub fn moe_device_inter_checked(
+    routed: bool,
+    n_experts: u64,
+    moe_inter: u64,
+    shared_inter: u64,
+) -> Option<u64> {
+    q4_moe_device_inter(routed, n_experts, moe_inter, shared_inter)
+}
+
+/// Validates DFlash2 drafter attention head geometry (`16Q/2KV/128D`, `32Q/8KV/128D`, etc.).
+pub fn validate_dflash2_heads(n_heads: u64, n_kv_heads: u64, head_dim: u64) -> Result<(), String> {
+    if !q4_dflash2_heads_valid(n_heads, n_kv_heads, head_dim) {
+        return Err(format!(
+            "unsupported DFlash2 head geometry: n_heads={n_heads}, n_kv_heads={n_kv_heads}, head_dim={head_dim}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every DFlash2 target layer tap index is strictly below `n_layers`.
+pub fn validate_dflash2_taps(taps: &[u64], n_layers: u64) -> Result<(), String> {
+    if taps.is_empty() {
+        return Err("DFlash2 target_layer_ids must not be empty".to_owned());
+    }
+    for &id in taps {
+        if !q4_dflash2_tap_in_bounds(id, n_layers) {
+            return Err(format!(
+                "DFlash2 target_layer_id {id} out of range for target with {n_layers} layers"
+            ));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,617 @@
+# Verified bounds and accounting for Qwen4-MoE, general MoE shared-expert widths,
+# host-backed sharded N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 geometry.
+# Every law is proved in Bend 2 + Lean (`BEND_VERDICT=require`) and erased before Rust emission.
+
+import Base
+import nat_lemmas.bend as L
+
+# ============================================================================
+# 1. Helper lemmas (erased before Rust codegen)
+# ============================================================================
+
+def q4_bool_and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def q4_false_eq_and_r(b: Bool) -> {False{} == Bool.and(b, False{}) : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def q4_le_add_succ_false(mn: Nat, extra: Nat) -> {False{} == Nat.is_le(Nat.add(mn, 1n+extra), mn) : Bool}:
+  match mn:
+    case 0n: {==}
+    case 1n+p:
+      q4_le_add_succ_false(p, extra)
+
+def q4_lt_add_r_false(n: Nat, extra: Nat) -> {False{} == Nat.is_lt(Nat.add(n, extra), n) : Bool}:
+  match n:
+    case 0n:
+      match extra:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+p:
+      q4_lt_add_r_false(p, extra)
+
+def q4_gt_le_false(a: Nat, b: Nat) -> {Nat.is_gt(a, Nat.add(a, b)) == False{} : Bool}:
+  match a:
+    case 0n:
+      match b:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+p:
+      q4_gt_le_false(p, b)
+
+def q4_gt_add_succ_true(b: Nat, extra: Nat) -> {Nat.is_gt(Nat.add(b, 1n+extra), b) == True{} : Bool}:
+  match b:
+    case 0n: {==}
+    case 1n+p:
+      q4_gt_add_succ_true(p, extra)
+
+# ============================================================================
+# 2. Hyper-Connection / Gated Residual geometry
+# ============================================================================
+
+def q4_hc_dims_valid(+hc_count: Nat, +hc_lowrank: Nat, +hidden: Nat) -> Bool:
+  Bool.and(
+    Nat.is_ge(hc_count, 2n),
+    Bool.and(
+      Nat.is_gt(hc_lowrank, 0n),
+      Bool.and(
+        Nat.is_eq(Nat.mod(hc_lowrank, 64n), 0n),
+        Bool.and(
+          Nat.is_gt(hidden, 0n),
+          Nat.is_eq(Nat.mod(hidden, 256n), 0n)
+        )
+      )
+    )
+  )
+
+# Width of the widened hyper-connection residual stream (hc_count * hidden).
+# rusty-bends: total
+def q4_hc_stream_dim(+hc_count: Nat, +hidden: Nat) -> Nat:
+  Nat.mul(hc_count, hidden)
+
+# ============================================================================
+# 3. Host-backed sharded N-gram PLE geometry and shard addressing
+# ============================================================================
+
+# Validates PLE n-gram and dilated-convolution dimensions (overflow-safe total def).
+# rusty-bends: total
+def q4_ple_dims_valid(+ple_embed_dim: Nat, +ngram_size: Nat, +heads_per_ngram: Nat, +conv_k: Nat) -> Bool:
+  Bool.and(
+    Nat.is_ge(ngram_size, 2n),
+    Bool.and(
+      Nat.is_ge(heads_per_ngram, 1n),
+      Bool.and(
+        Nat.is_ge(conv_k, 1n),
+        Bool.and(
+          Nat.is_gt(ple_embed_dim, 0n),
+          Nat.is_eq(Nat.mod(ple_embed_dim, Nat.mul(Nat.sub(ngram_size, 1n), heads_per_ngram)), 0n)
+        )
+      )
+    )
+  )
+
+# Overflow-free check that flat n-gram row index falls inside split_parts shards of shard_rows each.
+def q4_ple_bounds_ok(+row: Nat, +split_parts: Nat, +shard_rows: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(shard_rows, 0n),
+    Nat.is_lt(Nat.div(row, shard_rows), split_parts)
+  )
+
+def q4_ple_shard_of(+row: Nat, +shard_rows: Nat) -> Nat:
+  Nat.div(row, shard_rows)
+
+def q4_ple_in_shard(+row: Nat, +shard_rows: Nat) -> Nat:
+  Nat.mod(row, shard_rows)
+
+# Dilated causal conv1d rolling state length: (conv_k - 1) * dilation.
+# rusty-bends: total
+def q4_ple_conv_state_len(+conv_k: Nat, +dilation: Nat) -> Nat:
+  Nat.mul(Nat.sub(conv_k, 1n), dilation)
+
+# ============================================================================
+# 4. Qwen Sparse Attention (QSA) indexer bounds and sparse-mode switch
+# ============================================================================
+
+def q4_qsa_dims_valid(+n_heads: Nat, +kv_heads: Nat, +head_dim: Nat, +rotary_dim: Nat, +budget: Nat, +compress_ratio: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(n_heads, 0n),
+    Bool.and(
+      Nat.is_eq(kv_heads, 1n),
+      Bool.and(
+        Nat.is_gt(head_dim, 0n),
+        Bool.and(
+          Nat.is_le(rotary_dim, head_dim),
+          Bool.and(
+            Nat.is_gt(compress_ratio, 0n),
+            Bool.and(
+              Nat.is_gt(budget, 0n),
+              Nat.is_eq(Nat.mod(budget, compress_ratio), 0n)
+            )
+          )
+        )
+      )
+    )
+  )
+
+def q4_qsa_complete_groups(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
+  Nat.div(valid_tokens, compress_ratio)
+
+def q4_qsa_tail_len(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
+  Nat.mod(valid_tokens, compress_ratio)
+
+# Sparse selection is only active once the visible causal prefix exceeds the token budget.
+def q4_qsa_use_sparse(+valid_tokens: Nat, +budget: Nat) -> Bool:
+  Nat.is_gt(valid_tokens, budget)
+
+# Upper bound on the number of KV tokens attended by one query (complete budget + unfinished tail).
+# rusty-bends: total
+def q4_qsa_selected_cap(+valid_tokens: Nat, +budget: Nat, +compress_ratio: Nat) -> Nat:
+  Nat.min(valid_tokens, Nat.add(budget, Nat.sub(compress_ratio, 1n)))
+
+# ============================================================================
+# 5. General MoE independent shared-expert width accounting
+# ============================================================================
+
+# Shared expert width: 0 (no shared expert, e.g. Qwen3-30B-A3B) or a positive multiple of 128.
+def q4_moe_shared_valid(+sf: Nat) -> Bool:
+  Nat.is_eq(Nat.mod(sf, 128n), 0n)
+
+# Wide MLP intermediate channels covering all routed experts plus the optional shared expert.
+# rusty-bends: total
+def q4_moe_wide_inter(+ne: Nat, +ef: Nat, +sf: Nat) -> Nat:
+  Nat.add(Nat.mul(ne, ef), sf)
+
+# Dense-GEMM MLP width on the device: shared expert only when routed, or full wide MLP when dense-masked.
+# rusty-bends: total
+def q4_moe_device_inter(routed: Bool, +ne: Nat, +ef: Nat, +sf: Nat) -> Nat:
+  match routed:
+    case True{}:
+      sf
+    case False{}:
+      q4_moe_wide_inter(ne, ef, sf)
+
+# ============================================================================
+# 6. DFlash2 multi-geometry head and layer-tap guards
+# ============================================================================
+
+def q4_dflash2_heads_valid(+nh: Nat, +nkv: Nat, +dh: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(nh, 0n),
+    Bool.and(
+      Nat.is_gt(nkv, 0n),
+      Bool.and(
+        Nat.is_eq(Nat.mod(nh, nkv), 0n),
+        Bool.and(
+          Nat.is_eq(dh, 128n),
+          Nat.is_le(Nat.div(nh, nkv), 16n)
+        )
+      )
+    )
+  )
+
+def q4_dflash2_tap_in_bounds(+tap_id: Nat, +n_layers: Nat) -> Bool:
+  Nat.is_lt(tap_id, n_layers)
+
+# ============================================================================
+# 7. Laws and proofs
+# ============================================================================
+
+# promise: hyper-connection configs with zero streams are always rejected.
+# harm: a zero-stream config would allocate empty residual tensors and divide by zero in stream mixing.
+# catches: the hc_count >= 2 guard dropped (allowing hc_count == 0)
+law q4_hc_zero_streams_rejected:
+  for +lr: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(0n, lr, h) == False{} : Bool}
+
+def q4_hc_zero_streams_rejected(lr, h):
+  {==}
+
+# promise: hyper-connection configs with a single stream are always rejected.
+# harm: Qwen4 gated residual blocks require at least two parallel streams to mix and inject.
+# catches: hc_count >= 2 weakened to hc_count >= 1
+law q4_hc_one_stream_rejected:
+  for +lr: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(1n, lr, h) == False{} : Bool}
+
+def q4_hc_one_stream_rejected(lr, h):
+  {==}
+
+# promise: hyper-connection configs with zero bottleneck rank are always rejected.
+# harm: a zero low-rank projection would produce empty intermediate GEMMs in the graph compiler.
+# catches: the hc_lowrank > 0 guard dropped
+law q4_hc_zero_lowrank_rejected:
+  for +hc: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(hc, 0n, h) == False{} : Bool}
+
+def q4_hc_zero_lowrank_rejected(hc, h):
+  q4_bool_and_false_r(Nat.is_ge(hc, 2n))
+
+# promise: valid aligned hyper-connection dimensions are accepted.
+# harm: an overly strict guard would refuse valid Qwen4 checkpoints at load time.
+# catches: q4_hc_dims_valid returning False unconditionally
+law q4_hc_valid_liveness:
+  {q4_hc_dims_valid(4n, 256n, 2048n) == True{} : Bool}
+
+def q4_hc_valid_liveness():
+  {==}
+
+# promise: the widened hyper-connection stream width is at least one hidden width when hc_count >= 1.
+# harm: a narrowed stream allocation would overrun when writing parallel residual branches.
+# catches: multiplication replaced by subtraction or constant zero
+law q4_hc_stream_dim_ge_hidden:
+  for +hc_p: Nat
+  for +h: Nat
+  {Nat.is_le(h, q4_hc_stream_dim(1n+hc_p, h)) == True{} : Bool}
+
+def q4_hc_stream_dim_ge_hidden(hc_p, h):
+  L.nat_add_le_r(h, Nat.mul(hc_p, h))
+
+# promise: the widened hyper-connection stream width never exceeds hc_count * hidden.
+# harm: over-allocating stream width would break layer weight dimensions and waste HBM.
+# catches: an extra hidden stream added beyond hc_count * hidden
+law q4_hc_stream_dim_le_prod:
+  for +hc: Nat
+  for +h: Nat
+  {Nat.is_le(q4_hc_stream_dim(hc, h), Nat.mul(hc, h)) == True{} : Bool}
+
+def q4_hc_stream_dim_le_prod(hc, h):
+  L.nat_le_refl(Nat.mul(hc, h))
+
+# promise: PLE configs with zero conv kernel size are always rejected.
+# harm: a zero-tap conv1d kernel would allocate an empty weight tensor and fail graph compilation.
+# catches: conv_k >= 1 guard dropped from q4_ple_dims_valid
+law q4_ple_zero_conv_rejected:
+  for +ed: Nat
+  for +ns: Nat
+  for +hpn: Nat
+  {q4_ple_dims_valid(ed, ns, hpn, 0n) == False{} : Bool}
+
+def q4_ple_zero_conv_rejected(ed, ns, hpn):
+  %q4_false_eq_and_r(Nat.is_ge(hpn, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_ge(ns, 2n))
+
+# promise: PLE configs with zero embedding dimension are always rejected.
+# harm: a zero-width PLE embedding would allocate an empty tensor and zero-size projections.
+# catches: ple_embed_dim > 0 guard dropped from q4_ple_dims_valid
+law q4_ple_zero_embed_rejected:
+  for +ns: Nat
+  for +hpn: Nat
+  for +ck: Nat
+  {q4_ple_dims_valid(0n, ns, hpn, ck) == False{} : Bool}
+
+def q4_ple_zero_embed_rejected(ns, hpn, ck):
+  %q4_false_eq_and_r(Nat.is_ge(ck, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), Bool.and(Nat.is_ge(hpn, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_ge(hpn, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_ge(ns, 2n))
+
+# promise: valid PLE n-gram and convolution dimensions are accepted.
+# harm: an overly strict PLE guard would reject Qwen4-35B-A3B at load time.
+# catches: q4_ple_dims_valid returning False unconditionally
+law q4_ple_dims_liveness:
+  {q4_ple_dims_valid(2048n, 3n, 8n, 4n) == True{} : Bool}
+
+def q4_ple_dims_liveness():
+  {==}
+
+# promise: zero shard row count is always rejected by the PLE shard bounds check.
+# harm: dividing an n-gram row index by zero shard rows would map every lookup to shard 0 out of bounds.
+# catches: shard_rows > 0 guard dropped
+law q4_ple_zero_shard_rows_rejected:
+  for +row: Nat
+  for +parts: Nat
+  {q4_ple_bounds_ok(row, parts, 0n) == False{} : Bool}
+
+def q4_ple_zero_shard_rows_rejected(row, parts):
+  match parts:
+    case 0n: {==}
+    case 1n+_: {==}
+
+# promise: zero shard count is always rejected by the PLE shard bounds check.
+# harm: indexing into an empty shard array would panic or read invalid memory.
+# catches: Nat.is_lt replaced by Nat.is_le in q4_ple_bounds_ok
+law q4_ple_zero_parts_rejected:
+  for +row: Nat
+  for +srows: Nat
+  {q4_ple_bounds_ok(row, 0n, srows) == False{} : Bool}
+
+def q4_lt_zero_false(n: Nat) -> {False{} == Nat.is_lt(n, 0n) : Bool}:
+  match n:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def q4_ple_zero_parts_rejected(row, srows):
+  %q4_lt_zero_false(Nat.div(row, srows)) : {Bool.and(Nat.is_gt(srows, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(srows, 0n))
+
+# promise: whenever a PLE row passes the shard bounds check, its shard index is strictly below split_parts.
+# harm: an out-of-range shard index would panic or read past the safetensors shard table.
+# catches: q4_ple_shard_of adding 1 to the quotient
+law q4_ple_shard_in_bounds:
+  for +row: Nat
+  for +parts: Nat
+  for +sp: Nat
+  for h: {q4_ple_bounds_ok(row, parts, 1n+sp) == True{} : Bool}
+  {Nat.is_lt(q4_ple_shard_of(row, 1n+sp), parts) == True{} : Bool}
+
+def q4_ple_shard_in_bounds(row, parts, sp, h):
+  h
+
+# promise: for any positive shard size, the within-shard row index is strictly less than shard_rows.
+# harm: reading past the end of a shard tensor would read adjacent weights or fault.
+# catches: q4_ple_in_shard returning row instead of row % shard_rows
+law q4_ple_in_shard_in_bounds:
+  for +row: Nat
+  for +sp: Nat
+  {Nat.is_lt(q4_ple_in_shard(row, 1n+sp), 1n+sp) == True{} : Bool}
+
+def q4_ple_in_shard_in_bounds(row, sp):
+  L.nat_mod_lt(row, sp)
+
+# promise: shard index and within-shard offset reconstruct the exact flat n-gram row index.
+# harm: mismatched shard division and remainder would fetch the wrong n-gram embedding rows and corrupt logits.
+# catches: q4_ple_in_shard using div instead of mod
+law q4_ple_shard_reconstruct:
+  for +row: Nat
+  for +sp: Nat
+  {Nat.add(Nat.mul(q4_ple_shard_of(row, 1n+sp), 1n+sp), q4_ple_in_shard(row, 1n+sp)) == row : Nat}
+
+def q4_ple_shard_reconstruct(row, sp):
+  L.nat_div_mod_r(row, sp)
+
+# promise: row 0 is always accepted for any positive shard count and shard size.
+# harm: an overly strict bounds check could reject valid lookups in shard 0.
+# catches: q4_ple_bounds_ok returning False unconditionally
+law q4_ple_bounds_liveness:
+  for +pp: Nat
+  for +sp: Nat
+  {q4_ple_bounds_ok(0n, 1n+pp, 1n+sp) == True{} : Bool}
+
+def q4_ple_bounds_liveness(pp, sp):
+  {==}
+
+# promise: the PLE dilated conv state holds at least conv_k - 1 history slots when dilation >= 1.
+# harm: a shorter rolling state would drop causal convolution taps and corrupt layer 1 outputs.
+# catches: q4_ple_conv_state_len dropping the dilation factor or returning 0
+law q4_ple_conv_state_ge_taps:
+  for +k: Nat
+  for +dp: Nat
+  {Nat.is_le(k, q4_ple_conv_state_len(1n+k, 1n+dp)) == True{} : Bool}
+
+def q4_ple_conv_state_ge_taps(k, dp):
+  %Equal.sym(Nat, Nat.sub(k, 0n), k, L.nat_sub_zero_r(k)) : {Nat.is_le(k, Nat.mul(_, 1n+dp)) == True{} : Bool}
+  %L.nat_mul_comm(1n+dp, k) : {Nat.is_le(k, _) == True{} : Bool}
+  L.nat_add_le_r(k, Nat.mul(dp, k))
+
+# promise: the PLE dilated conv state never exceeds (conv_k - 1) * dilation slots.
+# harm: an oversized state length would desync the rolling conv window offset from the checkpoint.
+# catches: using conv_k instead of conv_k - 1
+law q4_ple_conv_state_le_exact:
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(q4_ple_conv_state_len(k, d), Nat.mul(Nat.sub(k, 1n), d)) == True{} : Bool}
+
+def q4_ple_conv_state_le_exact(k, d):
+  L.nat_le_refl(Nat.mul(Nat.sub(k, 1n), d))
+
+# promise: QSA configs with compress_ratio == 0 are always rejected.
+# harm: a zero compression ratio would divide by zero when grouping tokens into index blocks.
+# catches: compress_ratio > 0 guard dropped
+law q4_qsa_zero_ratio_rejected:
+  for +nh: Nat
+  for +nkv: Nat
+  for +hd: Nat
+  for +rd: Nat
+  for +b: Nat
+  {q4_qsa_dims_valid(nh, nkv, hd, rd, b, 0n) == False{} : Bool}
+
+def q4_qsa_zero_ratio_rejected(nh, nkv, hd, rd, b):
+  %q4_false_eq_and_r(Nat.is_le(rd, hd)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), Bool.and(Nat.is_gt(hd, 0n), _))) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_gt(hd, 0n)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_eq(nkv, 1n)) : {Bool.and(Nat.is_gt(nh, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(nh, 0n))
+
+# promise: QSA configs where rotary_dim exceeds indexer head_dim are always rejected.
+# harm: applying partial RoPE wider than the indexer head would read and write past the head buffer.
+# catches: rotary_dim <= head_dim guard dropped
+law q4_qsa_rotary_overflow_rejected:
+  for +nh: Nat
+  for +nkv: Nat
+  for +hd: Nat
+  for +extra: Nat
+  for +b: Nat
+  for +cr: Nat
+  {q4_qsa_dims_valid(nh, nkv, hd, Nat.add(hd, 1n+extra), b, cr) == False{} : Bool}
+
+def q4_qsa_rotary_overflow_rejected(nh, nkv, hd, extra, b, cr):
+  %q4_le_add_succ_false(hd, extra) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), Bool.and(Nat.is_gt(hd, 0n), Bool.and(_, Bool.and(Nat.is_gt(cr, 0n), Bool.and(Nat.is_gt(b, 0n), Nat.is_eq(Nat.mod(b, cr), 0n))))))) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_gt(hd, 0n)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_eq(nkv, 1n)) : {Bool.and(Nat.is_gt(nh, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(nh, 0n))
+
+# promise: valid QSA indexer dimensions are accepted.
+# harm: an overly strict QSA guard would refuse Qwen4-35B-A3B at load time.
+# catches: q4_qsa_dims_valid returning False unconditionally
+law q4_qsa_dims_liveness:
+  {q4_qsa_dims_valid(4n, 1n, 128n, 64n, 2048n, 4n) == True{} : Bool}
+
+def q4_qsa_dims_liveness():
+  {==}
+
+# promise: complete QSA compression groups plus the unfinished tail always partition all valid tokens exactly.
+# harm: losing or double-counting tokens between compressed groups and the rolling tail would corrupt attention masks.
+# catches: q4_qsa_tail_len returning 0 instead of valid_tokens % compress_ratio
+law q4_qsa_partition_conserved:
+  for +n: Nat
+  for +rp: Nat
+  {Nat.add(Nat.mul(q4_qsa_complete_groups(n, 1n+rp), 1n+rp), q4_qsa_tail_len(n, 1n+rp)) == n : Nat}
+
+def q4_qsa_partition_conserved(n, rp):
+  L.nat_div_mod_r(n, rp)
+
+# promise: the QSA rolling tail always holds strictly fewer than compress_ratio tokens.
+# harm: a full group left in the tail would overflow the fixed tail buffer instead of flushing to compressed keys.
+# catches: q4_qsa_tail_len returning compress_ratio instead of mod
+law q4_qsa_tail_lt_ratio:
+  for +n: Nat
+  for +rp: Nat
+  {Nat.is_lt(q4_qsa_tail_len(n, 1n+rp), 1n+rp) == True{} : Bool}
+
+def q4_qsa_tail_lt_ratio(n, rp):
+  L.nat_mod_lt(n, rp)
+
+# promise: QSA never enables sparse pruning while the visible causal prefix fits within the token budget.
+# harm: pruning keys at or below budget would drop valid tokens that exact QSA must attend to.
+# catches: Nat.is_gt replaced by Nat.is_ge in q4_qsa_use_sparse
+law q4_qsa_dense_within_budget:
+  for +n: Nat
+  for +extra: Nat
+  {q4_qsa_use_sparse(n, Nat.add(n, extra)) == False{} : Bool}
+
+def q4_qsa_dense_within_budget(n, extra):
+  q4_gt_le_false(n, extra)
+
+# promise: QSA enables sparse selection as soon as the visible prefix exceeds the token budget.
+# harm: failing to switch to sparse mode past budget would degrade long-context attention to O(N) and diverge from Qwen4.
+# catches: q4_qsa_use_sparse returning False unconditionally
+law q4_qsa_sparse_above_budget:
+  for +b: Nat
+  for +extra: Nat
+  {q4_qsa_use_sparse(Nat.add(b, 1n+extra), b) == True{} : Bool}
+
+def q4_qsa_sparse_above_budget(b, extra):
+  q4_gt_add_succ_true(b, extra)
+
+# promise: the QSA selected-token cap never exceeds the number of visible causal tokens.
+# harm: sizing sparse gather wider than valid_tokens would read uninitialized KV slots.
+# catches: Nat.min replaced by Nat.max in q4_qsa_selected_cap
+law q4_qsa_selected_cap_le_tokens:
+  for +n: Nat
+  for +b: Nat
+  for +r: Nat
+  {Nat.is_le(q4_qsa_selected_cap(n, b, r), n) == True{} : Bool}
+
+def q4_qsa_selected_cap_le_tokens(n, b, r):
+  L.nat_min_le_l(n, Nat.add(b, Nat.sub(r, 1n)))
+
+# promise: the QSA selected-token cap never exceeds budget + (compress_ratio - 1).
+# harm: selecting more keys than the pre-allocated sparse scratch buffer holds would overflow device HBM.
+# catches: budget + (compress_ratio - 1) replaced by valid_tokens alone
+law q4_qsa_selected_cap_le_budget_tail:
+  for +n: Nat
+  for +b: Nat
+  for +r: Nat
+  {Nat.is_le(q4_qsa_selected_cap(n, b, r), Nat.add(b, Nat.sub(r, 1n))) == True{} : Bool}
+
+def q4_qsa_selected_cap_le_budget_tail(n, b, r):
+  L.nat_min_le_r(n, Nat.add(b, Nat.sub(r, 1n)))
+
+# promise: a zero shared-expert width is accepted for MoE models without a shared expert.
+# harm: refusing sf == 0 would block Qwen3-30B-A3B and other shared-expert-free MoE checkpoints.
+# catches: adding sf > 0 to q4_moe_shared_valid
+law q4_moe_shared_zero_allowed:
+  {q4_moe_shared_valid(0n) == True{} : Bool}
+
+def q4_moe_shared_zero_allowed():
+  {==}
+
+# promise: any shared-expert width that is not a multiple of 128 channels is rejected.
+# harm: unaligned shared-expert widths would violate the 128-channel TPC activation vector block.
+# catches: q4_moe_shared_valid returning True unconditionally
+law q4_moe_shared_unaligned_rejected:
+  for +q: Nat
+  {q4_moe_shared_valid(Nat.add(Nat.mul(q, 128n), 1n)) == False{} : Bool}
+
+def q4_moe_shared_unaligned_rejected(q):
+  %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(q, 128n), 1n), 128n), 1n, L.nat_mod_split(q, 1n, 127n, {==})) : {Nat.is_eq(_, 0n) == False{} : Bool}
+  {==}
+
+# promise: the wide MoE intermediate width always covers all ne routed experts of width ef.
+# harm: under-sizing the dense-masked MLP would truncate routed expert channels and corrupt outputs.
+# catches: Nat.add replaced by Nat.max in q4_moe_wide_inter
+law q4_moe_wide_covers_routed:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(Nat.mul(ne, ef), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_wide_covers_routed(ne, ef, sf):
+  L.nat_add_le_r(Nat.mul(ne, ef), sf)
+
+# promise: the wide MoE intermediate width always covers the shared expert width sf.
+# harm: ignoring shared_expert_intermediate_size when it differs from moe_intermediate_size would truncate the shared expert.
+# catches: shared expert width sf dropped from q4_moe_wide_inter
+law q4_moe_wide_covers_shared:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(sf, q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_wide_covers_shared(ne, ef, sf):
+  L.nat_add_le_l(Nat.mul(ne, ef), sf)
+
+# promise: the device dense-GEMM MLP width never exceeds the full wide MoE width.
+# harm: allocating more dense MLP channels in routed mode than in dense-masked mode would waste HBM or mis-size buffers.
+# catches: routed arm returning ne * ef + sf + 1 instead of sf
+law q4_moe_device_le_wide:
+  for routed: Bool
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_device_inter(routed, ne, ef, sf), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_le_wide(routed, ne, ef, sf):
+  match routed:
+    case True{}:
+      L.nat_add_le_l(Nat.mul(ne, ef), sf)
+    case False{}:
+      L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: DFlash2 drafter configs with zero KV heads are always rejected.
+# harm: zero KV heads would divide by zero when computing GQA group size.
+# catches: nkv > 0 guard dropped in q4_dflash2_heads_valid
+law q4_dflash2_zero_kv_rejected:
+  for +nh: Nat
+  for +dh: Nat
+  {q4_dflash2_heads_valid(nh, 0n, dh) == False{} : Bool}
+
+def q4_dflash2_zero_kv_rejected(nh, dh):
+  match nh:
+    case 0n: {==}
+    case 1n+_: {==}
+
+# promise: DFlash2 accepts both the 16Q/2KV (Qwen4) and 32Q/8KV (Qwen3.6) head geometries.
+# harm: an overly restrictive head check would block either Qwen4 or Qwen3.6 DFlash2 drafters.
+# catches: q4_dflash2_heads_valid pinning nkv == 8 or returning False
+law q4_dflash2_heads_liveness:
+  {Bool.and(q4_dflash2_heads_valid(16n, 2n, 128n), q4_dflash2_heads_valid(32n, 8n, 128n)) == True{} : Bool}
+
+def q4_dflash2_heads_liveness():
+  {==}
+
+# promise: any DFlash2 target layer tap index at or past n_layers is rejected.
+# harm: tapping a non-existent target layer would index past the target layer array during context capture.
+# catches: Nat.is_lt changed to Nat.is_le in q4_dflash2_tap_in_bounds
+law q4_dflash2_tap_oob_rejected:
+  for +nl: Nat
+  for +extra: Nat
+  {q4_dflash2_tap_in_bounds(Nat.add(nl, extra), nl) == False{} : Bool}
+
+def q4_dflash2_tap_oob_rejected(nl, extra):
+  Equal.sym(Bool, False{}, Nat.is_lt(Nat.add(nl, extra), nl), q4_lt_add_r_false(nl, extra))
+
+# promise: layer 0 is accepted as a DFlash2 tap whenever the target has at least one layer.
+# harm: an overly strict tap check would refuse valid target_layer_ids.
+# catches: q4_dflash2_tap_in_bounds returning False unconditionally
+law q4_dflash2_tap_liveness:
+  for +nlp: Nat
+  {q4_dflash2_tap_in_bounds(0n, 1n+nlp) == True{} : Bool}
+
+def q4_dflash2_tap_liveness(nlp):
+  {==}
