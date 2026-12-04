@@ -251,16 +251,16 @@ law q4_hc_valid_liveness:
 def q4_hc_valid_liveness():
   {==}
 
-# promise: the widened hyper-connection stream width is at least one hidden width when hc_count >= 1.
+# promise: the widened hyper-connection stream width holds every one of the hc_count residual streams of hidden channels.
 # harm: a narrowed stream allocation would overrun when writing parallel residual branches.
-# catches: multiplication replaced by subtraction or constant zero
-law q4_hc_stream_dim_ge_hidden:
-  for +hc_p: Nat
+# catches: the stream count dropped (min(hc_count, 1) * hidden, one stream's width)
+law q4_hc_stream_dim_covers_streams:
+  for +hc: Nat
   for +h: Nat
-  {Nat.is_le(h, q4_hc_stream_dim(1n+hc_p, h)) == True{} : Bool}
+  {Nat.is_le(Nat.mul(hc, h), q4_hc_stream_dim(hc, h)) == True{} : Bool}
 
-def q4_hc_stream_dim_ge_hidden(hc_p, h):
-  L.nat_add_le_r(h, Nat.mul(hc_p, h))
+def q4_hc_stream_dim_covers_streams(hc, h):
+  L.nat_le_refl(Nat.mul(hc, h))
 
 # promise: the widened hyper-connection stream width never exceeds hc_count * hidden.
 # harm: over-allocating stream width would break layer weight dimensions and waste HBM.

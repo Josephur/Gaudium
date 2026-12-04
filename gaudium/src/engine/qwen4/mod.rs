@@ -66,7 +66,7 @@ use graphs::{
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
     build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
     build_q4_spec_dflash2_step_graph, hc_stream_width, qwen4_required_elfs, validated_ple_layers,
-    QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
+    PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
@@ -925,8 +925,9 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
 }
 
 /// What load refuses of a checkpoint the kernels compute differently: routing weights left
-/// unnormalised (`gaudium_moe_route` renormalises the selected experts' weights) and index
-/// blocks of another size than the QSA kernels group.
+/// unnormalised (`gaudium_moe_route` renormalises the selected experts' weights), index
+/// blocks of another size than the QSA kernels group, and a PLE conv of another tap count or
+/// dilation than `gaudium_ple_conv` runs.
 fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
     if !spec.norm_topk_prob {
         return Err(
@@ -939,6 +940,14 @@ fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
         return Err(format!(
             "Qwen4Engine: the sparse-attention kernels group {QSA_KERNEL_GROUP} tokens per index block, the checkpoint asks for {ratio}"
         ));
+    }
+    if let Some(q) = spec.qwen4.as_ref().filter(|q| !q.ple_layer_ids.is_empty()) {
+        let (k, d) = (q.ple_conv_kernel_size, q.ngram_size);
+        if (k, d) != (PLE_CONV_TAPS, PLE_CONV_DILATION) {
+            return Err(format!(
+                "Qwen4Engine: the PLE conv kernel runs {PLE_CONV_TAPS} taps at dilation {PLE_CONV_DILATION}, the checkpoint asks for {k} taps at dilation {d} (ple_conv_kernel_size, ngram_size)"
+            ));
+        }
     }
     Ok(())
 }
@@ -2108,26 +2117,38 @@ impl Qwen4Engine {
         }
         let prompt_len = prompt_ids.len() as u64;
         let mut forks = Vec::new();
-        let picked = self.pick(params, prompt_len - 1)?;
-        let first = self.emit(params, 0, picked, &mut forks)?;
+        // a request with no tokens to emit (max_new 0) stops after the prefill
+        let first = match budget.remaining() {
+            0 => None,
+            _ => {
+                let picked = self.pick(params, prompt_len - 1)?;
+                Some(self.emit(params, 0, picked, &mut forks)?)
+            }
+        };
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let pf_ms = (ttft_ms - compile_ms).max(1e-9);
         report.ttft_ms = ttft_ms;
         report.prefill_tok_s = prompt_len as f64 / (pf_ms / 1000.0);
 
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
-        budget.record_emitted(1);
-        generated.push(first);
-        self.live.first_token(Some(ttft_ms), 1);
-        on_token(first);
-        let mut stopped_by_eos = params.stop_on_eos && eos_ids.contains(&first);
+        let mut stopped_by_eos = false;
+        if let Some(first) = first {
+            budget.record_emitted(1);
+            generated.push(first);
+            self.live.first_token(Some(ttft_ms), 1);
+            on_token(first);
+            stopped_by_eos = params.stop_on_eos && eos_ids.contains(&first);
+        }
         let mut stopped_by_cancel = false;
 
         let t_decode = Instant::now();
-        let mut cur = first;
+        // the K=0 loop below runs only after a first token (the budget is spent otherwise)
+        let mut cur = first.unwrap_or_default();
         let mut steps = 0u64;
         let mut emitted_tokens = 0u64;
-        if use_spec && !stopped_by_eos && budget.remaining() > 0 {
+        if let Some(first) =
+            first.filter(|_| use_spec && !stopped_by_eos && budget.remaining() > 0)
+        {
             let run = self.decode_spec(
                 prompt_len,
                 first,
@@ -2704,6 +2725,16 @@ mod tests {
         let mut ratio8 = spec.clone();
         ratio8.qwen4.as_mut().unwrap().indexer_compress_ratio = 8;
         assert!(check_kernels(&ratio8).is_err());
+        let mut dil2 = spec.clone();
+        dil2.qwen4.as_mut().unwrap().ngram_size = 2;
+        assert!(check_kernels(&dil2).unwrap_err().contains("dilation 2"));
+        let mut taps5 = spec.clone();
+        taps5.qwen4.as_mut().unwrap().ple_conv_kernel_size = 5;
+        assert!(check_kernels(&taps5).unwrap_err().contains("5 taps"));
+        let mut no_ple = dil2.clone();
+        no_ple.qwen4.as_mut().unwrap().ple_layer_ids.clear();
+        assert!(check_kernels(&no_ple).is_ok());
+        assert_eq!(graphs::ple_state_rows(), 9);
 
         let base = || EngineConfig::new("model".into(), "kernels".into());
         assert!(check_options(&base()).is_ok());

@@ -32,6 +32,16 @@ pub const QSA_KERNEL_GROUP: u64 = 4;
 /// Index blocks `gaudium_qsa_select` can rank in one row: its block keys are 16-bit
 /// (`nb - 32768 - b` must stay above the -32768 that marks a block out of the tie).
 pub const QSA_SELECT_MAX_BLOCKS: u64 = 65_535;
+/// Taps of the PLE conv `gaudium_ple_conv` is built for (`out[t] = sum_k w[k] x[t - (3 - k) * d]`).
+pub const PLE_CONV_TAPS: u64 = 4;
+/// Dilation of the PLE conv `gaudium_ple_conv` is built for (its taps read `t - 9`, `t - 6`, `t - 3`, `t`).
+pub const PLE_CONV_DILATION: u64 = 3;
+
+/// History rows of the PLE conv state for the kernel's geometry (`verified::q4_ple_conv_state_len`).
+pub fn ple_state_rows() -> u64 {
+    crate::verified::q4_ple_conv_state_len(PLE_CONV_TAPS, PLE_CONV_DILATION)
+        .expect("the PLE kernel's state length fits in u64")
+}
 
 /// Base TPC kernel ELFs required by every Qwen4-MoE graph.
 pub const QWEN4_BASE_ELFS: &[&str] = &[
@@ -266,7 +276,8 @@ pub fn append_hc_mean(
 }
 
 /// Appends the PLE sublayer (`key_proj`, `value_proj`, `norm_key`, `norm_query`, `ple_gate`,
-/// `norm_conv`, `ple_conv` with rolling dilated-3 conv state + residual add).
+/// `norm_conv`, `ple_conv` with the rolling conv state of [`ple_state_rows`] rows + residual add).
+/// Load refuses a checkpoint whose conv is not [`PLE_CONV_TAPS`] taps at [`PLE_CONV_DILATION`].
 #[allow(clippy::too_many_arguments)]
 pub fn append_ple_sublayer(
     gb: &mut GraphBuilder,
@@ -356,10 +367,14 @@ pub fn append_ple_sublayer(
         &[],
     );
 
+    let hist = ple_state_rows();
     let ps_in =
-        gb.add_persistent_tensor(format!("{spfx}ps_in"), SynDataType::Float, &[rw, 9, ns]);
-    let conv_w =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}ple_conv_w"), SynDataType::Float, &[rw, 4]);
+        gb.add_persistent_tensor(format!("{spfx}ps_in"), SynDataType::Float, &[rw, hist, ns]);
+    let conv_w = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}ple_conv_w"),
+        SynDataType::Float,
+        &[rw, PLE_CONV_TAPS],
+    );
     let r_out = if out_persistent {
         gb.add_persistent_tensor(out_name, SynDataType::Bf16, &[rw, t])
     } else {
@@ -369,10 +384,10 @@ pub fn append_ple_sublayer(
     let ps_ck = gb.add_persistent_tensor(
         format!("{spfx}ps_ck"),
         SynDataType::Float,
-        &[rw, 9, ck_slots],
+        &[rw, hist, ck_slots],
     );
     let ps_out =
-        gb.add_persistent_tensor(format!("{spfx}ps_out"), SynDataType::Float, &[rw, 9]);
+        gb.add_persistent_tensor(format!("{spfx}ps_out"), SynDataType::Float, &[rw, hist]);
     let flags = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
     gb.add_node(
         "gaudium_ple_conv",
