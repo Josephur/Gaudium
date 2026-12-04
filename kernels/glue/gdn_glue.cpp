@@ -173,7 +173,7 @@ static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gd
     "gaudium_samp_bmax", "gaudium_samp_init", "gaudium_samp_part", "gaudium_samp_red", "gaudium_samp_gumbel", "gaudium_samp_final",
     "gaudium_accept_tree", "gaudium_tree_ids", "gaudium_tree_cand", "gaudium_mtp_topk1", "gaudium_mtp_topk2", "gaudium_tree_plan", "gaudium_zero", "gaudium_fused_add_norm", "gaudium_gdn_vrec", "gaudium_gdn_vcommit",
     "gaudium_moe_route", "gaudium_moe_act", "gaudium_moe_slot_gate", "gaudium_moe_expand", "gaudium_moe_expand2", "gaudium_moe_expandd", "gaudium_moe_pack_ids", "gaudium_moe_hot", MOE_W4_GUIDS, "gaudium_qsa_prep", "gaudium_qsa_commit", "gaudium_qsa_score", "gaudium_qsa_select", "gaudium_qsa_gather", "gaudium_qsa_sp_softmax", "gaudium_qsa_sp_out", "gaudium_attn128_prep", "gaudium_attn128_post", "gaudium_attn128_combine",
-    "gaudium_hc_norm", "gaudium_hc_mix", "gaudium_hc_combine", "gaudium_ple_gate", "gaudium_ple_conv", "gaudium_ple_sync",
+    "gaudium_hc_norm", "gaudium_hc_mix", "gaudium_hc_combine", "gaudium_hc_comb_norm", "gaudium_ple_gate", "gaudium_ple_conv", "gaudium_ple_sync",
     "gaudium_fused_add_norm_fp8", "gaudium_gdn_post_fp8", "gaudium_attn_post_f32_fp8"};   // qwen4_exp + fused FP8 decode
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
@@ -1502,6 +1502,24 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1);
         out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = (uint32_t)HID; out->kernel.scalarParams[1] = (uint32_t)S;
         return put_elf(out, "GAUDIUM_HCCOMB_ELF");
+    }
+    if (g == "gaudium_hc_comb_norm") {   // R bf16 {S*HID, T}, blk bf16 {HID, T}, inj bf16 {S, T}, w bf16 {HID, S} -> Ro, y bf16 {S*HID, T}; index {S, T}; scalars HID, S
+        if (p->inputTensorNr != 4) { p->inputTensorNr = 4; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 2) { p->outputTensorNr = 2; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[4] = {DATA_BF16, DATA_BF16, DATA_BF16, DATA_BF16}, ot[2] = {DATA_BF16, DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t HID = p->inputTensors[1].geometry.maxSizes[0], T = p->inputTensors[1].geometry.maxSizes[1], S = p->inputTensors[2].geometry.maxSizes[0];
+        if (HID == 0 || HID % 256 || HID > 6144 || S < 1 || S > 4
+            || p->inputTensors[0].geometry.maxSizes[0] != S * HID || p->inputTensors[0].geometry.maxSizes[1] != T
+            || p->inputTensors[2].geometry.maxSizes[1] != T
+            || p->inputTensors[3].geometry.maxSizes[0] != HID || (p->inputTensors[3].geometry.dims >= 2 ? p->inputTensors[3].geometry.maxSizes[1] : 1) != S
+            || p->outputTensors[0].geometry.maxSizes[0] != S * HID || p->outputTensors[0].geometry.maxSizes[1] != T
+            || p->outputTensors[1].geometry.maxSizes[0] != S * HID || p->outputTensors[1].geometry.maxSizes[1] != T) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        out->indexSpaceRank = 2; out->indexSpaceGeometry[0] = S; out->indexSpaceGeometry[1] = T;
+        for (int i = 0; i < 4; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (int i = 0; i < 2; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = (uint32_t)HID; out->kernel.scalarParams[1] = (uint32_t)S;
+        return put_elf(out, "GAUDIUM_HCCOMBNORM_ELF");
     }
     if (g == "gaudium_ple_gate") {   // kn, qn bf16 {S*HID, T}, val bf16 {HID, T} -> gv bf16 {S*HID, T}; index {S, T}; scalars HID, 1/sqrt(HID)
         if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }

@@ -1104,3 +1104,129 @@ law q4_spec_width_ok_within:
 
 def q4_spec_width_ok_within(kp, e):
   G.g_bool_and_tt(Nat.is_lt(0n, 1n+kp), Nat.is_lt(1n+kp, Nat.add(1n+kp, 1n+e)), {==}, G.g_nat_lt_add_succ(1n+kp, e))
+
+# ============================================================================
+# Fused hyper-connection combine + norm kernel shape eligibility
+# ============================================================================
+
+# Whether `gaudium_hc_comb_norm` can fuse a hyper-connection write-back with the next
+# per-stream RMSNorm: `hid` is a positive multiple of 256 (two 128-lane BF16 vector loads per
+# block) with `hid / 256 <= vlm_blocks` (fitting the kernel's static VLM staging), and
+# `1 <= hc <= max_streams` (fitting the injection weight broadcast).
+def q4_hc_comb_norm_fits(+hid: Nat, +hc: Nat, +vlm_blocks: Nat, +max_streams: Nat) -> Bool:
+  Bool.and(
+    Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)),
+    Bool.and(
+      Nat.is_le(Nat.div(hid, 256n), vlm_blocks),
+      Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, max_streams))
+    )
+  )
+
+# promise: a zero hidden width is never accepted for fused hyper-connection combine-norm.
+# harm: zero width breaks the kernel's positive block-count assumption and glue validation.
+# catches: positive-width check dropped (hid == 0 accepted)
+law q4_hc_comb_norm_refuses_zero_hid:
+  for +hc: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(0n, hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_zero_hid(hc, vb, ms):
+  {==}
+
+# promise: any hidden width not divisible by 256 is refused for fused hyper-connection combine-norm.
+# harm: the kernel issues pairs of 128-lane BF16 vector loads across HID / 256 blocks, so an unaligned width truncates tail channels.
+# catches: 256-channel alignment check dropped
+law q4_hc_comb_norm_refuses_unaligned:
+  for +q: Nat
+  for +r: Nat
+  for +hc: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(Nat.add(Nat.mul(q, 256n), 1n+Nat.mod(r, 255n)), hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_unaligned(q, r, hc, vb, ms):
+  +hid = Nat.add(Nat.mul(q, 256n), 1n+Nat.mod(r, 255n))
+  +hm = L.nat_mod_split(q, 1n+Nat.mod(r, 255n), 255n, L.nat_mod_lt(r, 254n))
+  %Equal.sym(Nat, Nat.mod(hid, 256n), 1n+Nat.mod(r, 255n), hm) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(_, 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_lt(0n, hid), False{}), False{}, G.g_bool_and_false_r(Nat.is_lt(0n, hid))) : {Bool.and(_, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  {==}
+
+# promise: a hidden width needing more 256-element blocks than the kernel's VLM staging holds is refused.
+# harm: exceeding the static VLM staging array overflows per-TPC vector local memory or fails glue validation.
+# catches: VLM block limit dropped (any multiple of 256 accepted)
+law q4_hc_comb_norm_refuses_over_vlm:
+  for +vb: Nat
+  for +e: Nat
+  for +hc: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(Nat.mul(Nat.add(vb, 1n+e), 256n), hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_over_vlm(vb, e, hc, ms):
+  +hid = Nat.mul(Nat.add(vb, 1n+e), 256n)
+  +hd = L.nat_div_mul(Nat.add(vb, 1n+e), 255n)
+  %Equal.sym(Nat, Nat.div(hid, 256n), Nat.add(vb, 1n+e), hd) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(_, vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(vb, 1n+e), vb), False{}, G.g_nat_le_add_succ_false(vb, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(_, Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: zero hyper-connection streams is never accepted for fused combine-norm.
+# harm: zero streams produces an empty index space and fails glue validation.
+# catches: minimum stream count check dropped (hc == 0 accepted)
+law q4_hc_comb_norm_refuses_zero_streams:
+  for +hid: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(hid, 0n, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_zero_streams(hid, vb, ms):
+  %Equal.sym(Bool, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(Nat.div(hid, 256n), vb))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: more hyper-connection streams than the kernel broadcasts is refused.
+# harm: streams past the broadcast cap read unbroadcast injection weights and corrupt residual streams.
+# catches: maximum stream count check dropped (hc > max_streams accepted)
+law q4_hc_comb_norm_refuses_too_many_streams:
+  for +hid: Nat
+  for +ms: Nat
+  for +e: Nat
+  for +vb: Nat
+  {q4_hc_comb_norm_fits(hid, Nat.add(ms, 1n+e), vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_too_many_streams(hid, ms, e, vb):
+  +hc = Nat.add(ms, 1n+e)
+  %Equal.sym(Bool, Nat.is_le(hc, ms), False{}, G.g_nat_le_add_succ_false(ms, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), _))) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_le(1n, hc), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(1n, hc))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), _)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(Nat.div(hid, 256n), vb))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: every positive 256-aligned width within the VLM block cap and stream count within 1..=max_streams is accepted.
+# catches: VLM block cap off by one (exact cap refused)
+law q4_hc_comb_norm_accepts_valid:
+  for +kp: Nat
+  for +ev: Nat
+  for +sp: Nat
+  for +es: Nat
+  {q4_hc_comb_norm_fits(Nat.mul(1n+kp, 256n), 1n+sp, Nat.add(1n+kp, ev), Nat.add(1n+sp, es)) == True{} : Bool}
+
+def q4_hc_comb_norm_accepts_valid(kp, ev, sp, es):
+  +hid = Nat.mul(1n+kp, 256n)
+  +hm = L.nat_mod_mul(1n+kp, 255n)
+  +hd = L.nat_div_mul(1n+kp, 255n)
+  %Equal.sym(Nat, Nat.mod(hid, 256n), 0n, hm) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(_, 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.div(hid, 256n), 1n+kp, hd) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), True{}), Bool.and(Nat.is_le(_, Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))))) == True{} : Bool}
+  G.g_bool_and_tt(
+    Bool.and(Nat.is_lt(0n, hid), True{}),
+    Bool.and(Nat.is_le(1n+kp, Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es)))),
+    {==},
+    G.g_bool_and_tt(
+      Nat.is_le(1n+kp, Nat.add(1n+kp, ev)),
+      Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))),
+      L.nat_add_le_r(1n+kp, ev),
+      G.g_bool_and_tt(
+        Nat.is_le(1n, 1n+sp),
+        Nat.is_le(1n+sp, Nat.add(1n+sp, es)),
+        L.nat_le_zero(sp),
+        L.nat_add_le_r(1n+sp, es)
+      )
+    )
+  )

@@ -695,4 +695,7 @@ $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_post_g2q8_gaudi2.o: $(TPC_SRC)/df_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/df_attn_prep_g2q8_gaudi2.o $(KDIR)/df_post_g2q8_gaudi2.o
+# ---- Fused hyper-connection combine + per-stream RMSNorm (Qwen4-MoE)
+$(KDIR)/hc_comb_norm_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/df_attn_prep_g2q8_gaudi2.o $(KDIR)/df_post_g2q8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o

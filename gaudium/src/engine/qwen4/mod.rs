@@ -2926,4 +2926,39 @@ mod tests {
         assert!(is_drafter_table(dflash2::DV_IDS));
         assert_eq!(plan.kv["D0_kcache"], 128 * dc.ring * dc.n_kv_heads * 2);
     }
+
+    #[test]
+    fn hc_comb_norm_fuses_combine_and_next_norm() {
+        use graphs::hc_comb_norm_ok;
+        assert!(hc_comb_norm_ok(256, 1));
+        assert!(hc_comb_norm_ok(2048, 4));
+        assert!(hc_comb_norm_ok(6144, 4));
+        assert!(!hc_comb_norm_ok(0, 4));
+        assert!(!hc_comb_norm_ok(128, 4));
+        assert!(!hc_comb_norm_ok(6400, 4));
+        assert!(!hc_comb_norm_ok(2048, 0));
+        assert!(!hc_comb_norm_ok(2048, 5));
+
+        let spec = spec_35b();
+        let dc = drafter_cfg();
+        let lmax = 12288;
+        let nch = lmax / KV_CHUNK;
+        assert!(qwen4_required_elfs_with(&spec, Some(&dc), true).contains(&"GAUDIUM_HCCOMBNORM_ELF"));
+
+        let g_step = build_q4_decode_step_graph_with(&spec, lmax, nch, true, &[]);
+        let views = g_step.node_io_views();
+        let fused = views.iter().filter(|n| n.guid == "gaudium_hc_comb_norm").count();
+        let un_comb = views.iter().filter(|n| n.guid == "gaudium_hc_combine").count();
+        let un_norm = views.iter().filter(|n| n.guid == "gaudium_hc_norm").count();
+        // 40 layers x 2 HC writes = 80 fused combine+norm nodes, 0 standalone combine nodes.
+        assert_eq!(fused, (spec.n_layers as usize) * 2);
+        assert_eq!(un_comb, 0);
+        // Standalone hc_norm remains only for layer 0 ahc_norm + PLE (ple_nk, ple_nc, and post-PLE ahc_norm).
+        assert_eq!(un_norm, 4);
+
+        let g_spec = build_q4_spec_dflash2_step_graph_with(&spec, &dc, lmax, nch, dc.block, dc.block, true, &[]);
+        let sviews = g_spec.node_io_views();
+        assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_comb_norm").count(), (spec.n_layers as usize) * 2);
+        assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_combine").count(), 0);
+    }
 }

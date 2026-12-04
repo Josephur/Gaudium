@@ -189,6 +189,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"),
     ("GAUDIUM_HCMIX_ELF", "hc_mix_gaudi2.o"),
     ("GAUDIUM_HCCOMB_ELF", "hc_combine_gaudi2.o"),
+    ("GAUDIUM_HCCOMBNORM_ELF", "hc_comb_norm_gaudi2.o"),
     ("GAUDIUM_PLEGATE_ELF", "ple_gate_gaudi2.o"),
     ("GAUDIUM_PLECONV_ELF", "ple_conv_gaudi2.o"),
     ("GAUDIUM_PLESYNC_ELF", "ple_sync_gaudi2.o"),

@@ -76,6 +76,16 @@ pub fn qwen4_required_elfs(spec: &ModelSpec, dflash2: Option<&DFlash2Cfg>) -> Ve
     qwen4_required_elfs_with(spec, dflash2, false)
 }
 
+/// Static VLM block staging limit in `hc_comb_norm_gaudi2.c` (`sv0[24], sv1[24]` = 12 KB <= 16 KB SF-limited VLM).
+pub const HC_COMB_NORM_VLM_BLOCKS: u64 = 24;
+/// Maximum HC streams broadcast by `hc_comb_norm_gaudi2.c` (`inj` vector lanes 0..3).
+pub const HC_COMB_NORM_MAX_STREAMS: u64 = 4;
+
+/// Whether `gaudium_hc_comb_norm` supports `(hid, hc)` via `verified::q4_hc_comb_norm_fits`.
+pub fn hc_comb_norm_ok(hid: u64, hc: u64) -> bool {
+    crate::verified::q4_hc_comb_norm_fits(hid, hc, HC_COMB_NORM_VLM_BLOCKS, HC_COMB_NORM_MAX_STREAMS)
+}
+
 /// [`qwen4_required_elfs`] with optional vector-loaded GDN row kernel (`GAUDIUM_GDNV_ELF`).
 pub fn qwen4_required_elfs_with(
     spec: &ModelSpec,
@@ -83,6 +93,9 @@ pub fn qwen4_required_elfs_with(
     gdn_fast: bool,
 ) -> Vec<&'static str> {
     let mut elfs = QWEN4_BASE_ELFS.to_vec();
+    if spec.qwen4.as_ref().is_some_and(|q| hc_comb_norm_ok(spec.hidden, q.hc_count)) {
+        elfs.push("GAUDIUM_HCCOMBNORM_ELF");
+    }
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
     if sigmoid {
         elfs.push("GAUDIUM_POST_K16R2S_ELF");
@@ -131,13 +144,12 @@ fn hc_width(hc: u64, hid: u64) -> u64 {
         .expect("ModelSpec::validate already checked Qwen4 HC dims")
 }
 
-/// Appends the Hyper-Connection read-out (`hc_norm` -> `W_dn` (pre-scaled by 1/S) -> `silu`
-/// -> `W_up` -> `hc_mix`) and, when `use_combine`, the injection weights GEMM `W_inj`
-/// (pre-scaled by 1/S).
+/// Appends the Hyper-Connection read-out (`W_dn` -> `silu` -> `W_up` -> `hc_mix`, plus `W_inj`
+/// when `use_combine`) starting from an already-normalized residual `xn {S * H, T}`.
 #[allow(clippy::too_many_arguments)]
-pub fn append_hc_read(
+pub fn append_hc_read_from_xn(
     gb: &mut GraphBuilder,
-    r_in: TensorId,
+    xn: TensorId,
     wpfx: &str,
     apfx: &str,
     hid: u64,
@@ -147,20 +159,6 @@ pub fn append_hc_read(
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
     let rw = hc_width(hc, hid);
-    let w_norm = gb.get_or_add_persistent_tensor(
-        format!("{wpfx}norm_w"),
-        SynDataType::Bf16,
-        &[hid, hc],
-    );
-    let xn = gb.add_intermediate(format!("{apfx}xn"), SynDataType::Bf16, &[rw, t]);
-    gb.add_node(
-        "gaudium_hc_norm",
-        format!("{apfx}hc_norm"),
-        &[r_in, w_norm],
-        &[xn],
-        &[],
-    );
-
     let dn = add_linear_bf16_interm(
         gb,
         xn,
@@ -209,6 +207,38 @@ pub fn append_hc_read(
     (mixed, inj)
 }
 
+/// Appends the Hyper-Connection read-out (`hc_norm` -> `W_dn` (pre-scaled by 1/S) -> `silu`
+/// -> `W_up` -> `hc_mix`) and, when `use_combine`, the injection weights GEMM `W_inj`
+/// (pre-scaled by 1/S).
+#[allow(clippy::too_many_arguments)]
+pub fn append_hc_read(
+    gb: &mut GraphBuilder,
+    r_in: TensorId,
+    wpfx: &str,
+    apfx: &str,
+    hid: u64,
+    hc: u64,
+    lr: u64,
+    use_combine: bool,
+    t: u64,
+) -> (TensorId, Option<TensorId>) {
+    let rw = hc_width(hc, hid);
+    let w_norm = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}norm_w"),
+        SynDataType::Bf16,
+        &[hid, hc],
+    );
+    let xn = gb.add_intermediate(format!("{apfx}xn"), SynDataType::Bf16, &[rw, t]);
+    gb.add_node(
+        "gaudium_hc_norm",
+        format!("{apfx}hc_norm"),
+        &[r_in, w_norm],
+        &[xn],
+        &[],
+    );
+    append_hc_read_from_xn(gb, xn, wpfx, apfx, hid, hc, lr, use_combine, t)
+}
+
 /// Appends the Hyper-Connection write-back (`gaudium_hc_combine`):
 /// `R'[s] = R[s] + (2 * sigmoid(inj[s])) * blk`.
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +266,41 @@ pub fn append_hc_write(
         &[],
     );
     r_out
+}
+
+/// Fused Hyper-Connection write-back + next per-stream RMSNorm (`gaudium_hc_comb_norm`):
+/// computes `R'` and `hc_norm(R', next_w_norm)` in one TPC node without re-reading `R'` from HBM.
+#[allow(clippy::too_many_arguments)]
+pub fn append_hc_write_norm(
+    gb: &mut GraphBuilder,
+    r_in: TensorId,
+    blk_out: TensorId,
+    inj: TensorId,
+    next_w_norm_name: &str,
+    apfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    next_xn_name: &str,
+    hid: u64,
+    hc: u64,
+    t: u64,
+) -> (TensorId, TensorId) {
+    let rw = hc_width(hc, hid);
+    let w_norm = gb.get_or_add_persistent_tensor(next_w_norm_name, SynDataType::Bf16, &[hid, hc]);
+    let r_out = if out_persistent {
+        gb.add_persistent_tensor(out_name, SynDataType::Bf16, &[rw, t])
+    } else {
+        gb.add_intermediate(out_name, SynDataType::Bf16, &[rw, t])
+    };
+    let next_xn = gb.add_intermediate(next_xn_name, SynDataType::Bf16, &[rw, t]);
+    gb.add_node(
+        "gaudium_hc_comb_norm",
+        format!("{apfx}hc_comb_norm"),
+        &[r_in, blk_out, inj, w_norm],
+        &[r_out, next_xn],
+        &[],
+    );
+    (r_out, next_xn)
 }
 
 /// Collapses a multi-stream residual `R {S * H, T}` into its branch mean `{H, T}` (used for
@@ -297,6 +362,7 @@ pub fn append_hc_mean(
 pub fn append_ple_sublayer(
     gb: &mut GraphBuilder,
     r_in: TensorId,
+    pre_qn: Option<TensorId>,
     ple_emb: TensorId,
     slot: TensorId,
     wpfx: &str,
@@ -335,11 +401,6 @@ pub fn append_ple_sublayer(
         SynDataType::Bf16,
         &[hid, hc],
     );
-    let nq_w = gb.get_or_add_persistent_tensor(
-        format!("{wpfx}ple_nq_w"),
-        SynDataType::Bf16,
-        &[hid, hc],
-    );
     let nc_w = gb.get_or_add_persistent_tensor(
         format!("{wpfx}ple_nc_w"),
         SynDataType::Bf16,
@@ -355,14 +416,25 @@ pub fn append_ple_sublayer(
         &[],
     );
 
-    let qn = gb.add_intermediate(format!("{spfx}ple_qn"), SynDataType::Bf16, &[rw, t]);
-    gb.add_node(
-        "gaudium_hc_norm",
-        format!("{spfx}ple_nq"),
-        &[r_in, nq_w],
-        &[qn],
-        &[],
-    );
+    let qn = match pre_qn {
+        Some(q) => q,
+        None => {
+            let nq_w = gb.get_or_add_persistent_tensor(
+                format!("{wpfx}ple_nq_w"),
+                SynDataType::Bf16,
+                &[hid, hc],
+            );
+            let q = gb.add_intermediate(format!("{spfx}ple_qn"), SynDataType::Bf16, &[rw, t]);
+            gb.add_node(
+                "gaudium_hc_norm",
+                format!("{spfx}ple_nq"),
+                &[r_in, nq_w],
+                &[q],
+                &[],
+            );
+            q
+        }
+    };
 
     let gv = gb.add_intermediate(format!("{spfx}ple_gv"), SynDataType::Bf16, &[rw, t]);
     gb.add_node(
@@ -775,11 +847,15 @@ pub fn append_q4_qsa_sublayer(
 }
 
 /// Appends one complete Qwen4 decoder layer (attention/GDN HC + MoE HC) to `gb`.
+/// When `pre_xn` is `Some`, skips the leading `ahc_hc_norm`. When `next_norm` is `Some((w, xn))`
+/// and `hc_comb_norm_ok`, fuses the trailing `mhc_comb` with that next `hc_norm`.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_layer(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     r_in: TensorId,
+    pre_xn: Option<TensorId>,
+    next_norm: Option<(&str, &str)>,
     is_full_attn: bool,
     cursor: TensorId,
     rope_c: TensorId,
@@ -796,66 +872,134 @@ fn append_q4_decoder_layer(
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
-) -> TensorId {
+) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
+    let fuse_hc = hc_comb_norm_ok(hid, hc);
 
-    // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write
-    let (x_attn, inj_attn) = append_hc_read(
-        gb,
-        r_in,
-        &format!("{wpfx}ahc_"),
-        &format!("{spfx}ahc_"),
-        hid,
-        hc,
-        lr,
-        true,
-        t,
-    );
+    // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
+    let (x_attn, inj_attn) = match pre_xn {
+        Some(xn) => append_hc_read_from_xn(
+            gb,
+            xn,
+            &format!("{wpfx}ahc_"),
+            &format!("{spfx}ahc_"),
+            hid,
+            hc,
+            lr,
+            true,
+            t,
+        ),
+        None => append_hc_read(
+            gb,
+            r_in,
+            &format!("{wpfx}ahc_"),
+            &format!("{spfx}ahc_"),
+            hid,
+            hc,
+            lr,
+            true,
+            t,
+        ),
+    };
     let attn_out = if is_full_attn {
         append_q4_qsa_sublayer(gb, spec, x_attn, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax)
     } else {
         append_q4_gdn_sublayer(gb, spec, x_attn, slot, wpfx, spfx, t, ns, write_ckpt, gdn_fast)
     };
-    let r_mid = append_hc_write(
-        gb,
-        r_in,
-        attn_out,
-        inj_attn.expect("attn HC combine"),
-        &format!("{spfx}ahc_"),
-        &format!("{spfx}r_mid"),
-        false,
-        rw,
-        t,
-    );
+    let (r_mid, mhc_xn) = if fuse_hc {
+        let (rm, xn) = append_hc_write_norm(
+            gb,
+            r_in,
+            attn_out,
+            inj_attn.expect("attn HC combine"),
+            &format!("{wpfx}mhc_norm_w"),
+            &format!("{spfx}ahc_"),
+            &format!("{spfx}r_mid"),
+            false,
+            &format!("{spfx}mhc_xn"),
+            hid,
+            hc,
+            t,
+        );
+        (rm, Some(xn))
+    } else {
+        let rm = append_hc_write(
+            gb,
+            r_in,
+            attn_out,
+            inj_attn.expect("attn HC combine"),
+            &format!("{spfx}ahc_"),
+            &format!("{spfx}r_mid"),
+            false,
+            rw,
+            t,
+        );
+        (rm, None)
+    };
 
-    // 2. MLP Hyper-Connection read -> MoE (or dense MLP) -> HC write
-    let (x_mlp, inj_mlp) = append_hc_read(
-        gb,
-        r_mid,
-        &format!("{wpfx}mhc_"),
-        &format!("{spfx}mhc_"),
-        hid,
-        hc,
-        lr,
-        true,
-        t,
-    );
+    // 2. MLP Hyper-Connection read -> MoE (or dense MLP) -> HC write (+ optional fused next norm)
+    let (x_mlp, inj_mlp) = match mhc_xn {
+        Some(xn) => append_hc_read_from_xn(
+            gb,
+            xn,
+            &format!("{wpfx}mhc_"),
+            &format!("{spfx}mhc_"),
+            hid,
+            hc,
+            lr,
+            true,
+            t,
+        ),
+        None => append_hc_read(
+            gb,
+            r_mid,
+            &format!("{wpfx}mhc_"),
+            &format!("{spfx}mhc_"),
+            hid,
+            hc,
+            lr,
+            true,
+            t,
+        ),
+    };
     let mlp_out = append_moe_sublayer(gb, spec, x_mlp, wpfx, spfx, t, true, routed_group, true);
-    append_hc_write(
-        gb,
-        r_mid,
-        mlp_out,
-        inj_mlp.expect("mlp HC combine"),
-        &format!("{spfx}mhc_"),
-        out_name,
-        out_persistent,
-        rw,
-        t,
-    )
+    match (fuse_hc, next_norm) {
+        (true, Some((nw, nxn))) => {
+            let (r_out, next_xn) = append_hc_write_norm(
+                gb,
+                r_mid,
+                mlp_out,
+                inj_mlp.expect("mlp HC combine"),
+                nw,
+                &format!("{spfx}mhc_"),
+                out_name,
+                out_persistent,
+                nxn,
+                hid,
+                hc,
+                t,
+            );
+            (r_out, Some(next_xn))
+        }
+        _ => {
+            let r_out = append_hc_write(
+                gb,
+                r_mid,
+                mlp_out,
+                inj_mlp.expect("mlp HC combine"),
+                &format!("{spfx}mhc_"),
+                out_name,
+                out_persistent,
+                rw,
+                t,
+            );
+            (r_out, None)
+        }
+    }
 }
 
 // ============================================================================
@@ -918,6 +1062,7 @@ pub fn build_q4_prefill_ple_graph(
     let _ = append_ple_sublayer(
         &mut gb,
         r_in,
+        None,
         ple_emb,
         slot,
         "L_",
@@ -953,6 +1098,8 @@ pub fn build_q4_prefill_gdn_layer_graph(
         &mut gb,
         spec,
         r_in,
+        None,
+        None,
         false,
         dummy,
         dummy,
@@ -995,6 +1142,8 @@ pub fn build_q4_prefill_qsa_layer_graph(
         &mut gb,
         spec,
         r_in,
+        None,
+        None,
         true,
         cursor,
         rope_c,
@@ -1087,9 +1236,11 @@ pub fn build_q4_decode_step_graph_with(
     let copies = vec![x0; hc as usize];
     gb.op_concat("hc_expand", &copies, r, 0);
 
-    for l in 0..(spec.n_layers as usize) {
+    let n_layers = spec.n_layers as usize;
+    let mut pending_xn: Option<TensorId> = None;
+    for l in 0..n_layers {
         let lpfx = format!("L{l}_");
-        if ple_layers.contains(&l) {
+        let layer_pre_xn = if ple_layers.contains(&l) {
             let ple_emb = gb.add_persistent_tensor(
                 format!("{lpfx}ple_emb"),
                 SynDataType::Bf16,
@@ -1098,6 +1249,7 @@ pub fn build_q4_decode_step_graph_with(
             r = append_ple_sublayer(
                 &mut gb,
                 r,
+                pending_xn.take(),
                 ple_emb,
                 slot,
                 &lpfx,
@@ -1111,11 +1263,25 @@ pub fn build_q4_decode_step_graph_with(
                 1,
                 false,
             );
-        }
-        r = append_q4_decoder_layer(
+            None
+        } else {
+            pending_xn.take()
+        };
+        let (next_w, next_xn_name) = if l + 1 < n_layers {
+            if ple_layers.contains(&(l + 1)) {
+                (format!("L{}_ple_nq_w", l + 1), format!("L{}_ple_qn", l + 1))
+            } else {
+                (format!("L{}_ahc_norm_w", l + 1), format!("L{}_ahc_xn", l + 1))
+            }
+        } else {
+            ("F_hc_norm_w".to_string(), "F_xn".to_string())
+        };
+        let (r_next, next_xn) = append_q4_decoder_layer(
             &mut gb,
             spec,
             r,
+            layer_pre_xn,
+            Some((&next_w, &next_xn_name)),
             spec.is_full_attention_layer(l),
             cursor,
             rope_c,
@@ -1133,9 +1299,14 @@ pub fn build_q4_decode_step_graph_with(
             gdn_fast,
             MOE_GROUP_ROWS,
         );
+        r = r_next;
+        pending_xn = next_xn;
     }
 
-    let (h_final, _) = append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, 1);
+    let (h_final, _) = match pending_xn {
+        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, 1),
+        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, 1),
+    };
     let lm_w = if spec.tie_word_embeddings {
         "embed_table"
     } else {
@@ -1203,10 +1374,12 @@ pub fn build_q4_spec_dflash2_step_graph_with(
     let copies = vec![x0; hc as usize];
     gb.op_concat("hc_expand", &copies, r, 0);
 
-    let mut layer_out: Vec<TensorId> = Vec::with_capacity(spec.n_layers as usize);
-    for l in 0..(spec.n_layers as usize) {
+    let n_layers = spec.n_layers as usize;
+    let mut layer_out: Vec<TensorId> = Vec::with_capacity(n_layers);
+    let mut pending_xn: Option<TensorId> = None;
+    for l in 0..n_layers {
         let lpfx = format!("L{l}_");
-        if ple_layers.contains(&l) {
+        let layer_pre_xn = if ple_layers.contains(&l) {
             let ple_emb = gb.add_persistent_tensor(
                 format!("{lpfx}ple_emb"),
                 SynDataType::Bf16,
@@ -1215,6 +1388,7 @@ pub fn build_q4_spec_dflash2_step_graph_with(
             r = append_ple_sublayer(
                 &mut gb,
                 r,
+                pending_xn.take(),
                 ple_emb,
                 slot,
                 &lpfx,
@@ -1228,11 +1402,25 @@ pub fn build_q4_spec_dflash2_step_graph_with(
                 ns,
                 true,
             );
-        }
-        r = append_q4_decoder_layer(
+            None
+        } else {
+            pending_xn.take()
+        };
+        let (next_w, next_xn_name) = if l + 1 < n_layers {
+            if ple_layers.contains(&(l + 1)) {
+                (format!("L{}_ple_nq_w", l + 1), format!("L{}_ple_qn", l + 1))
+            } else {
+                (format!("L{}_ahc_norm_w", l + 1), format!("L{}_ahc_xn", l + 1))
+            }
+        } else {
+            ("F_hc_norm_w".to_string(), "F_xn".to_string())
+        };
+        let (r_next, next_xn) = append_q4_decoder_layer(
             &mut gb,
             spec,
             r,
+            layer_pre_xn,
+            Some((&next_w, &next_xn_name)),
             spec.is_full_attention_layer(l),
             cursor,
             rope_c,
@@ -1250,10 +1438,15 @@ pub fn build_q4_spec_dflash2_step_graph_with(
             gdn_fast,
             MOE_GROUP_ROWS,
         );
+        r = r_next;
+        pending_xn = next_xn;
         layer_out.push(r);
     }
 
-    let (h_final, _) = append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, t);
+    let (h_final, _) = match pending_xn {
+        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, t),
+        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, t),
+    };
     let lm_w = if spec.tie_word_embeddings {
         "embed_table"
     } else {
