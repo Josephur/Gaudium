@@ -299,6 +299,10 @@ struct RegisteredModel {
     gemma_closes_thought: bool,
     /// The model's own chat template; `None`: the built-in text templates (no tool calling).
     chat: Option<ChatTemplate>,
+    /// The checkpoint encodes chats with the Qwen4 segment protocol
+    /// (`ModelText::uses_qwen4_protocol`): it is rendered by `chat::render_qwen4_chat`, not by
+    /// `chat`, and each segment is tokenized with its own special-token flag.
+    qwen4_protocol: bool,
     /// How the family writes its reasoning and its tool calls.
     format: OutputFormat,
     /// Sampler settings of a request that names none: the model's own `generation_config.json`.
@@ -1047,14 +1051,19 @@ impl AppState {
         let speculative = self.run_facts(idx).drafter.is_some();
         let gd = m.gen_defaults;
         let (d_temp, d_top_k, d_top_p) = (gd.temperature, gd.top_k, gd.top_p);
-        // tools reach the model through its own chat template
-        let tools = m.chat.as_ref().is_some_and(|t| t.supports_tools);
-        // the reasoning-effort levels of the template (the verified plan keeps each of them)
-        let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
-        let effort_on = effort.supported();
+        // tools reach the model through its own chat template (or the Qwen4 protocol)
+        let tools = m.qwen4_protocol || m.chat.as_ref().is_some_and(|t| t.supports_tools);
+        // the reasoning-effort levels of the template (the verified plan keeps each of them), or
+        // the protocol's own levels
+        let (effort_on, effort_levels) = if m.qwen4_protocol {
+            (true, chat::QWEN4_EFFORT_LEVELS.to_vec())
+        } else {
+            let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
+            (effort.supported(), effort.advertised())
+        };
         let effort_levels = format!(
             "[{}]",
-            effort.advertised().into_iter().map(jq).collect::<Vec<_>>().join(",")
+            effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
         );
         let family = jq(template_family(m.spec.family));
         // what a request's images and videos must fit (the Web UI sizes its estimates by it)
@@ -2228,7 +2237,17 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 t.effort.advertised().join(", ")
             );
         }
+        let qwen4_protocol = text.uses_qwen4_protocol();
+        if qwen4_protocol {
+            eprintln!(
+                "[server] model '{}': Qwen4 chat protocol (segment-safe), reasoning effort levels {}",
+                entry.id,
+                chat::QWEN4_EFFORT_LEVELS.join(", ")
+            );
+        }
         let format = match &chat {
+            // the protocol fixes the output form
+            _ if qwen4_protocol => builtin_format(spec.family),
             Some(t) => t.format.clone(),
             None => builtin_format(spec.family),
         };
@@ -2282,6 +2301,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             dir: entry.dir.clone(),
             spec,
             chat,
+            qwen4_protocol,
             format,
             tokenizer: Arc::new(tok),
             extra_eos_ids,
@@ -4276,6 +4296,9 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
             "audio input is not supported by this model".into()
         });
     }
+    if m.qwen4_protocol {
+        return chat::render_qwen4_chat(&m.format, body);
+    }
     if let Some(t) = &m.chat {
         return chat::render_chat(t, body);
     }
@@ -4310,6 +4333,7 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
         continue_final: false,
         ignored,
         media: Vec::new(),
+        segments: None,
     })
 }
 
@@ -4325,6 +4349,9 @@ fn tokenize_prompt(
     // audio clips: decoded here (their features are small), their runs written into the text
     let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
     let visual: Vec<crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
+    if let Some(segs) = &prompt.segments {
+        return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels);
+    }
     let (clips, text) = if audio_refs.is_empty() {
         (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
     } else {
@@ -4354,6 +4381,76 @@ fn tokenize_prompt(
     let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
     Ok((ids, Some(media), clips))
+}
+
+/// [`tokenize_prompt`] of a segment-protocol prompt: the media placeholders are expanded in the
+/// scaffolding segments only (a placeholder string a user typed is data and stays text), and each
+/// segment is encoded with its own special-token flag, so message data never becomes a control
+/// token.
+fn tokenize_segments(
+    m: &RegisteredModel,
+    segs: &[crate::model_text::qwen4_chat::Qwen4Segment],
+    audio_refs: &[&crate::vision::media::MediaRef],
+    visual: &[crate::vision::media::MediaRef],
+    with_pixels: bool,
+) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+    let mut segs = segs.to_vec();
+    let clips = if audio_refs.is_empty() {
+        Vec::new()
+    } else {
+        let Some(serve) = &m.audio else {
+            return Err("audio input is not supported by this model".to_string());
+        };
+        let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
+        let clips = audio_in::prepare_clips(audio_refs, serve, &limits)?;
+        expand_control_segments(&mut segs, |t| audio_in::expand_text(t, &clips))?;
+        clips
+    };
+    let encode = |segs: &[crate::model_text::qwen4_chat::Qwen4Segment]| {
+        crate::model_text::encode_qwen4_segments(&m.tokenizer, segs)
+    };
+    if visual.is_empty() {
+        return Ok((encode(&segs), None, clips));
+    }
+    let Some(serve) = &m.vision else {
+        return Err(if m.spec.has_vision {
+            "this model is served without its vision tower (text only)".to_string()
+        } else {
+            "this model takes no images or videos (text only)".to_string()
+        });
+    };
+    let media = RequestMedia::prepare(visual, serve, with_pixels)?;
+    expand_control_segments(&mut segs, |t| media.expand_text(t))?;
+    let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
+    Ok((ids, Some(media), clips))
+}
+
+/// Applies a placeholder expansion to the scaffolding segments as one text (the expansion counts
+/// and orders the placeholders across the whole prompt) and puts each piece back in its segment.
+/// Data segments are left as they are.
+fn expand_control_segments(
+    segs: &mut [crate::model_text::qwen4_chat::Qwen4Segment],
+    expand: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    const SEP: char = '\u{0}';
+    let control: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].allow_special).collect();
+    if control.iter().any(|&i| segs[i].text.contains(SEP)) {
+        return Err("a chat protocol segment holds a NUL character".into());
+    }
+    let joined = control
+        .iter()
+        .map(|&i| segs[i].text.as_str())
+        .collect::<Vec<_>>()
+        .join(&SEP.to_string());
+    let expanded = expand(&joined)?;
+    let pieces: Vec<&str> = expanded.split(SEP).collect();
+    if pieces.len() != control.len() {
+        return Err("the media expansion changed the chat protocol's segments".into());
+    }
+    for (&i, piece) in control.iter().zip(pieces) {
+        segs[i].text = piece.to_string();
+    }
+    Ok(())
 }
 
 /// Turns a request's binary documents into their text (`documents.rs`): Messages `document`
@@ -4962,6 +5059,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         continue_final: false,
         ignored: Vec::new(),
         media: Vec::new(),
+        segments: None,
     };
     run_prompt(
         state,

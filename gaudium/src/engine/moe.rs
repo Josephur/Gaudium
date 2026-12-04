@@ -677,18 +677,23 @@ pub(crate) fn append_moe_mlp(
 /// Routed form: the generic per-layer prefill recipes (`wpfx == "L_"`) end with the gated shared
 /// expert's output `<lpfx>mo` and return it; [`build_prefill_routed_graph`] is the rest of the
 /// layer. Every other graph is a decode-step pass and groups its rows ([`MOE_GROUP_ROWS`]).
+/// Appends the MoE sublayer (`W_gate`/`W_up` + `W_router`/`W_sgate` -> `gaudium_moe_route` ->
+/// `gaudium_moe_act` -> `W_down`, plus routed `moe_bf16` experts when `spec.moe_routed && include_routed`)
+/// without adding a residual connection. Returns the MoE sublayer output `{hidden, t}`.
+///
+/// Used directly by both [`append_moe_mlp_as`] (1-stream residual) and `engine::qwen4` (4-stream
+/// hyper-connection residual via `gaudium_hc_combine`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_moe_mlp_as(
+pub(crate) fn append_moe_sublayer(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
-    x2: TensorId,
     h2: TensorId,
     wpfx: &str,
     lpfx: &str,
     t: u64,
-    fused_anorm: bool,
-    wnext_norm: Option<(&str, &str)>,
-) -> (TensorId, Option<TensorId>) {
+    include_routed: bool,
+    routed_group: u64,
+) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
@@ -777,17 +782,38 @@ pub(crate) fn append_moe_mlp_as(
         &format!("{lpfx}mo"),
     );
 
-    if routed {
-        if wpfx == "L_" {
-            // generic per-layer prefill recipe: the routed experts and the tail run in the
-            // routed-experts recipe of the tile (module docs)
-            return (mo, None);
-        }
+    if routed && include_routed {
         let r = gb.add_persistent_tensor(format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, MOE_GROUP_ROWS, false);
+        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
         let sr = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
         gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
         mo = sr;
+    }
+
+    mo
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_moe_mlp_as(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x2: TensorId,
+    h2: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    fused_anorm: bool,
+    wnext_norm: Option<(&str, &str)>,
+) -> (TensorId, Option<TensorId>) {
+    let hid = spec.hidden;
+    let routed = spec.moe_routed;
+    let include_routed = !routed || wpfx != "L_";
+    let mo = append_moe_sublayer(gb, spec, h2, wpfx, lpfx, t, include_routed, MOE_GROUP_ROWS);
+
+    if routed && wpfx == "L_" {
+        // generic per-layer prefill recipe: the routed experts and the tail run in the
+        // routed-experts recipe of the tile (module docs)
+        return (mo, None);
     }
 
     if fused_anorm {

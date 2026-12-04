@@ -1990,6 +1990,9 @@ impl SpecRuntime {
                     );
                 }
                 extra.extend_from_slice(dflash2::DFLASH2_ELFS);
+                // the head geometry's and the causal block's own kernels (after the context plan:
+                // the causal ring kernel goes with a ring)
+                extra.extend(d.cfg.extra_elfs());
                 if d.cfg.lookup.rows > 0 {
                     extra.extend_from_slice(dspine::DSPINE_LOOKUPX_ELFS);
                 }

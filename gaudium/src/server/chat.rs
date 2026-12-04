@@ -12,6 +12,10 @@ use super::outparse::{CallStyle, OutputFormat};
 use crate::core::effort::{Effort, EffortForm, EffortLevels, NumberEffort, OFF};
 use crate::core::tool_calls::{ForcePlace, ToolChoice, ToolPolicy};
 use crate::json::{parse_json, JsonValue};
+use crate::model_text::qwen4_chat::{
+    format_qwen4_segments, qwen4_effective_effort, render_qwen4_string, Qwen4ChatOptions,
+    Qwen4Effort, Qwen4Segment, THINK_CLOSE, THINK_OPEN, TOOL_CALL_OPEN,
+};
 use crate::model_text::ModelText;
 use crate::vision::media::MediaRef;
 
@@ -177,6 +181,10 @@ pub struct ChatPrompt {
     pub ignored: Vec<String>,
     /// The request's images and videos in the order of their placeholders in `text`.
     pub media: Vec<MediaRef>,
+    /// A model with a segment protocol (Qwen4): `text` cut into scaffolding and data, each
+    /// tokenized with its own special-token flag (`None`: `text` is tokenized whole, with
+    /// special tokens recognized).
+    pub segments: Option<Vec<Qwen4Segment>>,
 }
 
 fn object(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -627,35 +635,7 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         return Err("continue_final_message and add_generation_prompt cannot both be true".into());
     }
 
-    let tools = body
-        .get("tools")
-        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
-    let (choice, force_name) = parse_tool_choice(body)?;
-    let Some(policy) = ToolPolicy::decide(choice, tools.is_some(), continue_final) else {
-        let word = if choice == ToolChoice::TcNamed {
-            "function"
-        } else {
-            "required"
-        };
-        return Err(format!(
-            "tool_choice '{word}' needs a non-empty 'tools' list"
-        ));
-    };
-    if choice == ToolChoice::TcNamed {
-        let known = tools
-            .and_then(JsonValue::as_array)
-            .is_some_and(|a| a.iter().any(|x| tool_name(x) == Some(force_name.as_str())));
-        if !known {
-            return Err(format!(
-                "tool_choice names the function '{force_name}', which is not in 'tools'"
-            ));
-        }
-        if continue_final {
-            ignored.push("tool_choice=function with continue_final_message (not forced)".into());
-        }
-    } else if choice == ToolChoice::TcRequired && continue_final {
-        ignored.push("tool_choice=required with continue_final_message (not forced)".into());
-    }
+    let (tools, force_name, policy) = tool_setup(body, continue_final, &mut ignored)?;
     // a forced call opens the reply, so the model cannot reason first
     let wants_thinking = kwargs.get("enable_thinking").and_then(JsonValue::as_bool);
     if policy.forces && !policy.thinking(wants_thinking.unwrap_or(true)) {
@@ -749,7 +729,61 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         ForcePlace::FpNone => {}
     }
 
-    // the reply is parsed against the offered tools, plus tools known but not rendered
+    Ok(ChatPrompt {
+        reasoning_open: reasoning_open(&text),
+        text,
+        tools: parse_tools(body, tools, policy),
+        forced_prefix,
+        single_call: flag(body, "parallel_tool_calls") == Some(false),
+        continue_final,
+        ignored,
+        media,
+        segments: None,
+    })
+}
+
+/// The request's tool list (`None`: none, or empty), the function a named `tool_choice` forces,
+/// and the verified tool policy. A request the policy refuses, or one naming a function that is
+/// not in its tools, is an error; a choice that cannot apply is noted in `ignored`.
+fn tool_setup<'a>(
+    body: &'a JsonValue,
+    continue_final: bool,
+    ignored: &mut Vec<String>,
+) -> Result<(Option<&'a JsonValue>, String, ToolPolicy), String> {
+    let tools = body
+        .get("tools")
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
+    let (choice, force_name) = parse_tool_choice(body)?;
+    let Some(policy) = ToolPolicy::decide(choice, tools.is_some(), continue_final) else {
+        let word = if choice == ToolChoice::TcNamed {
+            "function"
+        } else {
+            "required"
+        };
+        return Err(format!(
+            "tool_choice '{word}' needs a non-empty 'tools' list"
+        ));
+    };
+    if choice == ToolChoice::TcNamed {
+        let known = tools
+            .and_then(JsonValue::as_array)
+            .is_some_and(|a| a.iter().any(|x| tool_name(x) == Some(force_name.as_str())));
+        if !known {
+            return Err(format!(
+                "tool_choice names the function '{force_name}', which is not in 'tools'"
+            ));
+        }
+        if continue_final {
+            ignored.push("tool_choice=function with continue_final_message (not forced)".into());
+        }
+    } else if choice == ToolChoice::TcRequired && continue_final {
+        ignored.push("tool_choice=required with continue_final_message (not forced)".into());
+    }
+    Ok((tools, force_name, policy))
+}
+
+/// The tools the reply is parsed against: the offered tools, plus tools known but not rendered.
+fn parse_tools(body: &JsonValue, tools: Option<&JsonValue>, policy: ToolPolicy) -> Option<JsonValue> {
     let mut parse_tools = tools.filter(|_| policy.offers).cloned();
     if let Some(hidden) = body
         .get("gaudium_hidden_tools")
@@ -764,16 +798,205 @@ pub fn render_chat(t: &ChatTemplate, body: &JsonValue) -> Result<ChatPrompt, Str
         all.extend(hidden.iter().cloned());
         parse_tools = Some(JsonValue::Array(all));
     }
+    parse_tools
+}
+
+/// The reasoning-effort levels of the Qwen4 protocol, as `/props` lists them.
+pub const QWEN4_EFFORT_LEVELS: [&str; 4] = ["off", "low", "high", "xhigh"];
+
+/// A request's `reasoning_effort` for the Qwen4 protocol: a level name (`none` is `off`), or the
+/// number 0 (off).
+fn qwen4_effort_of(v: &JsonValue) -> Result<Qwen4Effort, String> {
+    let levels = QWEN4_EFFORT_LEVELS.join(", ");
+    match v {
+        JsonValue::Str(s) if s == "none" => Ok(Qwen4Effort::Off),
+        JsonValue::Str(s) => Qwen4Effort::parse(s).ok_or_else(|| {
+            format!("reasoning_effort '{s}' is not a level of this model (its levels: {levels})")
+        }),
+        n @ (JsonValue::Int(_) | JsonValue::Float(_)) if n.as_f64() == Some(0.0) => {
+            Ok(Qwen4Effort::Off)
+        }
+        _ => Err(format!(
+            "reasoning_effort must be a level name for this model (its levels: {levels})"
+        )),
+    }
+}
+
+/// Whether the prompt ends inside a think block: the last think tag of the scaffolding is an
+/// opening one (data segments are not looked at: a `</think>` a user typed closes nothing).
+pub fn qwen4_reasoning_open(segs: &[Qwen4Segment]) -> bool {
+    let mut open = false;
+    for s in segs.iter().filter(|s| s.allow_special) {
+        match (s.text.rfind(THINK_OPEN), s.text.rfind(THINK_CLOSE)) {
+            (Some(o), Some(c)) => open = c < o,
+            (Some(_), None) => open = true,
+            (None, Some(_)) => open = false,
+            (None, None) => {}
+        }
+    }
+    open
+}
+
+/// The protocol's tool results of one run are put in the order of their calls, so their images
+/// would no longer be in the order of the request's: at most one tool result of a run may hold
+/// media.
+fn qwen4_check_tool_media(msgs: &[JsonValue]) -> Result<(), String> {
+    let has_media = |m: &JsonValue| {
+        m.get("content")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|ps| {
+                ps.iter()
+                    .any(|p| p.get("type").and_then(JsonValue::as_str) != Some("text"))
+            })
+    };
+    let mut in_run = 0usize;
+    for m in msgs {
+        if m.get("role").and_then(JsonValue::as_str) != Some("tool") {
+            in_run = 0;
+        } else if has_media(m) {
+            in_run += 1;
+            if in_run > 1 {
+                return Err(
+                    "images, videos or audio in more than one tool result of a run are not supported by this model's chat protocol".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Renders a chat-completions request body with the Qwen4 segment protocol: scaffolding and
+/// message data are kept apart (`segments`), so that data is never tokenized as control tokens.
+/// `format` is the model's output form (the opening of a forced tool call).
+pub fn render_qwen4_chat(format: &OutputFormat, body: &JsonValue) -> Result<ChatPrompt, String> {
+    if body.as_object().is_none() {
+        return Err("the request body must be a JSON object".into());
+    }
+    let Some(raw_msgs) = body.get("messages") else {
+        return Err("'messages' is required".into());
+    };
+    let continue_final = flag(body, "continue_final_message").unwrap_or(false);
+    // each text part stays a part of its own, as the protocol encodes it
+    let (msgs, media) = convert_messages(raw_msgs, true)?;
+    qwen4_check_tool_media(&msgs)?;
+    let mut ignored = Vec::new();
+
+    let kwargs = match body.get("chat_template_kwargs") {
+        None | Some(JsonValue::Null) => None,
+        Some(k @ JsonValue::Object(_)) => Some(k),
+        Some(_) => return Err("chat_template_kwargs must be an object".into()),
+    };
+    let kw = |k: &str| {
+        kwargs
+            .and_then(|o| o.get(k))
+            .filter(|v| !matches!(v, JsonValue::Null))
+    };
+    let kw_bool = |k: &str| match kw(k) {
+        None => Ok(None),
+        Some(JsonValue::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("chat_template_kwargs.{k} must be true or false")),
+    };
+    // the template argument wins over the request field, as for a template model
+    let mut reasoning_effort = kw("reasoning_effort")
+        .or_else(|| body.get("reasoning_effort").filter(|v| !matches!(v, JsonValue::Null)))
+        .map(qwen4_effort_of)
+        .transpose()?;
+    let mut enable_thinking = kw_bool("enable_thinking")?;
+    let preserve_thinking = kw_bool("preserve_thinking")?;
+    // a contradiction is refused before anything else changes the settings
+    let thinks = qwen4_effective_effort(enable_thinking, reasoning_effort)? != Qwen4Effort::Off;
+
+    let add_generation_prompt = flag(body, "add_generation_prompt").unwrap_or(!continue_final);
+    if continue_final && add_generation_prompt {
+        return Err("continue_final_message and add_generation_prompt cannot both be true".into());
+    }
+
+    let (tools, force_name, policy) = tool_setup(body, continue_final, &mut ignored)?;
+    // a forced call opens the reply, so the model cannot reason first
+    if policy.forces && !policy.thinking(thinks) {
+        if thinks && (enable_thinking.is_some() || reasoning_effort.is_some()) {
+            ignored
+                .push("enable_thinking with a forced tool call (the call opens the reply)".into());
+        }
+        enable_thinking = Some(false);
+        reasoning_effort = Some(Qwen4Effort::Off);
+    }
+    let offered: Vec<JsonValue> = tools
+        .filter(|_| policy.offers)
+        .and_then(JsonValue::as_array)
+        .map(<[JsonValue]>::to_vec)
+        .unwrap_or_default();
+    let opts = Qwen4ChatOptions {
+        add_generation_prompt,
+        enable_thinking,
+        reasoning_effort,
+        preserve_thinking,
+    };
+    let mut segs = format_qwen4_segments(&msgs, &offered, &opts)?;
+
+    if continue_final {
+        let final_content = msgs.last().and_then(|m| m.get("content"));
+        if let Some(JsonValue::Array(parts)) = final_content {
+            if parts
+                .iter()
+                .any(|p| p.get("type").and_then(JsonValue::as_str) != Some("text"))
+            {
+                return Err(
+                    "continue_final_message: the final message must be text (it holds an image or a video)".into(),
+                );
+            }
+        }
+        // cut right after the final message's content: its closing scaffolding goes
+        while segs.last().is_some_and(|s| {
+            s.allow_special && s.tag.ends_with("/role") && !s.text.starts_with("<|im_start|>")
+        }) {
+            segs.pop();
+        }
+    }
+
+    let mut forced_prefix = String::new();
+    match policy.placement(qwen4_reasoning_open(&segs), format.can_force(&force_name)) {
+        ForcePlace::FpPlace => {
+            forced_prefix = format.forced_prefix(&force_name);
+            // the call opening is scaffolding, the function name is data
+            let open = format!("{TOOL_CALL_OPEN}\n");
+            let (sp, dt) = match forced_prefix.strip_prefix(open.as_str()) {
+                Some(rest) => (open.as_str(), rest),
+                None => match forced_prefix.strip_prefix(format.tool_open.as_str()) {
+                    Some(rest) => (format.tool_open.as_str(), rest),
+                    None => ("", forced_prefix.as_str()),
+                },
+            };
+            for (text, allow_special) in [(sp, true), (dt, false)] {
+                if !text.is_empty() {
+                    segs.push(Qwen4Segment {
+                        text: text.to_string(),
+                        allow_special,
+                        trainable: false,
+                        tag: "forced",
+                    });
+                }
+            }
+        }
+        ForcePlace::FpInReasoning => {
+            ignored.push("tool_choice with a template that always reasons (not forced)".into())
+        }
+        ForcePlace::FpCannotWrite => ignored.push(
+            "tool_choice=required with a model whose calls open with their name (not forced; name the function to force it)".into(),
+        ),
+        ForcePlace::FpNone => {}
+    }
 
     Ok(ChatPrompt {
-        reasoning_open: reasoning_open(&text),
-        text,
-        tools: parse_tools,
+        reasoning_open: qwen4_reasoning_open(&segs),
+        text: render_qwen4_string(&segs),
+        tools: parse_tools(body, tools, policy),
         forced_prefix,
         single_call: flag(body, "parallel_tool_calls") == Some(false),
         continue_final,
         ignored,
         media,
+        segments: Some(segs),
     })
 }
 
