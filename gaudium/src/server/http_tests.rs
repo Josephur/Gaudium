@@ -7,7 +7,8 @@ use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::engine::{GenParams, GenReport};
+use crate::engine::{DecodeRecipe, GenParams, GenReport, PreparedDecodeRecipe};
+use super::recipe_prepare::RECIPE_IDLE_DWELL;
 
 /// The plain text completion endpoints, on this file's harness.
 #[path = "completion_http_tests.rs"]
@@ -45,6 +46,11 @@ struct ScriptedTier {
     last: Option<crate::engine::qwen3::host_tier::TierReport>,
     /// `idle_work` calls, with the number of waiting requests each saw.
     idle_waiting: Vec<u64>,
+    recipe_attempts: Vec<u64>,
+    recipe_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    idle_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    recipe_jobs: Vec<u64>,
+    recipe_results: VecDeque<Result<PreparedDecodeRecipe, String>>,
     releases: u64,
     /// The generation stops after this many tokens until the test clears it (`paused` is set
     /// while it waits).
@@ -99,8 +105,34 @@ impl GenEngine for ScriptedEngine {
         Some(self.prefix)
     }
 
+    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
+        self.tier.lock().unwrap().recipe_jobs.iter().copied().map(DecodeRecipe::Plain).collect()
+    }
+
+    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
+        let DecodeRecipe::Plain(chunk) = job else { panic!("unexpected test recipe") };
+        let (gate, result) = {
+            let mut tier = self.tier.lock().unwrap();
+            tier.recipe_attempts.push(*chunk);
+            (tier.recipe_gate.take(), tier.recipe_results.pop_front())
+        };
+        if let Some((started, finish)) = gate {
+            started.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        result.unwrap_or(Ok(PreparedDecodeRecipe::Built))
+    }
+
     fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
-        self.tier.lock().unwrap().idle_waiting.push(waiting());
+        let idle_gate = {
+            let mut tier = self.tier.lock().unwrap();
+            tier.idle_waiting.push(waiting());
+            tier.idle_gate.take()
+        };
+        if let Some((started, finish)) = idle_gate {
+            started.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
     }
 
     fn before_release(&mut self) {
@@ -375,6 +407,7 @@ fn harness_with(
             max_ctx: 16384,
             cache_dir: None,
             no_cache: true,
+            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: mock.as_ref().map(|m| m.1),
             idle_park_secs: 0,
@@ -440,6 +473,7 @@ fn harness_with(
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -467,6 +501,414 @@ fn harness_with(
         images,
         tier,
     }
+}
+
+fn queue_recipes(state: &AppState, chunks: &[u64]) {
+    let mut slot = state.slot.lock().unwrap();
+    slot.last_activity = Instant::now() - RECIPE_IDLE_DWELL;
+    slot.decode_recipes = chunks.iter().copied().map(DecodeRecipe::Plain).map(Into::into).collect();
+}
+
+fn await_recipe_case(why: &str, predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "{why}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn engine_for_test_load(state: &AppState) -> Box<dyn GenEngine> {
+    let mut s = state.slot.lock().unwrap();
+    s.lifecycle = Lifecycle::Parked;
+    s.engine.take().unwrap()
+}
+
+#[test]
+fn recipe_modes_are_dispatched_during_the_actual_model_load() {
+    use RecipePreparation::*;
+    for mode in [OnDemand, Eager, Idle] {
+        let mut h = harness();
+        Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = mode;
+        let engine = engine_for_test_load(&h.state);
+        h.tier.lock().unwrap().recipe_jobs = vec![2, 3];
+        thread::scope(|scope| {
+            let gate = (mode == Eager).then(|| {
+                let (started, compiling) = std::sync::mpsc::channel();
+                let (finish, release) = std::sync::mpsc::channel();
+                h.tier.lock().unwrap().recipe_gate = Some((started, release));
+                (compiling, finish)
+            });
+            let s = &h.state;
+            let load = scope.spawn(move || s.ensure_loaded_using(0, true, &|| false, &|| false, |_| Ok(engine)));
+            if let Some((compiling, finish)) = gate {
+                compiling.recv_timeout(Duration::from_secs(5)).unwrap();
+                {
+                    let slot = h.state.slot.lock().unwrap();
+                    assert!(matches!(slot.lifecycle, Lifecycle::Loading(0)));
+                    assert!(slot.engine.is_none());
+                }
+                finish.send(()).unwrap();
+            }
+            load.join().unwrap().unwrap();
+        });
+        let mut slot = h.state.slot.lock().unwrap();
+        assert!(matches!(slot.lifecycle, Lifecycle::Ready(0)));
+        assert_eq!(slot.decode_recipes.len(), if mode == Idle { 2 } else { 0 });
+        assert_eq!(h.tier.lock().unwrap().recipe_attempts, if mode == Eager { vec![2, 3] } else { vec![] });
+        slot.last_activity = Instant::now() - RECIPE_IDLE_DWELL;
+        drop(slot);
+        h.state.idle_recipe_tick(&|| false);
+        if mode == Idle {
+            assert_eq!(h.tier.lock().unwrap().recipe_attempts, [2]);
+        }
+    }
+}
+
+#[test]
+fn eager_load_uses_preparation_cancellation_not_queue_wait_cancellation() {
+    for (wait_cancelled, prepare_cancelled, expected) in [(true, false, vec![2, 3]), (false, true, vec![])] {
+        let mut h = harness();
+        Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = RecipePreparation::Eager;
+        let engine = engine_for_test_load(&h.state);
+        h.tier.lock().unwrap().recipe_jobs = vec![2, 3];
+        h.state.ensure_loaded_using(0, true, &|| wait_cancelled, &|| prepare_cancelled, |_| Ok(engine)).unwrap();
+        assert_eq!(h.tier.lock().unwrap().recipe_attempts, expected);
+    }
+}
+
+#[test]
+fn a_park_request_interrupts_an_eager_load_at_the_next_recipe_boundary() {
+    let mut h = harness();
+    Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = RecipePreparation::Eager;
+    let engine = engine_for_test_load(&h.state);
+    let (started, compiling) = std::sync::mpsc::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    {
+        let mut tier = h.tier.lock().unwrap();
+        tier.recipe_jobs = vec![2, 3];
+        tier.recipe_gate = Some((started, release));
+    }
+    let state = &h.state;
+    thread::scope(|scope| {
+        let load = scope.spawn(move || state.ensure_loaded_using(0, true, &|| false, &|| false, |_| Ok(engine)));
+        compiling.recv_timeout(Duration::from_secs(5)).unwrap();
+        let park = scope.spawn(|| state.park(true, "test park during eager load"));
+        await_recipe_case("park claimed the card", || state.turn.parks.load(Ordering::SeqCst) > 0);
+        assert!(!park.is_finished());
+        finish.send(()).unwrap();
+        load.join().unwrap().unwrap();
+        park.join().unwrap().unwrap();
+    });
+    assert_eq!(h.tier.lock().unwrap().recipe_attempts, [2]);
+    assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Parked));
+}
+
+#[test]
+fn half_closed_http_clients_can_read_the_reply_in_every_recipe_mode() {
+    for mode in [RecipePreparation::OnDemand, RecipePreparation::Eager, RecipePreparation::Idle] {
+        for stream in [false, true] {
+            let mut h = harness();
+            Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = mode;
+            h.script("Answer.");
+            let op = h.state.card_op.lock().unwrap();
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"stream":{stream}}}"#);
+            let mut c = send_raw(&h.state, "/v1/chat/completions", &body);
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            drop(op);
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200"), "{mode:?} stream={stream} {raw}");
+            if stream {
+                assert!(raw.contains("[DONE]") && !raw.contains("was cancelled"), "{raw}");
+            } else {
+                assert!(raw.contains("Answer."), "{raw}");
+            }
+            assert_eq!(h.prompts.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_explicit_cancel_during_the_load_path_is_rechecked_before_generation() {
+    let h = harness();
+    let op = h.state.card_op.lock().unwrap();
+    let mut c = send_raw(&h.state, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+    await_recipe_case("request reached ensure_loaded", || h.state.turn.blockers.load(Ordering::SeqCst) > 0);
+    let id = h.queued_request("");
+    h.state.cancels.lock().unwrap().get(&id).unwrap().cancel();
+    drop(op);
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 409"), "{raw}");
+    assert!(h.prompts.lock().unwrap().is_empty());
+}
+
+fn recipe_test_queue(h: &mut Harness, label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gaudium-recipe-{label}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("queue")).unwrap();
+    let state = Arc::get_mut(&mut h.state).unwrap();
+    state.card = Some(card_queue::CardQueue::new(card_queue::tests::test_config(&dir)));
+    dir
+}
+
+#[test]
+fn an_external_ticket_does_not_suppress_either_kind_of_existing_idle_work() {
+    for (mode, prefill) in [(RecipePreparation::OnDemand, false), (RecipePreparation::Eager, true), (RecipePreparation::Idle, false)] {
+        let cache = Arc::new(crate::cache_ram::SharedCache::new(8 << 30, 256 << 20, false, false));
+        let mut h = harness_with_cache(Some(cache));
+        Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = mode;
+        let dir = recipe_test_queue(&mut h, if prefill { "turn" } else { "save" });
+        let cq = h.state.card.as_ref().unwrap();
+        card_queue::tests::grant_test_turn(cq);
+        std::fs::write(dir.join("queue/external"), "owner=other/test
+pid=999
+").unwrap();
+        assert_eq!(h.state.recipe_card_facts(), (true, true));
+        if prefill {
+            *h.state.turn.job.lock().unwrap() = Some(turn_prefill::TurnJob { idx: 0, ids: vec![1] });
+            h.script("Prefix.");
+        } else {
+            h.state.slot.lock().unwrap().idle_due = true;
+        }
+        if mode == RecipePreparation::Idle {
+            queue_recipes(&h.state, &[2]);
+            h.state.idle_recipe_tick(&|| false);
+            assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        } else {
+            h.state.idle_work();
+        }
+        if prefill {
+            assert!(h.state.turn.job.lock().unwrap().is_none());
+            assert_eq!(h.prompts.lock().unwrap().len(), 1);
+        } else {
+            assert!(!h.state.slot.lock().unwrap().idle_due);
+            assert_eq!(h.tier.lock().unwrap().idle_waiting, [0]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn idle_recipe_resamples_queue_and_shutdown_after_running_prior_idle_work() {
+    for external in [true, false] {
+        let cache = Arc::new(crate::cache_ram::SharedCache::new(8 << 30, 256 << 20, false, false));
+        let mut h = harness_with_cache(Some(cache));
+        let dir = recipe_test_queue(&mut h, if external { "arriving" } else { "stop" });
+        let cq = h.state.card.as_ref().unwrap();
+        assert_eq!(h.state.recipe_card_facts(), (false, false));
+        card_queue::tests::grant_test_turn(cq);
+        assert_eq!(h.state.recipe_card_facts(), (true, false));
+        queue_recipes(&h.state, &[2]);
+        h.state.slot.lock().unwrap().idle_due = true;
+        let (started, saving) = std::sync::mpsc::channel();
+        let (finish, resume) = std::sync::mpsc::channel();
+        h.tier.lock().unwrap().idle_gate = Some((started, resume));
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let tick = scope.spawn(|| h.state.idle_recipe_tick(&|| stop.load(Ordering::SeqCst)));
+            saving.recv_timeout(Duration::from_secs(5)).unwrap();
+            if external {
+                std::fs::write(dir.join("queue/external"), "owner=other/test
+pid=999
+").unwrap();
+            } else {
+                stop.store(true, Ordering::SeqCst);
+            }
+            finish.send(()).unwrap();
+            tick.join().unwrap();
+        });
+        assert_eq!(h.tier.lock().unwrap().idle_waiting, [0]);
+        assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        if external {
+            assert_eq!(h.state.recipe_card_facts(), (true, true));
+            let engine = h.state.slot.lock().unwrap().engine.take().unwrap();
+            h.tier.lock().unwrap().recipe_jobs = vec![2];
+            h.state.prepare_eager_recipes(&*engine, "tags", &|| false, &|| false).unwrap();
+            assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+            h.state.slot.lock().unwrap().engine = Some(engine);
+            std::fs::remove_file(dir.join("queue/external")).unwrap();
+            card_queue::tests::lose_test_turn(cq);
+            h.state.idle_recipe_tick(&|| false);
+            assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn preparation_flag_modes_and_incompatible_cache_options() {
+    use RecipePreparation::*;
+    assert_eq!(RecipePreparation::default(), OnDemand);
+    for (arg, mode) in [("on-demand", OnDemand), ("eager", Eager), ("idle", Idle)] {
+        assert_eq!(arg.parse::<RecipePreparation>(), Ok(mode));
+        assert!(validate_recipe_preparation(mode, false, true, false).is_ok());
+    }
+    assert!("background".parse::<RecipePreparation>().is_err());
+    for mode in [Eager, Idle] {
+        assert!(validate_recipe_preparation(mode, false, false, false).unwrap_err().contains("requires a recipe cache"));
+        assert!(validate_recipe_preparation(mode, false, true, true).unwrap_err().contains("--check-placement"));
+    }
+    assert!(validate_recipe_preparation(OnDemand, false, false, true).is_ok());
+    assert!(validate_recipe_preparation(Idle, true, false, false).is_ok());
+}
+
+#[test]
+fn idle_recipe_work_yields_to_a_request_then_resumes_after_it_leaves() {
+    let Harness { state, tier, .. } = harness();
+    queue_recipes(&state, &[2, 3]);
+    let (started, compiling) = std::sync::mpsc::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    tier.lock().unwrap().recipe_gate = Some((started, release));
+
+    std::thread::scope(|scope| {
+        let idle = scope.spawn(|| state.idle_recipe_tick(&|| false));
+        compiling.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = WaitTicket::enter(&state, 0);
+        assert!(state.card_op.try_lock().is_err());
+        state.idle_recipe_tick(&|| false);
+        finish.send(()).unwrap();
+        idle.join().unwrap();
+        state.idle_recipe_tick(&|| false);
+        assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+        drop(request);
+        let operation = state.cancel_turn_prefill();
+        state.idle_recipe_tick(&|| false);
+        assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+        drop(operation);
+    });
+
+    tier.lock().unwrap().recipe_results.push_back(Ok(PreparedDecodeRecipe::Contended));
+    state.idle_recipe_tick(&|| false);
+    assert!(state.card_op.try_lock().is_ok());
+    state.idle_recipe_tick(&|| false);
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3]);
+    // Advance this job's timer without making the test wait for a real retry.
+    state.slot.lock().unwrap().decode_recipes.front_mut().unwrap().ready_at = Instant::now();
+    state.idle_recipe_tick(&|| false);
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3, 3]);
+    assert!(state.slot.lock().unwrap().decode_recipes.is_empty());
+}
+
+#[test]
+fn recipe_admission_observes_foreground_and_card_facts() {
+    let Harness { state, tier, .. } = harness();
+    queue_recipes(&state, &[2]);
+    {
+        let _op = state.card_op.lock().unwrap();
+        assert!(!state.prepare_idle_recipe(false, false, false));
+        assert!(!state.prepare_idle_recipe(true, true, false));
+        assert!(!state.prepare_idle_recipe(true, false, true));
+    }
+    state.slot.lock().unwrap().last_activity = Instant::now();
+    state.idle_recipe_tick(&|| false);
+    state.slot.lock().unwrap().last_activity = Instant::now() - RECIPE_IDLE_DWELL;
+    state.slot.lock().unwrap().active_requests = 1;
+    state.idle_recipe_tick(&|| false);
+    state.slot.lock().unwrap().active_requests = 0;
+    // A yielded lane session can wait with no request counted in the slot.
+    assert!(state.lanes.submit_all(0, vec![LaneJob {
+        id: 1,
+        prompt: vec![1],
+        params: GenParams::default(),
+        images: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        out: Box::new(|_| {}),
+    }]));
+    state.idle_recipe_tick(&|| false);
+    assert!(tier.lock().unwrap().recipe_attempts.is_empty());
+    state.lanes.fail_waiting(0, "test ends the lane session");
+    tier.lock().unwrap().recipe_results.push_back(Ok(PreparedDecodeRecipe::Cached));
+    assert!(state.idle_recipe_tick(&|| false));
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+}
+
+#[test]
+fn worker_retries_pending_idle_work_after_a_connection_misses_the_lock() {
+    let cache = Arc::new(crate::cache_ram::SharedCache::new(8 << 30, 256 << 20, false, false));
+    let h = harness_with_cache(Some(cache));
+    let state = &h.state;
+    queue_recipes(state, &[2, 3]);
+    {
+        let _op = state.card_op.lock().unwrap();
+        state.slot.lock().unwrap().idle_due = true;
+        assert!(!state.prepare_idle_recipe(true, false, false));
+        assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        state.slot.lock().unwrap().idle_due = false;
+        *state.turn.job.lock().unwrap() = Some(turn_prefill::TurnJob { idx: 0, ids: vec![1] });
+        h.script("Prefix.");
+        assert!(!state.prepare_idle_recipe(true, false, false));
+        assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        state.slot.lock().unwrap().idle_due = true;
+        state.idle_work();
+        assert!(state.slot.lock().unwrap().idle_due);
+        assert!(state.turn.job.lock().unwrap().is_some());
+        assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+    }
+    assert!(h.tier.lock().unwrap().idle_waiting.is_empty());
+    state.idle_recipe_tick(&|| false);
+    assert!(!state.slot.lock().unwrap().idle_due);
+    assert!(state.turn.job.lock().unwrap().is_none());
+    assert_eq!(h.prompts.lock().unwrap().len(), 1);
+    let tier = h.tier.lock().unwrap();
+    assert_eq!(tier.idle_waiting, [0]);
+    assert_eq!(tier.recipe_attempts, [2]);
+}
+
+#[test]
+fn eager_pass_runs_before_ready_and_yields_or_falls_back_between_jobs() {
+    let Harness { state, tier, .. } = harness();
+    let engine = {
+        let mut slot = state.slot.lock().unwrap();
+        slot.lifecycle = Lifecycle::Loading(0);
+        slot.engine.take().unwrap()
+    };
+    let _op = state.card_op.lock().unwrap();
+    tier.lock().unwrap().recipe_jobs = vec![2, 3, 4];
+    tier.lock().unwrap().recipe_results = [Ok(PreparedDecodeRecipe::Contended), Err("disk full".into())].into();
+    state.prepare_eager_recipes(&*engine, "tags", &|| false, &|| false).unwrap();
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3, 4]);
+    assert!(matches!(state.slot.lock().unwrap().lifecycle, Lifecycle::Loading(0)));
+
+    // The request disappears after one job. The engine remains available to publish Ready.
+    tier.lock().unwrap().recipe_attempts.clear();
+    let cancelled = || !tier.lock().unwrap().recipe_attempts.is_empty();
+    state.prepare_eager_recipes(&*engine, "tags", &cancelled, &|| false).unwrap();
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+
+    let park = turn_prefill::TurnBlock::claim(&state.turn, true);
+    state.prepare_eager_recipes(&*engine, "tags", &|| false, &|| false).unwrap();
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+    drop(park);
+    assert!(state.prepare_eager_recipes(&*engine, "tags", &|| false, &|| true).is_err());
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+}
+
+#[test]
+fn idle_worker_finishes_current_recipe_before_shutdown_and_park_discards_pending() {
+    let Harness { state, tier, .. } = harness();
+    queue_recipes(&state, &[2, 3, 4]);
+    tier.lock().unwrap().recipe_results.push_back(Err("bad graph".into()));
+    state.idle_recipe_tick(&|| false);
+    assert!(state.slot.lock().unwrap().engine.is_some());
+
+    let (started, compiling) = std::sync::mpsc::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    tier.lock().unwrap().recipe_gate = Some((started, release));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = spawn_idle_recipe_worker(Arc::clone(&state), move || worker_stop.load(Ordering::SeqCst)).unwrap();
+    compiling.recv_timeout(Duration::from_secs(5)).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    assert!(!worker.is_finished());
+    finish.send(()).unwrap();
+    worker.join().unwrap();
+
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3]);
+    assert_eq!(state.slot.lock().unwrap().decode_recipes.len(), 1);
+    state.park(true, "test park").unwrap();
+    assert!(state.slot.lock().unwrap().decode_recipes.is_empty());
+    state.idle_recipe_tick(&|| false);
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3]);
 }
 
 /// The same harness with the call-form family as its model.
@@ -536,6 +978,7 @@ fn model_harness_with(
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -670,6 +1113,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -1804,6 +2248,7 @@ fn served_engine_configuration_follows_the_server_options() {
         max_ctx: 262_144,
         cache_dir: Some(PathBuf::from("/cache")),
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,
@@ -2395,6 +2840,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         max_ctx: 262_144,
         cache_dir: None,
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,
@@ -3115,6 +3561,7 @@ fn lane_harness(n: usize) -> Harness {
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -4090,6 +4537,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         max_ctx: 8192,
         cache_dir: None,
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,
@@ -6026,8 +6474,10 @@ fn the_mock_engine_serves_without_the_card() {
     )
     .unwrap();
     let h = harness_with(None, Some((dir.clone(), 100_000.0)));
+    queue_recipes(&h.state, &[2]);
     let (status, r) = h.chat("");
     assert_eq!(status, 200, "{}", r.dump());
+    assert!(h.state.slot.lock().unwrap().decode_recipes.is_empty());
     let msg = at(&r, &["choices", "0", "message"]);
     // the harness's prompt opens a reasoning block: the mock closes it first
     assert!(s(msg, &["reasoning_content"]).contains("does not reason"), "{}", r.dump());

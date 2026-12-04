@@ -48,25 +48,33 @@ pub(super) struct TurnPrefill {
     /// as waiting, so no prefill starts in front of them (raised under the slot lock; lowered
     /// without it, which can only make a start wait).
     pub blockers: std::sync::atomic::AtomicU64,
+    pub parks: std::sync::atomic::AtomicU64,
 }
 
 /// A card operation's claim on the card while it waits for the operation lock: a running turn
 /// prefill stops at its next tile and none starts until the claim is dropped.
 pub(super) struct TurnBlock<'a> {
     turn: &'a TurnPrefill,
+    parks: bool,
 }
 
 impl<'a> TurnBlock<'a> {
     /// Raises the claim count and stops a running prefill. Call it holding the slot lock.
-    pub fn claim(turn: &'a TurnPrefill) -> Self {
+    pub fn claim(turn: &'a TurnPrefill, parks: bool) -> Self {
         turn.blockers.fetch_add(1, Ordering::SeqCst);
+        if parks {
+            turn.parks.fetch_add(1, Ordering::SeqCst);
+        }
         turn.cancel.store(true, Ordering::SeqCst);
-        Self { turn }
+        Self { turn, parks }
     }
 }
 
 impl Drop for TurnBlock<'_> {
     fn drop(&mut self) {
+        if self.parks {
+            self.turn.parks.fetch_sub(1, Ordering::SeqCst);
+        }
         self.turn.blockers.fetch_sub(1, Ordering::SeqCst);
     }
 }

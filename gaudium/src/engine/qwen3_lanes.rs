@@ -292,7 +292,7 @@ impl LaneFamily {
         Ok(Self::K0 { hashes })
     }
 
-    fn graph(&self, spec: &ModelSpec, lmax: u64, key: &StepKey) -> GraphBuilder {
+    pub(super) fn graph(&self, spec: &ModelSpec, lmax: u64, key: &StepKey) -> GraphBuilder {
         let (ts, nch, sampled) = (&key.0, key.1, key.2);
         match self {
             Self::K0 { hashes } => {
@@ -448,28 +448,11 @@ impl LanePlan {
             act_specs.insert(name, bytes);
         }
         let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
-        // every slot-rows combination of every width at one chunk (and with `compile_all` at
-        // every chunk count), and the widest step at every chunk (it sizes the workspace)
-        let widest_rows = vec![family.rows().1; n];
-        let mut keys: Vec<StepKey> = Vec::new();
-        let fams: &[bool] = if sampler { &[false, true] } else { &[false] };
-        for &sm in fams {
-            let chunk_counts = if compile_all {
-                step_chunk_counts(max_chunks)
-            } else {
-                vec![1]
-            };
-            for nch in chunk_counts {
-                for b in 1..=n as u64 {
-                    for ts in family.slot_rows(b) {
-                        keys.push((ts, nch, sm));
-                    }
-                }
-            }
-            if !compile_all && max_chunks > 1 {
-                keys.push((widest_rows.clone(), max_chunks, sm));
-            }
-        }
+        // All slot shapes at one chunk (all buckets with `compile_all`), and the widest
+        // step at the largest chunk count to size the workspace.
+        let resident_keys = recipe_keys(&family, n, max_chunks, sampler, false);
+        let cache_keys = compile_all.then(|| recipe_keys(&family, n, max_chunks, sampler, true));
+        let keys = cache_keys.as_deref().unwrap_or(&resident_keys);
         let t0 = Instant::now();
         let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
         let mut cached = crate::synapse::graph::load_cached_parallel(
@@ -499,8 +482,10 @@ impl LanePlan {
             } else {
                 built += 1;
             }
-            max_ws = max_ws.max(r.ws_size);
-            eager.push((key.clone(), r));
+            if cache_keys.is_none() || resident_keys.contains(key) {
+                max_ws = max_ws.max(r.ws_size);
+                eager.push((key.clone(), r));
+            }
         }
         if verbose {
             eprintln!(
@@ -536,6 +521,48 @@ impl LanePlan {
 
 /// Key of a batched step recipe: every slot's rows (widest first), the chunk count, sampled.
 pub(super) type StepKey = (Vec<u64>, u64, bool);
+
+fn recipe_keys(
+    family: &LaneFamily,
+    n: usize,
+    max_chunks: u64,
+    sampled: bool,
+    all_chunks: bool,
+) -> Vec<StepKey> {
+    let mut keys = Vec::new();
+    let families: &[bool] = if sampled { &[false, true] } else { &[false] };
+    let chunks = if all_chunks {
+        step_chunk_counts(max_chunks)
+    } else {
+        vec![1]
+    };
+    for &samp in families {
+        for &nch in &chunks {
+            for b in 1..=n as u64 {
+                for ts in family.slot_rows(b) {
+                    keys.push((ts, nch, samp));
+                }
+            }
+        }
+        if !all_chunks && max_chunks > 1 {
+            keys.push((vec![family.rows().1; n], max_chunks, samp));
+        }
+    }
+    keys
+}
+
+impl LaneRt {
+    pub(super) fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
+        if self.fresh {
+            return Vec::new();
+        }
+        recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
+            .into_iter()
+            .filter(|key| !self.recipes.contains_key(key))
+            .map(|(rows, nch, sampled)| crate::engine::DecodeRecipe::Lane(rows, nch, sampled))
+            .collect()
+    }
+}
 
 /// Key of a prepared batched launch: the recipe, and the lane and state parity of every slot.
 type LaunchKey = (StepKey, Vec<u8>, Vec<u8>);

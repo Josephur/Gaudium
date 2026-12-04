@@ -2789,6 +2789,59 @@ impl Inkling2Engine {
         self.hbm_bytes
     }
 
+    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        use super::DecodeRecipe::*;
+        let mut jobs = Vec::new();
+        if self.samp_ready && self.head_samp.is_none() {
+            jobs.push(InklingSampledHead);
+        }
+        if self.mtp.is_some() && !self.mtp_has_ctx(self.spec_rows) {
+            jobs.push(InklingDraftContext(self.spec_rows));
+        }
+        let mut widths = vec![1, self.spec_rows.max(1)];
+        widths.dedup();
+        for bucket in super::gemma4::recipes::step_buckets(self.max_chunks) {
+            for &rows in &widths {
+                if !self.step_recipes.contains_key(&(rows, bucket)) {
+                    jobs.push(InklingStep { rows, bucket, sampled: false });
+                }
+                if self.samp_ready && !self.step_samp_recipes.contains_key(&(rows, bucket)) {
+                    jobs.push(InklingStep { rows, bucket, sampled: true });
+                }
+            }
+            jobs.extend(self.mtp_block_jobs(bucket));
+        }
+        jobs
+    }
+
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        super::recipe_prepare::prepare(
+            || self.describe_decode_recipe(job),
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
+    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
+        use super::DecodeRecipe::*;
+        Ok(match *job {
+            InklingStep { rows, bucket, sampled: true } => {
+                try_build_step_graph_samp(&self.dims, self.max_ctx, bucket, rows, &self.samp_elf_hashes)?
+            }
+            InklingStep { rows, bucket, sampled: false } => {
+                try_build_step_graph(&self.dims, self.max_ctx, bucket, rows, &self.elf_hashes)?
+            }
+            InklingDraft(bucket, sampled) => self.mtp_block_graph(bucket, sampled),
+            InklingDraftContext(rows) => self.mtp_ctx_graph(rows),
+            InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
+            _ => return Err("invalid Inkling 2 decode recipe key".into()),
+        })
+    }
+
     fn compile(&self, gb: &GraphBuilder, what: &str) -> Result<CompiledRecipe, String> {
         let t0 = Instant::now();
         let mut r = gb
@@ -2838,13 +2891,7 @@ impl Inkling2Engine {
             if self.step_samp_recipes.contains_key(&(rows, bucket)) {
                 return Ok(());
             }
-            let gb = try_build_step_graph_samp(
-                &self.dims,
-                self.max_ctx,
-                bucket,
-                rows,
-                &self.samp_elf_hashes,
-            )?;
+            let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: true })?;
             let r = self.compile(
                 &gb,
                 &format!("sampled decode step ({rows} rows, {bucket} chunks)"),
@@ -2856,7 +2903,7 @@ impl Inkling2Engine {
         if self.step_recipes.contains_key(&(rows, bucket)) {
             return Ok(());
         }
-        let gb = try_build_step_graph(&self.dims, self.max_ctx, bucket, rows, &self.elf_hashes)?;
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: false })?;
         let r = self.compile(&gb, &format!("decode step ({rows} rows, {bucket} chunks)"))?;
         let prepared = self.prepare_step(&r)?;
         self.step_recipes.insert((rows, bucket), (r, prepared));
@@ -2868,7 +2915,7 @@ impl Inkling2Engine {
             return Ok(0.0);
         }
         let t0 = Instant::now();
-        let gb = build_head_graph_samp(&self.dims, &self.samp_elf_hashes);
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingSampledHead)?;
         let r = self.compile(&gb, "sampled head")?;
         self.head_samp = Some(r);
         Ok(t0.elapsed().as_secs_f64() * 1000.0)

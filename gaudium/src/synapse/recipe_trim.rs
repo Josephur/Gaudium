@@ -647,6 +647,72 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_recipe_writers_publish_only_complete_entries() {
+        let root = tmp("publish");
+        let cache = RecipeCache::at_dir(&root);
+        let fp = format!("{H1}{}", "0".repeat(48));
+        let other = format!("{H2}{}", "0".repeat(48));
+        let writer = cache.test_compile_lock(&fp);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(cache.try_compile_lock(&fp).unwrap().is_none());
+                let _other_writer = cache.test_compile_lock(&other);
+            }).join().unwrap();
+            cache.publish(&writer, "step", &fp, |path| {
+                fs::write(path, b"complete")?;
+                assert!(!cache.contains_verified("step", &fp));
+                cache.reclaim_abandoned_stages()?;
+                assert!(path.exists());
+                Ok(())
+            }).unwrap();
+        });
+        drop(writer);
+        let writer = cache.test_compile_lock(&fp);
+        assert!(cache.contains_verified("step", &fp));
+        assert!(!cache.contains_verified("step", &other));
+        let published = cache.recipe_path("step", &fp).unwrap();
+        assert_eq!(fs::read(&published).unwrap(), b"complete");
+        let failed = cache.publish(&writer, "step", &fp, |path| {
+            fs::write(path, b"partial")?;
+            Err(io::Error::other("interrupted serialization"))
+        });
+        assert!(failed.is_err());
+        assert!(cache.contains_verified("step", &fp));
+        assert_eq!(fs::read(&published).unwrap(), b"complete");
+
+        // A failed process leaves its staged file in the shard directory. As long as a
+        // writer holds the shard the sweep leaves it alone, then removes it on the next pass.
+        let orphan = root.join(".compile-locks").join(format!("{}.stage", &fp[..2]));
+        fs::create_dir(&orphan).unwrap();
+        cache.reclaim_abandoned_stages().unwrap();
+        assert!(orphan.is_dir());
+        drop(writer);
+        cache.reclaim_abandoned_stages().unwrap();
+        assert!(!orphan.exists());
+
+        fs::write(&published, b"corrupt").unwrap();
+        assert!(!cache.contains_verified("step", &fp));
+        let rep = trim_at(&root, &opts(0, 0), u64::MAX / 2, true).unwrap();
+        assert_eq!(rep.evicted, 1, "preparation and verification leave the entry evictable");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_offcard_writer_wait_has_a_deadline_and_observes_shutdown() {
+        let root = tmp("lock-deadline");
+        let cache = RecipeCache::at_dir(&root);
+        let fp = format!("{H1}{}", "0".repeat(48));
+        let writer = cache.test_compile_lock(&fp);
+        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        assert!(cache.compile_lock_until(&fp, deadline, || false).unwrap().is_none());
+        assert!(std::time::Instant::now() >= deadline);
+        drop(writer);
+        assert!(cache.compile_lock_until(&fp, deadline, || true).unwrap().is_none());
+        assert!(cache.try_compile_lock(&fp).unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn keep_window_and_clock_skew_protect() {
         let d = tmp("keep");
         entry(&d, "recent", H1, 100, NOW - 3600);
@@ -739,6 +805,12 @@ mod tests {
         let cache = RecipeCache::at_dir(&d);
         let names: Vec<String> = (0..8).map(|i| format!("race{i}")).collect();
         let fp = format!("{H3}{}", "2".repeat(48));
+        struct StopTrim<'a>(&'a AtomicBool);
+        impl Drop for StopTrim<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let stop = AtomicBool::new(false);
         let (mut hits, mut misses, mut rounds) = (0u64, 0u64, 0usize);
         std::thread::scope(|s| {
@@ -748,13 +820,13 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             });
+            let _stop_on_scope_exit = StopTrim(&stop);
             while rounds < 20_000 && (hits < 20 || misses < 20) {
                 let n = &names[rounds % names.len()];
                 let body = vec![(rounds % 251) as u8; 2048];
                 rounds += 1;
-                // written the way a compile writes: the recipe, then its sidecar
-                let _ = fs::write(d.join(format!("{n}-{H3}.recipe")), &body);
-                let _ = cache.record_sha256(n, &fp);
+                let writer = cache.test_compile_lock(&fp);
+                let _ = cache.publish(&writer, n, &fp, |path| fs::write(path, &body));
                 match cache.lookup_verified(n, &fp) {
                     // the load reads the file again by its path: gone is a miss
                     Some(p) => match fs::read(&p) {
@@ -770,7 +842,6 @@ mod tests {
                     None => misses += 1,
                 }
             }
-            stop.store(true, Ordering::Relaxed);
         });
         assert!(
             hits > 0 && misses > 0,

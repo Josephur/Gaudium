@@ -328,13 +328,17 @@ fn print_usage() {
          \x20                       Sampling settings are accepted, not applied\n\
          \x20 --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to\n\
          \x20                       100000); the prefill takes 20 ms + 4000 prompt tokens a second\n\
-         \x20 --build-cache         With --serve: compile every recipe the served models load into\n\
-         \x20                       the recipe cache and exit, without opening the card and without\n\
-         \x20                       listening (safe beside a running server). Each model takes the\n\
-         \x20                       engine configuration a load of it takes, so a start after it\n\
-         \x20                       compiles nothing. Run it with the server's own options after any\n\
-         \x20                       change to kernels, graphs or contexts\n\
+         \x20 --build-cache         With --serve: prepare recipes for the configured models and\n\
+         \x20                       exit, without opening the card or listening. Use the same\n\
+         \x20                       model, kernels, context and drafter options as the server.\n\
          \x20 --build-cache-only <id>  The same for one served model id (repeatable)\n\
+         \x20 --prepare-recipes <on-demand|eager|idle>\n\
+         \x20                       Deferred decode recipes: compile on first use (default),\n\
+         \x20                       before the model is marked ready (eager), or one recipe\n\
+         \x20                       at a time after three quiet seconds (idle). Eager and idle\n\
+         \x20                       require a recipe cache. Work yields at recipe boundaries.\n\
+         \x20                       If eager preparation stops early, missing recipes remain\n\
+         \x20                       on demand. See docs/reference.md.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
          \x20 --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like\n\
          \x20                       the one before it prefills only the rest, with the same output\n\
@@ -3561,6 +3565,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
     let mut build_cache = false;
+    let mut recipe_preparation = gaudium::server::RecipePreparation::default();
     let mut build_cache_only: Vec<String> = Vec::new();
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
@@ -3818,6 +3823,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 mock_speed = Some(gaudium::engine::mock::parse_speed(&s)?);
             }
             "--build-cache" => build_cache = true,
+            "--prepare-recipes" => recipe_preparation = next_val(&mut i, "--prepare-recipes")?.parse()?,
             "--build-cache-only" => {
                 build_cache = true;
                 build_cache_only.push(next_val(&mut i, "--build-cache-only")?);
@@ -4204,6 +4210,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         max_ctx,
         cache_dir,
         no_cache,
+        recipe_preparation,
         lazy,
         mock_engine,
         idle_park_secs: if card_queue.is_some() { 0 } else { idle_park_secs },

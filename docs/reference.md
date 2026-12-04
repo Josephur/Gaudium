@@ -299,13 +299,17 @@ Serve options:
                         Sampling settings are accepted, not applied
   --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second
-  --build-cache         With --serve: compile every recipe the served models load into
-                        the recipe cache and exit, without opening the card and without
-                        listening (safe beside a running server). Each model takes the
-                        engine configuration a load of it takes, so a start after it
-                        compiles nothing. Run it with the server's own options after any
-                        change to kernels, graphs or contexts
+  --build-cache         With --serve: prepare recipes for the configured models and
+                        exit, without opening the card or listening. Use the same
+                        model, kernels, context and drafter options as the server.
   --build-cache-only <id>  The same for one served model id (repeatable)
+  --prepare-recipes <on-demand|eager|idle>
+                        Deferred decode recipes: compile on first use (default),
+                        before the model is marked ready (eager), or one recipe
+                        at a time after three quiet seconds (idle). Eager and idle
+                        require a recipe cache. Work yields at recipe boundaries.
+                        If eager preparation stops early, missing recipes remain
+                        on demand. See docs/reference.md.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
   --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like
                         the one before it prefills only the rest, with the same output
@@ -1206,6 +1210,40 @@ request after the images giving the fresh engine's tokens; exit status 0 = all p
   -- <options>          Further --generate options for every row
 ```
 <!-- help:end -->
+
+## Preparing server decode recipes
+
+Pass `--prepare-recipes eager` after `--serve` to prepare the loaded model's deferred
+decode steps before it reports ready. This runs at each model load, including the first
+request with `--lazy`. It skips files with valid checksums and recipes whose cache writer
+lock is busy. A failed recipe is logged and left for first use while later recipes are
+still attempted. Request cancellation, an
+explicit park, or another card-queue member can also end the pass at the next recipe boundary.
+The loaded model can serve any remaining recipes on demand. On server shutdown, the engine
+finishes the current compiler call and releases the card.
+
+`--prepare-recipes idle` starts preparing recipes for the resident model after three quiet
+seconds. Requests, card operations, other card-queue members, host-cache saves, and pending
+turn prefill have priority. Preparation pauses at a recipe boundary and resumes when the
+model is idle again. An arriving request can wait for the current recipe to finish. Once
+admitted, it can compile its own missing recipe even when another process holds the cache
+writer lock. In that case it uses the recipe in memory and leaves cache publication to the
+writer. Idle mode backs off before retrying a busy cache entry. `--prepare-recipes on-demand`
+is the default.
+
+The preparation pass covers plain, sampled, speculative and batched decode recipes as
+supported by the loaded model, including its configured context and draft widths. Prepared
+entries can be evicted by the cache trim. Request-shaped prefill and media graphs can still
+compile on first use, as can batched recipes under `--profile-steps`, which requires fresh
+compilation. Eager and idle require an enabled recipe cache and cannot be combined with
+`--check-placement`.
+
+To prepare recipes without using the card, run `--serve --build-cache` with the same
+model, drafter, context, kernel and cache options. The off-card pass supports Qwen and
+Gemma 4. It cannot see free device memory when choosing a prefill tile or enumerate the
+shapes of future requests. Use `--build-cache-only <id>` to prepare particular models.
+The off-card builder waits up to two seconds for a busy cache writer. If the lock is
+still busy, rerun the command after it is released. Completed recipes stay in the cache.
 
 ## Variables read only by the tests
 

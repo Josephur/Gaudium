@@ -2173,7 +2173,7 @@ impl Qwen3Engine {
             RecipeCache::at_dir(dir)
         } else {
             RecipeCache::from_env()
-        };
+        }.for_offcard_build(plan_only);
 
         if cfg.verbose || plan_only {
             if plan_only {
@@ -2320,8 +2320,12 @@ impl Qwen3Engine {
                     r.ws_size as f64 / (1024.0 * 1024.0)
                 );
             }
-            max_ws = max_ws.max(r.ws_size);
-            step_recipes.insert(nch, r);
+            // The off-card pass also fills deferred chunks. Their workspaces do not
+            // enlarge the resident plan or the smaller-image validation limit.
+            if crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none()) {
+                max_ws = max_ws.max(r.ws_size);
+                step_recipes.insert(nch, r);
+            }
         }
 
         let mut attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe> = HashMap::new();
@@ -2359,6 +2363,15 @@ impl Qwen3Engine {
         )?;
         if let Some(s) = &samp {
             max_ws = max_ws.max(s.max_ws());
+            if plan_only {
+                // The resident load only needs the sizing recipes in memory. Compile the
+                // remaining sampled steps for disk and release each handle here.
+                for nch in (1..=max_chunks).filter(|nch| !samp_eager.contains(nch)) {
+                    s.step_graph(&spec, max_ctx, nch)
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
+                }
+            }
         }
         let mut specdec = match &cfg.spec {
             Some(sc) => Some(spec::SpecRuntime::prepare(
@@ -2400,6 +2413,13 @@ impl Qwen3Engine {
         };
         if let Some(sd) = &specdec {
             max_ws = max_ws.max(sd.max_ws());
+            if plan_only {
+                for nch in (1..=max_chunks).filter(|&nch| sd.needs_draft_graph(nch)) {
+                    sd.draft_graph(&spec, nch).unwrap()
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile drafter first block C={nch}: {e}"))?;
+                }
+            }
         }
         // step taps: the verify steps' tapped tensors get their further buffers too
         if let (Some(sd), Some(w)) = (specdec.as_mut(), &tap_want) {
@@ -4049,6 +4069,66 @@ impl Qwen3Engine {
         }
     }
 
+    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        use super::DecodeRecipe::*;
+        let mut jobs = Vec::new();
+        for nch in 1..=self.max_chunks {
+            if !self.step_recipes.contains_key(&nch) {
+                jobs.push(Plain(nch));
+            }
+            if self.samp.as_ref().is_some_and(|rt| !rt.has_step(nch)) {
+                jobs.push(Sampled(nch));
+            }
+        }
+        if let Some(rt) = &self.specdec {
+            jobs.extend(rt.deferred_steps(self.max_chunks));
+            jobs.extend((1..=self.max_chunks).filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
+        }
+        if let Some(rt) = &self.lanes {
+            jobs.extend(rt.deferred_steps(self.max_chunks));
+        }
+        jobs.sort_by_key(|job| match job {
+            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | QwenDraft(nch) => *nch,
+            _ => unreachable!("a Qwen decode recipe"),
+        });
+        jobs
+    }
+
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        super::recipe_prepare::prepare(
+            || self.describe_decode_recipe(job),
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
+    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
+        use super::DecodeRecipe::*;
+        Ok(match *job {
+            Plain(nch) => build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes),
+            Sampled(nch) => self.samp.as_ref().ok_or("no Qwen sampled decode recipe")?
+                .step_graph(&self.spec, self.max_ctx, nch),
+            QwenDraft(nch) => self.specdec.as_ref().and_then(|rt| rt.draft_graph(&self.spec, nch))
+                .ok_or("no Qwen first-block drafter recipe")?,
+            Verify(key, nch, sampled) => self
+                .specdec
+                .as_ref()
+                .ok_or("no Qwen speculative decode recipe")?
+                .lazy_step_graph(&self.spec, nch, key, sampled),
+            Lane(ref rows, nch, sampled) => self
+                .lanes
+                .as_ref()
+                .ok_or("no Qwen batched decode recipe")?
+                .family
+                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
+            _ => return Err("invalid Qwen decode recipe key".into()),
+        })
+    }
+
     /// A recipe that was not ready when a request needed it: the request waited for it.
     fn note_late_recipe(&self, r: &CompiledRecipe, since: Instant) {
         if self.verbose {
@@ -4092,7 +4172,7 @@ impl Qwen3Engine {
             return Ok(());
         }
         let t0 = Instant::now();
-        let gb = build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes);
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::Plain(nch))?;
         let mut r = gb
             .compile(
                 Arc::clone(self.dev.api()),

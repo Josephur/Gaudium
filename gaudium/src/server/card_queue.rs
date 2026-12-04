@@ -801,6 +801,21 @@ impl CardQueue {
         self.lock().member.has_turn()
     }
 
+    /// Ownership and external waiters in one queue snapshot for recipe preparation.
+    pub(super) fn recipe_facts(&self) -> (bool, bool) {
+        {
+            let g = self.lock();
+            if !g.member.has_turn() || g.lost {
+                return (false, false);
+            }
+        }
+        // Read only the queue view. History is used for ETA and can grow indefinitely.
+        let view = QueueView::read(&self.cfg.dir);
+        let waiting = view.others(&self.cfg.owner, std::process::id(), now_unix()).0 > 0;
+        let g = self.lock();
+        (g.member.has_turn() && !g.lost, waiting)
+    }
+
     /// The engine is about to load: only where the state machine allows the device to be opened,
     /// and only onto a free device (never beside a context).
     pub fn begin_load(&self) -> Result<(), String> {
@@ -1611,6 +1626,17 @@ esac
             release_wait_s: 1,
             recheck_s: 1,
         }
+    }
+
+    pub(crate) fn grant_test_turn(q: &CardQueue) {
+        let mut g = q.lock();
+        g.member.apply(CsEvent::CsEvWant);
+        g.member.apply(CsEvent::CsEvGranted);
+        g.member.apply(CsEvent::CsEvLoaded);
+    }
+
+    pub(crate) fn lose_test_turn(q: &CardQueue) {
+        q.lock().lost = true;
     }
 
     fn queue(name: &str) -> (PathBuf, Arc<CardQueue>) {

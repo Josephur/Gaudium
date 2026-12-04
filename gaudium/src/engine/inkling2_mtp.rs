@@ -1602,9 +1602,18 @@ impl Inkling2Engine {
         Ok(())
     }
 
+    pub(super) fn mtp_has_ctx(&self, rows: u64) -> bool {
+        self.mtp_ref().ctx_recipes.contains_key(&rows)
+    }
+
+    pub(super) fn mtp_ctx_graph(&self, rows: u64) -> GraphBuilder {
+        let st = self.mtp_ref();
+        build_ctx_graph(&st.g, rows, &st.elf_hashes)
+    }
+
     pub(super) fn mtp_ensure_ctx(&mut self, t: u64, decode: bool) -> Result<(), String> {
         if !self.mtp_ref().ctx_recipes.contains_key(&t) {
-            let gb = build_ctx_graph(&self.mtp_ref().g, t, &self.mtp_ref().elf_hashes);
+            let gb = self.mtp_ctx_graph(t);
             let r = self.compile(&gb, &format!("drafter context T={t}"))?;
             self.mtp_mut().ctx_recipes.insert(t, r);
         }
@@ -1661,6 +1670,27 @@ impl Inkling2Engine {
         self.mtp_mut().fidx = mtp_frnn_row(row, rows);
     }
 
+    pub(super) fn mtp_block_jobs(&self, nch: u64) -> Vec<crate::engine::DecodeRecipe> {
+        let Some(st) = &self.mtp else { return Vec::new() };
+        let mut jobs = Vec::new();
+        if !st.blk.contains_key(&nch) {
+            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, false));
+        }
+        if self.samp_ready && !st.samp_elf_hashes.is_empty() && !st.blk_samp.contains_key(&nch) {
+            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, true));
+        }
+        jobs
+    }
+
+    pub(super) fn mtp_block_graph(&self, nch: u64, sampled: bool) -> GraphBuilder {
+        let st = self.mtp_ref();
+        if sampled {
+            build_block_graph_samp(&st.g, nch, &st.samp_elf_hashes)
+        } else {
+            build_block_graph(&st.g, nch, &st.elf_hashes)
+        }
+    }
+
     fn mtp_ensure_block(&mut self, nch: u64, sampled: bool) -> Result<(), String> {
         let st = self.mtp_ref();
         let use_samp = sampled && self.samp_ready && !st.samp_elf_hashes.is_empty();
@@ -1668,7 +1698,7 @@ impl Inkling2Engine {
             if st.blk_samp.contains_key(&nch) {
                 return Ok(());
             }
-            let gb = build_block_graph_samp(&st.g, nch, &st.samp_elf_hashes);
+            let gb = self.mtp_block_graph(nch, true);
             let r = self.compile(&gb, &format!("drafter sampled block ({nch} chunks)"))?;
             let exact = select_exact_bindings(&r, &self.mtp_pool())?;
             let prepared = r
@@ -1680,7 +1710,7 @@ impl Inkling2Engine {
         if st.blk.contains_key(&nch) {
             return Ok(());
         }
-        let gb = build_block_graph(&st.g, nch, &st.elf_hashes);
+        let gb = self.mtp_block_graph(nch, false);
         let r = self.compile(&gb, &format!("drafter block ({nch} chunks)"))?;
         let exact = select_exact_bindings(&r, &self.mtp_pool())?;
         let prepared = r

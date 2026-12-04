@@ -1477,6 +1477,20 @@ impl Mtp {
         ]
     }
 
+    pub(super) fn needs_first_graph(&self, nch: u64) -> bool {
+        !self.first.contains_key(&nch)
+    }
+
+    pub(super) fn first_graph(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        nch: u64,
+        elf_hashes: &[(String, String)],
+    ) -> GraphBuilder {
+        build_first_graph(spec, lmax, nch, self.kd, self.nvd, self.tree.as_ref(), elf_hashes)
+    }
+
     /// The head's own recipes of KV chunk count `nch` that a request compiles on first use
     /// (device-less pre-compilation): the prompt-tile rows and the first block, and with image
     /// input (`image`) the image form of the prompt-tile rows.
@@ -1491,15 +1505,7 @@ impl Mtp {
     ) -> Vec<GraphBuilder> {
         let mut v = vec![
             build_ctx_graph(spec, prefill_tile, lmax, nch, elf_hashes),
-            build_first_graph(
-                spec,
-                lmax,
-                nch,
-                self.kd,
-                self.nvd,
-                self.tree.as_ref(),
-                elf_hashes,
-            ),
+            self.first_graph(spec, lmax, nch, elf_hashes),
         ];
         if image {
             v.push(build_ctx_graph_image(spec, prefill_tile, lmax, nch, elf_hashes));
@@ -1840,13 +1846,13 @@ pub(super) fn first_block(
         ..
     } = rt;
     let m = mtp.as_mut().expect("mtp drafter");
-    if let std::collections::hash_map::Entry::Vacant(slot) = m.first.entry(nch) {
-        let mut r = build_first_graph(spec, *lmax, nch, m.kd, m.nvd, m.tree.as_ref(), elf_hashes)
+    if m.needs_first_graph(nch) {
+        let mut r = m.first_graph(spec, *lmax, nch, elf_hashes)
             .compile(Arc::clone(dev.api()), cache, driver_version)
             .map_err(|e| format!("compile mtp first block C={nch}: {e}"))?;
         r.bind_shared_workspace(dev)
             .map_err(|e| format!("bind mtp first block C={nch} ws: {e}"))?;
-        slot.insert(r);
+        m.first.insert(nch, r);
     }
     let buf = stage_io.as_mut_slice();
     buf[0..4].copy_from_slice(&first_tok.to_le_bytes());

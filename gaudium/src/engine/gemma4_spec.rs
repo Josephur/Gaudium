@@ -1433,25 +1433,14 @@ pub(super) fn build_cache_recipes(
     driver_version: &str,
     note: &mut impl FnMut(&CompiledRecipe),
 ) -> Result<(), String> {
-    let ks = &rt.cfg.ks;
-    let kmax = ks.iter().copied().max().unwrap_or(0);
     let compile = |gb: GraphBuilder, what: String| -> Result<CompiledRecipe, String> {
         gb.compile(Arc::clone(api), cache, driver_version)
             .map_err(|e| format!("compile {what}: {e}"))
     };
-    let top = buckets.last().copied();
     for &nch in buckets {
-        for (t, kd) in build_steps(ks, Some(nch) == top) {
-            note(&compile(
-                build_spec_step_graph(d, &rt.cfg, max_ctx, nch, t, kd),
-                format!("spec step T={t} D={kd} C={nch}"),
-            )?);
-        }
-        for kd in 1..=kmax {
-            note(&compile(
-                build_block0_graph(d, &rt.cfg, max_ctx, nch, kd),
-                format!("first block D={kd} C={nch}"),
-            )?);
+        for job in rt.decode_jobs(nch, buckets.last() == Some(&nch)) {
+            let graph = rt.decode_graph(d, max_ctx, &job).expect("Gemma 4 drafter recipe");
+            note(&compile(graph, format!("{job:?}"))?);
         }
     }
     if let G4Drafter::DFlash(c) = &rt.cfg.drafter {
@@ -1463,6 +1452,35 @@ pub(super) fn build_cache_recipes(
         }
     }
     Ok(())
+}
+
+impl G4SpecRt {
+    pub(super) fn decode_jobs(&self, nch: u64, top: bool) -> Vec<crate::engine::DecodeRecipe> {
+        use crate::engine::DecodeRecipe::*;
+        let kmax = self.cfg.ks.iter().copied().max().unwrap_or(0);
+        let steps = build_steps(&self.cfg.ks, top)
+            .into_iter()
+            .filter(|&(t, kd)| !self.steps.contains_key(&(t, kd, nch)))
+            .map(|(t, kd)| GemmaVerify(t, kd, nch));
+        let blocks = (1..=kmax)
+            .filter(|&kd| !self.blk0.contains_key(&(kd, nch)))
+            .map(|kd| GemmaDraft(kd, nch));
+        steps.chain(blocks).collect()
+    }
+
+    pub(super) fn decode_graph(
+        &self,
+        d: &G4Dims,
+        max_ctx: u64,
+        job: &crate::engine::DecodeRecipe,
+    ) -> Option<GraphBuilder> {
+        use crate::engine::DecodeRecipe::*;
+        match *job {
+            GemmaVerify(t, kd, nch) => Some(build_spec_step_graph(d, &self.cfg, max_ctx, nch, t, kd)),
+            GemmaDraft(kd, nch) => Some(build_block0_graph(d, &self.cfg, max_ctx, nch, kd)),
+            _ => None,
+        }
+    }
 }
 
 /// The `(rows, drafts)` of the steps `build_cache_recipes` compiles at one chunk bucket (`top`:
@@ -1485,8 +1503,9 @@ fn ensure_step(eng: &mut Gemma4Engine, t: u64, kd: u64, nch: u64) -> Result<(), 
             return Ok(());
         }
         let t0 = Instant::now();
-        let recipe = build_spec_step_graph(&eng.dims, &rt.cfg, eng.max_ctx, nch, t, kd)
-            .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+        let job = crate::engine::DecodeRecipe::GemmaVerify(t, kd, nch);
+        let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("verify recipe");
+        let recipe = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
             .map_err(|e| format!("compile spec step T={t} D={kd} C={nch}: {e}"))?;
         if rt.verbose {
             eprintln!(
@@ -1508,8 +1527,9 @@ fn ensure_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64) -> Result<(), String
     let mut rt = eng.specrt.take().expect("spec runtime");
     let res = (|| -> Result<(), String> {
         if !rt.blk0.contains_key(&(kd, nch)) {
-            let mut r = build_block0_graph(&eng.dims, &rt.cfg, eng.max_ctx, nch, kd)
-                .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+            let job = crate::engine::DecodeRecipe::GemmaDraft(kd, nch);
+            let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("draft recipe");
+            let mut r = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
                 .map_err(|e| format!("compile first block D={kd} C={nch}: {e}"))?;
             r.bind_shared_workspace(&eng.dev)
                 .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
