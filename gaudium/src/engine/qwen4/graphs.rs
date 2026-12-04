@@ -844,7 +844,7 @@ fn append_q4_decoder_layer(
         true,
         t,
     );
-    let mlp_out = append_moe_sublayer(gb, spec, x_mlp, wpfx, spfx, t, true, routed_group);
+    let mlp_out = append_moe_sublayer(gb, spec, x_mlp, wpfx, spfx, t, true, routed_group, true);
     append_hc_write(
         gb,
         r_mid,
@@ -1259,17 +1259,17 @@ pub fn build_q4_spec_dflash2_step_graph_with(
     } else {
         "W_lm"
     };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, t, "logits");
-    let tokens = gb.add_persistent_tensor("tokens", i32s, &[1, t]);
+    let logits = add_linear_bf16_interm(&mut gb, h_final, lm_w, hid, spec.vocab, t, "logits");
+    let tokens = gb.add_intermediate("tokens", i32s, &[1, t]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
 
     // Chain acceptance tables (`parent[i] = i - 1`, `depth[i] = i`)
     let parent = gb.get_or_add_persistent_tensor("sp_parent", i32s, &[t]);
     let depth = gb.get_or_add_persistent_tensor("sp_depth", i32s, &[t]);
     let a_out = gb.add_persistent_tensor("a_out", i32s, &[1]);
-    let cursor_out = gb.add_persistent_tensor("cursor_out", i32s, &[1]);
+    let cursor_out = gb.add_intermediate("cursor_out", i32s, &[1]);
     let emitted = gb.add_persistent_tensor("emitted", i32s, &[t]);
-    let fix_out = gb.add_persistent_tensor("fix_out", i32s, &[2]);
+    let fix_out = gb.add_intermediate("fix_out", i32s, &[2]);
     gb.add_node(
         "gaudium_accept_t",
         "accept",

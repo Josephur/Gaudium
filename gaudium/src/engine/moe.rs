@@ -46,7 +46,7 @@
 use std::collections::BTreeMap;
 
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
-use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16};
+use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
@@ -693,6 +693,7 @@ pub(crate) fn append_moe_sublayer(
     t: u64,
     include_routed: bool,
     routed_group: u64,
+    intermediates: bool,
 ) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
@@ -700,54 +701,33 @@ pub(crate) fn append_moe_sublayer(
     let ef = spec.moe_intermediate;
     let routed = spec.moe_routed;
     let inter = device_inter(spec);
+    let use_interm = intermediates && include_routed;
+    let lin = |gb: &mut GraphBuilder, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
+        if use_interm {
+            add_linear_bf16_interm(gb, x, w, k, n, t, name)
+        } else {
+            add_linear_bf16(gb, x, w, k, n, t, name)
+        }
+    };
+    let buf = |gb: &mut GraphBuilder, name: String, dt: SynDataType, dims: &[u64]| {
+        if use_interm {
+            gb.add_intermediate(name, dt, dims)
+        } else {
+            gb.add_persistent_tensor(name, dt, dims)
+        }
+    };
 
-    let gate = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_gate"),
-        hid,
-        inter,
-        t,
-        &format!("{lpfx}gate"),
-    );
-    let up = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_up"),
-        hid,
-        inter,
-        t,
-        &format!("{lpfx}up"),
-    );
+    let gate = lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate"));
+    let up = lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up"));
 
     // Router and shared-expert gate logits, in the model dtype, from the unquantised rows.
-    let rl = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_router"),
-        hid,
-        ne,
-        t,
-        &format!("{lpfx}rlogit"),
-    );
-    let sgl = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_sgate"),
-        hid,
-        1,
-        t,
-        &format!("{lpfx}sgl"),
-    );
-    let rid = gb.add_persistent_tensor(format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
-    let rw = gb.add_persistent_tensor(format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
-    let rwd = gb.add_persistent_tensor(format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
-    let rw2 = gb.add_persistent_tensor(
-        format!("{lpfx}rw2"),
-        SynDataType::Float,
-        &[ne / 2 + 64, 2, t],
-    );
-    let rwb = gb.add_persistent_tensor(format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
+    let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
+    let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
+    let rid = buf(gb, format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
+    let rw = buf(gb, format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
+    let rwd = buf(gb, format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
+    let rw2 = buf(gb, format!("{lpfx}rw2"), SynDataType::Float, &[ne / 2 + 64, 2, t]);
+    let rwb = buf(gb, format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
     gb.add_node(
         "gaudium_moe_route",
         format!("{lpfx}route"),
@@ -758,7 +738,8 @@ pub(crate) fn append_moe_sublayer(
 
     // m = silu(g) * u * w per selected block, zeros elsewhere. Dense-masked: block 0 = expert 0.
     // Routed: the one block is the shared expert, whose weight is table slot NE (the shared gate).
-    let m = gb.add_persistent_tensor(
+    let m = buf(
+        gb,
         format!("{lpfx}{}", down_site(spec)),
         SynDataType::Bf16,
         &[inter, t],
@@ -772,20 +753,12 @@ pub(crate) fn append_moe_sublayer(
         &u32_params(&[ef as u32, first_block]),
     );
 
-    let mut mo = add_linear_bf16(
-        gb,
-        m,
-        &format!("{wpfx}W_down"),
-        inter,
-        hid,
-        t,
-        &format!("{lpfx}mo"),
-    );
+    let mut mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
 
     if routed && include_routed {
-        let r = gb.add_persistent_tensor(format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
         append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
-        let sr = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
         gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
         mo = sr;
     }
@@ -808,7 +781,7 @@ pub(crate) fn append_moe_mlp_as(
     let hid = spec.hidden;
     let routed = spec.moe_routed;
     let include_routed = !routed || wpfx != "L_";
-    let mo = append_moe_sublayer(gb, spec, h2, wpfx, lpfx, t, include_routed, MOE_GROUP_ROWS);
+    let mo = append_moe_sublayer(gb, spec, h2, wpfx, lpfx, t, include_routed, MOE_GROUP_ROWS, false);
 
     if routed && wpfx == "L_" {
         // generic per-layer prefill recipe: the routed experts and the tail run in the

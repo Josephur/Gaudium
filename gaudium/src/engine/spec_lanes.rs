@@ -571,7 +571,10 @@ mod tests {
                 assert_eq!(spec_slot_bound(&format!("s{j}_{own}")), Some((j, own)));
             }
         }
-        assert_eq!(dims("D0_acoef"), Some(vec![1280, 24]));
+        let all = g.all_tensor_specs();
+        let all_dims = |n: &str| all.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        assert_eq!(all_dims("D0_acoef"), Some(vec![1280, 24]));
+        assert!(dims("D0_acoef").is_none());
         assert!(dims("D0_kcache").is_none());
     }
 
