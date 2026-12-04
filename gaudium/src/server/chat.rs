@@ -931,6 +931,7 @@ pub fn render_qwen4_chat(format: &OutputFormat, body: &JsonValue) -> Result<Chat
         enable_thinking,
         reasoning_effort,
         preserve_thinking,
+        continue_final,
     };
     let mut segs = format_qwen4_segments(&msgs, &offered, &opts)?;
 

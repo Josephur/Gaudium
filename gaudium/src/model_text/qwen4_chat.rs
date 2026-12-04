@@ -76,6 +76,9 @@ pub struct Qwen4ChatOptions {
     pub reasoning_effort: Option<Qwen4Effort>,
     /// Keep the reasoning of assistant turns before the last user turn (`None`: yes).
     pub preserve_thinking: Option<bool>,
+    /// The request continues its final message: that message's content is kept verbatim (the
+    /// outer whitespace of past assistant turns is trimmed, but a prefix to continue is not).
+    pub continue_final: bool,
 }
 
 /// One contiguous piece of the rendered conversation.
@@ -160,6 +163,7 @@ pub fn encode_qwen4_one_turn(
         enable_thinking: Some(think),
         reasoning_effort: None,
         preserve_thinking: None,
+        continue_final: false,
     };
     encode_qwen4_chat(tok, &msgs, &[], &opts)
 }
@@ -372,6 +376,7 @@ pub fn format_qwen4_segments(
     }
 
     let mut s = Segs(Vec::new());
+    let last = msgs.len() - 1;
     for (i, m) in msgs.iter().enumerate() {
         match m.role.as_str() {
             "system" => {
@@ -383,7 +388,10 @@ pub fn format_qwen4_segments(
                 render_content(&mut s, m.content.as_ref(), "user/content", false)?;
                 s.sp(&format!("{IM_END}\n"), "user/role", false);
             }
-            "assistant" => render_assistant(&mut s, m, effort == Qwen4Effort::Off)?,
+            "assistant" => {
+                let trim = !(opts.continue_final && i == last);
+                render_assistant(&mut s, m, effort == Qwen4Effort::Off, trim)?
+            }
             _ => {
                 // tool: association ids are not rendered
                 s.sp(&format!("{IM_START}tool\n"), "tool/role", false);
@@ -456,13 +464,15 @@ fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-fn render_assistant(s: &mut Segs, m: &Msg, thinking_off: bool) -> Result<(), String> {
+/// One assistant turn; `trim` drops the outer whitespace of its content (off for a final message
+/// the request continues, whose prefix is the client's).
+fn render_assistant(s: &mut Segs, m: &Msg, thinking_off: bool, trim: bool) -> Result<(), String> {
     s.sp(&format!("{IM_START}assistant\n"), "asst/role", false);
     let mut content = Segs(Vec::new());
     render_content(&mut content, m.content.as_ref(), "asst/content", true)?;
     // trim the outer whitespace of the content's data text, up to the first media or control
     // segment (emptied segments are kept)
-    for seg in content.0.iter_mut() {
+    for seg in content.0.iter_mut().filter(|_| trim) {
         if seg.text.is_empty() {
             continue;
         }
@@ -474,7 +484,7 @@ fn render_assistant(s: &mut Segs, m: &Msg, thinking_off: bool) -> Result<(), Str
             break;
         }
     }
-    for seg in content.0.iter_mut().rev() {
+    for seg in content.0.iter_mut().rev().filter(|_| trim) {
         if seg.text.is_empty() {
             continue;
         }
@@ -979,6 +989,34 @@ mod tests {
             "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
              <|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
         );
+    }
+
+    /// A final assistant message the request continues keeps its whitespace; the same message as
+    /// a past turn is trimmed.
+    #[test]
+    fn a_continued_final_message_keeps_its_whitespace() {
+        let m = msgs(
+            r#"[{"role": "user", "content": "write f"},
+                {"role": "assistant", "content": "def f():\n    "}]"#,
+        );
+        let cont = Qwen4ChatOptions {
+            continue_final: true,
+            ..opts(Some("high"), false)
+        };
+        let segs = format_qwen4_segments(&m, &[], &cont).unwrap();
+        let text: String = segs
+            .iter()
+            .filter(|s| s.tag == "asst/content")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(text, "def f():\n    ");
+        let past = format_qwen4_segments(&m, &[], &opts(Some("high"), false)).unwrap();
+        let text: String = past
+            .iter()
+            .filter(|s| s.tag == "asst/content")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(text, "def f():");
     }
 
     #[test]
