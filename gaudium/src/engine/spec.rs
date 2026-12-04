@@ -699,7 +699,7 @@ pub(crate) fn append_gdn_ckpt_core(
 
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
-    if spfx == wpfx && super::can_fuse_gdn_post_fp8(gb, spec) {
+    if super::can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {
         let cs = gb.get_or_add_persistent_tensor(
             format!("{wpfx}core_cs"),
             SynDataType::Float,

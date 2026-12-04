@@ -565,7 +565,7 @@ fn add_rmsnorm(
     let hid = spec.hidden;
     let eps = spec.rms_eps as f32;
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
-    let y_persist = !gb.fp8_weights() || spec.is_moe();
+    let y_persist = !gb.fp8_weights() || spec.is_moe() || y_name == "h_final";
     let y = if y_persist {
         gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t])
     } else {
@@ -640,33 +640,74 @@ fn add_fused_add_norm_as(
     (sum, y)
 }
 
-/// Whether the graph + model support `gaudium_fused_add_norm_fp8` (FP8 rescale + add-norm + FP8 cast).
-pub(crate) fn can_fuse_fp8_add_norm(gb: &GraphBuilder, spec: &ModelSpec, fused_anorm: bool) -> bool {
-    gb.fp8_weights()
-        && fused_anorm
-        && !spec.is_moe()
-        && spec.norm_plus1
-        && spec.hidden.is_multiple_of(256)
-        && spec.hidden <= 6144
+/// Plans `gaudium_fused_add_norm_fp8` (unfused, 2-output FP8-only, or 3-output BF16+FP8).
+pub(crate) fn plan_fp8_add_norm(
+    gb: &GraphBuilder,
+    spec: &ModelSpec,
+    fused_anorm: bool,
+    consumer_fp8: bool,
+    needs_bf16_y: bool,
+) -> crate::verified::Fp8AddNormPlan {
+    crate::verified::fp8_add_norm_plan(
+        gb.fp8_weights(),
+        consumer_fp8,
+        needs_bf16_y,
+        fused_anorm && !spec.is_moe(),
+        spec.norm_plus1,
+        true,
+        spec.hidden,
+        256,
+        6144,
+    )
 }
 
 /// Whether the graph + model support `gaudium_gdn_post_fp8` (default 27B GDN shape, SiLU gate, FP8).
-pub(crate) fn can_fuse_gdn_post_fp8(gb: &GraphBuilder, spec: &ModelSpec) -> bool {
-    gb.fp8_weights()
-        && spec.family == ModelFamily::Qwen35Dense
-        && !spec.is_moe()
-        && spec.gdn_v_heads == 48
-        && spec.gdn_k_heads == 16
-        && spec.gdn_v_dim == 128
+pub(crate) fn can_fuse_gdn_post_fp8(
+    gb: &GraphBuilder,
+    spec: &ModelSpec,
+    spfx: &str,
+    wpfx: &str,
+) -> bool {
+    let consumer_fp8 =
+        spfx == wpfx && super::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+    crate::verified::fp8_gdn_post_eligible(
+        gb.fp8_weights(),
+        consumer_fp8,
+        spec.family == ModelFamily::Qwen35Dense && !spec.is_moe(),
+        spec.gdn_k_heads,
+        spec.gdn_v_heads,
+        spec.gdn_k_dim,
+        spec.gdn_v_dim,
+        16,
+        48,
+        128,
+        128,
+        2,
+    )
 }
 
 /// Whether the graph + model support `gaudium_attn_post_f32_fp8` (default 27B attention shape, FP8).
-pub(crate) fn can_fuse_attn_post_fp8(gb: &GraphBuilder, spec: &ModelSpec) -> bool {
-    gb.fp8_weights()
-        && !spec.is_moe()
-        && spec.head_dim == 256
-        && spec.n_kv_heads == 4
-        && spec.n_heads == 24
+pub(crate) fn can_fuse_attn_post_fp8(
+    gb: &GraphBuilder,
+    spec: &ModelSpec,
+    slot_count: usize,
+    spfx: &str,
+    wpfx: &str,
+) -> bool {
+    let consumer_fp8 = slot_count == 1
+        && spfx == wpfx
+        && super::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+    crate::verified::fp8_attn_post_eligible(
+        gb.fp8_weights(),
+        consumer_fp8,
+        !spec.is_moe(),
+        spec.head_dim,
+        spec.n_kv_heads,
+        spec.n_heads,
+        256,
+        4,
+        24,
+    )
 }
 
 /// Fused residual add + RMSNorm + FP8 activation cast.
@@ -789,9 +830,11 @@ pub(crate) fn append_post_and_mlp(
     let inter = spec.intermediate;
     let keep_moe = spec.is_moe();
     let keep_cal = !gb.fp8_weights();
-    let fp8_anorm = can_fuse_fp8_add_norm(gb, spec, fused_anorm);
+    let h2_consumer_fp8 = super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_gate"))
+        && super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_up"));
+    let h2_plan = plan_fp8_add_norm(gb, spec, fused_anorm, h2_consumer_fp8, spec.is_moe());
 
-    let (x2, h2) = if fp8_anorm {
+    let (x2, h2) = if crate::verified::fp8_anorm_is_fused(h2_plan) {
         add_fused_add_norm_fp8(
             gb,
             spec,
@@ -802,7 +845,7 @@ pub(crate) fn append_post_and_mlp(
             &format!("{lpfx}h2"),
             t,
             false,
-            false,
+            crate::verified::fp8_anorm_writes_y(h2_plan),
         )
     } else if fused_anorm {
         add_fused_add_norm_as(
@@ -886,32 +929,50 @@ pub(crate) fn append_post_and_mlp(
         &format!("{lpfx}mo"),
     );
 
-    if fp8_anorm {
-        if let Some((next_w, next_h)) = wnext_norm {
-            if next_h != "h_final" {
-                let write_y = super::fp8_graph::split_layer_name(next_h)
-                    .and_then(|(l, _)| l)
-                    .is_none_or(|l| !spec.is_full_attention_layer(l));
-                let (out, h_next) = add_fused_add_norm_fp8(
-                    gb,
-                    spec,
-                    x2,
-                    mo,
-                    next_w,
-                    &format!("{lpfx}out"),
-                    next_h,
-                    t,
-                    true,
-                    write_y,
-                );
-                return (out, Some(h_next));
-            }
+    if let Some((next_w, next_h)) = wnext_norm {
+        let (next_consumer_fp8, next_needs_bf16_y) =
+            match super::fp8_graph::split_layer_name(next_h) {
+                Some((Some(l), "h")) => {
+                    if spec.is_full_attention_layer(l) {
+                        (
+                            super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_qg"))
+                                && super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_k"))
+                                && super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_v")),
+                            false,
+                        )
+                    } else {
+                        (
+                            super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_qkvz")),
+                            true,
+                        )
+                    }
+                }
+                _ => (false, true),
+            };
+        let next_plan =
+            plan_fp8_add_norm(gb, spec, fused_anorm, next_consumer_fp8, next_needs_bf16_y);
+        if crate::verified::fp8_anorm_is_fused(next_plan) {
+            let (out, h_next) = add_fused_add_norm_fp8(
+                gb,
+                spec,
+                x2,
+                mo,
+                next_w,
+                &format!("{lpfx}out"),
+                next_h,
+                t,
+                true,
+                crate::verified::fp8_anorm_writes_y(next_plan),
+            );
+            return (out, Some(h_next));
         }
     }
 
     if fused_anorm {
         if let Some((next_w, next_h)) = wnext_norm {
-            // `out` stays persistent for step taps (`L<l>_out`) and drafter taps; `h_next` can be intermediate in FP8.
+            // `out` stays persistent for step taps (`L<l>_out`) and drafter taps; `h_final` stays
+            // persistent for MTP chain consumers (`mtp::build_chain_step_graph_kd`, `head_scratch`),
+            // while intermediate layers' `h_next` can be compiler-placed in FP8.
             let (out, h_next) = add_fused_add_norm_as(
                 gb,
                 spec,
@@ -922,7 +983,7 @@ pub(crate) fn append_post_and_mlp(
                 next_h,
                 t,
                 true,
-                keep_cal,
+                keep_cal || next_h == "h_final",
             );
             return (out, Some(h_next));
         }
@@ -1220,7 +1281,7 @@ pub(crate) fn append_attn_core_slots(
 
         for (sl, &ao) in slots.iter().zip(&ao_s) {
             let spfx = &sl.spfx;
-            if slots.len() == 1 && spfx == wpfx && can_fuse_attn_post_fp8(gb, spec) {
+            if can_fuse_attn_post_fp8(gb, spec, slots.len(), spfx, wpfx) {
                 let cs = gb.get_or_add_persistent_tensor(
                     format!("{wpfx}core_cs"),
                     SynDataType::Float,
@@ -1349,7 +1410,7 @@ pub(crate) fn append_attn_core_slots(
         }
         for (sl, &ao) in slots.iter().zip(&ao_s) {
             let spfx = &sl.spfx;
-            if slots.len() == 1 && spfx == wpfx && can_fuse_attn_post_fp8(gb, spec) {
+            if can_fuse_attn_post_fp8(gb, spec, slots.len(), spfx, wpfx) {
                 let cs = gb.get_or_add_persistent_tensor(
                     format!("{wpfx}core_cs"),
                     SynDataType::Float,
@@ -1532,7 +1593,7 @@ pub(crate) fn append_gdn_core(
 
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
-    if spfx == wpfx && can_fuse_gdn_post_fp8(gb, spec) {
+    if can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {
         let cs = gb.get_or_add_persistent_tensor(
             format!("{wpfx}core_cs"),
             SynDataType::Float,
@@ -5603,5 +5664,94 @@ mod tests {
         assert_eq!(kv_count, 32); // 16 full-attention layers * 2
         assert_eq!(gdn_s_in, 48); // 48 linear-attention layers
         assert_eq!(gdn_cs_in, 48);
+    }
+
+    #[test]
+    fn fp8_fused_kernel_eligibility_pins_current_shapes() {
+        use crate::verified::Fp8AddNormPlan;
+
+        let mut gb_fp8 = GraphBuilder::new("test_fp8");
+        gb_fp8.set_fp8_weights(true);
+        let gb_bf16 = GraphBuilder::new("test_bf16");
+
+        let spec27 = qwen38_27b_spec();
+        let spec8 = qwen3_8b_spec();
+
+        // Fused add-norm + FP8 cast plan: 2-output vs 3-output vs unfused.
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &spec27, true, true, false),
+            Fp8AddNormPlan::Fp8AnormOnly {}
+        );
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &spec27, true, true, true),
+            Fp8AddNormPlan::Fp8AnormBoth {}
+        );
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &spec27, true, false, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &spec27, false, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+        assert_eq!(
+            plan_fp8_add_norm(&gb_bf16, &spec27, true, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &spec8, true, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {} // norm_plus1 == false
+        );
+
+        let mut unaligned = spec27.clone();
+        unaligned.hidden = 5120 + 64;
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &unaligned, true, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+
+        let mut too_wide = spec27.clone();
+        too_wide.hidden = 6400;
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &too_wide, true, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+
+        let mut moe = spec27.clone();
+        moe.n_experts = 128;
+        assert_eq!(
+            plan_fp8_add_norm(&gb_fp8, &moe, true, true, false),
+            Fp8AddNormPlan::Fp8AnormNone {}
+        );
+
+        // Fused GDN post + FP8 cast: accepts 27B dense Qwen3.5 FP8 on L<l>_, rejects M_/mismatch/BF16.
+        assert!(can_fuse_gdn_post_fp8(&gb_fp8, &spec27, "L0_", "L0_"));
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &spec27, "S0_L0_", "L0_"));
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &spec27, "M_", "M_"));
+        assert!(!can_fuse_gdn_post_fp8(&gb_bf16, &spec27, "L0_", "L0_"));
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &spec8, "L0_", "L0_"));
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &moe, "L0_", "L0_"));
+
+        let mut bad_gdn_v = spec27.clone();
+        bad_gdn_v.gdn_v_heads = 32;
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &bad_gdn_v, "L0_", "L0_"));
+
+        let mut bad_gdn_kdim = spec27.clone();
+        bad_gdn_kdim.gdn_k_dim = 64;
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &bad_gdn_kdim, "L0_", "L0_"));
+
+        let mut odd_gdn_v = spec27.clone();
+        odd_gdn_v.gdn_v_heads = 47;
+        assert!(!can_fuse_gdn_post_fp8(&gb_fp8, &odd_gdn_v, "L0_", "L0_"));
+
+        // Fused attention post + FP8 cast: accepts 27B single-slot L<l>_ FP8, rejects M_/multi-slot/BF16.
+        assert!(can_fuse_attn_post_fp8(&gb_fp8, &spec27, 1, "L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec27, 1, "M_", "M_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec27, 2, "L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec27, 0, "L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec27, 1, "S0_L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_bf16, &spec27, 1, "L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec8, 1, "L3_", "L3_"));
+        assert!(!can_fuse_attn_post_fp8(&gb_fp8, &moe, 1, "L3_", "L3_"));
     }
 }
