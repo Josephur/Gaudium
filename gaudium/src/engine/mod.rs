@@ -655,7 +655,11 @@ pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
 pub fn has_offcard_build(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Gemma4
+        ModelFamily::Qwen3
+            | ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Gemma4
+            | ModelFamily::Qwen4Moe
     )
 }
 
@@ -724,6 +728,14 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert_eq!(clamp_ctx_to_model(262144, &dir), 262144);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_offcard_build_includes_qwen4_moe() {
+        assert!(has_offcard_build(ModelFamily::Qwen4Moe));
+        assert!(has_offcard_build(ModelFamily::Qwen3));
+        assert!(has_offcard_build(ModelFamily::Gemma4));
+        assert!(!has_offcard_build(ModelFamily::Inkling2));
     }
 }
 

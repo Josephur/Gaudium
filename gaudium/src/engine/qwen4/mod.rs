@@ -1201,6 +1201,12 @@ impl Qwen4Engine {
                 )
                 .compile(&api, &cache, &driver_version)?;
                 max_ws = max_ws.max(r.max_ws());
+                if let Some(d) = df2.as_ref() {
+                    let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile dflash2 ctx T={t}: {e}"))?;
+                    max_ws = max_ws.max(ctx.ws_size);
+                }
             }
         }
         let ws_bytes = planned_bytes(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
