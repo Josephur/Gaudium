@@ -569,6 +569,18 @@ law q4_moe_device_routed_covers_shared:
 def q4_moe_device_routed_covers_shared(ne, ef, sf):
   L.nat_le_refl(sf)
 
+# promise: in routed mode the device dense-GEMM MLP width never exceeds the shared expert's sf channels, the only ones packed for it.
+# harm: a wider routed dense MLP would size its GEMMs past the packed shared-expert weights and fail the load or read past them.
+# catches: the routed arm of q4_moe_device_inter returning the full wide width
+law q4_moe_device_routed_within:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_device_inter(True{}, ne, ef, sf), sf) == True{} : Bool}
+
+def q4_moe_device_routed_within(ne, ef, sf):
+  L.nat_le_refl(sf)
+
 # promise: in dense-masked mode the device MLP width holds every routed expert and the shared expert side by side.
 # harm: a narrower dense-masked MLP would drop routed or shared expert channels from every MoE layer's output.
 # catches: the dense arm of q4_moe_device_inter returning sf alone (the routed experts dropped)
