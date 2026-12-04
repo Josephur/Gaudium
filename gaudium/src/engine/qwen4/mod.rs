@@ -828,7 +828,7 @@ fn spec_widths(draft_k: &[u64], block: u64) -> Result<Vec<u64>, String> {
 /// Verify widths a drafter runs when `--draft-k` names none: the step picks one per launch from
 /// the acceptance so far and each width's measured time (`WidthPolicy`). Rows cost more here than
 /// on a dense model (each row routes to its own experts), so a narrow width is in the set.
-const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
+pub(crate) const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
 
 /// What a speculative decode did.
 #[derive(Debug, Default)]

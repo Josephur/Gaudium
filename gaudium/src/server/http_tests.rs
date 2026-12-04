@@ -4609,6 +4609,111 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         "global DSpine --draft-k should not fix Inkling 2's own MTP default"
     );
 }
+
+#[test]
+fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "gaudium-qwen4-server-plan-{}",
+        std::process::id()
+    ));
+    let dir = root.join("qwen4-model");
+    let draft_dir = root.join("qwen4-dflash2");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&draft_dir).unwrap();
+    let _guard = Guard(root);
+    let cfg_json = r#"{
+      "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "model_type": "qwen4_moe",
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 2048, "num_hidden_layers": 40,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+        "hc_count": 4, "hc_lowrank": 256,
+        "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+        "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+        "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+        "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+    let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
+
+    // Qwen4-MoE defaults to routed MoE under auto, honors explicit dense/routed.
+    assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeAuto));
+    assert!(!planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeDense));
+    assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeRouted));
+
+    // engine_config_of must not apply Qwen3 chain lookup options to Qwen4-MoE + DFlash2.
+    let mut own = ModelRunOptions::default();
+    own.draft_model = Some(draft_dir.clone());
+    let mut draft_step = crate::engine::step_opts::StepOpts::default();
+    draft_step.draft_lookup = Some(4);
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 8192,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: vec![("q4".into(), own)],
+        draft_k: Vec::new(),
+        draft_step,
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        cache_ram_bytes: Some(0),
+        parallel: 1,
+        cache_trim: None,
+        profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+    };
+    let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
+    assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
+    assert!(q.step.draft_lookup.is_none());
+    let qspec = q.spec.expect("dflash2 configured");
+    assert!(qspec.draft_k.is_empty());
+}
 /// `gaudium.ignored` of a chat reply (empty when the reply has none).
 fn ignored_of(r: &JsonValue) -> Vec<String> {
     at(r, &["gaudium"])

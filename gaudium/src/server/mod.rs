@@ -635,12 +635,16 @@ impl AppState {
                 .and_then(|(_, o)| o.kv_dtype)
                 .unwrap_or(crate::verified::KvDtype::KvBf16),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
+                let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
+                if is_q4_dflash {
+                    ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                }
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    // every device drafter verifies sampled requests too
-                    samples: true,
+                    // Qwen4-MoE DFlash2 currently verifies greedy requests only (`q4_spec_path`)
+                    samples: !is_q4_dflash,
                     tree: None,
                     matrix: None,
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -1654,13 +1658,13 @@ fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize {
 }
 
 fn planned_moe_routed(spec: &ModelSpec, form: crate::verified::IkMoeForm) -> bool {
-    let is_ik = spec.family == ModelFamily::Inkling2;
-    let dims_ok = if is_ik {
-        crate::engine::inkling2::inkling2_routed_ok(spec)
-    } else {
-        spec.is_moe()
+    let default_routed = matches!(spec.family, ModelFamily::Inkling2 | ModelFamily::Qwen4Moe);
+    let dims_ok = match spec.family {
+        ModelFamily::Inkling2 => crate::engine::inkling2::inkling2_routed_ok(spec),
+        ModelFamily::Qwen4Moe => crate::engine::moe::supported_shape(spec),
+        _ => spec.is_moe(),
     };
-    crate::verified::ikr_use_routed(is_ik, form, dims_ok)
+    crate::verified::ikr_use_routed(default_routed, form, dims_ok)
 }
 
 /// Drafts per launch of a model's own MTP drafter (`--draft-model <id>=mtp`): delegates routed vs
@@ -1979,7 +1983,10 @@ fn engine_config_of(
         }
         // the other chain drafters take the lookup rows: one wider step beside their own
         let qwen = spec.as_ref().is_some_and(|s| {
-            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+            !matches!(
+                s.family,
+                ModelFamily::Gemma4 | ModelFamily::Inkling2 | ModelFamily::Qwen4Moe
+            )
         });
         let chain = qwen
             && match &method {
