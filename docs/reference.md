@@ -487,11 +487,12 @@ Serve options:
                         DFlash2 drafter, dense or routed, text or vision, and
                         uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
                         to force one lane). Compatibility: because it defaults to on,
-                        existing --parallel > 1 loads reject host-picked sampling
-                        penalties, logit_bias, and structured output with HTTP 400
-                        unless <id>=off is set. Host-spilled expert slots stay at
-                        one lane. Its batched steps take minutes each to compile and a
-                        load or a request waits for them: run --serve --build-cache
+                        existing `--parallel` setups when serving more than one lane
+                        reject host-picked sampling penalties, logit_bias, and
+                        structured output with HTTP 400 unless `<id>=off` is set.
+                        Host-spilled expert slots stay at one lane. Its batched
+                        steps take minutes each to compile and a load or a
+                        request waits for them: run --serve --build-cache
                         with the same options first. Several streams gain with K=0
                         or MTP; with a DFlash2 drafter one lane serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx

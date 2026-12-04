@@ -32,8 +32,10 @@
 use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
 use crate::model_spec::ModelSpec;
 use crate::verified::{
-    mp_bytes, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16, mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan,
-    mp_layer_packed, mp_layers, mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, MpHot, MpPlan,
+    mp_bytes, mp_cache_batches, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16,
+    mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan, mp_layer_packed, mp_layers,
+    mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, MpHot, MpPlan,
+    MpTier,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -235,25 +237,25 @@ pub struct CachePlan {
     pub pack: Option<PackPlan>,
 }
 
-/// Whether `--moe-cache-mb` with `tier` relies on host-spilled expert slots rather than keeping
-/// every expert on the card (`mp_tier_batches` rules out slots across parallel lanes).
-pub fn tier_has_slots(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool {
-    if cache_mb == 0 {
-        return false;
-    }
+/// Maps the CLI/server expert cache tier enum to the verified core's [`MpTier`].
+fn to_mp_tier(tier: MoeCacheTier) -> MpTier {
     match tier {
-        MoeCacheTier::Packed | MoeCacheTier::Hot => false,
-        MoeCacheTier::Slots | MoeCacheTier::PackedSlots => true,
-        MoeCacheTier::Auto => {
-            let budget = cache_mb.saturating_mul(1 << 20);
-            PackPlan::new(spec, budget).is_err()
-        }
+        MoeCacheTier::Auto => MpTier::MtAuto,
+        MoeCacheTier::Hot => MpTier::MtHot,
+        MoeCacheTier::Packed => MpTier::MtPacked,
+        MoeCacheTier::PackedSlots => MpTier::MtPackedSlots,
+        MoeCacheTier::Slots => MpTier::MtSlots,
     }
 }
 
-/// Whether `--moe-cache-mb` with `tier` may run batched decode steps across parallel lanes.
+/// Whether `--moe-cache-mb` with `tier` may run batched decode steps across parallel lanes
+/// (`verified::mp_cache_batches`).
 pub fn tier_batches(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool {
-    crate::verified::mp_tier_batches(tier_has_slots(spec, tier, cache_mb))
+    let cached = cache_mb > 0;
+    let pack_ok = cached
+        && tier == MoeCacheTier::Auto
+        && PackPlan::new(spec, cache_mb.saturating_mul(1 << 20)).is_ok();
+    mp_cache_batches(cached, to_mp_tier(tier), pack_ok)
 }
 
 impl CachePlan {
@@ -282,7 +284,7 @@ impl CachePlan {
                 Err(e) => why.push(format!("packed: {e}")),
             }
         }
-        let slots_batch = lanes <= 1 || crate::verified::mp_tier_batches(true);
+        let slots_batch = lanes <= 1 || mp_cache_batches(true, MpTier::MtSlots, false);
         if !packed_only && !slots_batch {
             why.push("slots serve one lane (the slot gates serve one step at a time)".into());
         } else if !packed_only {
@@ -454,18 +456,20 @@ mod tests {
             MoeCacheTier::PackedSlots,
             MoeCacheTier::Slots,
         ] {
-            assert!(!tier_has_slots(&spec, tier, 0), "{tier:?}");
             assert!(tier_batches(&spec, tier, 0), "{tier:?}");
+        }
+
+        // Exact batched pass sizing pinned in Rust while Bend enforces the coverage bound.
+        for (lanes, rows, want) in [(0, 1, 1), (1, 1, 1), (4, 1, 4), (1, 8, 8), (4, 8, 32)] {
+            assert_eq!(crate::verified::mp_batched_pass(lanes, rows), Some(want));
         }
 
         // On-card tiers batch; host-spilled tiers do not.
         let large_mb = 40 * 1024; // 40 GiB easily holds all-packed Qwen3.6-35B-A3B
         for tier in [MoeCacheTier::Hot, MoeCacheTier::Packed] {
-            assert!(!tier_has_slots(&spec, tier, large_mb), "{tier:?}");
             assert!(tier_batches(&spec, tier, large_mb), "{tier:?}");
         }
         for tier in [MoeCacheTier::Slots, MoeCacheTier::PackedSlots] {
-            assert!(tier_has_slots(&spec, tier, large_mb), "{tier:?}");
             assert!(!tier_batches(&spec, tier, large_mb), "{tier:?}");
         }
         // Auto batches when PackPlan fits on card, falls back to 1-lane slots when too small or unquantized.
