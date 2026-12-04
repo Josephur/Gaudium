@@ -4055,9 +4055,21 @@ c33898efdb0d53e6  px_write_idle_gives_up  law px_write_idle_gives_up : for + t :
 161ef990493105b8  px_write_spent_gives_up  law px_write_spent_gives_up : for + i : Nat { px_write_gives_up ( i , 0n ) == True { } : Bool }
 2b1ee1dcff89fe96  px_write_wait_within_idle  law px_write_wait_within_idle : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , i ) == True { } : Bool }
 6f3ad6c263405dff  px_write_wait_within_total  law px_write_wait_within_total : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , t ) == True { } : Bool }
+864ab7a9608d5673  q4_attn_group_covers  law q4_attn_group_covers : for + g : Nat for + kp : Nat { Nat.is_le ( Nat.mul ( g , 1n + kp ) , Nat.mul ( q4_attn_group ( Nat.mul ( g , 1n + kp ) , 1n + kp ) , 1n + kp ) ) == True { } : Bool }
+# promise q4_attn_group_covers: when the query heads are a multiple of the KV heads, the groups cover every query head.
+# harm q4_attn_group_covers: an undersized group would drop query heads from attention, changing the drafts.
+377c9acb5b852327  q4_attn_group_within  law q4_attn_group_within : for + nh : Nat for + kp : Nat { Nat.is_le ( Nat.mul ( q4_attn_group ( nh , 1n + kp ) , 1n + kp ) , nh ) == True { } : Bool }
+# promise q4_attn_group_within: a query group times the KV head count never exceeds the query heads.
+# harm q4_attn_group_within: an oversized group would lay out more query rows per KV head than the projection holds, reading past it.
 7ca87a043a7b1ab7  q4_dflash2_heads_liveness  law q4_dflash2_heads_liveness : { Bool.and ( q4_dflash2_heads_valid ( 16n , 2n , 128n ) , q4_dflash2_heads_valid ( 32n , 8n , 128n ) ) == True { } : Bool }
 # promise q4_dflash2_heads_liveness: DFlash2 accepts both the 16Q/2KV (Qwen4) and 32Q/8KV (Qwen3.6) head geometries.
 # harm q4_dflash2_heads_liveness: an overly restrictive head check would block either Qwen4 or Qwen3.6 DFlash2 drafters.
+5fff4faf35a09bd5  q4_dflash2_proj_dim_covers_heads  law q4_dflash2_proj_dim_covers_heads : for + n : Nat for + d : Nat { Nat.is_le ( Nat.mul ( n , d ) , q4_dflash2_proj_dim ( n , d ) ) == True { } : Bool }
+# promise q4_dflash2_proj_dim_covers_heads: a DFlash2 projection width holds every one of its heads' channels.
+# harm q4_dflash2_proj_dim_covers_heads: a narrowed q / k / v projection would make the graph write past its tensors or the packer refuse the checkpoint's weights.
+ea28de466dba0a50  q4_dflash2_proj_dim_within  law q4_dflash2_proj_dim_within : for + n : Nat for + d : Nat { Nat.is_le ( q4_dflash2_proj_dim ( n , d ) , Nat.mul ( n , d ) ) == True { } : Bool }
+# promise q4_dflash2_proj_dim_within: a DFlash2 projection width never exceeds heads * dh channels.
+# harm q4_dflash2_proj_dim_within: a wider projection would no longer match the checkpoint's weight shapes and would waste HBM.
 15a6ddd62c624c79  q4_dflash2_tap_liveness  law q4_dflash2_tap_liveness : for + nlp : Nat { q4_dflash2_tap_in_bounds ( 0n , 1n + nlp ) == True { } : Bool }
 # promise q4_dflash2_tap_liveness: layer 0 is accepted as a DFlash2 tap whenever the target has at least one layer.
 # harm q4_dflash2_tap_liveness: an overly strict tap check would refuse valid target_layer_ids.
@@ -4067,6 +4079,29 @@ df47fb17788d3820  q4_dflash2_tap_oob_rejected  law q4_dflash2_tap_oob_rejected :
 56ed9a3da9a7bd6c  q4_dflash2_zero_kv_rejected  law q4_dflash2_zero_kv_rejected : for + nh : Nat for + dh : Nat { q4_dflash2_heads_valid ( nh , 0n , dh ) == False { } : Bool }
 # promise q4_dflash2_zero_kv_rejected: DFlash2 drafter configs with zero KV heads are always rejected.
 # harm q4_dflash2_zero_kv_rejected: zero KV heads would divide by zero when computing GQA group size.
+dc0fd730ca4c4d91  q4_hc_comb_norm_accepts_valid  law q4_hc_comb_norm_accepts_valid : for + kp : Nat for + ev : Nat for + sp : Nat for + es : Nat { q4_hc_comb_norm_fits ( Nat.mul ( 1n + kp , 256n ) , 1n + sp , Nat.add ( 1n + kp , ev ) , Nat.add ( 1n + sp , es ) ) == True { } : Bool }
+# promise q4_hc_comb_norm_accepts_valid: every positive 256-aligned width within the VLM block cap and stream count within 1..=max_streams is accepted.
+1a1e44d7cac2d0eb  q4_hc_comb_norm_refuses_over_vlm  law q4_hc_comb_norm_refuses_over_vlm : for + vb : Nat for + e : Nat for + hc : Nat for + ms : Nat { q4_hc_comb_norm_fits ( Nat.mul ( Nat.add ( vb , 1n + e ) , 256n ) , hc , vb , ms ) == False { } : Bool }
+# promise q4_hc_comb_norm_refuses_over_vlm: a hidden width needing more 256-element blocks than the kernel's VLM staging holds is refused.
+# harm q4_hc_comb_norm_refuses_over_vlm: exceeding the static VLM staging array overflows per-TPC vector local memory or fails glue validation.
+8ea57c8395f7bc22  q4_hc_comb_norm_refuses_too_many_streams  law q4_hc_comb_norm_refuses_too_many_streams : for + hid : Nat for + ms : Nat for + e : Nat for + vb : Nat { q4_hc_comb_norm_fits ( hid , Nat.add ( ms , 1n + e ) , vb , ms ) == False { } : Bool }
+# promise q4_hc_comb_norm_refuses_too_many_streams: more hyper-connection streams than the kernel broadcasts is refused.
+# harm q4_hc_comb_norm_refuses_too_many_streams: streams past the broadcast cap read unbroadcast injection weights and corrupt residual streams.
+692e9fef664be5ef  q4_hc_comb_norm_refuses_unaligned  law q4_hc_comb_norm_refuses_unaligned : for + q : Nat for + r : Nat for + hc : Nat for + vb : Nat for + ms : Nat { q4_hc_comb_norm_fits ( Nat.add ( Nat.mul ( q , 256n ) , 1n + Nat.mod ( r , 255n ) ) , hc , vb , ms ) == False { } : Bool }
+# promise q4_hc_comb_norm_refuses_unaligned: any hidden width not divisible by 256 is refused for fused hyper-connection combine-norm.
+# harm q4_hc_comb_norm_refuses_unaligned: the kernel issues pairs of 128-lane BF16 vector loads across HID / 256 blocks, so an unaligned width truncates tail channels.
+02909a9dca65816e  q4_hc_comb_norm_refuses_zero_hid  law q4_hc_comb_norm_refuses_zero_hid : for + hc : Nat for + vb : Nat for + ms : Nat { q4_hc_comb_norm_fits ( 0n , hc , vb , ms ) == False { } : Bool }
+# promise q4_hc_comb_norm_refuses_zero_hid: a zero hidden width is never accepted for fused hyper-connection combine-norm.
+# harm q4_hc_comb_norm_refuses_zero_hid: zero width breaks the kernel's positive block-count assumption and glue validation.
+34c265018f931860  q4_hc_comb_norm_refuses_zero_streams  law q4_hc_comb_norm_refuses_zero_streams : for + hid : Nat for + vb : Nat for + ms : Nat { q4_hc_comb_norm_fits ( hid , 0n , vb , ms ) == False { } : Bool }
+# promise q4_hc_comb_norm_refuses_zero_streams: zero hyper-connection streams is never accepted for fused combine-norm.
+# harm q4_hc_comb_norm_refuses_zero_streams: zero streams produces an empty index space and fails glue validation.
+3bda8f2e4d3c3599  q4_hc_fold_accepts_pow2  law q4_hc_fold_accepts_pow2 : { Bool.and ( q4_hc_fold_exact ( 2n ) , q4_hc_fold_exact ( 4n ) ) == True { } : Bool }
+# promise q4_hc_fold_accepts_pow2: the power-of-two stream counts 2 and 4 may be folded into BF16 weights.
+# harm q4_hc_fold_accepts_pow2: refusing them would block the released 4-stream checkpoint at load.
+31eb99d2addc1194  q4_hc_fold_only_pow2  law q4_hc_fold_only_pow2 : for + hc : Nat { Bool.and ( q4_hc_fold_exact ( hc ) , Bool.not ( Nat.is_eq ( Nat.mod ( 64n , hc ) , 0n ) ) ) == False { } : Bool }
+# promise q4_hc_fold_only_pow2: a stream count that folds divides 64, so it is a power of two and 1 / hc_count is exact in BF16.
+# harm q4_hc_fold_only_pow2: folding 1/3 (or any other non-power-of-two) into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
 17750a588820d492  q4_hc_one_stream_rejected  law q4_hc_one_stream_rejected : for + lr : Nat for + h : Nat { q4_hc_dims_valid ( 1n , lr , h ) == False { } : Bool }
 # promise q4_hc_one_stream_rejected: hyper-connection configs with a single stream are always rejected.
 # harm q4_hc_one_stream_rejected: Qwen4 gated residual blocks require at least two parallel streams to mix and inject.
@@ -4115,6 +4150,42 @@ e716bac19a8c80f4  q4_moe_device_routed_covers_shared  law q4_moe_device_routed_c
 088e80f96bd3e972  q4_moe_wide_within  law q4_moe_wide_within : for + ne : Nat for + ef : Nat for + sf : Nat { Nat.is_le ( q4_moe_wide_inter ( ne , ef , sf ) , Nat.add ( Nat.mul ( ne , ef ) , sf ) ) == True { } : Bool }
 # promise q4_moe_wide_within: the wide MoE intermediate width never exceeds the routed experts and the shared expert side by side, the channels the packed weights hold.
 # harm q4_moe_wide_within: a wider dense-masked MLP would read GEMM weight channels past the packed experts.
+0969e1d6cab065e0  q4_mtp_draft_vocab_accepts_aligned  law q4_mtp_draft_vocab_accepts_aligned : for + q : Nat for + e : Nat { q4_mtp_draft_vocab_ok ( Nat.mul ( q , 128n ) , Nat.add ( Nat.mul ( q , 128n ) , e ) ) == True { } : Bool }
+# promise q4_mtp_draft_vocab_accepts_aligned: every 128-aligned draft vocabulary within the model's vocabulary is accepted.
+c89c56be1e0fb3b7  q4_mtp_draft_vocab_allows_full  law q4_mtp_draft_vocab_allows_full : for + v : Nat { q4_mtp_draft_vocab_ok ( 0n , v ) == True { } : Bool }
+# promise q4_mtp_draft_vocab_allows_full: a zero draft vocabulary (full lm_head readout) is always accepted.
+# harm q4_mtp_draft_vocab_allows_full: refusing nvd == 0 would block full-vocabulary MTP drafting.
+17143e96692821ac  q4_mtp_draft_vocab_refuses_past  law q4_mtp_draft_vocab_refuses_past : for + v : Nat for + e : Nat { q4_mtp_draft_vocab_ok ( Nat.add ( v , 1n + e ) , v ) == False { } : Bool }
+# promise q4_mtp_draft_vocab_refuses_past: any draft vocabulary larger than the model's vocabulary is refused.
+# harm q4_mtp_draft_vocab_refuses_past: slicing past the LM head weight table would read out of bounds or fail weight packing.
+2c5859e3422acca9  q4_mtp_draft_vocab_refuses_unaligned  law q4_mtp_draft_vocab_refuses_unaligned : for + q : Nat for + r : Nat for + v : Nat { q4_mtp_draft_vocab_ok ( Nat.add ( Nat.mul ( q , 128n ) , 1n + Nat.mod ( r , 127n ) ) , v ) == False { } : Bool }
+# promise q4_mtp_draft_vocab_refuses_unaligned: any draft vocabulary not aligned to 128 rows is refused.
+# harm q4_mtp_draft_vocab_refuses_unaligned: unaligned draft readout rows violate the 128-lane BF16 argmax/MME tiling grid.
+7fc273016e3d55d7  q4_mtp_drafts_accepts_within  law q4_mtp_drafts_accepts_within : for + kp : Nat for + em : Nat for + ef : Nat { q4_mtp_drafts_fit ( 1n + kp , Nat.add ( 1n + kp , em ) , Nat.add ( kp , ef ) ) == True { } : Bool }
+# promise q4_mtp_drafts_accepts_within: every positive MTP chain within max_drafts whose recursive drafts fit in fresh_slots is accepted.
+73815fb5d33dbd5e  q4_mtp_drafts_refuses_over_cap  law q4_mtp_drafts_refuses_over_cap : for + md : Nat for + e : Nat for + fs : Nat { q4_mtp_drafts_fit ( Nat.add ( md , 1n + e ) , md , fs ) == False { } : Bool }
+# promise q4_mtp_drafts_refuses_over_cap: an MTP chain longer than max_drafts is always refused.
+# harm q4_mtp_drafts_refuses_over_cap: exceeding the engine's chain cap overruns candidate buffers and compiled step tables.
+c3b73fa467141c69  q4_mtp_drafts_refuses_over_window  law q4_mtp_drafts_refuses_over_window : for + fs : Nat for + e : Nat for + md : Nat { q4_mtp_drafts_fit ( Nat.add ( fs , 2n + e ) , md , fs ) == False { } : Bool }
+# promise q4_mtp_drafts_refuses_over_window: an MTP chain whose recursive drafts exceed the fresh-window slot count is always refused.
+# harm q4_mtp_drafts_refuses_over_window: writing a recursive draft past fresh_slots overwrites memory outside the fresh K/V/indexer window.
+cfb309e8ceadedae  q4_mtp_drafts_refuses_zero  law q4_mtp_drafts_refuses_zero : for + md : Nat for + fs : Nat { q4_mtp_drafts_fit ( 0n , md , fs ) == False { } : Bool }
+# promise q4_mtp_drafts_refuses_zero: an MTP chain with zero drafts is always refused.
+# harm q4_mtp_drafts_refuses_zero: a zero-draft speculative step wastes checkpoint state without proposing any draft token.
+253e6be356eb096a  q4_mtp_gate_width_is_configured  law q4_mtp_gate_width_is_configured : for agree : Bool for + n : Nat for + w : Nat { Bool.or ( Nat.is_eq ( q4_mtp_gate_width ( agree , n , w ) , n ) , Nat.is_eq ( q4_mtp_gate_width ( agree , n , w ) , w ) ) == True { } : Bool }
+# promise q4_mtp_gate_width_is_configured: the MTP gate always selects one of the two configured verify widths (narrow_k or wide_k).
+# harm q4_mtp_gate_width_is_configured: returning an unconfigured width would fall outside the compiled step recipes or exceed planned buffers.
+6df3aa0e82dc17c8  q4_mtp_layers_accepts_within  law q4_mtp_layers_accepts_within : for + lp : Nat for + e : Nat { q4_mtp_layers_ok ( 1n + lp , Nat.add ( 1n + lp , e ) ) == True { } : Bool }
+# promise q4_mtp_layers_accepts_within: every positive MTP layer count up to max_layers is accepted.
+884d5d1d6c1ddb69  q4_mtp_layers_refuses_past  law q4_mtp_layers_refuses_past : for + ml : Nat for + e : Nat { q4_mtp_layers_ok ( Nat.add ( ml , 1n + e ) , ml ) == False { } : Bool }
+# promise q4_mtp_layers_refuses_past: a checkpoint with more MTP layers than the engine wires is refused.
+# harm q4_mtp_layers_refuses_past: silently ignoring extra MTP layers would run an unintended head or fail layout checks.
+dbe51fc62a062e90  q4_mtp_layers_refuses_zero  law q4_mtp_layers_refuses_zero : for + ml : Nat { q4_mtp_layers_ok ( 0n , ml ) == False { } : Bool }
+# promise q4_mtp_layers_refuses_zero: a checkpoint with zero MTP layers is refused when MTP speculation is requested.
+# harm q4_mtp_layers_refuses_zero: loading MTP without any MTP layer in the checkpoint would fail weight binding or read missing tensors.
+113fab960da86458  q4_mtp_slack_covers_verify_and_rec  law q4_mtp_slack_covers_verify_and_rec : for + kp : Nat { Nat.is_le ( Nat.add ( Nat.add ( 1n + kp , 1n ) , kp ) , q4_mtp_slack_rows ( 1n + kp ) ) == True { } : Bool }
+# promise q4_mtp_slack_covers_verify_and_rec: the MTP position slack covers both the k_max + 1 verify/catch-up rows and the k_max - 1 recursive draft RoPE rows.
+# harm q4_mtp_slack_covers_verify_and_rec: under-planning slack rows reads past the RoPE tables when the last step accepts all drafts and runs recursive drafts.
 171bb3d466fcce86  q4_next_pass_reads_written  law q4_next_pass_reads_written : for p : Bool { q4_pair_slot ( False { } , q4_next_parity ( p ) ) == q4_pair_slot ( True { } , p ) : Bool }
 # promise q4_next_pass_reads_written: the pass after a pass reads the buffer that pass wrote.
 # harm q4_next_pass_reads_written: decode resumes from the recurrent state before the last pass, and the stream leaves the K=0 reference.
@@ -4189,6 +4260,12 @@ a9dfe394c6125b0f  q4_qsa_blocks_fit_refuses_past  law q4_qsa_blocks_fit_refuses_
 b4811ebe269a135d  q4_qsa_partition_conserved  law q4_qsa_partition_conserved : for + n : Nat for + rp : Nat { Nat.add ( Nat.mul ( q4_qsa_complete_groups ( n , 1n + rp ) , 1n + rp ) , q4_qsa_tail_len ( n , 1n + rp ) ) == n : Nat }
 # promise q4_qsa_partition_conserved: complete QSA compression groups plus the unfinished tail always partition all valid tokens exactly.
 # harm q4_qsa_partition_conserved: losing or double-counting tokens between compressed groups and the rolling tail would corrupt attention masks.
+1d4fe98d02b796fa  q4_qsa_proj_dim_covers_heads  law q4_qsa_proj_dim_covers_heads : for + n : Nat for + k : Nat for + d : Nat { Nat.is_le ( Nat.mul ( Nat.add ( n , k ) , d ) , q4_qsa_proj_dim ( n , k , d ) ) == True { } : Bool }
+# promise q4_qsa_proj_dim_covers_heads: the QSA indexer projection width holds every query and key head of the indexer.
+# harm q4_qsa_proj_dim_covers_heads: a narrowed projection would make the indexer's split read past its tensor or the packer refuse the checkpoint's index_qk_proj.
+80a46e9089a41b7b  q4_qsa_proj_dim_within  law q4_qsa_proj_dim_within : for + n : Nat for + k : Nat for + d : Nat { Nat.is_le ( q4_qsa_proj_dim ( n , k , d ) , Nat.mul ( Nat.add ( n , k ) , d ) ) == True { } : Bool }
+# promise q4_qsa_proj_dim_within: the QSA indexer projection width never exceeds (n_heads + kv_heads) * head_dim.
+# harm q4_qsa_proj_dim_within: a wider projection would no longer match the checkpoint's index_qk_proj shape and would waste HBM.
 3e50269626d3d86f  q4_qsa_rotary_overflow_rejected  law q4_qsa_rotary_overflow_rejected : for + nh : Nat for + nkv : Nat for + hd : Nat for + extra : Nat for + b : Nat for + cr : Nat { q4_qsa_dims_valid ( nh , nkv , hd , Nat.add ( hd , 1n + extra ) , b , cr ) == False { } : Bool }
 # promise q4_qsa_rotary_overflow_rejected: QSA configs where rotary_dim exceeds indexer head_dim are always rejected.
 # harm q4_qsa_rotary_overflow_rejected: applying partial RoPE wider than the indexer head would read and write past the head buffer.
@@ -4201,6 +4278,12 @@ b4811ebe269a135d  q4_qsa_partition_conserved  law q4_qsa_partition_conserved : f
 5531c9f0297a7883  q4_qsa_zero_ratio_rejected  law q4_qsa_zero_ratio_rejected : for + nh : Nat for + nkv : Nat for + hd : Nat for + rd : Nat for + b : Nat { q4_qsa_dims_valid ( nh , nkv , hd , rd , b , 0n ) == False { } : Bool }
 # promise q4_qsa_zero_ratio_rejected: QSA configs with compress_ratio == 0 are always rejected.
 # harm q4_qsa_zero_ratio_rejected: a zero compression ratio would divide by zero when grouping tokens into index blocks.
+57c114ad0f648eea  q4_rows_bytes_covers  law q4_rows_bytes_covers : for + w : Nat for + r : Nat for + e : Nat { Nat.is_le ( Nat.mul ( Nat.mul ( w , r ) , e ) , q4_rows_bytes ( w , r , e ) ) == True { } : Bool }
+# promise q4_rows_bytes_covers: a row block's byte count holds every element of every row.
+# harm q4_rows_bytes_covers: an undersized prefill residual or PLE staging buffer would let a tile's launch write past its suballocation into the next buffer.
+c7882f241c7de573  q4_rows_bytes_within  law q4_rows_bytes_within : for + w : Nat for + r : Nat for + e : Nat { Nat.is_le ( q4_rows_bytes ( w , r , e ) , Nat.mul ( Nat.mul ( w , r ) , e ) ) == True { } : Bool }
+# promise q4_rows_bytes_within: a row block's byte count never exceeds width * rows * elem bytes.
+# harm q4_rows_bytes_within: an oversized staging buffer wastes HBM and lowers the largest context the plan admits.
 dfaaf03b582fe6f8  q4_slot_ok_first  law q4_slot_ok_first : for + sp : Nat { q4_slot_ok ( 0n , 1n + sp ) == True { } : Bool }
 # promise q4_slot_ok_first: the first checkpoint of a step that wrote any is readable.
 7b12abbb43a1d23a  q4_slot_ok_refuses_past  law q4_slot_ok_refuses_past : for + s : Nat for + e : Nat { q4_slot_ok ( Nat.add ( s , e ) , s ) == False { } : Bool }
@@ -4242,6 +4325,12 @@ e0cc6b0c72898f61  q4_tile_take_le_left  law q4_tile_take_le_left : for + left : 
 591988f23be054a6  q4_tile_take_progress  law q4_tile_take_progress : for + lp : Nat for + cp : Nat { Nat.is_gt ( q4_tile_take ( 1n + lp , 1n + cp ) , 0n ) == True { } : Bool }
 # promise q4_tile_take_progress: while prompt rows are left and the planned tile holds a row, the next prefill tile carries at least one row, so prefill ends.
 # harm q4_tile_take_progress: a tile of zero rows loops forever without moving through the prompt.
+d30ca3e69938743d  q4_vision_rope_hi_covers_need  law q4_vision_rope_hi_covers_need : for + p : Nat for + m : Nat for + margin : Nat for + lmax : Nat { Nat.is_le ( Nat.min ( Nat.add ( Nat.add ( p , m ) , margin ) , lmax ) , q4_vision_rope_hi ( p , m , margin , lmax ) ) == True { } : Bool }
+# promise q4_vision_rope_hi_covers_need: the RoPE rewrite end row for a Qwen4 vision request covers prompt, decode budget, and lookahead margin up to lmax.
+# harm q4_vision_rope_hi_covers_need: leaving decode or speculative lookahead rows with text-only positions after an image breaks token identity.
+1c63e18041a44cdd  q4_vision_rope_hi_le_lmax  law q4_vision_rope_hi_le_lmax : for + p : Nat for + m : Nat for + margin : Nat for + lmax : Nat { Nat.is_le ( q4_vision_rope_hi ( p , m , margin , lmax ) , lmax ) == True { } : Bool }
+# promise q4_vision_rope_hi_le_lmax: the RoPE rewrite end row for a Qwen4 vision request never exceeds the planned table height lmax.
+# harm q4_vision_rope_hi_le_lmax: rewriting rows past lmax would overflow rope_c and rope_s into the next HBM buffer.
 bab67ad2d7e3e366  qgm_choice_is_candidate  law qgm_choice_is_candidate : for head : Bool for arch : Bool for + hid : Nat for + model_hid : Nat for + layers : Nat for + model_layers : Nat for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( qgm_step ( head , arch , hid , model_hid , layers , model_layers , best , i , rank ) , best , i ) == True { } : Bool }
 # promise qgm_choice_is_candidate: the chosen file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm qgm_choice_is_candidate: an index past the candidate list would name no file or another one
