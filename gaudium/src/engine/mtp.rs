@@ -1477,6 +1477,20 @@ impl Mtp {
         ]
     }
 
+    pub(super) fn needs_first_graph(&self, nch: u64) -> bool {
+        !self.first.contains_key(&nch)
+    }
+
+    pub(super) fn first_graph(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        nch: u64,
+        elf_hashes: &[(String, String)],
+    ) -> GraphBuilder {
+        build_first_graph(spec, lmax, nch, self.kd, self.nvd, self.tree.as_ref(), elf_hashes)
+    }
+
     /// The head's own recipes of KV chunk count `nch` that a request compiles on first use
     /// (device-less pre-compilation): the prompt-tile rows and the first block, and with image
     /// input (`image`) the image form of the prompt-tile rows.
@@ -1491,15 +1505,7 @@ impl Mtp {
     ) -> Vec<GraphBuilder> {
         let mut v = vec![
             build_ctx_graph(spec, prefill_tile, lmax, nch, elf_hashes),
-            build_first_graph(
-                spec,
-                lmax,
-                nch,
-                self.kd,
-                self.nvd,
-                self.tree.as_ref(),
-                elf_hashes,
-            ),
+            self.first_graph(spec, lmax, nch, elf_hashes),
         ];
         if image {
             v.push(build_ctx_graph_image(spec, prefill_tile, lmax, nch, elf_hashes));

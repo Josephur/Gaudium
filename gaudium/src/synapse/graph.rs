@@ -607,13 +607,57 @@ impl GraphBuilder {
         cache: &RecipeCache,
         driver_version: &str,
     ) -> Result<CompiledRecipe, SynapseError> {
+        self.compile_impl(api, cache, driver_version, false, true)
+            .map(|r| r.expect("a blocking compile returns a recipe"))
+    }
+
+    /// Fill a cache entry, reporting I/O failures to the caller doing explicit preparation.
+    /// A non-blocking attempt returns `Ok(None)` when another process is compiling this graph.
+    pub(crate) fn compile_for_cache(
+        &self,
+        api: Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver_version: &str,
+        wait: bool,
+    ) -> Result<Option<CompiledRecipe>, SynapseError> {
+        self.compile_impl(api, cache, driver_version, true, wait)
+    }
+
+    fn compile_impl(
+        &self,
+        api: Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver_version: &str,
+        cache_required: bool,
+        wait: bool,
+    ) -> Result<Option<CompiledRecipe>, SynapseError> {
+        let cache_error = |e| SynapseError::InvalidArg(format!("recipe cache: {e}"));
         let fp = self.fingerprint(driver_version);
 
         // 1. Try verified cache hit first (never with the placement check: it reads the compiler's
         // record of this compile)
         if let Some(r) = self.load_cached_fp(&api, cache, &fp)? {
-            return Ok(r);
+            return Ok(Some(r));
         }
+        // A cached read needs no writer lock. On a miss, wait for the same graph only,
+        // then retry the lookup before doing any compiler work.
+        let writer = if cache.is_enabled() {
+            match cache.lock_compile(&self.recipe_name, &fp, wait) {
+                Ok(Some(lock)) => {
+                    if let Some(r) = self.load_cached_fp(&api, cache, &fp)? {
+                        return Ok(Some(r));
+                    }
+                    Some(lock)
+                }
+                Ok(None) => return Ok(None),
+                Err(e) if cache_required => return Err(cache_error(e)),
+                Err(_) => None,
+            }
+        } else if cache_required {
+            return Err(SynapseError::InvalidArg("recipe cache is disabled".into()));
+        } else {
+            None
+        };
         let placement_since = std::time::SystemTime::now();
         let mut guard = RecipeGuard::new();
 
@@ -676,16 +720,15 @@ impl GraphBuilder {
         }
 
         let mut graph: SynGraphHandle = std::ptr::null_mut();
-        syn_check("synGraphCreate", unsafe {
+        let compile_result = syn_check("synGraphCreate", unsafe {
             (api.syn_graph_create)(&mut graph, self.device_type as u32)
-        })?;
-
-        let compile_result = self.build_and_compile_graph(&api, graph);
-
-        // CRITICAL INVARIANT: ALWAYS destroy the graph immediately after compile (prevents 60+ GB host IR leak!)
-        unsafe {
-            (api.syn_graph_destroy)(graph);
-        }
+        })
+        .and_then(|()| {
+            let result = self.build_and_compile_graph(&api, graph);
+            // Always destroy the graph before doing anything else with the recipe.
+            unsafe { (api.syn_graph_destroy)(graph) };
+            result
+        });
 
         // Restore compiler toggles if modified
         for (k, old) in gc_saved.iter().rev() {
@@ -724,21 +767,24 @@ impl GraphBuilder {
         }
         guard.compile();
 
-        // Save to on-disk recipe cache if enabled
-        if cache.is_enabled() {
-            let _ = cache.ensure_dir();
-            if let Some(rpath) = cache.recipe_path(&self.recipe_name, &fp) {
-                cache.mark_in_use(&self.recipe_name, &fp);
-                if let Ok(cpath) = CString::new(rpath.to_string_lossy().as_bytes()) {
-                    let st = unsafe { (api.syn_recipe_serialize)(handle, cpath.as_ptr()) };
-                    if st == 0 {
-                        let _ = cache.record_sha256(&self.recipe_name, &fp);
-                    }
+        let save = writer.as_ref().map(|_| {
+            cache.publish(&self.recipe_name, &fp, |path| {
+                let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+                let st = unsafe { (api.syn_recipe_serialize)(handle, path.as_ptr()) };
+                if st == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(format!("synRecipeSerialize returned {st}")))
                 }
+            })
+        });
+        let recipe = CompiledRecipe::from_handle(api, handle, guard, self.recipe_name.clone(), fp, false)?;
+        if cache_required {
+            if let Some(Err(e)) = save {
+                return Err(cache_error(e));
             }
         }
-
-        CompiledRecipe::from_handle(api, handle, guard, self.recipe_name.clone(), fp, false)
+        Ok(Some(recipe))
     }
 
     /// Loads this graph's recipe from `cache` when it is there (verified file), without ever

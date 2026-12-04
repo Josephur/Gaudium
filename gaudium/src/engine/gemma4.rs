@@ -70,7 +70,7 @@ mod units;
 // The prefill recipes a request launches (picked here for the prefill and for `--build-cache`),
 // and `--build-cache`.
 #[path = "gemma4_recipes.rs"]
-mod recipes;
+pub(super) mod recipes;
 
 /// One image or audio clip of a request, in prompt order.
 pub(crate) enum MediaItem {
@@ -2576,6 +2576,31 @@ impl Gemma4Engine {
         let exact = select_exact_bindings(r, &pool)?;
         r.prepare_launch(&exact)
             .map_err(|e| format!("prepare decode step launch: {e}"))
+    }
+
+    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        let mut jobs = Vec::new();
+        for nch in recipes::step_buckets(self.max_chunks) {
+            if !self.step_recipes.contains_key(&nch) {
+                jobs.push(super::DecodeRecipe::Plain(nch));
+            }
+            if let Some(rt) = &self.specrt {
+                jobs.extend(rt.decode_jobs(nch, nch == self.max_chunks));
+            }
+        }
+        jobs
+    }
+
+    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
+        let graph = match *job {
+            super::DecodeRecipe::Plain(nch) => {
+                build_step_graph(&self.dims, self.max_ctx, nch, &self.elf_hashes)
+            }
+            _ => self.specrt.as_ref()
+                .and_then(|rt| rt.decode_graph(&self.dims, self.max_ctx, job))
+                .ok_or("invalid Gemma 4 decode recipe key")?,
+        };
+        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
     }
 
     fn ensure_step(&mut self, bucket: u64) -> Result<(), String> {

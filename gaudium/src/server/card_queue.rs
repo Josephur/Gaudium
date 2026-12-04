@@ -801,6 +801,13 @@ impl CardQueue {
         self.lock().member.has_turn()
     }
 
+    /// Whether another queue member is waiting for this card.
+    pub(super) fn has_waiters(&self) -> bool {
+        let mut g = self.lock();
+        self.refresh_view(&mut g, Duration::from_secs(2));
+        g.view.others(&self.cfg.owner, std::process::id(), now_unix()).0 > 0
+    }
+
     /// The engine is about to load: only where the state machine allows the device to be opened,
     /// and only onto a free device (never beside a context).
     pub fn begin_load(&self) -> Result<(), String> {

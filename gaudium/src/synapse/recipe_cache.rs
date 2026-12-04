@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -549,7 +550,7 @@ impl RecipeCache {
     /// entry is marked as held by this process before anything is read, so a trim in this
     /// process either removed it before (a miss) or keeps it. A trim in another process may
     /// remove the files at any moment: a file that is gone fails its read (a miss), and the bytes
-    /// that were read are checked against the sidecar, so a hit is never a partial file. The
+    /// that were read are checked against the sidecar. Writers publish only complete files. The
     /// caller loads the recipe again by its path; a file removed after this check fails that
     /// load, which callers take as a miss as well.
     pub fn lookup_verified(&self, name: &str, fingerprint_hex: &str) -> Option<PathBuf> {
@@ -566,20 +567,69 @@ impl RecipeCache {
         }
     }
 
-    /// Records the SHA-256 sidecar after `synRecipeSerialize` writes `rpath`.
-    pub fn record_sha256(&self, name: &str, fingerprint_hex: &str) -> io::Result<()> {
-        let (Some(rpath), Some(mpath)) = (
-            self.recipe_path(name, fingerprint_hex),
-            self.meta_path(name, fingerprint_hex),
-        ) else {
-            return Ok(());
+    /// Serializes writers of the same fingerprint, including an off-card cache build.
+    /// Lock files stay in place so waiters always lock the same inode.
+    pub(super) fn lock_compile(
+        &self,
+        name: &str,
+        fp: &str,
+        wait: bool,
+    ) -> io::Result<Option<fs::File>> {
+        let root = self.root.as_ref().expect("cache enabled");
+        let dir = root.join(".compile-locks");
+        fs::create_dir_all(&dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(Self::stem(name, fp)))?;
+        if wait {
+            file.lock()?;
+        } else {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(Some(file))
+    }
+
+    /// Publish a complete serialized recipe and its digest under the fingerprint's writer
+    /// lock. Each rename is atomic. A reader between renames can get a cache miss and retry
+    /// under the writer lock. A failed serialization leaves the previous entry intact.
+    pub(super) fn publish(
+        &self,
+        name: &str,
+        fp: &str,
+        serialize: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        let root = self.root.as_ref().expect("cache enabled");
+        let recipe = self.recipe_path(name, fp).unwrap();
+        let digest = self.meta_path(name, fp).unwrap();
+        let stage = loop {
+            let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let stage = root.join(format!(".recipe-stage-{}-{seq}", std::process::id()));
+            match fs::create_dir(&stage) {
+                Ok(()) => break stage,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         };
-        note_in_use(&Self::stem(name, fingerprint_hex));
-        let bytes = fs::read(&rpath)?;
-        let digest = sha256_hex(&bytes);
-        let tmp = mpath.with_extension("tmp");
-        fs::write(&tmp, format!("{digest}\n"))?;
-        fs::rename(&tmp, &mpath)
+        let result = (|| {
+            let staged_recipe = stage.join(recipe.file_name().unwrap());
+            let staged_digest = stage.join(digest.file_name().unwrap());
+            serialize(&staged_recipe)?;
+            let hash = sha256_hex(&fs::read(&staged_recipe)?);
+            fs::write(&staged_digest, format!("{hash}\n"))?;
+            self.mark_in_use(name, fp);
+            fs::rename(staged_recipe, recipe)?;
+            fs::rename(staged_digest, digest)
+        })();
+        let _ = fs::remove_dir_all(stage);
+        result
     }
 
     pub fn ensure_dir(&self) -> io::Result<()> {

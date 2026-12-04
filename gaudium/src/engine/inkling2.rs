@@ -2789,6 +2789,48 @@ impl Inkling2Engine {
         self.hbm_bytes
     }
 
+    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        use super::DecodeRecipe::*;
+        let mut jobs = Vec::new();
+        if self.samp_ready && self.head_samp.is_none() {
+            jobs.push(InklingSampledHead);
+        }
+        if self.mtp.is_some() && !self.mtp_has_ctx(self.spec_rows) {
+            jobs.push(InklingDraftContext(self.spec_rows));
+        }
+        let mut widths = vec![1, self.spec_rows.max(1)];
+        widths.dedup();
+        for bucket in super::gemma4::recipes::step_buckets(self.max_chunks) {
+            for &rows in &widths {
+                if !self.step_recipes.contains_key(&(rows, bucket)) {
+                    jobs.push(InklingStep { rows, bucket, sampled: false });
+                }
+                if self.samp_ready && !self.step_samp_recipes.contains_key(&(rows, bucket)) {
+                    jobs.push(InklingStep { rows, bucket, sampled: true });
+                }
+            }
+            jobs.extend(self.mtp_block_jobs(bucket));
+        }
+        jobs
+    }
+
+    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
+        use super::DecodeRecipe::*;
+        let graph = match *job {
+            InklingStep { rows, bucket, sampled: true } => {
+                try_build_step_graph_samp(&self.dims, self.max_ctx, bucket, rows, &self.samp_elf_hashes)?
+            }
+            InklingStep { rows, bucket, sampled: false } => {
+                try_build_step_graph(&self.dims, self.max_ctx, bucket, rows, &self.elf_hashes)?
+            }
+            InklingDraft(bucket, sampled) => self.mtp_block_graph(bucket, sampled),
+            InklingDraftContext(rows) => self.mtp_ctx_graph(rows),
+            InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
+            _ => return Err("invalid Inkling 2 decode recipe key".into()),
+        };
+        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
+    }
+
     fn compile(&self, gb: &GraphBuilder, what: &str) -> Result<CompiledRecipe, String> {
         let t0 = Instant::now();
         let mut r = gb

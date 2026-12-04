@@ -647,6 +647,37 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_recipe_writers_publish_only_complete_entries() {
+        let root = tmp("publish");
+        let cache = RecipeCache::at_dir(&root);
+        let fp = format!("{H1}{}", "0".repeat(48));
+        let writer = cache.lock_compile("step", &fp, true).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(cache.lock_compile("step", &fp, false).unwrap().is_none());
+                assert!(cache.lock_compile("other", &fp, false).unwrap().is_some());
+            }).join().unwrap();
+            cache.publish("step", &fp, |path| {
+                fs::write(path, b"complete")?;
+                assert!(cache.lookup_verified("step", &fp).is_none());
+                Ok(())
+            }).unwrap();
+        });
+        drop(writer);
+        let _writer = cache.lock_compile("step", &fp, false).unwrap().unwrap();
+        let published = cache.lookup_verified("step", &fp).unwrap();
+        assert_eq!(fs::read(&published).unwrap(), b"complete");
+        let failed = cache.publish("step", &fp, |path| {
+            fs::write(path, b"partial")?;
+            Err(io::Error::other("interrupted serialization"))
+        });
+        assert!(failed.is_err());
+        assert!(cache.lookup_verified("step", &fp).is_some());
+        assert_eq!(fs::read(&published).unwrap(), b"complete");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn keep_window_and_clock_skew_protect() {
         let d = tmp("keep");
         entry(&d, "recent", H1, 100, NOW - 3600);
@@ -752,9 +783,8 @@ mod tests {
                 let n = &names[rounds % names.len()];
                 let body = vec![(rounds % 251) as u8; 2048];
                 rounds += 1;
-                // written the way a compile writes: the recipe, then its sidecar
-                let _ = fs::write(d.join(format!("{n}-{H3}.recipe")), &body);
-                let _ = cache.record_sha256(n, &fp);
+                let _writer = cache.lock_compile(n, &fp, true).unwrap().unwrap();
+                let _ = cache.publish(n, &fp, |path| fs::write(path, &body));
                 match cache.lookup_verified(n, &fp) {
                     // the load reads the file again by its path: gone is a miss
                     Some(p) => match fs::read(&p) {

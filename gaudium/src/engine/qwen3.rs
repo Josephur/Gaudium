@@ -2359,6 +2359,16 @@ impl Qwen3Engine {
         )?;
         if let Some(s) = &samp {
             max_ws = max_ws.max(s.max_ws());
+            if plan_only {
+                // The resident load only needs the sizing recipes in memory. Compile the
+                // remaining sampled steps for disk and release each handle here.
+                for nch in (1..=max_chunks).filter(|nch| !samp_eager.contains(nch)) {
+                    let recipe = s.step_graph(&spec, max_ctx, nch)
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
+                    max_ws = max_ws.max(recipe.ws_size);
+                }
+            }
         }
         let mut specdec = match &cfg.spec {
             Some(sc) => Some(spec::SpecRuntime::prepare(
@@ -2400,6 +2410,14 @@ impl Qwen3Engine {
         };
         if let Some(sd) = &specdec {
             max_ws = max_ws.max(sd.max_ws());
+            if plan_only {
+                for nch in (1..=max_chunks).filter(|&nch| sd.needs_draft_graph(nch)) {
+                    let recipe = sd.draft_graph(&spec, nch).unwrap()
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile drafter first block C={nch}: {e}"))?;
+                    max_ws = max_ws.max(recipe.ws_size);
+                }
+            }
         }
         // step taps: the verify steps' tapped tensors get their further buffers too
         if let (Some(sd), Some(w)) = (specdec.as_mut(), &tap_want) {
@@ -4047,6 +4065,55 @@ impl Qwen3Engine {
         } else {
             crate::engine::serve_lanes_serially(self, feed)
         }
+    }
+
+    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        use super::DecodeRecipe::*;
+        let mut jobs = Vec::new();
+        for nch in 1..=self.max_chunks {
+            if !self.step_recipes.contains_key(&nch) {
+                jobs.push(Plain(nch));
+            }
+            if self.samp.as_ref().is_some_and(|rt| !rt.has_step(nch)) {
+                jobs.push(Sampled(nch));
+            }
+        }
+        if let Some(rt) = &self.specdec {
+            jobs.extend(rt.deferred_steps(self.max_chunks));
+            jobs.extend((1..=self.max_chunks).filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
+        }
+        if let Some(rt) = &self.lanes {
+            jobs.extend(rt.deferred_steps(self.max_chunks));
+        }
+        jobs.sort_by_key(|job| match job {
+            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | QwenDraft(nch) => *nch,
+            _ => unreachable!("a Qwen decode recipe"),
+        });
+        jobs
+    }
+
+    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
+        use super::DecodeRecipe::*;
+        let graph = match *job {
+            Plain(nch) => build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes),
+            Sampled(nch) => self.samp.as_ref().ok_or("no Qwen sampled decode recipe")?
+                .step_graph(&self.spec, self.max_ctx, nch),
+            QwenDraft(nch) => self.specdec.as_ref().and_then(|rt| rt.draft_graph(&self.spec, nch))
+                .ok_or("no Qwen first-block drafter recipe")?,
+            Verify(key, nch, sampled) => self
+                .specdec
+                .as_ref()
+                .ok_or("no Qwen speculative decode recipe")?
+                .lazy_step_graph(&self.spec, nch, key, sampled),
+            Lane(ref rows, nch, sampled) => self
+                .lanes
+                .as_ref()
+                .ok_or("no Qwen batched decode recipe")?
+                .family
+                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
+            _ => return Err("invalid Qwen decode recipe key".into()),
+        };
+        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
     }
 
     /// A recipe that was not ready when a request needed it: the request waited for it.

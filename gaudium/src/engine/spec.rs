@@ -1719,8 +1719,6 @@ impl SpecRuntime {
         }
     }
 
-    /// Keys of the step recipes a load compiled (greedy family) and whether the sampled family
-    /// exists.
     /// [area] Does the step of key `key` run over `nch` KV chunks? A chain step's key is its
     /// rows, which stay inside the verify area the plan holds buffers for; the MTP and tree steps
     /// have no row limit by context length.
@@ -1752,6 +1750,55 @@ impl SpecRuntime {
         !self.step_runs_at(self.widths[0], self.lmax.div_ceil(KV_CHUNK).max(1))
     }
 
+    fn step_keys(&self) -> Vec<u64> {
+        // An MTP chain with several widths also runs its "widen" steps (`mtp_next_drafts`).
+        let mut step_keys: Vec<u64> = self.widths.clone();
+        if self.mtp.is_some() && self.tree.is_none() && self.lookup_rows() == 0 && self.widths.len() > 2 {
+            let ks: Vec<u64> = self
+                .widths
+                .iter()
+                .filter(|&&t| t > 1)
+                .map(|t| t - 1)
+                .collect();
+            let kmax = ks.iter().copied().max().unwrap_or(0);
+            for &k in &ks {
+                let kd = mtp_next_drafts(&ks, k, kmax);
+                if kd != k {
+                    step_keys.push(mtp_step_key(k + 1, kd));
+                }
+            }
+        }
+        step_keys
+    }
+
+    pub(super) fn needs_draft_graph(&self, nch: u64) -> bool {
+        self.mtp.as_ref().is_some_and(|m| m.needs_first_graph(nch))
+    }
+
+    pub(super) fn draft_graph(&self, spec: &ModelSpec, nch: u64) -> Option<GraphBuilder> {
+        self.mtp.as_ref().map(|m| m.first_graph(spec, self.lmax, nch, &self.elf_hashes))
+    }
+
+    /// The verification graphs that a normal load leaves on disk or for first use.
+    pub(super) fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
+        let keys = self.step_keys();
+        let families: &[bool] = if self.sampled_steps { &[false, true] } else { &[false] };
+        let mut jobs = Vec::new();
+        for nch in 1..=max_chunks {
+            for &key in &keys {
+                for &sampled in families {
+                    let loaded = if sampled { &self.ssteps } else { &self.steps };
+                    if self.step_runs_at(key, nch) && !loaded.contains_key(&(key, nch)) {
+                        jobs.push(crate::engine::DecodeRecipe::Verify(key, nch, sampled));
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Keys of the step recipes a load compiled (greedy family) and whether the sampled family
+    /// exists.
     pub(super) fn loaded_step_keys(&self) -> (Vec<u64>, bool) {
         let mut keys: Vec<u64> = self.pending_steps.keys().map(|k| k.0).collect();
         keys.sort_unstable();
@@ -2376,23 +2423,7 @@ impl SpecRuntime {
         } else {
             &[false]
         };
-        // An MTP chain with several widths also runs its "widen" steps (`mtp_next_drafts`).
-        let mut step_keys: Vec<u64> = rt.widths.clone();
-        if rt.mtp.is_some() && rt.tree.is_none() && rt.lookup_rows() == 0 && rt.widths.len() > 2 {
-            let ks: Vec<u64> = rt
-                .widths
-                .iter()
-                .filter(|&&t| t > 1)
-                .map(|t| t - 1)
-                .collect();
-            let kmax = ks.iter().copied().max().unwrap_or(0);
-            for &k in &ks {
-                let kd = mtp_next_drafts(&ks, k, kmax);
-                if kd != k {
-                    step_keys.push(mtp_step_key(k + 1, kd));
-                }
-            }
-        }
+        let step_keys = rt.step_keys();
         // [area] a chain step's key is its rows: the chunk counts it runs at
         let chain_keys = rt.tree.is_none() && rt.mtp.is_none();
         let top_chunks = |t: u64| {
@@ -3215,9 +3246,7 @@ fn ensure_step_as(eng: &mut Qwen3Engine, sampled: bool, t: u64, nch: u64) -> Res
         ));
     }
     let t0 = Instant::now();
-    let dcfg = rt.drafter.as_ref().map(|d| &d.cfg);
-    let df2cfg = rt.dflash2.as_ref().map(|d| &d.cfg);
-    let gb = rt.family_step_graph(&eng.spec, nch, t, dcfg, df2cfg, sampled);
+    let gb = rt.lazy_step_graph(&eng.spec, nch, t, sampled);
     let recipe = gb
         .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
         .map_err(|e| format!("compile spec step T={t} C={nch}: {e}"))?;

@@ -22,6 +22,10 @@ pub mod qwen3_traffic;
 pub mod sampler;
 pub mod step_opts;
 
+mod recipe_prepare;
+#[doc(hidden)]
+pub use recipe_prepare::DecodeRecipe;
+
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
 pub type EngineConfig = qwen3::Qwen3Config;
 /// Engine-independent generation parameters (sampling, limits, EOS handling).
@@ -256,6 +260,14 @@ pub trait GenEngine: Send {
     fn prefix_stats(&self) -> Option<qwen3::prefix_cache::PrefixStats> {
         None
     }
+    #[doc(hidden)]
+    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
+        Vec::new()
+    }
+    #[doc(hidden)]
+    fn prepare_decode_recipe(&self, _job: &DecodeRecipe, _wait: bool) -> Result<bool, String> {
+        Err("this engine has no deferred decode recipes".into())
+    }
     /// Work for the time between two requests (the host-RAM tier's save). `waiting`: how many
     /// requests wait for the card now; the work gives way once one does.
     fn idle_work(&mut self, _waiting: &dyn Fn() -> u64) {}
@@ -280,6 +292,12 @@ pub trait GenEngine: Send {
 }
 
 impl GenEngine for qwen3::Qwen3Engine {
+    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
+        qwen3::Qwen3Engine::decode_recipes(self)
+    }
+    fn prepare_decode_recipe(&self, job: &DecodeRecipe, wait: bool) -> Result<bool, String> {
+        qwen3::Qwen3Engine::prepare_decode_recipe(self, job, wait)
+    }
     fn spec(&self) -> &ModelSpec {
         qwen3::Qwen3Engine::spec(self)
     }
@@ -356,6 +374,12 @@ impl GenEngine for qwen3::Qwen3Engine {
 }
 
 impl GenEngine for gemma4::Gemma4Engine {
+    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
+        gemma4::Gemma4Engine::decode_recipes(self)
+    }
+    fn prepare_decode_recipe(&self, job: &DecodeRecipe, wait: bool) -> Result<bool, String> {
+        gemma4::Gemma4Engine::prepare_decode_recipe(self, job, wait)
+    }
     fn spec(&self) -> &ModelSpec {
         gemma4::Gemma4Engine::spec(self)
     }
@@ -413,6 +437,12 @@ impl GenEngine for gemma4::Gemma4Engine {
 }
 
 impl GenEngine for inkling2::Inkling2Engine {
+    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
+        inkling2::Inkling2Engine::decode_recipes(self)
+    }
+    fn prepare_decode_recipe(&self, job: &DecodeRecipe, wait: bool) -> Result<bool, String> {
+        inkling2::Inkling2Engine::prepare_decode_recipe(self, job, wait)
+    }
     fn spec(&self) -> &ModelSpec {
         inkling2::Inkling2Engine::spec(self)
     }

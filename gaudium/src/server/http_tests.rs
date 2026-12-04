@@ -45,6 +45,9 @@ struct ScriptedTier {
     last: Option<crate::engine::qwen3::host_tier::TierReport>,
     /// `idle_work` calls, with the number of waiting requests each saw.
     idle_waiting: Vec<u64>,
+    recipe_attempts: Vec<u64>,
+    recipe_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    recipe_busy_once: bool,
     releases: u64,
     /// The generation stops after this many tokens until the test clears it (`paused` is set
     /// while it waits).
@@ -97,6 +100,21 @@ impl GenEngine for ScriptedEngine {
 
     fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
         Some(self.prefix)
+    }
+
+    fn prepare_decode_recipe(&self, job: &DecodeRecipe, wait: bool) -> Result<bool, String> {
+        assert!(!wait);
+        let DecodeRecipe::Plain(chunk) = job else { panic!("unexpected test recipe") };
+        let (gate, busy) = {
+            let mut tier = self.tier.lock().unwrap();
+            tier.recipe_attempts.push(*chunk);
+            (tier.recipe_gate.take(), std::mem::take(&mut tier.recipe_busy_once))
+        };
+        if let Some((started, finish)) = gate {
+            started.send(()).unwrap();
+            finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Ok(!busy)
     }
 
     fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
@@ -375,6 +393,7 @@ fn harness_with(
             max_ctx: 16384,
             cache_dir: None,
             no_cache: true,
+            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: mock.as_ref().map(|m| m.1),
             idle_park_secs: 0,
@@ -440,6 +459,7 @@ fn harness_with(
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -467,6 +487,42 @@ fn harness_with(
         images,
         tier,
     }
+}
+
+#[test]
+fn idle_recipe_work_yields_to_a_request_then_resumes_after_it_leaves() {
+    let Harness { state, tier, .. } = harness();
+    state.slot.lock().unwrap().decode_recipes = [DecodeRecipe::Plain(2), DecodeRecipe::Plain(3)].into();
+    let (started, compiling) = std::sync::mpsc::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    tier.lock().unwrap().recipe_gate = Some((started, release));
+
+    std::thread::scope(|scope| {
+        let idle = scope.spawn(|| state.prepare_idle_recipe());
+        compiling.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = WaitTicket::enter(&state, 0);
+        assert!(state.card_op.try_lock().is_err());
+        state.prepare_idle_recipe();
+        finish.send(()).unwrap();
+        idle.join().unwrap();
+        // The waiter wins at the compile boundary, even if the idle worker is scheduled first.
+        state.prepare_idle_recipe();
+        assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+        drop(request);
+        let park = state.cancel_turn_prefill();
+        state.prepare_idle_recipe();
+        assert_eq!(tier.lock().unwrap().recipe_attempts, [2]);
+        drop(park);
+    });
+
+    // An off-card writer makes the next job wait without holding the card operation lock.
+    tier.lock().unwrap().recipe_busy_once = true;
+    state.prepare_idle_recipe();
+    assert!(state.card_op.try_lock().is_ok());
+    state.prepare_idle_recipe();
+    state.prepare_idle_recipe();
+    assert_eq!(tier.lock().unwrap().recipe_attempts, [2, 3, 3]);
+    assert!(state.slot.lock().unwrap().decode_recipes.is_empty());
 }
 
 /// The same harness with the call-form family as its model.
@@ -536,6 +592,7 @@ fn model_harness_with(
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -670,6 +727,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -1804,6 +1862,7 @@ fn served_engine_configuration_follows_the_server_options() {
         max_ctx: 262_144,
         cache_dir: Some(PathBuf::from("/cache")),
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,
@@ -2395,6 +2454,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         max_ctx: 262_144,
         cache_dir: None,
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,
@@ -3115,6 +3175,7 @@ fn lane_harness(n: usize) -> Harness {
             prefix: None,
             host_tier: None,
             idle_due: false,
+            decode_recipes: VecDeque::new(),
             insight_off: vec![None],
         }),
         card_op: Mutex::new(()),
@@ -4090,6 +4151,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         max_ctx: 8192,
         cache_dir: None,
         no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
         lazy: true,
         mock_engine: None,
         idle_park_secs: 0,

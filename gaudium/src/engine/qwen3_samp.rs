@@ -131,6 +131,14 @@ impl SampRt {
         }))
     }
 
+    pub(super) fn has_step(&self, nch: u64) -> bool {
+        self.steps.contains_key(&nch)
+    }
+
+    pub(super) fn step_graph(&self, spec: &ModelSpec, max_ctx: u64, nch: u64) -> GraphBuilder {
+        build_sampled_decode_step_graph(spec, max_ctx, nch, &self.elf_hashes)
+    }
+
     /// Clears the `sample_check` counters (start of every request).
     pub fn reset_checks(&mut self) {
         self.check_rows = 0;
@@ -245,7 +253,7 @@ pub(super) fn ensure_step(eng: &mut Qwen3Engine, nch: u64) -> Result<f64, String
         ..
     } = eng;
     let rt = samp.as_mut().expect("on-card sampler");
-    let recipe = build_sampled_decode_step_graph(spec, *max_ctx, nch, &rt.elf_hashes)
+    let recipe = rt.step_graph(spec, *max_ctx, nch)
         .compile(Arc::clone(dev.api()), cache, driver_version)
         .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
     rt.install(nch, recipe, dev, gdn_state)?;

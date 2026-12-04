@@ -299,13 +299,16 @@ Serve options:
                         Sampling settings are accepted, not applied
   --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second
-  --build-cache         With --serve: compile every recipe the served models load into
-                        the recipe cache and exit, without opening the card and without
-                        listening (safe beside a running server). Each model takes the
-                        engine configuration a load of it takes, so a start after it
-                        compiles nothing. Run it with the server's own options after any
-                        change to kernels, graphs or contexts
+  --build-cache         With --serve: prepare recipes for the configured models and
+                        exit, without opening the card or listening. Use the same
+                        model, kernels, context and drafter options as the server.
   --build-cache-only <id>  The same for one served model id (repeatable)
+  --prepare-recipes <on-demand|eager|idle>
+                        Deferred decode recipes: compile on first use (default),
+                        before the model is marked ready (eager), or one recipe
+                        at a time while the resident model is idle (idle). Eager
+                        and idle require a recipe cache. Idle yields to requests
+                        and card operations at the next recipe boundary.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
   --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like
                         the one before it prefills only the rest, with the same output
@@ -1206,6 +1209,29 @@ request after the images giving the fresh engine's tokens; exit status 0 = all p
   -- <options>          Further --generate options for every row
 ```
 <!-- help:end -->
+
+## Preparing server decode recipes
+
+Pass `--prepare-recipes eager` after `--serve` to prepare the loaded model's deferred
+decode steps before it reports ready. This runs at each model load, including the first
+request with `--lazy`. Cached recipes are reused. `--prepare-recipes idle` does the same
+work one recipe at a time for the resident model, while no request or card operation is
+running or waiting. It pauses at a recipe boundary and resumes when the model is idle.
+An arriving request can wait for the current recipe to finish. Once admitted, the
+request loads or compiles its own missing recipe immediately. `--prepare-recipes on-demand`
+is the default.
+
+The preparation pass covers plain, sampled, speculative and batched decode recipes as
+supported by the loaded model, including its configured context and draft widths. It
+writes to the normal recipe cache and drops each compiled handle. Request-shaped prefill
+and media graphs can still compile on first use, as can batched recipes under
+`--profile-steps`, which requires fresh compilation. Eager and idle require an enabled
+recipe cache and cannot be combined with `--check-placement`.
+
+To prepare recipes without using the card, run `--serve --build-cache` with the same
+model, drafter, context, kernel and cache options. The off-card pass supports Qwen and
+Gemma 4. It cannot see free device memory when choosing a prefill tile and cannot enumerate
+the shapes of future requests. Use `--build-cache-only <id>` to prepare particular models.
 
 ## Variables read only by the tests
 
