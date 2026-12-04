@@ -3321,3 +3321,132 @@ def ln_moe_opt_out_refused(r, c, b, d):
       {==}
     case True{} True{}:
       {==}
+
+# ============================================================================
+# 10. Per-lane decoder M-RoPE for concurrent vision decode
+# ============================================================================
+#
+# When concurrent lanes each hold their own decoder M-RoPE (`rope_c` / `rope_s`) tables
+# (`shares_decode_rope == False`), image requests do not mutate a shared decode RoPE table and
+# can admit and decode concurrently across parallel lanes (`ln_vision_exclusive`).
+# Lane 0 reuses the base tables (`rope_c`, `rope_s`), while lanes `1..n` allocate one pair of
+# arena-aligned RoPE tables per extra lane (`ln_lane_rope_bytes`).
+
+# Does a request carrying `has_images` need exclusive access across the engine's lanes when the
+# engine's vision path `shares_decode_rope`? Only image requests on shared-RoPE engines run alone.
+def ln_vision_exclusive(has_images: Bool, shares_decode_rope: Bool) -> Bool:
+  Bool.and(has_images, shares_decode_rope)
+
+# Extra HBM bytes allocated for per-lane decoder M-RoPE tables (`rope_c` and `rope_s`, each
+# rounded up to the arena unit) across extra lanes `1..n` when `has_vision` is true.
+def ln_lane_rope_bytes(has_vision: Bool, table_bytes: Nat, +n: Nat) -> Nat:
+  match has_vision:
+    case True{}:
+      Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, ln_lane_buf_bytes(table_bytes)))
+    case False{}:
+      0n
+
+# promise: a text-only request never requires exclusive lane access even when decode RoPE is shared.
+# catches: ln_vision_exclusive returns shares_decode_rope directly, making text requests exclusive on shared-RoPE engines
+law ln_vision_exclusive_text_never:
+  for sh: Bool
+  {ln_vision_exclusive(False{}, sh) == False{} : Bool}
+
+def ln_vision_exclusive_text_never(sh):
+  {==}
+
+# promise: a request on an engine whose lanes keep private decode RoPE never forces lane exclusivity, permitting concurrent vision.
+# catches: ln_vision_exclusive returns has_images directly, blocking concurrent vision despite per-lane RoPE tables
+law ln_vision_exclusive_private_rope_concurrent:
+  for img: Bool
+  {ln_vision_exclusive(img, False{}) == False{} : Bool}
+
+def ln_vision_exclusive_private_rope_concurrent(img):
+  match img:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: an image request on an engine whose decode RoPE is shared across lanes is always exclusive so concurrent lanes cannot corrupt its M-RoPE rows.
+# catches: ln_vision_exclusive returns False{} unconditionally, allowing concurrent requests to corrupt shared decode RoPE
+law ln_vision_exclusive_shared_rope_blocks:
+  {ln_vision_exclusive(True{}, True{}) == True{} : Bool}
+
+def ln_vision_exclusive_shared_rope_blocks():
+  {==}
+
+# promise: a load without per-lane vision allocates zero extra RoPE bytes across lanes.
+# catches: ln_lane_rope_bytes ignores has_vision and allocates extra RoPE tables for text-only loads
+law ln_lane_rope_bytes_zero_without_vision:
+  for +tb: Nat
+  for +n: Nat
+  {ln_lane_rope_bytes(False{}, tb, n) == 0n : Nat}
+
+def ln_lane_rope_bytes_zero_without_vision(tb, n):
+  {==}
+
+# promise: a load with at most one lane allocates zero extra RoPE bytes because lane 0 reuses the base engine's tables.
+# catches: ln_lane_rope_bytes multiplies by n instead of Nat.sub(n, 1n), double-charging lane 0
+law ln_lane_rope_bytes_zero_within_one_lane:
+  for +v: Bool
+  for +tb: Nat
+  for +n: Nat
+  {Bool.or(Nat.is_gt(n, 1n), Nat.is_eq(ln_lane_rope_bytes(v, tb, n), 0n)) == True{} : Bool}
+
+def ln_lane_rope_bytes_zero_within_one_lane(v, tb, n):
+  match v:
+    case False{}:
+      match n:
+        case 0n: {==}
+        case 1n: {==}
+        case 1n+1n+_: {==}
+    case True{}:
+      match n:
+        case 0n: {==}
+        case 1n: {==}
+        case 1n+1n+_: {==}
+
+# promise: when per-lane vision is enabled, planned extra RoPE bytes hold at least two raw RoPE tables (cos and sin) for every extra lane (1..n).
+# catches: ln_lane_rope_bytes drops the factor of 2, reserving only one RoPE table instead of both cos and sin per extra lane
+law ln_lane_rope_bytes_covers_extra_lanes:
+  for +tb: Nat
+  for +n: Nat
+  {Nat.is_le(Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, tb)), ln_lane_rope_bytes(True{}, tb, n)) == True{} : Bool}
+
+def ln_lane_rope_bytes_covers_extra_lanes(tb, n):
+  L.nat_mul_le_mono_l(
+    Nat.sub(n, 1n),
+    Nat.mul(2n, tb),
+    Nat.mul(2n, ln_lane_buf_bytes(tb)),
+    L.nat_mul_le_mono_l(2n, tb, ln_lane_buf_bytes(tb), ln_lane_buf_holds_it(tb))
+  )
+
+def ln_lane_buf_mul_256(+tb: Nat) -> {Nat.mul(Nat.div(ln_lane_buf_bytes(tb), 256n), 256n) == ln_lane_buf_bytes(tb) : Nat}:
+  +buf = {ln_lane_buf_bytes(tb) : Nat}
+  %L.nat_add_zero_r(Nat.mul(Nat.div(buf, 256n), 256n)) : {_ == buf : Nat}
+  %ln_lane_buf_aligned(tb) : {Nat.add(Nat.mul(Nat.div(buf, 256n), 256n), _) == buf : Nat}
+  L.nat_div_mod_r(buf, 255n)
+
+def ln_rope_aligned_aux(+k: Nat, +tb: Nat) -> {Nat.mod(Nat.mul(k, Nat.mul(2n, ln_lane_buf_bytes(tb))), 256n) == 0n : Nat}:
+  +buf = {ln_lane_buf_bytes(tb) : Nat}
+  +q = {Nat.div(buf, 256n) : Nat}
+  %L.nat_mul_comm(buf, 2n) : {Nat.mod(Nat.mul(k, _), 256n) == 0n : Nat}
+  %ln_lane_buf_mul_256(tb) : {Nat.mod(Nat.mul(k, Nat.mul(_, 2n)), 256n) == 0n : Nat}
+  %L.nat_mul_comm(2n, Nat.mul(q, 256n)) : {Nat.mod(Nat.mul(k, _), 256n) == 0n : Nat}
+  %L.nat_mul_assoc(2n, q, 256n) : {Nat.mod(Nat.mul(k, _), 256n) == 0n : Nat}
+  %L.nat_mul_assoc(k, Nat.mul(2n, q), 256n) : {Nat.mod(_, 256n) == 0n : Nat}
+  L.nat_mod_mul(Nat.mul(k, Nat.mul(2n, q)), 255n)
+
+# promise: extra per-lane RoPE bytes are always a multiple of the activation arena allocation unit.
+# catches: ln_lane_rope_bytes skips arena alignment (uses table_bytes directly instead of ln_lane_buf_bytes)
+law ln_lane_rope_bytes_aligned:
+  for +v: Bool
+  for +tb: Nat
+  for +n: Nat
+  {Nat.mod(ln_lane_rope_bytes(v, tb, n), ln_arena_unit()) == 0n : Nat}
+
+def ln_lane_rope_bytes_aligned(v, tb, n):
+  match v:
+    case False{}:
+      {==}
+    case True{}:
+      ln_rope_aligned_aux(Nat.sub(n, 1n), tb)

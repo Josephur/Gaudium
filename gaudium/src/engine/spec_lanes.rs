@@ -119,6 +119,25 @@ pub fn build_batched_spec_step_graph(
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> GraphBuilder {
+    build_batched_spec_step_graph_with_rope(
+        spec, lmax, nch, ts, ns, draft, elf_hashes, sampled, false,
+    )
+}
+
+/// Like [`build_batched_spec_step_graph`], with optional per-slot decoder RoPE tables (`s{j}_rope_c`
+/// / `s{j}_rope_s`) when `per_lane_rope` is true so concurrent vision lanes keep distinct M-RoPE rows.
+#[allow(clippy::too_many_arguments)]
+pub fn build_batched_spec_step_graph_with_rope(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    ts: &[u64],
+    ns: u64,
+    draft: &LaneDraft,
+    elf_hashes: &[(String, String)],
+    sampled: bool,
+    per_lane_rope: bool,
+) -> GraphBuilder {
     let gdn_fast = elf_hashes.iter().any(|(k, _)| k == GDNV_ELF);
     // the replay form of the DeltaNet verify rows (no per-row state checkpoints) when the step
     // family carries its kernel, as in the single-stream steps
@@ -134,8 +153,31 @@ pub fn build_batched_spec_step_graph(
     let rows = dspine::packed_rows(ts);
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
-    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let shared_rope = (!per_lane_rope).then(|| {
+        (
+            gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]),
+            gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]),
+        )
+    });
+    let slot_rope: Vec<(TensorId, TensorId)> = (0..b as usize)
+        .map(|j| {
+            let pfx = slot_pfx(j as u64);
+            shared_rope.unwrap_or_else(|| {
+                (
+                    gb.get_or_add_persistent_tensor(
+                        format!("{pfx}rope_c"),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                    gb.get_or_add_persistent_tensor(
+                        format!("{pfx}rope_s"),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                )
+            })
+        })
+        .collect();
     // per slot: its ids, cursor and ring slot (the lane's step buffers of this parity)
     let ids: Vec<TensorId> = (0..b)
         .map(|j| gb.add_persistent_tensor(format!("{}ids", slot_pfx(j)), SynDataType::Int32, &[ts[j as usize]]))
@@ -184,11 +226,13 @@ pub fn build_batched_spec_step_graph(
                     k: ks[j],
                     v: vs[j],
                     cursor: cursors[j],
+                    rope_c: slot_rope[j].0,
+                    rope_s: slot_rope[j].1,
                     spfx: format!("{}{lpfx}", slot_pfx(j as u64)),
                     t: ts[j],
                 })
                 .collect();
-            let cores = append_attn_core_slots(&mut gb, spec, &slots, rope_c, rope_s, &lpfx, nch);
+            let cores = append_attn_core_slots(&mut gb, spec, &slots, &lpfx, nch);
             let core = gb.add_intermediate(format!("{lpfx}core"), SynDataType::Bf16, &[nh * dh, rows]);
             gb.op_concat(format!("{lpfx}core_cat"), &cores, core, 1);
             add_linear_bf16(&mut gb, core, &format!("{lpfx}W_o"), nh * dh, hid, rows, &format!("{lpfx}attn"))
@@ -305,7 +349,15 @@ pub fn build_batched_spec_step_graph(
             dflash2::append_step_drafter_slots(&mut gb, spec, dc, &taps, &draft_slots, depth, lmax)
         }
         &LaneDraft::Mtp { kd, nvd } => mtp::append_step_drafter_slots(
-            &mut gb, spec, kd, nvd, h_final, &draft_slots, nch, lmax,
+            &mut gb,
+            spec,
+            kd,
+            nvd,
+            h_final,
+            &draft_slots,
+            nch,
+            lmax,
+            per_lane_rope,
         ),
     }
     gb
@@ -323,6 +375,7 @@ pub struct SpecLaneGraph {
     /// Verify rows of a lane at its wide width (`narrow` when lanes have one width).
     pub wide: u64,
     pub draft: LaneDraft,
+    pub per_lane_rope: bool,
     pub hashes: Vec<(String, String)>,
     pub samp_hashes: Vec<(String, String)>,
 }
@@ -335,7 +388,17 @@ impl SpecLaneGraph {
         } else {
             &self.hashes
         };
-        build_batched_spec_step_graph(spec, self.lmax, nch, ts, self.ns, &self.draft, hashes, sampled)
+        build_batched_spec_step_graph_with_rope(
+            spec,
+            self.lmax,
+            nch,
+            ts,
+            self.ns,
+            &self.draft,
+            hashes,
+            sampled,
+            self.per_lane_rope,
+        )
     }
 
     /// The slot rows of every step of `b` slots: `k` wide slots, then `b - k` narrow ones.
@@ -364,7 +427,18 @@ pub fn spec_slot_bound(name: &str) -> Option<(usize, &str)> {
     let own = &rest[sep + 1..];
     let lane_owned = matches!(
         own,
-        "cursor" | "samp_f" | "samp_i" | "ids" | "next_ids" | "cursor_out" | "a_in" | "a_out" | "emitted" | "df_nofix"
+        "cursor"
+            | "samp_f"
+            | "samp_i"
+            | "rope_c"
+            | "rope_s"
+            | "ids"
+            | "next_ids"
+            | "cursor_out"
+            | "a_in"
+            | "a_out"
+            | "emitted"
+            | "df_nofix"
     ) || is_kv_tensor(own)
         || own.ends_with("_S_in")
         || own.ends_with("_S_ckpt")
@@ -504,6 +578,7 @@ mod tests {
             narrow: 8,
             wide: 16,
             draft: draft.clone(),
+            per_lane_rope: false,
             hashes: Vec::new(),
             samp_hashes: Vec::new(),
         };
@@ -813,5 +888,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mtp_batched_step_with_per_lane_rope_binds_slot_rope_tables() {
+        let spec = target_27b();
+        let draft = LaneDraft::Mtp { kd: 4, nvd: 0 };
+        let g = build_batched_spec_step_graph_with_rope(
+            &spec,
+            16384,
+            2,
+            &[5, 5],
+            8,
+            &draft,
+            &[],
+            false,
+            true,
+        );
+        let specs = g.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        assert!(dims("rope_c").is_none(), "shared rope_c must not be used");
+        assert!(dims("rope_s").is_none(), "shared rope_s must not be used");
+        for j in 0..2 {
+            assert_eq!(dims(&format!("s{j}_rope_c")), Some(vec![128, 16384]));
+            assert_eq!(dims(&format!("s{j}_rope_s")), Some(vec![128, 16384]));
+            assert_eq!(spec_slot_bound(&format!("s{j}_rope_c")), Some((j, "rope_c")));
+            assert_eq!(spec_slot_bound(&format!("s{j}_rope_s")), Some((j, "rope_s")));
+        }
+        let views = g.node_io_views();
+        let trunk_prep0 = views
+            .iter()
+            .find(|n| n.name == "s0_L3_attn_prep")
+            .expect("trunk attn prep node");
+        assert!(trunk_prep0.inputs.iter().any(|t| t.name == "s0_rope_c"));
+        let trunk_prep1 = views
+            .iter()
+            .find(|n| n.name == "s1_L3_attn_prep")
+            .expect("trunk attn prep node");
+        assert!(trunk_prep1.inputs.iter().any(|t| t.name == "s1_rope_c"));
+        let mtp_prep1 = views
+            .iter()
+            .find(|n| n.name == "s1_M_attn_prep")
+            .expect("mtp catchup attn prep node");
+        assert!(mtp_prep1.inputs.iter().any(|t| t.name == "s1_rope_c"));
+        let mtp_draft1 = views
+            .iter()
+            .find(|n| n.name == "s1_d2_attn_prep")
+            .expect("mtp draft attn prep node");
+        assert!(mtp_draft1.inputs.iter().any(|t| t.name == "s1_rope_c"));
     }
 }

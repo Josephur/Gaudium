@@ -1114,21 +1114,25 @@ pub(crate) fn append_attn_core(
         k,
         v,
         cursor,
+        rope_c,
+        rope_s,
         spfx: spfx.to_string(),
         t,
     };
-    append_attn_core_slots(gb, spec, &[slot], rope_c, rope_s, wpfx, nch)
+    append_attn_core_slots(gb, spec, &[slot], wpfx, nch)
         .pop()
         .expect("one slot")
 }
 
-/// One slot of [`append_attn_core_slots`]: its rows' projections, its cursor, the prefix of its
-/// tensors (its lane's caches among them) and its row count.
+/// One slot of [`append_attn_core_slots`]: its rows' projections, its cursor, its decoder RoPE
+/// tables, the prefix of its tensors (its lane's caches among them) and its row count.
 pub(crate) struct AttnSlot {
     pub qg: TensorId,
     pub k: TensorId,
     pub v: TensorId,
     pub cursor: TensorId,
+    pub rope_c: TensorId,
+    pub rope_s: TensorId,
     pub spfx: String,
     pub t: u64,
 }
@@ -1142,8 +1146,6 @@ pub(crate) fn append_attn_core_slots(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     slots: &[AttnSlot],
-    rope_c: TensorId,
-    rope_s: TensorId,
     wpfx: &str,
     nch: u64,
 ) -> Vec<TensorId> {
@@ -1193,7 +1195,7 @@ pub(crate) fn append_attn_core_slots(
         gb.add_node(
             g_aprep,
             format!("{spfx}attn_prep"),
-            &kv.inputs(&[sl.qg, sl.k, sl.v, qn_w, kn_w, rope_c, rope_s, sl.cursor]),
+            &kv.inputs(&[sl.qg, sl.k, sl.v, qn_w, kn_w, sl.rope_c, sl.rope_s, sl.cursor]),
             &[qb, kcache, vcache],
             &prep_params,
         );
@@ -2383,6 +2385,15 @@ impl Qwen3Engine {
                 "--draft-lookup: the lanes' steps keep no token history; use it with one stream".into(),
             );
         }
+        // Vision tower (opt-in): planned before batched lane recipes so multi-lane vision engines
+        // know whether per-lane decoder M-RoPE (`s{j}_rope_c` / `s{j}_rope_s`) is needed.
+        let mut vision = vision_hooks::plan_vision(&spec, cfg)?;
+        if let Some(v) = vision.as_mut() {
+            max_ws = max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose)?);
+        }
+        let rope_table_bytes = weight_specs.get("rope_c").copied().unwrap_or(0);
+        let per_lane_rope = n_lanes > 1 && vision.is_some() && rope_table_bytes > 0;
+
         if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
             return Err(
                 "--draft-full-rows: the lanes' batched steps have no row limit by context length; use it with one stream"
@@ -2392,11 +2403,11 @@ impl Qwen3Engine {
         let lane_plan = if n_lanes > 1 {
             let (family, sampler) = match specdec.as_ref() {
                 Some(sd) => (
-                    lanes_rt::LaneFamily::Spec(sd.lane_graph()),
+                    lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
                     samp.is_some() && sd.handles_sampled(),
                 ),
                 None => (
-                    lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some())?,
+                    lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
                     samp.is_some(),
                 ),
             };
@@ -2433,11 +2444,7 @@ impl Qwen3Engine {
             );
         }
 
-        // Vision tower (opt-in): planned from its graph descriptions, recipes for the image
-        // sizes known now compiled before the HBM plan so their workspace is counted.
-        let mut vision = vision_hooks::plan_vision(&spec, cfg)?;
         if let Some(v) = vision.as_mut() {
-            max_ws = max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose)?);
             if plan_only && !cfg.vision_cache_sizes.is_empty() {
                 let t0 = Instant::now();
                 let (hit, compiled, ws) =
@@ -2490,6 +2497,8 @@ impl Qwen3Engine {
             specdec.as_ref().map_or(1, |sd| sd.gdn_state_slots()),
             &spec_lane_bufs,
             lane_plan.as_ref().map_or(0, |p| p.act_bytes()),
+            rope_table_bytes,
+            per_lane_rope,
             vis_weights_bytes,
             vis_act_bytes,
             q3_align256(pf.wave_buf_bytes(&spec, prefill_tile)),
@@ -2995,7 +3004,7 @@ impl Qwen3Engine {
         }
 
         // [lanes] lanes 1..N: the same buffers as lane 0's, each with its own prefix table
-        let other_lanes = if n_lanes > 1 {
+        let mut other_lanes = if n_lanes > 1 {
             let ctx_rows = specdec.as_ref().map_or(0, |sd| sd.context_rows());
             let mut sa = |bytes: u64| suballoc(&mut kv_arena, bytes);
             lanes_rt::allocate_lanes(
@@ -3068,6 +3077,13 @@ impl Qwen3Engine {
                 let io_b = crate::verified::ln_lane_buf_bytes(lanes_rt::IO_SCALAR);
                 for name in lanes_rt::io_names(lp.n) {
                     io.insert(name, suballoc(&mut act_arena, io_b)?);
+                }
+                if per_lane_rope {
+                    let rope_b = crate::verified::ln_lane_buf_bytes(rope_table_bytes);
+                    for b in &mut other_lanes {
+                        b.rope_c = suballoc(&mut act_arena, rope_b)?;
+                        b.rope_s = suballoc(&mut act_arena, rope_b)?;
+                    }
                 }
                 Some((act, io))
             }
@@ -3205,6 +3221,15 @@ impl Qwen3Engine {
         }
 
         let mut uploaded_bytes = (rope_c_bytes.len() + rope_s_bytes.len()) as u64;
+        if per_lane_rope {
+            for b in &other_lanes {
+                dev.upload_h2d_chunked(&rope_c_bytes, b.rope_c, &mut stage_upload)
+                    .map_err(|e| format!("upload lane rope_c: {e}"))?;
+                dev.upload_h2d_chunked(&rope_s_bytes, b.rope_s, &mut stage_upload)
+                    .map_err(|e| format!("upload lane rope_s: {e}"))?;
+                uploaded_bytes += (rope_c_bytes.len() + rope_s_bytes.len()) as u64;
+            }
+        }
         // Trunk weights: packed on this thread, copied into a pinned ring by a few threads and
         // handed to the DMA without waiting for it (`synapse/upload.rs`).
         let mut pack_s = 0.0f64;
@@ -3808,6 +3833,14 @@ impl Qwen3Engine {
     /// Requests this engine runs at once (`--parallel`).
     pub fn lanes(&self) -> usize {
         self.lanes.as_ref().map_or(1, |rt| rt.lanes())
+    }
+
+    /// Whether this engine's vision path shares mutable decode RoPE tables across lanes.
+    ///
+    /// Returns `false` when no vision tower is loaded or when multi-lane per-lane decoder M-RoPE is
+    /// enabled (`s{j}_rope_c` / `s{j}_rope_s`), allowing concurrent vision decode across lanes.
+    pub fn vision_shares_decode_rope(&self) -> bool {
+        self.vision.is_some() && !self.lanes.as_ref().is_some_and(|rt| rt.per_lane_rope())
     }
 
     /// Serves the requests of `feed` in the engine's lanes (`lanes_rt`); an engine loaded with
@@ -5465,6 +5498,8 @@ struct Qwen3FixedPlan {
     pf_cursor_bytes: u64,
     pf_wave_bytes: u64,
     act_fixed_bytes: u64,
+    rope_table_bytes: u64,
+    lane_rope_bytes: u64,
     spec_bytes: [u64; 3],
     spec_shared: u64,
     pfx_slot_bytes: u64,
@@ -5485,6 +5520,8 @@ impl Qwen3FixedPlan {
         gdn_state_slots: u64,
         spec_lane_bufs: &[(String, u64)],
         lane_act_bytes: u64,
+        rope_table_bytes: u64,
+        per_lane_rope: bool,
         vis_weights_bytes: u64,
         vis_act_bytes: u64,
         pf_wave_bytes: u64,
@@ -5524,6 +5561,8 @@ impl Qwen3FixedPlan {
         let pf_x_bytes = q3_align256(spec.hidden * prefill_tile * 2);
         let pf_ids_bytes = q3_align256(prefill_tile * 4);
         let pf_cursor_bytes = 256u64;
+        let lane_rope_bytes =
+            crate::verified::ln_lane_rope_bytes(per_lane_rope, rope_table_bytes, n_lanes as u64);
         let act_fixed_bytes: u64 = pf_x_bytes * 2
             + pf_ids_bytes
             + pf_cursor_bytes
@@ -5531,7 +5570,8 @@ impl Qwen3FixedPlan {
             + head_act_specs.values().map(|&b| q3_align256(b)).sum::<u64>()
             + step_act_specs.values().map(|&b| q3_align256(b)).sum::<u64>()
             + vis_act_bytes
-            + lane_act_bytes;
+            + lane_act_bytes
+            + lane_rope_bytes;
         let pfx_slot_bytes = n_lin * (q3_align256(s_one_bytes) + q3_align256(cs_one_bytes));
 
         Self {
@@ -5550,6 +5590,8 @@ impl Qwen3FixedPlan {
             pf_cursor_bytes,
             pf_wave_bytes,
             act_fixed_bytes,
+            rope_table_bytes,
+            lane_rope_bytes,
             spec_bytes,
             spec_shared,
             pfx_slot_bytes,
@@ -5734,6 +5776,26 @@ impl Qwen3HbmPlan {
                 ),
             );
         }
+        if fixed.lane_rope_bytes > 0 {
+            let each = crate::verified::ln_lane_buf_bytes(fixed.rope_table_bytes);
+            for j in 1..n_lanes {
+                for kind in ["rope_c", "rope_s"] {
+                    let name = format!("s{j}_{kind}");
+                    r.add_classified(
+                        HbmCat::CatOther,
+                        crate::engine::mem_report::qwen3_lane_rope_part(&name),
+                        &name,
+                        each,
+                    );
+                }
+            }
+            if lane_plan.is_none() {
+                r.set_source(
+                    "lanes",
+                    format!("{n_lanes} lanes: per-lane decoder M-RoPE tables"),
+                );
+            }
+        }
         for _ in 0..self.pfx_granted * lanes_u {
             r.add(
                 HbmCat::CatCheckpoints,
@@ -5898,7 +5960,20 @@ pub fn hbm_plan_report(
     max_ctx: u64,
     prefill_tile: u64,
 ) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
-    hbm_plan_report_with(spec, max_ctx, prefill_tile, None, 0, 0)
+    hbm_plan_report_with(spec, max_ctx, prefill_tile, None, 0, 0, 1)
+}
+
+/// Constructs an itemised [`MemReport`] and planned total for a multi-lane Qwen3/Qwen3.5 load
+/// carrying a [`VisionTower`], including per-lane decoder M-RoPE HBM tables (`s{j}_rope_c` /
+/// `s{j}_rope_s`).
+pub fn hbm_plan_report_vision_lanes(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    vision: &crate::vision::vit::VisionTower,
+    n_lanes: usize,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    hbm_plan_report_with(spec, max_ctx, prefill_tile, Some(vision), 0, 0, n_lanes)
 }
 
 fn hbm_plan_report_with(
@@ -5908,7 +5983,9 @@ fn hbm_plan_report_with(
     vision: Option<&crate::vision::vit::VisionTower>,
     pfx_granted: u64,
     usable: u64,
+    n_lanes: usize,
 ) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    let n_lanes = n_lanes.max(1);
     let max_ctx = align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
     let max_chunks = max_ctx / KV_CHUNK;
     let mut pf_opts = prefill::PrefillOpts::default();
@@ -5926,6 +6003,8 @@ fn hbm_plan_report_with(
     let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
         (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
+    let rope_table_bytes = base_specs.weight_specs.get("rope_c").copied().unwrap_or(0);
+    let per_lane_rope = n_lanes > 1 && vision.is_some() && rope_table_bytes > 0;
     let fixed = Qwen3FixedPlan::new(
         spec,
         &base_specs.weight_specs,
@@ -5933,11 +6012,13 @@ fn hbm_plan_report_with(
         &base_specs.head_act_specs,
         &base_specs.step_act_specs,
         prefill_tile,
-        1,
+        n_lanes,
         1,
         1,
         &[],
         0,
+        rope_table_bytes,
+        per_lane_rope,
         vis_weights_bytes,
         vis_act_bytes,
         q3_align256(pf.wave_buf_bytes(spec, prefill_tile)),
@@ -6324,7 +6405,7 @@ mod tests {
         assert!(host_r.matches_plan(host_total));
 
         let (full_r, full_total) =
-            hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30).unwrap();
+            hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30, 1).unwrap();
         assert_eq!(full_r.total_bytes(), full_total);
         assert!(full_r.unclassified().is_empty(), "{:?}", full_r.unclassified());
         assert!(full_r.part_bytes("arena") > 0);
