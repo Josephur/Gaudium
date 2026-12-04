@@ -528,6 +528,18 @@ law q4_moe_wide_covers_both:
 def q4_moe_wide_covers_both(ne, ef, sf):
   L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
 
+# promise: the wide MoE intermediate width never exceeds the routed experts and the shared expert side by side, the channels the packed weights hold.
+# harm: a wider dense-masked MLP would read GEMM weight channels past the packed experts.
+# catches: a 128-channel pad added to q4_moe_wide_inter
+law q4_moe_wide_within:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_wide_inter(ne, ef, sf), Nat.add(Nat.mul(ne, ef), sf)) == True{} : Bool}
+
+def q4_moe_wide_within(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
 # promise: the device dense-GEMM MLP width never exceeds the full wide MoE width.
 # harm: allocating more dense MLP channels in routed mode than in dense-masked mode would waste HBM or mis-size buffers.
 # catches: routed arm returning ne * ef + sf + 1 instead of sf
@@ -544,6 +556,30 @@ def q4_moe_device_le_wide(routed, ne, ef, sf):
       L.nat_add_le_l(Nat.mul(ne, ef), sf)
     case False{}:
       L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: in routed mode the device dense-GEMM MLP width holds the shared expert's sf channels.
+# harm: a narrower dense MLP would drop shared-expert channels from every MoE layer's output.
+# catches: the routed arm of q4_moe_device_inter returning 0 (the shared expert dropped)
+law q4_moe_device_routed_covers_shared:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(sf, q4_moe_device_inter(True{}, ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_routed_covers_shared(ne, ef, sf):
+  L.nat_le_refl(sf)
+
+# promise: in dense-masked mode the device MLP width holds every routed expert and the shared expert side by side.
+# harm: a narrower dense-masked MLP would drop routed or shared expert channels from every MoE layer's output.
+# catches: the dense arm of q4_moe_device_inter returning sf alone (the routed experts dropped)
+law q4_moe_device_dense_covers_all:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(Nat.add(Nat.mul(ne, ef), sf), q4_moe_device_inter(False{}, ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_dense_covers_all(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
 
 # promise: DFlash2 drafter configs with zero KV heads are always rejected.
 # harm: zero KV heads would divide by zero when computing GQA group size.
@@ -853,6 +889,17 @@ law q4_spec_rows_cover_step:
   {Nat.is_le(Nat.add(m, s), q4_spec_rows(m, s)) == True{} : Bool}
 
 def q4_spec_rows_cover_step(m, s):
+  L.nat_le_refl(Nat.add(m, s))
+
+# promise: the planned positions never exceed the served context plus one step's rows, the last position a step can write.
+# harm: planning positions no step writes wastes HBM and lowers the largest context the block selection accepts.
+# catches: the step rows counted twice in q4_spec_rows
+law q4_spec_rows_within:
+  for +m: Nat
+  for +s: Nat
+  {Nat.is_le(q4_spec_rows(m, s), Nat.add(m, s)) == True{} : Bool}
+
+def q4_spec_rows_within(m, s):
   L.nat_le_refl(Nat.add(m, s))
 
 # promise: a checkpoint slot at or past the slots the step wrote is never read.
