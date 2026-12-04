@@ -1410,6 +1410,158 @@ impl G4Plan {
             .saturating_add(self.act_bytes())
             .saturating_add(ws_bytes)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mem_report(
+        &self,
+        ws_bytes: u64,
+        has_spec: bool,
+        model_name: &str,
+        d: &G4Dims,
+        max_ctx: u64,
+        prefill_tile: u64,
+        spec_method: Option<&str>,
+        vis_geo: Option<&vision::run::G4vGeo>,
+        aud_geo: Option<&audio::run::G4aGeo>,
+    ) -> crate::engine::mem_report::MemReport {
+        use crate::engine::mem_report::{
+            gemma4_kv_part, gemma4_ring_part, gemma4_step_act_part, gemma4_weight_part, MemReport,
+        };
+        let mut r = MemReport::new();
+        r.add_classified_map(HbmCat::CatWeights, &self.weights, gemma4_weight_part);
+        r.add_classified_map(HbmCat::CatKv, &self.kv, gemma4_kv_part);
+        r.add_classified_map(HbmCat::CatCheckpoints, &self.rings, gemma4_ring_part);
+        for (name, &bytes) in &self.pf_scratch {
+            let b = g4v_part_bytes(bytes);
+            if name.starts_with("vis_") || name == "ext" {
+                r.add(HbmCat::CatOther, "vision", name, b);
+            } else {
+                r.add(HbmCat::CatScratch, "prefill-scratch", name, b);
+            }
+        }
+        r.add_map(HbmCat::CatOther, &self.step_acts, |name| {
+            gemma4_step_act_part(name, has_spec)
+        });
+        let pf_x = g4v_part_bytes(self.pf_x_bytes);
+        let pf_ids = g4v_part_bytes(self.pf_ids_bytes);
+        let pf_cur = g4v_part_bytes(PF_CURSOR_BYTES);
+        r.add(HbmCat::CatOther, "prefill", "tile rows", pf_x);
+        r.add(HbmCat::CatOther, "prefill", "tile rows", pf_x);
+        r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids);
+        r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cur);
+        r.add(
+            HbmCat::CatOther,
+            "prefill",
+            "tile ple",
+            g4v_part_bytes(self.pf_ple_bytes),
+        );
+        r.add(
+            HbmCat::CatOther,
+            "prefill",
+            "tile final",
+            g4v_part_bytes(self.pf_hfin_bytes),
+        );
+        for _ in 0..self.unit_extra {
+            r.add(HbmCat::CatOther, "vision", "unit tile rows", pf_x);
+            r.add(HbmCat::CatOther, "vision", "unit tile rows", pf_x);
+            r.add(HbmCat::CatOther, "vision", "unit tile ids", pf_ids);
+            r.add(HbmCat::CatOther, "vision", "unit tile cursor", pf_cur);
+            r.add(HbmCat::CatOther, "vision", "unit tile ext", pf_ids);
+        }
+        if let Some(vp) = &self.vis {
+            r.add_map(HbmCat::CatOther, &vp.weights, |_| "vision");
+            r.add_map(HbmCat::CatOther, &vp.acts, |_| "vision");
+            if vp.x_bytes > 0 {
+                let xb = g4v_part_bytes(vp.x_bytes);
+                r.add(HbmCat::CatOther, "vision", "block rows A", xb);
+                r.add(HbmCat::CatOther, "vision", "block rows B", xb);
+            }
+            if let Some(vg) = vis_geo {
+                r.set_source(
+                    "vision",
+                    format!(
+                        "{:?} vision path, up to {} soft tokens: weights {:.2} GiB + activations {:.2} GiB",
+                        vg.d.kind,
+                        vg.max_tokens,
+                        gib(vp.weights_bytes()),
+                        gib(vp.act_bytes())
+                    ),
+                );
+            }
+        }
+        if let Some(ap) = &self.aud {
+            r.add_map(HbmCat::CatOther, &ap.weights, |_| "audio");
+            r.add_map(HbmCat::CatOther, &ap.acts, |_| "audio");
+            let xb = g4v_part_bytes(ap.x_bytes);
+            r.add(HbmCat::CatOther, "audio", "encoder rows A", xb);
+            r.add(HbmCat::CatOther, "audio", "encoder rows B", xb);
+            if let Some(ag) = aud_geo {
+                r.set_source(
+                    "audio",
+                    format!(
+                        "audio encoder, up to {} soft tokens: weights {:.2} GiB + activations {:.2} GiB",
+                        ag.budget.request_tokens,
+                        gib(ap.weights_bytes()),
+                        gib(ap.act_bytes())
+                    ),
+                );
+            }
+        }
+        r.add(
+            HbmCat::CatOther,
+            "workspace",
+            "shared recipe workspace",
+            ws_bytes,
+        );
+        r.set_source(
+            "target",
+            format!(
+                "{model_name}, {} weights, BF16 K/V",
+                if d.fp8 { "FP8" } else { "BF16" }
+            ),
+        );
+        if !self.rings.is_empty() {
+            r.set_source(
+                "rings",
+                format!("sliding-window K/V rings ({} slots for window {})", d.ring, d.window),
+            );
+        }
+        r.set_source(
+            "prefill-scratch",
+            format!("prefill layer scratch of a {prefill_tile}-row tile at {max_ctx} tokens"),
+        );
+        if has_spec {
+            r.set_source(
+                "verify",
+                format!("verify rows of the speculative step at {max_ctx} tokens"),
+            );
+            if let Some(m) = spec_method {
+                r.set_source("drafter", format!("{m} drafter"));
+            }
+        } else {
+            r.set_source(
+                "activations",
+                format!("single-row decode step and readout at {max_ctx} tokens"),
+            );
+        }
+        r
+    }
+}
+
+/// Host-only itemised device-memory report and verified plan total of a Gemma 4 configuration.
+pub fn hbm_plan_report(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    norm: G4NormMode,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    let max_ctx = align_up(max_ctx.max(G4_CHUNK), G4_CHUNK);
+    let tile = prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
+    let d = G4Dims::from_spec(spec, tile, norm)?;
+    let p = G4Plan::build(&d, max_ctx, max_ctx / G4_CHUNK, tile, None, None, None);
+    let ws = MIN_SHARED_WORKSPACE_BYTES;
+    let report = p.mem_report(ws, false, "gemma4", &d, max_ctx, tile, None, None, None);
+    Ok((report, p.total(ws)))
 }
 
 /// Host-only device-memory plan of a Gemma 4 configuration, in bytes:
@@ -1970,6 +2122,18 @@ impl Gemma4Engine {
         let ring_bytes = plan.ring_bytes();
         let act_bytes = plan.act_bytes();
         let planned_total = plan.total(ws_bytes);
+        let mem_report = plan.mem_report(
+            ws_bytes,
+            specrt.is_some(),
+            &model_name,
+            &dims,
+            max_ctx,
+            prefill_tile,
+            specrt.as_ref().map(|rt| rt.method_name()),
+            vis_load.as_ref().map(|vl| &vl.geo),
+            aud_geo.as_ref(),
+        );
+        let mem_report_ok = mem_report.matches_plan(planned_total);
         let Some(mut dev) = dev_opt else {
             // `--build-cache`: the plan, and the recipes a load compiles on first use
             eprintln!(
@@ -1981,6 +2145,9 @@ impl Gemma4Engine {
                 gib(act_bytes),
                 gib(ws_bytes),
             );
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
             recipes::build_further(
                 &recipes::BuildCtx {
                     api: &api,
@@ -2004,6 +2171,9 @@ impl Gemma4Engine {
             );
             return Ok(None);
         };
+        if cfg.verbose && mem_report_ok {
+            mem_report.log_plan();
+        }
         dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
             .map_err(|e| format!("HBM plan check failed: {e}"))?;
         if cfg.verbose {
@@ -2119,13 +2289,17 @@ impl Gemma4Engine {
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
 
         let hbm_bytes = [weights_bytes, kv_bytes, ring_bytes, act_bytes, ws_bytes];
-        live.set_hbm_bytes(
-            hbm_bytes[0],
-            hbm_bytes[1],
-            hbm_bytes[2],
-            hbm_bytes[3],
-            hbm_bytes[4],
-        );
+        if mem_report_ok {
+            mem_report.publish_live(&live);
+        } else {
+            live.set_hbm_bytes(
+                hbm_bytes[0],
+                hbm_bytes[1],
+                hbm_bytes[2],
+                hbm_bytes[3],
+                hbm_bytes[4],
+            );
+        }
         live.set_phase("loading", "uploading weights to HBM");
 
         head.bind_shared_workspace(&dev)
@@ -3454,5 +3628,222 @@ pub(crate) mod tests {
         assert_eq!(split_layer_name("L_W_qg"), Some((None, "W_qg")));
         assert_eq!(split_layer_name("L12_kring"), Some((Some(12), "kring")));
         assert_eq!(split_layer_name("logits"), None);
+    }
+
+    #[test]
+    fn mem_report_covers_drafters_vision_and_audio() {
+        use std::path::Path;
+        // 1. E2B with Assistant drafter + Unified vision + audio encoder (Encoder)
+        let s_e2b = e2b();
+        let d_e2b = G4Dims::from_spec(&s_e2b, 64, G4NormMode::Tile).unwrap();
+        let assist_cfg = spec::G4Assist::from_config_json(
+            Path::new("/assist"),
+            r#"{
+                "architectures": ["Gemma4AssistantForCausalLM"],
+                "backbone_hidden_size": 1536,
+                "model_type": "gemma4_assistant",
+                "use_ordered_embeddings": false,
+                "text_config": {
+                    "final_logit_softcapping": null,
+                    "global_head_dim": 512, "head_dim": 256,
+                    "hidden_activation": "gelu_pytorch_tanh",
+                    "hidden_size": 512, "hidden_size_per_layer_input": 0,
+                    "intermediate_size": 4096,
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "num_attention_heads": 8,
+                    "num_global_key_value_heads": null,
+                    "num_hidden_layers": 4,
+                    "num_key_value_heads": 1,
+                    "num_kv_shared_layers": 4,
+                    "sliding_window": 512,
+                    "vocab_size": 262144
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut sc_assist = spec::G4SpecCfg::new(spec::G4Drafter::Assist(assist_cfg), &[4]).unwrap();
+        sc_assist.tile = 64;
+        let aud_cfg = r#"{"model_type":"gemma4","text_config":{"hidden_size":1536},
+            "audio_config":{"model_type":"gemma4_audio","hidden_size":1024,"num_attention_heads":8,
+            "num_hidden_layers":2,"attention_context_left":13,"attention_context_right":0,
+            "conv_kernel_size":5,"output_proj_dims":1536,"subsampling_conv_channels":[128,32],
+            "use_clipped_linears":true}}"#;
+        let aud_geo = audio::run::G4aGeo {
+            d: audio::G4aDims::from_config_json(aud_cfg, 128).unwrap(),
+            budget: audio::AudioBudget::new(750, 750).unwrap(),
+        };
+        let unified_vis_cfg = r#"{
+            "model_type": "gemma4",
+            "image_token_id": 258880,
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "vision_soft_tokens_per_image": 140,
+            "text_config": {"hidden_size": 1536},
+            "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "model_patch_size": 48,
+                "mm_embed_dim": 1536,
+                "output_proj_dims": 1536,
+                "mm_posemb_size": 2048
+            }
+        }"#;
+        let d_uvis = vision::G4vDims::from_config_json(unified_vis_cfg).unwrap();
+        let vs_uvis = vision::vision_spec(unified_vis_cfg, None, None).unwrap();
+        let b_uvis = vision::soft_budget(&vs_uvis);
+        let pad_uvis = crate::verified::g4v_pad_cols(true, b_uvis);
+        let mut geo_uvis = vision::run::G4vGeo {
+            max_n: crate::verified::g4v_recipe_rows(true, b_uvis, d_uvis.ppt()),
+            budget: b_uvis,
+            max_tokens: b_uvis,
+            feat_cols: crate::verified::ikv_feat_cols(b_uvis, pad_uvis).unwrap(),
+            pad_cols: pad_uvis,
+            d: d_uvis,
+            spec: vs_uvis,
+        };
+        geo_uvis
+            .with_audio(aud_geo.budget.request_tokens, aud_geo.budget.pad_cols())
+            .unwrap();
+        let vl_e2b = units::VisLoad::new(geo_uvis, &s_e2b, &d_e2b, 64).unwrap();
+        let p_e2b = G4Plan::build(
+            &d_e2b,
+            4096,
+            1,
+            64,
+            Some(&sc_assist),
+            Some(&vl_e2b),
+            Some(&aud_geo),
+        );
+        let ws = MIN_SHARED_WORKSPACE_BYTES;
+        let r_e2b = p_e2b.mem_report(
+            ws,
+            true,
+            "gemma-4-E2B",
+            &d_e2b,
+            4096,
+            64,
+            Some(sc_assist.method_name()),
+            Some(&vl_e2b.geo),
+            Some(&aud_geo),
+        );
+        assert_eq!(r_e2b.total_bytes(), p_e2b.total(ws));
+        assert!(r_e2b.unclassified().is_empty(), "{:?}", r_e2b.unclassified());
+        assert!(r_e2b.part_bytes("drafter") > 0);
+        assert!(r_e2b.part_bytes("verify") > 0);
+        assert!(r_e2b.part_bytes("vision") > 0);
+        assert!(r_e2b.part_bytes("audio") > 0);
+        assert!(r_e2b.part_bytes("ple") > 0);
+        assert!(r_e2b.part_bytes("prefill-scratch") > 0);
+
+        // 2. 31B with DFlash block drafter + Raw audio encoder
+        let s_31b = b31();
+        let d_31b = G4Dims::from_spec(&s_31b, 64, G4NormMode::Vendor).unwrap();
+        let df_cfg = spec::dflash::G4DFlash::from_config_json(
+            Path::new("/dflash"),
+            r#"{
+                "architectures": ["DFlashDraftModel"],
+                "hidden_size": 5376,
+                "intermediate_size": 10752,
+                "vocab_size": 262144,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "hidden_act": "silu",
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 1024,
+                "rope_theta": 1000000.0,
+                "dflash_config": {
+                    "block_size": 8,
+                    "mask_token_id": 4,
+                    "target_layer_ids": [0, 5]
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut sc_df = spec::G4SpecCfg::new(spec::G4Drafter::DFlash(df_cfg), &[7]).unwrap();
+        sc_df.tile = 64;
+        let raw_aud_cfg = r#"{"text_config":{"hidden_size":5376},"audio_config":{"model_type":"gemma4_unified_audio","audio_embed_dim":640,"audio_samples_per_token":640,"output_proj_dims":640}}"#;
+        let raw_aud = audio::run::G4aGeo {
+            d: audio::G4aDims::raw_from_config_json(raw_aud_cfg, None).unwrap(),
+            budget: audio::AudioBudget::new_raw(750).unwrap(),
+        };
+        let p_31b = G4Plan::build(&d_31b, 4096, 1, 64, Some(&sc_df), None, Some(&raw_aud));
+        let r_31b = p_31b.mem_report(
+            ws,
+            true,
+            "gemma-4-31B",
+            &d_31b,
+            4096,
+            64,
+            Some(sc_df.method_name()),
+            None,
+            Some(&raw_aud),
+        );
+        assert_eq!(r_31b.total_bytes(), p_31b.total(ws));
+        assert!(r_31b.unclassified().is_empty(), "{:?}", r_31b.unclassified());
+        assert!(r_31b.part_bytes("drafter") > 0);
+        assert!(r_31b.part_bytes("kv-drafter") > 0);
+        assert!(r_31b.part_bytes("rings-drafter") > 0);
+        assert!(r_31b.part_bytes("audio") > 0);
+        assert!(r_31b.part_bytes("prefill-scratch") > 0);
+
+        // 3. 31B with Tower vision + bidirectional vision units (`unit_extra > 0`)
+        let mut s_31b_vis = b31();
+        if let Some(g4) = s_31b_vis.gemma4.as_mut() {
+            g4.bidirectional_vision = true;
+        }
+        let tower_vis_cfg = r#"{
+            "model_type": "gemma4",
+            "image_token_id": 258880,
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "vision_soft_tokens_per_image": 280,
+            "text_config": {"hidden_size": 5376},
+            "vision_config": {
+                "model_type": "gemma4_vision",
+                "hidden_size": 1152,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "head_dim": 72,
+                "intermediate_size": 4304,
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "position_embedding_size": 10240
+            }
+        }"#;
+        let d_tvis = vision::G4vDims::from_config_json(tower_vis_cfg).unwrap();
+        let vs_tvis = vision::vision_spec(tower_vis_cfg, None, None).unwrap();
+        let b_tvis = vision::soft_budget(&vs_tvis);
+        let pad_tvis = crate::verified::g4v_pad_cols(false, b_tvis);
+        let geo_tvis = vision::run::G4vGeo {
+            max_n: crate::verified::g4v_recipe_rows(false, b_tvis, d_tvis.ppt()),
+            budget: b_tvis,
+            max_tokens: b_tvis,
+            feat_cols: crate::verified::ikv_feat_cols(b_tvis, pad_tvis).unwrap(),
+            pad_cols: pad_tvis,
+            d: d_tvis,
+            spec: vs_tvis,
+        };
+        let vl_31b = units::VisLoad::new(geo_tvis, &s_31b_vis, &d_31b, 64).unwrap();
+        assert!(vl_31b.unit_tiles > 1, "expected multi-tile bidirectional vision unit");
+        let p_vis = G4Plan::build(&d_31b, 4096, 1, 64, None, Some(&vl_31b), None);
+        assert!(p_vis.unit_extra > 0);
+        let r_vis = p_vis.mem_report(
+            ws,
+            false,
+            "gemma-4-31B-vis",
+            &d_31b,
+            4096,
+            64,
+            None,
+            Some(&vl_31b.geo),
+            None,
+        );
+        assert_eq!(r_vis.total_bytes(), p_vis.total(ws));
+        assert!(r_vis.unclassified().is_empty(), "{:?}", r_vis.unclassified());
+        assert!(r_vis.part_bytes("vision") > 0);
+        assert!(r_vis.part_bytes("prefill-scratch") > 0);
     }
 }
