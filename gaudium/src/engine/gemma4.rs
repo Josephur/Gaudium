@@ -3633,7 +3633,7 @@ pub(crate) mod tests {
     #[test]
     fn mem_report_covers_drafters_vision_and_audio() {
         use std::path::Path;
-        // 1. E2B with Assistant drafter + audio encoder (Encoder)
+        // 1. E2B with Assistant drafter + Unified vision + audio encoder (Encoder)
         let s_e2b = e2b();
         let d_e2b = G4Dims::from_spec(&s_e2b, 64, G4NormMode::Tile).unwrap();
         let assist_cfg = spec::G4Assist::from_config_json(
@@ -3672,7 +3672,49 @@ pub(crate) mod tests {
             d: audio::G4aDims::from_config_json(aud_cfg, 128).unwrap(),
             budget: audio::AudioBudget::new(750, 750).unwrap(),
         };
-        let p_e2b = G4Plan::build(&d_e2b, 4096, 1, 64, Some(&sc_assist), None, Some(&aud_geo));
+        let unified_vis_cfg = r#"{
+            "model_type": "gemma4",
+            "image_token_id": 258880,
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "vision_soft_tokens_per_image": 140,
+            "text_config": {"hidden_size": 1536},
+            "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "model_patch_size": 48,
+                "mm_embed_dim": 1536,
+                "output_proj_dims": 1536,
+                "mm_posemb_size": 2048
+            }
+        }"#;
+        let d_uvis = vision::G4vDims::from_config_json(unified_vis_cfg).unwrap();
+        let vs_uvis = vision::vision_spec(unified_vis_cfg, None, None).unwrap();
+        let b_uvis = vision::soft_budget(&vs_uvis);
+        let pad_uvis = crate::verified::g4v_pad_cols(true, b_uvis);
+        let mut geo_uvis = vision::run::G4vGeo {
+            max_n: crate::verified::g4v_recipe_rows(true, b_uvis, d_uvis.ppt()),
+            budget: b_uvis,
+            max_tokens: b_uvis,
+            feat_cols: crate::verified::ikv_feat_cols(b_uvis, pad_uvis).unwrap(),
+            pad_cols: pad_uvis,
+            d: d_uvis,
+            spec: vs_uvis,
+        };
+        geo_uvis
+            .with_audio(aud_geo.budget.request_tokens, aud_geo.budget.pad_cols())
+            .unwrap();
+        let vl_e2b = units::VisLoad::new(geo_uvis, &s_e2b, &d_e2b, 64).unwrap();
+        let p_e2b = G4Plan::build(
+            &d_e2b,
+            4096,
+            1,
+            64,
+            Some(&sc_assist),
+            Some(&vl_e2b),
+            Some(&aud_geo),
+        );
         let ws = MIN_SHARED_WORKSPACE_BYTES;
         let r_e2b = p_e2b.mem_report(
             ws,
@@ -3682,15 +3724,17 @@ pub(crate) mod tests {
             4096,
             64,
             Some(sc_assist.method_name()),
-            None,
+            Some(&vl_e2b.geo),
             Some(&aud_geo),
         );
         assert_eq!(r_e2b.total_bytes(), p_e2b.total(ws));
         assert!(r_e2b.unclassified().is_empty(), "{:?}", r_e2b.unclassified());
         assert!(r_e2b.part_bytes("drafter") > 0);
         assert!(r_e2b.part_bytes("verify") > 0);
+        assert!(r_e2b.part_bytes("vision") > 0);
         assert!(r_e2b.part_bytes("audio") > 0);
         assert!(r_e2b.part_bytes("ple") > 0);
+        assert!(r_e2b.part_bytes("prefill-scratch") > 0);
 
         // 2. 31B with DFlash block drafter + Raw audio encoder
         let s_31b = b31();
@@ -3743,5 +3787,63 @@ pub(crate) mod tests {
         assert!(r_31b.part_bytes("kv-drafter") > 0);
         assert!(r_31b.part_bytes("rings-drafter") > 0);
         assert!(r_31b.part_bytes("audio") > 0);
+        assert!(r_31b.part_bytes("prefill-scratch") > 0);
+
+        // 3. 31B with Tower vision + bidirectional vision units (`unit_extra > 0`)
+        let mut s_31b_vis = b31();
+        if let Some(g4) = s_31b_vis.gemma4.as_mut() {
+            g4.bidirectional_vision = true;
+        }
+        let tower_vis_cfg = r#"{
+            "model_type": "gemma4",
+            "image_token_id": 258880,
+            "boi_token_id": 255999,
+            "eoi_token_id": 258882,
+            "vision_soft_tokens_per_image": 280,
+            "text_config": {"hidden_size": 5376},
+            "vision_config": {
+                "model_type": "gemma4_vision",
+                "hidden_size": 1152,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 16,
+                "head_dim": 72,
+                "intermediate_size": 4304,
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "position_embedding_size": 10240
+            }
+        }"#;
+        let d_tvis = vision::G4vDims::from_config_json(tower_vis_cfg).unwrap();
+        let vs_tvis = vision::vision_spec(tower_vis_cfg, None, None).unwrap();
+        let b_tvis = vision::soft_budget(&vs_tvis);
+        let pad_tvis = crate::verified::g4v_pad_cols(false, b_tvis);
+        let geo_tvis = vision::run::G4vGeo {
+            max_n: crate::verified::g4v_recipe_rows(false, b_tvis, d_tvis.ppt()),
+            budget: b_tvis,
+            max_tokens: b_tvis,
+            feat_cols: crate::verified::ikv_feat_cols(b_tvis, pad_tvis).unwrap(),
+            pad_cols: pad_tvis,
+            d: d_tvis,
+            spec: vs_tvis,
+        };
+        let vl_31b = units::VisLoad::new(geo_tvis, &s_31b_vis, &d_31b, 64).unwrap();
+        assert!(vl_31b.unit_tiles > 1, "expected multi-tile bidirectional vision unit");
+        let p_vis = G4Plan::build(&d_31b, 4096, 1, 64, None, Some(&vl_31b), None);
+        assert!(p_vis.unit_extra > 0);
+        let r_vis = p_vis.mem_report(
+            ws,
+            false,
+            "gemma-4-31B-vis",
+            &d_31b,
+            4096,
+            64,
+            None,
+            Some(&vl_31b.geo),
+            None,
+        );
+        assert_eq!(r_vis.total_bytes(), p_vis.total(ws));
+        assert!(r_vis.unclassified().is_empty(), "{:?}", r_vis.unclassified());
+        assert!(r_vis.part_bytes("vision") > 0);
+        assert!(r_vis.part_bytes("prefill-scratch") > 0);
     }
 }

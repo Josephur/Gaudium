@@ -2208,85 +2208,22 @@ impl Qwen3Engine {
             .map(|&nch| (nch, build_decode_step_graph(&spec, max_ctx, nch, &elf_hashes)))
             .collect();
 
-        let mut weight_specs: BTreeMap<String, u64> = BTreeMap::new();
-        let mut kv_specs: BTreeMap<String, u64> = BTreeMap::new();
-        let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
-
-        for (name, _dt, _dims, bytes) in step_gbs.last().unwrap().1.persistent_tensor_specs() {
-            if name.ends_with("_EGATE") {
-                continue; // [moe] the gate blocks live in one region (below)
-            }
-            if is_kv_tensor(&name) {
-                kv_specs.insert(name, bytes);
-            } else if is_gdn_state_tensor(&name) {
-                // Allocated as ping-pong pairs in `gdn_state` below!
-                continue;
-            } else if is_weight_or_table(&name) {
-                weight_specs.insert(name, bytes);
-            } else {
-                step_act_specs.insert(name, bytes);
-            }
-        }
-        // request sampler parameters (written per sampled request; a few bytes)
-        for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
-            step_act_specs.insert(name.to_string(), bytes);
-        }
-        // [step] second cursor buffer of the enqueue-ahead K=0 decode
-        step_act_specs.insert("cursor_b".to_string(), 4);
-        // [moe] the slot cache: every spilled layer's gate block in one region (the host reads
-        // them in one copy) and the prefill's staging tensors
-        if let Some(p) = &moe_plan {
-            let n_spilled = p.spilled_layers().len();
-            weight_specs.insert(
-                MOE_GATE_REGION.to_string(),
-                crate::engine::moe_slots::SlotRt::gate_region_bytes(&spec, n_spilled),
-            );
-            let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
-            // (codes for packed slots)
-            let (k12, k3) = if moe_cache.pack.is_some() { ("EQ12", "EQ3") } else { ("EW12", "EW3") };
-            weight_specs.insert(format!("{}{k12}", crate::engine::moe::STAGE_PFX), x * p.e12);
-            weight_specs.insert(format!("{}{k3}", crate::engine::moe::STAGE_PFX), x * p.e3);
-        }
-        // [moe] the packed tier: one layer's experts in BF16 for the prefill, and the identity
-        // table its whole-layer expansion reads
-        if let Some(p) = &moe_cache.pack {
-            let x = crate::engine::moe_pack::stage_count(&spec);
-            let (e12, e3) = crate::engine::moe_slots::expert_bytes(&spec);
-            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * e12);
-            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * e3);
-            weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
-            debug_assert!(p.layers() > 0);
-        }
-        // [moe] the super-tile prefill's buffers (tile parts of the widest tile candidate)
-        let n_spilled = moe_plan.as_ref().map_or(0, |p| p.spilled_layers().len()) as u64;
-        for (name, bytes) in moe_rt::super_specs(&spec, super_tile, n_spilled)? {
-            step_act_specs.insert(name, bytes);
-        }
-        // step taps: the tapped tensors' further buffers and the radar's summaries, each with
-        // the room to lie in one address window of the NIC cores
-        let tap_lens = match &tap_want {
-            Some(w) => ins_rt::plan(w, &spec, &mut step_act_specs, true)?,
-            None => ins_rt::CoreRead::new(),
-        };
-        if !spec.norm_plus1 {
-            weight_specs
-                .entry("norm_ones".to_string())
-                .or_insert(spec.hidden * 2);
-        }
-        weight_specs
-            .entry("w_final".to_string())
-            .or_insert(spec.hidden * 2);
-        if has_gdn {
-            weight_specs.entry("zero_slot".to_string()).or_insert(4);
-        }
-
-        let mut head_act_specs: BTreeMap<String, u64> = BTreeMap::new();
-        for (name, _dt, _dims, bytes) in head_gb.persistent_tensor_specs() {
-            if name == "x_in" || is_weight_or_table(&name) {
-                continue;
-            }
-            head_act_specs.insert(name, bytes);
-        }
+        let base_specs = Qwen3BaseSpecs::collect(
+            &spec,
+            &head_gb,
+            &step_gbs.last().unwrap().1,
+            moe_plan.as_ref(),
+            moe_cache.pack.as_ref(),
+            super_tile,
+            tap_want.as_ref(),
+        )?;
+        let Qwen3BaseSpecs {
+            weight_specs,
+            kv_specs,
+            step_act_specs,
+            head_act_specs,
+            tap_lens,
+        } = base_specs;
 
         // 5. Compile core recipes BEFORE HBM allocation so we know exact workspace requirements
         let t_comp = Instant::now();
@@ -2510,28 +2447,6 @@ impl Qwen3Engine {
         });
 
         // 6. Compute exact arena sizes & check HBM fit via verified `core::hbm`!
-        let align256 = |n: u64| align_up(n.max(256), 256);
-        let weights_bytes: u64 =
-            weight_specs.values().map(|&b| align256(b)).sum::<u64>() + vis_weights_bytes;
-
-        let s_one_bytes = if has_gdn {
-            64 * 256 * spec.gdn_v_heads * 4
-        } else {
-            0
-        };
-        let cs_one_bytes = if has_gdn {
-            spec.gdn_qkv_dim() * 3 * 4
-        } else {
-            0
-        };
-        let n_lin = spec.n_linear_layers() as u64;
-        // Speculative steps keep one state checkpoint per verify row: each buffer is a ring of slots.
-        let gdn_slots = specdec.as_ref().map_or(1, |sd| sd.gdn_slots());
-        // [step] the replay form of the verify rows keeps one recurrent state per buffer
-        let s_ring_bytes = s_one_bytes * specdec.as_ref().map_or(1, |sd| sd.gdn_state_slots());
-        let cs_ring_bytes = cs_one_bytes * gdn_slots;
-        let gdn_state_bytes = n_lin * (2 * align256(s_ring_bytes) + 2 * align256(cs_ring_bytes));
-        let kv_bytes: u64 = kv_specs.values().map(|&b| align256(b)).sum::<u64>() + gdn_state_bytes;
         // [lanes] every lane holds what lane 0 holds (its caches and state rings), and the
         // batched steps have buffers of their own
         // (with a drafter, a lane also owns its step buffers and the drafter's context caches;
@@ -2544,52 +2459,44 @@ impl Qwen3Engine {
         } else {
             Vec::new()
         };
-        // (each buffer as the arena allocates it: the verified rule of the lanes' step buffers)
-        let spec_lane_bytes: u64 = spec_lane_bufs
-            .iter()
-            .fold(0, |acc, (_, b)| crate::verified::ln_lane_bufs_add(acc, *b));
-        let lane_bytes = kv_bytes + spec_lane_bytes;
-        let kv_all = crate::verified::ln_lane_arena_bytes(kv_bytes, spec_lane_bytes, n_lanes as u64);
-        let lane_act_bytes = lane_plan.as_ref().map_or(0, |p| p.act_bytes());
-
-        let pf_x_bytes = align256(spec.hidden * prefill_tile * 2);
-        let pf_ids_bytes = align256(prefill_tile * 4);
-        let pf_cursor_bytes = 256u64;
         // [prefill] the wavefront's second buffer set, when this load can run two tiles in flight
         pf.set_wave_taps(match (&specdec, cfg.fp8_calibrate || spec.is_moe()) {
             (_, true) => None,
             (Some(sd), false) => sd.wave_taps(),
             (None, false) => Some(0),
         });
-        let pf_wave_bytes = align256(pf.wave_buf_bytes(&spec, prefill_tile));
-        let act_fixed_bytes: u64 = pf_x_bytes * 2
-            + pf_ids_bytes
-            + pf_cursor_bytes
-            + pf_wave_bytes
-            + head_act_specs.values().map(|&b| align256(b)).sum::<u64>()
-            + step_act_specs.values().map(|&b| align256(b)).sum::<u64>()
-            + vis_act_bytes
-            + lane_act_bytes;
-        let spec_bytes = specdec.as_ref().map_or([0u64; 3], |sd| sd.planned_bytes());
-        // [share] step buffers that live in the prefill scratch region: the region holds the
-        // larger of the two needs
-        let spec_shared = specdec.as_ref().map_or(0, |sd| sd.shared_bytes());
+        let fixed_plan = Qwen3FixedPlan::new(
+            &spec,
+            &weight_specs,
+            &kv_specs,
+            &head_act_specs,
+            &step_act_specs,
+            prefill_tile,
+            n_lanes,
+            specdec.as_ref().map_or(1, |sd| sd.gdn_slots()),
+            specdec.as_ref().map_or(1, |sd| sd.gdn_state_slots()),
+            &spec_lane_bufs,
+            lane_plan.as_ref().map_or(0, |p| p.act_bytes()),
+            vis_weights_bytes,
+            vis_act_bytes,
+            q3_align256(pf.wave_buf_bytes(&spec, prefill_tile)),
+            specdec.as_ref().map_or([0u64; 3], |sd| sd.planned_bytes()),
+            specdec.as_ref().map_or(0, |sd| sd.shared_bytes()),
+        );
         let headroom = 512 * 1024 * 1024;
 
         // [prefill] the widest tile whose recipe scratch fits beside the rest of this plan, and
         // that width's full-tile recipes (their workspaces are part of the plan)
-        let (pf_scratch_bytes, pf_ws) = {
-            let other = weights_bytes
-                .saturating_add(kv_all)
-                .saturating_add(act_fixed_bytes)
-                .saturating_add(spec_bytes.iter().sum());
+        let (raw_pf_scratch_bytes, pf_ws) = {
+            let other = fixed_plan.other_for_settle();
+            let spec_shared = fixed_plan.spec_shared;
             let fits = |scratch: u64, ws: u64| {
-                let ws = align256(max_ws.max(ws).max(MIN_SHARED_WORKSPACE_BYTES));
+                let ws = q3_align256(max_ws.max(ws).max(MIN_SHARED_WORKSPACE_BYTES));
                 match &dev_opt {
                     Some(dev) => dev
                         .check_plan_fits(
                             other
-                                .saturating_add(align256(crate::verified::ds_shared_scratch(
+                                .saturating_add(q3_align256(crate::verified::ds_shared_scratch(
                                     scratch,
                                     spec_shared,
                                 )))
@@ -2618,8 +2525,6 @@ impl Qwen3Engine {
                 &fits,
             )?
         };
-        let pf_scratch_bytes =
-            align256(crate::verified::ds_shared_scratch(pf_scratch_bytes, spec_shared));
         let prefill_tile = pf.tile();
         max_ws = max_ws.max(pf_ws);
 
@@ -2718,19 +2623,13 @@ impl Qwen3Engine {
                 );
             }
         }
-        let act_bytes: u64 = act_fixed_bytes + pf_scratch_bytes;
-        let ws_bytes = align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES));
-
-        let base_total = weights_bytes
-            .saturating_add(kv_all)
-            .saturating_add(act_bytes)
-            .saturating_add(ws_bytes)
-            .saturating_add(prof_bytes)
-            .saturating_add(spec_bytes.iter().sum());
-        // Prefix reuse: device slots for the recurrent state at kept positions of the previous
-        // prompt. They are planned last: everything above (the context first of all) is
-        // settled, and the slots take what is left, down to none.
-        let pfx_slot_bytes = n_lin * (align256(s_one_bytes) + align256(cs_one_bytes));
+        let base_plan = fixed_plan.with_prefill_and_ws(raw_pf_scratch_bytes, max_ws, prof_bytes);
+        let base_total = base_plan.base_total;
+        let pfx_slot_bytes = base_plan.fixed.pfx_slot_bytes;
+        let lane_bytes = base_plan.fixed.lane_bytes;
+        let n_lin = base_plan.fixed.n_lin;
+        let s_one_bytes = base_plan.fixed.s_one_bytes;
+        let cs_one_bytes = base_plan.fixed.cs_one_bytes;
         let pfx_why_not = if !has_gdn {
             Some("this model has no recurrent layers to keep a state of")
         } else if cfg.fp8_calibrate {
@@ -2804,8 +2703,8 @@ impl Qwen3Engine {
         if let Some(why) = pfx_why_not.filter(|_| cfg.prefix_slots > 0) {
             eprintln!("[gaudium] prefix reuse: off ({why})");
         }
-        let pfx_bytes = crate::verified::ln_lane_pfx_bytes(pfx_granted, pfx_slot_bytes, lanes_u);
-        let kv_arena_bytes = crate::verified::ln_kv_arena_total(kv_all, pfx_bytes);
+        let pfx_bytes_for_park =
+            crate::verified::ln_lane_pfx_bytes(pfx_granted, pfx_slot_bytes, lanes_u);
         // Prefix parking (`--prefix-park-gb`): planned after everything else, in an arena of its
         // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
         let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
@@ -2838,7 +2737,7 @@ impl Qwen3Engine {
                     },
                     lanes_u,
                     pfx_granted,
-                    base_total.saturating_add(pfx_bytes),
+                    base_total.saturating_add(pfx_bytes_for_park),
                     dev_opt.as_ref().map(|_| {
                         crate::core::hbm::usable_hbm_bytes(
                             total_hbm,
@@ -2857,207 +2756,63 @@ impl Qwen3Engine {
             }
         };
         let park_bytes = park_plan.as_ref().map_or(0, |p| p.bytes());
-        let committed = base_total.saturating_add(pfx_bytes).saturating_add(park_bytes);
-        // Read the real maximum-context graph: only the FP8 PV path declares a prepared V tensor.
-        // Each retained allocation follows the same alignment as the regular scratch binding.
-        let vshadow_layers: Vec<usize> = (0..spec.n_layers as usize)
-            .filter(|&l| spec.is_full_attention_layer(l))
-            .collect();
         // A compile-only run has no measurement of available HBM. These optional copies
         // follow the full device plan, including prefix reuse and parking.
         let usable = dev_opt.as_ref().map_or(0, |_| {
             crate::core::hbm::usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom)
         });
-        let (vshadow_stride, vshadow_bytes) = if vshadow_layers.is_empty() {
-            (0, 0)
-        } else {
-            let graph = pf.attn_graph(&spec, prefill_tile, max_ctx, max_chunks, &elf_hashes);
-            prefill::retained_v_storage(&graph, vshadow_layers.len() as u64, committed, usable)
-        };
-        let planned_total = committed.checked_add(vshadow_bytes).ok_or("retained V total overflows")?;
-        let act_bytes = act_bytes.checked_add(vshadow_bytes).ok_or("retained V arena overflows")?;
+        let hbm_plan = base_plan.finalize(
+            &spec,
+            &pf,
+            prefill_tile,
+            max_ctx,
+            max_chunks,
+            &elf_hashes,
+            pfx_granted,
+            park_bytes,
+            usable,
+        )?;
+        let weights_bytes = hbm_plan.base.fixed.weights_bytes;
+        let gdn_slots = hbm_plan.base.fixed.gdn_slots;
+        let s_ring_bytes = hbm_plan.base.fixed.s_ring_bytes;
+        let cs_ring_bytes = hbm_plan.base.fixed.cs_ring_bytes;
+        let gdn_state_bytes = hbm_plan.base.fixed.gdn_state_bytes;
+        let kv_all = hbm_plan.base.fixed.kv_all;
+        let pf_x_bytes = hbm_plan.base.fixed.pf_x_bytes;
+        let pf_ids_bytes = hbm_plan.base.fixed.pf_ids_bytes;
+        let pf_cursor_bytes = hbm_plan.base.fixed.pf_cursor_bytes;
+        let pf_wave_bytes = hbm_plan.base.fixed.pf_wave_bytes;
+        let spec_bytes = hbm_plan.base.fixed.spec_bytes;
+        let pf_scratch_bytes = hbm_plan.base.pf_scratch_bytes;
+        let ws_bytes = hbm_plan.base.ws_bytes;
+        let pfx_bytes = hbm_plan.pfx_bytes;
+        let kv_arena_bytes = hbm_plan.kv_arena_bytes;
+        let vshadow_stride = hbm_plan.vshadow_stride;
+        let vshadow_bytes = hbm_plan.vshadow_bytes;
+        let planned_total = hbm_plan.planned_total;
+        let act_bytes = hbm_plan.act_bytes;
         // [live] the same plan, buffer by buffer under named parts (the live record's
         // `hbm_detail`, and the lines below the plan total)
-        let mem_report = {
-            use crate::engine::mem_report::{qwen3_weight_part, MemReport};
-            let mut r = MemReport::new();
-            r.add_classified_map(HbmCat::CatWeights, &weight_specs, qwen3_weight_part);
-            // [lanes] every lane's caches and rings (lane 0 first)
-            for _ in 0..n_lanes {
-                r.add_map(HbmCat::CatKv, &kv_specs, |_| "kv-target");
-                r.add(
-                    HbmCat::CatCheckpoints,
-                    "rings",
-                    "DeltaNet state rings",
-                    n_lin * 2 * align256(s_ring_bytes),
-                );
-                r.add(
-                    HbmCat::CatCheckpoints,
-                    "conv-rings",
-                    "DeltaNet conv-state rings",
-                    n_lin * 2 * align256(cs_ring_bytes),
-                );
-            }
-            for _ in 1..n_lanes {
-                for (name, bytes) in &spec_lane_bufs {
-                    r.add(HbmCat::CatKv, "kv-drafter-lanes", name, align256(*bytes));
-                }
-            }
-            if let Some(lp) = lane_plan.as_ref() {
-                r.add_map(HbmCat::CatOther, &lp.act_specs, |_| "lanes");
-                r.add(HbmCat::CatOther, "lanes", "step inputs and outputs", lp.io_bytes);
-                r.set_source(
-                    "lanes",
-                    format!(
-                        "{n_lanes} lanes: the batched decode step's buffers ({n_lanes} slots at {max_ctx} tokens)"
-                    ),
-                );
-            }
-            for _ in 0..pfx_granted * lanes_u {
-                r.add(
-                    HbmCat::CatCheckpoints,
-                    "prefix",
-                    "kept position: DeltaNet state",
-                    n_lin * align256(s_one_bytes),
-                );
-                r.add(
-                    HbmCat::CatCheckpoints,
-                    "prefix",
-                    "kept position: DeltaNet conv state",
-                    n_lin * align256(cs_one_bytes),
-                );
-            }
-            if let Some(pp) = park_plan.as_ref() {
-                r.add(
-                    HbmCat::CatCheckpoints,
-                    "park",
-                    "parked prompts: K/V rows, state and drafter rings",
-                    park_bytes,
-                );
-                r.set_source(
-                    "park",
-                    format!(
-                        "prefix parking: {} slot(s) of {} rows for prompts another conversation pushed off the lane",
-                        pp.slots,
-                        pp.slot_rows()
-                    ),
-                );
-            }
-            if pfx_granted > 0 {
-                r.set_source(
-                    "prefix",
-                    format!(
-                        "prefix reuse: the recurrent state at {pfx_granted} kept positions of the previous prompt{}",
-                        if plan_only {
-                            " (asked for; a load keeps as many as fit beside the rest)"
-                        } else {
-                            ""
-                        }
-                    ),
-                );
-            }
-            // the prefill region, as the buffers of the tile recipe that needs the most of it
-            // (every tile recipe lays its scratch out in this one region)
-            let arena_items = pf.plan_items(&spec, prefill_tile, max_ctx, max_chunks);
-            let arena_sum: u64 = arena_items.iter().map(|x| x.1).sum();
-            if arena_sum > 0 && arena_sum <= pf_scratch_bytes {
-                for (name, bytes) in &arena_items {
-                    r.add(HbmCat::CatScratch, "arena", name, *bytes);
-                }
-                r.add(
-                    HbmCat::CatScratch,
-                    "arena",
-                    "unused by the largest recipe",
-                    pf_scratch_bytes - arena_sum,
-                );
-            } else {
-                r.add(HbmCat::CatScratch, "arena", "arena", pf_scratch_bytes);
-            }
-            r.set_source(
-                "arena",
-                format!(
-                    "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe{}",
-                    if spec_shared > 0 {
-                        " and by the speculative steps' verify scores and P"
-                    } else {
-                        ""
-                    }
-                ),
-            );
-            r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
-            r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids_bytes);
-            r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cursor_bytes);
-            if vshadow_bytes > 0 {
-                for _ in &vshadow_layers {
-                    r.add(HbmCat::CatOther, "prefill", "prepared V retained by layer", vshadow_stride);
-                }
-            }
-            r.add(
-                HbmCat::CatOther,
-                "prefill",
-                "second tile set (two tiles in flight)",
-                pf_wave_bytes,
-            );
-            r.add_map(HbmCat::CatOther, &head_act_specs, |_| "activations");
-            r.add_map(HbmCat::CatOther, &step_act_specs, |_| "activations");
-            r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws_bytes);
-            r.add(HbmCat::CatOther, "profile", "profiler trace buffer", prof_bytes);
-            if let Some(v) = vision.as_ref() {
-                // the whole tower under one part, so one number says what vision costs
-                let plan = v.memory_plan();
-                r.add_map(HbmCat::CatOther, &plan.weights, |_| "vision");
-                r.add_map(HbmCat::CatOther, &plan.acts, |_| "vision");
-                let xbuf = align256(plan.xbuf_bytes);
-                r.add(HbmCat::CatOther, "vision", "block rows A", xbuf);
-                r.add(HbmCat::CatOther, "vision", "block rows B", xbuf);
-                r.add(
-                    HbmCat::CatOther,
-                    "vision",
-                    "image embeddings",
-                    align256(plan.emb_bytes),
-                );
-                r.set_source(
-                    "vision",
-                    format!(
-                        "vision tower, up to {} patches ({} image tokens): weights {:.2} GiB + activations {:.2} GiB",
-                        v.max_patches(),
-                        v.max_tokens(),
-                        vis_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                        vis_act_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                    ),
-                );
-            }
-            r.set_source(
-                "activations",
-                format!(
-                    "single-row decode step and readout: scores and P of every attention layer at {max_ctx} tokens, state checkpoints"
-                ),
-            );
-            if let Some(sd) = specdec.as_ref() {
-                r.set_source(
-                    "verify",
-                    if spec_shared > 0 {
-                        format!(
-                            "verify rows of the speculative step at {max_ctx} tokens; the scores and P of every attention layer ({:.2} GiB) are in the prefill scratch region",
-                            spec_shared as f64 / (1u64 << 30) as f64
-                        )
-                    } else {
-                        format!(
-                            "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
-                        )
-                    },
-                );
-                let [w, kv, acts] = sd.planned_maps();
-                r.add_map(HbmCat::CatWeights, w, |_| "drafter");
-                r.add_map(HbmCat::CatKv, kv, |_| "kv-drafter");
-                r.add_map(
-                    HbmCat::CatOther,
-                    acts,
-                    crate::engine::mem_report::spec_act_part,
-                );
-            }
-            r
-        };
+        let mem_report = hbm_plan.build_mem_report(
+            &spec,
+            &weight_specs,
+            &kv_specs,
+            &head_act_specs,
+            &step_act_specs,
+            &spec_lane_bufs,
+            &pf,
+            prefill_tile,
+            max_ctx,
+            max_chunks,
+            lane_plan.as_ref(),
+            park_plan.as_ref(),
+            vision.as_ref(),
+            specdec.as_ref(),
+            plan_only,
+            &model_name,
+            cfg.spec.as_ref().map(|sc| sc.method_name()),
+        );
+        let vshadow_layers = hbm_plan.vshadow_layers;
         // every planned byte is in the report exactly once, or the report is not used
         let mem_report_ok = mem_report.matches_plan(planned_total);
         // The whole plan, before the fit check, so a refused configuration shows where it went.
@@ -3349,18 +3104,6 @@ impl Qwen3Engine {
             // the live record groups the plan by what a part is for: `scratch` is the prefill
             // arena only, and the vision tower, the drafter's buffers, the step activations,
             // the prefill tile buffers and the workspace are named parts of `other`
-            let mut mem_report = mem_report;
-            mem_report.set_source(
-                "target",
-                format!(
-                    "{model_name}, {} weights, {} K/V",
-                    if spec.fp8_weights { "FP8" } else { "BF16" },
-                    if crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(&spec)) { "FP8" } else { "BF16" }
-                ),
-            );
-            if let Some(sc) = cfg.spec.as_ref() {
-                mem_report.set_source("drafter", format!("{} drafter", sc.method_name()));
-            }
             mem_report.publish_live(&live);
         } else {
             live.set_hbm_bytes(
@@ -5542,110 +5285,650 @@ fn select_exact_bindings(
 
 /// Host-only itemised device-memory report and verified plan total of a Qwen3 / Qwen3.5 / Qwen3.8
 /// configuration (without opening the card).
+fn q3_align256(n: u64) -> u64 {
+    align_up(n.max(256), 256)
+}
+
+/// Persistent tensor specs collected from the decode step and readout graphs, plus MoE and
+/// step-tap buffers. Shared between `Qwen3Engine::load_inner` and host-only plan reporting.
+struct Qwen3BaseSpecs {
+    weight_specs: BTreeMap<String, u64>,
+    kv_specs: BTreeMap<String, u64>,
+    step_act_specs: BTreeMap<String, u64>,
+    head_act_specs: BTreeMap<String, u64>,
+    tap_lens: ins_rt::CoreRead,
+}
+
+impl Qwen3BaseSpecs {
+    fn collect(
+        spec: &ModelSpec,
+        head_gb: &GraphBuilder,
+        step_gb: &GraphBuilder,
+        moe_plan: Option<&crate::engine::moe_slots::SlotPlan>,
+        moe_pack: Option<&crate::engine::moe_pack::PackPlan>,
+        super_tile: u64,
+        tap_want: Option<&ins_rt::Want>,
+    ) -> Result<Self, String> {
+        let has_gdn = spec.n_linear_layers() > 0;
+        let mut weight_specs: BTreeMap<String, u64> = BTreeMap::new();
+        let mut kv_specs: BTreeMap<String, u64> = BTreeMap::new();
+        let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
+
+        for (name, _dt, _dims, bytes) in step_gb.persistent_tensor_specs() {
+            if name.ends_with("_EGATE") {
+                continue; // [moe] the gate blocks live in one region (below)
+            }
+            if is_kv_tensor(&name) {
+                kv_specs.insert(name, bytes);
+            } else if is_gdn_state_tensor(&name) {
+                // Allocated as ping-pong pairs in `gdn_state` below!
+                continue;
+            } else if is_weight_or_table(&name) {
+                weight_specs.insert(name, bytes);
+            } else {
+                step_act_specs.insert(name, bytes);
+            }
+        }
+        // request sampler parameters (written per sampled request; a few bytes)
+        for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
+            step_act_specs.insert(name.to_string(), bytes);
+        }
+        // [step] second cursor buffer of the enqueue-ahead K=0 decode
+        step_act_specs.insert("cursor_b".to_string(), 4);
+        // [moe] the slot cache: every spilled layer's gate block in one region (the host reads
+        // them in one copy) and the prefill's staging tensors
+        if let Some(p) = moe_plan {
+            let n_spilled = p.spilled_layers().len();
+            weight_specs.insert(
+                MOE_GATE_REGION.to_string(),
+                crate::engine::moe_slots::SlotRt::gate_region_bytes(spec, n_spilled),
+            );
+            let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
+            // (codes for packed slots)
+            let (k12, k3) = if moe_pack.is_some() { ("EQ12", "EQ3") } else { ("EW12", "EW3") };
+            weight_specs.insert(format!("{}{k12}", crate::engine::moe::STAGE_PFX), x * p.e12);
+            weight_specs.insert(format!("{}{k3}", crate::engine::moe::STAGE_PFX), x * p.e3);
+        }
+        // [moe] the packed tier: one layer's experts in BF16 for the prefill, and the identity
+        // table its whole-layer expansion reads
+        if let Some(p) = moe_pack {
+            let x = crate::engine::moe_pack::stage_count(spec);
+            let (e12, e3) = crate::engine::moe_slots::expert_bytes(spec);
+            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * e12);
+            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * e3);
+            weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
+            debug_assert!(p.layers() > 0);
+        }
+        // [moe] the super-tile prefill's buffers (tile parts of the widest tile candidate)
+        let n_spilled = moe_plan.map_or(0, |p| p.spilled_layers().len()) as u64;
+        for (name, bytes) in moe_rt::super_specs(spec, super_tile, n_spilled)? {
+            step_act_specs.insert(name, bytes);
+        }
+        // step taps: the tapped tensors' further buffers and the radar's summaries, each with
+        // the room to lie in one address window of the NIC cores
+        let tap_lens = match tap_want {
+            Some(w) => ins_rt::plan(w, spec, &mut step_act_specs, true)?,
+            None => ins_rt::CoreRead::new(),
+        };
+        if !spec.norm_plus1 {
+            weight_specs
+                .entry("norm_ones".to_string())
+                .or_insert(spec.hidden * 2);
+        }
+        weight_specs
+            .entry("w_final".to_string())
+            .or_insert(spec.hidden * 2);
+        if has_gdn {
+            weight_specs.entry("zero_slot".to_string()).or_insert(4);
+        }
+
+        let mut head_act_specs: BTreeMap<String, u64> = BTreeMap::new();
+        for (name, _dt, _dims, bytes) in head_gb.persistent_tensor_specs() {
+            if name == "x_in" || is_weight_or_table(&name) {
+                continue;
+            }
+            head_act_specs.insert(name, bytes);
+        }
+
+        Ok(Self {
+            weight_specs,
+            kv_specs,
+            step_act_specs,
+            head_act_specs,
+            tap_lens,
+        })
+    }
+}
+
+/// Fixed (pre-settle) arena byte totals for one Qwen3 / Qwen3.5 / Qwen3.8 load.
+struct Qwen3FixedPlan {
+    weights_bytes: u64,
+    s_one_bytes: u64,
+    cs_one_bytes: u64,
+    n_lin: u64,
+    gdn_slots: u64,
+    s_ring_bytes: u64,
+    cs_ring_bytes: u64,
+    gdn_state_bytes: u64,
+    lane_bytes: u64,
+    kv_all: u64,
+    pf_x_bytes: u64,
+    pf_ids_bytes: u64,
+    pf_cursor_bytes: u64,
+    pf_wave_bytes: u64,
+    act_fixed_bytes: u64,
+    spec_bytes: [u64; 3],
+    spec_shared: u64,
+    pfx_slot_bytes: u64,
+    n_lanes: usize,
+}
+
+impl Qwen3FixedPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        spec: &ModelSpec,
+        weight_specs: &BTreeMap<String, u64>,
+        kv_specs: &BTreeMap<String, u64>,
+        head_act_specs: &BTreeMap<String, u64>,
+        step_act_specs: &BTreeMap<String, u64>,
+        prefill_tile: u64,
+        n_lanes: usize,
+        gdn_slots: u64,
+        gdn_state_slots: u64,
+        spec_lane_bufs: &[(String, u64)],
+        lane_act_bytes: u64,
+        vis_weights_bytes: u64,
+        vis_act_bytes: u64,
+        pf_wave_bytes: u64,
+        spec_bytes: [u64; 3],
+        spec_shared: u64,
+    ) -> Self {
+        let has_gdn = spec.n_linear_layers() > 0;
+        let weights_bytes: u64 =
+            weight_specs.values().map(|&b| q3_align256(b)).sum::<u64>() + vis_weights_bytes;
+
+        let s_one_bytes = if has_gdn {
+            64 * 256 * spec.gdn_v_heads * 4
+        } else {
+            0
+        };
+        let cs_one_bytes = if has_gdn {
+            spec.gdn_qkv_dim() * 3 * 4
+        } else {
+            0
+        };
+        let n_lin = spec.n_linear_layers() as u64;
+        // [step] the replay form of the verify rows keeps one recurrent state per buffer
+        let s_ring_bytes = s_one_bytes * gdn_state_slots;
+        let cs_ring_bytes = cs_one_bytes * gdn_slots;
+        let gdn_state_bytes =
+            n_lin * (2 * q3_align256(s_ring_bytes) + 2 * q3_align256(cs_ring_bytes));
+        let kv_bytes: u64 =
+            kv_specs.values().map(|&b| q3_align256(b)).sum::<u64>() + gdn_state_bytes;
+        // (each buffer as the arena allocates it: the verified rule of the lanes' step buffers)
+        let spec_lane_bytes: u64 = spec_lane_bufs
+            .iter()
+            .fold(0, |acc, (_, b)| crate::verified::ln_lane_bufs_add(acc, *b));
+        let lane_bytes = kv_bytes + spec_lane_bytes;
+        let kv_all =
+            crate::verified::ln_lane_arena_bytes(kv_bytes, spec_lane_bytes, n_lanes as u64);
+
+        let pf_x_bytes = q3_align256(spec.hidden * prefill_tile * 2);
+        let pf_ids_bytes = q3_align256(prefill_tile * 4);
+        let pf_cursor_bytes = 256u64;
+        let act_fixed_bytes: u64 = pf_x_bytes * 2
+            + pf_ids_bytes
+            + pf_cursor_bytes
+            + pf_wave_bytes
+            + head_act_specs.values().map(|&b| q3_align256(b)).sum::<u64>()
+            + step_act_specs.values().map(|&b| q3_align256(b)).sum::<u64>()
+            + vis_act_bytes
+            + lane_act_bytes;
+        let pfx_slot_bytes = n_lin * (q3_align256(s_one_bytes) + q3_align256(cs_one_bytes));
+
+        Self {
+            weights_bytes,
+            s_one_bytes,
+            cs_one_bytes,
+            n_lin,
+            gdn_slots,
+            s_ring_bytes,
+            cs_ring_bytes,
+            gdn_state_bytes,
+            lane_bytes,
+            kv_all,
+            pf_x_bytes,
+            pf_ids_bytes,
+            pf_cursor_bytes,
+            pf_wave_bytes,
+            act_fixed_bytes,
+            spec_bytes,
+            spec_shared,
+            pfx_slot_bytes,
+            n_lanes,
+        }
+    }
+
+    /// Bytes outside the prefill scratch arena and shared workspace, for `pf.settle`.
+    fn other_for_settle(&self) -> u64 {
+        self.weights_bytes
+            .saturating_add(self.kv_all)
+            .saturating_add(self.act_fixed_bytes)
+            .saturating_add(self.spec_bytes.iter().sum())
+    }
+
+    /// Incorporates the settled prefill scratch region, shared workspace, and profiler buffer.
+    fn with_prefill_and_ws(
+        self,
+        raw_pf_scratch_bytes: u64,
+        max_ws: u64,
+        prof_bytes: u64,
+    ) -> Qwen3BasePlan {
+        let pf_scratch_bytes =
+            q3_align256(crate::verified::ds_shared_scratch(raw_pf_scratch_bytes, self.spec_shared));
+        let act_bytes_pre_vshadow = self.act_fixed_bytes + pf_scratch_bytes;
+        let ws_bytes = q3_align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES));
+        let base_total = self
+            .weights_bytes
+            .saturating_add(self.kv_all)
+            .saturating_add(act_bytes_pre_vshadow)
+            .saturating_add(ws_bytes)
+            .saturating_add(prof_bytes)
+            .saturating_add(self.spec_bytes.iter().sum());
+        Qwen3BasePlan {
+            fixed: self,
+            pf_scratch_bytes,
+            act_bytes_pre_vshadow,
+            ws_bytes,
+            prof_bytes,
+            base_total,
+        }
+    }
+}
+
+/// Plan after prefill scratch and workspace are known, before prefix reuse, parking, and retained V.
+struct Qwen3BasePlan {
+    fixed: Qwen3FixedPlan,
+    pf_scratch_bytes: u64,
+    act_bytes_pre_vshadow: u64,
+    ws_bytes: u64,
+    prof_bytes: u64,
+    base_total: u64,
+}
+
+impl Qwen3BasePlan {
+    #[allow(clippy::too_many_arguments)]
+    fn finalize(
+        self,
+        spec: &ModelSpec,
+        pf: &prefill::TileRt,
+        prefill_tile: u64,
+        max_ctx: u64,
+        max_chunks: u64,
+        elf_hashes: &[(String, String)],
+        pfx_granted: u64,
+        park_bytes: u64,
+        usable: u64,
+    ) -> Result<Qwen3HbmPlan, String> {
+        let lanes_u = self.fixed.n_lanes as u64;
+        let pfx_bytes =
+            crate::verified::ln_lane_pfx_bytes(pfx_granted, self.fixed.pfx_slot_bytes, lanes_u);
+        let kv_arena_bytes = crate::verified::ln_kv_arena_total(self.fixed.kv_all, pfx_bytes);
+        let committed = self
+            .base_total
+            .saturating_add(pfx_bytes)
+            .saturating_add(park_bytes);
+        // Read the real maximum-context graph: only the FP8 PV path declares a prepared V tensor.
+        // Each retained allocation follows the same alignment as the regular scratch binding.
+        let vshadow_layers: Vec<usize> = (0..spec.n_layers as usize)
+            .filter(|&l| spec.is_full_attention_layer(l))
+            .collect();
+        let (vshadow_stride, vshadow_bytes) = if vshadow_layers.is_empty() {
+            (0, 0)
+        } else {
+            let graph = pf.attn_graph(spec, prefill_tile, max_ctx, max_chunks, elf_hashes);
+            prefill::retained_v_storage(&graph, vshadow_layers.len() as u64, committed, usable)
+        };
+        let planned_total = committed
+            .checked_add(vshadow_bytes)
+            .ok_or("retained V total overflows")?;
+        let act_bytes = self
+            .act_bytes_pre_vshadow
+            .checked_add(vshadow_bytes)
+            .ok_or("retained V arena overflows")?;
+        Ok(Qwen3HbmPlan {
+            base: self,
+            pfx_granted,
+            pfx_bytes,
+            kv_arena_bytes,
+            park_bytes,
+            vshadow_layers,
+            vshadow_stride,
+            vshadow_bytes,
+            planned_total,
+            act_bytes,
+        })
+    }
+}
+
+/// Complete device-memory plan of one Qwen3 / Qwen3.5 / Qwen3.8 load, shared by production
+/// loading and host-only report verification.
+struct Qwen3HbmPlan {
+    base: Qwen3BasePlan,
+    pfx_granted: u64,
+    pfx_bytes: u64,
+    kv_arena_bytes: u64,
+    park_bytes: u64,
+    vshadow_layers: Vec<usize>,
+    vshadow_stride: u64,
+    vshadow_bytes: u64,
+    planned_total: u64,
+    act_bytes: u64,
+}
+
+impl Qwen3HbmPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn build_mem_report(
+        &self,
+        spec: &ModelSpec,
+        weight_specs: &BTreeMap<String, u64>,
+        kv_specs: &BTreeMap<String, u64>,
+        head_act_specs: &BTreeMap<String, u64>,
+        step_act_specs: &BTreeMap<String, u64>,
+        spec_lane_bufs: &[(String, u64)],
+        pf: &prefill::TileRt,
+        prefill_tile: u64,
+        max_ctx: u64,
+        max_chunks: u64,
+        lane_plan: Option<&lanes_rt::LanePlan>,
+        park_plan: Option<&park_tier::ParkPlan>,
+        vision: Option<&crate::vision::vit::VisionTower>,
+        specdec: Option<&spec::SpecRuntime>,
+        plan_only: bool,
+        model_name: &str,
+        drafter_method: Option<&str>,
+    ) -> crate::engine::mem_report::MemReport {
+        use crate::engine::mem_report::{qwen3_weight_part, MemReport};
+        let fixed = &self.base.fixed;
+        let n_lanes = fixed.n_lanes;
+        let lanes_u = n_lanes as u64;
+        let pf_scratch_bytes = self.base.pf_scratch_bytes;
+        let mut r = MemReport::new();
+        r.add_classified_map(HbmCat::CatWeights, weight_specs, qwen3_weight_part);
+        // [lanes] every lane's caches and rings (lane 0 first)
+        for _ in 0..n_lanes {
+            r.add_map(HbmCat::CatKv, kv_specs, |_| "kv-target");
+            r.add(
+                HbmCat::CatCheckpoints,
+                "rings",
+                "DeltaNet state rings",
+                fixed.n_lin * 2 * q3_align256(fixed.s_ring_bytes),
+            );
+            r.add(
+                HbmCat::CatCheckpoints,
+                "conv-rings",
+                "DeltaNet conv-state rings",
+                fixed.n_lin * 2 * q3_align256(fixed.cs_ring_bytes),
+            );
+        }
+        for _ in 1..n_lanes {
+            for (name, bytes) in spec_lane_bufs {
+                r.add(HbmCat::CatKv, "kv-drafter-lanes", name, q3_align256(*bytes));
+            }
+        }
+        if let Some(lp) = lane_plan {
+            r.add_map(HbmCat::CatOther, &lp.act_specs, |_| "lanes");
+            r.add(HbmCat::CatOther, "lanes", "step inputs and outputs", lp.io_bytes);
+            r.set_source(
+                "lanes",
+                format!(
+                    "{n_lanes} lanes: the batched decode step's buffers ({n_lanes} slots at {max_ctx} tokens)"
+                ),
+            );
+        }
+        for _ in 0..self.pfx_granted * lanes_u {
+            r.add(
+                HbmCat::CatCheckpoints,
+                "prefix",
+                "kept position: DeltaNet state",
+                fixed.n_lin * q3_align256(fixed.s_one_bytes),
+            );
+            r.add(
+                HbmCat::CatCheckpoints,
+                "prefix",
+                "kept position: DeltaNet conv state",
+                fixed.n_lin * q3_align256(fixed.cs_one_bytes),
+            );
+        }
+        if let Some(pp) = park_plan {
+            r.add(
+                HbmCat::CatCheckpoints,
+                "park",
+                "parked prompts: K/V rows, state and drafter rings",
+                self.park_bytes,
+            );
+            r.set_source(
+                "park",
+                format!(
+                    "prefix parking: {} slot(s) of {} rows for prompts another conversation pushed off the lane",
+                    pp.slots,
+                    pp.slot_rows()
+                ),
+            );
+        }
+        if self.pfx_granted > 0 {
+            r.set_source(
+                "prefix",
+                format!(
+                    "prefix reuse: the recurrent state at {} kept positions of the previous prompt{}",
+                    self.pfx_granted,
+                    if plan_only {
+                        " (asked for; a load keeps as many as fit beside the rest)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        // the prefill region, as the buffers of the tile recipe that needs the most of it
+        // (every tile recipe lays its scratch out in this one region)
+        let arena_items = pf.plan_items(spec, prefill_tile, max_ctx, max_chunks);
+        let arena_sum: u64 = arena_items.iter().map(|x| x.1).sum();
+        if arena_sum > 0 && arena_sum <= pf_scratch_bytes {
+            for (name, bytes) in &arena_items {
+                r.add(HbmCat::CatScratch, "arena", name, *bytes);
+            }
+            r.add(
+                HbmCat::CatScratch,
+                "arena",
+                "unused by the largest recipe",
+                pf_scratch_bytes - arena_sum,
+            );
+        } else {
+            r.add(HbmCat::CatScratch, "arena", "arena", pf_scratch_bytes);
+        }
+        r.set_source(
+            "arena",
+            format!(
+                "prefill scratch of a {prefill_tile}-row tile at {max_ctx} tokens, shared by every tile recipe{}",
+                if fixed.spec_shared > 0 {
+                    " and by the speculative steps' verify scores and P"
+                } else {
+                    ""
+                }
+            ),
+        );
+        r.add(HbmCat::CatOther, "prefill", "tile rows x2", fixed.pf_x_bytes * 2);
+        r.add(HbmCat::CatOther, "prefill", "tile ids", fixed.pf_ids_bytes);
+        r.add(HbmCat::CatOther, "prefill", "tile cursor", fixed.pf_cursor_bytes);
+        if self.vshadow_bytes > 0 {
+            for _ in &self.vshadow_layers {
+                r.add(
+                    HbmCat::CatOther,
+                    "prefill",
+                    "prepared V retained by layer",
+                    self.vshadow_stride,
+                );
+            }
+        }
+        r.add(
+            HbmCat::CatOther,
+            "prefill",
+            "second tile set (two tiles in flight)",
+            fixed.pf_wave_bytes,
+        );
+        r.add_map(HbmCat::CatOther, head_act_specs, |_| "activations");
+        r.add_map(HbmCat::CatOther, step_act_specs, |_| "activations");
+        r.add(
+            HbmCat::CatOther,
+            "workspace",
+            "shared recipe workspace",
+            self.base.ws_bytes,
+        );
+        r.add(
+            HbmCat::CatOther,
+            "profile",
+            "profiler trace buffer",
+            self.base.prof_bytes,
+        );
+        if let Some(v) = vision {
+            r.add_vision_tower(v);
+        }
+        r.set_source(
+            "target",
+            format!(
+                "{model_name}, {} weights, {} K/V",
+                if spec.fp8_weights { "FP8" } else { "BF16" },
+                if crate::verified::kv_is_fp8(kv8::trunk_dtype(spec)) {
+                    "FP8"
+                } else {
+                    "BF16"
+                }
+            ),
+        );
+        r.set_source(
+            "activations",
+            format!(
+                "single-row decode step and readout: scores and P of every attention layer at {max_ctx} tokens, state checkpoints"
+            ),
+        );
+        if let Some(sd) = specdec {
+            r.set_source(
+                "verify",
+                if fixed.spec_shared > 0 {
+                    format!(
+                        "verify rows of the speculative step at {max_ctx} tokens; the scores and P of every attention layer ({:.2} GiB) are in the prefill scratch region",
+                        fixed.spec_shared as f64 / (1u64 << 30) as f64
+                    )
+                } else {
+                    format!(
+                        "verify rows of the speculative step: scores and P of every attention layer at {max_ctx} tokens"
+                    )
+                },
+            );
+            let [w, kv, acts] = sd.planned_maps();
+            r.add_map(HbmCat::CatWeights, w, |_| "drafter");
+            r.add_map(HbmCat::CatKv, kv, |_| "kv-drafter");
+            r.add_map(
+                HbmCat::CatOther,
+                acts,
+                crate::engine::mem_report::spec_act_part,
+            );
+            if let Some(method) = drafter_method {
+                r.set_source("drafter", format!("{method} drafter"));
+            }
+        }
+        r
+    }
+}
+
+/// Host-only itemised device-memory report and verified plan total of a Qwen3 / Qwen3.5 / Qwen3.8
+/// configuration, constructed through the production planning and report-building path (including
+/// the prefill scratch arena, wavefront buffers, and MoE super-tile buffers).
 pub fn hbm_plan_report(
     spec: &ModelSpec,
     max_ctx: u64,
     prefill_tile: u64,
 ) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
-    use crate::engine::mem_report::{qwen3_weight_part, MemReport};
+    hbm_plan_report_with(spec, max_ctx, prefill_tile, None, 0, 0)
+}
+
+fn hbm_plan_report_with(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    vision: Option<&crate::vision::vit::VisionTower>,
+    pfx_granted: u64,
+    usable: u64,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
     let max_ctx = align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
     let max_chunks = max_ctx / KV_CHUNK;
-    let tile = prefill_tile.max(1);
-    let has_gdn = spec.n_linear_layers() > 0;
+    let mut pf_opts = prefill::PrefillOpts::default();
+    if prefill_tile < prefill::TILE_MAX {
+        pf_opts.tile = prefill_tile.max(1);
+    }
+    let mut pf = prefill::TileRt::for_plan(pf_opts, spec);
+    let prefill_tile = pf.tile();
+    pf.set_wave_taps(if spec.is_moe() { None } else { Some(0) });
+
     let head_gb = build_head_t1_graph(spec);
     let step_gb = build_decode_step_graph(spec, max_ctx, max_chunks, &[]);
-
-    let mut weight_specs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut kv_specs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
-    for (name, _dt, _dims, bytes) in step_gb.persistent_tensor_specs() {
-        if name.ends_with("_EGATE") {
-            continue;
-        }
-        if is_kv_tensor(&name) {
-            kv_specs.insert(name, bytes);
-        } else if is_gdn_state_tensor(&name) {
-            continue;
-        } else if is_weight_or_table(&name) {
-            weight_specs.insert(name, bytes);
-        } else {
-            step_act_specs.insert(name, bytes);
-        }
-    }
-    for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
-        step_act_specs.insert(name.to_string(), bytes);
-    }
-    step_act_specs.insert("cursor_b".to_string(), 4);
-    if !spec.norm_plus1 {
-        weight_specs
-            .entry("norm_ones".to_string())
-            .or_insert(spec.hidden * 2);
-    }
-    weight_specs
-        .entry("w_final".to_string())
-        .or_insert(spec.hidden * 2);
-    if has_gdn {
-        weight_specs.entry("zero_slot".to_string()).or_insert(4);
-    }
-    let mut head_act_specs: BTreeMap<String, u64> = BTreeMap::new();
-    for (name, _dt, _dims, bytes) in head_gb.persistent_tensor_specs() {
-        if name == "x_in" || is_weight_or_table(&name) {
-            continue;
-        }
-        head_act_specs.insert(name, bytes);
-    }
-
-    let align256 = |n: u64| align_up(n.max(256), 256);
-    let weights_bytes: u64 = weight_specs.values().map(|&b| align256(b)).sum();
-    let s_one_bytes = if has_gdn {
-        64 * 256 * spec.gdn_v_heads * 4
-    } else {
-        0
-    };
-    let cs_one_bytes = if has_gdn {
-        spec.gdn_qkv_dim() * 3 * 4
-    } else {
-        0
-    };
-    let n_lin = spec.n_linear_layers() as u64;
-    let gdn_state_bytes = n_lin * (2 * align256(s_one_bytes) + 2 * align256(cs_one_bytes));
-    let kv_all: u64 = kv_specs.values().map(|&b| align256(b)).sum::<u64>() + gdn_state_bytes;
-    let pf_x_bytes = align256(spec.hidden * tile * 2);
-    let pf_ids_bytes = align256(tile * 4);
-    let pf_cursor_bytes = 256u64;
-    let act_bytes: u64 = pf_x_bytes * 2
-        + pf_ids_bytes
-        + pf_cursor_bytes
-        + head_act_specs.values().map(|&b| align256(b)).sum::<u64>()
-        + step_act_specs.values().map(|&b| align256(b)).sum::<u64>();
-    let ws_bytes = align256(MIN_SHARED_WORKSPACE_BYTES);
-    let planned_total = weights_bytes + kv_all + act_bytes + ws_bytes;
-
-    let mut r = MemReport::new();
-    r.add_classified_map(HbmCat::CatWeights, &weight_specs, qwen3_weight_part);
-    r.add_map(HbmCat::CatKv, &kv_specs, |_| "kv-target");
-    if has_gdn {
-        r.add(
-            HbmCat::CatCheckpoints,
-            "rings",
-            "DeltaNet state rings",
-            n_lin * 2 * align256(s_one_bytes),
-        );
-        r.add(
-            HbmCat::CatCheckpoints,
-            "conv-rings",
-            "DeltaNet conv-state rings",
-            n_lin * 2 * align256(cs_one_bytes),
-        );
-    }
-    r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
-    r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids_bytes);
-    r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cursor_bytes);
-    r.add_map(HbmCat::CatOther, &head_act_specs, |_| "activations");
-    r.add_map(HbmCat::CatOther, &step_act_specs, |_| "activations");
-    r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws_bytes);
-    r.set_source("target", format!("{:?}", spec.family));
-    Ok((r, planned_total))
+    let base_specs =
+        Qwen3BaseSpecs::collect(spec, &head_gb, &step_gb, None, None, prefill_tile, None)?;
+    let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
+        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+    });
+    let fixed = Qwen3FixedPlan::new(
+        spec,
+        &base_specs.weight_specs,
+        &base_specs.kv_specs,
+        &base_specs.head_act_specs,
+        &base_specs.step_act_specs,
+        prefill_tile,
+        1,
+        1,
+        1,
+        &[],
+        0,
+        vis_weights_bytes,
+        vis_act_bytes,
+        q3_align256(pf.wave_buf_bytes(spec, prefill_tile)),
+        [0; 3],
+        0,
+    );
+    let raw_pf_scratch = pf.plan_bytes(spec, prefill_tile, max_ctx, max_chunks);
+    let base_plan = fixed.with_prefill_and_ws(raw_pf_scratch, MIN_SHARED_WORKSPACE_BYTES, 0);
+    let plan = base_plan.finalize(
+        spec,
+        &pf,
+        prefill_tile,
+        max_ctx,
+        max_chunks,
+        &[],
+        pfx_granted,
+        0,
+        usable,
+    )?;
+    let report = plan.build_mem_report(
+        spec,
+        &base_specs.weight_specs,
+        &base_specs.kv_specs,
+        &base_specs.head_act_specs,
+        &base_specs.step_act_specs,
+        &[],
+        &pf,
+        prefill_tile,
+        max_ctx,
+        max_chunks,
+        None,
+        None,
+        vision,
+        None,
+        usable == 0,
+        &format!("{:?}", spec.family),
+        None,
+    );
+    Ok((report, plan.planned_total))
 }
 
 fn is_kv_tensor(name: &str) -> bool {
@@ -5928,5 +6211,66 @@ mod tests {
         assert!(!can_fuse_attn_post_fp8(&gb_bf16, &spec27, 1, "L3_", "L3_"));
         assert!(!can_fuse_attn_post_fp8(&gb_fp8, &spec8, 1, "L3_", "L3_"));
         assert!(!can_fuse_attn_post_fp8(&gb_fp8, &moe, 1, "L3_", "L3_"));
+    }
+
+    #[test]
+    fn mem_report_covers_prefill_arena_wavefront_vision_prefix_and_vshadow() {
+        let mut spec = qwen38_27b_spec();
+        spec.n_layers = 4; // 3 GDN + 1 full-attention layer
+        spec.fp8_weights = true;
+        let vis_cfg = r#"{
+          "architectures": ["Qwen3_5ForConditionalGeneration"],
+          "model_type": "qwen3_5",
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "rope_parameters": {
+              "mrope_interleaved": true,
+              "mrope_section": [11, 11, 10],
+              "partial_rotary_factor": 0.25,
+              "rope_theta": 10000000
+            }
+          },
+          "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 2,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "intermediate_size": 4304,
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 5120,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+          }
+        }"#;
+        let vs = crate::vision::VisionSpec::from_json(vis_cfg, None).unwrap();
+        let tower = crate::vision::vit::VisionTower::plan(vs, spec.hidden, 1024, 2048, &[1024])
+            .unwrap();
+
+        let (plain_r, plain_total) = hbm_plan_report(&spec, 4096, 64).unwrap();
+        assert_eq!(plain_r.total_bytes(), plain_total);
+        assert!(plain_r.unclassified().is_empty(), "{:?}", plain_r.unclassified());
+        assert!(plain_r.part_bytes("arena") > 0);
+        assert!(plain_r.part_bytes("prefill") > 0);
+
+        let (full_r, full_total) =
+            hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30).unwrap();
+        assert_eq!(full_r.total_bytes(), full_total);
+        assert!(full_r.unclassified().is_empty(), "{:?}", full_r.unclassified());
+        assert!(full_r.part_bytes("arena") > 0);
+        assert!(full_r.part_bytes("vision") > 0);
+        assert!(full_r.part_bytes("prefix") > 0);
+        // Retained prepared V (`L_vnat8` in the FP8 s16=2 path) expands the `prefill` part when HBM has room.
+        assert!(
+            full_r.part_bytes("prefill") > plain_r.part_bytes("prefill"),
+            "expected retained V to increase prefill bytes ({} vs {})",
+            full_r.part_bytes("prefill"),
+            plain_r.part_bytes("prefill")
+        );
     }
 }

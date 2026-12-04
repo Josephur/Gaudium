@@ -497,6 +497,40 @@ impl Q4Plan {
         Ok(r)
     }
 
+    /// Computes the verified HBM ledger and arena totals for this plan with optional vision tower
+    /// and shared workspace. Shared between `Qwen4Engine::load_inner` and host-only report checks.
+    fn load_ledger(
+        &self,
+        ws_bytes: u64,
+        vision: Option<&crate::vision::vit::VisionTower>,
+    ) -> Result<Q4LoadLedger, String> {
+        let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
+            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+        });
+        let weights_bytes =
+            crate::verified::ikh_bytes_add(self.weights_bytes()?, vis_weights_bytes)
+                .ok_or_else(|| "weights plan overflows u64".to_owned())?;
+        let kv_bytes = self.kv_bytes()?;
+        let state_bytes = self.state_bytes()?;
+        let scratch_bytes = crate::verified::ikh_bytes_add(self.scratch_bytes()?, vis_act_bytes)
+            .ok_or_else(|| "activation plan overflows u64".to_owned())?;
+        let mut ledger = HbmLedgerGuard::new();
+        ledger.record(HbmCat::CatWeights, weights_bytes);
+        ledger.record(HbmCat::CatKv, kv_bytes);
+        ledger.record(HbmCat::CatCheckpoints, state_bytes);
+        ledger.record(HbmCat::CatScratch, scratch_bytes);
+        ledger.record(HbmCat::CatScratch, ws_bytes);
+        Ok(Q4LoadLedger {
+            ledger,
+            weights_bytes,
+            kv_bytes,
+            state_bytes,
+            scratch_bytes,
+            vis_weights_bytes,
+            vis_act_bytes,
+        })
+    }
+
     /// Refuses a plan that files a weight-named buffer as scratch: scratch is zero-filled, not
     /// uploaded, so a weight name the packer does not know would run as zeros instead of failing.
     fn check_scratch_names(&self) -> Result<(), String> {
@@ -549,6 +583,166 @@ fn suballoc(arena: &mut HbmArena, bytes: u64) -> Result<u64, String> {
     Ok(addr)
 }
 
+/// Verified arena totals and ledger for one Qwen4-MoE load.
+struct Q4LoadLedger {
+    ledger: HbmLedgerGuard,
+    weights_bytes: u64,
+    kv_bytes: u64,
+    state_bytes: u64,
+    scratch_bytes: u64,
+    vis_weights_bytes: u64,
+    vis_act_bytes: u64,
+}
+
+/// Validated speculative mode for [`Q4LoadGraphs::build`].
+enum Q4LoadMode<'a> {
+    Plain,
+    Mtp(&'a mtp::Q4MtpCfg),
+    DFlash2 {
+        dc: &'a dflash2::DFlash2Cfg,
+        ks: &'a [u64],
+        mtp_gate: bool,
+    },
+}
+
+/// All load-time graphs and the resulting [`Q4Plan`], built through one shared production path.
+struct Q4LoadGraphs {
+    head_g: GraphBuilder,
+    step_g: GraphBuilder,
+    tile_g: TileGraphs,
+    spec_g: Vec<(u64, GraphBuilder)>,
+    mtp_first_g: Option<GraphBuilder>,
+    plan: Q4Plan,
+}
+
+impl Q4LoadGraphs {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        spec: &ModelSpec,
+        ple_layers: &[usize],
+        ple_rows: Option<(&[usize], u64)>,
+        tile: u64,
+        lmax: u64,
+        nch: u64,
+        gdn_fast: bool,
+        has_vision: bool,
+        mode: Q4LoadMode<'_>,
+        elf_hashes: &[(String, String)],
+    ) -> Result<Self, String> {
+        let (has_df2, has_mtp_ctx) = match mode {
+            Q4LoadMode::Plain => (false, false),
+            Q4LoadMode::Mtp(_) => (false, true),
+            Q4LoadMode::DFlash2 { mtp_gate, .. } => (true, mtp_gate),
+        };
+        let head_g = build_q4_head_t1_graph(spec, elf_hashes);
+        let step_g = build_q4_decode_step_graph_with(spec, lmax, nch, gdn_fast, elf_hashes);
+        let tile_g = TileGraphs::build(
+            spec,
+            tile,
+            lmax,
+            nch,
+            !ple_layers.is_empty(),
+            has_df2,
+            has_mtp_ctx,
+            has_vision,
+            elf_hashes,
+        );
+        let spec_g: Vec<(u64, GraphBuilder)> = match mode {
+            Q4LoadMode::Plain => Vec::new(),
+            Q4LoadMode::Mtp(m) => m
+                .widths
+                .iter()
+                .map(|&k| {
+                    let g = mtp::build_q4_spec_mtp_step_graph_with(
+                        spec,
+                        lmax,
+                        nch,
+                        k + 1,
+                        m.kd,
+                        m.ckpt_slots(),
+                        m.nvd,
+                        gdn_fast,
+                        elf_hashes,
+                    );
+                    (k, g)
+                })
+                .collect(),
+            Q4LoadMode::DFlash2 { dc, ks, mtp_gate } => ks
+                .iter()
+                .map(|&k| {
+                    let g = if mtp_gate {
+                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
+                            spec,
+                            dc,
+                            lmax,
+                            nch,
+                            k + 1,
+                            dc.block,
+                            gdn_fast,
+                            elf_hashes,
+                        )
+                    } else {
+                        build_q4_spec_dflash2_step_graph_with(
+                            spec,
+                            dc,
+                            lmax,
+                            nch,
+                            k + 1,
+                            dc.block,
+                            gdn_fast,
+                            elf_hashes,
+                        )
+                    };
+                    (k, g)
+                })
+                .collect(),
+        };
+        let mtp_first_g = match mode {
+            Q4LoadMode::Plain => None,
+            Q4LoadMode::Mtp(m) => Some(mtp::build_q4_mtp_first_graph(
+                spec, lmax, nch, m.kd, m.nvd, elf_hashes,
+            )),
+            Q4LoadMode::DFlash2 {
+                dc,
+                mtp_gate: true,
+                ..
+            } => Some(mtp::build_q4_mtp_first_graph_with_head(
+                spec,
+                lmax,
+                nch,
+                1,
+                dc.nvd,
+                dflash2::DV_HEAD,
+                dflash2::DV_IDS,
+                elf_hashes,
+            )),
+            Q4LoadMode::DFlash2 {
+                mtp_gate: false, ..
+            } => None,
+        };
+        let mut plan = Q4Plan::build(spec, ple_layers, ple_rows, tile, [&step_g, &head_g], &tile_g);
+        for (_, g) in &spec_g {
+            plan.add_step_graph(g);
+        }
+        if let Q4LoadMode::DFlash2 { dc, .. } = mode {
+            plan.add_model_graph(&dflash2::build_block0_graph(spec, dc, lmax, elf_hashes));
+            plan.add_model_graph(&dflash2::build_ctx_graph(spec, dc, tile, lmax, elf_hashes));
+        }
+        if let Some(fg) = &mtp_first_g {
+            plan.add_model_graph(fg);
+        }
+        plan.check_scratch_names()?;
+        Ok(Self {
+            head_g,
+            step_g,
+            tile_g,
+            spec_g,
+            mtp_first_g,
+            plan,
+        })
+    }
+}
+
 /// Speculative mode for [`hbm_plan_report_with`].
 pub enum Q4PlanReportMode<'a> {
     Plain,
@@ -584,132 +778,62 @@ pub fn hbm_plan_report_with(
     let ple_layers = validated_ple_layers(spec)?;
     let max_ctx = crate::verified::align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
     let tile = ladder_tile(prefill_tile);
-    let (slack, has_df2, has_mtp_ctx, mtp_gate, has_spec) = match &mode {
-        Q4PlanReportMode::Plain => (0, false, false, false, false),
-        Q4PlanReportMode::Mtp { widths, nvd } => {
-            let m = mtp::Q4MtpCfg::validate(spec, widths, *nvd)?;
-            (m.slack_rows, false, true, false, true)
-        }
-        Q4PlanReportMode::DFlash2 { dc, mtp_gate, .. } => {
-            dc.check_target(spec)?;
-            (dc.block, true, *mtp_gate, *mtp_gate, true)
-        }
-    };
-    let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK);
-    let nch = lmax / KV_CHUNK;
-    let head_g = build_q4_head_t1_graph(spec, &[]);
-    let step_g = build_q4_decode_step_graph_with(spec, lmax, nch, true, &[]);
-    let tile_g = TileGraphs::build(
-        spec,
-        tile,
-        lmax,
-        nch,
-        !ple_layers.is_empty(),
-        has_df2,
-        has_mtp_ctx,
-        vision.is_some(),
-        &[],
-    );
     let ple_dim = spec.qwen4.as_ref().map_or(0, |q| q.ple_embed_dim);
     let ple_arg = (!ple_layers.is_empty()).then_some((&ple_layers[..], ple_dim));
-    let mut plan = Q4Plan::build(spec, &ple_layers, ple_arg, tile, [&step_g, &head_g], &tile_g);
-    let (drafter_label, mtp_label) = match mode {
-        Q4PlanReportMode::Plain => (None, None),
+    let (slack, has_spec, mtp_cfg, df2_ks, drafter_label, mtp_label) = match &mode {
+        Q4PlanReportMode::Plain => (0, false, None, Vec::new(), None, None),
         Q4PlanReportMode::Mtp { widths, nvd } => {
-            let m = mtp::Q4MtpCfg::validate(spec, widths, nvd)?;
-            for &k in &m.widths {
-                let g = mtp::build_q4_spec_mtp_step_graph_with(
-                    spec,
-                    lmax,
-                    nch,
-                    k + 1,
-                    m.kd,
-                    m.ckpt_slots(),
-                    m.nvd,
-                    true,
-                    &[],
-                );
-                plan.add_step_graph(&g);
-            }
-            let fg = mtp::build_q4_mtp_first_graph(spec, lmax, nch, m.kd, m.nvd, &[]);
-            plan.add_model_graph(&fg);
+            let m = mtp::Q4MtpCfg::validate(spec, widths, *nvd)?;
             let lbl = if m.nvd > 0 {
                 format!("native MTP head (K={}, draft vocab {})", m.kd, m.nvd)
             } else {
                 format!("native MTP head (K={})", m.kd)
             };
-            (None, Some(lbl))
+            (m.slack_rows, true, Some(m), Vec::new(), None, Some(lbl))
         }
         Q4PlanReportMode::DFlash2 {
             dc,
             widths,
             mtp_gate,
         } => {
-            let ks = spec_widths(widths, dc.block)?;
-            for &k in &ks {
-                let g = if mtp_gate {
-                    graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
-                        spec,
-                        dc,
-                        lmax,
-                        nch,
-                        k + 1,
-                        dc.block,
-                        true,
-                        &[],
-                    )
-                } else {
-                    build_q4_spec_dflash2_step_graph_with(
-                        spec,
-                        dc,
-                        lmax,
-                        nch,
-                        k + 1,
-                        dc.block,
-                        true,
-                        &[],
-                    )
-                };
-                plan.add_step_graph(&g);
+            dc.check_target(spec)?;
+            if *mtp_gate {
+                let _ = mtp::Q4MtpCfg::validate(spec, &[1], 0)?;
             }
-            plan.add_model_graph(&dflash2::build_block0_graph(spec, dc, lmax, &[]));
-            plan.add_model_graph(&dflash2::build_ctx_graph(spec, dc, tile, lmax, &[]));
-            let mtp_lbl = if mtp_gate {
-                let fg = mtp::build_q4_mtp_first_graph_with_head(
-                    spec,
-                    lmax,
-                    nch,
-                    1,
-                    dc.nvd,
-                    dflash2::DV_HEAD,
-                    dflash2::DV_IDS,
-                    &[],
-                );
-                plan.add_model_graph(&fg);
-                Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)".to_string())
-            } else {
-                None
-            };
-            (Some("dflash2 drafter"), mtp_lbl)
+            let ks = spec_widths(widths, dc.block)?;
+            let mtp_lbl = mtp_gate.then(|| {
+                "DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)".to_string()
+            });
+            (dc.block, true, None, ks, Some("dflash2 drafter"), mtp_lbl)
         }
     };
-    let _ = mtp_gate;
-    plan.check_scratch_names()?;
-    let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
-        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
-    });
-    let weights_bytes = crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights_bytes)
-        .ok_or_else(|| "weights plan overflows u64".to_owned())?;
-    let scratch_bytes = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act_bytes)
-        .ok_or_else(|| "activation plan overflows u64".to_owned())?;
+    let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK);
+    let nch = lmax / KV_CHUNK;
+    let load_mode = match (&mode, &mtp_cfg) {
+        (Q4PlanReportMode::Plain, _) => Q4LoadMode::Plain,
+        (Q4PlanReportMode::Mtp { .. }, Some(m)) => Q4LoadMode::Mtp(m),
+        (Q4PlanReportMode::DFlash2 { dc, mtp_gate, .. }, _) => Q4LoadMode::DFlash2 {
+            dc,
+            ks: &df2_ks,
+            mtp_gate: *mtp_gate,
+        },
+        _ => unreachable!(),
+    };
+    let built = Q4LoadGraphs::build(
+        spec,
+        &ple_layers,
+        ple_arg,
+        tile,
+        lmax,
+        nch,
+        true,
+        vision.is_some(),
+        load_mode,
+        &[],
+    )?;
     let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES)?;
-    let mut ledger = HbmLedgerGuard::new();
-    ledger.record(HbmCat::CatWeights, weights_bytes);
-    ledger.record(HbmCat::CatKv, plan.kv_bytes()?);
-    ledger.record(HbmCat::CatCheckpoints, plan.state_bytes()?);
-    ledger.record(HbmCat::CatScratch, scratch_bytes);
-    ledger.record(HbmCat::CatScratch, ws);
-    let report = plan.mem_report(
+    let ll = built.plan.load_ledger(ws, vision)?;
+    let report = built.plan.mem_report(
         ws,
         has_spec,
         "qwen4",
@@ -720,7 +844,7 @@ pub fn hbm_plan_report_with(
         mtp_label.as_deref(),
         vision,
     )?;
-    Ok((report, ledger.total_bytes()))
+    Ok((report, ll.ledger.total_bytes()))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1546,119 +1670,45 @@ impl Qwen4Engine {
         };
 
         // ---- graphs and the memory plan ----
-        let head_g = build_q4_head_t1_graph(&spec, &elf_hashes);
-        let step_g = build_q4_decode_step_graph_with(&spec, lmax, nch, gdn_fast, &elf_hashes);
-        let tile_g = TileGraphs::build(
-            &spec,
-            prefill_tile,
-            lmax,
-            nch,
-            !ple_layers.is_empty(),
-            df2.is_some(),
-            mtp_cfg.is_some() || mtp_gate,
-            vision.is_some(),
-            &elf_hashes,
-        );
         // one speculative step per verify width, every one with the block's checkpoint slots
         let ks = match (&df2, &mtp_cfg) {
             (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
             (_, Some(m)) => m.widths.clone(),
             (None, None) => Vec::new(),
         };
-        let spec_g: Vec<(u64, GraphBuilder)> = if let Some(d) = df2.as_ref() {
-            ks.iter()
-                .map(|&k| {
-                    let g = if mtp_gate {
-                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
-                            &spec,
-                            &d.cfg,
-                            lmax,
-                            nch,
-                            k + 1,
-                            block,
-                            gdn_fast,
-                            &elf_hashes,
-                        )
-                    } else {
-                        build_q4_spec_dflash2_step_graph_with(
-                            &spec,
-                            &d.cfg,
-                            lmax,
-                            nch,
-                            k + 1,
-                            block,
-                            gdn_fast,
-                            &elf_hashes,
-                        )
-                    };
-                    (k, g)
-                })
-                .collect()
-        } else if let Some(m) = mtp_cfg.as_ref() {
-            ks.iter()
-                .map(|&k| {
-                    let g = mtp::build_q4_spec_mtp_step_graph_with(
-                        &spec,
-                        lmax,
-                        nch,
-                        k + 1,
-                        m.kd,
-                        m.ckpt_slots(),
-                        m.nvd,
-                        gdn_fast,
-                        &elf_hashes,
-                    );
-                    (k, g)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mtp_first_g = if let Some(m) = mtp_cfg.as_ref() {
-            Some(mtp::build_q4_mtp_first_graph(&spec, lmax, nch, m.kd, m.nvd, &elf_hashes))
-        } else if mtp_gate {
-            let d = df2.as_ref().expect("dflash2");
-            Some(mtp::build_q4_mtp_first_graph_with_head(
-                &spec,
-                lmax,
-                nch,
-                1,
-                d.cfg.nvd,
-                dflash2::DV_HEAD,
-                dflash2::DV_IDS,
-                &elf_hashes,
-            ))
-        } else {
-            None
-        };
         let ple_rows = ple
             .as_ref()
             .map(|p| (p.tables.iter().map(|(l, _)| *l).collect::<Vec<_>>(), p.dim as u64));
-        let mut plan = Q4Plan::build(
+        let load_mode = if let Some(d) = df2.as_ref() {
+            Q4LoadMode::DFlash2 {
+                dc: &d.cfg,
+                ks: &ks,
+                mtp_gate,
+            }
+        } else if let Some(m) = mtp_cfg.as_ref() {
+            Q4LoadMode::Mtp(m)
+        } else {
+            Q4LoadMode::Plain
+        };
+        let Q4LoadGraphs {
+            head_g,
+            step_g,
+            tile_g,
+            spec_g,
+            mtp_first_g,
+            plan,
+        } = Q4LoadGraphs::build(
             &spec,
             &ple_layers,
             ple_rows.as_ref().map(|(l, d)| (&l[..], *d)),
             prefill_tile,
-            [&step_g, &head_g],
-            &tile_g,
-        );
-        for (_, g) in &spec_g {
-            plan.add_step_graph(g);
-        }
-        if let Some(d) = &df2 {
-            plan.add_model_graph(&dflash2::build_block0_graph(&spec, &d.cfg, lmax, &elf_hashes));
-            plan.add_model_graph(&dflash2::build_ctx_graph(
-                &spec,
-                &d.cfg,
-                prefill_tile,
-                lmax,
-                &elf_hashes,
-            ));
-        }
-        if let Some(fg) = &mtp_first_g {
-            plan.add_model_graph(fg);
-        }
-        plan.check_scratch_names()?;
+            lmax,
+            nch,
+            gdn_fast,
+            vision.is_some(),
+            load_mode,
+            &elf_hashes,
+        )?;
 
         // ---- compile ----
         let t_comp = Instant::now();
@@ -1769,22 +1819,15 @@ impl Qwen4Engine {
         }
 
         // ---- the ledger and the fit check ----
-        let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
-            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
-        });
-        let weights_bytes =
-            crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights_bytes)
-                .ok_or_else(|| "weights plan overflows u64".to_owned())?;
-        let kv_bytes = plan.kv_bytes()?;
-        let state_bytes = plan.state_bytes()?;
-        let scratch_bytes = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act_bytes)
-            .ok_or_else(|| "activation plan overflows u64".to_owned())?;
-        let mut ledger = HbmLedgerGuard::new();
-        ledger.record(HbmCat::CatWeights, weights_bytes);
-        ledger.record(HbmCat::CatKv, kv_bytes);
-        ledger.record(HbmCat::CatCheckpoints, state_bytes);
-        ledger.record(HbmCat::CatScratch, scratch_bytes);
-        ledger.record(HbmCat::CatScratch, ws_bytes);
+        let Q4LoadLedger {
+            ledger,
+            weights_bytes,
+            kv_bytes,
+            state_bytes,
+            scratch_bytes,
+            vis_weights_bytes,
+            vis_act_bytes,
+        } = plan.load_ledger(ws_bytes, vision.as_ref())?;
         let total = ledger.total_bytes();
         let vis_note = match vision.as_ref() {
             Some(v) => format!(
@@ -4142,12 +4185,7 @@ mod tests {
     fn mem_report_covers_spec_dflash2_and_ple() {
         let (spec, _dc, plan, _addrs, _gbs, _tg) = planned_spec();
         let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES).unwrap();
-        let mut ledger = HbmLedgerGuard::new();
-        ledger.record(HbmCat::CatWeights, plan.weights_bytes().unwrap());
-        ledger.record(HbmCat::CatKv, plan.kv_bytes().unwrap());
-        ledger.record(HbmCat::CatCheckpoints, plan.state_bytes().unwrap());
-        ledger.record(HbmCat::CatScratch, plan.scratch_bytes().unwrap());
-        ledger.record(HbmCat::CatScratch, ws);
+        let ll = plan.load_ledger(ws, None).unwrap();
         let r = plan
             .mem_report(
                 ws,
@@ -4161,7 +4199,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(r.total_bytes(), ledger.total_bytes());
+        assert_eq!(r.total_bytes(), ll.ledger.total_bytes());
         assert!(r.unclassified().is_empty(), "{:?}", r.unclassified());
         assert!(r.part_bytes("drafter") > 0);
         assert!(r.part_bytes("kv-drafter") > 0);

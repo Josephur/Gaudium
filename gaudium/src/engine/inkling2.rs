@@ -1473,7 +1473,7 @@ pub(crate) fn record_map(l: &mut HbmLedgerGuard, cat: HbmCat, m: &BTreeMap<Strin
 fn try_load_ledger(
     p: &IkPlan,
     ws: u64,
-    vision: Option<&vision::IkVision>,
+    vision: Option<&vision::IkvPlan>,
     drafter: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
     ring_copy: bool,
 ) -> Result<HbmLedgerGuard, String> {
@@ -1485,7 +1485,7 @@ fn try_load_ledger(
     let mut total = ikh_bytes_add(base.total_bytes(), ws).ok_or_else(over)?;
     if let Some(v) = vision {
         let mut vl = HbmLedgerGuard::new();
-        v.record_plan(&mut vl);
+        v.record(&mut vl);
         total = ikh_bytes_add(total, vl.total_bytes()).ok_or_else(over)?;
     }
     if let Some((mp, _)) = drafter {
@@ -1504,7 +1504,7 @@ fn try_load_ledger(
     let mut l = p.ledger();
     l.record(HbmCat::CatOther, ws);
     if let Some(v) = vision {
-        v.record_plan(&mut l);
+        v.record(&mut l);
     }
     if let Some((mp, _)) = drafter {
         mp.record(&mut l);
@@ -1524,7 +1524,7 @@ fn try_load_ledger(
 fn build_mem_report(
     p: &IkPlan,
     ws: u64,
-    vision: Option<&vision::IkVision>,
+    vision: Option<&vision::IkvPlan>,
     drafter: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
     ring_copy: bool,
     model_name: &str,
@@ -2419,7 +2419,7 @@ impl Inkling2Engine {
             let total = try_load_ledger(
                 &p,
                 MIN_SHARED_WORKSPACE_BYTES,
-                vision.as_ref(),
+                vision.as_ref().map(vision::IkVision::memory_plan),
                 mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
                 reuse_on,
             )?
@@ -2547,7 +2547,7 @@ impl Inkling2Engine {
         let ledger = try_load_ledger(
             &plan,
             ws_bytes,
-            vision.as_ref(),
+            vision.as_ref().map(vision::IkVision::memory_plan),
             mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
             reuse_on,
         )?;
@@ -2556,7 +2556,7 @@ impl Inkling2Engine {
         let mem_report = build_mem_report(
             &plan,
             ws_bytes,
-            vision.as_ref(),
+            vision.as_ref().map(vision::IkVision::memory_plan),
             mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
             reuse_on,
             &model_name,
@@ -4745,12 +4745,19 @@ mod tests {
         let mtp_g = mtp::MtpGeom::new(mtp_cfg, &d, 8192, 64).unwrap();
         let mtp_p = mtp::MtpPlan::build(&mtp_g);
         let p = IkPlan::try_build(&d, 8192, 2, 64, 8).unwrap();
+        let vis_cfg = r#"{"vision_config":{"model_type":"inkling2_vision","hidden_size":1024,
+            "num_hidden_layers":2,"num_attention_heads":16,"intermediate_size":4096,
+            "native_patch_size":20,"adapter_merge_size":2,"posemb_grid_size":32,
+            "projection_hidden_dim":4096,"text_hidden_size":2304,"num_channels":3}}"#;
+        let vis_dims = vision::IkvDims::from_config_json(vis_cfg).unwrap();
+        let vis_plan = vision::IkvPlan::new(vis_dims, &d, 1024, 1024, 64).unwrap();
         let ws = MIN_SHARED_WORKSPACE_BYTES;
-        let ledger = try_load_ledger(&p, ws, None, Some((&mtp_p, &mtp_g)), true).unwrap();
+        let ledger =
+            try_load_ledger(&p, ws, Some(&vis_plan), Some((&mtp_p, &mtp_g)), true).unwrap();
         let r = build_mem_report(
             &p,
             ws,
-            None,
+            Some(&vis_plan),
             Some((&mtp_p, &mtp_g)),
             true,
             "Inkling-2-Mini",
@@ -4767,5 +4774,7 @@ mod tests {
         assert!(r.part_bytes("kv-drafter") > 0);
         assert!(r.part_bytes("prefix") > 0);
         assert!(r.part_bytes("verify") > 0);
+        assert!(r.part_bytes("vision") > 0);
+        assert!(r.part_bytes("prefill-scratch") > 0);
     }
 }

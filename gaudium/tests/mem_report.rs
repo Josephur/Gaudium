@@ -374,6 +374,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen3", &report, total);
                 assert!(report.part_bytes("target-mlp") > 0);
                 assert!(report.part_bytes("kv-target") > 0);
+                assert!(report.part_bytes("arena") > 0);
             }
             ModelFamily::Qwen3Moe => {
                 let mut spec = qwen3_moe_spec();
@@ -382,6 +383,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 let (report, total) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
                 assert_complete_report("Qwen3Moe", &report, total);
                 assert!(report.part_bytes("target-moe") > 0);
+                assert!(report.part_bytes("arena") > 0);
             }
             ModelFamily::Qwen35Dense => {
                 let mut spec = qwen35_dense_spec();
@@ -390,10 +392,13 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen35Dense BF16", &report, total);
                 assert!(report.part_bytes("target-deltanet") > 0);
                 assert!(report.part_bytes("rings") > 0);
+                assert!(report.part_bytes("arena") > 0);
+                assert!(report.part_bytes("prefill") > 0);
                 spec.fp8_weights = true;
                 let (report_fp8, total_fp8) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
                 assert_complete_report("Qwen35Dense FP8", &report_fp8, total_fp8);
                 assert!(report_fp8.part_bytes("target-scales") > 0);
+                assert!(report_fp8.part_bytes("arena") > 0);
             }
             ModelFamily::Qwen35Moe => {
                 let mut spec = qwen35_moe_spec();
@@ -403,6 +408,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen35Moe", &report, total);
                 assert!(report.part_bytes("target-moe") > 0);
                 assert!(report.part_bytes("rings") > 0);
+                assert!(report.part_bytes("arena") > 0);
             }
             ModelFamily::Qwen4Moe => {
                 let mut spec = qwen4_moe_spec();
@@ -416,6 +422,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("target-moe") > 0);
                 assert!(report.part_bytes("kv-indexer") > 0);
                 assert!(report.part_bytes("ple-state") > 0);
+                assert!(report.part_bytes("prefill") > 0);
 
                 // Vision tower alone
                 let tower = qwen4_vision_tower(spec.hidden);
@@ -509,6 +516,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                     assert!(report.part_bytes("target-mlp") > 0);
                     assert!(report.part_bytes("rings") > 0);
                     assert!(report.part_bytes("kv-target") > 0);
+                    assert!(report.part_bytes("prefill-scratch") > 0);
                     if ple {
                         assert!(report.part_bytes("ple") > 0);
                         assert!(report.part_bytes("target-ple") > 0);
@@ -532,6 +540,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("conv-rings") > 0);
                 assert!(report.part_bytes("kv-target") > 0);
+                assert!(report.part_bytes("prefill-scratch") > 0);
             }
         }
     }

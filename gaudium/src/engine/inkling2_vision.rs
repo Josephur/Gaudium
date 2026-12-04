@@ -1407,6 +1407,10 @@ impl IkVision {
         (self.plan.weights_bytes(), self.plan.act_bytes())
     }
 
+    pub fn memory_plan(&self) -> &IkvPlan {
+        &self.plan
+    }
+
     /// The tower's buffers in the load's verified ledger.
     pub fn record_plan(&self, l: &mut HbmLedgerGuard) {
         self.plan.record(l);

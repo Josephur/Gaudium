@@ -1733,39 +1733,20 @@ pub(super) struct TileRt {
 }
 
 impl TileRt {
-    /// Resolves the forms for `spec` and fingerprints the kernels they add.
-    pub(super) fn new(
-        opts: PrefillOpts,
-        spec: &ModelSpec,
-        kenv: &KernelEnv,
-        elf_base: &[(String, String)],
-    ) -> Result<Self, String> {
+    /// Resolves the forms and initial tile width for `spec` without fingerprinting kernel ELFs
+    /// (for host-only memory planning and report checks).
+    pub(super) fn for_plan(opts: PrefillOpts, spec: &ModelSpec) -> Self {
         let form = TileForm::resolve(&opts, spec);
-        let mut elf_tile = Vec::new();
-        let mut required = form.extra_elfs(spec);
-        if form.s16 > 0 {
-            // The glue picks the shape-specific ELF from tensor dimensions. Hash every
-            // installed variant so changing or removing one cannot reuse a stale recipe.
-            for name in ["GAUDIUM_APREPQ_G2Q8_ELF", "GAUDIUM_APREPQ_G2Q12_ELF"] {
-                if kenv.present_elfs.contains_key(name) {
-                    required.push(name);
-                }
-            }
-        }
-        for (k, h) in kenv.fingerprint_hashes(&required)? {
-            if !elf_base.iter().any(|(bk, _)| *bk == k) {
-                elf_tile.push((k, h));
-            }
-        }
-        Ok(Self {
+        let tile = if opts.tile > 0 {
+            crate::verified::kv_tile_rows(opts.tile, super::kv8::trunk_dtype(spec), KV8_TILE_MAX)
+        } else {
+            form.tile_candidates(spec)[0]
+        };
+        Self {
             opts,
             form,
-            tile: if opts.tile > 0 {
-                crate::verified::kv_tile_rows(opts.tile, super::kv8::trunk_dtype(spec), KV8_TILE_MAX)
-            } else {
-                form.tile_candidates(spec)[0]
-            },
-            elf_tile,
+            tile,
+            elf_tile: Vec::new(),
             scratch_base: 0,
             scratch_bytes: 0,
             attn_layout: HashMap::new(),
@@ -1776,7 +1757,33 @@ impl TileRt {
             wave_layout: HashMap::new(),
             wave_bufs: None,
             vshadows: BTreeMap::new(),
-        })
+        }
+    }
+
+    /// Resolves the forms for `spec` and fingerprints the kernels they add.
+    pub(super) fn new(
+        opts: PrefillOpts,
+        spec: &ModelSpec,
+        kenv: &KernelEnv,
+        elf_base: &[(String, String)],
+    ) -> Result<Self, String> {
+        let mut rt = Self::for_plan(opts, spec);
+        let mut required = rt.form.extra_elfs(spec);
+        if rt.form.s16 > 0 {
+            // The glue picks the shape-specific ELF from tensor dimensions. Hash every
+            // installed variant so changing or removing one cannot reuse a stale recipe.
+            for name in ["GAUDIUM_APREPQ_G2Q8_ELF", "GAUDIUM_APREPQ_G2Q12_ELF"] {
+                if kenv.present_elfs.contains_key(name) {
+                    required.push(name);
+                }
+            }
+        }
+        for (k, h) in kenv.fingerprint_hashes(&required)? {
+            if !elf_base.iter().any(|(bk, _)| *bk == k) {
+                rt.elf_tile.push((k, h));
+            }
+        }
+        Ok(rt)
     }
 
     /// Does this load want the wavefront recipes? The two-tile recipes exist for the dense
