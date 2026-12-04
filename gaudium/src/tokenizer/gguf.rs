@@ -201,6 +201,7 @@ impl Tokenizer {
             added,
             added_first_byte,
             piece_cache: Mutex::new(HashMap::new()),
+            tiktoken: None,
         })
     }
 }

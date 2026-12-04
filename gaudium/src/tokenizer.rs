@@ -11,6 +11,12 @@
 //!   classes come from a table generated from the reference tokenizer itself
 //!   (`tokenizer/char_classes.rs`). With `ignore_merges` a piece that is a whole vocabulary entry
 //!   is that entry, without merging.
+//! - **tiktoken rank tables** (Qwen4 `tiktoken.model`, `tokenizer/tiktoken.rs`): byte-level BPE
+//!   whose merges follow the rank of the joined bytes, with the special tokens of
+//!   `tokenizer_config.json`.
+//!
+//! [`Tokenizer::encode_segment`] encodes one chat-protocol segment: protocol delimiters with
+//! special tokens recognized, message data without (so data never injects a control token).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -24,6 +30,7 @@ mod char_classes;
 mod nfc;
 mod nfc_tables;
 pub(crate) mod gguf;
+pub mod tiktoken;
 
 #[derive(Debug)]
 pub enum TokenizerError {
@@ -438,6 +445,9 @@ pub struct Tokenizer {
     added: Vec<AddedToken>,
     added_first_byte: [bool; 256],
     piece_cache: Mutex<HashMap<String, Vec<i32>>>,
+    /// A tiktoken rank table (token bytes -> rank = id): merges follow the rank of the joined
+    /// bytes instead of `merges`.
+    tiktoken: Option<HashMap<Vec<u8>, i32>>,
 }
 
 impl Tokenizer {
@@ -447,9 +457,22 @@ impl Tokenizer {
         Self::from_json_str(&text)
     }
 
-    /// Loads `tokenizer.json` from a model directory.
+    /// Loads a model directory's tokenizer: its `tokenizer.json`; without one its tiktoken rank
+    /// table (`tiktoken.model`, the Qwen4 form); without either the compatibility copy
+    /// `tokenizer-compat/tokenizer.json`. See [`tokenizer_file_of_dir`].
     pub fn from_model_dir(dir: &Path) -> Result<Self, TokenizerError> {
-        Self::from_file(&dir.join("tokenizer.json"))
+        match tokenizer_file_of_dir(dir) {
+            Some(TokenizerFile::Json(p)) => Self::from_file(&p),
+            Some(TokenizerFile::Tiktoken(_)) => Self::from_tiktoken_dir(dir),
+            None => Err(TokenizerError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{} has no tokenizer.json, {} or tokenizer-compat/tokenizer.json",
+                    dir.display(),
+                    tiktoken::TIKTOKEN_FILE
+                ),
+            ))),
+        }
     }
 
     /// Parses a `tokenizer.json` string.
@@ -683,6 +706,7 @@ impl Tokenizer {
             added,
             added_first_byte,
             piece_cache: Mutex::new(HashMap::new()),
+            tiktoken: None,
         })
     }
 
@@ -727,7 +751,7 @@ impl Tokenizer {
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<i32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
         if !parse_special || self.added.is_empty() {
-            self.encode_segment(text, &mut out);
+            self.encode_plain(text, &mut out);
             return out;
         }
         let bytes = text.as_bytes();
@@ -744,7 +768,7 @@ impl Tokenizer {
                 }
                 if let Some(tok) = hit {
                     if i > seg {
-                        self.encode_segment(&text[seg..i], &mut out);
+                        self.encode_plain(&text[seg..i], &mut out);
                     }
                     out.push(tok.id);
                     i += tok.content.len();
@@ -755,12 +779,20 @@ impl Tokenizer {
             i += 1;
         }
         if seg < text.len() {
-            self.encode_segment(&text[seg..], &mut out);
+            self.encode_plain(&text[seg..], &mut out);
         }
         out
     }
 
-    fn encode_segment(&self, seg: &str, out: &mut Vec<i32>) {
+    /// Encodes one chat-protocol segment. `allow_special`: the segment is protocol scaffolding,
+    /// and the special-token strings in it are those tokens; otherwise it is data, and a
+    /// special-looking string in it (`<think>` in a user's text) is encoded as ordinary text.
+    pub fn encode_segment(&self, text: &str, allow_special: bool) -> Vec<i32> {
+        self.encode(text, allow_special)
+    }
+
+    /// Encodes text with no added-token matching.
+    fn encode_plain(&self, seg: &str, out: &mut Vec<i32>) {
         if seg.is_empty() {
             return;
         }
@@ -852,8 +884,18 @@ impl Tokenizer {
                 }
             }
         }
-        let mut ids: Vec<i32> = raw.iter().map(|&b| self.byte_id[b as usize]).collect();
-        self.merge_all(&mut ids);
+        let ids = match &self.tiktoken {
+            Some(ranks) => {
+                let mut ids = Vec::with_capacity(raw.len());
+                tiktoken::tiktoken_merge(ranks, raw, &mut ids);
+                ids
+            }
+            None => {
+                let mut ids: Vec<i32> = raw.iter().map(|&b| self.byte_id[b as usize]).collect();
+                self.merge_all(&mut ids);
+                ids
+            }
+        };
         out.extend_from_slice(&ids);
         if cacheable {
             if let Ok(mut guard) = self.piece_cache.lock() {
@@ -993,6 +1035,31 @@ impl Tokenizer {
         }
         String::from_utf8_lossy(&raw).into_owned()
     }
+}
+
+/// The tokenizer file of a model directory, in the order [`Tokenizer::from_model_dir`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenizerFile {
+    /// A Hugging Face `tokenizer.json` (the directory's own, or `tokenizer-compat/`'s).
+    Json(std::path::PathBuf),
+    /// A tiktoken rank table (`tiktoken.model`).
+    Tiktoken(std::path::PathBuf),
+}
+
+/// The tokenizer file a model directory has: `tokenizer.json`, else `tiktoken.model` (the Qwen4
+/// tokenizer: its ids for data that looks like a control token are the ones the model was trained
+/// on, which the compatibility copy does not reproduce), else `tokenizer-compat/tokenizer.json`.
+pub fn tokenizer_file_of_dir(dir: &Path) -> Option<TokenizerFile> {
+    let json = dir.join("tokenizer.json");
+    if json.is_file() {
+        return Some(TokenizerFile::Json(json));
+    }
+    let tk = dir.join(tiktoken::TIKTOKEN_FILE);
+    if tk.is_file() {
+        return Some(TokenizerFile::Tiktoken(tk));
+    }
+    let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+    compat.is_file().then_some(TokenizerFile::Json(compat))
 }
 
 /// Returns the longest prefix byte length of `bytes` that ends on a complete UTF-8 sequence

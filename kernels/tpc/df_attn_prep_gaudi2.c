@@ -7,6 +7,12 @@
 //  in7 cur int32 {1}
 //  out0 qb bf16 {128, 4T, 8}: row (h%4)*T + t of group h/4 = q head h   out1 kblk bf16 {128, 128, 8}  out2 vblk bf16 {128, 128, 8}
 //  index space: 40 (32 q heads + 8 kv heads).  scalars: T
+#ifndef DF_NQ
+#define DF_NQ 32
+#endif
+#ifndef DF_GQ
+#define DF_GQ 4
+#endif
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -28,8 +34,8 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor));
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
-        const int is_q = (i < 32);
-        const int h = is_q ? i : i - 32;
+        const int is_q = (i < DF_NQ);
+        const int h = is_q ? i : i - DF_NQ;
         int5 wc = {0, 0, 0, 0, 0};
         float64 wa, wb;
         if (is_q) { wa = v_f32_ld_tnsr_b(wc, qn_w); wc[0] = 64; wb = v_f32_ld_tnsr_b(wc, qn_w); }
@@ -48,7 +54,7 @@ void main(tensor q, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c,
             a.v1 = ROPE128(a.v1, C1, S1); a.v2 = ROPE128(a.v2, C2, S2);
             if (is_q) {
                 a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale;
-                int5 oc = {0, (h % 4) * T + t, h / 4, 0, 0};
+                int5 oc = {0, (h % DF_GQ) * T + t, h / DF_GQ, 0, 0};
                 v_bf16_st_tnsr(oc, qb, v_convert_f32_to_bf16_all_b(a));
             } else {
                 int5 kc = {0, t, h, 0, 0};
