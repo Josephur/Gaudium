@@ -385,18 +385,17 @@ law q4_ple_bounds_liveness:
 def q4_ple_bounds_liveness(pp, sp):
   {==}
 
-# promise: the PLE dilated conv state holds at least conv_k - 1 history slots when dilation >= 1.
+# promise: the PLE dilated conv state holds at least (conv_k - 1) * dilation history slots, the whole reach of the dilated taps.
 # harm: a shorter rolling state would drop causal convolution taps and corrupt layer 1 outputs.
-# catches: q4_ple_conv_state_len dropping the dilation factor or returning 0
+# catches: q4_ple_conv_state_len dropping the dilation factor (conv_k - 1 slots)
 law q4_ple_conv_state_ge_taps:
   for +k: Nat
   for +dp: Nat
-  {Nat.is_le(k, q4_ple_conv_state_len(1n+k, 1n+dp)) == True{} : Bool}
+  {Nat.is_le(Nat.mul(k, 1n+dp), q4_ple_conv_state_len(1n+k, 1n+dp)) == True{} : Bool}
 
 def q4_ple_conv_state_ge_taps(k, dp):
-  %Equal.sym(Nat, Nat.sub(k, 0n), k, L.nat_sub_zero_r(k)) : {Nat.is_le(k, Nat.mul(_, 1n+dp)) == True{} : Bool}
-  %L.nat_mul_comm(1n+dp, k) : {Nat.is_le(k, _) == True{} : Bool}
-  L.nat_add_le_r(k, Nat.mul(dp, k))
+  %Equal.sym(Nat, Nat.sub(k, 0n), k, L.nat_sub_zero_r(k)) : {Nat.is_le(Nat.mul(k, 1n+dp), Nat.mul(_, 1n+dp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(k, 1n+dp))
 
 # promise: the PLE dilated conv state never exceeds (conv_k - 1) * dilation slots.
 # harm: an oversized state length would desync the rolling conv window offset from the checkpoint.
@@ -411,7 +410,7 @@ def q4_ple_conv_state_le_exact(k, d):
 
 # promise: QSA configs with compress_ratio == 0 are always rejected.
 # harm: a zero compression ratio would divide by zero when grouping tokens into index blocks.
-# catches: compress_ratio > 0 guard dropped
+# catches: the compress_ratio > 0 guard and the budget % compress_ratio check both dropped (the guard alone is backed up by the check, since budget % 0 = budget)
 law q4_qsa_zero_ratio_rejected:
   for +nh: Nat
   for +nkv: Nat
@@ -517,29 +516,17 @@ def q4_moe_shared_unaligned_rejected(q):
   %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(q, 128n), 1n), 128n), 1n, L.nat_mod_split(q, 1n, 127n, {==})) : {Nat.is_eq(_, 0n) == False{} : Bool}
   {==}
 
-# promise: the wide MoE intermediate width always covers all ne routed experts of width ef.
-# harm: under-sizing the dense-masked MLP would truncate routed expert channels and corrupt outputs.
+# promise: the wide MoE intermediate width holds all ne routed experts of width ef and the shared expert of width sf side by side.
+# harm: under-sizing the dense-masked MLP would truncate routed or shared expert channels, or overlap them, and corrupt outputs.
 # catches: Nat.add replaced by Nat.max in q4_moe_wide_inter
-law q4_moe_wide_covers_routed:
+law q4_moe_wide_covers_both:
   for +ne: Nat
   for +ef: Nat
   for +sf: Nat
-  {Nat.is_le(Nat.mul(ne, ef), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+  {Nat.is_le(Nat.add(Nat.mul(ne, ef), sf), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
 
-def q4_moe_wide_covers_routed(ne, ef, sf):
-  L.nat_add_le_r(Nat.mul(ne, ef), sf)
-
-# promise: the wide MoE intermediate width always covers the shared expert width sf.
-# harm: ignoring shared_expert_intermediate_size when it differs from moe_intermediate_size would truncate the shared expert.
-# catches: shared expert width sf dropped from q4_moe_wide_inter
-law q4_moe_wide_covers_shared:
-  for +ne: Nat
-  for +ef: Nat
-  for +sf: Nat
-  {Nat.is_le(sf, q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
-
-def q4_moe_wide_covers_shared(ne, ef, sf):
-  L.nat_add_le_l(Nat.mul(ne, ef), sf)
+def q4_moe_wide_covers_both(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
 
 # promise: the device dense-GEMM MLP width never exceeds the full wide MoE width.
 # harm: allocating more dense MLP channels in routed mode than in dense-masked mode would waste HBM or mis-size buffers.
@@ -560,7 +547,7 @@ def q4_moe_device_le_wide(routed, ne, ef, sf):
 
 # promise: DFlash2 drafter configs with zero KV heads are always rejected.
 # harm: zero KV heads would divide by zero when computing GQA group size.
-# catches: nkv > 0 guard dropped in q4_dflash2_heads_valid
+# catches: the nkv > 0 guard and the nh % nkv check both dropped in q4_dflash2_heads_valid (the guard alone is backed up by the check, since nh % 0 = nh)
 law q4_dflash2_zero_kv_rejected:
   for +nh: Nat
   for +dh: Nat
