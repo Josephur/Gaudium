@@ -131,6 +131,10 @@ pub struct StepOpts {
     /// vector loads (bit-identical, fewer slow scalar loads from device memory). `None`: when
     /// that kernel and its glue library are installed.
     pub gdn_fast_rows: Option<bool>,
+    /// Opt-in Qwen4-MoE DFlash2 verify-width gate: also runs a 1-row native MTP head and verifies
+    /// wide when MTP agrees with DFlash2's first draft, narrow when it disagrees (`--mtp-gate` or
+    /// `GAUDIUM_MTP_GATE=1`).
+    pub mtp_gate: bool,
     /// Greedy `K = 0` requests of the dense models decode enqueue-ahead: the next step is queued
     /// while the current one runs, its token fed back on the card (same recipes, same tokens).
     pub k0_pipeline: bool,
@@ -164,6 +168,7 @@ impl Default for StepOpts {
             gdn_verify: GdnVerify::default(),
             gdn_verify_asked: false,
             gdn_fast_rows: None,
+            mtp_gate: false,
             k0_pipeline: true,
         }
     }
@@ -317,6 +322,7 @@ impl StepOpts {
                 "1" => Some(true),
                 _ => None,
             }),
+            mtp_gate: switch("GAUDIUM_MTP_GATE").unwrap_or(false),
             k0_pipeline: var("GAUDIUM_K0_PIPELINE").is_none_or(|v| v.trim() != "0"),
         }
     }

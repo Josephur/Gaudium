@@ -132,9 +132,11 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_CERTFINAL_ELF", "cert_final_gaudi2.o"),
     ("GAUDIUM_DFCONV_ELF", "df_conv_gaudi2.o"),
     ("GAUDIUM_DFAPREP_ELF", "df_attn_prep_gaudi2.o"),
+    ("GAUDIUM_DFAPREP_G2Q8_ELF", "df_attn_prep_g2q8_gaudi2.o"),
     ("GAUDIUM_DFCTX_ELF", "df_ctx_gaudi2.o"),
     ("GAUDIUM_DFSOFT_ELF", "df_softmax_gaudi2.o"),
     ("GAUDIUM_DFPOST_ELF", "df_post_gaudi2.o"),
+    ("GAUDIUM_DFPOST_G2Q8_ELF", "df_post_g2q8_gaudi2.o"),
     ("GAUDIUM_DFTOPK1_ELF", "df_topk1_gaudi2.o"),
     ("GAUDIUM_DFTOPK2_ELF", "df_topk2_gaudi2.o"),
     ("GAUDIUM_DFSCORE_ELF", "df_score_gaudi2.o"),
@@ -187,6 +189,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"),
     ("GAUDIUM_HCMIX_ELF", "hc_mix_gaudi2.o"),
     ("GAUDIUM_HCCOMB_ELF", "hc_combine_gaudi2.o"),
+    ("GAUDIUM_HCCOMBNORM_ELF", "hc_comb_norm_gaudi2.o"),
     ("GAUDIUM_PLEGATE_ELF", "ple_gate_gaudi2.o"),
     ("GAUDIUM_PLECONV_ELF", "ple_conv_gaudi2.o"),
     ("GAUDIUM_PLESYNC_ELF", "ple_sync_gaudi2.o"),
@@ -353,7 +356,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
             ));
         }
     }
-    for shape in ["k16r3s"] {
+    for shape in ["k16r3s", "k16r2s"] {
         let tag = shape.to_ascii_uppercase();
         for &(var_pfx, file_pfx) in &[
             ("POST", "gdn_post"),

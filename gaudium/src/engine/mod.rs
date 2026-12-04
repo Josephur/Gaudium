@@ -19,6 +19,8 @@ pub mod moe_slots;
 pub mod packer;
 pub mod qwen3;
 pub mod qwen3_traffic;
+pub mod qwen4;
+pub mod qwen4_ple;
 pub mod sampler;
 pub mod step_opts;
 
@@ -597,8 +599,17 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     let spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
         .map_err(|e| format!("load config.json: {e}"))?;
     match spec.family {
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?))
+        // (a Qwen3 MoE checkpoint reaches the Qwen engine, which refuses a shape it has no
+        // kernels for with the shape it got)
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
+        ModelFamily::Qwen4Moe => {
+            check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            crate::nic::options::untapped_engine("Qwen4-MoE")?;
+            crate::circuit_breaker::not_watched("the Qwen4-MoE engine");
+            Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
         }
         // [kv8] these engines' graphs have no FP8 attention
         // (these engines have no step taps: a feature asked for is off for them on a server of
@@ -630,12 +641,13 @@ pub struct BuildRequest<'a> {
 }
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
-/// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine, served one request at a time.
-/// (The Gemma 4 and Inkling 2 engines and lane sessions have no readout yet.)
+/// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine and the Qwen4-MoE engine,
+/// served one request at a time. (The Gemma 4 and Inkling 2 engines and lane sessions have no
+/// readout yet.)
 pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
     ) && lanes <= 1
 }
 
@@ -643,7 +655,11 @@ pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
 pub fn has_offcard_build(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Gemma4
+        ModelFamily::Qwen3
+            | ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Gemma4
+            | ModelFamily::Qwen4Moe
     )
 }
 
@@ -661,6 +677,10 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
             // [kv8] these engines' graphs have no FP8 attention (as `load_engine`)
             crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Gemma 4")?;
             gemma4::Gemma4Engine::build_cache(cfg, requests)
+        }
+        ModelFamily::Qwen4Moe => {
+            crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            qwen4::Qwen4Engine::build_cache(cfg)
         }
         other => Err(format!(
             "--build-cache is not available for model family {other:?} yet"
@@ -708,6 +728,14 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert_eq!(clamp_ctx_to_model(262144, &dir), 262144);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_offcard_build_includes_qwen4_moe() {
+        assert!(has_offcard_build(ModelFamily::Qwen4Moe));
+        assert!(has_offcard_build(ModelFamily::Qwen3));
+        assert!(has_offcard_build(ModelFamily::Gemma4));
+        assert!(!has_offcard_build(ModelFamily::Inkling2));
     }
 }
 

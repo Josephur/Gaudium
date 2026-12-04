@@ -14,6 +14,7 @@ pub mod lanes;
 pub mod lifecycle;
 pub mod listener;
 pub mod proxy;
+pub mod qwen4;
 pub mod server_names;
 pub mod shapes;
 pub mod think_budget;

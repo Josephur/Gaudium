@@ -180,7 +180,7 @@ fn draft_head(spec: &ModelSpec, nvd: u64) -> (&'static str, u64) {
 }
 
 /// Ids a block of control tokens is assumed to span from the lowest EOS id on.
-pub(super) const DV_TAIL: u64 = 128;
+pub(crate) const DV_TAIL: u64 = 128;
 
 /// Token ids of the draft vocabulary of `nvd` rows: the lowest ids (the tokenizer's merge
 /// order puts frequent tokens first) and, when it lies beyond them, the block of control tokens

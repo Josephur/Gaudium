@@ -299,6 +299,10 @@ struct RegisteredModel {
     gemma_closes_thought: bool,
     /// The model's own chat template; `None`: the built-in text templates (no tool calling).
     chat: Option<ChatTemplate>,
+    /// The checkpoint encodes chats with the Qwen4 segment protocol
+    /// (`ModelText::uses_qwen4_protocol`): it is rendered by `chat::render_qwen4_chat`, not by
+    /// `chat`, and each segment is tokenized with its own special-token flag.
+    qwen4_protocol: bool,
     /// How the family writes its reasoning and its tool calls.
     format: OutputFormat,
     /// Sampler settings of a request that names none: the model's own `generation_config.json`.
@@ -631,12 +635,19 @@ impl AppState {
                 .and_then(|(_, o)| o.kv_dtype)
                 .unwrap_or(crate::verified::KvDtype::KvBf16),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
+                let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
+                let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
+                if is_q4_dflash {
+                    ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                } else if is_q4_mtp {
+                    ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
+                }
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    // every device drafter verifies sampled requests too
-                    samples: true,
+                    // Qwen4-MoE drafters currently verify greedy requests only (`q4_spec_path`)
+                    samples: !(is_q4_dflash || is_q4_mtp),
                     tree: None,
                     matrix: None,
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -1047,14 +1058,19 @@ impl AppState {
         let speculative = self.run_facts(idx).drafter.is_some();
         let gd = m.gen_defaults;
         let (d_temp, d_top_k, d_top_p) = (gd.temperature, gd.top_k, gd.top_p);
-        // tools reach the model through its own chat template
-        let tools = m.chat.as_ref().is_some_and(|t| t.supports_tools);
-        // the reasoning-effort levels of the template (the verified plan keeps each of them)
-        let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
-        let effort_on = effort.supported();
+        // tools reach the model through its own chat template (or the Qwen4 protocol)
+        let tools = m.qwen4_protocol || m.chat.as_ref().is_some_and(|t| t.supports_tools);
+        // the reasoning-effort levels of the template (the verified plan keeps each of them), or
+        // the protocol's own levels
+        let (effort_on, effort_levels) = if m.qwen4_protocol {
+            (true, chat::QWEN4_EFFORT_LEVELS.to_vec())
+        } else {
+            let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
+            (effort.supported(), effort.advertised())
+        };
         let effort_levels = format!(
             "[{}]",
-            effort.advertised().into_iter().map(jq).collect::<Vec<_>>().join(",")
+            effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
         );
         let family = jq(template_family(m.spec.family));
         // what a request's images and videos must fit (the Web UI sizes its estimates by it)
@@ -1623,7 +1639,7 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
-    } else if spec.family == ModelFamily::Qwen35Moe {
+    } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes with --moe-lanes, --moe-form routed, its MTP head \
          or a DFlash2 drafter, and no --moe-cache-mb"
     } else {
@@ -1645,13 +1661,13 @@ fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize {
 }
 
 fn planned_moe_routed(spec: &ModelSpec, form: crate::verified::IkMoeForm) -> bool {
-    let is_ik = spec.family == ModelFamily::Inkling2;
-    let dims_ok = if is_ik {
-        crate::engine::inkling2::inkling2_routed_ok(spec)
-    } else {
-        spec.is_moe()
+    let default_routed = matches!(spec.family, ModelFamily::Inkling2 | ModelFamily::Qwen4Moe);
+    let dims_ok = match spec.family {
+        ModelFamily::Inkling2 => crate::engine::inkling2::inkling2_routed_ok(spec),
+        ModelFamily::Qwen4Moe => crate::engine::moe::supported_shape(spec),
+        _ => spec.is_moe(),
     };
-    crate::verified::ikr_use_routed(is_ik, form, dims_ok)
+    crate::verified::ikr_use_routed(default_routed, form, dims_ok)
 }
 
 /// Drafts per launch of a model's own MTP drafter (`--draft-model <id>=mtp`): delegates routed vs
@@ -1749,8 +1765,9 @@ fn input_modalities_json(m: &RegisteredModel) -> String {
 /// The `chat_template` family name `/props` reports.
 fn template_family(family: ModelFamily) -> &'static str {
     match family {
-        ModelFamily::Qwen3 => "qwen3",
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe => "qwen3",
         ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => "qwen3.5",
+        ModelFamily::Qwen4Moe => "qwen4",
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
         ModelFamily::Inkling2 => "inkling2",
     }
@@ -1773,11 +1790,15 @@ fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
 }
 
 /// Whether the engine of a model family runs its checkpoint's image path (the Qwen3.5 / 3.8,
-/// Inkling 2 and Gemma 4 families).
+/// Qwen4-MoE, Inkling 2 and Gemma 4 families).
 fn engine_runs_tower(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Inkling2 | ModelFamily::Gemma4
+        ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Qwen4Moe
+            | ModelFamily::Inkling2
+            | ModelFamily::Gemma4
     )
 }
 
@@ -1897,6 +1918,9 @@ fn engine_config_of(
     let is_inkling2 = spec
         .as_ref()
         .is_some_and(|s| s.family == ModelFamily::Inkling2);
+    let is_qwen4 = spec
+        .as_ref()
+        .is_some_and(|s| s.family == ModelFamily::Qwen4Moe);
     if let Some((patches, tokens)) = vision_plan_of(cfg, id, dir, max_ctx) {
         // The tower's buffers are planned for the largest image. Its recipes are compiled at
         // load for that size (so the shared workspace covers them); other image sizes compile
@@ -1940,6 +1964,10 @@ fn engine_config_of(
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
             draft_k.clear();
         }
+        // and Qwen4-MoE drafters their engine's set of verify widths
+        if is_qwen4 && matches!(method, SpecMethod::DFlash2 { .. } | SpecMethod::Mtp { .. }) {
+            draft_k.clear();
+        }
         let mut draft_k = draft_k;
         if let SpecMethod::DSpine { draft_model } = &method {
             let hybrid = ModelText::open(dir_of_model)
@@ -1962,7 +1990,10 @@ fn engine_config_of(
         }
         // the other chain drafters take the lookup rows: one wider step beside their own
         let qwen = spec.as_ref().is_some_and(|s| {
-            !matches!(s.family, ModelFamily::Gemma4 | ModelFamily::Inkling2)
+            !matches!(
+                s.family,
+                ModelFamily::Gemma4 | ModelFamily::Inkling2 | ModelFamily::Qwen4Moe
+            )
         });
         let chain = qwen
             && match &method {
@@ -2227,7 +2258,17 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
                 t.effort.advertised().join(", ")
             );
         }
+        let qwen4_protocol = text.uses_qwen4_protocol();
+        if qwen4_protocol {
+            eprintln!(
+                "[server] model '{}': Qwen4 chat protocol (segment-safe), reasoning effort levels {}",
+                entry.id,
+                chat::QWEN4_EFFORT_LEVELS.join(", ")
+            );
+        }
         let format = match &chat {
+            // the protocol fixes the output form
+            _ if qwen4_protocol => builtin_format(spec.family),
             Some(t) => t.format.clone(),
             None => builtin_format(spec.family),
         };
@@ -2281,6 +2322,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             dir: entry.dir.clone(),
             spec,
             chat,
+            qwen4_protocol,
             format,
             tokenizer: Arc::new(tok),
             extra_eos_ids,
@@ -4275,6 +4317,9 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
             "audio input is not supported by this model".into()
         });
     }
+    if m.qwen4_protocol {
+        return chat::render_qwen4_chat(&m.format, body);
+    }
     if let Some(t) = &m.chat {
         return chat::render_chat(t, body);
     }
@@ -4309,6 +4354,7 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
         continue_final: false,
         ignored,
         media: Vec::new(),
+        segments: None,
     })
 }
 
@@ -4324,6 +4370,9 @@ fn tokenize_prompt(
     // audio clips: decoded here (their features are small), their runs written into the text
     let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
     let visual: Vec<crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
+    if let Some(segs) = &prompt.segments {
+        return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels);
+    }
     let (clips, text) = if audio_refs.is_empty() {
         (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
     } else {
@@ -4353,6 +4402,76 @@ fn tokenize_prompt(
     let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
     Ok((ids, Some(media), clips))
+}
+
+/// [`tokenize_prompt`] of a segment-protocol prompt: the media placeholders are expanded in the
+/// scaffolding segments only (a placeholder string a user typed is data and stays text), and each
+/// segment is encoded with its own special-token flag, so message data never becomes a control
+/// token.
+fn tokenize_segments(
+    m: &RegisteredModel,
+    segs: &[crate::model_text::qwen4_chat::Qwen4Segment],
+    audio_refs: &[&crate::vision::media::MediaRef],
+    visual: &[crate::vision::media::MediaRef],
+    with_pixels: bool,
+) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+    let mut segs = segs.to_vec();
+    let clips = if audio_refs.is_empty() {
+        Vec::new()
+    } else {
+        let Some(serve) = &m.audio else {
+            return Err("audio input is not supported by this model".to_string());
+        };
+        let limits = m.vision.as_ref().map_or_else(MediaLimits::default, |v| v.limits);
+        let clips = audio_in::prepare_clips(audio_refs, serve, &limits)?;
+        expand_control_segments(&mut segs, |t| audio_in::expand_text(t, &clips))?;
+        clips
+    };
+    let encode = |segs: &[crate::model_text::qwen4_chat::Qwen4Segment]| {
+        crate::model_text::encode_qwen4_segments(&m.tokenizer, segs)
+    };
+    if visual.is_empty() {
+        return Ok((encode(&segs), None, clips));
+    }
+    let Some(serve) = &m.vision else {
+        return Err(if m.spec.has_vision {
+            "this model is served without its vision tower (text only)".to_string()
+        } else {
+            "this model takes no images or videos (text only)".to_string()
+        });
+    };
+    let media = RequestMedia::prepare(visual, serve, with_pixels)?;
+    expand_control_segments(&mut segs, |t| media.expand_text(t))?;
+    let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
+    Ok((ids, Some(media), clips))
+}
+
+/// Applies a placeholder expansion to the scaffolding segments as one text (the expansion counts
+/// and orders the placeholders across the whole prompt) and puts each piece back in its segment.
+/// Data segments are left as they are.
+fn expand_control_segments(
+    segs: &mut [crate::model_text::qwen4_chat::Qwen4Segment],
+    expand: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    const SEP: char = '\u{0}';
+    let control: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].allow_special).collect();
+    if control.iter().any(|&i| segs[i].text.contains(SEP)) {
+        return Err("a chat protocol segment holds a NUL character".into());
+    }
+    let joined = control
+        .iter()
+        .map(|&i| segs[i].text.as_str())
+        .collect::<Vec<_>>()
+        .join(&SEP.to_string());
+    let expanded = expand(&joined)?;
+    let pieces: Vec<&str> = expanded.split(SEP).collect();
+    if pieces.len() != control.len() {
+        return Err("the media expansion changed the chat protocol's segments".into());
+    }
+    for (&i, piece) in control.iter().zip(pieces) {
+        segs[i].text = piece.to_string();
+    }
+    Ok(())
 }
 
 /// Turns a request's binary documents into their text (`documents.rs`): Messages `document`
@@ -4961,6 +5080,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         continue_final: false,
         ignored: Vec::new(),
         media: Vec::new(),
+        segments: None,
     };
     run_prompt(
         state,

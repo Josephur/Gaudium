@@ -46,7 +46,7 @@
 use std::collections::BTreeMap;
 
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
-use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16};
+use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
@@ -73,9 +73,13 @@ pub(crate) const QWEN35_MOE_ELFS: &[&str] = &[
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
 /// and an expert width that is a multiple of the 128-channel activation block.
+///
+/// The dense-masked activation kernel gives the shared expert one block of the expert width, so
+/// the shared expert must be exactly as wide as a routed one.
 pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
-    spec.family == ModelFamily::Qwen35Moe
+    matches!(spec.family, ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe)
         && spec.is_moe()
+        && spec.shared_expert_intermediate == spec.moe_intermediate
         && spec.head_dim == 256
         && spec.n_kv_heads == 2
         && spec.n_heads == 16
@@ -88,19 +92,30 @@ pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
         && spec.moe_intermediate.is_multiple_of(128)
 }
 
-/// Width of a layer's wide MLP: every routed expert block plus the shared expert's block.
+/// Width of a layer's wide MLP: every routed expert block plus the shared expert's block
+/// (`verified/qwen4.bend`: `q4_moe_wide_inter`).
+///
+/// Panics when the width overflows `u64`: `ModelSpec::validate` bounds the checkpoint's sizes
+/// long before that.
 pub fn wide_inter(spec: &ModelSpec) -> u64 {
-    (spec.n_experts + 1) * spec.moe_intermediate
+    crate::core::qwen4::moe_wide_inter_checked(
+        spec.n_experts,
+        spec.moe_intermediate,
+        spec.shared_expert_intermediate,
+    )
+    .expect("MoE wide MLP width overflows u64")
 }
 
 /// Width of the MLP a layer's dense GEMMs run on the device: the wide MLP (dense-masked form) or
-/// the shared expert's block alone (routed form).
+/// the shared expert's block alone (routed form) (`verified/qwen4.bend`: `q4_moe_device_inter`).
 pub fn device_inter(spec: &ModelSpec) -> u64 {
-    if spec.moe_routed {
-        spec.moe_intermediate
-    } else {
-        wide_inter(spec)
-    }
+    crate::core::qwen4::moe_device_inter_checked(
+        spec.moe_routed,
+        spec.n_experts,
+        spec.moe_intermediate,
+        spec.shared_expert_intermediate,
+    )
+    .expect("MoE device MLP width overflows u64")
 }
 
 /// Name suffix of the activation that feeds the down GEMM: `m` (the masked wide product) or `ms`
@@ -662,72 +677,57 @@ pub(crate) fn append_moe_mlp(
 /// Routed form: the generic per-layer prefill recipes (`wpfx == "L_"`) end with the gated shared
 /// expert's output `<lpfx>mo` and return it; [`build_prefill_routed_graph`] is the rest of the
 /// layer. Every other graph is a decode-step pass and groups its rows ([`MOE_GROUP_ROWS`]).
+/// Appends the MoE sublayer (`W_gate`/`W_up` + `W_router`/`W_sgate` -> `gaudium_moe_route` ->
+/// `gaudium_moe_act` -> `W_down`, plus routed `moe_bf16` experts when `spec.moe_routed && include_routed`)
+/// without adding a residual connection. Returns the MoE sublayer output `{hidden, t}`.
+///
+/// Used directly by both [`append_moe_mlp_as`] (1-stream residual) and `engine::qwen4` (4-stream
+/// hyper-connection residual via `gaudium_hc_combine`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_moe_mlp_as(
+pub(crate) fn append_moe_sublayer(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
-    x2: TensorId,
     h2: TensorId,
     wpfx: &str,
     lpfx: &str,
     t: u64,
-    fused_anorm: bool,
-    wnext_norm: Option<(&str, &str)>,
-) -> (TensorId, Option<TensorId>) {
+    include_routed: bool,
+    routed_group: u64,
+    intermediates: bool,
+) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
     let routed = spec.moe_routed;
     let inter = device_inter(spec);
+    let use_interm = intermediates && include_routed;
+    let lin = |gb: &mut GraphBuilder, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
+        if use_interm {
+            add_linear_bf16_interm(gb, x, w, k, n, t, name)
+        } else {
+            add_linear_bf16(gb, x, w, k, n, t, name)
+        }
+    };
+    let buf = |gb: &mut GraphBuilder, name: String, dt: SynDataType, dims: &[u64]| {
+        if use_interm {
+            gb.add_intermediate(name, dt, dims)
+        } else {
+            gb.add_persistent_tensor(name, dt, dims)
+        }
+    };
 
-    let gate = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_gate"),
-        hid,
-        inter,
-        t,
-        &format!("{lpfx}gate"),
-    );
-    let up = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_up"),
-        hid,
-        inter,
-        t,
-        &format!("{lpfx}up"),
-    );
+    let gate = lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate"));
+    let up = lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up"));
 
     // Router and shared-expert gate logits, in the model dtype, from the unquantised rows.
-    let rl = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_router"),
-        hid,
-        ne,
-        t,
-        &format!("{lpfx}rlogit"),
-    );
-    let sgl = add_linear_bf16(
-        gb,
-        h2,
-        &format!("{wpfx}W_sgate"),
-        hid,
-        1,
-        t,
-        &format!("{lpfx}sgl"),
-    );
-    let rid = gb.add_persistent_tensor(format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
-    let rw = gb.add_persistent_tensor(format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
-    let rwd = gb.add_persistent_tensor(format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
-    let rw2 = gb.add_persistent_tensor(
-        format!("{lpfx}rw2"),
-        SynDataType::Float,
-        &[ne / 2 + 64, 2, t],
-    );
-    let rwb = gb.add_persistent_tensor(format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
+    let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
+    let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
+    let rid = buf(gb, format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
+    let rw = buf(gb, format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
+    let rwd = buf(gb, format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
+    let rw2 = buf(gb, format!("{lpfx}rw2"), SynDataType::Float, &[ne / 2 + 64, 2, t]);
+    let rwb = buf(gb, format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
     gb.add_node(
         "gaudium_moe_route",
         format!("{lpfx}route"),
@@ -738,7 +738,8 @@ pub(crate) fn append_moe_mlp_as(
 
     // m = silu(g) * u * w per selected block, zeros elsewhere. Dense-masked: block 0 = expert 0.
     // Routed: the one block is the shared expert, whose weight is table slot NE (the shared gate).
-    let m = gb.add_persistent_tensor(
+    let m = buf(
+        gb,
         format!("{lpfx}{}", down_site(spec)),
         SynDataType::Bf16,
         &[inter, t],
@@ -752,27 +753,40 @@ pub(crate) fn append_moe_mlp_as(
         &u32_params(&[ef as u32, first_block]),
     );
 
-    let mut mo = add_linear_bf16(
-        gb,
-        m,
-        &format!("{wpfx}W_down"),
-        inter,
-        hid,
-        t,
-        &format!("{lpfx}mo"),
-    );
+    let mut mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
 
-    if routed {
-        if wpfx == "L_" {
-            // generic per-layer prefill recipe: the routed experts and the tail run in the
-            // routed-experts recipe of the tile (module docs)
-            return (mo, None);
-        }
-        let r = gb.add_persistent_tensor(format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, MOE_GROUP_ROWS, false);
-        let sr = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+    if routed && include_routed {
+        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+        append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
+        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
         gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
         mo = sr;
+    }
+
+    mo
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_moe_mlp_as(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x2: TensorId,
+    h2: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    fused_anorm: bool,
+    wnext_norm: Option<(&str, &str)>,
+) -> (TensorId, Option<TensorId>) {
+    let hid = spec.hidden;
+    let routed = spec.moe_routed;
+    let include_routed = !routed || wpfx != "L_";
+    let mo = append_moe_sublayer(gb, spec, h2, wpfx, lpfx, t, include_routed, MOE_GROUP_ROWS, false);
+
+    if routed && wpfx == "L_" {
+        // generic per-layer prefill recipe: the routed experts and the tail run in the
+        // routed-experts recipe of the tile (module docs)
+        return (mo, None);
     }
 
     if fused_anorm {

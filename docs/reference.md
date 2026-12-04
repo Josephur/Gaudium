@@ -470,8 +470,8 @@ Serve options:
                         answer token is masked to what the schema admits;
                         the reasoning stays free
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
-                        Inkling 2 when supported, dense otherwise), dense or routed
-                        (faster decode, its own token stream)
+                        Inkling 2 and Qwen4-MoE when supported, dense otherwise),
+                        dense or routed (faster decode, its own token stream)
   --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at
                         most MB MiB of HBM, the prefill's staging included (0 = off);
                         --moe-cache-tier says where the rest is kept
@@ -908,6 +908,11 @@ Generate options:
                         A Gemma 4 model reads the drafter kind from the checkpoint:
                         --spec dflash2 --draft-model <dir> runs a DFlashDraftModel
                         block drafter (one --draft-k width, default 7).
+                        A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a
+                        DFlash2DraftModel block drafter on greedy requests, each step
+                        verifying the --draft-k width (default 1,3,7) that acceptance
+                        and the widths' measured step times favour; sampled, logprob
+                        and teacher-forced requests decode at K=0.
                         An Inkling 2 model: mtp drafts with the checkpoint's block
                         drafter (mtp.safetensors beside the model; up to 7 drafts per
                         block, pass --draft-k 7 for all of them). A GGUF model reads
@@ -918,7 +923,8 @@ Generate options:
                         assistant: default <model_dir>-assistant); dflash2 also takes
                         the drafter's GGUF file (architecture dflash, any type)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
-                        default 7; mtp: at most 15, default 4; assistant: default 4);
+                        default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,
+                        default 4; assistant: default 4);
                         several values let the engine pick a width per step from
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
@@ -937,8 +943,8 @@ Generate options:
                         control-token block at the lowest EOS id (multiple of 128; 0 =
                         the full vocabulary; or GAUDIUM_DRAFT_VOCAB). Default: the full
                         vocabulary for dspine (as an FP8 copy of the readout when the
-                        drafter's FP8 table has its site) and for mtp, 98304 for
-                        dflash2. A token outside the subset is never drafted (a large
+                        drafter's FP8 table has its site) and for non-Qwen4 mtp, 98304
+                        for dflash2 and Qwen4-MoE mtp. A token outside the subset is never drafted (a large
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
@@ -1045,6 +1051,9 @@ Generate options:
                         build that takes its per-row gate scalars as vector loads
                         (bit-identical; default, or GAUDIUM_GDN_FAST_ROWS: on when that
                         kernel and the step glue library are in the kernels directory)
+  --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a
+                        1-row native MTP head alongside DFlash2 and verify wide when MTP
+                        agrees with DFlash2's first draft, narrow when it disagrees
   --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:
                         the next step is queued while the current one runs, its token
                         fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same
@@ -1092,10 +1101,10 @@ Generate options:
                         its prefill runs 256-row tiles)
   --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:
                         <model_dir>-gaudium-pc/kv_scales.txt)
-  --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 when
-                        geometry fits, else dense), dense (one masked wide MLP per
-                        layer) or routed (only the selected experts are read; its own
-                        token stream)
+  --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and
+                        Qwen4-MoE when the geometry fits, else dense), dense (one
+                        masked wide MLP per layer) or routed (only the selected experts
+                        are read; its own token stream)
   --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,
                         the prefill's staging included (0 = off, the default)
   --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;
@@ -1268,6 +1277,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_QWEN_GGUF` | `gguf::tests::qwen35_gguf_and_projector_match_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.8 model with a BF16 or F32 projector file (`mmproj*.gguf`) beside it: the model description, the image spec and every vision-tower tensor read from the files must equal the checkpoint's. |
 | `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
 | `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
+| `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->

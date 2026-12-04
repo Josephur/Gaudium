@@ -5,8 +5,10 @@
 //! the checkpoint's files themselves.
 //!
 //! Where each resource comes from (`verified/model_text.bend`, `mt_source`):
-//! - a checkpoint directory: its own files (`config.json`, `tokenizer.json`, `chat_template.jinja`
-//!   or the `chat_template` of `tokenizer_config.json`, `generation_config.json`);
+//! - a checkpoint directory: its own files (`config.json`; `tokenizer.json`, else `tiktoken.model`
+//!   with the special tokens of `tokenizer_config.json`, else `tokenizer-compat/tokenizer.json`;
+//!   `chat_template.jinja` or the `chat_template` of `tokenizer_config.json`, else the same two in
+//!   `tokenizer-compat/`; `generation_config.json`);
 //! - a GGUF model: the file's own metadata whenever it carries the resource (it was written with
 //!   the weights it describes, so its vocabulary is the one the embedding rows were trained on);
 //!   a file of the directory that holds the GGUF file fills in only what the metadata lacks.
@@ -24,6 +26,19 @@
 //!   form: a template whose own markers give the output form (the Inkling 2 block form) does not
 //!   need one; another template is parsed in the default form;
 //! - `generation_config.json`: `general.sampling.{temp,top_k,top_p}`.
+//!
+//! A Qwen4 checkpoint (`tokenizer_class` `Qwen4Tokenizer`, [`ModelText::uses_qwen4_protocol`])
+//! encodes chats with its own segment protocol ([`qwen4_chat`]) rather than a Jinja template: its
+//! Jinja copy in `tokenizer-compat/` renders the same text, but tokenizing that text in one piece
+//! turns control-token strings in message data into control tokens.
+
+pub mod qwen4_chat;
+
+pub use qwen4_chat::{
+    encode_qwen4_chat, encode_qwen4_one_turn, encode_qwen4_one_turn_with_images,
+    encode_qwen4_segments, format_qwen4_segments, render_qwen4_string, Qwen4ChatOptions,
+    Qwen4Effort, Qwen4Segment,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,7 +46,7 @@ use std::sync::Arc;
 use crate::gguf::Gguf;
 use crate::json::{parse_json, quote_json, JsonValue};
 use crate::model_spec::ModelSpec;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{tokenizer_file_of_dir, Tokenizer};
 use crate::verified as v;
 use crate::verified::MtSource;
 
@@ -156,20 +171,29 @@ impl ModelText {
         }
     }
 
-    /// The tokenizer: `tokenizer.json`, or a GGUF file's `tokenizer.ggml.*` metadata.
+    /// The tokenizer: the directory's tokenizer file (`tokenizer.json`, `tiktoken.model` or
+    /// `tokenizer-compat/tokenizer.json`, [`tokenizer_file_of_dir`]), or a GGUF file's
+    /// `tokenizer.ggml.*` metadata.
     pub fn tokenizer(&self) -> Result<Tokenizer, String> {
         let in_file = self
             .gguf
             .as_deref()
             .is_some_and(|g| g.kv("tokenizer.ggml.model").is_some());
-        match self.source(in_file, self.dir_has("tokenizer.json")) {
+        let dir_file = tokenizer_file_of_dir(&self.dir);
+        match self.source(in_file, dir_file.is_some()) {
             MtSource::MtFromFile => {
                 let g = self.gguf.as_deref().expect("source is the GGUF file");
                 Tokenizer::from_gguf(g)
                     .map_err(|e| format!("tokenizer of {}: {e}", self.path.display()))
             }
-            MtSource::MtFromDir => Tokenizer::from_model_dir(&self.dir)
-                .map_err(|e| format!("{}: {e}", self.dir.join("tokenizer.json").display())),
+            MtSource::MtFromDir => Tokenizer::from_model_dir(&self.dir).map_err(|e| {
+                let path = match dir_file {
+                    Some(crate::tokenizer::TokenizerFile::Json(p))
+                    | Some(crate::tokenizer::TokenizerFile::Tiktoken(p)) => p,
+                    None => self.dir.join("tokenizer.json"),
+                };
+                format!("{}: {e}", path.display())
+            }),
             MtSource::MtAbsent => Err(format!(
                 "no tokenizer: {} has no tokenizer.json{}",
                 self.dir.display(),
@@ -182,9 +206,34 @@ impl ModelText {
         }
     }
 
-    /// The parsed `tokenizer_config.json` of the directory.
+    /// The parsed `tokenizer_config.json` of the directory (else of `tokenizer-compat/`).
     fn dir_tokenizer_config(&self) -> Option<JsonValue> {
-        parse_json(&self.read_dir_file("tokenizer_config.json")?).ok()
+        ["tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"]
+            .iter()
+            .find_map(|name| parse_json(&self.read_dir_file(name)?).ok())
+    }
+
+    /// The chat template of the directory: `chat_template.jinja`, else the `chat_template` of
+    /// `tokenizer_config.json`, else the same two in `tokenizer-compat/`.
+    fn dir_chat_template(&self) -> Option<String> {
+        ["", "tokenizer-compat/"].iter().find_map(|sub| {
+            self.read_dir_file(&format!("{sub}chat_template.jinja")).or_else(|| {
+                let text = self.read_dir_file(&format!("{sub}tokenizer_config.json"))?;
+                template_of_config(&parse_json(&text).ok()?)
+            })
+        })
+    }
+
+    /// The checkpoint encodes chats with the Qwen4 segment protocol ([`qwen4_chat`]): its
+    /// `tokenizer_config.json` names the `Qwen4Tokenizer` class. A GGUF file never does.
+    pub fn uses_qwen4_protocol(&self) -> bool {
+        self.gguf.is_none()
+            && self
+                .read_dir_file("tokenizer_config.json")
+                .and_then(|t| parse_json(&t).ok())
+                .is_some_and(|c| {
+                    c.get("tokenizer_class").and_then(JsonValue::as_str) == Some("Qwen4Tokenizer")
+                })
     }
 
     /// The chat template's source text and the configuration it is read with (the special-token
@@ -197,17 +246,10 @@ impl ModelText {
             .as_deref()
             .and_then(|g| g.get_str("tokenizer.chat_template"))
             .map(str::to_string);
-        let dir_source = || -> Option<String> {
-            match self.read_dir_file("chat_template.jinja") {
-                Some(s) => Some(s),
-                None => dir_config.as_ref().and_then(template_of_config),
-            }
-        };
-        let in_dir = self.dir_has("chat_template.jinja")
-            || dir_config.as_ref().and_then(template_of_config).is_some();
-        let source = match self.source(file_source.is_some(), in_dir) {
+        let dir_source = self.dir_chat_template();
+        let source = match self.source(file_source.is_some(), dir_source.is_some()) {
             MtSource::MtFromFile => file_source,
-            MtSource::MtFromDir => dir_source(),
+            MtSource::MtFromDir => dir_source,
             MtSource::MtAbsent => None,
         };
         let file_tokens = self.gguf.as_deref().and_then(gguf_token_names);
@@ -464,6 +506,48 @@ mod tests {
         assert_eq!(t.chat_template_source().as_deref(), Some("FROM-JINJA"));
         assert!(t.generation_config().is_none());
         assert!(t.tokenizer().err().unwrap().contains("tokenizer.json"));
+        assert!(!t.uses_qwen4_protocol());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Qwen4 layout: `tiktoken.model` and `tokenizer_config.json` (no template) at the root,
+    /// the compatibility tokenizer and Jinja template in `tokenizer-compat/`.
+    #[test]
+    fn a_qwen4_directory_reads_its_rank_table_and_compat_template() {
+        use crate::tokenizer::tiktoken::tests::{config_with, rank_table};
+        let d = scratch("qwen4");
+        std::fs::create_dir_all(d.join("tokenizer-compat")).unwrap();
+        std::fs::write(d.join("tokenizer-compat/chat_template.jinja"), "COMPAT").unwrap();
+        std::fs::write(
+            d.join("tokenizer-compat/tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[("<think>", true)]),
+        )
+        .unwrap();
+        let t = ModelText::open(&d).unwrap();
+        // the compatibility tokenizer alone serves, and its template is found
+        assert!(!t.tokenizer().unwrap().is_tiktoken());
+        assert_eq!(t.chat_template_source().as_deref(), Some("COMPAT"));
+        assert!(!t.uses_qwen4_protocol());
+        std::fs::write(d.join("tiktoken.model"), rank_table(&["ab"])).unwrap();
+        let cfg = config_with(&[(257, "<think>")]).replacen(
+            '{',
+            r#"{"tokenizer_class": "Qwen4Tokenizer", "eos_token": "<|im_end|>", "#,
+            1,
+        );
+        std::fs::write(d.join("tokenizer_config.json"), cfg).unwrap();
+        let tok = t.tokenizer().unwrap();
+        assert!(tok.is_tiktoken());
+        assert_eq!(tok.token_id("<think>"), Some(257));
+        assert!(t.uses_qwen4_protocol());
+        let (source, config) = t.chat_template();
+        assert_eq!(source.as_deref(), Some("COMPAT"));
+        assert_eq!(
+            config.unwrap().get("eos_token").and_then(JsonValue::as_str),
+            Some("<|im_end|>")
+        );
+        // a template at the root comes first
+        std::fs::write(d.join("chat_template.jinja"), "ROOT").unwrap();
+        assert_eq!(t.chat_template_source().as_deref(), Some("ROOT"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

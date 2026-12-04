@@ -154,14 +154,14 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const TensorDataType in[8] = {DATA_BF16, DATA_BF16, DATA_F32, DATA_F32, DATA_F32, DATA_I32, DATA_I32, DATA_I32}, ot[2] = {DATA_BF16, DATA_BF16};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
         const Tensor& k = p->inputTensors[0]; const Tensor& kr = p->outputTensors[0]; const Tensor& vr = p->outputTensors[1];
-        const uint64_t T = k.geometry.maxSizes[1], RG = kr.geometry.maxSizes[1];
-        if (k.geometry.maxSizes[0] != 1024 || p->inputTensors[1].geometry.maxSizes[0] != 1024 || p->inputTensors[1].geometry.maxSizes[1] != T
+        const uint64_t T = k.geometry.maxSizes[1], RG = kr.geometry.maxSizes[1], NKV = kr.geometry.maxSizes[2];
+        if (NKV == 0 || k.geometry.maxSizes[0] != 128 * NKV || p->inputTensors[1].geometry.maxSizes[0] != 128 * NKV || p->inputTensors[1].geometry.maxSizes[1] != T
             || p->inputTensors[2].geometry.maxSizes[0] != 128 || p->inputTensors[6].geometry.maxSizes[0] < T) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         // a ring is whole 128-row blocks (the V row permutation) and no pass writes a slot twice
-        if (kr.geometry.dims != 3 || vr.geometry.dims != 3 || kr.geometry.maxSizes[0] != 128 || kr.geometry.maxSizes[2] != 8
-            || vr.geometry.maxSizes[0] != 128 || vr.geometry.maxSizes[2] != 8 || vr.geometry.maxSizes[1] != RG
+        if (kr.geometry.dims != 3 || vr.geometry.dims != 3 || kr.geometry.maxSizes[0] != 128
+            || vr.geometry.maxSizes[0] != 128 || vr.geometry.maxSizes[2] != NKV || vr.geometry.maxSizes[1] != RG
             || RG < 128 || RG % 128 || T < 1 || T > RG) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = 8;   // the kv heads
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = NKV;   // the kv heads
         for (uint32_t i = 0; i < 8; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < 2; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = (uint32_t)RG;

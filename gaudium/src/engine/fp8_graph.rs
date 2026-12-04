@@ -334,7 +334,7 @@ pub(crate) fn calibrate_layer(
         cal.observe(dev, &format!("L{l}_{site}"), addr, features, rows)?;
         if site == "m" && spec.is_moe() {
             // the shared expert's block of the wide product: the routed form's down-GEMM site
-            cal.observe_tail_of_last(&format!("L{l}_ms"), m, spec.moe_intermediate);
+            cal.observe_tail_of_last(&format!("L{l}_ms"), m, spec.shared_expert_intermediate);
         }
     }
     if l == 0 {

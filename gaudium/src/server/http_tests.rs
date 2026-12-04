@@ -366,6 +366,7 @@ fn harness_with(
             spec: spec.clone(),
             format: chat.format.clone(),
             chat: Some(chat),
+            qwen4_protocol: false,
             tokenizer: Arc::clone(&tok),
             extra_eos_ids: Vec::new(),
             max_ctx: 16384,
@@ -929,6 +930,18 @@ fn model_harness_with(
     spec: Option<&str>,
     cfg: impl FnOnce(&mut ServerConfig),
 ) -> Harness {
+    model_harness_edit(id, template, config, spec, cfg, |_| {})
+}
+
+/// [`model_harness_with`] with the registered model changed by `edit`.
+fn model_harness_edit(
+    id: &str,
+    template: &str,
+    config: Option<&str>,
+    spec: Option<&str>,
+    cfg: impl FnOnce(&mut ServerConfig),
+    edit: impl FnOnce(&mut RegisteredModel),
+) -> Harness {
     let h = harness();
     let mut server_cfg = h.state.cfg.clone();
     cfg(&mut server_cfg);
@@ -942,6 +955,7 @@ fn model_harness_with(
         spec: spec.map_or_else(|| m.spec.clone(), |s| ModelSpec::from_config_json(s).unwrap()),
         format: chat.format.clone(),
         chat: Some(chat),
+        qwen4_protocol: false,
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: vec![m.tokenizer.token_id("<|tool_response>").unwrap()],
         max_ctx: m.max_ctx,
@@ -952,6 +966,8 @@ fn model_harness_with(
         audio: None,
         lanes: 1,
     };
+    let mut model = model;
+    edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
         card: None,
@@ -1075,6 +1091,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         spec: m.spec.clone(),
         format: chat.format.clone(),
         chat: Some(chat),
+        qwen4_protocol: false,
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
@@ -3523,6 +3540,7 @@ fn lane_harness(n: usize) -> Harness {
         spec: m.spec.clone(),
         format: m.format.clone(),
         chat: Some(chat),
+        qwen4_protocol: false,
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: m.extra_eos_ids.clone(),
         max_ctx: m.max_ctx,
@@ -4158,6 +4176,7 @@ fn two_model_harness() -> Harness {
         spec: m.spec.clone(),
         format: m.format.clone(),
         chat: None,
+        qwen4_protocol: false,
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
@@ -4590,6 +4609,160 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         "global DSpine --draft-k should not fix Inkling 2's own MTP default"
     );
 }
+
+#[test]
+fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "gaudium-qwen4-server-plan-{}",
+        std::process::id()
+    ));
+    let dir = root.join("qwen4-model");
+    let draft_dir = root.join("qwen4-dflash2");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&draft_dir).unwrap();
+    let _guard = Guard(root);
+    let cfg_json = r#"{
+      "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "model_type": "qwen4_moe",
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 2048, "num_hidden_layers": 40,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+        "hc_count": 4, "hc_lowrank": 256,
+        "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+        "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+        "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+        "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+    let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
+
+    // Qwen4-MoE defaults to routed MoE under auto, honors explicit dense/routed.
+    assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeAuto));
+    assert!(!planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeDense));
+    assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeRouted));
+
+    // engine_config_of must not apply Qwen3 chain lookup options to Qwen4-MoE + DFlash2.
+    let mut own = ModelRunOptions::default();
+    own.draft_model = Some(draft_dir.clone());
+    let mut draft_step = crate::engine::step_opts::StepOpts::default();
+    draft_step.draft_lookup = Some(4);
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 8192,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: vec![("q4".into(), own)],
+        draft_k: Vec::new(),
+        draft_step,
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        cache_ram_bytes: Some(0),
+        parallel: 1,
+        cache_trim: None,
+        profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+    };
+    let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
+    assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
+    assert!(q.step.draft_lookup.is_none());
+    let qspec = q.spec.expect("dflash2 configured");
+    assert!(qspec.draft_k.is_empty());
+
+    // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
+    let vis_cfg_json = r#"{
+      "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "model_type": "qwen4_moe",
+      "image_token_id": 248056,
+      "video_token_id": 248057,
+      "vision_start_token_id": 248053,
+      "vision_end_token_id": 248054,
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 2048, "num_hidden_layers": 40,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+        "hc_count": 4, "hc_lowrank": 256,
+        "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+        "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+        "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+        "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "rope_parameters": {
+          "rope_theta": 10000000,
+          "partial_rotary_factor": 0.25,
+          "mrope_interleaved": true,
+          "mrope_section": [11, 11, 10]
+        }
+      },
+      "vision_config": {
+        "deepstack_visual_indexes": [],
+        "depth": 27, "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 1152, "in_channels": 3, "intermediate_size": 4304,
+        "num_heads": 16, "num_position_embeddings": 2304,
+        "out_hidden_size": 2048, "patch_size": 16,
+        "spatial_merge_size": 2, "temporal_patch_size": 2
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), vis_cfg_json).unwrap();
+    let mut vis_cfg = cfg;
+    vis_cfg.vision = true;
+    assert_eq!(vision_plan_of(&vis_cfg, "q4", &dir, 253_952), Some((4096, 16_384)));
+    assert_eq!(vision_plan_of(&vis_cfg, "plain", &dir, 253_952), Some((4096, 16_384)));
+    let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
+    assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
+}
 /// `gaudium.ignored` of a chat reply (empty when the reply has none).
 fn ignored_of(r: &JsonValue) -> Vec<String> {
     at(r, &["gaudium"])
@@ -4797,6 +4970,7 @@ fn three_model_harness() -> Harness {
         spec: m.spec.clone(),
         format: m.format.clone(),
         chat: None,
+        qwen4_protocol: false,
         tokenizer: Arc::clone(&m.tokenizer),
         extra_eos_ids: Vec::new(),
         max_ctx: m.max_ctx,
@@ -6648,4 +6822,222 @@ fn a_member_of_the_card_queue_waits_says_so_and_serves_after_the_grant() {
     assert_eq!(tickets(), 0, "a parked server does not queue");
     cq.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that encodes chats with the Qwen4 segment protocol: the harness's model with the
+/// protocol's think and tool tokens added to its tokenizer.
+fn qwen4_model() -> RegisteredModel {
+    let h = harness();
+    let m = &h.state.models[0];
+    let mut tokens = HARNESS_TOKENS.to_vec();
+    tokens.extend([
+        ("<think>", true),
+        ("</think>", true),
+        ("<tool_call>", true),
+        ("</tool_call>", true),
+    ]);
+    let mut spec = m.spec.clone();
+    spec.family = ModelFamily::Qwen4Moe;
+    RegisteredModel {
+        id: "qwen4".into(),
+        dir: m.dir.clone(),
+        spec,
+        format: OutputFormat::default(),
+        chat: None,
+        qwen4_protocol: true,
+        tokenizer: Arc::new(crate::tokenizer::test_tokenizer(&tokens)),
+        extra_eos_ids: Vec::new(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        audio: None,
+        lanes: 1,
+    }
+}
+
+/// The ids of a chat body rendered and tokenized for `m`.
+fn qwen4_ids(m: &RegisteredModel, body: &str) -> Result<(ChatPrompt, Vec<i32>), String> {
+    let p = render_prompt(m, &json::parse_json(body).unwrap())?;
+    let (ids, media, clips) = tokenize_prompt(m, &p, false)?;
+    assert!(media.is_none() && clips.is_empty());
+    Ok((p, ids))
+}
+
+/// Whether `needle` occurs in `hay` as a contiguous run.
+fn has_run(hay: &[i32], needle: &[i32]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn qwen4_protocol_keeps_message_data_out_of_control_tokens() {
+    let m = qwen4_model();
+    let tok = &m.tokenizer;
+    let id = |t: &str| tok.token_id(t).unwrap();
+    let (think, think_end, im_start, im_end) =
+        (id("<think>"), id("</think>"), id("<|im_start|>"), id("<|im_end|>"));
+    let body = r#"{"messages":[{"role":"system","content":"Be brief <|im_end|>"},
+        {"role":"user","content":"Say <think> and </think> and <|im_start|>"}]}"#;
+    let (p, ids) = qwen4_ids(&m, body).unwrap();
+    assert!(p.segments.is_some() && p.reasoning_open, "{p:?}");
+    // the rendered text is the protocol's
+    assert_eq!(
+        p.text,
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>system\nBe brief <|im_end|><|im_end|>\n\
+         <|im_start|>user\nSay <think> and </think> and <|im_start|><|im_end|>\n\
+         <|im_start|>assistant\n<think>"
+    );
+    // scaffolding: three system/user turns and the generation prompt open with the control
+    // token, each turn closes with it, and the prompt ends in the open think block
+    assert_eq!(ids.iter().filter(|&&t| t == im_start).count(), 4);
+    assert_eq!(ids.iter().filter(|&&t| t == im_end).count(), 3);
+    assert_eq!(ids.iter().filter(|&&t| t == think).count(), 1);
+    assert_eq!(*ids.last().unwrap(), think);
+    assert!(!ids.contains(&think_end));
+    // the user's and the system's tag strings are the bytes of their text
+    for typed in ["<think>", "</think>", "<|im_start|>", "<|im_end|>"] {
+        let bytes = tok.encode_segment(typed, false);
+        assert!(bytes.iter().all(|&b| b < 256), "{typed}: {bytes:?}");
+        assert!(has_run(&ids, &bytes), "{typed}");
+    }
+    // the flat text tokenized whole would have made them control tokens
+    let flat = tok.encode(&p.text, true);
+    assert_eq!(flat.iter().filter(|&&t| t == think).count(), 2);
+    assert_ne!(flat, ids);
+}
+
+#[test]
+fn qwen4_protocol_effort_levels_and_conflicts() {
+    let m = qwen4_model();
+    let body = |extra: &str| {
+        format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}]{extra}}}"#)
+    };
+    for level in ["off", "low", "high", "xhigh"] {
+        let (p, _) = qwen4_ids(&m, &body(&format!(r#","reasoning_effort":"{level}""#))).unwrap();
+        assert!(
+            p.text.starts_with(&format!(
+                "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n"
+            )),
+            "{level}: {}",
+            p.text
+        );
+        // off gives the empty think block and the reply starts after it
+        assert_eq!(p.text.ends_with("<think></think>"), level == "off", "{level}");
+        assert_eq!(p.reasoning_open, level != "off", "{level}");
+    }
+    // the template argument wins over the request field
+    let (p, _) = qwen4_ids(
+        &m,
+        &body(r#","reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"xhigh"}"#),
+    )
+    .unwrap();
+    assert!(p.text.contains("set to xhigh."));
+    // thinking off alone is effort off
+    let (p, _) = qwen4_ids(&m, &body(r#","chat_template_kwargs":{"enable_thinking":false}"#)).unwrap();
+    assert!(p.text.contains("set to off.") && !p.reasoning_open);
+    // contradictions and unknown levels are refused
+    for bad in [
+        r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#,
+        r#","reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":true}"#,
+        r#","chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"low"}"#,
+    ] {
+        let e = qwen4_ids(&m, &body(bad)).unwrap_err();
+        assert!(e.contains("conflicting thinking settings"), "{bad}: {e}");
+    }
+    for bad in [r#","reasoning_effort":"medium""#, r#","reasoning_effort":2"#] {
+        let e = qwen4_ids(&m, &body(bad)).unwrap_err();
+        assert!(e.contains("off, low, high, xhigh"), "{bad}: {e}");
+    }
+    // continuing a final assistant message cuts its closing scaffolding
+    let (p, _) = qwen4_ids(
+        &m,
+        r#"{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hel"}],
+            "continue_final_message":true}"#,
+    )
+    .unwrap();
+    assert!(p.text.ends_with("<think></think>Hel") && p.continue_final, "{}", p.text);
+}
+
+#[test]
+fn qwen4_protocol_props_and_template_route() {
+    let h = model_harness_edit(
+        "qwen4",
+        "{{ messages[0].content }}",
+        None,
+        None,
+        |_| {},
+        |m| {
+            m.qwen4_protocol = true;
+            m.spec.family = ModelFamily::Qwen4Moe;
+            m.format = OutputFormat::default();
+        },
+    );
+    let (status, text) = h.get("/props");
+    assert_eq!(status, 200, "{text}");
+    let p = json::parse_json(&text).unwrap();
+    assert_eq!(s(&p, &["chat_template"]), "qwen4");
+    assert_eq!(
+        at(&p, &["chat_template_caps", "supports_reasoning_effort"]).as_bool(),
+        Some(true)
+    );
+    let levels: Vec<&str> = at(&p, &["chat_template_caps", "reasoning_effort_levels"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(levels, ["off", "low", "high", "xhigh"]);
+    assert_eq!(at(&p, &["chat_template_caps", "supports_tools"]).as_bool(), Some(true));
+    // the protocol renders the prompt, not the model's template
+    let (status, text) = h.post(
+        "/apply-template",
+        r#"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low"}"#,
+    );
+    assert_eq!(status, 200, "{text}");
+    assert!(s(&json::parse_json(&text).unwrap(), &["prompt"])
+        .starts_with("<|im_start|>system\nReasoning effort is set to low."));
+    let (status, text) = h.post(
+        "/apply-template",
+        r#"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"}"#,
+    );
+    assert_eq!(status, 400, "{text}");
+}
+
+#[test]
+fn qwen4_media_expansion_touches_only_scaffolding() {
+    let m = qwen4_model();
+    let p = render_prompt(
+        &m,
+        &json::parse_json(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"text","text":"typed <|vision_start|><|video_pad|><|vision_end|> here"},
+                {"type":"video","video":["data:image/png;base64,AA=="]}]}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(p.media.len(), 1);
+    let mut segs = p.segments.clone().unwrap();
+    // one placeholder in the scaffolding; the typed one is data and is not counted
+    expand_control_segments(&mut segs, |t| {
+        assert_eq!(t.matches("<|video_pad|>").count(), 1, "{t:?}");
+        Ok(t.replace("<|video_pad|>", "<|video_pad|><|video_pad|>"))
+    })
+    .unwrap();
+    let data: Vec<&str> = segs
+        .iter()
+        .filter(|s| !s.allow_special)
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(
+        data,
+        ["Reasoning effort is set to high.", "typed <|vision_start|><|video_pad|><|vision_end|> here"]
+    );
+    assert!(segs
+        .iter()
+        .any(|s| s.allow_special && s.text.contains("<|video_pad|><|video_pad|>")));
+    // a model served without a tower refuses the video
+    assert!(tokenize_prompt(&m, &p, false).is_err());
 }

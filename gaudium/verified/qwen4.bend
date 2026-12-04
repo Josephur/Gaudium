@@ -1,0 +1,1639 @@
+# Verified bounds and accounting for Qwen4-MoE, general MoE shared-expert widths,
+# host-backed sharded N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 geometry.
+# Every law is proved in Bend 2 + Lean (`BEND_VERDICT=require`) and erased before Rust emission.
+
+import Base
+import nat_lemmas.bend as L
+import lemmas.bend as G
+
+# ============================================================================
+# 1. Helper lemmas (erased before Rust codegen)
+# ============================================================================
+
+def q4_bool_and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def q4_false_eq_and_r(b: Bool) -> {False{} == Bool.and(b, False{}) : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def q4_le_add_succ_false(mn: Nat, extra: Nat) -> {False{} == Nat.is_le(Nat.add(mn, 1n+extra), mn) : Bool}:
+  match mn:
+    case 0n: {==}
+    case 1n+p:
+      q4_le_add_succ_false(p, extra)
+
+def q4_lt_add_r_false(n: Nat, extra: Nat) -> {False{} == Nat.is_lt(Nat.add(n, extra), n) : Bool}:
+  match n:
+    case 0n:
+      match extra:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+p:
+      q4_lt_add_r_false(p, extra)
+
+def q4_gt_le_false(a: Nat, b: Nat) -> {Nat.is_gt(a, Nat.add(a, b)) == False{} : Bool}:
+  match a:
+    case 0n:
+      match b:
+        case 0n: {==}
+        case 1n+_: {==}
+    case 1n+p:
+      q4_gt_le_false(p, b)
+
+def q4_gt_add_succ_true(b: Nat, extra: Nat) -> {Nat.is_gt(Nat.add(b, 1n+extra), b) == True{} : Bool}:
+  match b:
+    case 0n: {==}
+    case 1n+p:
+      q4_gt_add_succ_true(p, extra)
+
+# ============================================================================
+# 2. Hyper-Connection / Gated Residual geometry
+# ============================================================================
+
+def q4_hc_dims_valid(+hc_count: Nat, +hc_lowrank: Nat, +hidden: Nat) -> Bool:
+  Bool.and(
+    Nat.is_ge(hc_count, 2n),
+    Bool.and(
+      Nat.is_gt(hc_lowrank, 0n),
+      Bool.and(
+        Nat.is_eq(Nat.mod(hc_lowrank, 64n), 0n),
+        Bool.and(
+          Nat.is_gt(hidden, 0n),
+          Nat.is_eq(Nat.mod(hidden, 256n), 0n)
+        )
+      )
+    )
+  )
+
+# Width of the widened hyper-connection residual stream (hc_count * hidden).
+# rusty-bends: total
+def q4_hc_stream_dim(+hc_count: Nat, +hidden: Nat) -> Nat:
+  Nat.mul(hc_count, hidden)
+
+# Bytes of a block of `rows` rows of `width` elements of `elem` bytes each (a prefill tile's
+# residual or PLE staging buffer).
+# rusty-bends: total
+def q4_rows_bytes(+width: Nat, +rows: Nat, +elem: Nat) -> Nat:
+  Nat.mul(Nat.mul(width, rows), elem)
+
+# True when the stream average 1 / hc_count can be folded into BF16 weights without rounding:
+# hc_count is a power of two (here: a divisor of 64), so the scale only moves the exponent. A
+# larger count would not be folded: the graph would divide after the projection instead.
+def q4_hc_fold_exact(+hc_count: Nat) -> Bool:
+  Bool.and(Nat.is_gt(hc_count, 0n), Nat.is_eq(Nat.mod(64n, hc_count), 0n))
+
+# ============================================================================
+# 3. Host-backed sharded N-gram PLE geometry and shard addressing
+# ============================================================================
+
+# Validates PLE n-gram and dilated-convolution dimensions (overflow-safe total def).
+# rusty-bends: total
+def q4_ple_dims_valid(+ple_embed_dim: Nat, +ngram_size: Nat, +heads_per_ngram: Nat, +conv_k: Nat) -> Bool:
+  Bool.and(
+    Nat.is_ge(ngram_size, 2n),
+    Bool.and(
+      Nat.is_ge(heads_per_ngram, 1n),
+      Bool.and(
+        Nat.is_ge(conv_k, 1n),
+        Bool.and(
+          Nat.is_gt(ple_embed_dim, 0n),
+          Nat.is_eq(Nat.mod(ple_embed_dim, Nat.mul(Nat.sub(ngram_size, 1n), heads_per_ngram)), 0n)
+        )
+      )
+    )
+  )
+
+# Overflow-free check that flat n-gram row index falls inside split_parts shards of shard_rows each.
+def q4_ple_bounds_ok(+row: Nat, +split_parts: Nat, +shard_rows: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(shard_rows, 0n),
+    Nat.is_lt(Nat.div(row, shard_rows), split_parts)
+  )
+
+def q4_ple_shard_of(+row: Nat, +shard_rows: Nat) -> Nat:
+  Nat.div(row, shard_rows)
+
+def q4_ple_in_shard(+row: Nat, +shard_rows: Nat) -> Nat:
+  Nat.mod(row, shard_rows)
+
+# Dilated causal conv1d rolling state length: (conv_k - 1) * dilation.
+# rusty-bends: total
+def q4_ple_conv_state_len(+conv_k: Nat, +dilation: Nat) -> Nat:
+  Nat.mul(Nat.sub(conv_k, 1n), dilation)
+
+# Valid 1-based PLE layer id (`1 <= ple_id <= n_layers`).
+def q4_ple_layer_id_valid(+ple_id: Nat, +n_layers: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, ple_id), Nat.is_le(ple_id, n_layers))
+
+# Converts a valid 1-based PLE layer id to a 0-based decoder layer index.
+def q4_ple_layer_idx(+ple_id: Nat) -> Nat:
+  Nat.sub(ple_id, 1n)
+
+# Gather buffer slot count for QSA (`align_up(4 * nblk + 4, 128)`), covering nblk 4-token blocks plus up to 3 tail tokens + 1 pad.
+# rusty-bends: total
+def q4_qsa_gather_slots(+nblk: Nat) -> Nat:
+  Nat.mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 128n)
+
+# ============================================================================
+# 4. Qwen Sparse Attention (QSA) indexer bounds and sparse-mode switch
+# ============================================================================
+
+def q4_qsa_dims_valid(+n_heads: Nat, +kv_heads: Nat, +head_dim: Nat, +rotary_dim: Nat, +budget: Nat, +compress_ratio: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(n_heads, 0n),
+    Bool.and(
+      Nat.is_eq(kv_heads, 1n),
+      Bool.and(
+        Nat.is_gt(head_dim, 0n),
+        Bool.and(
+          Nat.is_le(rotary_dim, head_dim),
+          Bool.and(
+            Nat.is_gt(compress_ratio, 0n),
+            Bool.and(
+              Nat.is_gt(budget, 0n),
+              Nat.is_eq(Nat.mod(budget, compress_ratio), 0n)
+            )
+          )
+        )
+      )
+    )
+  )
+
+def q4_qsa_complete_groups(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
+  Nat.div(valid_tokens, compress_ratio)
+
+def q4_qsa_tail_len(+valid_tokens: Nat, +compress_ratio: Nat) -> Nat:
+  Nat.mod(valid_tokens, compress_ratio)
+
+# Width of the QSA indexer's joint query/key projection (`index_qk_proj`): n_heads query heads
+# and kv_heads key heads of head_dim channels each.
+# rusty-bends: total
+def q4_qsa_proj_dim(+n_heads: Nat, +kv_heads: Nat, +head_dim: Nat) -> Nat:
+  Nat.mul(Nat.add(n_heads, kv_heads), head_dim)
+
+# Sparse selection is only active once the visible causal prefix exceeds the token budget.
+def q4_qsa_use_sparse(+valid_tokens: Nat, +budget: Nat) -> Bool:
+  Nat.is_gt(valid_tokens, budget)
+
+# ============================================================================
+# 5. General MoE independent shared-expert width accounting
+# ============================================================================
+
+# Shared expert width: 0 (no shared expert, e.g. Qwen3-30B-A3B) or a positive multiple of 128.
+def q4_moe_shared_valid(+sf: Nat) -> Bool:
+  Nat.is_eq(Nat.mod(sf, 128n), 0n)
+
+# Wide MLP intermediate channels covering all routed experts plus the optional shared expert.
+# rusty-bends: total
+def q4_moe_wide_inter(+ne: Nat, +ef: Nat, +sf: Nat) -> Nat:
+  Nat.add(Nat.mul(ne, ef), sf)
+
+# Dense-GEMM MLP width on the device: shared expert only when routed, or full wide MLP when dense-masked.
+# rusty-bends: total
+def q4_moe_device_inter(routed: Bool, +ne: Nat, +ef: Nat, +sf: Nat) -> Nat:
+  match routed:
+    case True{}:
+      sf
+    case False{}:
+      q4_moe_wide_inter(ne, ef, sf)
+
+# ============================================================================
+# 6. DFlash2 multi-geometry head and layer-tap guards
+# ============================================================================
+
+def q4_dflash2_heads_valid(+nh: Nat, +nkv: Nat, +dh: Nat) -> Bool:
+  Bool.and(
+    Nat.is_gt(nh, 0n),
+    Bool.and(
+      Nat.is_gt(nkv, 0n),
+      Bool.and(
+        Nat.is_eq(Nat.mod(nh, nkv), 0n),
+        Bool.and(
+          Nat.is_eq(dh, 128n),
+          Nat.is_le(Nat.div(nh, nkv), 16n)
+        )
+      )
+    )
+  )
+
+def q4_dflash2_tap_in_bounds(+tap_id: Nat, +n_layers: Nat) -> Bool:
+  Nat.is_lt(tap_id, n_layers)
+
+# Width of a DFlash2 drafter projection over `heads` attention heads of `dh` channels.
+# rusty-bends: total
+def q4_dflash2_proj_dim(+heads: Nat, +dh: Nat) -> Nat:
+  Nat.mul(heads, dh)
+
+# Query heads sharing one KV head (nh / nkv): the trunk's and the MTP head's grouped attention,
+# and the DFlash2 drafter's.
+def q4_attn_group(+nh: Nat, +nkv: Nat) -> Nat:
+  Nat.div(nh, nkv)
+
+# ============================================================================
+# 7. Laws and proofs
+# ============================================================================
+
+# promise: hyper-connection configs with zero streams are always rejected.
+# harm: a zero-stream config would allocate empty residual tensors and divide by zero in stream mixing.
+# catches: the hc_count >= 2 guard dropped (allowing hc_count == 0)
+law q4_hc_zero_streams_rejected:
+  for +lr: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(0n, lr, h) == False{} : Bool}
+
+def q4_hc_zero_streams_rejected(lr, h):
+  {==}
+
+# promise: hyper-connection configs with a single stream are always rejected.
+# harm: Qwen4 gated residual blocks require at least two parallel streams to mix and inject.
+# catches: hc_count >= 2 weakened to hc_count >= 1
+law q4_hc_one_stream_rejected:
+  for +lr: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(1n, lr, h) == False{} : Bool}
+
+def q4_hc_one_stream_rejected(lr, h):
+  {==}
+
+# promise: hyper-connection configs with zero bottleneck rank are always rejected.
+# harm: a zero low-rank projection would produce empty intermediate GEMMs in the graph compiler.
+# catches: the hc_lowrank > 0 guard dropped
+law q4_hc_zero_lowrank_rejected:
+  for +hc: Nat
+  for +h: Nat
+  {q4_hc_dims_valid(hc, 0n, h) == False{} : Bool}
+
+def q4_hc_zero_lowrank_rejected(hc, h):
+  q4_bool_and_false_r(Nat.is_ge(hc, 2n))
+
+# promise: valid aligned hyper-connection dimensions are accepted.
+# harm: an overly strict guard would refuse valid Qwen4 checkpoints at load time.
+# catches: q4_hc_dims_valid returning False unconditionally
+law q4_hc_valid_liveness:
+  {q4_hc_dims_valid(4n, 256n, 2048n) == True{} : Bool}
+
+def q4_hc_valid_liveness():
+  {==}
+
+# promise: the widened hyper-connection stream width holds every one of the hc_count residual streams of hidden channels.
+# harm: a narrowed stream allocation would overrun when writing parallel residual branches.
+# catches: the stream count dropped (min(hc_count, 1) * hidden, one stream's width)
+law q4_hc_stream_dim_covers_streams:
+  for +hc: Nat
+  for +h: Nat
+  {Nat.is_le(Nat.mul(hc, h), q4_hc_stream_dim(hc, h)) == True{} : Bool}
+
+def q4_hc_stream_dim_covers_streams(hc, h):
+  L.nat_le_refl(Nat.mul(hc, h))
+
+# promise: the widened hyper-connection stream width never exceeds hc_count * hidden.
+# harm: over-allocating stream width would break layer weight dimensions and waste HBM.
+# catches: an extra hidden stream added beyond hc_count * hidden
+law q4_hc_stream_dim_le_prod:
+  for +hc: Nat
+  for +h: Nat
+  {Nat.is_le(q4_hc_stream_dim(hc, h), Nat.mul(hc, h)) == True{} : Bool}
+
+def q4_hc_stream_dim_le_prod(hc, h):
+  L.nat_le_refl(Nat.mul(hc, h))
+
+# promise: a row block's byte count holds every element of every row.
+# harm: an undersized prefill residual or PLE staging buffer would let a tile's launch write past its suballocation into the next buffer.
+# catches: the element size dropped (width * rows)
+law q4_rows_bytes_covers:
+  for +w: Nat
+  for +r: Nat
+  for +e: Nat
+  {Nat.is_le(Nat.mul(Nat.mul(w, r), e), q4_rows_bytes(w, r, e)) == True{} : Bool}
+
+def q4_rows_bytes_covers(w, r, e):
+  L.nat_le_refl(Nat.mul(Nat.mul(w, r), e))
+
+# promise: a row block's byte count never exceeds width * rows * elem bytes.
+# harm: an oversized staging buffer wastes HBM and lowers the largest context the plan admits.
+# catches: one extra row planned (width * (rows + 1) * elem)
+law q4_rows_bytes_within:
+  for +w: Nat
+  for +r: Nat
+  for +e: Nat
+  {Nat.is_le(q4_rows_bytes(w, r, e), Nat.mul(Nat.mul(w, r), e)) == True{} : Bool}
+
+def q4_rows_bytes_within(w, r, e):
+  L.nat_le_refl(Nat.mul(Nat.mul(w, r), e))
+
+def q4_bool_and_and_not(+g: Bool, +x: Bool) -> {Bool.and(Bool.and(g, x), Bool.not(x)) == False{} : Bool}:
+  match g x:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: a stream count that folds divides 64, so it is a power of two and 1 / hc_count is exact in BF16.
+# harm: folding 1/3 (or any other non-power-of-two) into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
+# catches: the power-of-two test dropped (folds 3); also a multiple-of-4 test (folds 100) and an even-and-not-a-multiple-of-3 test (folds 10)
+law q4_hc_fold_only_pow2:
+  for +hc: Nat
+  {Bool.and(q4_hc_fold_exact(hc), Bool.not(Nat.is_eq(Nat.mod(64n, hc), 0n))) == False{} : Bool}
+
+def q4_hc_fold_only_pow2(hc):
+  q4_bool_and_and_not(Nat.is_gt(hc, 0n), Nat.is_eq(Nat.mod(64n, hc), 0n))
+
+# promise: the power-of-two stream counts 2 and 4 may be folded into BF16 weights.
+# harm: refusing them would block the released 4-stream checkpoint at load.
+# catches: q4_hc_fold_exact returning False for every count
+law q4_hc_fold_accepts_pow2:
+  {Bool.and(q4_hc_fold_exact(2n), q4_hc_fold_exact(4n)) == True{} : Bool}
+
+def q4_hc_fold_accepts_pow2():
+  {==}
+
+# promise: PLE configs with zero conv kernel size are always rejected.
+# harm: a zero-tap conv1d kernel would allocate an empty weight tensor and fail graph compilation.
+# catches: conv_k >= 1 guard dropped from q4_ple_dims_valid
+law q4_ple_zero_conv_rejected:
+  for +ed: Nat
+  for +ns: Nat
+  for +hpn: Nat
+  {q4_ple_dims_valid(ed, ns, hpn, 0n) == False{} : Bool}
+
+def q4_ple_zero_conv_rejected(ed, ns, hpn):
+  %q4_false_eq_and_r(Nat.is_ge(hpn, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_ge(ns, 2n))
+
+# promise: PLE configs with zero embedding dimension are always rejected.
+# harm: a zero-width PLE embedding would allocate an empty tensor and zero-size projections.
+# catches: ple_embed_dim > 0 guard dropped from q4_ple_dims_valid
+law q4_ple_zero_embed_rejected:
+  for +ns: Nat
+  for +hpn: Nat
+  for +ck: Nat
+  {q4_ple_dims_valid(0n, ns, hpn, ck) == False{} : Bool}
+
+def q4_ple_zero_embed_rejected(ns, hpn, ck):
+  %q4_false_eq_and_r(Nat.is_ge(ck, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), Bool.and(Nat.is_ge(hpn, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_ge(hpn, 1n)) : {Bool.and(Nat.is_ge(ns, 2n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_ge(ns, 2n))
+
+# promise: valid PLE n-gram and convolution dimensions are accepted.
+# harm: an overly strict PLE guard would reject Qwen4-35B-A3B at load time.
+# catches: q4_ple_dims_valid returning False unconditionally
+law q4_ple_dims_liveness:
+  {q4_ple_dims_valid(2048n, 3n, 8n, 4n) == True{} : Bool}
+
+def q4_ple_dims_liveness():
+  {==}
+
+# promise: zero shard row count is always rejected by the PLE shard bounds check.
+# harm: dividing an n-gram row index by zero shard rows would map every lookup to shard 0 out of bounds.
+# catches: shard_rows > 0 guard dropped
+law q4_ple_zero_shard_rows_rejected:
+  for +row: Nat
+  for +parts: Nat
+  {q4_ple_bounds_ok(row, parts, 0n) == False{} : Bool}
+
+def q4_ple_zero_shard_rows_rejected(row, parts):
+  match parts:
+    case 0n: {==}
+    case 1n+_: {==}
+
+# promise: zero shard count is always rejected by the PLE shard bounds check.
+# harm: indexing into an empty shard array would panic or read invalid memory.
+# catches: Nat.is_lt replaced by Nat.is_le in q4_ple_bounds_ok
+law q4_ple_zero_parts_rejected:
+  for +row: Nat
+  for +srows: Nat
+  {q4_ple_bounds_ok(row, 0n, srows) == False{} : Bool}
+
+def q4_lt_zero_false(n: Nat) -> {False{} == Nat.is_lt(n, 0n) : Bool}:
+  match n:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def q4_ple_zero_parts_rejected(row, srows):
+  %q4_lt_zero_false(Nat.div(row, srows)) : {Bool.and(Nat.is_gt(srows, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(srows, 0n))
+
+# promise: whenever a PLE row passes the shard bounds check, its shard index is strictly below split_parts.
+# harm: an out-of-range shard index would panic or read past the safetensors shard table.
+# catches: q4_ple_shard_of adding 1 to the quotient
+law q4_ple_shard_in_bounds:
+  for +row: Nat
+  for +parts: Nat
+  for +sp: Nat
+  for h: {q4_ple_bounds_ok(row, parts, 1n+sp) == True{} : Bool}
+  {Nat.is_lt(q4_ple_shard_of(row, 1n+sp), parts) == True{} : Bool}
+
+def q4_ple_shard_in_bounds(row, parts, sp, h):
+  h
+
+# promise: for any positive shard size, the within-shard row index is strictly less than shard_rows.
+# harm: reading past the end of a shard tensor would read adjacent weights or fault.
+# catches: q4_ple_in_shard returning row instead of row % shard_rows
+law q4_ple_in_shard_in_bounds:
+  for +row: Nat
+  for +sp: Nat
+  {Nat.is_lt(q4_ple_in_shard(row, 1n+sp), 1n+sp) == True{} : Bool}
+
+def q4_ple_in_shard_in_bounds(row, sp):
+  L.nat_mod_lt(row, sp)
+
+# promise: shard index and within-shard offset reconstruct the exact flat n-gram row index.
+# harm: mismatched shard division and remainder would fetch the wrong n-gram embedding rows and corrupt logits.
+# catches: q4_ple_in_shard using div instead of mod
+law q4_ple_shard_reconstruct:
+  for +row: Nat
+  for +sp: Nat
+  {Nat.add(Nat.mul(q4_ple_shard_of(row, 1n+sp), 1n+sp), q4_ple_in_shard(row, 1n+sp)) == row : Nat}
+
+def q4_ple_shard_reconstruct(row, sp):
+  L.nat_div_mod_r(row, sp)
+
+# promise: row 0 is always accepted for any positive shard count and shard size.
+# harm: an overly strict bounds check could reject valid lookups in shard 0.
+# catches: q4_ple_bounds_ok returning False unconditionally
+law q4_ple_bounds_liveness:
+  for +pp: Nat
+  for +sp: Nat
+  {q4_ple_bounds_ok(0n, 1n+pp, 1n+sp) == True{} : Bool}
+
+def q4_ple_bounds_liveness(pp, sp):
+  {==}
+
+# promise: the PLE dilated conv state holds at least (conv_k - 1) * dilation history slots, the whole reach of the dilated taps.
+# harm: a shorter rolling state would drop causal convolution taps and corrupt layer 1 outputs.
+# catches: q4_ple_conv_state_len dropping the dilation factor (conv_k - 1 slots)
+law q4_ple_conv_state_ge_taps:
+  for +k: Nat
+  for +dp: Nat
+  {Nat.is_le(Nat.mul(k, 1n+dp), q4_ple_conv_state_len(1n+k, 1n+dp)) == True{} : Bool}
+
+def q4_ple_conv_state_ge_taps(k, dp):
+  %Equal.sym(Nat, Nat.sub(k, 0n), k, L.nat_sub_zero_r(k)) : {Nat.is_le(Nat.mul(k, 1n+dp), Nat.mul(_, 1n+dp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(k, 1n+dp))
+
+# promise: the PLE dilated conv state never exceeds (conv_k - 1) * dilation slots.
+# harm: an oversized state length would desync the rolling conv window offset from the checkpoint.
+# catches: using conv_k instead of conv_k - 1
+law q4_ple_conv_state_le_exact:
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(q4_ple_conv_state_len(k, d), Nat.mul(Nat.sub(k, 1n), d)) == True{} : Bool}
+
+def q4_ple_conv_state_le_exact(k, d):
+  L.nat_le_refl(Nat.mul(Nat.sub(k, 1n), d))
+
+# promise: QSA configs with compress_ratio == 0 are always rejected.
+# harm: a zero compression ratio would divide by zero when grouping tokens into index blocks.
+# catches: the compress_ratio > 0 guard and the budget % compress_ratio check both dropped (the guard alone is backed up by the check, since budget % 0 = budget)
+law q4_qsa_zero_ratio_rejected:
+  for +nh: Nat
+  for +nkv: Nat
+  for +hd: Nat
+  for +rd: Nat
+  for +b: Nat
+  {q4_qsa_dims_valid(nh, nkv, hd, rd, b, 0n) == False{} : Bool}
+
+def q4_qsa_zero_ratio_rejected(nh, nkv, hd, rd, b):
+  %q4_false_eq_and_r(Nat.is_le(rd, hd)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), Bool.and(Nat.is_gt(hd, 0n), _))) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_gt(hd, 0n)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_eq(nkv, 1n)) : {Bool.and(Nat.is_gt(nh, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(nh, 0n))
+
+# promise: QSA configs where rotary_dim exceeds indexer head_dim are always rejected.
+# harm: applying partial RoPE wider than the indexer head would read and write past the head buffer.
+# catches: rotary_dim <= head_dim guard dropped
+law q4_qsa_rotary_overflow_rejected:
+  for +nh: Nat
+  for +nkv: Nat
+  for +hd: Nat
+  for +extra: Nat
+  for +b: Nat
+  for +cr: Nat
+  {q4_qsa_dims_valid(nh, nkv, hd, Nat.add(hd, 1n+extra), b, cr) == False{} : Bool}
+
+def q4_qsa_rotary_overflow_rejected(nh, nkv, hd, extra, b, cr):
+  %q4_le_add_succ_false(hd, extra) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), Bool.and(Nat.is_gt(hd, 0n), Bool.and(_, Bool.and(Nat.is_gt(cr, 0n), Bool.and(Nat.is_gt(b, 0n), Nat.is_eq(Nat.mod(b, cr), 0n))))))) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_gt(hd, 0n)) : {Bool.and(Nat.is_gt(nh, 0n), Bool.and(Nat.is_eq(nkv, 1n), _)) == False{} : Bool}
+  %q4_false_eq_and_r(Nat.is_eq(nkv, 1n)) : {Bool.and(Nat.is_gt(nh, 0n), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_gt(nh, 0n))
+
+# promise: valid QSA indexer dimensions are accepted.
+# harm: an overly strict QSA guard would refuse Qwen4-35B-A3B at load time.
+# catches: q4_qsa_dims_valid returning False unconditionally
+law q4_qsa_dims_liveness:
+  {q4_qsa_dims_valid(4n, 1n, 128n, 64n, 2048n, 4n) == True{} : Bool}
+
+def q4_qsa_dims_liveness():
+  {==}
+
+# promise: complete QSA compression groups plus the unfinished tail always partition all valid tokens exactly.
+# harm: losing or double-counting tokens between compressed groups and the rolling tail would corrupt attention masks.
+# catches: q4_qsa_tail_len returning 0 instead of valid_tokens % compress_ratio
+law q4_qsa_partition_conserved:
+  for +n: Nat
+  for +rp: Nat
+  {Nat.add(Nat.mul(q4_qsa_complete_groups(n, 1n+rp), 1n+rp), q4_qsa_tail_len(n, 1n+rp)) == n : Nat}
+
+def q4_qsa_partition_conserved(n, rp):
+  L.nat_div_mod_r(n, rp)
+
+# promise: the QSA rolling tail always holds strictly fewer than compress_ratio tokens.
+# harm: a full group left in the tail would overflow the fixed tail buffer instead of flushing to compressed keys.
+# catches: q4_qsa_tail_len returning compress_ratio instead of mod
+law q4_qsa_tail_lt_ratio:
+  for +n: Nat
+  for +rp: Nat
+  {Nat.is_lt(q4_qsa_tail_len(n, 1n+rp), 1n+rp) == True{} : Bool}
+
+def q4_qsa_tail_lt_ratio(n, rp):
+  L.nat_mod_lt(n, rp)
+
+# promise: QSA never enables sparse pruning while the visible causal prefix fits within the token budget.
+# harm: pruning keys at or below budget would drop valid tokens that exact QSA must attend to.
+# catches: Nat.is_gt replaced by Nat.is_ge in q4_qsa_use_sparse
+law q4_qsa_dense_within_budget:
+  for +n: Nat
+  for +extra: Nat
+  {q4_qsa_use_sparse(n, Nat.add(n, extra)) == False{} : Bool}
+
+def q4_qsa_dense_within_budget(n, extra):
+  q4_gt_le_false(n, extra)
+
+# promise: QSA enables sparse selection as soon as the visible prefix exceeds the token budget.
+# harm: failing to switch to sparse mode past budget would degrade long-context attention to O(N) and diverge from Qwen4.
+# catches: q4_qsa_use_sparse returning False unconditionally
+law q4_qsa_sparse_above_budget:
+  for +b: Nat
+  for +extra: Nat
+  {q4_qsa_use_sparse(Nat.add(b, 1n+extra), b) == True{} : Bool}
+
+def q4_qsa_sparse_above_budget(b, extra):
+  q4_gt_add_succ_true(b, extra)
+
+# promise: a zero shared-expert width is accepted for MoE models without a shared expert.
+# harm: refusing sf == 0 would block Qwen3-30B-A3B and other shared-expert-free MoE checkpoints.
+# catches: adding sf > 0 to q4_moe_shared_valid
+law q4_moe_shared_zero_allowed:
+  {q4_moe_shared_valid(0n) == True{} : Bool}
+
+def q4_moe_shared_zero_allowed():
+  {==}
+
+# promise: any shared-expert width that is not a multiple of 128 channels is rejected.
+# harm: unaligned shared-expert widths would violate the 128-channel TPC activation vector block.
+# catches: the alignment checked modulo 64 instead of 128 in q4_moe_shared_valid
+law q4_moe_shared_unaligned_rejected:
+  for +sf: Nat
+  for h: {Nat.is_eq(Nat.mod(sf, 128n), 0n) == False{} : Bool}
+  {q4_moe_shared_valid(sf) == False{} : Bool}
+
+def q4_moe_shared_unaligned_rejected(sf, h):
+  h
+
+# promise: every shared-expert width that is a multiple of 128 channels is accepted.
+# harm: refusing an aligned shared expert would block checkpoints the kernels can run.
+# catches: q4_moe_shared_valid accepting only sf == 0
+law q4_moe_shared_aligned_allowed:
+  for +q: Nat
+  {q4_moe_shared_valid(Nat.mul(q, 128n)) == True{} : Bool}
+
+def q4_moe_shared_aligned_allowed(q):
+  %Equal.sym(Nat, Nat.mod(Nat.mul(q, 128n), 128n), 0n, L.nat_mod_mul(q, 127n)) : {Nat.is_eq(_, 0n) == True{} : Bool}
+  {==}
+
+# promise: the wide MoE intermediate width holds all ne routed experts of width ef and the shared expert of width sf side by side.
+# harm: under-sizing the dense-masked MLP would truncate routed or shared expert channels, or overlap them, and corrupt outputs.
+# catches: Nat.add replaced by Nat.max in q4_moe_wide_inter
+law q4_moe_wide_covers_both:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(Nat.add(Nat.mul(ne, ef), sf), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_wide_covers_both(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: the wide MoE intermediate width never exceeds the routed experts and the shared expert side by side, the channels the packed weights hold.
+# harm: a wider dense-masked MLP would read GEMM weight channels past the packed experts.
+# catches: a 128-channel pad added to q4_moe_wide_inter
+law q4_moe_wide_within:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_wide_inter(ne, ef, sf), Nat.add(Nat.mul(ne, ef), sf)) == True{} : Bool}
+
+def q4_moe_wide_within(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: the device dense-GEMM MLP width never exceeds the full wide MoE width.
+# harm: allocating more dense MLP channels in routed mode than in dense-masked mode would waste HBM or mis-size buffers.
+# catches: routed arm returning ne * ef + sf + 1 instead of sf
+law q4_moe_device_le_wide:
+  for routed: Bool
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_device_inter(routed, ne, ef, sf), q4_moe_wide_inter(ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_le_wide(routed, ne, ef, sf):
+  match routed:
+    case True{}:
+      L.nat_add_le_l(Nat.mul(ne, ef), sf)
+    case False{}:
+      L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: in routed mode the device dense-GEMM MLP width holds the shared expert's sf channels.
+# harm: a narrower dense MLP would drop shared-expert channels from every MoE layer's output.
+# catches: the routed arm of q4_moe_device_inter returning 0 (the shared expert dropped)
+law q4_moe_device_routed_covers_shared:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(sf, q4_moe_device_inter(True{}, ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_routed_covers_shared(ne, ef, sf):
+  L.nat_le_refl(sf)
+
+# promise: in routed mode the device dense-GEMM MLP width never exceeds the shared expert's sf channels, the only ones packed for it.
+# harm: a wider routed dense MLP would size its GEMMs past the packed shared-expert weights and fail the load or read past them.
+# catches: the routed arm of q4_moe_device_inter returning the full wide width
+law q4_moe_device_routed_within:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(q4_moe_device_inter(True{}, ne, ef, sf), sf) == True{} : Bool}
+
+def q4_moe_device_routed_within(ne, ef, sf):
+  L.nat_le_refl(sf)
+
+# promise: in dense-masked mode the device MLP width holds every routed expert and the shared expert side by side.
+# harm: a narrower dense-masked MLP would drop routed or shared expert channels from every MoE layer's output.
+# catches: the dense arm of q4_moe_device_inter returning sf alone (the routed experts dropped)
+law q4_moe_device_dense_covers_all:
+  for +ne: Nat
+  for +ef: Nat
+  for +sf: Nat
+  {Nat.is_le(Nat.add(Nat.mul(ne, ef), sf), q4_moe_device_inter(False{}, ne, ef, sf)) == True{} : Bool}
+
+def q4_moe_device_dense_covers_all(ne, ef, sf):
+  L.nat_le_refl(Nat.add(Nat.mul(ne, ef), sf))
+
+# promise: DFlash2 drafter configs with zero KV heads are always rejected.
+# harm: zero KV heads would divide by zero when computing GQA group size.
+# catches: the nkv > 0 guard and the nh % nkv check both dropped in q4_dflash2_heads_valid (the guard alone is backed up by the check, since nh % 0 = nh)
+law q4_dflash2_zero_kv_rejected:
+  for +nh: Nat
+  for +dh: Nat
+  {q4_dflash2_heads_valid(nh, 0n, dh) == False{} : Bool}
+
+def q4_dflash2_zero_kv_rejected(nh, dh):
+  match nh:
+    case 0n: {==}
+    case 1n+_: {==}
+
+# promise: DFlash2 accepts both the 16Q/2KV (Qwen4) and 32Q/8KV (Qwen3.6) head geometries.
+# harm: an overly restrictive head check would block either Qwen4 or Qwen3.6 DFlash2 drafters.
+# catches: q4_dflash2_heads_valid pinning nkv == 8 or returning False
+law q4_dflash2_heads_liveness:
+  {Bool.and(q4_dflash2_heads_valid(16n, 2n, 128n), q4_dflash2_heads_valid(32n, 8n, 128n)) == True{} : Bool}
+
+def q4_dflash2_heads_liveness():
+  {==}
+
+# promise: a DFlash2 projection width holds every one of its heads' channels.
+# harm: a narrowed q / k / v projection would make the graph write past its tensors or the packer refuse the checkpoint's weights.
+# catches: the head count dropped (returning dh, one head's width)
+law q4_dflash2_proj_dim_covers_heads:
+  for +n: Nat
+  for +d: Nat
+  {Nat.is_le(Nat.mul(n, d), q4_dflash2_proj_dim(n, d)) == True{} : Bool}
+
+def q4_dflash2_proj_dim_covers_heads(n, d):
+  L.nat_le_refl(Nat.mul(n, d))
+
+# promise: a DFlash2 projection width never exceeds heads * dh channels.
+# harm: a wider projection would no longer match the checkpoint's weight shapes and would waste HBM.
+# catches: an extra head added ((heads + 1) * dh)
+law q4_dflash2_proj_dim_within:
+  for +n: Nat
+  for +d: Nat
+  {Nat.is_le(q4_dflash2_proj_dim(n, d), Nat.mul(n, d)) == True{} : Bool}
+
+def q4_dflash2_proj_dim_within(n, d):
+  L.nat_le_refl(Nat.mul(n, d))
+
+# promise: a query group times the KV head count never exceeds the query heads.
+# harm: an oversized group would lay out more query rows per KV head than the projection holds, reading past it.
+# catches: the group rounded up (ceil(nh / nkv)) instead of down
+law q4_attn_group_within:
+  for +nh: Nat
+  for +kp: Nat
+  {Nat.is_le(Nat.mul(q4_attn_group(nh, 1n+kp), 1n+kp), nh) == True{} : Bool}
+
+def q4_attn_group_within(nh, kp):
+  L.nat_align_down_le(nh, kp)
+
+# promise: when the query heads are a multiple of the KV heads, the groups cover every query head.
+# harm: an undersized group would drop query heads from attention, changing the drafts.
+# catches: the group fixed at 1 query head per KV head
+law q4_attn_group_covers:
+  for +g: Nat
+  for +kp: Nat
+  {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(q4_attn_group(Nat.mul(g, 1n+kp), 1n+kp), 1n+kp)) == True{} : Bool}
+
+def q4_attn_group_covers(g, kp):
+  %Equal.sym(Nat, Nat.div(Nat.mul(g, 1n+kp), 1n+kp), g, L.nat_div_mul(g, kp)) : {Nat.is_le(Nat.mul(g, 1n+kp), Nat.mul(_, 1n+kp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(g, 1n+kp))
+
+# promise: the QSA indexer projection width holds every query and key head of the indexer.
+# harm: a narrowed projection would make the indexer's split read past its tensor or the packer refuse the checkpoint's index_qk_proj.
+# catches: the key heads dropped (n_heads * head_dim)
+law q4_qsa_proj_dim_covers_heads:
+  for +n: Nat
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(Nat.mul(Nat.add(n, k), d), q4_qsa_proj_dim(n, k, d)) == True{} : Bool}
+
+def q4_qsa_proj_dim_covers_heads(n, k, d):
+  L.nat_le_refl(Nat.mul(Nat.add(n, k), d))
+
+# promise: the QSA indexer projection width never exceeds (n_heads + kv_heads) * head_dim.
+# harm: a wider projection would no longer match the checkpoint's index_qk_proj shape and would waste HBM.
+# catches: an extra head added ((n_heads + kv_heads + 1) * head_dim)
+law q4_qsa_proj_dim_within:
+  for +n: Nat
+  for +k: Nat
+  for +d: Nat
+  {Nat.is_le(q4_qsa_proj_dim(n, k, d), Nat.mul(Nat.add(n, k), d)) == True{} : Bool}
+
+def q4_qsa_proj_dim_within(n, k, d):
+  L.nat_le_refl(Nat.mul(Nat.add(n, k), d))
+
+# promise: any DFlash2 target layer tap index at or past n_layers is rejected.
+# harm: tapping a non-existent target layer would index past the target layer array during context capture.
+# catches: Nat.is_lt changed to Nat.is_le in q4_dflash2_tap_in_bounds
+law q4_dflash2_tap_oob_rejected:
+  for +nl: Nat
+  for +extra: Nat
+  {q4_dflash2_tap_in_bounds(Nat.add(nl, extra), nl) == False{} : Bool}
+
+def q4_dflash2_tap_oob_rejected(nl, extra):
+  Equal.sym(Bool, False{}, Nat.is_lt(Nat.add(nl, extra), nl), q4_lt_add_r_false(nl, extra))
+
+# promise: layer 0 is accepted as a DFlash2 tap whenever the target has at least one layer.
+# harm: an overly strict tap check would refuse valid target_layer_ids.
+# catches: q4_dflash2_tap_in_bounds returning False unconditionally
+law q4_dflash2_tap_liveness:
+  for +nlp: Nat
+  {q4_dflash2_tap_in_bounds(0n, 1n+nlp) == True{} : Bool}
+
+def q4_dflash2_tap_liveness(nlp):
+  {==}
+
+def q4_le_implies_lt_succ(p: Nat, q: Nat, h: {Nat.is_le(p, q) == True{} : Bool}) -> {Nat.is_lt(p, 1n+q) == True{} : Bool}:
+  match p:
+    case 0n: {==}
+    case 1n+pp:
+      match q:
+        case 0n: L.bool_absurd({Nat.is_lt(1n+pp, 1n) == True{} : Bool}, h)
+        case 1n+qq: q4_le_implies_lt_succ(pp, qq, h)
+
+def q4_lt_refl_false(a: Nat) -> {Nat.is_lt(a, a) == False{} : Bool}:
+  match a:
+    case 0n: {==}
+    case 1n+p: q4_lt_refl_false(p)
+
+def q4_align128_ge_absurd(
+  +x: Nat,
+  +a: Nat,
+  +q: Nat,
+  +r: Nat,
+  hb: {Nat.is_lt(q, x) == True{} : Bool},
+  hr_lt: {Nat.is_lt(r, 128n) == True{} : Bool},
+  h_eq: {Nat.add(q, r) == a : Nat},
+  ha: {a == Nat.add(x, 127n) : Nat}
+) -> {Nat.is_le(x, q) == True{} : Bool}:
+  hr_le = Equal.trans(Bool, Nat.is_le(r, 127n), Nat.is_lt(r, 128n), True{}, Equal.sym(Bool, Nat.is_lt(r, 128n), Nat.is_le(r, 127n), L.nat_lt_succ_eq_le(r, 127n)), hr_lt)
+  h_sum_lt = L.nat_add_lt_le_mono(q, x, r, 127n, hb, hr_le)
+  h_qr_a = L.nat_lt_subst_r(Nat.add(q, r), Nat.add(x, 127n), a, Equal.sym(Nat, a, Nat.add(x, 127n), ha), h_sum_lt)
+  h_aa_lt = L.nat_lt_subst_l(Nat.add(q, r), a, a, h_eq, h_qr_a)
+  h_false = Equal.trans(Bool, True{}, Nat.is_lt(a, a), False{}, Equal.sym(Bool, Nat.is_lt(a, a), True{}, h_aa_lt), q4_lt_refl_false(a))
+  L.bool_absurd_tf({Nat.is_le(x, q) == True{} : Bool}, h_false)
+
+def q4_align128_ge_case(+x: Nat, b: Bool, hb: {Nat.is_lt(Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n), x) == b : Bool}) -> {Nat.is_le(x, Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n)) == True{} : Bool}:
+  match b:
+    case False{}:
+      L.nat_not_lt_imp_le(Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n), x, hb)
+    case True{}:
+      q4_align128_ge_absurd(
+        x,
+        Nat.add(x, 127n),
+        Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n),
+        Nat.mod(Nat.add(x, 127n), 128n),
+        hb,
+        L.nat_mod_lt(Nat.add(x, 127n), 127n),
+        L.nat_div_mod_r(Nat.add(x, 127n), 127n),
+        {==}
+      )
+
+# promise: a zero 1-based PLE layer id is always rejected.
+# harm: accepting 0 for a 1-based ple_layer_id would underflow when converting to a 0-based layer index.
+# catches: the 0 < ple_id guard (Nat.is_lt(0n, ple_id)) dropped in q4_ple_layer_id_valid
+law q4_ple_layer_id_zero_rejected:
+  for +nl: Nat
+  {q4_ple_layer_id_valid(0n, nl) == False{} : Bool}
+
+def q4_ple_layer_id_zero_rejected(nl):
+  {==}
+
+# promise: any 1-based PLE layer id past n_layers is always rejected.
+# harm: an out-of-range ple_layer_id would never match any decoder layer or index past the layer array.
+# catches: Nat.is_le(ple_id, n_layers) guard dropped in q4_ple_layer_id_valid
+law q4_ple_layer_id_oob_rejected:
+  for +nl: Nat
+  for +extra: Nat
+  {q4_ple_layer_id_valid(Nat.add(nl, 1n+extra), nl) == False{} : Bool}
+
+def q4_ple_layer_id_oob_rejected(nl, extra):
+  %q4_le_add_succ_false(nl, extra) : {Bool.and(Nat.is_lt(0n, Nat.add(nl, 1n+extra)), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_lt(0n, Nat.add(nl, 1n+extra)))
+
+# promise: converting any valid 1-based PLE layer id produces a 0-based index strictly below n_layers.
+# harm: an off-by-one conversion would index past the decoder layer table during PLE binding.
+# catches: Nat.pred dropped in q4_ple_layer_idx
+law q4_ple_layer_idx_in_bounds:
+  for +pid: Nat
+  for +nl: Nat
+  for h: {q4_ple_layer_id_valid(pid, nl) == True{} : Bool}
+  {Nat.is_lt(q4_ple_layer_idx(pid), nl) == True{} : Bool}
+
+def q4_ple_layer_idx_in_bounds(pid, nl, h):
+  match pid:
+    case 0n:
+      L.bool_absurd({Nat.is_lt(0n, nl) == True{} : Bool}, h)
+    case 1n+p:
+      match nl:
+        case 0n:
+          L.bool_absurd({Nat.is_lt(Nat.sub(p, 0n), 0n) == True{} : Bool}, h)
+        case 1n+q:
+          %Equal.sym(Nat, Nat.sub(p, 0n), p, L.nat_sub_zero_r(p)) : {Nat.is_lt(_, 1n+q) == True{} : Bool}
+          q4_le_implies_lt_succ(p, q, h)
+
+# promise: every 1-based PLE layer id from 1 up to n_layers is accepted.
+# harm: refusing a valid ple_layer_id would refuse a checkpoint the engine runs, and leave the index law about no id.
+# catches: q4_ple_layer_id_valid returning False unconditionally
+law q4_ple_layer_id_valid_within:
+  for +p: Nat
+  for +e: Nat
+  {q4_ple_layer_id_valid(1n+p, Nat.add(1n+p, e)) == True{} : Bool}
+
+def q4_ple_layer_id_valid_within(p, e):
+  L.nat_add_le_r(1n+p, e)
+
+# promise: the 0-based layer index of 1-based PLE layer id p + 1 is p, the layer the checkpoint names.
+# harm: an index that stays in bounds but names another layer binds PLE to the wrong decoder layer.
+# catches: q4_ple_layer_idx returning 0 (every PLE bound to the first layer)
+law q4_ple_layer_idx_exact:
+  for +p: Nat
+  {q4_ple_layer_idx(1n+p) == p : Nat}
+
+def q4_ple_layer_idx_exact(p):
+  L.nat_sub_zero_r(p)
+
+# promise: the QSA gather slot count is always a multiple of 128.
+# harm: an unaligned gather buffer breaks gaudium_qsa_gather and gaudium_qsa_sp_softmax's 128-slot VPERM blocks.
+# catches: 128-slot alignment removed from q4_qsa_gather_slots
+law q4_qsa_gather_slots_aligned:
+  for +nblk: Nat
+  {Nat.mod(q4_qsa_gather_slots(nblk), 128n) == 0n : Nat}
+
+def q4_qsa_gather_slots_aligned(nblk):
+  L.nat_mod_mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 127n)
+
+# promise: the QSA gather slot count always holds all 4*nblk block slots plus the 4 tail slots.
+# harm: under-sizing the gather buffer would truncate tail tokens or fail the Synapse glue size check.
+# catches: + 4n dropped from q4_qsa_gather_slots
+law q4_qsa_gather_slots_covers_budget:
+  for +nblk: Nat
+  {Nat.is_le(Nat.add(Nat.mul(4n, nblk), 4n), q4_qsa_gather_slots(nblk)) == True{} : Bool}
+
+def q4_qsa_gather_slots_covers_budget(nblk):
+  q4_align128_ge_case(
+    Nat.add(Nat.mul(4n, nblk), 4n),
+    Nat.is_lt(
+      Nat.mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 128n),
+      Nat.add(Nat.mul(4n, nblk), 4n)
+    ),
+    {==}
+  )
+
+# ============================================================================
+# Engine runtime: prefill tiles, the readout row, recurrent-state pairs
+# ============================================================================
+
+# One less than the ladder tile for `n` rows: the widest of 64, 32, 16, 8 and 4 rows that is not
+# above `n`, else 1 row. The ladder keeps the set of compiled tile widths small; any width runs.
+def q4_ladder_pred(+n: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))))
+
+# Prompt rows the next prefill tile carries: the ladder tile for the rows `left`, at most `cap`
+# (the planned tile). Exact rows, never padded: the recurrent state would take the padding in.
+def q4_tile_take(+left: Nat, +cap: Nat) -> Nat:
+  Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap))))
+
+# Byte offset of the last row of a tile of `rows` rows of `row_bytes` bytes each (the activation
+# buffers are row-major `{width, rows}`).
+def q4_last_row_off(+rows: Nat, +row_bytes: Nat) -> Nat:
+  Nat.mul(Nat.sub(rows, 1n), row_bytes)
+
+# The buffer of a recurrent-state pair a pass binds: side `out` (False: the pass's input, True:
+# its output) at state parity `p` (False: buffer 0 is the input).
+def q4_pair_slot(out: Bool, p: Bool) -> Bool:
+  Bool.xor(out, p)
+
+# The state parity of the pass after a pass at parity `p`.
+def q4_next_parity(p: Bool) -> Bool:
+  Bool.not(p)
+
+# promise: a prefill tile never carries more prompt rows than are left.
+# harm: a tile past the prompt's end reads ids past the prompt and writes KV and recurrent state for tokens that do not exist.
+# catches: the rows-left bound dropped (the ladder tile of the cap alone)
+law q4_tile_take_le_left:
+  for +left: Nat
+  for +cap: Nat
+  {Nat.is_le(q4_tile_take(left, cap), left) == True{} : Bool}
+
+def q4_tile_take_le_left(left, cap):
+  L.nat_le_trans(Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), Nat.min(left, cap), left, L.nat_min_le_l(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), L.nat_min_le_l(left, cap))
+
+# promise: a prefill tile never carries more rows than the planned tile, whose row buffers it writes.
+# harm: a wider tile writes its activations past the end of the planned row buffers.
+# catches: the cap dropped (the ladder tile of the rows left alone)
+law q4_tile_take_le_cap:
+  for +left: Nat
+  for +cap: Nat
+  {Nat.is_le(q4_tile_take(left, cap), cap) == True{} : Bool}
+
+def q4_tile_take_le_cap(left, cap):
+  L.nat_le_trans(Nat.min(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), Nat.min(left, cap), cap, L.nat_min_le_l(Nat.min(left, cap), Nat.add(1n, q4_ladder_pred(Nat.min(left, cap)))), L.nat_min_le_r(left, cap))
+
+# promise: while prompt rows are left and the planned tile holds a row, the next prefill tile carries at least one row, so prefill ends.
+# harm: a tile of zero rows loops forever without moving through the prompt.
+# catches: the one-row step of the ladder returning 0 rows (the succ dropped)
+law q4_tile_take_progress:
+  for +lp: Nat
+  for +cp: Nat
+  {Nat.is_gt(q4_tile_take(1n+lp, 1n+cp), 0n) == True{} : Bool}
+
+def q4_tile_take_progress(lp, cp):
+  {==}
+
+# promise: the readout reads the tile's last row: the row ends exactly where the tile's rows end.
+# harm: a row past the tile (or an earlier row) is not the last prompt token, and the first generated token is picked from it.
+# catches: the offset of row `rows` instead of row `rows - 1`
+law q4_last_row_ends_tile:
+  for +k: Nat
+  for +b: Nat
+  {Nat.add(q4_last_row_off(1n+k, b), b) == Nat.mul(1n+k, b) : Nat}
+
+def q4_sub_zero_rev(+a: Nat) -> {a == Nat.sub(a, 0n) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      {==}
+
+def q4_last_row_ends_tile(k, b):
+  %q4_sub_zero_rev(k) : {Nat.add(Nat.mul(_, b), b) == Nat.add(b, Nat.mul(k, b)) : Nat}
+  L.nat_add_comm(Nat.mul(k, b), b)
+
+# promise: a pass writes the other buffer of a recurrent-state pair than the one it reads.
+# harm: the state kernels read state they are overwriting in the same launch, and the launch check refuses a buffer bound twice.
+# catches: the output side bound to the parity's buffer (xor replaced by the parity alone)
+law q4_pair_in_out_differ:
+  for p: Bool
+  {q4_pair_slot(True{}, p) == Bool.not(q4_pair_slot(False{}, p)) : Bool}
+
+def q4_pair_in_out_differ(p):
+  match p:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: the pass after a pass reads the buffer that pass wrote.
+# harm: decode resumes from the recurrent state before the last pass, and the stream leaves the K=0 reference.
+# catches: the parity not flipped between passes (q4_next_parity returning p)
+law q4_next_pass_reads_written:
+  for p: Bool
+  {q4_pair_slot(False{}, q4_next_parity(p)) == q4_pair_slot(True{}, p) : Bool}
+
+def q4_next_pass_reads_written(p):
+  match p:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# ============================================================================
+# Speculative decoding with a block drafter (DFlash2)
+# ============================================================================
+
+# Context positions the caches, the RoPE tables and the graphs are planned for: the served
+# context `max_ctx`, plus the rows a speculative step may write past the last admitted position
+# (`step_rows`; 0 without a drafter). Admission stays on `max_ctx`: a step starts at a cursor
+# below it and writes `step_rows` rows from there.
+def q4_spec_rows(+max_ctx: Nat, +step_rows: Nat) -> Nat:
+  Nat.add(max_ctx, step_rows)
+
+# Whether the next speculative step may read state checkpoint `a` (the row the card's verify
+# accepted) of the `slots` checkpoints the step wrote.
+def q4_slot_ok(+a: Nat, +slots: Nat) -> Bool:
+  Nat.is_lt(a, slots)
+
+# Whether a request decodes with the speculative step: the drafter is on for it (`on`), and the
+# request is greedy (the verify keeps the card's argmax), asks for no log-probabilities (the step
+# has no readout of them) and forces no tokens (teacher forcing reads every row of the K = 0 run).
+def q4_spec_path(on: Bool, greedy: Bool, logprobs: Bool, forced: Bool) -> Bool:
+  Bool.and(Bool.and(on, greedy), Bool.not(Bool.or(logprobs, forced)))
+
+# promise: the planned positions hold every row a speculative step writes from a cursor inside the served context.
+# harm: the last steps of a long reply write KV and RoPE rows past the end of their buffers.
+# catches: the step rows dropped (the served context alone)
+law q4_spec_rows_cover_step:
+  for +m: Nat
+  for +s: Nat
+  {Nat.is_le(Nat.add(m, s), q4_spec_rows(m, s)) == True{} : Bool}
+
+def q4_spec_rows_cover_step(m, s):
+  L.nat_le_refl(Nat.add(m, s))
+
+# promise: the planned positions never exceed the served context plus one step's rows, the last position a step can write.
+# harm: planning positions no step writes wastes HBM and lowers the largest context the block selection accepts.
+# catches: the step rows counted twice in q4_spec_rows
+law q4_spec_rows_within:
+  for +m: Nat
+  for +s: Nat
+  {Nat.is_le(q4_spec_rows(m, s), Nat.add(m, s)) == True{} : Bool}
+
+def q4_spec_rows_within(m, s):
+  L.nat_le_refl(Nat.add(m, s))
+
+# promise: a checkpoint slot at or past the slots the step wrote is never read.
+# harm: the next step resumes from state no pass wrote, and the stream leaves the K=0 reference.
+# catches: the bound compared with is_le (slot `slots` accepted)
+law q4_slot_ok_refuses_past:
+  for +s: Nat
+  for +e: Nat
+  {q4_slot_ok(Nat.add(s, e), s) == False{} : Bool}
+
+def q4_slot_ok_refuses_past(s, e):
+  G.g_nat_lt_add_r_false(s, e)
+
+# promise: the first checkpoint of a step that wrote any is readable.
+# catches: a constant False (no step ever continues)
+law q4_slot_ok_first:
+  for +sp: Nat
+  {q4_slot_ok(0n, 1n+sp) == True{} : Bool}
+
+def q4_slot_ok_first(sp):
+  {==}
+
+# promise: a request with the drafter off never takes the speculative step.
+# harm: a request that turned speculation off still runs the drafter.
+# catches: the drafter switch ignored
+law q4_spec_path_off:
+  for g: Bool
+  for lp: Bool
+  for f: Bool
+  {q4_spec_path(False{}, g, lp, f) == False{} : Bool}
+
+def q4_spec_path_off(g, lp, f):
+  {==}
+
+# promise: a sampled request never takes the speculative step.
+# harm: the greedy verify replaces sampled tokens with argmax tokens.
+# catches: the greedy check dropped
+law q4_spec_path_greedy_only:
+  for on: Bool
+  for lp: Bool
+  for f: Bool
+  {q4_spec_path(on, False{}, lp, f) == False{} : Bool}
+
+def q4_spec_path_greedy_only(on, lp, f):
+  match on:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: a request that asks for log-probabilities never takes the speculative step.
+# harm: the reply comes back without the log-probabilities it asked for.
+# catches: the log-probability check dropped
+law q4_spec_path_no_logprobs:
+  for on: Bool
+  for g: Bool
+  for f: Bool
+  {q4_spec_path(on, g, True{}, f) == False{} : Bool}
+
+def q4_spec_path_no_logprobs(on, g, f):
+  match on:
+    case True{}:
+      match g:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      {==}
+
+# promise: a teacher-forced request never takes the speculative step.
+# harm: the forced tokens are ignored and the forks against the reference are never recorded.
+# catches: the forced-token check dropped
+law q4_spec_path_no_forced:
+  for on: Bool
+  for g: Bool
+  for lp: Bool
+  {q4_spec_path(on, g, lp, True{}) == False{} : Bool}
+
+def q4_spec_path_no_forced(on, g, lp):
+  match on:
+    case True{}:
+      match g:
+        case True{}:
+          match lp:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+        case False{}:
+          {==}
+    case False{}:
+      {==}
+
+# promise: a greedy request with the drafter on, no log-probabilities and no forced tokens takes the speculative step.
+# catches: a constant False (the drafter never runs)
+law q4_spec_path_runs:
+  for w: Bool
+  {q4_spec_path(True{}, True{}, False{}, False{}) == True{} : Bool}
+
+def q4_spec_path_runs(w):
+  {==}
+
+# Whether the QSA block selection can rank every index block of `positions` planned positions in
+# groups of `ratio` tokens (a partial last block is a block): its block keys are 16-bit, so it ranks
+# at most `max_blocks` blocks (a property of the kernel build, passed in by the Rust shell). The
+# product is of the two kernel constants, never of a value a client sets.
+def q4_qsa_blocks_fit(+positions: Nat, +ratio: Nat, +max_blocks: Nat) -> Bool:
+  Nat.is_le(positions, Nat.mul(max_blocks, ratio))
+
+# promise: a plan with a position past the last index block the block selection can rank is refused.
+# harm: the selection's 16-bit block keys wrap past the limit and the last positions attend to the wrong blocks.
+# catches: a partial last block not counted (positions floor-divided by the ratio)
+law q4_qsa_blocks_fit_refuses_past:
+  for +rp: Nat
+  for +mb: Nat
+  for +e: Nat
+  {q4_qsa_blocks_fit(Nat.add(Nat.mul(mb, 1n+rp), 1n+e), 1n+rp, mb) == False{} : Bool}
+
+def q4_qsa_blocks_fit_refuses_past(rp, mb, e):
+  G.g_nat_le_add_succ_false(Nat.mul(mb, 1n+rp), e)
+
+# promise: a plan whose positions all fall in index blocks the block selection can rank is accepted.
+# catches: the ratio dropped (positions compared with the block limit)
+law q4_qsa_blocks_fit_within:
+  for +rp: Nat
+  for +mb: Nat
+  for +d: Nat
+  {q4_qsa_blocks_fit(Nat.sub(Nat.mul(mb, 1n+rp), d), 1n+rp, mb) == True{} : Bool}
+
+def q4_qsa_blocks_fit_within(rp, mb, d):
+  G.g_nat_sub_le_self(Nat.mul(mb, 1n+rp), d)
+
+# Whether a speculative step may verify `k` drafts after its anchor when the drafter drafts blocks
+# of `block` rows: at least one draft, and the anchor and its drafts fit in one block. The step's
+# buffers, its checkpoint slots and the drafter's next block are planned at `block` rows, and the
+# plan's positions leave `block` rows past the context, so a wider step would run past all four.
+def q4_spec_width_ok(+k: Nat, +block: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, k), Nat.is_lt(k, block))
+
+# promise: a step that verifies no draft is never a speculative width.
+# catches: the zero-draft check dropped (only the block bound kept)
+law q4_spec_width_ok_refuses_zero:
+  for +b: Nat
+  {q4_spec_width_ok(0n, b) == False{} : Bool}
+
+def q4_spec_width_ok_refuses_zero(b):
+  {==}
+
+# promise: a width whose anchor and drafts do not fit in one drafter block is refused.
+# harm: the step writes rows past its planned buffers, checkpoint slots and the context's position slack.
+# catches: the block bound compared with is_le (a width of a whole block accepted)
+law q4_spec_width_ok_refuses_past:
+  for +b: Nat
+  for +e: Nat
+  {q4_spec_width_ok(Nat.add(b, e), b) == False{} : Bool}
+
+def q4_spec_width_ok_refuses_past(b, e):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(b, e), b), False{}, G.g_nat_lt_add_r_false(b, e)) : {Bool.and(Nat.is_lt(0n, Nat.add(b, e)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_lt(0n, Nat.add(b, e)))
+
+# promise: every width from one draft up to a whole block less its anchor is accepted.
+# catches: the block bound off by one (the widest width of a block refused)
+law q4_spec_width_ok_within:
+  for +kp: Nat
+  for +e: Nat
+  {q4_spec_width_ok(1n+kp, Nat.add(1n+kp, 1n+e)) == True{} : Bool}
+
+def q4_spec_width_ok_within(kp, e):
+  G.g_bool_and_tt(Nat.is_lt(0n, 1n+kp), Nat.is_lt(1n+kp, Nat.add(1n+kp, 1n+e)), {==}, G.g_nat_lt_add_succ(1n+kp, e))
+
+# ============================================================================
+# Fused hyper-connection combine + norm kernel shape eligibility
+# ============================================================================
+
+# Whether `gaudium_hc_comb_norm` can fuse a hyper-connection write-back with the next
+# per-stream RMSNorm: `hid` is a positive multiple of 256 (two 128-lane BF16 vector loads per
+# block) with `hid / 256 <= vlm_blocks` (fitting the kernel's static VLM staging), and
+# `1 <= hc <= max_streams` (fitting the injection weight broadcast).
+def q4_hc_comb_norm_fits(+hid: Nat, +hc: Nat, +vlm_blocks: Nat, +max_streams: Nat) -> Bool:
+  Bool.and(
+    Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)),
+    Bool.and(
+      Nat.is_le(Nat.div(hid, 256n), vlm_blocks),
+      Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, max_streams))
+    )
+  )
+
+# promise: a zero hidden width is never accepted for fused hyper-connection combine-norm.
+# harm: zero width breaks the kernel's positive block-count assumption and glue validation.
+# catches: positive-width check dropped (hid == 0 accepted)
+law q4_hc_comb_norm_refuses_zero_hid:
+  for +hc: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(0n, hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_zero_hid(hc, vb, ms):
+  {==}
+
+# promise: any hidden width not divisible by 256 is refused for fused hyper-connection combine-norm.
+# harm: the kernel issues pairs of 128-lane BF16 vector loads across HID / 256 blocks, so an unaligned width truncates tail channels.
+# catches: 256-channel alignment check dropped
+law q4_hc_comb_norm_refuses_unaligned:
+  for +q: Nat
+  for +r: Nat
+  for +hc: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(Nat.add(Nat.mul(q, 256n), 1n+Nat.mod(r, 255n)), hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_unaligned(q, r, hc, vb, ms):
+  +hid = Nat.add(Nat.mul(q, 256n), 1n+Nat.mod(r, 255n))
+  +hm = L.nat_mod_split(q, 1n+Nat.mod(r, 255n), 255n, L.nat_mod_lt(r, 254n))
+  %Equal.sym(Nat, Nat.mod(hid, 256n), 1n+Nat.mod(r, 255n), hm) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(_, 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_lt(0n, hid), False{}), False{}, G.g_bool_and_false_r(Nat.is_lt(0n, hid))) : {Bool.and(_, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  {==}
+
+# promise: a hidden width needing more 256-element blocks than the kernel's VLM staging holds is refused.
+# harm: exceeding the static VLM staging array overflows per-TPC vector local memory or fails glue validation.
+# catches: VLM block limit dropped (any multiple of 256 accepted)
+law q4_hc_comb_norm_refuses_over_vlm:
+  for +vb: Nat
+  for +e: Nat
+  for +hc: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(Nat.mul(Nat.add(vb, 1n+e), 256n), hc, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_over_vlm(vb, e, hc, ms):
+  +hid = Nat.mul(Nat.add(vb, 1n+e), 256n)
+  +hd = L.nat_div_mul(Nat.add(vb, 1n+e), 255n)
+  %Equal.sym(Nat, Nat.div(hid, 256n), Nat.add(vb, 1n+e), hd) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(_, vb), Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(vb, 1n+e), vb), False{}, G.g_nat_le_add_succ_false(vb, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(_, Bool.and(Nat.is_le(1n, hc), Nat.is_le(hc, ms)))) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: zero hyper-connection streams is never accepted for fused combine-norm.
+# harm: zero streams produces an empty index space and fails glue validation.
+# catches: minimum stream count check dropped (hc == 0 accepted)
+law q4_hc_comb_norm_refuses_zero_streams:
+  for +hid: Nat
+  for +vb: Nat
+  for +ms: Nat
+  {q4_hc_comb_norm_fits(hid, 0n, vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_zero_streams(hid, vb, ms):
+  %Equal.sym(Bool, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(Nat.div(hid, 256n), vb))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: more hyper-connection streams than the kernel broadcasts is refused.
+# harm: streams past the broadcast cap read unbroadcast injection weights and corrupt residual streams.
+# catches: maximum stream count check dropped (hc > max_streams accepted)
+law q4_hc_comb_norm_refuses_too_many_streams:
+  for +hid: Nat
+  for +ms: Nat
+  for +e: Nat
+  for +vb: Nat
+  {q4_hc_comb_norm_fits(hid, Nat.add(ms, 1n+e), vb, ms) == False{} : Bool}
+
+def q4_hc_comb_norm_refuses_too_many_streams(hid, ms, e, vb):
+  +hc = Nat.add(ms, 1n+e)
+  %Equal.sym(Bool, Nat.is_le(hc, ms), False{}, G.g_nat_le_add_succ_false(ms, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), Bool.and(Nat.is_le(1n, hc), _))) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_le(1n, hc), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(1n, hc))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), _)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_le(Nat.div(hid, 256n), vb), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(Nat.div(hid, 256n), vb))) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(Nat.mod(hid, 256n), 0n)))
+
+# promise: every positive 256-aligned width within the VLM block cap and stream count within 1..=max_streams is accepted.
+# catches: VLM block cap off by one (exact cap refused)
+law q4_hc_comb_norm_accepts_valid:
+  for +kp: Nat
+  for +ev: Nat
+  for +sp: Nat
+  for +es: Nat
+  {q4_hc_comb_norm_fits(Nat.mul(1n+kp, 256n), 1n+sp, Nat.add(1n+kp, ev), Nat.add(1n+sp, es)) == True{} : Bool}
+
+def q4_hc_comb_norm_accepts_valid(kp, ev, sp, es):
+  +hid = Nat.mul(1n+kp, 256n)
+  +hm = L.nat_mod_mul(1n+kp, 255n)
+  +hd = L.nat_div_mul(1n+kp, 255n)
+  %Equal.sym(Nat, Nat.mod(hid, 256n), 0n, hm) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), Nat.is_eq(_, 0n)), Bool.and(Nat.is_le(Nat.div(hid, 256n), Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.div(hid, 256n), 1n+kp, hd) : {Bool.and(Bool.and(Nat.is_lt(0n, hid), True{}), Bool.and(Nat.is_le(_, Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))))) == True{} : Bool}
+  G.g_bool_and_tt(
+    Bool.and(Nat.is_lt(0n, hid), True{}),
+    Bool.and(Nat.is_le(1n+kp, Nat.add(1n+kp, ev)), Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es)))),
+    {==},
+    G.g_bool_and_tt(
+      Nat.is_le(1n+kp, Nat.add(1n+kp, ev)),
+      Bool.and(Nat.is_le(1n, 1n+sp), Nat.is_le(1n+sp, Nat.add(1n+sp, es))),
+      L.nat_add_le_r(1n+kp, ev),
+      G.g_bool_and_tt(
+        Nat.is_le(1n, 1n+sp),
+        Nat.is_le(1n+sp, Nat.add(1n+sp, es)),
+        L.nat_le_zero(sp),
+        L.nat_add_le_r(1n+sp, es)
+      )
+    )
+  )
+
+# ============================================================================
+# Qwen4 native MTP drafter bounds (layer count, draft chain, slack, draft vocab)
+# ============================================================================
+
+# Whether a checkpoint's MTP head layer count is supported by the engine (`1 <= mtp_layers <= max_layers`).
+def q4_mtp_layers_ok(+mtp_layers: Nat, +max_layers: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, mtp_layers), Nat.is_le(mtp_layers, max_layers))
+
+# Whether a Qwen4 MTP step may chain `kd` drafts given the engine's cap `max_drafts` and
+# fresh-window capacity `fresh_slots` (`1 <= kd <= max_drafts` and the `kd - 1` recursive drafts fit).
+def q4_mtp_drafts_fit(+kd: Nat, +max_drafts: Nat, +fresh_slots: Nat) -> Bool:
+  Bool.and(
+    Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, max_drafts)),
+    Nat.is_le(Nat.sub(kd, 1n), fresh_slots)
+  )
+
+# Context position slack rows past `max_ctx` needed by an MTP step of at most `k_max` drafts:
+# `k_max + 1` verify/catch-up rows plus `k_max - 1` recursive-draft RoPE rows (`2 * k_max`).
+# rusty-bends: total
+def q4_mtp_slack_rows(+k_max: Nat) -> Nat:
+  Nat.mul(2n, k_max)
+
+# Whether `nvd` is a valid MTP draft-vocabulary size (0 = full `lm_head`, or a 128-aligned subset <= `vocab`).
+def q4_mtp_draft_vocab_ok(+nvd: Nat, +vocab: Nat) -> Bool:
+  Bool.and(Nat.is_le(nvd, vocab), Nat.is_eq(Nat.mod(nvd, 128n), 0n))
+
+# promise: a checkpoint with zero MTP layers is refused when MTP speculation is requested.
+# harm: loading MTP without any MTP layer in the checkpoint would fail weight binding or read missing tensors.
+# catches: the positive layer-count check (0 < mtp_layers) dropped in q4_mtp_layers_ok
+law q4_mtp_layers_refuses_zero:
+  for +ml: Nat
+  {q4_mtp_layers_ok(0n, ml) == False{} : Bool}
+
+def q4_mtp_layers_refuses_zero(ml):
+  {==}
+
+# promise: a checkpoint with more MTP layers than the engine wires is refused.
+# harm: silently ignoring extra MTP layers would run an unintended head or fail layout checks.
+# catches: the upper layer-count check (mtp_layers <= max_layers) dropped in q4_mtp_layers_ok
+law q4_mtp_layers_refuses_past:
+  for +ml: Nat
+  for +e: Nat
+  {q4_mtp_layers_ok(Nat.add(ml, 1n+e), ml) == False{} : Bool}
+
+def q4_mtp_layers_refuses_past(ml, e):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(ml, 1n+e), ml), False{}, G.g_nat_le_add_succ_false(ml, e)) : {Bool.and(Nat.is_lt(0n, Nat.add(ml, 1n+e)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_lt(0n, Nat.add(ml, 1n+e)))
+
+# promise: every positive MTP layer count up to max_layers is accepted.
+# catches: the upper bound using is_lt instead of is_le (refusing max_layers)
+law q4_mtp_layers_accepts_within:
+  for +lp: Nat
+  for +e: Nat
+  {q4_mtp_layers_ok(1n+lp, Nat.add(1n+lp, e)) == True{} : Bool}
+
+def q4_mtp_layers_accepts_within(lp, e):
+  L.nat_add_le_r(1n+lp, e)
+
+# promise: an MTP chain with zero drafts is always refused.
+# harm: a zero-draft speculative step wastes checkpoint state without proposing any draft token.
+# catches: the positive draft-count check (0 < kd) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_zero:
+  for +md: Nat
+  for +fs: Nat
+  {q4_mtp_drafts_fit(0n, md, fs) == False{} : Bool}
+
+def q4_mtp_drafts_refuses_zero(md, fs):
+  {==}
+
+# promise: an MTP chain longer than max_drafts is always refused.
+# harm: exceeding the engine's chain cap overruns candidate buffers and compiled step tables.
+# catches: the max_drafts cap (kd <= max_drafts) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_over_cap:
+  for +md: Nat
+  for +e: Nat
+  for +fs: Nat
+  {q4_mtp_drafts_fit(Nat.add(md, 1n+e), md, fs) == False{} : Bool}
+
+def q4_mtp_drafts_refuses_over_cap(md, e, fs):
+  +kd = Nat.add(md, 1n+e)
+  %Equal.sym(Bool, Nat.is_le(kd, md), False{}, G.g_nat_le_add_succ_false(md, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), _), Nat.is_le(Nat.sub(kd, 1n), fs)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_lt(0n, kd), False{}), False{}, G.g_bool_and_false_r(Nat.is_lt(0n, kd))) : {Bool.and(_, Nat.is_le(Nat.sub(kd, 1n), fs)) == False{} : Bool}
+  {==}
+
+# promise: an MTP chain whose recursive drafts exceed the fresh-window slot count is always refused.
+# harm: writing a recursive draft past fresh_slots overwrites memory outside the fresh K/V/indexer window.
+# catches: the fresh-window bound (kd - 1 <= fresh_slots) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_over_window:
+  for +fs: Nat
+  for +e: Nat
+  for +md: Nat
+  {q4_mtp_drafts_fit(Nat.add(fs, 2n+e), md, fs) == False{} : Bool}
+
+def q4_mtp_sub1_add2(+fs: Nat, +e: Nat) -> {Nat.sub(Nat.add(fs, 2n+e), 1n) == Nat.add(fs, 1n+e) : Nat}:
+  match fs:
+    case 0n:
+      L.nat_sub_zero_r(1n+e)
+    case 1n+fsp:
+      %Equal.sym(Nat, Nat.sub(Nat.add(fsp, 2n+e), 0n), Nat.add(fsp, 2n+e), L.nat_sub_zero_r(Nat.add(fsp, 2n+e))) : {_ == 1n+Nat.add(fsp, 1n+e) : Nat}
+      L.nat_add_succ_r(fsp, 1n+e)
+
+def q4_mtp_drafts_refuses_over_window(fs, e, md):
+  +kd = Nat.add(fs, 2n+e)
+  %Equal.sym(Nat, Nat.sub(kd, 1n), Nat.add(fs, 1n+e), q4_mtp_sub1_add2(fs, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)), Nat.is_le(_, fs)) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(fs, 1n+e), fs), False{}, G.g_nat_le_add_succ_false(fs, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)))
+
+# promise: every positive MTP chain within max_drafts whose recursive drafts fit in fresh_slots is accepted.
+# catches: requiring kd <= fresh_slots instead of kd - 1 <= fresh_slots
+law q4_mtp_drafts_accepts_within:
+  for +kp: Nat
+  for +em: Nat
+  for +ef: Nat
+  {q4_mtp_drafts_fit(1n+kp, Nat.add(1n+kp, em), Nat.add(kp, ef)) == True{} : Bool}
+
+def q4_mtp_drafts_accepts_within(kp, em, ef):
+  %Equal.sym(Nat, Nat.sub(kp, 0n), kp, L.nat_sub_zero_r(kp)) : {Bool.and(Nat.is_le(1n+kp, Nat.add(1n+kp, em)), Nat.is_le(_, Nat.add(kp, ef))) == True{} : Bool}
+  G.g_bool_and_tt(
+    Nat.is_le(1n+kp, Nat.add(1n+kp, em)),
+    Nat.is_le(kp, Nat.add(kp, ef)),
+    L.nat_add_le_r(1n+kp, em),
+    L.nat_add_le_r(kp, ef)
+  )
+
+def q4_mtp_double_eq_sum(+kp: Nat) -> {Nat.add(Nat.add(1n+kp, 1n), kp) == Nat.mul(2n, 1n+kp) : Nat}:
+  %Equal.sym(Nat, Nat.add(1n+kp, 0n), 1n+kp, L.nat_add_zero_r(1n+kp)) : {Nat.add(Nat.add(1n+kp, 1n), kp) == Nat.add(1n+kp, _) : Nat}
+  L.nat_add_assoc(1n+kp, 1n, kp)
+
+# promise: the MTP position slack covers both the k_max + 1 verify/catch-up rows and the k_max - 1 recursive draft RoPE rows.
+# harm: under-planning slack rows reads past the RoPE tables when the last step accepts all drafts and runs recursive drafts.
+# catches: returning k_max + 1 alone (recursive draft RoPE rows dropped)
+law q4_mtp_slack_covers_verify_and_rec:
+  for +kp: Nat
+  {Nat.is_le(Nat.add(Nat.add(1n+kp, 1n), kp), q4_mtp_slack_rows(1n+kp)) == True{} : Bool}
+
+def q4_mtp_slack_covers_verify_and_rec(kp):
+  %Equal.sym(Nat, Nat.add(Nat.add(1n+kp, 1n), kp), Nat.mul(2n, 1n+kp), q4_mtp_double_eq_sum(kp)) : {Nat.is_le(_, Nat.mul(2n, 1n+kp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(2n, 1n+kp))
+
+# promise: a zero draft vocabulary (full lm_head readout) is always accepted.
+# harm: refusing nvd == 0 would block full-vocabulary MTP drafting.
+# catches: requiring nvd > 0 in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_allows_full:
+  for +v: Nat
+  {q4_mtp_draft_vocab_ok(0n, v) == True{} : Bool}
+
+def q4_mtp_draft_vocab_allows_full(v):
+  match v:
+    case 0n:
+      {==}
+    case 1n+_:
+      {==}
+
+# promise: any draft vocabulary larger than the model's vocabulary is refused.
+# harm: slicing past the LM head weight table would read out of bounds or fail weight packing.
+# catches: the nvd <= vocab upper bound dropped in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_refuses_past:
+  for +v: Nat
+  for +e: Nat
+  {q4_mtp_draft_vocab_ok(Nat.add(v, 1n+e), v) == False{} : Bool}
+
+def q4_mtp_draft_vocab_refuses_past(v, e):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(v, 1n+e), v), False{}, G.g_nat_le_add_succ_false(v, e)) : {Bool.and(_, Nat.is_eq(Nat.mod(Nat.add(v, 1n+e), 128n), 0n)) == False{} : Bool}
+  {==}
+
+# promise: any draft vocabulary not aligned to 128 rows is refused.
+# harm: unaligned draft readout rows violate the 128-lane BF16 argmax/MME tiling grid.
+# catches: the 128-row alignment check dropped in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_refuses_unaligned:
+  for +q: Nat
+  for +r: Nat
+  for +v: Nat
+  {q4_mtp_draft_vocab_ok(Nat.add(Nat.mul(q, 128n), 1n+Nat.mod(r, 127n)), v) == False{} : Bool}
+
+def q4_mtp_draft_vocab_refuses_unaligned(q, r, v):
+  +nvd = Nat.add(Nat.mul(q, 128n), 1n+Nat.mod(r, 127n))
+  +hm = L.nat_mod_split(q, 1n+Nat.mod(r, 127n), 127n, L.nat_mod_lt(r, 126n))
+  %Equal.sym(Nat, Nat.mod(nvd, 128n), 1n+Nat.mod(r, 127n), hm) : {Bool.and(Nat.is_le(nvd, v), Nat.is_eq(_, 0n)) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_le(nvd, v))
+
+# promise: every 128-aligned draft vocabulary within the model's vocabulary is accepted.
+# catches: accepting only nvd == 0 (refusing non-zero aligned draft vocabularies)
+law q4_mtp_draft_vocab_accepts_aligned:
+  for +q: Nat
+  for +e: Nat
+  {q4_mtp_draft_vocab_ok(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)) == True{} : Bool}
+
+def q4_mtp_draft_vocab_accepts_aligned(q, e):
+  %Equal.sym(Nat, Nat.mod(Nat.mul(q, 128n), 128n), 0n, L.nat_mod_mul(q, 127n)) : {Bool.and(Nat.is_le(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)), Nat.is_eq(_, 0n)) == True{} : Bool}
+  G.g_bool_and_tt(
+    Nat.is_le(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)),
+    True{},
+    L.nat_add_le_r(Nat.mul(q, 128n), e),
+    {==}
+  )
+
+# Opt-in MTP verify-width gate for Qwen4-MoE DFlash2: verify wide when MTP's first draft agrees
+# with DFlash2's first draft, narrow when it disagrees.
+def q4_mtp_gate_width(agree: Bool, narrow_k: Nat, wide_k: Nat) -> Nat:
+  match agree:
+    case True{}:
+      wide_k
+    case False{}:
+      narrow_k
+
+# promise: the MTP gate always selects one of the two configured verify widths (narrow_k or wide_k).
+# harm: returning an unconfigured width would fall outside the compiled step recipes or exceed planned buffers.
+# catches: returning 0n instead of narrow_k on disagree
+law q4_mtp_gate_width_is_configured:
+  for agree: Bool
+  for +n: Nat
+  for +w: Nat
+  {Bool.or(Nat.is_eq(q4_mtp_gate_width(agree, n, w), n), Nat.is_eq(q4_mtp_gate_width(agree, n, w), w)) == True{} : Bool}
+
+def q4_mtp_gate_width_is_configured(agree, n, w):
+  match agree:
+    case True{}:
+      %Equal.sym(Bool, Nat.is_eq(w, w), True{}, G.g_nat_eq_refl(w)) : {Bool.or(Nat.is_eq(w, n), _) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(w, n))
+    case False{}:
+      %Equal.sym(Bool, Nat.is_eq(n, n), True{}, G.g_nat_eq_refl(n)) : {Bool.or(_, Nat.is_eq(n, w)) == True{} : Bool}
+      {==}
+
+# ============================================================================
+# Vision M-RoPE table rewrite window
+# ============================================================================
+
+# Exclusive upper row of the slot-indexed RoPE tables (`rope_c` / `rope_s`) rewritten for a Qwen4
+# vision request: covers the prompt, the decode budget, and the speculative lookahead margin,
+# capped at the planned table height `lmax` (which includes speculative slack past `max_ctx`).
+# rusty-bends: total
+def q4_vision_rope_hi(+prompt_len: Nat, +max_new: Nat, +margin: Nat, +lmax: Nat) -> Nat:
+  Nat.min(Nat.add(Nat.add(prompt_len, max_new), margin), lmax)
+
+# promise: the RoPE rewrite end row for a Qwen4 vision request never exceeds the planned table height lmax.
+# harm: rewriting rows past lmax would overflow rope_c and rope_s into the next HBM buffer.
+# catches: dropping the Nat.min(..., lmax) cap so prompt + max_new + margin runs past lmax
+law q4_vision_rope_hi_le_lmax:
+  for +p: Nat
+  for +m: Nat
+  for +margin: Nat
+  for +lmax: Nat
+  {Nat.is_le(q4_vision_rope_hi(p, m, margin, lmax), lmax) == True{} : Bool}
+
+def q4_vision_rope_hi_le_lmax(p, m, margin, lmax):
+  L.nat_min_le_r(Nat.add(Nat.add(p, m), margin), lmax)
+
+# promise: the RoPE rewrite end row for a Qwen4 vision request covers prompt, decode budget, and lookahead margin up to lmax.
+# harm: leaving decode or speculative lookahead rows with text-only positions after an image breaks token identity.
+# catches: dropping margin from the sum (returning Nat.min(Nat.add(p, m), lmax))
+law q4_vision_rope_hi_covers_need:
+  for +p: Nat
+  for +m: Nat
+  for +margin: Nat
+  for +lmax: Nat
+  {Nat.is_le(Nat.min(Nat.add(Nat.add(p, m), margin), lmax), q4_vision_rope_hi(p, m, margin, lmax)) == True{} : Bool}
+
+def q4_vision_rope_hi_covers_need(p, m, margin, lmax):
+  L.nat_le_refl(Nat.min(Nat.add(Nat.add(p, m), margin), lmax))

@@ -63,6 +63,17 @@
       ]
     },
     {
+      "name": "qwen4-35b-a3b-bf16",
+      "model": "Qwen4-35B-A3B",
+      "args": ["--precision", "bf16"],
+      "methods": [
+        {"name": "k0", "args": []},
+        {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2"]},
+        {"name": "mtp", "args": ["--spec", "mtp"]},
+        {"name": "df2-mtpg", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2", "--mtp-gate"]}
+      ]
+    },
+    {
       "name": "gemma4-e2b-bf16",
       "model": "gemma-4-E2B-it",
       "args": ["--precision", "bf16"],

@@ -455,7 +455,7 @@ endef
 $(foreach sh,$(GDN_SHAPES),$(foreach k,$(GDN_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
 # qwen4_exp (Qwen3.8-Flash-Next): the gated DeltaNet output gate is sigmoid(z), not silu(z): the post kernels again with -DGATE_SIGMOID,
 # tag <shape>s (the glue picks it from node flag bit 10). Qwen3.8-Flash-Next has the 27B's 16 key / 48 value heads.
-GDN_SIG_SHAPES := k16r3s:16:3
+GDN_SIG_SHAPES := k16r3s:16:3 k16r2s:16:2
 GDN_SIG_KERNELS := gdn_post:gdn_post_gaudi2.c:-DGATE_SIGMOID gdn_postd:gdn_post_gaudi2.c:-DDECODE+-DGATE_SIGMOID gdn_post2:gdn_post2_gaudi2.c:-DGATE_SIGMOID gdn_postb:gdn_postb_gaudi2.c:-DGATE_SIGMOID
 $(foreach sh,$(GDN_SIG_SHAPES),$(foreach k,$(GDN_SIG_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
 $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
@@ -690,3 +690,12 @@ $(KDIR)/attn_post_f32_fp8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)
 $(KDIR)/gdn_postd_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_gaudi2.o
+# ---- DFlash2 16Q/2KV (g2q8) drafter head-geometry builds (Qwen4-35B-A3B-Dflash2)
+$(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/df_post_g2q8_gaudi2.o: $(TPC_SRC)/df_post_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
+# ---- Fused hyper-connection combine + per-stream RMSNorm (Qwen4-MoE)
+$(KDIR)/hc_comb_norm_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/df_attn_prep_g2q8_gaudi2.o $(KDIR)/df_post_g2q8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o

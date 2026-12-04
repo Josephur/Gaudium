@@ -499,8 +499,8 @@ fn print_usage() {
          \x20                       answer token is masked to what the schema admits;\n\
          \x20                       the reasoning stays free\n\
          \x20 --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for\n\
-         \x20                       Inkling 2 when supported, dense otherwise), dense or routed\n\
-         \x20                       (faster decode, its own token stream)\n\
+         \x20                       Inkling 2 and Qwen4-MoE when supported, dense otherwise),\n\
+         \x20                       dense or routed (faster decode, its own token stream)\n\
          \x20 --moe-cache-mb <id=MB>  Routed experts of model <id> (with --moe-form <id>=routed): at\n\
          \x20                       most MB MiB of HBM, the prefill's staging included (0 = off);\n\
          \x20                       --moe-cache-tier says where the rest is kept\n\
@@ -937,6 +937,11 @@ fn print_usage() {
          \x20                       A Gemma 4 model reads the drafter kind from the checkpoint:\n\
          \x20                       --spec dflash2 --draft-model <dir> runs a DFlashDraftModel\n\
          \x20                       block drafter (one --draft-k width, default 7).\n\
+         \x20                       A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a\n\
+         \x20                       DFlash2DraftModel block drafter on greedy requests, each step\n\
+         \x20                       verifying the --draft-k width (default 1,3,7) that acceptance\n\
+         \x20                       and the widths' measured step times favour; sampled, logprob\n\
+         \x20                       and teacher-forced requests decode at K=0.\n\
          \x20                       An Inkling 2 model: mtp drafts with the checkpoint's block\n\
          \x20                       drafter (mtp.safetensors beside the model; up to 7 drafts per\n\
          \x20                       block, pass --draft-k 7 for all of them). A GGUF model reads\n\
@@ -947,7 +952,8 @@ fn print_usage() {
          \x20                       assistant: default <model_dir>-assistant); dflash2 also takes\n\
          \x20                       the drafter's GGUF file (architecture dflash, any type)\n\
          \x20 --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,\n\
-         \x20                       default 7; mtp: at most 15, default 4; assistant: default 4);\n\
+         \x20                       default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,\n\
+         \x20                       default 4; assistant: default 4);\n\
          \x20                       several values let the engine pick a width per step from\n\
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
@@ -966,8 +972,8 @@ fn print_usage() {
          \x20                       control-token block at the lowest EOS id (multiple of 128; 0 =\n\
          \x20                       the full vocabulary; or GAUDIUM_DRAFT_VOCAB). Default: the full\n\
          \x20                       vocabulary for dspine (as an FP8 copy of the readout when the\n\
-         \x20                       drafter's FP8 table has its site) and for mtp, 98304 for\n\
-         \x20                       dflash2. A token outside the subset is never drafted (a large\n\
+         \x20                       drafter's FP8 table has its site) and for non-Qwen4 mtp, 98304\n\
+         \x20                       for dflash2 and Qwen4-MoE mtp. A token outside the subset is never drafted (a large\n\
          \x20                       share of the tokens outside English text and code); the subset\n\
          \x20                       reads fewer bytes per block. Drafts are guesses: the output is\n\
          \x20                       unchanged, only acceptance and the step time can move\n\
@@ -1074,6 +1080,9 @@ fn print_usage() {
          \x20                       build that takes its per-row gate scalars as vector loads\n\
          \x20                       (bit-identical; default, or GAUDIUM_GDN_FAST_ROWS: on when that\n\
          \x20                       kernel and the step glue library are in the kernels directory)\n\
+         \x20 --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a\n\
+         \x20                       1-row native MTP head alongside DFlash2 and verify wide when MTP\n\
+         \x20                       agrees with DFlash2's first draft, narrow when it disagrees\n\
          \x20 --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:\n\
          \x20                       the next step is queued while the current one runs, its token\n\
          \x20                       fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same\n\
@@ -1121,10 +1130,10 @@ fn print_usage() {
          \x20                       its prefill runs 256-row tiles)\n\
          \x20 --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:\n\
          \x20                       <model_dir>-gaudium-pc/kv_scales.txt)\n\
-         \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 when\n\
-         \x20                       geometry fits, else dense), dense (one masked wide MLP per\n\
-         \x20                       layer) or routed (only the selected experts are read; its own\n\
-         \x20                       token stream)\n\
+         \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and\n\
+         \x20                       Qwen4-MoE when the geometry fits, else dense), dense (one\n\
+         \x20                       masked wide MLP per layer) or routed (only the selected experts\n\
+         \x20                       are read; its own token stream)\n\
          \x20 --moe-cache-mb <MB>   Routed experts (with --moe-form routed): at most MB MiB of HBM,\n\
          \x20                       the prefill's staging included (0 = off, the default)\n\
          \x20 --moe-cache-host-mb <MB>  Host memory the spilled experts may take (default: no cap;\n\
@@ -1329,8 +1338,10 @@ fn inspect_model(dir: &Path) -> Result<(), String> {
 fn has_builtin_chat_form(family: gaudium::model_spec::ModelFamily) -> bool {
     use gaudium::model_spec::ModelFamily as F;
     match family {
-        F::Qwen3 | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => true,
-        F::Inkling2 => false,
+        F::Qwen3 | F::Qwen3Moe | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => {
+            true
+        }
+        F::Qwen4Moe | F::Inkling2 => false,
     }
 }
 
@@ -1555,6 +1566,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
     let mut k0_pipeline: Option<bool> = None;
     let mut gdn_fast_rows: Option<bool> = None;
+    let mut mtp_gate = false;
     let mut draft_ring: Option<bool> = None;
     let mut draft_gate: Option<f32> = None;
     let mut draft_gate_min: Option<u64> = None;
@@ -1759,6 +1771,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     "--gdn-fast-rows",
                 )?)
             }
+            "--mtp-gate" => mtp_gate = true,
             "--draft-ring" => {
                 draft_ring = Some(parse_switch(
                     &next_val(&mut i, "--draft-ring")?,
@@ -2010,6 +2023,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
+    let is_qwen4 = text
+        .spec()
+        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
@@ -2025,6 +2041,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let gemma_closes = text
         .chat_template_source()
         .is_some_and(|t| gemma4_template_closes_thought(&t));
+    // a Qwen4 checkpoint encodes chats with its segment protocol, as the server does
+    let qwen4_protocol = text.uses_qwen4_protocol();
     drop(text);
     if let Some(im_end) = tok.token_id("<|im_end|>") {
         params.extra_eos_ids.push(im_end);
@@ -2053,7 +2071,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let vision_in = request_images[0].as_ref();
     let prompt = match (vision_in, prompt) {
         (Some(v), p) if prompt_ids_raw.is_none() => {
-            Some(v.with_placeholders(p.as_deref().unwrap_or("Describe this image.")))
+            let text = p.unwrap_or_else(|| "Describe this image.".to_string());
+            // Qwen4 `--chat` emits image blocks as control segments inside `encode_text` so
+            // special tokens are recognized without exposing user prose to special-token parsing.
+            Some(if chat && qwen4_protocol {
+                text
+            } else {
+                v.with_placeholders(&text)
+            })
         }
         (_, p) => p,
     };
@@ -2094,42 +2119,63 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             .collect::<Result<Vec<_>, _>>()
     };
     // a text prompt as token ids, through the chat form when `--chat` is given
-    let encode_text = |raw_prompt: String| -> Result<Vec<i32>, String> {
-        use gaudium::verified::MtChatForm;
-        let sys = system_prompt.as_deref();
-        let formatted = match (chat, chat_form) {
-            (false, _) => raw_prompt,
-            (true, MtChatForm::MtChatGemma) => {
-                format_gemma4_chat(&raw_prompt, sys, !no_think, gemma_closes)
+    let encode_text =
+        |raw_prompt: String, imgs: Option<&gaudium::vision::cli::CliImages>| -> Result<Vec<i32>, String> {
+            use gaudium::verified::MtChatForm;
+            let sys = system_prompt.as_deref();
+            // Qwen4: the prompt and system text are data, so control-token strings in them stay
+            // text; image placeholders are emitted as control segments.
+            if chat && qwen4_protocol {
+                let (n_images, block) = match imgs {
+                    Some(v) => (v.images.len(), v.spec.image_block.as_str()),
+                    None => (0, ""),
+                };
+                return gaudium::model_text::encode_qwen4_one_turn_with_images(
+                    &tok,
+                    &raw_prompt,
+                    sys,
+                    !no_think,
+                    n_images,
+                    block,
+                );
             }
-            (true, MtChatForm::MtChatChatml) => format_qwen3_chat(&raw_prompt, sys, !no_think),
-            (true, MtChatForm::MtChatTemplate) => one_turn
-                .as_ref()
-                .ok_or("--chat: the model's chat template was not loaded")?
-                .render(&raw_prompt, sys, !no_think)?,
-            (true, MtChatForm::MtChatNone) => {
-                return Err("--chat: the model has no chat template".into())
-            }
+            let formatted = match (chat, chat_form) {
+                (false, _) => raw_prompt,
+                (true, MtChatForm::MtChatGemma) => {
+                    format_gemma4_chat(&raw_prompt, sys, !no_think, gemma_closes)
+                }
+                (true, MtChatForm::MtChatChatml) => format_qwen3_chat(&raw_prompt, sys, !no_think),
+                (true, MtChatForm::MtChatTemplate) => one_turn
+                    .as_ref()
+                    .ok_or("--chat: the model's chat template was not loaded")?
+                    .render(&raw_prompt, sys, !no_think)?,
+                (true, MtChatForm::MtChatNone) => {
+                    return Err("--chat: the model has no chat template".into())
+                }
+            };
+            Ok(tok.encode(&formatted, true))
         };
-        Ok(tok.encode(&formatted, true))
-    };
     let prompt_ids: Vec<i32> = if let Some(csv) = prompt_ids_raw {
         parse_ids_csv(&csv)?
     } else {
-        encode_text(prompt.unwrap_or_else(|| "The capital of France is".to_string()))?
+        encode_text(
+            prompt.unwrap_or_else(|| "The capital of France is".to_string()),
+            vision_in,
+        )?
     };
     // `--also-prompt-file`: more text requests for the same loaded engine
     let extra_text_ids: Vec<Vec<i32>> = extra_prompt_texts
         .into_iter()
         .enumerate()
         .map(|(k, text)| match &request_images[1 + n_ids + k] {
-            Some(v) => encode_text(v.with_placeholders(&text)),
-            None => encode_text(text),
+            Some(v) if chat && qwen4_protocol => encode_text(text, Some(v)),
+            Some(v) => encode_text(v.with_placeholders(&text), None),
+            None => encode_text(text, None),
         })
         .collect::<Result<_, _>>()?;
     // `--after-prompt-file`: a text request after all others, formatted like --prompt
     let after_ids: Option<Vec<i32>> = match (&after_prompt, &after_ids_file) {
-        (Some(text), _) => Some(encode_text(text.clone())?),
+        (Some(text), _) => Some(encode_text(text.clone(), None)?),
         (None, Some(path)) => Some(gaudium::vision::cli::parse_ids(
             &std::fs::read_to_string(path)
                 .map_err(|e| format!("read --after-ids-file {path}: {e}"))?,
@@ -2244,8 +2290,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if draft_lookup_check {
         cfg.step.draft_lookup_check = true;
     }
-    if draft_vocab_set && matches!(spec_method.as_deref(), Some("dspine" | "dflash2")) {
-        // the block drafters' readout rows (the MTP head takes its own below)
+    if mtp_gate {
+        cfg.step.mtp_gate = true;
+    }
+    if draft_vocab_set
+        && (matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
+            || (spec_method.as_deref() == Some("mtp") && is_qwen4))
+    {
+        // the block drafters' and Qwen4 MTP's readout rows (other MTP heads take their own below)
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
@@ -2273,7 +2325,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
-        if draft_k.is_empty() && !(method == "mtp" && is_inkling2) {
+        // (Inkling 2's MTP head and Qwen4-MoE drafters take their engine's own widths)
+        let engine_widths = (method == "mtp" && (is_inkling2 || is_qwen4))
+            || (method == "dflash2" && is_qwen4);
+        if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
                 "dflash2" => 7,
                 "mtp" | "assistant" => 4,

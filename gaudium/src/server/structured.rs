@@ -231,6 +231,7 @@ mod tests {
             continue_final: false,
             ignored: Vec::new(),
             media: Vec::new(),
+            segments: None,
         }
     }
 

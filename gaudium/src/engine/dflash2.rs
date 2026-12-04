@@ -62,12 +62,10 @@ pub const DFLASH2_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DFSOFTR_
 /// (speculation glue library).
 pub const DFLASH2_LANE_ELFS: &[&str] = &["GAUDIUM_DFCONVB_ELF"];
 
-/// Drafter attention shape fixed by the block-attention kernels: 32 query / 8 KV heads x 128.
+/// Drafter attention head dim fixed by the block-attention kernels (128).
+/// Head counts (`n_heads`, `n_kv_heads`) come from `config.json` and are validated via
+/// `core::qwen4::validate_dflash2_heads` (supported builds: 32Q/8KV default and 16Q/2KV `g2q8`).
 const D_DH: u64 = 128;
-const D_NQ: u64 = 32;
-const D_NKV: u64 = 8;
-const D_QD: u64 = D_NQ * D_DH;
-const D_KVD: u64 = D_NKV * D_DH;
 /// Candidates per row and selector rank fixed by the top-k / score / walk kernels.
 const TOPK: u64 = 16;
 const RANK: u64 = 256;
@@ -105,6 +103,11 @@ pub struct DFlash2Cfg {
     pub hidden: u64,
     pub intermediate: u64,
     pub vocab: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    /// True when the block attends causally inside the draft block (`gaudium_ds_softmax` /
+    /// `gaudium_ds_softr`, e.g. `Qwen4-35B-A3B-Dflash2`); false for bidirectional blocks.
+    pub is_causal: bool,
     /// Run option, not part of the checkpoint: rows of the block readout's draft vocabulary
     /// (`df_W_lmd`, a copy of those `lm_head` rows; 0 = the full `lm_head`).
     pub nvd: u64,
@@ -117,6 +120,40 @@ pub struct DFlash2Cfg {
 }
 
 impl DFlash2Cfg {
+    /// Query projection width (`n_heads * 128`, verified `q4_dflash2_proj_dim`).
+    pub fn q_dim(&self) -> u64 {
+        crate::core::qwen4::dflash2_proj_dim(self.n_heads, D_DH)
+            .expect("DFlash2 head counts are checked in from_json")
+    }
+
+    /// Key/value projection width (`n_kv_heads * 128`, verified `q4_dflash2_proj_dim`).
+    pub fn kv_dim(&self) -> u64 {
+        crate::core::qwen4::dflash2_proj_dim(self.n_kv_heads, D_DH)
+            .expect("DFlash2 head counts are checked in from_json")
+    }
+
+    /// Query heads per KV group (`n_heads / n_kv_heads`, verified `q4_attn_group`).
+    pub fn gq(&self) -> u64 {
+        crate::core::qwen4::attn_group(self.n_heads, self.n_kv_heads)
+    }
+
+    /// Extra kernel ELFs required beyond [`DFLASH2_ELFS`] for this drafter's head geometry or
+    /// causal block softmax.
+    pub fn extra_elfs(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.n_heads == 16 && self.n_kv_heads == 2 {
+            out.push("GAUDIUM_DFAPREP_G2Q8_ELF");
+            out.push("GAUDIUM_DFPOST_G2Q8_ELF");
+        }
+        if self.is_causal {
+            out.push("GAUDIUM_DSSOFT_ELF");
+            if self.ring > 0 {
+                out.push("GAUDIUM_DSSOFTR_ELF");
+            }
+        }
+        out
+    }
+
     /// Ids a step hands to the next one: the block's, then the lookup rows.
     pub fn step_ids(&self) -> u64 {
         crate::verified::ds_step_ids(self.block, self.lookup.rows)
@@ -154,22 +191,30 @@ impl DFlash2Cfg {
                 "block_size must be 8 (the block kernels draft 8 rows)",
             ));
         }
-        if j.get("is_causal").and_then(JsonValue::as_bool) == Some(true) {
-            return Err(fail(
-                "is_causal must be false (the block attends in both directions)",
-            ));
-        }
+        let is_causal = j
+            .get("is_causal")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let nl = num(&j, "num_hidden_layers")? as usize;
         if let Some(lt) = j.get("layer_types").and_then(JsonValue::as_array) {
             if lt.len() != nl || lt.iter().any(|v| v.as_str() != Some("sliding_attention")) {
                 return Err(fail("every layer must be of type sliding_attention"));
             }
         }
-        if num(&j, "num_attention_heads")? != D_NQ
-            || num(&j, "num_key_value_heads")? != D_NKV
-            || num(&j, "head_dim")? != D_DH
+        let n_heads = num(&j, "num_attention_heads")?;
+        let n_kv_heads = num(&j, "num_key_value_heads")?;
+        let head_dim = num(&j, "head_dim")?;
+        crate::core::qwen4::validate_dflash2_heads(n_heads, n_kv_heads, head_dim)
+            .map_err(|e| fail(&e))?;
+        if !matches!((n_heads, n_kv_heads), (32, 8) | (16, 2)) {
+            return Err(fail(
+                "drafter attention head build must be 32/8 (default) or 16/2 (g2q8)",
+            ));
+        }
+        if crate::core::qwen4::dflash2_proj_dim(n_heads, D_DH).is_none()
+            || crate::core::qwen4::dflash2_proj_dim(n_kv_heads, D_DH).is_none()
         {
-            return Err(fail("drafter attention must be 32 / 8 heads x 128"));
+            return Err(fail("attention projection width overflows"));
         }
         let eps = j
             .get("rms_norm_eps")
@@ -210,6 +255,9 @@ impl DFlash2Cfg {
             hidden,
             intermediate: num(&j, "intermediate_size")?,
             vocab: num(&j, "vocab_size")?,
+            n_heads,
+            n_kv_heads,
+            is_causal,
             nvd: 0,
             ring: 0,
             lookup: Default::default(),
@@ -253,6 +301,8 @@ impl DFlash2Cfg {
                 self.mask_id
             ));
         }
+        let taps_u64: Vec<u64> = self.taps.iter().map(|&t| t as u64).collect();
+        crate::core::qwen4::validate_dflash2_taps(&taps_u64, spec.n_layers)?;
         let n = spec.n_layers as usize;
         if self.taps.iter().any(|&t| t + 1 >= n) {
             return Err(format!(
@@ -331,8 +381,8 @@ fn d_rmsnorm(
     t: u64,
 ) -> TensorId {
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t]);
-    let ir = gb.add_persistent_tensor(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
+    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[hid, t]);
+    let ir = gb.add_intermediate(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
     gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, w, y, ir, 1e-6, false);
     y
 }
@@ -347,8 +397,8 @@ fn conv_coef(
     y_name: &str,
     t: u64,
 ) -> TensorId {
-    let cb = add_linear_bf16(gb, h, w_name, dc.hidden, dc.kp, t, &format!("{y_name}_bf"));
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Float, &[dc.kp, t]);
+    let cb = add_linear_bf16_interm(gb, h, w_name, dc.hidden, dc.kp, t, &format!("{y_name}_bf"));
+    let y = gb.add_intermediate(y_name, SynDataType::Float, &[dc.kp, t]);
     // ns_CastKernel::Params { round_mode = CAST_ROUND_HALF_NE (0) }
     gb.add_node(
         "cast_bf16_to_f32",
@@ -381,7 +431,7 @@ fn conv(
         SynDataType::Float,
         &[dc.hidden, 2],
     );
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[dc.hidden, t]);
+    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[dc.hidden, t]);
     // scalars: coefficient offset of this side, offset of the second tap inside a side (and the
     // rows of a block)
     let mut params = vec![(side * dc.kp / 2) as u32, (dc.kp / 4) as u32];
@@ -444,20 +494,22 @@ pub fn append_ctx_pass_slots(
     let fci = hid * hs.len() as u64;
     let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
     let t = packed_rows(&widths);
-    let cat = gb.add_persistent_tensor("ctx_cat", SynDataType::Bf16, &[fci, t]);
+    let cat = gb.add_intermediate("ctx_cat", SynDataType::Bf16, &[fci, t]);
     gb.op_concat("ctx_concat", hs, cat, 0);
-    let f = add_linear_bf16(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
+    let f = add_linear_bf16_interm(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
     let cn = d_rmsnorm(gb, f, "df_w_hn", "ctx_cn", hid, t);
     let rows = dc.ctx_rows(lmax);
+    let nkv = dc.n_kv_heads;
+    let kvd = dc.kv_dim();
     for l in 0..dc.nl {
         let lp = format!("D{l}_");
         let proj = |gb: &mut GraphBuilder, what: &str| {
-            let x = add_linear_bf16(
+            let x = add_linear_bf16_interm(
                 gb,
                 cn,
                 &format!("{lp}W_{what}"),
                 hid,
-                D_KVD,
+                kvd,
                 t,
                 &format!("ctx_{lp}{what}"),
             );
@@ -465,7 +517,7 @@ pub fn append_ctx_pass_slots(
                 gb,
                 x,
                 SynDataType::Bf16,
-                D_KVD,
+                kvd,
                 &widths,
                 &format!("ctx_{lp}{what}_split"),
                 |j| format!("{}ctx_{lp}{what}", slots[j].pfx),
@@ -480,12 +532,12 @@ pub fn append_ctx_pass_slots(
             let kcache = gb.get_or_add_persistent_tensor(
                 format!("{pfx}{lp}kcache"),
                 SynDataType::Bf16,
-                &[D_DH, rows, D_NKV],
+                &[D_DH, rows, nkv],
             );
             let vcache = gb.get_or_add_persistent_tensor(
                 format!("{pfx}{lp}vcache"),
                 SynDataType::Bf16,
-                &[D_DH, rows, D_NKV],
+                &[D_DH, rows, nkv],
             );
             // the context write fills the rows at the cursor; the earlier rows are context
             gb.mark_kept(kcache);
@@ -536,7 +588,10 @@ fn append_layer(
     let t = packed_rows(&widths);
     let hid = dc.hidden;
     let inter = dc.intermediate;
-    let r4 = (D_NQ / D_NKV) * tb;
+    let nkv = dc.n_kv_heads;
+    let qd = dc.q_dim();
+    let kvd = dc.kv_dim();
+    let r4 = dc.gq() * tb;
     let rows = dc.ctx_rows(lmax);
     let lp = format!("D{l}_");
 
@@ -555,7 +610,7 @@ fn append_layer(
     );
     // a projection of the block rows, and its columns per slot
     let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
-        let p = add_linear_bf16(
+        let p = add_linear_bf16_interm(
             gb,
             hc,
             &format!("{lp}W_{what}"),
@@ -574,9 +629,9 @@ fn append_layer(
             |j| format!("{}{lp}{what}", slots[j].pfx),
         )
     };
-    let qs = proj(gb, "q", D_QD);
-    let ks = proj(gb, "k", D_KVD);
-    let vs = proj(gb, "v", D_KVD);
+    let qs = proj(gb, "q", qd);
+    let ks = proj(gb, "k", kvd);
+    let vs = proj(gb, "v", kvd);
     let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), SynDataType::Float, &[D_DH]);
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
     // each slot's attention, stage by stage across the slots (one slot's matrix stage beside
@@ -585,11 +640,11 @@ fn append_layer(
     let mut prep = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let ap = sap(sl);
-        let qb = gb.add_persistent_tensor(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let qb = gb.add_intermediate(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, nkv]);
         let kblk =
-            gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+            gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, nkv]);
         let vblk =
-            gb.add_persistent_tensor(format!("{ap}vblk"), SynDataType::Bf16, &[D_DH, 128, D_NKV]);
+            gb.add_persistent_tensor(format!("{ap}vblk"), SynDataType::Bf16, &[D_DH, 128, nkv]);
         // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
         gb.mark_kept(kblk);
         gb.mark_kept(vblk);
@@ -609,30 +664,37 @@ fn append_layer(
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{ap}kcache"),
             SynDataType::Bf16,
-            &[D_DH, rows, D_NKV],
+            &[D_DH, rows, nkv],
         );
         let vcache = gb.get_or_add_persistent_tensor(
             format!("{ap}vcache"),
             SynDataType::Bf16,
-            &[D_DH, rows, D_NKV],
+            &[D_DH, rows, nkv],
         );
-        let sc = gb.add_persistent_tensor(format!("{ap}sc"), SynDataType::Float, &[rows, r4, D_NKV]);
-        let sb = gb.add_persistent_tensor(format!("{ap}sb"), SynDataType::Float, &[128, r4, D_NKV]);
+        let sc = gb.add_intermediate(format!("{ap}sc"), SynDataType::Float, &[rows, r4, nkv]);
+        let sb = gb.add_intermediate(format!("{ap}sb"), SynDataType::Float, &[128, r4, nkv]);
         gb.op_batch_gemm(format!("{ap}qk_ctx"), qb, kcache, sc, false, true);
         gb.op_batch_gemm(format!("{ap}qk_blk"), qb, kblk, sb, false, true);
         scs.push((sc, sb, vcache));
     }
     let mut ps = Vec::with_capacity(slots.len());
+    let soft_guid = if dc.ring > 0 {
+        if dc.is_causal {
+            "gaudium_ds_softr"
+        } else {
+            "gaudium_df_softr"
+        }
+    } else if dc.is_causal {
+        "gaudium_ds_softmax"
+    } else {
+        "gaudium_df_softmax"
+    };
     for (sl, &(sc, sb, _)) in slots.iter().zip(&scs) {
         let ap = sap(sl);
-        let pc = gb.add_persistent_tensor(format!("{ap}Pc"), SynDataType::Bf16, &[rows, r4, D_NKV]);
-        let pb = gb.add_persistent_tensor(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, D_NKV]);
+        let pc = gb.add_intermediate(format!("{ap}Pc"), SynDataType::Bf16, &[rows, r4, nkv]);
+        let pb = gb.add_intermediate(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, nkv]);
         gb.add_node(
-            if dc.ring > 0 {
-                "gaudium_df_softr"
-            } else {
-                "gaudium_df_softmax"
-            },
+            soft_guid,
             format!("{ap}softmax"),
             &[sc, sb, sl.cur_blk, sl.fix],
             &[pc, pb],
@@ -645,9 +707,9 @@ fn append_layer(
         slots.iter().zip(&ps).zip(&scs).zip(&prep)
     {
         let ap = sap(sl);
-        let aoc = gb.add_persistent_tensor(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-        let aob = gb.add_persistent_tensor(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
-        let ao = gb.add_persistent_tensor(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, D_NKV]);
+        let aoc = gb.add_intermediate(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, nkv]);
+        let aob = gb.add_intermediate(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, nkv]);
+        let ao = gb.add_intermediate(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, nkv]);
         gb.op_batch_gemm(format!("{ap}pv_ctx"), pc, vcache, aoc, false, false);
         gb.op_batch_gemm(format!("{ap}pv_blk"), pb, vblk, aob, false, false);
         gb.op_add_bf16(format!("{ap}ao_add"), aoc, aob, ao);
@@ -656,7 +718,7 @@ fn append_layer(
     let mut cores = Vec::with_capacity(slots.len());
     for (sl, &ao) in slots.iter().zip(&aos) {
         let ap = sap(sl);
-        let core = gb.add_persistent_tensor(format!("{ap}core"), SynDataType::Bf16, &[D_QD, tb]);
+        let core = gb.add_intermediate(format!("{ap}core"), SynDataType::Bf16, &[qd, tb]);
         gb.add_node(
             "gaudium_df_post",
             format!("{ap}attn_post"),
@@ -670,15 +732,15 @@ fn append_layer(
         gb,
         &cores,
         SynDataType::Bf16,
-        &[D_QD, t],
+        &[qd, t],
         1,
         &format!("{lp}core_all"),
     );
-    let attn = add_linear_bf16(
+    let attn = add_linear_bf16_interm(
         gb,
         core,
         &format!("{lp}W_o"),
-        D_QD,
+        qd,
         hid,
         t,
         &format!("{lp}attn"),
@@ -693,7 +755,7 @@ fn append_layer(
         &format!("{lp}attn2"),
         t,
     );
-    let x2 = gb.add_persistent_tensor(format!("{lp}x2"), SynDataType::Bf16, &[hid, t]);
+    let x2 = gb.add_intermediate(format!("{lp}x2"), SynDataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lp}x2_add"), x, attn2, x2);
 
     // ---- SwiGLU MLP, between the two sides of its convolution ----
@@ -709,7 +771,7 @@ fn append_layer(
         &format!("{lp}h2c"),
         t,
     );
-    let gt = add_linear_bf16(
+    let gt = add_linear_bf16_interm(
         gb,
         h2c,
         &format!("{lp}W_gate"),
@@ -718,7 +780,7 @@ fn append_layer(
         t,
         &format!("{lp}gate"),
     );
-    let up = add_linear_bf16(
+    let up = add_linear_bf16_interm(
         gb,
         h2c,
         &format!("{lp}W_up"),
@@ -727,11 +789,11 @@ fn append_layer(
         t,
         &format!("{lp}up"),
     );
-    let act = gb.add_persistent_tensor(format!("{lp}act"), SynDataType::Bf16, &[inter, t]);
+    let act = gb.add_intermediate(format!("{lp}act"), SynDataType::Bf16, &[inter, t]);
     gb.op_silu_bf16(format!("{lp}silu"), gt, act);
-    let m = gb.add_persistent_tensor(format!("{lp}m"), SynDataType::Bf16, &[inter, t]);
+    let m = gb.add_intermediate(format!("{lp}m"), SynDataType::Bf16, &[inter, t]);
     gb.op_mult_bf16(format!("{lp}swiglu"), act, up, m);
-    let mo = add_linear_bf16(
+    let mo = add_linear_bf16_interm(
         gb,
         m,
         &format!("{lp}W_down"),
@@ -750,7 +812,7 @@ fn append_layer(
         &format!("{lp}mlp2"),
         t,
     );
-    let out = gb.add_persistent_tensor(format!("{lp}out"), SynDataType::Bf16, &[hid, t]);
+    let out = gb.add_intermediate(format!("{lp}out"), SynDataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lp}out_add"), x2, mo2, out);
     out
 }
@@ -806,7 +868,7 @@ pub fn append_block_pass_slots(
     let table = gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, vocab]);
     let ids: Vec<TensorId> = slots.iter().map(|sl| sl.ids_blk).collect();
     let ids = cat_slot_cols(gb, &ids, SynDataType::Int32, &[t], 0, "blk_ids_all");
-    let mut x = gb.add_persistent_tensor("blk_x0", SynDataType::Bf16, &[hid, t]);
+    let mut x = gb.add_intermediate("blk_x0", SynDataType::Bf16, &[hid, t]);
     gb.op_gather_bf16("blk_embed", table, ids, x, 1);
     for l in 0..dc.nl {
         x = append_layer(gb, dc, slots, x, l, rope_c, rope_s, lmax);
@@ -823,16 +885,16 @@ pub fn append_block_pass_slots(
     // are indexed by token id either way. A token outside the subset can only cost an acceptance.
     let dv = dc.nvd > 0;
     let logits = if dv {
-        add_linear_bf16(gb, hf, DV_HEAD, hid, dc.nvd, t, "blk_logits")
+        add_linear_bf16_interm(gb, hf, DV_HEAD, hid, dc.nvd, t, "blk_logits")
     } else {
-        add_linear_bf16(gb, hf, lm_name, hid, vocab, t, "blk_logits")
+        add_linear_bf16_interm(gb, hf, lm_name, hid, vocab, t, "blk_logits")
     };
     let pv = gb.add_intermediate("blk_pv", SynDataType::Float, &[64, TOPK_CH, t]);
     let pi = gb.add_intermediate("blk_pi", SynDataType::Int32, &[64, TOPK_CH, t]);
     gb.add_node("gaudium_df_topk1", "blk_topk1", &[logits], &[pv, pi], &[]);
     let cand_name = if dv { "blk_cand_l" } else { "blk_cand" };
-    let mut cand = gb.add_persistent_tensor(cand_name, SynDataType::Int32, &[TOPK, t]);
-    let unary = gb.add_persistent_tensor("blk_unary", SynDataType::Float, &[TOPK, t]);
+    let mut cand = gb.add_intermediate(cand_name, SynDataType::Int32, &[TOPK, t]);
+    let unary = gb.add_intermediate("blk_unary", SynDataType::Float, &[TOPK, t]);
     gb.add_node(
         "gaudium_df_topk2",
         "blk_topk2",
@@ -844,7 +906,7 @@ pub fn append_block_pass_slots(
         cand = super::dspine::append_dv_map(gb, cand, &[TOPK, t], "blk_cand", DV_IDS, dc.nvd);
     }
 
-    let hp = add_linear_bf16(gb, hf, "df_W_hp", hid, RANK, t, "blk_hproj");
+    let hp = add_linear_bf16_interm(gb, hf, "df_W_hp", hid, RANK, t, "blk_hproj");
     let pred = gb.get_or_add_persistent_tensor("df_pred", SynDataType::Bf16, &[RANK, vocab]);
     let succ = gb.get_or_add_persistent_tensor("df_succ", SynDataType::Bf16, &[RANK, vocab]);
     // the candidates, their logits and the projection of each slot's own rows
@@ -856,7 +918,7 @@ pub fn append_block_pass_slots(
     for (j, sl) in slots.iter().enumerate() {
         let p = &sl.pfx;
         let scores =
-            gb.add_persistent_tensor(format!("{p}blk_scores"), SynDataType::Float, &[TOPK, TOPK, s]);
+            gb.add_intermediate(format!("{p}blk_scores"), SynDataType::Float, &[TOPK, TOPK, s]);
         gb.add_node(
             "gaudium_df_score",
             format!("{p}blk_score"),
@@ -865,8 +927,8 @@ pub fn append_block_pass_slots(
             &[],
         );
         let drafts = gb.add_persistent_tensor(format!("{p}blk_drafts"), SynDataType::Int32, &[s]);
-        let alts = gb.add_persistent_tensor(format!("{p}blk_alts"), SynDataType::Int32, &[s]);
-        let alts2 = gb.add_persistent_tensor(format!("{p}blk_alts2"), SynDataType::Int32, &[s]);
+        let alts = gb.add_intermediate(format!("{p}blk_alts"), SynDataType::Int32, &[s]);
+        let alts2 = gb.add_intermediate(format!("{p}blk_alts2"), SynDataType::Int32, &[s]);
         gb.add_node(
             "gaudium_df_walk",
             format!("{p}blk_walk"),
@@ -950,7 +1012,7 @@ pub fn append_step_drafter_slots(
     let mut blk = Vec::with_capacity(slots.len());
     for (sl, c) in slots.iter().zip(&ctx) {
         let pfx = &sl.pfx;
-        let ids_blk = gb.add_persistent_tensor(
+        let ids_blk = gb.add_intermediate(
             format!("{pfx}df_ids_blk"),
             SynDataType::Int32,
             &[dc.block],
@@ -1210,13 +1272,15 @@ impl DFlash2 {
             self.need(&format!("{lp}{conv}.base_kernel"), &[2, CONV_TAPS, hid])
                 .map(|b| Cow::Owned(packer_dflash2::conv_base(&b, side, hid as usize)))
         };
+        let qd = c.q_dim();
+        let kvd = c.kv_dim();
         match what {
             "w_in" => raw(&format!("{lp}input_layernorm.weight"), &[hid]),
             "w_post" => raw(&format!("{lp}post_attention_layernorm.weight"), &[hid]),
-            "W_q" => raw(&format!("{lp}self_attn.q_proj.weight"), &[D_QD, hid]),
-            "W_k" => raw(&format!("{lp}self_attn.k_proj.weight"), &[D_KVD, hid]),
-            "W_v" => raw(&format!("{lp}self_attn.v_proj.weight"), &[D_KVD, hid]),
-            "W_o" => raw(&format!("{lp}self_attn.o_proj.weight"), &[hid, D_QD]),
+            "W_q" => raw(&format!("{lp}self_attn.q_proj.weight"), &[qd, hid]),
+            "W_k" => raw(&format!("{lp}self_attn.k_proj.weight"), &[kvd, hid]),
+            "W_v" => raw(&format!("{lp}self_attn.v_proj.weight"), &[kvd, hid]),
+            "W_o" => raw(&format!("{lp}self_attn.o_proj.weight"), &[hid, qd]),
             "W_gate" => raw(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
             "W_up" => raw(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
             "W_down" => raw(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
@@ -1287,12 +1351,27 @@ impl DFlash2 {
         if self.cfg.nvd == 0 {
             return Ok(());
         }
-        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
         let full = packer.pack_weight(if spec.tie_word_embeddings {
             "embed_table"
         } else {
             "W_lm"
         })?;
+        self.upload_draft_vocab_from(dev, spec, &full, stage, addr)
+    }
+
+    /// [`Self::upload_draft_vocab`] from pre-packed BF16 `lm_head` bytes (`[vocab, hidden]`).
+    pub fn upload_draft_vocab_from(
+        &self,
+        dev: &HpuDevice,
+        spec: &ModelSpec,
+        full: &[u8],
+        stage: &mut PinnedBuf,
+        addr: &BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        if self.cfg.nvd == 0 {
+            return Ok(());
+        }
+        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
         let row = (spec.hidden * 2) as usize;
         let mut rows = Vec::with_capacity(ids.len() * row);
         for &id in &ids {
@@ -1598,8 +1677,8 @@ pub(crate) mod tests {
             ("\"conv_kernel_size\": 2", "\"conv_kernel_size\": 3"),
             ("\"selector_rank\": 256", "\"selector_rank\": 128"),
             ("\"selector_top_k\": 16", "\"selector_top_k\": 8"),
-            ("\"is_causal\": false", "\"is_causal\": true"),
             ("\"head_dim\": 128", "\"head_dim\": 256"),
+            ("\"num_key_value_heads\": 8", "\"num_key_value_heads\": 0"),
             (
                 "\"sliding_attention\", \"sliding_attention\",\n",
                 "\"full_attention\", \"sliding_attention\",\n",
@@ -1611,6 +1690,21 @@ pub(crate) mod tests {
                 "{from}"
             );
         }
+        // causal 16Q/2KV DFlash2 (Qwen4-35B-A3B-Dflash2) parses cleanly and selects g2q8 + causal kernels
+        let q4_df = CFG_27B
+            .replace("\"is_causal\": false", "\"is_causal\": true")
+            .replace("\"hidden_size\": 5120", "\"hidden_size\": 2048")
+            .replace("\"intermediate_size\": 17408", "\"intermediate_size\": 6144")
+            .replace("\"num_attention_heads\": 32", "\"num_attention_heads\": 16")
+            .replace("\"num_key_value_heads\": 8", "\"num_key_value_heads\": 2")
+            .replace("[5, 19, 33, 47, 61]", "[19, 23, 27, 31, 35]");
+        let c4 = DFlash2Cfg::from_json(&q4_df).unwrap();
+        assert_eq!((c4.n_heads, c4.n_kv_heads, c4.gq(), c4.is_causal), (16, 2, 8, true));
+        assert_eq!(c4.q_dim(), 2048);
+        assert_eq!(c4.kv_dim(), 256);
+        assert!(c4.extra_elfs().contains(&"GAUDIUM_DFAPREP_G2Q8_ELF"));
+        assert!(c4.extra_elfs().contains(&"GAUDIUM_DFPOST_G2Q8_ELF"));
+        assert!(c4.extra_elfs().contains(&"GAUDIUM_DSSOFT_ELF"));
         // a block drafter without convolutions and selector is another drafter
         let plain = CFG_27B
             .replace("\"conv_group_size\": 16, ", "")
@@ -1684,16 +1778,22 @@ pub(crate) mod tests {
         ] {
             assert_eq!(count(n), 1, "{n}");
         }
+        let all = gb.all_tensor_specs();
+        let all_dims = |n: &str| all.iter().find(|t| t.0 == n).map(|t| t.2.clone());
         let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
-        // a 6-row verify still drafts the whole block
+        // a 6-row verify still drafts the whole block; single-launch drafter activations stay
+        // compiler-placed intermediates rather than persistent tensors
         assert_eq!(dims("next_ids"), Some(vec![8]));
-        assert_eq!(dims("ctx_cat"), Some(vec![5 * 5120, 6]));
-        assert_eq!(dims("D0_acoef"), Some(vec![1280, 8]));
         assert_eq!(dims("D0_ac_base1"), Some(vec![5120, 2]));
-        assert_eq!(dims("blk_scores"), Some(vec![16, 16, 7]));
+        assert_eq!(all_dims("ctx_cat"), Some(vec![5 * 5120, 6]));
+        assert_eq!(all_dims("D0_acoef"), Some(vec![1280, 8]));
+        assert_eq!(all_dims("blk_scores"), Some(vec![16, 16, 7]));
+        assert_eq!(all_dims("D0_Pc"), Some(vec![4096, 32, 8]));
+        for interm in ["ctx_cat", "D0_acoef", "blk_scores", "blk_logits", "D0_Pc"] {
+            assert_eq!(dims(interm), None, "{interm} should be an intermediate");
+        }
         assert_eq!(dims("df_pred"), Some(vec![256, 248320]));
         assert_eq!(dims("rope128_c"), Some(vec![128, 4096 + ROPE_PAD]));
-        assert_eq!(dims("D0_Pc"), Some(vec![4096, 32, 8]));
         // a recipe of its own, distinct from the verify-only step of the same shape
         let vf = super::super::build_spec_step_graph(&spec, 4096, 1, 6, 8, None, &[]);
         assert_ne!(gb.fingerprint("x"), vf.fingerprint("x"));
@@ -1730,10 +1830,14 @@ pub(crate) mod tests {
         dc.plan_context(262_144, 512, true);
         let gb = build_step_graph(&spec, &dc, 262_144, 64, 8, 8, &[]);
         let specs = gb.persistent_tensor_specs();
+        let all = gb.all_tensor_specs();
         let dims = |n: &str| specs.iter().find(|t| t.0 == n).map(|t| t.2.clone());
+        let all_dims = |n: &str| all.iter().find(|t| t.0 == n).map(|t| t.2.clone());
         assert_eq!(dims("D0_kcache"), Some(vec![128, ring, 8]));
-        assert_eq!(dims("D4_sc"), Some(vec![ring, 32, 8]));
-        assert_eq!(dims("D4_Pc"), Some(vec![ring, 32, 8]));
+        assert_eq!(all_dims("D4_sc"), Some(vec![ring, 32, 8]));
+        assert_eq!(all_dims("D4_Pc"), Some(vec![ring, 32, 8]));
+        assert_eq!(dims("D4_sc"), None);
+        assert_eq!(dims("D4_Pc"), None);
         // the rotary tables still reach every position of the context
         assert_eq!(dims("rope128_c"), Some(vec![128, 262_144 + ROPE_PAD]));
         assert_ne!(
