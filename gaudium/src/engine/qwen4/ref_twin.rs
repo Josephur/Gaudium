@@ -515,7 +515,9 @@ impl<'a> Qwen4RefTwin<'a> {
         let mut layers = Vec::with_capacity(spec.n_layers as usize);
         for l in 0..spec.n_layers as usize {
             let lp = format!("layers.{l}.");
-            let ple = match q4.ple_layer_ids.iter().position(|&id| id == l as u64 + 1) {
+            let ple = match q4.ple_layer_ids.iter().position(|&id| {
+                crate::core::qwen4::validate_q4_ple_layer_id(id, spec.n_layers) == Ok(l)
+            }) {
                 None => None,
                 Some(pi) => {
                     let table = ples

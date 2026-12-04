@@ -559,6 +559,7 @@ impl HostPle {
         store: &SafetensorsStore,
         text_cfg: &crate::json::JsonValue,
         ple_layers: &[usize],
+        n_layers: u64,
     ) -> Result<Option<Self>, String> {
         let Some(cfg) = PleConfig::from_text_config(text_cfg)? else {
             if ple_layers.is_empty() {
@@ -570,7 +571,7 @@ impl HostPle {
         let mut tables = Vec::with_capacity(ple_layers.len());
         for &l in ple_layers {
             let idx = cfg
-                .ple_layer_index(l as u64)
+                .ple_layer_index(l as u64, n_layers)
                 .ok_or_else(|| format!("layer {l} is not in ple_layer_ids"))?;
             let tag = format!("layers.{l}.");
             let prefix = prefixes
@@ -1043,7 +1044,7 @@ impl Qwen4Engine {
             .map_err(|e| format!("open safetensors in {}: {e}", cfg.model_dir.display()))?;
         let root = parse_json(&cfg_text).map_err(|e| format!("parse config.json: {e}"))?;
         let text_cfg = root.get("text_config").unwrap_or(&root);
-        let ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers)?;
+        let ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;

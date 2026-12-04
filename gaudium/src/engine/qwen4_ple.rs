@@ -29,7 +29,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple};
+use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::json::JsonValue;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 
@@ -212,12 +212,14 @@ impl PleConfig {
         self.ngram_size.saturating_sub(1) as usize
     }
 
-    /// The PLE index of 0-based decoder layer `layer` (its position in `ple_layer_ids`), when the
-    /// layer has a PLE module.
-    pub fn ple_layer_index(&self, layer: u64) -> Option<u64> {
+    /// The PLE index of 0-based decoder layer `layer` of `n_layers` (its position in
+    /// `ple_layer_ids`), when the layer has a PLE module. Ids map to layers through the verified
+    /// conversion (`core::qwen4::validate_q4_ple_layer_id`).
+    pub fn ple_layer_index(&self, layer: u64, n_layers: u64) -> Option<u64> {
+        let layer = usize::try_from(layer).ok()?;
         self.ple_layer_ids
             .iter()
-            .position(|&id| id == layer + 1)
+            .position(|&id| validate_q4_ple_layer_id(id, n_layers) == Ok(layer))
             .map(|i| i as u64)
     }
 }
@@ -1103,9 +1105,11 @@ mod tests {
             (3, 8, 1234)
         );
         assert_eq!(cfg.ngram_heads(), 16);
-        assert_eq!(cfg.ple_layer_index(1), Some(0));
-        assert_eq!(cfg.ple_layer_index(9), Some(1));
-        assert_eq!(cfg.ple_layer_index(2), None);
+        assert_eq!(cfg.ple_layer_index(1, 40), Some(0));
+        assert_eq!(cfg.ple_layer_index(9, 40), Some(1));
+        assert_eq!(cfg.ple_layer_index(2, 40), None);
+        // an id past the model's layers maps to no layer
+        assert_eq!(cfg.ple_layer_index(9, 9), None);
         let none = crate::json::parse_json(r#"{"vocab_size": 10}"#).unwrap();
         assert_eq!(PleConfig::from_text_config(&none).unwrap(), None);
         // the 35B layout: 128 equal shards hold the padded table
