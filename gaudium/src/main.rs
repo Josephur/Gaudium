@@ -2036,6 +2036,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let gemma_closes = text
         .chat_template_source()
         .is_some_and(|t| gemma4_template_closes_thought(&t));
+    // a Qwen4 checkpoint encodes chats with its segment protocol, as the server does
+    let qwen4_protocol = text.uses_qwen4_protocol();
     drop(text);
     if let Some(im_end) = tok.token_id("<|im_end|>") {
         params.extra_eos_ids.push(im_end);
@@ -2108,6 +2110,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let encode_text = |raw_prompt: String| -> Result<Vec<i32>, String> {
         use gaudium::verified::MtChatForm;
         let sys = system_prompt.as_deref();
+        // Qwen4: the prompt and system text are data, so control-token strings in them stay text
+        if chat && qwen4_protocol {
+            return gaudium::model_text::encode_qwen4_one_turn(&tok, &raw_prompt, sys, !no_think);
+        }
         let formatted = match (chat, chat_form) {
             (false, _) => raw_prompt,
             (true, MtChatForm::MtChatGemma) => {

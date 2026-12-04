@@ -99,6 +99,13 @@ pub fn hc_stream_width(spec: &ModelSpec) -> u64 {
         .expect("ModelSpec::validate already checked Qwen4 HC dims")
 }
 
+/// The widened stream width of `hc` streams of `hid` channels (`verified::q4_hc_stream_dim`,
+/// the function [`hc_stream_width`] checks at load).
+fn hc_width(hc: u64, hid: u64) -> u64 {
+    crate::verified::q4_hc_stream_dim(hc, hid)
+        .expect("ModelSpec::validate already checked Qwen4 HC dims")
+}
+
 /// Appends the Hyper-Connection read-out (`hc_norm` -> `W_dn` (pre-scaled by 1/S) -> `silu`
 /// -> `W_up` -> `hc_mix`) and, when `use_combine`, the injection weights GEMM `W_inj`
 /// (pre-scaled by 1/S).
@@ -114,7 +121,7 @@ pub fn append_hc_read(
     use_combine: bool,
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let w_norm = gb.get_or_add_persistent_tensor(
         format!("{wpfx}norm_w"),
         SynDataType::Bf16,
@@ -277,7 +284,7 @@ pub fn append_ple_sublayer(
     ns: u64,
     write_ckpt: bool,
 ) -> TensorId {
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let pk = add_linear_bf16_interm(
         gb,
         ple_emb,
@@ -757,7 +764,7 @@ fn append_q4_decoder_layer(
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write
     let (x_attn, inj_attn) = append_hc_read(
@@ -837,7 +844,7 @@ pub fn build_q4_hc_expand_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
     let hc = q4.hc_count;
     let mut gb = GraphBuilder::new(format!("g_q4_hcexp_T{t}"));
     let x0 = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[hid, t]);
-    let r_out = gb.add_persistent_tensor("R_out", SynDataType::Bf16, &[hc * hid, t]);
+    let r_out = gb.add_persistent_tensor("R_out", SynDataType::Bf16, &[hc_width(hc, hid), t]);
     let copies: Vec<TensorId> = vec![x0; hc as usize];
     gb.op_concat("hc_expand", &copies, r_out, 0);
     gb
@@ -849,7 +856,7 @@ pub fn build_q4_hc_mean_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let mut gb = GraphBuilder::new(format!("g_q4_hcmean_T{t}"));
-    let r_in = gb.add_persistent_tensor("R_in", SynDataType::Bf16, &[hc * hid, t]);
+    let r_in = gb.add_persistent_tensor("R_in", SynDataType::Bf16, &[hc_width(hc, hid), t]);
     let _ = append_hc_mean(&mut gb, r_in, "tap_out", true, "hm_", hid, hc, t);
     gb
 }
@@ -863,7 +870,7 @@ pub fn build_q4_prefill_ple_graph(
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let mut gb = GraphBuilder::new(format!("g_q4_ple_T{t}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -975,7 +982,7 @@ pub fn build_q4_head_t1_graph(spec: &ModelSpec, elf_hashes: &[(String, String)])
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let mut gb = GraphBuilder::new("g_q4_head_T1");
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -1008,7 +1015,7 @@ pub fn build_q4_decode_step_graph(
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
 
     let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}"));
@@ -1107,7 +1114,7 @@ pub fn build_q4_spec_dflash2_step_graph(
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
-    let rw = hc * hid;
+    let rw = hc_width(hc, hid);
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
 
     let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_T{t}_C{nch}"));

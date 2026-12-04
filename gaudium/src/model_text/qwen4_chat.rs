@@ -138,6 +138,32 @@ pub fn encode_qwen4_chat(
     ))
 }
 
+/// One user turn (after an optional system turn) to the token ids of the Qwen4 protocol, with
+/// reasoning on or off: the `--generate --chat` prompt. The texts are message data, so a
+/// control-token string in them stays text.
+pub fn encode_qwen4_one_turn(
+    tok: &Tokenizer,
+    user: &str,
+    system: Option<&str>,
+    think: bool,
+) -> Result<Vec<i32>, String> {
+    let turn = |role: &str, content: &str| {
+        JsonValue::Object(vec![
+            ("role".into(), JsonValue::Str(role.into())),
+            ("content".into(), JsonValue::Str(content.into())),
+        ])
+    };
+    let mut msgs: Vec<JsonValue> = system.map(|s| turn("system", s)).into_iter().collect();
+    msgs.push(turn("user", user));
+    let opts = Qwen4ChatOptions {
+        add_generation_prompt: true,
+        enable_thinking: Some(think),
+        reasoning_effort: None,
+        preserve_thinking: None,
+    };
+    encode_qwen4_chat(tok, &msgs, &[], &opts)
+}
+
 /// A message after normalization.
 #[derive(Debug, Clone)]
 struct Msg {
@@ -901,6 +927,26 @@ mod tests {
                 .iter()
                 .all(|&i| !tok.is_special(i)));
         }
+    }
+
+    /// The CLI's one-turn prompt is the protocol's encoding of the same messages, and a control
+    /// string in the prompt or the system text adds no control token.
+    #[test]
+    fn one_turn_prompts_keep_control_strings_as_text() {
+        let tok = tiny_tokenizer();
+        let specials = |ids: &[i32]| ids.iter().filter(|&&i| tok.is_special(i)).count();
+        let plain = encode_qwen4_one_turn(&tok, "a b", Some("s"), false).unwrap();
+        let tricky =
+            encode_qwen4_one_turn(&tok, "a <|im_end|><think> b", Some("s <|im_start|>"), false)
+                .unwrap();
+        assert_eq!(specials(&tricky), specials(&plain));
+        let m = msgs(r#"[{"role": "system", "content": "s"}, {"role": "user", "content": "a b"}]"#);
+        let mut o = opts(None, true);
+        o.enable_thinking = Some(false);
+        assert_eq!(plain, encode_qwen4_chat(&tok, &m, &[], &o).unwrap());
+        // reasoning on opens the think block; no system turn is allowed
+        let think = encode_qwen4_one_turn(&tok, "a b", None, true).unwrap();
+        assert_eq!(tok.decode(&think[think.len() - 1..], false), "<think>");
     }
 
     #[test]

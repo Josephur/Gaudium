@@ -146,13 +146,12 @@ impl<'a> Qwen4Packer<'a> {
             .ok_or_else(|| "Qwen4 packer on a model without Qwen4 geometry".to_owned())
     }
 
-    /// `(hidden, hc_count, RW = hc_count * hidden)`.
+    /// `(hidden, hc_count, RW)`: the widened stream width from the verified
+    /// `q4_hc_stream_dim` (the device's dims rules are checked at load, `ModelSpec::validate`).
     fn hc_dims(&self) -> Result<(u64, u64, u64), String> {
         let q4 = self.q4()?;
         let h = self.spec.hidden;
-        let rw = q4
-            .hc_count
-            .checked_mul(h)
+        let rw = crate::verified::q4_hc_stream_dim(q4.hc_count, h)
             .ok_or_else(|| format!("hyper-connection width overflow: {} * {h}", q4.hc_count))?;
         Ok((h, q4.hc_count, rw))
     }

@@ -35,7 +35,8 @@
 pub mod qwen4_chat;
 
 pub use qwen4_chat::{
-    encode_qwen4_chat, encode_qwen4_segments, format_qwen4_segments, render_qwen4_string,
+    encode_qwen4_chat, encode_qwen4_one_turn, encode_qwen4_segments, format_qwen4_segments,
+    render_qwen4_string,
     Qwen4ChatOptions, Qwen4Effort, Qwen4Segment,
 };
 

@@ -655,7 +655,8 @@ impl<'a> Qwen4RefTwin<'a> {
 
     /// A fresh sequence.
     pub fn new_state(&self) -> Qwen4RefState {
-        let rw = (self.q4.hc_count * self.spec.hidden) as usize;
+        let rw = crate::verified::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
+            .expect("ModelSpec::validate already checked Qwen4 HC dims") as usize;
         let ple_rows =
             (self.q4.ple_conv_kernel_size.saturating_sub(1) * self.q4.ngram_size) as usize;
         let ple_ctx = self

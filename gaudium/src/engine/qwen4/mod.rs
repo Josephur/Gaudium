@@ -912,12 +912,7 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
             spec.shared_expert_intermediate
         ));
     }
-    let ratio = spec.qwen4.as_ref().map_or(0, |q| q.indexer_compress_ratio);
-    if ratio != QSA_KERNEL_GROUP {
-        return Err(format!(
-            "Qwen4Engine: the sparse-attention kernels group {QSA_KERNEL_GROUP} tokens per index block, the checkpoint asks for {ratio}"
-        ));
-    }
+    check_kernels(&spec)?;
     // routed experts by default; `--moe-form dense` runs the dense-masked reference
     spec.moe_routed = match crate::verified::ikr_decide_moe(true, cfg.moe_form, true) {
         crate::verified::IkMoeDecision::IkDecRouted => true,
@@ -927,6 +922,25 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
         }
     };
     Ok((spec, text))
+}
+
+/// What load refuses of a checkpoint the kernels compute differently: routing weights left
+/// unnormalised (`gaudium_moe_route` renormalises the selected experts' weights) and index
+/// blocks of another size than the QSA kernels group.
+fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
+    if !spec.norm_topk_prob {
+        return Err(
+            "Qwen4Engine: the checkpoint routes with unnormalised top-K weights (norm_topk_prob: false); the routing kernel renormalises the selected experts' weights"
+                .into(),
+        );
+    }
+    let ratio = spec.qwen4.as_ref().map_or(0, |q| q.indexer_compress_ratio);
+    if ratio != QSA_KERNEL_GROUP {
+        return Err(format!(
+            "Qwen4Engine: the sparse-attention kernels group {QSA_KERNEL_GROUP} tokens per index block, the checkpoint asks for {ratio}"
+        ));
+    }
+    Ok(())
 }
 
 /// What load refuses before touching the card: options this engine does not run yet.
@@ -944,6 +958,12 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
     }
     if cfg.lanes > 1 {
         return Err("Qwen4Engine: parallel lanes are not wired up for Qwen4-MoE yet".into());
+    }
+    if cfg.moe_cache_mb > 0 {
+        return Err(
+            "Qwen4Engine: a capped expert cache (--moe-cache-mb) is not wired up for Qwen4-MoE yet; every expert is resident in HBM"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -2670,6 +2690,30 @@ mod tests {
         assert_ne!(readout::tile_key(64, true), readout::tile_key(64, false));
         let keys = [(1, false), (2, true), (4, true), (8, true)].map(|(r, s)| readout::step_key(r, s));
         assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)));
+    }
+
+    /// A checkpoint the kernels compute differently, and options the engine does not run yet,
+    /// are refused before the card is touched.
+    #[test]
+    fn unsupported_checkpoints_and_options_are_refused() {
+        let spec = spec_35b();
+        assert!(check_kernels(&spec).is_ok());
+        let mut unnormalised = spec.clone();
+        unnormalised.norm_topk_prob = false;
+        assert!(check_kernels(&unnormalised).unwrap_err().contains("norm_topk_prob"));
+        let mut ratio8 = spec.clone();
+        ratio8.qwen4.as_mut().unwrap().indexer_compress_ratio = 8;
+        assert!(check_kernels(&ratio8).is_err());
+
+        let base = || EngineConfig::new("model".into(), "kernels".into());
+        assert!(check_options(&base()).is_ok());
+        let capped = EngineConfig {
+            moe_cache_mb: 4096,
+            ..base()
+        };
+        assert!(check_options(&capped).unwrap_err().contains("--moe-cache-mb"));
+        let lanes = EngineConfig { lanes: 2, ..base() };
+        assert!(check_options(&lanes).is_err());
     }
 
     /// The verify widths: the default set within the block, `--draft-k` sorted and deduplicated,
