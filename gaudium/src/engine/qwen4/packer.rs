@@ -77,6 +77,7 @@ pub(crate) fn is_q4_weight_or_table(name: &str) -> bool {
 }
 
 /// Generic per-layer weight name of a prefill recipe (`L_<suffix>`, bound per layer at launch).
+#[cfg(test)]
 pub(crate) fn is_q4_generic_layer_weight(name: &str) -> bool {
     name.strip_prefix("L_")
         .is_some_and(|s| Q4_LAYER_SUFFIXES.contains(&s))

@@ -430,13 +430,17 @@ pub fn append_q4_gdn_sublayer(
     let q = gb.add_intermediate(format!("{spfx}q"), SynDataType::Float, &[dl, hv, t]);
     let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Float, &[dl, hv, t]);
     let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Float, &[dl, hv, t]);
+    // the two kernels read their flags differently: `gaudium_gdn_prep` writes `cs_ckpt` on bit 1
+    // (bit 0 adds the conv bias, which this model does not have), `gaudium_gdn_f32` writes its
+    // per-row state checkpoints on bit 0
+    let prep_flag = u32_params(&[if write_ckpt { 2u32 } else { 0u32 }]);
     let ck_flag = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
     gb.add_node(
         "gaudium_gdn_prep",
         format!("{spfx}gdn_prep"),
         &[qkvz, conv_w, cs_in, conv_b, slot],
         &[q, k, v, cs_out, cs_ckpt],
-        &ck_flag,
+        &prep_flag,
     );
 
     let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), SynDataType::Float, &[hvp]);

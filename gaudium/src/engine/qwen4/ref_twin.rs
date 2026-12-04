@@ -875,11 +875,19 @@ impl<'a> Qwen4RefTwin<'a> {
             let mut qn = group_rmsnorm(xt, &w.nq, h, self.eps());
             self.r(&mut qn);
             let mut gv = vec![0.0f32; rw];
+            let b16 = self.opts.bf16_activations;
+            let rb = |v: f32| if b16 { bf16_to_f32(f32_to_bf16_rne(v)) } else { v };
             for st in 0..s {
-                let mut g = dotf(&kn[st * h..(st + 1) * h], &qn[st * h..(st + 1) * h]) / scale;
-                if self.opts.bf16_activations {
-                    g = bf16_to_f32(f32_to_bf16_rne(g));
-                }
+                let (ks, qs) = (&kn[st * h..(st + 1) * h], &qn[st * h..(st + 1) * h]);
+                // the BF16 model rounds the products, their sum, the scaled gate, the root and
+                // the sigmoid: each is a BF16 tensor of the reference
+                let mut g = if b16 {
+                    let sum: f64 = ks.iter().zip(qs).map(|(&a, &b)| rb(a * b) as f64).sum();
+                    rb(sum as f32) / scale
+                } else {
+                    dotf(ks, qs) / scale
+                };
+                g = rb(g);
                 let sign = if g > 0.0 {
                     1.0
                 } else if g < 0.0 {
@@ -887,8 +895,8 @@ impl<'a> Qwen4RefTwin<'a> {
                 } else {
                     0.0
                 };
-                let g = g.abs().max(1e-6).sqrt() * sign;
-                let sg = sigmoid(g);
+                let g = rb(g.abs().max(1e-6).sqrt()) * sign;
+                let sg = rb(sigmoid(g));
                 for c in 0..h {
                     gv[st * h + c] = sg * val[c];
                 }
@@ -964,10 +972,15 @@ impl<'a> Qwen4RefTwin<'a> {
         let mut outs = Vec::with_capacity(xs.len());
         for t in 0..xs.len() {
             let mut co = vec![0.0f32; c];
+            let b16 = self.opts.bf16_activations;
             for (ch, o) in co.iter_mut().enumerate() {
                 let mut acc = 0.0f32;
                 for tap in 0..kk {
                     acc += w.conv[ch * kk + tap] * rows[(t + tap) * c + ch];
+                }
+                // the BF16 model's convolution output is a BF16 tensor before the silu
+                if b16 {
+                    acc = bf16_to_f32(f32_to_bf16_rne(acc));
                 }
                 *o = silu(acc);
             }
@@ -985,7 +998,11 @@ impl<'a> Qwen4RefTwin<'a> {
                 for v in q.iter_mut() {
                     *v *= qs;
                 }
-                let beta = sigmoid(bs[t][j]);
+                // `b.sigmoid()` of the BF16 model is a BF16 tensor
+                let mut beta = sigmoid(bs[t][j]);
+                if b16 {
+                    beta = bf16_to_f32(f32_to_bf16_rne(beta));
+                }
                 let g = -w.a_log[j].exp() * softplus(as_[t][j] + w.dt_bias[j]);
                 let o = gdn_step(
                     &mut sst[j * dk * dv..(j + 1) * dk * dv],
@@ -1014,7 +1031,12 @@ impl<'a> Qwen4RefTwin<'a> {
                     } else {
                         silu(z)
                     };
-                    *v = w.norm[i] * y * act;
+                    // `weight * y` is a BF16 product in the BF16 model; the gate multiplies in F32
+                    let mut wy = w.norm[i] * y;
+                    if b16 {
+                        wy = bf16_to_f32(f32_to_bf16_rne(wy));
+                    }
+                    *v = wy * act;
                 }
             }
             self.r(&mut core);
@@ -1163,8 +1185,10 @@ impl<'a> Qwen4RefTwin<'a> {
                 }
             }
             self.r(&mut o);
-            for (v, &gt) in o.iter_mut().zip(&gates[t]) {
-                *v *= sigmoid(gt);
+            let mut sg: Vec<f32> = gates[t].iter().map(|&gt| sigmoid(gt)).collect();
+            self.r(&mut sg);
+            for (v, &g) in o.iter_mut().zip(&sg) {
+                *v *= g;
             }
             self.r(&mut o);
             let mut out = w.o.matvec(&o);
@@ -1199,7 +1223,10 @@ impl<'a> Qwen4RefTwin<'a> {
                 let h = self.spec.hidden as usize;
                 let ne = self.spec.n_experts as usize;
                 let ef = self.spec.moe_intermediate as usize;
-                let logits = router.matvec(x);
+                // the router logits are a BF16 tensor of the BF16 model: the top-K is taken on
+                // the rounded values (an expert can tie with another only after rounding)
+                let mut logits = router.matvec(x);
+                self.r(&mut logits);
                 let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let ex: Vec<f64> = logits.iter().map(|&l| ((l - mx) as f64).exp()).collect();
                 let den: f64 = ex.iter().sum();
@@ -1248,7 +1275,9 @@ impl<'a> Qwen4RefTwin<'a> {
                 if let Some((g, u, d, sg)) = shared {
                     let hm = swiglu(proj(g, 0, g.rows, x), proj(u, 0, u.rows, x));
                     let sh = proj(d, 0, h, &hm);
-                    let gate = sigmoid(proj(sg, 0, 1, x)[0]);
+                    let mut gate = [sigmoid(proj(sg, 0, 1, x)[0])];
+                    self.r(&mut gate);
+                    let gate = gate[0];
                     let mut sh: Vec<f32> = sh.iter().map(|&v| v * gate).collect();
                     self.r(&mut sh);
                     for (a, b) in acc.iter_mut().zip(&sh) {

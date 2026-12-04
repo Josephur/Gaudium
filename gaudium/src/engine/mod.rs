@@ -19,6 +19,7 @@ pub mod moe_slots;
 pub mod packer;
 pub mod qwen3;
 pub mod qwen3_traffic;
+pub mod qwen4;
 pub mod qwen4_ple;
 pub mod sampler;
 pub mod step_opts;
@@ -604,7 +605,12 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
-        ModelFamily::Qwen4Moe => Err("Qwen4Engine not wired yet".to_owned()),
+        ModelFamily::Qwen4Moe => {
+            check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            crate::nic::options::untapped_engine("Qwen4-MoE")?;
+            crate::circuit_breaker::not_watched("the Qwen4-MoE engine");
+            Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
+        }
         // [kv8] these engines' graphs have no FP8 attention
         // (these engines have no step taps: a feature asked for is off for them on a server of
         // several models, and says so; otherwise the load is refused, never served silently without it)
@@ -666,6 +672,10 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
             // [kv8] these engines' graphs have no FP8 attention (as `load_engine`)
             crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Gemma 4")?;
             gemma4::Gemma4Engine::build_cache(cfg, requests)
+        }
+        ModelFamily::Qwen4Moe => {
+            crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            qwen4::Qwen4Engine::build_cache(cfg)
         }
         other => Err(format!(
             "--build-cache is not available for model family {other:?} yet"
