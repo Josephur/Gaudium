@@ -27,7 +27,22 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+fn advise_random(f: &File) {
+    const POSIX_FADV_RANDOM: i32 = 1;
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    // SAFETY: `f` is an open file descriptor; `posix_fadvise` is advisory-only.
+    let _ = unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_random(_f: &File) {}
 
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::json::JsonValue;
@@ -483,6 +498,7 @@ impl Qwen4Ple {
                 None => {
                     let f = File::open(dir.join(&m.shard_name))
                         .map_err(|e| format!("{}: {e}", m.shard_name))?;
+                    advise_random(&f);
                     files.push(f);
                     file_of.insert(m.shard_name.clone(), files.len() - 1);
                     files.len() - 1
@@ -555,6 +571,57 @@ impl Qwen4Ple {
     }
 
     /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the
+    /// context `ctx` as little-endian BF16 bytes into `out` (the context is not changed).
+    pub fn lookup_bf16_bytes(
+        &self,
+        ctx: &PleContext,
+        tokens: &[i32],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let dim = self.cfg.ple_embed_dim as usize;
+        let want = tokens.len() * dim * 2;
+        if out.len() != want {
+            return Err(format!(
+                "PLE byte output holds {} bytes, {} tokens need {want}",
+                out.len(),
+                tokens.len(),
+            ));
+        }
+        let rows = self.ngram_rows(ctx, tokens);
+        let head_bytes = self.head_dim * 2;
+        let row_bytes = self.head_dim * self.dtype.size() as usize;
+        let mut f32_buf = if self.dtype == RowDtype::F32 {
+            vec![0u8; row_bytes]
+        } else {
+            Vec::new()
+        };
+        for (k, &row) in rows.iter().enumerate() {
+            let (shard, in_shard) = resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
+            let s = self.shards[shard as usize];
+            let at = s.offset + in_shard * row_bytes as u64;
+            let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
+            match self.dtype {
+                RowDtype::Bf16 => {
+                    self.files[s.file]
+                        .read_exact_at(dst, at)
+                        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
+                }
+                RowDtype::F32 => {
+                    self.files[s.file]
+                        .read_exact_at(&mut f32_buf, at)
+                        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
+                    for (d, c) in dst.chunks_exact_mut(2).zip(f32_buf.chunks_exact(4)) {
+                        let b = f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes();
+                        d[0] = b[0];
+                        d[1] = b[1];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the
     /// context `ctx` into `out` (the context is not changed; [`PleContext::advance`] it past the
     /// tokens the sequence keeps).
     pub fn lookup_bf16(
@@ -572,29 +639,10 @@ impl Qwen4Ple {
                 tokens.len() * dim
             ));
         }
-        let rows = self.ngram_rows(ctx, tokens);
-        let row_bytes = self.head_dim * self.dtype.size() as usize;
-        let mut buf = vec![0u8; row_bytes];
-        for (k, &row) in rows.iter().enumerate() {
-            let (shard, in_shard) = resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
-            let s = self.shards[shard as usize];
-            let at = s.offset + in_shard * row_bytes as u64;
-            self.files[s.file]
-                .read_exact_at(&mut buf, at)
-                .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-            let dst = &mut out[k * self.head_dim..(k + 1) * self.head_dim];
-            match self.dtype {
-                RowDtype::Bf16 => {
-                    for (d, c) in dst.iter_mut().zip(buf.chunks_exact(2)) {
-                        *d = u16::from_le_bytes([c[0], c[1]]);
-                    }
-                }
-                RowDtype::F32 => {
-                    for (d, c) in dst.iter_mut().zip(buf.chunks_exact(4)) {
-                        *d = f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap()));
-                    }
-                }
-            }
+        let mut raw = vec![0u8; out.len() * 2];
+        self.lookup_bf16_bytes(ctx, tokens, &mut raw)?;
+        for (d, c) in out.iter_mut().zip(raw.chunks_exact(2)) {
+            *d = u16::from_le_bytes([c[0], c[1]]);
         }
         Ok(())
     }

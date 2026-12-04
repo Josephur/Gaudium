@@ -73,6 +73,15 @@ pub const QWEN4_BASE_ELFS: &[&str] = &[
 
 /// Returns all kernel ELF env-var keys required for a Qwen4 configuration (and optional DFlash2).
 pub fn qwen4_required_elfs(spec: &ModelSpec, dflash2: Option<&DFlash2Cfg>) -> Vec<&'static str> {
+    qwen4_required_elfs_with(spec, dflash2, false)
+}
+
+/// [`qwen4_required_elfs`] with optional vector-loaded GDN row kernel (`GAUDIUM_GDNV_ELF`).
+pub fn qwen4_required_elfs_with(
+    spec: &ModelSpec,
+    dflash2: Option<&DFlash2Cfg>,
+    gdn_fast: bool,
+) -> Vec<&'static str> {
     let mut elfs = QWEN4_BASE_ELFS.to_vec();
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
     if sigmoid {
@@ -82,10 +91,16 @@ pub fn qwen4_required_elfs(spec: &ModelSpec, dflash2: Option<&DFlash2Cfg>) -> Ve
         elfs.push("GAUDIUM_POST_K16R2_ELF");
         elfs.push("GAUDIUM_POSTD_K16R2_ELF");
     }
+    if gdn_fast {
+        elfs.push("GAUDIUM_GDNV_ELF");
+    }
     if let Some(dc) = dflash2 {
         elfs.push("GAUDIUM_ACCEPTT_ELF");
         elfs.extend_from_slice(dflash2::DFLASH2_ELFS);
         elfs.extend(dc.extra_elfs());
+        if dc.ring > 0 {
+            elfs.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
+        }
     }
     elfs
 }
@@ -412,6 +427,7 @@ pub fn append_q4_gdn_sublayer(
     t: u64,
     ns: u64,
     write_ckpt: bool,
+    gdn_fast: bool,
 ) -> TensorId {
     let hid = spec.hidden;
     let hv = spec.gdn_v_heads;
@@ -495,8 +511,13 @@ pub fn append_q4_gdn_sublayer(
         &[64, 256, hv, ck_slots],
     );
     let o = gb.add_intermediate(format!("{spfx}o"), SynDataType::Float, &[dl, hv, t]);
+    let gdn_op = if gdn_fast && t <= 32 {
+        "gaudium_gdn_f32v"
+    } else {
+        "gaudium_gdn_f32"
+    };
     gb.add_node(
-        "gaudium_gdn_f32",
+        gdn_op,
         format!("{spfx}gdn"),
         &[s_in, q, k, v, eg, beta, slot],
         &[o, s_out, s_ckpt],
@@ -773,6 +794,7 @@ fn append_q4_decoder_layer(
     lmax: u64,
     ns: u64,
     write_ckpt: bool,
+    gdn_fast: bool,
     routed_group: u64,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -796,7 +818,7 @@ fn append_q4_decoder_layer(
     let attn_out = if is_full_attn {
         append_q4_qsa_sublayer(gb, spec, x_attn, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax)
     } else {
-        append_q4_gdn_sublayer(gb, spec, x_attn, slot, wpfx, spfx, t, ns, write_ckpt)
+        append_q4_gdn_sublayer(gb, spec, x_attn, slot, wpfx, spfx, t, ns, write_ckpt, gdn_fast)
     };
     let r_mid = append_hc_write(
         gb,
@@ -945,6 +967,7 @@ pub fn build_q4_prefill_gdn_layer_graph(
         KV_CHUNK,
         1,
         false,
+        false,
         t,
     );
     gb
@@ -986,6 +1009,7 @@ pub fn build_q4_prefill_qsa_layer_graph(
         lmax,
         1,
         false,
+        false,
         t,
     );
     gb
@@ -1024,6 +1048,17 @@ pub fn build_q4_decode_step_graph(
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    build_q4_decode_step_graph_with(spec, lmax, nch, false, elf_hashes)
+}
+
+/// [`build_q4_decode_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).
+pub fn build_q4_decode_step_graph_with(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -1095,6 +1130,7 @@ pub fn build_q4_decode_step_graph(
             lmax,
             1,
             false,
+            gdn_fast,
             MOE_GROUP_ROWS,
         );
     }
@@ -1123,6 +1159,21 @@ pub fn build_q4_spec_dflash2_step_graph(
     nch: u64,
     t: u64,
     ns: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    build_q4_spec_dflash2_step_graph_with(spec, dc, lmax, nch, t, ns, false, elf_hashes)
+}
+
+/// [`build_q4_spec_dflash2_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_dflash2_step_graph_with(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    ns: u64,
+    gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -1196,6 +1247,7 @@ pub fn build_q4_spec_dflash2_step_graph(
             lmax,
             ns,
             true,
+            gdn_fast,
             MOE_GROUP_ROWS,
         );
         layer_out.push(r);

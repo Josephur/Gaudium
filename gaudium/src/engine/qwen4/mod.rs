@@ -62,11 +62,12 @@ mod readout;
 pub mod ref_twin;
 
 use graphs::{
-    build_q4_decode_step_graph, build_q4_embed_graph, build_q4_hc_expand_graph,
+    build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
     build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
-    build_q4_spec_dflash2_step_graph, hc_stream_width, qwen4_required_elfs, validated_ple_layers,
-    PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
+    build_q4_spec_dflash2_step_graph_with, hc_stream_width, qwen4_required_elfs_with,
+    validated_ple_layers, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP,
+    QSA_SELECT_MAX_BLOCKS,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
@@ -188,9 +189,13 @@ fn classify(name: &str) -> BufKind {
 }
 
 /// The drafter's weights and tables and the speculative step's chain tables: planned as weights,
-/// uploaded by the drafter (`DFlash2::finish`) and [`chain_table`], not by the packer.
+/// uploaded by the drafter (`DFlash2::finish` / `upload_draft_vocab_from`) and [`chain_table`],
+/// not by the packer.
 fn is_drafter_table(name: &str) -> bool {
-    dflash2::is_drafter_weight(name) || is_chain_table(name)
+    dflash2::is_drafter_weight(name)
+        || is_chain_table(name)
+        || name == dflash2::DV_HEAD
+        || name == dflash2::DV_IDS
 }
 
 /// The chain tables of the verify (`sp_parent[i] = i - 1`, `sp_depth[i] = i`).
@@ -1048,8 +1053,61 @@ impl Qwen4Engine {
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        let elf_hashes =
-            kenv.fingerprint_hashes(&qwen4_required_elfs(&spec, df2.as_ref().map(|d| &d.cfg)))?;
+        if let Some(d) = df2.as_mut() {
+            d.cfg.nvd = cfg
+                .step
+                .draft_rows(spec.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?;
+            if cfg.verbose && d.cfg.nvd > 0 {
+                eprintln!(
+                    "[gaudium] qwen4 dflash2: draft vocabulary {} of {} rows",
+                    d.cfg.nvd, spec.vocab
+                );
+            }
+            let have_ring = dflash2::DFLASH2_RING_ELFS
+                .iter()
+                .all(|e| kenv.present_elfs.contains_key(*e))
+                && (!d.cfg.is_causal || kenv.present_elfs.contains_key("GAUDIUM_DSSOFTR_ELF"))
+                && kenv.step_glue_hash().is_some()
+                && kenv.kernels_dir.join(crate::kernels::SPEC_GLUE).is_file();
+            if cfg.step.draft_ring == Some(true) && !have_ring {
+                return Err(format!(
+                    "--draft-ring 1: the ring kernels ({}) or glue libraries {} / {} are missing from {}",
+                    dflash2::DFLASH2_RING_ELFS.join(", "),
+                    crate::kernels::STEP_GLUE,
+                    crate::kernels::SPEC_GLUE,
+                    kenv.kernels_dir.display()
+                ));
+            }
+            d.cfg.plan_context(
+                lmax,
+                prefill_tile.max(block),
+                cfg.step.draft_ring.unwrap_or(have_ring),
+            );
+            if cfg.verbose && d.cfg.ring > 0 {
+                eprintln!(
+                    "[gaudium] qwen4 dflash2: context rings of {} rows (window {}) instead of {} rows per cache",
+                    d.cfg.ring, d.cfg.window, lmax
+                );
+            }
+        }
+        let have_fast_gdn = kenv.present_elfs.contains_key("GAUDIUM_GDNV_ELF")
+            && kenv.step_glue_hash().is_some();
+        if cfg.step.gdn_fast_rows == Some(true) && !have_fast_gdn {
+            return Err(format!(
+                "--gdn-fast-rows 1: GAUDIUM_GDNV_ELF or {} is missing from {}",
+                crate::kernels::STEP_GLUE,
+                kenv.kernels_dir.display()
+            ));
+        }
+        let gdn_fast = cfg.step.gdn_fast_rows.unwrap_or(have_fast_gdn);
+        if cfg.verbose && gdn_fast {
+            eprintln!("[gaudium] qwen4: using vector-loaded GDN row kernel (gaudium_gdn_f32v)");
+        }
+        let elf_hashes = kenv.fingerprint_hashes(&qwen4_required_elfs_with(
+            &spec,
+            df2.as_ref().map(|d| &d.cfg),
+            gdn_fast,
+        ))?;
 
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
@@ -1081,7 +1139,7 @@ impl Qwen4Engine {
 
         // ---- graphs and the memory plan ----
         let head_g = build_q4_head_t1_graph(&spec, &elf_hashes);
-        let step_g = build_q4_decode_step_graph(&spec, lmax, nch, &elf_hashes);
+        let step_g = build_q4_decode_step_graph_with(&spec, lmax, nch, gdn_fast, &elf_hashes);
         let tile_g = TileGraphs::build(
             &spec,
             prefill_tile,
@@ -1101,13 +1159,14 @@ impl Qwen4Engine {
             .map(|d| {
                 ks.iter()
                     .map(|&k| {
-                        let g = build_q4_spec_dflash2_step_graph(
+                        let g = build_q4_spec_dflash2_step_graph_with(
                             &spec,
                             &d.cfg,
                             lmax,
                             nch,
                             k + 1,
                             block,
+                            gdn_fast,
                             &elf_hashes,
                         );
                         (k, g)
@@ -1322,6 +1381,17 @@ impl Qwen4Engine {
                 .map_err(|e| format!("upload weight '{name}': {e}"))?;
             uploaded += want;
         }
+        if let Some(d) = df2.as_ref().filter(|d| d.cfg.nvd > 0) {
+            let lm_name = if spec.tie_word_embeddings {
+                "embed_table"
+            } else {
+                "W_lm"
+            };
+            let full_lm = q4p.pack_weight(lm_name)?;
+            d.upload_draft_vocab_from(&dev, &spec, &full_lm, &mut stage, &addrs.weights)?;
+            uploaded += plan.weights.get(dflash2::DV_HEAD).copied().unwrap_or(0)
+                + plan.weights.get(dflash2::DV_IDS).copied().unwrap_or(0);
+        }
         drop(q4p);
         drop(ext);
         // caches, state and activations start as zeros (no stale NaN is ever read)
@@ -1510,51 +1580,72 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Copies `pieces` (host bytes, device address) in with one batched host-to-device copy.
-    /// The caller has synced every launch that reads these buffers.
-    fn copy_in(&mut self, pieces: &[(Vec<u8>, u64)]) -> Result<(), String> {
+    /// Stages `tokens`, `pos`, optional `extra` (`(i32, addr)` pairs such as `a_in` or
+    /// `ctx_cursor`) and every PLE layer's n-gram rows directly into `stage_io`, then sends them
+    /// in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
+    fn upload_step_inputs(
+        &mut self,
+        tokens: &[i32],
+        pos: u64,
+        extra: &[(i32, u64)],
+        ctx: &mut Option<PleContext>,
+        advance_ctx: bool,
+    ) -> Result<(), String> {
+        let ids_addr = self.addrs.scratch("ids")?;
+        let cur_addr = self.addrs.scratch("cursor")?;
+        let ple_addrs: Vec<u64> = match &self.ple {
+            Some(p) => p
+                .tables
+                .iter()
+                .map(|(l, _)| self.addrs.scratch(&format!("L{l}_ple_emb")))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
         let buf = self.stage_io.as_mut_slice();
         let mut off = 0usize;
-        let mut xfers = Vec::with_capacity(pieces.len());
-        for (data, addr) in pieces {
-            let end = off + data.len();
+        let mut xfers = Vec::with_capacity(2 + extra.len() + ple_addrs.len());
+        let mut push_i32s = |vals: &[i32], addr: u64| -> Result<(), String> {
+            let n = vals.len() * 4;
+            let end = off + n;
             if end > buf.len() {
                 return Err(format!(
                     "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
                     buf.len()
                 ));
             }
-            buf[off..end].copy_from_slice(data);
-            xfers.push((off, data.len(), *addr));
+            for (dst, &v) in buf[off..end].chunks_exact_mut(4).zip(vals) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            xfers.push((off, n, addr));
             off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
+            Ok(())
+        };
+        push_i32s(tokens, ids_addr)?;
+        push_i32s(&[pos as i32], cur_addr)?;
+        for &(val, addr) in extra {
+            push_i32s(&[val], addr)?;
+        }
+        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
+            let nbytes = tokens.len() * p.dim * 2;
+            for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
+                let end = off + nbytes;
+                if end > buf.len() {
+                    return Err(format!(
+                        "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
+                        buf.len()
+                    ));
+                }
+                table.lookup_bf16_bytes(c, tokens, &mut buf[off..end])?;
+                xfers.push((off, nbytes, addr));
+                off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
+            }
+            if advance_ctx {
+                c.advance(tokens);
+            }
         }
         self.dev
             .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
             .map_err(|e| format!("qwen4: copy step inputs: {e}"))
-    }
-
-    /// The step inputs of `tokens` at sequence position `pos`: ids, cursor and the PLE rows of
-    /// every PLE layer (into `L<l>_ple_emb`). Moves the n-gram context past `tokens`.
-    fn step_inputs(
-        &self,
-        tokens: &[i32],
-        pos: u64,
-        ctx: &mut Option<PleContext>,
-    ) -> Result<Vec<(Vec<u8>, u64)>, String> {
-        let mut pieces = vec![
-            (i32_bytes(tokens), self.addrs.scratch("ids")?),
-            (i32_bytes(&[pos as i32]), self.addrs.scratch("cursor")?),
-        ];
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let mut rows = vec![0u16; tokens.len() * p.dim];
-            for (l, table) in &p.tables {
-                table.lookup_bf16(c, tokens, &mut rows)?;
-                let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
-                pieces.push((bytes, self.addrs.scratch(&format!("L{l}_ple_emb"))?));
-            }
-            c.advance(tokens);
-        }
-        Ok(pieces)
     }
 
     fn launch(&self, r: &CompiledRecipe, map: &BTreeMap<String, u64>) -> Result<(), String> {
@@ -1750,11 +1841,12 @@ impl Qwen4Engine {
                 self.report_tile(pos as u64, pt, drafter);
             }
             tiles_done.push(t);
-            let mut pieces = self.step_inputs(slice, pos as u64, ctx)?;
-            if drafter {
-                pieces.push((i32_bytes(&[pos as i32]), self.addrs.scratch("ctx_cursor")?));
-            }
-            self.copy_in(&pieces)?;
+            let extra = if drafter {
+                vec![(pos as i32, self.addrs.scratch("ctx_cursor")?)]
+            } else {
+                Vec::new()
+            };
+            self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
 
             let tr = &self.tiles[&t];
             let mut cur = 0usize;
@@ -1905,36 +1997,39 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            let mut pieces = vec![
-                (i32_bytes(&ids[..rows]), self.addrs.scratch("ids")?),
-                (i32_bytes(&[cursor as i32]), self.addrs.scratch("cursor")?),
-                (i32_bytes(&[a_in]), self.addrs.scratch("a_in")?),
-            ];
-            if let (Some(p), Some(c)) = (&self.ple, ctx.as_ref()) {
-                let mut ple_rows = vec![0u16; rows * p.dim];
-                for (l, table) in &p.tables {
-                    table.lookup_bf16(c, &ids[..rows], &mut ple_rows)?;
-                    let bytes: Vec<u8> = ple_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    pieces.push((bytes, self.addrs.scratch(&format!("L{l}_ple_emb"))?));
-                }
-            }
-            self.copy_in(&pieces)?;
+            let a_in_addr = self.addrs.scratch("a_in")?;
+            self.upload_step_inputs(&ids[..rows], cursor, &[(a_in, a_in_addr)], ctx, false)?;
             let sr = self.spec_rt.as_ref().expect("drafter");
             let width = &sr.widths[w];
             self.live.launch_begin_with(readout::step_key(rows as u64, true), || {
                 readout::spec_step(&self.spec, &sr.dflash2.cfg, rows as u64, self.lmax, self.nch)
             });
+            let off_emitted = IO_ALIGN;
+            let off_next = off_emitted + (rows * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let t_step = Instant::now();
             width
                 .step
                 .launch_prepared(&self.dev, &width.launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", width.step.name))?;
+            // Queue all three tiny step outputs on the compute stream before a single sync.
+            self.dev
+                .enqueue_d2h_compute(a_bufs.0, 4, &mut self.stage_io, 0)
+                .and_then(|()| {
+                    self.dev
+                        .enqueue_d2h_compute(a_bufs.1, rows * 4, &mut self.stage_io, off_emitted)
+                })
+                .and_then(|()| {
+                    self.dev
+                        .enqueue_d2h_compute(a_bufs.2, block * 4, &mut self.stage_io, off_next)
+                })
+                .map_err(|e| format!("qwen4: enqueue step outputs D2H: {e}"))?;
             self.live.launch_submitted();
             self.sync()?;
             let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
             run.steps += 1;
 
-            let a = self.read_i32s(a_bufs.0, 1)?[0];
+            let io = self.stage_io.as_slice();
+            let a = i32::from_le_bytes(io[0..4].try_into().unwrap());
             let ok = u64::try_from(a).is_ok_and(|a| crate::verified::q4_slot_ok(a, rows as u64));
             if !ok {
                 return Err(format!(
@@ -1942,8 +2037,18 @@ impl Qwen4Engine {
                 ));
             }
             let a = a as usize;
-            let emitted = self.read_i32s(a_bufs.1, rows)?;
-            let next = self.read_i32s(a_bufs.2, block)?;
+            let emitted: Vec<i32> = io[off_emitted..off_emitted + rows * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            let next: Vec<i32> = io[off_next..off_next + block * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
             if let Some(c) = ctx.as_mut() {
                 c.advance(&ids[..=a]);
             }
@@ -1992,19 +2097,6 @@ impl Qwen4Engine {
             sr.cost = policy.into_cost();
         }
         Ok(run)
-    }
-
-    /// `n` `i32` values at device address `addr`, read back to the host.
-    fn read_i32s(&mut self, addr: u64, n: usize) -> Result<Vec<i32>, String> {
-        self.dev
-            .copy_d2h_pinned_sync(addr, &mut self.stage_io, n * 4)
-            .map_err(|e| format!("qwen4: read step output D2H: {e}"))?;
-        Ok(self.stage_io.as_slice()[..n * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect())
     }
 
     /// The method label of a request (live record and report): `<method> K=<drafts> <precision>
@@ -2193,6 +2285,9 @@ impl Qwen4Engine {
                 eprintln!("[gaudium] qwen4 dflash2 widths: {}", used.join(", "));
             }
         }
+        let fast_greedy_tok = (params.temperature <= 0.0 && params.logprobs.is_none())
+            .then(|| self.addrs.scratch("tokens"))
+            .transpose()?;
         let decode_input = |gen: &Vec<i32>| prompt_len + gen.len() as u64 - 1;
         while !use_spec && !stopped_by_eos && budget.remaining() > 0 {
             if is_cancelled() {
@@ -2200,20 +2295,29 @@ impl Qwen4Engine {
                 break;
             }
             let cursor = decode_input(&generated);
-            let pieces = self.step_inputs(&[cur], cursor, &mut ctx)?;
-            self.copy_in(&pieces)?;
+            self.upload_step_inputs(&[cur], cursor, &[], &mut ctx, true)?;
             self.live.launch_begin_with(readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
             });
             self.decode_step
                 .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;
+            if let Some(tok_addr) = fast_greedy_tok {
+                self.dev
+                    .enqueue_d2h_compute(tok_addr, 4, &mut self.stage_io, 0)
+                    .map_err(|e| format!("qwen4: enqueue token D2H: {e}"))?;
+            }
             self.live.launch_submitted();
             self.sync()?;
             parity = crate::verified::q4_next_parity(parity);
             launches += 1;
             steps += 1;
-            let picked = self.pick(params, cursor)?;
+            let picked = if fast_greedy_tok.is_some() {
+                let s = self.stage_io.as_slice();
+                (i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None)
+            } else {
+                self.pick(params, cursor)?
+            };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
             budget.record_emitted(1);
             generated.push(next);
@@ -2268,10 +2372,6 @@ impl Qwen4Engine {
         }
         Ok(report)
     }
-}
-
-fn i32_bytes(v: &[i32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 impl GenEngine for Qwen4Engine {
@@ -2338,6 +2438,7 @@ unsafe impl Send for Qwen4Engine {}
 
 #[cfg(test)]
 mod tests {
+    use super::graphs::{build_q4_decode_step_graph, build_q4_spec_dflash2_step_graph};
     use super::*;
     use std::collections::BTreeSet;
 
@@ -2796,5 +2897,33 @@ mod tests {
         // the prefill residual pair holds a full tile, the readout's row is bound into it
         assert_eq!(plan.scratch["R_in"], hc_stream_width(&spec) * 64 * 2);
         assert!(!plan.scratch.contains_key("R_last"));
+    }
+
+    #[test]
+    fn spec_draft_vocab_ring_and_fast_gdn_plan_and_fingerprint() {
+        let spec = spec_35b();
+        let mut dc = drafter_cfg();
+        let lmax = 12288;
+        let nch = lmax / KV_CHUNK;
+        dc.nvd = 98_304;
+        dc.plan_context(lmax, 64, true);
+        assert!(dc.ring > 0 && dc.ring < lmax);
+        let elfs = qwen4_required_elfs_with(&spec, Some(&dc), true);
+        assert!(elfs.contains(&"GAUDIUM_GDNV_ELF"));
+        assert!(elfs.contains(&"GAUDIUM_DSCTXR_ELF"));
+        assert!(elfs.contains(&"GAUDIUM_DSSOFTR_ELF"));
+
+        let g_plain = build_q4_decode_step_graph_with(&spec, lmax, nch, false, &[]);
+        let g_fast = build_q4_decode_step_graph_with(&spec, lmax, nch, true, &[]);
+        assert_ne!(g_plain.fingerprint("1.24.2"), g_fast.fingerprint("1.24.2"));
+
+        let sg = build_q4_spec_dflash2_step_graph_with(&spec, &dc, lmax, nch, dc.block, dc.block, true, &[]);
+        let mut plan = Q4Plan::default();
+        plan.add_step_graph(&sg);
+        assert!(plan.weights.contains_key(dflash2::DV_HEAD));
+        assert!(plan.weights.contains_key(dflash2::DV_IDS));
+        assert!(is_drafter_table(dflash2::DV_HEAD));
+        assert!(is_drafter_table(dflash2::DV_IDS));
+        assert_eq!(plan.kv["D0_kcache"], 128 * dc.ring * dc.n_kv_heads * 2);
     }
 }

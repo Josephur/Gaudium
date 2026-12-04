@@ -1344,12 +1344,27 @@ impl DFlash2 {
         if self.cfg.nvd == 0 {
             return Ok(());
         }
-        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
         let full = packer.pack_weight(if spec.tie_word_embeddings {
             "embed_table"
         } else {
             "W_lm"
         })?;
+        self.upload_draft_vocab_from(dev, spec, &full, stage, addr)
+    }
+
+    /// [`Self::upload_draft_vocab`] from pre-packed BF16 `lm_head` bytes (`[vocab, hidden]`).
+    pub fn upload_draft_vocab_from(
+        &self,
+        dev: &HpuDevice,
+        spec: &ModelSpec,
+        full: &[u8],
+        stage: &mut PinnedBuf,
+        addr: &BTreeMap<String, u64>,
+    ) -> Result<(), String> {
+        if self.cfg.nvd == 0 {
+            return Ok(());
+        }
+        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
         let row = (spec.hidden * 2) as usize;
         let mut rows = Vec::with_capacity(ids.len() * row);
         for &id in &ids {
