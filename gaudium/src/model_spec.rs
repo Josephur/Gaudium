@@ -1,9 +1,9 @@
 //! Unified model checkpoint spec parser & validator.
 //!
-//! Parses Hugging Face `config.json` for Qwen3, Qwen3.5/3.6/3.8 (dense, MoE, Gated DeltaNet,
-//! MTP, ViT) and Gemma 4 (E2B/E4B/12B/31B, sliding/global dual RoPE, K=V, PLE, KV-sharing,
-//! vision, audio), and validates all kernel-baked dimensions through `core::shapes` and
-//! `core::gemma4`.
+//! Parses Hugging Face `config.json` for Qwen3 (dense and MoE), Qwen3.5/3.6/3.8 (dense, MoE,
+//! Gated DeltaNet, MTP, ViT), Qwen4 MoE (hyper-connections, n-gram PLE, QSA) and Gemma 4 (E2B/E4B/12B/31B, sliding/global dual RoPE, K=V, PLE, KV-sharing,
+//! vision, audio), and validates all kernel-baked dimensions through `core::shapes`,
+//! `core::gemma4` and `core::qwen4`.
 
 use std::fmt;
 use std::fs;
@@ -13,14 +13,21 @@ use crate::core::gemma4::{
     validate_gemma4_audio_ctx, validate_gemma4_heads, validate_gemma4_kv_share,
     validate_gemma4_ple, validate_gemma4_vision_heads, Gemma4Rope,
 };
+use crate::core::qwen4::{validate_moe_shared, validate_q4_hc, validate_q4_ple, validate_q4_qsa};
 use crate::core::shapes::{validate_gdn, validate_gqa, validate_hidden, validate_moe};
 use crate::json::{parse_json, JsonError, JsonValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFamily {
     Qwen3,
+    /// Qwen3 MoE (`qwen3_moe`, e.g. Qwen3-30B-A3B): plain Qwen3 attention (no output gate, plain
+    /// `w` RMSNorm), routed experts, no shared expert unless the config declares one.
+    Qwen3Moe,
     Qwen35Dense,
     Qwen35Moe,
+    /// Qwen4 MoE (`qwen4_moe`, `qwen4_exp`): the Qwen3.5 hybrid trunk plus hyper-connections,
+    /// n-gram per-layer embeddings and the QSA token indexer ([`Qwen4Spec`]).
+    Qwen4Moe,
     Gemma4,
     Gemma4Assistant,
     /// Looped MoE decoder without rotary positions (`inkling2`, `inkling2_loop`).
@@ -100,6 +107,47 @@ impl Inkling2Spec {
     }
 }
 
+/// Geometry of a Qwen4 MoE decoder beyond the common fields (`text_config` of its `config.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4Spec {
+    /// Residual streams of the hyper-connections and the rank of their input mixer.
+    pub hc_count: u64,
+    pub hc_lowrank: u64,
+    /// Decoder layers with a per-layer n-gram embedding, one-indexed as in the config (`[2]` is
+    /// the second layer, index 1).
+    pub ple_layer_ids: Vec<u64>,
+    /// Width of one PLE module's concatenated n-gram heads (the config's default: `hidden`).
+    pub ple_embed_dim: u64,
+    /// Taps of the PLE module's dilated depthwise convolution.
+    pub ple_conv_kernel_size: u64,
+    /// Largest n-gram order and hashed heads per order.
+    pub ngram_size: u64,
+    pub heads_per_ngram: u64,
+    pub ngram_vocab_size_base: u64,
+    pub make_ngram_vocab_size_divisible_by: u64,
+    /// Checkpoint shards of each PLE n-gram embedding table.
+    pub split_ngram_parts: u64,
+    /// Seed of the per-layer n-gram hash multipliers.
+    pub seed: u64,
+    /// QSA token indexer of the full-attention layers.
+    pub indexer_n_heads: u64,
+    pub indexer_kv_heads: u64,
+    pub indexer_head_dim: u64,
+    pub indexer_budget: u64,
+    pub indexer_compress_ratio: u64,
+    /// The linear-attention output gate is a sigmoid (`output_gate_type: "sigmoid"`; otherwise
+    /// the config's `hidden_act`).
+    pub output_gate_sigmoid: bool,
+    /// Multi-token-prediction layers and their rotary base.
+    pub mtp_num_hidden_layers: u64,
+    pub mtp_rope_theta: f64,
+    /// Placeholder and delimiter tokens of images and videos (-1: none declared).
+    pub image_token_id: i32,
+    pub video_token_id: i32,
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSpec {
     pub family: ModelFamily,
@@ -131,6 +179,12 @@ pub struct ModelSpec {
     pub n_experts: u64,
     pub experts_per_tok: u64,
     pub moe_intermediate: u64,
+    /// Width of the shared expert (`shared_expert_intermediate_size`; `0`: none). A Qwen3.5 MoE
+    /// config without the field has one as wide as a routed expert; a Qwen3 MoE config without
+    /// it has none.
+    pub shared_expert_intermediate: u64,
+    /// The router's top-K weights are renormalised over the K (`norm_topk_prob`).
+    pub norm_topk_prob: bool,
     // Multimodal / FP8 flags
     pub has_vision: bool,
     pub fp8_quantized: bool,
@@ -149,6 +203,7 @@ pub struct ModelSpec {
     pub kv_dtype: crate::verified::KvDtype,
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
+    pub qwen4: Option<Qwen4Spec>,
 }
 
 /// [moe] Where the routed experts of a MoE trunk live (`engine/moe_slots.rs`): the verified plan
@@ -239,6 +294,10 @@ fn bool_field(v: &JsonValue, key: &str, default: bool) -> bool {
     v.get(key).and_then(JsonValue::as_bool).unwrap_or(default)
 }
 
+fn i32_field(v: &JsonValue, key: &str) -> i32 {
+    v.get(key).and_then(JsonValue::as_i64).map_or(-1, |x| x as i32)
+}
+
 fn str_field<'a>(v: &'a JsonValue, key: &str) -> &'a str {
     v.get(key).and_then(JsonValue::as_str).unwrap_or("")
 }
@@ -276,11 +335,31 @@ impl ModelSpec {
             || text_model_type.starts_with("gemma4")
         {
             ModelFamily::Gemma4
+        } else if architecture.contains("Qwen4Moe")
+            || architecture.contains("Qwen4Exp")
+            || model_type == "qwen4_moe"
+            || text_model_type == "qwen4_moe_text"
+            || model_type == "qwen4_exp"
+            || text_model_type == "qwen4_exp_text"
+        {
+            ModelFamily::Qwen4Moe
         } else if architecture.contains("Qwen3_5Moe")
             || text_model_type == "qwen3_5_moe_text"
-            || u64_field(tc, "num_experts") > 0
+            || model_type == "qwen3_5_moe"
         {
             ModelFamily::Qwen35Moe
+        } else if architecture.contains("Qwen3Moe")
+            || model_type == "qwen3_moe"
+            || text_model_type == "qwen3_moe"
+        {
+            ModelFamily::Qwen3Moe
+        } else if u64_field(tc, "num_experts") > 0 {
+            // an unnamed MoE checkpoint: the hybrid trunk declares linear-attention heads
+            if u64_field(tc, "linear_num_key_heads") > 0 {
+                ModelFamily::Qwen35Moe
+            } else {
+                ModelFamily::Qwen3Moe
+            }
         } else if architecture.contains("Qwen3_5")
             || text_model_type == "qwen3_5_text"
             || u64_field(tc, "linear_num_key_heads") > 0
@@ -330,8 +409,14 @@ impl ModelSpec {
         } else {
             "model.".to_owned()
         };
-        let attn_gate = matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe);
-        let norm_plus1 = matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe);
+        let attn_gate = matches!(
+            family,
+            ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
+        );
+        let norm_plus1 = matches!(
+            family,
+            ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
+        );
         let mut eos_token_ids = Vec::new();
         for src in [tc.get("eos_token_id"), root.get("eos_token_id")]
             .into_iter()
@@ -351,7 +436,7 @@ impl ModelSpec {
                 }
             }
         }
-        if eos_token_ids.is_empty() && matches!(family, ModelFamily::Qwen3) {
+        if eos_token_ids.is_empty() && matches!(family, ModelFamily::Qwen3 | ModelFamily::Qwen3Moe) {
             eos_token_ids.extend_from_slice(&[151_645, 151_643]);
         }
 
@@ -370,7 +455,12 @@ impl ModelSpec {
                     .collect()
             } else if let Some(arr) = tc.get("layer_types").and_then(JsonValue::as_array) {
                 arr.iter()
-                    .map(|x| x.as_str().unwrap_or("").to_owned())
+                    .map(|x| match x.as_str().unwrap_or("") {
+                        // a Qwen4 indexed-attention layer is a full-attention layer (with its KV
+                        // cache) whose keys a QSA indexer selects from
+                        "indexed_attention" => "full_attention".to_owned(),
+                        t => t.to_owned(),
+                    })
                     .collect()
             } else {
                 let interval = u64_field(tc, "full_attention_interval");
@@ -416,6 +506,15 @@ impl ModelSpec {
         let mut n_experts = u64_field(tc, "num_experts");
         let experts_per_tok = u64_field(tc, "num_experts_per_tok");
         let mut moe_intermediate = u64_field(tc, "moe_intermediate_size");
+        let shared_expert_intermediate = match tc
+            .get("shared_expert_intermediate_size")
+            .and_then(JsonValue::as_u64)
+        {
+            Some(v) => v,
+            None if family == ModelFamily::Qwen35Moe => moe_intermediate,
+            None => 0,
+        };
+        let norm_topk_prob = bool_field(tc, "norm_topk_prob", true);
 
         let inkling2 = if family == ModelFamily::Inkling2 {
             n_experts = u64_field(tc, "n_routed_experts");
@@ -450,6 +549,63 @@ impl ModelSpec {
                     }
                 },
                 image_token_id: u64_field(&root, "image_token_id"),
+            })
+        } else {
+            None
+        };
+
+        let qwen4 = if family == ModelFamily::Qwen4Moe {
+            let mtp = tc.get("mtp");
+            let mtp_layers = {
+                let v = u64_field(tc, "num_mtp_layers");
+                let v = if v > 0 { v } else { u64_field(tc, "mtp_num_hidden_layers") };
+                if v > 0 {
+                    v
+                } else {
+                    mtp.map_or(0, |x| u64_field(x, "num_hidden_layers"))
+                }
+            };
+            let or = |key: &str, default: u64| {
+                tc.get(key).and_then(JsonValue::as_u64).unwrap_or(default)
+            };
+            let gate_act = tc
+                .get("output_gate_type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_else(|| str_field(tc, "hidden_act"));
+            let mut ple_layer_ids: Vec<u64> = tc
+                .get("ple_layer_ids")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().filter_map(JsonValue::as_u64).collect())
+                .unwrap_or_default();
+            ple_layer_ids.sort_unstable();
+            ple_layer_ids.dedup();
+            Some(Qwen4Spec {
+                hc_count: or("hc_count", 4),
+                hc_lowrank: or("hc_lowrank", 320),
+                ple_layer_ids,
+                ple_embed_dim: or("ple_embed_dim", hidden),
+                ple_conv_kernel_size: or("ple_conv_kernel_size", 4),
+                ngram_size: or("ngram_size", 3),
+                heads_per_ngram: or("heads_per_ngram", 8),
+                ngram_vocab_size_base: or("ngram_vocab_size_base", 20_000_000),
+                make_ngram_vocab_size_divisible_by: or("make_ngram_vocab_size_divisible_by", 128),
+                split_ngram_parts: or("split_ngram_parts", 512),
+                seed: or("seed", 1234),
+                indexer_n_heads: or("indexer_n_heads", 4),
+                indexer_kv_heads: or("indexer_kv_heads", 1),
+                indexer_head_dim: or("indexer_head_dim", 256),
+                indexer_budget: or("indexer_budget", 2048),
+                indexer_compress_ratio: or("indexer_compress_ratio", 4),
+                output_gate_sigmoid: gate_act == "sigmoid",
+                mtp_num_hidden_layers: mtp_layers,
+                mtp_rope_theta: mtp
+                    .and_then(|x| x.get("rope_theta"))
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(rope_theta),
+                image_token_id: i32_field(&root, "image_token_id"),
+                video_token_id: i32_field(&root, "video_token_id"),
+                vision_start_token_id: i32_field(&root, "vision_start_token_id"),
+                vision_end_token_id: i32_field(&root, "vision_end_token_id"),
             })
         } else {
             None
@@ -574,6 +730,8 @@ impl ModelSpec {
             n_experts,
             experts_per_tok,
             moe_intermediate,
+            shared_expert_intermediate,
+            norm_topk_prob,
             has_vision,
             fp8_quantized,
             fp8_weights: false,
@@ -582,11 +740,13 @@ impl ModelSpec {
             kv_dtype: crate::verified::KvDtype::KvBf16,
             gemma4,
             inkling2,
+            qwen4,
         };
         Ok(spec)
     }
 
-    /// Validates all kernel-baked dimensions against the verified Bend 2 guards (`core::shapes` & `core::gemma4`).
+    /// Validates all kernel-baked dimensions against the verified Bend 2 guards (`core::shapes`,
+    /// `core::gemma4` & `core::qwen4`).
     pub fn validate(&self) -> Result<(), SpecError> {
         match self.family {
             ModelFamily::Qwen3 => {
@@ -616,6 +776,59 @@ impl ModelSpec {
                 }
                 validate_moe(self.n_experts, self.experts_per_tok, self.moe_intermediate)
                     .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                validate_moe_shared(self.shared_expert_intermediate).map_err(SpecError::InvalidDims)?;
+            }
+            ModelFamily::Qwen3Moe => {
+                validate_hidden(self.hidden, self.vocab)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                validate_gqa(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                validate_moe(self.n_experts, self.experts_per_tok, self.moe_intermediate)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                validate_moe_shared(self.shared_expert_intermediate).map_err(SpecError::InvalidDims)?;
+            }
+            ModelFamily::Qwen4Moe => {
+                let q4 = self
+                    .qwen4
+                    .as_ref()
+                    .ok_or_else(|| SpecError::InvalidDims("Qwen4 spec without its geometry".into()))?;
+                validate_hidden(self.hidden, self.vocab)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                validate_gqa(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                if self.gdn_k_heads > 0 {
+                    validate_gdn(self.gdn_k_heads, self.gdn_v_heads, self.gdn_conv_k)
+                        .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                }
+                // (a `qwen4_exp` checkpoint may have a dense MLP)
+                if self.is_moe() {
+                    validate_moe(self.n_experts, self.experts_per_tok, self.moe_intermediate)
+                        .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                    validate_moe_shared(self.shared_expert_intermediate).map_err(SpecError::InvalidDims)?;
+                }
+                validate_q4_hc(q4.hc_count, q4.hc_lowrank, self.hidden).map_err(SpecError::InvalidDims)?;
+                if !q4.ple_layer_ids.is_empty() {
+                    validate_q4_ple(
+                        q4.ple_embed_dim,
+                        q4.ngram_size,
+                        q4.heads_per_ngram,
+                        q4.ple_conv_kernel_size,
+                    )
+                    .map_err(SpecError::InvalidDims)?;
+                    for &ple_id in &q4.ple_layer_ids {
+                        crate::core::qwen4::validate_q4_ple_layer_id(ple_id, self.n_layers)
+                            .map_err(SpecError::InvalidDims)?;
+                    }
+                }
+                validate_q4_qsa(
+                    q4.indexer_n_heads,
+                    q4.indexer_kv_heads,
+                    q4.indexer_head_dim,
+                    self.rotary_dim,
+                    q4.indexer_budget,
+                    q4.indexer_compress_ratio,
+                )
+                .map_err(SpecError::InvalidDims)?;
             }
             ModelFamily::Gemma4 => {
                 let g4 = self
@@ -828,5 +1041,347 @@ mod tests {
             .unwrap()
             .validate()
             .is_err());
+    }
+
+    /// `config.json` of Qwen/Qwen4-35B-A3B, as published.
+    const QWEN4_35B_A3B: &str = r#"
+        {
+         "architectures": [
+          "Qwen4MoeForConditionalGeneration"
+         ],
+         "image_token_id": 248056,
+         "language_model_only": false,
+         "model_type": "qwen4_moe",
+         "text_config": {
+          "attention_bias": false,
+          "attention_dropout": 0.0,
+          "bos_token_id": 248044,
+          "dtype": "bfloat16",
+          "eos_token_id": 248044,
+          "full_attention_interval": 4,
+          "hc_count": 4,
+          "hc_lowrank": 256,
+          "head_dim": 256,
+          "heads_per_ngram": 8,
+          "hidden_act": "silu",
+          "hidden_size": 2048,
+          "indexer_budget": 2048,
+          "indexer_compress_ratio": 4,
+          "indexer_head_dim": 128,
+          "indexer_kv_heads": 1,
+          "indexer_n_heads": 4,
+          "initializer_range": 0.02,
+          "layer_types": [
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention",
+           "linear_attention",
+           "linear_attention",
+           "linear_attention",
+           "full_attention"
+          ],
+          "linear_conv_kernel_dim": 4,
+          "linear_key_head_dim": 128,
+          "linear_num_key_heads": 16,
+          "linear_num_value_heads": 32,
+          "linear_value_head_dim": 128,
+          "make_ngram_vocab_size_divisible_by": 512,
+          "mamba_ssm_dtype": "float32",
+          "max_position_embeddings": 1048576,
+          "model_type": "qwen4_moe_text",
+          "moe_intermediate_size": 512,
+          "mtp": {
+           "hybrid": true,
+           "layer_types": [
+            "full_attention"
+           ],
+           "mtp_use_hidden_state_from_layer": null,
+           "num_hidden_layers": 1,
+           "rope_theta": 10000000
+          },
+          "mtp_num_hidden_layers": 1,
+          "mtp_use_dedicated_embeddings": false,
+          "ngram_size": 3,
+          "ngram_vocab_size_base": 10000000,
+          "num_attention_heads": 16,
+          "num_experts": 256,
+          "num_experts_per_tok": 8,
+          "num_hidden_layers": 40,
+          "num_key_value_heads": 2,
+          "output_gate_type": "sigmoid",
+          "output_router_logits": false,
+          "pad_token_id": null,
+          "partial_rotary_factor": 0.25,
+          "ple_conv_kernel_size": 4,
+          "ple_embed_dim": 2048,
+          "ple_layer_ids": [
+           2
+          ],
+          "rms_norm_eps": 1e-06,
+          "rope_parameters": {
+           "mrope_interleaved": true,
+           "mrope_section": [
+            11,
+            11,
+            10
+           ],
+           "partial_rotary_factor": 0.25,
+           "rope_theta": 10000000,
+           "rope_type": "default"
+          },
+          "router_aux_loss_coef": 0.001,
+          "shared_expert_intermediate_size": 512,
+          "split_ngram_parts": 128,
+          "tie_word_embeddings": false,
+          "use_cache": true,
+          "vocab_size": 248320
+         },
+         "tie_word_embeddings": false,
+         "transformers_version": "5.26.0.dev0",
+         "video_token_id": 248057,
+         "vision_config": {
+          "deepstack_visual_indexes": [],
+          "depth": 27,
+          "hidden_act": "gelu_pytorch_tanh",
+          "hidden_size": 1152,
+          "in_channels": 3,
+          "initializer_range": 0.02,
+          "intermediate_size": 4304,
+          "model_type": "qwen4_moe_vision",
+          "num_heads": 16,
+          "num_position_embeddings": 2304,
+          "out_hidden_size": 2048,
+          "patch_size": 16,
+          "spatial_merge_size": 2,
+          "temporal_patch_size": 2
+         },
+         "vision_end_token_id": 248054,
+         "vision_start_token_id": 248053
+        }
+    "#;
+
+    /// `config.json` of Qwen/Qwen3-30B-A3B-Instruct-2507, as published.
+    const QWEN3_30B_A3B: &str = r#"
+        {
+         "architectures": [
+          "Qwen3MoeForCausalLM"
+         ],
+         "attention_bias": false,
+         "attention_dropout": 0.0,
+         "bos_token_id": 151643,
+         "decoder_sparse_step": 1,
+         "eos_token_id": 151645,
+         "head_dim": 128,
+         "hidden_act": "silu",
+         "hidden_size": 2048,
+         "initializer_range": 0.02,
+         "intermediate_size": 6144,
+         "max_position_embeddings": 262144,
+         "max_window_layers": 48,
+         "mlp_only_layers": [],
+         "model_type": "qwen3_moe",
+         "moe_intermediate_size": 768,
+         "norm_topk_prob": true,
+         "num_attention_heads": 32,
+         "num_experts": 128,
+         "num_experts_per_tok": 8,
+         "num_hidden_layers": 48,
+         "num_key_value_heads": 4,
+         "output_router_logits": false,
+         "rms_norm_eps": 1e-06,
+         "rope_scaling": null,
+         "rope_theta": 10000000,
+         "router_aux_loss_coef": 0.001,
+         "sliding_window": null,
+         "tie_word_embeddings": false,
+         "torch_dtype": "bfloat16",
+         "transformers_version": "4.51.0",
+         "use_cache": true,
+         "use_sliding_window": false,
+         "vocab_size": 151936
+        }
+    "#;
+
+    #[test]
+    fn parses_and_validates_qwen4_35b_a3b() {
+        let s = ModelSpec::from_config_json(QWEN4_35B_A3B).unwrap();
+        assert_eq!(s.family, ModelFamily::Qwen4Moe);
+        assert_eq!(s.text_prefix, "model.language_model.");
+        assert!(s.attn_gate && s.norm_plus1);
+        assert_eq!((s.hidden, s.n_layers, s.vocab), (2048, 40, 248_320));
+        assert_eq!((s.n_heads, s.n_kv_heads, s.head_dim, s.rotary_dim), (16, 2, 256, 64));
+        assert_eq!((s.n_experts, s.experts_per_tok, s.moe_intermediate), (256, 8, 512));
+        assert_eq!(s.shared_expert_intermediate, 512);
+        assert!(s.norm_topk_prob);
+        assert_eq!((s.gdn_k_heads, s.gdn_v_heads, s.gdn_conv_k), (16, 32, 4));
+        assert_eq!(s.n_full_attention_layers(), 10);
+        assert_eq!(s.n_linear_layers(), 30);
+        assert_eq!(s.eos_token_ids, vec![248_044]);
+        assert!(s.has_vision);
+        assert!(!s.fp8_quantized);
+        let q = s.qwen4.as_ref().unwrap();
+        assert_eq!((q.hc_count, q.hc_lowrank), (4, 256));
+        assert_eq!(q.ple_layer_ids, vec![2]);
+        assert_eq!((q.ple_embed_dim, q.ple_conv_kernel_size), (2048, 4));
+        assert_eq!((q.ngram_size, q.heads_per_ngram), (3, 8));
+        assert_eq!(q.ngram_vocab_size_base, 10_000_000);
+        assert_eq!(q.make_ngram_vocab_size_divisible_by, 512);
+        assert_eq!(q.split_ngram_parts, 128);
+        assert_eq!(q.seed, 1234);
+        assert_eq!(
+            (q.indexer_n_heads, q.indexer_kv_heads, q.indexer_head_dim),
+            (4, 1, 128)
+        );
+        assert_eq!((q.indexer_budget, q.indexer_compress_ratio), (2048, 4));
+        assert!(q.output_gate_sigmoid);
+        assert_eq!(q.mtp_num_hidden_layers, 1);
+        assert_eq!(q.mtp_rope_theta, 10_000_000.0);
+        assert_eq!(
+            (q.image_token_id, q.video_token_id, q.vision_start_token_id, q.vision_end_token_id),
+            (248_056, 248_057, 248_053, 248_054)
+        );
+        s.validate().unwrap();
+        // the dense-masked MoE kernels cover this shape; the shared expert is one block wide
+        assert!(crate::engine::moe::supported_shape(&s));
+        assert_eq!(crate::engine::moe::wide_inter(&s), 257 * 512);
+
+        // the verified Qwen4 guards are the ones `validate` asks
+        let with = |f: &dyn Fn(&mut Qwen4Spec)| {
+            let mut b = s.clone();
+            f(b.qwen4.as_mut().unwrap());
+            b.validate()
+        };
+        assert!(with(&|q| q.hc_count = 1).is_err());
+        assert!(with(&|q| q.hc_lowrank = 100).is_err());
+        assert!(with(&|q| q.ple_embed_dim = 2050).is_err());
+        assert!(with(&|q| q.indexer_kv_heads = 2).is_err());
+        assert!(with(&|q| q.indexer_budget = 2047).is_err());
+        assert!(with(&|q| q.indexer_head_dim = 32).is_err()); // rotary 64 > 32
+        // (no PLE layer: its geometry is not asked)
+        assert!(with(&|q| {
+            q.ple_layer_ids.clear();
+            q.ple_embed_dim = 2050;
+        })
+        .is_ok());
+        let mut bad_shared = s.clone();
+        bad_shared.shared_expert_intermediate = 500;
+        assert!(bad_shared.validate().is_err());
+        let mut no_geometry = s.clone();
+        no_geometry.qwen4 = None;
+        assert!(no_geometry.validate().is_err());
+    }
+
+    #[test]
+    fn qwen4_defaults_and_aliases() {
+        // `qwen4_exp`, `indexed_attention` layers, the class defaults of absent fields
+        let cfg = r#"{
+            "architectures": ["Qwen4ExpForConditionalGeneration"],
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 4,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "hidden_act": "silu",
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_conv_kernel_dim": 4,
+                "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 512,
+                "norm_topk_prob": false, "num_mtp_layers": 2,
+                "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+            }
+        }"#;
+        let s = ModelSpec::from_config_json(cfg).unwrap();
+        assert_eq!(s.family, ModelFamily::Qwen4Moe);
+        assert_eq!(s.n_full_attention_layers(), 1);
+        assert!(s.is_full_attention_layer(3));
+        assert!(!s.norm_topk_prob);
+        // no shared width in the config: none
+        assert_eq!(s.shared_expert_intermediate, 0);
+        let q = s.qwen4.as_ref().unwrap();
+        assert_eq!((q.hc_count, q.hc_lowrank), (4, 320));
+        assert!(q.ple_layer_ids.is_empty());
+        assert_eq!(q.ple_embed_dim, 2048);
+        assert_eq!((q.ngram_vocab_size_base, q.make_ngram_vocab_size_divisible_by), (20_000_000, 128));
+        assert_eq!((q.split_ngram_parts, q.seed), (512, 1234));
+        assert_eq!((q.indexer_n_heads, q.indexer_head_dim, q.indexer_budget), (4, 256, 2048));
+        assert!(!q.output_gate_sigmoid); // `hidden_act` silu
+        assert_eq!(q.mtp_num_hidden_layers, 2);
+        assert_eq!(q.mtp_rope_theta, 10_000_000.0);
+        assert_eq!(q.image_token_id, -1);
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_and_validates_qwen3_30b_a3b_as_qwen3_moe() {
+        let s = ModelSpec::from_config_json(QWEN3_30B_A3B).unwrap();
+        // not a Qwen3.5 MoE: plain attention, plain RMSNorm, no linear-attention layers
+        assert_eq!(s.family, ModelFamily::Qwen3Moe);
+        assert!(!s.attn_gate && !s.norm_plus1);
+        assert_eq!(s.text_prefix, "model.");
+        assert_eq!((s.hidden, s.n_layers, s.vocab), (2048, 48, 151_936));
+        assert_eq!((s.n_heads, s.n_kv_heads, s.head_dim, s.rotary_dim), (32, 4, 128, 128));
+        assert_eq!(s.qg_dim(), 32 * 128);
+        assert_eq!((s.n_experts, s.experts_per_tok, s.moe_intermediate), (128, 8, 768));
+        assert_eq!(s.shared_expert_intermediate, 0);
+        assert!(s.norm_topk_prob);
+        assert_eq!(s.rope_theta, 10_000_000.0);
+        assert_eq!(s.n_full_attention_layers(), 48);
+        assert_eq!(s.n_linear_layers(), 0);
+        assert_eq!(s.eos_token_ids, vec![151_645]);
+        assert!(s.qwen4.is_none() && s.gemma4.is_none() && s.inkling2.is_none());
+        s.validate().unwrap();
+        // the hybrid MoE kernels do not cover it; its wide MLP has no shared block
+        assert!(!crate::engine::moe::supported_shape(&s));
+        assert_eq!(crate::engine::moe::wide_inter(&s), 128 * 768);
+
+        // an unnamed MoE config: hybrid trunk -> Qwen3.5 MoE (with a shared expert as wide as
+        // a routed one), plain trunk -> Qwen3 MoE
+        let hybrid = r#"{"text_config": {"hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512}}"#;
+        let h = ModelSpec::from_config_json(hybrid).unwrap();
+        assert_eq!(h.family, ModelFamily::Qwen35Moe);
+        assert_eq!(h.shared_expert_intermediate, 512);
+        let plain = r#"{"hidden_size": 2048, "vocab_size": 151936, "num_hidden_layers": 4,
+            "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": 128,
+            "num_experts": 128, "num_experts_per_tok": 8, "moe_intermediate_size": 768}"#;
+        assert_eq!(
+            ModelSpec::from_config_json(plain).unwrap().family,
+            ModelFamily::Qwen3Moe
+        );
     }
 }

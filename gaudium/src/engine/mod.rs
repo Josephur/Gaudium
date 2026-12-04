@@ -19,6 +19,7 @@ pub mod moe_slots;
 pub mod packer;
 pub mod qwen3;
 pub mod qwen3_traffic;
+pub mod qwen4_ple;
 pub mod sampler;
 pub mod step_opts;
 
@@ -597,9 +598,13 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     let spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
         .map_err(|e| format!("load config.json: {e}"))?;
     match spec.family {
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?))
-        }
+        // (a Qwen3 MoE checkpoint reaches the Qwen engine, which refuses a shape it has no
+        // kernels for with the shape it got)
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
+        ModelFamily::Qwen4Moe => Err("Qwen4Engine not wired yet".to_owned()),
         // [kv8] these engines' graphs have no FP8 attention
         // (these engines have no step taps: a feature asked for is off for them on a server of
         // several models, and says so; otherwise the load is refused, never served silently without it)

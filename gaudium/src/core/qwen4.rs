@@ -4,9 +4,9 @@
 use crate::verified::{
     q4_dflash2_heads_valid, q4_dflash2_tap_in_bounds, q4_hc_dims_valid, q4_hc_stream_dim,
     q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_ple_bounds_ok,
-    q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_shard_of,
-    q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_selected_cap, q4_qsa_tail_len,
-    q4_qsa_use_sparse,
+    q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
+    q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
+    q4_qsa_gather_slots, q4_qsa_selected_cap, q4_qsa_tail_len, q4_qsa_use_sparse,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -46,6 +46,21 @@ pub fn resolve_q4_ple_shard(row: u64, split_parts: u64, shard_rows: u64) -> Resu
         ));
     }
     Ok((q4_ple_shard_of(row, shard_rows), q4_ple_in_shard(row, shard_rows)))
+}
+
+/// Validated 1-based PLE layer ID converted to a 0-based decoder layer index (`< n_layers`).
+pub fn validate_q4_ple_layer_id(ple_id: u64, n_layers: u64) -> Result<usize, String> {
+    if !q4_ple_layer_id_valid(ple_id, n_layers) {
+        return Err(format!(
+            "invalid Qwen4 ple_layer_id={ple_id} for model with {n_layers} layers (must be in 1..={n_layers})"
+        ));
+    }
+    Ok(q4_ple_layer_idx(ple_id) as usize)
+}
+
+/// Verified QSA gather buffer slot count (`align_up(4 * nblk + 4, 128)`).
+pub fn qsa_gather_slots_checked(nblk: u64) -> Option<u64> {
+    q4_qsa_gather_slots(nblk)
 }
 
 /// Validates Qwen Sparse Attention (QSA) indexer dimensions.

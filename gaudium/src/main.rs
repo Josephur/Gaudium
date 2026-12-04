@@ -1329,8 +1329,10 @@ fn inspect_model(dir: &Path) -> Result<(), String> {
 fn has_builtin_chat_form(family: gaudium::model_spec::ModelFamily) -> bool {
     use gaudium::model_spec::ModelFamily as F;
     match family {
-        F::Qwen3 | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => true,
-        F::Inkling2 => false,
+        F::Qwen3 | F::Qwen3Moe | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => {
+            true
+        }
+        F::Qwen4Moe | F::Inkling2 => false,
     }
 }
 

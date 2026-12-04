@@ -1623,7 +1623,7 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
-    } else if spec.family == ModelFamily::Qwen35Moe {
+    } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes with --moe-lanes, --moe-form routed, its MTP head \
          or a DFlash2 drafter, and no --moe-cache-mb"
     } else {
@@ -1749,8 +1749,9 @@ fn input_modalities_json(m: &RegisteredModel) -> String {
 /// The `chat_template` family name `/props` reports.
 fn template_family(family: ModelFamily) -> &'static str {
     match family {
-        ModelFamily::Qwen3 => "qwen3",
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe => "qwen3",
         ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => "qwen3.5",
+        ModelFamily::Qwen4Moe => "qwen4",
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
         ModelFamily::Inkling2 => "inkling2",
     }

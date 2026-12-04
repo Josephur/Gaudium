@@ -12,6 +12,14 @@
 //! | `L<l>_W_router`, `L<l>_W_sgate` | MoE router `[NE, H]` and shared-expert gate `[1, H]`, BF16 |
 //! | MoE `L<l>_W_gate` / `W_up` / `W_down` | the wide MLP assembled from the per-expert tensors |
 //!
+//! A MoE checkpoint stores its routed experts either per expert
+//! (`mlp.experts.<e>.{gate,up,down}_proj.weight`, `[EF, H]` / `[H, EF]`) or as two fused 3-D
+//! tensors per layer: `mlp.experts.gate_up_proj` `[NE, 2 EF, H]` (expert `e`'s rows `0..EF` are
+//! its gate projection, rows `EF..2 EF` its up projection) and `mlp.experts.down_proj`
+//! `[NE, H, EF]`. A fused block-FP8 tensor has a `<name>_scale_inv` of
+//! `[NE, ceil(rows / 128), ceil(cols / 128)]`. Both layouts feed the same device matrices; the
+//! fused rows are already in the stacked order of `EW12` `{H, 2 EF, NE}` and `EW3` `{EF, H, NE}`.
+//!
 //! Checkpoint format (official block-FP8): an `F8_E4M3` matrix `[rows, cols]` (OCP e4m3fn: the
 //! exponent field 15 is finite, up to 448) with a BF16 `<name>_scale_inv` of
 //! `[ceil(rows / 128), ceil(cols / 128)]`; `W[i, j] = f32(code[i, j]) * f32(scale[i / 128, j / 128])`,
@@ -416,6 +424,121 @@ impl<'a> ExtPacker<'a> {
         }
     }
 
+    /// Expert `e`'s matrix `[rows, cols]` of the fused 3-D checkpoint tensor `full`
+    /// `[NE, rows, cols]` (module docs), as a source of its own.
+    fn src_expert(&self, full: &str, e: u64, rows: u64, cols: u64) -> Result<Src<'a>, String> {
+        let ne = self.spec.n_experts;
+        let t = self
+            .store
+            .get(full)
+            .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
+        if t.shape != [ne, rows, cols] {
+            return Err(format!(
+                "weight '{full}' has shape {:?}, expected [{ne}, {rows}, {cols}]",
+                t.shape
+            ));
+        }
+        if e >= ne {
+            return Err(format!("expert {e} of '{full}' is out of range ({ne} experts)"));
+        }
+        let lazy = t.lazy.as_deref();
+        let data = match lazy {
+            Some(l) => l.mapped_bytes().ok_or_else(|| {
+                format!("weight '{full}' is decoded on read: fused 3-D expert tensors must be stored in place")
+            })?,
+            None => self
+                .store
+                .tensor_bytes(full)
+                .map_err(|e| format!("read '{full}': {e}"))?
+                .ok_or_else(|| format!("weight '{full}' is lazy/unmapped"))?,
+        };
+        // one expert's bytes: the tensor is row-major `[NE, rows, cols]`
+        let slice = |bytes: &'a [u8], per: u64, what: &str| -> Result<&'a [u8], String> {
+            let lo = e
+                .checked_mul(per)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| format!("expert {e} of {what} overflows the address space"))?;
+            let hi = lo
+                .checked_add(usize::try_from(per).map_err(|_| format!("{what} is too large"))?)
+                .ok_or_else(|| format!("expert {e} of {what} overflows the address space"))?;
+            bytes.get(lo..hi).ok_or_else(|| {
+                format!("{what} holds {} bytes, expert {e} needs {lo}..{hi}", bytes.len())
+            })
+        };
+        let elems = rows
+            .checked_mul(cols)
+            .ok_or_else(|| format!("weight '{full}' is too large"))?;
+        match t.dtype.as_str() {
+            "BF16" => Ok(Src {
+                data: slice(data, elems.saturating_mul(2), full)?,
+                scale: None,
+                lazy: None,
+                cols: cols as usize,
+                scale_cols: 0,
+            }),
+            "F8_E4M3" => {
+                let sname = format!("{full}_scale_inv");
+                let st = self
+                    .store
+                    .get(&sname)
+                    .map_err(|e| format!("block-FP8 weight '{full}' has no '{sname}': {e}"))?;
+                let (rb, cb) = (rows.div_ceil(BLOCK as u64), cols.div_ceil(BLOCK as u64));
+                if st.dtype != "BF16" || st.shape != [ne, rb, cb] {
+                    return Err(format!(
+                        "'{sname}' is {} {:?}, expected BF16 {:?}",
+                        st.dtype,
+                        st.shape,
+                        [ne, rb, cb]
+                    ));
+                }
+                let scale = self
+                    .store
+                    .tensor_bytes(&sname)
+                    .map_err(|e| format!("read '{sname}': {e}"))?
+                    .ok_or_else(|| format!("'{sname}' is lazy/unmapped"))?;
+                Ok(Src {
+                    data: slice(data, elems, full)?,
+                    scale: Some(slice(scale, rb * cb * 2, &sname)?),
+                    lazy: None,
+                    cols: cols as usize,
+                    scale_cols: cb as usize,
+                })
+            }
+            other => Err(format!(
+                "weight '{full}' has dtype {other}, expected BF16 or F8_E4M3"
+            )),
+        }
+    }
+
+    /// Whether layer prefix `lp`'s routed experts are stored as the fused 3-D tensors.
+    fn fused_experts(&self, lp: &str) -> bool {
+        self.store
+            .get(&format!("{lp}mlp.experts.gate_up_proj"))
+            .is_ok()
+    }
+
+    /// Expert `e`'s `gate_proj` or `up_proj` rows `[EF, H]` of layer prefix `lp`: a source and the
+    /// source row the projection starts at (`0`, or `EF` for the up rows of a fused tensor).
+    fn expert_gate_up(&self, lp: &str, e: u64, pj: &str) -> Result<(Src<'a>, u32), String> {
+        let (hid, ef) = (self.spec.hidden, self.spec.moe_intermediate);
+        if self.fused_experts(lp) {
+            let s = self.src_expert(&format!("{lp}mlp.experts.gate_up_proj"), e, 2 * ef, hid)?;
+            Ok((s, if pj == "up_proj" { ef as u32 } else { 0 }))
+        } else {
+            Ok((self.src(&format!("{lp}mlp.experts.{e}.{pj}.weight"), ef, hid)?, 0))
+        }
+    }
+
+    /// Expert `e`'s `down_proj` `[H, EF]` of layer prefix `lp`.
+    fn expert_down(&self, lp: &str, e: u64) -> Result<Src<'a>, String> {
+        let (hid, ef) = (self.spec.hidden, self.spec.moe_intermediate);
+        if self.fused_experts(lp) {
+            self.src_expert(&format!("{lp}mlp.experts.down_proj"), e, hid, ef)
+        } else {
+            self.src(&format!("{lp}mlp.experts.{e}.down_proj.weight"), hid, ef)
+        }
+    }
+
     /// The checkpoint rows behind device matrix `L<l>_<what>` (the BF16 packer's row layouts).
     fn plan(&self, l: usize, what: &str, chunked_attn: bool) -> Result<MatPlan<'a>, String> {
         let m = self.spec;
@@ -438,18 +561,18 @@ impl<'a> ExtPacker<'a> {
             // routed form: the device MLP is the shared expert alone
             "W_gate" if moe && m.moe_routed => ident(
                 format!("{lp}mlp.shared_expert.gate_proj.weight"),
-                m.moe_intermediate,
+                m.shared_expert_intermediate,
                 hid,
             ),
             "W_up" if moe && m.moe_routed => ident(
                 format!("{lp}mlp.shared_expert.up_proj.weight"),
-                m.moe_intermediate,
+                m.shared_expert_intermediate,
                 hid,
             ),
             "W_down" if moe && m.moe_routed => ident(
                 format!("{lp}mlp.shared_expert.down_proj.weight"),
                 hid,
-                m.moe_intermediate,
+                m.shared_expert_intermediate,
             ),
             // routed form, stacked experts {H, 2 EF, NE}: per expert the gate rows, then the up rows
             "EW12" if moe => {
@@ -458,13 +581,10 @@ impl<'a> ExtPacker<'a> {
                 let mut map = Vec::with_capacity((2 * ne * ef) as usize);
                 for e in 0..ne {
                     for (j, pj) in ["gate_proj", "up_proj"].iter().enumerate() {
-                        srcs.push(self.src(
-                            &format!("{lp}mlp.experts.{e}.{pj}.weight"),
-                            ef,
-                            hid,
-                        )?);
+                        let (s, r0) = self.expert_gate_up(&lp, e, pj)?;
+                        srcs.push(s);
                         for i in 0..ef as u32 {
-                            map.push(((2 * e) as u32 + j as u32, i));
+                            map.push(((2 * e) as u32 + j as u32, r0 + i));
                         }
                     }
                 }
@@ -480,11 +600,7 @@ impl<'a> ExtPacker<'a> {
                 let mut srcs = Vec::with_capacity(ne as usize);
                 let mut map = Vec::with_capacity((ne * hid) as usize);
                 for e in 0..ne {
-                    srcs.push(self.src(
-                        &format!("{lp}mlp.experts.{e}.down_proj.weight"),
-                        hid,
-                        ef,
-                    )?);
+                    srcs.push(self.expert_down(&lp, e)?);
                     for r in 0..hid as u32 {
                         map.push((e as u32, r));
                     }
@@ -501,38 +617,42 @@ impl<'a> ExtPacker<'a> {
                 } else {
                     "up_proj"
                 };
-                let (ne, ef) = (m.n_experts, m.moe_intermediate);
+                let (ne, ef, sf) = (m.n_experts, m.moe_intermediate, m.shared_expert_intermediate);
+                let n = crate::engine::moe::wide_inter(m);
                 let mut srcs = Vec::with_capacity(ne as usize + 1);
+                let mut map = Vec::with_capacity(n as usize);
                 for e in 0..ne {
-                    srcs.push(self.src(&format!("{lp}mlp.experts.{e}.{pj}.weight"), ef, hid)?);
-                }
-                srcs.push(self.src(&format!("{lp}mlp.shared_expert.{pj}.weight"), ef, hid)?);
-                let mut map = Vec::with_capacity(((ne + 1) * ef) as usize);
-                for b in 0..=ne as u32 {
+                    let (s, r0) = self.expert_gate_up(&lp, e, pj)?;
+                    srcs.push(s);
                     for i in 0..ef as u32 {
-                        map.push((b, i));
+                        map.push((e as u32, r0 + i));
+                    }
+                }
+                // the shared expert's block (none when the model has no shared expert)
+                if sf > 0 {
+                    srcs.push(self.src(&format!("{lp}mlp.shared_expert.{pj}.weight"), sf, hid)?);
+                    for i in 0..sf as u32 {
+                        map.push((ne as u32, i));
                     }
                 }
                 Ok(MatPlan {
-                    n: ((ne + 1) * ef) as usize,
+                    n: n as usize,
                     k: hid as usize,
                     layout: Layout::Rows { srcs, map },
                 })
             }
             "W_down" if moe => {
-                let (ne, ef) = (m.n_experts, m.moe_intermediate);
+                let (ne, sf) = (m.n_experts, m.shared_expert_intermediate);
                 let mut srcs = Vec::with_capacity(ne as usize + 1);
                 for e in 0..ne {
-                    srcs.push(self.src(
-                        &format!("{lp}mlp.experts.{e}.down_proj.weight"),
-                        hid,
-                        ef,
-                    )?);
+                    srcs.push(self.expert_down(&lp, e)?);
                 }
-                srcs.push(self.src(&format!("{lp}mlp.shared_expert.down_proj.weight"), hid, ef)?);
+                if sf > 0 {
+                    srcs.push(self.src(&format!("{lp}mlp.shared_expert.down_proj.weight"), hid, sf)?);
+                }
                 Ok(MatPlan {
                     n: hid as usize,
-                    k: ((ne + 1) * ef) as usize,
+                    k: crate::engine::moe::wide_inter(m) as usize,
                     layout: Layout::Blocks { srcs },
                 })
             }
@@ -726,10 +846,36 @@ impl<'a> ExtPacker<'a> {
             "EW12" => (&["gate_proj", "up_proj"], ef, hid),
             _ => (&["down_proj"], hid, ef),
         };
+        let lp = format!("{}layers.{l}.", m.text_prefix);
+        if self.fused_experts(&lp) {
+            // one fused source per expert: its gate rows then its up rows are the codes of the
+            // two per-expert matrices laid end to end, and so are its scale rows when no scale
+            // block straddles the two
+            let (full, rows) = match key {
+                "EW12" => (format!("{lp}mlp.experts.gate_up_proj"), 2 * ef),
+                _ => (format!("{lp}mlp.experts.down_proj"), hid),
+            };
+            if key == "EW12" && !(ef as usize).is_multiple_of(BLOCK) {
+                return Err(format!(
+                    "'{full}': the packed expert tier needs an expert width that is a multiple of {BLOCK} (got {ef})"
+                ));
+            }
+            let mut v = Vec::with_capacity(m.n_experts as usize);
+            for e in 0..m.n_experts {
+                let s = self.src_expert(&full, e, rows, cols)?;
+                if !s.is_fp8() {
+                    return Err(format!(
+                        "'{full}' is not block-scaled FP8: the packed expert tier keeps the checkpoint's FP8 codes (--moe-cache-tier slots serves this checkpoint)"
+                    ));
+                }
+                v.push(s);
+            }
+            return Ok(v);
+        }
         let mut v = Vec::new();
         for e in 0..m.n_experts {
             for pj in kinds {
-                let full = format!("{}layers.{l}.mlp.experts.{e}.{pj}.weight", m.text_prefix);
+                let full = format!("{lp}mlp.experts.{e}.{pj}.weight");
                 let s = self.src(&full, rows, cols)?;
                 if !s.is_fp8() {
                     return Err(format!(
@@ -1172,6 +1318,143 @@ mod tests {
           }
         }"#;
         ModelSpec::from_config_json(cfg).unwrap()
+    }
+
+    /// Writes `entries` as one safetensors checkpoint in a fresh temporary directory.
+    fn write_store(tag: &str, entries: &[(String, &str, Vec<u64>, Vec<u8>)]) -> SafetensorsStore {
+        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+            .collect();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gaudium_fp8pack_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("model.safetensors"), st_bytes(&refs)).unwrap();
+        SafetensorsStore::open(&dir).unwrap()
+    }
+
+    #[test]
+    fn fused_3d_experts_pack_like_per_expert_matrices() {
+        // 2 routed experts of width 128 at hidden 128 and a shared expert of its own width 256
+        let (hid, ef, sf, ne) = (128usize, 128usize, 256usize, 2usize);
+        let cfg = r#"{
+          "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+          "model_type": "qwen3_5_moe",
+          "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 128, "num_hidden_layers": 4, "num_attention_heads": 16,
+            "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
+            "full_attention_interval": 4, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 256
+          }
+        }"#;
+        let spec = ModelSpec::from_config_json(cfg).unwrap();
+        assert_eq!(spec.shared_expert_intermediate, sf as u64);
+        assert_eq!(crate::engine::moe::wide_inter(&spec), (ne * ef + sf) as u64);
+
+        let mut x = 11u32;
+        let mut codes = move |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let c = (x >> 24) as u8;
+                    if c & 0x7F == 0x7F {
+                        c & 0xF0
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let sc = |v: f32| f32_to_bf16_rne(v).to_le_bytes().to_vec();
+        let lp = "model.language_model.layers.0.mlp.";
+        // per expert: gate, up, down codes and one scale each (exact in bf16, distinct)
+        let mut per: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut fused: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
+        let (mut gu_q, mut gu_s, mut d_q, mut d_s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for e in 0..ne {
+            let (g, u, d) = (codes(ef * hid), codes(ef * hid), codes(hid * ef));
+            let s = [0.0078125f32, 0.01171875, 0.005859375].map(|v| v * (e + 1) as f32);
+            for (pj, q, si) in [("gate_proj", &g, 0), ("up_proj", &u, 1), ("down_proj", &d, 2)] {
+                per.push((format!("{lp}experts.{e}.{pj}.weight"), "F8_E4M3", vec![128, 128], q.clone()));
+                per.push((format!("{lp}experts.{e}.{pj}.weight_scale_inv"), "BF16", vec![1, 1], sc(s[si])));
+            }
+            gu_q.extend_from_slice(&g);
+            gu_q.extend_from_slice(&u);
+            gu_s.extend(sc(s[0]));
+            gu_s.extend(sc(s[1]));
+            d_q.extend_from_slice(&d);
+            d_s.extend(sc(s[2]));
+        }
+        fused.push((format!("{lp}experts.gate_up_proj"), "F8_E4M3", vec![2, 256, 128], gu_q));
+        fused.push((format!("{lp}experts.gate_up_proj_scale_inv"), "BF16", vec![2, 2, 1], gu_s));
+        fused.push((format!("{lp}experts.down_proj"), "F8_E4M3", vec![2, 128, 128], d_q));
+        fused.push((format!("{lp}experts.down_proj_scale_inv"), "BF16", vec![2, 1, 1], d_s));
+        // the shared expert (BF16, its own width) and the gates are the same in both checkpoints
+        let bf16_rows = |n: usize, seed: u8| -> Vec<u8> {
+            (0..n).flat_map(|i| f32_to_bf16_rne(((i % 61) as f32 - 30.0) / (17.0 + seed as f32)).to_le_bytes()).collect()
+        };
+        for ck in [&mut per, &mut fused] {
+            ck.push((format!("{lp}shared_expert.gate_proj.weight"), "BF16", vec![256, 128], bf16_rows(sf * hid, 1)));
+            ck.push((format!("{lp}shared_expert.up_proj.weight"), "BF16", vec![256, 128], bf16_rows(sf * hid, 2)));
+            ck.push((format!("{lp}shared_expert.down_proj.weight"), "BF16", vec![128, 256], bf16_rows(hid * sf, 3)));
+            ck.push((format!("{lp}gate.weight"), "BF16", vec![2, 128], vec![0u8; 2 * 128 * 2]));
+            ck.push((format!("{lp}shared_expert_gate.weight"), "BF16", vec![1, 128], vec![1u8; 128 * 2]));
+        }
+        let sp = write_store("per", &per);
+        let sfu = write_store("fused", &fused);
+
+        // dense-masked wide MLP, routed stacked experts, and the packed tier: identical bytes
+        let pp = ExtPacker::new(&sp, &spec, BTreeMap::new(), None);
+        let pf = ExtPacker::new(&sfu, &spec, BTreeMap::new(), None);
+        let wide = (ne * ef + sf) * hid * 2;
+        for (name, len) in [
+            ("L0_W_gate", wide),
+            ("L0_W_up", wide),
+            ("L0_W_down", wide),
+            ("L0_EW12", ne * 2 * ef * hid * 2),
+            ("L0_EW3", ne * hid * ef * 2),
+            ("L0_ES12", ne * 2 * 2),
+            ("L0_ES3", ne * 2),
+        ] {
+            let a = pp.pack(name, true).unwrap().unwrap();
+            let b = pf.pack(name, true).unwrap().unwrap();
+            assert_eq!(a.len(), len, "{name}");
+            assert_eq!(a.as_ref(), b.as_ref(), "{name}");
+        }
+        for name in ["L0_EQ12", "L0_EQ3"] {
+            let a: Vec<u8> = pp.packed_parts(name).unwrap().unwrap().concat();
+            let b: Vec<u8> = pf.packed_parts(name).unwrap().unwrap().concat();
+            assert_eq!(a, b, "{name}");
+        }
+        // the up rows of the fused tensor are its rows EF..2 EF: W_up's row of expert 1, column 7
+        let bf = |b: &[u8], i: usize| bf16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+        let up = pf.pack("L0_W_up", true).unwrap().unwrap();
+        let q = sfu.tensor_bytes(&format!("{lp}experts.gate_up_proj")).unwrap().unwrap();
+        let code = q[(ef * 2 + ef + 5) * hid + 7]; // expert 1, row EF + 5
+        assert_eq!(
+            bf(&up, (ef + 5) * hid + 7),
+            bf16_to_f32(f32_to_bf16_rne(e4m3_to_f32(code) * 0.01171875 * 2.0))
+        );
+
+        // routed form: the device MLP is the shared expert alone, at its own width
+        let mut routed = spec.clone();
+        routed.moe_routed = true;
+        let pr = ExtPacker::new(&sfu, &routed, BTreeMap::new(), None);
+        assert_eq!(pr.pack("L0_W_gate", true).unwrap().unwrap().len(), sf * hid * 2);
+        assert_eq!(pr.pack("L0_W_down", true).unwrap().unwrap().len(), hid * sf * 2);
+
+        // a fused tensor of the wrong shape is refused with the shape it has
+        let mut bad = fused.clone();
+        bad[0].2 = vec![2, 128, 256];
+        let sb = write_store("bad", &bad);
+        let pb = ExtPacker::new(&sb, &spec, BTreeMap::new(), None);
+        let err = pb.pack("L0_EW12", true).unwrap().unwrap_err();
+        assert!(err.contains("expected [2, 256, 128]"), "{err}");
     }
 
     #[test]

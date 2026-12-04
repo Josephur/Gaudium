@@ -73,9 +73,13 @@ pub(crate) const QWEN35_MOE_ELFS: &[&str] = &[
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
 /// and an expert width that is a multiple of the 128-channel activation block.
+///
+/// The dense-masked activation kernel gives the shared expert one block of the expert width, so
+/// the shared expert must be exactly as wide as a routed one.
 pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
-    spec.family == ModelFamily::Qwen35Moe
+    matches!(spec.family, ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe)
         && spec.is_moe()
+        && spec.shared_expert_intermediate == spec.moe_intermediate
         && spec.head_dim == 256
         && spec.n_kv_heads == 2
         && spec.n_heads == 16
@@ -88,19 +92,30 @@ pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
         && spec.moe_intermediate.is_multiple_of(128)
 }
 
-/// Width of a layer's wide MLP: every routed expert block plus the shared expert's block.
+/// Width of a layer's wide MLP: every routed expert block plus the shared expert's block
+/// (`verified/qwen4.bend`: `q4_moe_wide_inter`).
+///
+/// Panics when the width overflows `u64`: `ModelSpec::validate` bounds the checkpoint's sizes
+/// long before that.
 pub fn wide_inter(spec: &ModelSpec) -> u64 {
-    (spec.n_experts + 1) * spec.moe_intermediate
+    crate::core::qwen4::moe_wide_inter_checked(
+        spec.n_experts,
+        spec.moe_intermediate,
+        spec.shared_expert_intermediate,
+    )
+    .expect("MoE wide MLP width overflows u64")
 }
 
 /// Width of the MLP a layer's dense GEMMs run on the device: the wide MLP (dense-masked form) or
-/// the shared expert's block alone (routed form).
+/// the shared expert's block alone (routed form) (`verified/qwen4.bend`: `q4_moe_device_inter`).
 pub fn device_inter(spec: &ModelSpec) -> u64 {
-    if spec.moe_routed {
-        spec.moe_intermediate
-    } else {
-        wide_inter(spec)
-    }
+    crate::core::qwen4::moe_device_inter_checked(
+        spec.moe_routed,
+        spec.n_experts,
+        spec.moe_intermediate,
+        spec.shared_expert_intermediate,
+    )
+    .expect("MoE device MLP width overflows u64")
 }
 
 /// Name suffix of the activation that feeds the down GEMM: `m` (the masked wide product) or `ms`

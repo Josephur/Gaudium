@@ -112,6 +112,19 @@ def q4_ple_in_shard(+row: Nat, +shard_rows: Nat) -> Nat:
 def q4_ple_conv_state_len(+conv_k: Nat, +dilation: Nat) -> Nat:
   Nat.mul(Nat.sub(conv_k, 1n), dilation)
 
+# Valid 1-based PLE layer id (`1 <= ple_id <= n_layers`).
+def q4_ple_layer_id_valid(+ple_id: Nat, +n_layers: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, ple_id), Nat.is_le(ple_id, n_layers))
+
+# Converts a valid 1-based PLE layer id to a 0-based decoder layer index.
+def q4_ple_layer_idx(+ple_id: Nat) -> Nat:
+  Nat.sub(ple_id, 1n)
+
+# Gather buffer slot count for QSA (`align_up(4 * nblk + 4, 128)`), covering nblk 4-token blocks plus up to 3 tail tokens + 1 pad.
+# rusty-bends: total
+def q4_qsa_gather_slots(+nblk: Nat) -> Nat:
+  Nat.mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 128n)
+
 # ============================================================================
 # 4. Qwen Sparse Attention (QSA) indexer bounds and sparse-mode switch
 # ============================================================================
@@ -615,3 +628,129 @@ law q4_dflash2_tap_liveness:
 
 def q4_dflash2_tap_liveness(nlp):
   {==}
+
+def q4_le_implies_lt_succ(p: Nat, q: Nat, h: {Nat.is_le(p, q) == True{} : Bool}) -> {Nat.is_lt(p, 1n+q) == True{} : Bool}:
+  match p:
+    case 0n: {==}
+    case 1n+pp:
+      match q:
+        case 0n: L.bool_absurd({Nat.is_lt(1n+pp, 1n) == True{} : Bool}, h)
+        case 1n+qq: q4_le_implies_lt_succ(pp, qq, h)
+
+def q4_lt_refl_false(a: Nat) -> {Nat.is_lt(a, a) == False{} : Bool}:
+  match a:
+    case 0n: {==}
+    case 1n+p: q4_lt_refl_false(p)
+
+def q4_align128_ge_absurd(
+  +x: Nat,
+  +a: Nat,
+  +q: Nat,
+  +r: Nat,
+  hb: {Nat.is_lt(q, x) == True{} : Bool},
+  hr_lt: {Nat.is_lt(r, 128n) == True{} : Bool},
+  h_eq: {Nat.add(q, r) == a : Nat},
+  ha: {a == Nat.add(x, 127n) : Nat}
+) -> {Nat.is_le(x, q) == True{} : Bool}:
+  hr_le = Equal.trans(Bool, Nat.is_le(r, 127n), Nat.is_lt(r, 128n), True{}, Equal.sym(Bool, Nat.is_lt(r, 128n), Nat.is_le(r, 127n), L.nat_lt_succ_eq_le(r, 127n)), hr_lt)
+  h_sum_lt = L.nat_add_lt_le_mono(q, x, r, 127n, hb, hr_le)
+  h_qr_a = L.nat_lt_subst_r(Nat.add(q, r), Nat.add(x, 127n), a, Equal.sym(Nat, a, Nat.add(x, 127n), ha), h_sum_lt)
+  h_aa_lt = L.nat_lt_subst_l(Nat.add(q, r), a, a, h_eq, h_qr_a)
+  h_false = Equal.trans(Bool, True{}, Nat.is_lt(a, a), False{}, Equal.sym(Bool, Nat.is_lt(a, a), True{}, h_aa_lt), q4_lt_refl_false(a))
+  L.bool_absurd_tf({Nat.is_le(x, q) == True{} : Bool}, h_false)
+
+def q4_align128_ge_case(+x: Nat, b: Bool, hb: {Nat.is_lt(Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n), x) == b : Bool}) -> {Nat.is_le(x, Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n)) == True{} : Bool}:
+  match b:
+    case False{}:
+      L.nat_not_lt_imp_le(Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n), x, hb)
+    case True{}:
+      q4_align128_ge_absurd(
+        x,
+        Nat.add(x, 127n),
+        Nat.mul(Nat.div(Nat.add(x, 127n), 128n), 128n),
+        Nat.mod(Nat.add(x, 127n), 128n),
+        hb,
+        L.nat_mod_lt(Nat.add(x, 127n), 127n),
+        L.nat_div_mod_r(Nat.add(x, 127n), 127n),
+        {==}
+      )
+
+# promise: a zero 1-based PLE layer id is always rejected.
+# harm: accepting 0 for a 1-based ple_layer_id would underflow when converting to a 0-based layer index.
+# catches: Nat.is_ge(ple_id, 1n) guard dropped in q4_ple_layer_id_valid
+law q4_ple_layer_id_zero_rejected:
+  for +nl: Nat
+  {q4_ple_layer_id_valid(0n, nl) == False{} : Bool}
+
+def q4_ple_layer_id_zero_rejected(nl):
+  {==}
+
+# promise: any 1-based PLE layer id past n_layers is always rejected.
+# harm: an out-of-range ple_layer_id would never match any decoder layer or index past the layer array.
+# catches: Nat.is_le(ple_id, n_layers) guard dropped in q4_ple_layer_id_valid
+law q4_ple_layer_id_oob_rejected:
+  for +nl: Nat
+  for +extra: Nat
+  {q4_ple_layer_id_valid(Nat.add(nl, 1n+extra), nl) == False{} : Bool}
+
+def q4_ple_layer_id_oob_rejected(nl, extra):
+  %q4_le_add_succ_false(nl, extra) : {Bool.and(Nat.is_lt(0n, Nat.add(nl, 1n+extra)), _) == False{} : Bool}
+  q4_bool_and_false_r(Nat.is_lt(0n, Nat.add(nl, 1n+extra)))
+
+# promise: converting any valid 1-based PLE layer id produces a 0-based index strictly below n_layers.
+# harm: an off-by-one conversion would index past the decoder layer table during PLE binding.
+# catches: Nat.pred dropped in q4_ple_layer_idx
+law q4_ple_layer_idx_in_bounds:
+  for +pid: Nat
+  for +nl: Nat
+  for h: {q4_ple_layer_id_valid(pid, nl) == True{} : Bool}
+  {Nat.is_lt(q4_ple_layer_idx(pid), nl) == True{} : Bool}
+
+def q4_ple_layer_idx_in_bounds(pid, nl, h):
+  match pid:
+    case 0n:
+      L.bool_absurd({Nat.is_lt(0n, nl) == True{} : Bool}, h)
+    case 1n+p:
+      match nl:
+        case 0n:
+          L.bool_absurd({Nat.is_lt(Nat.sub(p, 0n), 0n) == True{} : Bool}, h)
+        case 1n+q:
+          %Equal.sym(Nat, Nat.sub(p, 0n), p, L.nat_sub_zero_r(p)) : {Nat.is_lt(_, 1n+q) == True{} : Bool}
+          q4_le_implies_lt_succ(p, q, h)
+
+# promise: the QSA gather slot count is always a multiple of 128.
+# harm: an unaligned gather buffer breaks gaudium_qsa_gather and gaudium_qsa_sp_softmax's 128-slot VPERM blocks.
+# catches: 128-slot alignment removed from q4_qsa_gather_slots
+law q4_qsa_gather_slots_aligned:
+  for +nblk: Nat
+  {Nat.mod(q4_qsa_gather_slots(nblk), 128n) == 0n : Nat}
+
+def q4_qsa_gather_slots_aligned(nblk):
+  L.nat_mod_mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 127n)
+
+# promise: the QSA gather slot count always holds all 4*nblk block slots plus the 4 tail slots.
+# harm: under-sizing the gather buffer would truncate tail tokens or fail the Synapse glue size check.
+# catches: + 4n dropped from q4_qsa_gather_slots
+law q4_qsa_gather_slots_covers_budget:
+  for +nblk: Nat
+  {Nat.is_le(Nat.add(Nat.mul(4n, nblk), 4n), q4_qsa_gather_slots(nblk)) == True{} : Bool}
+
+def q4_qsa_gather_slots_covers_budget(nblk):
+  q4_align128_ge_case(
+    Nat.add(Nat.mul(4n, nblk), 4n),
+    Nat.is_lt(
+      Nat.mul(Nat.div(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 128n), 128n),
+      Nat.add(Nat.mul(4n, nblk), 4n)
+    ),
+    {==}
+  )
+
+# promise: the QSA gather slot count adds at most 127 padding slots above 4*nblk + 4.
+# harm: over-padding the gather buffer would waste HBM workspace and MME compute on zero columns.
+# catches: rounding up by an extra 128 slots in q4_qsa_gather_slots
+law q4_qsa_gather_slots_tight:
+  for +nblk: Nat
+  {Nat.is_le(q4_qsa_gather_slots(nblk), Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n)) == True{} : Bool}
+
+def q4_qsa_gather_slots_tight(nblk):
+  L.nat_align_down_le(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 127n)
