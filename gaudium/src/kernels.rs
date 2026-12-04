@@ -25,6 +25,8 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_A128COMB_PAIR_ELF", "attn128_combine_pair_gaudi2.o"),
     ("GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"),
     ("GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"),
+    ("GAUDIUM_ANORM_FP8_ELF", "add_norm_fp8_gaudi2.o"),
+    ("GAUDIUM_ANORM_FP8Y_ELF", "add_norm_fp8y_gaudi2.o"),
     ("GAUDIUM_ZERO_ELF", "zero_gaudi2.o"),
     // Default-shape (NKV=4, GQ=6, DH=256) attention kernels
     ("GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"),
@@ -51,6 +53,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"),
     ("GAUDIUM_APOST_ELF", "attn_post_gaudi2.o"),
     ("GAUDIUM_APOSTF_ELF", "attn_post_f32_gaudi2.o"),
+    ("GAUDIUM_APOSTF_FP8_ELF", "attn_post_f32_fp8_gaudi2.o"),
     ("GAUDIUM_KVCOMMIT_ELF", "kv_commit_gaudi2.o"),
     ("GAUDIUM_FPOS_ELF", "fpos_gaudi2.o"),
     // FP8 KV attention kernels (-DKV8)
@@ -96,6 +99,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_GATEC_ELF", "gdn_gatec_gaudi2.o"),
     ("GAUDIUM_POST_ELF", "gdn_post_gaudi2.o"),
     ("GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"),
+    ("GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"),
     ("GAUDIUM_POST2_ELF", "gdn_post2_gaudi2.o"),
     ("GAUDIUM_POSTA_ELF", "gdn_posta_gaudi2.o"),
     ("GAUDIUM_POSTB_ELF", "gdn_postb_gaudi2.o"),

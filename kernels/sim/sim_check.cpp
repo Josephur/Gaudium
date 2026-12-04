@@ -13,6 +13,7 @@
 #include "tpc_test_core_api.h"
 
 #include <dlfcn.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -600,6 +601,132 @@ static const Case CASES[] = {
     {"attn_combine_pair", case_attn_combine_pair},
     {"add_norm", [](Glue& g) { return case_add_norm(g, false, Ref::Centred); }},
     {"add_norm_plain", [](Glue& g) { return case_add_norm(g, true, Ref::Plain); }},
+    {"fp8_fused", [](Glue& g) -> std::string {
+         Glue vendor;
+         if (!vendor.open("libtpc_kernels.so")) return "cannot load libtpc_kernels.so";
+         auto vendor_cast = [&](const Buf& src_in, Buf& cs_f32, Buf& dst) -> std::string {
+             Buf src = src_in;
+             Buf cs_bf(DATA_BF16, {1}), scaled(DATA_BF16, src.sizes);
+             std::string e = simulate(vendor, "cast_f32_to_bf16", {&cs_f32}, {&cs_bf}, {0});
+             if (!e.empty()) return e;
+             e = simulate(vendor, "mult_bf16", {&src, &cs_bf}, {&scaled});
+             if (!e.empty()) return e;
+             return simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&dst}, {0, 0, 1, 0});
+         };
+         std::mt19937 rng(42);
+         std::normal_distribution<float> n01(0.0f, 1.0f);
+         // 1) gaudium_fused_add_norm_fp8 (both 2-output and 3-output) vs unfused add_norm + cast
+         {
+             const uint64_t HID = 1024, T = 6;
+             Buf x(DATA_BF16, {HID, T}), res(DATA_BF16, {HID, T}), w(DATA_BF16, {HID}), cs(DATA_F32, {1});
+             cs.f32()[0] = 8.0f;    // 2^3
+             for (size_t i = 0; i < x.count(); ++i) {
+                 x.bf16()[i] = f32_to_bf16(n01(rng));
+                 res.bf16()[i] = f32_to_bf16(2.0f * n01(rng));
+             }
+             for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = f32_to_bf16(0.1f * n01(rng));
+             Buf sum_ref(DATA_BF16, {HID, T}), y_ref(DATA_BF16, {HID, T}), xq_ref(DATA_F8_143, {HID, T});
+             std::string e = simulate(g, "gaudium_fused_add_norm", {&x, &res, &w}, {&sum_ref, &y_ref}, {static_cast<uint32_t>(T), 0});
+             if (!e.empty()) return e;
+             e = vendor_cast(y_ref, cs, xq_ref);
+             if (!e.empty()) return e;
+             Buf sum2(DATA_BF16, {HID, T}), xq2(DATA_F8_143, {HID, T});
+             e = simulate(g, "gaudium_fused_add_norm_fp8", {&x, &res, &w, &cs}, {&sum2, &xq2}, {static_cast<uint32_t>(T)});
+             if (!e.empty()) return e;
+             const auto cyc_an2 = g_cycles;
+             if (sum2.bytes != sum_ref.bytes) return "add_norm_fp8 (2-out) sum differs from unfused";
+             if (xq2.bytes != xq_ref.bytes) return "add_norm_fp8 (2-out) y_xq differs from vendor cast";
+             Buf sum3(DATA_BF16, {HID, T}), y3(DATA_BF16, {HID, T}), xq3(DATA_F8_143, {HID, T});
+             e = simulate(g, "gaudium_fused_add_norm_fp8", {&x, &res, &w, &cs}, {&sum3, &y3, &xq3}, {static_cast<uint32_t>(T)});
+             if (!e.empty()) return e;
+             if (sum3.bytes != sum_ref.bytes) return "add_norm_fp8 (3-out) sum differs";
+             if (y3.bytes != y_ref.bytes) return "add_norm_fp8 (3-out) y differs";
+             if (xq3.bytes != xq_ref.bytes) return "add_norm_fp8 (3-out) y_xq differs";
+             g_note = "an2 " + std::to_string(cyc_an2) + ", an3 " + std::to_string(g_cycles);
+         }
+         // 2) gaudium_attn_post_f32_fp8 vs gaudium_attn_post_f32 + vendor cast
+         {
+             const uint64_t T = 4;
+             Buf ao(DATA_F32, {256, 6 * T, 4}), qg(DATA_BF16, {12288, T}), cs(DATA_F32, {1});
+             cs.f32()[0] = 16.0f;
+             for (size_t i = 0; i < ao.count(); ++i) ao.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(n01(rng));
+             Buf core_ref(DATA_BF16, {6144, T}), xq_ref(DATA_F8_143, {6144, T}), xq_got(DATA_F8_143, {6144, T});
+             std::string e = simulate(g, "gaudium_attn_post_f32", {&ao, &qg}, {&core_ref});
+             if (!e.empty()) return e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return e;
+             e = simulate(g, "gaudium_attn_post_f32_fp8", {&ao, &qg, &cs}, {&xq_got});
+             if (!e.empty()) return e;
+             if (xq_got.bytes != xq_ref.bytes) return "attn_post_f32_fp8 differs from unfused + vendor cast";
+         }
+         // 3) gaudium_gdn_post_fp8 vs gaudium_gdn_post + vendor cast
+         {
+             const uint64_t T = 4;
+             Buf o(DATA_F32, {128, 48, T}), qkvz(DATA_BF16, {16384, T}), nw(DATA_F32, {128}), cs(DATA_F32, {1});
+             cs.f32()[0] = 32.0f;
+             for (size_t i = 0; i < o.count(); ++i) o.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(n01(rng));
+             for (size_t i = 0; i < nw.count(); ++i) nw.f32()[i] = 1.0f + 0.1f * n01(rng);
+             Buf core_ref(DATA_BF16, {6144, T}), xq_ref(DATA_F8_143, {6144, T}), xq_got(DATA_F8_143, {6144, T});
+             std::string e = simulate(g, "gaudium_gdn_post", {&o, &qkvz, &nw}, {&core_ref}, {0});
+             if (!e.empty()) return e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return e;
+             e = simulate(g, "gaudium_gdn_post_fp8", {&o, &qkvz, &nw, &cs}, {&xq_got}, {0});
+             if (!e.empty()) return e;
+             if (xq_got.bytes != xq_ref.bytes) return "gdn_post_fp8 differs from unfused + vendor cast";
+             g_note += ", gdn_post_fp8 " + std::to_string(g_cycles);
+         }
+         return std::string();
+     }},
+    {"df_topk", [](Glue& g) -> std::string {
+         constexpr uint64_t V = 8192, T = 4, K = 16, CH = 32;
+         Buf logits(DATA_BF16, {V, T});
+         std::mt19937 rng(1234);
+         std::normal_distribution<float> n01(0.0f, 3.0f);
+         // row 0: normal logits; row 1: all negative logits; row 2: heavy ties; row 3: all equal logits
+         for (uint64_t j = 0; j < V; ++j) {
+             logits.bf16()[0 * V + j] = f32_to_bf16(n01(rng));
+             logits.bf16()[1 * V + j] = f32_to_bf16(-100.0f - std::abs(n01(rng)));
+             logits.bf16()[2 * V + j] = f32_to_bf16(static_cast<float>(static_cast<int>(rng() % 5) - 2));
+             logits.bf16()[3 * V + j] = f32_to_bf16(-7.5f);
+         }
+         // inject a few known high spikes with ties on row 0, plus +/-0.0 ties on row 2
+         logits.bf16()[0 * V + 7777] = f32_to_bf16(50.0f);
+         logits.bf16()[0 * V + 123] = f32_to_bf16(50.0f);
+         logits.bf16()[0 * V + 4095] = f32_to_bf16(50.0f);
+         for (uint64_t j = 0; j < V; ++j) {
+             if (logits.bf16()[2 * V + j] == 0x0000 && (j & 1)) logits.bf16()[2 * V + j] = 0x8000;   // -0.0
+         }
+         Buf pv(DATA_F32, {64, CH, T}), pi(DATA_I32, {64, CH, T});
+         Buf ids(DATA_I32, {K, T}), vals(DATA_F32, {K, T});
+         std::string e = simulate(g, "gaudium_df_topk1", {&logits}, {&pv, &pi});
+         if (!e.empty()) return "topk1: " + e;
+         const auto c1 = g_cycles;
+         e = simulate(g, "gaudium_df_topk2", {&pv, &pi}, {&ids, &vals});
+         if (!e.empty()) return "topk2: " + e;
+         const auto c2 = g_cycles;
+         const auto* got_ids = reinterpret_cast<const int32_t*>(ids.bytes.data());
+         for (uint64_t t = 0; t < T; ++t) {
+             std::vector<std::pair<float, int32_t>> ref;
+             ref.reserve(V);
+             for (uint64_t j = 0; j < V; ++j) ref.push_back({bf16_to_f32(logits.bf16()[t * V + j]), static_cast<int32_t>(j)});
+             std::partial_sort(ref.begin(), ref.begin() + K, ref.end(), [](const auto& a, const auto& b) {
+                 return a.first != b.first ? a.first > b.first : a.second < b.second;
+             });
+             for (uint64_t k = 0; k < K; ++k) {
+                 if (got_ids[t * K + k] != ref[k].second || vals.f32()[t * K + k] != ref[k].first) {
+                     char msg[200];
+                     snprintf(msg, sizeof(msg), "row %u rank %u: got (%d, %g), want (%d, %g)", unsigned(t), unsigned(k),
+                              got_ids[t * K + k], vals.f32()[t * K + k], ref[k].second, ref[k].first);
+                     return msg;
+                 }
+             }
+         }
+         g_note = "topk1 " + std::to_string(c1) + ", topk2 " + std::to_string(c2);
+         return std::string();
+     }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -627,6 +754,14 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
+                             {"GAUDIUM_ANORM_FP8_ELF", "add_norm_fp8_gaudi2.o"},
+                             {"GAUDIUM_ANORM_FP8Y_ELF", "add_norm_fp8y_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_ELF", "attn_post_f32_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_FP8_ELF", "attn_post_f32_fp8_gaudi2.o"},
+                             {"GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"},
+                             {"GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"},
+                             {"GAUDIUM_DFTOPK1_ELF", "df_topk1_gaudi2.o"},
+                             {"GAUDIUM_DFTOPK2_ELF", "df_topk2_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
                              {"GAUDIUM_ASOFT16_ELF", "attn_softmax16_gaudi2.o"}, {"GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"},
                              {"GAUDIUM_AVAPPEND8_ELF", "attn_vappend8_gaudi2.o"}, {"GAUDIUM_AVNAT_ELF", "attn_vnat_gaudi2.o"}, {"GAUDIUM_AVNAT8_ELF", "attn_vnat8_gaudi2.o"},

@@ -2068,4 +2068,94 @@ mod tests {
         let plain = build_chain_step_graph_kd(&spec, 4096, 1, 5, 4, 16, 0, &[], false, &Default::default());
         assert!(plain.persistent_tensor_specs().iter().all(|t| t.0 != super::super::dspine::LOOKUP_CHAIN));
     }
+
+    #[test]
+    fn fp8_chain_step_preserves_persistent_h_final_for_mtp() {
+        let mut spec = target_27b();
+        spec.fp8_weights = true;
+
+        let gb = build_chain_step_graph_kd(
+            &spec,
+            4096,
+            1,
+            5,
+            4,
+            5,
+            0,
+            &[],
+            false,
+            &Default::default(),
+        );
+        let h_final_specs: Vec<_> = gb
+            .persistent_tensor_specs()
+            .into_iter()
+            .filter(|t| t.0 == "h_final")
+            .collect();
+        assert_eq!(h_final_specs.len(), 1);
+        assert_eq!(h_final_specs[0].2, vec![spec.hidden, 5]);
+
+        let views = gb.node_io_views();
+        let prod_ids: Vec<usize> = views
+            .iter()
+            .flat_map(|n| n.outputs.iter())
+            .filter(|t| t.name == "h_final" && t.persistent)
+            .map(|t| t.id)
+            .collect();
+        let mtp_cons_ids: Vec<usize> = views
+            .iter()
+            .filter(|n| n.name.starts_with("M_") || n.name.starts_with("mtp_"))
+            .flat_map(|n| n.inputs.iter())
+            .filter(|t| t.name == "h_final" && t.persistent)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(prod_ids.len(), 1, "trunk must produce one persistent h_final");
+        assert!(
+            !mtp_cons_ids.is_empty(),
+            "MTP chain must consume persistent h_final"
+        );
+        assert!(
+            mtp_cons_ids.iter().all(|&id| id == prod_ids[0]),
+            "MTP chain must read the same persistent h_final tensor produced by the trunk"
+        );
+
+        let dec = crate::engine::qwen3::build_decode_step_graph(&spec, 4096, 1, &[]);
+        assert_eq!(dims(&dec, "h_final"), Some(vec![spec.hidden, 1]));
+
+        // MTP head matrices (`M_*`) are always BF16 even when the trunk runs FP8:
+        // verify on both the chain-step graph and the first-draft graph that no FP8
+        // tensor enters any non-FP8 GEMM and no `M_*_cs`/`M_*_sa` scale tensor exists.
+        let first = build_first_graph(&spec, 4096, 1, 4, 0, None, &[]);
+        for (label, g) in [("chain_step", &gb), ("first", &first)] {
+            for (name, _, _, _) in g.persistent_tensor_specs() {
+                assert!(
+                    !(name.starts_with("M_") && (name.ends_with("_cs") || name.ends_with("_sa"))),
+                    "{label}: unexpected FP8 scale tensor on BF16 MTP head: {name}"
+                );
+            }
+            for node in g.node_io_views() {
+                if node.guid == "gemm" {
+                    for inp in &node.inputs {
+                        assert_ne!(
+                            g.tensor_dtype(TensorId(inp.id)),
+                            SynDataType::Fp8_143,
+                            "{label}: FP8 tensor {} fed into BF16 GEMM {}",
+                            inp.name,
+                            node.name
+                        );
+                    }
+                }
+                if node.name.starts_with("M_") {
+                    for out in &node.outputs {
+                        assert_ne!(
+                            g.tensor_dtype(TensorId(out.id)),
+                            SynDataType::Fp8_143,
+                            "{label}: MTP node {} unexpectedly produced FP8 tensor {}",
+                            node.name,
+                            out.name
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

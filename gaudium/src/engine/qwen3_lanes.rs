@@ -2791,10 +2791,12 @@ mod tests {
         let g = build_batched_step_graph(&spec, 16384, 2, 3, &elfs, false);
         assert_eq!(g.recipe_name(), "g_qwen_bstep_B3_C2");
         let specs = g.persistent_tensor_specs();
+        let all = g.all_tensor_specs();
         let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        let all_dims = |n: &str| all.iter().find(|s| s.0 == n).map(|s| s.2.clone());
         // one weight set, read by the trunk over 3 columns
         assert_eq!(dims("L0_W_qkvz").map(|d| d.len()), Some(2));
-        assert_eq!(dims("L3_qg"), Some(vec![spec.qg_dim(), 3]));
+        assert_eq!(all_dims("L3_qg"), Some(vec![spec.qg_dim(), 3]));
         assert_eq!(dims("ids"), Some(vec![3]));
         assert_eq!(dims("tokens"), Some(vec![1, 3]));
         // per slot: its own cursor, caches (two chunks) and states

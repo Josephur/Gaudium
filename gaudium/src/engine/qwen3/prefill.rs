@@ -33,9 +33,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use super::{
-    add_linear_bf16, add_rmsnorm, append_post_and_mlp, build_embed_graph,
-    build_prefill_attn_layer_graph, build_prefill_linear_layer_graph, is_generic_layer_weight,
-    Qwen3Config, KV_CHUNK,
+    add_rmsnorm, append_post_and_mlp, build_embed_graph, build_prefill_attn_layer_graph,
+    build_prefill_linear_layer_graph, is_generic_layer_weight, Qwen3Config, KV_CHUNK,
 };
 use crate::kernels::KernelEnv;
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -421,7 +420,7 @@ fn append_second_half(
     t: u64,
 ) -> TensorId {
     let core_dim = spec.n_heads * spec.head_dim;
-    let attn = add_linear_bf16(
+    let attn = super::add_linear_bf16_interm(
         gb,
         core,
         &format!("{lpfx}W_o"),
@@ -478,7 +477,7 @@ fn append_attn_first_tile(
     };
 
     let h = add_rmsnorm(gb, spec, x, &format!("{lpfx}w_in"), &format!("{lpfx}h"), t);
-    let qg = add_linear_bf16(
+    let qg = super::add_linear_bf16_interm(
         gb,
         h,
         &format!("{lpfx}W_qg"),
@@ -487,7 +486,7 @@ fn append_attn_first_tile(
         t,
         &format!("{lpfx}qg"),
     );
-    let k = add_linear_bf16(
+    let k = super::add_linear_bf16_interm(
         gb,
         h,
         &format!("{lpfx}W_k"),
@@ -496,7 +495,7 @@ fn append_attn_first_tile(
         t,
         &format!("{lpfx}k"),
     );
-    let v = add_linear_bf16(
+    let v = super::add_linear_bf16_interm(
         gb,
         h,
         &format!("{lpfx}W_v"),
@@ -530,7 +529,7 @@ fn append_attn_first_tile(
         &u32_params(&[0u32]),
     );
 
-    let ao = gb.add_persistent_tensor(format!("{lpfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+    let ao = gb.add_intermediate(format!("{lpfx}ao"), SynDataType::Float, &[dh, r, nkv]);
     // the half-width core reads BF16 caches: an FP8 layer never takes it, whatever the form
     // (`kv_half_core_taken`)
     // Mode 2 selects the paired-row kernel for tile prefill.
@@ -730,7 +729,7 @@ fn append_chunk_core(
     let f32t = SynDataType::Float;
     let tp = c * nchk;
     let a = |gb: &mut GraphBuilder, n: &str, dims: &[u64]| {
-        gb.add_persistent_tensor(format!("{lpfx}{n}"), f32t, dims)
+        gb.add_intermediate(format!("{lpfx}{n}"), f32t, dims)
     };
     let cc = [c, c, hv, nchk];
 
@@ -956,7 +955,7 @@ fn append_linear_layer_mme(
     form: &TileForm,
 ) -> TensorId {
     let core = append_linear_first_mme(gb, spec, x, slot, lpfx, t, form);
-    let attn = add_linear_bf16(
+    let attn = super::add_linear_bf16_interm(
         gb,
         core,
         &format!("{lpfx}W_o"),
@@ -993,7 +992,7 @@ fn append_linear_first_mme(
     gb.set_fp8_weights(spec.fp8_weights);
 
     let h = add_rmsnorm(gb, spec, x, &format!("{lpfx}w_in"), &format!("{lpfx}h"), t);
-    let qkvz = add_linear_bf16(
+    let qkvz = super::add_linear_bf16_interm(
         gb,
         h,
         &format!("{lpfx}W_qkvz"),
@@ -1002,7 +1001,7 @@ fn append_linear_first_mme(
         t,
         &format!("{lpfx}qkvz"),
     );
-    let ba = add_linear_bf16(
+    let ba = super::add_linear_bf16_interm(
         gb,
         h,
         &format!("{lpfx}W_ba"),
@@ -1016,7 +1015,7 @@ fn append_linear_first_mme(
     let conv_b = gb.get_or_add_persistent_tensor(format!("{lpfx}conv_b"), f32t, &[qkv]);
     let cs_in = gb.add_persistent_tensor(format!("{lpfx}cs_in"), f32t, &[qkv, 3, 1]);
     let cs_out = gb.add_persistent_tensor(format!("{lpfx}cs_out"), f32t, &[qkv, 3]);
-    let cs_ckpt = gb.add_persistent_tensor(format!("{lpfx}cs_ckpt"), f32t, &[qkv, 3, 1]);
+    let cs_ckpt = gb.add_intermediate(format!("{lpfx}cs_ckpt"), f32t, &[qkv, 3, 1]);
     let a_log = gb.get_or_add_persistent_tensor(format!("{lpfx}A_log"), f32t, &[hvp]);
     let dt_bias = gb.get_or_add_persistent_tensor(format!("{lpfx}dt_bias"), f32t, &[hvp]);
     let norm_w = gb.get_or_add_persistent_tensor(format!("{lpfx}norm_w"), f32t, &[dl]);
@@ -1024,9 +1023,9 @@ fn append_linear_first_mme(
     let s_out = gb.add_persistent_tensor(format!("{lpfx}S_out"), f32t, &[64, 256, hv]);
 
     // q / k / v in the chunked layout: row t at {., t % c, head, t / c}; pad rows are zero
-    let q = gb.add_persistent_tensor(format!("{lpfx}q"), f32t, &[dl, c, hv, nchk]);
-    let k = gb.add_persistent_tensor(format!("{lpfx}k"), f32t, &[dl, c, hv, nchk]);
-    let v = gb.add_persistent_tensor(format!("{lpfx}v"), f32t, &[dl, c, hv, nchk]);
+    let q = gb.add_intermediate(format!("{lpfx}q"), f32t, &[dl, c, hv, nchk]);
+    let k = gb.add_intermediate(format!("{lpfx}k"), f32t, &[dl, c, hv, nchk]);
+    let v = gb.add_intermediate(format!("{lpfx}v"), f32t, &[dl, c, hv, nchk]);
     // flags: bit5 chunked layout, bit6 row-parallel build, chunk rows in the high half
     let pf = 32u32 | ((c as u32) << 16) | if form.rows >= 1 { 64 } else { 0 };
     if form.rows >= 2 {
@@ -1056,7 +1055,7 @@ fn append_linear_first_mme(
     }
 
     // gate: lanes 0..63 the chunk-local cumulative log decay, 64..127 beta
-    let gate = gb.add_persistent_tensor(format!("{lpfx}gb"), f32t, &[128, tp]);
+    let gate = gb.add_intermediate(format!("{lpfx}gb"), f32t, &[128, tp]);
     gb.add_node(
         "gaudium_gdn_gate",
         format!("{lpfx}gdn_gate"),
@@ -1066,7 +1065,7 @@ fn append_linear_first_mme(
     );
 
     // state blob -> matrix, the chunk recurrence, matrix -> blob
-    let s0 = gb.add_persistent_tensor(format!("{lpfx}mS0"), f32t, &[128, 128, hv, 1]);
+    let s0 = gb.add_intermediate(format!("{lpfx}mS0"), f32t, &[128, 128, hv, 1]);
     gb.add_node(
         "gaudium_gdn_relayout",
         format!("{lpfx}relay_in"),
@@ -2542,10 +2541,10 @@ mod tests {
         // 8 chunks of 64 rows: three nodes per chunk in the serial chain
         let nodes = lin.node_io_views();
         assert_eq!(nodes.iter().filter(|n| n.guid == "mult_fwd_f32").count(), 8);
-        // a remainder tile pads to whole chunks
+        // a remainder tile pads to whole chunks (L_gb is a compiler-placed intermediate)
         let lin70 = build_lin_tile_graph(&spec, 70, &form, &[], &[]);
         assert!(lin70
-            .persistent_tensor_specs()
+            .all_tensor_specs()
             .iter()
             .any(|s| s.0 == "L_gb" && s.2 == vec![128, 128]));
 

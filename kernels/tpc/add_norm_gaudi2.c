@@ -37,7 +37,15 @@ static inline float64 round_bf16(float64 x) { float128 t; t.v1 = x; t.v2 = x; re
 // NB <= 24 => HID <= 6144. Fits the SF-limited 16 KB static VLM (rsqrt is a special function).
 __local__ bfloat128 sv0[24], sv1[24];
 
+#ifdef FP8_OUT
+#ifdef WRITE_Y
+void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y, tensor y_xq, int T)
+#else
+void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y_xq, int T)
+#endif
+#else
 void main(tensor x, tensor res, tensor w, tensor sum, tensor y, int T)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -46,6 +54,14 @@ void main(tensor x, tensor res, tensor w, tensor sum, tensor y, int T)
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int NB = get_dim_size(x, 0) / 256;          // 256-channel blocks per row (5120 -> 20)
     const float eps = 1e-6f, inv_n = 1.f / ((float)NB * 256.f);
+#ifdef FP8_OUT
+    // Load scalar cast multiplier through the L2-cached tensor load path (avoids multi-TPC scalar ld_g contention).
+    float64 cs0 = v_f32_ld_tnsr_b((int5){0, 0, 0, 0, 0}, cs);
+    cs0 = v_f32_shuffle_b(cs0, (uchar256)0x80, 0, cs0);
+    cs0 = MOVDG_ALL(cs0, 0, 0, 0, 0, cs0);
+    float128 cs_pair; cs_pair.v1 = cs0; cs_pair.v2 = cs0;
+    const bfloat128 cs_v = v_convert_f32_to_bf16_all_b(cs_pair);
+#endif
 
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
         // pass 1: sums (bf16 RNE, stored) + per-lane partial sum of squares of the rounded sums.
@@ -126,11 +142,23 @@ void main(tensor x, tensor res, tensor w, tensor sum, tensor y, int T)
             float128 o01; o01.v1 = WN(s01.v1, g01.v1); o01.v2 = WN(s01.v2, g01.v2);
             float128 o10; o10.v1 = WN(s10.v1, g10.v1); o10.v2 = WN(s10.v2, g10.v2);
             float128 o11; o11.v1 = WN(s11.v1, g11.v1); o11.v2 = WN(s11.v2, g11.v2);
+            bfloat128 yb00 = v_convert_f32_to_bf16_all_b(o00), yb01 = v_convert_f32_to_bf16_all_b(o01);
+            bfloat128 yb10 = v_convert_f32_to_bf16_all_b(o10), yb11 = v_convert_f32_to_bf16_all_b(o11);
+#if !defined(FP8_OUT) || defined(WRITE_Y)
             int5 oc = {b2 * 256, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o00)); oc[0] += 128;
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o01)); oc[0] += 128;
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o10)); oc[0] += 128;
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o11));
+            v_bf16_st_tnsr(oc, y, yb00); oc[0] += 128;
+            v_bf16_st_tnsr(oc, y, yb01); oc[0] += 128;
+            v_bf16_st_tnsr(oc, y, yb10); oc[0] += 128;
+            v_bf16_st_tnsr(oc, y, yb11);
+#endif
+#ifdef FP8_OUT
+            bfloat256 qp0; qp0.v1 = v_bf16_mul_b(yb00, cs_v); qp0.v2 = v_bf16_mul_b(yb01, cs_v);
+            bfloat256 qp1; qp1.v1 = v_bf16_mul_b(yb10, cs_v); qp1.v2 = v_bf16_mul_b(yb11, cs_v);
+            int5 qc = {b2 * 256, t, 0, 0, 0};
+            v_f8_st_tnsr(qc, y_xq, convert_bfloat256_to_minifloat256(qp0, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+            qc[0] += 256;
+            v_f8_st_tnsr(qc, y_xq, convert_bfloat256_to_minifloat256(qp1, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+#endif
         }
         for (; b2 < NB; ++b2) {
             bfloat128 sb0 = sv0[b2], sb1 = sv1[b2];
@@ -140,9 +168,17 @@ void main(tensor x, tensor res, tensor w, tensor sum, tensor y, int T)
             float128 g0 = v_convert_bf16_to_f32_all_b(wb0), g1 = v_convert_bf16_to_f32_all_b(wb1);
             float128 o0; o0.v1 = WN(s0.v1, g0.v1); o0.v2 = WN(s0.v2, g0.v2);
             float128 o1; o1.v1 = WN(s1.v1, g1.v1); o1.v2 = WN(s1.v2, g1.v2);
+            bfloat128 yb0 = v_convert_f32_to_bf16_all_b(o0), yb1 = v_convert_f32_to_bf16_all_b(o1);
+#if !defined(FP8_OUT) || defined(WRITE_Y)
             int5 oc = {b2 * 256, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o0)); oc[0] += 128;
-            v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o1));
+            v_bf16_st_tnsr(oc, y, yb0); oc[0] += 128;
+            v_bf16_st_tnsr(oc, y, yb1);
+#endif
+#ifdef FP8_OUT
+            bfloat256 qp; qp.v1 = v_bf16_mul_b(yb0, cs_v); qp.v2 = v_bf16_mul_b(yb1, cs_v);
+            int5 qc = {b2 * 256, t, 0, 0, 0};
+            v_f8_st_tnsr(qc, y_xq, convert_bfloat256_to_minifloat256(qp, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+#endif
         }
     }
 }

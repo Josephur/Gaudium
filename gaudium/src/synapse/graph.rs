@@ -188,6 +188,11 @@ impl GraphBuilder {
         &self.tensors[id.0].name
     }
 
+    /// Data type of a tensor declared in this graph.
+    pub fn tensor_dtype(&self, id: TensorId) -> SynDataType {
+        self.tensors[id.0].dtype
+    }
+
     /// Finds a persistent tensor of this graph by name.
     pub fn find_persistent_tensor(&self, name: &str) -> Option<TensorId> {
         self.tensors
@@ -367,6 +372,23 @@ impl GraphBuilder {
         self.tensors
             .iter()
             .filter(|t| t.section.is_some())
+            .map(|t| {
+                let elems: u64 = t.dims.iter().copied().fold(1u64, u64::saturating_mul);
+                (
+                    t.name.clone(),
+                    t.dtype,
+                    t.dims.clone(),
+                    elems.saturating_mul(t.dtype.byte_size()),
+                )
+            })
+            .collect()
+    }
+
+    /// Lists all tensors (persistent and intermediate) declared in this graph as
+    /// `(name, dtype, dims, byte_size)`.
+    pub fn all_tensor_specs(&self) -> Vec<(String, SynDataType, Vec<u64>, u64)> {
+        self.tensors
+            .iter()
             .map(|t| {
                 let elems: u64 = t.dims.iter().copied().fold(1u64, u64::saturating_mul);
                 (

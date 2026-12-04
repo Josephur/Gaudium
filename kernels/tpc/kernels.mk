@@ -133,7 +133,7 @@ $(KDIR)/gdn_f32t_gaudi2.o: $(TPC_SRC)/gdn_f32_gaudi2.c | $(KDIR)
 $(KDIR)/gdn_prept_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTREE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_topk1_gaudi2.o: $(TPC_SRC)/df_topk_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_topk2_gaudi2.o: $(TPC_SRC)/df_topk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSTAGE2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_score_gaudi2.o: $(TPC_SRC)/df_select_gaudi2.c | $(KDIR)
@@ -679,3 +679,14 @@ endef
 $(foreach k,$(IK_FAST_KERNELS),$(eval $(call IK_FAST_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 $(KDIR)/libgaudium_ik.so: $(GLUE_SRC)/ik_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
+
+# ---- Fused add-norm + FP8 cast and FP8 post-projection kernels (decode hot path)
+$(KDIR)/add_norm_fp8_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/add_norm_fp8y_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DWRITE_Y -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_post_f32_fp8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postd_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_gaudi2.o
