@@ -2747,6 +2747,18 @@ mod tests {
         assert!(check_options(&lanes).is_err());
     }
 
+    /// Today's gather width: `4 * nblk + 4` slots rounded up to 128. The laws bound it from below
+    /// and keep it 128-aligned; how much padding it adds is tuning, so it is pinned here.
+    #[test]
+    fn qsa_gather_slots_pad_to_128() {
+        let slots = crate::core::qwen4::qsa_gather_slots_checked;
+        assert_eq!(slots(0), Some(128));
+        assert_eq!(slots(31), Some(128));
+        assert_eq!(slots(32), Some(256));
+        assert_eq!(slots(511), Some(2048));
+        assert_eq!(slots(512), Some(2176));
+    }
+
     /// The verify widths: the default set within the block, `--draft-k` sorted and deduplicated,
     /// and a width with no draft or past the block refused.
     #[test]

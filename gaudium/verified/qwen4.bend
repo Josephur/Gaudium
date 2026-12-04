@@ -507,13 +507,24 @@ def q4_moe_shared_zero_allowed():
 
 # promise: any shared-expert width that is not a multiple of 128 channels is rejected.
 # harm: unaligned shared-expert widths would violate the 128-channel TPC activation vector block.
-# catches: q4_moe_shared_valid returning True unconditionally
+# catches: the alignment checked modulo 64 instead of 128 in q4_moe_shared_valid
 law q4_moe_shared_unaligned_rejected:
-  for +q: Nat
-  {q4_moe_shared_valid(Nat.add(Nat.mul(q, 128n), 1n)) == False{} : Bool}
+  for +sf: Nat
+  for h: {Nat.is_eq(Nat.mod(sf, 128n), 0n) == False{} : Bool}
+  {q4_moe_shared_valid(sf) == False{} : Bool}
 
-def q4_moe_shared_unaligned_rejected(q):
-  %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(q, 128n), 1n), 128n), 1n, L.nat_mod_split(q, 1n, 127n, {==})) : {Nat.is_eq(_, 0n) == False{} : Bool}
+def q4_moe_shared_unaligned_rejected(sf, h):
+  h
+
+# promise: every shared-expert width that is a multiple of 128 channels is accepted.
+# harm: refusing an aligned shared expert would block checkpoints the kernels can run.
+# catches: q4_moe_shared_valid accepting only sf == 0
+law q4_moe_shared_aligned_allowed:
+  for +q: Nat
+  {q4_moe_shared_valid(Nat.mul(q, 128n)) == True{} : Bool}
+
+def q4_moe_shared_aligned_allowed(q):
+  %Equal.sym(Nat, Nat.mod(Nat.mul(q, 128n), 128n), 0n, L.nat_mod_mul(q, 127n)) : {Nat.is_eq(_, 0n) == True{} : Bool}
   {==}
 
 # promise: the wide MoE intermediate width holds all ne routed experts of width ef and the shared expert of width sf side by side.
@@ -684,7 +695,7 @@ def q4_align128_ge_case(+x: Nat, b: Bool, hb: {Nat.is_lt(Nat.mul(Nat.div(Nat.add
 
 # promise: a zero 1-based PLE layer id is always rejected.
 # harm: accepting 0 for a 1-based ple_layer_id would underflow when converting to a 0-based layer index.
-# catches: Nat.is_ge(ple_id, 1n) guard dropped in q4_ple_layer_id_valid
+# catches: the 0 < ple_id guard (Nat.is_lt(0n, ple_id)) dropped in q4_ple_layer_id_valid
 law q4_ple_layer_id_zero_rejected:
   for +nl: Nat
   {q4_ple_layer_id_valid(0n, nl) == False{} : Bool}
@@ -725,6 +736,27 @@ def q4_ple_layer_idx_in_bounds(pid, nl, h):
           %Equal.sym(Nat, Nat.sub(p, 0n), p, L.nat_sub_zero_r(p)) : {Nat.is_lt(_, 1n+q) == True{} : Bool}
           q4_le_implies_lt_succ(p, q, h)
 
+# promise: every 1-based PLE layer id from 1 up to n_layers is accepted.
+# harm: refusing a valid ple_layer_id would refuse a checkpoint the engine runs, and leave the index law about no id.
+# catches: q4_ple_layer_id_valid returning False unconditionally
+law q4_ple_layer_id_valid_within:
+  for +p: Nat
+  for +e: Nat
+  {q4_ple_layer_id_valid(1n+p, Nat.add(1n+p, e)) == True{} : Bool}
+
+def q4_ple_layer_id_valid_within(p, e):
+  L.nat_add_le_r(1n+p, e)
+
+# promise: the 0-based layer index of 1-based PLE layer id p + 1 is p, the layer the checkpoint names.
+# harm: an index that stays in bounds but names another layer binds PLE to the wrong decoder layer.
+# catches: q4_ple_layer_idx returning 0 (every PLE bound to the first layer)
+law q4_ple_layer_idx_exact:
+  for +p: Nat
+  {q4_ple_layer_idx(1n+p) == p : Nat}
+
+def q4_ple_layer_idx_exact(p):
+  L.nat_sub_zero_r(p)
+
 # promise: the QSA gather slot count is always a multiple of 128.
 # harm: an unaligned gather buffer breaks gaudium_qsa_gather and gaudium_qsa_sp_softmax's 128-slot VPERM blocks.
 # catches: 128-slot alignment removed from q4_qsa_gather_slots
@@ -751,16 +783,6 @@ def q4_qsa_gather_slots_covers_budget(nblk):
     ),
     {==}
   )
-
-# promise: the QSA gather slot count adds at most 127 padding slots above 4*nblk + 4.
-# harm: over-padding the gather buffer would waste HBM workspace and MME compute on zero columns.
-# catches: rounding up by an extra 128 slots in q4_qsa_gather_slots
-law q4_qsa_gather_slots_tight:
-  for +nblk: Nat
-  {Nat.is_le(q4_qsa_gather_slots(nblk), Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n)) == True{} : Bool}
-
-def q4_qsa_gather_slots_tight(nblk):
-  L.nat_align_down_le(Nat.add(Nat.add(Nat.mul(4n, nblk), 4n), 127n), 127n)
 
 # ============================================================================
 # Engine runtime: prefill tiles, the readout row, recurrent-state pairs
