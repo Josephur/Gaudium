@@ -1216,7 +1216,8 @@ request after the images giving the fresh engine's tokens; exit status 0 = all p
 Pass `--prepare-recipes eager` after `--serve` to prepare the loaded model's deferred
 decode steps before it reports ready. This runs at each model load, including the first
 request with `--lazy`. It skips files with valid checksums and recipes whose cache writer
-lock is busy. A preparation error ends the pass and is logged. Request cancellation, an
+lock is busy. A failed recipe is logged and left for first use while later recipes are
+still attempted. Request cancellation, an
 explicit park, or another card-queue member can also end the pass at the next recipe boundary.
 The loaded model can serve any remaining recipes on demand. On server shutdown, the engine
 finishes the current compiler call and releases the card.
@@ -1241,8 +1242,8 @@ To prepare recipes without using the card, run `--serve --build-cache` with the 
 model, drafter, context, kernel and cache options. The off-card pass supports Qwen and
 Gemma 4. It cannot see free device memory when choosing a prefill tile or enumerate the
 shapes of future requests. Use `--build-cache-only <id>` to prepare particular models.
-If another process still owns a writer lock needed by the build, rerun the command after
-it releases the lock. Completed recipes stay in the cache.
+The off-card builder waits up to two seconds for a busy cache writer. If the lock is
+still busy, rerun the command after it is released. Completed recipes stay in the cache.
 
 ## Variables read only by the tests
 

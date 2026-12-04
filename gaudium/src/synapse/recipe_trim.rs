@@ -652,11 +652,11 @@ mod tests {
         let cache = RecipeCache::at_dir(&root);
         let fp = format!("{H1}{}", "0".repeat(48));
         let other = format!("{H2}{}", "0".repeat(48));
-        let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
+        let writer = cache.test_compile_lock(&fp);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(cache.try_compile_lock(&fp).unwrap().is_none());
-                assert!(cache.try_compile_lock(&other).unwrap().is_some());
+                let _other_writer = cache.test_compile_lock(&other);
             }).join().unwrap();
             cache.publish(&writer, "step", &fp, |path| {
                 fs::write(path, b"complete")?;
@@ -667,7 +667,7 @@ mod tests {
             }).unwrap();
         });
         drop(writer);
-        let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
+        let writer = cache.test_compile_lock(&fp);
         assert!(cache.contains_verified("step", &fp));
         assert!(!cache.contains_verified("step", &other));
         let published = cache.recipe_path("step", &fp).unwrap();
@@ -695,6 +695,21 @@ mod tests {
         let rep = trim_at(&root, &opts(0, 0), u64::MAX / 2, true).unwrap();
         assert_eq!(rep.evicted, 1, "preparation and verification leave the entry evictable");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_offcard_writer_wait_has_a_deadline_and_observes_shutdown() {
+        let root = tmp("lock-deadline");
+        let cache = RecipeCache::at_dir(&root);
+        let fp = format!("{H1}{}", "0".repeat(48));
+        let writer = cache.test_compile_lock(&fp);
+        let deadline = std::time::Instant::now() + Duration::from_millis(25);
+        assert!(cache.compile_lock_until(&fp, deadline, || false).unwrap().is_none());
+        assert!(std::time::Instant::now() >= deadline);
+        drop(writer);
+        assert!(cache.compile_lock_until(&fp, deadline, || true).unwrap().is_none());
+        assert!(cache.try_compile_lock(&fp).unwrap().is_some());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -790,6 +805,12 @@ mod tests {
         let cache = RecipeCache::at_dir(&d);
         let names: Vec<String> = (0..8).map(|i| format!("race{i}")).collect();
         let fp = format!("{H3}{}", "2".repeat(48));
+        struct StopTrim<'a>(&'a AtomicBool);
+        impl Drop for StopTrim<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let stop = AtomicBool::new(false);
         let (mut hits, mut misses, mut rounds) = (0u64, 0u64, 0usize);
         std::thread::scope(|s| {
@@ -799,11 +820,12 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             });
+            let _stop_on_scope_exit = StopTrim(&stop);
             while rounds < 20_000 && (hits < 20 || misses < 20) {
                 let n = &names[rounds % names.len()];
                 let body = vec![(rounds % 251) as u8; 2048];
                 rounds += 1;
-                let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
+                let writer = cache.test_compile_lock(&fp);
                 let _ = cache.publish(&writer, n, &fp, |path| fs::write(path, &body));
                 match cache.lookup_verified(n, &fp) {
                     // the load reads the file again by its path: gone is a miss
@@ -820,7 +842,6 @@ mod tests {
                     None => misses += 1,
                 }
             }
-            stop.store(true, Ordering::Relaxed);
         });
         assert!(
             hits > 0 && misses > 0,

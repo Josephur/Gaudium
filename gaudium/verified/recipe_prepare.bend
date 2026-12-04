@@ -55,7 +55,7 @@ def rp_and10_false(b1: Bool, b2: Bool, b3: Bool, b4: Bool, b5: Bool, b6: Bool, b
 def recipe_idle_starts(+ready: Bool, +active: Nat, +waiting: Nat, +lanes: Nat, +claims: Nat, +save: Bool, +prefill: Bool, +owns: Bool, +external: Bool, +stopping: Bool, +quiet: Bool) -> Bool:
   Bool.and(ready, Bool.and(Nat.is_eq(active, 0n), Bool.and(Nat.is_eq(waiting, 0n), Bool.and(Nat.is_eq(lanes, 0n), Bool.and(Nat.is_eq(claims, 0n), Bool.and(Bool.not(save), Bool.and(Bool.not(prefill), Bool.and(owns, Bool.and(Bool.not(external), Bool.and(Bool.not(stopping), quiet))))))))))
 
-# promise: A recipe starts only on a ready engine.
+# promise: Idle preparation starts only on a ready engine.
 # catches: Drop the ready-engine test.
 law recipe_idle_requires_ready_engine:
   for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -64,7 +64,7 @@ law recipe_idle_requires_ready_engine:
 def recipe_idle_requires_ready_engine(active, waiting, lanes, claims, save, prefill, owns, external, stopping, quiet):
   {==}
 
-# promise: A recipe never starts while a request is active.
+# promise: Idle preparation never starts while a request is active.
 # catches: Drop the active-request test.
 law recipe_idle_yields_to_active:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -73,7 +73,7 @@ law recipe_idle_yields_to_active:
 def recipe_idle_yields_to_active(ready, active, waiting, lanes, claims, save, prefill, owns, external, stopping, quiet):
   rp_and1_false(ready)
 
-# promise: A recipe never starts ahead of a waiting request.
+# promise: Idle preparation never starts ahead of a waiting request.
 # catches: Drop the foreground wait-ticket test.
 law recipe_idle_yields_to_waiting:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -82,7 +82,7 @@ law recipe_idle_yields_to_waiting:
 def recipe_idle_yields_to_waiting(ready, active, waiting, lanes, claims, save, prefill, owns, external, stopping, quiet):
   rp_and2_false(ready, Nat.is_eq(active, 0n))
 
-# promise: A recipe never starts beside a running or waiting lane session.
+# promise: Idle preparation never starts beside a running or waiting lane session.
 # catches: Drop the lane-session test.
 law recipe_idle_yields_to_lane_sessions:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -91,7 +91,7 @@ law recipe_idle_yields_to_lane_sessions:
 def recipe_idle_yields_to_lane_sessions(ready, active, waiting, lanes, claims, save, prefill, owns, external, stopping, quiet):
   rp_and3_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n))
 
-# promise: A recipe never starts ahead of a card operation.
+# promise: Idle preparation never starts ahead of a card operation.
 # catches: Drop the card-operation claim test.
 law recipe_idle_yields_to_card_operations:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -100,7 +100,7 @@ law recipe_idle_yields_to_card_operations:
 def recipe_idle_yields_to_card_operations(ready, active, waiting, lanes, claims, save, prefill, owns, external, stopping, quiet):
   rp_and4_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n))
 
-# promise: A recipe never starts while a host-cache save is pending.
+# promise: Idle preparation never starts while a host-cache save is pending.
 # catches: Drop the pending host-cache save test.
 law recipe_idle_yields_to_host_save:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -109,7 +109,7 @@ law recipe_idle_yields_to_host_save:
 def recipe_idle_yields_to_host_save(ready, active, waiting, lanes, claims, prefill, owns, external, stopping, quiet):
   rp_and5_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n), Nat.is_eq(claims, 0n))
 
-# promise: A recipe never starts while a turn prefill is pending for the resident model.
+# promise: Idle preparation never starts while a turn prefill is pending for the resident model.
 # catches: Drop the pending turn prefill test.
 law recipe_idle_yields_to_turn_prefill:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +owns: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -118,7 +118,7 @@ law recipe_idle_yields_to_turn_prefill:
 def recipe_idle_yields_to_turn_prefill(ready, active, waiting, lanes, claims, save, owns, external, stopping, quiet):
   rp_and6_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n), Nat.is_eq(claims, 0n), Bool.not(save))
 
-# promise: A recipe never starts without the server holding its card turn.
+# promise: Idle preparation never starts without the server holding its card turn.
 # catches: Drop the card-turn test.
 law recipe_idle_requires_card_turn:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +external: Bool for +stopping: Bool for +quiet: Bool
@@ -127,7 +127,7 @@ law recipe_idle_requires_card_turn:
 def recipe_idle_requires_card_turn(ready, active, waiting, lanes, claims, save, prefill, external, stopping, quiet):
   rp_and7_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n), Nat.is_eq(claims, 0n), Bool.not(save), Bool.not(prefill))
 
-# promise: A recipe never starts ahead of another card-queue member.
+# promise: Idle preparation never starts ahead of another card-queue member.
 # catches: Drop the external waiter test.
 law recipe_idle_yields_to_card_queue:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +stopping: Bool for +quiet: Bool
@@ -136,7 +136,7 @@ law recipe_idle_yields_to_card_queue:
 def recipe_idle_yields_to_card_queue(ready, active, waiting, lanes, claims, save, prefill, owns, stopping, quiet):
   rp_and8_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n), Nat.is_eq(claims, 0n), Bool.not(save), Bool.not(prefill), owns)
 
-# promise: A recipe never starts after shutdown is requested.
+# promise: Idle preparation never starts after shutdown is requested.
 # catches: Drop the shutdown test.
 law recipe_idle_stops_on_shutdown:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +quiet: Bool
@@ -145,7 +145,7 @@ law recipe_idle_stops_on_shutdown:
 def recipe_idle_stops_on_shutdown(ready, active, waiting, lanes, claims, save, prefill, owns, external, quiet):
   rp_and9_false(ready, Nat.is_eq(active, 0n), Nat.is_eq(waiting, 0n), Nat.is_eq(lanes, 0n), Nat.is_eq(claims, 0n), Bool.not(save), Bool.not(prefill), owns, Bool.not(external))
 
-# promise: A recipe never starts before the idle dwell elapses.
+# promise: Idle preparation never starts before the idle dwell elapses.
 # catches: Drop the idle dwell test.
 law recipe_idle_requires_dwell:
   for +ready: Bool for +active: Nat for +waiting: Nat for +lanes: Nat for +claims: Nat for +save: Bool for +prefill: Bool for +owns: Bool for +external: Bool for +stopping: Bool
@@ -221,7 +221,7 @@ def recipe_eager_can_progress():
 def recipe_dwell_elapsed(+elapsed: Nat, +delay: Nat) -> Bool:
   Nat.is_le(delay, elapsed)
 
-# promise: The configured dwell has not elapsed when less time has passed.
+# promise: The configured idle dwell has not elapsed when less time has passed.
 # catches: Ignore the dwell duration and always allow progress.
 law recipe_dwell_requires_delay:
   for +elapsed: Nat for +extra: Nat
@@ -230,7 +230,7 @@ law recipe_dwell_requires_delay:
 def recipe_dwell_requires_delay(elapsed, extra):
   G.g_nat_le_add_succ_false(elapsed, extra)
 
-# promise: The dwell permits progress once the requested duration has elapsed.
+# promise: The idle dwell permits progress once the requested duration has elapsed.
 # catches: Accept only at exactly the requested duration.
 law recipe_dwell_reaches_delay:
   for +delay: Nat for +extra: Nat

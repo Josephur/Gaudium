@@ -612,7 +612,16 @@ impl GraphBuilder {
             return Ok(recipe);
         }
         let writer = if cache.is_enabled() {
-            match cache.try_compile_lock(&fp) {
+            let lock = if cache.requires_writes() {
+                cache.compile_lock_until(
+                    &fp,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    crate::signals::term_requested,
+                )
+            } else {
+                cache.try_compile_lock(&fp)
+            };
+            match lock {
                 Ok(lock) => lock,
                 Err(e) if cache.requires_writes() => {
                     return Err(SynapseError::InvalidArg(format!(
@@ -635,9 +644,12 @@ impl GraphBuilder {
             }
         }
         if writer.is_none() && cache.requires_writes() {
-            return Err(SynapseError::InvalidArg(format!(
-                "recipe cache writer busy for {}; retry the off-card build", self.recipe_name
-            )));
+            let reason = if crate::signals::term_requested() {
+                "off-card build interrupted while waiting for a recipe writer"
+            } else {
+                "recipe cache writer still busy after two seconds; retry the off-card build"
+            };
+            return Err(SynapseError::InvalidArg(format!("{}: {reason}", self.recipe_name)));
         }
         let recipe = self.compile_graph(api, fp)?;
         if let Some(writer) = writer {
@@ -1320,7 +1332,7 @@ mod tests {
         let prepare_cache = RecipeCache::at_dir(&cache_root).for_offcard_build(true);
         let active_cache = RecipeCache::at_dir(&cache_root);
         let fp = graph(128).fingerprint("driver-a");
-        let writer = prepare_cache.try_compile_lock(&fp).unwrap().unwrap();
+        let writer = prepare_cache.test_compile_lock(&fp);
         prepare_cache.publish(&writer, name, &fp, |path| std::fs::write(path, b"compiled graph")).unwrap();
         let for_request = graph(128).fingerprint("driver-a");
         assert!(prepare_cache.contains_verified(name, &for_request));

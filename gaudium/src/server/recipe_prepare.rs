@@ -87,8 +87,7 @@ impl AppState {
                 Ok(PreparedDecodeRecipe::Contended) => contended += 1,
                 Err(e) => {
                     crate::hostmem::trim_allocator_heap();
-                    eprintln!("[server] eager recipe preparation stopped for '{model}': {e}; missing recipes remain on demand");
-                    break;
+                    eprintln!("[server] eager recipe preparation failed for {job:?} of '{model}': {e}; this recipe remains on demand");
                 }
             }
         }
@@ -113,11 +112,22 @@ impl AppState {
         let Ok(_op) = self.card_op.try_lock() else {
             return false;
         };
-        let (owns, external) = self.recipe_card_facts();
-        if owns && !external && !stopping() {
-            self.idle_work_locked();
+        if stopping() {
+            return false;
         }
-        // The previous work may itself have run for a while, so take a fresh queue snapshot.
+        // Connection-close work can have lost the lock to the recipe worker. Retry it
+        // even with a card-queue waiter, and observe card ownership only for recipes.
+        self.idle_work_locked();
+        if self
+            .slot
+            .lock()
+            .unwrap()
+            .decode_recipes
+            .front()
+            .is_none_or(|job| job.ready_at > Instant::now())
+        {
+            return false;
+        }
         let (owns, external) = self.recipe_card_facts();
         self.prepare_idle_recipe(owns, external, stopping())
     }

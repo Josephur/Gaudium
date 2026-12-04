@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 // ============================================================================
 // 1. Pure Rust SHA-256 (FIPS 180-4, zero external dependencies)
@@ -487,8 +487,16 @@ pub fn refresh_recency(dir: &Path) {
 
 /// A fixed shard's writer lock. Its staging directory can only be used while this lock lives.
 pub(super) struct CompileLock {
-    _file: fs::File,
+    file: fs::File,
     stage: PathBuf,
+}
+
+impl Drop for CompileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly inherit the open description. Unlock explicitly
+        // rather than leaving the shard held until the last inherited descriptor closes.
+        let _ = self.file.unlock();
+    }
 }
 
 fn file_sha256(path: &Path) -> io::Result<String> {
@@ -616,6 +624,34 @@ impl RecipeCache {
         Self::try_shard(&dir, shard)
     }
 
+    /// The off-card builder can give a live server's writer a short head start.
+    /// Each attempt is nonblocking and the deadline bounds its total lock wait.
+    pub(super) fn compile_lock_until(
+        &self,
+        fp: &str,
+        deadline: Instant,
+        stopping: impl Fn() -> bool,
+    ) -> io::Result<Option<CompileLock>> {
+        while !stopping() {
+            if let Some(writer) = self.try_compile_lock(fp)? {
+                return Ok(Some(writer));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_compile_lock(&self, fp: &str) -> CompileLock {
+        self.compile_lock_until(fp, Instant::now() + Duration::from_secs(5), || false)
+            .expect("writer lock I/O")
+            .expect("writer shard should become available")
+    }
+
     fn try_shard(dir: &Path, shard: u8) -> io::Result<Option<CompileLock>> {
         let file = fs::OpenOptions::new()
             .create(true)
@@ -624,7 +660,7 @@ impl RecipeCache {
             .write(true)
             .open(dir.join(format!("{shard:02x}.lock")))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(CompileLock { _file: file, stage: dir.join(format!("{shard:02x}.stage")) })),
+            Ok(()) => Ok(Some(CompileLock { file, stage: dir.join(format!("{shard:02x}.stage")) })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }

@@ -1167,16 +1167,34 @@ impl AppState {
 
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
-        self.ensure_loaded_with(target_idx, force_unpark, &|| false)
+        self.ensure_loaded_with(target_idx, force_unpark, &|| false, &|| false)
     }
 
-    /// [`Self::ensure_loaded`], for a caller that may give up while the server waits for the
-    /// card (`cancelled`).
+    /// Waiting for a queue grant and preparing a loaded engine have separate cancellation
+    /// observations. TCP read-side EOF is used by the queue wait only.
     fn ensure_loaded_with(
         &self,
         target_idx: usize,
         force_unpark: bool,
-        cancelled: &dyn Fn() -> bool,
+        wait_cancelled: &dyn Fn() -> bool,
+        prepare_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+            match self.cfg.mock_engine {
+                Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
+                    .map(|e| Box::new(e) as Box<dyn GenEngine>),
+                None => load_engine(cfg),
+            }
+        })
+    }
+
+    fn ensure_loaded_using(
+        &self,
+        target_idx: usize,
+        force_unpark: bool,
+        wait_cancelled: &dyn Fn() -> bool,
+        prepare_cancelled: &dyn Fn() -> bool,
+        load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
     ) -> Result<(), String> {
         // a member of the card queue waits for its turn before it takes the card's operations; a
         // turn that went again in between (the idle rules, a park) is waited for once more
@@ -1196,7 +1214,7 @@ impl AppState {
                     cq.set_parked(false);
                 }
                 if !ready {
-                    cq.wait_turn(cancelled)?;
+                    cq.wait_turn(wait_cancelled)?;
                 }
             }
             let op = self.card_op.lock().unwrap();
@@ -1290,17 +1308,12 @@ impl AppState {
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
-        let loaded = match self.cfg.mock_engine {
-            Some(tok_s) => crate::engine::mock::MockEngine::load(&qcfg, tok_s)
-                .map(|e| Box::new(e) as Box<dyn GenEngine>),
-            None => load_engine(&qcfg),
-        };
-        let loaded = loaded.and_then(|eng| {
+        let loaded = load(&qcfg).and_then(|eng| {
             let jobs = match self.cfg.recipe_preparation {
                 RecipePreparation::OnDemand => VecDeque::new(),
                 RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
                 RecipePreparation::Eager => {
-                    self.prepare_eager_recipes(&*eng, &m.id, cancelled, &crate::signals::term_requested)?;
+                    self.prepare_eager_recipes(&*eng, &m.id, prepare_cancelled, &crate::signals::term_requested)?;
                     VecDeque::new()
                 }
             };
@@ -1388,10 +1401,7 @@ impl AppState {
 
     fn idle_work(&self) {
         if let Ok(_op) = self.card_op.try_lock() {
-            let (owns, external) = self.recipe_card_facts();
-            if owns && !external && !crate::signals::term_requested() {
-                self.idle_work_locked();
-            }
+            self.idle_work_locked();
         }
     }
 
@@ -1405,21 +1415,12 @@ impl AppState {
         let taken = {
             let mut s = self.slot.lock().unwrap();
             let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
-            let busy = s.active_requests
-                .saturating_add(s.waiting.iter().sum())
-                .saturating_add(self.lanes.sessions())
-                .saturating_add(self.turn.blockers.load(Ordering::SeqCst));
-            let starts = crate::verified::hc_idle_starts(s.idle_due, busy, ready);
+            let starts = crate::verified::hc_idle_starts(s.idle_due, s.active_requests, ready);
             s.idle_due = crate::verified::hc_idle_left(s.idle_due, starts);
             if starts { s.engine.take() } else { None }
         };
         let Some(mut engine) = taken else { return };
-        let waiting = || -> u64 {
-            let s = self.slot.lock().unwrap();
-            s.waiting.iter().sum::<u64>()
-                .saturating_add(self.lanes.sessions())
-                .saturating_add(self.turn.blockers.load(Ordering::SeqCst))
-        };
+        let waiting = || self.slot.lock().unwrap().waiting.iter().sum();
         engine.idle_work(&waiting);
         let host_tier = engine.host_tier_facts();
         let mut s = self.slot.lock().unwrap();
@@ -2563,8 +2564,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
-    // A recipe worker may be running turn prefill or a host-cache save. Signal both
-    // before joining it so only the current tile or recipe can delay shutdown.
+    // A recipe worker may be running turn prefill. Signal its cancellation before joining
+    // the worker, which still finishes any recipe compile already in progress.
     let _shutdown_claim = state.cancel_turn_prefill();
     state.hub.close();
     if let Some(cq) = &state.card {
@@ -3936,7 +3937,7 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
             gave_up.set(!state.lanes.drop_cancelled(idx));
             gave_up.get()
         };
-        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled) {
+        if let Err(e) = state.ensure_loaded_with(idx, false, &cancelled, &cancelled) {
             drop(turn);
             if gave_up.get() {
                 // every request was cancelled: the session ends, unless one has just arrived
@@ -5525,6 +5526,7 @@ fn run_prompt(
     // that went away stops waiting.
     let peer = stream.try_clone().ok();
     let told = std::cell::RefCell::new((Instant::now(), None::<(Option<usize>, String)>));
+    let request_cancelled = || group.cancelled() || sink.as_ref().is_some_and(SseSink::failed);
     let gave_up = || {
         if let (Some(cq), Some(sk)) = (&state.card, &sink) {
             let mut told = told.borrow_mut();
@@ -5541,12 +5543,10 @@ fn run_prompt(
                 *told = (Instant::now(), Some(now));
             }
         }
-        group.cancelled()
-            || sink.as_ref().is_some_and(SseSink::failed)
-            || peer.as_ref().is_some_and(Conn::peer_closed)
+        request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed)
     };
     if let Err(e) = (!lane_mode)
-        .then(|| state.ensure_loaded_with(idx, false, &gave_up))
+        .then(|| state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled))
         .unwrap_or(Ok(()))
     {
         // a request cancelled while the server waited for the card ends as cancelled
@@ -5574,8 +5574,8 @@ fn run_prompt(
         return;
     }
 
-    // Recheck cancellation and peer closure after a model load or an eager preparation pass.
-    if gave_up() {
+    // A half-close after sending the HTTP request still permits a reply.
+    if request_cancelled() {
         drop(turn);
         rguard.cancel();
         debug_assert!(rguard.is_terminal());

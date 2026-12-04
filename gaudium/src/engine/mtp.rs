@@ -1846,13 +1846,13 @@ pub(super) fn first_block(
         ..
     } = rt;
     let m = mtp.as_mut().expect("mtp drafter");
-    if let std::collections::hash_map::Entry::Vacant(slot) = m.first.entry(nch) {
-        let mut r = build_first_graph(spec, *lmax, nch, m.kd, m.nvd, m.tree.as_ref(), elf_hashes)
+    if m.needs_first_graph(nch) {
+        let mut r = m.first_graph(spec, *lmax, nch, elf_hashes)
             .compile(Arc::clone(dev.api()), cache, driver_version)
             .map_err(|e| format!("compile mtp first block C={nch}: {e}"))?;
         r.bind_shared_workspace(dev)
             .map_err(|e| format!("bind mtp first block C={nch} ws: {e}"))?;
-        slot.insert(r);
+        m.first.insert(nch, r);
     }
     let buf = stage_io.as_mut_slice();
     buf[0..4].copy_from_slice(&first_tok.to_le_bytes());
