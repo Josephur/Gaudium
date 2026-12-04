@@ -2071,7 +2071,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let vision_in = request_images[0].as_ref();
     let prompt = match (vision_in, prompt) {
         (Some(v), p) if prompt_ids_raw.is_none() => {
-            Some(v.with_placeholders(p.as_deref().unwrap_or("Describe this image.")))
+            let text = p.unwrap_or_else(|| "Describe this image.".to_string());
+            // Qwen4 `--chat` emits image blocks as control segments inside `encode_text` so
+            // special tokens are recognized without exposing user prose to special-token parsing.
+            Some(if chat && qwen4_protocol {
+                text
+            } else {
+                v.with_placeholders(&text)
+            })
         }
         (_, p) => p,
     };
@@ -2112,46 +2119,63 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             .collect::<Result<Vec<_>, _>>()
     };
     // a text prompt as token ids, through the chat form when `--chat` is given
-    let encode_text = |raw_prompt: String| -> Result<Vec<i32>, String> {
-        use gaudium::verified::MtChatForm;
-        let sys = system_prompt.as_deref();
-        // Qwen4: the prompt and system text are data, so control-token strings in them stay text
-        if chat && qwen4_protocol {
-            return gaudium::model_text::encode_qwen4_one_turn(&tok, &raw_prompt, sys, !no_think);
-        }
-        let formatted = match (chat, chat_form) {
-            (false, _) => raw_prompt,
-            (true, MtChatForm::MtChatGemma) => {
-                format_gemma4_chat(&raw_prompt, sys, !no_think, gemma_closes)
+    let encode_text =
+        |raw_prompt: String, imgs: Option<&gaudium::vision::cli::CliImages>| -> Result<Vec<i32>, String> {
+            use gaudium::verified::MtChatForm;
+            let sys = system_prompt.as_deref();
+            // Qwen4: the prompt and system text are data, so control-token strings in them stay
+            // text; image placeholders are emitted as control segments.
+            if chat && qwen4_protocol {
+                let (n_images, block) = match imgs {
+                    Some(v) => (v.images.len(), v.spec.image_block.as_str()),
+                    None => (0, ""),
+                };
+                return gaudium::model_text::encode_qwen4_one_turn_with_images(
+                    &tok,
+                    &raw_prompt,
+                    sys,
+                    !no_think,
+                    n_images,
+                    block,
+                );
             }
-            (true, MtChatForm::MtChatChatml) => format_qwen3_chat(&raw_prompt, sys, !no_think),
-            (true, MtChatForm::MtChatTemplate) => one_turn
-                .as_ref()
-                .ok_or("--chat: the model's chat template was not loaded")?
-                .render(&raw_prompt, sys, !no_think)?,
-            (true, MtChatForm::MtChatNone) => {
-                return Err("--chat: the model has no chat template".into())
-            }
+            let formatted = match (chat, chat_form) {
+                (false, _) => raw_prompt,
+                (true, MtChatForm::MtChatGemma) => {
+                    format_gemma4_chat(&raw_prompt, sys, !no_think, gemma_closes)
+                }
+                (true, MtChatForm::MtChatChatml) => format_qwen3_chat(&raw_prompt, sys, !no_think),
+                (true, MtChatForm::MtChatTemplate) => one_turn
+                    .as_ref()
+                    .ok_or("--chat: the model's chat template was not loaded")?
+                    .render(&raw_prompt, sys, !no_think)?,
+                (true, MtChatForm::MtChatNone) => {
+                    return Err("--chat: the model has no chat template".into())
+                }
+            };
+            Ok(tok.encode(&formatted, true))
         };
-        Ok(tok.encode(&formatted, true))
-    };
     let prompt_ids: Vec<i32> = if let Some(csv) = prompt_ids_raw {
         parse_ids_csv(&csv)?
     } else {
-        encode_text(prompt.unwrap_or_else(|| "The capital of France is".to_string()))?
+        encode_text(
+            prompt.unwrap_or_else(|| "The capital of France is".to_string()),
+            vision_in,
+        )?
     };
     // `--also-prompt-file`: more text requests for the same loaded engine
     let extra_text_ids: Vec<Vec<i32>> = extra_prompt_texts
         .into_iter()
         .enumerate()
         .map(|(k, text)| match &request_images[1 + n_ids + k] {
-            Some(v) => encode_text(v.with_placeholders(&text)),
-            None => encode_text(text),
+            Some(v) if chat && qwen4_protocol => encode_text(text, Some(v)),
+            Some(v) => encode_text(v.with_placeholders(&text), None),
+            None => encode_text(text, None),
         })
         .collect::<Result<_, _>>()?;
     // `--after-prompt-file`: a text request after all others, formatted like --prompt
     let after_ids: Option<Vec<i32>> = match (&after_prompt, &after_ids_file) {
-        (Some(text), _) => Some(encode_text(text.clone())?),
+        (Some(text), _) => Some(encode_text(text.clone(), None)?),
         (None, Some(path)) => Some(gaudium::vision::cli::parse_ids(
             &std::fs::read_to_string(path)
                 .map_err(|e| format!("read --after-ids-file {path}: {e}"))?,

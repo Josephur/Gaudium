@@ -939,6 +939,8 @@ mod tests {
                 &["k0", "assistant"]
             } else if m.model == "Qwen3.6-35B-A3B-FP8" {
                 &["k0", "dflash2", "mtp-chain"]
+            } else if m.model == "Qwen4-35B-A3B" {
+                &["k0", "dflash2"]
             } else {
                 assert_eq!(m.model, "Qwen3.8-27B", "{}", m.name);
                 &["k0", "dspine", "dflash2", "mtp-chain", "mtp-tree"]

@@ -1790,11 +1790,15 @@ fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
 }
 
 /// Whether the engine of a model family runs its checkpoint's image path (the Qwen3.5 / 3.8,
-/// Inkling 2 and Gemma 4 families).
+/// Qwen4-MoE, Inkling 2 and Gemma 4 families).
 fn engine_runs_tower(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Inkling2 | ModelFamily::Gemma4
+        ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Qwen4Moe
+            | ModelFamily::Inkling2
+            | ModelFamily::Gemma4
     )
 }
 

@@ -7,7 +7,7 @@ use crate::verified::{
     q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
-    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse,
+    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse, q4_vision_rope_hi,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -182,4 +182,16 @@ pub fn validate_q4_mtp_draft_vocab(nvd: u64, vocab: u64) -> Result<(), String> {
 /// Verified verify-width selection for the opt-in MTP gate on Qwen4-MoE DFlash2.
 pub fn q4_mtp_gate_width_checked(agree: bool, narrow_k: u64, wide_k: u64) -> u64 {
     q4_mtp_gate_width(agree, narrow_k, wide_k)
+}
+
+/// Exclusive upper row of the slot-indexed RoPE tables (`rope_c` / `rope_s`) rewritten for a Qwen4
+/// vision request (`verified::q4_vision_rope_hi`: covers `prompt_len + max_new + margin`, capped
+/// at `lmax`, refusing `u64` overflow).
+pub fn q4_vision_rope_hi_checked(
+    prompt_len: u64,
+    max_new: u64,
+    margin: u64,
+    lmax: u64,
+) -> Option<u64> {
+    q4_vision_rope_hi(prompt_len, max_new, margin, lmax)
 }
