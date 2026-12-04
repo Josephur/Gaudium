@@ -6,7 +6,7 @@
 // refuses each of them ("Unknown column alignment"), and the whole formula then shows as source.
 
 const KEEP = new Set(['l', 'c', 'r', '|', ':']);
-const MAX_REPEAT = 64;
+const MAX_SPEC = 256;   // characters a rewritten column spec may hold, repeats expanded included
 
 // index of the '}' that closes the group opened at src[open] === '{', or -1 when it is not closed
 function closeOf(src, open) {
@@ -28,14 +28,21 @@ function groupAt(src, i) {
   return end < 0 ? null : { body: src.slice(i + 1, end), end };
 }
 
-// a LaTeX array column spec rewritten to one KaTeX accepts: separators and cell hooks are
-// dropped (KaTeX's own column gap stays), paragraph and unknown columns become l, repeats are
-// expanded (up to MAX_REPEAT columns at a time)
-export function katexColumnSpec(spec) {
+// the rewrite of spec, at most room characters long
+function rewrite(spec, room) {
   let out = '';
-  for (let i = 0; i < spec.length; i++) {
+  const add = (s) => { if (out.length + s.length <= room) out += s; };
+  for (let i = 0; i < spec.length && out.length < room; i++) {
     const ch = spec[i];
-    if (KEEP.has(ch) || ch === ' ') { out += ch; continue; }
+    if (KEEP.has(ch) || ch === ' ') { add(ch); continue; }
+    if (ch === '\\') {   // a macro stands for columns of its own: keep it as written
+      let j = i + 1;
+      const word = /[A-Za-z]/.test(spec[j] || '');
+      if (word) while (/[A-Za-z]/.test(spec[j + 1] || '')) j++;
+      add(spec.slice(i, j + 1) + (word ? ' ' : ''));   // the space ends a control word
+      i = j;
+      continue;
+    }
     if ('@!<>'.includes(ch)) {
       const g = groupAt(spec, i + 1);
       if (g) i = g.end;
@@ -44,21 +51,30 @@ export function katexColumnSpec(spec) {
     if ('pmb'.includes(ch)) {
       const g = groupAt(spec, i + 1);
       if (g) i = g.end;
-      out += 'l';
+      add('l');
       continue;
     }
     if (ch === '*') {
       const n = groupAt(spec, i + 1);
       const body = n && groupAt(spec, n.end + 1);
       if (!body) continue;
-      const times = Math.min(MAX_REPEAT, Math.max(0, parseInt(n.body.trim(), 10) || 0));
-      out += katexColumnSpec(body.body).repeat(times);
+      const one = rewrite(body.body, room - out.length);
+      const fit = one ? Math.floor((room - out.length) / one.length) : 0;
+      const times = Math.min(fit, Math.max(0, parseInt(n.body.trim(), 10) || 0));
+      out += one.repeat(times);
       i = body.end;
       continue;
     }
-    if (/[A-Za-z]/.test(ch)) out += 'l';
+    if (/[A-Za-z]/.test(ch)) add('l');
   }
   return out;
+}
+
+// a LaTeX array column spec rewritten to one KaTeX accepts: separators and cell hooks are
+// dropped (KaTeX's own column gap stays), paragraph and unknown columns become l, repeats are
+// expanded, macros are kept; the result is at most MAX_SPEC characters
+export function katexColumnSpec(spec) {
+  return rewrite(spec, MAX_SPEC);
 }
 
 // every \begin{array} / \begin{darray} in tex with its column spec made KaTeX-safe; tex that
@@ -80,4 +96,18 @@ export function katexCompat(tex) {
     head.lastIndex = from;
   }
   return from ? out + tex.slice(from) : tex;
+}
+
+// tex rendered with katex.renderToString (throwOnError forced on): as written first, and only
+// when KaTeX refuses it, once more after katexCompat; a formula neither form parses throws the
+// error of the formula as written
+export function renderKatex(katex, tex, options) {
+  const opts = { ...options, throwOnError: true };
+  try {
+    return katex.renderToString(tex, opts);
+  } catch (e) {
+    const fixed = katexCompat(tex);
+    if (fixed === tex) throw e;
+    try { return katex.renderToString(fixed, opts); } catch { throw e; }
+  }
 }

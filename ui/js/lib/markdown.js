@@ -3,7 +3,7 @@
 // listeners re-render once they arrive. Output is cached by input text (streaming re-renders the growing message).
 import { Marked, Renderer } from '../../vendor/marked/marked.esm.js';
 import DOMPurify from '../../vendor/dompurify/purify.es.mjs';
-import { katexCompat } from './tex.js';
+import { renderKatex } from './tex.js';
 
 let katex = null, hljs = null, katexLoading = null, hljsLoading = null;
 const listeners = new Set();
@@ -68,7 +68,7 @@ function mathSource(tex, display, why) {
 function renderMath({ tex, display }) {
   needKatex();
   if (!katex) return mathSource(tex, display);
-  try { return katex.renderToString(katexCompat(tex), { displayMode: display, throwOnError: true, output: 'htmlAndMathml', strict: 'ignore' }); }
+  try { return renderKatex(katex, tex, { displayMode: display, output: 'htmlAndMathml', strict: 'ignore' }); }
   catch (e) { return mathSource(tex, display, e && e.message); }
 }
 

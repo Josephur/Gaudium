@@ -1,7 +1,7 @@
 // Unit tests of the KaTeX compatibility rewrite (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { katexColumnSpec, katexCompat } from '../js/lib/tex.js';
+import { katexColumnSpec, katexCompat, renderKatex } from '../js/lib/tex.js';
 import katex from '../vendor/katex/katex.mjs';
 
 const render = (tex) => katex.renderToString(tex, { displayMode: true, throwOnError: true, strict: 'ignore' });
@@ -42,7 +42,34 @@ test('paragraph, repeated and unknown columns become KaTeX columns', () => {
   assert.equal(katexColumnSpec('*{3}{c}'), 'ccc');
   assert.equal(katexColumnSpec('*{2}{r@{}l}|c'), 'rlrl|c');
   assert.equal(katexColumnSpec('X'), 'l');
-  assert.equal(katexColumnSpec('*{100000}{c}').length, 64);
+});
+
+test('repeats stay bounded, nested ones included', () => {
+  assert.equal(katexColumnSpec('*{100000}{c}').length, 256);
+  const nested = katexColumnSpec('*{64}{*{64}{*{64}{*{64}{c}}}}');
+  assert.ok(nested.length <= 256 && nested.length > 0);
+  assert.ok(katexColumnSpec('*{1000}{r@{}l}|c').length <= 256);
+});
+
+test('macros in a spec are kept as written', () => {
+  // a control word is closed with a space, so a column letter after it is not read into its name
+  assert.equal(katexColumnSpec(String.raw`\C@{}l`), String.raw`\C l`);
+  assert.equal(katexColumnSpec(String.raw`r@{\quad}\Cols`), String.raw`r\Cols `);
+  const tex = String.raw`\def\C{rr}\begin{array}{\C@{}l}a&b&c\end{array}`;
+  assert.doesNotThrow(() => katex.renderToString(katexCompat(tex), { throwOnError: true, strict: 'ignore' }));
+});
+
+test('a formula KaTeX renders as written is rendered as written', () => {
+  const opts = { displayMode: true, strict: 'ignore' };
+  const tex = String.raw`\def\C{rr}\begin{array}{\C}a&b\end{array}`;
+  assert.equal(renderKatex(katex, tex, opts), katex.renderToString(tex, { ...opts, throwOnError: true }));
+  assert.equal(renderKatex(katex, GAUSS, opts), katex.renderToString(katexCompat(GAUSS), { ...opts, throwOnError: true }));
+});
+
+test('a formula neither form parses throws the error of the formula as written', () => {
+  assert.throws(() => renderKatex(katex, String.raw`\frac{1}{`, { strict: 'ignore' }), /KaTeX parse error/);
+  assert.throws(() => renderKatex(katex, String.raw`\begin{array}{r@{}l} \badmacro \end{array}`, { strict: 'ignore' }),
+    /Unknown column alignment: @/);
 });
 
 test('every array in a formula is fixed, darray and a position argument too', () => {
