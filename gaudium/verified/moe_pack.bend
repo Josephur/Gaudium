@@ -11,7 +11,6 @@
 import Base
 import nat_lemmas.bend as L
 import lemmas.bend as G
-import lanes.bend as LN
 
 type MpPlan is Data:
   MpPlain{}
@@ -160,6 +159,12 @@ def mp_cache_batches(cached: Bool, tier: MpTier, pack_ok: Bool) -> Bool:
       True{}
     case True{}:
       Bool.not(mp_tier_has_slots(tier, pack_ok))
+
+# Whether a cached expert tier that fell past an on-card packed layout may plan host-resident
+# slots for `lanes` lanes: at most one lane (`lanes <= 1`) fits single-step slot gates, while
+# multiple lanes require cache-side batching (`mp_cache_batches`).
+def mp_slots_lanes_ok(+lanes: Nat, tier: MpTier, pack_ok: Bool) -> Bool:
+  Bool.or(Nat.is_le(lanes, 1n), mp_cache_batches(True{}, tier, pack_ok))
 
 # Rows of one batched pass across `lanes` parallel lanes of at most `rows` rows per lane.
 # rusty-bends: total
@@ -1190,40 +1195,58 @@ law mp_batched_pass_covers_lanes:
 def mp_batched_pass_covers_lanes(lanes, rows):
   L.nat_le_refl(Nat.mul(Nat.max(1n, lanes), rows))
 
-# promise: a cached `Slots` expert tier never keeps lanes open regardless of request flags or drafter.
+# promise: a cached `Slots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
 # catches: MtSlots{} returning False{} in mp_tier_has_slots
 law mp_slots_refuse_lanes:
-  for +a: Bool
-  for +r: Bool
   for +p: Bool
-  for +d: LN.LaneDrafter
-  {LN.ln_moe_lanes_ok(True{}, a, r, True{}, mp_cache_batches(True{}, MtSlots{}, p), d) == False{} : Bool}
+  {mp_cache_batches(True{}, MtSlots{}, p) == False{} : Bool}
 
-def mp_slots_refuse_lanes(a, r, p, d):
-  LN.ln_moe_cached_no_lanes(a, r, d)
+def mp_slots_refuse_lanes(p):
+  {==}
 
-# promise: a cached `PackedSlots` expert tier never keeps lanes open regardless of request flags or drafter.
+# promise: a cached `PackedSlots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
 # catches: MtPackedSlots{} returning False{} in mp_tier_has_slots
 law mp_packed_slots_refuse_lanes:
-  for +a: Bool
-  for +r: Bool
   for +p: Bool
-  for +d: LN.LaneDrafter
-  {LN.ln_moe_lanes_ok(True{}, a, r, True{}, mp_cache_batches(True{}, MtPackedSlots{}, p), d) == False{} : Bool}
+  {mp_cache_batches(True{}, MtPackedSlots{}, p) == False{} : Bool}
 
-def mp_packed_slots_refuse_lanes(a, r, p, d):
-  LN.ln_moe_cached_no_lanes(a, r, d)
+def mp_packed_slots_refuse_lanes(p):
+  {==}
 
-# promise: when `Auto` expert caching falls back past an on-card packed plan (`pack_ok = False{}`), parallel lanes are refused.
+# promise: when `Auto` expert caching falls back past an on-card packed plan (`pack_ok = False{}`), cache-side batched decode is refused.
 # catches: MtAuto{} ignoring pack_ok in mp_tier_has_slots
 law mp_auto_fallback_refuses_lanes:
-  for +a: Bool
-  for +r: Bool
-  for +d: LN.LaneDrafter
-  {LN.ln_moe_lanes_ok(True{}, a, r, True{}, mp_cache_batches(True{}, MtAuto{}, False{}), d) == False{} : Bool}
+  {mp_cache_batches(True{}, MtAuto{}, False{}) == False{} : Bool}
 
-def mp_auto_fallback_refuses_lanes(a, r, d):
-  LN.ln_moe_cached_no_lanes(a, r, d)
+def mp_auto_fallback_refuses_lanes():
+  {==}
+
+# promise: two or more lanes are refused by `mp_slots_lanes_ok` whenever `mp_cache_batches(True{}, tier, pack_ok)` is false.
+# catches: Nat.is_le(lanes, 1n) widened to Nat.is_le(lanes, 2n) in mp_slots_lanes_ok
+law mp_slots_multi_lane_refused:
+  for +k: Nat
+  for +t: MpTier
+  for +p: Bool
+  {Bool.and(Bool.not(mp_cache_batches(True{}, t, p)), mp_slots_lanes_ok(2n+k, t, p)) == False{} : Bool}
+
+def mp_slots_multi_lane_refused(k, t, p):
+  match t p:
+    case MtAuto{} False{}: {==}
+    case MtAuto{} True{}: {==}
+    case MtHot{} _: {==}
+    case MtPacked{} _: {==}
+    case MtPackedSlots{} _: {==}
+    case MtSlots{} _: {==}
+
+# promise: a single lane (`lanes == 1`) is always allowed by `mp_slots_lanes_ok` to plan host-resident expert slots.
+# catches: Nat.is_le(lanes, 1n) tightened to Nat.is_lt(lanes, 1n) in mp_slots_lanes_ok
+law mp_slots_single_lane_allowed:
+  for +t: MpTier
+  for +p: Bool
+  {mp_slots_lanes_ok(1n, t, p) == True{} : Bool}
+
+def mp_slots_single_lane_allowed(t, p):
+  {==}
 
 # promise: an uncached MoE load (`cached = False{}`) keeps cache-side batching enabled regardless of configured tier.
 # catches: mp_cache_batches ignoring cached and refusing uncached MtSlots{}

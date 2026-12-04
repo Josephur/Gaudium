@@ -34,8 +34,8 @@ use crate::model_spec::ModelSpec;
 use crate::verified::{
     mp_bytes, mp_cache_batches, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16,
     mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan, mp_layer_packed, mp_layers,
-    mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_stage_count, MpHot, MpPlan,
-    MpTier,
+    mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_slots_lanes_ok,
+    mp_stage_count, MpHot, MpPlan, MpTier,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -284,8 +284,7 @@ impl CachePlan {
                 Err(e) => why.push(format!("packed: {e}")),
             }
         }
-        let slots_batch = lanes <= 1 || mp_cache_batches(true, MpTier::MtSlots, false);
-        if !packed_only && !slots_batch {
+        if !packed_only && !mp_slots_lanes_ok(lanes as u64, to_mp_tier(tier), false) {
             why.push("slots serve one lane (the slot gates serve one step at a time)".into());
         } else if !packed_only {
             if matches!(tier, MoeCacheTier::Auto | MoeCacheTier::PackedSlots) {
@@ -506,5 +505,12 @@ mod tests {
             assert!(err.contains("slots serve one lane"), "{tier:?}: {err}");
             assert!(CachePlan::new(&cfg, &spec, 1, 1).is_ok(), "{tier:?}");
         }
+
+        // Auto falling back past an un-fitting packed plan also refuses >1 lanes and allows 1 lane.
+        cfg.moe_cache_mb = 8 * 1024;
+        cfg.moe_cache_tier = MoeCacheTier::Auto;
+        let err = CachePlan::new(&cfg, &spec, 1, 4).unwrap_err();
+        assert!(err.contains("slots serve one lane"), "Auto fallback: {err}");
+        assert!(CachePlan::new(&cfg, &spec, 1, 1).is_ok(), "Auto fallback");
     }
 }
