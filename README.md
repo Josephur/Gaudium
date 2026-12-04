@@ -16,9 +16,10 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
 What the engine does today:
 
-- Runs Qwen3-family models (dense Qwen3, Qwen3.5 / Qwen3.8 hybrid DeltaNet + attention
-  models, and Qwen3.6 MoE) and Gemma 4, in BF16 or FP8 weights.
-- Speculative decoding with several drafter kinds (DSpine, a block drafter, a model's
+- Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Gemma 4 and Inkling 2
+  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8, and
+  from GGUF files for Qwen3.5 / 3.8 and Inkling 2.
+- Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, a model's
   own MTP head or assistant drafter), always token-identical to the non-speculative run.
 - Image input for vision-language checkpoints, also under the speculative methods that
   passed the vision regression suite ([`docs/vision-suite.md`](docs/vision-suite.md)).
@@ -41,6 +42,32 @@ What the engine does today:
 - An OpenAI-compatible (and Anthropic-style) chat API with streaming, tool calls, PDF input
   (its text layer, read by the server's own PDF reader), an optional MCP proxy for the Web UI,
   optional HTTPS on the same port, and A2UI interfaces.
+
+## Supported models
+
+The engine reads a checkpoint's `config.json` (or a GGUF file's metadata) and picks the model
+family from it. The Checkpoints column names the ones the engine is developed and measured with.
+
+| Family | Checkpoints | Weights | Speculative decoding | Images | Several requests at once (`--parallel`) |
+|---|---|---|---|---|---|
+| Qwen3.5 / Qwen3.8 (hybrid DeltaNet + attention, dense) | Qwen3.8-27B | BF16, FP8 (also an FP8 K/V cache), GGUF | DSpine, DFlash2, own MTP head | yes, and video | yes |
+| Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | text only, with `--moe-lanes` (routed form, MTP head or DFlash2) |
+| Qwen4 MoE | Qwen4-35B-A3B | BF16 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | one at a time |
+| Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
+| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | one at a time |
+| Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | one at a time |
+
+Notes:
+
+- **Context.** Up to 256K positions on the models that support it. A Qwen4 MoE model serves
+  up to 258,048 tokens without a drafter and 253,952 with one.
+- **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters and MTP heads,
+  Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
+  with any other drafter is served text only.
+- **Sampled requests on Qwen4 MoE.** They decode without the drafter (K = 0).
+- **More detail.** `gaudium --help` ([`docs/reference.md`](docs/reference.md)) has every option
+  per family. `gaudium --inspect-model <dir|file.gguf>` checks a checkpoint without opening the
+  card.
 
 ## Architecture
 
