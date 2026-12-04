@@ -998,3 +998,41 @@ law q4_qsa_blocks_fit_within:
 
 def q4_qsa_blocks_fit_within(rp, mb, d):
   G.g_nat_sub_le_self(Nat.mul(mb, 1n+rp), d)
+
+# Whether a speculative step may verify `k` drafts after its anchor when the drafter drafts blocks
+# of `block` rows: at least one draft, and the anchor and its drafts fit in one block. The step's
+# buffers, its checkpoint slots and the drafter's next block are planned at `block` rows, and the
+# plan's positions leave `block` rows past the context, so a wider step would run past all four.
+def q4_spec_width_ok(+k: Nat, +block: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, k), Nat.is_lt(k, block))
+
+# promise: a step that verifies no draft is never a speculative width.
+# catches: the zero-draft check dropped (only the block bound kept)
+law q4_spec_width_ok_refuses_zero:
+  for +b: Nat
+  {q4_spec_width_ok(0n, b) == False{} : Bool}
+
+def q4_spec_width_ok_refuses_zero(b):
+  {==}
+
+# promise: a width whose anchor and drafts do not fit in one drafter block is refused.
+# harm: the step writes rows past its planned buffers, checkpoint slots and the context's position slack.
+# catches: the block bound compared with is_le (a width of a whole block accepted)
+law q4_spec_width_ok_refuses_past:
+  for +b: Nat
+  for +e: Nat
+  {q4_spec_width_ok(Nat.add(b, e), b) == False{} : Bool}
+
+def q4_spec_width_ok_refuses_past(b, e):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(b, e), b), False{}, G.g_nat_lt_add_r_false(b, e)) : {Bool.and(Nat.is_lt(0n, Nat.add(b, e)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_lt(0n, Nat.add(b, e)))
+
+# promise: every width from one draft up to a whole block less its anchor is accepted.
+# catches: the block bound off by one (the widest width of a block refused)
+law q4_spec_width_ok_within:
+  for +kp: Nat
+  for +e: Nat
+  {q4_spec_width_ok(1n+kp, Nat.add(1n+kp, 1n+e)) == True{} : Bool}
+
+def q4_spec_width_ok_within(kp, e):
+  G.g_bool_and_tt(Nat.is_lt(0n, 1n+kp), Nat.is_lt(1n+kp, Nat.add(1n+kp, 1n+e)), {==}, G.g_nat_lt_add_succ(1n+kp, e))

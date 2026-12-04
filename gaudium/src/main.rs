@@ -938,9 +938,10 @@ fn print_usage() {
          \x20                       --spec dflash2 --draft-model <dir> runs a DFlashDraftModel\n\
          \x20                       block drafter (one --draft-k width, default 7).\n\
          \x20                       A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a\n\
-         \x20                       DFlash2DraftModel block drafter on greedy requests (one block\n\
-         \x20                       per step; sampled, logprob and teacher-forced requests decode\n\
-         \x20                       at K=0).\n\
+         \x20                       DFlash2DraftModel block drafter on greedy requests, each step\n\
+         \x20                       verifying the --draft-k width (default 1,3,7) that acceptance\n\
+         \x20                       and the widths' measured step times favour; sampled, logprob\n\
+         \x20                       and teacher-forced requests decode at K=0.\n\
          \x20                       An Inkling 2 model: mtp drafts with the checkpoint's block\n\
          \x20                       drafter (mtp.safetensors beside the model; up to 7 drafts per\n\
          \x20                       block, pass --draft-k 7 for all of them). A GGUF model reads\n\
@@ -951,7 +952,8 @@ fn print_usage() {
          \x20                       assistant: default <model_dir>-assistant); dflash2 also takes\n\
          \x20                       the drafter's GGUF file (architecture dflash, any type)\n\
          \x20 --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,\n\
-         \x20                       default 7; mtp: at most 15, default 4; assistant: default 4);\n\
+         \x20                       default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,\n\
+         \x20                       default 4; assistant: default 4);\n\
          \x20                       several values let the engine pick a width per step from\n\
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
@@ -2016,6 +2018,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
+    let is_qwen4 = text
+        .spec()
+        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
@@ -2279,7 +2284,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
-        if draft_k.is_empty() && !(method == "mtp" && is_inkling2) {
+        // (Inkling 2's MTP head and a Qwen4-MoE DFlash2 drafter take their engine's own widths)
+        let engine_widths = (method == "mtp" && is_inkling2) || (method == "dflash2" && is_qwen4);
+        if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
                 "dflash2" => 7,
                 "mtp" | "assistant" => 4,

@@ -1907,6 +1907,9 @@ fn engine_config_of(
     let is_inkling2 = spec
         .as_ref()
         .is_some_and(|s| s.family == ModelFamily::Inkling2);
+    let is_qwen4 = spec
+        .as_ref()
+        .is_some_and(|s| s.family == ModelFamily::Qwen4Moe);
     if let Some((patches, tokens)) = vision_plan_of(cfg, id, dir, max_ctx) {
         // The tower's buffers are planned for the largest image. Its recipes are compiled at
         // load for that size (so the shared workspace covers them); other image sizes compile
@@ -1948,6 +1951,10 @@ fn engine_config_of(
         // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
         // `ikr_mtp_width` identically for both CLI and server.
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
+            draft_k.clear();
+        }
+        // and a Qwen4-MoE DFlash2 drafter its engine's set of verify widths
+        if is_qwen4 && matches!(method, SpecMethod::DFlash2 { .. }) {
             draft_k.clear();
         }
         let mut draft_k = draft_k;

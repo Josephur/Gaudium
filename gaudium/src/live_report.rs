@@ -920,6 +920,22 @@ impl LiveReporter {
         request_write(s, first);
     }
 
+    /// Builds the byte model of a decode launch's `key` ([`Self::launch_begin_with`]) into the
+    /// traffic cache now, for example while the engine loads, so that the first request to use
+    /// the recipe does not pay for the build inside its timed launches. Nothing when disabled.
+    pub fn prime_launch(&self, key: u64, build: impl FnOnce() -> Traffic) {
+        if let Some(s) = &self.shared {
+            cached_traffic(s, key, build);
+        }
+    }
+
+    /// [`Self::prime_launch`] for a prefill tile's `key` ([`Self::prefill_tile`]).
+    pub fn prime_prefill_tile(&self, key: u64, build: impl FnOnce() -> Traffic) {
+        if let Some(s) = &self.shared {
+            cached_traffic(s, key | PREFILL_KEY_BIT, build);
+        }
+    }
+
     /// Marks the host time right before the launch call of a decode step (the verify launch of a
     /// speculative step, or the first launch of a group that one `step` call consumes). Together
     /// with `launch_submitted` and `step` it gives the profile block's host timing: launch call,

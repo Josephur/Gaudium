@@ -41,11 +41,12 @@ use crate::engine::fp8_pack::{cache_dir_of, ExtPacker};
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3::KV_CHUNK;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, PleContext, Qwen4Ple};
-use crate::engine::qwen3::spec::SpecMethod;
+use crate::engine::qwen3::spec::{SpecMethod, WidthPolicy};
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::json::parse_json;
 use crate::kernels::KernelEnv;
 use crate::live_report::LiveReporter;
+use crate::tree::TreeCost;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 use crate::sampler::{sample_row, SampleParams};
@@ -767,17 +768,66 @@ impl Addrs {
     }
 }
 
-/// The DFlash2 drafter and the speculative step it runs in.
-struct Q4Spec {
+/// One verify width of the speculative step: `k` drafts after the anchor (`k + 1` rows).
+struct Q4Width {
+    k: u64,
     /// The step prepared at state parity 0 and 1.
-    step_launches: [PreparedLaunch; 2],
+    launches: [PreparedLaunch; 2],
     step: CompiledRecipe,
+}
+
+/// The DFlash2 drafter and the speculative steps it runs in.
+struct Q4Spec {
+    /// The verify widths, narrowest first (each `verified::q4_spec_width_ok` for `block`).
+    widths: Vec<Q4Width>,
     dflash2: DFlash2,
-    /// Rows of a step: the anchor and the drafts of one block.
+    /// Rows of the drafter's block: the anchor and its drafts.
     block: u64,
+    /// The widths' launch times, kept from one request to the next (`WidthPolicy::with_cost`).
+    cost: TreeCost,
     /// Requests take the step only while on (`set_speculative`).
     on: bool,
 }
+
+impl Q4Spec {
+    fn ks(&self) -> Vec<u64> {
+        self.widths.iter().map(|w| w.k).collect()
+    }
+}
+
+/// The verify widths of `--draft-k` for a drafter of `block` rows, narrowest first: a listed
+/// width is refused unless `verified::q4_spec_width_ok`; none listed means the default set less
+/// the widths that do not fit the block.
+fn spec_widths(draft_k: &[u64], block: u64) -> Result<Vec<u64>, String> {
+    let mut ks: Vec<u64> = if draft_k.is_empty() {
+        Q4_DEFAULT_WIDTHS
+            .iter()
+            .copied()
+            .filter(|&k| crate::verified::q4_spec_width_ok(k, block))
+            .collect()
+    } else {
+        draft_k.to_vec()
+    };
+    for &k in &ks {
+        if !crate::verified::q4_spec_width_ok(k, block) {
+            return Err(format!(
+                "--draft-k {k}: a Qwen4-MoE DFlash2 step verifies 1..{} drafts (blocks of {block})",
+                block.saturating_sub(1)
+            ));
+        }
+    }
+    ks.sort_unstable();
+    ks.dedup();
+    if ks.is_empty() {
+        return Err(format!("qwen4: no verify width fits a DFlash2 block of {block}"));
+    }
+    Ok(ks)
+}
+
+/// Verify widths a drafter runs when `--draft-k` names none: the step picks one per launch from
+/// the acceptance so far and each width's measured time (`WidthPolicy`). Rows cost more here than
+/// on a dense model (each row routes to its own experts), so a narrow width is in the set.
+const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
 
 /// What a speculative decode did.
 #[derive(Debug, Default)]
@@ -787,6 +837,10 @@ struct SpecRun {
     accepted: u64,
     /// `hist[a]`: steps that accepted exactly `a` drafts.
     hist: Vec<u64>,
+    /// `tested[i]`: steps that verified draft `i` (their width was more than `i`).
+    tested: Vec<u64>,
+    /// Steps per loaded width (`Q4Spec::widths` order).
+    width_steps: Vec<u64>,
     stopped_by_eos: bool,
     stopped_by_cancel: bool,
 }
@@ -937,14 +991,16 @@ impl Qwen4Engine {
         );
         let nch = lmax / KV_CHUNK;
         if !crate::verified::q4_qsa_blocks_fit(lmax, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS) {
-            // (the message only: positions are planned in whole KV chunks, less the drafter's rows)
+            // (the message only: --max-ctx is rounded up to whole KV chunks, the drafter's rows
+            // are added and the sum is rounded up again)
             let top = (QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP) / KV_CHUNK * KV_CHUNK;
+            let largest = (top - block) / KV_CHUNK * KV_CHUNK;
             return Err(format!(
                 "Qwen4Engine: --max-ctx {max_ctx} plans {lmax} positions{}, {} index blocks of {QSA_KERNEL_GROUP} tokens; the sparse-attention block selection ranks at most {QSA_SELECT_MAX_BLOCKS} ({} positions): use --max-ctx {} or less",
                 if block > 0 { format!(" (with {block} rows of drafter slack)") } else { String::new() },
                 lmax.div_ceil(QSA_KERNEL_GROUP),
                 QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP,
-                top - block
+                largest
             ));
         }
         if spec.has_vision && cfg.vision_max_patches > 0 {
@@ -1005,9 +1061,30 @@ impl Qwen4Engine {
             df2.is_some(),
             &elf_hashes,
         );
-        let spec_g = df2.as_ref().map(|d| {
-            build_q4_spec_dflash2_step_graph(&spec, &d.cfg, lmax, nch, block, block, &elf_hashes)
-        });
+        // one speculative step per verify width, every one with the block's checkpoint slots
+        let ks = match &df2 {
+            Some(_) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
+            None => Vec::new(),
+        };
+        let spec_g: Vec<(u64, GraphBuilder)> = df2
+            .as_ref()
+            .map(|d| {
+                ks.iter()
+                    .map(|&k| {
+                        let g = build_q4_spec_dflash2_step_graph(
+                            &spec,
+                            &d.cfg,
+                            lmax,
+                            nch,
+                            k + 1,
+                            block,
+                            &elf_hashes,
+                        );
+                        (k, g)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let ple_rows = ple
             .as_ref()
             .map(|p| (p.tables.iter().map(|(l, _)| *l).collect::<Vec<_>>(), p.dim as u64));
@@ -1019,8 +1096,10 @@ impl Qwen4Engine {
             [&step_g, &head_g],
             &tile_g,
         );
-        if let (Some(d), Some(g)) = (&df2, &spec_g) {
-            plan.add_step_graph(g);
+        if let Some(d) = &df2 {
+            for (_, g) in &spec_g {
+                plan.add_step_graph(g);
+            }
             plan.add_model_graph(&dflash2::build_block0_graph(&spec, &d.cfg, lmax, &elf_hashes));
             plan.add_model_graph(&dflash2::build_ctx_graph(
                 &spec,
@@ -1057,12 +1136,15 @@ impl Qwen4Engine {
             .ws_size
             .max(decode_step.ws_size)
             .max(full_tile.max_ws());
-        let mut spec_step = spec_g
-            .as_ref()
-            .map(|g| compile(g, "speculative step"))
-            .transpose()?;
-        drop(spec_g);
-        if let (Some(d), Some(r)) = (df2.as_mut(), &spec_step) {
+        // (each graph is dropped as soon as its recipe is compiled)
+        let mut spec_steps: Vec<(u64, CompiledRecipe)> = Vec::with_capacity(spec_g.len());
+        for (k, g) in spec_g {
+            let r = compile(&g, "speculative step")?;
+            drop(g);
+            max_ws = max_ws.max(r.ws_size);
+            spec_steps.push((k, r));
+        }
+        if let Some(d) = df2.as_mut() {
             let ws = d.compile_eager(
                 &spec,
                 lmax,
@@ -1073,7 +1155,7 @@ impl Qwen4Engine {
                 &driver_version,
                 cfg.verbose || plan_only,
             )?;
-            max_ws = max_ws.max(ws).max(r.ws_size);
+            max_ws = max_ws.max(ws);
         }
         if plan_only {
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
@@ -1168,7 +1250,7 @@ impl Qwen4Engine {
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind workspace of {}: {e}", decode_step.name))?;
         full_tile.bind_ws(&dev)?;
-        if let Some(r) = spec_step.as_mut() {
+        for (_, r) in spec_steps.iter_mut() {
             r.bind_shared_workspace(&dev)
                 .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
         }
@@ -1214,25 +1296,29 @@ impl Qwen4Engine {
         // SAFETY: the compute stream belongs to `dev`.
         unsafe { dev.sync_stream(dev.compute_stream()) }
             .map_err(|e| format!("sync after zero fill: {e}"))?;
-        let spec_rt = match (df2, spec_step) {
-            (Some(mut d), Some(step)) => {
+        let spec_rt = match df2 {
+            Some(mut d) => {
                 let pool = addrs.pool();
                 d.finish(&dev, &spec, &mut stage, &plan.weights, &pool, &pool, lmax, cfg.verbose)?;
-                let step_launches = [
-                    step.prepare_launch(&addrs.step_bindings(&step, false)?)
-                        .map_err(|e| format!("prepare speculative step (parity 0): {e}"))?,
-                    step.prepare_launch(&addrs.step_bindings(&step, true)?)
-                        .map_err(|e| format!("prepare speculative step (parity 1): {e}"))?,
-                ];
+                let mut widths = Vec::with_capacity(spec_steps.len());
+                for (k, step) in spec_steps {
+                    let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
+                        step.prepare_launch(&addrs.step_bindings(&step, parity)?).map_err(|e| {
+                            format!("prepare speculative step K={k} (parity {}): {e}", u8::from(parity))
+                        })
+                    };
+                    let launches = [prepare(false)?, prepare(true)?];
+                    widths.push(Q4Width { k, launches, step });
+                }
                 Some(Q4Spec {
-                    step_launches,
-                    step,
+                    widths,
                     dflash2: d,
                     block,
+                    cost: TreeCost::default(),
                     on: true,
                 })
             }
-            _ => None,
+            None => None,
         };
         drop(stage);
         crate::hostmem::trim_allocator_heap();
@@ -1267,6 +1353,39 @@ impl Qwen4Engine {
                 spec.n_layers,
                 layers_of(&spec, &ple_layers, LayerSet::Full).len(),
                 ple_layers
+            );
+        }
+        // the dashboard's byte models of every decode launch and prefill tile, built now rather
+        // than inside the first request's timed launches, where they would also inflate the
+        // first timings of each verify width (nothing when the live record is off)
+        let t_models = Instant::now();
+        live.prime_launch(readout::step_key(1, false), || readout::step(&spec, lmax, nch));
+        if let Some(sr) = &spec_rt {
+            for w in &sr.widths {
+                let rows = w.k + 1;
+                live.prime_launch(readout::step_key(rows, true), || {
+                    readout::spec_step(&spec, &sr.dflash2.cfg, rows, lmax, nch)
+                });
+            }
+        }
+        for &t in Q4_TILE_LADDER.iter().filter(|&&t| t <= prefill_tile) {
+            for drafter in [false, true] {
+                let Some(dc) = (match (&spec_rt, drafter) {
+                    (_, false) => Some(None),
+                    (Some(sr), true) => Some(Some(&sr.dflash2.cfg)),
+                    (None, true) => None,
+                }) else {
+                    continue;
+                };
+                live.prime_prefill_tile(readout::tile_key(t, drafter), || {
+                    readout::prefill_tile(&spec, &ple_layers, t, lmax, nch, dc)
+                });
+            }
+        }
+        if cfg.verbose && live.is_enabled() {
+            eprintln!(
+                "[gaudium] qwen4 dashboard byte models built in {:.2}s",
+                t_models.elapsed().as_secs_f64()
             );
         }
         let vocab = spec.vocab;
@@ -1694,9 +1813,11 @@ impl Qwen4Engine {
     }
 
     /// Speculative decode after the prefill's token `first`, at state parity `parity`: the
-    /// drafter's first block, then one launch per step that verifies the block, accepts on the
-    /// card and drafts the next, until the budget, an end token or `cancel`. Every emitted token
-    /// is counted in `budget` and handed to `emit_tok`.
+    /// drafter's first block, then one launch per step that verifies the anchor and the first `k`
+    /// drafts of the block, accepts on the card and drafts the next block, until the budget, an
+    /// end token or `cancel`. `k` is one of the loaded widths, picked per step by `WidthPolicy`
+    /// (or pinned by the request). Every emitted token is counted in `budget` and handed to
+    /// `emit_tok`.
     #[allow(clippy::too_many_arguments)]
     fn decode_spec(
         &mut self,
@@ -1712,6 +1833,10 @@ impl Qwen4Engine {
     ) -> Result<SpecRun, String> {
         let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
         let block = sr.block as usize;
+        let ks = sr.ks();
+        // a request may pin one of the loaded widths (width measurements)
+        let pinned = params.spec_k.or(params.force_draft_k).filter(|k| ks.contains(k));
+        let mut policy = WidthPolicy::with_cost(&ks, std::mem::take(&mut sr.cost));
         let drafts = sr
             .dflash2
             .launch_block0(&self.dev, &mut self.stage_io, first, prompt_len as i32)?;
@@ -1725,6 +1850,8 @@ impl Qwen4Engine {
         );
         let mut run = SpecRun {
             hist: vec![0; block],
+            tested: vec![0; block],
+            width_steps: vec![0; ks.len()],
             ..SpecRun::default()
         };
         let (mut cursor, mut a_in) = (prompt_len, 0i32);
@@ -1736,50 +1863,62 @@ impl Qwen4Engine {
                 run.stopped_by_cancel = true;
                 break;
             }
-            // the block's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
+            // the width of this step: `rows` = the anchor and `k` drafts
+            let k = pinned.unwrap_or_else(|| policy.choose(block as u64));
+            let w = ks.iter().position(|&x| x == k).unwrap_or(0);
+            let (k, rows) = (ks[w], ks[w] as usize + 1);
+            // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
             let mut pieces = vec![
-                (i32_bytes(&ids), self.addrs.scratch("ids")?),
+                (i32_bytes(&ids[..rows]), self.addrs.scratch("ids")?),
                 (i32_bytes(&[cursor as i32]), self.addrs.scratch("cursor")?),
                 (i32_bytes(&[a_in]), self.addrs.scratch("a_in")?),
             ];
             if let (Some(p), Some(c)) = (&self.ple, ctx.as_ref()) {
-                let mut rows = vec![0u16; block * p.dim];
+                let mut ple_rows = vec![0u16; rows * p.dim];
                 for (l, table) in &p.tables {
-                    table.lookup_bf16(c, &ids, &mut rows)?;
-                    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    table.lookup_bf16(c, &ids[..rows], &mut ple_rows)?;
+                    let bytes: Vec<u8> = ple_rows.iter().flat_map(|v| v.to_le_bytes()).collect();
                     pieces.push((bytes, self.addrs.scratch(&format!("L{l}_ple_emb"))?));
                 }
             }
             self.copy_in(&pieces)?;
             let sr = self.spec_rt.as_ref().expect("drafter");
-            self.live.launch_begin_with(readout::step_key(true), || {
-                readout::spec_step(&self.spec, &sr.dflash2.cfg, self.lmax, self.nch)
+            let width = &sr.widths[w];
+            self.live.launch_begin_with(readout::step_key(rows as u64, true), || {
+                readout::spec_step(&self.spec, &sr.dflash2.cfg, rows as u64, self.lmax, self.nch)
             });
-            sr.step
-                .launch_prepared(&self.dev, &sr.step_launches[usize::from(parity)])
-                .map_err(|e| format!("launch {}: {e}", sr.step.name))?;
+            let t_step = Instant::now();
+            width
+                .step
+                .launch_prepared(&self.dev, &width.launches[usize::from(parity)])
+                .map_err(|e| format!("launch {}: {e}", width.step.name))?;
             self.live.launch_submitted();
             self.sync()?;
+            let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
             run.steps += 1;
 
             let a = self.read_i32s(a_bufs.0, 1)?[0];
-            let ok = u64::try_from(a)
-                .is_ok_and(|a| crate::verified::q4_slot_ok(a, block as u64));
+            let ok = u64::try_from(a).is_ok_and(|a| crate::verified::q4_slot_ok(a, rows as u64));
             if !ok {
                 return Err(format!(
-                    "qwen4: the verify accepted row {a} of a {block}-row step"
+                    "qwen4: the verify accepted row {a} of a {rows}-row step"
                 ));
             }
             let a = a as usize;
-            let emitted = self.read_i32s(a_bufs.1, block)?;
+            let emitted = self.read_i32s(a_bufs.1, rows)?;
             let next = self.read_i32s(a_bufs.2, block)?;
             if let Some(c) = ctx.as_mut() {
                 c.advance(&ids[..=a]);
             }
-            run.drafted += block as u64 - 1;
+            policy.observe(k, a, step_ms);
+            run.drafted += k;
             run.accepted += a as u64;
             run.hist[a] += 1;
+            for t in &mut run.tested[..k as usize] {
+                *t += 1;
+            }
+            run.width_steps[w] += 1;
             let mut n_out = 0u64;
             for &tok in &emitted[..=a] {
                 if budget.remaining() == 0 {
@@ -1793,7 +1932,7 @@ impl Qwen4Engine {
                     break;
                 }
             }
-            self.live.step(n_out, block as u64 - 1, a as u64);
+            self.live.step(n_out, k, a as u64);
             if self.verbose && run.steps.is_multiple_of(WINDOW) {
                 let toks = cursor + a as u64 + 1 - window.0;
                 eprintln!(
@@ -1812,6 +1951,9 @@ impl Qwen4Engine {
             a_in = a as i32;
             cursor += a as u64 + 1;
             ids = next;
+        }
+        if let Some(sr) = self.spec_rt.as_mut() {
+            sr.cost = policy.into_cost();
         }
         Ok(run)
     }
@@ -1838,7 +1980,10 @@ impl Qwen4Engine {
             "greedy".to_string()
         };
         match self.spec_rt.as_ref().filter(|_| use_spec) {
-            Some(s) => format!("dflash2 K={} BF16 {sampling}", s.block - 1),
+            Some(s) => {
+                let ks: Vec<String> = s.ks().iter().map(u64::to_string).collect();
+                format!("dflash2 K={} BF16 {sampling}", ks.join(","))
+            }
             None => format!("K=0 BF16 {sampling}"),
         }
     }
@@ -1984,11 +2129,20 @@ impl Qwen4Engine {
             stopped_by_cancel = run.stopped_by_cancel;
             report.drafted = run.drafted;
             report.draft_accepted = run.accepted;
-            // every step verifies every draft position; draft `i` is accepted in the steps that
-            // accepted more than `i` drafts
+            // draft `i` is accepted in the steps that accepted more than `i` drafts, out of the
+            // steps wide enough to verify it
             for i in 0..run.hist.len().saturating_sub(1) {
                 let hits: u64 = run.hist.iter().skip(i + 1).sum();
-                report.accept_per_pos.push(hits as f64 / steps.max(1) as f64);
+                report.accept_per_pos.push(hits as f64 / run.tested[i].max(1) as f64);
+            }
+            if self.verbose {
+                let ks = self.spec_rt.as_ref().map(Q4Spec::ks).unwrap_or_default();
+                let used: Vec<String> = ks
+                    .iter()
+                    .zip(&run.width_steps)
+                    .map(|(k, n)| format!("K={k} x{n}"))
+                    .collect();
+                eprintln!("[gaudium] qwen4 dflash2 widths: {}", used.join(", "));
             }
         }
         let decode_input = |gen: &Vec<i32>| prompt_len + gen.len() as u64 - 1;
@@ -2000,7 +2154,7 @@ impl Qwen4Engine {
             let cursor = decode_input(&generated);
             let pieces = self.step_inputs(&[cur], cursor, &mut ctx)?;
             self.copy_in(&pieces)?;
-            self.live.launch_begin_with(readout::step_key(false), || {
+            self.live.launch_begin_with(readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
             });
             self.decode_step
@@ -2101,7 +2255,7 @@ impl GenEngine for Qwen4Engine {
         let s = self.spec_rt.as_ref()?;
         Some(crate::engine::qwen3::spec::readout::SpecInfo {
             method: "dflash2",
-            draft_k: vec![s.block - 1],
+            draft_k: s.ks(),
             // sampled requests decode at K = 0 (`verified::q4_spec_path`)
             samples: false,
             tree: None,
@@ -2479,17 +2633,21 @@ mod tests {
         assert!(!fit(64 * KV_CHUNK));
         assert!(fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP));
         assert!(!fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP + 1));
-        for block in [0, 8] {
-            let rows = crate::verified::q4_spec_rows(262_144, block);
-            assert!(!fit(crate::verified::align_up(rows, KV_CHUNK)));
-            let rows = crate::verified::q4_spec_rows(63 * KV_CHUNK - block, block);
-            assert!(fit(crate::verified::align_up(rows, KV_CHUNK)));
-        }
+        // the load's order: --max-ctx rounded up to chunks, the drafter's rows added, rounded up
+        let positions = |max_ctx: u64, block: u64| {
+            let m = crate::verified::align_up(max_ctx, KV_CHUNK);
+            crate::verified::align_up(crate::verified::q4_spec_rows(m, block), KV_CHUNK)
+        };
+        assert!(!fit(positions(262_144, 0)) && !fit(positions(262_144, 8)));
+        assert!(fit(positions(258_048, 0)));
+        // with the drafter one more chunk goes: 62 chunks of context and the step's rows
+        assert!(!fit(positions(258_048 - 8, 8)));
+        assert!(fit(positions(253_952, 8)));
     }
 
     /// The dashboard's byte models: a `K = 0` step reads the active experts, not the whole
-    /// checkpoint, and an 8-row speculative step reads more of them; a prefill tile counts every
-    /// launch it makes.
+    /// checkpoint, a speculative step reads more of them the more rows it verifies, and a
+    /// prefill tile counts every launch it makes.
     #[test]
     fn byte_models_charge_the_selected_experts() {
         use crate::live_profile::Kind;
@@ -2497,10 +2655,11 @@ mod tests {
         let dc = drafter_cfg();
         let (lmax, nch) = (2 * KV_CHUNK, 2);
         let k0 = readout::step(&spec, lmax, nch).by_kind(Kind::Weight as usize);
-        let sp = readout::spec_step(&spec, &dc, lmax, nch).by_kind(Kind::Weight as usize);
+        let sp2 = readout::spec_step(&spec, &dc, 2, lmax, nch).by_kind(Kind::Weight as usize);
+        let sp = readout::spec_step(&spec, &dc, dc.block, lmax, nch).by_kind(Kind::Weight as usize);
         // 35B parameters in BF16 are ~70 GB; the active ones and the head a few GB
         assert!(k0 > 2e9 && k0 < 15e9, "K=0 step weights {k0}");
-        assert!(sp > k0, "spec step weights {sp} vs {k0}");
+        assert!(sp2 > k0 && sp > sp2, "spec step weights {sp} / {sp2} vs {k0}");
         let ple = validated_ple_layers(&spec).unwrap();
         let tile = readout::prefill_tile(&spec, &ple, 64, lmax, nch, Some(&dc));
         assert!(tile.total() > k0);
@@ -2509,7 +2668,22 @@ mod tests {
             2 + spec.n_layers + ple.len() as u64 + dc.taps.len() as u64 + 1
         );
         assert_ne!(readout::tile_key(64, true), readout::tile_key(64, false));
-        assert_ne!(readout::step_key(true), readout::step_key(false));
+        let keys = [(1, false), (2, true), (4, true), (8, true)].map(|(r, s)| readout::step_key(r, s));
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)));
+    }
+
+    /// The verify widths: the default set within the block, `--draft-k` sorted and deduplicated,
+    /// and a width with no draft or past the block refused.
+    #[test]
+    fn spec_widths_stay_within_the_block() {
+        assert_eq!(spec_widths(&[], 8).unwrap(), vec![1, 3, 7]);
+        assert_eq!(spec_widths(&[], 4).unwrap(), vec![1, 3]);
+        assert_eq!(spec_widths(&[], 2).unwrap(), vec![1]);
+        assert_eq!(spec_widths(&[7], 8).unwrap(), vec![7]);
+        assert_eq!(spec_widths(&[3, 1, 3], 8).unwrap(), vec![1, 3]);
+        assert!(spec_widths(&[8], 8).is_err());
+        assert!(spec_widths(&[0, 3], 8).is_err());
+        assert!(spec_widths(&[], 1).is_err());
     }
 
     #[test]

@@ -42,9 +42,9 @@ fn traffic(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic 
     Traffic::from_graph_kinds(gb, rules(spec, rows, nch), &kind)
 }
 
-/// Key of a decode launch: the `K = 0` step or the speculative step.
-pub(super) fn step_key(speculative: bool) -> u64 {
-    u64::from(speculative)
+/// Key of a decode launch of `rows` rows: the `K = 0` step or a speculative step's width.
+pub(super) fn step_key(rows: u64, speculative: bool) -> u64 {
+    (rows << 1) | u64::from(speculative)
 }
 
 /// Key of a prefill tile of `t` rows, with or without the drafter's taps and context pass.
@@ -57,10 +57,10 @@ pub(super) fn step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
     traffic(spec, &build_q4_decode_step_graph(spec, lmax, nch, &[]), 1, nch)
 }
 
-/// One speculative step: the verify of `block` rows and the drafter section.
-pub(super) fn spec_step(spec: &ModelSpec, dc: &DFlash2Cfg, lmax: u64, nch: u64) -> Traffic {
-    let gb = build_q4_spec_dflash2_step_graph(spec, dc, lmax, nch, dc.block, dc.block, &[]);
-    traffic(spec, &gb, dc.block, nch)
+/// One speculative step: the verify of `rows` rows and the drafter section.
+pub(super) fn spec_step(spec: &ModelSpec, dc: &DFlash2Cfg, rows: u64, lmax: u64, nch: u64) -> Traffic {
+    let gb = build_q4_spec_dflash2_step_graph(spec, dc, lmax, nch, rows, dc.block, &[]);
+    traffic(spec, &gb, rows, nch)
 }
 
 /// The launches of one prefill tile of `t` rows: embed, stream expand, one per layer, one per

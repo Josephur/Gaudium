@@ -909,9 +909,10 @@ Generate options:
                         --spec dflash2 --draft-model <dir> runs a DFlashDraftModel
                         block drafter (one --draft-k width, default 7).
                         A Qwen4-MoE model: --spec dflash2 --draft-model <dir> runs a
-                        DFlash2DraftModel block drafter on greedy requests (one block
-                        per step; sampled, logprob and teacher-forced requests decode
-                        at K=0).
+                        DFlash2DraftModel block drafter on greedy requests, each step
+                        verifying the --draft-k width (default 1,3,7) that acceptance
+                        and the widths' measured step times favour; sampled, logprob
+                        and teacher-forced requests decode at K=0.
                         An Inkling 2 model: mtp drafts with the checkpoint's block
                         drafter (mtp.safetensors beside the model; up to 7 drafts per
                         block, pass --draft-k 7 for all of them). A GGUF model reads
@@ -922,7 +923,8 @@ Generate options:
                         assistant: default <model_dir>-assistant); dflash2 also takes
                         the drafter's GGUF file (architecture dflash, any type)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
-                        default 7; mtp: at most 15, default 4; assistant: default 4);
+                        default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,
+                        default 4; assistant: default 4);
                         several values let the engine pick a width per step from
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
