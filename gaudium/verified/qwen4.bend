@@ -287,11 +287,11 @@ law q4_hc_stream_dim_le_prod:
 def q4_hc_stream_dim_le_prod(hc, h):
   L.nat_le_refl(Nat.mul(hc, h))
 
-# promise: a stream count whose reciprocal is not an exact power of two (0, 3, 5, 6) is never folded into BF16 weights.
+# promise: a stream count whose reciprocal is not an exact power of two (0, 3, 5, 6, 7, 12) is never folded into BF16 weights.
 # harm: folding 1/3 into BF16 W_dn / W_inj rounds every weight, so the device mixes streams differently from the reference, which divides after the projection.
-# catches: the power-of-two test dropped (every positive count folds)
+# catches: the power-of-two test dropped (every positive count folds); also a multiple-of-4 test (folds 12) and a divisor-of-448 test (folds 7)
 law q4_hc_fold_refuses_inexact:
-  {Bool.or(q4_hc_fold_exact(0n), Bool.or(q4_hc_fold_exact(3n), Bool.or(q4_hc_fold_exact(5n), q4_hc_fold_exact(6n)))) == False{} : Bool}
+  {Bool.or(q4_hc_fold_exact(0n), Bool.or(q4_hc_fold_exact(3n), Bool.or(q4_hc_fold_exact(5n), Bool.or(q4_hc_fold_exact(6n), Bool.or(q4_hc_fold_exact(7n), q4_hc_fold_exact(12n)))))) == False{} : Bool}
 
 def q4_hc_fold_refuses_inexact():
   {==}

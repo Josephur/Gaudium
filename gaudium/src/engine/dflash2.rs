@@ -211,8 +211,8 @@ impl DFlash2Cfg {
                 "drafter attention head build must be 32/8 (default) or 16/2 (g2q8)",
             ));
         }
-        if crate::core::qwen4::dflash2_proj_dim(n_heads, head_dim).is_none()
-            || crate::core::qwen4::dflash2_proj_dim(n_kv_heads, head_dim).is_none()
+        if crate::core::qwen4::dflash2_proj_dim(n_heads, D_DH).is_none()
+            || crate::core::qwen4::dflash2_proj_dim(n_kv_heads, D_DH).is_none()
         {
             return Err(fail("attention projection width overflows"));
         }
