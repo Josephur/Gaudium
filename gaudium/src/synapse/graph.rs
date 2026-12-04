@@ -607,57 +607,98 @@ impl GraphBuilder {
         cache: &RecipeCache,
         driver_version: &str,
     ) -> Result<CompiledRecipe, SynapseError> {
-        self.compile_impl(api, cache, driver_version, false, true)
-            .map(|r| r.expect("a blocking compile returns a recipe"))
-    }
-
-    /// Fill a cache entry, reporting I/O failures to the caller doing explicit preparation.
-    /// A non-blocking attempt returns `Ok(None)` when another process is compiling this graph.
-    pub(crate) fn compile_for_cache(
-        &self,
-        api: Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        wait: bool,
-    ) -> Result<Option<CompiledRecipe>, SynapseError> {
-        self.compile_impl(api, cache, driver_version, true, wait)
-    }
-
-    fn compile_impl(
-        &self,
-        api: Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        cache_required: bool,
-        wait: bool,
-    ) -> Result<Option<CompiledRecipe>, SynapseError> {
-        let cache_error = |e| SynapseError::InvalidArg(format!("recipe cache: {e}"));
         let fp = self.fingerprint(driver_version);
-
-        // 1. Try verified cache hit first (never with the placement check: it reads the compiler's
-        // record of this compile)
-        if let Some(r) = self.load_cached_fp(&api, cache, &fp)? {
-            return Ok(Some(r));
+        if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
+            return Ok(recipe);
         }
-        // A cached read needs no writer lock. On a miss, wait for the same graph only,
-        // then retry the lookup before doing any compiler work.
         let writer = if cache.is_enabled() {
-            match cache.lock_compile(&self.recipe_name, &fp, wait) {
-                Ok(Some(lock)) => {
-                    if let Some(r) = self.load_cached_fp(&api, cache, &fp)? {
-                        return Ok(Some(r));
-                    }
-                    Some(lock)
+            match cache.try_compile_lock(&fp) {
+                Ok(lock) => lock,
+                Err(e) if cache.requires_writes() => {
+                    return Err(SynapseError::InvalidArg(format!(
+                        "recipe cache lock for {}: {e}", self.recipe_name
+                    )));
                 }
-                Ok(None) => return Ok(None),
-                Err(e) if cache_required => return Err(cache_error(e)),
-                Err(_) => None,
+                Err(e) => {
+                    eprintln!("[gaudium] recipe cache lock for {}: {e}", self.recipe_name);
+                    None
+                }
             }
-        } else if cache_required {
-            return Err(SynapseError::InvalidArg("recipe cache is disabled".into()));
         } else {
             None
         };
+        // Another writer may have published between the two observations. On contention
+        // the foreground compiles immediately and uses its handle without publishing.
+        if cache.is_enabled() {
+            if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
+                return Ok(recipe);
+            }
+        }
+        if writer.is_none() && cache.requires_writes() {
+            return Err(SynapseError::InvalidArg(format!(
+                "recipe cache writer busy for {}; retry the off-card build", self.recipe_name
+            )));
+        }
+        let recipe = self.compile_graph(api, fp)?;
+        if let Some(writer) = writer {
+            match self.save_recipe(cache, &writer, &recipe) {
+                Ok(()) => cache.mark_in_use(&self.recipe_name, &recipe.fingerprint),
+                Err(e) if cache.requires_writes() => {
+                    return Err(SynapseError::InvalidArg(format!("save recipe {}: {e}", self.recipe_name)));
+                }
+                Err(e) => eprintln!("[gaudium] save recipe {}: {e}", self.recipe_name),
+            }
+        }
+        Ok(recipe)
+    }
+
+    /// Preparation leaves cache entries evictable. It verifies existing files without
+    /// deserializing them and checks the sealed workspace before publishing a new recipe.
+    pub(crate) fn prepare_cache(
+        &self,
+        dev: &HpuDevice,
+        cache: &RecipeCache,
+        driver_version: &str,
+    ) -> Result<crate::engine::PreparedDecodeRecipe, SynapseError> {
+        use crate::engine::PreparedDecodeRecipe::*;
+        let cache_error = |e| SynapseError::InvalidArg(format!("recipe cache for {}: {e}", self.recipe_name));
+        let fp = self.fingerprint(driver_version);
+        if cache.contains_verified(&self.recipe_name, &fp) {
+            return Ok(Cached);
+        }
+        if !cache.is_enabled() {
+            return Err(SynapseError::InvalidArg("recipe cache is disabled".into()));
+        }
+        let Some(writer) = cache.try_compile_lock(&fp).map_err(cache_error)? else {
+            return Ok(Contended);
+        };
+        if cache.contains_verified(&self.recipe_name, &fp) {
+            return Ok(Cached);
+        }
+        let mut recipe = self.compile_graph(Arc::clone(dev.api()), fp)?;
+        recipe.bind_shared_workspace(dev)?;
+        self.save_recipe(cache, &writer, &recipe).map_err(cache_error)?;
+        Ok(Built)
+    }
+
+    fn save_recipe(
+        &self,
+        cache: &RecipeCache,
+        writer: &super::recipe_cache::CompileLock,
+        recipe: &CompiledRecipe,
+    ) -> std::io::Result<()> {
+        cache.publish(writer, &self.recipe_name, &recipe.fingerprint, |path| {
+            let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+            let st = unsafe { (recipe.api.syn_recipe_serialize)(recipe.handle, path.as_ptr()) };
+            if st == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!("synRecipeSerialize returned {st}")))
+            }
+        })
+    }
+
+    fn compile_graph(&self, api: Arc<SynapseApi>, fp: String) -> Result<CompiledRecipe, SynapseError> {
         let placement_since = std::time::SystemTime::now();
         let mut guard = RecipeGuard::new();
 
@@ -767,24 +808,13 @@ impl GraphBuilder {
         }
         guard.compile();
 
-        let save = writer.as_ref().map(|_| {
-            cache.publish(&self.recipe_name, &fp, |path| {
-                let path = CString::new(path.as_os_str().as_encoded_bytes())?;
-                let st = unsafe { (api.syn_recipe_serialize)(handle, path.as_ptr()) };
-                if st == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!("synRecipeSerialize returned {st}")))
-                }
-            })
-        });
-        let recipe = CompiledRecipe::from_handle(api, handle, guard, self.recipe_name.clone(), fp, false)?;
-        if cache_required {
-            if let Some(Err(e)) = save {
-                return Err(cache_error(e));
+        match CompiledRecipe::from_handle(Arc::clone(&api), handle, guard, self.recipe_name.clone(), fp, false) {
+            Ok(recipe) => Ok(recipe),
+            Err(e) => {
+                unsafe { (api.syn_recipe_destroy)(handle) };
+                Err(e)
             }
         }
-        Ok(Some(recipe))
     }
 
     /// Loads this graph's recipe from `cache` when it is there (verified file), without ever
@@ -1274,6 +1304,33 @@ mod tests {
         let mut g3 = g1.clone();
         g3.record_kernel_elf_hash("gdn_f32", "deadbeef");
         assert_ne!(fp1, g3.fingerprint("1.24.2"));
+    }
+
+    #[test]
+    fn prepared_recipe_reuses_the_foreground_graph_identity() {
+        let graph = |columns: u64| {
+            let mut g = GraphBuilder::new("identity_test");
+            let input = g.add_persistent_tensor("input", SynDataType::Bf16, &[columns]);
+            let out = g.add_persistent_tensor("out", SynDataType::Bf16, &[columns]);
+            g.add_node("relu_fwd_bf16", "relu", &[input], &[out], &[]);
+            g
+        };
+        let name = "identity_test";
+        let cache_root = std::env::temp_dir().join(format!("gaudium-fp-reuse-{}", std::process::id()));
+        let prepare_cache = RecipeCache::at_dir(&cache_root).for_offcard_build(true);
+        let active_cache = RecipeCache::at_dir(&cache_root);
+        let fp = graph(128).fingerprint("driver-a");
+        let writer = prepare_cache.try_compile_lock(&fp).unwrap().unwrap();
+        prepare_cache.publish(&writer, name, &fp, |path| std::fs::write(path, b"compiled graph")).unwrap();
+        let for_request = graph(128).fingerprint("driver-a");
+        assert!(prepare_cache.contains_verified(name, &for_request));
+        assert!(active_cache.lookup_verified(name, &for_request).is_some());
+        let different_driver = graph(128).fingerprint("driver-b");
+        let different_shape = graph(256).fingerprint("driver-a");
+        assert!(!prepare_cache.contains_verified(name, &different_driver));
+        assert!(active_cache.lookup_verified(name, &different_shape).is_none());
+        drop(writer);
+        std::fs::remove_dir_all(cache_root).unwrap();
     }
 
     #[test]

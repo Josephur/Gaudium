@@ -335,9 +335,10 @@ fn print_usage() {
          \x20 --prepare-recipes <on-demand|eager|idle>\n\
          \x20                       Deferred decode recipes: compile on first use (default),\n\
          \x20                       before the model is marked ready (eager), or one recipe\n\
-         \x20                       at a time while the resident model is idle (idle). Eager\n\
-         \x20                       and idle require a recipe cache. Idle yields to requests\n\
-         \x20                       and card operations at the next recipe boundary.\n\
+         \x20                       at a time after three quiet seconds (idle). Eager and idle\n\
+         \x20                       require a recipe cache. Work yields at recipe boundaries.\n\
+         \x20                       If eager preparation stops early, missing recipes remain\n\
+         \x20                       on demand. See docs/reference.md.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
          \x20 --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like\n\
          \x20                       the one before it prefills only the rest, with the same output\n\

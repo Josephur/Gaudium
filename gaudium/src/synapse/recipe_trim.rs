@@ -651,29 +651,49 @@ mod tests {
         let root = tmp("publish");
         let cache = RecipeCache::at_dir(&root);
         let fp = format!("{H1}{}", "0".repeat(48));
-        let writer = cache.lock_compile("step", &fp, true).unwrap().unwrap();
+        let other = format!("{H2}{}", "0".repeat(48));
+        let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                assert!(cache.lock_compile("step", &fp, false).unwrap().is_none());
-                assert!(cache.lock_compile("other", &fp, false).unwrap().is_some());
+                assert!(cache.try_compile_lock(&fp).unwrap().is_none());
+                assert!(cache.try_compile_lock(&other).unwrap().is_some());
             }).join().unwrap();
-            cache.publish("step", &fp, |path| {
+            cache.publish(&writer, "step", &fp, |path| {
                 fs::write(path, b"complete")?;
-                assert!(cache.lookup_verified("step", &fp).is_none());
+                assert!(!cache.contains_verified("step", &fp));
+                cache.reclaim_abandoned_stages()?;
+                assert!(path.exists());
                 Ok(())
             }).unwrap();
         });
         drop(writer);
-        let _writer = cache.lock_compile("step", &fp, false).unwrap().unwrap();
-        let published = cache.lookup_verified("step", &fp).unwrap();
+        let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
+        assert!(cache.contains_verified("step", &fp));
+        assert!(!cache.contains_verified("step", &other));
+        let published = cache.recipe_path("step", &fp).unwrap();
         assert_eq!(fs::read(&published).unwrap(), b"complete");
-        let failed = cache.publish("step", &fp, |path| {
+        let failed = cache.publish(&writer, "step", &fp, |path| {
             fs::write(path, b"partial")?;
             Err(io::Error::other("interrupted serialization"))
         });
         assert!(failed.is_err());
-        assert!(cache.lookup_verified("step", &fp).is_some());
+        assert!(cache.contains_verified("step", &fp));
         assert_eq!(fs::read(&published).unwrap(), b"complete");
+
+        // A failed process leaves its staged file in the shard directory. As long as a
+        // writer holds the shard the sweep leaves it alone, then removes it on the next pass.
+        let orphan = root.join(".compile-locks").join(format!("{}.stage", &fp[..2]));
+        fs::create_dir(&orphan).unwrap();
+        cache.reclaim_abandoned_stages().unwrap();
+        assert!(orphan.is_dir());
+        drop(writer);
+        cache.reclaim_abandoned_stages().unwrap();
+        assert!(!orphan.exists());
+
+        fs::write(&published, b"corrupt").unwrap();
+        assert!(!cache.contains_verified("step", &fp));
+        let rep = trim_at(&root, &opts(0, 0), u64::MAX / 2, true).unwrap();
+        assert_eq!(rep.evicted, 1, "preparation and verification leave the entry evictable");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -783,8 +803,8 @@ mod tests {
                 let n = &names[rounds % names.len()];
                 let body = vec![(rounds % 251) as u8; 2048];
                 rounds += 1;
-                let _writer = cache.lock_compile(n, &fp, true).unwrap().unwrap();
-                let _ = cache.publish(n, &fp, |path| fs::write(path, &body));
+                let writer = cache.try_compile_lock(&fp).unwrap().unwrap();
+                let _ = cache.publish(&writer, n, &fp, |path| fs::write(path, &body));
                 match cache.lookup_verified(n, &fp) {
                     // the load reads the file again by its path: gone is a miss
                     Some(p) => match fs::read(&p) {

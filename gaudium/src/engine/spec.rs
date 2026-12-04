@@ -2504,11 +2504,13 @@ impl SpecRuntime {
                     t0.elapsed().as_secs_f64()
                 );
             }
-            rt.max_ws = rt.max_ws.max(r.ws_size);
-            if sampled {
-                rt.pending_ssteps.insert((t, nch), r);
-            } else {
-                rt.pending_steps.insert((t, nch), r);
+            if crate::verified::step_chunk_eager(nch, top_chunks(t), false, top_chunks(t) == max_chunks) {
+                rt.max_ws = rt.max_ws.max(r.ws_size);
+                if sampled {
+                    rt.pending_ssteps.insert((t, nch), r);
+                } else {
+                    rt.pending_steps.insert((t, nch), r);
+                }
             }
         }
         if verbose {
@@ -3246,7 +3248,7 @@ fn ensure_step_as(eng: &mut Qwen3Engine, sampled: bool, t: u64, nch: u64) -> Res
         ));
     }
     let t0 = Instant::now();
-    let gb = rt.lazy_step_graph(&eng.spec, nch, t, sampled);
+    let gb = eng.describe_decode_recipe(&crate::engine::DecodeRecipe::Verify(t, nch, sampled))?;
     let recipe = gb
         .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
         .map_err(|e| format!("compile spec step T={t} C={nch}: {e}"))?;

@@ -3,9 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -486,30 +485,62 @@ pub fn refresh_recency(dir: &Path) {
     }
 }
 
+/// A fixed shard's writer lock. Its staging directory can only be used while this lock lives.
+pub(super) struct CompileLock {
+    _file: fs::File,
+    stage: PathBuf,
+}
+
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut input = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hash.finalize_hex());
+        }
+        hash.update(&buf[..n]);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecipeCache {
     root: Option<PathBuf>,
+    required_writes: bool,
 }
 
 impl RecipeCache {
     pub fn from_env() -> Self {
         match std::env::var("GAUDIUM_RECIPE_CACHE") {
-            Ok(v) if v.eq_ignore_ascii_case("off") || v.trim().is_empty() => Self { root: None },
+            Ok(v) if v.eq_ignore_ascii_case("off") || v.trim().is_empty() => Self::disabled(),
             Ok(v) => Self {
                 root: Some(PathBuf::from(v)),
+                required_writes: false,
             },
-            Err(_) => Self { root: None },
+            Err(_) => Self::disabled(),
         }
     }
 
     pub fn at_dir(dir: impl AsRef<Path>) -> Self {
         Self {
             root: Some(dir.as_ref().to_path_buf()),
+            required_writes: false,
         }
     }
 
     pub fn disabled() -> Self {
-        Self { root: None }
+        Self { root: None, required_writes: false }
+    }
+
+    /// The explicit off-card build must report a recipe it could not publish.
+    pub(crate) fn for_offcard_build(mut self, build: bool) -> Self {
+        self.required_writes = build && self.is_enabled() && super::placement::dir().is_none();
+        self
+    }
+
+    pub(super) fn requires_writes(&self) -> bool {
+        self.required_writes
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -557,79 +588,95 @@ impl RecipeCache {
         let rpath = self.recipe_path(name, fingerprint_hex)?;
         let mpath = self.meta_path(name, fingerprint_hex)?;
         note_in_use(&Self::stem(name, fingerprint_hex));
-        let expected_sha = fs::read_to_string(&mpath).ok()?.trim().to_owned();
-        let bytes = fs::read(&rpath).ok()?;
-        if sha256_hex(&bytes) == expected_sha {
-            let _ = touch(&mpath);
-            Some(rpath)
-        } else {
-            None
-        }
+        let path = self.verified_path(rpath, &mpath)?;
+        let _ = touch(&mpath);
+        Some(path)
     }
 
-    /// Serializes writers of the same fingerprint, including an off-card cache build.
-    /// Lock files stay in place so waiters always lock the same inode.
-    pub(super) fn lock_compile(
-        &self,
-        name: &str,
-        fp: &str,
-        wait: bool,
-    ) -> io::Result<Option<fs::File>> {
+    /// Preparation tests the digest without loading the recipe or protecting it from evictions.
+    pub(super) fn contains_verified(&self, name: &str, fp: &str) -> bool {
+        self.recipe_path(name, fp)
+            .zip(self.meta_path(name, fp))
+            .is_some_and(|(recipe, meta)| self.verified_path(recipe, &meta).is_some())
+    }
+
+    fn verified_path(&self, recipe: PathBuf, meta: &Path) -> Option<PathBuf> {
+        let expected_sha = fs::read_to_string(meta).ok()?;
+        let sha = file_sha256(&recipe).ok()?;
+        (sha == expected_sha.trim()).then_some(recipe)
+    }
+
+    /// There are at most 256 lock files per cache. The lock is never taken in blocking mode.
+    pub(super) fn try_compile_lock(&self, fp: &str) -> io::Result<Option<CompileLock>> {
         let root = self.root.as_ref().expect("cache enabled");
         let dir = root.join(".compile-locks");
         fs::create_dir_all(&dir)?;
+        // Restrict the file names even for callers supplying a non-canonical digest.
+        let shard = fp.get(..2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0);
+        Self::try_shard(&dir, shard)
+    }
+
+    fn try_shard(dir: &Path, shard: u8) -> io::Result<Option<CompileLock>> {
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join(Self::stem(name, fp)))?;
-        if wait {
-            file.lock()?;
-        } else {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
+            .open(dir.join(format!("{shard:02x}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(CompileLock { _file: file, stage: dir.join(format!("{shard:02x}.stage")) })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
         }
-        Ok(Some(file))
     }
 
-    /// Publish a complete serialized recipe and its digest under the fingerprint's writer
-    /// lock. Each rename is atomic. A reader between renames can get a cache miss and retry
-    /// under the writer lock. A failed serialization leaves the previous entry intact.
+    /// Reclaim interrupted staging from an earlier run. A locked shard belongs to a live
+    /// writer, including writers in a different PID namespace.
+    pub(crate) fn reclaim_abandoned_stages(&self) -> io::Result<()> {
+        let Some(root) = &self.root else { return Ok(()) };
+        let locks = root.join(".compile-locks");
+        if locks.is_dir() {
+            for item in fs::read_dir(&locks)? {
+                let item = item?;
+                let name = item.file_name();
+                if let Some(shard) = name.to_str()
+                    .and_then(|n| n.strip_suffix(".stage"))
+                    .filter(|stem| stem.len() == 2)
+                    .and_then(|stem| u8::from_str_radix(stem, 16).ok())
+                {
+                    if let Some(lock) = Self::try_shard(&locks, shard)? {
+                        remove_stage(&lock.stage)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish a complete serialized recipe and its digest while holding the writer lock.
+    /// A reader between renames gets a miss. Failed serialization keeps the previous entry.
     pub(super) fn publish(
         &self,
+        lock: &CompileLock,
         name: &str,
         fp: &str,
         serialize: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
-        let root = self.root.as_ref().expect("cache enabled");
         let recipe = self.recipe_path(name, fp).unwrap();
         let digest = self.meta_path(name, fp).unwrap();
-        let stage = loop {
-            let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-            let stage = root.join(format!(".recipe-stage-{}-{seq}", std::process::id()));
-            match fs::create_dir(&stage) {
-                Ok(()) => break stage,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
+        remove_stage(&lock.stage)?;
+        fs::create_dir(&lock.stage)?;
         let result = (|| {
-            let staged_recipe = stage.join(recipe.file_name().unwrap());
-            let staged_digest = stage.join(digest.file_name().unwrap());
+            let staged_recipe = lock.stage.join(recipe.file_name().unwrap());
+            let staged_digest = lock.stage.join(digest.file_name().unwrap());
             serialize(&staged_recipe)?;
-            let hash = sha256_hex(&fs::read(&staged_recipe)?);
+            let hash = file_sha256(&staged_recipe)?;
             fs::write(&staged_digest, format!("{hash}\n"))?;
-            self.mark_in_use(name, fp);
             fs::rename(staged_recipe, recipe)?;
             fs::rename(staged_digest, digest)
         })();
-        let _ = fs::remove_dir_all(stage);
-        result
+        let cleanup = remove_stage(&lock.stage);
+        result.and(cleanup)
     }
 
     pub fn ensure_dir(&self) -> io::Result<()> {
@@ -637,6 +684,13 @@ impl RecipeCache {
             fs::create_dir_all(root)?;
         }
         Ok(())
+    }
+}
+
+fn remove_stage(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 

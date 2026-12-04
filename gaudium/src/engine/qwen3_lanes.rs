@@ -450,7 +450,9 @@ impl LanePlan {
         let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
         // All slot shapes at one chunk (all buckets with `compile_all`), and the widest
         // step at the largest chunk count to size the workspace.
-        let keys = recipe_keys(&family, n, max_chunks, sampler, compile_all);
+        let resident_keys = recipe_keys(&family, n, max_chunks, sampler, false);
+        let cache_keys = compile_all.then(|| recipe_keys(&family, n, max_chunks, sampler, true));
+        let keys = cache_keys.as_deref().unwrap_or(&resident_keys);
         let t0 = Instant::now();
         let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
         let mut cached = crate::synapse::graph::load_cached_parallel(
@@ -480,8 +482,10 @@ impl LanePlan {
             } else {
                 built += 1;
             }
-            max_ws = max_ws.max(r.ws_size);
-            eager.push((key.clone(), r));
+            if cache_keys.is_none() || resident_keys.contains(key) {
+                max_ws = max_ws.max(r.ws_size);
+                eager.push((key.clone(), r));
+            }
         }
         if verbose {
             eprintln!(

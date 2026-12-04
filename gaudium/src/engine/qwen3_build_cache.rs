@@ -51,7 +51,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
     let cache = match &cfg.cache_dir {
         Some(dir) => RecipeCache::at_dir(dir),
         None => RecipeCache::from_env(),
-    };
+    }.for_offcard_build(true);
     eprintln!(
         "[gaudium] build-cache: no device opened; driver={driver_version} family={:?} max_ctx={max_ctx} ({max_chunks} chunks)",
         spec.family

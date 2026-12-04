@@ -801,11 +801,12 @@ impl CardQueue {
         self.lock().member.has_turn()
     }
 
-    /// Whether another queue member is waiting for this card.
-    pub(super) fn has_waiters(&self) -> bool {
+    /// Ownership and external waiters in one queue snapshot for recipe preparation.
+    pub(super) fn recipe_facts(&self) -> (bool, bool) {
         let mut g = self.lock();
-        self.refresh_view(&mut g, Duration::from_secs(2));
-        g.view.others(&self.cfg.owner, std::process::id(), now_unix()).0 > 0
+        self.refresh_view(&mut g, Duration::from_millis(200));
+        let waiting = g.view.others(&self.cfg.owner, std::process::id(), now_unix()).0 > 0;
+        (g.member.has_turn() && !g.lost, waiting)
     }
 
     /// The engine is about to load: only where the state machine allows the device to be opened,

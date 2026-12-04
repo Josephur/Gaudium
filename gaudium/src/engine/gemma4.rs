@@ -1702,7 +1702,7 @@ impl Gemma4Engine {
             RecipeCache::at_dir(dir)
         } else {
             RecipeCache::from_env()
-        };
+        }.for_offcard_build(plan_only);
 
         // image input: the image path's share of the plan (none without `--vision-max-patches`,
         // a checkpoint without an image path, or a calibration load)
@@ -2591,23 +2591,34 @@ impl Gemma4Engine {
         jobs
     }
 
-    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
-        let graph = match *job {
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        super::recipe_prepare::prepare(
+            || self.describe_decode_recipe(job),
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
+    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
+        Ok(match *job {
             super::DecodeRecipe::Plain(nch) => {
                 build_step_graph(&self.dims, self.max_ctx, nch, &self.elf_hashes)
             }
             _ => self.specrt.as_ref()
                 .and_then(|rt| rt.decode_graph(&self.dims, self.max_ctx, job))
                 .ok_or("invalid Gemma 4 decode recipe key")?,
-        };
-        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
+        })
     }
 
     fn ensure_step(&mut self, bucket: u64) -> Result<(), String> {
         if self.step_recipes.contains_key(&bucket) {
             return Ok(());
         }
-        let gb = build_step_graph(&self.dims, self.max_ctx, bucket, &self.elf_hashes);
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::Plain(bucket))?;
         let r = self.compile(&gb, &format!("decode step ({bucket} chunks)"))?;
         let prepared = self.prepare_step(&r)?;
         self.step_recipes.insert(bucket, (r, prepared));

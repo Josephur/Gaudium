@@ -242,18 +242,17 @@ pub(super) fn ensure_step(eng: &mut Qwen3Engine, nch: u64) -> Result<f64, String
         return Ok(0.0);
     }
     let t0 = Instant::now();
+    let graph = eng.describe_decode_recipe(&crate::engine::DecodeRecipe::Sampled(nch))?;
     let Qwen3Engine {
         samp,
         dev,
-        spec,
         cache,
         driver_version,
         gdn_state,
-        max_ctx,
         ..
     } = eng;
     let rt = samp.as_mut().expect("on-card sampler");
-    let recipe = rt.step_graph(spec, *max_ctx, nch)
+    let recipe = graph
         .compile(Arc::clone(dev.api()), cache, driver_version)
         .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
     rt.install(nch, recipe, dev, gdn_state)?;

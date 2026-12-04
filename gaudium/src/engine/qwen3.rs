@@ -2173,7 +2173,7 @@ impl Qwen3Engine {
             RecipeCache::at_dir(dir)
         } else {
             RecipeCache::from_env()
-        };
+        }.for_offcard_build(plan_only);
 
         if cfg.verbose || plan_only {
             if plan_only {
@@ -2320,8 +2320,12 @@ impl Qwen3Engine {
                     r.ws_size as f64 / (1024.0 * 1024.0)
                 );
             }
-            max_ws = max_ws.max(r.ws_size);
-            step_recipes.insert(nch, r);
+            // The off-card pass also fills deferred chunks. Their workspaces do not
+            // enlarge the resident plan or the smaller-image validation limit.
+            if crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none()) {
+                max_ws = max_ws.max(r.ws_size);
+                step_recipes.insert(nch, r);
+            }
         }
 
         let mut attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe> = HashMap::new();
@@ -2363,10 +2367,9 @@ impl Qwen3Engine {
                 // The resident load only needs the sizing recipes in memory. Compile the
                 // remaining sampled steps for disk and release each handle here.
                 for nch in (1..=max_chunks).filter(|nch| !samp_eager.contains(nch)) {
-                    let recipe = s.step_graph(&spec, max_ctx, nch)
+                    s.step_graph(&spec, max_ctx, nch)
                         .compile(Arc::clone(&api), &cache, &driver_version)
                         .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
-                    max_ws = max_ws.max(recipe.ws_size);
                 }
             }
         }
@@ -2412,10 +2415,9 @@ impl Qwen3Engine {
             max_ws = max_ws.max(sd.max_ws());
             if plan_only {
                 for nch in (1..=max_chunks).filter(|&nch| sd.needs_draft_graph(nch)) {
-                    let recipe = sd.draft_graph(&spec, nch).unwrap()
+                    sd.draft_graph(&spec, nch).unwrap()
                         .compile(Arc::clone(&api), &cache, &driver_version)
                         .map_err(|e| format!("compile drafter first block C={nch}: {e}"))?;
-                    max_ws = max_ws.max(recipe.ws_size);
                 }
             }
         }
@@ -4092,9 +4094,21 @@ impl Qwen3Engine {
         jobs
     }
 
-    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        super::recipe_prepare::prepare(
+            || self.describe_decode_recipe(job),
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
+    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
-        let graph = match *job {
+        Ok(match *job {
             Plain(nch) => build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes),
             Sampled(nch) => self.samp.as_ref().ok_or("no Qwen sampled decode recipe")?
                 .step_graph(&self.spec, self.max_ctx, nch),
@@ -4112,8 +4126,7 @@ impl Qwen3Engine {
                 .family
                 .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
             _ => return Err("invalid Qwen decode recipe key".into()),
-        };
-        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
+        })
     }
 
     /// A recipe that was not ready when a request needed it: the request waited for it.
@@ -4159,7 +4172,7 @@ impl Qwen3Engine {
             return Ok(());
         }
         let t0 = Instant::now();
-        let gb = build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes);
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::Plain(nch))?;
         let mut r = gb
             .compile(
                 Arc::clone(self.dev.api()),

@@ -2814,9 +2814,21 @@ impl Inkling2Engine {
         jobs
     }
 
-    pub(super) fn prepare_decode_recipe(&self, job: &super::DecodeRecipe, wait: bool) -> Result<bool, String> {
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        super::recipe_prepare::prepare(
+            || self.describe_decode_recipe(job),
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
+    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
-        let graph = match *job {
+        Ok(match *job {
             InklingStep { rows, bucket, sampled: true } => {
                 try_build_step_graph_samp(&self.dims, self.max_ctx, bucket, rows, &self.samp_elf_hashes)?
             }
@@ -2827,8 +2839,7 @@ impl Inkling2Engine {
             InklingDraftContext(rows) => self.mtp_ctx_graph(rows),
             InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
             _ => return Err("invalid Inkling 2 decode recipe key".into()),
-        };
-        super::recipe_prepare::prepare(graph, &self.dev, &self.cache, &self.driver_version, wait)
+        })
     }
 
     fn compile(&self, gb: &GraphBuilder, what: &str) -> Result<CompiledRecipe, String> {
@@ -2880,13 +2891,7 @@ impl Inkling2Engine {
             if self.step_samp_recipes.contains_key(&(rows, bucket)) {
                 return Ok(());
             }
-            let gb = try_build_step_graph_samp(
-                &self.dims,
-                self.max_ctx,
-                bucket,
-                rows,
-                &self.samp_elf_hashes,
-            )?;
+            let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: true })?;
             let r = self.compile(
                 &gb,
                 &format!("sampled decode step ({rows} rows, {bucket} chunks)"),
@@ -2898,7 +2903,7 @@ impl Inkling2Engine {
         if self.step_recipes.contains_key(&(rows, bucket)) {
             return Ok(());
         }
-        let gb = try_build_step_graph(&self.dims, self.max_ctx, bucket, rows, &self.elf_hashes)?;
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: false })?;
         let r = self.compile(&gb, &format!("decode step ({rows} rows, {bucket} chunks)"))?;
         let prepared = self.prepare_step(&r)?;
         self.step_recipes.insert((rows, bucket), (r, prepared));
@@ -2910,7 +2915,7 @@ impl Inkling2Engine {
             return Ok(0.0);
         }
         let t0 = Instant::now();
-        let gb = build_head_graph_samp(&self.dims, &self.samp_elf_hashes);
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingSampledHead)?;
         let r = self.compile(&gb, "sampled head")?;
         self.head_samp = Some(r);
         Ok(t0.elapsed().as_secs_f64() * 1000.0)

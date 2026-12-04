@@ -52,7 +52,7 @@ use crate::core::lifecycle::{can_switch_resident_model, is_backend_card_released
 use crate::core::tool_calls::{finish_reason_name, generation_end, stop_reason_name, GenEnd};
 use crate::core::vision::{drafter_runs_with_vision, planned_image_tokens, MediaLimits};
 use crate::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
-use crate::engine::{load_engine, DecodeRecipe, GenEngine, LaneDone, LaneJob, LaneOut};
+use crate::engine::{load_engine, GenEngine, LaneDone, LaneJob, LaneOut};
 use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
@@ -85,6 +85,12 @@ mod outparse;
 mod turn_prefill;
 mod penalty_fields;
 mod proxy;
+mod recipe_prepare;
+pub use recipe_prepare::RecipePreparation;
+use recipe_prepare::{
+    reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
+    validate_recipe_preparation, PendingDecodeRecipe,
+};
 mod readout;
 mod requests;
 mod routes;
@@ -142,27 +148,6 @@ pub const DEFAULT_AUDIO_MAX_TOKENS: u64 = 750;
 pub struct ModelSpecEntry {
     pub id: String,
     pub dir: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RecipePreparation {
-    #[default]
-    OnDemand,
-    Eager,
-    Idle,
-}
-
-impl std::str::FromStr for RecipePreparation {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "on-demand" => Ok(Self::OnDemand),
-            "eager" => Ok(Self::Eager),
-            "idle" => Ok(Self::Idle),
-            _ => Err(format!("invalid --prepare-recipes '{value}': use on-demand, eager, or idle")),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -438,7 +423,7 @@ struct EngineSlot {
     /// A chat request ended and the engine has not had its idle time since
     /// (`AppState::idle_work`).
     idle_due: bool,
-    decode_recipes: VecDeque<DecodeRecipe>,
+    decode_recipes: VecDeque<PendingDecodeRecipe>,
     /// Per model: the features on the NIC cores asked for that its load left off, and why
     /// (`None`: not loaded in this process yet). Shown in `/props`.
     insight_off: Vec<Option<Vec<crate::nic::options::Unavailable>>>,
@@ -1262,6 +1247,8 @@ impl AppState {
             s.admin_parked = false;
             s.resident_idx = Some(target_idx);
             s.decode_recipes.clear();
+            s.idle_due = false;
+            self.turn.job.lock().unwrap().take();
             s.lifecycle = Lifecycle::Loading(target_idx);
             s.detail = format!("loading {} onto Gaudi 2", self.models[target_idx].id);
             s.since = Instant::now();
@@ -1310,23 +1297,11 @@ impl AppState {
         };
         let loaded = loaded.and_then(|eng| {
             let jobs = match self.cfg.recipe_preparation {
-                RecipePreparation::OnDemand => Vec::new(),
-                RecipePreparation::Idle => eng.decode_recipes(),
+                RecipePreparation::OnDemand => VecDeque::new(),
+                RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
                 RecipePreparation::Eager => {
-                    let jobs = eng.decode_recipes();
-                    if !jobs.is_empty() {
-                        let detail = format!("preparing {} decode recipes for '{}'", jobs.len(), m.id);
-                        self.slot.lock().unwrap().detail = detail.clone();
-                        self.publish_engine_event();
-                        eprintln!("[server] {detail}");
-                    }
-                    for job in jobs {
-                        if crate::signals::term_requested() {
-                            return Err("server stopped during decode recipe preparation".into());
-                        }
-                        eng.prepare_decode_recipe(&job, true)?;
-                    }
-                    Vec::new()
+                    self.prepare_eager_recipes(&*eng, &m.id, cancelled, &crate::signals::term_requested)?;
+                    VecDeque::new()
                 }
             };
             Ok((eng, jobs))
@@ -1358,7 +1333,7 @@ impl AppState {
                 s.last_warmup_s = Some(dt);
                 s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
                 s.engine = Some(eng);
-                s.decode_recipes = jobs.into();
+                s.decode_recipes = jobs;
                 s.resident_idx = Some(target_idx);
                 s.lifecycle = Lifecycle::Ready(target_idx);
                 s.detail = format!("{} ready ({:.1}s init)", m.id, dt);
@@ -1405,87 +1380,51 @@ impl AppState {
         }
     }
 
-    /// The engine's idle time after a chat request (the host-RAM tier saves what the card holds
-    /// for its conversation). Called when any connection has ended, on that connection's
-    /// thread, and done only while the card is free: a request that already holds or waits
-    /// for the card comes first, and the work gives way to one that arrives.
-    ///
-    /// The work a chat request left pending stays pending until a caller can really start it
-    /// (the verified `hc_idle_starts`, `hc_idle_left`). A connection that ends while the
-    /// request still holds the card finds the card busy and changes nothing; the request's own
-    /// connection, or whichever ends next, then does the work.
-    /// A running turn prefill (`--turn-prefill`) stops at its next tile and none starts while the
-    /// returned claim lives: a card operation needs the card. Set under the slot lock, where
-    /// `turn_prefill::run` decides and clears the flag.
+    /// A card operation claims priority and stops a running turn prefill at its next tile.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
         let _s = self.slot.lock().unwrap();
-        turn_prefill::TurnBlock::claim(&self.turn)
+        turn_prefill::TurnBlock::claim(&self.turn, false)
     }
 
     fn idle_work(&self) {
-        // the next turn's opening first (`--turn-prefill`: only a pending job runs), then the
-        // host-RAM tier's save of it
         if let Ok(_op) = self.card_op.try_lock() {
-            turn_prefill::run(self);
+            let (owns, external) = self.recipe_card_facts();
+            if owns && !external && !crate::signals::term_requested() {
+                self.idle_work_locked();
+            }
         }
+    }
+
+    /// Hold the operation lock through both higher-priority idle tasks. The idle recipe
+    /// worker retries this same work if a closing connection could not take the lock.
+    fn idle_work_locked(&self) {
+        turn_prefill::run(self);
         if self.host_cache.is_none() {
             return;
         }
-        // not while another request has the card (it saves what it would overwrite itself)
-        let Ok(_op) = self.card_op.try_lock() else {
-            return;
-        };
         let taken = {
             let mut s = self.slot.lock().unwrap();
             let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
-            let starts = crate::verified::hc_idle_starts(s.idle_due, s.active_requests, ready);
+            let busy = s.active_requests
+                .saturating_add(s.waiting.iter().sum())
+                .saturating_add(self.lanes.sessions())
+                .saturating_add(self.turn.blockers.load(Ordering::SeqCst));
+            let starts = crate::verified::hc_idle_starts(s.idle_due, busy, ready);
             s.idle_due = crate::verified::hc_idle_left(s.idle_due, starts);
-            if starts {
-                s.engine.take()
-            } else {
-                None
-            }
+            if starts { s.engine.take() } else { None }
         };
         let Some(mut engine) = taken else { return };
-        let waiting = || -> u64 { self.slot.lock().unwrap().waiting.iter().sum() };
+        let waiting = || -> u64 {
+            let s = self.slot.lock().unwrap();
+            s.waiting.iter().sum::<u64>()
+                .saturating_add(self.lanes.sessions())
+                .saturating_add(self.turn.blockers.load(Ordering::SeqCst))
+        };
         engine.idle_work(&waiting);
         let host_tier = engine.host_tier_facts();
         let mut s = self.slot.lock().unwrap();
         s.engine = Some(engine);
         s.host_tier = host_tier;
-    }
-
-    /// Start at most one compile while holding the same operation lock as requests.
-    /// Admission and the engine handoff are atomic with respect to foreground wait tickets.
-    /// A request arriving during the vendor call can wait for that call to return, then takes
-    /// the engine before any further background recipe starts.
-    fn prepare_idle_recipe(&self) {
-        let Ok(_op) = self.card_op.try_lock() else { return };
-        let queue_busy = self.card.as_ref().is_some_and(|cq| !cq.has_turn() || cq.has_waiters());
-        let (engine, job) = {
-            let mut s = self.slot.lock().unwrap();
-            let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
-            let busy = s.active_requests != 0
-                || s.waiting.iter().any(|&n| n != 0)
-                || self.turn.blockers.load(Ordering::SeqCst) != 0
-                || queue_busy
-                || crate::signals::term_requested();
-            if !crate::verified::recipe_idle_starts(ready, busy) {
-                return;
-            }
-            let Some(job) = s.decode_recipes.pop_front() else { return };
-            (s.engine.take().unwrap(), job)
-        };
-        let prepared = engine.prepare_decode_recipe(&job, false);
-        let mut s = self.slot.lock().unwrap();
-        s.engine = Some(engine);
-        match prepared {
-            // An off-card process already owns this fingerprint. Continue with the queue and
-            // check for its result next time around.
-            Ok(false) => s.decode_recipes.push_back(job),
-            Ok(true) => {}
-            Err(e) => eprintln!("[server] idle recipe preparation failed: {e}"),
-        }
     }
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
@@ -1499,7 +1438,10 @@ impl AppState {
         admin_parked: bool,
         why: &dyn Fn() -> Option<String>,
     ) -> Result<(), String> {
-        let _claim = self.cancel_turn_prefill();
+        let _claim = {
+            let _s = self.slot.lock().unwrap();
+            turn_prefill::TurnBlock::claim(&self.turn, true)
+        };
         let _op = self.card_op.lock().unwrap();
         let Some(reason) = why() else {
             return Ok(());
@@ -1511,6 +1453,8 @@ impl AppState {
         }
         s.admin_parked = admin_parked;
         s.decode_recipes.clear();
+        s.idle_due = false;
+        self.turn.job.lock().unwrap().take();
         let had_engine = s.engine.is_some();
         if had_engine {
             s.lifecycle = Lifecycle::Stopping;
@@ -2056,11 +2000,6 @@ fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
 }
 
-fn recipe_cache_enabled(cfg: &ServerConfig) -> bool {
-    !cfg.no_cache
-        && (cfg.cache_dir.is_some() || crate::synapse::recipe_cache::RecipeCache::from_env().is_enabled())
-}
-
 /// `--serve ... --build-cache`: compiles the off-card set of recipes for the served models
 /// into the recipe cache without opening the card or listening. `only`
 /// limits it to those model ids. Each model takes the engine configuration a load of it takes
@@ -2077,9 +2016,11 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
-    if !recipe_cache_enabled(cfg) && crate::synapse::placement::dir().is_none() {
+    let cache = server_recipe_cache(cfg);
+    if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
         return Err("--serve --build-cache requires a recipe cache (--cache-dir or GAUDIUM_RECIPE_CACHE)".into());
     }
+    reclaim_recipe_staging(&cache);
     // the off-card build decides the NIC-core features as the server it prepares does: on a
     // server of several models a feature a model cannot take is off for it (and its recipes are
     // those of an engine without it), so it must not fail that model's build. The count is that
@@ -2193,13 +2134,15 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
-    if cfg.recipe_preparation != RecipePreparation::OnDemand && cfg.mock_engine.is_none() {
-        if !recipe_cache_enabled(&cfg) {
-            return Err("--prepare-recipes eager/idle requires a recipe cache (--cache-dir or GAUDIUM_RECIPE_CACHE)".into());
-        }
-        if crate::synapse::placement::dir().is_some() {
-            return Err("--prepare-recipes eager/idle cannot be used with --check-placement".into());
-        }
+    let cache = server_recipe_cache(&cfg);
+    validate_recipe_preparation(
+        cfg.recipe_preparation,
+        cfg.mock_engine.is_some(),
+        cache.is_enabled(),
+        crate::synapse::placement::dir().is_some(),
+    )?;
+    if cfg.mock_engine.is_none() {
+        reclaim_recipe_staging(&cache);
     }
     // Settings that can refuse the start are checked before anything is loaded.
     let mut proxy = proxy::McpProxy::new(&cfg.mcp_proxy, cfg.api_key.is_some())?;
@@ -2468,16 +2411,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle {
-        let st = Arc::clone(&state);
-        Some(thread::Builder::new()
-            .name("gaudium-idle-recipes".into())
-            .spawn(move || {
-                while !crate::signals::term_requested() {
-                    st.prepare_idle_recipe();
-                    thread::sleep(Duration::from_millis(200));
-                }
-            })
-            .map_err(|e| format!("start idle recipe preparation: {e}"))?)
+        Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
     } else {
         None
     };
@@ -2629,6 +2563,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
+    // A recipe worker may be running turn prefill or a host-cache save. Signal both
+    // before joining it so only the current tile or recipe can delay shutdown.
+    let _shutdown_claim = state.cancel_turn_prefill();
     state.hub.close();
     if let Some(cq) = &state.card {
         // no load starts from here on (the park below waits for one that runs)
@@ -5637,9 +5574,8 @@ fn run_prompt(
         return;
     }
 
-    // Cancelled while the model loaded (the client gone included: its keep-alive sets the flag):
-    // the engine does not take the request.
-    if group.cancelled() || sink.as_ref().is_some_and(SseSink::failed) {
+    // Recheck cancellation and peer closure after a model load or an eager preparation pass.
+    if gave_up() {
         drop(turn);
         rguard.cancel();
         debug_assert!(rguard.is_terminal());

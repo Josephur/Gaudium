@@ -1503,8 +1503,9 @@ fn ensure_step(eng: &mut Gemma4Engine, t: u64, kd: u64, nch: u64) -> Result<(), 
             return Ok(());
         }
         let t0 = Instant::now();
-        let recipe = build_spec_step_graph(&eng.dims, &rt.cfg, eng.max_ctx, nch, t, kd)
-            .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+        let job = crate::engine::DecodeRecipe::GemmaVerify(t, kd, nch);
+        let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("verify recipe");
+        let recipe = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
             .map_err(|e| format!("compile spec step T={t} D={kd} C={nch}: {e}"))?;
         if rt.verbose {
             eprintln!(
@@ -1526,8 +1527,9 @@ fn ensure_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64) -> Result<(), String
     let mut rt = eng.specrt.take().expect("spec runtime");
     let res = (|| -> Result<(), String> {
         if !rt.blk0.contains_key(&(kd, nch)) {
-            let mut r = build_block0_graph(&eng.dims, &rt.cfg, eng.max_ctx, nch, kd)
-                .compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
+            let job = crate::engine::DecodeRecipe::GemmaDraft(kd, nch);
+            let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("draft recipe");
+            let mut r = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
                 .map_err(|e| format!("compile first block D={kd} C={nch}: {e}"))?;
             r.bind_shared_workspace(&eng.dev)
                 .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
