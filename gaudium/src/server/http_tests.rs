@@ -565,6 +565,18 @@ fn recipe_modes_are_dispatched_during_the_actual_model_load() {
 }
 
 #[test]
+fn eager_load_uses_preparation_cancellation_not_queue_wait_cancellation() {
+    for (wait_cancelled, prepare_cancelled, expected) in [(true, false, vec![2, 3]), (false, true, vec![])] {
+        let mut h = harness();
+        Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = RecipePreparation::Eager;
+        let engine = engine_for_test_load(&h.state);
+        h.tier.lock().unwrap().recipe_jobs = vec![2, 3];
+        h.state.ensure_loaded_using(0, true, &|| wait_cancelled, &|| prepare_cancelled, |_| Ok(engine)).unwrap();
+        assert_eq!(h.tier.lock().unwrap().recipe_attempts, expected);
+    }
+}
+
+#[test]
 fn a_park_request_interrupts_an_eager_load_at_the_next_recipe_boundary() {
     let mut h = harness();
     Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = RecipePreparation::Eager;
@@ -641,7 +653,7 @@ fn recipe_test_queue(h: &mut Harness, label: &str) -> PathBuf {
 
 #[test]
 fn an_external_ticket_does_not_suppress_either_kind_of_existing_idle_work() {
-    for (mode, prefill) in [(RecipePreparation::OnDemand, false), (RecipePreparation::Eager, true)] {
+    for (mode, prefill) in [(RecipePreparation::OnDemand, false), (RecipePreparation::Eager, true), (RecipePreparation::Idle, false)] {
         let cache = Arc::new(crate::cache_ram::SharedCache::new(8 << 30, 256 << 20, false, false));
         let mut h = harness_with_cache(Some(cache));
         Arc::get_mut(&mut h.state).unwrap().cfg.recipe_preparation = mode;
@@ -658,7 +670,13 @@ pid=999
         } else {
             h.state.slot.lock().unwrap().idle_due = true;
         }
-        h.state.idle_work();
+        if mode == RecipePreparation::Idle {
+            queue_recipes(&h.state, &[2]);
+            h.state.idle_recipe_tick(&|| false);
+            assert!(h.tier.lock().unwrap().recipe_attempts.is_empty());
+        } else {
+            h.state.idle_work();
+        }
         if prefill {
             assert!(h.state.turn.job.lock().unwrap().is_none());
             assert_eq!(h.prompts.lock().unwrap().len(), 1);
