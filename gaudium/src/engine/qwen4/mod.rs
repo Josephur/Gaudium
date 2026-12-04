@@ -45,6 +45,7 @@ use crate::engine::qwen3::spec::SpecMethod;
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::json::parse_json;
 use crate::kernels::KernelEnv;
+use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 use crate::sampler::{sample_row, SampleParams};
@@ -56,6 +57,7 @@ use crate::verified::HbmCat;
 
 pub mod graphs;
 pub mod packer;
+mod readout;
 pub mod ref_twin;
 
 use graphs::{
@@ -819,6 +821,8 @@ pub struct Qwen4Engine {
     last_reset_ms: f64,
     /// `--sample-check` of the current request: rows checked, rows where card and host differ.
     check: (u64, u64),
+    /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
+    live: LiveReporter,
 
     _arenas: Vec<HbmArena>,
     dev: HpuDevice,
@@ -897,6 +901,18 @@ impl Qwen4Engine {
 
     fn load_or_plan(cfg: &EngineConfig, plan_only: bool) -> Result<Option<Self>, String> {
         let t_start = Instant::now();
+        let live = if plan_only {
+            LiveReporter::disabled()
+        } else {
+            LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
+        };
+        live.set_model(
+            cfg.model_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gaudium-model"),
+        );
+        live.set_phase("loading", "opening device and compiling recipes");
         check_options(cfg)?;
         let (spec, cfg_text) = load_spec(cfg)?;
         let ple_layers = validated_ple_layers(&spec)?;
@@ -1122,6 +1138,11 @@ impl Qwen4Engine {
         let addrs = Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
         dev.seal_with_shared_workspace(ws_bytes)
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
+        {
+            let (w, kv, ck, sc, _) = ledger.breakdown();
+            live.set_hbm_bytes(w, kv, ck, sc - ws_bytes, ws_bytes);
+        }
+        live.set_phase("loading", "uploading weights to HBM");
         head_t1
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind workspace of {}: {e}", head_t1.name))?;
@@ -1231,6 +1252,7 @@ impl Qwen4Engine {
             );
         }
         let vocab = spec.vocab;
+        live.set_phase("idle", "ready");
         Ok(Some(Self {
             spec_rt,
             tiles,
@@ -1254,6 +1276,7 @@ impl Qwen4Engine {
             vocab,
             last_reset_ms: 0.0,
             check: (0, 0),
+            live,
             _arenas: arenas,
             dev,
             api,
@@ -1540,6 +1563,7 @@ impl Qwen4Engine {
         }
         let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
         let mut last = (r_bufs[0], 1u64);
+        let mut tiles_done: Vec<u64> = Vec::with_capacity(tiles.len());
         for &t in &tiles {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync()?;
@@ -1549,6 +1573,10 @@ impl Qwen4Engine {
             let slice = &prompt[pos..pos + t as usize];
             // the previous tile's launches read these buffers
             self.sync()?;
+            if let Some(&pt) = tiles_done.last() {
+                self.report_tile(pos as u64, pt, drafter);
+            }
+            tiles_done.push(t);
             let mut pieces = self.step_inputs(slice, pos as u64, ctx)?;
             if drafter {
                 pieces.push((i32_bytes(&[pos as i32]), self.addrs.scratch("ctx_cursor")?));
@@ -1629,7 +1657,22 @@ impl Qwen4Engine {
             .layer_bindings(&self.head_t1, 0, parity, &[("R_last", r_last)])?;
         self.launch(&self.head_t1, &m)?;
         self.sync()?;
+        if let Some(&pt) = tiles_done.last() {
+            self.report_tile(pos as u64, pt, drafter);
+        }
         Ok((parity, compile_ms, launches + 1, false))
+    }
+
+    /// The live record's prefill progress: `done` prompt rows are in, the last of them by a tile
+    /// of `t` rows (with the drafter's passes when `drafter`).
+    fn report_tile(&self, done: u64, t: u64, drafter: bool) {
+        let dc = self.spec_rt.as_ref().filter(|_| drafter).map(|s| &s.dflash2.cfg);
+        self.live.prefill_tile(
+            done,
+            readout::tile_launches(&self.spec, &self.ple_layers, dc),
+            readout::tile_key(t, drafter),
+            || readout::prefill_tile(&self.spec, &self.ple_layers, t, self.lmax, self.nch, dc),
+        );
     }
 
     /// Speculative decode after the prefill's token `first`, at state parity `parity`: the
@@ -1689,9 +1732,13 @@ impl Qwen4Engine {
             }
             self.copy_in(&pieces)?;
             let sr = self.spec_rt.as_ref().expect("drafter");
+            self.live.launch_begin_with(readout::step_key(true), || {
+                readout::spec_step(&self.spec, &sr.dflash2.cfg, self.lmax, self.nch)
+            });
             sr.step
                 .launch_prepared(&self.dev, &sr.step_launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", sr.step.name))?;
+            self.live.launch_submitted();
             self.sync()?;
             run.steps += 1;
 
@@ -1712,17 +1759,20 @@ impl Qwen4Engine {
             run.drafted += block as u64 - 1;
             run.accepted += a as u64;
             run.hist[a] += 1;
+            let mut n_out = 0u64;
             for &tok in &emitted[..=a] {
                 if budget.remaining() == 0 {
                     break;
                 }
                 budget.record_emitted(1);
                 emit_tok(tok);
+                n_out += 1;
                 if params.stop_on_eos && eos_ids.contains(&tok) {
                     run.stopped_by_eos = true;
                     break;
                 }
             }
+            self.live.step(n_out, block as u64 - 1, a as u64);
             if run.stopped_by_eos {
                 break;
             }
@@ -1747,13 +1797,63 @@ impl Qwen4Engine {
             .collect())
     }
 
-    /// Prefill, then one decode launch per token until the budget, an end token or `cancel`.
+    /// The method label of a request (live record and report): `<method> K=<drafts> <precision>
+    /// <sampling>`, the form the other engines use.
+    fn method_label(&self, use_spec: bool, params: &GenParams) -> String {
+        let sampling = if params.temperature > 0.0 {
+            format!("T={:.2}", params.temperature)
+        } else {
+            "greedy".to_string()
+        };
+        match self.spec_rt.as_ref().filter(|_| use_spec) {
+            Some(s) => format!("dflash2 K={} BF16 {sampling}", s.block - 1),
+            None => format!("K=0 BF16 {sampling}"),
+        }
+    }
+
+    /// Prefill, then decode until the budget, an end token or `cancel`: with the drafter, one
+    /// speculative step per launch for the requests `verified::q4_spec_path` lets take it, else
+    /// one launch per token. The live record follows the request from begin to end.
     pub fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
         params: &GenParams,
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        // the speculative step for this request (`verified::q4_spec_path`)
+        let use_spec = crate::verified::q4_spec_path(
+            self.spec_rt.as_ref().is_some_and(|s| s.on)
+                && !params.non_speculative
+                && crate::circuit_breaker::fast_paths_kept(),
+            params.temperature <= 0.0,
+            params.logprobs.is_some(),
+            params.force_tokens.is_some(),
+        );
+        let label = self.method_label(use_spec, params);
+        self.live.begin_request(prompt_ids.len() as u64, &label, "");
+        self.live.prefill_progress(0);
+        let res = self.generate_inner(prompt_ids, params, cancel, on_token, use_spec, label);
+        if res.is_err() {
+            // never leave a launch queued behind an error
+            let _ = self.dev.sync_all();
+        }
+        self.live.end_request_with(match &res {
+            Ok(r) if r.stopped_by_cancel => "cancelled",
+            Ok(_) => "done",
+            Err(_) => "error",
+        });
+        res
+    }
+
+    fn generate_inner(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+        use_spec: bool,
+        label: String,
     ) -> Result<GenReport, String> {
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
@@ -1792,16 +1892,6 @@ impl Qwen4Engine {
         }
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
-        // the speculative step for this request (`verified::q4_spec_path`)
-        let use_spec = crate::verified::q4_spec_path(
-            self.spec_rt.as_ref().is_some_and(|s| s.on)
-                && !params.non_speculative
-                && crate::circuit_breaker::fast_paths_kept(),
-            params.temperature <= 0.0,
-            params.logprobs.is_some(),
-            params.force_tokens.is_some(),
-        );
-
         self.reset_state()?;
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
@@ -1810,7 +1900,7 @@ impl Qwen4Engine {
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec)?;
         let mut report = GenReport {
             prompt_tokens: prompt_ids.len(),
-            method: if use_spec { "qwen4-dflash2" } else { "qwen4-k0" }.into(),
+            method: label,
             ttft_recipe_ms: compile_ms,
             ..GenReport::default()
         };
@@ -1831,6 +1921,7 @@ impl Qwen4Engine {
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
         budget.record_emitted(1);
         generated.push(first);
+        self.live.first_token(Some(ttft_ms), 1);
         on_token(first);
         let mut stopped_by_eos = params.stop_on_eos && eos_ids.contains(&first);
         let mut stopped_by_cancel = false;
@@ -1877,9 +1968,13 @@ impl Qwen4Engine {
             let cursor = decode_input(&generated);
             let pieces = self.step_inputs(&[cur], cursor, &mut ctx)?;
             self.copy_in(&pieces)?;
+            self.live.launch_begin_with(readout::step_key(false), || {
+                readout::step(&self.spec, self.lmax, self.nch)
+            });
             self.decode_step
                 .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;
+            self.live.launch_submitted();
             self.sync()?;
             parity = crate::verified::q4_next_parity(parity);
             launches += 1;
@@ -1888,6 +1983,7 @@ impl Qwen4Engine {
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
             budget.record_emitted(1);
             generated.push(next);
+            self.live.step(1, 0, 0);
             on_token(next);
             emitted_tokens += 1;
             cur = next;
@@ -1965,6 +2061,20 @@ impl GenEngine for Qwen4Engine {
     }
     fn last_reset_ms(&self) -> f64 {
         self.last_reset_ms
+    }
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        Some(self.live.profile_handle())
+    }
+    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        let s = self.spec_rt.as_ref()?;
+        Some(crate::engine::qwen3::spec::readout::SpecInfo {
+            method: "dflash2",
+            draft_k: vec![s.block - 1],
+            // sampled requests decode at K = 0 (`verified::q4_spec_path`)
+            samples: false,
+            tree: None,
+            drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16),
+        })
     }
     fn set_request_images(
         &mut self,
@@ -2325,6 +2435,31 @@ mod tests {
         assert!(!crate::verified::q4_spec_path(true, false, false, false));
         assert!(!crate::verified::q4_spec_path(false, true, false, false));
         assert!(crate::verified::q4_slot_ok(7, 8) && !crate::verified::q4_slot_ok(8, 8));
+    }
+
+    /// The dashboard's byte models: a `K = 0` step reads the active experts, not the whole
+    /// checkpoint, and an 8-row speculative step reads more of them; a prefill tile counts every
+    /// launch it makes.
+    #[test]
+    fn byte_models_charge_the_selected_experts() {
+        use crate::live_profile::Kind;
+        let spec = spec_35b();
+        let dc = drafter_cfg();
+        let (lmax, nch) = (2 * KV_CHUNK, 2);
+        let k0 = readout::step(&spec, lmax, nch).by_kind(Kind::Weight as usize);
+        let sp = readout::spec_step(&spec, &dc, lmax, nch).by_kind(Kind::Weight as usize);
+        // 35B parameters in BF16 are ~70 GB; the active ones and the head a few GB
+        assert!(k0 > 2e9 && k0 < 15e9, "K=0 step weights {k0}");
+        assert!(sp > k0, "spec step weights {sp} vs {k0}");
+        let ple = validated_ple_layers(&spec).unwrap();
+        let tile = readout::prefill_tile(&spec, &ple, 64, lmax, nch, Some(&dc));
+        assert!(tile.total() > k0);
+        assert_eq!(
+            readout::tile_launches(&spec, &ple, Some(&dc)),
+            2 + spec.n_layers + ple.len() as u64 + dc.taps.len() as u64 + 1
+        );
+        assert_ne!(readout::tile_key(64, true), readout::tile_key(64, false));
+        assert_ne!(readout::step_key(true), readout::step_key(false));
     }
 
     #[test]

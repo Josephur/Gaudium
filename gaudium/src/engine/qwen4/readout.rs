@@ -1,0 +1,103 @@
+//! Byte model of the Qwen4-MoE recipes for the live record's `profile` block.
+//!
+//! Rebuilds the pure graph descriptions (no compile, no device) and charges their nodes with
+//! `live_profile::Traffic`. The reporter caches each result by key, so a model is built once per
+//! step recipe and once per prefill tile width.
+
+use super::graphs::{
+    build_q4_decode_step_graph, build_q4_embed_graph, build_q4_hc_expand_graph,
+    build_q4_hc_mean_graph, build_q4_prefill_gdn_layer_graph, build_q4_prefill_ple_graph,
+    build_q4_prefill_qsa_layer_graph, build_q4_spec_dflash2_step_graph,
+};
+use super::{classify, BufKind};
+use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
+use crate::engine::qwen3::KV_CHUNK;
+use crate::live_profile::{Kind, Traffic, TrafficRules};
+use crate::model_spec::ModelSpec;
+use crate::synapse::graph::GraphBuilder;
+
+/// The data kind of a tensor, by where the engine plans it.
+fn kind(name: &str) -> Kind {
+    match classify(name) {
+        BufKind::Weight => Kind::Weight,
+        BufKind::Kv => Kind::Kv,
+        BufKind::Pair { .. } | BufKind::Ckpt => Kind::State,
+        BufKind::Scratch => Kind::Act,
+    }
+}
+
+fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
+    TrafficRules {
+        rows,
+        kv_positions: KV_CHUNK * nch,
+        experts_per_row: if spec.moe_routed {
+            spec.experts_per_tok
+        } else {
+            0
+        },
+    }
+}
+
+fn traffic(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic {
+    Traffic::from_graph_kinds(gb, rules(spec, rows, nch), &kind)
+}
+
+/// Key of a decode launch: the `K = 0` step or the speculative step.
+pub(super) fn step_key(speculative: bool) -> u64 {
+    u64::from(speculative)
+}
+
+/// Key of a prefill tile of `t` rows, with or without the drafter's taps and context pass.
+pub(super) fn tile_key(t: u64, drafter: bool) -> u64 {
+    (t << 1) | u64::from(drafter)
+}
+
+/// One `K = 0` decode launch.
+pub(super) fn step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
+    traffic(spec, &build_q4_decode_step_graph(spec, lmax, nch, &[]), 1, nch)
+}
+
+/// One speculative step: the verify of `block` rows and the drafter section.
+pub(super) fn spec_step(spec: &ModelSpec, dc: &DFlash2Cfg, lmax: u64, nch: u64) -> Traffic {
+    let gb = build_q4_spec_dflash2_step_graph(spec, dc, lmax, nch, dc.block, dc.block, &[]);
+    traffic(spec, &gb, dc.block, nch)
+}
+
+/// The launches of one prefill tile of `t` rows: embed, stream expand, one per layer, one per
+/// PLE layer, and with the drafter `dc` one per tap and its context pass.
+pub(super) fn tile_launches(spec: &ModelSpec, ple_layers: &[usize], dc: Option<&DFlash2Cfg>) -> u64 {
+    let drafter = dc.map_or(0, |d| d.taps.len() as u64 + 1);
+    2 + spec.n_layers + ple_layers.len() as u64 + drafter
+}
+
+/// The launches of one prefill tile of `t` rows together ([`tile_launches`]).
+pub(super) fn prefill_tile(
+    spec: &ModelSpec,
+    ple_layers: &[usize],
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    dc: Option<&DFlash2Cfg>,
+) -> Traffic {
+    let n_full = (0..spec.n_layers as usize)
+        .filter(|&l| spec.is_full_attention_layer(l))
+        .count() as f64;
+    let n_lin = spec.n_layers as f64 - n_full;
+    let mut total = traffic(spec, &build_q4_embed_graph(spec, t), t, nch);
+    total.add(&traffic(spec, &build_q4_hc_expand_graph(spec, t), t, nch), 1.0);
+    total.add(&traffic(spec, &build_q4_prefill_gdn_layer_graph(spec, t, &[]), t, nch), n_lin);
+    total.add(
+        &traffic(spec, &build_q4_prefill_qsa_layer_graph(spec, t, lmax, nch, &[]), t, nch),
+        n_full,
+    );
+    if !ple_layers.is_empty() {
+        let gb = build_q4_prefill_ple_graph(spec, t, &[]);
+        total.add(&traffic(spec, &gb, t, nch), ple_layers.len() as f64);
+    }
+    if let Some(dc) = dc {
+        total.add(&traffic(spec, &build_q4_hc_mean_graph(spec, t), t, nch), dc.taps.len() as f64);
+        let gb = dflash2::build_ctx_graph(spec, dc, t, lmax, &[]);
+        total.add(&traffic(spec, &gb, t, nch), 1.0);
+    }
+    total
+}
