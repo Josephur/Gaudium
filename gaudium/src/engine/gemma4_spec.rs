@@ -59,12 +59,12 @@ struct TopkParams {
 }
 
 /// A drafter or shared table tensor (uploaded like a weight, owned by this module).
-pub(super) fn is_spec_weight(name: &str) -> bool {
+pub(crate) fn is_spec_weight(name: &str) -> bool {
     name.starts_with("gd") || name == "sp_parent" || name == "sp_depth" || dflash::is_weight(name)
 }
 
 /// K / V state a drafter owns on the card (a block drafter's context rings and caches).
-pub(super) fn is_spec_state(name: &str) -> bool {
+pub(crate) fn is_spec_state(name: &str) -> bool {
     dflash::is_state(name)
 }
 
@@ -1170,6 +1170,10 @@ impl G4SpecRt {
 
     pub fn max_ws(&self) -> u64 {
         self.max_ws
+    }
+
+    pub fn method_name(&self) -> &'static str {
+        self.cfg.method_name()
     }
 
     pub fn method_label(&self, fp8: bool, temperature: f32) -> String {

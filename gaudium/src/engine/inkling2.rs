@@ -1519,6 +1519,105 @@ fn try_load_ledger(
     Ok(l)
 }
 
+/// Itemised device-memory report for one Inkling 2 load (exact match to [`try_load_ledger`]).
+#[allow(clippy::too_many_arguments)]
+fn build_mem_report(
+    p: &IkPlan,
+    ws: u64,
+    vision: Option<&vision::IkVision>,
+    drafter: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
+    ring_copy: bool,
+    model_name: &str,
+    d: &IkDims,
+    max_ctx: u64,
+    prefill_tile: u64,
+    step_rows: u64,
+) -> crate::engine::mem_report::MemReport {
+    use crate::engine::mem_report::{
+        inkling2_kv_part, inkling2_ring_part, inkling2_weight_part, MemReport,
+    };
+    let mut r = MemReport::new();
+    r.add_classified_map(HbmCat::CatWeights, &p.weights, inkling2_weight_part);
+    r.add_classified_map(HbmCat::CatKv, &p.kv, inkling2_kv_part);
+    r.add_classified_map(HbmCat::CatCheckpoints, &p.rings, inkling2_ring_part);
+    r.add_map(HbmCat::CatScratch, &p.pf_scratch, |_| "prefill-scratch");
+    let has_spec = drafter.is_some() || step_rows > 1;
+    let step_part = if has_spec { "verify" } else { "activations" };
+    r.add_map(HbmCat::CatOther, &p.step_acts, |_| step_part);
+    let pf_x = align256(p.pf_x_bytes);
+    for _ in 0..p.pf_bufs {
+        r.add(HbmCat::CatOther, "prefill", "prefill state buffer", pf_x);
+    }
+    for _ in 0..PF_DUMMIES {
+        r.add(HbmCat::CatOther, "prefill", "prefill dummy buffer", pf_x);
+    }
+    r.add(HbmCat::CatOther, "prefill", "prefill final buffer", pf_x);
+    r.add(HbmCat::CatOther, "prefill", "tile ids", align256(p.pf_ids_bytes));
+    r.add(HbmCat::CatOther, "prefill", "tile cursor", align256(CURSOR_BYTES));
+    if let Some(v) = vision {
+        v.record_mem_report(&mut r);
+    }
+    if let Some((mp, g)) = drafter {
+        r.add_map(HbmCat::CatWeights, &mp.weights, |_| "drafter");
+        r.add_map(HbmCat::CatKv, &mp.state, |_| "kv-drafter");
+        r.add_map(HbmCat::CatOther, &mp.acts, |_| "drafter");
+        r.set_source(
+            "drafter",
+            format!(
+                "MTP block drafter, {} layers, block {}",
+                g.c.local.len(),
+                g.c.block
+            ),
+        );
+    }
+    if ring_copy {
+        for (name, &bytes) in &p.rings {
+            r.add(HbmCat::CatCheckpoints, "prefix", name, align256(bytes));
+        }
+        if let Some((mp, g)) = drafter {
+            for (name, bytes) in mp.rings(g) {
+                r.add(HbmCat::CatCheckpoints, "prefix", &name, bytes);
+            }
+        }
+        r.set_source(
+            "prefix",
+            "prefix reuse: copy of sliding and convolution rings",
+        );
+    }
+    r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws);
+    r.set_source(
+        "target",
+        format!(
+            "{model_name}, {} weights ({}), {} K/V",
+            if d.fp8 { "FP8" } else { "BF16" },
+            if d.routed { "routed MoE" } else { "dense MoE" },
+            if d.kv_fp8 { "FP8" } else { "BF16" },
+        ),
+    );
+    if !p.rings.is_empty() {
+        r.set_source(
+            "rings",
+            format!("sliding-window K/V rings ({} slots for window {})", d.ring, d.window),
+        );
+    }
+    r.set_source(
+        "prefill-scratch",
+        format!("prefill application scratch of a {prefill_tile}-row tile at {max_ctx} tokens"),
+    );
+    if has_spec {
+        r.set_source(
+            "verify",
+            format!("verify rows ({step_rows} rows) of the speculative step at {max_ctx} tokens"),
+        );
+    } else {
+        r.set_source(
+            "activations",
+            format!("single-row decode step and readout at {max_ctx} tokens"),
+        );
+    }
+    r
+}
+
 /// Refuses a teacher-forced reference stream holding an id the model cannot emit (negative, or at
 /// or past `vocab_out`) before anything is generated: each forced id is emitted in place of the
 /// engine's token and fed back to the embedding gather.
@@ -1816,6 +1915,27 @@ pub fn hbm_plan_bytes(spec: &ModelSpec, max_ctx: u64, prefill_tile: u64) -> Resu
     let p = IkPlan::try_build(&d, max_ctx, max_ctx / IK_CHUNK, tile, 1)?;
     let (w, kv, rings, acts, _) = p.ledger().breakdown();
     Ok([w, kv, rings, acts])
+}
+
+/// Host-only itemised device-memory report and verified plan total of an Inkling 2 configuration.
+pub fn hbm_plan_report(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    let max_ctx = align_up(max_ctx.max(IK_CHUNK), IK_CHUNK);
+    let tile = crate::verified::ikr_prefill_tile(
+        prefill_tile,
+        false,
+        IK_ROUTED_MAX_PREFILL_TILE,
+        IK_MAX_PREFILL_TILE,
+    );
+    let d = IkDims::from_spec(spec, tile)?;
+    let p = IkPlan::try_build(&d, max_ctx, max_ctx / IK_CHUNK, tile, 1)?;
+    let ws = MIN_SHARED_WORKSPACE_BYTES;
+    let total = try_load_ledger(&p, ws, None, None, false)?.total_bytes();
+    let report = build_mem_report(&p, ws, None, None, false, "inkling2", &d, max_ctx, tile, 1);
+    Ok((report, total))
 }
 
 fn select_exact_bindings(
@@ -2433,6 +2553,22 @@ impl Inkling2Engine {
         )?;
         let planned_total = ledger.total_bytes();
         let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
+        let mem_report = build_mem_report(
+            &plan,
+            ws_bytes,
+            vision.as_ref(),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+            reuse_on,
+            &model_name,
+            &dims,
+            max_ctx,
+            prefill_tile,
+            step_rows,
+        );
+        let mem_report_ok = mem_report.matches_plan(planned_total);
+        if cfg.verbose && mem_report_ok {
+            mem_report.log_plan();
+        }
         dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
             .map_err(|e| format!("HBM plan check failed: {e}"))?;
         if cfg.verbose {
@@ -2579,13 +2715,17 @@ impl Inkling2Engine {
         // the five ledger categories: weights, global K / V, rings, activations, workspace
         let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
         let hbm_bytes = [lw, lkv, lck, lsc, lot];
-        live.set_hbm_bytes(
-            hbm_bytes[0],
-            hbm_bytes[1],
-            hbm_bytes[2],
-            hbm_bytes[3],
-            hbm_bytes[4],
-        );
+        if mem_report_ok {
+            mem_report.publish_live(&live);
+        } else {
+            live.set_hbm_bytes(
+                hbm_bytes[0],
+                hbm_bytes[1],
+                hbm_bytes[2],
+                hbm_bytes[3],
+                hbm_bytes[4],
+            );
+        }
         live.set_phase("loading", "uploading weights to HBM");
 
         head.bind_shared_workspace(&dev)
@@ -4582,5 +4722,50 @@ mod tests {
         let p_kv8 = IkPlan::try_build(&d_kv8, 8192, 2, 8, 8).unwrap();
         assert!(p_kv8.kv_bytes() < p_bf.kv_bytes());
         assert!(p_kv8.ring_bytes() < p_bf.ring_bytes());
+    }
+
+    #[test]
+    fn mem_report_covers_routed_fp8_mtp_and_prefix_reuse() {
+        let mut spec = mini();
+        spec.moe_routed = true;
+        let fmt = vec![packer::IkExpertFmt::W4; spec.n_layers as usize];
+        let d = IkDims::from_spec(&spec, 64)
+            .unwrap()
+            .with_routed(true, fmt)
+            .with_fp8(true)
+            .with_kv_fp8(true, 8192)
+            .unwrap();
+        let mtp_json = r#"{"mtp_config": {"hidden_size": 2304, "num_hidden_layers": 3,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 9216, "q_bias": false, "o_bias": false, "rms_norm_eps": 1e-06,
+            "rope_theta": 1000000.0, "local_layer_ids": [0, 2], "sliding_window_size": 1024,
+            "block_size": 8, "markov_rank": 256, "markov_head_type": "rnn_hidden",
+            "target_layer_ids": [5, 23, 41, 48]}}"#;
+        let mtp_cfg = mtp::MtpConfig::from_config_json(mtp_json).unwrap();
+        let mtp_g = mtp::MtpGeom::new(mtp_cfg, &d, 8192, 64).unwrap();
+        let mtp_p = mtp::MtpPlan::build(&mtp_g);
+        let p = IkPlan::try_build(&d, 8192, 2, 64, 8).unwrap();
+        let ws = MIN_SHARED_WORKSPACE_BYTES;
+        let ledger = try_load_ledger(&p, ws, None, Some((&mtp_p, &mtp_g)), true).unwrap();
+        let r = build_mem_report(
+            &p,
+            ws,
+            None,
+            Some((&mtp_p, &mtp_g)),
+            true,
+            "Inkling-2-Mini",
+            &d,
+            8192,
+            64,
+            8,
+        );
+        assert_eq!(r.total_bytes(), ledger.total_bytes());
+        assert!(r.unclassified().is_empty(), "{:?}", r.unclassified());
+        assert!(r.part_bytes("target-moe") > 0);
+        assert!(r.part_bytes("target-scales") > 0);
+        assert!(r.part_bytes("drafter") > 0);
+        assert!(r.part_bytes("kv-drafter") > 0);
+        assert!(r.part_bytes("prefix") > 0);
+        assert!(r.part_bytes("verify") > 0);
     }
 }

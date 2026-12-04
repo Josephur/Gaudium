@@ -2879,9 +2879,9 @@ impl Qwen3Engine {
         // [live] the same plan, buffer by buffer under named parts (the live record's
         // `hbm_detail`, and the lines below the plan total)
         let mem_report = {
-            use crate::engine::mem_report::{trunk_weight_part, MemReport};
+            use crate::engine::mem_report::{qwen3_weight_part, MemReport};
             let mut r = MemReport::new();
-            r.add_map(HbmCat::CatWeights, &weight_specs, trunk_weight_part);
+            r.add_classified_map(HbmCat::CatWeights, &weight_specs, qwen3_weight_part);
             // [lanes] every lane's caches and rings (lane 0 first)
             for _ in 0..n_lanes {
                 r.add_map(HbmCat::CatKv, &kv_specs, |_| "kv-target");
@@ -3059,14 +3059,7 @@ impl Qwen3Engine {
             r
         };
         // every planned byte is in the report exactly once, or the report is not used
-        let mem_report_ok = mem_report.total_bytes() == planned_total;
-        debug_assert!(mem_report_ok, "the itemised memory report misses the plan");
-        if !mem_report_ok {
-            eprintln!(
-                "[gaudium] the itemised memory report ({} bytes) differs from the plan ({planned_total} bytes): reporting the five categories only",
-                mem_report.total_bytes()
-            );
-        }
+        let mem_report_ok = mem_report.matches_plan(planned_total);
         // The whole plan, before the fit check, so a refused configuration shows where it went.
         if cfg.verbose || plan_only {
             let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -3111,9 +3104,7 @@ impl Qwen3Engine {
                 }
             );
             if mem_report_ok {
-                for line in mem_report.log_lines() {
-                    eprintln!("[gaudium] {line}");
-                }
+                mem_report.log_plan();
             }
         }
         let Some(mut dev) = dev_opt else {
@@ -3370,11 +3361,7 @@ impl Qwen3Engine {
             if let Some(sc) = cfg.spec.as_ref() {
                 mem_report.set_source("drafter", format!("{} drafter", sc.method_name()));
             }
-            let t = mem_report.totals();
-            live.set_hbm_bytes(t[0], t[1], t[2], t[3], t[4]);
-            live.set_hbm_detail(mem_report.detail_json());
-            live.set_hbm_kinds(mem_report.kinds_json());
-            live.set_sources(mem_report.sources_json());
+            mem_report.publish_live(&live);
         } else {
             live.set_hbm_bytes(
                 hbm_bytes[0],
@@ -5551,6 +5538,114 @@ fn select_exact_bindings(
         exact.insert(t.name.clone(), addr);
     }
     Ok(exact)
+}
+
+/// Host-only itemised device-memory report and verified plan total of a Qwen3 / Qwen3.5 / Qwen3.8
+/// configuration (without opening the card).
+pub fn hbm_plan_report(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    use crate::engine::mem_report::{qwen3_weight_part, MemReport};
+    let max_ctx = align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
+    let max_chunks = max_ctx / KV_CHUNK;
+    let tile = prefill_tile.max(1);
+    let has_gdn = spec.n_linear_layers() > 0;
+    let head_gb = build_head_t1_graph(spec);
+    let step_gb = build_decode_step_graph(spec, max_ctx, max_chunks, &[]);
+
+    let mut weight_specs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut kv_specs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut step_act_specs: BTreeMap<String, u64> = BTreeMap::new();
+    for (name, _dt, _dims, bytes) in step_gb.persistent_tensor_specs() {
+        if name.ends_with("_EGATE") {
+            continue;
+        }
+        if is_kv_tensor(&name) {
+            kv_specs.insert(name, bytes);
+        } else if is_gdn_state_tensor(&name) {
+            continue;
+        } else if is_weight_or_table(&name) {
+            weight_specs.insert(name, bytes);
+        } else {
+            step_act_specs.insert(name, bytes);
+        }
+    }
+    for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
+        step_act_specs.insert(name.to_string(), bytes);
+    }
+    step_act_specs.insert("cursor_b".to_string(), 4);
+    if !spec.norm_plus1 {
+        weight_specs
+            .entry("norm_ones".to_string())
+            .or_insert(spec.hidden * 2);
+    }
+    weight_specs
+        .entry("w_final".to_string())
+        .or_insert(spec.hidden * 2);
+    if has_gdn {
+        weight_specs.entry("zero_slot".to_string()).or_insert(4);
+    }
+    let mut head_act_specs: BTreeMap<String, u64> = BTreeMap::new();
+    for (name, _dt, _dims, bytes) in head_gb.persistent_tensor_specs() {
+        if name == "x_in" || is_weight_or_table(&name) {
+            continue;
+        }
+        head_act_specs.insert(name, bytes);
+    }
+
+    let align256 = |n: u64| align_up(n.max(256), 256);
+    let weights_bytes: u64 = weight_specs.values().map(|&b| align256(b)).sum();
+    let s_one_bytes = if has_gdn {
+        64 * 256 * spec.gdn_v_heads * 4
+    } else {
+        0
+    };
+    let cs_one_bytes = if has_gdn {
+        spec.gdn_qkv_dim() * 3 * 4
+    } else {
+        0
+    };
+    let n_lin = spec.n_linear_layers() as u64;
+    let gdn_state_bytes = n_lin * (2 * align256(s_one_bytes) + 2 * align256(cs_one_bytes));
+    let kv_all: u64 = kv_specs.values().map(|&b| align256(b)).sum::<u64>() + gdn_state_bytes;
+    let pf_x_bytes = align256(spec.hidden * tile * 2);
+    let pf_ids_bytes = align256(tile * 4);
+    let pf_cursor_bytes = 256u64;
+    let act_bytes: u64 = pf_x_bytes * 2
+        + pf_ids_bytes
+        + pf_cursor_bytes
+        + head_act_specs.values().map(|&b| align256(b)).sum::<u64>()
+        + step_act_specs.values().map(|&b| align256(b)).sum::<u64>();
+    let ws_bytes = align256(MIN_SHARED_WORKSPACE_BYTES);
+    let planned_total = weights_bytes + kv_all + act_bytes + ws_bytes;
+
+    let mut r = MemReport::new();
+    r.add_classified_map(HbmCat::CatWeights, &weight_specs, qwen3_weight_part);
+    r.add_map(HbmCat::CatKv, &kv_specs, |_| "kv-target");
+    if has_gdn {
+        r.add(
+            HbmCat::CatCheckpoints,
+            "rings",
+            "DeltaNet state rings",
+            n_lin * 2 * align256(s_one_bytes),
+        );
+        r.add(
+            HbmCat::CatCheckpoints,
+            "conv-rings",
+            "DeltaNet conv-state rings",
+            n_lin * 2 * align256(cs_one_bytes),
+        );
+    }
+    r.add(HbmCat::CatOther, "prefill", "tile rows x2", pf_x_bytes * 2);
+    r.add(HbmCat::CatOther, "prefill", "tile ids", pf_ids_bytes);
+    r.add(HbmCat::CatOther, "prefill", "tile cursor", pf_cursor_bytes);
+    r.add_map(HbmCat::CatOther, &head_act_specs, |_| "activations");
+    r.add_map(HbmCat::CatOther, &step_act_specs, |_| "activations");
+    r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws_bytes);
+    r.set_source("target", format!("{:?}", spec.family));
+    Ok((r, planned_total))
 }
 
 fn is_kv_tensor(name: &str) -> bool {

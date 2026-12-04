@@ -49,12 +49,16 @@ struct Part {
 /// How many kinds of one part the live record and the log name; the rest is one "other" line.
 const KINDS_SHOWN: usize = 10;
 
+/// Part name recorded when a classified buffer does not match any named part.
+pub const UNCLASSIFIED_PART: &str = "unclassified";
+
 /// The itemised plan. Buffers are added as they are planned; the totals are read at the end.
 #[derive(Debug, Clone)]
 pub struct MemReport {
     cats: HbmLedgerGuard,
     parts: [BTreeMap<String, Part>; 5],
     sources: BTreeMap<String, String>,
+    unclassified: Vec<String>,
 }
 
 impl Default for MemReport {
@@ -69,6 +73,7 @@ impl MemReport {
             cats: HbmLedgerGuard::new(),
             parts: Default::default(),
             sources: BTreeMap::new(),
+            unclassified: Vec::new(),
         }
     }
 
@@ -110,6 +115,109 @@ impl MemReport {
         for (name, &bytes) in specs {
             self.add(cat, part_of(name), name, align256(bytes));
         }
+    }
+
+    /// Adds one buffer of exactly `bytes` (already aligned by the caller) under `part`, or under
+    /// [`UNCLASSIFIED_PART`] (recording `name` in [`Self::unclassified`]) when `part` is `None`.
+    pub fn add_classified(
+        &mut self,
+        cat: HbmCat,
+        part: Option<&str>,
+        name: &str,
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let part = match part {
+            Some(p) => p,
+            None => {
+                self.unclassified.push(name.to_string());
+                UNCLASSIFIED_PART
+            }
+        };
+        self.add(cat, part, name, bytes);
+    }
+
+    /// Adds every buffer of a plan map (`name -> bytes`, each rounded up to the 256-byte
+    /// allocation unit as the allocator does), under the part `part_of(name)` names. Buffers for
+    /// which `part_of` returns `None` are still counted under [`UNCLASSIFIED_PART`] and recorded
+    /// in [`Self::unclassified`].
+    pub fn add_classified_map(
+        &mut self,
+        cat: HbmCat,
+        specs: &BTreeMap<String, u64>,
+        part_of: impl Fn(&str) -> Option<&'static str>,
+    ) {
+        for (name, &bytes) in specs {
+            self.add_classified(cat, part_of(name), name, align256(bytes));
+        }
+    }
+
+    /// Records every buffer of a shared [`crate::vision::vit::VisionTower`] under `(CatOther, "vision")`
+    /// (matching Qwen3, Gemma 4 and Inkling 2 so one number reports what vision costs).
+    pub fn add_vision_tower(&mut self, v: &crate::vision::vit::VisionTower) {
+        let plan = v.memory_plan();
+        self.add_classified_map(HbmCat::CatOther, &plan.weights, vision_tower_weight_part);
+        self.add_classified_map(HbmCat::CatOther, &plan.acts, vision_tower_act_part);
+        let xbuf = align256(plan.xbuf_bytes);
+        self.add(HbmCat::CatOther, "vision", "block rows A", xbuf);
+        self.add(HbmCat::CatOther, "vision", "block rows B", xbuf);
+        self.add(
+            HbmCat::CatOther,
+            "vision",
+            "image embeddings",
+            align256(plan.emb_bytes),
+        );
+        self.set_source(
+            "vision",
+            format!(
+                "vision tower, up to {} patches ({} image tokens): weights {:.2} GiB + activations {:.2} GiB",
+                v.max_patches(),
+                v.max_tokens(),
+                plan.weights_bytes() as f64 / GIB,
+                plan.act_bytes() as f64 / GIB,
+            ),
+        );
+    }
+
+    /// Buffer names that fell outside every named part (empty for every complete report).
+    pub fn unclassified(&self) -> &[String] {
+        &self.unclassified
+    }
+
+    /// Checks that every planned byte is accounted for in this report exactly once. Logs a
+    /// warning (and trips `debug_assert!` in debug builds) if the totals differ.
+    pub fn matches_plan(&self, planned_total: u64) -> bool {
+        let ok = self.total_bytes() == planned_total;
+        debug_assert!(
+            ok,
+            "the itemised memory report ({} bytes) misses the plan ({planned_total} bytes)",
+            self.total_bytes()
+        );
+        if !ok {
+            eprintln!(
+                "[gaudium] the itemised memory report ({} bytes) differs from the plan ({planned_total} bytes): reporting the five categories only",
+                self.total_bytes()
+            );
+        }
+        ok
+    }
+
+    /// Prints the itemised plan lines (`HBM plan by part: ...`) to stderr.
+    pub fn log_plan(&self) {
+        for line in self.log_lines() {
+            eprintln!("[gaudium] {line}");
+        }
+    }
+
+    /// Publishes `hbm`, `hbm_detail`, `hbm_kinds` and `sources` to the live status reporter.
+    pub fn publish_live(&self, live: &crate::live_report::LiveReporter) {
+        let t = self.totals();
+        live.set_hbm_detail(self.detail_json());
+        live.set_hbm_kinds(self.kinds_json());
+        live.set_sources(self.sources_json());
+        live.set_hbm_bytes(t[0], t[1], t[2], t[3], t[4]);
     }
 
     /// What a part was loaded from or sized for, as a short name (never a path).
@@ -342,30 +450,339 @@ pub fn spec_act_part(name: &str) -> &'static str {
     }
 }
 
-/// The part of a trunk weight or table, from its device name.
-pub fn trunk_weight_part(name: &str) -> &'static str {
+/// The part of a trunk weight or table of the Qwen3 / Qwen3.5 / Qwen3.8 engine, or `None` when
+/// the buffer name is not recognized.
+pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
     match name {
-        "embed_table" => "embedding",
-        "W_lm" => "lm-head",
-        "rope_c" | "rope_s" => "rope",
-        "w_final" | "norm_ones" | "zero_slot" | "fp8_one" => "tables",
+        "embed_table" => Some("embedding"),
+        "W_lm" => Some("lm-head"),
+        "rope_c" | "rope_s" => Some("rope"),
+        "w_final" | "norm_ones" | "zero_slot" | "fp8_one" | "moe_gate_ctl" => Some("tables"),
+        "moe_gate_region" | "moe_src_all" | "MS_EW12" | "MS_EW3" | "MS_EQ12" | "MS_EQ3" => {
+            Some("target-moe")
+        }
         _ => match layer_suffix(name) {
-            Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => "target-attn",
+            Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => Some("target-attn"),
             Some("W_qkvz" | "W_ba" | "conv_w" | "conv_b" | "A_log" | "dt_bias" | "norm_w") => {
-                "target-deltanet"
+                Some("target-deltanet")
             }
-            Some("W_o") => "target-out-proj",
-            Some("W_gate" | "W_up" | "W_down") => "target-mlp",
-            Some("w_in" | "w_post") => "target-norms",
-            Some(_) => "target-scales",
-            None => "target",
+            Some("W_o") => Some("target-out-proj"),
+            Some("W_gate" | "W_up" | "W_down") => Some("target-mlp"),
+            Some(
+                "W_router" | "W_sgate" | "EW12" | "EW3" | "EQ12" | "EQ3" | "HW12" | "HW3"
+                | "ESLOT" | "EGATE" | "HSTATE",
+            ) => Some("target-moe"),
+            Some("w_in" | "w_post") => Some("target-norms"),
+            Some(s)
+                if matches!(s, "ES12" | "ES3")
+                    || crate::engine::fp8_graph::is_fp8_aux_suffix(s)
+                    || crate::engine::qwen3::kv8::is_kv8_suffix(s) =>
+            {
+                Some("target-scales")
+            }
+            _ => None,
         },
     }
+}
+
+/// The part of a trunk weight or table, from its device name.
+pub fn trunk_weight_part(name: &str) -> &'static str {
+    if let Some(p) = qwen3_weight_part(name) {
+        return p;
+    }
+    match layer_suffix(name) {
+        Some(_) => "target-scales",
+        None => "target",
+    }
+}
+
+/// The part of a Gemma 4 weight or table tensor, or `None` when unrecognized.
+pub fn gemma4_weight_part(name: &str) -> Option<&'static str> {
+    if crate::engine::gemma4::spec::is_spec_weight(name) {
+        return Some("drafter");
+    }
+    match name {
+        "embed_table" | "embed_scale" => Some("embedding"),
+        "rope_c" | "rope_s" | "rope_sc" | "rope_ss" => Some("rope"),
+        "ple_table" | "ple_scale" | "W_plm" | "plm_scale" | "ple_mix" | "w_plm" => Some("ple"),
+        "w_final" => Some("tables"),
+        _ => match layer_suffix(name) {
+            Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => Some("target-attn"),
+            Some("W_o") => Some("target-out-proj"),
+            Some("W_gate" | "W_up" | "W_down") => Some("target-mlp"),
+            Some("w_in" | "w_pa" | "w_post" | "w_pf" | "ls") => Some("target-norms"),
+            Some("W_pg" | "W_pp" | "w_pl") => Some("target-ple"),
+            Some(s) if crate::engine::fp8_graph::is_fp8_aux_suffix(s) => Some("target-scales"),
+            _ => None,
+        },
+    }
+}
+
+/// The part of a Gemma 4 global KV cache tensor, or `None` when unrecognized.
+pub fn gemma4_kv_part(name: &str) -> Option<&'static str> {
+    if crate::engine::gemma4::spec::is_spec_state(name) {
+        return Some("kv-drafter");
+    }
+    match layer_suffix(name) {
+        Some("kcache" | "vcache") => Some("kv-target"),
+        _ => None,
+    }
+}
+
+/// The part of a Gemma 4 sliding ring tensor, or `None` when unrecognized.
+pub fn gemma4_ring_part(name: &str) -> Option<&'static str> {
+    if crate::engine::gemma4::spec::is_spec_state(name) {
+        return Some("rings-drafter");
+    }
+    match layer_suffix(name) {
+        Some("kring" | "vring") => Some("rings"),
+        _ => None,
+    }
+}
+
+/// The part of a Gemma 4 step activation buffer (`step_acts`).
+pub fn gemma4_step_act_part(name: &str, has_spec: bool) -> &'static str {
+    if !has_spec {
+        return "activations";
+    }
+    let drafter = name.starts_with("df_")
+        || name.starts_with("blk_")
+        || name.starts_with("ctx_")
+        || name.starts_with("b0_")
+        || name.starts_with("sp_")
+        || matches!(name, "g4_tok0" | "g4_h0" | "a_out" | "fix_out")
+        || strip_index(name, 2).is_some()
+            && (name.starts_with("gp")
+                || (name.starts_with('D')
+                    && name[1..].starts_with(|c: char| c.is_ascii_digit())));
+    if drafter {
+        "drafter"
+    } else {
+        "verify"
+    }
+}
+
+/// The part of an Inkling 2 weight or table tensor, or `None` when unrecognized.
+pub fn inkling2_weight_part(name: &str) -> Option<&'static str> {
+    match name {
+        "embed" | "w_embed" => Some("embedding"),
+        "W_head" => Some("lm-head"),
+        "w_final" | "q_fin" | "tau" | "ctl_fin" | "ctl_msg" | "ik_nvfp4_lut" => Some("tables"),
+        _ => {
+            if let Some(sfx) = app_suffix(name) {
+                return match sfx {
+                    "ctl" => Some("tables"),
+                    s if s.ends_with("_cs") || s.ends_with("_sa") => Some("target-scales"),
+                    _ => None,
+                };
+            }
+            match layer_suffix(name) {
+                Some(
+                    "W_qx" | "W_kx" | "W_vx" | "W_sink" | "qsc" | "rsc" | "PROJ" | "kcw" | "vcw"
+                    | "acw",
+                ) => Some("target-attn"),
+                Some("W_o") => Some("target-out-proj"),
+                Some(
+                    "W_router" | "rb" | "W_gate" | "W_up" | "W_down" | "W13_c" | "W13_s"
+                    | "W2_c" | "W2_s" | "mcw",
+                ) => Some("target-moe"),
+                Some("w_q" | "w_k" | "w_v" | "w_mlp" | "q_attn" | "q_mlp" | "q_msg") => {
+                    Some("target-norms")
+                }
+                Some(s) if s.starts_with("W_gd_") || s.starts_with("W_gf_") => {
+                    Some("target-gates")
+                }
+                Some(s)
+                    if crate::engine::fp8_graph::is_fp8_aux_suffix(s)
+                        || s.ends_with("_scale")
+                        || s.ends_with("_cs")
+                        || s.ends_with("_sa") =>
+                {
+                    Some("target-scales")
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The part of an Inkling 2 global KV cache tensor, or `None` when unrecognized.
+pub fn inkling2_kv_part(name: &str) -> Option<&'static str> {
+    match app_suffix(name) {
+        Some("kcache" | "vcache") => Some("kv-target"),
+        _ => None,
+    }
+}
+
+/// The part of an Inkling 2 bounded ring tensor, or `None` when unrecognized.
+pub fn inkling2_ring_part(name: &str) -> Option<&'static str> {
+    match app_suffix(name) {
+        Some("kring" | "vring") => Some("rings"),
+        Some("kraw" | "vraw" | "araw" | "mraw") => Some("conv-rings"),
+        _ => None,
+    }
+}
+
+/// The part of a shared `VisionTower` weight tensor, or `None` when unrecognized.
+pub fn vision_tower_weight_part(name: &str) -> Option<&'static str> {
+    if matches!(
+        name,
+        "V_patch_W"
+            | "V_patch_b"
+            | "V_m_n_w"
+            | "V_m_n_b"
+            | "V_m_fc1_W"
+            | "V_m_fc1_b"
+            | "V_m_fc2_W"
+            | "V_m_fc2_b"
+    ) {
+        return Some("vision");
+    }
+    if let Some(rest) = name.strip_prefix('V') {
+        if let Some((digits, kind)) = rest.split_once('_') {
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && crate::vision::vit::BLOCK_WEIGHTS.contains(&kind)
+            {
+                return Some("vision");
+            }
+        }
+    }
+    None
+}
+
+/// The part of a shared `VisionTower` activation / input buffer, or `None` when unrecognized.
+pub fn vision_tower_act_part(name: &str) -> Option<&'static str> {
+    if name.starts_with("v_") || name.starts_with("vb_") || name.starts_with("vm_") {
+        Some("vision")
+    } else {
+        None
+    }
+}
+
+/// The part of a Qwen4-MoE weight or table tensor, or `None` when unrecognized.
+pub fn qwen4_weight_part(name: &str) -> Option<&'static str> {
+    if crate::engine::qwen3::spec::dflash2::is_drafter_weight(name)
+        || matches!(
+            name,
+            crate::engine::qwen3::spec::dflash2::DV_HEAD
+                | crate::engine::qwen3::spec::dflash2::DV_IDS
+        )
+    {
+        return Some("drafter");
+    }
+    if crate::engine::qwen4::mtp::is_q4_mtp_weight(name) {
+        return Some("mtp");
+    }
+    match name {
+        "F_hc_norm_w" | "F_hc_W_dn" | "F_hc_W_up" => Some("target-hc"),
+        "q4_quarter" | "sp_parent" | "sp_depth" => Some("tables"),
+        _ => {
+            if let Some(p) = qwen3_weight_part(name) {
+                return Some(p);
+            }
+            match layer_suffix(name) {
+                Some(
+                    "ahc_norm_w" | "ahc_W_dn" | "ahc_W_up" | "ahc_W_inj" | "mhc_norm_w"
+                    | "mhc_W_dn" | "mhc_W_up" | "mhc_W_inj",
+                ) => Some("target-hc"),
+                Some("W_ple_k" | "W_ple_v" | "ple_nk_w" | "ple_nq_w" | "ple_nc_w" | "ple_conv_w") => {
+                    Some("target-ple")
+                }
+                Some("W_iqk" | "iqn_w" | "ikn_w") => Some("target-qsa"),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The part of a Qwen4-MoE KV cache tensor, or `None` when unrecognized.
+pub fn qwen4_kv_part(name: &str) -> Option<&'static str> {
+    if crate::engine::qwen3::spec::dflash2::is_drafter_kv(name) {
+        return Some("kv-drafter");
+    }
+    if crate::engine::qwen4::mtp::is_q4_mtp_kv(name) {
+        return Some("kv-mtp");
+    }
+    match layer_suffix(name) {
+        Some("kcache" | "vcache") => Some("kv-target"),
+        Some("ikcache" | "ibcache") => Some("kv-indexer"),
+        _ => None,
+    }
+}
+
+/// The part of a Qwen4-MoE ping-pong state pair (`L<l>_S`, `L<l>_cs`, `L<l>_ps`), or `None`.
+pub fn qwen4_pair_part(name: &str) -> Option<&'static str> {
+    match layer_suffix(name) {
+        Some("S") => Some("rings"),
+        Some("cs") => Some("conv-rings"),
+        Some("ps") => Some("ple-state"),
+        _ => None,
+    }
+}
+
+/// The part of a Qwen4-MoE state checkpoint buffer (`L<l>_S_ckpt`, `L<l>_cs_ckpt`, `L<l>_ps_ck`), or `None`.
+pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
+    match layer_suffix(name) {
+        Some("S_ckpt" | "cs_ckpt" | "ps_ck") => Some("checkpoints"),
+        _ => None,
+    }
+}
+
+/// Category and part of a Qwen4-MoE scratch / activation buffer (`Q4Plan::scratch`), or `None`
+/// when unrecognized.
+pub fn qwen4_scratch_cat_part(name: &str, has_spec: bool) -> Option<(HbmCat, &'static str)> {
+    if name.starts_with("L_") {
+        return Some((HbmCat::CatScratch, "prefill-scratch"));
+    }
+    if matches!(
+        name,
+        "R_in" | "R_out" | "x0" | "pf_ids" | "pf_cursor" | "ctx_cursor"
+    ) || layer_suffix(name) == Some("ple_emb")
+    {
+        return Some((HbmCat::CatOther, "prefill"));
+    }
+    if matches!(
+        name,
+        "mtp_ctx_ids" | "mtp_tok0" | "mtp_cur0" | "mtp_cur_big" | "mtp_first_ids" | "mtp_gate_id"
+    ) {
+        return Some((HbmCat::CatOther, "mtp"));
+    }
+    if has_spec
+        && (name.starts_with("df_")
+            || name.starts_with("blk_")
+            || (name.starts_with('D')
+                && name[1..].starts_with(|c: char| c.is_ascii_digit())))
+    {
+        return Some((HbmCat::CatOther, "drafter"));
+    }
+    if matches!(
+        name,
+        "ids" | "cursor" | "tokens" | "logits" | "a_in" | "a_out" | "cursor_out" | "emitted"
+            | "next_ids"
+    ) {
+        return Some((
+            HbmCat::CatOther,
+            if has_spec { "verify" } else { "activations" },
+        ));
+    }
+    None
 }
 
 /// `"W_up"` of `"L12_W_up"`: the per-layer weight name without its layer index.
 fn layer_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix('L')?;
+    let sep = rest.find('_')?;
+    let (idx, tail) = rest.split_at(sep);
+    if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(&tail[1..])
+}
+
+/// `"kcache"` of `"A12_kcache"`: the per-application tensor name without its application index.
+fn app_suffix(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('A')?;
     let sep = rest.find('_')?;
     let (idx, tail) = rest.split_at(sep);
     if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
@@ -508,5 +925,64 @@ mod tests {
         assert_eq!(trunk_weight_part("L5_w_in"), "target-norms");
         assert_eq!(trunk_weight_part("L5_some_scale"), "target-scales");
         assert_eq!(trunk_weight_part("Lx_W_up"), "target");
+    }
+
+    #[test]
+    fn classified_map_records_unclassified_buffers() {
+        let mut specs = BTreeMap::new();
+        specs.insert("embed_table".to_string(), 4096);
+        specs.insert("mystery_tensor".to_string(), 1024);
+        let mut r = MemReport::new();
+        r.add_classified_map(HbmCat::CatWeights, &specs, gemma4_weight_part);
+        assert_eq!(r.unclassified(), &["mystery_tensor".to_string()]);
+        assert_eq!(r.part_bytes("embedding"), 4096);
+        assert_eq!(r.part_bytes(UNCLASSIFIED_PART), 1024);
+        assert_eq!(r.total_bytes(), 4096 + 1024);
+    }
+
+    #[test]
+    fn qwen4_mtp_gate_and_vision_buffers_classify_cleanly() {
+        assert_eq!(qwen4_weight_part("M_EW12"), Some("mtp"));
+        assert_eq!(qwen4_weight_part("M_W_qg"), Some("mtp"));
+        assert_eq!(qwen4_weight_part("mtp_W_fc_e"), Some("mtp"));
+        assert_eq!(qwen4_weight_part("mtp_W_lmd"), Some("mtp"));
+        assert_eq!(qwen4_weight_part("mtp_zero"), Some("mtp"));
+        assert_eq!(qwen4_weight_part("M_unknown_weight"), None);
+        assert_eq!(qwen4_weight_part("sp_parent"), Some("tables"));
+        assert_eq!(qwen4_weight_part("sp_depth"), Some("tables"));
+        assert_eq!(qwen4_weight_part("df_W_lmd"), Some("drafter"));
+
+        assert_eq!(qwen4_kv_part("M_kcache"), Some("kv-mtp"));
+        assert_eq!(qwen4_kv_part("M_vcache"), Some("kv-mtp"));
+        assert_eq!(qwen4_kv_part("M_ikcache"), Some("kv-mtp"));
+        assert_eq!(qwen4_kv_part("M_ibcache"), Some("kv-mtp"));
+        assert_eq!(qwen4_kv_part("M_mystery"), None);
+
+        assert_eq!(
+            qwen4_scratch_cat_part("mtp_gate_id", true),
+            Some((HbmCat::CatOther, "mtp"))
+        );
+        assert_eq!(
+            qwen4_scratch_cat_part("mtp_ctx_ids", true),
+            Some((HbmCat::CatOther, "mtp"))
+        );
+        assert_eq!(
+            qwen4_scratch_cat_part("blk_drafts", true),
+            Some((HbmCat::CatOther, "drafter"))
+        );
+        assert_eq!(
+            qwen4_scratch_cat_part("x0", false),
+            Some((HbmCat::CatOther, "prefill"))
+        );
+        assert_eq!(qwen4_scratch_cat_part("mystery_scratch", true), None);
+
+        assert_eq!(vision_tower_weight_part("V_patch_W"), Some("vision"));
+        assert_eq!(vision_tower_weight_part("V0_fc1_W"), Some("vision"));
+        assert_eq!(vision_tower_weight_part("V26_n2_b"), Some("vision"));
+        assert_eq!(vision_tower_weight_part("V0_bogus"), None);
+        assert_eq!(vision_tower_act_part("vb_scores"), Some("vision"));
+        assert_eq!(vision_tower_act_part("vm_f1"), Some("vision"));
+        assert_eq!(vision_tower_act_part("v_pix"), Some("vision"));
+        assert_eq!(vision_tower_act_part("other_buf"), None);
     }
 }

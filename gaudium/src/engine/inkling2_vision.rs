@@ -1038,6 +1038,39 @@ impl IkvPlan {
         l.record(HbmCat::CatScratch, align256(self.feat_bytes));
     }
 
+    /// Records every buffer of the vision tower under the named `"vision"` part of `r`.
+    pub fn record_mem_report(&self, r: &mut crate::engine::mem_report::MemReport) {
+        r.add_map(HbmCat::CatOther, &self.weights, |_| "vision");
+        r.add_map(HbmCat::CatOther, &self.acts, |_| "vision");
+        r.add(
+            HbmCat::CatOther,
+            "vision",
+            "block rows A",
+            align256(self.xbuf_bytes),
+        );
+        r.add(
+            HbmCat::CatOther,
+            "vision",
+            "block rows B",
+            align256(self.xbuf_bytes),
+        );
+        r.add(
+            HbmCat::CatOther,
+            "vision",
+            "image features",
+            align256(self.feat_bytes),
+        );
+        r.set_source(
+            "vision",
+            format!(
+                "vision tower, up to {} image tokens: weights {:.2} GiB + activations {:.2} GiB",
+                self.max_tokens,
+                self.weights_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.act_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            ),
+        );
+    }
+
     fn ledger(&self) -> HbmLedgerGuard {
         let mut l = HbmLedgerGuard::new();
         self.record(&mut l);
@@ -1377,6 +1410,11 @@ impl IkVision {
     /// The tower's buffers in the load's verified ledger.
     pub fn record_plan(&self, l: &mut HbmLedgerGuard) {
         self.plan.record(l);
+    }
+
+    /// The tower's buffers in the load's itemised memory report.
+    pub fn record_mem_report(&self, r: &mut crate::engine::mem_report::MemReport) {
+        self.plan.record_mem_report(r);
     }
 
     /// Compiles the recipes of the planned buckets (the largest image among them), so the shared

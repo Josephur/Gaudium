@@ -413,6 +413,90 @@ impl Q4Plan {
         sum_planned(self.scratch.values().copied())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mem_report(
+        &self,
+        ws_bytes: u64,
+        has_spec: bool,
+        model_name: &str,
+        spec: &ModelSpec,
+        max_ctx: u64,
+        prefill_tile: u64,
+        drafter_label: Option<&str>,
+        mtp_label: Option<&str>,
+        vision: Option<&crate::vision::vit::VisionTower>,
+    ) -> Result<crate::engine::mem_report::MemReport, String> {
+        use crate::engine::mem_report::{
+            qwen4_ckpt_part, qwen4_kv_part, qwen4_pair_part, qwen4_scratch_cat_part,
+            qwen4_weight_part, MemReport,
+        };
+        let mut r = MemReport::new();
+        r.add_classified_map(HbmCat::CatWeights, &self.weights, qwen4_weight_part);
+        r.add_classified_map(HbmCat::CatKv, &self.kv, qwen4_kv_part);
+        for (name, &bytes) in &self.pairs {
+            let b = planned_bytes(bytes)?;
+            let part = qwen4_pair_part(name);
+            r.add_classified(HbmCat::CatCheckpoints, part, name, b);
+            r.add_classified(HbmCat::CatCheckpoints, part, name, b);
+        }
+        for (name, &bytes) in &self.ckpts {
+            r.add_classified(
+                HbmCat::CatCheckpoints,
+                qwen4_ckpt_part(name),
+                name,
+                planned_bytes(bytes)?,
+            );
+        }
+        for (name, &bytes) in &self.scratch {
+            let b = planned_bytes(bytes)?;
+            match qwen4_scratch_cat_part(name, has_spec) {
+                Some((cat, part)) => r.add(cat, part, name, b),
+                None => r.add_classified(HbmCat::CatOther, None, name, b),
+            }
+        }
+        if let Some(v) = vision {
+            r.add_vision_tower(v);
+        }
+        r.add(
+            HbmCat::CatOther,
+            "workspace",
+            "shared recipe workspace",
+            ws_bytes,
+        );
+        r.set_source(
+            "target",
+            format!(
+                "{model_name}, {} weights ({}), BF16 K/V",
+                if spec.fp8_weights { "FP8" } else { "BF16" },
+                if spec.moe_routed { "routed MoE" } else { "dense MoE" },
+            ),
+        );
+        if r.part_bytes("prefill-scratch") > 0 {
+            r.set_source(
+                "prefill-scratch",
+                format!("prefill layer scratch of a {prefill_tile}-row tile at {max_ctx} tokens"),
+            );
+        }
+        if has_spec {
+            r.set_source(
+                "verify",
+                format!("verify rows of the speculative step at {max_ctx} tokens"),
+            );
+            if let Some(d) = drafter_label {
+                r.set_source("drafter", d);
+            }
+            if let Some(m) = mtp_label {
+                r.set_source("mtp", m);
+            }
+        } else {
+            r.set_source(
+                "activations",
+                format!("single-row decode step and readout at {max_ctx} tokens"),
+            );
+        }
+        Ok(r)
+    }
+
     /// Refuses a plan that files a weight-named buffer as scratch: scratch is zero-filled, not
     /// uploaded, so a weight name the packer does not know would run as zeros instead of failing.
     fn check_scratch_names(&self) -> Result<(), String> {
@@ -463,6 +547,180 @@ fn suballoc(arena: &mut HbmArena, bytes: u64) -> Result<u64, String> {
         .suballoc(planned_bytes(bytes)?, crate::verified::ikh_buf_unit())
         .map_err(|e| format!("arena suballoc: {e}"))?;
     Ok(addr)
+}
+
+/// Speculative mode for [`hbm_plan_report_with`].
+pub enum Q4PlanReportMode<'a> {
+    Plain,
+    Mtp {
+        widths: &'a [u64],
+        nvd: u64,
+    },
+    DFlash2 {
+        dc: &'a dflash2::DFlash2Cfg,
+        widths: &'a [u64],
+        mtp_gate: bool,
+    },
+}
+
+/// Host-only itemised device-memory report and verified plan total of a Qwen4-MoE configuration.
+pub fn hbm_plan_report(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    hbm_plan_report_with(spec, max_ctx, prefill_tile, Q4PlanReportMode::Plain, None)
+}
+
+/// Host-only itemised device-memory report and verified plan total of a Qwen4-MoE configuration
+/// with an optional speculative mode (native MTP, DFlash2, or DFlash2 + MTP gate) and vision tower.
+pub fn hbm_plan_report_with(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    mode: Q4PlanReportMode<'_>,
+    vision: Option<&crate::vision::vit::VisionTower>,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    let ple_layers = validated_ple_layers(spec)?;
+    let max_ctx = crate::verified::align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
+    let tile = ladder_tile(prefill_tile);
+    let (slack, has_df2, has_mtp_ctx, mtp_gate, has_spec) = match &mode {
+        Q4PlanReportMode::Plain => (0, false, false, false, false),
+        Q4PlanReportMode::Mtp { widths, nvd } => {
+            let m = mtp::Q4MtpCfg::validate(spec, widths, *nvd)?;
+            (m.slack_rows, false, true, false, true)
+        }
+        Q4PlanReportMode::DFlash2 { dc, mtp_gate, .. } => {
+            dc.check_target(spec)?;
+            (dc.block, true, *mtp_gate, *mtp_gate, true)
+        }
+    };
+    let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK);
+    let nch = lmax / KV_CHUNK;
+    let head_g = build_q4_head_t1_graph(spec, &[]);
+    let step_g = build_q4_decode_step_graph_with(spec, lmax, nch, true, &[]);
+    let tile_g = TileGraphs::build(
+        spec,
+        tile,
+        lmax,
+        nch,
+        !ple_layers.is_empty(),
+        has_df2,
+        has_mtp_ctx,
+        vision.is_some(),
+        &[],
+    );
+    let ple_dim = spec.qwen4.as_ref().map_or(0, |q| q.ple_embed_dim);
+    let ple_arg = (!ple_layers.is_empty()).then_some((&ple_layers[..], ple_dim));
+    let mut plan = Q4Plan::build(spec, &ple_layers, ple_arg, tile, [&step_g, &head_g], &tile_g);
+    let (drafter_label, mtp_label) = match mode {
+        Q4PlanReportMode::Plain => (None, None),
+        Q4PlanReportMode::Mtp { widths, nvd } => {
+            let m = mtp::Q4MtpCfg::validate(spec, widths, nvd)?;
+            for &k in &m.widths {
+                let g = mtp::build_q4_spec_mtp_step_graph_with(
+                    spec,
+                    lmax,
+                    nch,
+                    k + 1,
+                    m.kd,
+                    m.ckpt_slots(),
+                    m.nvd,
+                    true,
+                    &[],
+                );
+                plan.add_step_graph(&g);
+            }
+            let fg = mtp::build_q4_mtp_first_graph(spec, lmax, nch, m.kd, m.nvd, &[]);
+            plan.add_model_graph(&fg);
+            let lbl = if m.nvd > 0 {
+                format!("native MTP head (K={}, draft vocab {})", m.kd, m.nvd)
+            } else {
+                format!("native MTP head (K={})", m.kd)
+            };
+            (None, Some(lbl))
+        }
+        Q4PlanReportMode::DFlash2 {
+            dc,
+            widths,
+            mtp_gate,
+        } => {
+            let ks = spec_widths(widths, dc.block)?;
+            for &k in &ks {
+                let g = if mtp_gate {
+                    graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
+                        spec,
+                        dc,
+                        lmax,
+                        nch,
+                        k + 1,
+                        dc.block,
+                        true,
+                        &[],
+                    )
+                } else {
+                    build_q4_spec_dflash2_step_graph_with(
+                        spec,
+                        dc,
+                        lmax,
+                        nch,
+                        k + 1,
+                        dc.block,
+                        true,
+                        &[],
+                    )
+                };
+                plan.add_step_graph(&g);
+            }
+            plan.add_model_graph(&dflash2::build_block0_graph(spec, dc, lmax, &[]));
+            plan.add_model_graph(&dflash2::build_ctx_graph(spec, dc, tile, lmax, &[]));
+            let mtp_lbl = if mtp_gate {
+                let fg = mtp::build_q4_mtp_first_graph_with_head(
+                    spec,
+                    lmax,
+                    nch,
+                    1,
+                    dc.nvd,
+                    dflash2::DV_HEAD,
+                    dflash2::DV_IDS,
+                    &[],
+                );
+                plan.add_model_graph(&fg);
+                Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)".to_string())
+            } else {
+                None
+            };
+            (Some("dflash2 drafter"), mtp_lbl)
+        }
+    };
+    let _ = mtp_gate;
+    plan.check_scratch_names()?;
+    let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
+        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+    });
+    let weights_bytes = crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights_bytes)
+        .ok_or_else(|| "weights plan overflows u64".to_owned())?;
+    let scratch_bytes = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act_bytes)
+        .ok_or_else(|| "activation plan overflows u64".to_owned())?;
+    let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES)?;
+    let mut ledger = HbmLedgerGuard::new();
+    ledger.record(HbmCat::CatWeights, weights_bytes);
+    ledger.record(HbmCat::CatKv, plan.kv_bytes()?);
+    ledger.record(HbmCat::CatCheckpoints, plan.state_bytes()?);
+    ledger.record(HbmCat::CatScratch, scratch_bytes);
+    ledger.record(HbmCat::CatScratch, ws);
+    let report = plan.mem_report(
+        ws,
+        has_spec,
+        "qwen4",
+        spec,
+        max_ctx,
+        tile,
+        drafter_label,
+        mtp_label.as_deref(),
+        vision,
+    )?;
+    Ok((report, ledger.total_bytes()))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1538,6 +1796,34 @@ impl Qwen4Engine {
             ),
             None => "none".to_string(),
         };
+        let model_name = cfg
+            .model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gaudium-model");
+        let mtp_label = if let Some(m) = mtp_cfg.as_ref() {
+            Some(if m.nvd > 0 {
+                format!("native MTP head (K={}, draft vocab {})", m.kd, m.nvd)
+            } else {
+                format!("native MTP head (K={})", m.kd)
+            })
+        } else if mtp_gate {
+            Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)".to_string())
+        } else {
+            None
+        };
+        let mem_report = plan.mem_report(
+            ws_bytes,
+            df2.is_some() || mtp_cfg.is_some(),
+            model_name,
+            &spec,
+            max_ctx,
+            prefill_tile,
+            df2.as_ref().map(|_| "dflash2 drafter"),
+            mtp_label.as_deref(),
+            vision.as_ref(),
+        )?;
+        let mem_report_ok = mem_report.matches_plan(total);
         let plan_line = format!(
             "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}, vision={vis_note}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
             if spec.moe_routed { "routed" } else { "dense" },
@@ -1557,12 +1843,18 @@ impl Qwen4Engine {
         );
         let Some(dev_ref) = dev.as_mut() else {
             eprintln!("[gaudium] {plan_line}");
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
             eprintln!(
                 "[gaudium] qwen4 recipe cache built in {:.2}s",
                 t_start.elapsed().as_secs_f64()
             );
             return Ok(None);
         };
+        if cfg.verbose && mem_report_ok {
+            mem_report.log_plan();
+        }
         let (free_hbm, _) = dev_ref
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
@@ -1592,7 +1884,9 @@ impl Qwen4Engine {
         }
         dev.seal_with_shared_workspace(ws_bytes)
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
-        {
+        if mem_report_ok {
+            mem_report.publish_live(&live);
+        } else {
             let (w, kv, ck, sc, _) = ledger.breakdown();
             live.set_hbm_bytes(w, kv, ck, sc - ws_bytes, ws_bytes);
         }
@@ -3842,5 +4136,41 @@ mod tests {
         q4p.add("W_lm", spec.hidden * spec.vocab * 2);
         let w_total = crate::verified::ikh_bytes_add(q4p.weights_bytes().unwrap(), mp.weights_bytes());
         assert_eq!(w_total, Some(q4p.weights_bytes().unwrap() + mp.weights_bytes()));
+    }
+
+    #[test]
+    fn mem_report_covers_spec_dflash2_and_ple() {
+        let (spec, _dc, plan, _addrs, _gbs, _tg) = planned_spec();
+        let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES).unwrap();
+        let mut ledger = HbmLedgerGuard::new();
+        ledger.record(HbmCat::CatWeights, plan.weights_bytes().unwrap());
+        ledger.record(HbmCat::CatKv, plan.kv_bytes().unwrap());
+        ledger.record(HbmCat::CatCheckpoints, plan.state_bytes().unwrap());
+        ledger.record(HbmCat::CatScratch, plan.scratch_bytes().unwrap());
+        ledger.record(HbmCat::CatScratch, ws);
+        let r = plan
+            .mem_report(
+                ws,
+                true,
+                "Qwen4-MoE",
+                &spec,
+                4096,
+                64,
+                Some("dflash2 drafter"),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r.total_bytes(), ledger.total_bytes());
+        assert!(r.unclassified().is_empty(), "{:?}", r.unclassified());
+        assert!(r.part_bytes("drafter") > 0);
+        assert!(r.part_bytes("kv-drafter") > 0);
+        assert!(r.part_bytes("verify") > 0);
+        assert!(r.part_bytes("target-hc") > 0);
+        assert!(r.part_bytes("target-ple") > 0);
+        assert!(r.part_bytes("target-qsa") > 0);
+        assert!(r.part_bytes("target-moe") > 0);
+        assert!(r.part_bytes("kv-indexer") > 0);
+        assert!(r.part_bytes("checkpoints") > 0);
     }
 }
