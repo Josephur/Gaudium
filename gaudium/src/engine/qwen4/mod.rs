@@ -405,8 +405,7 @@ impl Q4Plan {
     fn state_bytes(&self) -> Result<u64, String> {
         let pairs = sum_planned(self.pairs.values().flat_map(|&b| [b, b]))?;
         let ckpts = sum_planned(self.ckpts.values().copied())?;
-        pairs
-            .checked_add(ckpts)
+        crate::verified::ikh_bytes_add(pairs, ckpts)
             .ok_or_else(|| "state plan overflows u64".to_owned())
     }
 
