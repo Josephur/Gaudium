@@ -3,6 +3,7 @@
 // listeners re-render once they arrive. Output is cached by input text (streaming re-renders the growing message).
 import { Marked, Renderer } from '../../vendor/marked/marked.esm.js';
 import DOMPurify from '../../vendor/dompurify/purify.es.mjs';
+import { katexCompat } from './tex.js';
 
 let katex = null, hljs = null, katexLoading = null, hljsLoading = null;
 const listeners = new Set();
@@ -59,11 +60,16 @@ function protectMath(src, store) {
     return `GMATH${store.length - 1}X`;
   }))).join('');
 }
+// the formula as plain source: KaTeX is not loaded yet, or cannot parse it (`why` becomes the tooltip)
+function mathSource(tex, display, why) {
+  const title = why ? ` title="${esc(why)}"` : '';
+  return `<span class="math-src${display ? ' display' : ''}"${title}>${esc(display ? `$$${tex}$$` : `$${tex}$`)}</span>`;
+}
 function renderMath({ tex, display }) {
   needKatex();
-  if (!katex) return `<span class="math-src">${esc(display ? `$$${tex}$$` : `$${tex}$`)}</span>`;
-  try { return katex.renderToString(tex, { displayMode: display, throwOnError: false, output: 'htmlAndMathml', strict: 'ignore' }); }
-  catch { return `<code>${esc(tex)}</code>`; }
+  if (!katex) return mathSource(tex, display);
+  try { return katex.renderToString(katexCompat(tex), { displayMode: display, throwOnError: true, output: 'htmlAndMathml', strict: 'ignore' }); }
+  catch (e) { return mathSource(tex, display, e && e.message); }
 }
 
 const cache = new Map();
