@@ -9,6 +9,7 @@ use super::graphs::{
     build_q4_hc_mean_graph, build_q4_prefill_gdn_layer_graph, build_q4_prefill_ple_graph,
     build_q4_prefill_qsa_layer_graph, build_q4_spec_dflash2_step_graph,
 };
+use super::mtp::{build_q4_mtp_ctx_graph, build_q4_spec_mtp_step_graph_with};
 use super::{classify, BufKind};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::KV_CHUNK;
@@ -57,16 +58,35 @@ pub(super) fn step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
     traffic(spec, &build_q4_decode_step_graph(spec, lmax, nch, &[]), 1, nch)
 }
 
-/// One speculative step: the verify of `rows` rows and the drafter section.
+/// One speculative step: the verify of `rows` rows and the DFlash2 drafter section.
 pub(super) fn spec_step(spec: &ModelSpec, dc: &DFlash2Cfg, rows: u64, lmax: u64, nch: u64) -> Traffic {
     let gb = build_q4_spec_dflash2_step_graph(spec, dc, lmax, nch, rows, dc.block, &[]);
     traffic(spec, &gb, rows, nch)
 }
 
+/// One speculative step with the native MTP head: the verify of `rows` rows, catch-up, and
+/// `kd - 1` recursive drafts.
+pub(super) fn spec_mtp_step(
+    spec: &ModelSpec,
+    rows: u64,
+    kd: u64,
+    nvd: u64,
+    lmax: u64,
+    nch: u64,
+) -> Traffic {
+    let gb = build_q4_spec_mtp_step_graph_with(spec, lmax, nch, rows, kd, kd + 1, nvd, false, &[]);
+    traffic(spec, &gb, rows, nch)
+}
+
 /// The launches of one prefill tile of `t` rows: embed, stream expand, one per layer, one per
-/// PLE layer, and with the drafter `dc` one per tap and its context pass.
-pub(super) fn tile_launches(spec: &ModelSpec, ple_layers: &[usize], dc: Option<&DFlash2Cfg>) -> u64 {
-    let drafter = dc.map_or(0, |d| d.taps.len() as u64 + 1);
+/// PLE layer, and with a drafter either the DFlash2 taps + context pass or the MTP context pass.
+pub(super) fn tile_launches(
+    spec: &ModelSpec,
+    ple_layers: &[usize],
+    dc: Option<&DFlash2Cfg>,
+    mtp: bool,
+) -> u64 {
+    let drafter = dc.map_or(u64::from(mtp), |d| d.taps.len() as u64 + 1);
     2 + spec.n_layers + ple_layers.len() as u64 + drafter
 }
 
@@ -78,6 +98,7 @@ pub(super) fn prefill_tile(
     lmax: u64,
     nch: u64,
     dc: Option<&DFlash2Cfg>,
+    mtp: bool,
 ) -> Traffic {
     let n_full = (0..spec.n_layers as usize)
         .filter(|&l| spec.is_full_attention_layer(l))
@@ -97,6 +118,9 @@ pub(super) fn prefill_tile(
     if let Some(dc) = dc {
         total.add(&traffic(spec, &build_q4_hc_mean_graph(spec, t), t, nch), dc.taps.len() as f64);
         let gb = dflash2::build_ctx_graph(spec, dc, t, lmax, &[]);
+        total.add(&traffic(spec, &gb, t, nch), 1.0);
+    } else if mtp {
+        let gb = build_q4_mtp_ctx_graph(spec, t, lmax, nch, &[]);
         total.add(&traffic(spec, &gb, t, nch), 1.0);
     }
     total

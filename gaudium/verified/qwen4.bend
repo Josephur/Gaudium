@@ -1230,3 +1230,240 @@ def q4_hc_comb_norm_accepts_valid(kp, ev, sp, es):
       )
     )
   )
+
+# ============================================================================
+# Qwen4 native MTP drafter bounds (layer count, draft chain, slack, draft vocab)
+# ============================================================================
+
+# Whether a checkpoint's MTP head layer count is supported by the engine (`1 <= mtp_layers <= max_layers`).
+def q4_mtp_layers_ok(+mtp_layers: Nat, +max_layers: Nat) -> Bool:
+  Bool.and(Nat.is_lt(0n, mtp_layers), Nat.is_le(mtp_layers, max_layers))
+
+# Whether a Qwen4 MTP step may chain `kd` drafts given the engine's cap `max_drafts` and
+# fresh-window capacity `fresh_slots` (`1 <= kd <= max_drafts` and the `kd - 1` recursive drafts fit).
+def q4_mtp_drafts_fit(+kd: Nat, +max_drafts: Nat, +fresh_slots: Nat) -> Bool:
+  Bool.and(
+    Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, max_drafts)),
+    Nat.is_le(Nat.sub(kd, 1n), fresh_slots)
+  )
+
+# Context position slack rows past `max_ctx` needed by an MTP step of at most `k_max` drafts:
+# `k_max + 1` verify/catch-up rows plus `k_max - 1` recursive-draft RoPE rows (`2 * k_max`).
+# rusty-bends: total
+def q4_mtp_slack_rows(+k_max: Nat) -> Nat:
+  Nat.mul(2n, k_max)
+
+# Whether `nvd` is a valid MTP draft-vocabulary size (0 = full `lm_head`, or a 128-aligned subset <= `vocab`).
+def q4_mtp_draft_vocab_ok(+nvd: Nat, +vocab: Nat) -> Bool:
+  Bool.and(Nat.is_le(nvd, vocab), Nat.is_eq(Nat.mod(nvd, 128n), 0n))
+
+# promise: a checkpoint with zero MTP layers is refused when MTP speculation is requested.
+# harm: loading MTP without any MTP layer in the checkpoint would fail weight binding or read missing tensors.
+# catches: the positive layer-count check (0 < mtp_layers) dropped in q4_mtp_layers_ok
+law q4_mtp_layers_refuses_zero:
+  for +ml: Nat
+  {q4_mtp_layers_ok(0n, ml) == False{} : Bool}
+
+def q4_mtp_layers_refuses_zero(ml):
+  {==}
+
+# promise: a checkpoint with more MTP layers than the engine wires is refused.
+# harm: silently ignoring extra MTP layers would run an unintended head or fail layout checks.
+# catches: the upper layer-count check (mtp_layers <= max_layers) dropped in q4_mtp_layers_ok
+law q4_mtp_layers_refuses_past:
+  for +ml: Nat
+  for +e: Nat
+  {q4_mtp_layers_ok(Nat.add(ml, 1n+e), ml) == False{} : Bool}
+
+def q4_mtp_layers_refuses_past(ml, e):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(ml, 1n+e), ml), False{}, G.g_nat_le_add_succ_false(ml, e)) : {Bool.and(Nat.is_lt(0n, Nat.add(ml, 1n+e)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_lt(0n, Nat.add(ml, 1n+e)))
+
+# promise: every positive MTP layer count up to max_layers is accepted.
+# catches: the upper bound using is_lt instead of is_le (refusing max_layers)
+law q4_mtp_layers_accepts_within:
+  for +lp: Nat
+  for +e: Nat
+  {q4_mtp_layers_ok(1n+lp, Nat.add(1n+lp, e)) == True{} : Bool}
+
+def q4_mtp_layers_accepts_within(lp, e):
+  L.nat_add_le_r(1n+lp, e)
+
+# promise: an MTP chain with zero drafts is always refused.
+# harm: a zero-draft speculative step wastes checkpoint state without proposing any draft token.
+# catches: the positive draft-count check (0 < kd) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_zero:
+  for +md: Nat
+  for +fs: Nat
+  {q4_mtp_drafts_fit(0n, md, fs) == False{} : Bool}
+
+def q4_mtp_drafts_refuses_zero(md, fs):
+  {==}
+
+# promise: an MTP chain longer than max_drafts is always refused.
+# harm: exceeding the engine's chain cap overruns candidate buffers and compiled step tables.
+# catches: the max_drafts cap (kd <= max_drafts) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_over_cap:
+  for +md: Nat
+  for +e: Nat
+  for +fs: Nat
+  {q4_mtp_drafts_fit(Nat.add(md, 1n+e), md, fs) == False{} : Bool}
+
+def q4_mtp_drafts_refuses_over_cap(md, e, fs):
+  +kd = Nat.add(md, 1n+e)
+  %Equal.sym(Bool, Nat.is_le(kd, md), False{}, G.g_nat_le_add_succ_false(md, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), _), Nat.is_le(Nat.sub(kd, 1n), fs)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_lt(0n, kd), False{}), False{}, G.g_bool_and_false_r(Nat.is_lt(0n, kd))) : {Bool.and(_, Nat.is_le(Nat.sub(kd, 1n), fs)) == False{} : Bool}
+  {==}
+
+# promise: an MTP chain whose recursive drafts exceed the fresh-window slot count is always refused.
+# harm: writing a recursive draft past fresh_slots overwrites memory outside the fresh K/V/indexer window.
+# catches: the fresh-window bound (kd - 1 <= fresh_slots) dropped in q4_mtp_drafts_fit
+law q4_mtp_drafts_refuses_over_window:
+  for +fs: Nat
+  for +e: Nat
+  for +md: Nat
+  {q4_mtp_drafts_fit(Nat.add(fs, 2n+e), md, fs) == False{} : Bool}
+
+def q4_mtp_sub1_add2(+fs: Nat, +e: Nat) -> {Nat.sub(Nat.add(fs, 2n+e), 1n) == Nat.add(fs, 1n+e) : Nat}:
+  match fs:
+    case 0n:
+      L.nat_sub_zero_r(1n+e)
+    case 1n+fsp:
+      %Equal.sym(Nat, Nat.sub(Nat.add(fsp, 2n+e), 0n), Nat.add(fsp, 2n+e), L.nat_sub_zero_r(Nat.add(fsp, 2n+e))) : {_ == 1n+Nat.add(fsp, 1n+e) : Nat}
+      L.nat_add_succ_r(fsp, 1n+e)
+
+def q4_mtp_drafts_refuses_over_window(fs, e, md):
+  +kd = Nat.add(fs, 2n+e)
+  %Equal.sym(Nat, Nat.sub(kd, 1n), Nat.add(fs, 1n+e), q4_mtp_sub1_add2(fs, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)), Nat.is_le(_, fs)) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(Nat.add(fs, 1n+e), fs), False{}, G.g_nat_le_add_succ_false(fs, e)) : {Bool.and(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)), _) == False{} : Bool}
+  G.g_bool_and_false_r(Bool.and(Nat.is_lt(0n, kd), Nat.is_le(kd, md)))
+
+# promise: every positive MTP chain within max_drafts whose recursive drafts fit in fresh_slots is accepted.
+# catches: requiring kd <= fresh_slots instead of kd - 1 <= fresh_slots
+law q4_mtp_drafts_accepts_within:
+  for +kp: Nat
+  for +em: Nat
+  for +ef: Nat
+  {q4_mtp_drafts_fit(1n+kp, Nat.add(1n+kp, em), Nat.add(kp, ef)) == True{} : Bool}
+
+def q4_mtp_drafts_accepts_within(kp, em, ef):
+  %Equal.sym(Nat, Nat.sub(kp, 0n), kp, L.nat_sub_zero_r(kp)) : {Bool.and(Nat.is_le(1n+kp, Nat.add(1n+kp, em)), Nat.is_le(_, Nat.add(kp, ef))) == True{} : Bool}
+  G.g_bool_and_tt(
+    Nat.is_le(1n+kp, Nat.add(1n+kp, em)),
+    Nat.is_le(kp, Nat.add(kp, ef)),
+    L.nat_add_le_r(1n+kp, em),
+    L.nat_add_le_r(kp, ef)
+  )
+
+def q4_mtp_double_eq_sum(+kp: Nat) -> {Nat.add(Nat.add(1n+kp, 1n), kp) == Nat.mul(2n, 1n+kp) : Nat}:
+  %Equal.sym(Nat, Nat.add(1n+kp, 0n), 1n+kp, L.nat_add_zero_r(1n+kp)) : {Nat.add(Nat.add(1n+kp, 1n), kp) == Nat.add(1n+kp, _) : Nat}
+  L.nat_add_assoc(1n+kp, 1n, kp)
+
+# promise: the MTP position slack covers both the k_max + 1 verify/catch-up rows and the k_max - 1 recursive draft RoPE rows.
+# harm: under-planning slack rows reads past the RoPE tables when the last step accepts all drafts and runs recursive drafts.
+# catches: returning k_max + 1 alone (recursive draft RoPE rows dropped)
+law q4_mtp_slack_covers_verify_and_rec:
+  for +kp: Nat
+  {Nat.is_le(Nat.add(Nat.add(1n+kp, 1n), kp), q4_mtp_slack_rows(1n+kp)) == True{} : Bool}
+
+def q4_mtp_slack_covers_verify_and_rec(kp):
+  %Equal.sym(Nat, Nat.add(Nat.add(1n+kp, 1n), kp), Nat.mul(2n, 1n+kp), q4_mtp_double_eq_sum(kp)) : {Nat.is_le(_, Nat.mul(2n, 1n+kp)) == True{} : Bool}
+  L.nat_le_refl(Nat.mul(2n, 1n+kp))
+
+# promise: the MTP position slack never exceeds 2 * k_max rows.
+# harm: over-allocating slack rows wastes KV/indexer HBM and lowers the maximum context accepted by QSA block selection.
+# catches: adding an extra slack row beyond 2 * k_max
+law q4_mtp_slack_within:
+  for +k: Nat
+  {Nat.is_le(q4_mtp_slack_rows(k), Nat.mul(2n, k)) == True{} : Bool}
+
+def q4_mtp_slack_within(k):
+  L.nat_le_refl(Nat.mul(2n, k))
+
+# promise: a zero draft vocabulary (full lm_head readout) is always accepted.
+# harm: refusing nvd == 0 would block full-vocabulary MTP drafting.
+# catches: requiring nvd > 0 in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_allows_full:
+  for +v: Nat
+  {q4_mtp_draft_vocab_ok(0n, v) == True{} : Bool}
+
+def q4_mtp_draft_vocab_allows_full(v):
+  match v:
+    case 0n:
+      {==}
+    case 1n+_:
+      {==}
+
+# promise: any draft vocabulary larger than the model's vocabulary is refused.
+# harm: slicing past the LM head weight table would read out of bounds or fail weight packing.
+# catches: the nvd <= vocab upper bound dropped in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_refuses_past:
+  for +v: Nat
+  for +e: Nat
+  {q4_mtp_draft_vocab_ok(Nat.add(v, 1n+e), v) == False{} : Bool}
+
+def q4_mtp_draft_vocab_refuses_past(v, e):
+  %Equal.sym(Bool, Nat.is_le(Nat.add(v, 1n+e), v), False{}, G.g_nat_le_add_succ_false(v, e)) : {Bool.and(_, Nat.is_eq(Nat.mod(Nat.add(v, 1n+e), 128n), 0n)) == False{} : Bool}
+  {==}
+
+# promise: any draft vocabulary not aligned to 128 rows is refused.
+# harm: unaligned draft readout rows violate the 128-lane BF16 argmax/MME tiling grid.
+# catches: the 128-row alignment check dropped in q4_mtp_draft_vocab_ok
+law q4_mtp_draft_vocab_refuses_unaligned:
+  for +q: Nat
+  for +r: Nat
+  for +v: Nat
+  {q4_mtp_draft_vocab_ok(Nat.add(Nat.mul(q, 128n), 1n+Nat.mod(r, 127n)), v) == False{} : Bool}
+
+def q4_mtp_draft_vocab_refuses_unaligned(q, r, v):
+  +nvd = Nat.add(Nat.mul(q, 128n), 1n+Nat.mod(r, 127n))
+  +hm = L.nat_mod_split(q, 1n+Nat.mod(r, 127n), 127n, L.nat_mod_lt(r, 126n))
+  %Equal.sym(Nat, Nat.mod(nvd, 128n), 1n+Nat.mod(r, 127n), hm) : {Bool.and(Nat.is_le(nvd, v), Nat.is_eq(_, 0n)) == False{} : Bool}
+  G.g_bool_and_false_r(Nat.is_le(nvd, v))
+
+# promise: every 128-aligned draft vocabulary within the model's vocabulary is accepted.
+# catches: accepting only nvd == 0 (refusing non-zero aligned draft vocabularies)
+law q4_mtp_draft_vocab_accepts_aligned:
+  for +q: Nat
+  for +e: Nat
+  {q4_mtp_draft_vocab_ok(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)) == True{} : Bool}
+
+def q4_mtp_draft_vocab_accepts_aligned(q, e):
+  %Equal.sym(Nat, Nat.mod(Nat.mul(q, 128n), 128n), 0n, L.nat_mod_mul(q, 127n)) : {Bool.and(Nat.is_le(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)), Nat.is_eq(_, 0n)) == True{} : Bool}
+  G.g_bool_and_tt(
+    Nat.is_le(Nat.mul(q, 128n), Nat.add(Nat.mul(q, 128n), e)),
+    True{},
+    L.nat_add_le_r(Nat.mul(q, 128n), e),
+    {==}
+  )
+
+# Opt-in MTP verify-width gate for Qwen4-MoE DFlash2: verify wide when MTP's first draft agrees
+# with DFlash2's first draft, narrow when it disagrees.
+def q4_mtp_gate_width(agree: Bool, narrow_k: Nat, wide_k: Nat) -> Nat:
+  match agree:
+    case True{}:
+      wide_k
+    case False{}:
+      narrow_k
+
+# promise: when the MTP gate disagrees with DFlash2's first draft, the step verifies at the narrow width.
+# harm: verifying wide on a disagreement wastes routed MoE verify rows when the first draft is likely wrong.
+# catches: disagree arm returning wide_k in q4_mtp_gate_width
+law q4_mtp_gate_disagree_picks_narrow:
+  for +n: Nat
+  for +w: Nat
+  {q4_mtp_gate_width(False{}, n, w) == n : Nat}
+
+def q4_mtp_gate_disagree_picks_narrow(n, w):
+  {==}
+
+# promise: when the MTP gate agrees with DFlash2's first draft, the step verifies at the wide width.
+# harm: staying narrow on agreement throws away the multi-token block that the gate confirmed.
+# catches: agree arm returning narrow_k in q4_mtp_gate_width
+law q4_mtp_gate_agree_picks_wide:
+  for +n: Nat
+  for +w: Nat
+  {q4_mtp_gate_width(True{}, n, w) == w : Nat}
+
+def q4_mtp_gate_agree_picks_wide(n, w):
+  {==}

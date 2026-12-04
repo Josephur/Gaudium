@@ -972,8 +972,8 @@ fn print_usage() {
          \x20                       control-token block at the lowest EOS id (multiple of 128; 0 =\n\
          \x20                       the full vocabulary; or GAUDIUM_DRAFT_VOCAB). Default: the full\n\
          \x20                       vocabulary for dspine (as an FP8 copy of the readout when the\n\
-         \x20                       drafter's FP8 table has its site) and for mtp, 98304 for\n\
-         \x20                       dflash2. A token outside the subset is never drafted (a large\n\
+         \x20                       drafter's FP8 table has its site) and for non-Qwen4 mtp, 98304\n\
+         \x20                       for dflash2 and Qwen4-MoE mtp. A token outside the subset is never drafted (a large\n\
          \x20                       share of the tokens outside English text and code); the subset\n\
          \x20                       reads fewer bytes per block. Drafts are guesses: the output is\n\
          \x20                       unchanged, only acceptance and the step time can move\n\
@@ -1080,6 +1080,9 @@ fn print_usage() {
          \x20                       build that takes its per-row gate scalars as vector loads\n\
          \x20                       (bit-identical; default, or GAUDIUM_GDN_FAST_ROWS: on when that\n\
          \x20                       kernel and the step glue library are in the kernels directory)\n\
+         \x20 --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a\n\
+         \x20                       1-row native MTP head alongside DFlash2 and verify wide when MTP\n\
+         \x20                       agrees with DFlash2's first draft, narrow when it disagrees\n\
          \x20 --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:\n\
          \x20                       the next step is queued while the current one runs, its token\n\
          \x20                       fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same\n\
@@ -1563,6 +1566,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
     let mut k0_pipeline: Option<bool> = None;
     let mut gdn_fast_rows: Option<bool> = None;
+    let mut mtp_gate = false;
     let mut draft_ring: Option<bool> = None;
     let mut draft_gate: Option<f32> = None;
     let mut draft_gate_min: Option<u64> = None;
@@ -1767,6 +1771,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     "--gdn-fast-rows",
                 )?)
             }
+            "--mtp-gate" => mtp_gate = true,
             "--draft-ring" => {
                 draft_ring = Some(parse_switch(
                     &next_val(&mut i, "--draft-ring")?,
@@ -2261,8 +2266,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if draft_lookup_check {
         cfg.step.draft_lookup_check = true;
     }
-    if draft_vocab_set && matches!(spec_method.as_deref(), Some("dspine" | "dflash2")) {
-        // the block drafters' readout rows (the MTP head takes its own below)
+    if mtp_gate {
+        cfg.step.mtp_gate = true;
+    }
+    if draft_vocab_set
+        && (matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
+            || (spec_method.as_deref() == Some("mtp") && is_qwen4))
+    {
+        // the block drafters' and Qwen4 MTP's readout rows (other MTP heads take their own below)
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
@@ -2290,8 +2301,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     let sweep_widths: Vec<u64> = draft_k.clone();
     if let Some(method) = spec_method {
-        // (Inkling 2's MTP head and a Qwen4-MoE DFlash2 drafter take their engine's own widths)
-        let engine_widths = (method == "mtp" && is_inkling2) || (method == "dflash2" && is_qwen4);
+        // (Inkling 2's MTP head and Qwen4-MoE drafters take their engine's own widths)
+        let engine_widths = (method == "mtp" && (is_inkling2 || is_qwen4))
+            || (method == "dflash2" && is_qwen4);
         if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
                 "dflash2" => 7,

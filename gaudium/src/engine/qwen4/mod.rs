@@ -57,9 +57,12 @@ use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::HbmCat;
 
 pub mod graphs;
+pub mod mtp;
 pub mod packer;
 mod readout;
 pub mod ref_twin;
+
+pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
 use graphs::{
     build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
@@ -163,10 +166,10 @@ enum BufKind {
 }
 
 fn classify(name: &str) -> BufKind {
-    if is_q4_weight_or_table(name) || is_drafter_table(name) {
+    if is_q4_weight_or_table(name) || is_drafter_table(name) || mtp::is_q4_mtp_weight(name) {
         return BufKind::Weight;
     }
-    if dflash2::is_drafter_kv(name) {
+    if dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name) {
         return BufKind::Kv;
     }
     if let Some((l, sfx)) = split_layer(name) {
@@ -368,6 +371,9 @@ impl Q4Plan {
         if let Some(g) = &tile.tap {
             plan.add_layer_graph(g, &[]);
         }
+        if let Some(g) = &tile.mtp_ctx {
+            plan.add_layer_graph(g, &[]);
+        }
         let r_tile = hc_stream_width(spec) * prefill_tile * 2;
         grow(&mut plan.scratch, "R_in", r_tile);
         grow(&mut plan.scratch, "R_out", r_tile);
@@ -462,11 +468,14 @@ struct TileGraphs {
     ple: Option<GraphBuilder>,
     gdn: GraphBuilder,
     qsa: GraphBuilder,
-    /// With a drafter: the stream mean of a tapped layer's output into a drafter tap.
+    /// With DFlash2: the stream mean of a tapped layer's output into a drafter tap.
     tap: Option<GraphBuilder>,
+    /// With native MTP: writes the MTP layer's K/V and QSA indexer caches for the tile.
+    mtp_ctx: Option<GraphBuilder>,
 }
 
 impl TileGraphs {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         spec: &ModelSpec,
         t: u64,
@@ -474,6 +483,7 @@ impl TileGraphs {
         nch: u64,
         has_ple: bool,
         taps: bool,
+        mtp_ctx: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
         Self {
@@ -483,6 +493,7 @@ impl TileGraphs {
             gdn: build_q4_prefill_gdn_layer_graph(spec, t, elf_hashes),
             qsa: build_q4_prefill_qsa_layer_graph(spec, t, lmax, nch, elf_hashes),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
+            mtp_ctx: mtp_ctx.then(|| mtp::build_q4_mtp_ctx_graph(spec, t, lmax, nch, elf_hashes)),
         }
     }
 
@@ -503,6 +514,11 @@ impl TileGraphs {
             gdn: c(&self.gdn, "linear-attention layer")?,
             qsa: c(&self.qsa, "full-attention layer")?,
             tap: self.tap.as_ref().map(|g| c(g, "drafter tap")).transpose()?,
+            mtp_ctx: self
+                .mtp_ctx
+                .as_ref()
+                .map(|g| c(g, "MTP context"))
+                .transpose()?,
         })
     }
 }
@@ -515,6 +531,7 @@ struct TileRecipes {
     gdn: CompiledRecipe,
     qsa: CompiledRecipe,
     tap: Option<CompiledRecipe>,
+    mtp_ctx: Option<CompiledRecipe>,
 }
 
 impl TileRecipes {
@@ -523,6 +540,7 @@ impl TileRecipes {
             .into_iter()
             .chain(self.ple.as_ref())
             .chain(self.tap.as_ref())
+            .chain(self.mtp_ctx.as_ref())
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut CompiledRecipe> {
@@ -535,6 +553,7 @@ impl TileRecipes {
         .into_iter()
         .chain(self.ple.as_mut())
         .chain(self.tap.as_mut())
+        .chain(self.mtp_ctx.as_mut())
     }
 
     fn max_ws(&self) -> u64 {
@@ -782,12 +801,25 @@ struct Q4Width {
     step: CompiledRecipe,
 }
 
-/// The DFlash2 drafter and the speculative steps it runs in.
+/// The active speculative drafter of a loaded Qwen4-MoE engine.
+enum Q4Drafter {
+    DFlash2 {
+        dflash2: DFlash2,
+        /// Experimental `GAUDIUM_MTP_GATE=1`: 1-row MTP first-block recipe for gating verify width.
+        mtp_gate: Option<CompiledRecipe>,
+    },
+    Mtp {
+        cfg: mtp::Q4MtpCfg,
+        first: CompiledRecipe,
+    },
+}
+
+/// The speculative drafter (DFlash2 or native MTP) and the speculative steps it runs in.
 struct Q4Spec {
-    /// The verify widths, narrowest first (each `verified::q4_spec_width_ok` for `block`).
+    /// The verify widths, narrowest first.
     widths: Vec<Q4Width>,
-    dflash2: DFlash2,
-    /// Rows of the drafter's block: the anchor and its drafts.
+    drafter: Q4Drafter,
+    /// Rows of the drafter's block: the anchor and its drafts (`next_ids` length).
     block: u64,
     /// The widths' launch times, kept from one request to the next (`WidthPolicy::with_cost`).
     cost: TreeCost,
@@ -798,6 +830,29 @@ struct Q4Spec {
 impl Q4Spec {
     fn ks(&self) -> Vec<u64> {
         self.widths.iter().map(|w| w.k).collect()
+    }
+
+    fn method_name(&self) -> &'static str {
+        match &self.drafter {
+            Q4Drafter::DFlash2 { mtp_gate: Some(_), .. } => "dflash2+mtpgate",
+            Q4Drafter::DFlash2 { .. } => "dflash2",
+            Q4Drafter::Mtp { .. } => "mtp",
+        }
+    }
+
+    fn is_dflash2(&self) -> bool {
+        matches!(self.drafter, Q4Drafter::DFlash2 { .. })
+    }
+
+    fn has_mtp_ctx(&self) -> bool {
+        matches!(
+            self.drafter,
+            Q4Drafter::Mtp { .. } | Q4Drafter::DFlash2 { mtp_gate: Some(_), .. }
+        )
+    }
+
+    fn has_mtp_gate(&self) -> bool {
+        matches!(self.drafter, Q4Drafter::DFlash2 { mtp_gate: Some(_), .. })
     }
 }
 
@@ -961,12 +1016,32 @@ fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
 /// What load refuses before touching the card: options this engine does not run yet.
 fn check_options(cfg: &EngineConfig) -> Result<(), String> {
     if let Some(sc) = &cfg.spec {
-        if !matches!(sc.method, SpecMethod::DFlash2 { .. }) {
-            return Err(
-                "Qwen4Engine: only a DFlash2 drafter is wired up for Qwen4-MoE (--draft-model with a DFlash2 checkpoint)"
-                    .into(),
-            );
+        match &sc.method {
+            SpecMethod::DFlash2 { .. } => {}
+            SpecMethod::Mtp { tree: None, .. } => {}
+            SpecMethod::Mtp { tree: Some(_), .. } => {
+                return Err(
+                    "Qwen4Engine: draft trees (--tree) are not wired up for Qwen4-MoE MTP yet; use chain MTP (--spec mtp)"
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "Qwen4Engine: only DFlash2 (--spec dflash2 --draft-model <dir>) and native MTP (--spec mtp) are wired up for Qwen4-MoE"
+                        .into(),
+                );
+            }
         }
+    }
+    if cfg.step.mtp_gate
+        && !matches!(
+            cfg.spec.as_ref().map(|sc| &sc.method),
+            Some(SpecMethod::DFlash2 { .. })
+        )
+    {
+        return Err(
+            "Qwen4Engine: --mtp-gate requires --spec dflash2 --draft-model <dir>".into(),
+        );
     }
     if matches!(cfg.precision, WeightPrecision::Fp8) {
         return Err("Qwen4Engine: FP8 weights are not wired up for Qwen4-MoE yet (BF16 only)".into());
@@ -1014,14 +1089,36 @@ impl Qwen4Engine {
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let prefill_tile = ladder_tile(cfg.prefill_tile);
-        // the drafter (its checkpoint is checked against the model before the card is touched)
+        // the drafter (its checkpoint or native MTP head is checked against the model before the card is touched)
         let mut df2 = match cfg.spec.as_ref().map(|sc| &sc.method) {
             Some(SpecMethod::DFlash2 { draft_model }) => Some(DFlash2::open(draft_model, &spec)?),
             _ => None,
         };
-        let block = df2.as_ref().map_or(0, |d| d.cfg.block);
+        let mtp_cfg = match cfg.spec.as_ref() {
+            Some(sc) => match &sc.method {
+                SpecMethod::Mtp { draft_vocab, .. } => {
+                    let nvd = if *draft_vocab > 0 {
+                        *draft_vocab
+                    } else {
+                        cfg.step
+                            .draft_rows(spec.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?
+                    };
+                    Some(mtp::Q4MtpCfg::validate(&spec, &sc.draft_k, nvd)?)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let slack = df2
+            .as_ref()
+            .map_or(0, |d| d.cfg.block)
+            .max(mtp_cfg.as_ref().map_or(0, |m| m.slack_rows));
+        let block = df2
+            .as_ref()
+            .map_or(0, |d| d.cfg.block)
+            .max(mtp_cfg.as_ref().map_or(0, |m| m.ckpt_slots()));
         let lmax = crate::verified::align_up(
-            crate::verified::q4_spec_rows(max_ctx, block),
+            crate::verified::q4_spec_rows(max_ctx, slack),
             KV_CHUNK,
         );
         let nch = lmax / KV_CHUNK;
@@ -1029,10 +1126,10 @@ impl Qwen4Engine {
             // (the message only: --max-ctx is rounded up to whole KV chunks, the drafter's rows
             // are added and the sum is rounded up again)
             let top = (QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP) / KV_CHUNK * KV_CHUNK;
-            let largest = (top - block) / KV_CHUNK * KV_CHUNK;
+            let largest = (top - slack) / KV_CHUNK * KV_CHUNK;
             return Err(format!(
                 "Qwen4Engine: --max-ctx {max_ctx} plans {lmax} positions{}, {} index blocks of {QSA_KERNEL_GROUP} tokens; the sparse-attention block selection ranks at most {QSA_SELECT_MAX_BLOCKS} ({} positions): use --max-ctx {} or less",
-                if block > 0 { format!(" (with {block} rows of drafter slack)") } else { String::new() },
+                if slack > 0 { format!(" (with {slack} rows of drafter slack)") } else { String::new() },
                 lmax.div_ceil(QSA_KERNEL_GROUP),
                 QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP,
                 largest
@@ -1103,11 +1200,38 @@ impl Qwen4Engine {
         if cfg.verbose && gdn_fast {
             eprintln!("[gaudium] qwen4: using vector-loaded GDN row kernel (gaudium_gdn_f32v)");
         }
-        let elf_hashes = kenv.fingerprint_hashes(&qwen4_required_elfs_with(
+        let mtp_gate = df2.is_some() && cfg.step.mtp_gate;
+        if mtp_gate {
+            let _ = mtp::Q4MtpCfg::validate(&spec, &[1], 0)?;
+        }
+        let mut req_elfs = qwen4_required_elfs_with(
             &spec,
             df2.as_ref().map(|d| &d.cfg),
             gdn_fast,
-        ))?;
+        );
+        if let Some(m) = &mtp_cfg {
+            for elf in mtp::q4_mtp_required_elfs(&spec, m.has_rec()) {
+                if !req_elfs.contains(&elf) {
+                    req_elfs.push(elf);
+                }
+            }
+            if cfg.verbose && m.nvd > 0 {
+                eprintln!(
+                    "[gaudium] qwen4 mtp: draft vocabulary {} of {} rows",
+                    m.nvd, spec.vocab
+                );
+            }
+        } else if mtp_gate {
+            for elf in mtp::q4_mtp_required_elfs(&spec, false) {
+                if !req_elfs.contains(&elf) {
+                    req_elfs.push(elf);
+                }
+            }
+            if cfg.verbose {
+                eprintln!("[gaudium] qwen4 dflash2: MTP verify-width gate enabled (--mtp-gate)");
+            }
+        }
+        let elf_hashes = kenv.fingerprint_hashes(&req_elfs)?;
 
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
@@ -1147,19 +1271,20 @@ impl Qwen4Engine {
             nch,
             !ple_layers.is_empty(),
             df2.is_some(),
+            mtp_cfg.is_some() || mtp_gate,
             &elf_hashes,
         );
         // one speculative step per verify width, every one with the block's checkpoint slots
-        let ks = match &df2 {
-            Some(_) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
-            None => Vec::new(),
+        let ks = match (&df2, &mtp_cfg) {
+            (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
+            (_, Some(m)) => m.widths.clone(),
+            (None, None) => Vec::new(),
         };
-        let spec_g: Vec<(u64, GraphBuilder)> = df2
-            .as_ref()
-            .map(|d| {
-                ks.iter()
-                    .map(|&k| {
-                        let g = build_q4_spec_dflash2_step_graph_with(
+        let spec_g: Vec<(u64, GraphBuilder)> = if let Some(d) = df2.as_ref() {
+            ks.iter()
+                .map(|&k| {
+                    let g = if mtp_gate {
+                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
                             &spec,
                             &d.cfg,
                             lmax,
@@ -1168,12 +1293,59 @@ impl Qwen4Engine {
                             block,
                             gdn_fast,
                             &elf_hashes,
-                        );
-                        (k, g)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        )
+                    } else {
+                        build_q4_spec_dflash2_step_graph_with(
+                            &spec,
+                            &d.cfg,
+                            lmax,
+                            nch,
+                            k + 1,
+                            block,
+                            gdn_fast,
+                            &elf_hashes,
+                        )
+                    };
+                    (k, g)
+                })
+                .collect()
+        } else if let Some(m) = mtp_cfg.as_ref() {
+            ks.iter()
+                .map(|&k| {
+                    let g = mtp::build_q4_spec_mtp_step_graph_with(
+                        &spec,
+                        lmax,
+                        nch,
+                        k + 1,
+                        m.kd,
+                        m.ckpt_slots(),
+                        m.nvd,
+                        gdn_fast,
+                        &elf_hashes,
+                    );
+                    (k, g)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mtp_first_g = if let Some(m) = mtp_cfg.as_ref() {
+            Some(mtp::build_q4_mtp_first_graph(&spec, lmax, nch, m.kd, m.nvd, &elf_hashes))
+        } else if mtp_gate {
+            let d = df2.as_ref().expect("dflash2");
+            Some(mtp::build_q4_mtp_first_graph_with_head(
+                &spec,
+                lmax,
+                nch,
+                1,
+                d.cfg.nvd,
+                dflash2::DV_HEAD,
+                dflash2::DV_IDS,
+                &elf_hashes,
+            ))
+        } else {
+            None
+        };
         let ple_rows = ple
             .as_ref()
             .map(|p| (p.tables.iter().map(|(l, _)| *l).collect::<Vec<_>>(), p.dim as u64));
@@ -1185,10 +1357,10 @@ impl Qwen4Engine {
             [&step_g, &head_g],
             &tile_g,
         );
+        for (_, g) in &spec_g {
+            plan.add_step_graph(g);
+        }
         if let Some(d) = &df2 {
-            for (_, g) in &spec_g {
-                plan.add_step_graph(g);
-            }
             plan.add_model_graph(&dflash2::build_block0_graph(&spec, &d.cfg, lmax, &elf_hashes));
             plan.add_model_graph(&dflash2::build_ctx_graph(
                 &spec,
@@ -1197,6 +1369,9 @@ impl Qwen4Engine {
                 lmax,
                 &elf_hashes,
             ));
+        }
+        if let Some(fg) = &mtp_first_g {
+            plan.add_model_graph(fg);
         }
         plan.check_scratch_names()?;
 
@@ -1233,6 +1408,15 @@ impl Qwen4Engine {
             max_ws = max_ws.max(r.ws_size);
             spec_steps.push((k, r));
         }
+        let mut mtp_first = match mtp_first_g {
+            Some(fg) => {
+                let r = compile(&fg, "MTP first block")?;
+                drop(fg);
+                max_ws = max_ws.max(r.ws_size);
+                Some(r)
+            }
+            None => None,
+        };
         if let Some(d) = df2.as_mut() {
             let ws = d.compile_eager(
                 &spec,
@@ -1256,6 +1440,7 @@ impl Qwen4Engine {
                     nch,
                     !ple_layers.is_empty(),
                     df2.is_some(),
+                    mtp_cfg.is_some() || mtp_gate,
                     &elf_hashes,
                 )
                 .compile(&api, &cache, &driver_version)?;
@@ -1292,7 +1477,13 @@ impl Qwen4Engine {
         let plan_line = format!(
             "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
             if spec.moe_routed { "routed" } else { "dense" },
-            if df2.is_some() { "dflash2" } else { "none" },
+            if df2.is_some() {
+                if mtp_gate { "dflash2+mtpgate" } else { "dflash2" }
+            } else if mtp_cfg.is_some() {
+                "mtp"
+            } else {
+                "none"
+            },
             gib(total),
             gib(weights_bytes),
             gib(kv_bytes),
@@ -1349,6 +1540,10 @@ impl Qwen4Engine {
             r.bind_shared_workspace(&dev)
                 .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
         }
+        if let Some(r) = mtp_first.as_mut() {
+            r.bind_shared_workspace(&dev)
+                .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
+        }
 
         // ---- upload the weights and tables ----
         let t_up = Instant::now();
@@ -1359,6 +1554,13 @@ impl Qwen4Engine {
         let mut base = WeightPacker::new(&store, &spec);
         base.ext = Some(&ext);
         let q4p = Qwen4Packer::with_base(base, &spec);
+        let mtp_packer = if let Some(m) = mtp_cfg.as_ref() {
+            Some(mtp::Q4MtpPacker::new(&store, &spec, m.nvd))
+        } else if mtp_gate {
+            Some(mtp::Q4MtpPacker::new(&store, &spec, 0))
+        } else {
+            None
+        };
         let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
         let mut uploaded = 0u64;
         for (name, &addr) in &addrs.weights {
@@ -1367,8 +1569,12 @@ impl Qwen4Engine {
                 "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
                 "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
                 n if is_chain_table(n) => std::borrow::Cow::Owned(chain_table(n, want)),
-                // the drafter uploads its own (`DFlash2::finish`, after the zero fill)
+                // the DFlash2 drafter uploads its own (`DFlash2::finish`, after the zero fill)
                 n if is_drafter_table(n) => continue,
+                n if mtp::is_q4_mtp_weight(n) => mtp_packer
+                    .as_ref()
+                    .ok_or_else(|| format!("MTP weight '{n}' planned without MTP config"))?
+                    .pack_weight(n, &q4p)?,
                 _ => q4p.pack_weight(name)?,
             };
             if data.len() as u64 != want {
@@ -1392,6 +1598,7 @@ impl Qwen4Engine {
             uploaded += plan.weights.get(dflash2::DV_HEAD).copied().unwrap_or(0)
                 + plan.weights.get(dflash2::DV_IDS).copied().unwrap_or(0);
         }
+        drop(mtp_packer);
         drop(q4p);
         drop(ext);
         // caches, state and activations start as zeros (no stale NaN is ever read)
@@ -1402,29 +1609,50 @@ impl Qwen4Engine {
         // SAFETY: the compute stream belongs to `dev`.
         unsafe { dev.sync_stream(dev.compute_stream()) }
             .map_err(|e| format!("sync after zero fill: {e}"))?;
-        let spec_rt = match df2 {
-            Some(mut d) => {
+        let prepare_widths = |steps: Vec<(u64, CompiledRecipe)>| -> Result<Vec<Q4Width>, String> {
+            let mut widths = Vec::with_capacity(steps.len());
+            for (k, step) in steps {
+                let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
+                    step.prepare_launch(&addrs.step_bindings(&step, parity)?)
+                        .map_err(|e| {
+                            format!(
+                                "prepare speculative step K={k} (parity {}): {e}",
+                                u8::from(parity)
+                            )
+                        })
+                };
+                let launches = [prepare(false)?, prepare(true)?];
+                widths.push(Q4Width { k, launches, step });
+            }
+            Ok(widths)
+        };
+        let spec_rt = match (df2, mtp_cfg, mtp_first) {
+            (Some(mut d), _, gate_first) => {
                 let pool = addrs.pool();
                 d.finish(&dev, &spec, &mut stage, &plan.weights, &pool, &pool, lmax, cfg.verbose)?;
-                let mut widths = Vec::with_capacity(spec_steps.len());
-                for (k, step) in spec_steps {
-                    let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                        step.prepare_launch(&addrs.step_bindings(&step, parity)?).map_err(|e| {
-                            format!("prepare speculative step K={k} (parity {}): {e}", u8::from(parity))
-                        })
-                    };
-                    let launches = [prepare(false)?, prepare(true)?];
-                    widths.push(Q4Width { k, launches, step });
-                }
+                let widths = prepare_widths(spec_steps)?;
                 Some(Q4Spec {
                     widths,
-                    dflash2: d,
+                    drafter: Q4Drafter::DFlash2 {
+                        dflash2: d,
+                        mtp_gate: gate_first,
+                    },
                     block,
                     cost: TreeCost::default(),
                     on: true,
                 })
             }
-            None => None,
+            (None, Some(m), Some(first)) => {
+                let widths = prepare_widths(spec_steps)?;
+                Some(Q4Spec {
+                    widths,
+                    drafter: Q4Drafter::Mtp { cfg: m, first },
+                    block,
+                    cost: TreeCost::default(),
+                    on: true,
+                })
+            }
+            _ => None,
         };
         drop(stage);
         crate::hostmem::trim_allocator_heap();
@@ -1469,22 +1697,32 @@ impl Qwen4Engine {
         if let Some(sr) = &spec_rt {
             for w in &sr.widths {
                 let rows = w.k + 1;
-                live.prime_launch(readout::step_key(rows, true), || {
-                    readout::spec_step(&spec, &sr.dflash2.cfg, rows, lmax, nch)
+                live.prime_launch(readout::step_key(rows, true), || match &sr.drafter {
+                    Q4Drafter::DFlash2 { dflash2: d, .. } => {
+                        readout::spec_step(&spec, &d.cfg, rows, lmax, nch)
+                    }
+                    Q4Drafter::Mtp { cfg, .. } => {
+                        readout::spec_mtp_step(&spec, rows, cfg.kd, cfg.nvd, lmax, nch)
+                    }
                 });
             }
         }
         for &t in Q4_TILE_LADDER.iter().filter(|&&t| t <= prefill_tile) {
             for drafter in [false, true] {
-                let Some(dc) = (match (&spec_rt, drafter) {
-                    (_, false) => Some(None),
-                    (Some(sr), true) => Some(Some(&sr.dflash2.cfg)),
+                let Some((dc, is_mtp)) = (match (&spec_rt, drafter) {
+                    (_, false) => Some((None, false)),
+                    (Some(sr), true) => match &sr.drafter {
+                        Q4Drafter::DFlash2 { dflash2: d, mtp_gate } => {
+                            Some((Some(&d.cfg), mtp_gate.is_some()))
+                        }
+                        Q4Drafter::Mtp { .. } => Some((None, true)),
+                    },
                     (None, true) => None,
                 }) else {
                     continue;
                 };
                 live.prime_prefill_tile(readout::tile_key(t, drafter), || {
-                    readout::prefill_tile(&spec, &ple_layers, t, lmax, nch, dc)
+                    readout::prefill_tile(&spec, &ple_layers, t, lmax, nch, dc, is_mtp)
                 });
             }
         }
@@ -1550,7 +1788,8 @@ impl Qwen4Engine {
             self.lmax,
             self.nch,
             !self.ple_layers.is_empty(),
-            self.spec_rt.is_some(),
+            self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2),
+            self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx),
             &self.elf_hashes,
         )
         .compile(&self.api, &self.cache, &self.driver_version)?;
@@ -1580,14 +1819,14 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Stages `tokens`, `pos`, optional `extra` (`(i32, addr)` pairs such as `a_in` or
-    /// `ctx_cursor`) and every PLE layer's n-gram rows directly into `stage_io`, then sends them
-    /// in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
+    /// Stages `tokens`, `pos`, optional `extra` (`(&[i32], addr)` slices such as `a_in`,
+    /// `ctx_cursor` or `mtp_ctx_ids`) and every PLE layer's n-gram rows directly into `stage_io`,
+    /// then sends them in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
     fn upload_step_inputs(
         &mut self,
         tokens: &[i32],
         pos: u64,
-        extra: &[(i32, u64)],
+        extra: &[(&[i32], u64)],
         ctx: &mut Option<PleContext>,
         advance_ctx: bool,
     ) -> Result<(), String> {
@@ -1622,8 +1861,8 @@ impl Qwen4Engine {
         };
         push_i32s(tokens, ids_addr)?;
         push_i32s(&[pos as i32], cur_addr)?;
-        for &(val, addr) in extra {
-            push_i32s(&[val], addr)?;
+        for &(vals, addr) in extra {
+            push_i32s(vals, addr)?;
         }
         if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
             let nbytes = tokens.len() * p.dim * 2;
@@ -1804,25 +2043,28 @@ impl Qwen4Engine {
 
     /// Runs the prompt through every layer in ladder tiles and the last row through the readout;
     /// with `drafter`, also the drafter's taps and context pass of every tile.
-    /// Returns the state parity the first decode step reads, the milliseconds spent compiling
-    /// tile recipes, the launches, and whether the request was cancelled between tiles.
+    /// Returns `(parity, compile_ms, launches, cancelled, r_last)`.
     fn prefill(
         &mut self,
         prompt: &[i32],
         ctx: &mut Option<PleContext>,
         cancel: Option<&AtomicBool>,
         drafter: bool,
-    ) -> Result<(bool, f64, u64, bool), String> {
+    ) -> Result<(bool, f64, u64, bool, u64), String> {
         let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile)?;
         let rw = hc_stream_width(&self.spec);
         let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
         let n_layers = self.spec.n_layers as usize;
-        // `(tapped layer, tap buffer)` of the drafter's context
+        let is_mtp = drafter && self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx);
+        let is_dflash2 = drafter && self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2);
+        // `(tapped layer, tap buffer)` of the DFlash2 drafter's context
         let mut taps = Vec::new();
-        if drafter {
+        if is_dflash2 {
             let sr = self.spec_rt.as_ref().ok_or("qwen4: no drafter loaded")?;
-            for (i, &l) in sr.dflash2.cfg.taps.iter().enumerate() {
-                taps.push((l, self.addrs.scratch(&format!("df_tap{i}"))?));
+            if let Q4Drafter::DFlash2 { dflash2: d, .. } = &sr.drafter {
+                for (i, &l) in d.cfg.taps.iter().enumerate() {
+                    taps.push((l, self.addrs.scratch(&format!("df_tap{i}"))?));
+                }
             }
         }
         let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
@@ -1831,7 +2073,7 @@ impl Qwen4Engine {
         for &t in &tiles {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync()?;
-                return Ok((parity, compile_ms, launches, true));
+                return Ok((parity, compile_ms, launches, true, 0));
             }
             compile_ms += self.ensure_tile(t)?;
             let slice = &prompt[pos..pos + t as usize];
@@ -1841,11 +2083,21 @@ impl Qwen4Engine {
                 self.report_tile(pos as u64, pt, drafter);
             }
             tiles_done.push(t);
-            let extra = if drafter {
-                vec![(pos as i32, self.addrs.scratch("ctx_cursor")?)]
+            let ctx_cur = [pos as i32];
+            let mtp_ids: Vec<i32> = if is_mtp {
+                (0..t as usize)
+                    .map(|i| prompt.get(pos + i + 1).copied().unwrap_or(0))
+                    .collect()
             } else {
                 Vec::new()
             };
+            let mut extra: Vec<(&[i32], u64)> = Vec::new();
+            if drafter {
+                extra.push((&ctx_cur[..], self.addrs.scratch("ctx_cursor")?));
+            }
+            if is_mtp {
+                extra.push((&mtp_ids[..], self.addrs.scratch("mtp_ctx_ids")?));
+            }
             self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
 
             let tr = &self.tiles[&t];
@@ -1896,19 +2148,29 @@ impl Qwen4Engine {
                     launches += 1;
                 }
             }
-            if drafter {
+            if is_dflash2 {
                 let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
-                sr.dflash2.launch_ctx(
-                    &self.dev,
-                    &self.spec,
-                    &self.cache,
-                    &self.driver_version,
-                    &self.elf_hashes,
-                    self.lmax,
-                    pos as u64,
-                    t,
-                    None,
-                )?;
+                if let Q4Drafter::DFlash2 { dflash2: d, .. } = &mut sr.drafter {
+                    d.launch_ctx(
+                        &self.dev,
+                        &self.spec,
+                        &self.cache,
+                        &self.driver_version,
+                        &self.elf_hashes,
+                        self.lmax,
+                        pos as u64,
+                        t,
+                        None,
+                    )?;
+                    launches += 1;
+                }
+            }
+            if is_mtp {
+                let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
+                let m = self
+                    .addrs
+                    .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
+                self.launch(r, &m)?;
                 launches += 1;
             }
             last = (r_bufs[cur], t);
@@ -1925,18 +2187,32 @@ impl Qwen4Engine {
         if let Some(&pt) = tiles_done.last() {
             self.report_tile(pos as u64, pt, drafter);
         }
-        Ok((parity, compile_ms, launches + 1, false))
+        Ok((parity, compile_ms, launches + 1, false, r_last))
     }
 
     /// The live record's prefill progress: `done` prompt rows are in, the last of them by a tile
     /// of `t` rows (with the drafter's passes when `drafter`).
     fn report_tile(&self, done: u64, t: u64, drafter: bool) {
-        let dc = self.spec_rt.as_ref().filter(|_| drafter).map(|s| &s.dflash2.cfg);
+        let (dc, is_mtp) = match self.spec_rt.as_ref().filter(|_| drafter).map(|s| &s.drafter) {
+            Some(Q4Drafter::DFlash2 { dflash2: d, mtp_gate }) => (Some(&d.cfg), mtp_gate.is_some()),
+            Some(Q4Drafter::Mtp { .. }) => (None, true),
+            None => (None, false),
+        };
         self.live.prefill_tile(
             done,
-            readout::tile_launches(&self.spec, &self.ple_layers, dc),
+            readout::tile_launches(&self.spec, &self.ple_layers, dc, is_mtp),
             readout::tile_key(t, drafter),
-            || readout::prefill_tile(&self.spec, &self.ple_layers, t, self.lmax, self.nch, dc),
+            || {
+                readout::prefill_tile(
+                    &self.spec,
+                    &self.ple_layers,
+                    t,
+                    self.lmax,
+                    self.nch,
+                    dc,
+                    is_mtp,
+                )
+            },
         );
     }
 
@@ -1952,6 +2228,7 @@ impl Qwen4Engine {
         prompt_len: u64,
         first: i32,
         mut parity: bool,
+        r_last: u64,
         ctx: &mut Option<PleContext>,
         budget: &mut SequenceBudget,
         eos_ids: &[i32],
@@ -1959,23 +2236,115 @@ impl Qwen4Engine {
         cancel: Option<&AtomicBool>,
         emit_tok: &mut dyn FnMut(i32),
     ) -> Result<SpecRun, String> {
-        let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
-        let block = sr.block as usize;
-        let ks = sr.ks();
+        let (block, ks, cost, method_name, has_gate) = {
+            let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
+            (
+                sr.block as usize,
+                sr.ks(),
+                std::mem::take(&mut sr.cost),
+                sr.method_name(),
+                sr.has_mtp_gate(),
+            )
+        };
         // a request may pin one of the loaded widths (width measurements)
         let pinned = params.spec_k.or(params.force_draft_k).filter(|k| ks.contains(k));
-        let mut policy = WidthPolicy::with_cost(&ks, std::mem::take(&mut sr.cost));
-        let drafts = sr
-            .dflash2
-            .launch_block0(&self.dev, &mut self.stage_io, first, prompt_len as i32)?;
-        let mut ids = vec![first];
-        ids.extend_from_slice(&drafts);
-        ids.resize(block, *ids.last().expect("the anchor"));
+        let mut policy = WidthPolicy::with_cost(&ks, cost);
+        let wide_ks: Vec<u64> = if ks.len() >= 2 { ks[1..].to_vec() } else { ks.clone() };
+        let mut policy_wide = WidthPolicy::new(&wide_ks);
+        let mut agree = false;
+        let mut ids = match &mut self.spec_rt.as_mut().expect("drafter").drafter {
+            Q4Drafter::DFlash2 { dflash2: d, mtp_gate } => {
+                let drafts =
+                    d.launch_block0(&self.dev, &mut self.stage_io, first, prompt_len as i32)?;
+                let mut v = vec![first];
+                v.extend_from_slice(&drafts);
+                v.resize(block, *v.last().expect("the anchor"));
+                if let Some(first_r) = mtp_gate.as_ref() {
+                    let tok0_addr = self.addrs.scratch("mtp_tok0")?;
+                    let cur0_addr = self.addrs.scratch("mtp_cur0")?;
+                    let first_ids_addr = self.addrs.scratch("mtp_first_ids")?;
+                    let buf = self.stage_io.as_mut_slice();
+                    buf[0..4].copy_from_slice(&first.to_le_bytes());
+                    buf[IO_ALIGN..IO_ALIGN + 4]
+                        .copy_from_slice(&((prompt_len - 1) as i32).to_le_bytes());
+                    let xfers = [(0, 4, tok0_addr), (IO_ALIGN, 4, cur0_addr)];
+                    self.dev
+                        .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+                        .map_err(|e| format!("qwen4 mtp-gate: copy first inputs: {e}"))?;
+                    let m = self
+                        .addrs
+                        .layer_bindings(first_r, 0, parity, &[("R_last", r_last)])?;
+                    first_r
+                        .launch_checked(&self.dev, &m)
+                        .map_err(|e| format!("launch {}: {e}", first_r.name))?;
+                    self.dev
+                        .enqueue_d2h_compute(first_ids_addr, 8, &mut self.stage_io, 0)
+                        .map_err(|e| format!("qwen4 mtp-gate: enqueue first D2H: {e}"))?;
+                    // SAFETY: the compute stream belongs to `self.dev`.
+                    unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
+                        .map_err(|e| format!("qwen4 mtp-gate: sync first: {e}"))?;
+                    let s = self.stage_io.as_slice();
+                    let mtp_d1 = i32::from_le_bytes([s[4], s[5], s[6], s[7]]);
+                    agree = v.get(1).copied() == Some(mtp_d1);
+                }
+                v
+            }
+            Q4Drafter::Mtp { cfg, first: first_r } => {
+                let tok0_addr = self.addrs.scratch("mtp_tok0")?;
+                let cur0_addr = self.addrs.scratch("mtp_cur0")?;
+                let cur_big_addr = if cfg.has_rec() {
+                    Some(self.addrs.scratch("mtp_cur_big")?)
+                } else {
+                    None
+                };
+                let first_ids_addr = self.addrs.scratch("mtp_first_ids")?;
+                let buf = self.stage_io.as_mut_slice();
+                let mut xfers = Vec::with_capacity(3);
+                buf[0..4].copy_from_slice(&first.to_le_bytes());
+                xfers.push((0, 4, tok0_addr));
+                buf[IO_ALIGN..IO_ALIGN + 4]
+                    .copy_from_slice(&((prompt_len - 1) as i32).to_le_bytes());
+                xfers.push((IO_ALIGN, 4, cur0_addr));
+                if let Some(addr) = cur_big_addr {
+                    buf[2 * IO_ALIGN..2 * IO_ALIGN + 4]
+                        .copy_from_slice(&(prompt_len as i32).to_le_bytes());
+                    xfers.push((2 * IO_ALIGN, 4, addr));
+                }
+                self.dev
+                    .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+                    .map_err(|e| format!("qwen4 mtp: copy first-block inputs: {e}"))?;
+                let m = self
+                    .addrs
+                    .layer_bindings(first_r, 0, parity, &[("R_last", r_last)])?;
+                first_r
+                    .launch_checked(&self.dev, &m)
+                    .map_err(|e| format!("launch {}: {e}", first_r.name))?;
+                self.dev
+                    .enqueue_d2h_compute(first_ids_addr, block * 4, &mut self.stage_io, 0)
+                    .map_err(|e| format!("qwen4 mtp: enqueue first-block D2H: {e}"))?;
+                // SAFETY: the compute stream belongs to `self.dev`.
+                unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
+                    .map_err(|e| format!("qwen4 mtp: sync first-block: {e}"))?;
+                self.stage_io.as_slice()[..block * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from_le_bytes(c))
+                    .collect()
+            }
+        };
         let a_bufs = (
             self.addrs.scratch("a_out")?,
             self.addrs.scratch("emitted")?,
             self.addrs.scratch("next_ids")?,
         );
+        let gate_buf = if has_gate {
+            Some(self.addrs.scratch("mtp_gate_id")?)
+        } else {
+            None
+        };
+        let (mut g_ag_n, mut g_ag_hit, mut g_ag_acc) = (0u64, 0u64, 0u64);
+        let (mut g_dis_n, mut g_dis_hit, mut g_dis_acc) = (0u64, 0u64, 0u64);
         let mut run = SpecRun {
             hist: vec![0; block],
             tested: vec![0; block],
@@ -1992,26 +2361,44 @@ impl Qwen4Engine {
                 break;
             }
             // the width of this step: `rows` = the anchor and `k` drafts
-            let k = pinned.unwrap_or_else(|| policy.choose(block as u64));
+            let k = pinned.unwrap_or_else(|| {
+                if has_gate {
+                    let wide = if ks.len() >= 2 {
+                        policy_wide.choose(block as u64)
+                    } else {
+                        ks[0]
+                    };
+                    crate::core::qwen4::q4_mtp_gate_width_checked(agree, ks[0], wide)
+                } else {
+                    policy.choose(block as u64)
+                }
+            });
             let w = ks.iter().position(|&x| x == k).unwrap_or(0);
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
             let a_in_addr = self.addrs.scratch("a_in")?;
-            self.upload_step_inputs(&ids[..rows], cursor, &[(a_in, a_in_addr)], ctx, false)?;
+            let a_in_arr = [a_in];
+            self.upload_step_inputs(&ids[..rows], cursor, &[(&a_in_arr[..], a_in_addr)], ctx, false)?;
             let sr = self.spec_rt.as_ref().expect("drafter");
             let width = &sr.widths[w];
-            self.live.launch_begin_with(readout::step_key(rows as u64, true), || {
-                readout::spec_step(&self.spec, &sr.dflash2.cfg, rows as u64, self.lmax, self.nch)
+            self.live.launch_begin_with(readout::step_key(rows as u64, true), || match &sr.drafter {
+                Q4Drafter::DFlash2 { dflash2: d, .. } => {
+                    readout::spec_step(&self.spec, &d.cfg, rows as u64, self.lmax, self.nch)
+                }
+                Q4Drafter::Mtp { cfg, .. } => {
+                    readout::spec_mtp_step(&self.spec, rows as u64, cfg.kd, cfg.nvd, self.lmax, self.nch)
+                }
             });
             let off_emitted = IO_ALIGN;
             let off_next = off_emitted + (rows * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
+            let off_gate = off_next + (block * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let t_step = Instant::now();
             width
                 .step
                 .launch_prepared(&self.dev, &width.launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", width.step.name))?;
-            // Queue all three tiny step outputs on the compute stream before a single sync.
+            // Queue all tiny step outputs on the compute stream before a single sync.
             self.dev
                 .enqueue_d2h_compute(a_bufs.0, 4, &mut self.stage_io, 0)
                 .and_then(|()| {
@@ -2021,6 +2408,14 @@ impl Qwen4Engine {
                 .and_then(|()| {
                     self.dev
                         .enqueue_d2h_compute(a_bufs.2, block * 4, &mut self.stage_io, off_next)
+                })
+                .and_then(|()| {
+                    if let Some(gb_addr) = gate_buf {
+                        self.dev
+                            .enqueue_d2h_compute(gb_addr, 4, &mut self.stage_io, off_gate)
+                    } else {
+                        Ok(())
+                    }
                 })
                 .map_err(|e| format!("qwen4: enqueue step outputs D2H: {e}"))?;
             self.live.launch_submitted();
@@ -2049,10 +2444,31 @@ impl Qwen4Engine {
                 .iter()
                 .map(|&c| i32::from_le_bytes(c))
                 .collect();
+            let next_agree = if gate_buf.is_some() {
+                let mtp_d1 = i32::from_le_bytes(io[off_gate..off_gate + 4].try_into().unwrap());
+                next.get(1).copied() == Some(mtp_d1)
+            } else {
+                false
+            };
+            if has_gate {
+                if agree {
+                    g_ag_n += 1;
+                    g_ag_hit += u64::from(a > 0);
+                    g_ag_acc += a as u64;
+                    if wide_ks.contains(&k) {
+                        policy_wide.observe(k, a, step_ms);
+                    }
+                } else {
+                    g_dis_n += 1;
+                    g_dis_hit += u64::from(a > 0);
+                    g_dis_acc += a as u64;
+                }
+            }
             if let Some(c) = ctx.as_mut() {
                 c.advance(&ids[..=a]);
             }
             policy.observe(k, a, step_ms);
+            agree = next_agree;
             run.drafted += k;
             run.accepted += a as u64;
             run.hist[a] += 1;
@@ -2077,7 +2493,7 @@ impl Qwen4Engine {
             if self.verbose && run.steps.is_multiple_of(WINDOW) {
                 let toks = cursor + a as u64 + 1 - window.0;
                 eprintln!(
-                    "[gaudium] qwen4 dflash2 positions {}..{}: {:.2} tok/step, P(first draft) {:.2}",
+                    "[gaudium] qwen4 {method_name} positions {}..{}: {:.2} tok/step, P(first draft) {:.2}",
                     window.0,
                     window.0 + toks,
                     toks as f64 / WINDOW as f64,
@@ -2092,6 +2508,15 @@ impl Qwen4Engine {
             a_in = a as i32;
             cursor += a as u64 + 1;
             ids = next;
+        }
+        if has_gate && self.verbose {
+            eprintln!(
+                "[gaudium] qwen4 mtp-gate: agree {g_ag_n} steps (P(d1)={:.2}, {:.2} acc/step) | disagree {g_dis_n} steps (P(d1)={:.2}, {:.2} acc/step)",
+                g_ag_hit as f64 / g_ag_n.max(1) as f64,
+                g_ag_acc as f64 / g_ag_n.max(1) as f64,
+                g_dis_hit as f64 / g_dis_n.max(1) as f64,
+                g_dis_acc as f64 / g_dis_n.max(1) as f64,
+            );
         }
         if let Some(sr) = self.spec_rt.as_mut() {
             sr.cost = policy.into_cost();
@@ -2110,7 +2535,7 @@ impl Qwen4Engine {
         match self.spec_rt.as_ref().filter(|_| use_spec) {
             Some(s) => {
                 let ks: Vec<String> = s.ks().iter().map(u64::to_string).collect();
-                format!("dflash2 K={} BF16 {sampling}", ks.join(","))
+                format!("{} K={} BF16 {sampling}", s.method_name(), ks.join(","))
             }
             None => format!("K=0 BF16 {sampling}"),
         }
@@ -2201,7 +2626,7 @@ impl Qwen4Engine {
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
-        let (mut parity, compile_ms, mut launches, cancelled) =
+        let (mut parity, compile_ms, mut launches, cancelled, r_last) =
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec)?;
         let mut report = GenReport {
             prompt_tokens: prompt_ids.len(),
@@ -2252,6 +2677,7 @@ impl Qwen4Engine {
                 prompt_len,
                 first,
                 parity,
+                r_last,
                 &mut ctx,
                 &mut budget,
                 &eos_ids,
@@ -2276,13 +2702,17 @@ impl Qwen4Engine {
                 report.accept_per_pos.push(hits as f64 / run.tested[i].max(1) as f64);
             }
             if self.verbose {
+                let method = self
+                    .spec_rt
+                    .as_ref()
+                    .map_or("spec", Q4Spec::method_name);
                 let ks = self.spec_rt.as_ref().map(Q4Spec::ks).unwrap_or_default();
                 let used: Vec<String> = ks
                     .iter()
                     .zip(&run.width_steps)
                     .map(|(k, n)| format!("K={k} x{n}"))
                     .collect();
-                eprintln!("[gaudium] qwen4 dflash2 widths: {}", used.join(", "));
+                eprintln!("[gaudium] qwen4 {method} widths: {}", used.join(", "));
             }
         }
         let fast_greedy_tok = (params.temperature <= 0.0 && params.logprobs.is_none())
@@ -2357,8 +2787,12 @@ impl Qwen4Engine {
                 report.decode_tok_s
             );
             if report.drafted > 0 {
+                let method = self
+                    .spec_rt
+                    .as_ref()
+                    .map_or("spec", Q4Spec::method_name);
                 eprintln!(
-                    "[gaudium] qwen4 dflash2: accepted {}/{} drafts ({:.2} per step), P(accept | position) {:?}",
+                    "[gaudium] qwen4 {method}: accepted {}/{} drafts ({:.2} per step), P(accept | position) {:?}",
                     report.draft_accepted,
                     report.drafted,
                     report.draft_accepted as f64 / steps.max(1) as f64,
@@ -2402,7 +2836,7 @@ impl GenEngine for Qwen4Engine {
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
         let s = self.spec_rt.as_ref()?;
         Some(crate::engine::qwen3::spec::readout::SpecInfo {
-            method: "dflash2",
+            method: s.method_name(),
             draft_k: s.ks(),
             // sampled requests decode at K = 0 (`verified::q4_spec_path`)
             samples: false,
@@ -2490,7 +2924,7 @@ mod tests {
         let (lmax, nch) = (KV_CHUNK, 1);
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, &[]);
         let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let mut next = 0u64;
         let addrs = Addrs::assign(&plan, &mut |_, _| {
@@ -2654,7 +3088,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, &[]);
         let mut plan =
             Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let sg = build_q4_spec_dflash2_step_graph(&spec, &dc, lmax, nch, dc.block, dc.block, &[]);
@@ -2810,10 +3244,10 @@ mod tests {
         assert!(k0 > 2e9 && k0 < 15e9, "K=0 step weights {k0}");
         assert!(sp2 > k0 && sp > sp2, "spec step weights {sp} / {sp2} vs {k0}");
         let ple = validated_ple_layers(&spec).unwrap();
-        let tile = readout::prefill_tile(&spec, &ple, 64, lmax, nch, Some(&dc));
+        let tile = readout::prefill_tile(&spec, &ple, 64, lmax, nch, Some(&dc), false);
         assert!(tile.total() > k0);
         assert_eq!(
-            readout::tile_launches(&spec, &ple, Some(&dc)),
+            readout::tile_launches(&spec, &ple, Some(&dc), false),
             2 + spec.n_layers + ple.len() as u64 + dc.taps.len() as u64 + 1
         );
         assert_ne!(readout::tile_key(64, true), readout::tile_key(64, false));
@@ -2960,5 +3394,252 @@ mod tests {
         let sviews = g_spec.node_io_views();
         assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_comb_norm").count(), (spec.n_layers as usize) * 2);
         assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_combine").count(), 0);
+    }
+
+    fn spec_35b_mtp() -> ModelSpec {
+        let mut s = spec_35b();
+        let q = s.qwen4.as_mut().unwrap();
+        q.mtp_num_hidden_layers = 1;
+        q.mtp_rope_theta = s.rope_theta;
+        s
+    }
+
+    #[test]
+    fn mtp_cfg_validation_and_bounds() {
+        let spec = spec_35b_mtp();
+        let def = mtp::Q4MtpCfg::validate(&spec, &[], 0).unwrap();
+        assert_eq!(def.widths, Q4_MTP_DEFAULT_WIDTHS.to_vec());
+        assert_eq!(def.kd, 2);
+        assert_eq!(def.ckpt_slots(), 3);
+        assert_eq!(def.slack_rows, 4);
+        assert!(def.has_rec());
+
+        let k1 = mtp::Q4MtpCfg::validate(&spec, &[1], 98_304).unwrap();
+        assert_eq!(k1.widths, vec![1]);
+        assert_eq!(k1.kd, 1);
+        assert_eq!(k1.slack_rows, 2);
+        assert!(!k1.has_rec());
+        assert_eq!(k1.nvd, 98_304);
+
+        // Full vocab normalizes to 0 (reuses trunk W_lm)
+        let full = mtp::Q4MtpCfg::validate(&spec, &[2], spec.vocab).unwrap();
+        assert_eq!(full.nvd, 0);
+
+        // Refusals: bad widths, bad draft vocab, missing or excess MTP layers
+        assert!(mtp::Q4MtpCfg::validate(&spec, &[0], 0).is_err());
+        assert!(mtp::Q4MtpCfg::validate(&spec, &[mtp::Q4_MTP_MAX_DRAFTS + 1], 0).is_err());
+        assert!(mtp::Q4MtpCfg::validate(&spec, &[1], 1000).is_err());
+        assert!(mtp::Q4MtpCfg::validate(&spec, &[1], spec.vocab + 128).is_err());
+
+        let mut no_mtp = spec.clone();
+        no_mtp.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 0;
+        assert!(mtp::Q4MtpCfg::validate(&no_mtp, &[], 0).is_err());
+        let mut two_mtp = spec.clone();
+        two_mtp.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 2;
+        assert!(mtp::Q4MtpCfg::validate(&two_mtp, &[], 0).is_err());
+    }
+
+    #[test]
+    fn mtp_plan_and_bindings_at_both_parities() {
+        let spec = spec_35b_mtp();
+        let mcfg = mtp::Q4MtpCfg::validate(&spec, &[1, 3], 98_304).unwrap();
+        let ple_layers = validated_ple_layers(&spec).unwrap();
+        let tile = 64u64;
+        let lmax = crate::verified::align_up(
+            crate::verified::q4_spec_rows(KV_CHUNK, mcfg.slack_rows),
+            KV_CHUNK,
+        );
+        let nch = lmax / KV_CHUNK;
+        let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
+        let head = build_q4_head_t1_graph(&spec, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, &[]);
+        let s1 = mtp::build_q4_spec_mtp_step_graph_with(
+            &spec,
+            lmax,
+            nch,
+            2,
+            mcfg.kd,
+            mcfg.ckpt_slots(),
+            mcfg.nvd,
+            true,
+            &[],
+        );
+        let s3 = mtp::build_q4_spec_mtp_step_graph_with(
+            &spec,
+            lmax,
+            nch,
+            4,
+            mcfg.kd,
+            mcfg.ckpt_slots(),
+            mcfg.nvd,
+            true,
+            &[],
+        );
+        let fg = mtp::build_q4_mtp_first_graph(&spec, lmax, nch, mcfg.kd, mcfg.nvd, &[]);
+
+        let mut plan =
+            Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
+        plan.add_step_graph(&s1);
+        plan.add_step_graph(&s3);
+        plan.add_model_graph(&fg);
+        plan.check_scratch_names().unwrap();
+
+        for w in [
+            "mtp_w_e",
+            "mtp_w_h",
+            "mtp_W_fc_e",
+            "mtp_W_fc_h",
+            "mtp_F_hc_norm_w",
+            "mtp_F_hc_W_dn",
+            "mtp_F_hc_W_up",
+            "mtp_W_lmd",
+            "mtp_dv_ids",
+            "mtp_fpos",
+            "mtp_fz_k",
+            "mtp_fz_v",
+            "mtp_fz_ik",
+            "mtp_zero",
+            "M_W_qg",
+            "M_EW12",
+        ] {
+            assert!(plan.weights.contains_key(w), "missing MTP weight {w}");
+            assert!(mtp::is_q4_mtp_weight(w), "is_q4_mtp_weight({w})");
+        }
+        for kv in ["M_kcache", "M_vcache", "M_ikcache", "M_ibcache"] {
+            assert!(plan.kv.contains_key(kv), "missing MTP KV cache {kv}");
+            assert!(mtp::is_q4_mtp_kv(kv), "is_q4_mtp_kv({kv})");
+        }
+
+        let mut next = 0u64;
+        let addrs = Addrs::assign(&plan, &mut |_, _| {
+            next += 1;
+            Ok(next)
+        })
+        .unwrap();
+        for g in [&s1, &s3] {
+            let n = names(g);
+            let m0 = addrs.step_names("mtp", n.iter().map(String::as_str), false).unwrap();
+            let m1 = addrs.step_names("mtp", n.iter().map(String::as_str), true).unwrap();
+            assert!(distinct(&m0) && distinct(&m1));
+            assert_eq!(m0["L0_S_ckpt"], m1["L0_S_in"]);
+            assert_eq!(m1["L0_S_ckpt"], m0["L0_S_in"]);
+            assert_eq!(m0["L1_ps_ck"], m1["L1_ps_in"]);
+        }
+        let fn_names = names(&fg);
+        let fm = addrs
+            .layer_names("mtp_first", fn_names.iter().map(String::as_str), 0, false, &[("R_last", 9_000_001)])
+            .unwrap();
+        assert!(distinct(&fm));
+        let cn = names(tg.mtp_ctx.as_ref().unwrap());
+        let cm = addrs
+            .layer_names("mtp_ctx", cn.iter().map(String::as_str), 0, false, &[("R_in", 9_000_002)])
+            .unwrap();
+        assert!(distinct(&cm));
+
+        // Byte model & tile launches
+        let m2 = readout::spec_mtp_step(&spec, 2, mcfg.kd, mcfg.nvd, lmax, nch);
+        let m4 = readout::spec_mtp_step(&spec, 4, mcfg.kd, mcfg.nvd, lmax, nch);
+        assert!(m4.total() > m2.total());
+        assert_eq!(
+            readout::tile_launches(&spec, &ple_layers, None, true),
+            2 + spec.n_layers + ple_layers.len() as u64 + 1
+        );
+        // DFlash2's `zero_slot` must never be claimed as an MTP weight.
+        assert!(!mtp::is_q4_mtp_weight("zero_slot"));
+        let (_, _, df_plan, ..) = planned_spec();
+        assert!(df_plan.weights.keys().all(|k| !mtp::is_q4_mtp_weight(k)));
+    }
+
+    #[test]
+    fn mtp_options_refuse_tree_and_allow_chain() {
+        let base = EngineConfig::new("model".into(), "kernels".into());
+        let mut chain = base.clone();
+        chain.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+            method: SpecMethod::Mtp {
+                reference: Vec::new(),
+                tree: None,
+                draft_vocab: 0,
+            },
+            draft_k: vec![1, 2, 3],
+        });
+        assert!(check_options(&chain).is_ok());
+
+        let mut tree = base.clone();
+        tree.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+            method: SpecMethod::Mtp {
+                reference: Vec::new(),
+                tree: Some(crate::tree::parse_tree_spec("4:1-2@2").unwrap()),
+                draft_vocab: 0,
+            },
+            draft_k: vec![6],
+        });
+        assert!(check_options(&tree).unwrap_err().contains("--tree"));
+
+        let mut gate_no_df = base.clone();
+        gate_no_df.step.mtp_gate = true;
+        assert!(check_options(&gate_no_df).unwrap_err().contains("--mtp-gate"));
+
+        let mut gate_df = base;
+        gate_df.step.mtp_gate = true;
+        gate_df.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+            method: SpecMethod::DFlash2 {
+                draft_model: "df".into(),
+            },
+            draft_k: vec![1, 3, 7],
+        });
+        assert!(check_options(&gate_df).is_ok());
+        assert_eq!(crate::core::qwen4::q4_mtp_gate_width_checked(false, 1, 7), 1);
+        assert_eq!(crate::core::qwen4::q4_mtp_gate_width_checked(true, 1, 7), 7);
+    }
+
+    #[test]
+    fn mtp_gate_plan_and_bindings_at_both_parities() {
+        let spec = spec_35b_mtp();
+        let mut dc = drafter_cfg();
+        dc.check_target(&spec).unwrap();
+        dc.nvd = 98_304;
+        let ple_layers = validated_ple_layers(&spec).unwrap();
+        let tile = 64u64;
+        let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(KV_CHUNK, dc.block), KV_CHUNK);
+        let nch = lmax / KV_CHUNK;
+        let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
+        let head = build_q4_head_t1_graph(&spec, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, &[]);
+        let sg = graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
+            &spec, &dc, lmax, nch, 4, dc.block, true, &[],
+        );
+        let fg = mtp::build_q4_mtp_first_graph_with_head(
+            &spec,
+            lmax,
+            nch,
+            1,
+            dc.nvd,
+            dflash2::DV_HEAD,
+            dflash2::DV_IDS,
+            &[],
+        );
+        let b0 = dflash2::build_block0_graph(&spec, &dc, lmax, &[]);
+        let ctx = dflash2::build_ctx_graph(&spec, &dc, tile, lmax, &[]);
+        let mut plan =
+            Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
+        plan.add_step_graph(&sg);
+        plan.add_model_graph(&fg);
+        plan.add_model_graph(&b0);
+        plan.add_model_graph(&ctx);
+        plan.check_scratch_names().unwrap();
+        // Shares DFlash2's draft-vocab head (`df_W_lmd`) without duplicating `mtp_W_lmd`.
+        assert!(plan.weights.contains_key(dflash2::DV_HEAD));
+        assert!(!plan.weights.contains_key("mtp_W_lmd"));
+        assert!(plan.scratch.contains_key("mtp_gate_id"));
+        let mut next = 0u64;
+        let addrs = Addrs::assign(&plan, &mut |_, _| {
+            next += 1;
+            Ok(next)
+        })
+        .unwrap();
+        let n = names(&sg);
+        let m0 = addrs.step_names("df_mtpg", n.iter().map(String::as_str), false).unwrap();
+        let m1 = addrs.step_names("df_mtpg", n.iter().map(String::as_str), true).unwrap();
+        assert!(distinct(&m0) && distinct(&m1));
     }
 }

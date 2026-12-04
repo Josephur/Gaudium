@@ -943,8 +943,8 @@ Generate options:
                         control-token block at the lowest EOS id (multiple of 128; 0 =
                         the full vocabulary; or GAUDIUM_DRAFT_VOCAB). Default: the full
                         vocabulary for dspine (as an FP8 copy of the readout when the
-                        drafter's FP8 table has its site) and for mtp, 98304 for
-                        dflash2. A token outside the subset is never drafted (a large
+                        drafter's FP8 table has its site) and for non-Qwen4 mtp, 98304
+                        for dflash2 and Qwen4-MoE mtp. A token outside the subset is never drafted (a large
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
@@ -1051,6 +1051,9 @@ Generate options:
                         build that takes its per-row gate scalars as vector loads
                         (bit-identical; default, or GAUDIUM_GDN_FAST_ROWS: on when that
                         kernel and the step glue library are in the kernels directory)
+  --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a
+                        1-row native MTP head alongside DFlash2 and verify wide when MTP
+                        agrees with DFlash2's first draft, narrow when it disagrees
   --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:
                         the next step is queued while the current one runs, its token
                         fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same

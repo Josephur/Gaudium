@@ -139,7 +139,7 @@ pub fn hc_stream_width(spec: &ModelSpec) -> u64 {
 
 /// The widened stream width of `hc` streams of `hid` channels (`verified::q4_hc_stream_dim`,
 /// the function [`hc_stream_width`] checks at load).
-fn hc_width(hc: u64, hid: u64) -> u64 {
+pub(super) fn hc_width(hc: u64, hid: u64) -> u64 {
     crate::verified::q4_hc_stream_dim(hc, hid)
         .expect("ModelSpec::validate already checked Qwen4 HC dims")
 }
@@ -648,12 +648,7 @@ pub fn append_q4_qsa_sublayer(
     let kvd = spec.kv_dim();
     let iqk_dim = (q4.indexer_n_heads + q4.indexer_kv_heads) * q4.indexer_head_dim;
     let id = q4.indexer_head_dim;
-    let nblk = q4.indexer_budget / q4.indexer_compress_ratio;
-    let g_slots = qsa_gather_slots_checked(nblk).expect("QSA gather slots overflow");
     let nb = lmax / q4.indexer_compress_ratio;
-    let nw = lmax.div_ceil(2048);
-    let nbw = nb.div_ceil(2048);
-    let bt = nkv * t;
     let cache_b = nkv * nch;
 
     // 1. Q+gate, K, V, and indexer QK projections
@@ -747,6 +742,47 @@ pub fn append_q4_qsa_sublayer(
         &zero_coff,
     );
 
+    // 4..12. Gathered QSA sparse core (`qsa_dot` -> `qsa_score` -> `qsa_select` -> `qsa_gather` ->
+    // MME QK/PV -> `qsa_sp_softmax` -> `qsa_sp_out` -> `attn_post_f32` -> `W_o`).
+    append_q4_qsa_core_at(
+        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, 0, wpfx, spfx, t, lmax,
+    )
+}
+
+/// Gathered QSA sparse attention core starting from prepped queries (`qb`, `qi`), output gate
+/// (`qg`), and caches (`kcache`, `vcache`, `ibcache`) at `cursor + coff` (`coff` is signed `i32`
+/// bit-cast to `u32`, e.g. `0` for in-place passes or `u32::MAX` (`-1`) for the accepted row of
+/// an MTP catch-up anchored at `cursor_out`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_q4_qsa_core_at(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qb: TensorId,
+    qi: TensorId,
+    qg: TensorId,
+    kcache: TensorId,
+    vcache: TensorId,
+    ibcache: TensorId,
+    cursor: TensorId,
+    coff: u32,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+    lmax: u64,
+) -> TensorId {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let nh = spec.n_heads;
+    let nkv = spec.n_kv_heads;
+    let dh = spec.head_dim;
+    let gq = nh / nkv;
+    let nblk = q4.indexer_budget / q4.indexer_compress_ratio;
+    let g_slots = qsa_gather_slots_checked(nblk).expect("QSA gather slots overflow");
+    let nb = lmax / q4.indexer_compress_ratio;
+    let nw = lmax.div_ceil(2048);
+    let nbw = nb.div_ceil(2048);
+    let bt = nkv * t;
+
     // 4. Indexer block scores: isc {NB, 4T} = qi {128, 4T} @ ibcache^T {NB, 128}
     let isc = gb.add_intermediate(
         format!("{spfx}isc"),
@@ -757,7 +793,7 @@ pub fn append_q4_qsa_sublayer(
 
     // 5. ReLU-sum across 4 indexer heads -> iss {NB, T}
     let iss = gb.add_intermediate(format!("{spfx}iss"), SynDataType::Float, &[nb, t]);
-    let qsa_sel_params = u32_params(&[0u32, 0u32, nblk as u32]); // coff=0, mode=0, nblk
+    let qsa_sel_params = u32_params(&[coff, 0u32, nblk as u32]); // coff, mode=0, nblk
     gb.add_node(
         "gaudium_qsa_score",
         format!("{spfx}qsa_score"),
@@ -781,7 +817,7 @@ pub fn append_q4_qsa_sublayer(
     let q2 = gb.add_intermediate(format!("{spfx}q2"), SynDataType::Bf16, &[dh, gq, bt]);
     let kg = gb.add_intermediate(format!("{spfx}kg"), SynDataType::Bf16, &[dh, g_slots, bt]);
     let vg = gb.add_intermediate(format!("{spfx}vg"), SynDataType::Bf16, &[dh, g_slots, bt]);
-    let gather_params = u32_params(&[0u32, nblk as u32]); // coff=0, nblk
+    let gather_params = u32_params(&[coff, nblk as u32]); // coff, nblk
     gb.add_node(
         "gaudium_qsa_gather",
         format!("{spfx}qsa_gather"),
@@ -801,7 +837,7 @@ pub fn append_q4_qsa_sublayer(
         SynDataType::Float,
         &[64, 2, gq, bt],
     );
-    let sp_sm_params = u32_params(&[t as u32, 0u32, nblk as u32]); // T, coff=0, nblk
+    let sp_sm_params = u32_params(&[t as u32, coff, nblk as u32]); // T, coff, nblk
     gb.add_node(
         "gaudium_qsa_sp_softmax",
         format!("{spfx}qsa_soft"),
@@ -816,7 +852,7 @@ pub fn append_q4_qsa_sublayer(
 
     // 11. Normalise and reshape into combine layout -> ao {256, GQ*T, NKV}
     let ao = gb.add_intermediate(format!("{spfx}ao"), SynDataType::Float, &[dh, gq * t, nkv]);
-    let sp_out_params = u32_params(&[t as u32, 0u32, 0u32]); // T, coff=0, dlim=0
+    let sp_out_params = u32_params(&[t as u32, coff, 0u32]); // T, coff, dlim=0
     gb.add_node(
         "gaudium_qsa_sp_out",
         format!("{spfx}qsa_out"),
@@ -1335,29 +1371,34 @@ pub fn build_q4_spec_dflash2_step_graph(
     build_q4_spec_dflash2_step_graph_with(spec, dc, lmax, nch, t, ns, false, elf_hashes)
 }
 
-/// [`build_q4_spec_dflash2_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).
+/// Outputs of the target trunk verify + chain-accept section shared by every speculative step.
+pub(super) struct SpecTrunkVerify {
+    pub layer_out: Vec<TensorId>,
+    pub cursor: TensorId,
+    pub depth: TensorId,
+    pub tokens: TensorId,
+    pub a_out: TensorId,
+    pub cursor_out: TensorId,
+}
+
+/// Appends the full Qwen4 target trunk verify (`t` rows, `ns` checkpoint slots), final mixer,
+/// LM head, argmax, and `gaudium_accept_t` chain acceptance onto `gb`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_q4_spec_dflash2_step_graph_with(
+pub(super) fn append_q4_spec_trunk_verify(
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
-    dc: &DFlash2Cfg,
     lmax: u64,
     nch: u64,
     t: u64,
     ns: u64,
     gdn_fast: bool,
-    elf_hashes: &[(String, String)],
-) -> GraphBuilder {
+) -> SpecTrunkVerify {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
-
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_T{t}_C{nch}"));
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
 
     let i32s = SynDataType::Int32;
     let ids = gb.add_persistent_tensor("ids", i32s, &[t]);
@@ -1386,7 +1427,7 @@ pub fn build_q4_spec_dflash2_step_graph_with(
                 &[q4.ple_embed_dim, t],
             );
             r = append_ple_sublayer(
-                &mut gb,
+                gb,
                 r,
                 pending_xn.take(),
                 ple_emb,
@@ -1416,7 +1457,7 @@ pub fn build_q4_spec_dflash2_step_graph_with(
             ("F_hc_norm_w".to_string(), "F_xn".to_string())
         };
         let (r_next, next_xn) = append_q4_decoder_layer(
-            &mut gb,
+            gb,
             spec,
             r,
             layer_pre_xn,
@@ -1444,15 +1485,15 @@ pub fn build_q4_spec_dflash2_step_graph_with(
     }
 
     let (h_final, _) = match pending_xn {
-        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, t),
-        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, t),
+        Some(xn) => append_hc_read_from_xn(gb, xn, "F_hc_", "F_", hid, hc, lr, false, t),
+        None => append_hc_read(gb, r, "F_hc_", "F_", hid, hc, lr, false, t),
     };
     let lm_w = if spec.tie_word_embeddings {
         "embed_table"
     } else {
         "W_lm"
     };
-    let logits = add_linear_bf16_interm(&mut gb, h_final, lm_w, hid, spec.vocab, t, "logits");
+    let logits = add_linear_bf16_interm(gb, h_final, lm_w, hid, spec.vocab, t, "logits");
     let tokens = gb.add_intermediate("tokens", i32s, &[1, t]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
 
@@ -1471,6 +1512,39 @@ pub fn build_q4_spec_dflash2_step_graph_with(
         &[],
     );
 
+    SpecTrunkVerify {
+        layer_out,
+        cursor,
+        depth,
+        tokens,
+        a_out,
+        cursor_out,
+    }
+}
+
+/// [`build_q4_spec_dflash2_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_dflash2_step_graph_with(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    ns: u64,
+    gdn_fast: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let hc = q4.hc_count;
+
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_T{t}_C{nch}"));
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
+
+    let tr = append_q4_spec_trunk_verify(&mut gb, spec, lmax, nch, t, ns, gdn_fast);
+
     // Collapse the 4 HC residual streams at each DFlash2 tap layer via branch mean -> {H, t}
     let taps: Vec<TensorId> = dc
         .taps
@@ -1479,7 +1553,7 @@ pub fn build_q4_spec_dflash2_step_graph_with(
         .map(|(i, &l)| {
             append_hc_mean(
                 &mut gb,
-                layer_out[l],
+                tr.layer_out[l],
                 &format!("df_tap_{i}"),
                 false,
                 &format!("dft{i}_"),
@@ -1491,8 +1565,94 @@ pub fn build_q4_spec_dflash2_step_graph_with(
         .collect();
 
     dflash2::append_step_drafter(
-        &mut gb, spec, dc, &taps, t, cursor, depth, tokens, a_out, cursor_out, lmax,
+        &mut gb,
+        spec,
+        dc,
+        &taps,
+        t,
+        tr.cursor,
+        tr.depth,
+        tr.tokens,
+        tr.a_out,
+        tr.cursor_out,
+        lmax,
     );
+
+    gb
+}
+
+/// Experimental DFlash2 speculative step with a 1-row native MTP gate (`mtp_gate_id {1}`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_dflash2_mtp_gate_step_graph_with(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    ns: u64,
+    gdn_fast: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let hc = q4.hc_count;
+
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_mtpg_T{t}_V{}_C{nch}", dc.nvd));
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
+
+    let tr = append_q4_spec_trunk_verify(&mut gb, spec, lmax, nch, t, ns, gdn_fast);
+    let r_last = *tr.layer_out.last().expect("at least one trunk layer");
+
+    let taps: Vec<TensorId> = dc
+        .taps
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            append_hc_mean(
+                &mut gb,
+                tr.layer_out[l],
+                &format!("df_tap_{i}"),
+                false,
+                &format!("dft{i}_"),
+                hid,
+                hc,
+                t,
+            )
+        })
+        .collect();
+
+    dflash2::append_step_drafter(
+        &mut gb,
+        spec,
+        dc,
+        &taps,
+        t,
+        tr.cursor,
+        tr.depth,
+        tr.tokens,
+        tr.a_out,
+        tr.cursor_out,
+        lmax,
+    );
+
+    let (_, d1, _, _, _) = super::mtp::append_q4_mtp_catchup_d1(
+        &mut gb,
+        spec,
+        r_last,
+        tr.tokens,
+        tr.cursor,
+        tr.a_out,
+        t,
+        nch,
+        lmax,
+        dc.nvd,
+        dflash2::DV_HEAD,
+        dflash2::DV_IDS,
+    );
+    let gate_out = gb.add_persistent_tensor("mtp_gate_id", SynDataType::Int32, &[1]);
+    gb.op_reshape("mtp_gate_out", d1, gate_out);
 
     gb
 }

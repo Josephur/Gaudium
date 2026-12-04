@@ -3,7 +3,8 @@
 
 use crate::verified::{
     q4_dflash2_heads_valid, q4_dflash2_tap_in_bounds, q4_hc_dims_valid, q4_hc_stream_dim,
-    q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_ple_bounds_ok,
+    q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_mtp_draft_vocab_ok,
+    q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
     q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse,
@@ -141,4 +142,44 @@ pub fn validate_dflash2_taps(taps: &[u64], n_layers: u64) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Validates a Qwen4 checkpoint's MTP layer count against the engine's supported cap.
+pub fn validate_q4_mtp_layers(mtp_layers: u64, max_layers: u64) -> Result<(), String> {
+    if !q4_mtp_layers_ok(mtp_layers, max_layers) {
+        return Err(format!(
+            "Qwen4Engine --spec mtp: checkpoint has {mtp_layers} MTP layer(s); supported range is 1..={max_layers}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an MTP draft chain length `kd` against the engine cap and fresh-window capacity.
+pub fn validate_q4_mtp_drafts(kd: u64, max_drafts: u64, fresh_slots: u64) -> Result<(), String> {
+    if !q4_mtp_drafts_fit(kd, max_drafts, fresh_slots) {
+        return Err(format!(
+            "Qwen4Engine --spec mtp: draft count {kd} does not fit engine cap {max_drafts} and fresh window {fresh_slots}"
+        ));
+    }
+    Ok(())
+}
+
+/// Verified position slack rows past `max_ctx` needed by an MTP step of at most `k_max` drafts.
+pub fn q4_mtp_slack_rows_checked(k_max: u64) -> Option<u64> {
+    q4_mtp_slack_rows(k_max)
+}
+
+/// Validates an MTP draft-vocabulary size (`0` = full `lm_head`, or a 128-aligned subset <= `vocab`).
+pub fn validate_q4_mtp_draft_vocab(nvd: u64, vocab: u64) -> Result<(), String> {
+    if !q4_mtp_draft_vocab_ok(nvd, vocab) {
+        return Err(format!(
+            "--draft-vocab {nvd}: must be 0 or a multiple of 128 at most the vocabulary ({vocab})"
+        ));
+    }
+    Ok(())
+}
+
+/// Verified verify-width selection for the opt-in MTP gate on Qwen4-MoE DFlash2.
+pub fn q4_mtp_gate_width_checked(agree: bool, narrow_k: u64, wide_k: u64) -> u64 {
+    q4_mtp_gate_width(agree, narrow_k, wide_k)
 }

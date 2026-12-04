@@ -636,15 +636,18 @@ impl AppState {
                 .unwrap_or(crate::verified::KvDtype::KvBf16),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
                 let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
+                let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
                 if is_q4_dflash {
                     ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                } else if is_q4_mtp {
+                    ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
                 }
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    // Qwen4-MoE DFlash2 currently verifies greedy requests only (`q4_spec_path`)
-                    samples: !is_q4_dflash,
+                    // Qwen4-MoE drafters currently verify greedy requests only (`q4_spec_path`)
+                    samples: !(is_q4_dflash || is_q4_mtp),
                     tree: None,
                     matrix: None,
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -1957,8 +1960,8 @@ fn engine_config_of(
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
             draft_k.clear();
         }
-        // and a Qwen4-MoE DFlash2 drafter its engine's set of verify widths
-        if is_qwen4 && matches!(method, SpecMethod::DFlash2 { .. }) {
+        // and Qwen4-MoE drafters their engine's set of verify widths
+        if is_qwen4 && matches!(method, SpecMethod::DFlash2 { .. } | SpecMethod::Mtp { .. }) {
             draft_k.clear();
         }
         let mut draft_k = draft_k;
