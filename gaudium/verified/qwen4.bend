@@ -1230,3 +1230,40 @@ def q4_hc_comb_norm_accepts_valid(kp, ev, sp, es):
       )
     )
   )
+
+# ============================================================================
+# Vision M-RoPE table rewrite window
+# ============================================================================
+
+# Exclusive upper row of the slot-indexed RoPE tables (`rope_c` / `rope_s`) rewritten for a Qwen4
+# vision request: covers the prompt, the decode budget, and the speculative lookahead margin,
+# capped at the planned table height `lmax` (which includes speculative slack past `max_ctx`).
+# rusty-bends: total
+def q4_vision_rope_hi(+prompt_len: Nat, +max_new: Nat, +margin: Nat, +lmax: Nat) -> Nat:
+  Nat.min(Nat.add(Nat.add(prompt_len, max_new), margin), lmax)
+
+# promise: the RoPE rewrite end row for a Qwen4 vision request never exceeds the planned table height lmax.
+# harm: rewriting rows past lmax would overflow rope_c and rope_s into the next HBM buffer.
+# catches: dropping the Nat.min(..., lmax) cap so prompt + max_new + margin runs past lmax
+law q4_vision_rope_hi_le_lmax:
+  for +p: Nat
+  for +m: Nat
+  for +margin: Nat
+  for +lmax: Nat
+  {Nat.is_le(q4_vision_rope_hi(p, m, margin, lmax), lmax) == True{} : Bool}
+
+def q4_vision_rope_hi_le_lmax(p, m, margin, lmax):
+  L.nat_min_le_r(Nat.add(Nat.add(p, m), margin), lmax)
+
+# promise: the RoPE rewrite end row for a Qwen4 vision request covers prompt, decode budget, and lookahead margin up to lmax.
+# harm: leaving decode or speculative lookahead rows with text-only positions after an image breaks token identity.
+# catches: dropping margin from the sum (returning Nat.min(Nat.add(p, m), lmax))
+law q4_vision_rope_hi_covers_need:
+  for +p: Nat
+  for +m: Nat
+  for +margin: Nat
+  for +lmax: Nat
+  {Nat.is_le(Nat.min(Nat.add(Nat.add(p, m), margin), lmax), q4_vision_rope_hi(p, m, margin, lmax)) == True{} : Bool}
+
+def q4_vision_rope_hi_covers_need(p, m, margin, lmax):
+  L.nat_le_refl(Nat.min(Nat.add(Nat.add(p, m), margin), lmax))

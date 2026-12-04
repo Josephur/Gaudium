@@ -4713,6 +4713,55 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     assert!(q.step.draft_lookup.is_none());
     let qspec = q.spec.expect("dflash2 configured");
     assert!(qspec.draft_k.is_empty());
+
+    // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
+    let vis_cfg_json = r#"{
+      "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "model_type": "qwen4_moe",
+      "image_token_id": 248056,
+      "video_token_id": 248057,
+      "vision_start_token_id": 248053,
+      "vision_end_token_id": 248054,
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 2048, "num_hidden_layers": 40,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+        "hc_count": 4, "hc_lowrank": 256,
+        "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+        "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+        "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+        "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "rope_parameters": {
+          "rope_theta": 10000000,
+          "partial_rotary_factor": 0.25,
+          "mrope_interleaved": true,
+          "mrope_section": [11, 11, 10]
+        }
+      },
+      "vision_config": {
+        "deepstack_visual_indexes": [],
+        "depth": 27, "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 1152, "in_channels": 3, "intermediate_size": 4304,
+        "num_heads": 16, "num_position_embeddings": 2304,
+        "out_hidden_size": 2048, "patch_size": 16,
+        "spatial_merge_size": 2, "temporal_patch_size": 2
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), vis_cfg_json).unwrap();
+    let mut vis_cfg = cfg;
+    vis_cfg.vision = true;
+    assert_eq!(vision_plan_of(&vis_cfg, "q4", &dir, 253_952), Some((4096, 16_384)));
+    assert_eq!(vision_plan_of(&vis_cfg, "plain", &dir, 253_952), Some((4096, 16_384)));
+    let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
+    assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
 }
 /// `gaudium.ignored` of a chat reply (empty when the reply has none).
 fn ignored_of(r: &JsonValue) -> Vec<String> {

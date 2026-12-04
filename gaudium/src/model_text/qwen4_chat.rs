@@ -150,14 +150,62 @@ pub fn encode_qwen4_one_turn(
     system: Option<&str>,
     think: bool,
 ) -> Result<Vec<i32>, String> {
-    let turn = |role: &str, content: &str| {
+    encode_qwen4_one_turn_with_images(tok, user, system, think, 0, "")
+}
+
+/// Like [`encode_qwen4_one_turn`], for a turn carrying `n_images` images: image placeholders are
+/// emitted as protocol scaffolding (`allow_special: true`), while the user prose stays data
+/// (`allow_special: false`). When `image_block` is non-empty and appears in `user`, each
+/// occurrence becomes an image part in place; otherwise `n_images` image parts are placed before
+/// `user`.
+pub fn encode_qwen4_one_turn_with_images(
+    tok: &Tokenizer,
+    user: &str,
+    system: Option<&str>,
+    think: bool,
+    n_images: usize,
+    image_block: &str,
+) -> Result<Vec<i32>, String> {
+    let text_turn = |role: &str, content: &str| {
         JsonValue::Object(vec![
             ("role".into(), JsonValue::Str(role.into())),
             ("content".into(), JsonValue::Str(content.into())),
         ])
     };
-    let mut msgs: Vec<JsonValue> = system.map(|s| turn("system", s)).into_iter().collect();
-    msgs.push(turn("user", user));
+    let mut msgs: Vec<JsonValue> = system.map(|s| text_turn("system", s)).into_iter().collect();
+    if n_images == 0 {
+        msgs.push(text_turn("user", user));
+    } else {
+        let mut parts: Vec<JsonValue> = Vec::new();
+        let img_part = || JsonValue::Object(vec![("type".into(), JsonValue::Str("image".into()))]);
+        let text_part = |t: &str| {
+            JsonValue::Object(vec![
+                ("type".into(), JsonValue::Str("text".into())),
+                ("text".into(), JsonValue::Str(t.into())),
+            ])
+        };
+        if !image_block.is_empty() && user.contains(image_block) {
+            for (idx, piece) in user.split(image_block).enumerate() {
+                if idx > 0 {
+                    parts.push(img_part());
+                }
+                if !piece.is_empty() {
+                    parts.push(text_part(piece));
+                }
+            }
+        } else {
+            for _ in 0..n_images {
+                parts.push(img_part());
+            }
+            if !user.is_empty() {
+                parts.push(text_part(user));
+            }
+        }
+        msgs.push(JsonValue::Object(vec![
+            ("role".into(), JsonValue::Str("user".into())),
+            ("content".into(), JsonValue::Array(parts)),
+        ]));
+    }
     let opts = Qwen4ChatOptions {
         add_generation_prompt: true,
         enable_thinking: Some(think),
@@ -1130,6 +1178,23 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&i| i == 264).count(), 1);
         let bad = msgs(r#"[{"role": "user", "content": [{"type": "sticker"}]}]"#);
         assert!(format_qwen4_segments(&bad, &[], &opts(None, false)).is_err());
+
+        // CLI one-turn helper: emits real image control tokens while keeping user prose as data
+        let block = "<|vision_start|><|image_pad|><|vision_end|>";
+        let ids_pre = encode_qwen4_one_turn_with_images(&tok, "Describe <think>", None, false, 2, block).unwrap();
+        assert_eq!(ids_pre.iter().filter(|&&i| i == 264).count(), 2);
+        // <think> inside user prose is NOT tokenized as the special token (only the assistant header's <think> is)
+        assert_eq!(ids_pre.iter().filter(|&&i| i == 258).count(), 1);
+        let ids_inline = encode_qwen4_one_turn_with_images(
+            &tok,
+            &format!("First {block} second {block}."),
+            None,
+            false,
+            2,
+            block,
+        )
+        .unwrap();
+        assert_eq!(ids_inline.iter().filter(|&&i| i == 264).count(), 2);
     }
 
     #[test]

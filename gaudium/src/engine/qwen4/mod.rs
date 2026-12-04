@@ -60,6 +60,7 @@ pub mod graphs;
 pub mod packer;
 mod readout;
 pub mod ref_twin;
+mod vision;
 
 use graphs::{
     build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
@@ -856,6 +857,8 @@ struct SpecRun {
 /// Field order is drop order: the recipes and pinned buffers go before the device.
 pub struct Qwen4Engine {
     spec_rt: Option<Q4Spec>,
+    vision: Option<crate::vision::vit::VisionTower>,
+    vision_req: vision::VisionRequestState,
     tiles: HashMap<u64, TileRecipes>,
     head_t1: CompiledRecipe,
     decode_step: CompiledRecipe,
@@ -1038,11 +1041,7 @@ impl Qwen4Engine {
                 largest
             ));
         }
-        if spec.has_vision && cfg.vision_max_patches > 0 {
-            eprintln!(
-                "[gaudium] qwen4: the vision tower is not wired up for Qwen4-MoE yet; serving text only (image requests are refused)"
-            );
-        }
+        let mut vision = vision::plan_vision(&spec, cfg)?;
 
         // the host n-gram tables (checked against the config before anything else is spent)
         let store = SafetensorsStore::open(&cfg.model_dir)
@@ -1246,6 +1245,26 @@ impl Qwen4Engine {
             )?;
             max_ws = max_ws.max(ws);
         }
+        if let Some(v) = vision.as_mut() {
+            max_ws =
+                max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose || plan_only)?);
+            if plan_only && !cfg.vision_cache_sizes.is_empty() {
+                let t0 = Instant::now();
+                let (hit, compiled, ws) =
+                    v.compile_into_cache(&api, &cache, &driver_version, &cfg.vision_cache_sizes)?;
+                eprintln!(
+                    "[gaudium] vision tower recipes of {} further image sizes: {hit} from the cache, {compiled} compiled ({:.2}s); largest workspace {:.2} MiB",
+                    cfg.vision_cache_sizes.len(),
+                    t0.elapsed().as_secs_f64(),
+                    mib(ws)
+                );
+                if ws > max_ws {
+                    return Err(format!(
+                        "a vision tower recipe of a smaller image needs a workspace of {ws} bytes, more than the {max_ws} bytes planned from the largest image"
+                    ));
+                }
+            }
+        }
         if plan_only {
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
@@ -1278,10 +1297,16 @@ impl Qwen4Engine {
         }
 
         // ---- the ledger and the fit check ----
-        let weights_bytes = plan.weights_bytes()?;
+        let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
+            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+        });
+        let weights_bytes =
+            crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights_bytes)
+                .ok_or_else(|| "weights plan overflows u64".to_owned())?;
         let kv_bytes = plan.kv_bytes()?;
         let state_bytes = plan.state_bytes()?;
-        let scratch_bytes = plan.scratch_bytes()?;
+        let scratch_bytes = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act_bytes)
+            .ok_or_else(|| "activation plan overflows u64".to_owned())?;
         let mut ledger = HbmLedgerGuard::new();
         ledger.record(HbmCat::CatWeights, weights_bytes);
         ledger.record(HbmCat::CatKv, kv_bytes);
@@ -1289,8 +1314,18 @@ impl Qwen4Engine {
         ledger.record(HbmCat::CatScratch, scratch_bytes);
         ledger.record(HbmCat::CatScratch, ws_bytes);
         let total = ledger.total_bytes();
+        let vis_note = match vision.as_ref() {
+            Some(v) => format!(
+                "{}p/{}t (w {:.2} + act {:.2})",
+                v.max_patches(),
+                v.max_tokens(),
+                gib(vis_weights_bytes),
+                gib(vis_act_bytes),
+            ),
+            None => "none".to_string(),
+        };
         let plan_line = format!(
-            "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
+            "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}, vision={vis_note}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
             if spec.moe_routed { "routed" } else { "dense" },
             if df2.is_some() { "dflash2" } else { "none" },
             gib(total),
@@ -1331,6 +1366,10 @@ impl Qwen4Engine {
                 .map_err(|e| format!("alloc activation arena: {e}"))?,
         ];
         let addrs = Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
+        if let Some(v) = vision.as_mut() {
+            let (w_slice, rest) = arenas.split_at_mut(1);
+            v.allocate(&mut w_slice[0], &mut rest[2])?;
+        }
         dev.seal_with_shared_workspace(ws_bytes)
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
         {
@@ -1394,6 +1433,10 @@ impl Qwen4Engine {
         }
         drop(q4p);
         drop(ext);
+        if let Some(v) = vision.as_mut() {
+            v.finish_load(&dev)?;
+            uploaded += v.upload_weights(&dev, &store, &mut stage)?;
+        }
         // caches, state and activations start as zeros (no stale NaN is ever read)
         for arena in &arenas[1..] {
             dev.zero_hbm_compute(arena.base(), arena.used() & !3)
@@ -1498,6 +1541,8 @@ impl Qwen4Engine {
         live.set_phase("idle", "ready");
         Ok(Some(Self {
             spec_rt,
+            vision,
+            vision_req: vision::VisionRequestState::default(),
             tiles,
             head_t1,
             decode_step,
@@ -1812,6 +1857,7 @@ impl Qwen4Engine {
         ctx: &mut Option<PleContext>,
         cancel: Option<&AtomicBool>,
         drafter: bool,
+        vis_layout: Option<&crate::vision::PromptLayout>,
     ) -> Result<(bool, f64, u64, bool), String> {
         let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile)?;
         let rw = hc_stream_width(&self.spec);
@@ -1851,6 +1897,10 @@ impl Qwen4Engine {
             let tr = &self.tiles[&t];
             let mut cur = 0usize;
             self.launch(&tr.embed, &self.addrs.model_bindings(&tr.embed, parity)?)?;
+            if let Some(layout) = vis_layout {
+                let x0_addr = self.addrs.scratch("x0")?;
+                self.vision_splice_tile(layout, pos, t as usize, x0_addr)?;
+            }
             let m = self
                 .addrs
                 .layer_bindings(&tr.hc_expand, 0, parity, &[("R_out", r_bufs[cur])])?;
@@ -2160,6 +2210,7 @@ impl Qwen4Engine {
         use_spec: bool,
         label: String,
     ) -> Result<GenReport, String> {
+        let pending_images = self.take_pending_images();
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
@@ -2189,6 +2240,7 @@ impl Qwen4Engine {
         let mut budget =
             SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
                 .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
+        let vis_prepared = self.vision_prepare(pending_images, prompt_ids)?;
         let mut eos_ids = self.spec.eos_token_ids.clone();
         for &id in &params.extra_eos_ids {
             if !eos_ids.contains(&id) {
@@ -2201,8 +2253,11 @@ impl Qwen4Engine {
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
-        let (mut parity, compile_ms, mut launches, cancelled) =
-            self.prefill(prompt_ids, &mut ctx, cancel, use_spec)?;
+        let (vis_layout, vis_compile_ms) =
+            self.vision_begin_request(vis_prepared, prompt_ids.len(), budget.max_new())?;
+        let (mut parity, tile_compile_ms, mut launches, cancelled) =
+            self.prefill(prompt_ids, &mut ctx, cancel, use_spec, vis_layout.as_ref())?;
+        let compile_ms = vis_compile_ms + tile_compile_ms;
         let mut report = GenReport {
             prompt_tokens: prompt_ids.len(),
             method: label,
@@ -2410,15 +2465,20 @@ impl GenEngine for Qwen4Engine {
             drafter_matrix: Some(crate::synapse::ffi::SynDataType::Bf16),
         })
     }
+    fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
+        Qwen4Engine::vision_spec(self)
+    }
     fn set_request_images(
         &mut self,
         images: Vec<crate::vision::PreparedImage>,
     ) -> Result<(), String> {
-        if images.is_empty() {
-            Ok(())
-        } else {
-            Err("the Qwen4-MoE vision tower is not wired up yet".into())
-        }
+        Qwen4Engine::set_request_images(self, images)
+    }
+    fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
+        Qwen4Engine::last_vision_report(self).cloned()
+    }
+    fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
+        Qwen4Engine::read_vision_embeddings(self)
     }
     fn set_speculative(&mut self, on: bool) -> Result<(), String> {
         match self.spec_rt.as_mut() {
@@ -2426,8 +2486,7 @@ impl GenEngine for Qwen4Engine {
                 s.on = on;
                 Ok(())
             }
-            None if on => Err("Qwen4Engine was loaded without a drafter".into()),
-            None => Ok(()),
+            None => Err("Qwen4Engine was loaded without a drafter".into()),
         }
     }
 }
@@ -2960,5 +3019,60 @@ mod tests {
         let sviews = g_spec.node_io_views();
         assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_comb_norm").count(), (spec.n_layers as usize) * 2);
         assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_combine").count(), 0);
+    }
+
+    #[test]
+    fn qwen4_vision_rope_hi_and_tower_plan_bounds() {
+        use crate::core::qwen4::q4_vision_rope_hi_checked;
+        use crate::vision::vit::{VisionMemoryPlan, VisionTower};
+        use crate::vision::VisionSpec;
+
+        assert_eq!(q4_vision_rope_hi_checked(100, 48, 64, 4096), Some(212));
+        assert_eq!(q4_vision_rope_hi_checked(4000, 96, 64, 4096), Some(4096));
+        assert_eq!(q4_vision_rope_hi_checked(u64::MAX, 1, 0, 4096), None);
+
+        let cfg = r#"{
+          "architectures": ["Qwen4MoeForConditionalGeneration"],
+          "model_type": "qwen4_moe",
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "rope_parameters": {
+              "mrope_interleaved": true,
+              "mrope_section": [11, 11, 10],
+              "partial_rotary_factor": 0.25,
+              "rope_theta": 10000000
+            }
+          },
+          "vision_config": {
+            "deepstack_visual_indexes": [],
+            "depth": 27,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152,
+            "in_channels": 3,
+            "intermediate_size": 4304,
+            "num_heads": 16,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+          }
+        }"#;
+        let vs = VisionSpec::from_json(cfg, None).unwrap();
+        let spec = spec_35b();
+        let tower = VisionTower::plan(vs.clone(), spec.hidden, 8192, 16_384, &[8192]).unwrap();
+        assert_eq!(tower.max_patches(), 8192);
+        assert_eq!(tower.max_tokens(), 16_384);
+        let mp = VisionMemoryPlan::new(&vs, 8192, 16_384);
+        assert_eq!(mp.weights["V_m_fc2_W"], 4608 * 2048 * 2);
+        assert_eq!(mp.emb_bytes, 2048 * 16_384 * 2);
+        // Combined arena bytes via verified ikh_bytes_add match tower plan
+        let mut q4p = Q4Plan::default();
+        q4p.add("W_lm", spec.hidden * spec.vocab * 2);
+        let w_total = crate::verified::ikh_bytes_add(q4p.weights_bytes().unwrap(), mp.weights_bytes());
+        assert_eq!(w_total, Some(q4p.weights_bytes().unwrap() + mp.weights_bytes()));
     }
 }

@@ -6,7 +6,7 @@ use crate::verified::{
     q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid,
-    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse,
+    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse, q4_vision_rope_hi,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -141,4 +141,16 @@ pub fn validate_dflash2_taps(taps: &[u64], n_layers: u64) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Exclusive upper row of the slot-indexed RoPE tables (`rope_c` / `rope_s`) rewritten for a Qwen4
+/// vision request (`verified::q4_vision_rope_hi`: covers `prompt_len + max_new + margin`, capped
+/// at `lmax`, refusing `u64` overflow).
+pub fn q4_vision_rope_hi_checked(
+    prompt_len: u64,
+    max_new: u64,
+    margin: u64,
+    lmax: u64,
+) -> Option<u64> {
+    q4_vision_rope_hi(prompt_len, max_new, margin, lmax)
 }
