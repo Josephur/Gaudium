@@ -814,6 +814,7 @@ fn recipe_admission_observes_foreground_and_card_facts() {
         prompt: vec![1],
         params: GenParams::default(),
         images: None,
+        audio: None,
         cancel: Arc::new(AtomicBool::new(false)),
         out: Box::new(|_| {}),
     }]));
@@ -6746,8 +6747,8 @@ fn the_lane_rule_judges_the_method_a_load_runs() {
     assert_eq!(kind("dspine", dir()), Some(DraftKind::DkDSpine));
     assert_eq!(kind("dflash2", dir()), Some(DraftKind::DkDFlash2));
     assert_eq!(kind("mtp", None), Some(DraftKind::DkMtp));
-    // (an assistant checkpoint is another family's drafter)
-    assert_eq!(kind("mtp", dir()), Some(DraftKind::DkOther));
+    // (an assistant checkpoint uses Gemma 4's batched MTP-style steps)
+    assert_eq!(kind("mtp", dir()), Some(DraftKind::DkMtp));
     // a draft tree has no batched steps, nor have the reference drafters
     let tree = SpecMethod::Mtp {
         tree: Some(crate::tree::make_shape(3, &[], "chain3")),
@@ -6757,6 +6758,76 @@ fn the_lane_rule_judges_the_method_a_load_runs() {
     assert_eq!(tree.lane_kind(), DraftKind::DkOther);
     let oracle = SpecMethod::Oracle { requests: Vec::new() };
     assert_eq!(oracle.lane_kind(), DraftKind::DkOther);
+}
+
+#[test]
+fn served_lanes_for_gemma4_matches_engine_rules() {
+    let g4_text = crate::engine::gemma4::tests::b31();
+    let mut cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: vec![ModelSpecEntry {
+            id: "g4".into(),
+            dir: PathBuf::from("/nonexistent"),
+        }],
+        kernels_dir: PathBuf::new(),
+        ui_dir: None,
+        max_ctx: 16384,
+        cache_dir: None,
+        no_cache: true,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: Vec::new(),
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: true,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        cache_ram_bytes: Some(0),
+        parallel: 4,
+        cache_trim: None,
+        profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+    };
+    // K=0 Gemma 4 admits lanes.
+    assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
+    // Assistant drafter admits lanes.
+    cfg.per_model.push((
+        "g4".into(),
+        ModelRunOptions {
+            draft_model: Some(PathBuf::from("/tmp/gemma4-assistant")),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
+    // DFlash text-only admits lanes.
+    cfg.per_model[0].1.draft_model = Some(PathBuf::from("/tmp/gemma4-dflash"));
+    assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
+    // Unsupported DSpine drafter refuses lanes cleanly.
+    cfg.per_model[0].1.draft_model = Some(PathBuf::from("/tmp/gemma4-dspine"));
+    assert_eq!(served_lanes(&cfg, "g4", &g4_text).0, 1);
 }
 
 #[test]

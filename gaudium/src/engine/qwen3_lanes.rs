@@ -1500,6 +1500,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         prompt,
         params,
         images,
+        audio,
         cancel,
         mut out,
     } = job;
@@ -1561,6 +1562,10 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             out(done_event(Err(e), eng, false));
             return Ok(None);
         }
+    }
+    if audio.is_some_and(|clips| !clips.is_empty()) {
+        out(done_event(Err("this model has no audio input".into()), eng, false));
+        return Ok(None);
     }
     // the lane's sampler parameters, read by its slot of a sampled step
     if sampled {

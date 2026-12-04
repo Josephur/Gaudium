@@ -265,11 +265,13 @@ impl G4Assist {
         }
         // a drafter pass sees the `window + 1` most recent validated keys of the ring, which also
         // holds up to `max_rows - 1` rows beyond the cursor
-        if d.ring < d.window + max_rows + 1 {
-            return Err(bad(format!(
-                "a ring of {} slots is too small for the window {} beside {max_rows} verify rows",
-                d.ring, d.window
-            )));
+        if !crate::verified::g4l_ring_ok(d.ring, d.window, max_rows, true, G4_MAX_RING) {
+            return Err(format!(
+                "Gemma 4 drafter {}: a ring of {} slots is too small for the window {} beside {max_rows} verify rows",
+                self.dir.display(),
+                d.ring,
+                d.window
+            ));
         }
         Ok(())
     }
@@ -398,6 +400,11 @@ impl G4SpecCfg {
     }
 
     /// Method name of the reports.
+    /// Single fixed draft width collapsed for batched lane decoding (`ln_lane_width_pick`).
+    pub fn lane_width(&self) -> u64 {
+        crate::core::lanes::lane_width(self.ks.iter().copied()).unwrap_or(0)
+    }
+
     pub fn method_name(&self) -> &'static str {
         match self.drafter {
             G4Drafter::Assist(_) => "assistant",
@@ -952,6 +959,539 @@ pub fn build_block0_graph(
     gb
 }
 
+/// Name of a batched speculative Gemma 4 step recipe.
+pub(super) fn batched_spec_step_name(
+    sc: &G4SpecCfg,
+    b: u64,
+    t: u64,
+    kd: u64,
+    nch: u64,
+    sampled: bool,
+) -> String {
+    let tag = match sc.drafter {
+        G4Drafter::Assist(_) => "v",
+        G4Drafter::DFlash(_) => "df",
+    };
+    let s = if sampled { "s" } else { "" };
+    format!("g_g4{tag}_{s}B{b}_T{t}_D{kd}_C{nch}")
+}
+
+/// Declares (or finds) and marks kept each slot's target K / V cache and sliding ring read by
+/// the assistant drafter, plus the shared RoPE tables.
+fn assist_slot_kv(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    lmax: u64,
+    nch: u64,
+    b: usize,
+) -> (Vec<(TensorId, TensorId)>, Vec<Option<(TensorId, TensorId)>>, G4Rope) {
+    let bf = SynDataType::Bf16;
+    let f32t = SynDataType::Float;
+    let lg = d
+        .src_g
+        .expect("a global layer with keys (checked in from_spec)");
+    let mut caches = Vec::with_capacity(b);
+    let mut rings = Vec::with_capacity(b);
+    for j in 0..b {
+        let sp = format!("s{j}_");
+        let kc = gb.get_or_add_persistent_tensor(
+            format!("{sp}L{lg}_kcache"),
+            bf,
+            &[d.g_dh, G4_CHUNK, d.g_nkv * nch],
+        );
+        let vc = gb.get_or_add_persistent_tensor(
+            format!("{sp}L{lg}_vcache"),
+            bf,
+            &[d.g_dh, G4_CHUNK, d.g_nkv * nch],
+        );
+        gb.mark_kept(kc);
+        gb.mark_kept(vc);
+        caches.push((kc, vc));
+        let ring = d.src_s.map(|ls| {
+            let kr = gb.get_or_add_persistent_tensor(
+                format!("{sp}L{ls}_kring"),
+                bf,
+                &[d.s_dh, d.ring, d.s_nkv],
+            );
+            let vr = gb.get_or_add_persistent_tensor(
+                format!("{sp}L{ls}_vring"),
+                bf,
+                &[d.s_dh, d.ring, d.s_nkv],
+            );
+            gb.mark_kept(kr);
+            gb.mark_kept(vr);
+            (kr, vr)
+        });
+        rings.push(ring);
+    }
+    let global = (
+        gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]),
+        gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), lmax]),
+    );
+    let sliding = d.src_s.map(|_| {
+        (
+            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), lmax]),
+            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), lmax]),
+        )
+    });
+    (caches, rings, G4Rope { global, sliding })
+}
+
+/// One batched assistant drafter pass across `b` slots: batches `embed`, `gd_pre`, every
+/// drafter layer's norms/GEMMs, `gd_w_final`, and logit head / ordered-centroid topk over `b`
+/// columns in workspace intermediates; splits only per-slot `gaudium_ga_qprep`/attention (and
+/// per-slot ordered candidate gather/GEMM when `a.ordered.is_some()`). Returns `(tok1[j],
+/// h_out)` (`h_out` is `None` on the last pass).
+#[allow(clippy::too_many_arguments)]
+fn append_batched_assist_pass(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    a: &G4Assist,
+    caches: &[(TensorId, TensorId)],
+    rings: &[Option<(TensorId, TensorId)>],
+    rope: &G4Rope,
+    pre: &str,
+    tok_batch: TensorId,
+    h_batch: TensorId,
+    cursors: &[TensorId],
+    nch: u64,
+    emit_h_out: bool,
+) -> (Vec<TensorId>, Option<TensorId>) {
+    let bf = SynDataType::Bf16;
+    let f32t = SynDataType::Float;
+    let i32t = SynDataType::Int32;
+    let b = cursors.len();
+    let bu = b as u64;
+    let (hd, bh) = (a.hid, a.backbone);
+    let row = d.norm.row_norm(false);
+    let norm = |gb: &mut GraphBuilder, x: TensorId, w: &str, y: &str| {
+        g4_norm_as(gb, x, w, &format!("{pre}{y}"), hd, bu, row, true)
+    };
+
+    let table = gb.get_or_add_persistent_tensor("embed_table", bf, &[bh, a.vocab]);
+    let sc = gb.get_or_add_persistent_tensor("embed_scale", bf, &[1, 1]);
+    let e0 = gb.add_intermediate(format!("{pre}e0"), bf, &[bh, bu]);
+    let e = gb.add_intermediate(format!("{pre}e"), bf, &[bh, bu]);
+    gb.op_gather_bf16(format!("{pre}embed"), table, tok_batch, e0, 1);
+    gb.op_mult_bf16(format!("{pre}embed_scale"), e0, sc, e);
+    let xin = gb.add_intermediate(format!("{pre}xin"), bf, &[2 * bh, bu]);
+    gb.op_concat(format!("{pre}xin_cat"), &[e, h_batch], xin, 0);
+    let mut x = g4_linear_as(gb, xin, "gd_pre", 2 * bh, hd, bu, &format!("{pre}x0"), true);
+
+    for (l, &glob) in a.glob.iter().enumerate() {
+        let w = format!("gd{l}_");
+        let p = format!("l{l}_");
+        let (nkv, dh) = d.heads(glob);
+        let gq = a.nh / nkv;
+        let (c, nchl) = if glob { (G4_CHUNK, nch) } else { (d.ring, 1) };
+        let b_kv = nkv * nchl;
+        let (rc, rs) = if glob {
+            rope.global
+        } else {
+            rope.sliding.expect("sliding tables declared")
+        };
+        let hn = norm(gb, x, &format!("{w}w_in"), &format!("{p}h"));
+        let q = g4_linear_as(
+            gb,
+            hn,
+            &format!("{w}W_qg"),
+            hd,
+            a.nh * dh,
+            bu,
+            &format!("{pre}{p}q"),
+            true,
+        );
+        let q_slots = split_cols(gb, q, bf, a.nh * dh, bu, &format!("{pre}{p}q"));
+        let qn_w = gb.get_or_add_persistent_tensor(format!("{w}qn_w"), f32t, &[dh]);
+
+        let mut cores = Vec::with_capacity(b);
+        for j in 0..b {
+            let sp = format!("{pre}s{j}_{p}");
+            let (kc, vc) = if glob {
+                caches[j]
+            } else {
+                rings[j].expect("checked in check_target")
+            };
+            let qb = gb.add_intermediate(format!("{sp}qb"), bf, &[dh, gq, b_kv]);
+            gb.add_node(
+                "gaudium_ga_qprep",
+                format!("{sp}qprep"),
+                &[q_slots[j], qn_w, rc, rs, cursors[j]],
+                &[qb],
+                &u32_params(&[0, 1]),
+            );
+            let scores = gb.add_intermediate(format!("{sp}scores"), f32t, &[c, gq, b_kv]);
+            gb.op_batch_gemm(format!("{sp}qk"), qb, kc, scores, false, true);
+            let pm = gb.add_intermediate(format!("{sp}P"), bf, &[c, gq, b_kv]);
+            let stats = gb.add_intermediate(format!("{sp}stats"), f32t, &[64, 2, gq, b_kv]);
+            if glob {
+                gb.add_node(
+                    "gaudium_attn_softmax_chunk",
+                    format!("{sp}softmax"),
+                    &[scores, cursors[j]],
+                    &[pm, stats],
+                    &u32_params(&[1, nch as u32, 0, 1]),
+                );
+            } else {
+                gb.add_node(
+                    "gaudium_ga_softmax_ring",
+                    format!("{sp}softmax"),
+                    &[scores, cursors[j]],
+                    &[pm, stats],
+                    &u32_params(&[1, 0, d.window as u32 + 1, 1]),
+                );
+            }
+            let aop = gb.add_intermediate(format!("{sp}ao_part"), f32t, &[dh, gq, b_kv]);
+            gb.op_batch_gemm(format!("{sp}pv"), pm, vc, aop, false, false);
+            let ao = gb.add_intermediate(format!("{sp}ao"), f32t, &[dh, gq, nkv]);
+            gb.add_node(
+                "gaudium_ga_combine",
+                format!("{sp}combine"),
+                &[aop, stats],
+                &[ao],
+                &u32_params(&[nchl as u32]),
+            );
+            let core_j = gb.add_intermediate(format!("{sp}core"), bf, &[a.nh * dh, 1]);
+            gb.add_node(
+                "gaudium_ga_post",
+                format!("{sp}attn_post"),
+                &[ao],
+                &[core_j],
+                &[],
+            );
+            cores.push(core_j);
+        }
+
+        let core = gb.add_intermediate(format!("{pre}{p}core"), bf, &[a.nh * dh, bu]);
+        gb.op_concat(format!("{pre}{p}core_cat"), &cores, core, 1);
+        let attn = g4_linear_as(
+            gb,
+            core,
+            &format!("{w}W_o"),
+            a.nh * dh,
+            hd,
+            bu,
+            &format!("{pre}{p}attn"),
+            true,
+        );
+        let pa = norm(gb, attn, &format!("{w}w_pa"), &format!("{p}pa"));
+        let x2 = gb.add_intermediate(format!("{pre}{p}x2"), bf, &[hd, bu]);
+        gb.op_add_bf16(format!("{pre}{p}x2_add"), x, pa, x2);
+        let h2 = norm(gb, x2, &format!("{w}w_post"), &format!("{p}h2"));
+        let gate = g4_linear_as(
+            gb,
+            h2,
+            &format!("{w}W_gate"),
+            hd,
+            a.inter,
+            bu,
+            &format!("{pre}{p}gate"),
+            true,
+        );
+        let up = g4_linear_as(
+            gb,
+            h2,
+            &format!("{w}W_up"),
+            hd,
+            a.inter,
+            bu,
+            &format!("{pre}{p}up"),
+            true,
+        );
+        let m = gb.add_intermediate(format!("{pre}{p}m"), bf, &[a.inter, bu]);
+        gb.add_node(
+            "gaudium_ga_gelu",
+            format!("{pre}{p}gelu"),
+            &[gate, up],
+            &[m],
+            &[],
+        );
+        let mo = g4_linear_as(
+            gb,
+            m,
+            &format!("{w}W_down"),
+            a.inter,
+            hd,
+            bu,
+            &format!("{pre}{p}mlp"),
+            true,
+        );
+        let pf = norm(gb, mo, &format!("{w}w_pf"), &format!("{p}pf"));
+        let xs = gb.add_intermediate(format!("{pre}{p}xs"), bf, &[hd, bu]);
+        gb.op_add_bf16(format!("{pre}{p}xs_add"), x2, pf, xs);
+        let ls = gb.get_or_add_persistent_tensor(format!("{w}ls"), bf, &[1, 1]);
+        let out = gb.add_intermediate(format!("{pre}{p}out"), bf, &[hd, bu]);
+        gb.op_mult_bf16(format!("{pre}{p}lscale"), xs, ls, out);
+        x = out;
+    }
+
+    let y = norm(gb, x, "gd_w_final", "y");
+    let tok1s: Vec<TensorId> = match a.ordered {
+        None => {
+            let logits = g4_linear_as(gb, y, "gd_table", hd, a.vocab, bu, &format!("{pre}logits"), true);
+            let tok_all = gb.add_intermediate(format!("{pre}tok_all"), i32t, &[1, bu]);
+            gb.add_node(
+                "gaudium_ga_argmax",
+                format!("{pre}argmax"),
+                &[logits],
+                &[tok_all],
+                &[],
+            );
+            let cols = split_cols(gb, tok_all, i32t, 1, bu, &format!("{pre}tok"));
+            cols.into_iter()
+                .enumerate()
+                .map(|(j, col)| g4_view(gb, col, &format!("{pre}s{j}_tok1"), i32t, &[1]))
+                .collect()
+        }
+        Some((nc, tk, vpc)) => {
+            let ncand = tk * vpc;
+            let gp = GatherParams { axis: 1 };
+            let cl = g4_linear_as(gb, y, "gd_centroids", hd, nc, bu, &format!("{pre}cl"), true);
+            let tv = gb.add_intermediate(format!("{pre}ctop_v"), bf, &[tk, bu]);
+            let ti = gb.add_intermediate(format!("{pre}ctop_i"), i32t, &[tk, bu]);
+            let tp = TopkParams {
+                bsw: tk as u32,
+                axis: 0,
+                bottom_k: 0,
+            };
+            gb.add_node(
+                "topk",
+                format!("{pre}ctop"),
+                &[cl],
+                &[tv, ti],
+                as_param_bytes(&tp),
+            );
+            let ti_cols = split_cols(gb, ti, i32t, tk, bu, &format!("{pre}ti"));
+            let y_cols = split_cols(gb, y, bf, hd, bu, &format!("{pre}y"));
+            let ord = gb.get_or_add_persistent_tensor("gd_order", i32t, &[vpc, nc]);
+            let tab = gb.get_or_add_persistent_tensor("gd_table", bf, &[hd, a.vocab]);
+            (0..b)
+                .map(|j| {
+                    let sp = format!("{pre}s{j}_");
+                    let ti1 = g4_view(gb, ti_cols[j], &format!("{sp}ctop_i1"), i32t, &[tk]);
+                    let sel = gb.add_intermediate(format!("{sp}csel"), i32t, &[vpc, tk]);
+                    gb.add_node(
+                        "gather_fwd_i32",
+                        format!("{sp}csel_gather"),
+                        &[ord, ti1],
+                        &[sel],
+                        as_param_bytes(&gp),
+                    );
+                    let sel_flat = g4_view(gb, sel, &format!("{sp}csel_flat"), i32t, &[ncand]);
+                    let emb = gb.add_intermediate(format!("{sp}cemb"), bf, &[hd, ncand]);
+                    gb.op_gather_bf16(format!("{sp}cemb_gather"), tab, sel_flat, emb, 1);
+                    let lg = gb.add_intermediate(format!("{sp}clogits"), bf, &[ncand, 1]);
+                    gb.op_gemm(format!("{sp}clogits_gemm"), y_cols[j], emb, lg, false, true);
+                    let am = gb.add_intermediate(format!("{sp}cbest"), i32t, &[1, 1]);
+                    gb.add_node(
+                        "gaudium_ga_argmax",
+                        format!("{sp}cargmax"),
+                        &[lg],
+                        &[am],
+                        &[],
+                    );
+                    let tok_out = gb.add_intermediate(format!("{sp}tok"), i32t, &[1, 1]);
+                    let sel_row = g4_view(gb, sel, &format!("{sp}csel_row"), i32t, &[1, ncand]);
+                    let am1 = g4_view(gb, am, &format!("{sp}cbest1"), i32t, &[1]);
+                    gb.add_node(
+                        "gather_fwd_i32",
+                        format!("{sp}ctok_gather"),
+                        &[sel_row, am1],
+                        &[tok_out],
+                        as_param_bytes(&gp),
+                    );
+                    g4_view(gb, tok_out, &format!("{sp}tok1"), i32t, &[1])
+                })
+                .collect()
+        }
+    };
+    let h_out = emit_h_out.then(|| {
+        g4_linear_as(gb, y, "gd_post", hd, bh, bu, &format!("{pre}hout"), true)
+    });
+    (tok1s, h_out)
+}
+
+/// Batched Gemma 4 speculative step (`g_g4{v|df}_[s]B{b}_T{t}_D{kd}_C{nch}`) for `b` active
+/// lanes of `t` verify rows each, producing `kd` drafts per slot. Internal activations live in
+/// intermediate workspace; all target and DFlash slot KV/rings are marked kept (`set_noreuse`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_batched_spec_step_graph(
+    d: &G4Dims,
+    sc: &G4SpecCfg,
+    lmax: u64,
+    nch: u64,
+    b: u64,
+    t: u64,
+    kd: u64,
+    sampled: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let i32t = SynDataType::Int32;
+    let bu = b as usize;
+    let rows = b * t;
+    let ts = vec![t; bu];
+    let mut gb = g4_graph(
+        d,
+        batched_spec_step_name(sc, b, t, kd, nch, sampled),
+        elf_hashes,
+    );
+    gb.set_noreuse(true);
+
+    let ids: Vec<TensorId> = (0..b)
+        .map(|j| gb.add_persistent_tensor(format!("s{j}_ids"), i32t, &[t]))
+        .collect();
+    let cursors: Vec<TensorId> = (0..b)
+        .map(|j| gb.add_persistent_tensor(format!("s{j}_cursor"), i32t, &[1]))
+        .collect();
+    let all_ids = gb.add_intermediate("ids_all", i32t, &[rows]);
+    gb.op_concat("ids_cat", &ids, all_ids, 0);
+
+    let (h_final, layer_out) =
+        append_g4_trunk_batched(&mut gb, d, all_ids, &cursors, &ts, lmax, nch);
+    let logits = append_g4_logits_as(&mut gb, d, h_final, rows, true);
+
+    let tokens: Vec<TensorId> = if sampled {
+        let cols = split_groups(&mut gb, logits, SynDataType::Bf16, d.vocab, &ts, "logits");
+        (0..bu)
+            .map(|j| {
+                let sp = format!("s{j}_");
+                let tok = gb.add_intermediate(format!("{sp}tokens"), i32t, &[1, t]);
+                let at = crate::engine::sampler::SamplerAt {
+                    base: cursors[j],
+                    off: 0,
+                    role: 0,
+                };
+                crate::engine::sampler::append_sampler_as(
+                    &mut gb,
+                    cols[j],
+                    d.vocab,
+                    t,
+                    &at,
+                    &format!("{sp}tokens"),
+                    &format!("{sp}samp_f"),
+                    &format!("{sp}samp_i"),
+                    Some(tok),
+                )
+            })
+            .collect()
+    } else {
+        let all = gb.add_intermediate("tokens_all", i32t, &[1, rows]);
+        gb.add_node("gaudium_ga_argmax", "argmax", &[logits], &[all], &[]);
+        split_groups(&mut gb, all, i32t, 1, &ts, "tokens")
+    };
+
+    let parent = gb.get_or_add_persistent_tensor("sp_parent", i32t, &[t]);
+    let depth = gb.get_or_add_persistent_tensor("sp_depth", i32t, &[t]);
+    let mut a_outs = Vec::with_capacity(bu);
+    let mut cursor_outs = Vec::with_capacity(bu);
+    let mut next_ids = Vec::with_capacity(bu);
+    for j in 0..bu {
+        let sp = format!("s{j}_");
+        let a_out = gb.add_intermediate(format!("{sp}a_out"), i32t, &[1]);
+        let cursor_out = gb.add_persistent_tensor(format!("{sp}cursor_out"), i32t, &[1]);
+        let emitted = gb.add_persistent_tensor(format!("{sp}emitted"), i32t, &[t]);
+        let fix_out = gb.add_intermediate(format!("{sp}fix_out"), i32t, &[2]);
+        gb.add_node(
+            "gaudium_accept_t",
+            format!("{sp}accept"),
+            &[ids[j], tokens[j], cursors[j], parent, depth],
+            &[a_out, cursor_out, emitted, fix_out],
+            &[],
+        );
+        a_outs.push(a_out);
+        cursor_outs.push(cursor_out);
+        next_ids.push(gb.add_persistent_tensor(format!("{sp}next_ids"), i32t, &[kd + 1]));
+    }
+
+    let a = match &sc.drafter {
+        G4Drafter::Assist(a) => a,
+        G4Drafter::DFlash(c) => {
+            dflash::append_step_batched(
+                &mut gb,
+                d,
+                c,
+                bu,
+                t,
+                kd,
+                &layer_out,
+                &cursors,
+                depth,
+                &tokens,
+                &a_outs,
+                &cursor_outs,
+                &next_ids,
+                lmax,
+                sc.df_ring(),
+            );
+            return gb;
+        }
+    };
+
+    if kd == 0 {
+        for j in 0..bu {
+            gb.add_node(
+                "gaudium_sel",
+                format!("s{j}_next_ids"),
+                &[tokens[j], a_outs[j]],
+                &[next_ids[j]],
+                &[],
+            );
+        }
+        return gb;
+    }
+
+    let h_slots = split_groups(&mut gb, h_final, SynDataType::Bf16, d.hid, &ts, "g4_hf");
+    let mut parts: Vec<Vec<TensorId>> = vec![Vec::with_capacity(kd as usize + 1); bu];
+    let mut tok0s = Vec::with_capacity(bu);
+    let mut h0s = Vec::with_capacity(bu);
+    for j in 0..bu {
+        let sp = format!("s{j}_");
+        let tok0 = gb.add_intermediate(format!("{sp}g4_tok0"), i32t, &[1]);
+        gb.add_node("gaudium_sel", format!("{sp}g4_tok0_sel"), &[tokens[j], a_outs[j]], &[tok0], &[]);
+        let h0 = gb.add_intermediate(format!("{sp}g4_h0"), SynDataType::Bf16, &[d.hid, 1]);
+        gb.op_gather_bf16(format!("{sp}g4_h0_pick"), h_slots[j], a_outs[j], h0, 1);
+        parts[j].push(tok0);
+        tok0s.push(tok0);
+        h0s.push(h0);
+    }
+
+    let (caches, rings, rope) = assist_slot_kv(&mut gb, d, lmax, nch, bu);
+    let mut tok_batch = gb.add_intermediate("gp_tok0", i32t, &[b]);
+    gb.op_concat("gp_tok0_cat", &tok0s, tok_batch, 0);
+    let mut h_batch = gb.add_intermediate("gp_h0", SynDataType::Bf16, &[d.hid, b]);
+    gb.op_concat("gp_h0_cat", &h0s, h_batch, 1);
+
+    for pass in 1..=kd {
+        let emit_h = pass < kd;
+        let (tok1s, next_h) = append_batched_assist_pass(
+            &mut gb,
+            d,
+            a,
+            &caches,
+            &rings,
+            &rope,
+            &format!("gp{pass}_"),
+            tok_batch,
+            h_batch,
+            &cursor_outs,
+            nch,
+            emit_h,
+        );
+        for (j, &tok1) in tok1s.iter().enumerate() {
+            parts[j].push(tok1);
+        }
+        if emit_h {
+            tok_batch = gb.add_intermediate(format!("gp{pass}_tok_cat"), i32t, &[b]);
+            gb.op_concat(format!("gp{pass}_tok_cat_op"), &tok1s, tok_batch, 0);
+            h_batch = next_h.expect("emit_h requested");
+        }
+    }
+    for j in 0..bu {
+        gb.op_concat(format!("s{j}_next_ids"), &parts[j], next_ids[j], 0);
+    }
+    gb
+}
+
 // ============================================================================
 // Drafter weights
 // ============================================================================
@@ -1300,6 +1840,47 @@ impl G4SpecRt {
     pub(super) fn close_store(&mut self) {
         self.store = None;
     }
+}
+
+/// Per-lane speculative state buffer names (alternating by parity `0` and `1`).
+pub(super) fn lane_state_specs() -> Vec<(String, u64)> {
+    let mut v = Vec::with_capacity(6);
+    for p in 0..2 {
+        v.push((format!("sp_ids{p}"), SPEC_MAX_ROWS * 4));
+        v.push((format!("sp_cur{p}"), 4));
+        v.push((format!("sp_emit{p}"), SPEC_MAX_ROWS * 4));
+    }
+    v
+}
+
+pub(super) fn stage_block_for_lane(
+    eng: &mut Gemma4Engine,
+    anchor: i32,
+    cursor: u64,
+    kd: u64,
+    nch: u64,
+    h_addr: u64,
+) -> Result<(), String> {
+    if kd > 0 {
+        ensure_block0(eng, kd, nch)?;
+    }
+    stage_block(eng, anchor, cursor, kd, nch, h_addr)?;
+    if kd > 0 {
+        eng.sync_compute("lane first block")?;
+    }
+    Ok(())
+}
+
+pub(super) fn read_lane_i32s(
+    eng: &mut Gemma4Engine,
+    addr: u64,
+    n: usize,
+) -> Result<Vec<i32>, String> {
+    read_i32s(eng, addr, n)
+}
+
+pub(super) fn is_bound_or_spec_state(name: &str) -> bool {
+    is_bound_tensor(name) || is_spec_state(name)
 }
 
 /// Every buffer a speculative recipe can be bound to by its own tensor name.

@@ -244,6 +244,30 @@ fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
     )
 }
 
+fn state_slot(
+    gb: &mut GraphBuilder,
+    c: &G4DFlash,
+    l: usize,
+    lmax: u64,
+    ring: u64,
+    spfx: &str,
+    kept: bool,
+) -> (TensorId, TensorId, u64) {
+    let (kn, vn, rows) = if c.full[l] {
+        ("kcache", "vcache", lmax)
+    } else {
+        ("kring", "vring", ring)
+    };
+    let dims = [D_DH, rows, D_NKV];
+    let k = gb.get_or_add_persistent_tensor(format!("{spfx}D{l}_{kn}"), SynDataType::Bf16, &dims);
+    let v = gb.get_or_add_persistent_tensor(format!("{spfx}D{l}_{vn}"), SynDataType::Bf16, &dims);
+    if kept {
+        gb.mark_kept(k);
+        gb.mark_kept(v);
+    }
+    (k, v, rows)
+}
+
 /// A drafter layer's context K / V state tensors (a ring, or a cache of `lmax` rows).
 fn state(
     gb: &mut GraphBuilder,
@@ -252,23 +276,26 @@ fn state(
     lmax: u64,
     ring: u64,
 ) -> (TensorId, TensorId, u64) {
-    let (kn, vn, rows) = if c.full[l] {
-        ("kcache", "vcache", lmax)
-    } else {
-        ("kring", "vring", ring)
-    };
-    let dims = [D_DH, rows, D_NKV];
-    (
-        gb.get_or_add_persistent_tensor(format!("D{l}_{kn}"), SynDataType::Bf16, &dims),
-        gb.get_or_add_persistent_tensor(format!("D{l}_{vn}"), SynDataType::Bf16, &dims),
-        rows,
-    )
+    state_slot(gb, c, l, lmax, ring, "", false)
 }
 
 /// Standard RMS norm with a plain weight over `t` rows (the vendor node: a draft never decides a
 /// token, so its rounding is free to follow the fastest node).
 fn d_norm(gb: &mut GraphBuilder, x: TensorId, w: &str, y: &str, hid: u64, t: u64) -> TensorId {
-    g4_norm(gb, x, w, y, hid, t, false)
+    g4_norm_as(gb, x, w, y, hid, t, false, false)
+}
+
+fn d_norm_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w: &str,
+    y: &str,
+    hid: u64,
+    t: u64,
+    row: bool,
+    inter: bool,
+) -> TensorId {
+    g4_norm_as(gb, x, w, y, hid, t, row, inter)
 }
 
 /// Context K / V of every drafter layer for `t` target rows at positions `cursor + depth[row]`
@@ -546,6 +573,299 @@ pub(in super::super) fn append_block0(
     let drafts = append_block(gb, c, blk, kd + 1, cur, lmax, ring);
     let ids = gb.add_persistent_tensor("b0_ids", i32t, &[kd + 1]);
     gb.op_concat("b0_ids", &[tok, drafts], ids, 0);
+}
+
+/// Batched DFlash context update over `b` slots (`t` verify rows per slot, `rows = b * t`
+/// stacked columns): concatenates tapped layer outputs, runs `df_W_fc`, `df_w_hn`, and
+/// `D{l}_W_k/v` once over `b * t` rows into intermediate tensors, then writes per-slot kept
+/// drafter caches/rings (`s{j}_D{l}_*`).
+#[allow(clippy::too_many_arguments)]
+fn append_ctx_batched(
+    gb: &mut GraphBuilder,
+    c: &G4DFlash,
+    hs: &[TensorId],
+    b: usize,
+    t: u64,
+    cursors: &[TensorId],
+    depth: TensorId,
+    lmax: u64,
+    ring: u64,
+    row: bool,
+) {
+    let rows = b as u64 * t;
+    let hid = c.hid;
+    let fci = hid * hs.len() as u64;
+    let (rc, rs) = rope_tables(gb, lmax);
+    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
+    let cat = gb.add_intermediate("ctx_cat", SynDataType::Bf16, &[fci, rows]);
+    gb.op_concat("ctx_concat", hs, cat, 0);
+    let f = g4_linear_as(gb, cat, "df_W_fc", fci, hid, rows, "ctx_f", true);
+    let cn = d_norm_as(gb, f, "df_w_hn", "ctx_cn", hid, rows, row, true);
+    let ts = vec![t; b];
+    for l in 0..c.full.len() {
+        let lp = format!("D{l}_");
+        let kc = g4_linear_as(
+            gb,
+            cn,
+            &format!("{lp}W_k"),
+            hid,
+            D_KVD,
+            rows,
+            &format!("ctx_{lp}k"),
+            true,
+        );
+        let vc = g4_linear_as(
+            gb,
+            cn,
+            &format!("{lp}W_v"),
+            hid,
+            D_KVD,
+            rows,
+            &format!("ctx_{lp}v"),
+            true,
+        );
+        let kcs = split_groups(gb, kc, SynDataType::Bf16, D_KVD, &ts, &format!("ctx_{lp}k"));
+        let vcs = split_groups(gb, vc, SynDataType::Bf16, D_KVD, &ts, &format!("ctx_{lp}v"));
+        let kn_w =
+            gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
+        for j in 0..b {
+            let sp = format!("s{j}_");
+            let (ks, vs, _) = state_slot(gb, c, l, lmax, ring, &sp, true);
+            gb.add_node(
+                if c.full[l] {
+                    "gaudium_df_ctx"
+                } else {
+                    "gaudium_ga_dfctxr"
+                },
+                format!("{sp}ctx_{lp}kv"),
+                &[kcs[j], vcs[j], kn_w, rc, rs, cursors[j], depth, nofix],
+                &[ks, vs],
+                &[],
+            );
+        }
+    }
+}
+
+/// One batched DFlash drafter layer over `b` slots of `tb` block rows (`blk_rows = b * tb`).
+#[allow(clippy::too_many_arguments)]
+fn append_layer_batched(
+    gb: &mut GraphBuilder,
+    c: &G4DFlash,
+    x: TensorId,
+    l: usize,
+    tb: u64,
+    b: usize,
+    cursors: &[TensorId],
+    lmax: u64,
+    ring: u64,
+    row: bool,
+) -> TensorId {
+    let bf = SynDataType::Bf16;
+    let f32t = SynDataType::Float;
+    let hid = c.hid;
+    let lp = format!("D{l}_");
+    let blk_rows = b as u64 * tb;
+    let r4 = 4 * tb;
+    let tbs = vec![tb; b];
+    let (rc, rs) = rope_tables(gb, lmax);
+    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
+
+    let h = d_norm_as(gb, x, &format!("{lp}w_in"), &format!("{lp}h"), hid, blk_rows, row, true);
+    let q = g4_linear_as(gb, h, &format!("{lp}W_q"), hid, D_QD, blk_rows, &format!("{lp}q"), true);
+    let k = g4_linear_as(gb, h, &format!("{lp}W_k"), hid, D_KVD, blk_rows, &format!("{lp}k"), true);
+    let v = g4_linear_as(gb, h, &format!("{lp}W_v"), hid, D_KVD, blk_rows, &format!("{lp}v"), true);
+    let qs = split_groups(gb, q, bf, D_QD, &tbs, &format!("{lp}q"));
+    let ks_in = split_groups(gb, k, bf, D_KVD, &tbs, &format!("{lp}k"));
+    let vs_in = split_groups(gb, v, bf, D_KVD, &tbs, &format!("{lp}v"));
+    let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), f32t, &[D_DH]);
+    let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), f32t, &[D_DH]);
+
+    let mut cores = Vec::with_capacity(b);
+    for j in 0..b {
+        let sp = format!("s{j}_");
+        let slp = format!("{sp}{lp}");
+        let qb = gb.add_intermediate(format!("{slp}qb"), bf, &[D_DH, r4, D_NKV]);
+        let kblk = gb.add_intermediate(format!("{slp}kblk"), bf, &[D_DH, 128, D_NKV]);
+        let vblk = gb.add_intermediate(format!("{slp}vblk"), bf, &[D_DH, 128, D_NKV]);
+        gb.add_node(
+            "gaudium_df_attn_prep",
+            format!("{slp}attn_prep"),
+            &[qs[j], ks_in[j], vs_in[j], qn_w, kn_w, rc, rs, cursors[j]],
+            &[qb, kblk, vblk],
+            &[],
+        );
+        let (ks, vs, rows) = state_slot(gb, c, l, lmax, ring, &sp, true);
+        let sc = gb.add_intermediate(format!("{slp}sc"), f32t, &[rows, r4, D_NKV]);
+        let sb = gb.add_intermediate(format!("{slp}sb"), f32t, &[128, r4, D_NKV]);
+        gb.op_batch_gemm(format!("{slp}qk_ctx"), qb, ks, sc, false, true);
+        gb.op_batch_gemm(format!("{slp}qk_blk"), qb, kblk, sb, false, true);
+        let pc = gb.add_intermediate(format!("{slp}Pc"), bf, &[rows, r4, D_NKV]);
+        let pb = gb.add_intermediate(format!("{slp}Pb"), bf, &[128, r4, D_NKV]);
+        if c.full[l] {
+            gb.add_node(
+                "gaudium_df_softmax",
+                format!("{slp}softmax"),
+                &[sc, sb, cursors[j], nofix],
+                &[pc, pb],
+                &u32_params(&[tb as u32, (lmax + G4_CHUNK) as u32]),
+            );
+        } else {
+            gb.add_node(
+                "gaudium_ga_dfsoftr",
+                format!("{slp}softmax"),
+                &[sc, sb, cursors[j], nofix],
+                &[pc, pb],
+                &u32_params(&[tb as u32, c.window as u32]),
+            );
+        }
+        let aoc = gb.add_intermediate(format!("{slp}aoc"), bf, &[D_DH, r4, D_NKV]);
+        let aob = gb.add_intermediate(format!("{slp}aob"), bf, &[D_DH, r4, D_NKV]);
+        let ao = gb.add_intermediate(format!("{slp}ao"), bf, &[D_DH, r4, D_NKV]);
+        gb.op_batch_gemm(format!("{slp}pv_ctx"), pc, vs, aoc, false, false);
+        gb.op_batch_gemm(format!("{slp}pv_blk"), pb, vblk, aob, false, false);
+        gb.op_add_bf16(format!("{slp}ao_add"), aoc, aob, ao);
+        let core_j = gb.add_intermediate(format!("{slp}core"), bf, &[D_QD, tb]);
+        gb.add_node(
+            "gaudium_df_post",
+            format!("{slp}attn_post"),
+            &[ao],
+            &[core_j],
+            &[],
+        );
+        cores.push(core_j);
+    }
+
+    let core = gb.add_intermediate(format!("{lp}core"), bf, &[D_QD, blk_rows]);
+    gb.op_concat(format!("{lp}core_cat"), &cores, core, 1);
+    let attn = g4_linear_as(gb, core, &format!("{lp}W_o"), D_QD, hid, blk_rows, &format!("{lp}attn"), true);
+    let x2 = gb.add_intermediate(format!("{lp}x2"), bf, &[hid, blk_rows]);
+    gb.op_add_bf16(format!("{lp}x2_add"), x, attn, x2);
+    let h2 = d_norm_as(gb, x2, &format!("{lp}w_post"), &format!("{lp}h2"), hid, blk_rows, row, true);
+    let gate = g4_linear_as(
+        gb,
+        h2,
+        &format!("{lp}W_gate"),
+        hid,
+        c.inter,
+        blk_rows,
+        &format!("{lp}gate"),
+        true,
+    );
+    let up = g4_linear_as(
+        gb,
+        h2,
+        &format!("{lp}W_up"),
+        hid,
+        c.inter,
+        blk_rows,
+        &format!("{lp}up"),
+        true,
+    );
+    let act = gb.add_intermediate(format!("{lp}act"), bf, &[c.inter, blk_rows]);
+    gb.op_silu_bf16(format!("{lp}silu"), gate, act);
+    let m = gb.add_intermediate(format!("{lp}m"), bf, &[c.inter, blk_rows]);
+    gb.op_mult_bf16(format!("{lp}swiglu"), act, up, m);
+    let mo = g4_linear_as(
+        gb,
+        m,
+        &format!("{lp}W_down"),
+        c.inter,
+        hid,
+        blk_rows,
+        &format!("{lp}mlp"),
+        true,
+    );
+    let out = gb.add_intermediate(format!("{lp}out"), bf, &[hid, blk_rows]);
+    gb.op_add_bf16(format!("{lp}out_add"), x2, mo, out);
+    out
+}
+
+/// Batched DFlash step tail across `b` slots: updates every slot's context caches/rings over `t`
+/// verify rows (`layer_out` taps), then drafts `kd` tokens per slot anchored on each slot's
+/// accepted bonus token into persistent `next_ids[j]`.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn append_step_batched(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    c: &G4DFlash,
+    b: usize,
+    t: u64,
+    kd: u64,
+    layer_out: &[TensorId],
+    cursors: &[TensorId],
+    depth: TensorId,
+    tokens: &[TensorId],
+    a_out: &[TensorId],
+    cursor_out: &[TensorId],
+    next_ids: &[TensorId],
+    lmax: u64,
+    ring: u64,
+) {
+    let i32t = SynDataType::Int32;
+    let row = d.norm.row_norm(false);
+    let taps: Vec<TensorId> = c.taps.iter().map(|&l| layer_out[l]).collect();
+    append_ctx_batched(gb, c, &taps, b, t, cursors, depth, lmax, ring, row);
+    if kd == 0 {
+        for j in 0..b {
+            gb.add_node(
+                "gaudium_sel",
+                format!("s{j}_next_ids"),
+                &[tokens[j], a_out[j]],
+                &[next_ids[j]],
+                &[],
+            );
+        }
+        return;
+    }
+
+    let tb = kd + 1;
+    let blk_rows = b as u64 * tb;
+    let masks = gb.get_or_add_persistent_tensor("df_masks", i32t, &[kd]);
+    let one = gb.get_or_add_persistent_tensor("df_one", i32t, &[1]);
+    let mut tok0s = Vec::with_capacity(b);
+    let mut blk_ids_slots = Vec::with_capacity(b);
+    for j in 0..b {
+        let sp = format!("s{j}_");
+        let tok0 = gb.add_intermediate(format!("{sp}g4_tok0"), i32t, &[1]);
+        gb.add_node("gaudium_sel", format!("{sp}g4_tok0_sel"), &[tokens[j], a_out[j]], &[tok0], &[]);
+        let ids_blk = gb.add_intermediate(format!("{sp}df_ids_blk"), i32t, &[tb]);
+        gb.op_concat(format!("{sp}df_ids"), &[tok0, masks], ids_blk, 0);
+        tok0s.push(tok0);
+        blk_ids_slots.push(ids_blk);
+    }
+
+    let ids_blk_all = gb.add_intermediate("df_ids_blk_all", i32t, &[blk_rows]);
+    gb.op_concat("df_ids_blk_cat", &blk_ids_slots, ids_blk_all, 0);
+    let table =
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[c.hid, c.vocab]);
+    let mut x = gb.add_intermediate("blk_x0", SynDataType::Bf16, &[c.hid, blk_rows]);
+    gb.op_gather_bf16("blk_embed", table, ids_blk_all, x, 1);
+    for l in 0..c.full.len() {
+        x = append_layer_batched(gb, c, x, l, tb, b, cursor_out, lmax, ring, row);
+    }
+    let hf = d_norm_as(gb, x, "df_w_final", "blk_hf", c.hid, blk_rows, row, true);
+    let logits = g4_linear_as(gb, hf, "embed_table", c.hid, c.vocab, blk_rows, "blk_logits", true);
+    let tok_all = gb.add_intermediate("blk_tok", i32t, &[1, blk_rows]);
+    gb.add_node("gaudium_ga_argmax", "blk_argmax", &[logits], &[tok_all], &[]);
+
+    let tok_slots = split_groups(gb, tok_all, i32t, 1, &vec![tb; b], "blk_tok");
+    for j in 0..b {
+        let sp = format!("s{j}_");
+        let drafts = gb.add_intermediate(format!("{sp}blk_drafts"), i32t, &[kd]);
+        gb.add_node(
+            "gaudium_sel",
+            format!("{sp}blk_drafts"),
+            &[tok_slots[j], one],
+            &[drafts],
+            &[],
+        );
+        gb.op_concat(
+            format!("{sp}next_ids_cat"),
+            &[tok0s[j], drafts],
+            next_ids[j],
+            0,
+        );
+    }
 }
 
 /// Drafter context for a prefill tile of `t` rows `g_g4df_ctx_T{t}` (`df_tap{i}`: the tile's

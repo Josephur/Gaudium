@@ -36,7 +36,9 @@ use std::time::Instant;
 
 use crate::core::budget::SequenceBudget;
 use crate::core::gemma4::Gemma4Rope;
-use crate::engine::fp8_graph::{add_linear_fp8, is_fp8_aux_suffix, is_fp8_matrix, ActCalibrator};
+use crate::engine::fp8_graph::{
+    add_linear_fp8, add_linear_fp8_interm, is_fp8_aux_suffix, is_fp8_matrix, ActCalibrator,
+};
 use crate::engine::gemma4_fp8::G4Fp8Packer;
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::{EngineConfig, GenParams, GenReport};
@@ -59,6 +61,9 @@ pub mod spec;
 // hand-over of the soft tokens to the prefill.
 #[path = "gemma4_vision.rs"]
 pub mod vision;
+// Parallel lanes (`--parallel N`) for batched K=0, Assistant, and DFlash decode.
+#[path = "gemma4_lanes.rs"]
+pub mod lanes_rt;
 // Audio input: the E sizes' encoder geometry, the host inputs of a clip, the request's
 // admission and where a clip's soft tokens land.
 #[path = "gemma4_audio.rs"]
@@ -76,6 +81,18 @@ pub(super) mod recipes;
 pub(crate) enum MediaItem {
     Image(crate::vision::PreparedImage),
     Audio(crate::audio::ClipFeatures),
+}
+
+pub(super) enum G4PrefillOut {
+    Cancelled {
+        ttft_ms: f64,
+    },
+    Done {
+        first_tok: i32,
+        h_addr: u64,
+        ttft_ms: f64,
+        prefill_tok_s: f64,
+    },
 }
 
 /// Rows of one chunk of a global layer's K / V cache (the chunked softmax kernel's `C`).
@@ -309,7 +326,11 @@ impl G4Dims {
             }
         }
         for (l, &is_g) in global.iter().enumerate().skip(first_shared) {
-            if (is_g && src_g.is_none()) || (!is_g && src_s.is_none()) {
+            let src = if is_g { src_g } else { src_s };
+            let valid = src.is_some_and(|s| {
+                crate::verified::g4l_kv_source_valid(l as u64, first_shared as u64, s as u64)
+            });
+            if !valid {
                 return Err(format!(
                     "layer {l} has no keys of its own and no layer of its kind below layer {first_shared} to read them from"
                 ));
@@ -324,7 +345,13 @@ impl G4Dims {
         while ring < need {
             ring *= 2;
         }
-        if ring > G4_MAX_RING {
+        if !crate::verified::g4l_ring_ok(
+            ring,
+            g4.sliding_window,
+            max_pass_rows.max(1),
+            false,
+            G4_MAX_RING,
+        ) {
             return Err(format!(
                 "sliding window {} + a pass of {max_pass_rows} rows needs a ring of {ring} slots (at most {G4_MAX_RING})",
                 g4.sliding_window
@@ -472,6 +499,21 @@ fn rope_names(glob: bool) -> (&'static str, &'static str) {
 
 /// Gemma 4 RMS norm with a plain weight, rounded once: `y = bf16(x * rsqrt(mean(x^2) + eps) * w)`
 /// over the `c` channels of each of the `cols` rows.
+fn g4_tensor(
+    gb: &mut GraphBuilder,
+    name: impl Into<String>,
+    dt: SynDataType,
+    dims: &[u64],
+    inter: bool,
+) -> TensorId {
+    if inter {
+        gb.add_intermediate(name, dt, dims)
+    } else {
+        gb.add_persistent_tensor(name, dt, dims)
+    }
+}
+
+/// RMS norm over `cols` columns of width `c` (`row`: row norm vs vendor norm).
 fn g4_norm(
     gb: &mut GraphBuilder,
     x: TensorId,
@@ -481,8 +523,21 @@ fn g4_norm(
     cols: u64,
     row: bool,
 ) -> TensorId {
+    g4_norm_as(gb, x, w_name, y_name, c, cols, row, false)
+}
+
+pub(super) fn g4_norm_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    y_name: &str,
+    c: u64,
+    cols: u64,
+    row: bool,
+    inter: bool,
+) -> TensorId {
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[c]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[c, cols]);
+    let y = g4_tensor(gb, y_name, SynDataType::Bf16, &[c, cols], inter);
     if row {
         gb.add_node(
             "gaudium_ga_rmsnorm",
@@ -492,7 +547,7 @@ fn g4_norm(
             &RMS_EPS.to_le_bytes(),
         );
     } else {
-        let ir = gb.add_persistent_tensor(format!("{y_name}_ir"), SynDataType::Float, &[1, cols]);
+        let ir = g4_tensor(gb, format!("{y_name}_ir"), SynDataType::Float, &[1, cols], inter);
         gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, w, y, ir, RMS_EPS, false);
     }
     y
@@ -508,11 +563,27 @@ fn g4_linear(
     t: u64,
     y_name: &str,
 ) -> TensorId {
+    g4_linear_as(gb, x, w_name, k, n, t, y_name, false)
+}
+
+pub(super) fn g4_linear_as(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    inter: bool,
+) -> TensorId {
     if gb.fp8_weights() && is_fp8_matrix(w_name) {
+        if inter {
+            return add_linear_fp8_interm(gb, x, w_name, k, n, t, y_name);
+        }
         return add_linear_fp8(gb, x, w_name, k, n, t, y_name);
     }
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
-    let y = gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t]);
+    let y = g4_tensor(gb, y_name, SynDataType::Bf16, &[n, t], inter);
     gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
     y
 }
@@ -829,13 +900,221 @@ fn append_g4_layer(
     out
 }
 
+/// Splits `x {d, sum ts}` along axis 1 into one intermediate `{d, ts[j]}` per group.
+pub(super) fn split_groups(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    dt: SynDataType,
+    d: u64,
+    ts: &[u64],
+    name: &str,
+) -> Vec<TensorId> {
+    let parts: Vec<TensorId> = ts
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| gb.add_intermediate(format!("{name}_g{j}"), dt, &[d, t]))
+        .collect();
+    gb.op_split(format!("{name}_split"), x, &parts, 1);
+    parts
+}
+
+/// Splits `x {d, b}` along axis 1 into `b` intermediate columns `{d, 1}`.
+pub(super) fn split_cols(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    dt: SynDataType,
+    d: u64,
+    b: u64,
+    name: &str,
+) -> Vec<TensorId> {
+    let parts: Vec<TensorId> = (0..b)
+        .map(|j| gb.add_intermediate(format!("{name}_c{j}"), dt, &[d, 1]))
+        .collect();
+    gb.op_split(format!("{name}_split"), x, &parts, 1);
+    parts
+}
+
+/// Per-slot attention bindings for one batched Gemma 4 decoder pass.
+pub(super) struct G4SlotLayerIo {
+    pub kv_pfx: String,
+    pub cursor: TensorId,
+}
+
+/// Batched Gemma 4 decoder layer over `rows = sum ts` stacked columns: norms, projections, and
+/// MLPs run once over all rows with intermediate workspace tensors; attention runs per slot on
+/// each slot's kept K/V cache or sliding ring (`mark_kept` + `set_noreuse(true)`).
+#[allow(clippy::too_many_arguments)]
+fn append_g4_layer_batched(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    x: TensorId,
+    lpfx: &str,
+    slots: &[G4SlotLayerIo],
+    glob: bool,
+    shared: bool,
+    inter_w: u64,
+    rope: (TensorId, TensorId),
+    pli: Option<TensorId>,
+    ts: &[u64],
+    rows: u64,
+    nch: u64,
+    row: bool,
+) -> TensorId {
+    let bf = SynDataType::Bf16;
+    let f32t = SynDataType::Float;
+    let hid = d.hid;
+    let nh = d.nh;
+    let (nkv, dh) = d.heads(glob);
+    let gq = nh / nkv;
+    let (c, nch_eff) = if glob { (G4_CHUNK, nch) } else { (d.ring, 1) };
+    let b_kv = nkv * nch_eff;
+    let keqv = glob && d.keqv;
+    let (kk, vk) = kv_names(glob);
+    let (rc, rs) = rope;
+
+    let h = g4_norm_as(gb, x, &format!("{lpfx}w_in"), &format!("{lpfx}h"), hid, rows, row, true);
+    let qg = g4_linear_as(gb, h, &format!("{lpfx}W_qg"), hid, nh * dh, rows, &format!("{lpfx}qg"), true);
+    let qgs = split_groups(gb, qg, bf, nh * dh, ts, &format!("{lpfx}qg"));
+    let ks = (!shared).then(|| {
+        let k = g4_linear_as(gb, h, &format!("{lpfx}W_k"), hid, nkv * dh, rows, &format!("{lpfx}k"), true);
+        split_groups(gb, k, bf, nkv * dh, ts, &format!("{lpfx}k"))
+    });
+    let vs = (!shared && !keqv).then(|| {
+        let v = g4_linear_as(gb, h, &format!("{lpfx}W_v"), hid, nkv * dh, rows, &format!("{lpfx}v"), true);
+        split_groups(gb, v, bf, nkv * dh, ts, &format!("{lpfx}v"))
+    });
+
+    let qn_w = gb.get_or_add_persistent_tensor(format!("{lpfx}qn_w"), f32t, &[dh]);
+    let kn_w = (!shared).then(|| gb.get_or_add_persistent_tensor(format!("{lpfx}kn_w"), f32t, &[dh]));
+
+    let mut cores = Vec::with_capacity(slots.len());
+    for (j, slot) in slots.iter().enumerate() {
+        let st = ts[j];
+        let r = gq * st;
+        let sp = format!("s{j}_{lpfx}");
+        let qb = gb.add_intermediate(format!("{sp}qb"), bf, &[dh, r, b_kv]);
+        let kcache = gb.get_or_add_persistent_tensor(
+            format!("{}{kk}", slot.kv_pfx),
+            bf,
+            &[dh, c, b_kv],
+        );
+        let vcache = gb.get_or_add_persistent_tensor(
+            format!("{}{vk}", slot.kv_pfx),
+            bf,
+            &[dh, c, b_kv],
+        );
+        gb.mark_kept(kcache);
+        gb.mark_kept(vcache);
+        if shared {
+            gb.add_node(
+                "gaudium_ga_qprep",
+                format!("{sp}attn_qprep"),
+                &[qgs[j], qn_w, rc, rs, slot.cursor],
+                &[qb],
+                &u32_params(&[0, 0]),
+            );
+        } else {
+            let mut ins = vec![qgs[j], ks.as_ref().expect("k")[j]];
+            if let Some(v_list) = vs.as_ref() {
+                ins.push(v_list[j]);
+            }
+            ins.extend_from_slice(&[qn_w, kn_w.expect("kn_w"), rc, rs, slot.cursor]);
+            gb.add_node(
+                "gaudium_ga_prep",
+                format!("{sp}attn_prep"),
+                &ins,
+                &[qb, kcache, vcache],
+                &u32_params(&[0, u32::from(!glob)]),
+            );
+        }
+
+        let scores = gb.add_intermediate(format!("{sp}scores"), f32t, &[c, r, b_kv]);
+        gb.op_batch_gemm(format!("{sp}qk"), qb, kcache, scores, false, true);
+        let pm = gb.add_intermediate(format!("{sp}P"), bf, &[c, r, b_kv]);
+        let stats = gb.add_intermediate(format!("{sp}stats"), f32t, &[64, 2, r, b_kv]);
+        if glob {
+            gb.add_node(
+                "gaudium_attn_softmax_chunk",
+                format!("{sp}softmax"),
+                &[scores, slot.cursor],
+                &[pm, stats],
+                &u32_params(&[st as u32, nch_eff as u32, 0, 0]),
+            );
+        } else {
+            gb.add_node(
+                "gaudium_ga_softmax_ring",
+                format!("{sp}softmax"),
+                &[scores, slot.cursor],
+                &[pm, stats],
+                &u32_params(&[st as u32, 0, d.window as u32, 0]),
+            );
+        }
+        let ao_part = gb.add_intermediate(format!("{sp}ao_part"), f32t, &[dh, r, b_kv]);
+        gb.op_batch_gemm(format!("{sp}pv"), pm, vcache, ao_part, false, false);
+        let ao = gb.add_intermediate(format!("{sp}ao"), f32t, &[dh, r, nkv]);
+        gb.add_node(
+            "gaudium_ga_combine",
+            format!("{sp}combine"),
+            &[ao_part, stats],
+            &[ao],
+            &u32_params(&[nch_eff as u32]),
+        );
+        let core_j = gb.add_intermediate(format!("{sp}core"), bf, &[nh * dh, st]);
+        gb.add_node("gaudium_ga_post", format!("{sp}attn_post"), &[ao], &[core_j], &[]);
+        cores.push(core_j);
+    }
+
+    let core = gb.add_intermediate(format!("{lpfx}core"), bf, &[nh * dh, rows]);
+    gb.op_concat(format!("{lpfx}core_cat"), &cores, core, 1);
+    let attn = g4_linear_as(gb, core, &format!("{lpfx}W_o"), nh * dh, hid, rows, &format!("{lpfx}attn"), true);
+    let pa = g4_norm_as(gb, attn, &format!("{lpfx}w_pa"), &format!("{lpfx}pa"), hid, rows, row, true);
+    let x2 = gb.add_intermediate(format!("{lpfx}x2"), bf, &[hid, rows]);
+    gb.op_add_bf16(format!("{lpfx}x2_add"), x, pa, x2);
+    let h2 = g4_norm_as(gb, x2, &format!("{lpfx}w_post"), &format!("{lpfx}h2"), hid, rows, row, true);
+    let gate = g4_linear_as(gb, h2, &format!("{lpfx}W_gate"), hid, inter_w, rows, &format!("{lpfx}gate"), true);
+    let up = g4_linear_as(gb, h2, &format!("{lpfx}W_up"), hid, inter_w, rows, &format!("{lpfx}up"), true);
+    let m = gb.add_intermediate(format!("{lpfx}m"), bf, &[inter_w, rows]);
+    gb.add_node("gaudium_ga_gelu", format!("{lpfx}gelu"), &[gate, up], &[m], &[]);
+    let mo = g4_linear_as(gb, m, &format!("{lpfx}W_down"), inter_w, hid, rows, &format!("{lpfx}mlp"), true);
+    let pf = g4_norm_as(gb, mo, &format!("{lpfx}w_pf"), &format!("{lpfx}pf"), hid, rows, row, true);
+    let mut xs = gb.add_intermediate(format!("{lpfx}xs"), bf, &[hid, rows]);
+    gb.op_add_bf16(format!("{lpfx}xs_add"), x2, pf, xs);
+
+    if let Some(pli) = pli {
+        let pd = d.ple;
+        let pg = g4_linear_as(gb, xs, &format!("{lpfx}W_pg"), hid, pd, rows, &format!("{lpfx}pg"), true);
+        let pmul = gb.add_intermediate(format!("{lpfx}pm"), bf, &[pd, rows]);
+        gb.add_node("gaudium_ga_gelu", format!("{lpfx}pgelu"), &[pg, pli], &[pmul], &[]);
+        let po = g4_linear_as(gb, pmul, &format!("{lpfx}W_pp"), pd, hid, rows, &format!("{lpfx}pp"), true);
+        let pl = g4_norm_as(gb, po, &format!("{lpfx}w_pl"), &format!("{lpfx}pl"), hid, rows, row, true);
+        let xp = gb.add_intermediate(format!("{lpfx}xp"), bf, &[hid, rows]);
+        gb.op_add_bf16(format!("{lpfx}xp_add"), xs, pl, xp);
+        xs = xp;
+    }
+
+    let ls = gb.get_or_add_persistent_tensor(format!("{lpfx}ls"), bf, &[1, 1]);
+    let out = gb.add_intermediate(format!("{lpfx}out"), bf, &[hid, rows]);
+    gb.op_mult_bf16(format!("{lpfx}lscale"), xs, ls, out);
+    out
+}
+
 /// Appends the scaled embedding gather: `x0 = bf16(table[id] * bf16(sqrt(hidden)))`.
 fn append_g4_embed(gb: &mut GraphBuilder, d: &G4Dims, ids: TensorId, t: u64) -> TensorId {
+    append_g4_embed_as(gb, d, ids, t, false)
+}
+
+fn append_g4_embed_as(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    ids: TensorId,
+    t: u64,
+    inter: bool,
+) -> TensorId {
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[d.hid, d.vocab]);
     let sc = gb.get_or_add_persistent_tensor("embed_scale", SynDataType::Bf16, &[1, 1]);
-    let e = gb.add_persistent_tensor("x0g", SynDataType::Bf16, &[d.hid, t]);
-    let x0 = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[d.hid, t]);
+    let e = g4_tensor(gb, "x0g", SynDataType::Bf16, &[d.hid, t], inter);
+    let x0 = g4_tensor(gb, "x0", SynDataType::Bf16, &[d.hid, t], inter);
     gb.op_gather_bf16("embed", table, ids, e, 1);
     gb.op_mult_bf16("embed_scale", e, sc, x0);
     x0
@@ -860,6 +1139,19 @@ pub(crate) fn append_g4_ple(
     row: bool,
     layer_major: bool,
 ) -> Vec<TensorId> {
+    append_g4_ple_as(gb, d, x0, ids, t, row, layer_major, false)
+}
+
+fn append_g4_ple_as(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    x0: TensorId,
+    ids: TensorId,
+    t: u64,
+    row: bool,
+    layer_major: bool,
+    inter: bool,
+) -> Vec<TensorId> {
     let pd = d.ple;
     let nl = d.n_layers as u64;
     let pw = pd * nl;
@@ -868,19 +1160,19 @@ pub(crate) fn append_g4_ple(
     let sc = gb.get_or_add_persistent_tensor("ple_scale", bf, &[1, 1]);
     let ps = gb.get_or_add_persistent_tensor("plm_scale", bf, &[1, 1]);
     let mx = gb.get_or_add_persistent_tensor("ple_mix", bf, &[1, 1]);
-    let t0 = gb.add_persistent_tensor("ple_t0", bf, &[pw, t]);
-    let tk = gb.add_persistent_tensor("ple_tok", bf, &[pw, t]);
+    let t0 = g4_tensor(gb, "ple_t0", bf, &[pw, t], inter);
+    let tk = g4_tensor(gb, "ple_tok", bf, &[pw, t], inter);
     gb.op_gather_bf16("ple_gather", table, ids, t0, 1);
     gb.op_mult_bf16("ple_tscale", t0, sc, tk);
-    let pr = g4_linear(gb, x0, "W_plm", d.hid, pw, t, "ple_proj");
-    let pp = gb.add_persistent_tensor("ple_pscaled", bf, &[pw, t]);
+    let pr = g4_linear_as(gb, x0, "W_plm", d.hid, pw, t, "ple_proj", inter);
+    let pp = g4_tensor(gb, "ple_pscaled", bf, &[pw, t], inter);
     gb.op_mult_bf16("ple_pscale", pr, ps, pp);
     // the norm runs over each block of `ple` values: the same memory seen as {ple, layers * t}
     let ppv = g4_view(gb, pp, "ple_pv", bf, &[pd, nl * t]);
     let tkv = g4_view(gb, tk, "ple_tv", bf, &[pd, nl * t]);
-    let pn = g4_norm(gb, ppv, "w_plm", "ple_pn", pd, nl * t, row);
-    let sm = gb.add_persistent_tensor("ple_sum", bf, &[pd, nl * t]);
-    let all = gb.add_persistent_tensor("ple_all", bf, &[pd, nl * t]);
+    let pn = g4_norm_as(gb, ppv, "w_plm", "ple_pn", pd, nl * t, row, inter);
+    let sm = g4_tensor(gb, "ple_sum", bf, &[pd, nl * t], inter);
+    let all = g4_tensor(gb, "ple_all", bf, &[pd, nl * t], inter);
     gb.op_add_bf16("ple_add", pn, tkv, sm);
     gb.op_mult_bf16("ple_mixmul", sm, mx, all);
     let o3 = g4_view(gb, all, "ple_o3", bf, &[pd, nl, t]);
@@ -910,6 +1202,33 @@ pub(crate) fn append_g4_ple(
         .collect()
 }
 
+/// Appends the tied `embed_table` projection and optional logit soft cap over `t` final-norm
+/// rows, returning `logits {vocab, t}`.
+pub(super) fn append_g4_logits_as(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    h_final: TensorId,
+    t: u64,
+    inter: bool,
+) -> TensorId {
+    let capped = d.softcap > 0.0;
+    let raw_name = if capped { "logits_raw" } else { "logits" };
+    let logits = g4_linear_as(gb, h_final, "embed_table", d.hid, d.vocab, t, raw_name, inter);
+    if capped {
+        let c = g4_tensor(gb, "logits", SynDataType::Bf16, &[d.vocab, t], inter);
+        gb.add_node(
+            "gaudium_ga_softcap",
+            "softcap",
+            &[logits],
+            &[c],
+            &d.softcap.to_le_bytes(),
+        );
+        c
+    } else {
+        logits
+    }
+}
+
 /// Appends the readout of `t` final-norm rows: tied lm_head GEMM, logit soft cap, arg-max.
 /// Returns `(logits, tokens)`.
 fn append_g4_head(
@@ -918,20 +1237,7 @@ fn append_g4_head(
     h_final: TensorId,
     t: u64,
 ) -> (TensorId, TensorId) {
-    let capped = d.softcap > 0.0;
-    let raw_name = if capped { "logits_raw" } else { "logits" };
-    let mut logits = g4_linear(gb, h_final, "embed_table", d.hid, d.vocab, t, raw_name);
-    if capped {
-        let c = gb.add_persistent_tensor("logits", SynDataType::Bf16, &[d.vocab, t]);
-        gb.add_node(
-            "gaudium_ga_softcap",
-            "softcap",
-            &[logits],
-            &[c],
-            &d.softcap.to_le_bytes(),
-        );
-        logits = c;
-    }
+    let logits = append_g4_logits_as(gb, d, h_final, t, false);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
     gb.add_node("gaudium_ga_argmax", "argmax", &[logits], &[tokens], &[]);
     (logits, tokens)
@@ -1172,6 +1478,83 @@ fn append_g4_trunk(
             sliding: sliding_rope,
         },
     )
+}
+
+/// Batched Gemma 4 decoder trunk over `ts.len()` slots (`ts[j]` rows each, `rows = sum ts`
+/// stacked columns). Every internal activation is an intermediate workspace tensor and every
+/// slot's K/V cache or sliding ring (`s{j}_L{src}_*`) is marked kept (`set_noreuse(true)` must be
+/// set on `gb`). Returns `(h_final {hid, rows}, layer_outputs)`.
+pub(super) fn append_g4_trunk_batched(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    ids: TensorId,
+    cursors: &[TensorId],
+    ts: &[u64],
+    lmax: u64,
+    nch: u64,
+) -> (TensorId, Vec<TensorId>) {
+    let rows: u64 = ts.iter().sum();
+    let row = d.norm.row_norm(false);
+    let f32t = SynDataType::Float;
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), lmax]);
+    let has_sliding = (0..d.n_layers).any(|l| !d.is_global(l));
+    let sliding_rope = has_sliding.then(|| {
+        (
+            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), lmax]),
+            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), lmax]),
+        )
+    });
+
+    let mut x = append_g4_embed_as(gb, d, ids, rows, true);
+    let pli = if d.ple > 0 {
+        append_g4_ple_as(gb, d, x, ids, rows, row, false, true)
+    } else {
+        Vec::new()
+    };
+    let mut layer_out = Vec::with_capacity(d.n_layers);
+    for l in 0..d.n_layers {
+        let glob = d.is_global(l);
+        let lpfx = format!("L{l}_");
+        let kv_src = d.kv_source(l);
+        debug_assert!(crate::verified::g4l_kv_source_valid(
+            l as u64,
+            d.first_shared as u64,
+            kv_src as u64
+        ));
+        let slots: Vec<G4SlotLayerIo> = cursors
+            .iter()
+            .enumerate()
+            .map(|(j, &cursor)| G4SlotLayerIo {
+                kv_pfx: format!("s{j}_L{kv_src}_"),
+                cursor,
+            })
+            .collect();
+        let rope = if glob {
+            (rope_c, rope_s)
+        } else {
+            sliding_rope.expect("sliding tables declared")
+        };
+        x = append_g4_layer_batched(
+            gb,
+            d,
+            x,
+            &lpfx,
+            &slots,
+            glob,
+            d.is_shared(l),
+            d.layer_inter(l),
+            rope,
+            pli.get(l).copied(),
+            ts,
+            rows,
+            nch,
+            row,
+        );
+        layer_out.push(x);
+    }
+    let h_final = g4_norm_as(gb, x, "w_final", "h_final", d.hid, rows, row, true);
+    (h_final, layer_out)
 }
 
 /// RoPE table tensors of a graph that holds the whole decoder.
@@ -1424,6 +1807,36 @@ impl G4Plan {
         vis_geo: Option<&vision::run::G4vGeo>,
         aud_geo: Option<&audio::run::G4aGeo>,
     ) -> crate::engine::mem_report::MemReport {
+        self.mem_report_with_lanes(
+            ws_bytes,
+            has_spec,
+            model_name,
+            d,
+            max_ctx,
+            prefill_tile,
+            spec_method,
+            vis_geo,
+            aud_geo,
+            1,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mem_report_with_lanes(
+        &self,
+        ws_bytes: u64,
+        has_spec: bool,
+        model_name: &str,
+        d: &G4Dims,
+        max_ctx: u64,
+        prefill_tile: u64,
+        spec_method: Option<&str>,
+        vis_geo: Option<&vision::run::G4vGeo>,
+        aud_geo: Option<&audio::run::G4aGeo>,
+        n_lanes: usize,
+        lane_plan: Option<&lanes_rt::G4LanePlan>,
+    ) -> crate::engine::mem_report::MemReport {
         use crate::engine::mem_report::{
             gemma4_kv_part, gemma4_ring_part, gemma4_step_act_part, gemma4_weight_part, MemReport,
         };
@@ -1431,6 +1844,24 @@ impl G4Plan {
         r.add_classified_map(HbmCat::CatWeights, &self.weights, gemma4_weight_part);
         r.add_classified_map(HbmCat::CatKv, &self.kv, gemma4_kv_part);
         r.add_classified_map(HbmCat::CatCheckpoints, &self.rings, gemma4_ring_part);
+        for _lane in 1..n_lanes {
+            for (name, &bytes) in &self.kv {
+                let part = if spec::is_spec_state(name) {
+                    Some("kv-drafter-lanes")
+                } else {
+                    gemma4_kv_part(name)
+                };
+                r.add_classified(HbmCat::CatKv, part, name, g4v_part_bytes(bytes));
+            }
+            for (name, &bytes) in &self.rings {
+                let part = if spec::is_spec_state(name) {
+                    Some("rings-drafter-lanes")
+                } else {
+                    gemma4_ring_part(name)
+                };
+                r.add_classified(HbmCat::CatCheckpoints, part, name, g4v_part_bytes(bytes));
+            }
+        }
         for (name, &bytes) in &self.pf_scratch {
             let b = g4v_part_bytes(bytes);
             if name.starts_with("vis_") || name == "ext" {
@@ -1506,6 +1937,23 @@ impl G4Plan {
                     ),
                 );
             }
+        }
+        if let Some(lp) = lane_plan {
+            for (name, &bytes) in &lp.act_specs {
+                r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(bytes));
+            }
+            for (name, bytes) in &lp.io_specs {
+                r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
+            }
+            for _ in 1..lp.n {
+                for (name, bytes) in &lp.sp_lane_specs {
+                    r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
+                }
+            }
+            r.set_source(
+                "lanes",
+                format!("{n_lanes} lanes: batched decode I/O and lane step buffers at {max_ctx} tokens"),
+            );
         }
         r.add(
             HbmCat::CatOther,
@@ -1689,9 +2137,30 @@ pub struct Gemma4Engine {
     pf_unit: Vec<units::TileBufs>,
     // Audio input (recipes and pinned memory: must drop before `dev`)
     audio: Option<audio::run::G4Audio>,
+    /// Multi-lane batched decode state (`--parallel N`, must drop before `dev`).
+    lanes: Option<lanes_rt::G4LaneRt>,
 
     // Device handle (dropped LAST)
     dev: HpuDevice,
+}
+
+/// Number of Gemma 4 lanes served for `cfg` given the verified gate (`g4l_lanes_allowed` +
+/// `ln_served_lanes`).
+pub(crate) fn served_lanes_count(
+    cfg: &EngineConfig,
+    is_dflash: bool,
+    is_assist: bool,
+    has_vision: bool,
+) -> u64 {
+    let asked = cfg.lanes.max(1) as u64;
+    let allowed = crate::verified::g4l_lanes_allowed(
+        cfg.fp8_calibrate,
+        is_dflash,
+        is_assist,
+        has_vision,
+        false,
+    );
+    crate::verified::ln_served_lanes(asked, crate::engine::MAX_LANES, allowed)
 }
 
 // SAFETY: `Gemma4Engine` exclusively owns its SynapseAI device context, streams, compiled recipes,
@@ -1762,26 +2231,6 @@ impl Gemma4Engine {
         let act = crate::engine::fp8_pack::resolve_precision(&pcfg, &mut spec)?;
         let fp8 = spec.fp8_weights;
 
-        // BF16: the reference streams of the sizes with per-layer inputs were made with the row
-        // norm in prefill tiles, the others with the vendor node everywhere. FP8: the row norm
-        // everywhere. The vendor node's `1 / rms` of a row can move by an f32 step with the row
-        // count of the pass; an FP8 cast (3 mantissa bits) turns that into different codes, and a
-        // multi-row verify would then leave the one-row stream. A calibration pass measures the
-        // graphs the FP8 load will run.
-        let norm = match std::env::var("GAUDIUM_G4_NORM") {
-            Ok(v) if !v.is_empty() => {
-                let m = G4NormMode::parse(&v)?;
-                if fp8 && m != G4NormMode::Row {
-                    return Err(format!(
-                        "GAUDIUM_G4_NORM={v} with FP8 weights: FP8 graphs need the row norm (a row's values must not depend on the row count of its pass)"
-                    ));
-                }
-                m
-            }
-            _ if fp8 || cfg.fp8_calibrate => G4NormMode::Row,
-            _ if ple_dim > 0 => G4NormMode::Tile,
-            _ => G4NormMode::Vendor,
-        };
         let mut spec_cfg = match &cfg.spec {
             Some(sc) => Some(spec::G4SpecCfg::open(sc)?),
             None => None,
@@ -1895,6 +2344,36 @@ impl Gemma4Engine {
             return Err("image input with a block drafter is not implemented: load without --vision-max-patches or with the size's own -assistant drafter".into());
         }
 
+        let is_dflash = spec_cfg.as_ref().is_some_and(|s| s.reads_prompt_rows());
+        let is_assist = spec_cfg.is_some() && !is_dflash;
+        let served_lanes = served_lanes_count(cfg, is_dflash, is_assist, vis_geo.is_some());
+        let n_lanes = served_lanes as usize;
+        if cfg.lanes > 1 && n_lanes == 1 && cfg.verbose {
+            eprintln!("[gaudium] gemma4: parallel lanes unavailable for this configuration; serving 1 lane");
+        }
+        // Row norm is required for FP8 AND for multi-lane batches (the vendor node's 1/rms can
+        // drift by 1-2 ULPs with column count). Verified rule: `g4l_norm_row_required`.
+        let row_required = crate::verified::g4l_norm_row_required(served_lanes, fp8);
+        let norm = match std::env::var("GAUDIUM_G4_NORM") {
+            Ok(v) if !v.is_empty() => {
+                let m = G4NormMode::parse(&v)?;
+                if row_required && m != G4NormMode::Row {
+                    let why = if fp8 {
+                        "FP8 weights"
+                    } else {
+                        "parallel lanes (--parallel > 1)"
+                    };
+                    return Err(format!(
+                        "GAUDIUM_G4_NORM={v} with {why}: this mode requires the row norm (a row's values must not depend on the row count of its pass)"
+                    ));
+                }
+                m
+            }
+            _ if row_required || cfg.fp8_calibrate => G4NormMode::Row,
+            _ if ple_dim > 0 => G4NormMode::Tile,
+            _ => G4NormMode::Vendor,
+        };
+
         // ---- Plan: the largest prefill tile whose exact plan fits the card ----
         let mut tile = cfg.prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
         let (dims, plan, vis_load) = loop {
@@ -1910,16 +2389,46 @@ impl Gemma4Engine {
                 None => None,
             };
             let p = G4Plan::build(&d, max_ctx, max_chunks, tile, spec_cfg.as_ref(), vl.as_ref(), aud_geo.as_ref());
-            let total = p.total(MIN_SHARED_WORKSPACE_BYTES);
+            let total = if n_lanes == 1 {
+                p.total(MIN_SHARED_WORKSPACE_BYTES)
+            } else {
+                p.weights_bytes()
+                    .saturating_add(p.kv_bytes().saturating_mul(served_lanes))
+                    .saturating_add(p.ring_bytes().saturating_mul(served_lanes))
+                    .saturating_add(p.act_bytes())
+                    .saturating_add(MIN_SHARED_WORKSPACE_BYTES)
+            };
             // `--build-cache`: the widest tile (a load that finds it does not fit settles on a
             // narrower one and compiles that width's recipes on the card)
             let fits = match &dev_opt {
-                Some(dev) => dev.check_plan_fits(total, HBM_HEADROOM_BYTES).map(|_| ()),
+                Some(dev) => {
+                    if n_lanes > 1 {
+                        lanes_rt::check_multilane_fit(
+                            &d,
+                            n_lanes,
+                            &p.kv,
+                            &p.rings,
+                            None,
+                            p.weights_bytes(),
+                            p.act_bytes(),
+                            MIN_SHARED_WORKSPACE_BYTES,
+                            free_hbm,
+                            HBM_HEADROOM_BYTES,
+                        )
+                    } else {
+                        dev.check_plan_fits(total, HBM_HEADROOM_BYTES)
+                            .map(|_| ())
+                            .map_err(|e| format!("{e}"))
+                    }
+                }
                 None => Ok(()),
             };
             match fits {
                 Ok(()) => break (d, p, vl),
                 Err(e) if tile <= G4_MIN_PREFILL_TILE => {
+                    if n_lanes > 1 {
+                        return Err(e);
+                    }
                     return Err(format!(
                         "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}{}) of {:.2} GiB free: {e}",
                         gib(total),
@@ -2115,29 +2624,59 @@ impl Gemma4Engine {
             );
         }
 
+        let lane_plan = if n_lanes > 1 {
+            let lp = lanes_rt::G4LanePlan::prepare(
+                n_lanes,
+                &dims,
+                specrt.as_ref().map(|rt| rt.cfg()),
+                &kenv,
+                &elf_hashes,
+                max_ctx,
+                max_chunks,
+                &api,
+                &cache,
+                &driver_version,
+                cfg.verbose,
+                false,
+                false,
+            )?;
+            max_ws = max_ws.max(lp.max_ws);
+            Some(lp)
+        } else {
+            None
+        };
+
         // ---- Exact arena sizes, final fit check, allocation, seal ----
         let ws_bytes = align_up(max_ws.max(MIN_SHARED_WORKSPACE_BYTES), 256);
         let weights_bytes = plan.weights_bytes();
-        let kv_bytes = plan.kv_bytes();
-        let ring_bytes = plan.ring_bytes();
-        let act_bytes = plan.act_bytes();
-        let planned_total = plan.total(ws_bytes);
-        let mem_report = plan.mem_report(
+        let kv_bytes = plan.kv_bytes().saturating_mul(served_lanes);
+        let ring_bytes = plan.ring_bytes().saturating_mul(served_lanes);
+        let single_act_bytes = plan.act_bytes();
+        let act_bytes =
+            single_act_bytes.saturating_add(lane_plan.as_ref().map_or(0, |lp| lp.act_bytes()));
+        let planned_total = weights_bytes
+            .saturating_add(kv_bytes)
+            .saturating_add(ring_bytes)
+            .saturating_add(act_bytes)
+            .saturating_add(ws_bytes);
+        let mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             specrt.is_some(),
             &model_name,
             &dims,
             max_ctx,
             prefill_tile,
-            specrt.as_ref().map(|rt| rt.method_name()),
+            specrt.as_ref().map(|rt| rt.cfg().method_name()),
             vis_load.as_ref().map(|vl| &vl.geo),
             aud_geo.as_ref(),
+            n_lanes,
+            lane_plan.as_ref(),
         );
         let mem_report_ok = mem_report.matches_plan(planned_total);
         let Some(mut dev) = dev_opt else {
             // `--build-cache`: the plan, and the recipes a load compiles on first use
             eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB with a {prefill_tile}-row prefill tile (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}); the card is not opened, so its free memory is unknown",
+                "[gaudium] build-cache: HBM plan {:.2} GiB with {n_lanes} lane(s) and a {prefill_tile}-row prefill tile (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}); the card is not opened, so its free memory is unknown",
                 gib(planned_total),
                 gib(weights_bytes),
                 gib(kv_bytes),
@@ -2160,6 +2699,8 @@ impl Gemma4Engine {
                     elf: &elf_hashes,
                     vision: vision.as_ref().zip(vis_load.as_ref()),
                     specrt: specrt.as_ref(),
+                    lane_plan: lane_plan.as_ref(),
+                    spec_cfg: specrt.as_ref().map(|rt| rt.cfg()),
                     ws_bytes,
                     verbose: cfg.verbose,
                 },
@@ -2174,11 +2715,25 @@ impl Gemma4Engine {
         if cfg.verbose && mem_report_ok {
             mem_report.log_plan();
         }
+        if n_lanes > 1 {
+            lanes_rt::check_multilane_fit(
+                &dims,
+                n_lanes,
+                &plan.kv,
+                &plan.rings,
+                lane_plan.as_ref(),
+                weights_bytes,
+                single_act_bytes,
+                ws_bytes,
+                free_hbm,
+                HBM_HEADROOM_BYTES,
+            )?;
+        }
         dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
             .map_err(|e| format!("HBM plan check failed: {e}"))?;
         if cfg.verbose {
             eprintln!(
-                "[gaudium] HBM plan fits: total={:.2} GiB of {:.2} GiB free | weights={:.2} GiB, global_kv={:.2} GiB, rings={:.2} GiB, acts={:.2} GiB (step {:.1} MiB, prefill scratch {:.1} MiB), ws={:.2} MiB",
+                "[gaudium] HBM plan fits ({n_lanes} lane(s)): total={:.2} GiB of {:.2} GiB free | weights={:.2} GiB, global_kv={:.2} GiB, rings={:.2} GiB, acts={:.2} GiB (step {:.1} MiB, prefill scratch {:.1} MiB), ws={:.2} MiB",
                 gib(planned_total),
                 gib(free_hbm),
                 gib(weights_bytes),
@@ -2284,6 +2839,22 @@ impl Gemma4Engine {
                 ext: arena_take(&mut act_arena, plan.pf_ids_bytes)?,
             });
         }
+
+        let lane_rt = match lane_plan {
+            Some(lp) => Some(lanes_rt::G4LaneRt::new(
+                lp,
+                &plan.kv,
+                &plan.rings,
+                dims.n_layers,
+                &mut |b| arena_take(&mut kv_arena, b),
+                &mut |b| match ring_arena.as_mut() {
+                    Some(a) => arena_take(a, b),
+                    None => Err("no ring arena allocated".into()),
+                },
+                &mut |b| arena_take(&mut act_arena, b),
+            )?),
+            None => None,
+        };
 
         dev.seal_with_shared_workspace(ws_bytes)
             .map_err(|e| format!("seal HBM allocations: {e}"))?;
@@ -2450,6 +3021,9 @@ impl Gemma4Engine {
             dev.zero_hbm_chunked(addr, bytes, &stage_zero)
                 .map_err(|e| format!("zero K/V state: {e}"))?;
         }
+        if let Some(rt) = lane_rt.as_ref() {
+            rt.zero_inactive(&dev, &stage_zero)?;
+        }
         if cfg.verbose {
             eprintln!(
                 "[gaudium] zeroed {:.2} GiB of K/V state in {:.2}s; total init {:.2}s",
@@ -2463,6 +3037,7 @@ impl Gemma4Engine {
 
         let stage_io_bytes = ((spec.vocab as usize) * 2)
             .max((prefill_tile as usize) * 4)
+            .max(n_lanes * 128)
             .max(4096);
         let stage_io = dev
             .alloc_pinned(stage_io_bytes)
@@ -2506,11 +3081,16 @@ impl Gemma4Engine {
             vis_recipes: pre_vis.into_iter().collect(),
             pf_unit,
             audio,
+            lanes: None,
             dev,
         };
         let prepared = engine.prepare_step(&step1)?;
         engine.step_recipes.insert(1, (step1, prepared));
         spec::finish(&mut engine)?;
+        if let Some(mut rt) = lane_rt {
+            rt.finish(&engine.dev, &engine.weights_addr, &engine.step_act_addr)?;
+            engine.lanes = Some(rt);
+        }
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
         Ok(Some(engine))
@@ -2752,6 +3332,18 @@ impl Gemma4Engine {
             .map_err(|e| format!("prepare decode step launch: {e}"))
     }
 
+    pub fn lanes(&self) -> usize {
+        self.lanes.as_ref().map_or(1, |rt| rt.n)
+    }
+
+    pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
+        if self.lanes.is_some() {
+            lanes_rt::serve(self, feed)
+        } else {
+            crate::engine::serve_lanes_serially(self, feed)
+        }
+    }
+
     pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         let mut jobs = Vec::new();
         for nch in recipes::step_buckets(self.max_chunks) {
@@ -2761,6 +3353,9 @@ impl Gemma4Engine {
             if let Some(rt) = &self.specrt {
                 jobs.extend(rt.decode_jobs(nch, nch == self.max_chunks));
             }
+        }
+        if let Some(rt) = &self.lanes {
+            jobs.extend(rt.deferred_steps(self.max_chunks));
         }
         jobs
     }
@@ -2781,6 +3376,50 @@ impl Gemma4Engine {
         Ok(match *job {
             super::DecodeRecipe::Plain(nch) => {
                 build_step_graph(&self.dims, self.max_ctx, nch, &self.elf_hashes)
+            }
+            super::DecodeRecipe::Lane(ref rows, nch, sampled) => {
+                let rt = self
+                    .lanes
+                    .as_ref()
+                    .ok_or("no Gemma 4 batched lane recipe runtime")?;
+                let key = lanes_rt::G4StepKey {
+                    b: rows.len() as u64,
+                    t: 1,
+                    kd: 0,
+                    nch,
+                    sampled,
+                };
+                rt.family.graph(
+                    &self.dims,
+                    self.specrt.as_ref().map(|r| r.cfg()),
+                    self.max_ctx,
+                    &key,
+                )?
+            }
+            super::DecodeRecipe::GemmaLane {
+                b,
+                t,
+                kd,
+                nch,
+                sampled,
+            } => {
+                let rt = self
+                    .lanes
+                    .as_ref()
+                    .ok_or("no Gemma 4 batched speculative lane recipe runtime")?;
+                let key = lanes_rt::G4StepKey {
+                    b,
+                    t,
+                    kd,
+                    nch,
+                    sampled,
+                };
+                rt.family.graph(
+                    &self.dims,
+                    self.specrt.as_ref().map(|r| r.cfg()),
+                    self.max_ctx,
+                    &key,
+                )?
             }
             _ => self.specrt.as_ref()
                 .and_then(|rt| rt.decode_graph(&self.dims, self.max_ctx, job))
@@ -3025,46 +3664,24 @@ impl Gemma4Engine {
         res
     }
 
-    fn run_generate_inner(
+    /// Prefills `prompt_ids` (and any `images`/audio clips) into the active lane's KV/rings
+    /// and produces the first generated token + final-norm address.
+    pub(super) fn prefill_only(
         &mut self,
         prompt_ids: &[i32],
         images: &[(MediaItem, u64)],
         params: &GenParams,
-        budget: &mut SequenceBudget,
-        is_eos: &impl Fn(i32) -> bool,
         is_cancelled: &impl Fn() -> bool,
-        on_token: &mut impl FnMut(i32),
-    ) -> Result<GenReport, String> {
+    ) -> Result<G4PrefillOut, String> {
         let n_layers = self.dims.n_layers;
         let hid = self.dims.hid;
         let kinds = self.dims.kinds();
         let t_prefill = Instant::now();
-        let mut generated = Vec::with_capacity(budget.max_new() as usize);
-        let mut stopped_by_eos = false;
-        let mut stopped_by_cancel = false;
-        let cancelled_report = |ttft_ms: f64| GenReport {
-            prompt_tokens: prompt_ids.len(),
-            generated_tokens: Vec::new(),
-            ttft_ms,
-            prefill_tok_s: 0.0,
-            decode_ms: 0.0,
-            decode_tok_s: 0.0,
-            ms_per_step: 0.0,
-            stopped_by_eos: false,
-            stopped_by_cancel: true,
-            ..GenReport::default()
-        };
-
-        // ---- PREFILL: tiles of up to `prefill_tile` rows through per-layer recipes ----
         let mut pos = 0usize;
         let mut last_tile = 0u64;
-        // time spent compiling / loading recipes on first use: reported, not counted as prefill rate
         let mut recipe_ms = 0.0f64;
-        // image input: the image path runs first, its soft tokens land in the feature buffer;
-        // the prefill then reads them at the image rows
         let mut last_out = None;
         if !images.is_empty() {
-            // in prompt order: a recipe's padding columns behind its tokens are the next run's
             for (item, col) in images {
                 match item {
                     MediaItem::Image(im) => {
@@ -3090,14 +3707,19 @@ impl Gemma4Engine {
                     recipe_ms += ms;
                     pos = prompt_ids.len();
                 }
-                None => return Ok(cancelled_report(t_prefill.elapsed().as_secs_f64() * 1000.0)),
+                None => {
+                    return Ok(G4PrefillOut::Cancelled {
+                        ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
             }
         }
         while pos < prompt_ids.len() {
             if is_cancelled() {
-                return Ok(cancelled_report(t_prefill.elapsed().as_secs_f64() * 1000.0));
+                return Ok(G4PrefillOut::Cancelled {
+                    ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
+                });
             }
-            // (the tiles of `units::split_tiles`, which `--build-cache` plans with)
             let t = (prompt_ids.len() - pos).min(self.prefill_tile as usize) as u64;
             let end_pos = pos as u64 + t;
             let nch = recipes::tile_chunks(end_pos, self.max_chunks);
@@ -3119,7 +3741,6 @@ impl Gemma4Engine {
                 .map_err(|e| format!("upload prefill ids: {e}"))?;
             self.write_i32_scalar(self.pf_cursor, pos as i32)?;
 
-            // embedding (+ every layer's per-layer input) of the tile's rows
             {
                 let mut pool = self.pf_scratch.clone();
                 for name in GLOBAL_WEIGHTS {
@@ -3138,8 +3759,6 @@ impl Gemma4Engine {
             for l in 0..n_layers {
                 self.launch_prefill_layer(l, t, nch)?;
                 if self.calib.is_some() {
-                    // the generic layer recipe's site buffers hold layer l's rows until layer
-                    // l + 1 runs
                     self.sync_compute("calibration layer")?;
                     let mut cal = self.calib.take().expect("checked");
                     let res = crate::engine::gemma4_fp8::calibrate_g4_layer(
@@ -3154,14 +3773,12 @@ impl Gemma4Engine {
                     res?;
                 }
             }
-            // a block drafter's context of the tile's rows (from the tapped layer outputs)
             spec::prefill_tile_hook(self, pos as u64, t)?;
             self.sync_compute("prefill tile")?;
             pos += t as usize;
             self.live.prefill_progress(pos as u64);
         }
 
-        // final norm over the last tile, then the readout of its last row
         let t_rec = Instant::now();
         self.ensure_final(last_tile)?;
         recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
@@ -3178,9 +3795,10 @@ impl Gemma4Engine {
             r.launch_checked(&self.dev, &bind)
                 .map_err(|e| format!("launch final norm T={last_tile}: {e}"))?;
         }
+        let h_addr = self.pf_hfin + (last_tile - 1) * hid * 2;
         {
             let mut pool = self.pf_scratch.clone();
-            pool.insert("h_in".into(), self.pf_hfin + (last_tile - 1) * hid * 2);
+            pool.insert("h_in".into(), h_addr);
             pool.insert("embed_table".into(), self.weights_addr["embed_table"]);
             let bind = select_exact_bindings(&self.head, &pool)?;
             self.head
@@ -3197,7 +3815,6 @@ impl Gemma4Engine {
         } else {
             self.read_i32_scalar(self.pf_scratch["tokens"])?
         };
-
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_tok_s = (prompt_ids.len() as f64) / ((ttft_ms - recipe_ms).max(1e-6) / 1000.0);
         if self.verbose {
@@ -3211,6 +3828,50 @@ impl Gemma4Engine {
                 prefill_tok_s
             );
         }
+        Ok(G4PrefillOut::Done {
+            first_tok,
+            h_addr,
+            ttft_ms,
+            prefill_tok_s,
+        })
+    }
+
+    fn run_generate_inner(
+        &mut self,
+        prompt_ids: &[i32],
+        images: &[(MediaItem, u64)],
+        params: &GenParams,
+        budget: &mut SequenceBudget,
+        is_eos: &impl Fn(i32) -> bool,
+        is_cancelled: &impl Fn() -> bool,
+        on_token: &mut impl FnMut(i32),
+    ) -> Result<GenReport, String> {
+        let mut generated = Vec::with_capacity(budget.max_new() as usize);
+        let mut stopped_by_eos = false;
+        let mut stopped_by_cancel = false;
+        let cancelled_report = |ttft_ms: f64| GenReport {
+            prompt_tokens: prompt_ids.len(),
+            generated_tokens: Vec::new(),
+            ttft_ms,
+            prefill_tok_s: 0.0,
+            decode_ms: 0.0,
+            decode_tok_s: 0.0,
+            ms_per_step: 0.0,
+            stopped_by_eos: false,
+            stopped_by_cancel: true,
+            ..GenReport::default()
+        };
+
+        let (first_tok, h_addr, ttft_ms, prefill_tok_s) =
+            match self.prefill_only(prompt_ids, images, params, is_cancelled)? {
+                G4PrefillOut::Cancelled { ttft_ms } => return Ok(cancelled_report(ttft_ms)),
+                G4PrefillOut::Done {
+                    first_tok,
+                    h_addr,
+                    ttft_ms,
+                    prefill_tok_s,
+                } => (first_tok, h_addr, ttft_ms, prefill_tok_s),
+            };
 
         if budget.remaining() > 0 && !is_cancelled() {
             budget.record_emitted(1);
@@ -3237,7 +3898,6 @@ impl Gemma4Engine {
                 .as_ref()
                 .map(|rt| rt.method_label(self.dims.fp8, params.temperature))
                 .unwrap_or_default();
-            let h_addr = self.pf_hfin + (last_tile - 1) * hid * 2;
             let out = if params.temperature > 0.0 {
                 spec::decode_sampled(
                     self,
