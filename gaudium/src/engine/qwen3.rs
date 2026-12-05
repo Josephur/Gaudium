@@ -1989,6 +1989,20 @@ pub struct Qwen3Engine {
 // behind a `Mutex` in the HTTP server) is safe because no handle is accessed concurrently.
 unsafe impl Send for Qwen3Engine {}
 
+/// Minimum lane count before multi-lane vision engines allocate private decoder M-RoPE tables.
+pub(super) const PER_LANE_ROPE_MIN_LANES: u64 = 2;
+
+/// Whether a load with `n_lanes`, `has_vision`, and `has_rope` allocates private per-lane RoPE
+/// tables via the verified `ln_use_per_lane_rope` gate.
+pub(super) fn use_per_lane_rope(n_lanes: usize, has_vision: bool, has_rope: bool) -> bool {
+    crate::verified::ln_use_per_lane_rope(
+        n_lanes as u64,
+        PER_LANE_ROPE_MIN_LANES,
+        has_vision,
+        has_rope,
+    )
+}
+
 impl Qwen3Engine {
     /// Initializes the Gaudi 2 device, validates the model against the verified core, compiles/loads
     /// core recipes, plans & seals HBM arenas (`AllocGuard`), and uploads Safetensors weights.
@@ -2392,11 +2406,8 @@ impl Qwen3Engine {
             max_ws = max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose)?);
         }
         let rope_table_bytes = weight_specs.get("rope_c").copied().unwrap_or(0);
-        let per_lane_rope = crate::verified::ln_use_per_lane_rope(
-            n_lanes as u64,
-            vision.is_some(),
-            rope_table_bytes > 0,
-        );
+        let per_lane_rope =
+            use_per_lane_rope(n_lanes, vision.is_some(), rope_table_bytes > 0);
 
         if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
             return Err(
@@ -2682,7 +2693,22 @@ impl Qwen3Engine {
                 crate::core::lanes::plan_check(n_lanes as u64, lane_bytes, shared, usable)
             {
                 let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-                let fit = crate::core::lanes::lanes_fit(lane_bytes, shared, usable);
+                let shared_1 = crate::verified::ln_plan_shared(
+                    base_total.saturating_sub(base_plan.fixed.lane_rope_bytes),
+                    n_lanes as u64,
+                    lane_bytes,
+                );
+                let rope_per_extra = crate::verified::ln_lane_rope_bytes(
+                    per_lane_rope,
+                    base_plan.fixed.rope_table_bytes,
+                    2,
+                );
+                let fit = crate::core::lanes::lanes_fit_with_extra(
+                    lane_bytes,
+                    rope_per_extra,
+                    shared_1,
+                    usable,
+                );
                 return Err(format!(
                     "--parallel {n_lanes} at {max_ctx} tokens per lane does not fit: each lane needs {:.2} GiB (K/V caches and DeltaNet state), the shared part (weights, step buffers, workspace) {:.2} GiB, together {:.2} GiB of the {:.2} GiB the card has usable, {:.2} GiB short. At this context {fit} lane(s) fit; or lower the context per lane (--max-ctx / --model-ctx)",
                     gib(lane_bytes),
@@ -6008,11 +6034,8 @@ fn hbm_plan_report_with(
         (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
     let rope_table_bytes = base_specs.weight_specs.get("rope_c").copied().unwrap_or(0);
-    let per_lane_rope = crate::verified::ln_use_per_lane_rope(
-        n_lanes as u64,
-        vision.is_some(),
-        rope_table_bytes > 0,
-    );
+    let per_lane_rope =
+        use_per_lane_rope(n_lanes, vision.is_some(), rope_table_bytes > 0);
     let lane_plan = (n_lanes > 1).then(|| {
         lanes_rt::LanePlan::host_plan(
             n_lanes,
@@ -6453,6 +6476,38 @@ mod tests {
             "expected retained V to increase prefill bytes ({} vs {})",
             full_r.part_bytes("prefill"),
             plain_r.part_bytes("prefill")
+        );
+    }
+
+    #[test]
+    fn per_lane_rope_and_extra_rope_fit_estimate() {
+        assert!(!use_per_lane_rope(1, true, true));
+        assert!(use_per_lane_rope(2, true, true));
+        assert!(use_per_lane_rope(3, true, true));
+        assert!(use_per_lane_rope(4, true, true));
+        assert!(!use_per_lane_rope(4, false, true));
+        assert!(!use_per_lane_rope(4, true, false));
+
+        // 1 lane fits without extra RoPE (`shared_1 + lane_bytes <= usable`), while 2 lanes need
+        // `extra_per_lane` as well (`shared_1 + 2 * lane_bytes + extra_per_lane > usable`).
+        let lane_bytes = 1000;
+        let extra_per_lane = 512;
+        let shared_1 = 5000;
+        let usable = 7200;
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(lane_bytes, extra_per_lane, shared_1, usable),
+            1
+        );
+        // Naive shared-inclusive fit understates 0 when charging `extra_per_lane` inside `shared`.
+        let shared_2 = shared_1 + extra_per_lane;
+        assert!(shared_2 + 2 * lane_bytes > usable);
+        assert_eq!(
+            crate::core::lanes::lanes_fit(lane_bytes, shared_2, 6100),
+            0
+        );
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(lane_bytes, extra_per_lane, shared_1, 6100),
+            1
         );
     }
 }

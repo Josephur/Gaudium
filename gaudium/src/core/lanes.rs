@@ -6,11 +6,12 @@
 //! alone) to `lane_can_admit` in `verified/lifecycle.bend`. This module keeps the table and asks.
 
 use crate::verified::{
-    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free, ln_lanes_fit,
-    ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefix_per_lane, ln_route_better,
-    ln_admission_blocked, ln_passes_over, ln_route_eligible, ln_run_done, ln_session_ends,
-    ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
-    turn_due, LaneEvent, LaneState, SessionMove,
+    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free,
+    ln_lanes_fit, ln_lanes_fit_with_extra, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall,
+    ln_prefix_per_lane, ln_route_better, ln_admission_blocked, ln_passes_over,
+    ln_route_eligible, ln_run_done, ln_session_ends, ln_session_next, ln_session_starts,
+    ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks, turn_due, LaneEvent, LaneState,
+    SessionMove,
 };
 
 /// What a free lane offers a request (routing).
@@ -251,6 +252,17 @@ pub fn step_chunk_counts(lane_chunks: u64) -> Vec<u64> {
 /// Lanes of `lane_bytes` that fit beside `shared` bytes in `usable` bytes.
 pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
     ln_lanes_fit(lane_bytes, shared, usable)
+}
+
+/// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0) that fit beside
+/// `shared` bytes (measured at 1 lane) in `usable` bytes.
+pub fn lanes_fit_with_extra(
+    lane_bytes: u64,
+    extra_per_lane: u64,
+    shared: u64,
+    usable: u64,
+) -> u64 {
+    ln_lanes_fit_with_extra(lane_bytes, extra_per_lane, shared, usable)
 }
 
 /// Kept prefix positions per lane when `granted` fit for all `n` lanes.
