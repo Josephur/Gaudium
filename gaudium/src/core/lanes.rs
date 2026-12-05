@@ -256,7 +256,7 @@ pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
 
 /// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
 /// `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` enables per-lane RoPE) that fit
-/// beside `shared` bytes (measured at 1 lane) in `usable` bytes.
+/// beside `shared` bytes (the n-lane shared part excluding per-lane extra bytes) in `usable` bytes.
 pub fn lanes_fit_with_extra(
     lane_bytes: u64,
     extra_per_lane: u64,
@@ -754,5 +754,17 @@ mod tests {
             !slot_fits(0, 1, 5, 4096, 4),
             "the step reaches past the lane"
         );
+        assert!(!crate::verified::ln_vision_shares_rope(false, false));
+        assert!(!crate::verified::ln_vision_shares_rope(false, true));
+        assert!(crate::verified::ln_vision_shares_rope(true, false));
+        assert!(!crate::verified::ln_vision_shares_rope(true, true));
+        for min_lanes in [2u64, 3, 4] {
+            for n in [1u64, 2, 3, 4, 8] {
+                assert_eq!(
+                    crate::verified::ln_use_per_lane_rope(n, min_lanes, true, true),
+                    n > 1 && n >= min_lanes
+                );
+            }
+        }
     }
 }

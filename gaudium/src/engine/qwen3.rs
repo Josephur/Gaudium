@@ -3931,7 +3931,10 @@ impl Qwen3Engine {
     /// Returns `false` when no vision tower is loaded or when multi-lane per-lane decoder M-RoPE is
     /// enabled (`s{j}_rope_c` / `s{j}_rope_s`), allowing concurrent vision decode across lanes.
     pub fn vision_shares_decode_rope(&self) -> bool {
-        self.vision.is_some() && !self.lanes.as_ref().is_some_and(|rt| rt.per_lane_rope())
+        crate::verified::ln_vision_shares_rope(
+            self.vision.is_some(),
+            self.lanes.as_ref().is_some_and(|rt| rt.per_lane_rope()),
+        )
     }
 
     /// Serves the requests of `feed` in the engine's lanes (`lanes_rt`); an engine loaded with
@@ -6597,8 +6600,16 @@ mod tests {
         assert!(use_per_lane_rope(2, true, true));
         assert!(use_per_lane_rope(3, true, true));
         assert!(use_per_lane_rope(4, true, true));
+        assert!(crate::verified::ln_use_per_lane_rope(8, 2, true, true));
+        assert!(!crate::verified::ln_use_per_lane_rope(2, 3, true, true));
+        assert!(crate::verified::ln_use_per_lane_rope(3, 3, true, true));
+        assert!(crate::verified::ln_use_per_lane_rope(4, 3, true, true));
         assert!(!use_per_lane_rope(4, false, true));
         assert!(!use_per_lane_rope(4, true, false));
+        assert!(!crate::verified::ln_vision_shares_rope(false, false));
+        assert!(!crate::verified::ln_vision_shares_rope(false, true));
+        assert!(crate::verified::ln_vision_shares_rope(true, false));
+        assert!(!crate::verified::ln_vision_shares_rope(true, true));
 
         // 1 lane fits without extra RoPE (`shared_1 + lane_bytes <= usable`), while 2 lanes need
         // `extra_per_lane` as well (`shared_1 + 2 * lane_bytes + extra_per_lane > usable`).

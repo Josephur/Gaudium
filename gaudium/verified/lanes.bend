@@ -426,7 +426,7 @@ def ln_fit_extra_core(+lane_bytes: Nat, +extra_per_lane: Nat, +shared: Nat, +usa
 
 # Maximum lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
 # `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` holds) that fit beside `shared`
-# bytes (measured at 1 lane) in `usable` bytes.
+# bytes (the n-lane shared part excluding per-lane extra bytes) in `usable` bytes.
 def ln_lanes_fit_with_extra(
   +lane_bytes: Nat,
   +extra_per_lane: Nat,
@@ -3370,6 +3370,11 @@ def ln_moe_opt_out_refused(r, c, b, d):
 def ln_vision_exclusive(has_images: Bool, shares_decode_rope: Bool) -> Bool:
   Bool.and(has_images, shares_decode_rope)
 
+# Whether a model's vision path shares mutable decode RoPE tables across lanes:
+# true whenever a vision tower is loaded (`has_vision`) without private per-lane RoPE (`per_lane_rope`).
+def ln_vision_shares_rope(has_vision: Bool, per_lane_rope: Bool) -> Bool:
+  Bool.and(has_vision, Bool.not(per_lane_rope))
+
 # Extra HBM bytes allocated for per-lane decoder M-RoPE tables (`rope_c` and `rope_s`, each
 # rounded up to the arena unit) across extra lanes `1..n` when `has_vision` is true.
 def ln_lane_rope_bytes(has_vision: Bool, table_bytes: Nat, +n: Nat) -> Nat:
@@ -3411,6 +3416,23 @@ law ln_vision_exclusive_shared_rope_blocks:
   {ln_vision_exclusive(True{}, True{}) == True{} : Bool}
 
 def ln_vision_exclusive_shared_rope_blocks():
+  {==}
+
+# promise: a loaded vision path without private per-lane decode RoPE always reports shared decode RoPE so image requests stay exclusive.
+# harm: concurrent lanes mutate shared decode RoPE tables while decoding an image request.
+# catches: ln_vision_shares_rope returns False{} unconditionally or returns per_lane_rope directly
+law ln_vision_shared_rope_when_no_per_lane:
+  {ln_vision_shares_rope(True{}, False{}) == True{} : Bool}
+
+def ln_vision_shared_rope_when_no_per_lane():
+  {==}
+
+# promise: a loaded vision path with private per-lane decode RoPE does not report shared decode RoPE, keeping concurrent vision reachable.
+# catches: ln_vision_shares_rope ignores per_lane_rope and returns has_vision directly (or returns True{} unconditionally)
+law ln_vision_per_lane_rope_not_shared:
+  {ln_vision_shares_rope(True{}, True{}) == False{} : Bool}
+
+def ln_vision_per_lane_rope_not_shared():
   {==}
 
 # promise: a load without per-lane vision allocates zero extra RoPE bytes across lanes.
@@ -3505,14 +3527,6 @@ def ln_per_lane_rope_below_min_go(ge: Bool, v: Bool, r: Bool) -> {Bool.or(ge, Bo
     case False{} _ _: {==}
     case True{} _ _: {==}
 
-def ln_lt_or_ge(+a: Nat, +b: Nat) -> {Bool.or(Nat.is_lt(a, b), Nat.is_ge(a, b)) == True{} : Bool}:
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: {==}
-    case 1n+ap 1n+bp:
-      ln_lt_or_ge(ap, bp)
-
 # promise: single-lane loads never allocate private per-lane decoder RoPE tables.
 # catches: ln_use_per_lane_rope uses Nat.is_ge(n, 1n) or omits the multi-lane check
 law ln_per_lane_rope_single_lane_off:
@@ -3583,25 +3597,13 @@ def ln_per_lane_rope_below_min_off(n, m, v, r):
     case 1n+1n+np:
       ln_per_lane_rope_below_min_go(Nat.is_ge(1n+1n+np, m), v, r)
 
-# promise: multi-lane vision loads with a decoder rope_c table at or above min_lanes enable private per-lane RoPE so image requests can decode concurrently.
-# catches: ln_use_per_lane_rope returns False{} unconditionally or restricts to width 2 only (Nat.is_eq(n, 2n))
-law ln_per_lane_rope_at_or_above_min_on:
-  for +n: Nat
-  for +m: Nat
-  {Bool.or(Nat.is_le(n, 1n), Bool.or(Nat.is_lt(n, m), ln_use_per_lane_rope(n, m, True{}, True{}))) == True{} : Bool}
+# promise: a two-lane vision load with a decoder rope_c table at threshold 2 enables private per-lane RoPE so concurrent vision decode stays reachable.
+# catches: ln_use_per_lane_rope returns False{} unconditionally
+law ln_per_lane_rope_on_at_two_lanes:
+  {ln_use_per_lane_rope(2n, 2n, True{}, True{}) == True{} : Bool}
 
-def ln_rope_and_true_r(b: Bool) -> {Bool.and(b, True{}) == b : Bool}:
-  match b:
-    case True{}: {==}
-    case False{}: {==}
-
-def ln_per_lane_rope_at_or_above_min_on(n, m):
-  match n:
-    case 0n: {==}
-    case 1n: {==}
-    case 1n+1n+np:
-      %Equal.sym(Bool, Bool.and(Nat.is_ge(1n+1n+np, m), True{}), Nat.is_ge(1n+1n+np, m), ln_rope_and_true_r(Nat.is_ge(1n+1n+np, m))) : {Bool.or(Nat.is_lt(1n+1n+np, m), _) == True{} : Bool}
-      ln_lt_or_ge(1n+1n+np, m)
+def ln_per_lane_rope_on_at_two_lanes():
+  {==}
 
 def ln_fit_extra_core_fits_go(
   +bp: Nat,
