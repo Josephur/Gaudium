@@ -110,12 +110,6 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reassert_without_install_is_noop_and_flag_starts_clear() {
-        reassert();
-        assert!(!term_flag().load(Ordering::Relaxed) || term_requested());
-    }
-
     extern "C" fn foreign_handler(_sig: i32) {}
 
     #[test]

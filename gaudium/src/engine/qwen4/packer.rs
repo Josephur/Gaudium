@@ -76,14 +76,6 @@ pub(crate) fn is_q4_weight_or_table(name: &str) -> bool {
     crate::engine::qwen3::is_weight_or_table(name)
 }
 
-/// Generic per-layer weight name of a prefill recipe (`L_<suffix>`, bound per layer at launch).
-#[cfg(test)]
-pub(crate) fn is_q4_generic_layer_weight(name: &str) -> bool {
-    name.strip_prefix("L_")
-        .is_some_and(|s| Q4_LAYER_SUFFIXES.contains(&s))
-        || crate::engine::qwen3::is_generic_layer_weight(name)
-}
-
 /// `L<digits>_<suffix>` -> `(layer, suffix)`.
 fn split_layer(name: &str) -> Option<(usize, &str)> {
     let rest = name.strip_prefix('L')?;
@@ -505,26 +497,6 @@ mod tests {
         }
         for n in ["L_ahc_W_dn", "Lx_ahc_W_dn", "L1_ple_bogus", "F_hc_bogus", "hc_norm"] {
             assert!(!is_q4_weight_or_table(n), "{n}");
-        }
-        for n in [
-            "L_ahc_norm_w",
-            "L_ahc_W_dn",
-            "L_mhc_W_up",
-            "L_mhc_W_inj",
-            "L_W_ple_k",
-            "L_W_ple_v",
-            "L_ple_nk_w",
-            "L_ple_conv_w",
-            "L_W_iqk",
-            "L_iqn_w",
-            "L_ikn_w",
-            "L_W_qg",
-            "L_W_router",
-        ] {
-            assert!(is_q4_generic_layer_weight(n), "{n}");
-        }
-        for n in ["L0_ahc_W_dn", "L_ple_bogus", "F_hc_norm_w"] {
-            assert!(!is_q4_generic_layer_weight(n), "{n}");
         }
         assert_eq!(split_layer("L12_W_ple_k"), Some((12, "W_ple_k")));
         assert_eq!(split_layer("L_W_ple_k"), None);

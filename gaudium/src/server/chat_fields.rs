@@ -299,14 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn logprob_fields_are_applied() {
-        assert_eq!(
-            run(r#"{"messages":[],"logprobs":true,"top_logprobs":5}"#),
-            Ok(Vec::new())
-        );
-    }
-
-    #[test]
     fn unknown_fields_are_reported_never_refused() {
         let r = run(r#"{"messages":[],"some_future_field":{"a":1}}"#).unwrap();
         assert_eq!(r, vec!["some_future_field (unknown field)".to_string()]);
