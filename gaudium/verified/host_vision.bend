@@ -350,6 +350,11 @@ def vis_host_slab_mapped(s: VisHostSlab) -> Nat:
     case VisHostSlab{_, _, _, _, _, _, _, _, _, _, _, _, _, _, mapped_bytes}:
       mapped_bytes
 
+def vis_host_slab_raw_covers_end(+s: VisHostSlab, +r: Nat) -> Bool:
+  match s:
+    case VisHostSlab{_, _, _, _, _, _, _, _, +omg, _, _, _, +smg, _, _}:
+      Bool.and(Nat.is_le(omg, r), Nat.is_le(smg, Nat.sub(r, omg)))
+
 # Specification predicates over a `VisHostSlab` (zero checked-growth ops).
 def vis_host_slab_covers(s: VisHostSlab, +nh: Nat, +rp: Nat, +st: Nat, +mg: Nat) -> Bool:
   match s:
@@ -910,9 +915,9 @@ def vis_host_slab_overhead_bounded(nh, rp, st, mg, al, pa):
     L.nat_le_subst_r(Nat.add(raw, pa), Nat.add(Nat.add(sum_raw, Nat.add(al8, al)), pa), Nat.add(sum_raw, Nat.add(al8, Nat.add(al, pa))), e_assoc, h_raw_pa)
   )
 
-# promise: for positive page alignment, the mapped slab accessor is page-aligned and covers raw_bytes, and whenever admission accepts the combined work total, the page-aligned slab plus thread scratch and output embeddings fit within the effective host budget.
-# harm: returning unrounded raw_bytes from vis_host_slab_mapped or decoupling admission from the mapped slab plus allowances would admit an image whose mapping and scratch exceed the host budget.
-# catches: vis_host_slab_mapped returning raw_bytes or vis_host_admit returning True unconditionally
+# promise: for positive page alignment, the raw accessor covers the end of the last partition, the mapped accessor is page-aligned and covers raw_bytes, and whenever admission accepts the combined work total, the page-aligned slab plus thread scratch and output embeddings fit within the effective host budget.
+# harm: returning zero from vis_host_slab_raw, returning unrounded raw_bytes from vis_host_slab_mapped, or decoupling admission from the mapped slab plus allowances would fail carving or exceed the host budget.
+# catches: vis_host_slab_raw returning 0n, vis_host_slab_mapped returning raw_bytes, or vis_host_admit returning True unconditionally
 law vis_host_slab_admitted_fits_budget:
   for +nh: Nat
   for +rp: Nat
@@ -926,12 +931,15 @@ law vis_host_slab_admitted_fits_budget:
   for +avail: Nat
   for +res: Nat
   {Bool.and(
-    Nat.is_eq(Nat.mod(vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), 1n+pp), 0n),
+    vis_host_slab_raw_covers_end(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp), vis_host_slab_raw(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp))),
     Bool.and(
-      Nat.is_le(vis_host_slab_raw(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp))),
-      Bool.or(
-        Bool.not(vis_host_admit(vis_host_work_bytes(1n, vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), ts, eb, 0n), cfg, avail, res)),
-        Nat.is_le(Nat.add(vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), Nat.add(ts, eb)), vis_host_budget(cfg, avail, res))
+      Nat.is_eq(Nat.mod(vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), 1n+pp), 0n),
+      Bool.and(
+        Nat.is_le(vis_host_slab_raw(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp))),
+        Bool.or(
+          Bool.not(vis_host_admit(vis_host_work_bytes(1n, vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), ts, eb, 0n), cfg, avail, res)),
+          Nat.is_le(Nat.add(vis_host_slab_mapped(vis_host_slab_layout(nh, rp, st, mg, al, 1n+pp)), Nat.add(ts, eb)), vis_host_budget(cfg, avail, res))
+        )
       )
     )
   ) == True{} : Bool}
@@ -942,13 +950,16 @@ def vis_host_slab_admitted_fits_budget(nh, rp, st, mg, al, pp, ts, eb, cfg, avai
   +srp = Nat.add(rp, Bool.pick(Nat, Nat.is_eq(Nat.mod(rp, al), 0n), 0n, Nat.sub(al, Nat.mod(rp, al))))
   +sst = Nat.add(st, Bool.pick(Nat, Nat.is_eq(Nat.mod(st, al), 0n), 0n, Nat.sub(al, Nat.mod(st, al))))
   +smg = Nat.add(mg, Bool.pick(Nat, Nat.is_eq(Nat.mod(mg, al), 0n), 0n, Nat.sub(al, Nat.mod(mg, al))))
-  +raw = Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(snh, snh), snh), snh), snh), srp), srp), sst), smg)
+  +omg = Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(snh, snh), snh), snh), snh), srp), srp), sst)
+  +raw = Nat.add(omg, smg)
   +mpad = Bool.pick(Nat, Nat.is_eq(Nat.mod(raw, pa), 0n), 0n, Nat.sub(pa, Nat.mod(raw, pa)))
   +mapped = Nat.add(raw, mpad)
+  +b0 = Bool.and(Nat.is_le(omg, raw), Nat.is_le(smg, Nat.sub(raw, omg)))
   +b1 = Nat.is_eq(Nat.mod(mapped, pa), 0n)
   +b2 = Nat.is_le(raw, mapped)
   +b3 = Bool.or(Bool.not(vis_host_admit(vis_host_work_bytes(1n, mapped, ts, eb, 0n), cfg, avail, res)), Nat.is_le(Nat.add(mapped, Nat.add(ts, eb)), vis_host_budget(cfg, avail, res)))
+  +h0 = hv_span_ok(omg, smg)
   +h1 = hv_is_eq_zero_of_eq(Nat.mod(mapped, pa), hv_align_up_mod_zero(raw, pp))
   +h2 = L.nat_add_le_r(raw, mpad)
   +h3 = hv_admit_imp_or(mapped, ts, eb, cfg, avail, res, vis_host_admit(vis_host_work_bytes(1n, mapped, ts, eb, 0n), cfg, avail, res), {==})
-  G.g_bool_and_tt(b1, Bool.and(b2, b3), h1, G.g_bool_and_tt(b2, b3, h2, h3))
+  G.g_bool_and_tt(b0, Bool.and(b1, Bool.and(b2, b3)), h0, G.g_bool_and_tt(b1, Bool.and(b2, b3), h1, G.g_bool_and_tt(b2, b3, h2, h3)))
