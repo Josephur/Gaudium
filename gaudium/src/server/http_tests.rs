@@ -445,6 +445,7 @@ fn harness_with(
         response_store: ResponseStoreLimits::default(),
             files: Default::default(),
             turn_prefill: false,
+            vdec: crate::media::VdecConfig::default(),
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -2304,6 +2305,7 @@ fn served_engine_configuration_follows_the_server_options() {
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
         turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -2912,6 +2914,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
         turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -4648,6 +4651,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
         turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -4766,6 +4770,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
         turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
     };
     let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
     assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
@@ -7273,6 +7278,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
         turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
     };
     for id in [
         "moe-default",

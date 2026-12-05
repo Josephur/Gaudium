@@ -250,6 +250,9 @@ pub struct ServerConfig {
     /// `--turn-prefill`: after a reply, prefill the opening of the conversation's next turn while
     /// the card is idle (`turn_prefill.rs`).
     pub turn_prefill: bool,
+    /// Hardware/CPU media decoder & split buffer pool configuration (`--vdec`, `--vdec-pool`,
+    /// `--vdec-split`).
+    pub vdec: crate::media::VdecConfig,
 }
 
 /// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
@@ -2295,6 +2298,10 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     crate::live_report::enable_in_memory();
     if let Some(p) = &cfg.a2ui_prompt {
         a2ui::use_prompt_file(p.clone());
+    }
+    match crate::media::MediaRuntime::init(&cfg.vdec, None, 32) {
+        Ok(rt) => eprintln!("[server] vdec: {}", rt.status_summary()),
+        Err(e) => eprintln!("[server] vdec init warning ({e}); using CPU media fallback"),
     }
 
     let mut models = Vec::with_capacity(cfg.models.len());

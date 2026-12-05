@@ -558,6 +558,14 @@ Serve options:
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
                         0 = automatic against available host/cgroup memory minus reserve;
                         images exceeding the budget are refused with HTTP 400)
+  --vdec <mode>         Hardware media decoder routing: auto (default), cpu, or gaudi2
+                        (uses GAUDIUM_VDEC_LIB if set to override libhvldec.so path;
+                        falls back cleanly to CPU when hardware library is absent)
+  --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
+                        (e.g. 512M, 2G, 16G; default: 512M)
+  --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
+                        0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%
+                        HBM within remaining margin; default: 0,1)
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per
