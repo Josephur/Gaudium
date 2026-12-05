@@ -690,6 +690,7 @@ pub fn qwen4_weight_part(name: &str) -> Option<&'static str> {
                     Some("target-ple")
                 }
                 Some("W_iqk" | "iqn_w" | "ikn_w") => Some("target-qsa"),
+                Some("EW12_scale" | "EW3_scale" | "EW_int_sa") => Some("target-scales"),
                 _ => None,
             }
         }

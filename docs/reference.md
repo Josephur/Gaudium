@@ -84,8 +84,8 @@ Usage:
                                             once on each device, and a server certificate
                                             signed by it, for --tls-cert and --tls-key
   gaudium --fp8-pack --model <dir> --fp8-cache <dir>
-                                            Quantise a Gemma 4 BF16 checkpoint's matrices into an
-                                            FP8 cache directory (host only, no card)
+                                            Quantise a Gemma 4 or Qwen4-MoE BF16 checkpoint's
+                                            matrices into an FP8 cache directory (host only, no card)
   gaudium --help | -h                       Print this text
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
@@ -1094,9 +1094,9 @@ Generate options:
                         tens of seconds each
   --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
-                        (a BF16 checkpoint, Gemma 4 included, is quantised at load per
-                        output channel, and so is a GGUF model of any tensor type,
-                        decoded first; needs the model's table from --fp8-calibrate.
+                        (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
+                        at load per output channel, and so is a GGUF model of any tensor
+                        type, decoded first; needs the model's table from --fp8-calibrate.
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:

@@ -190,12 +190,14 @@ pub struct Q4MtpPacker<'a> {
     spec: &'a ModelSpec,
     store: &'a SafetensorsStore,
     nvd: u64,
-    mtp_spec: ModelSpec,
+    pub(crate) mtp_spec: ModelSpec,
 }
 
 impl<'a> Q4MtpPacker<'a> {
     pub fn new(store: &'a SafetensorsStore, spec: &'a ModelSpec, nvd: u64) -> Self {
         let mut mtp_spec = spec.clone();
+        // Native MTP layer always stays BF16 (`q4_moe_hf8_never_non_trunk`).
+        mtp_spec.fp8_weights = false;
         mtp_spec.text_prefix = "mtp.".into();
         mtp_spec.n_layers = 1;
         mtp_spec.layer_types = vec!["full_attention".into()];
@@ -1307,7 +1309,8 @@ pub fn build_q4_spec_mtp_step_graph_with(
     gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_mtp_T{t}_D{kd}_V{nvd}_C{nch}"));
+    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_mtp_T{t}_D{kd}_V{nvd}_C{nch}{fp8_tag}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }

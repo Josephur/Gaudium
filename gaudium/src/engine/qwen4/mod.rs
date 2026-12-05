@@ -35,9 +35,9 @@ use std::time::Instant;
 
 use crate::core::budget::SequenceBudget;
 use crate::core::hbm::HbmLedgerGuard;
-use crate::engine::fp8_graph::WeightPrecision;
+use crate::engine::fp8_graph::{ActCalibrator, WeightPrecision};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2};
-use crate::engine::fp8_pack::{cache_dir_of, ExtPacker};
+use crate::engine::fp8_pack::{act_path_of, cache_dir_of, load_act_table, ExtPacker};
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3::KV_CHUNK;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, PleContext, Qwen4Ple};
@@ -67,8 +67,8 @@ pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
 use graphs::{
     build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
-    build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph,
-    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph,
+    build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_with,
+    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_with,
     build_q4_spec_dflash2_step_graph_with, hc_stream_width, qwen4_required_elfs_with,
     validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP,
     QSA_SELECT_MAX_BLOCKS,
@@ -533,6 +533,63 @@ impl Q4Plan {
 
     /// Refuses a plan that files a weight-named buffer as scratch: scratch is zero-filled, not
     /// uploaded, so a weight name the packer does not know would run as zeros instead of failing.
+    /// Checks that every layer's planned FP8 routed expert tensors (`EW12`+`EW3`) and scale
+    /// tensors (`EW12_scale`+`EW3_scale`+`EW_int_sa`) match the verified byte extents
+    /// (`verified::q4_fp8_expert_bytes`, `verified::q4_fp8_expert_scale_bytes`).
+    fn validate_fp8_experts(&self, spec: &ModelSpec, keep_cal: bool) -> Result<(), String> {
+        let mode = crate::verified::q4_routed_moe_mode(
+            spec.moe_routed,
+            spec.fp8_weights,
+            keep_cal,
+            true,
+        );
+        if !crate::verified::q4_moe_is_hf8(mode) {
+            return Ok(());
+        }
+        let want_w = crate::verified::q4_fp8_expert_bytes(
+            spec.hidden,
+            spec.moe_intermediate,
+            spec.n_experts,
+        )
+        .ok_or_else(|| "qwen4: FP8 routed expert byte extent overflows u64".to_owned())?;
+        let want_s = crate::verified::q4_fp8_expert_scale_bytes(
+            spec.hidden,
+            spec.moe_intermediate,
+            spec.n_experts,
+        )
+        .ok_or_else(|| "qwen4: FP8 routed expert scale extent overflows u64".to_owned())?;
+        for l in 0..spec.n_layers as usize {
+            let w12 = self.weights.get(&format!("L{l}_EW12")).copied().unwrap_or(0);
+            let w3 = self.weights.get(&format!("L{l}_EW3")).copied().unwrap_or(0);
+            if w12.saturating_add(w3) != want_w {
+                return Err(format!(
+                    "qwen4: layer {l} FP8 routed expert weights {w12}+{w3} != verified extent {want_w}"
+                ));
+            }
+            let s12 = self
+                .weights
+                .get(&format!("L{l}_EW12_scale"))
+                .copied()
+                .unwrap_or(0);
+            let s3 = self
+                .weights
+                .get(&format!("L{l}_EW3_scale"))
+                .copied()
+                .unwrap_or(0);
+            let si = self
+                .weights
+                .get(&format!("L{l}_EW_int_sa"))
+                .copied()
+                .unwrap_or(0);
+            if s12.saturating_add(s3).saturating_add(si) != want_s {
+                return Err(format!(
+                    "qwen4: layer {l} FP8 routed expert scales {s12}+{s3}+{si} != verified extent {want_s}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_scratch_names(&self) -> Result<(), String> {
         let bad: Vec<&str> = self
             .scratch
@@ -626,6 +683,7 @@ impl Q4LoadGraphs {
         nch: u64,
         gdn_fast: bool,
         has_vision: bool,
+        keep_cal: bool,
         mode: Q4LoadMode<'_>,
         elf_hashes: &[(String, String)],
     ) -> Result<Self, String> {
@@ -645,6 +703,7 @@ impl Q4LoadGraphs {
             has_df2,
             has_mtp_ctx,
             has_vision,
+            keep_cal,
             elf_hashes,
         );
         let spec_g: Vec<(u64, GraphBuilder)> = match mode {
@@ -732,6 +791,7 @@ impl Q4LoadGraphs {
             plan.add_model_graph(fg);
         }
         plan.check_scratch_names()?;
+        plan.validate_fp8_experts(spec, keep_cal)?;
         Ok(Self {
             head_g,
             step_g,
@@ -828,6 +888,7 @@ pub fn hbm_plan_report_with(
         nch,
         true,
         vision.is_some(),
+        false,
         load_mode,
         &[],
     )?;
@@ -878,14 +939,15 @@ impl TileGraphs {
         taps: bool,
         mtp_ctx: bool,
         with_vision: bool,
+        keep_cal: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
         Self {
             embed: build_q4_embed_graph(spec, t),
             hc_expand: build_q4_hc_expand_graph(spec, t),
             ple: has_ple.then(|| build_q4_prefill_ple_graph(spec, t, elf_hashes)),
-            gdn: build_q4_prefill_gdn_layer_graph(spec, t, elf_hashes),
-            qsa: build_q4_prefill_qsa_layer_graph(spec, t, lmax, nch, elf_hashes),
+            gdn: build_q4_prefill_gdn_layer_graph_with(spec, t, keep_cal, elf_hashes),
+            qsa: build_q4_prefill_qsa_layer_graph_with(spec, t, lmax, nch, keep_cal, elf_hashes),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
             mtp_ctx: mtp_ctx.then(|| mtp::build_q4_mtp_ctx_graph(spec, t, lmax, nch, elf_hashes)),
             mtp_ctxi: (mtp_ctx && with_vision)
@@ -1343,6 +1405,8 @@ pub struct Qwen4Engine {
     last_reset_ms: f64,
     /// `--sample-check` of the current request: rows checked, rows where card and host differ.
     check: (u64, u64),
+    /// Active FP8 activation-scale calibrator (`EngineConfig::fp8_calibrate`).
+    calib: Option<ActCalibrator>,
     /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
     live: LiveReporter,
 
@@ -1455,9 +1519,6 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
             "Qwen4Engine: --mtp-gate requires --spec dflash2 --draft-model <dir>".into(),
         );
     }
-    if matches!(cfg.precision, WeightPrecision::Fp8) {
-        return Err("Qwen4Engine: FP8 weights are not wired up for Qwen4-MoE yet (BF16 only)".into());
-    }
     if cfg.lanes > 1 {
         return Err("Qwen4Engine: parallel lanes are not wired up for Qwen4-MoE yet".into());
     }
@@ -1468,6 +1529,75 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Resolves Qwen4-MoE trunk weight precision through the verified `q4_decide_fp8` policy and
+/// loads/validates the activation-scale table when FP8 is selected. Runs before the card is opened.
+fn resolve_q4_precision(
+    cfg: &EngineConfig,
+    spec: &mut ModelSpec,
+) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
+    use crate::verified::{
+        q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
+    };
+    let req = match cfg.precision {
+        WeightPrecision::Auto => Q4PrecReq::Q4PrecAuto,
+        WeightPrecision::Bf16 => Q4PrecReq::Q4PrecBf16,
+        WeightPrecision::Fp8 => Q4PrecReq::Q4PrecFp8,
+    };
+    let path = act_path_of(cfg);
+    let need_probe = matches!(req, Q4PrecReq::Q4PrecFp8)
+        || (matches!(req, Q4PrecReq::Q4PrecAuto) && spec.fp8_quantized);
+    let table_res = if need_probe && !cfg.fp8_calibrate {
+        Some(load_act_table(&path, spec))
+    } else {
+        None
+    };
+    let has_table = table_res.as_ref().is_some_and(Result::is_ok);
+    let decision = q4_decide_fp8(req, cfg.fp8_calibrate, spec.fp8_quantized, has_table);
+    if q4_is_fp8_refuse(decision) {
+        return match decision {
+            Q4Fp8Decision::Q4RefuseCalFp8 => Err(
+                "Qwen4Engine: an FP8 calibration pass measures the BF16 graphs: run it with --precision bf16 or auto"
+                    .into(),
+            ),
+            Q4Fp8Decision::Q4RefuseNoTable => match table_res {
+                Some(Err(e)) => Err(e),
+                _ => Err(format!(
+                    "Qwen4Engine: FP8 weights need this model's activation-scale table at {}. \
+                     Create it with `gaudium --fp8-calibrate`.",
+                    path.display()
+                )),
+            },
+            _ => unreachable!("q4_is_fp8_refuse holds only for refuse decisions"),
+        };
+    }
+    let fp8 = q4_is_fp8_run(decision);
+    spec.fp8_weights = fp8;
+    if !fp8 {
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] qwen4 precision: BF16 weights{}",
+                if cfg.fp8_calibrate {
+                    ", FP8 CALIBRATION pass (recording site activations + per-expert MOE_FLAGS_CALC_AMAX)"
+                } else {
+                    ""
+                }
+            );
+        }
+        return Ok(BTreeMap::new());
+    }
+    let act = table_res
+        .expect("q4_fp8_never_without_table guarantees table_res is Some(Ok)")
+        .expect("q4_fp8_never_without_table guarantees table_res is Ok");
+    if cfg.verbose {
+        eprintln!(
+            "[gaudium] qwen4 precision: FP8 weights per output channel (native moe_hf8 routed experts + static per-expert scales), {} calibration entries from {}",
+            act.len(),
+            path.display()
+        );
+    }
+    Ok(act)
 }
 
 impl Qwen4Engine {
@@ -1497,7 +1627,9 @@ impl Qwen4Engine {
         );
         live.set_phase("loading", "opening device and compiling recipes");
         check_options(cfg)?;
-        let (spec, cfg_text) = load_spec(cfg)?;
+        let (mut spec, cfg_text) = load_spec(cfg)?;
+        let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
+        let keep_cal = cfg.fp8_calibrate;
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let prefill_tile = ladder_tile(cfg.prefill_tile);
@@ -1706,6 +1838,7 @@ impl Qwen4Engine {
             nch,
             gdn_fast,
             vision.is_some(),
+            keep_cal,
             load_mode,
             &elf_hashes,
         )?;
@@ -1797,6 +1930,7 @@ impl Qwen4Engine {
                     df2.is_some(),
                     mtp_cfg.is_some() || mtp_gate,
                     vision.is_some(),
+                    keep_cal,
                     &elf_hashes,
                 )
                 .compile(&api, &cache, &driver_version)?;
@@ -1955,7 +2089,7 @@ impl Qwen4Engine {
         let mut stage = dev
             .alloc_pinned(STAGE_BUF_BYTES)
             .map_err(|e| format!("alloc pinned staging buffer: {e}"))?;
-        let ext = ExtPacker::new(&store, &spec, BTreeMap::new(), cache_dir_of(cfg));
+        let ext = ExtPacker::new(&store, &spec, fp8_act_table, cache_dir_of(cfg));
         let mut base = WeightPacker::new(&store, &spec);
         base.ext = Some(&ext);
         let q4p = Qwen4Packer::with_base(base, &spec);
@@ -2003,6 +2137,7 @@ impl Qwen4Engine {
             uploaded += plan.weights.get(dflash2::DV_HEAD).copied().unwrap_or(0)
                 + plan.weights.get(dflash2::DV_IDS).copied().unwrap_or(0);
         }
+        ext.log_summary(cfg.verbose);
         drop(mtp_packer);
         drop(q4p);
         drop(ext);
@@ -2091,8 +2226,10 @@ impl Qwen4Engine {
         let hbm_bytes = [w, kv, ck, sc - ws_bytes, ws_bytes];
         if cfg.verbose {
             eprintln!(
-                "[gaudium] Qwen4Engine ready in {:.1}s: {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
+                "[gaudium] Qwen4Engine ready in {:.1}s: {} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
                 t_start.elapsed().as_secs_f64(),
+                if spec.fp8_weights { "FP8" } else { "BF16" },
+                if spec.moe_routed { "routed MoE" } else { "dense MoE" },
                 spec.n_layers,
                 layers_of(&spec, &ple_layers, LayerSet::Full).len(),
                 ple_layers
@@ -2168,6 +2305,7 @@ impl Qwen4Engine {
             vocab,
             last_reset_ms: 0.0,
             check: (0, 0),
+            calib: cfg.fp8_calibrate.then(ActCalibrator::new),
             live,
             _arenas: arenas,
             dev,
@@ -2187,6 +2325,11 @@ impl Qwen4Engine {
         self.hbm_bytes
     }
 
+    /// Activation-scale table gathered by an FP8 calibration load (`EngineConfig::fp8_calibrate`).
+    pub fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
+        self.calib.as_ref().map(ActCalibrator::table)
+    }
+
     /// Compiles the recipes of tile width `t` on first use (into the sealed shared workspace).
     fn ensure_tile(&mut self, t: u64) -> Result<f64, String> {
         if self.tiles.contains_key(&t) {
@@ -2202,6 +2345,7 @@ impl Qwen4Engine {
             self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2),
             self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx),
             self.vision.is_some(),
+            self.calib.is_some(),
             &self.elf_hashes,
         )
         .compile(&self.api, &self.cache, &self.driver_version)?;
@@ -2553,6 +2697,40 @@ impl Qwen4Engine {
                 self.launch(r, &m)?;
                 cur = 1 - cur;
                 launches += 1;
+                if self.calib.is_some() {
+                    self.sync()?;
+                    let cal = self.calib.as_mut().expect("checked above");
+                    let core = if self.spec.is_full_attention_layer(l) {
+                        self.spec.n_heads * self.spec.head_dim
+                    } else {
+                        self.spec.gdn_v_heads * self.spec.gdn_v_dim
+                    };
+                    let down_site = crate::engine::moe::down_site(&self.spec);
+                    let down_dim = crate::engine::moe::device_inter(&self.spec);
+                    for (buf, site, feat) in [
+                        ("L_h", "h", self.spec.hidden),
+                        ("L_core", "core", core),
+                        ("L_h2", "h2", self.spec.hidden),
+                        (if down_site == "ms" { "L_ms" } else { "L_m" }, down_site, down_dim),
+                    ] {
+                        let addr = self.addrs.scratch(buf)?;
+                        cal.observe(&self.dev, &format!("L{l}_{site}"), addr, feat, t)?;
+                    }
+                    if crate::verified::q4_moe_is_amax(crate::verified::q4_routed_moe_mode(
+                        self.spec.moe_routed,
+                        self.spec.fp8_weights,
+                        true,
+                        true,
+                    )) {
+                        let amax_addr = self.addrs.scratch("L_eamax")?;
+                        cal.observe_expert_amax(
+                            &self.dev,
+                            l,
+                            self.spec.n_experts as usize,
+                            amax_addr,
+                        )?;
+                    }
+                }
                 if let Some(&(_, tap)) = taps.iter().find(|(tl, _)| *tl == l) {
                     let r = tr.tap.as_ref().ok_or("qwen4: drafter tap recipe missing")?;
                     let m = self.addrs.layer_bindings(
@@ -2626,6 +2804,9 @@ impl Qwen4Engine {
                 }
             }
             last = (r_bufs[cur], t);
+            if let Some(cal) = self.calib.as_mut() {
+                cal.add_rows(t);
+            }
             parity = crate::verified::q4_next_parity(parity);
             pos += t as usize;
         }
@@ -2984,12 +3165,13 @@ impl Qwen4Engine {
         } else {
             "greedy".to_string()
         };
+        let prec = if self.spec.fp8_weights { "FP8" } else { "BF16" };
         match self.spec_rt.as_ref().filter(|_| use_spec) {
             Some(s) => {
                 let ks: Vec<String> = s.ks().iter().map(u64::to_string).collect();
-                format!("{} K={} BF16 {sampling}", s.method_name(), ks.join(","))
+                format!("{} K={} {prec} {sampling}", s.method_name(), ks.join(","))
             }
-            None => format!("K=0 BF16 {sampling}"),
+            None => format!("K=0 {prec} {sampling}"),
         }
     }
 
@@ -3275,6 +3457,9 @@ impl GenEngine for Qwen4Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         Qwen4Engine::hbm_bytes(self)
     }
+    fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
+        Qwen4Engine::fp8_calibration(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -3385,7 +3570,7 @@ mod tests {
         let (lmax, nch) = (KV_CHUNK, 1);
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, false, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, false, false, &[]);
         let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let mut next = 0u64;
         let addrs = Addrs::assign(&plan, &mut |_, _| {
@@ -3549,7 +3734,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, false, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, false, false, &[]);
         let mut plan =
             Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let sg = build_q4_spec_dflash2_step_graph(&spec, &dc, lmax, nch, dc.block, dc.block, &[]);
@@ -3916,7 +4101,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, true, false, &[]);
         let s1 = mtp::build_q4_spec_mtp_step_graph_with(
             &spec,
             lmax,
@@ -4087,7 +4272,7 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, true, &[]);
+        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, true, false, &[]);
         let sg = graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
             &spec, &dc, lmax, nch, 4, dc.block, true, &[],
         );
@@ -4210,5 +4395,173 @@ mod tests {
         assert!(r.part_bytes("target-moe") > 0);
         assert!(r.part_bytes("kv-indexer") > 0);
         assert!(r.part_bytes("checkpoints") > 0);
+    }
+
+    #[test]
+    fn fp8_qwen4_graphs_mem_report_and_hbm_savings() {
+        let mut bf16_spec = spec_35b();
+        bf16_spec.fp8_weights = false;
+        let mut fp8_spec = spec_35b();
+        fp8_spec.fp8_weights = true;
+
+        let (_rep_bf16, tot_bf16) = hbm_plan_report(&bf16_spec, 253_952, 64).unwrap();
+        let (rep_fp8, tot_fp8) = hbm_plan_report(&fp8_spec, 253_952, 64).unwrap();
+        assert!(rep_fp8.unclassified().is_empty(), "{:?}", rep_fp8.unclassified());
+        assert_eq!(rep_fp8.total_bytes(), tot_fp8);
+        assert!(rep_fp8.part_bytes("target-scales") > 0);
+        // FP8 cuts ~31.2 GiB of weights vs BF16 on Qwen4-35B-A3B
+        let saved = tot_bf16.saturating_sub(tot_fp8);
+        assert!(
+            saved > 30 * (1u64 << 30) && saved < 33 * (1u64 << 30),
+            "expected ~31 GiB saved, got {:.2} GiB (bf16={:.2}, fp8={:.2})",
+            saved as f64 / (1u64 << 30) as f64,
+            tot_bf16 as f64 / (1u64 << 30) as f64,
+            tot_fp8 as f64 / (1u64 << 30) as f64,
+        );
+
+        // Verify decode step and native MTP verify graphs use moe_hf8 on trunk and moe_bf16 on MTP
+        let step_fp8 = build_q4_decode_step_graph(&fp8_spec, 4096, 1, &[]);
+        let specs = step_fp8.persistent_tensor_specs();
+        let find = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(find("L0_EW12").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
+        assert_eq!(find("L0_EW3").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
+        assert_eq!(find("L0_EW12_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_EW3_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_EW_int_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_qkvz").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
+        assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_ms_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_router").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            fp8_spec.n_layers as usize
+        );
+        assert_eq!(
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            0
+        );
+
+        // Native MTP FP8 report: zero unclassified, MTP layer stays BF16
+        fp8_spec.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 1;
+        let (rep_mtp, tot_mtp) = hbm_plan_report_with(
+            &fp8_spec,
+            4096,
+            64,
+            Q4PlanReportMode::Mtp {
+                widths: &[1, 3],
+                nvd: 16_384,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(rep_mtp.unclassified().is_empty(), "{:?}", rep_mtp.unclassified());
+        assert_eq!(rep_mtp.total_bytes(), tot_mtp);
+        let mtp_g = mtp::build_q4_spec_mtp_step_graph_with(&fp8_spec, 4096, 1, 2, 1, 2, 16_384, false, &[]);
+        let mtp_specs = mtp_g.persistent_tensor_specs();
+        assert_eq!(
+            mtp_specs.iter().find(|s| s.0 == "M_EW12").unwrap().1,
+            crate::synapse::ffi::SynDataType::Bf16
+        );
+        assert_eq!(
+            mtp_g.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            fp8_spec.n_layers as usize
+        );
+        assert_eq!(
+            mtp_g.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            1
+        );
+
+        // Calibration prefill layer graphs keep L_h, L_core, L_h2, L_ms, L_eamax persistent
+        let gdn_cal = graphs::build_q4_prefill_gdn_layer_graph_with(&bf16_spec, 64, true, &[]);
+        for name in ["L_h", "L_core", "L_h2", "L_ms", "L_eamax"] {
+            assert!(
+                gdn_cal.persistent_tensor_specs().iter().any(|s| s.0 == name),
+                "missing calibration buffer {name}"
+            );
+        }
+        let qsa_cal = graphs::build_q4_prefill_qsa_layer_graph_with(&bf16_spec, 64, 4096, 1, true, &[]);
+        for name in ["L_h", "L_core", "L_h2", "L_ms", "L_eamax"] {
+            assert!(
+                qsa_cal.persistent_tensor_specs().iter().any(|s| s.0 == name),
+                "missing QSA calibration buffer {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_q4_precision_enforces_verified_policy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("gaudium_q4_fp8_act_{nanos}.txt"));
+        let mut txt = String::new();
+        for l in 0..40 {
+            for s in ["h", "core", "h2", "ms", "me"] {
+                txt.push_str(&format!("L{l}_{s} 2 30.0 1.0\n"));
+            }
+        }
+        std::fs::write(&path, &txt).unwrap();
+
+        let mut cfg = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        cfg.fp8_act = Some(path.clone());
+
+        // Explicit FP8 with complete table -> FP8
+        let mut spec = spec_35b();
+        cfg.precision = WeightPrecision::Fp8;
+        cfg.fp8_calibrate = false;
+        let act = resolve_q4_precision(&cfg, &mut spec).unwrap();
+        assert!(spec.fp8_weights);
+        assert_eq!(act.len(), 200);
+
+        // Explicit FP8 + calibrate -> refused
+        let mut spec = spec_35b();
+        cfg.precision = WeightPrecision::Fp8;
+        cfg.fp8_calibrate = true;
+        assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
+
+        // Auto + calibrate -> BF16
+        let mut spec = spec_35b();
+        cfg.precision = WeightPrecision::Auto;
+        cfg.fp8_calibrate = true;
+        let act = resolve_q4_precision(&cfg, &mut spec).unwrap();
+        assert!(!spec.fp8_weights && act.is_empty());
+
+        // Explicit FP8 without L0_me -> refused
+        std::fs::write(&path, txt.replace("L0_me 2 30.0 1.0\n", "")).unwrap();
+        let mut spec = spec_35b();
+        cfg.precision = WeightPrecision::Fp8;
+        cfg.fp8_calibrate = false;
+        let err = resolve_q4_precision(&cfg, &mut spec).unwrap_err();
+        assert!(err.contains("L0_me"), "{err}");
+
+        // Explicit FP8 with missing file -> refused
+        std::fs::remove_file(&path).unwrap();
+        let mut spec = spec_35b();
+        assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
+    }
+
+    #[test]
+    fn mtp_packer_clears_fp8_weights_for_bf16_mtp_layer() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium_mtp_bf16_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = 2u64.to_le_bytes().to_vec();
+        buf.extend_from_slice(b"{}");
+        std::fs::write(dir.join("model.safetensors"), &buf).unwrap();
+        let store = crate::safetensors::SafetensorsStore::open(&dir).unwrap();
+        let mut spec = spec_35b();
+        spec.fp8_weights = true;
+        let packer = mtp::Q4MtpPacker::new(&store, &spec, 16_384);
+        assert!(!packer.mtp_spec.fp8_weights);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

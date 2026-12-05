@@ -53,7 +53,7 @@ family from it. The Checkpoints column names the ones the engine is developed an
 |---|---|---|---|---|---|
 | Qwen3.5 / Qwen3.8 (hybrid DeltaNet + attention, dense) | Qwen3.8-27B | BF16, FP8 (also an FP8 K/V cache), GGUF | DSpine, DFlash2, own MTP head | yes, and video | yes |
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | yes: dense or routed form, text and images, K = 0, MTP head or DFlash2 (`--moe-lanes <id>=off` for one lane; a host-spilled expert cache stays at one lane) |
-| Qwen4 MoE | Qwen4-35B-A3B | BF16 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | one at a time |
+| Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | one at a time |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
 | Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | one at a time |
 | Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | one at a time |

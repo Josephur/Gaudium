@@ -4099,6 +4099,45 @@ df47fb17788d3820  q4_dflash2_tap_oob_rejected  law q4_dflash2_tap_oob_rejected :
 56ed9a3da9a7bd6c  q4_dflash2_zero_kv_rejected  law q4_dflash2_zero_kv_rejected : for + nh : Nat for + dh : Nat { q4_dflash2_heads_valid ( nh , 0n , dh ) == False { } : Bool }
 # promise q4_dflash2_zero_kv_rejected: DFlash2 drafter configs with zero KV heads are always rejected.
 # harm q4_dflash2_zero_kv_rejected: zero KV heads would divide by zero when computing GQA group size.
+b7c2beea9193e2c6  q4_expert_scale_missing_falls_back  law q4_expert_scale_missing_falls_back : for pos : Bool { q4_uses_expert_scale ( q4_expert_scale_source ( False { } , pos ) ) == False { } : Bool }
+# promise q4_expert_scale_missing_falls_back: a missing per-expert calibration entry always falls back to the layer-wide scale.
+# harm q4_expert_scale_missing_falls_back: reading an uncalibrated expert scale would feed zero or arbitrary scale into moe_hf8 and break token identity.
+d5563751efda34fb  q4_expert_scale_nonpos_falls_back  law q4_expert_scale_nonpos_falls_back : for has : Bool { q4_uses_expert_scale ( q4_expert_scale_source ( has , False { } ) ) == False { } : Bool }
+# promise q4_expert_scale_nonpos_falls_back: a per-expert calibration entry whose maximum is not strictly positive and finite falls back to the layer-wide scale.
+# harm q4_expert_scale_nonpos_falls_back: using a zero or non-finite expert amax would produce a degenerate FP8 intermediate scale and corrupt routed outputs.
+fced9d1ebe54e31c  q4_expert_scale_valid_uses_expert  law q4_expert_scale_valid_uses_expert : { q4_uses_expert_scale ( q4_expert_scale_source ( True { } , True { } ) ) == True { } : Bool }
+# promise q4_expert_scale_valid_uses_expert: a present per-expert calibration entry with a positive finite maximum is selected over the layer-wide fallback.
+# harm q4_expert_scale_valid_uses_expert: always falling back to the layer-wide maximum wastes FP8 dynamic range on quieter experts.
+4a051d361d7579a2  q4_fp8_bf16_req_always_bf16  law q4_fp8_bf16_req_always_bf16 : for cal : Bool for ckpt : Bool for has_t : Bool { Bool.or ( q4_is_fp8_run ( q4_decide_fp8 ( Q4PrecBf16 { } , cal , ckpt , has_t ) ) , q4_is_fp8_refuse ( q4_decide_fp8 ( Q4PrecBf16 { } , cal , ckpt , has_t ) ) ) == False { } : Bool }
+# promise q4_fp8_bf16_req_always_bf16: an explicit BF16 precision request on Qwen4-MoE always runs BF16 and is never refused or run in FP8.
+# harm q4_fp8_bf16_req_always_bf16: ignoring --precision bf16 would prevent BF16 baseline comparison and calibration on FP8 checkpoints.
+80e55ed2744559a3  q4_fp8_expert_bytes_covers_both  law q4_fp8_expert_bytes_covers_both : for + h : Nat for + ef : Nat for + ne : Nat { Nat.is_le ( Nat.add ( Nat.mul ( Nat.mul ( h , Nat.mul ( 2n , ef ) ) , ne ) , Nat.mul ( Nat.mul ( ef , h ) , ne ) ) , q4_fp8_expert_bytes ( h , ef , ne ) ) == True { } : Bool }
+# promise q4_fp8_expert_bytes_covers_both: one layer's FP8 routed expert weight bytes cover both EW12 {H, 2*EF, NE} and EW3 {EF, H, NE}.
+# harm q4_fp8_expert_bytes_covers_both: under-sizing the FP8 routed expert allocation would truncate expert weights in HBM.
+4f123ae9cb229a18  q4_fp8_expert_bytes_within  law q4_fp8_expert_bytes_within : for + h : Nat for + ef : Nat for + ne : Nat { Nat.is_le ( q4_fp8_expert_bytes ( h , ef , ne ) , Nat.add ( Nat.mul ( Nat.mul ( h , Nat.mul ( 2n , ef ) ) , ne ) , Nat.mul ( Nat.mul ( ef , h ) , ne ) ) ) == True { } : Bool }
+# promise q4_fp8_expert_bytes_within: one layer's FP8 routed expert weight bytes never exceed EW12 + EW3 at 1 byte per element.
+# harm q4_fp8_expert_bytes_within: over-allocating at BF16 width would lose the FP8 routed-expert HBM savings.
+b04d03e77bd5acc8  q4_fp8_explicit_cal_refused  law q4_fp8_explicit_cal_refused : for ckpt : Bool for has_t : Bool { q4_is_fp8_refuse ( q4_decide_fp8 ( Q4PrecFp8 { } , True { } , ckpt , has_t ) ) == True { } : Bool }
+# promise q4_fp8_explicit_cal_refused: an explicit FP8 request combined with FP8 calibration is refused.
+# harm q4_fp8_explicit_cal_refused: allowing --precision fp8 --fp8-calibrate would silently ignore the conflicting precision flag.
+5530bacf82497447  q4_fp8_explicit_no_table_refused  law q4_fp8_explicit_no_table_refused : for ckpt : Bool { q4_is_fp8_refuse ( q4_decide_fp8 ( Q4PrecFp8 { } , False { } , ckpt , False { } ) ) == True { } : Bool }
+# promise q4_fp8_explicit_no_table_refused: an explicit FP8 request on Qwen4-MoE without a validated activation-scale table is refused rather than silently downgraded.
+# harm q4_fp8_explicit_no_table_refused: silently running BF16 when the caller asked for FP8 would violate HBM budgets and mislead benchmarks.
+181a44590abb7f8b  q4_fp8_explicit_with_table_runs  law q4_fp8_explicit_with_table_runs : for ckpt : Bool { Bool.and ( q4_is_fp8_run ( q4_decide_fp8 ( Q4PrecFp8 { } , False { } , ckpt , True { } ) ) , Bool.not ( q4_is_fp8_refuse ( q4_decide_fp8 ( Q4PrecFp8 { } , False { } , ckpt , True { } ) ) ) ) == True { } : Bool }
+# promise q4_fp8_explicit_with_table_runs: an explicit FP8 request on Qwen4-MoE runs FP8 (and is not refused) whenever calibration is off and the activation-scale table is present.
+# harm q4_fp8_explicit_with_table_runs: an overly restrictive policy or broken predicate that never admits Q4RunFp8{} would disable FP8 execution.
+a3efbf9569a3d398  q4_fp8_never_during_cal  law q4_fp8_never_during_cal : for req : Q4PrecReq for ckpt : Bool for has_t : Bool { q4_is_fp8_run ( q4_decide_fp8 ( req , True { } , ckpt , has_t ) ) == False { } : Bool }
+# promise q4_fp8_never_during_cal: a Qwen4-MoE FP8 calibration load never runs FP8 graphs.
+# harm q4_fp8_never_during_cal: measuring activation maxima on already-quantized FP8 graphs would produce clipped scales and fail on missing scale tensors.
+6ebcb3cc75c0e0ac  q4_fp8_never_without_table  law q4_fp8_never_without_table : for req : Q4PrecReq for cal : Bool for ckpt : Bool { q4_is_fp8_run ( q4_decide_fp8 ( req , cal , ckpt , False { } ) ) == False { } : Bool }
+# promise q4_fp8_never_without_table: Qwen4-MoE never runs FP8 trunk graphs without a validated activation-scale table.
+# harm q4_fp8_never_without_table: running FP8 graphs without calibrated site and expert scales would quantize activations with arbitrary scales and corrupt token identity.
+8b182f9e29bdb933  q4_fp8_scale_bytes_covers_all  law q4_fp8_scale_bytes_covers_all : for + h : Nat for + ef : Nat for + ne : Nat { Nat.is_le ( Nat.add ( Nat.add ( Nat.mul ( 4n , Nat.mul ( Nat.mul ( 2n , ef ) , ne ) ) , Nat.mul ( 4n , Nat.mul ( h , ne ) ) ) , Nat.mul ( 4n , ne ) ) , q4_fp8_expert_scale_bytes ( h , ef , ne ) ) == True { } : Bool }
+# promise q4_fp8_scale_bytes_covers_all: one layer's FP8 routed expert scale bytes cover EW12_scale {2*EF, NE}, EW3_scale {H, NE}, and EW_int_sa {1, NE} at 4 bytes each.
+# harm q4_fp8_scale_bytes_covers_all: under-sizing the scale allocation would truncate per-channel or per-expert scales in HBM.
+adb827389728947e  q4_fp8_scale_bytes_within  law q4_fp8_scale_bytes_within : for + h : Nat for + ef : Nat for + ne : Nat { Nat.is_le ( q4_fp8_expert_scale_bytes ( h , ef , ne ) , Nat.add ( Nat.add ( Nat.mul ( 4n , Nat.mul ( Nat.mul ( 2n , ef ) , ne ) ) , Nat.mul ( 4n , Nat.mul ( h , ne ) ) ) , Nat.mul ( 4n , ne ) ) ) == True { } : Bool }
+# promise q4_fp8_scale_bytes_within: one layer's FP8 routed expert scale bytes never exceed the exact F32 sizes of EW12_scale, EW3_scale, and EW_int_sa.
+# harm q4_fp8_scale_bytes_within: over-sizing the scale tensors would disagree with the graph tensor sizes and fail the load check.
 dc0fd730ca4c4d91  q4_hc_comb_norm_accepts_valid  law q4_hc_comb_norm_accepts_valid : for + kp : Nat for + ev : Nat for + sp : Nat for + es : Nat { q4_hc_comb_norm_fits ( Nat.mul ( 1n + kp , 256n ) , 1n + sp , Nat.add ( 1n + kp , ev ) , Nat.add ( 1n + sp , es ) ) == True { } : Bool }
 # promise q4_hc_comb_norm_accepts_valid: every positive 256-aligned width within the VLM block cap and stream count within 1..=max_streams is accepted.
 1a1e44d7cac2d0eb  q4_hc_comb_norm_refuses_over_vlm  law q4_hc_comb_norm_refuses_over_vlm : for + vb : Nat for + e : Nat for + hc : Nat for + ms : Nat { q4_hc_comb_norm_fits ( Nat.mul ( Nat.add ( vb , 1n + e ) , 256n ) , hc , vb , ms ) == False { } : Bool }
@@ -4143,6 +4182,12 @@ f335a9ffb65f6e01  q4_hc_zero_lowrank_rejected  law q4_hc_zero_lowrank_rejected :
 3e62898c778139b9  q4_last_row_ends_tile  law q4_last_row_ends_tile : for + k : Nat for + b : Nat { Nat.add ( q4_last_row_off ( 1n + k , b ) , b ) == Nat.mul ( 1n + k , b ) : Nat }
 # promise q4_last_row_ends_tile: the readout reads the tile's last row: the row ends exactly where the tile's rows end.
 # harm q4_last_row_ends_tile: a row past the tile (or an earlier row) is not the last prompt token, and the first generated token is picked from it.
+dcffb4bb6b0d74ba  q4_moe_amax_only_on_trunk_cal  law q4_moe_amax_only_on_trunk_cal : for r : Bool for f : Bool for c : Bool for t : Bool { Bool.and ( q4_moe_is_amax ( q4_routed_moe_mode ( r , f , c , t ) ) , Bool.not ( Bool.and ( r , Bool.and ( Bool.not ( f ) , Bool.and ( c , t ) ) ) ) ) == False { } : Bool }
+# promise q4_moe_amax_only_on_trunk_cal: intermediate amax measurement only runs on routed BF16 calibration of a trunk layer (never on FP8, non-cal, non-routed, or non-trunk layers).
+# harm q4_moe_amax_only_on_trunk_cal: emitting MOE_FLAGS_CALC_AMAX outside trunk BF16 calibration adds an unbound L_eamax output tensor or conflicts with moe_hf8.
+41e5e71f1d1c2315  q4_moe_amax_trunk_liveness  law q4_moe_amax_trunk_liveness : { q4_routed_moe_mode ( True { } , False { } , True { } , True { } ) == Q4MoeBf16Amax { } : Q4MoeMode }
+# promise q4_moe_amax_trunk_liveness: a routed trunk layer under BF16 calibration selects Q4MoeBf16Amax.
+# harm q4_moe_amax_trunk_liveness: failing to enable MOE_FLAGS_CALC_AMAX during calibration would leave per-expert intermediate scales unmeasured.
 654f143f8b5080da  q4_moe_device_dense_covers_all  law q4_moe_device_dense_covers_all : for + ne : Nat for + ef : Nat for + sf : Nat { Nat.is_le ( Nat.add ( Nat.mul ( ne , ef ) , sf ) , q4_moe_device_inter ( False { } , ne , ef , sf ) ) == True { } : Bool }
 # promise q4_moe_device_dense_covers_all: in dense-masked mode the device MLP width holds every routed expert and the shared expert side by side.
 # harm q4_moe_device_dense_covers_all: a narrower dense-masked MLP would drop routed or shared expert channels from every MoE layer's output.
@@ -4155,6 +4200,36 @@ e716bac19a8c80f4  q4_moe_device_routed_covers_shared  law q4_moe_device_routed_c
 146a2802c872635f  q4_moe_device_routed_within  law q4_moe_device_routed_within : for + ne : Nat for + ef : Nat for + sf : Nat { Nat.is_le ( q4_moe_device_inter ( True { } , ne , ef , sf ) , sf ) == True { } : Bool }
 # promise q4_moe_device_routed_within: in routed mode the device dense-GEMM MLP width never exceeds the shared expert's sf channels, the only ones packed for it.
 # harm q4_moe_device_routed_within: a wider routed dense MLP would size its GEMMs past the packed shared-expert weights and fail the load or read past them.
+95938d9d8e246fd3  q4_moe_group_cap_within  law q4_moe_group_cap_within : for + t : Nat for + gp : Nat { Bool.and ( Nat.is_le ( q4_moe_group_cap ( t , 1n + gp ) , 1n + gp ) , Nat.is_le ( q4_moe_group_cap ( t , 1n + gp ) , t ) ) == True { } : Bool }
+# promise q4_moe_group_cap_within: a positive row-group cap never exceeds either the requested group cap or the total row count.
+# harm q4_moe_group_cap_within: exceeding group_rows would emit wider moe_hf8 nodes than planned; exceeding t would split past the input rows.
+709c0f13e6cb66c8  q4_moe_group_contiguous  law q4_moe_group_contiguous : for + i : Nat for + t : Nat for + gr : Nat { Nat.add ( q4_moe_group_start ( i , t , gr ) , q4_moe_group_len ( i , t , gr ) ) == q4_moe_group_start ( 1n + i , t , gr ) : Nat }
+# promise q4_moe_group_contiguous: each FP8 expert row group ends at the exact start offset of the next group, with no overlap or gap.
+# harm q4_moe_group_contiguous: overlapping or gapped row partitions would corrupt split/concat token ordering across speculative verify rows.
+f0b45eb392a1d79c  q4_moe_group_len_within_cap  law q4_moe_group_len_within_cap : for + i : Nat for + t : Nat for + gr : Nat { Nat.is_le ( q4_moe_group_len ( i , t , gr ) , q4_moe_group_cap ( t , gr ) ) == True { } : Bool }
+# promise q4_moe_group_len_within_cap: no FP8 expert row group ever exceeds the effective row-group cap.
+# harm q4_moe_group_len_within_cap: a group wider than the cap would violate the moe_hf8 row bound used to plan workspace and compile time.
+5f7dead51a0f6d35  q4_moe_group_nonempty  law q4_moe_group_nonempty : for + i : Nat for + t : Nat for + gr : Nat { Bool.and ( Nat.is_lt ( i , q4_moe_group_count ( t , gr ) ) , Nat.is_eq ( q4_moe_group_len ( i , t , gr ) , 0n ) ) == False { } : Bool }
+# promise q4_moe_group_nonempty: every FP8 expert row group below q4_moe_group_count(t, gr) has at least one row.
+# harm q4_moe_group_nonempty: an empty zero-row split tensor fails SynapseAI graph validation on moe_hf8.
+ea266624f3de08a0  q4_moe_groups_cover_exact  law q4_moe_groups_cover_exact : for + t : Nat for + gr : Nat { q4_moe_group_start ( q4_moe_group_count ( t , gr ) , t , gr ) == t : Nat }
+# promise q4_moe_groups_cover_exact: the q4_moe_group_count(t, gr) contiguous row groups cover all t rows exactly.
+# harm q4_moe_groups_cover_exact: dropping tail rows (e.g. floor instead of ceiling division) would leave verify rows uncomputed.
+e3af4a6cc082d5d9  q4_moe_hf8_never_during_cal  law q4_moe_hf8_never_during_cal : for r : Bool for f : Bool for t : Bool { q4_moe_is_hf8 ( q4_routed_moe_mode ( r , f , True { } , t ) ) == False { } : Bool }
+# promise q4_moe_hf8_never_during_cal: moe_hf8 never runs while intermediate amax calibration is active.
+# harm q4_moe_hf8_never_during_cal: calibration must measure BF16 intermediate activations via moe_bf16 with MOE_FLAGS_CALC_AMAX.
+85d58f03acd2b9fe  q4_moe_hf8_never_non_trunk  law q4_moe_hf8_never_non_trunk : for r : Bool for f : Bool for c : Bool { q4_moe_is_hf8 ( q4_routed_moe_mode ( r , f , c , False { } ) ) == False { } : Bool }
+# promise q4_moe_hf8_never_non_trunk: non-trunk MoE layers (such as the MTP head) never enter moe_hf8.
+# harm q4_moe_hf8_never_non_trunk: applying moe_hf8 to the uncalibrated MTP layer would expect missing M_EW*_scale and M_EW_int_sa tensors.
+bd89aebfbe300fd4  q4_moe_hf8_requires_routed_and_fp8  law q4_moe_hf8_requires_routed_and_fp8 : for r : Bool for f : Bool for c : Bool for t : Bool { Bool.and ( q4_moe_is_hf8 ( q4_routed_moe_mode ( r , f , c , t ) ) , Bool.not ( Bool.and ( r , f ) ) ) == False { } : Bool }
+# promise q4_moe_hf8_requires_routed_and_fp8: moe_hf8 never runs when routed execution is off or FP8 weights are off (including when both are off).
+# harm q4_moe_hf8_requires_routed_and_fp8: emitting moe_hf8 on a BF16 or non-routed graph would bind BF16 weights to an FP8 kernel.
+6046e6a943cf6af0  q4_moe_hf8_trunk_liveness  law q4_moe_hf8_trunk_liveness : { q4_routed_moe_mode ( True { } , True { } , False { } , True { } ) == Q4MoeHf8Static { } : Q4MoeMode }
+# promise q4_moe_hf8_trunk_liveness: a routed trunk layer under FP8 weights outside calibration selects Q4MoeHf8Static.
+# harm q4_moe_hf8_trunk_liveness: failing to enter moe_hf8 would keep routed experts in BF16 and lose the FP8 weight HBM savings.
+5219a78ae19d4f88  q4_moe_predicates_match_ctors  law q4_moe_predicates_match_ctors : { Bool.and ( q4_moe_is_hf8 ( Q4MoeHf8Static { } ) , q4_moe_is_amax ( Q4MoeBf16Amax { } ) ) == True { } : Bool }
+# promise q4_moe_predicates_match_ctors: the Q4MoeMode predicates recognize their exact constructors (Q4MoeHf8Static and Q4MoeBf16Amax).
+# harm q4_moe_predicates_match_ctors: inverted or constant predicates would cause the Rust shell to pack or inspect the wrong MoE mode.
 88637f341aa0bf4f  q4_moe_shared_aligned_allowed  law q4_moe_shared_aligned_allowed : for + q : Nat { q4_moe_shared_valid ( Nat.mul ( q , 128n ) ) == True { } : Bool }
 # promise q4_moe_shared_aligned_allowed: every shared-expert width that is a multiple of 128 channels is accepted.
 # harm q4_moe_shared_aligned_allowed: refusing an aligned shared expert would block checkpoints the kernels can run.
