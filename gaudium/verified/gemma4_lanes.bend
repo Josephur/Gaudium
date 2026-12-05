@@ -415,6 +415,67 @@ def g4l_ring_assist_below_bound_refused(ring, window, max_rows, max_ring):
   +mr = {max_rows : Nat}
   g4l_ring_assist_small.go(ring, window, mr, max_ring, Nat.is_le(window, ring), {==}, Nat.is_lt(ring, Nat.add(window, Nat.max(mr, 1n))), {==})
 
+def g4l_add_1n_r(+m: Nat) -> {Nat.add(m, 1n) == 1n+m : Nat}:
+  %L.nat_add_zero_r(m) : {Nat.add(m, 1n) == 1n+_ : Nat}
+  L.nat_add_succ_r(m, 0n)
+
+def g4l_add_add_1n(+window: Nat, +max_rows: Nat) -> {Nat.add(Nat.add(window, max_rows), 1n) == Nat.add(window, 1n+max_rows) : Nat}:
+  %g4l_add_1n_r(max_rows) : {Nat.add(Nat.add(window, max_rows), 1n) == Nat.add(window, _) : Nat}
+  L.nat_add_assoc(window, max_rows, 1n)
+
+def g4l_ring_too_small_assist_headroom_step(
+  +ring: Nat,
+  +window: Nat,
+  +max_rows: Nat,
+  +max_ring: Nat,
+  hw: {Nat.is_le(window, ring) == True{} : Bool},
+  hlt: {Nat.is_lt(ring, Nat.add(Nat.add(window, max_rows), 1n)) == True{} : Bool}
+) -> {g4l_ring_ok(ring, window, max_rows, True{}, max_ring) == False{} : Bool}:
+  +hlt1 = L.nat_lt_subst_r(ring, Nat.add(Nat.add(window, max_rows), 1n), Nat.add(window, 1n+max_rows), g4l_add_add_1n(window, max_rows), hlt)
+  +h_sub = g4l_sub_gt_from_add_lt(window, 1n+max_rows, ring, hw, hlt1)
+  +h_eq = L.nat_lt_succ_eq_le(Nat.sub(ring, window), max_rows)
+  +h_le = Equal.trans(Bool, Nat.is_le(Nat.sub(ring, window), max_rows), Nat.is_lt(Nat.sub(ring, window), 1n+max_rows), True{}, Equal.sym(Bool, Nat.is_lt(Nat.sub(ring, window), 1n+max_rows), Nat.is_le(Nat.sub(ring, window), max_rows), h_eq), h_sub)
+  +h_not_lt = L.nat_le_lt_false(max_rows, Nat.sub(ring, window), h_le)
+  %Equal.sym(Bool, Nat.is_lt(max_rows, Nat.sub(ring, window)), False{}, h_not_lt) : {Bool.and(Bool.and(Nat.is_le(window, ring), _), Nat.is_le(ring, max_ring)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_le(window, ring), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(window, ring))) : {Bool.and(_, Nat.is_le(ring, max_ring)) == False{} : Bool}
+  {==}
+
+def g4l_ring_assist_headroom.go(
+  +ring: Nat,
+  +window: Nat,
+  +max_rows: Nat,
+  +max_ring: Nat,
+  bw: Bool,
+  ebw: {bw == Nat.is_le(window, ring) : Bool},
+  blt: Bool,
+  eblt: {blt == Nat.is_lt(ring, Nat.add(Nat.add(window, max_rows), 1n)) : Bool}
+) -> {Bool.and(g4l_ring_ok(ring, window, max_rows, True{}, max_ring), blt) == False{} : Bool}:
+  match bw blt:
+    case _ False{}:
+      G.g_bool_and_false_r(g4l_ring_ok(ring, window, max_rows, True{}, max_ring))
+    case False{} True{}:
+      %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_lt(max_rows, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
+      {==}
+    case True{} True{}:
+      +hw = Equal.sym(Bool, True{}, Nat.is_le(window, ring), ebw)
+      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(ring, Nat.add(Nat.add(window, max_rows), 1n)), eblt)
+      %Equal.sym(Bool, g4l_ring_ok(ring, window, max_rows, True{}, max_ring), False{}, g4l_ring_too_small_assist_headroom_step(ring, window, max_rows, max_ring, hw, hlt)) : {Bool.and(_, True{}) == False{} : Bool}
+      {==}
+
+# promise: with an Assistant drafter, a ring smaller than window + max_rows + 1 is refused.
+# harm: the Assistant softmax over window + 1 validated keys reads a row overwritten by a verify row.
+# catches: Assistant arm uses Nat.max(max_rows, 1n) <= ring - window (the off-by-one fixed in f061e1af)
+law g4l_ring_assist_headroom_refused:
+  for +ring: Nat
+  for +window: Nat
+  for +max_rows: Nat
+  for +max_ring: Nat
+  {Bool.and(g4l_ring_ok(ring, window, max_rows, True{}, max_ring), Nat.is_lt(ring, Nat.add(Nat.add(window, max_rows), 1n))) == False{} : Bool}
+
+def g4l_ring_assist_headroom_refused(ring, window, max_rows, max_ring):
+  +mr = {max_rows : Nat}
+  g4l_ring_assist_headroom.go(ring, window, mr, max_ring, Nat.is_le(window, ring), {==}, Nat.is_lt(ring, Nat.add(Nat.add(window, mr), 1n)), {==})
+
 def g4l_ring_over_max.go(
   +ring: Nat,
   +window: Nat,
