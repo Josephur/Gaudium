@@ -1732,12 +1732,15 @@ impl G4SpecRt {
     }
 
     /// Opens the drafter checkpoint and compiles, for the first chunk bucket, every step recipe
-    /// a request of this width set launches (so none compiles inside a short request).
+    /// a request of this width set launches, plus every reachable first-block recipe across the
+    /// Assistant chunk buckets (so neither workspace sizing nor runtime launch hits an unbudgeted
+    /// first-block bucket).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         cfg: G4SpecCfg,
         d: &G4Dims,
         max_ctx: u64,
+        max_chunks: u64,
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         driver_version: &str,
@@ -1779,16 +1782,25 @@ impl G4SpecRt {
                 rt.pending.push(((kv + 1, kd, 1), r));
             }
         }
-        for &kd in &ks {
-            let t0 = Instant::now();
-            let r = build_block0_graph(d, &rt.cfg, max_ctx, 1, kd)
-                .compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile first block D={kd}: {e}"))?;
-            note(&r, t0);
-            rt.max_ws = rt.max_ws.max(r.ws_size);
-            rt.blk0.insert((kd, 1), r);
+        for nch in Self::blk0_prepare_buckets(&rt.cfg.drafter, max_chunks) {
+            for &kd in &ks {
+                let t0 = Instant::now();
+                let r = build_block0_graph(d, &rt.cfg, max_ctx, nch, kd)
+                    .compile(Arc::clone(api), cache, driver_version)
+                    .map_err(|e| format!("compile first block D={kd} C={nch}: {e}"))?;
+                note(&r, t0);
+                rt.max_ws = rt.max_ws.max(r.ws_size);
+                rt.blk0.insert((kd, nch), r);
+            }
         }
         Ok(rt)
+    }
+
+    pub(super) fn blk0_prepare_buckets(drafter: &G4Drafter, max_chunks: u64) -> Vec<u64> {
+        match drafter {
+            G4Drafter::Assist(_) => super::recipes::step_buckets(max_chunks),
+            G4Drafter::DFlash(_) => vec![1],
+        }
     }
 
     /// Device byte image of one of this module's weight tensors (`bytes`: the size planned for
@@ -2970,5 +2982,37 @@ mod tests {
             G4Drafter::DFlash(c) => c,
             G4Drafter::Assist(_) => panic!("not a block drafter"),
         }
+    }
+
+    #[test]
+    fn blk0_prepare_buckets_covers_every_reachable_assistant_bucket() {
+        let assist = G4Assist::from_config_json(
+            Path::new("d"),
+            &assist_json(1024, 16, 8, "1", 3840, 1024, false),
+        )
+        .unwrap();
+        let assist_drafter = G4Drafter::Assist(assist);
+        for max_chunks in [1u64, 2, 4, 8, 32, 64] {
+            let buckets = G4SpecRt::blk0_prepare_buckets(&assist_drafter, max_chunks);
+            for need in 1..=max_chunks {
+                let bucket = super::super::step_bucket(need, max_chunks);
+                assert!(
+                    buckets.contains(&bucket),
+                    "Assist blk0 prepare missing bucket {bucket} for need={need}, max_chunks={max_chunks}"
+                );
+            }
+        }
+        let cfg = r#"{
+            "architectures": ["DFlashDraftModel"], "block_size": 16,
+            "dflash_config": {"mask_token_id": 4, "target_layer_ids": [1, 10, 19, 27, 36, 45]},
+            "head_dim": 128, "hidden_act": "silu", "hidden_size": 3840, "intermediate_size": 7680,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                            "sliding_attention", "full_attention"],
+            "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
+            "rope_parameters": {"rope_theta": 1000000}, "sliding_window": 2048,
+            "vocab_size": 262144
+        }"#;
+        let df = dflash::G4DFlash::from_config_json(Path::new("df"), cfg).unwrap();
+        assert_eq!(G4SpecRt::blk0_prepare_buckets(&G4Drafter::DFlash(df), 64), vec![1]);
     }
 }

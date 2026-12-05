@@ -90,17 +90,33 @@ law g4l_single_bf16_allows_norm:
 def g4l_single_bf16_allows_norm(bi, fs):
   {==}
 
-# promise: a batch-invariant and FP8-safe norm mode is accepted for any lane count and precision.
-# harm: safe row normalization would be refused on valid single-lane or multi-lane loads.
-# catches: g4l_norm_allowed returns False{} unconditionally or refuses safe norms in multi-lane / FP8
+# promise: for every positive lane count, a batch-invariant norm is accepted in BF16 regardless of fp8_safe and in FP8 whenever fp8_safe holds.
+# harm: safe row normalization would be refused on valid positive-lane BF16 or FP8 loads, or multi-lane BF16 would needlessly require fp8_safe.
+# catches: g4l_norm_allowed requires fp8_safe in BF16 or returns False{} unconditionally
 law g4l_safe_norm_allowed:
-  for +lanes: Nat
+  for +lp: Nat
   for fp8: Bool
-  {g4l_norm_allowed(lanes, fp8, True{}, True{}) == True{} : Bool}
+  for fs: Bool
+  {g4l_norm_allowed(Nat.add(1n, lp), fp8, True{}, Bool.or(fp8, fs)) == True{} : Bool}
 
-def g4l_safe_norm_allowed(lanes, fp8):
-  %Equal.sym(Bool, Bool.or(Nat.is_le(lanes, 1n), True{}), True{}, G.g_bool_or_true_r(Nat.is_le(lanes, 1n))) : {Bool.and(_, Bool.or(Bool.not(fp8), True{})) == True{} : Bool}
-  G.g_bool_or_true_r(Bool.not(fp8))
+def g4l_safe_norm_allowed(lp, fp8, fs):
+  match fp8:
+    case True{}:
+      %Equal.sym(Bool, Bool.or(Nat.is_le(lp, 0n), True{}), True{}, G.g_bool_or_true_r(Nat.is_le(lp, 0n))) : {Bool.and(_, True{}) == True{} : Bool}
+      {==}
+    case False{}:
+      %Equal.sym(Bool, Bool.or(Nat.is_le(lp, 0n), True{}), True{}, G.g_bool_or_true_r(Nat.is_le(lp, 0n))) : {Bool.and(_, True{}) == True{} : Bool}
+      {==}
+
+# promise: single-lane FP8 accepts any FP8-safe norm mode regardless of batch invariance.
+# harm: a single-lane FP8-safe norm that is not batch-invariant would be needlessly refused when lanes == 1.
+# catches: g4l_norm_allowed requires batch_invariant even when lanes == 1 and fp8 is True{}
+law g4l_single_fp8_allows_safe_norm:
+  for bi: Bool
+  {g4l_norm_allowed(1n, True{}, bi, True{}) == True{} : Bool}
+
+def g4l_single_fp8_allows_safe_norm(bi):
+  {==}
 
 # ============================================================================
 # 2. KV-Sharing Layer Resolution & Binding
@@ -469,9 +485,9 @@ def g4l_sub_add_exact(+w: Nat, +x: Nat) -> {Nat.sub(Nat.add(w, x), w) == x : Nat
     case 1n+wp:
       g4l_sub_add_exact(wp, x)
 
-# promise: any sliding ring at least window + max(max_rows, 1) and within max_ring is admitted for both plain and Assistant drafters.
-# harm: overly strict ring bounds or constant false blocks valid sliding-window configurations.
-# catches: g4l_ring_ok returns False{} unconditionally or rejects valid rings >= window + max(max_rows, 1)
+# promise: any sliding ring at least the branch minimum (window + max_rows - 1 for plain/DFlash, window + max(max_rows, 1) for Assistant) and within max_ring is admitted.
+# harm: overly strict ring bounds or using the Assistant minimum for plain/DFlash rejects valid tight sliding-window rings.
+# catches: g4l_ring_ok uses the Assistant minimum (Nat.max(max_rows, 1n)) for both branches or returns False{} unconditionally
 law g4l_ring_with_headroom_ok:
   for +window: Nat
   for +max_rows: Nat
@@ -479,11 +495,11 @@ law g4l_ring_with_headroom_ok:
   for +headroom: Nat
   for is_assist: Bool
   {g4l_ring_ok(
-    Nat.add(Nat.add(window, Nat.max(max_rows, 1n)), extra),
+    Nat.add(Nat.add(window, Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n))), extra),
     window,
     max_rows,
     is_assist,
-    Nat.add(Nat.add(Nat.add(window, Nat.max(max_rows, 1n)), extra), headroom)
+    Nat.add(Nat.add(Nat.add(window, Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n))), extra), headroom)
   ) == True{} : Bool}
 
 def g4l_subst_le_l(+a: Nat, +b: Nat, +c: Nat, h: {a == b : Nat}, le: {Nat.is_le(a, c) == True{} : Bool}) -> {Nat.is_le(b, c) == True{} : Bool}:
@@ -501,7 +517,7 @@ def g4l_ring_with_headroom_ok.go(
   +req: Nat,
   ering: {ring == Nat.add(Nat.add(window, req), extra) : Nat},
   emaxr: {max_ring == Nat.add(ring, headroom) : Nat},
-  ereq: {req == Nat.max(max_rows, 1n) : Nat},
+  ereq: {req == Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n)) : Nat},
   hw: {Nat.is_le(window, ring) == True{} : Bool},
   hcap: {Nat.is_le(ring, max_ring) == True{} : Bool},
   hreq: {Nat.is_le(req, Nat.sub(ring, window)) == True{} : Bool}
@@ -512,9 +528,8 @@ def g4l_ring_with_headroom_ok.go(
       +h1 = G.g_bool_and_tt(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window)), hw, hreq_raw)
       G.g_bool_and_tt(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring), h1, hcap)
     case False{}:
-      +hreq_raw = g4l_subst_le_l(req, Nat.max(max_rows, 1n), Nat.sub(ring, window), ereq, hreq)
-      +hplain = L.nat_le_trans(Nat.sub(max_rows, 1n), Nat.max(max_rows, 1n), Nat.sub(ring, window), g4l_sub1_le_max1(max_rows), hreq_raw)
-      +h1 = G.g_bool_and_tt(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window)), hw, hplain)
+      +hreq_raw = g4l_subst_le_l(req, Nat.sub(max_rows, 1n), Nat.sub(ring, window), ereq, hreq)
+      +h1 = G.g_bool_and_tt(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window)), hw, hreq_raw)
       G.g_bool_and_tt(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring), h1, hcap)
 
 def g4l_sub_subst_l(+a: Nat, +b: Nat, +c: Nat, h: {a == b : Nat}) -> {Nat.sub(a, c) == Nat.sub(b, c) : Nat}:
@@ -529,8 +544,21 @@ def g4l_add_subst_r(+a: Nat, +b: Nat, +c: Nat, h: {b == c : Nat}) -> {Nat.add(a,
   %Equal.sym(Nat, b, c, h) : {Nat.add(a, _) == Nat.add(a, c) : Nat}
   {==}
 
-def g4l_ring_with_headroom_ok(window, max_rows, extra, headroom, is_assist):
-  +req = Nat.max(max_rows, 1n)
+def g4l_ring_with_headroom_req(
+  +window: Nat,
+  +max_rows: Nat,
+  +extra: Nat,
+  +headroom: Nat,
+  is_assist: Bool,
+  +req: Nat,
+  ereq: {req == Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n)) : Nat}
+) -> {g4l_ring_ok(
+  Nat.add(Nat.add(window, req), extra),
+  window,
+  max_rows,
+  is_assist,
+  Nat.add(Nat.add(Nat.add(window, req), extra), headroom)
+) == True{} : Bool}:
   +ring = Nat.add(Nat.add(window, req), extra)
   +max_ring = Nat.add(ring, headroom)
   +hw = L.nat_le_add_add(window, req, extra)
@@ -545,7 +573,14 @@ def g4l_ring_with_headroom_ok(window, max_rows, extra, headroom, is_assist):
     g4l_sub_add_exact(window, Nat.add(req, extra))
   )
   +hreq = L.nat_le_subst_r(req, Nat.add(req, extra), Nat.sub(ring, window), Equal.sym(Nat, Nat.sub(ring, window), Nat.add(req, extra), hsub_eq), L.nat_add_le_r(req, extra))
-  g4l_ring_with_headroom_ok.go(window, max_rows, extra, headroom, is_assist, ring, max_ring, req, {==}, {==}, {==}, hw, hcap, hreq)
+  g4l_ring_with_headroom_ok.go(window, max_rows, extra, headroom, is_assist, ring, max_ring, req, {==}, {==}, ereq, hw, hcap, hreq)
+
+def g4l_ring_with_headroom_ok(window, max_rows, extra, headroom, is_assist):
+  match is_assist:
+    case True{}:
+      g4l_ring_with_headroom_req(window, max_rows, extra, headroom, True{}, Nat.max(max_rows, 1n), {==})
+    case False{}:
+      g4l_ring_with_headroom_req(window, max_rows, extra, headroom, False{}, Nat.sub(max_rows, 1n), {==})
 
 # ============================================================================
 # 4. Shared-KV Zero Accounting & Multi-Lane HBM Plan Totals
@@ -738,7 +773,7 @@ def g4l_total_act_eq.go(+sb: Nat, +sio: Nat, +sa: Nat, +plio: Nat, +sp: Nat, +la
 
 # promise: the Gemma 4 multi-lane activation arena covers shared base activations, step I/O/scratch, and lanes * per-lane I/O & speculative state.
 # harm: under-allocating the activation arena causes suballocation panics or neighbor lane buffer overlap.
-# catches: g4l_total_act_arena_bytes drops single_act_base or multiplies lp instead of 1+lp for per-lane state
+# catches: g4l_total_act_arena_bytes and g4l_per_lane_act_bytes both omit sp_one, or g4l_total_act_arena_bytes drops single_act_base
 law g4l_total_act_arena_covers_all:
   for +sb: Nat
   for +sio: Nat
@@ -746,7 +781,7 @@ law g4l_total_act_arena_covers_all:
   for +plio: Nat
   for +sp: Nat
   for +lanes: Nat
-  {Nat.is_le(Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, g4l_per_lane_act_bytes(sp, plio))), g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes)) == True{} : Bool}
+  {Nat.is_le(Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio))), g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes)) == True{} : Bool}
 
 def g4l_total_act_arena_covers_all(sb, sio, sa, plio, sp, lanes):
   %Equal.sym(Nat, g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes), Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio))), g4l_total_act_eq.go(sb, sio, sa, plio, sp, lanes)) : {Nat.is_le(Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio))), _) == True{} : Bool}
@@ -754,7 +789,7 @@ def g4l_total_act_arena_covers_all(sb, sio, sa, plio, sp, lanes):
 
 # promise: the Gemma 4 multi-lane activation arena charges no extra bytes beyond base activations plus lanes * per-lane I/O & speculative state.
 # harm: over-charging activation arena bytes disagrees with g4l_total_plan_bytes and falsely refuses fitting lane counts.
-# catches: g4l_total_act_arena_bytes double-counts sp_one across lanes
+# catches: g4l_total_act_arena_bytes and g4l_per_lane_act_bytes both double sp_one across lanes
 law g4l_total_act_arena_within_sum:
   for +sb: Nat
   for +sio: Nat
@@ -762,7 +797,7 @@ law g4l_total_act_arena_within_sum:
   for +plio: Nat
   for +sp: Nat
   for +lanes: Nat
-  {Nat.is_le(g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes), Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, g4l_per_lane_act_bytes(sp, plio)))) == True{} : Bool}
+  {Nat.is_le(g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes), Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio)))) == True{} : Bool}
 
 def g4l_total_act_arena_within_sum(sb, sio, sa, plio, sp, lanes):
   %Equal.sym(Nat, g4l_total_act_arena_bytes(sb, sio, sa, plio, sp, lanes), Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio))), g4l_total_act_eq.go(sb, sio, sa, plio, sp, lanes)) : {Nat.is_le(_, Nat.add(Nat.add(sb, Nat.add(sio, sa)), Nat.mul(lanes, Nat.add(sp, plio)))) == True{} : Bool}

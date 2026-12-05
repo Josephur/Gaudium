@@ -2628,4 +2628,12 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn verified_ring_and_norm_edge_cases_match_contracts() {
+        assert!(crate::verified::g4l_ring_ok(512, 512, 1, false, 512));
+        assert!(!crate::verified::g4l_ring_ok(512, 512, 1, true, 512));
+        assert!(crate::verified::g4l_norm_allowed(1, true, false, true));
+        assert!(crate::verified::g4l_norm_allowed(2, false, true, false));
+    }
 }
