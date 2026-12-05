@@ -371,7 +371,10 @@ fn prepare_one_image(
             let mut rt = rt_mu.lock().unwrap();
             let frame = rt
                 .decode_still_image(bytes, &serve.decode_limits())
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| match e {
+                    crate::media::MediaError::Decode(msg) => msg,
+                    other => other.to_string(),
+                })?;
             let w = frame.surface.width as usize;
             let h = frame.surface.height as usize;
             let pixels = frame.into_rgb8()?;
@@ -682,7 +685,9 @@ impl RequestMedia {
                     let src = match r {
                         MediaRef::Animation(url) => {
                             let bytes = inline_bytes(url, &serve.limits).map_err(named)?;
-                            if is_mp4_container(&bytes) {
+                            let hw_vdec_ready = media_rt
+                                .is_some_and(|mu| mu.lock().unwrap().hw_backend_available());
+                            if hw_vdec_ready && is_mp4_container(&bytes) {
                                 VideoSource::Mp4(bytes)
                             } else {
                                 VideoSource::Animation(bytes)
