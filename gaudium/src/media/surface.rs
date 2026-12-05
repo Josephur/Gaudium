@@ -445,12 +445,15 @@ impl SplitMediaPool {
     ) -> Result<MediaSurface, String> {
         let byte_len = validate_surface_spec(&spec)?;
         let byte_len_u64 = byte_len as u64;
-        if byte_len_u64 > u64::MAX - VDEC_POOL_ALIGN_BYTES {
+        const HUGE_PAGE_GUARD: u64 = 2 * 1024 * 1024;
+        if byte_len_u64 > u64::MAX - HUGE_PAGE_GUARD {
             return Err(format!(
-                "surface size {byte_len_u64} overflows {VDEC_POOL_ALIGN_BYTES}-byte alignment"
+                "surface size {byte_len_u64} overflows {HUGE_PAGE_GUARD}-byte huge-page mapping alignment"
             ));
         }
-        let aligned_len = crate::verified::align_up(byte_len_u64, VDEC_POOL_ALIGN_BYTES);
+        // Charge the exact AnonMap huge-page mapped length so admission, pool accounting, and
+        // HMMU mapping use one consistent byte count.
+        let aligned_len = AnonMap::mapped_len(byte_len_u64);
         let next_host = self
             .host_bytes_used
             .checked_add(aligned_len)

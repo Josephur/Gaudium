@@ -1011,8 +1011,8 @@ def vd_mod_plus1_not_zero(+q: Nat, +ap: Nat) -> {Nat.is_eq(Nat.mod(Nat.add(Nat.m
   %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(q, 2n+ap), 1n), 2n+ap), 1n, hm) : {Nat.is_eq(_, 0n) == False{} : Bool}
   {==}
 
-# LAW VD.16a: Unaligned width alone (with valid aligned height) always routes to CPU fallback.
-# promise: an unaligned width under align >= 2 always routes to CPU fallback even when height is aligned and all other inputs are valid
+# LAW VD.16a: Unaligned width witness (width == 1 mod align under Gaudi2 H.264 with aligned height) routes to CPU fallback.
+# promise: Gaudi2 H.264 with width congruent to 1 mod align (align >= 2) and aligned height routes to CPU fallback
 # catches: vdec_dim_aligned drops the width alignment check (left operand of Bool.and)
 law vdec_route_unaligned_width_fallback:
   for +qw: Nat
@@ -1033,8 +1033,8 @@ def vdec_route_unaligned_width_fallback(qw, qh, ap):
     h_all
   )
 
-# LAW VD.16b: Unaligned height alone (with valid aligned width) always routes to CPU fallback.
-# promise: an unaligned height under align >= 2 always routes to CPU fallback even when width is aligned and all other inputs are valid
+# LAW VD.16b: Unaligned height witness (height == 1 mod align under Gaudi2 H.264 with aligned width) routes to CPU fallback.
+# promise: Gaudi2 H.264 with height congruent to 1 mod align (align >= 2) and aligned width routes to CPU fallback
 # catches: vdec_dim_aligned drops the height alignment check (right operand of Bool.and)
 law vdec_route_unaligned_height_fallback:
   for +qw: Nat
