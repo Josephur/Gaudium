@@ -64,6 +64,7 @@ export class McpClient {
     try { await fetch(this.target(), { method: 'DELETE', headers: this.headers(), signal: ctl.signal }); } catch { /* best effort */ } finally { clearTimeout(t); this.session = null; }
   }
   async call(name, args, signal) {
+    if (isFileWriteTool(name)) throw new Error('File-writing tools are blocked in chat.');
     const r = await this.rpc('tools/call', { name, arguments: args || {} }, { timeoutMs: 300000, signal });
     return { text: resultText(r), isError: !!r.isError, raw: r };
   }
@@ -135,6 +136,21 @@ export function toOpenAiTools(entries) {
     out.push({ type: 'function', function: { name: tool.name, description: tool.description || '', parameters: tool.inputSchema || { type: 'object', properties: {} } } });
   }
   return out;
+}
+
+// File operations from the MCP filesystem server and common equivalents. A broad tool with a
+// different name still needs a server-side permission boundary to keep it from writing files.
+const FILE_WRITES = new Set([
+  'append_file', 'copy_file', 'create_directory', 'create_file', 'delete_directory', 'delete_file',
+  'edit_file', 'move_directory', 'move_file', 'remove_directory', 'remove_file', 'rename_directory',
+  'rename_file', 'save_file', 'update_file', 'write_file',
+]);
+
+export const isFileWriteTool = (name) => FILE_WRITES.has(name.toLowerCase().split('__').at(-1));
+
+export function mcpToolEnabled(server, tool) {
+  if (isFileWriteTool(tool.name) || server.disabledTools?.includes(tool.name)) return false;
+  return tool.annotations?.readOnlyHint === true || server.enabledTools?.includes(tool.name) === true;
 }
 
 // built-in tools that run in the page
