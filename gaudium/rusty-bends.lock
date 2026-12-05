@@ -1113,6 +1113,132 @@ fdd5c6e325f099b2  g4c_build_step_drafts_within  law g4c_build_step_drafts_within
 68da7df07d3cb466  g4c_build_step_rows_within  law g4c_build_step_rows_within : for + t : Nat for + kd : Nat for + kmax : Nat for l : Bool for tp : Bool { Bool.and ( g4c_build_step ( t , kd , kmax , l , tp ) , Nat.is_lt ( 1n + kmax , t ) ) == False { } : Bool }
 # promise g4c_build_step_rows_within: --build-cache never asks for a drafter step that verifies more rows than the widest width's step.
 # harm g4c_build_step_rows_within: the off-card build would compile steps wider than the speculative buffers are planned for.
+8690826b33afbffc  g4l_arena_cache_covers_all  law g4l_arena_cache_covers_all : for + tb : Nat for + df : Nat for + lanes : Nat { Nat.is_le ( Nat.mul ( lanes , Nat.add ( tb , df ) ) , g4l_arena_cache_bytes ( tb , df , lanes ) ) == True { } : Bool }
+# promise g4l_arena_cache_covers_all: each multi-lane cache arena (KV or rings) covers lanes * (target_bytes + dflash_bytes).
+# harm g4l_arena_cache_covers_all: using lanes - 1 or dropping drafter state under-allocates the arena and panics during G4LaneRt suballocation.
+f8f9b916aac59261  g4l_arena_cache_within_sum  law g4l_arena_cache_within_sum : for + tb : Nat for + df : Nat for + lanes : Nat { Nat.is_le ( g4l_arena_cache_bytes ( tb , df , lanes ) , Nat.mul ( lanes , Nat.add ( tb , df ) ) ) == True { } : Bool }
+# promise g4l_arena_cache_within_sum: each multi-lane cache arena adds no extra bytes beyond lanes * (target_bytes + dflash_bytes).
+# harm g4l_arena_cache_within_sum: over-charging KV or ring arenas disagrees with the verified multi-lane HBM fit total.
+a446b030aa7dca39  g4l_arenas_conserve_total  law g4l_arenas_conserve_total : for + lanes : Nat for + uk : Nat for + ur : Nat for + df_kv : Nat for + df_ring : Nat for + sb : Nat for + sio : Nat for + sa : Nat for + plio : Nat for + sp : Nat for + w : Nat for + ws : Nat { Nat.add ( Nat.add ( w , ws ) , Nat.add ( Nat.add ( g4l_arena_cache_bytes ( uk , df_kv , lanes ) , g4l_arena_cache_bytes ( ur , df_ring , lanes ) ) , g4l_total_act_arena_bytes ( sb , sio , sa , plio , sp , lanes ) ) ) == g4l_total_plan_bytes ( lanes , g4l_lane_bytes ( uk , ur , Nat.add ( df_kv , df_ring ) , g4l_per_lane_act_bytes ( sp , plio ) ) , g4l_shared_plan_bytes ( w , sb , sio , sa , ws ) ) : Nat }
+# promise g4l_arenas_conserve_total: the Gemma 4 per-arena breakdown (weights, KV arena, ring arena, activation arena, workspace) conserves exact total planned bytes with the complete verified activation split.
+# harm g4l_arenas_conserve_total: arena allocation sizes could drift from the multi-lane fit check and panic during HBM allocation or misreport capacity.
+4854dc2a8d513c75  g4l_assist_allows_lanes  law g4l_assist_allows_lanes : { g4l_lanes_allowed ( False { } , G4LdAssist { } ) == True { } : Bool }
+# promise g4l_assist_allows_lanes: Assistant Gemma 4 serving without shared calibration state admits multi-lane serving.
+# harm g4l_assist_allows_lanes: returning False on Assistant silently loses multi-lane speculative throughput.
+14965c894ada1f84  g4l_audio_run_exclusive  law g4l_audio_run_exclusive : for has_images : Bool { g4l_job_exclusive ( has_images , True { } ) == True { } : Bool }
+# promise g4l_audio_run_exclusive: a request carrying audio clips runs exclusively in lanes when media buffers are shared.
+# harm g4l_audio_run_exclusive: concurrent lanes overwrite shared audio/feature buffers during audio prefill, corrupting transcriptions.
+d49213df1698fe2d  g4l_dflash_allows_lanes  law g4l_dflash_allows_lanes : { g4l_lanes_allowed ( False { } , G4LdDFlash { } ) == True { } : Bool }
+# promise g4l_dflash_allows_lanes: DFlash Gemma 4 serving without shared calibration state admits multi-lane serving.
+# harm g4l_dflash_allows_lanes: returning False on DFlash silently loses multi-lane speculative throughput.
+61cc5c26c9d9f1d3  g4l_fp8_refuses_unsafe_norm  law g4l_fp8_refuses_unsafe_norm : for + lanes : Nat for bi : Bool { g4l_norm_allowed ( lanes , True { } , bi , False { } ) == False { } : Bool }
+# promise g4l_fp8_refuses_unsafe_norm: FP8 weight execution refuses any norm mode that is not FP8-safe.
+# harm g4l_fp8_refuses_unsafe_norm: single-lane or multi-lane FP8 runs suffer quantization divergence under non-FP8-safe norm modes.
+71b6d7fb708cad70  g4l_images_run_exclusive  law g4l_images_run_exclusive : for has_audio : Bool { g4l_job_exclusive ( True { } , has_audio ) == True { } : Bool }
+# promise g4l_images_run_exclusive: a request carrying images runs exclusively in lanes when media buffers are shared.
+# harm g4l_images_run_exclusive: concurrent lanes overwrite shared vis_feat/tower scratch during multimodal prefill, corrupting responses.
+00b0489c578c2bde  g4l_k0_allows_lanes  law g4l_k0_allows_lanes : { g4l_lanes_allowed ( False { } , G4LdNone { } ) == True { } : Bool }
+# promise g4l_k0_allows_lanes: plain K=0 Gemma 4 serving without shared calibration state admits multi-lane serving.
+# harm g4l_k0_allows_lanes: returning False unconditionally silently reduces plain Gemma 4 loads down to one lane.
+89346e6c0f79df09  g4l_kv_source_requires_same_kind  law g4l_kv_source_requires_same_kind : for + layer : Nat for + fs : Nat for + src : Nat { g4l_kv_source_valid ( layer , fs , src , False { } ) == False { } : Bool }
+# promise g4l_kv_source_requires_same_kind: binding a KV source of a mismatched attention kind is always refused.
+# harm g4l_kv_source_requires_same_kind: a global layer binds a sliding ring or vice versa, reading wrong head dimensions and layouts.
+4a28f6de21774b51  g4l_lane_act_covers_all  law g4l_lane_act_covers_all : for + io : Nat for + act : Nat for + sp : Nat for + copies : Nat { Nat.is_le ( Nat.add ( Nat.add ( io , act ) , Nat.mul ( sp , copies ) ) , g4l_lane_act_bytes ( io , act , sp , copies ) ) == True { } : Bool }
+# promise g4l_lane_act_covers_all: the lane activation arena covers shared I/O, step scratch, and sp_copies per-lane speculative state copies.
+# harm g4l_lane_act_covers_all: omitting lane copies or using max instead of sum under-allocates g4_act_arena and overflows during lane suballocation.
+d37f4335ffae8f28  g4l_lane_act_within_sum  law g4l_lane_act_within_sum : for + io : Nat for + act : Nat for + sp : Nat for + copies : Nat { Nat.is_le ( g4l_lane_act_bytes ( io , act , sp , copies ) , Nat.add ( Nat.add ( io , act ) , Nat.mul ( sp , copies ) ) ) == True { } : Bool }
+# promise g4l_lane_act_within_sum: the lane activation arena adds no extra bytes beyond I/O, step scratch, and sp_copies speculative copies.
+# harm g4l_lane_act_within_sum: lane activation sizing diverges from the multi-lane HBM fit plan and MemReport reconciliation.
+8d1057134f7cec98  g4l_lane_bytes_covers_parts  law g4l_lane_bytes_covers_parts : for + uk : Nat for + ur : Nat for + df : Nat for + io : Nat { Nat.is_le ( Nat.add ( Nat.add ( uk , ur ) , Nat.add ( df , io ) ) , g4l_lane_bytes ( uk , ur , df , io ) ) == True { } : Bool }
+# promise g4l_lane_bytes_covers_parts: a lane's total byte budget covers its unshared KV, unshared rings, DFlash state, and I/O buffers.
+# harm g4l_lane_bytes_covers_parts: omitting or taking max over per-lane buffers causes the lane arena to under-allocate and overlap neighbor lanes.
+db4ac2a179d04686  g4l_lane_bytes_within_sum  law g4l_lane_bytes_within_sum : for + uk : Nat for + ur : Nat for + df : Nat for + io : Nat { Nat.is_le ( g4l_lane_bytes ( uk , ur , df , io ) , Nat.add ( Nat.add ( uk , ur ) , Nat.add ( df , io ) ) ) == True { } : Bool }
+# promise g4l_lane_bytes_within_sum: a lane's byte budget adds no phantom padding beyond its four accounted byte categories.
+# harm g4l_lane_bytes_within_sum: MemReport reconciliation diverges from the planned total and reports spurious memory consumption.
+22f74f41560d9f6d  g4l_lanes_refuse_batch_variant_norm  law g4l_lanes_refuse_batch_variant_norm : for + lp : Nat for fp8 : Bool for fs : Bool { g4l_norm_allowed ( Nat.add ( 2n , lp ) , fp8 , False { } , fs ) == False { } : Bool }
+# promise g4l_lanes_refuse_batch_variant_norm: serving more than one lane refuses any norm mode that is not batch-invariant.
+# harm g4l_lanes_refuse_batch_variant_norm: vendor RMS norm changes 1/rms by 1-2 ULPs across batch column counts, breaking token identity in lanes.
+4b34b1596b49c508  g4l_other_drafter_refuses_lanes  law g4l_other_drafter_refuses_lanes : for c : Bool { g4l_lanes_allowed ( c , G4LdOther { } ) == False { } : Bool }
+# promise g4l_other_drafter_refuses_lanes: an unsupported drafter never enables multiple concurrent Gemma 4 lanes.
+# harm g4l_other_drafter_refuses_lanes: unsupported drafters enter batched lane paths without compiled batched steps.
+0310d6c2f6f2c52d  g4l_ring_above_max_refused  law g4l_ring_above_max_refused : for + ring : Nat for + window : Nat for + max_rows : Nat for is_assist : Bool for + max_ring : Nat { Bool.and ( g4l_ring_ok ( ring , window , max_rows , is_assist , max_ring ) , Nat.is_lt ( max_ring , ring ) ) == False { } : Bool }
+# promise g4l_ring_above_max_refused: a sliding ring larger than the kernel cap max_ring is refused.
+# harm g4l_ring_above_max_refused: exceeding the softmax kernel's maximum ring triggers out-of-bounds kernel scratch reads or failure.
+ebaef760a21adf53  g4l_ring_assist_below_bound_refused  law g4l_ring_assist_below_bound_refused : for + ring : Nat for + window : Nat for + max_rows : Nat for + max_ring : Nat { Bool.and ( g4l_ring_ok ( ring , window , max_rows , True { } , max_ring ) , Nat.is_lt ( ring , Nat.add ( window , Nat.max ( max_rows , 1n ) ) ) ) == False { } : Bool }
+# promise g4l_ring_assist_below_bound_refused: with an Assistant drafter, a ring smaller than window + max(max_rows, 1) is refused across all row counts including zero.
+# harm g4l_ring_assist_below_bound_refused: Assistant drafter softmax over window + 1 validated keys reads rows overwritten during speculative verification.
+cb24b5ab069c63f8  g4l_ring_below_window_rows_refused  law g4l_ring_below_window_rows_refused : for + ring : Nat for + window : Nat for + max_rows : Nat for is_assist : Bool for + max_ring : Nat { Bool.and ( g4l_ring_ok ( ring , window , max_rows , is_assist , max_ring ) , Nat.is_lt ( ring , Nat.add ( window , Nat.sub ( max_rows , 1n ) ) ) ) == False { } : Bool }
+# promise g4l_ring_below_window_rows_refused: a sliding ring smaller than window + max(max_rows, 1) - 1 is refused across all row counts including zero.
+# harm g4l_ring_below_window_rows_refused: unvalidated future or verify rows wrap and overwrite keys still inside the sliding window.
+5b04d44ef196a845  g4l_ring_with_headroom_ok  law g4l_ring_with_headroom_ok : for + window : Nat for + max_rows : Nat for + extra : Nat for + headroom : Nat for is_assist : Bool { g4l_ring_ok ( Nat.add ( Nat.add ( window , Bool.pick ( Nat , is_assist , Nat.max ( max_rows , 1n ) , Nat.sub ( max_rows , 1n ) ) ) , extra ) , window , max_rows , is_assist , Nat.add ( Nat.add ( Nat.add ( window , Bool.pick ( Nat , is_assist , Nat.max ( max_rows , 1n ) , Nat.sub ( max_rows , 1n ) ) ) , extra ) , headroom ) ) == True { } : Bool }
+# promise g4l_ring_with_headroom_ok: any sliding ring at least the branch minimum (window + max_rows - 1 for plain/DFlash, window + max(max_rows, 1) for Assistant) and within max_ring is admitted.
+# harm g4l_ring_with_headroom_ok: overly strict ring bounds or using the Assistant minimum for plain/DFlash rejects valid tight sliding-window rings.
+2491e8c4ae3e6ee9  g4l_safe_norm_allowed  law g4l_safe_norm_allowed : for + lp : Nat for fp8 : Bool for fs : Bool { g4l_norm_allowed ( Nat.add ( 1n , lp ) , fp8 , True { } , Bool.or ( fp8 , fs ) ) == True { } : Bool }
+# promise g4l_safe_norm_allowed: for every positive lane count, a batch-invariant norm is accepted in BF16 regardless of fp8_safe and in FP8 whenever fp8_safe holds.
+# harm g4l_safe_norm_allowed: safe row normalization would be refused on valid positive-lane BF16 or FP8 loads, or multi-lane BF16 would needlessly require fp8_safe.
+5058f1816f4b1f82  g4l_shared_accepts_unshared_donor  law g4l_shared_accepts_unshared_donor : for + src : Nat for + sd : Nat for + ld : Nat { g4l_kv_source_valid ( Nat.add ( Nat.add ( src , 1n + sd ) , ld ) , Nat.add ( src , 1n + sd ) , src , True { } ) == True { } : Bool }
+# promise g4l_shared_accepts_unshared_donor: every KV-shared layer at or past first_shared accepts a same-kind unshared donor below first_shared.
+# harm g4l_shared_accepts_unshared_donor: refusing valid shared donors would reject every KV-sharing Gemma 4 model (E2B, E4B, 12B, 31B).
+985d31d1f71053dd  g4l_shared_binds_unshared_only  law g4l_shared_binds_unshared_only : for + fs : Nat for + ld : Nat for + sd : Nat for sk : Bool { g4l_kv_source_valid ( Nat.add ( fs , ld ) , fs , Nat.add ( fs , sd ) , sk ) == False { } : Bool }
+# promise g4l_shared_binds_unshared_only: a layer at or past first_shared never binds a source at or past first_shared (no shared-to-shared chaining).
+# harm g4l_shared_binds_unshared_only: a shared layer binds an unallocated or another shared layer's KV slot, corrupting attention keys/values.
+b6bb774be517e798  g4l_shared_calib_refuses_lanes  law g4l_shared_calib_refuses_lanes : for d : G4LaneDrafter { g4l_lanes_allowed ( True { } , d ) == False { } : Bool }
+# promise g4l_shared_calib_refuses_lanes: a Gemma 4 calibration load with shared engine-wide state never runs multiple concurrent lanes.
+# harm g4l_shared_calib_refuses_lanes: concurrent requests mix or overwrite shared calibration accumulators.
+d0d21dd20b834d68  g4l_shared_layer_adds_zero_kv  law g4l_shared_layer_adds_zero_kv : for + fs : Nat for + d : Nat for + kb : Nat { g4l_layer_kv_bytes ( Nat.add ( fs , d ) , fs , kb ) == 0n : Nat }
+# promise g4l_shared_layer_adds_zero_kv: a KV-shared layer adds zero KV or ring bytes to a lane's HBM footprint.
+# harm g4l_shared_layer_adds_zero_kv: multi-lane HBM planning over-allocates unowned caches for shared layers and refuses configurations that fit.
+b82c8200de5a2bd8  g4l_shared_source_uses_donor  law g4l_shared_source_uses_donor : for + fs : Nat for + ld : Nat for + ss : Nat { g4l_kv_source ( Nat.add ( fs , ld ) , fs , ss ) == ss : Nat }
+# promise g4l_shared_source_uses_donor: every KV-shared layer at or past first_shared resolves to its designated donor layer.
+# harm g4l_shared_source_uses_donor: a shared layer reads unallocated self buffers instead of its donor layer's KV cache.
+e3fdc5483bec8949  g4l_single_bf16_allows_norm  law g4l_single_bf16_allows_norm : for bi : Bool for fs : Bool { g4l_norm_allowed ( 1n , False { } , bi , fs ) == True { } : Bool }
+# promise g4l_single_bf16_allows_norm: single-lane BF16 permits any norm mode regardless of batch-invariance or FP8-safety flags.
+# harm g4l_single_bf16_allows_norm: explicit single-lane BF16 overrides (e.g. tile or vendor) would be refused unnecessarily.
+24bbe874f889fbb0  g4l_single_fp8_allows_safe_norm  law g4l_single_fp8_allows_safe_norm : for bi : Bool { g4l_norm_allowed ( 1n , True { } , bi , True { } ) == True { } : Bool }
+# promise g4l_single_fp8_allows_safe_norm: single-lane FP8 accepts any FP8-safe norm mode regardless of batch invariance.
+# harm g4l_single_fp8_allows_safe_norm: a single-lane FP8-safe norm that is not batch-invariant would be needlessly refused when lanes == 1.
+3147d55172f833cb  g4l_spec_step_accepts_within_bounds  law g4l_spec_step_accepts_within_bounds : for + c : Nat for + vp : Nat for + ctx_slack : Nat for + rope_slack : Nat { g4l_spec_step_fits ( c , 1n + vp , Nat.add ( Nat.add ( c , 1n + vp ) , ctx_slack ) , Nat.add ( Nat.add ( Nat.add ( c , 1n + vp ) , 1n ) , rope_slack ) ) == True { } : Bool }
+# promise g4l_spec_step_accepts_within_bounds: any positive-row step whose cursor + verify_rows fits within max_ctx and strictly below draft_rope_len is admitted.
+# harm g4l_spec_step_accepts_within_bounds: returning False unconditionally or over-tightening headroom blocks valid speculative launches.
+717a40069abfe1d3  g4l_spec_step_draft_within_rope  law g4l_spec_step_draft_within_rope : for + c : Nat for + v : Nat for + m : Nat for + rl : Nat { Bool.or ( Bool.not ( g4l_spec_step_fits ( c , v , m , rl ) ) , Nat.is_lt ( Nat.add ( c , v ) , rl ) ) == True { } : Bool }
+# promise g4l_spec_step_draft_within_rope: every admitted batched speculative step keeps cursor + verify_rows strictly below draft_rope_len so draft passes stay inside the drafter's RoPE table.
+# harm g4l_spec_step_draft_within_rope: cursor_out = cursor + verify_rows reaches or exceeds draft_rope_len and indexes past the end of rope_c/rope_s during drafter passes.
+e9ef6014cb37d2fe  g4l_spec_step_refuses_zero_rows  law g4l_spec_step_refuses_zero_rows : for + c : Nat for + m : Nat for + rl : Nat { g4l_spec_step_fits ( c , 0n , m , rl ) == False { } : Bool }
+# promise g4l_spec_step_refuses_zero_rows: a degenerate step with zero verify rows is always refused.
+# harm g4l_spec_step_refuses_zero_rows: empty step dispatch stalls cursor progress or launches a zero-row kernel step.
+be3b443e7b405194  g4l_spec_step_verify_within_ctx  law g4l_spec_step_verify_within_ctx : for + c : Nat for + v : Nat for + m : Nat for + rl : Nat { Bool.or ( Bool.not ( g4l_spec_step_fits ( c , v , m , rl ) ) , Nat.is_le ( Nat.add ( c , v ) , m ) ) == True { } : Bool }
+# promise g4l_spec_step_verify_within_ctx: every admitted batched speculative step keeps cursor + verify_rows within max_ctx.
+# harm g4l_spec_step_verify_within_ctx: target verification rows overrun max_ctx KV/RoPE bounds.
+1afa37a99f10bfa8  g4l_text_only_not_exclusive  law g4l_text_only_not_exclusive : { g4l_job_exclusive ( False { } , False { } ) == False { } : Bool }
+# promise g4l_text_only_not_exclusive: a plain text request without images or audio is not marked exclusive and can batch across lanes.
+# harm g4l_text_only_not_exclusive: text requests lose all multi-lane throughput because each request drains and hogs the card.
+d05c3b5697871f5f  g4l_total_act_arena_covers_all  law g4l_total_act_arena_covers_all : for + sb : Nat for + sio : Nat for + sa : Nat for + plio : Nat for + sp : Nat for + lanes : Nat { Nat.is_le ( Nat.add ( Nat.add ( sb , Nat.add ( sio , sa ) ) , Nat.mul ( lanes , Nat.add ( sp , plio ) ) ) , g4l_total_act_arena_bytes ( sb , sio , sa , plio , sp , lanes ) ) == True { } : Bool }
+# promise g4l_total_act_arena_covers_all: the Gemma 4 multi-lane activation arena covers shared base activations, step I/O/scratch, and lanes * per-lane I/O & speculative state.
+# harm g4l_total_act_arena_covers_all: under-allocating the activation arena causes suballocation panics or neighbor lane buffer overlap.
+7ece738b2bba0c5a  g4l_total_act_arena_within_sum  law g4l_total_act_arena_within_sum : for + sb : Nat for + sio : Nat for + sa : Nat for + plio : Nat for + sp : Nat for + lanes : Nat { Nat.is_le ( g4l_total_act_arena_bytes ( sb , sio , sa , plio , sp , lanes ) , Nat.add ( Nat.add ( sb , Nat.add ( sio , sa ) ) , Nat.mul ( lanes , Nat.add ( sp , plio ) ) ) ) == True { } : Bool }
+# promise g4l_total_act_arena_within_sum: the Gemma 4 multi-lane activation arena charges no extra bytes beyond base activations plus lanes * per-lane I/O & speculative state.
+# harm g4l_total_act_arena_within_sum: over-charging activation arena bytes disagrees with g4l_total_plan_bytes and falsely refuses fitting lane counts.
+2b0824d9c527005f  g4l_total_plan_covers_all  law g4l_total_plan_covers_all : for + lanes : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( Nat.add ( sh , Nat.mul ( lanes , lb ) ) , g4l_total_plan_bytes ( lanes , lb , sh ) ) == True { } : Bool }
+# promise g4l_total_plan_covers_all: the Gemma 4 multi-lane HBM plan covers shared device bytes plus all lanes in full.
+# harm g4l_total_plan_covers_all: undercounting a lane's share lets multi-lane loads start without room for every lane's KV/ring buffers.
+e4aeaef4c17dcd35  g4l_total_plan_mono_lanes  law g4l_total_plan_mono_lanes : for + n : Nat for + d : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( g4l_total_plan_bytes ( n , lb , sh ) , g4l_total_plan_bytes ( Nat.add ( n , d ) , lb , sh ) ) == True { } : Bool }
+# promise g4l_total_plan_mono_lanes: adding more lanes never decreases the Gemma 4 multi-lane HBM plan.
+# harm g4l_total_plan_mono_lanes: a plan could fit more lanes in fewer reported bytes than fewer lanes, hiding capacity shortfalls.
+dbea6014c76a587e  g4l_total_plan_within_sum  law g4l_total_plan_within_sum : for + lanes : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( g4l_total_plan_bytes ( lanes , lb , sh ) , Nat.add ( sh , Nat.mul ( lanes , lb ) ) ) == True { } : Bool }
+# promise g4l_total_plan_within_sum: the Gemma 4 multi-lane HBM plan adds nothing beyond shared_bytes and lanes * lane_bytes.
+# harm g4l_total_plan_within_sum: MemReport breakdown and HBM plan fit check disagree on total bytes.
+1be25086bdfb41f9  g4l_unshared_binds_self  law g4l_unshared_binds_self : for + layer : Nat for + rest : Nat { g4l_kv_source_valid ( layer , Nat.add ( Nat.add ( layer , 1n ) , rest ) , layer , True { } ) == True { } : Bool }
+# promise g4l_unshared_binds_self: every unshared layer below first_shared binds its own KV buffer when attention kinds match.
+# harm g4l_unshared_binds_self: an unshared layer reads or overwrites another layer's cache instead of its own.
+a2d45a6c63d69709  g4l_unshared_layer_keeps_kv  law g4l_unshared_layer_keeps_kv : for + layer : Nat for + rest : Nat for + kb : Nat { g4l_layer_kv_bytes ( layer , Nat.add ( Nat.add ( layer , 1n ) , rest ) , kb ) == kb : Nat }
+# promise g4l_unshared_layer_keeps_kv: an unshared layer below first_shared keeps its full KV or ring byte allocation.
+# harm g4l_unshared_layer_keeps_kv: unshared layers are dropped from the per-lane memory plan, causing out-of-memory failures at allocation seal.
+3cc8ba72cc4650a2  g4l_unshared_refuses_other_src  law g4l_unshared_refuses_other_src : for + layer : Nat for + rest : Nat for + src : Nat for sk : Bool { Bool.and ( Nat.is_ne ( src , layer ) , g4l_kv_source_valid ( layer , Nat.add ( Nat.add ( layer , 1n ) , rest ) , src , sk ) ) == False { } : Bool }
+# promise g4l_unshared_refuses_other_src: an unshared layer never binds a different layer's KV buffer.
+# harm g4l_unshared_refuses_other_src: an unshared layer aliases another layer's cache even when both are below first_shared.
+8bbc7d1a5102e202  g4l_unshared_source_is_self  law g4l_unshared_source_is_self : for + layer : Nat for + rest : Nat for + ss : Nat { g4l_kv_source ( layer , Nat.add ( Nat.add ( layer , 1n ) , rest ) , ss ) == layer : Nat }
+# promise g4l_unshared_source_is_self: every unshared layer below first_shared resolves to its own layer index.
+# harm g4l_unshared_source_is_self: an unshared layer aliases another layer's KV cache during graph wiring or byte accounting.
 5a668aa3b7995174  g4u_block_after_rows_outside  law g4u_block_after_rows_outside : for + b : Nat for + k : Nat for + n : Nat for + a : Nat { g4u_overlaps ( Nat.add ( b , k ) , n , a , b ) == False { } : Bool }
 # promise g4u_block_after_rows_outside: an image block that starts at or after the end of some rows has no row among them.
 # harm g4u_block_after_rows_outside: a unit would count a later block as its own, and join or refuse tiles for no reason.
