@@ -124,6 +124,9 @@ pub struct HpuDevice {
     /// True if upper layers reported an undrained stream on teardown, so `Drop` must preserve
     /// device memory and streams until `syn_device_release` / `syn_destroy`.
     undrained: bool,
+    /// Optional teardown failure reported to card-handoff callers if drain, release, or destroy
+    /// did not complete cleanly.
+    teardown_err: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl HpuDevice {
@@ -218,7 +221,13 @@ impl HpuDevice {
             flight,
             nic,
             undrained: false,
+            teardown_err: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// Shared teardown status slot populated if [`Drop`] cannot confirm clean device teardown.
+    pub fn teardown_status_handle(&self) -> Arc<std::sync::Mutex<Option<String>>> {
+        Arc::clone(&self.teardown_err)
     }
 
     /// Marks this device as having undrained stream work so `Drop` skips freeing HBM allocations
@@ -1154,13 +1163,24 @@ impl Drop for HpuDevice {
                 }
             }
         }
-        unsafe {
-            (self.api.syn_device_release)(self.dev_id);
-            (self.api.syn_destroy)();
-        }
+        let rel_res = syn_check("synDeviceRelease", unsafe {
+            (self.api.syn_device_release)(self.dev_id)
+        });
+        let dst_res = syn_check("synDestroy", unsafe { (self.api.syn_destroy)() });
+        let handoff_ok = record_teardown_outcome(
+            &self.teardown_err,
+            drained,
+            self.undrained,
+            cores_quiet,
+            edma_active,
+            rel_res,
+            dst_res,
+        );
         // the runtime's teardown may leave its own signal handlers installed
         crate::signals::reassert();
-        let _ = self.guard.transition(DevEvent::EvDevClose);
+        if handoff_ok {
+            let _ = self.guard.transition(DevEvent::EvDevClose);
+        }
     }
 }
 
@@ -1196,7 +1216,51 @@ impl Drop for CompileSession {
 /// streams before closing the device: only when every stream drained cleanly, no upper layer
 /// flagged undrained state, and no EDMA transfer may still be active.
 pub(crate) fn should_free_device_memory(drained: bool, undrained: bool, edma_active: bool) -> bool {
-    drained && !undrained && !edma_active
+    crate::verified::ikl_device_may_free(drained, undrained, edma_active)
+}
+
+pub(crate) fn record_teardown_outcome(
+    teardown_err: &std::sync::Mutex<Option<String>>,
+    drained: bool,
+    undrained: bool,
+    cores_quiet: bool,
+    edma_active: bool,
+    rel_res: Result<(), SynapseError>,
+    dst_res: Result<(), SynapseError>,
+) -> bool {
+    let handoff_ok = crate::verified::ikl_card_handoff_ok(
+        drained,
+        undrained,
+        cores_quiet,
+        edma_active,
+        rel_res.is_ok(),
+        dst_res.is_ok(),
+    );
+    if !handoff_ok {
+        let mut parts = Vec::new();
+        if !drained || undrained {
+            parts.push("streams did not drain".to_string());
+        }
+        if !cores_quiet {
+            parts.push("NIC cores did not quiesce".to_string());
+        }
+        if edma_active {
+            parts.push("EDMA transport remained active".to_string());
+        }
+        if let Err(e) = &rel_res {
+            parts.push(e.to_string());
+        }
+        if let Err(e) = &dst_res {
+            parts.push(e.to_string());
+        }
+        let msg = format!(
+            "device teardown unconfirmed ({}); refusing automatic card reuse",
+            parts.join("; ")
+        );
+        eprintln!("[gaudium] error: {msg}");
+        *teardown_err.lock().unwrap() = Some(msg);
+    }
+    handoff_ok
 }
 
 /// Releases ownership of a `PinnedBuf` pointer without freeing it (`synHostFree`) when device
@@ -1337,5 +1401,44 @@ mod tests {
         leak_pinned_raw(&mut ptr, &mut len);
         assert!(ptr.is_null());
         assert_eq!(len, 0);
+
+        let slot = std::sync::Mutex::new(None);
+        assert!(record_teardown_outcome(
+            &slot,
+            true,
+            false,
+            true,
+            false,
+            Ok(()),
+            Ok(())
+        ));
+        assert!(slot.lock().unwrap().is_none());
+
+        assert!(!record_teardown_outcome(
+            &slot,
+            true,
+            false,
+            true,
+            false,
+            Err(SynapseError::Status {
+                op: "synDeviceRelease",
+                code: -1,
+            }),
+            Ok(())
+        ));
+        let msg = slot.lock().unwrap().take().unwrap();
+        assert!(msg.contains("synDeviceRelease"), "{msg}");
+
+        assert!(!record_teardown_outcome(
+            &slot,
+            true,
+            true,
+            true,
+            false,
+            Ok(()),
+            Ok(())
+        ));
+        let msg2 = slot.lock().unwrap().take().unwrap();
+        assert!(msg2.contains("streams did not drain"), "{msg2}");
     }
 }

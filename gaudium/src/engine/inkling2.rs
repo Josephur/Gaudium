@@ -2208,15 +2208,165 @@ pub struct Inkling2Engine {
 
 impl Drop for Inkling2Engine {
     fn drop(&mut self) {
-        if self.lanes.as_ref().is_some_and(|rt| rt.drain_failed) && self.dev.sync_all().is_err() {
+        let sync_ok = self.dev.sync_all().is_ok();
+        if !sync_ok
+            || self.dev.is_undrained()
+            || self.lanes.as_ref().is_some_and(|rt| rt.drain_failed)
+        {
             eprintln!(
-                "[gaudium] warning: Inkling2Engine dropping with undrained streams; preserving HBM allocations and leaking pinned host staging buffers until device release"
+                "[gaudium] warning: Inkling2Engine dropping with unconfirmed stream drain; preserving recipes, HBM allocations, and pinned host buffers until device teardown"
             );
-            self.stage_io.leak_for_device_teardown();
-            if let Some(v) = self.vision.as_mut() {
-                v.leak_pinned_for_device_teardown();
+            self.preserve_resources_for_teardown();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_tile_for_ws(
+    spec: &ModelSpec,
+    routed: bool,
+    layer_fmt: &[packer::IkExpertFmt],
+    use_fp8: bool,
+    kv_fp8: bool,
+    apps_cut: Option<usize>,
+    mtp_cfg: &Option<mtp::MtpConfig>,
+    mtp_layers_fp8: bool,
+    mtp_head_fp8: bool,
+    vision: Option<&vision::IkVision>,
+    max_ctx: u64,
+    max_chunks: u64,
+    step_rows: u64,
+    samp_ready: bool,
+    lanes_n: usize,
+    init_tile: u64,
+    mut snap_on: bool,
+    assumed_ws: u64,
+    free_hbm: u64,
+    has_dev: bool,
+    check_single_fit: &dyn Fn(u64) -> Result<(), String>,
+    verbose: bool,
+) -> Result<
+    (
+        u64,
+        IkDims,
+        IkPlan,
+        Option<(mtp::MtpGeom, [mtp::MtpTap; 4])>,
+        Option<mtp::MtpPlan>,
+        Option<lanes::IkLanePlan>,
+        bool,
+    ),
+    String,
+> {
+    let mut tile = init_tile;
+    let layer_fmt_vec = layer_fmt.to_vec();
+    loop {
+        // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
+        let mut d = IkDims::from_spec(spec, tile.max(step_rows))?
+            .with_routed(routed, layer_fmt_vec.clone())
+            .with_fp8(use_fp8)
+            .with_kv_fp8(kv_fp8, max_ctx)?;
+        if let Some(n) = apps_cut {
+            d.n_apps = n.clamp(1, d.apps.len());
+        }
+        // the drafter: its taps stay in the prefill tile's buffers, its state is planned here
+        let mtp_geo = match mtp_cfg {
+            Some(c) => {
+                let taps = c.check_target(&d)?;
+                d.keep_srcs = taps
+                    .iter()
+                    .filter_map(|t| match t {
+                        mtp::MtpTap::Source(s) => Some(*s),
+                        mtp::MtpTap::Final => None,
+                    })
+                    .collect();
+                Some((
+                    mtp::MtpGeom::new(c.clone(), &d, max_ctx, tile.max(step_rows))?
+                        .with_fp8(mtp_layers_fp8, mtp_head_fp8),
+                    taps,
+                ))
             }
-            self.dev.mark_undrained();
+            None => None,
+        };
+        let p = IkPlan::try_build(&d, max_ctx, max_chunks, tile, step_rows)?;
+        let mp = mtp_geo.as_ref().map(|(g, _)| mtp::MtpPlan::build(g));
+        let mtp_bytes = mp.as_ref().map_or(0, mtp::MtpPlan::total);
+        let lp_opt = if lanes_n > 1 {
+            Some(lanes::IkLanePlan::try_build(
+                &d,
+                &p,
+                max_ctx,
+                max_chunks,
+                assumed_ws,
+                vision,
+                mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                samp_ready,
+                step_rows,
+                lanes_n,
+                snap_on,
+            )?)
+        } else {
+            None
+        };
+        let total = match &lp_opt {
+            Some(lp) => lp.total_bytes()?,
+            None => try_load_ledger(
+                &p,
+                assumed_ws,
+                vision.map(vision::IkVision::memory_plan),
+                mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                snap_on,
+            )?
+            .total_bytes(),
+        };
+        let fit_res = if has_dev {
+            match &lp_opt {
+                Some(lp) => lp
+                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
+                    .map(|_| ()),
+                None => check_single_fit(total),
+            }
+        } else {
+            Ok(())
+        };
+        match fit_res {
+            Ok(()) => return Ok((tile, d, p, mtp_geo, mp, lp_opt, snap_on)),
+            Err(e) if tile <= IK_MIN_PREFILL_TILE => {
+                if lanes_n > 1 && snap_on {
+                    snap_on = false;
+                    tile = init_tile;
+                    if verbose {
+                        eprintln!(
+                            "[gaudium] inkling2: parallel={lanes_n} disables prefix snapshot ring copy to fit HBM (live prefix reuse remains active)"
+                        );
+                    }
+                    continue;
+                }
+                if lp_opt.is_some() {
+                    return Err(e);
+                }
+                return Err(format!(
+                    "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, drafter {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
+                    gib(total),
+                    gib(p.weights_bytes()),
+                    gib(p.kv_bytes()),
+                    gib(p.ring_bytes()),
+                    gib(p.act_bytes()),
+                    gib(mtp_bytes),
+                    gib(assumed_ws),
+                    gib(free_hbm),
+                ));
+            }
+            Err(_) => {
+                if verbose {
+                    eprintln!(
+                        "[gaudium] inkling2: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {}",
+                        gib(total),
+                        gib(p.act_bytes()),
+                        tile / 2
+                    );
+                }
+                tile /= 2;
+            }
         }
     }
 }
@@ -2576,8 +2726,13 @@ impl Inkling2Engine {
             cfg.fp8_calibrate || cfg.step.draft_fp8_calibrate.is_some() || step_prefill || verify_check > 0;
         let has_mtp = spec_cfg.is_some();
         let mtp_batches = mtp_cfg.is_some();
-        if lanes_n > 1 && !crate::verified::ikl_lanes_ok(calibrating, has_mtp, mtp_batches) {
-            return Err(if calibrating {
+        if lanes_n > 1
+            && !crate::verified::ikl_lanes_ok(cfg.moe_lanes, calibrating, has_mtp, mtp_batches)
+        {
+            return Err(if !cfg.moe_lanes {
+                "Inkling 2: --parallel > 1 was disabled for this model by --moe-lanes <id>=off"
+                    .into()
+            } else if calibrating {
                 "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, or GAUDIUM_IK_VERIFY_CHECK".into()
             } else {
                 "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
@@ -2636,177 +2791,14 @@ impl Inkling2Engine {
         // keep it off); on multi-lane, HBM fallback may turn the second ring copy (`snap_on`)
         // off while keeping live-ring prefix reuse enabled.
         let reuse_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
-        let mut snap_on = reuse_on;
 
-        // ---- Plan: the largest prefill tile whose exact plan fits the card ----
+        // ---- Plan & compile core recipes, retrying smaller tiles if compiled workspace demands it ----
         let init_tile = crate::verified::ikr_prefill_tile(
             cfg.prefill_tile,
             routed,
             IK_ROUTED_MAX_PREFILL_TILE,
             IK_MAX_PREFILL_TILE,
         );
-        let mut tile = init_tile;
-        let (dims, plan, mtp_geo, mtp_plan, lane_plan_ws0) = loop {
-            // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
-            let mut d = IkDims::from_spec(&spec, tile.max(step_rows))?
-                .with_routed(routed, layer_fmt.clone())
-                .with_fp8(use_fp8)
-                .with_kv_fp8(kv_fp8, max_ctx)?;
-            if let Some(n) = apps_cut {
-                d.n_apps = n.clamp(1, d.apps.len());
-            }
-            // the drafter: its taps stay in the prefill tile's buffers, its state is planned here
-            let mtp_geo = match &mtp_cfg {
-                Some(c) => {
-                    let taps = c.check_target(&d)?;
-                    d.keep_srcs = taps
-                        .iter()
-                        .filter_map(|t| match t {
-                            mtp::MtpTap::Source(s) => Some(*s),
-                            mtp::MtpTap::Final => None,
-                        })
-                        .collect();
-                    Some((
-                        mtp::MtpGeom::new(c.clone(), &d, max_ctx, tile.max(step_rows))?
-                            .with_fp8(mtp_layers_fp8, mtp_head_fp8),
-                        taps,
-                    ))
-                }
-                None => None,
-            };
-            let p = IkPlan::try_build(&d, max_ctx, max_chunks, tile, step_rows)?;
-            let mp = mtp_geo.as_ref().map(|(g, _)| mtp::MtpPlan::build(g));
-            let mtp_bytes = mp.as_ref().map_or(0, mtp::MtpPlan::total);
-            let lp_opt = if lanes_n > 1 {
-                Some(lanes::IkLanePlan::try_build(
-                    &d,
-                    &p,
-                    max_ctx,
-                    max_chunks,
-                    MIN_SHARED_WORKSPACE_BYTES,
-                    vision.as_ref(),
-                    mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                    samp_ready,
-                    step_rows,
-                    lanes_n,
-                    snap_on,
-                )?)
-            } else {
-                None
-            };
-            let total = match &lp_opt {
-                Some(lp) => lp.total_bytes()?,
-                None => try_load_ledger(
-                    &p,
-                    MIN_SHARED_WORKSPACE_BYTES,
-                    vision.as_ref().map(vision::IkVision::memory_plan),
-                    mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                    snap_on,
-                )?
-                .total_bytes(),
-            };
-            let fit_res = match (&dev_opt, &lp_opt) {
-                (Some(_), Some(lp)) => lp
-                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
-                    .map(|_| ()),
-                (Some(dev), None) => dev
-                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                (None, _) => Ok(()),
-            };
-            match fit_res {
-                Ok(()) => break (d, p, mtp_geo, mp, lp_opt),
-                Err(e) if tile <= IK_MIN_PREFILL_TILE => {
-                    if lanes_n > 1 && snap_on {
-                        snap_on = false;
-                        tile = init_tile;
-                        if cfg.verbose {
-                            eprintln!(
-                                "[gaudium] inkling2: parallel={lanes_n} disables prefix snapshot ring copy to fit HBM (live prefix reuse remains active)"
-                            );
-                        }
-                        continue;
-                    }
-                    if lp_opt.is_some() {
-                        return Err(e);
-                    }
-                    return Err(format!(
-                        "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, drafter {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
-                        gib(total),
-                        gib(p.weights_bytes()),
-                        gib(p.kv_bytes()),
-                        gib(p.ring_bytes()),
-                        gib(p.act_bytes()),
-                        gib(mtp_bytes),
-                        gib(MIN_SHARED_WORKSPACE_BYTES),
-                        gib(free_hbm),
-                    ));
-                }
-                Err(_) => {
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] inkling2: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {}",
-                            gib(total),
-                            gib(p.act_bytes()),
-                            tile / 2
-                        );
-                    }
-                    tile /= 2;
-                }
-            }
-        };
-        let prefill_tile = tile;
-        if use_fp8 {
-            fp8::check_trunk_act_table(&dims, &trunk_act, &act_path)?;
-        }
-        if let Some((ref g, _)) = mtp_geo {
-            if mtp_layers_fp8 {
-                mtp::check_mtp_act_table(g, &mtp_act, &mtp_table_path)?;
-            }
-        }
-
-        if cfg.verbose {
-            let moe_desc = if dims.routed {
-                let w4 = dims
-                    .layer_fmt
-                    .iter()
-                    .filter(|f| matches!(f, packer::IkExpertFmt::W4))
-                    .count();
-                let w8 = dims.layer_fmt.len() - w4;
-                format!("routed(W4x{w4},W8x{w8})")
-            } else {
-                "dense".to_string()
-            };
-            eprintln!(
-                "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Inkling2 moe={} on_card_sampler={} weights={} kv={} layers={} applications={} (global={}, sliding={}) hidden={} heads={}q/{}kv experts={} (top {}) x {} window={} ring={} hist={} max_ctx={} ({} chunks) tile={}",
-                driver_version,
-                gib(free_hbm),
-                gib(total_hbm),
-                moe_desc,
-                samp_ready,
-                if dims.fp8 { "FP8" } else { "BF16" },
-                if dims.kv_fp8 { "FP8" } else { "BF16" },
-                dims.n_layers,
-                dims.n_apps,
-                dims.run_apps().iter().filter(|a| !a.sliding).count(),
-                dims.run_apps().iter().filter(|a| a.sliding).count(),
-                dims.hid,
-                dims.nh,
-                dims.nkv,
-                dims.ne,
-                dims.ek,
-                dims.ef,
-                dims.window,
-                dims.ring,
-                dims.hist,
-                max_ctx,
-                max_chunks,
-                prefill_tile,
-            );
-        }
-
-        // ---- Compile the recipes every request needs, before any device allocation ----
         let t_comp = Instant::now();
         let note = |r: &CompiledRecipe| {
             if cfg.verbose {
@@ -2818,247 +2810,450 @@ impl Inkling2Engine {
                 );
             }
         };
-        let mut head = build_head_graph(&dims, &elf_hashes)
+        let mut head_dims = IkDims::from_spec(&spec, init_tile.max(step_rows))?
+            .with_routed(routed, layer_fmt.clone())
+            .with_fp8(use_fp8)
+            .with_kv_fp8(kv_fp8, max_ctx)?;
+        if let Some(n) = apps_cut {
+            head_dims.n_apps = n.clamp(1, head_dims.apps.len());
+        }
+        let mut head = build_head_graph(&head_dims, &elf_hashes)
             .compile(Arc::clone(&api), &cache, &driver_version)
             .map_err(|e| format!("compile head: {e}"))?;
         note(&head);
-        let mut step1 = try_build_step_graph(&dims, max_ctx, 1, 1, &elf_hashes)?
-            .compile(Arc::clone(&api), &cache, &driver_version)
-            .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
-        note(&step1);
         // vision: the tower's largest planned recipes, so the shared workspace covers them
         let vis_ws = match vision.as_mut() {
             Some(v) => v.compile_planned(&api, &cache, &driver_version, cfg.verbose)?,
             None => 0,
         };
-        let mut mtp_fold_recipe = match mtp_geo.as_ref() {
-            Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
-                let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile drafter fold: {e}"))?;
-                note(&r);
-                Some(r)
+
+        let check_single_fit = |total: u64| -> Result<(), String> {
+            match &dev_opt {
+                Some(dev) => dev
+                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                None => Ok(()),
             }
-            _ => None,
         };
-        let buckets = super::gemma4::recipes::step_buckets(max_chunks);
-        let mut batched_recipes = match &lane_plan_ws0 {
-            Some(lp) => Some(lanes::prepare_batched_recipes(
-                &api,
-                &cache,
-                &driver_version,
-                &dims,
-                max_ctx,
-                &buckets,
-                &elf_hashes,
-                &samp_elf_hashes,
-                mtp_geo.as_ref().map(|(g, _)| g),
-                &mtp_elf_hashes,
-                &mtp_samp_elf_hashes,
-                dims.routed.then_some(lp.routed_plan_cap),
-                spec_rows,
-                lanes_n,
-                samp_ready,
-                cfg.verbose,
-            )?),
-            None => None,
-        };
-        let mut max_ws = head
-            .ws_size
-            .max(step1.ws_size)
-            .max(vis_ws)
-            .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
-            .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
-        let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
-        let mut built = 2u64 - hits;
-        if let Some(r) = &mtp_fold_recipe {
-            if r.from_cache {
-                hits += 1;
-            } else {
-                built += 1;
+        let usable_opt = dev_opt
+            .as_ref()
+            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
+
+        let mut assumed_ws = MIN_SHARED_WORKSPACE_BYTES;
+        let mut snap_on = reuse_on;
+        let mut ws_retries = 0usize;
+        let (
+            prefill_tile,
+            dims,
+            plan,
+            mtp_geo,
+            mtp_plan,
+            lane_plan,
+            weights_bytes,
+            kv_bytes,
+            ring_bytes,
+            act_bytes,
+            ws_bytes,
+            mut step1,
+            mut mtp_fold_recipe,
+            batched_recipes,
+            ledger,
+            hits,
+            built,
+            max_ws,
+        ) = loop {
+            let (tile, dims, plan, mtp_geo, mtp_plan, lane_plan_ws0, next_snap_after_tile) =
+                select_tile_for_ws(
+                    &spec,
+                    routed,
+                    &layer_fmt,
+                    use_fp8,
+                    kv_fp8,
+                    apps_cut,
+                    &mtp_cfg,
+                    mtp_layers_fp8,
+                    mtp_head_fp8,
+                    vision.as_ref(),
+                    max_ctx,
+                    max_chunks,
+                    step_rows,
+                    samp_ready,
+                    lanes_n,
+                    init_tile,
+                    snap_on,
+                    assumed_ws,
+                    free_hbm,
+                    dev_opt.is_some(),
+                    &check_single_fit,
+                    cfg.verbose,
+                )?;
+            snap_on = next_snap_after_tile;
+            let prefill_tile = tile;
+            if ws_retries == 0 {
+                if use_fp8 {
+                    fp8::check_trunk_act_table(&dims, &trunk_act, &act_path)?;
+                }
+                if let Some((ref g, _)) = mtp_geo {
+                    if mtp_layers_fp8 {
+                        mtp::check_mtp_act_table(g, &mtp_act, &mtp_table_path)?;
+                    }
+                }
+                if cfg.verbose {
+                    let moe_desc = if dims.routed {
+                        let w4 = dims
+                            .layer_fmt
+                            .iter()
+                            .filter(|f| matches!(f, packer::IkExpertFmt::W4))
+                            .count();
+                        let w8 = dims.layer_fmt.len() - w4;
+                        format!("routed(W4x{w4},W8x{w8})")
+                    } else {
+                        "dense".to_string()
+                    };
+                    eprintln!(
+                        "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Inkling2 moe={} on_card_sampler={} weights={} kv={} layers={} applications={} (global={}, sliding={}) hidden={} heads={}q/{}kv experts={} (top {}) x {} window={} ring={} hist={} max_ctx={} ({} chunks) tile={}",
+                        driver_version,
+                        gib(free_hbm),
+                        gib(total_hbm),
+                        moe_desc,
+                        samp_ready,
+                        if dims.fp8 { "FP8" } else { "BF16" },
+                        if dims.kv_fp8 { "FP8" } else { "BF16" },
+                        dims.n_layers,
+                        dims.n_apps,
+                        dims.run_apps().iter().filter(|a| !a.sliding).count(),
+                        dims.run_apps().iter().filter(|a| a.sliding).count(),
+                        dims.hid,
+                        dims.nh,
+                        dims.nkv,
+                        dims.ne,
+                        dims.ek,
+                        dims.ef,
+                        dims.window,
+                        dims.ring,
+                        dims.hist,
+                        max_ctx,
+                        max_chunks,
+                        prefill_tile,
+                    );
+                }
             }
-        }
-        if let Some(b) = &batched_recipes {
-            hits += b.hits;
-            built += b.built;
-        }
-        if dev_opt.is_none() {
-            batched_recipes = None;
-            mtp_fold_recipe = None;
-            let mut off_ws = max_ws;
-            let mut vis_ws_off = 0u64;
-            let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
-                let r = gb
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile {what}: {e}"))?;
+
+            let step1 = try_build_step_graph(&dims, max_ctx, 1, 1, &elf_hashes)?
+                .compile(Arc::clone(&api), &cache, &driver_version)
+                .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
+            note(&step1);
+            let mut mtp_fold_recipe = match mtp_geo.as_ref() {
+                Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
+                    let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile drafter fold: {e}"))?;
+                    note(&r);
+                    Some(r)
+                }
+                _ => None,
+            };
+            let buckets = super::gemma4::recipes::step_buckets(max_chunks);
+            let mut batched_recipes = match &lane_plan_ws0 {
+                Some(lp) => Some(lanes::prepare_batched_recipes(
+                    &api,
+                    &cache,
+                    &driver_version,
+                    &dims,
+                    max_ctx,
+                    &buckets,
+                    &elf_hashes,
+                    &samp_elf_hashes,
+                    mtp_geo.as_ref().map(|(g, _)| g),
+                    &mtp_elf_hashes,
+                    &mtp_samp_elf_hashes,
+                    dims.routed.then_some(lp.routed_plan_cap),
+                    spec_rows,
+                    lanes_n,
+                    samp_ready,
+                    cfg.verbose,
+                )?),
+                None => None,
+            };
+            let mut max_ws = head
+                .ws_size
+                .max(step1.ws_size)
+                .max(vis_ws)
+                .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
+                .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
+            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
+            let mut built = 2u64 - hits;
+            if let Some(r) = &mtp_fold_recipe {
                 if r.from_cache {
                     hits += 1;
                 } else {
                     built += 1;
                 }
-                off_ws = off_ws.max(r.ws_size);
-                if cfg.verbose {
-                    eprintln!(
-                        "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                        r.name,
-                        r.from_cache,
-                        mib(r.ws_size)
-                    );
-                }
-                Ok(())
-            };
-
-            if samp_ready {
-                compile_only(
-                    build_head_graph_samp(&dims, &samp_elf_hashes),
-                    "sampled head",
-                )?;
             }
-            let reqs = build_requests.unwrap_or(&[]);
-            let mut tiles = std::collections::BTreeSet::from([prefill_tile]);
-            let mut vis_tok_counts = Vec::new();
-            for req in reqs {
-                let mut pos = 0usize;
-                while pos < req.prompt.len() {
-                    let tv = ik_tile_take((req.prompt.len() - pos) as u64, prefill_tile);
-                    let t = ik_tile_rows(tv, prefill_tile, max_ctx.saturating_sub(pos as u64));
-                    tiles.insert(t);
-                    pos += tv as usize;
+            if let Some(b) = &batched_recipes {
+                hits += b.hits;
+                built += b.built;
+            }
+            if dev_opt.is_none() {
+                batched_recipes = None;
+                mtp_fold_recipe = None;
+                let mut off_ws = max_ws;
+                let mut vis_ws_off = 0u64;
+                let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
+                    let r = gb
+                        .compile(Arc::clone(&api), &cache, &driver_version)
+                        .map_err(|e| format!("compile {what}: {e}"))?;
+                    if r.from_cache {
+                        hits += 1;
+                    } else {
+                        built += 1;
+                    }
+                    off_ws = off_ws.max(r.ws_size);
+                    if cfg.verbose {
+                        eprintln!(
+                            "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                            r.name,
+                            r.from_cache,
+                            mib(r.ws_size)
+                        );
+                    }
+                    Ok(())
+                };
+
+                if samp_ready {
+                    compile_only(
+                        build_head_graph_samp(&dims, &samp_elf_hashes),
+                        "sampled head",
+                    )?;
                 }
-                for im in req.images {
-                    if let Some(v) = vision.as_ref() {
-                        let m = v.merge();
-                        vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
+                let reqs = build_requests.unwrap_or(&[]);
+                let mut tiles = std::collections::BTreeSet::from([prefill_tile]);
+                let mut vis_tok_counts = Vec::new();
+                for req in reqs {
+                    let mut pos = 0usize;
+                    while pos < req.prompt.len() {
+                        let tv = ik_tile_take((req.prompt.len() - pos) as u64, prefill_tile);
+                        let t =
+                            ik_tile_rows(tv, prefill_tile, max_ctx.saturating_sub(pos as u64));
+                        tiles.insert(t);
+                        pos += tv as usize;
+                    }
+                    for im in req.images {
+                        if let Some(v) = vision.as_ref() {
+                            let m = v.merge();
+                            vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
+                        }
                     }
                 }
-            }
-            let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
-            let kinds = dims.kinds();
-            for &t in &tiles_vec {
-                compile_only(build_embed_graph(&dims, t, &elf_hashes), &format!("embed T={t}"))?;
-                compile_only(build_final_graph(&dims, t, &elf_hashes), &format!("final T={t}"))?;
-                for &kind in &kinds {
-                    if kind.sliding {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
-                            &format!("prefill {} T={t}", kind.tag()),
-                        )?;
-                    } else {
-                        for &b in &buckets {
+                let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
+                let kinds = dims.kinds();
+                for &t in &tiles_vec {
+                    compile_only(
+                        build_embed_graph(&dims, t, &elf_hashes),
+                        &format!("embed T={t}"),
+                    )?;
+                    compile_only(
+                        build_final_graph(&dims, t, &elf_hashes),
+                        &format!("final T={t}"),
+                    )?;
+                    for &kind in &kinds {
+                        if kind.sliding {
                             compile_only(
-                                try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
-                                &format!("prefill {} T={t} C={b}", kind.tag()),
+                                try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
+                                &format!("prefill {} T={t}", kind.tag()),
+                            )?;
+                        } else {
+                            for &b in &buckets {
+                                compile_only(
+                                    try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
+                                    &format!("prefill {} T={t} C={b}", kind.tag()),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if let Some(v) = vision.as_ref() {
+                    vis_ws_off = v.compile_offcard(
+                        &api,
+                        &cache,
+                        &driver_version,
+                        &cfg.vision_cache_sizes,
+                        &vis_tok_counts,
+                        &dims,
+                        &tiles_vec,
+                        &elf_hashes,
+                        cfg.verbose,
+                    )?;
+                }
+                let mut widths = vec![1, step_rows.max(1)];
+                widths.dedup();
+                for &b in &buckets {
+                    for &rows in &widths {
+                        compile_only(
+                            try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
+                            &format!("step ({rows} rows, {b} chunks)"),
+                        )?;
+                        if samp_ready {
+                            compile_only(
+                                try_build_step_graph_samp(
+                                    &dims,
+                                    max_ctx,
+                                    b,
+                                    rows,
+                                    &samp_elf_hashes,
+                                )?,
+                                &format!("sampled step ({rows} rows, {b} chunks)"),
                             )?;
                         }
                     }
                 }
-            }
-            if let Some(v) = vision.as_ref() {
-                vis_ws_off = v.compile_offcard(
-                    &api,
-                    &cache,
-                    &driver_version,
-                    &cfg.vision_cache_sizes,
-                    &vis_tok_counts,
-                    &dims,
-                    &tiles_vec,
-                    &elf_hashes,
-                    cfg.verbose,
-                )?;
-            }
-            let mut widths = vec![1, step_rows.max(1)];
-            widths.dedup();
-            for &b in &buckets {
-                for &rows in &widths {
-                    compile_only(
-                        try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
-                        &format!("step ({rows} rows, {b} chunks)"),
-                    )?;
-                    if samp_ready {
+                if let Some((ref g, _)) = mtp_geo {
+                    let mut ctx_rows: Vec<u64> = tiles_vec.clone();
+                    ctx_rows.push(spec_rows);
+                    ctx_rows.sort_unstable();
+                    ctx_rows.dedup();
+                    for t in ctx_rows {
                         compile_only(
-                            try_build_step_graph_samp(&dims, max_ctx, b, rows, &samp_elf_hashes)?,
-                            &format!("sampled step ({rows} rows, {b} chunks)"),
+                            mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
+                            &format!("drafter ctx T={t}"),
                         )?;
                     }
-                }
-            }
-            if let Some((ref g, _)) = mtp_geo {
-                let mut ctx_rows: Vec<u64> = tiles_vec.clone();
-                ctx_rows.push(spec_rows);
-                ctx_rows.sort_unstable();
-                ctx_rows.dedup();
-                for t in ctx_rows {
-                    compile_only(
-                        mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
-                        &format!("drafter ctx T={t}"),
-                    )?;
-                }
-                for &b in &buckets {
-                    compile_only(
-                        mtp::build_block_graph(g, b, &mtp_elf_hashes),
-                        &format!("drafter block C={b}"),
-                    )?;
-                    if samp_ready && !mtp_samp_elf_hashes.is_empty() {
+                    for &b in &buckets {
                         compile_only(
-                            mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
-                            &format!("drafter sampled block C={b}"),
+                            mtp::build_block_graph(g, b, &mtp_elf_hashes),
+                            &format!("drafter block C={b}"),
                         )?;
+                        if samp_ready && !mtp_samp_elf_hashes.is_empty() {
+                            compile_only(
+                                mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
+                                &format!("drafter sampled block C={b}"),
+                            )?;
+                        }
                     }
                 }
+                drop(compile_only);
+                max_ws = off_ws.max(vis_ws_off);
+            } else if cfg.verbose {
+                eprintln!(
+                    "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
+                    t_comp.elapsed().as_secs_f64(),
+                    mib(max_ws)
+                );
             }
-            drop(compile_only);
-            max_ws = off_ws.max(vis_ws_off);
-        } else if cfg.verbose {
-            eprintln!(
-                "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
-                t_comp.elapsed().as_secs_f64(),
-                mib(max_ws)
-            );
-        }
 
-        // ---- Exact arena sizes, final fit check, allocation, seal ----
-        let ws_bytes = checked_align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
-        let weights_bytes = plan.weights_bytes();
-        let kv_bytes = plan.kv_bytes();
-        let ring_bytes = plan.ring_bytes();
-        let act_bytes = plan.act_bytes();
-        let usable_opt = dev_opt
-            .as_ref()
-            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
-        let lane_plan = if lane_plan_ws0.is_some() {
-            let (lp, next_snap) = finalize_multilane_plan(
-                &dims,
-                &plan,
-                max_ctx,
-                max_chunks,
+            // ---- Exact arena sizes, final fit check (shrinking prefill tile if compiled ws requires it) ----
+            let ws_bytes = checked_align256(max_ws.max(assumed_ws))?;
+            let weights_bytes = plan.weights_bytes();
+            let kv_bytes = plan.kv_bytes();
+            let ring_bytes = plan.ring_bytes();
+            let act_bytes = plan.act_bytes();
+
+            if let Some(usable) = usable_opt {
+                let raw_fits = if lane_plan_ws0.is_some() {
+                    let lp_check = lanes::IkLanePlan::try_build(
+                        &dims,
+                        &plan,
+                        max_ctx,
+                        max_chunks,
+                        ws_bytes,
+                        vision.as_ref(),
+                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                        samp_ready,
+                        step_rows,
+                        lanes_n,
+                        snap_on,
+                    )?;
+                    lp_check.check_fit(usable, max_ctx).is_ok()
+                } else {
+                    let led = try_load_ledger(
+                        &plan,
+                        ws_bytes,
+                        vision.as_ref().map(vision::IkVision::memory_plan),
+                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                        snap_on,
+                    )?;
+                    dev_opt
+                        .as_ref()
+                        .expect("usable_opt guarantees dev")
+                        .check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
+                        .is_ok()
+                };
+                if !raw_fits
+                    && ws_bytes > assumed_ws
+                    && ws_retries < 8
+                    && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
+                {
+                    if cfg.verbose {
+                        eprintln!(
+                            "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
+                            mib(ws_bytes)
+                        );
+                    }
+                    assumed_ws = ws_bytes;
+                    ws_retries += 1;
+                    drop(batched_recipes);
+                    drop(mtp_fold_recipe);
+                    drop(step1);
+                    continue;
+                }
+            }
+
+            let lane_plan = if lane_plan_ws0.is_some() {
+                let (lp, next_snap) = finalize_multilane_plan(
+                    &dims,
+                    &plan,
+                    max_ctx,
+                    max_chunks,
+                    ws_bytes,
+                    vision.as_ref(),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    samp_ready,
+                    step_rows,
+                    lanes_n,
+                    snap_on,
+                    usable_opt,
+                )?;
+                snap_on = next_snap;
+                Some(lp)
+            } else {
+                None
+            };
+            let ledger = match &lane_plan {
+                Some(lp) => lp.record_ledger(
+                    &plan,
+                    ws_bytes,
+                    vision.as_ref().map(vision::IkVision::memory_plan),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                ),
+                None => try_load_ledger(
+                    &plan,
+                    ws_bytes,
+                    vision.as_ref().map(vision::IkVision::memory_plan),
+                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                    snap_on,
+                )?,
+            };
+            break (
+                prefill_tile,
+                dims,
+                plan,
+                mtp_geo,
+                mtp_plan,
+                lane_plan,
+                weights_bytes,
+                kv_bytes,
+                ring_bytes,
+                act_bytes,
                 ws_bytes,
-                vision.as_ref(),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                samp_ready,
-                step_rows,
-                lanes_n,
-                snap_on,
-                usable_opt,
-            )?;
-            snap_on = next_snap;
-            Some(lp)
-        } else {
-            None
-        };
-        let ledger = match &lane_plan {
-            Some(lp) => lp.record_ledger(
-                &plan,
-                ws_bytes,
-                vision.as_ref().map(vision::IkVision::memory_plan),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-            ),
-            None => try_load_ledger(
-                &plan,
-                ws_bytes,
-                vision.as_ref().map(vision::IkVision::memory_plan),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                snap_on,
-            )?,
+                step1,
+                mtp_fold_recipe,
+                batched_recipes,
+                ledger,
+                hits,
+                built,
+                max_ws,
+            );
         };
         let planned_total = ledger.total_bytes();
         let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
@@ -3175,7 +3370,7 @@ impl Inkling2Engine {
             source_buffers_keep(&dims.wires[..dims.n_apps], dims.fin_states(), &dims.keep_srcs);
 
         let n_apps = dims.n_apps;
-        let (kv_addr, reuse, mtp_state, mut lanes_rt) = if let Some(lp) = lane_plan {
+        let (kv_addr, reuse, mut mtp_state, mut lanes_rt) = if let Some(lp) = lane_plan {
             let mut mtp_base_addr = BTreeMap::new();
             if let Some((_, _)) = &mtp_geo {
                 let mp = mtp_plan.as_ref().expect("mtp_plan");
@@ -3539,86 +3734,152 @@ impl Inkling2Engine {
         let fp8_packer = dims
             .fp8
             .then(|| fp8::IkFp8Packer::new(&packer, &dims, trunk_act, cache_dir.clone()));
-        let mut stage_upload = dev
-            .alloc_pinned(STAGE_BUF_BYTES)
-            .map_err(|e| format!("alloc pinned upload stage: {e}"))?;
-        let mut uploaded_bytes = 0u64;
-        for (name, &addr) in &weights_addr {
-            let expected = plan.weights[name];
-            let data = match &fp8_packer {
-                Some(fp) => fp.pack(name)?,
-                None => packer.pack(name)?,
-            };
-            if data.len() as u64 != expected {
-                return Err(format!(
-                    "weight '{name}' packed size {} != graph tensor size {expected}",
-                    data.len()
-                ));
+        let mut stage_keep = Some(
+            dev.alloc_pinned(STAGE_BUF_BYTES)
+                .map_err(|e| format!("alloc pinned upload stage: {e}"))?,
+        );
+        let upload_res: Result<(), String> = (|| {
+            let stage_upload = stage_keep.as_mut().expect("stage_keep");
+            let mut uploaded_bytes = 0u64;
+            for (name, &addr) in &weights_addr {
+                let expected = plan.weights[name];
+                let data = match &fp8_packer {
+                    Some(fp) => fp.pack(name)?,
+                    None => packer.pack(name)?,
+                };
+                if data.len() as u64 != expected {
+                    return Err(format!(
+                        "weight '{name}' packed size {} != graph tensor size {expected}",
+                        data.len()
+                    ));
+                }
+                dev.upload_h2d_chunked(&data, addr, stage_upload)
+                    .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                uploaded_bytes += expected;
             }
-            dev.upload_h2d_chunked(&data, addr, &mut stage_upload)
-                .map_err(|e| format!("upload weight '{name}': {e}"))?;
-            uploaded_bytes += expected;
-        }
-        if let Some(fp) = &fp8_packer {
-            if cfg.verbose {
-                let st = fp.stats();
-                eprintln!(
-                    "[gaudium] inkling2 FP8 weights: {} matrices ({} from cache), {:.2}M codes in {:.2}s",
-                    st.matrices,
-                    st.from_cache,
-                    st.codes as f64 / 1e6,
-                    st.seconds
-                );
-            }
-        }
-        // vision: the tower's weights (the checkpoint's safetensors, or the projector file)
-        if let Some(v) = vision.as_mut() {
-            uploaded_bytes += v.upload_weights(&dev, &cfg.model_dir, &mut stage_upload)?;
-        }
-        if cfg.verbose {
-            let dt = t_up.elapsed().as_secs_f64();
-            eprintln!(
-                "[gaudium] uploaded {:.2} GiB weights in {:.2}s ({:.2} GiB/s)",
-                gib(uploaded_bytes),
-                dt,
-                gib(uploaded_bytes) / dt.max(1e-6),
-            );
-        }
-
-        // ---- Zero the K / V state and the history rings once: a masked key must be a finite number ----
-        stage_upload.as_mut_slice().fill(0);
-        let stage_zero = stage_upload;
-        let t_zero = Instant::now();
-        for &(addr, bytes) in kv_addr.values() {
-            dev.zero_hbm_chunked(addr, bytes, &stage_zero)
-                .map_err(|e| format!("zero K/V state: {e}"))?;
-        }
-        if let Some(rt) = &lanes_rt {
-            for b in &rt.bufs[1..] {
-                for &(addr, bytes) in b.kv_addr.values() {
-                    dev.zero_hbm_chunked(addr, bytes, &stage_zero)
-                        .map_err(|e| format!("zero lane K/V state: {e}"))?;
+            if let Some(fp) = &fp8_packer {
+                if cfg.verbose {
+                    let st = fp.stats();
+                    eprintln!(
+                        "[gaudium] inkling2 FP8 weights: {} matrices ({} from cache), {:.2}M codes in {:.2}s",
+                        st.matrices,
+                        st.from_cache,
+                        st.codes as f64 / 1e6,
+                        st.seconds
+                    );
                 }
             }
+            // vision: the tower's weights (the checkpoint's safetensors, or the projector file)
+            if let Some(v) = vision.as_mut() {
+                uploaded_bytes += v.upload_weights(&dev, &cfg.model_dir, stage_upload)?;
+            }
+            if cfg.verbose {
+                let dt = t_up.elapsed().as_secs_f64();
+                eprintln!(
+                    "[gaudium] uploaded {:.2} GiB weights in {:.2}s ({:.2} GiB/s)",
+                    gib(uploaded_bytes),
+                    dt,
+                    gib(uploaded_bytes) / dt.max(1e-6),
+                );
+            }
+
+            // ---- Zero the K / V state and the history rings once: a masked key must be a finite number ----
+            stage_upload.as_mut_slice().fill(0);
+            let t_zero = Instant::now();
+            for &(addr, bytes) in kv_addr.values() {
+                dev.zero_hbm_chunked(addr, bytes, stage_upload)
+                    .map_err(|e| format!("zero K/V state: {e}"))?;
+            }
+            if let Some(rt) = &lanes_rt {
+                for b in &rt.bufs[1..] {
+                    for &(addr, bytes) in b.kv_addr.values() {
+                        dev.zero_hbm_chunked(addr, bytes, stage_upload)
+                            .map_err(|e| format!("zero lane K/V state: {e}"))?;
+                    }
+                }
+            }
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] zeroed {:.2} GiB of K/V state across {} lane(s) in {:.2}s; total init {:.2}s",
+                    gib((kv_bytes + ring_bytes) * (lanes_n as u64)),
+                    lanes_n,
+                    t_zero.elapsed().as_secs_f64(),
+                    t_start.elapsed().as_secs_f64()
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = upload_res {
+            if dev.sync_all().is_err() {
+                if let Some(s) = stage_keep.as_mut() {
+                    s.leak_for_device_teardown();
+                }
+                if let Some(v) = vision.as_mut() {
+                    v.leak_pinned_for_device_teardown();
+                    v.leak_recipes_for_device_teardown();
+                }
+                head.leak_for_device_teardown();
+                step1.leak_for_device_teardown();
+                if let Some(r) = mtp_fold_recipe.as_mut() {
+                    r.leak_for_device_teardown();
+                }
+                if let Some(m) = mtp_state.as_mut() {
+                    m.leak_recipes_for_device_teardown();
+                }
+                if let Some(rt) = lanes_rt.as_mut() {
+                    rt.leak_recipes_for_device_teardown();
+                }
+                dev.mark_undrained();
+            }
+            drop(stage_keep);
+            drop(lanes_rt);
+            drop(mtp_state);
+            drop(vision);
+            drop(mtp_fold_recipe);
+            drop(step1);
+            drop(head);
+            drop(dev);
+            return Err(e);
         }
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] zeroed {:.2} GiB of K/V state across {} lane(s) in {:.2}s; total init {:.2}s",
-                gib((kv_bytes + ring_bytes) * (lanes_n as u64)),
-                lanes_n,
-                t_zero.elapsed().as_secs_f64(),
-                t_start.elapsed().as_secs_f64()
-            );
-        }
-        // kept for the drafter's weights below
-        let mut stage_keep = stage_zero;
 
         let stage_io_bytes = ((dims.vocab_pad as usize) * 2)
             .max((prefill_tile as usize) * 4)
             .max(16 * 1024 * 1024);
-        let stage_io = dev
-            .alloc_pinned(stage_io_bytes)
-            .map_err(|e| format!("alloc pinned io stage: {e}"))?;
+        let stage_io = match dev.alloc_pinned(stage_io_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                if dev.sync_all().is_err() {
+                    if let Some(s) = stage_keep.as_mut() {
+                        s.leak_for_device_teardown();
+                    }
+                    if let Some(v) = vision.as_mut() {
+                        v.leak_pinned_for_device_teardown();
+                        v.leak_recipes_for_device_teardown();
+                    }
+                    head.leak_for_device_teardown();
+                    step1.leak_for_device_teardown();
+                    if let Some(r) = mtp_fold_recipe.as_mut() {
+                        r.leak_for_device_teardown();
+                    }
+                    if let Some(m) = mtp_state.as_mut() {
+                        m.leak_recipes_for_device_teardown();
+                    }
+                    if let Some(rt) = lanes_rt.as_mut() {
+                        rt.leak_recipes_for_device_teardown();
+                    }
+                    dev.mark_undrained();
+                }
+                drop(stage_keep);
+                drop(lanes_rt);
+                drop(mtp_state);
+                drop(vision);
+                drop(mtp_fold_recipe);
+                drop(step1);
+                drop(head);
+                drop(dev);
+                return Err(format!("alloc pinned io stage: {e}"));
+            }
+        };
 
         let mut engine = Self {
             spec,
@@ -3669,60 +3930,79 @@ impl Inkling2Engine {
             live,
             dev,
         };
-        let prepared = engine.prepare_step(&step1)?;
-        engine.step_recipes.insert((1, 1), (step1, prepared));
-        if engine.samp_ready {
-            engine.write_i32_scalar(
-                engine.step_act_addr[crate::engine::sampler::SAMP_RSEL].0,
-                0,
-            )?;
-        }
-        if let (Some(st), Some(cal_path)) = (
-            engine.mtp.as_mut(),
-            cfg.step.draft_fp8_calibrate.as_ref(),
-        ) {
-            st.calib = Some((
-                cal_path.clone(),
-                crate::engine::fp8_graph::ActCalibrator::new(),
-            ));
-        }
-        if engine.mtp.is_some() {
-            let t_m = Instant::now();
-            let dims_for_mtp = engine.dims.clone();
-            let trunk_head = packer::IkPacker::new(source, &dims_for_mtp, engine.max_ctx);
-            engine.mtp_init(
-                &cfg.model_dir,
-                &mut stage_keep,
-                mtp_act,
-                cache_dir.as_deref(),
-                Some(&trunk_head),
-                mtp_fold_recipe.as_ref(),
-            )?;
-            if engine.lanes.is_some() {
-                let mut zero_extents = Vec::new();
-                {
-                    let rt = engine.lanes.as_ref().expect("lanes");
-                    let st = engine.mtp_ref();
-                    for b in &rt.bufs[1..] {
-                        for (name, &bytes) in &st.plan.state {
-                            zero_extents.push((b.mtp_addr[name], bytes));
+        let post_init: Result<(), String> = (|| {
+            let prepared = engine.prepare_step(&step1)?;
+            engine.step_recipes.insert((1, 1), (step1, prepared));
+            if engine.samp_ready {
+                engine.write_i32_scalar(
+                    engine.step_act_addr[crate::engine::sampler::SAMP_RSEL].0,
+                    0,
+                )?;
+            }
+            if let (Some(st), Some(cal_path)) = (
+                engine.mtp.as_mut(),
+                cfg.step.draft_fp8_calibrate.as_ref(),
+            ) {
+                st.calib = Some((
+                    cal_path.clone(),
+                    crate::engine::fp8_graph::ActCalibrator::new(),
+                ));
+            }
+            if engine.mtp.is_some() {
+                let stage_ref = stage_keep.as_mut().expect("stage_keep");
+                let t_m = Instant::now();
+                let dims_for_mtp = engine.dims.clone();
+                let trunk_head = packer::IkPacker::new(source, &dims_for_mtp, engine.max_ctx);
+                engine.mtp_init(
+                    &cfg.model_dir,
+                    stage_ref,
+                    mtp_act,
+                    cache_dir.as_deref(),
+                    Some(&trunk_head),
+                    mtp_fold_recipe.as_ref(),
+                )?;
+                if engine.lanes.is_some() {
+                    let mut zero_extents = Vec::new();
+                    {
+                        let rt = engine.lanes.as_ref().expect("lanes");
+                        let st = engine.mtp_ref();
+                        for b in &rt.bufs[1..] {
+                            for (name, &bytes) in &st.plan.state {
+                                zero_extents.push((b.mtp_addr[name], bytes));
+                            }
                         }
                     }
+                    stage_ref.as_mut_slice().fill(0);
+                    for (addr, bytes) in zero_extents {
+                        engine
+                            .dev
+                            .zero_hbm_chunked(addr, bytes, stage_ref)
+                            .map_err(|e| format!("zero lane drafter state: {e}"))?;
+                    }
                 }
-                stage_keep.as_mut_slice().fill(0);
-                for (addr, bytes) in zero_extents {
-                    engine
-                        .dev
-                        .zero_hbm_chunked(addr, bytes, &stage_keep)
-                        .map_err(|e| format!("zero lane drafter state: {e}"))?;
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] inkling2 drafter weights uploaded and folded in {:.2}s",
+                        t_m.elapsed().as_secs_f64()
+                    );
                 }
             }
-            if cfg.verbose {
-                eprintln!(
-                    "[gaudium] inkling2 drafter weights uploaded and folded in {:.2}s",
-                    t_m.elapsed().as_secs_f64()
-                );
+            Ok(())
+        })();
+        if let Err(e) = post_init {
+            if engine.dev.sync_all().is_err() {
+                if let Some(s) = stage_keep.as_mut() {
+                    s.leak_for_device_teardown();
+                }
+                if let Some(r) = mtp_fold_recipe.as_mut() {
+                    r.leak_for_device_teardown();
+                }
+                engine.preserve_resources_for_teardown();
             }
+            drop(stage_keep);
+            drop(mtp_fold_recipe);
+            drop(engine);
+            return Err(e);
         }
         drop(stage_keep);
         engine.live.set_phase("idle", "ready");
@@ -3763,6 +4043,47 @@ impl Inkling2Engine {
     /// Whether a failed stream drain after an earlier lane error left device state unsafe to reuse.
     pub fn is_poisoned(&self) -> bool {
         self.lanes.as_ref().is_some_and(|rt| rt.drain_failed)
+    }
+
+    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
+    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        Some(self.dev.teardown_status_handle())
+    }
+
+    /// Preserves pinned staging buffers and recipe handles without calling `synHostFree` or
+    /// `synRecipeDestroy` when device teardown cannot prove streams drained cleanly.
+    pub(super) fn preserve_resources_for_teardown(&mut self) {
+        self.stage_io.leak_for_device_teardown();
+        if let Some(v) = self.vision.as_mut() {
+            v.leak_pinned_for_device_teardown();
+            v.leak_recipes_for_device_teardown();
+        }
+        self.head.leak_for_device_teardown();
+        if let Some(r) = self.head_samp.as_mut() {
+            r.leak_for_device_teardown();
+        }
+        for (r, _) in self.step_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for (r, _) in self.step_samp_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for r in self.embed_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for r in self.final_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for r in self.app_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        if let Some(m) = self.mtp.as_mut() {
+            m.leak_recipes_for_device_teardown();
+        }
+        if let Some(rt) = self.lanes.as_mut() {
+            rt.leak_recipes_for_device_teardown();
+        }
+        self.dev.mark_undrained();
     }
 
     pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
@@ -5730,5 +6051,53 @@ mod tests {
             Some(&lp_final),
         );
         assert!(report.matches_plan(ledger.total_bytes()));
+    }
+
+    #[test]
+    fn select_tile_for_ws_shrinks_tile_when_compiled_workspace_exceeds_min() {
+        let spec = mini();
+        let d64 = IkDims::from_spec(&spec, 64).unwrap();
+        let p64 = IkPlan::try_build(&d64, 8192, 2, 64, 8).unwrap();
+        let d32 = IkDims::from_spec(&spec, 32).unwrap();
+        let p32 = IkPlan::try_build(&d32, 8192, 2, 32, 8).unwrap();
+        let ws_min = MIN_SHARED_WORKSPACE_BYTES;
+        let ws_compiled = ws_min + 256 * 1024 * 1024;
+        let lp64_min =
+            lanes::IkLanePlan::try_build(&d64, &p64, 8192, 2, ws_min, None, None, true, 8, 2, true)
+                .unwrap();
+        let lp64_ws = lanes::IkLanePlan::try_build(
+            &d64, &p64, 8192, 2, ws_compiled, None, None, true, 8, 2, true,
+        )
+        .unwrap();
+        let lp32_ws = lanes::IkLanePlan::try_build(
+            &d32, &p32, 8192, 2, ws_compiled, None, None, true, 8, 2, true,
+        )
+        .unwrap();
+        let t64_min = lp64_min.total_bytes().unwrap();
+        let t64_ws = lp64_ws.total_bytes().unwrap();
+        let t32_ws = lp32_ws.total_bytes().unwrap();
+        assert!(t32_ws < t64_ws, "smaller tile must reduce multi-lane footprint");
+        let usable = t32_ws.max(t64_min);
+        assert!(usable < t64_ws);
+        let free_hbm = usable + HBM_HEADROOM_BYTES;
+        let check_ok = |_total: u64| Ok(());
+        let layer_fmt = vec![packer::IkExpertFmt::W8; spec.n_layers as usize];
+
+        let (t_init, _, _, _, _, _, snap_init) = select_tile_for_ws(
+            &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
+            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false,
+        )
+        .unwrap();
+        assert_eq!(t_init, 64);
+        assert!(snap_init);
+
+        let (t_retry, _, _, _, _, lp_retry, snap_retry) = select_tile_for_ws(
+            &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
+            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false,
+        )
+        .unwrap();
+        assert_eq!(t_retry, 32);
+        assert!(snap_retry);
+        assert!(lp_retry.unwrap().total_bytes().unwrap() <= usable);
     }
 }

@@ -1330,6 +1330,19 @@ impl IkVision {
         }
     }
 
+    /// Preserves vision recipe handles without calling `synRecipeDestroy` when device teardown
+    /// cannot prove streams have drained cleanly.
+    pub fn leak_recipes_for_device_teardown(&mut self) {
+        for set in self.sets.values_mut() {
+            set.embed.leak_for_device_teardown();
+            set.block.leak_for_device_teardown();
+            set.merge.leak_for_device_teardown();
+        }
+        for r in self.text_embed.values_mut() {
+            r.leak_for_device_teardown();
+        }
+    }
+
     /// Plans the tower when the configuration asks for image input and the model has a tower
     /// (`None`: text only): a checkpoint's `vision_config`, or for a GGUF model (`main`, opened
     /// from `cfg.model_dir`) the projector file beside it. Nothing is compiled or allocated here.

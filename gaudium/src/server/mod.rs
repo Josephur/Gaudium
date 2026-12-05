@@ -464,6 +464,9 @@ struct EngineSlot {
     /// Per model: the features on the NIC cores asked for that its load left off, and why
     /// (`None`: not loaded in this process yet). Shown in `/props`.
     insight_off: Vec<Option<Vec<crate::nic::options::Unavailable>>>,
+    /// Set when device drain, `synDeviceRelease`, or `synDestroy` failed during engine teardown,
+    /// refusing automatic card handoff/reuse until operator intervention.
+    teardown_failed: Option<String>,
 }
 
 struct EventHubState {
@@ -1274,6 +1277,9 @@ impl AppState {
         let need_drop_prev;
         {
             let mut s = self.slot.lock().unwrap();
+            if let Some(err) = &s.teardown_failed {
+                return Err(err.clone());
+            }
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
@@ -1298,12 +1304,15 @@ impl AppState {
                 if let Some(e) = s.engine.as_mut() {
                     e.before_release();
                 }
-                s.engine = None; // drops Qwen3Engine -> drains streams & releases /dev/accel/accel0
+                let prev_eng = s.engine.take().expect("need_drop_prev checked above");
+                s.lifecycle = Lifecycle::Parked;
                 s.hbm_bytes = None;
                 s.facts = None;
                 s.prefix = None;
                 s.host_tier = None;
-                s.lifecycle = Lifecycle::Parked;
+                drop(s);
+                self.finish_engine_drop(prev_eng, "model switch")?;
+                s = self.slot.lock().unwrap();
                 if !is_backend_card_released(s.lifecycle.as_backend_state()) {
                     return Err("verified card-release invariant failed before switching model".into());
                 }
@@ -1442,6 +1451,39 @@ impl AppState {
         }
     }
 
+    /// Drops `eng`, checks any recorded device teardown status (`synStreamSynchronize`,
+    /// `synDeviceRelease`, `synDestroy`), and blocks automatic card reuse when teardown failed.
+    fn finish_engine_drop(&self, eng: Box<dyn GenEngine>, context: &str) -> Result<(), String> {
+        let td = eng.teardown_status();
+        drop(eng);
+        let err_opt = td.and_then(|m| m.lock().unwrap().take());
+        if let Some(err) = err_opt {
+            let full = format!("{context}: {err}");
+            {
+                let mut s = self.slot.lock().unwrap();
+                s.teardown_failed = Some(full.clone());
+                s.admin_parked = true;
+                s.lifecycle = Lifecycle::Failed(full.clone());
+                s.detail = format!("card teardown failed: {full}");
+                s.since = Instant::now();
+                s.hbm_bytes = None;
+                s.facts = None;
+                s.prefix = None;
+                s.host_tier = None;
+                s.resident_idx = None;
+                s.idle_due = false;
+                s.active_requests = 0;
+            }
+            if let Some(cq) = &self.card {
+                cq.set_parked(true);
+                cq.released_engine(&full);
+            }
+            self.publish_engine_event();
+            return Err(full);
+        }
+        Ok(())
+    }
+
     /// A card operation claims priority and stops a running turn prefill at its next tile.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
         let _s = self.slot.lock().unwrap();
@@ -1505,22 +1547,25 @@ impl AppState {
         s.decode_recipes.clear();
         s.idle_due = false;
         self.turn.job.lock().unwrap().take();
-        let had_engine = s.engine.is_some();
-        if had_engine {
+        let mut had_engine = false;
+        if let Some(mut e) = s.engine.take() {
+            had_engine = true;
             s.lifecycle = Lifecycle::Stopping;
             s.detail = reason.to_string();
             s.since = Instant::now();
             // what the card holds for its conversation goes to host memory first, so the next
             // turn after the release does not prefill it again (not when the server is
             // stopping: the store goes with the process)
-            if let Some(e) = s.engine.as_mut().filter(|_| !crate::signals::term_requested()) {
+            if !crate::signals::term_requested() {
                 e.before_release();
             }
-            s.engine = None; // drains streams & releases device + unlinks cardlock holder/live/shm
             s.hbm_bytes = None;
             s.facts = None;
             s.prefix = None;
             s.host_tier = None;
+            drop(s);
+            self.finish_engine_drop(e, reason)?;
+            s = self.slot.lock().unwrap();
         }
         s.lifecycle = Lifecycle::Parked;
         if !is_backend_card_released(s.lifecycle.as_backend_state()) {
@@ -1694,7 +1739,7 @@ fn served_lanes_with_opts(
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok || spec.family == ModelFamily::Inkling2 {
+    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
@@ -2520,6 +2565,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None; n_models],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         card: cfg.card_queue.clone().map(card_queue::CardQueue::new),
@@ -4167,14 +4213,17 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
                 s.active_requests = 0;
                 s.last_activity = Instant::now();
             }
-            drop(engine);
+            let full_why = match state.finish_engine_drop(engine, &why) {
+                Ok(()) => why,
+                Err(td_why) => td_why,
+            };
             drop(op);
             drop(turn);
             eprintln!(
-                "[server] lane session of '{}' poisoned after failed drain: {why}",
+                "[server] lane session of '{}' poisoned after failed drain: {full_why}",
                 state.models[idx].id
             );
-            state.lanes.fail_waiting(idx, &why);
+            state.lanes.fail_waiting(idx, &full_why);
             state.publish_engine_event();
             return;
         }

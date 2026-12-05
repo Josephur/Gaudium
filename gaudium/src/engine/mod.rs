@@ -206,6 +206,11 @@ pub trait GenEngine: Send {
         false
     }
 
+    /// Optional shared teardown error slot populated if `Drop` cannot confirm clean device release.
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        None
+    }
+
     /// Vision geometry when the engine was loaded with image input (`None` otherwise).
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         None
@@ -474,6 +479,9 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn is_poisoned(&self) -> bool {
         inkling2::Inkling2Engine::is_poisoned(self)
     }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        inkling2::Inkling2Engine::teardown_status(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -542,7 +550,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             LdBatched => (true, true),
             LdDSpine | LdOther => (true, false),
         };
-        return ikl_lanes_ok(false, has_mtp, mtp_batches);
+        return ikl_lanes_ok(moe.asked, false, has_mtp, mtp_batches);
     }
     matches!(
         spec.family,
@@ -797,12 +805,19 @@ mod tests {
           }
         }"#;
         let mut spec = ModelSpec::from_config_json(json).unwrap();
+        let asked = MoeLanes {
+            asked: true,
+            ..MoeLanes::default()
+        };
         for routed in [false, true] {
             spec.moe_routed = routed;
-            assert!(lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdNone));
-            assert!(lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdBatched));
-            assert!(!lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdDSpine));
-            assert!(!lanes_supported(&spec, MoeLanes::default(), LaneDrafter::LdOther));
+            assert!(lanes_supported(&spec, asked, LaneDrafter::LdNone));
+            assert!(lanes_supported(&spec, asked, LaneDrafter::LdBatched));
+            assert!(!lanes_supported(&spec, asked, LaneDrafter::LdDSpine));
+            assert!(!lanes_supported(&spec, asked, LaneDrafter::LdOther));
+            let optout = MoeLanes::default();
+            assert!(!lanes_supported(&spec, optout, LaneDrafter::LdNone));
+            assert!(!lanes_supported(&spec, optout, LaneDrafter::LdBatched));
         }
     }
 }

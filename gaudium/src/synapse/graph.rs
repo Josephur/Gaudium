@@ -1128,6 +1128,12 @@ impl CompiledRecipe {
         &self.tensors
     }
 
+    /// Releases the raw recipe handle without calling `synRecipeDestroy`, used when stream drain
+    /// fails and device release will tear down the Synapse context cleanly.
+    pub fn leak_for_device_teardown(&mut self) {
+        self.handle = std::ptr::null_mut();
+    }
+
     /// Binds this recipe to the device's pre-planned shared workspace pool (verified via `RecipeGuard`).
     pub fn bind_shared_workspace(&mut self, dev: &HpuDevice) -> Result<(), SynapseError> {
         let (pool_addr, pool_size) = dev.shared_workspace();

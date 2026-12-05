@@ -1522,6 +1522,20 @@ impl MtpState {
         }
     }
 
+    /// Preserves drafter recipe handles without calling `synRecipeDestroy` when device teardown
+    /// cannot prove streams have drained cleanly.
+    pub(super) fn leak_recipes_for_device_teardown(&mut self) {
+        for r in self.ctx_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for (r, _) in self.blk.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for (r, _) in self.blk_samp.values_mut() {
+            r.leak_for_device_teardown();
+        }
+    }
+
     /// Records the address of a planned tensor.
     pub fn set_addr(&mut self, name: &str, addr: u64) {
         self.addr.insert(name.to_string(), addr);

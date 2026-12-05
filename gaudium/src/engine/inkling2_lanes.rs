@@ -1893,6 +1893,22 @@ pub(super) struct IkLaneRt {
     pub drain_failed: bool,
 }
 
+impl IkLaneRt {
+    /// Preserves batched lane recipe handles without calling `synRecipeDestroy` when device
+    /// teardown cannot prove streams have drained cleanly.
+    pub(super) fn leak_recipes_for_device_teardown(&mut self) {
+        for r in self.step_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for r in self.mtp_ctx_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for r in self.mtp_blk_recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+    }
+}
+
 /// Swaps all per-lane mutable state between `eng` and `b`.
 fn swap_fields(eng: &mut Inkling2Engine, b: &mut IkLaneBufs) {
     std::mem::swap(&mut eng.kv_addr, &mut b.kv_addr);
@@ -2049,10 +2065,11 @@ fn record_drain_result(
     err: &str,
     sync_res: Result<(), String>,
 ) -> Result<(), String> {
+    let drain_ok = sync_res.is_ok();
+    if let Some(rt) = rt_opt {
+        rt.drain_failed = crate::verified::ikl_poison_next(rt.drain_failed, drain_ok);
+    }
     if let Err(de) = sync_res {
-        if let Some(rt) = rt_opt {
-            rt.drain_failed = true;
-        }
         return Err(format!("stream drain failed after error ({err}): {de}"));
     }
     Ok(())
@@ -2910,10 +2927,17 @@ fn serve_loop(
             if group.is_empty() {
                 continue;
             }
-            if eng.mtp.is_some() {
+            if eng.draft.is_some() && eng.mtp.is_some() {
                 let (spec_g, tail_g): (Vec<usize>, Vec<usize>) = group.into_iter().partition(|&l| {
-                    let cursor = runs[l].as_ref().expect("run").cursor;
-                    ln_spec_batched(cursor, eng.spec_rows, eng.max_ctx)
+                    let run = runs[l].as_ref().expect("run");
+                    lane_uses_mtp(
+                        true,
+                        run.params.non_speculative,
+                        run.params.force_tokens.is_some(),
+                        run.cursor,
+                        eng.spec_rows,
+                        eng.max_ctx,
+                    )
                 });
                 if !spec_g.is_empty() {
                     step_mtp_group(eng, runs, &spec_g, sampled)?;
@@ -2952,6 +2976,19 @@ fn serve_loop(
             publish(eng, feed, runs);
         }
     }
+}
+
+fn lane_uses_mtp(
+    has_draft: bool,
+    non_speculative: bool,
+    has_force_tokens: bool,
+    cursor: u64,
+    spec_rows: u64,
+    max_ctx: u64,
+) -> bool {
+    crate::verified::ik_decode_runs_drafter(has_draft, non_speculative)
+        && !has_force_tokens
+        && ln_spec_batched(cursor, spec_rows, max_ctx)
 }
 
 #[cfg(test)]
@@ -3298,10 +3335,16 @@ mod tests {
         }
 
         // Verified gate rules and resume bounds
-        assert!(ikl_lanes_ok(false, false, false));
-        assert!(ikl_lanes_ok(false, true, true));
-        assert!(!ikl_lanes_ok(false, true, false));
-        assert!(!ikl_lanes_ok(true, false, false));
+        assert!(ikl_lanes_ok(true, false, false, false));
+        assert!(ikl_lanes_ok(true, false, true, true));
+        assert!(!ikl_lanes_ok(true, false, true, false));
+        assert!(!ikl_lanes_ok(true, true, false, false));
+        assert!(!ikl_lanes_ok(false, false, false, false));
+        assert!(!ikl_lanes_ok(false, false, true, true));
+        assert!(lane_uses_mtp(true, false, false, 8, 4, 4096));
+        assert!(!lane_uses_mtp(true, true, false, 8, 4, 4096));
+        assert!(!lane_uses_mtp(true, false, true, 8, 4, 4096));
+        assert!(!lane_uses_mtp(true, false, false, 4094, 4, 4096));
         assert!(ikl_batch_routed_rows_ok(8, 16, 704));
         assert!(!ikl_batch_routed_rows_ok(8, 16, 640));
         assert!(!ikl_batch_routed_rows_ok(u64::MAX / 2, 4, u64::MAX));
@@ -3427,5 +3470,9 @@ mod tests {
 
         let adm_err = check_unpoisoned(rt.drain_failed).unwrap_err();
         assert!(adm_err.contains("poisoned"), "{adm_err}");
+
+        // Prior poison stays sticky even if a later call passes `Ok(())`.
+        assert!(record_drain_result(Some(&mut rt), "later check", Ok(())).is_ok());
+        assert!(rt.drain_failed);
     }
 }

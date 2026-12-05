@@ -57,6 +57,20 @@ struct ScriptedTier {
     hold_after: Option<usize>,
     paused: bool,
     poisoned: bool,
+    drop_teardown_err: Option<String>,
+    teardown_slot: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for ScriptedEngine {
+    fn drop(&mut self) {
+        let (err, slot) = {
+            let mut tier = self.tier.lock().unwrap();
+            (tier.drop_teardown_err.take(), Arc::clone(&tier.teardown_slot))
+        };
+        if let Some(err) = err {
+            *slot.lock().unwrap() = Some(err);
+        }
+    }
 }
 
 impl GenEngine for ScriptedEngine {
@@ -161,6 +175,10 @@ impl GenEngine for ScriptedEngine {
 
     fn is_poisoned(&self) -> bool {
         self.tier.lock().unwrap().poisoned
+    }
+
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        Some(Arc::clone(&self.tier.lock().unwrap().teardown_slot))
     }
 
     fn generate_cancellable(
@@ -483,6 +501,7 @@ fn harness_with(
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -1003,6 +1022,7 @@ fn model_harness_edit(
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -1139,6 +1159,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -3641,6 +3662,7 @@ fn lane_harness(n: usize) -> Harness {
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -3743,6 +3765,43 @@ fn poisoned_lane_engine_is_dropped_without_reuse() {
         thread::sleep(Duration::from_millis(10));
     };
     assert!(dropped, "poisoned lane engine was not discarded from slot");
+}
+
+#[test]
+fn failed_teardown_blocks_subsequent_card_reuse() {
+    let h = Arc::new(lane_harness(2));
+    {
+        let mut t = h.tier.lock().unwrap();
+        t.poisoned = true;
+        t.drop_teardown_err = Some("injected synDeviceRelease failure".into());
+    }
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    let t0 = Instant::now();
+    let failed_msg = loop {
+        let td = h.state.slot.lock().unwrap().teardown_failed.clone();
+        if let Some(msg) = td {
+            break Some(msg);
+        }
+        if t0.elapsed() >= Duration::from_secs(5) {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let msg = failed_msg.expect("teardown_failed was not recorded");
+    assert!(msg.contains("injected synDeviceRelease failure"), "{msg}");
+    let s = h.state.slot.lock().unwrap();
+    assert!(s.admin_parked);
+    assert!(matches!(s.lifecycle, Lifecycle::Failed(ref why) if why.contains("injected synDeviceRelease failure")));
+    drop(s);
+
+    let err = h
+        .state
+        .ensure_loaded_using(0, false, &|| false, &|| false, |_cfg| {
+            panic!("must not reopen card after failed teardown")
+        })
+        .unwrap_err();
+    assert!(err.contains("injected synDeviceRelease failure"), "{err}");
 }
 
 /// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
@@ -7461,6 +7520,15 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         served_lanes(&cfg, "ik", &spec),
         (1, Some("its drafter has no batched steps yet"))
     );
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
+    // Explicit --moe-lanes <id>=off opt-out disables parallel lanes for Inkling 2 too.
+    let mut optout_own = ModelRunOptions::default();
+    optout_own.moe_lanes = false;
+    cfg.per_model = vec![("ik".into(), optout_own)];
+    let (optout_n, optout_why) = served_lanes(&cfg, "ik", &spec);
+    assert_eq!(optout_n, 1);
+    assert!(optout_why.is_some_and(|w| w.contains("--moe-lanes")));
     assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
 
     // An unrelated DeltaNet verify override (e.g. GAUDIUM_GDN_VERIFY=mme) must not gate Inkling 2 MTP.

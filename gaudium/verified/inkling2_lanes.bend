@@ -76,13 +76,47 @@ def ikl_batch_routed_rows_ok(+k: Nat, +total_rows: Nat, +cap: Nat) -> Bool:
     Bool.or(Nat.is_eq(k, 0n), Nat.is_le(total_rows, Nat.div(pair_cap, k)))
   )
 
-# Whether an Inkling 2 load may serve multiple parallel lanes: never during calibration, always
-# for plain K=0 decode (`has_mtp == False`), and for speculative decode only when the batched
-# MTP graphs are active (`mtp_batches == True`).
-def ikl_lanes_ok(calibrating: Bool, has_mtp: Bool, mtp_batches: Bool) -> Bool:
+# Whether an Inkling 2 load may serve multiple parallel lanes: requires lane admission enabled
+# (`asked == True`, i.e., not opted out via `--moe-lanes <id>=off`), never during calibration,
+# always for plain K=0 decode (`has_mtp == False`), and for speculative decode only when the
+# batched MTP graphs are active (`mtp_batches == True`).
+def ikl_lanes_ok(asked: Bool, calibrating: Bool, has_mtp: Bool, mtp_batches: Bool) -> Bool:
   Bool.and(
-    Bool.not(calibrating),
-    Bool.or(Bool.not(has_mtp), mtp_batches)
+    asked,
+    Bool.and(
+      Bool.not(calibrating),
+      Bool.or(Bool.not(has_mtp), mtp_batches)
+    )
+  )
+
+# Whether the engine is poisoned after a post-error stream drain attempt (`drain_ok == False`
+# permanently poisons an engine instance until it is dropped).
+def ikl_poison_next(was_poisoned: Bool, drain_ok: Bool) -> Bool:
+  Bool.or(was_poisoned, Bool.not(drain_ok))
+
+# Whether `HpuDevice::drop` may free HBM allocations and destroy stream handles before releasing
+# and destroying the Synapse device context: only when every stream drained cleanly, no upper
+# layer flagged undrained state, and no EDMA transfer may still be active.
+def ikl_device_may_free(drained: Bool, undrained: Bool, edma_active: Bool) -> Bool:
+  Bool.and(
+    drained,
+    Bool.and(Bool.not(undrained), Bool.not(edma_active))
+  )
+
+# Whether device teardown completed cleanly enough to hand back the card for reuse without
+# operator intervention: memory/streams were safe to free, NIC cores quiesced cleanly, and both
+# `synDeviceRelease` and `synDestroy` succeeded.
+def ikl_card_handoff_ok(
+  drained: Bool,
+  undrained: Bool,
+  cores_quiet: Bool,
+  edma_active: Bool,
+  release_ok: Bool,
+  destroy_ok: Bool
+) -> Bool:
+  Bool.and(
+    ikl_device_may_free(drained, undrained, edma_active),
+    Bool.and(cores_quiet, Bool.and(release_ok, destroy_ok))
   )
 
 # ============================================================================
@@ -622,48 +656,82 @@ def ikl_pick_resume_below_min_fresh(so, rl, gap, hl, rs, hs, sl):
   %Equal.sym(Bool, Bool.and(so, False{}), False{}, G.g_bool_and_false_r(so)) : {R.ikr_pick(0n, hl, Bool.pick(Nat, _, rs, 0n), hs, sl) == R.IrFresh{} : R.IkResume}
   {==}
 
-# promise: positive live overlap matching written rows at or above min_rows selects live-ring resume regardless of snapshot settings or the specific min_rows policy threshold.
-# harm: live-ring resume becomes unreachable, is blocked when snapshots are off, or falsely rejects exact min_rows boundary hits.
-# catches: ikl_pick_resume returns IrFresh{} unconditionally, blocks live resume when snap_on is False{}, or requires r_live > min_rows
+def iklp_min_add_r(+sr: Nat, +extra: Nat) -> {Nat.min(sr, Nat.add(sr, extra)) == sr : Nat}:
+  match sr:
+    case 0n:
+      {==}
+    case 1n+sp:
+      %Equal.sym(Nat, Nat.min(sp, Nat.add(sp, extra)), sp, iklp_min_add_r(sp, extra)) : {1n+_ == 1n+sp : Nat}
+      {==}
+
+def iklp_pick_if_true(+snap: Bool) -> {R.ikr_pick_if(True{}, snap) == R.IrLive{} : R.IkResume}:
+  match snap:
+    case True{}: {==}
+    case False{}: {==}
+
+def iklp_holds_band(+r: Nat, +used: Nat, +rem: Nat) -> {R.ikr_holds(Nat.add(r, used), r, Nat.add(used, rem)) == True{} : Bool}:
+  %Equal.sym(Nat, Nat.sub(Nat.add(r, used), r), used, L.nat_add_sub_cancel_l(r, used)) : {Nat.is_le(_, Nat.add(used, rem)) == True{} : Bool}
+  L.nat_add_le_r(used, rem)
+
+def iklp_holds_over_slack_band(+r: Nat, +sl: Nat, +over: Nat) -> {R.ikr_holds(Nat.add(r, Nat.add(sl, 1n+over)), r, sl) == False{} : Bool}:
+  %Equal.sym(Nat, Nat.sub(Nat.add(r, Nat.add(sl, 1n+over)), r), Nat.add(sl, 1n+over), L.nat_add_sub_cancel_l(r, Nat.add(sl, 1n+over))) : {Nat.is_le(_, sl) == False{} : Bool}
+  G.g_nat_le_add_succ_false(sl, over)
+
+# promise: positive live overlap meeting min_rows whose live rings remain within slack selects live-ring resume regardless of snapshot state, slack margin, or min_rows threshold.
+# harm: live-ring resume becomes unreachable, blocks when snapshots are on or present, or falsely rejects min_rows or slack boundary hits.
+# catches: ikl_pick_resume returns IrFresh{} when snapshot overlap is positive, blocks live resume when snap_on is False{}, requires r_live > min_rows, or requires hi_live - r_live < slack
 law ikl_pick_resume_live_at_or_above_min:
   for so: Bool
   for +m: Nat
   for +extra: Nat
-  for +sl: Nat
-  {ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.max(1n, m), extra), 0n, 0n, sl) == R.IrLive{} : R.IkResume}
+  for +used: Nat
+  for +rem: Nat
+  for +rs: Nat
+  for +hs: Nat
+  {ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem)) == R.IrLive{} : R.IkResume}
 
-def ikl_pick_resume_live_at_or_above_min(so, m, extra, sl):
+def ikl_pick_resume_live_at_or_above_min(so, m, extra, used, rem, rs, hs):
   +r = Nat.add(Nat.max(1n, m), extra)
+  +sl = Nat.add(used, rem)
   +hm = L.nat_le_trans(m, Nat.max(1n, m), r, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
   +h1 = L.nat_le_trans(1n, Nat.max(1n, m), r, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
   +hgt = iklp_ge1_imp_gt0(r, h1)
-  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(0n, r))), 0n, 0n), 0n, sl) == R.IrLive{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {R.ikr_pick_if(Bool.and(_, R.ikr_holds(r, r, sl)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(0n, r))), 0n, 0n), r), 0n, sl)) == R.IrLive{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(r, r, sl), True{}, R.ikr_holds_at(r, sl)) : {R.ikr_pick_if(_, R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(0n, r))), 0n, 0n), r), 0n, sl)) == R.IrLive{} : R.IkResume}
-  {==}
+  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {R.ikr_pick(Bool.pick(Nat, _, r, 0n), Nat.add(r, used), Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), hs, sl) == R.IrLive{} : R.IkResume}
+  +sr = Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n)
+  +su = R.ikr_usable(R.ikr_snap_rows(sr, r), hs, sl)
+  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {R.ikr_pick_if(Bool.and(_, R.ikr_holds(Nat.add(r, used), r, sl)), su) == R.IrLive{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(Nat.add(r, used), r, sl), True{}, iklp_holds_band(r, used, rem)) : {R.ikr_pick_if(_, su) == R.IrLive{} : R.IkResume}
+  iklp_pick_if_true(su)
 
-# promise: when snapshots are enabled and live rings passed slack while snapshot overlap is positive and meets min_rows, snapshot resume is chosen.
-# harm: snapshot resume becomes dead code, rejects exact min_rows hits, or prompts re-prefill from position 0 instead of restoring snapshots.
-# catches: ikl_pick_resume disables snapshot fallback, requires r_snap > min_rows, or returns IrFresh{} when live rings exceed slack
+# promise: when snapshots are enabled and live rings passed slack by at least one row while snapshot overlap is positive, meets min_rows, is bounded by live overlap, and stays within slack, snapshot resume is chosen.
+# harm: snapshot resume becomes dead code, rejects exact min_rows or slack boundary hits, or falls back to fresh prefill when live rings exceed slack by more than one row.
+# catches: ikl_pick_resume disables snapshot fallback, requires r_snap > min_rows, drops snapshot when hi_live - r_live > slack + 1, or requires hi_snap - r_snap < slack
 law ikl_pick_resume_snap_at_or_above_min:
   for +m: Nat
-  for +extra: Nat
-  for +sl: Nat
-  {ikl_pick_resume(True{}, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), 1n+sl), Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.max(1n, m), extra), sl) == R.IrSnap{} : R.IkResume}
+  for +extra_s: Nat
+  for +extra_l: Nat
+  for +over: Nat
+  for +used: Nat
+  for +rem: Nat
+  {ikl_pick_resume(True{}, m, Nat.add(Nat.add(Nat.max(1n, m), extra_s), extra_l), Nat.add(Nat.add(Nat.add(Nat.max(1n, m), extra_s), extra_l), Nat.add(Nat.add(used, rem), 1n+over)), Nat.add(Nat.max(1n, m), extra_s), Nat.add(Nat.add(Nat.max(1n, m), extra_s), used), Nat.add(used, rem)) == R.IrSnap{} : R.IkResume}
 
-def ikl_pick_resume_snap_at_or_above_min(m, extra, sl):
-  +r = Nat.add(Nat.max(1n, m), extra)
-  +hm = L.nat_le_trans(m, Nat.max(1n, m), r, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +h1 = L.nat_le_trans(1n, Nat.max(1n, m), r, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +hgt = iklp_ge1_imp_gt0(r, h1)
-  +hmin = iklp_min_self(r)
-  %Equal.sym(Nat, Nat.min(r, r), r, hmin) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, r), r, 0n), Nat.add(r, 1n+sl), Bool.pick(Nat, Bool.and(True{}, Nat.is_le(m, _)), r, 0n), r, sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {R.ikr_pick(Bool.pick(Nat, _, r, 0n), Nat.add(r, 1n+sl), Bool.pick(Nat, _, r, 0n), r, sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Nat, Nat.min(r, r), r, hmin) : {R.ikr_pick_if(R.ikr_usable(r, Nat.add(r, 1n+sl), sl), R.ikr_usable(_, r, sl)) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(Nat.add(r, 1n+sl), r, sl), False{}, iklp_holds_over_slack(r, sl)) : {R.ikr_pick_if(Bool.and(Nat.is_gt(r, 0n), _), Bool.and(Nat.is_gt(r, 0n), R.ikr_holds(r, r, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Bool.and(Nat.is_gt(r, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(r, 0n))) : {R.ikr_pick_if(_, Bool.and(Nat.is_gt(r, 0n), R.ikr_holds(r, r, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {R.ikr_pick_if(False{}, Bool.and(_, R.ikr_holds(r, r, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(r, r, sl), True{}, R.ikr_holds_at(r, sl)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
+def ikl_pick_resume_snap_at_or_above_min(m, extra_s, extra_l, over, used, rem):
+  +sr = Nat.add(Nat.max(1n, m), extra_s)
+  +rl = Nat.add(sr, extra_l)
+  +sl = Nat.add(used, rem)
+  +hl = Nat.add(rl, Nat.add(sl, 1n+over))
+  +hms = L.nat_le_trans(m, Nat.max(1n, m), sr, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra_s))
+  +hml = L.nat_le_trans(m, sr, rl, hms, L.nat_add_le_r(sr, extra_l))
+  +h1s = L.nat_le_trans(1n, Nat.max(1n, m), sr, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra_s))
+  +hgts = iklp_ge1_imp_gt0(sr, h1s)
+  %Equal.sym(Nat, Nat.min(sr, rl), sr, iklp_min_add_r(sr, extra_l)) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, Nat.is_le(m, _)), sr, 0n), Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Nat.is_le(m, sr), True{}, hms) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, _), sr, 0n), Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Nat.is_le(m, rl), True{}, hml) : {R.ikr_pick(Bool.pick(Nat, _, rl, 0n), hl, sr, Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Nat, Nat.min(sr, rl), sr, iklp_min_add_r(sr, extra_l)) : {R.ikr_pick_if(R.ikr_usable(rl, hl, sl), R.ikr_usable(_, Nat.add(sr, used), sl)) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(hl, rl, sl), False{}, iklp_holds_over_slack_band(rl, sl, over)) : {R.ikr_pick_if(Bool.and(Nat.is_gt(rl, 0n), _), Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Bool.and(Nat.is_gt(rl, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(rl, 0n))) : {R.ikr_pick_if(_, Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Nat.is_gt(sr, 0n), True{}, hgts) : {R.ikr_pick_if(False{}, Bool.and(_, R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(Nat.add(sr, used), sr, sl), True{}, iklp_holds_band(sr, used, rem)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
   {==}
 
 # promise: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
@@ -691,44 +759,220 @@ law ikl_batch_routed_rows_exact:
 def ikl_batch_routed_rows_exact(k, r, cap):
   iklp_plan_len_dec(k, r, cap, Nat.is_le(1n, cap), {==})
 
-# promise: non-calibrating plain K=0 Inkling 2 loads allow multiple parallel lanes.
+# promise: non-calibrating plain K=0 Inkling 2 loads with lanes enabled allow multiple parallel lanes.
 # harm: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.
 # catches: ikl_lanes_ok returns False{} unconditionally or refuses K=0 when mtp_batches is False{}
 law ikl_lanes_allows_plain_k0:
   for +b: Bool
-  {ikl_lanes_ok(False{}, False{}, b) == True{} : Bool}
+  {ikl_lanes_ok(True{}, False{}, False{}, b) == True{} : Bool}
 
 def ikl_lanes_allows_plain_k0(b):
   {==}
 
-# promise: non-calibrating Inkling 2 loads with batched MTP graphs allow multiple parallel lanes.
+# promise: non-calibrating Inkling 2 loads with batched MTP graphs and lanes enabled allow multiple parallel lanes.
 # harm: batched MTP Inkling 2 decode is needlessly blocked from parallel lanes.
 # catches: ikl_lanes_ok requires Bool.not(has_mtp) unconditionally and blocks batched MTP
 law ikl_lanes_allows_batched_mtp:
-  {ikl_lanes_ok(False{}, True{}, True{}) == True{} : Bool}
+  {ikl_lanes_ok(True{}, False{}, True{}, True{}) == True{} : Bool}
 
 def ikl_lanes_allows_batched_mtp():
+  {==}
+
+# promise: loads opting out via --moe-lanes off refuse multiple parallel lanes regardless of calibration or drafter.
+# harm: bypassing asked allows multi-lane HBM allocation and serving when single-lane execution was explicitly configured.
+# catches: asked check omitted in ikl_lanes_ok (returns True{} when asked is False{})
+law ikl_lanes_refuses_unasked:
+  for cal: Bool
+  for has_mtp: Bool
+  for mtp_batches: Bool
+  {ikl_lanes_ok(False{}, cal, has_mtp, mtp_batches) == False{} : Bool}
+
+def ikl_lanes_refuses_unasked(cal, has_mtp, mtp_batches):
   {==}
 
 # promise: calibrating Inkling 2 loads refuse multiple parallel lanes.
 # harm: allowing parallel lanes during calibration corrupts single-request activation or KV calibration state.
 # catches: calibrating guard omitted in ikl_lanes_ok (returns True{} when calibrating is True{})
 law ikl_lanes_refuses_calibrating:
+  for asked: Bool
   for has_mtp: Bool
   for mtp_batches: Bool
-  {ikl_lanes_ok(True{}, has_mtp, mtp_batches) == False{} : Bool}
+  {ikl_lanes_ok(asked, True{}, has_mtp, mtp_batches) == False{} : Bool}
 
-def ikl_lanes_refuses_calibrating(has_mtp, mtp_batches):
-  {==}
+def ikl_lanes_refuses_calibrating(asked, has_mtp, mtp_batches):
+  match asked:
+    case True{}: {==}
+    case False{}: {==}
 
 # promise: Inkling 2 loads with an unbatched drafter refuse multiple parallel lanes.
 # harm: admitting parallel lanes with an unbatched drafter dispatches single-stream recipes across active lanes.
 # catches: mtp_batches check dropped in ikl_lanes_ok (allows unbatched drafter when has_mtp is True{})
 law ikl_lanes_refuses_unbatched_mtp:
+  for asked: Bool
   for cal: Bool
-  {ikl_lanes_ok(cal, True{}, False{}) == False{} : Bool}
+  {ikl_lanes_ok(asked, cal, True{}, False{}) == False{} : Bool}
 
-def ikl_lanes_refuses_unbatched_mtp(cal):
-  match cal:
+def ikl_lanes_refuses_unbatched_mtp(asked, cal):
+  match asked cal:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: an engine that was already poisoned stays poisoned even if a later check passes drain_ok=True.
+# harm: clearing prior drain failure permits reuse of a device context with unknown in-flight launches.
+# catches: ikl_poison_next ignores was_poisoned and returns Bool.not(drain_ok)
+law ikl_poison_next_sticky:
+  for drain_ok: Bool
+  {ikl_poison_next(True{}, drain_ok) == True{} : Bool}
+
+def ikl_poison_next_sticky(drain_ok):
+  {==}
+
+# promise: any failed stream drain (drain_ok == False) marks the engine poisoned.
+# harm: failing to poison on drain failure allows subsequent lane admission on an undrained engine.
+# catches: ikl_poison_next returns False{} when drain_ok is False{}
+law ikl_poison_next_on_fail:
+  for prev: Bool
+  {ikl_poison_next(prev, False{}) == True{} : Bool}
+
+def ikl_poison_next_on_fail(prev):
+  match prev:
     case True{}: {==}
     case False{}: {==}
+
+# promise: a healthy engine whose recovery drain succeeds remains unpoisoned.
+# harm: unconditionally poisoning healthy engines aborts valid lane sessions on benign recoverable errors.
+# catches: ikl_poison_next returns True{} unconditionally
+law ikl_poison_next_healthy:
+  {ikl_poison_next(False{}, True{}) == False{} : Bool}
+
+def ikl_poison_next_healthy():
+  {==}
+
+# promise: device memory and streams may never be freed before teardown when stream drain fails.
+# harm: calling synDeviceFree or synStreamDestroy with undrained streams unmaps active DMA/compute buffers.
+# catches: ikl_device_may_free omits drained check
+law ikl_device_may_free_requires_drained:
+  for undrained: Bool
+  for edma: Bool
+  {ikl_device_may_free(False{}, undrained, edma) == False{} : Bool}
+
+def ikl_device_may_free_requires_drained(undrained, edma):
+  {==}
+
+# promise: device memory and streams may never be freed when upper layers flagged the device undrained.
+# harm: freeing HBM or streams despite an upper-layer undrained marker corrupts teardown state.
+# catches: ikl_device_may_free omits Bool.not(undrained) check
+law ikl_device_may_free_refuses_undrained:
+  for drained: Bool
+  for edma: Bool
+  {ikl_device_may_free(drained, True{}, edma) == False{} : Bool}
+
+def ikl_device_may_free_refuses_undrained(drained, edma):
+  match drained:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: device memory and streams may never be freed while EDMA transport may still have an active command.
+# harm: unmapping device buffers during active EDMA transfer causes bus errors or silent memory corruption.
+# catches: ikl_device_may_free omits Bool.not(edma_active) check
+law ikl_device_may_free_refuses_edma:
+  for drained: Bool
+  for undrained: Bool
+  {ikl_device_may_free(drained, undrained, True{}) == False{} : Bool}
+
+def ikl_device_may_free_refuses_edma(drained, undrained):
+  match drained undrained:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: when all streams drained cleanly, no undrained flag is set, and no EDMA transfer is active, freeing device memory is permitted.
+# harm: refusing memory release on clean teardown leaks HBM allocations until device destruction.
+# catches: ikl_device_may_free returns False{} unconditionally
+law ikl_device_may_free_allows_clean:
+  {ikl_device_may_free(True{}, False{}, False{}) == True{} : Bool}
+
+def ikl_device_may_free_allows_clean():
+  {==}
+
+def iklp_handoff_implies_dec(mf: Bool, cq: Bool, rel: Bool, dst: Bool) -> {Bool.or(Bool.not(Bool.and(mf, Bool.and(cq, Bool.and(rel, dst)))), mf) == True{} : Bool}:
+  match mf:
+    case True{}:
+      G.g_bool_or_true_r(Bool.not(Bool.and(True{}, Bool.and(cq, Bool.and(rel, dst)))))
+    case False{}:
+      {==}
+
+def iklp_handoff_false(mf: Bool) -> {Bool.and(mf, False{}) == False{} : Bool}:
+  G.g_bool_and_false_r(mf)
+
+# promise: card handoff for reuse never succeeds unless device memory and streams were safe to free.
+# harm: handing back the card after an undrained teardown lets the next loader open a wedged device.
+# catches: ikl_card_handoff_ok omits ikl_device_may_free check
+law ikl_card_handoff_implies_may_free:
+  for d: Bool
+  for u: Bool
+  for cq: Bool
+  for ed: Bool
+  for rel: Bool
+  for dst: Bool
+  {Bool.or(Bool.not(ikl_card_handoff_ok(d, u, cq, ed, rel, dst)), ikl_device_may_free(d, u, ed)) == True{} : Bool}
+
+def ikl_card_handoff_implies_may_free(d, u, cq, ed, rel, dst):
+  iklp_handoff_implies_dec(ikl_device_may_free(d, u, ed), cq, rel, dst)
+
+# promise: card handoff never succeeds when NIC firmware cores did not quiesce cleanly.
+# harm: handing back the card with active NIC cores risks use-after-release against pinned buffers.
+# catches: ikl_card_handoff_ok omits cores_quiet check
+law ikl_card_handoff_requires_cores_quiet:
+  for d: Bool
+  for u: Bool
+  for ed: Bool
+  for rel: Bool
+  for dst: Bool
+  {ikl_card_handoff_ok(d, u, False{}, ed, rel, dst) == False{} : Bool}
+
+def ikl_card_handoff_requires_cores_quiet(d, u, ed, rel, dst):
+  iklp_handoff_false(ikl_device_may_free(d, u, ed))
+
+# promise: card handoff never succeeds when synDeviceRelease fails.
+# harm: ignoring synDeviceRelease errors causes subsequent opens to collide with an unreleased device handle.
+# catches: ikl_card_handoff_ok omits release_ok check
+law ikl_card_handoff_requires_release:
+  for d: Bool
+  for u: Bool
+  for cq: Bool
+  for ed: Bool
+  for dst: Bool
+  {ikl_card_handoff_ok(d, u, cq, ed, False{}, dst) == False{} : Bool}
+
+def ikl_card_handoff_requires_release(d, u, cq, ed, dst):
+  %Equal.sym(Bool, Bool.and(cq, False{}), False{}, G.g_bool_and_false_r(cq)) : {Bool.and(ikl_device_may_free(d, u, ed), _) == False{} : Bool}
+  iklp_handoff_false(ikl_device_may_free(d, u, ed))
+
+# promise: card handoff never succeeds when synDestroy fails.
+# harm: ignoring synDestroy errors leaves the process Synapse runtime in an unconfirmed state across reloads.
+# catches: ikl_card_handoff_ok omits destroy_ok check
+law ikl_card_handoff_requires_destroy:
+  for d: Bool
+  for u: Bool
+  for cq: Bool
+  for ed: Bool
+  for rel: Bool
+  {ikl_card_handoff_ok(d, u, cq, ed, rel, False{}) == False{} : Bool}
+
+def ikl_card_handoff_requires_destroy(d, u, cq, ed, rel):
+  %Equal.sym(Bool, Bool.and(rel, False{}), False{}, G.g_bool_and_false_r(rel)) : {Bool.and(ikl_device_may_free(d, u, ed), Bool.and(cq, _)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(cq, False{}), False{}, G.g_bool_and_false_r(cq)) : {Bool.and(ikl_device_may_free(d, u, ed), _) == False{} : Bool}
+  iklp_handoff_false(ikl_device_may_free(d, u, ed))
+
+# promise: card handoff succeeds when drain, memory-free, core-quiesce, release, and destroy checks all pass.
+# harm: refusing handoff even on confirmed clean teardown permanently jams multi-model card sharing.
+# catches: ikl_card_handoff_ok returns False{} unconditionally
+law ikl_card_handoff_allows_confirmed:
+  {ikl_card_handoff_ok(True{}, False{}, True{}, False{}, True{}, True{}) == True{} : Bool}
+
+def ikl_card_handoff_allows_confirmed():
+  {==}
