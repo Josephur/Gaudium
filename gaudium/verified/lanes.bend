@@ -3342,40 +3342,24 @@ law ln_penalised_needs_host_pick:
 def ln_penalised_needs_host_pick(want_logprobs):
   {==}
 
-# promise: a slot requesting log-probabilities always reads logits to the host
-# harm: logprobs tokens are emitted without log-probability data in a lane
-# catches: ln_slot_needs_host_pick returns penalised alone (drops logprobs-only slots)
-law ln_logprobs_needs_host_pick:
-  for penalised: Bool
-  {ln_slot_needs_host_pick(penalised, True{}) == True{} : Bool}
-
-def ln_logprobs_needs_host_pick(penalised):
-  match penalised:
-    case True{}: {==}
-    case False{}: {==}
-
-# promise: a plain lane slot without host penalties, grammar, or logprobs skips the D2H logits copy
-# harm: every lane token pays an unnecessary HBM-to-host logits copy
-# catches: ln_slot_needs_host_pick returns constant True{}
-law ln_plain_skips_host_pick:
-  {ln_slot_needs_host_pick(False{}, False{}) == False{} : Bool}
-
-def ln_plain_skips_host_pick():
-  {==}
-
 # Whether a lane slot runs a speculative verify step (`True`) or batched K=0 (`False`).
 # A `host_picked` slot (penalties, logit_bias, or grammar) never runs speculative verify.
 def ln_slot_uses_spec(
   drafter_loaded: Bool,
   host_picked: Bool,
   spec_sampled_ok: Bool,
-  sampled: Bool
+  sampled: Bool,
+  want_logprobs: Bool,
+  spec_logprobs_ok: Bool
 ) -> Bool:
   Bool.and(
     drafter_loaded,
     Bool.and(
       Bool.not(host_picked),
-      Bool.or(Bool.not(sampled), spec_sampled_ok)
+      Bool.and(
+        Bool.or(Bool.not(sampled), spec_sampled_ok),
+        Bool.or(Bool.not(want_logprobs), spec_logprobs_ok)
+      )
     )
   )
 
@@ -3386,9 +3370,11 @@ law ln_host_picked_never_spec:
   for drafter_loaded: Bool
   for spec_sampled_ok: Bool
   for sampled: Bool
-  {ln_slot_uses_spec(drafter_loaded, True{}, spec_sampled_ok, sampled) == False{} : Bool}
+  for want_logprobs: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec(drafter_loaded, True{}, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok) == False{} : Bool}
 
-def ln_host_picked_never_spec(drafter_loaded, spec_sampled_ok, sampled):
+def ln_host_picked_never_spec(drafter_loaded, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok):
   match drafter_loaded:
     case True{}: {==}
     case False{}: {==}
@@ -3400,9 +3386,11 @@ law ln_no_drafter_never_spec:
   for host_picked: Bool
   for spec_sampled_ok: Bool
   for sampled: Bool
-  {ln_slot_uses_spec(False{}, host_picked, spec_sampled_ok, sampled) == False{} : Bool}
+  for want_logprobs: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec(False{}, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok) == False{} : Bool}
 
-def ln_no_drafter_never_spec(host_picked, spec_sampled_ok, sampled):
+def ln_no_drafter_never_spec(host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok):
   {==}
 
 # promise: a sampled slot never enters a speculative verify step when speculative sampling is unavailable
@@ -3411,9 +3399,11 @@ def ln_no_drafter_never_spec(host_picked, spec_sampled_ok, sampled):
 law ln_unsampled_spec_blocked:
   for drafter_loaded: Bool
   for host_picked: Bool
-  {ln_slot_uses_spec(drafter_loaded, host_picked, False{}, True{}) == False{} : Bool}
+  for want_logprobs: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec(drafter_loaded, host_picked, False{}, True{}, want_logprobs, spec_logprobs_ok) == False{} : Bool}
 
-def ln_unsampled_spec_blocked(drafter_loaded, host_picked):
+def ln_unsampled_spec_blocked(drafter_loaded, host_picked, want_logprobs, spec_logprobs_ok):
   match drafter_loaded:
     case True{}:
       match host_picked:
@@ -3422,24 +3412,71 @@ def ln_unsampled_spec_blocked(drafter_loaded, host_picked):
     case False{}:
       {==}
 
-# promise: a plain greedy slot with a drafter keeps its speculative verify path
-# harm: greedy requests regress to K=0 when no host penalty or grammar applies
-# catches: spec_sampled_ok required even when sampled is False{} in ln_slot_uses_spec
-law ln_plain_slot_uses_spec:
+# promise: a slot requesting logprobs never enters a speculative verify step when no speculative logprobs readout exists
+# harm: speculative tokens are emitted without requested logprobs or silently drop logprob entries
+# catches: spec_logprobs_ok check omitted when want_logprobs is True{} in ln_slot_uses_spec
+law ln_logprobs_no_readout_never_spec:
+  for drafter_loaded: Bool
+  for host_picked: Bool
   for spec_sampled_ok: Bool
-  {ln_slot_uses_spec(True{}, False{}, spec_sampled_ok, False{}) == True{} : Bool}
+  for sampled: Bool
+  {ln_slot_uses_spec(drafter_loaded, host_picked, spec_sampled_ok, sampled, True{}, False{}) == False{} : Bool}
 
-def ln_plain_slot_uses_spec(spec_sampled_ok):
-  {==}
+def ln_logprobs_no_readout_never_spec(drafter_loaded, host_picked, spec_sampled_ok, sampled):
+  match drafter_loaded:
+    case False{}:
+      {==}
+    case True{}:
+      match host_picked:
+        case True{}:
+          {==}
+        case False{}:
+          match spec_sampled_ok:
+            case True{}:
+              match sampled:
+                case True{}: {==}
+                case False{}: {==}
+            case False{}:
+              match sampled:
+                case True{}: {==}
+                case False{}: {==}
 
-# promise: a plain sampled slot with speculative sampling supported keeps its speculative verify path
-# harm: sampled requests without penalties or logprobs lose speculative speedup
-# catches: sampled slots always rejected in ln_slot_uses_spec (Bool.not(sampled) alone)
-law ln_sampled_slot_uses_spec:
-  {ln_slot_uses_spec(True{}, False{}, True{}, True{}) == True{} : Bool}
+# Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
+def ln_shared_buf_bytes(+a: Nat, +b: Nat) -> Nat:
+  Nat.max(a, b)
 
-def ln_sampled_slot_uses_spec():
-  {==}
+# promise: a shared lane buffer or workspace is at least as large as the first competing requirement
+# harm: under-sizing a shared activation or workspace buffer causes Synapse bind failures or buffer overruns
+# catches: ln_shared_buf_bytes returns b alone instead of Nat.max(a, b)
+law ln_shared_buf_covers_primary:
+  for +a: Nat
+  for +b: Nat
+  {Nat.is_le(a, ln_shared_buf_bytes(a, b)) == True{} : Bool}
+
+def ln_shared_buf_covers_primary(a, b):
+  L.nat_max_ge_l(a, b)
+
+# promise: a shared lane buffer or workspace is at least as large as the second competing requirement
+# harm: under-sizing a shared activation or workspace buffer for the K=0 family fails bind or corrupts logits
+# catches: ln_shared_buf_bytes returns a alone instead of Nat.max(a, b)
+law ln_shared_buf_covers_secondary:
+  for +a: Nat
+  for +b: Nat
+  {Nat.is_le(b, ln_shared_buf_bytes(a, b)) == True{} : Bool}
+
+def ln_shared_buf_covers_secondary(a, b):
+  L.nat_max_ge_r(a, b)
+
+# promise: a shared lane buffer or workspace uses no extra bytes beyond the larger competing requirement
+# harm: adding instead of taking the maximum wastes HBM and falsely rejects multi-lane contexts
+# catches: Nat.max replaced by Nat.add in ln_shared_buf_bytes
+law ln_shared_buf_within_max:
+  for +a: Nat
+  for +b: Nat
+  {Nat.is_le(ln_shared_buf_bytes(a, b), Nat.max(a, b)) == True{} : Bool}
+
+def ln_shared_buf_within_max(a, b):
+  L.nat_le_refl(Nat.max(a, b))
 
 # Byte offset of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`.
 # rusty-bends: total

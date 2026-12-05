@@ -330,12 +330,14 @@ Serve options:
                         prompt is in, 0.6 GiB, covers a long generation after it)
   --parallel <N>        Requests a model runs at once (default: 1; at most 16): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
-                        reuse), the decoding lanes stepped together in one launch that
-                        reads the weights once. Every stream is token-identical to the
-                        same request run alone. Further requests wait in arrival order;
-                        a request with images runs alone; one with sampling penalties,
-                        logit_bias, structured output or logprobs decodes in its lane
-                        at K = 0 alongside other lanes. Each lane holds the full
+                        reuse), the decoding lanes in each compatible group
+                        (speculative verify or K = 0) stepped together in one launch
+                        that reads the weights once. Every stream is token-identical
+                        to the same request run alone. Further requests wait in
+                        arrival order; a request with images runs alone; one with
+                        sampling penalties, logit_bias, structured output or logprobs
+                        decodes in its lane at K = 0 alongside other K = 0 lanes.
+                        Each lane holds the full
                         context (--max-ctx / --model-ctx): a load that cannot plan N
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the

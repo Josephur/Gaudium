@@ -432,7 +432,7 @@ fn collect_act_specs(
         }
         act_specs
             .entry(name)
-            .and_modify(|prev| *prev = (*prev).max(bytes))
+            .and_modify(|prev| *prev = crate::core::lanes::shared_buf_bytes(*prev, bytes))
             .or_insert(bytes);
     }
 }
@@ -477,7 +477,7 @@ fn compile_family_recipes(
             built += 1;
         }
         if cache_keys.is_none() || resident_keys.contains(key) {
-            max_ws = max_ws.max(r.ws_size);
+            max_ws = crate::core::lanes::shared_buf_bytes(max_ws, r.ws_size);
             eager.push((key.clone(), r));
         }
     }
@@ -614,7 +614,7 @@ impl LanePlan {
                 driver_version,
                 compile_all,
             )?;
-            max_ws = max_ws.max(kws);
+            max_ws = crate::core::lanes::shared_buf_bytes(max_ws, kws);
             hits += kh;
             built += kb;
             k0_eager = ke;
@@ -1731,7 +1731,9 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         host_picked,
         spec_sampled_ok,
         sampled,
-    ) && crate::verified::lp_path_keeps(want_logprobs, false);
+        want_logprobs,
+        false,
+    );
     let mut eos = eng.spec.eos_token_ids.clone();
     for &tok in &params.extra_eos_ids {
         if !eos.contains(&tok) {
@@ -3599,12 +3601,18 @@ mod tests {
         assert!(slot_needs_host_pick(false, true));
         assert!(slot_needs_host_pick(true, true));
 
-        assert!(!slot_uses_spec(false, false, true, false));
-        assert!(!slot_uses_spec(true, true, true, false));
-        assert!(!slot_uses_spec(true, true, true, true));
-        assert!(!slot_uses_spec(true, false, false, true));
-        assert!(slot_uses_spec(true, false, false, false));
-        assert!(slot_uses_spec(true, false, true, true));
+        assert!(!slot_uses_spec(false, false, true, false, false, false));
+        assert!(!slot_uses_spec(true, true, true, false, false, false));
+        assert!(!slot_uses_spec(true, true, true, true, false, false));
+        assert!(!slot_uses_spec(true, false, false, true, false, false));
+        assert!(!slot_uses_spec(true, false, true, true, true, false));
+        assert!(slot_uses_spec(true, false, false, false, false, false));
+        assert!(slot_uses_spec(true, false, true, true, false, false));
+        assert!(slot_uses_spec(true, false, true, true, true, true));
+
+        assert_eq!(crate::core::lanes::shared_buf_bytes(0, 512), 512);
+        assert_eq!(crate::core::lanes::shared_buf_bytes(1024, 512), 1024);
+        assert_eq!(crate::core::lanes::shared_buf_bytes(256, 256), 256);
 
         let vocab = 151_936u64;
         let batch = 4u64;
