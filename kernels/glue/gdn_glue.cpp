@@ -174,7 +174,8 @@ static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gd
     "gaudium_accept_tree", "gaudium_tree_ids", "gaudium_tree_cand", "gaudium_mtp_topk1", "gaudium_mtp_topk2", "gaudium_tree_plan", "gaudium_zero", "gaudium_fused_add_norm", "gaudium_gdn_vrec", "gaudium_gdn_vcommit",
     "gaudium_moe_route", "gaudium_moe_act", "gaudium_moe_slot_gate", "gaudium_moe_expand", "gaudium_moe_expand2", "gaudium_moe_expandd", "gaudium_moe_pack_ids", "gaudium_moe_hot", MOE_W4_GUIDS, "gaudium_qsa_prep", "gaudium_qsa_commit", "gaudium_qsa_score", "gaudium_qsa_select", "gaudium_qsa_gather", "gaudium_qsa_sp_softmax", "gaudium_qsa_sp_out", "gaudium_attn128_prep", "gaudium_attn128_post", "gaudium_attn128_combine",
     "gaudium_hc_norm", "gaudium_hc_mix", "gaudium_hc_combine", "gaudium_hc_comb_norm", "gaudium_ple_gate", "gaudium_ple_conv", "gaudium_ple_sync",
-    "gaudium_fused_add_norm_fp8", "gaudium_gdn_post_fp8", "gaudium_attn_post_f32_fp8"};   // qwen4_exp + fused FP8 decode
+    "gaudium_fused_add_norm_fp8", "gaudium_gdn_post_fp8", "gaudium_attn_post_f32_fp8",
+    "gaudium_moe_idx_gu", "gaudium_moe_idx_gu_fp8", "gaudium_moe_idx_dn", "gaudium_moe_idx_dn_fp8", "gaudium_moe_idx_sum"};   // qwen4_exp + fused FP8 decode + indexed TPC MoE
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -1624,7 +1625,8 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const Tensor& w2 = p->outputTensors[3];
         if (p->outputTensors[1].geometry.maxSizes[0] != K || p->outputTensors[2].geometry.maxSizes[0] != E || w2.geometry.dims != 3 || w2.geometry.maxSizes[0] != E / 2 + 64 || w2.geometry.maxSizes[1] != 2 || w2.geometry.maxSizes[2] != T
             || p->outputTensors[4].geometry.maxSizes[0] != K) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-        return simple(sg ? 2 : 1, 5, in, ot, T, sg ? "GAUDIUM_MOEROUTESG_ELF" : "GAUDIUM_MOEROUTE_ELF", {(uint32_t)K});
+        const uint32_t flags = node_u32(p, 0);
+        return simple(sg ? 2 : 1, 5, in, ot, T, sg ? "GAUDIUM_MOEROUTESG_ELF" : "GAUDIUM_MOEROUTE_ELF", {(uint32_t)K, flags});
     }
     if (g == "gaudium_moe_act") {   // g, u bf16 {NB F, T}, wd2 f32 {NE/2 + 64, 2, T} -> a bf16 {NB F, T}; node param: F (channels per block); index space {NB, T}
         const TensorDataType in[3] = {DATA_BF16, DATA_BF16, DATA_F32}, ot[1] = {DATA_BF16};
@@ -1642,6 +1644,110 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1);
         out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = F; out->kernel.scalarParams[1] = first;
         return put_elf(out, "GAUDIUM_MOEACT_ELF");
+    }
+    if (g == "gaudium_moe_idx_gu" || g == "gaudium_moe_idx_gu_fp8") {
+        const bool fp8 = (g == "gaudium_moe_idx_gu_fp8");
+        const uint32_t nin = fp8 ? 4 : 3;
+        if (p->inputTensorNr != nin) { p->inputTensorNr = nin; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in3[3] = {DATA_BF16, DATA_I32, DATA_BF16};
+        const TensorDataType in4[4] = {DATA_BF16, DATA_I32, DATA_F8_143, DATA_F32};
+        const TensorDataType ot[1]  = {DATA_F32};
+        if (!all_dtype(p, fp8 ? in4 : in3, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t H  = p->inputTensors[0].geometry.maxSizes[0];
+        const uint64_t T  = p->inputTensors[0].geometry.maxSizes[1];
+        const uint64_t K  = p->inputTensors[1].geometry.maxSizes[0];
+        const uint64_t EF = p->outputTensors[0].geometry.maxSizes[0];
+        const uint64_t NE = p->inputTensors[2].geometry.maxSizes[2];
+        const uint64_t h_align = fp8 ? 256 : 128;
+        if (H == 0 || H % h_align || H > 4096 || EF == 0 || EF % 64 || K == 0 || K > 12 || NE == 0 || T == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[1].geometry.maxSizes[1] != T ||
+            p->inputTensors[2].geometry.dims != 3 ||
+            p->inputTensors[2].geometry.maxSizes[0] != H ||
+            p->inputTensors[2].geometry.maxSizes[1] != 2 * EF)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (fp8 && (p->inputTensors[3].geometry.dims != 2 ||
+                    p->inputTensors[3].geometry.maxSizes[0] != 2 * EF ||
+                    p->inputTensors[3].geometry.maxSizes[1] != NE))
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->outputTensors[0].geometry.dims != 3 ||
+            p->outputTensors[0].geometry.maxSizes[1] != K ||
+            p->outputTensors[0].geometry.maxSizes[2] != T)
+            return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 3;
+        out->indexSpaceGeometry[0] = EF / 64;
+        out->indexSpaceGeometry[1] = K;
+        out->indexSpaceGeometry[2] = T;
+        for (uint32_t i = 0; i < nin; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, fp8 ? "GAUDIUM_MOEIDXGU8_ELF" : "GAUDIUM_MOEIDXGU_ELF");
+    }
+    if (g == "gaudium_moe_idx_dn" || g == "gaudium_moe_idx_dn_fp8") {
+        const bool fp8 = (g == "gaudium_moe_idx_dn_fp8");
+        const uint32_t nin = fp8 ? 4 : 3;
+        if (p->inputTensorNr != nin) { p->inputTensorNr = nin; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in3[3] = {DATA_F32, DATA_I32, DATA_BF16};
+        const TensorDataType in4[4] = {DATA_F32, DATA_I32, DATA_F8_143, DATA_F32};
+        const TensorDataType ot[1]  = {DATA_F32};
+        if (!all_dtype(p, fp8 ? in4 : in3, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t EF = p->inputTensors[0].geometry.maxSizes[0];
+        const uint64_t K  = p->inputTensors[0].geometry.maxSizes[1];
+        const uint64_t T  = p->inputTensors[0].geometry.maxSizes[2];
+        const uint64_t H  = p->outputTensors[0].geometry.maxSizes[0];
+        const uint64_t NE = p->inputTensors[2].geometry.maxSizes[2];
+        const uint64_t ef_align = fp8 ? 256 : 128;
+        if (EF == 0 || EF % ef_align || EF > 4096 || H == 0 || H % 64 || K == 0 || K > 12 || NE == 0 || T == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[1].geometry.maxSizes[0] != K ||
+            p->inputTensors[1].geometry.maxSizes[1] != T ||
+            p->inputTensors[2].geometry.dims != 3 ||
+            p->inputTensors[2].geometry.maxSizes[0] != EF ||
+            p->inputTensors[2].geometry.maxSizes[1] != H)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (fp8 && (p->inputTensors[3].geometry.dims != 2 ||
+                    p->inputTensors[3].geometry.maxSizes[0] != H ||
+                    p->inputTensors[3].geometry.maxSizes[1] != NE))
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->outputTensors[0].geometry.dims != 3 ||
+            p->outputTensors[0].geometry.maxSizes[1] != K ||
+            p->outputTensors[0].geometry.maxSizes[2] != T)
+            return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 3;
+        out->indexSpaceGeometry[0] = H / 64;
+        out->indexSpaceGeometry[1] = K;
+        out->indexSpaceGeometry[2] = T;
+        for (uint32_t i = 0; i < nin; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, fp8 ? "GAUDIUM_MOEIDXDN8_ELF" : "GAUDIUM_MOEIDXDN_ELF");
+    }
+    if (g == "gaudium_moe_idx_sum") {
+        const TensorDataType in[3] = {DATA_F32, DATA_F32, DATA_BF16}, ot[1] = {DATA_BF16};
+        if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint64_t H = p->inputTensors[0].geometry.maxSizes[0];
+        const uint64_t K = p->inputTensors[0].geometry.maxSizes[1];
+        const uint64_t T = p->inputTensors[0].geometry.maxSizes[2];
+        if (H == 0 || H % 128 || K == 0 || K > 12 || T == 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->inputTensors[1].geometry.maxSizes[0] != K ||
+            p->inputTensors[1].geometry.maxSizes[1] != T ||
+            p->inputTensors[2].geometry.maxSizes[0] != H ||
+            p->inputTensors[2].geometry.maxSizes[1] != T)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (p->outputTensors[0].geometry.maxSizes[0] != H ||
+            p->outputTensors[0].geometry.maxSizes[1] != T)
+            return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 2;
+        out->indexSpaceGeometry[0] = H / 128;
+        out->indexSpaceGeometry[1] = T;
+        for (int i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], -1);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, "GAUDIUM_MOEIDXSUM_ELF");
     }
     { bool handled = false; GlueCodeReturn r = moe_w4_glue(g, p, out, handled); if (handled) return r; }   // W4L / W8 experts (moe_w4_glue.inc)
     return GLUE_NODE_NOT_FOUND;

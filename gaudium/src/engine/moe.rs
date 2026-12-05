@@ -163,6 +163,11 @@ const MOE_FLAGS_CALC_AMAX: u32 = 1 << 2;
 
 /// Most rows one expert-select node carries in a decode-step pass (see the module docs).
 pub const MOE_GROUP_ROWS: u64 = 8;
+/// Preferred chunk size for Qwen4-MoE prefill `moe_bf16` / `moe_hf8` passes (validated through
+/// `verified::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
+pub const Q4_MOE_PREFILL_CHUNK: u64 = 64;
+/// Upper bound on `ceil(rows / chunk_size)` per expert for Qwen4-MoE vendor MoE chunking.
+pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
 
 /// The `ne` experts of one stacked persistent tensor `{d0, d1, ne}` as per-expert views
 /// `{d0, d1}`: a split along the expert axis and a reshape each (workspace intermediates the
@@ -532,11 +537,24 @@ fn append_routed_experts(
             (ids, Vec::new())
         };
         let ex = if packed { &own } else { &experts };
+        let n_exp = (ex.len() / 2) as u64;
+        let chunk_size = if spec.family == ModelFamily::Qwen4Moe && !packed && !stage {
+            crate::verified::q4_moe_chunk_size(
+                rows,
+                n_exp,
+                Q4_MOE_PREFILL_CHUNK,
+                Q4_MOE_MAX_CHUNKS_PER_EXPERT,
+            ) as u32
+        } else {
+            0
+        };
         let mp = MoeParamsV4 {
             activation: MOE_ACTIVATION_MODE_SILU,
             experts_min: 0,
-            experts_max: (ex.len() / 2) as u32 - 1,
+            experts_max: n_exp as u32 - 1,
             flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
+            total_experts: if chunk_size > 0 { n_exp as u32 } else { 0 },
+            chunk_size,
             ..MoeParamsV4::default()
         };
         let mut inputs = vec![h, ids, w];
@@ -812,11 +830,23 @@ fn append_routed_experts_fp8(
         gb.op_split(format!("{lpfx}rx_rwb_sp"), rwb, &rwbs, 1);
         (xs, rids, rwbs, outs)
     };
+    let chunk_size = if spec.family == ModelFamily::Qwen4Moe {
+        crate::verified::q4_moe_chunk_size(
+            t,
+            ne,
+            Q4_MOE_PREFILL_CHUNK,
+            Q4_MOE_MAX_CHUNKS_PER_EXPERT,
+        ) as u32
+    } else {
+        0
+    };
     let mp = MoeParamsV4 {
         activation: MOE_ACTIVATION_MODE_SILU,
         experts_min: 0,
         experts_max: (ne - 1) as u32,
         flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
+        total_experts: if chunk_size > 0 { ne as u32 } else { 0 },
+        chunk_size,
         ..Default::default()
     };
     for i in 0..n_groups as usize {
@@ -886,6 +916,107 @@ fn append_routed_experts_amax(
         &inputs,
         &[r_out, amax],
         crate::synapse::ops::as_param_bytes(&mp),
+    );
+}
+
+/// Maximum batch rows for direct 24-TPC indexed routed-MoE matvec (covers K=0 decode and
+/// speculative verify widths; wider prefill tiles use the MME `moe_bf16` / `moe_hf8` node).
+pub const Q4_TPC_MOE_MAX_ROWS: u64 = 32;
+/// Maximum `hidden` / `moe_intermediate` width staged in static VLM by `moe_idx_gaudi2.c` (`32 * 128`).
+pub const Q4_TPC_MOE_VLM_CAP: u64 = 4096;
+/// Maximum experts-per-token `K` accepted by the `gaudium_moe_idx_*` glue.
+pub const Q4_TPC_MOE_MAX_K: u64 = 12;
+
+/// Direct 24-TPC indexed routed-MoE pass (`gaudium_moe_idx_gu[_fp8]` -> `gaudium_moe_idx_dn[_fp8]`
+/// -> `gaudium_moe_idx_sum`) reading only the `K` selected experts from the stacked `EW12` / `EW3`
+/// tensors in place and fusing the shared-expert residual add `mo + r -> sr`.
+#[allow(clippy::too_many_arguments)]
+fn append_tpc_indexed_experts(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    fp8: bool,
+) {
+    let hid = spec.hidden;
+    let ne = spec.n_experts;
+    let ek = spec.experts_per_tok;
+    let ef = spec.moe_intermediate;
+    let act = gb.add_intermediate(format!("{lpfx}idx_act"), SynDataType::Float, &[ef, ek, t]);
+    let yp = gb.add_intermediate(format!("{lpfx}idx_yp"), SynDataType::Float, &[hid, ek, t]);
+    if fp8 {
+        let ew12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12"),
+            SynDataType::Fp8_143,
+            &[hid, 2 * ef, ne],
+        );
+        let s12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12_scale"),
+            SynDataType::Float,
+            &[2 * ef, ne],
+        );
+        let ew3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3"),
+            SynDataType::Fp8_143,
+            &[ef, hid, ne],
+        );
+        let s3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3_scale"),
+            SynDataType::Float,
+            &[hid, ne],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_gu_fp8",
+            format!("{lpfx}moe_idx_gu"),
+            &[h2, rid, ew12, s12],
+            &[act],
+            &[],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_dn_fp8",
+            format!("{lpfx}moe_idx_dn"),
+            &[act, rid, ew3, s3],
+            &[yp],
+            &[],
+        );
+    } else {
+        let ew12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12"),
+            SynDataType::Bf16,
+            &[hid, 2 * ef, ne],
+        );
+        let ew3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3"),
+            SynDataType::Bf16,
+            &[ef, hid, ne],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_gu",
+            format!("{lpfx}moe_idx_gu"),
+            &[h2, rid, ew12],
+            &[act],
+            &[],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_dn",
+            format!("{lpfx}moe_idx_dn"),
+            &[act, rid, ew3],
+            &[yp],
+            &[],
+        );
+    }
+    gb.add_node(
+        "gaudium_moe_idx_sum",
+        format!("{lpfx}moe_idx_sum"),
+        &[yp, rw, mo],
+        &[sr],
+        &[],
     );
 }
 
@@ -966,12 +1097,13 @@ pub(crate) fn append_moe_sublayer_with(
     let rwd = buf(gb, format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
     let rw2 = buf(gb, format!("{lpfx}rw2"), SynDataType::Float, &[ne / 2 + 64, 2, t]);
     let rwb = buf(gb, format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
+    let route_flags = u32_params(&[if routed { 1u32 } else { 0u32 }]);
     gb.add_node(
         "gaudium_moe_route",
         format!("{lpfx}route"),
         &[rl, sgl],
         &[rid, rw, rwd, rw2, rwb],
-        &[],
+        &route_flags,
     );
 
     // m = silu(g) * u * w per selected block, zeros elsewhere. Dense-masked: block 0 = expert 0.
@@ -1002,21 +1134,46 @@ pub(crate) fn append_moe_sublayer_with(
     let mut mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
 
     if routed && include_routed {
-        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-        match moe_mode {
-            crate::verified::Q4MoeMode::Q4MoeHf8Static => {
-                append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
+        let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
+        let align = if fp8_routed { 256 } else { 128 };
+        let all_resident = spec.moe_slots.spill(ne).is_none()
+            && !trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
+        let use_tpc_idx = spec.family == ModelFamily::Qwen4Moe
+            && crate::verified::q4_use_tpc_indexed_moe(
+                routed,
+                all_resident,
+                keep_cal,
+                t,
+                Q4_TPC_MOE_MAX_ROWS,
+                hid,
+                ef,
+                ek,
+                Q4_TPC_MOE_MAX_K,
+                ne,
+                align,
+                Q4_TPC_MOE_VLM_CAP,
+            );
+        if use_tpc_idx {
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            append_tpc_indexed_experts(gb, spec, h2, rid, rw, mo, sr, wpfx, lpfx, t, fp8_routed);
+            mo = sr;
+        } else {
+            let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+            match moe_mode {
+                crate::verified::Q4MoeMode::Q4MoeHf8Static => {
+                    append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
+                }
+                crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
+                    append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
+                }
+                crate::verified::Q4MoeMode::Q4MoeBf16 => {
+                    append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
+                }
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
-                append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
-            }
-            crate::verified::Q4MoeMode::Q4MoeBf16 => {
-                append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
-            }
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
+            mo = sr;
         }
-        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
-        gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
-        mo = sr;
     }
 
     mo
@@ -1717,5 +1874,17 @@ pub(crate) mod tests {
         // and the routed recipe of a layer that holds every expert
         let rx = build_prefill_routed_graph(&spec, 256, false);
         assert_eq!(rx.persistent_tensor_specs().iter().find(|s| s.0 == "L_EW12").unwrap().2, vec![2048, 1024, 256]);
+    }
+
+    #[test]
+    fn q4_moe_chunk_size_pins_current_tuning() {
+        use crate::verified::q4_moe_chunk_size;
+        // Today's preferred 64-row prefill chunk on Qwen4-35B-A3B (T=2048, NE=256, max_ratio=32).
+        assert_eq!(q4_moe_chunk_size(2048, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
+        assert_eq!(q4_moe_chunk_size(64, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
+        // Unaligned chunk, chunk > tile, and ratio > max_ratio fall back to 0 (vendor default).
+        assert_eq!(q4_moe_chunk_size(2048, 256, 65, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
+        assert_eq!(q4_moe_chunk_size(32, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
+        assert_eq!(q4_moe_chunk_size(2049, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
     }
 }

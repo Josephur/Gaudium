@@ -38,6 +38,13 @@ pub const PLE_CONV_TAPS: u64 = 4;
 pub const PLE_CONV_DILATION: u64 = 3;
 /// RMSNorm epsilon `gaudium_hc_norm` and `gaudium_hc_comb_norm` are built with.
 pub const HC_NORM_EPS: f64 = 1e-6;
+/// Chunk width (rows) of the MME GDN prefill recurrence.
+pub const Q4_GDN_CHUNK: u64 = crate::engine::qwen3::prefill::GDN_CHUNK;
+/// Maximum active KV chunks (× 4096 tokens = 16,384) handled by chunked masked QSA prefill
+/// before falling back to gathered sparse QSA.
+pub const Q4_QSA_CHUNKED_MAX_CHUNKS: u64 = 4;
+/// Maximum tile width for the gathered-QSA prefill fallback past `Q4_QSA_CHUNKED_MAX_CHUNKS`.
+pub const Q4_QSA_GATHER_TILE: u64 = 64;
 
 /// History rows of the PLE conv state for the kernel's geometry (`verified::q4_ple_conv_state_len`).
 pub fn ple_state_rows() -> u64 {
@@ -59,18 +66,34 @@ pub const QWEN4_BASE_ELFS: &[&str] = &[
     "GAUDIUM_APOSTF_G2Q8_ELF",
     "GAUDIUM_QSAPREP_ELF",
     "GAUDIUM_QSASCORE_ELF",
+    "GAUDIUM_QSASEL_ELF",
     "GAUDIUM_QSASELB_ELF",
     "GAUDIUM_QSAGATHER_ELF",
     "GAUDIUM_QSASPSOFT_ELF",
     "GAUDIUM_QSASPOUT_ELF",
+    "GAUDIUM_ASOFTCXQ_ELF",
+    "GAUDIUM_ACOMB_PAIR_ELF",
     // GDN linear attention (16K / 32V / 128D)
     "GAUDIUM_PREPS_K16R2_ELF",
     "GAUDIUM_PREPSD_K16R2_ELF",
+    "GAUDIUM_PREPA_K16R2_ELF",
+    "GAUDIUM_PREPB_K16R2_ELF",
     "GAUDIUM_GATE_ELF",
+    "GAUDIUM_GATEC_ELF",
     "GAUDIUM_GDNS_ELF",
+    "GAUDIUM_CHUNK_ELF",
+    "GAUDIUM_SOLVE_ELF",
+    "GAUDIUM_RELAY_ELF",
+    "GAUDIUM_RELAYS_ELF",
+    "GAUDIUM_POSTA_ELF",
     // MoE
     "GAUDIUM_MOEROUTESG_ELF",
     "GAUDIUM_MOEACT_ELF",
+    "GAUDIUM_MOEIDXGU_ELF",
+    "GAUDIUM_MOEIDXGU8_ELF",
+    "GAUDIUM_MOEIDXDN_ELF",
+    "GAUDIUM_MOEIDXDN8_ELF",
+    "GAUDIUM_MOEIDXSUM_ELF",
 ];
 
 /// Returns all kernel ELF env-var keys required for a Qwen4 configuration (and optional DFlash2).
@@ -102,9 +125,11 @@ pub fn qwen4_required_elfs_with(
     if sigmoid {
         elfs.push("GAUDIUM_POST_K16R2S_ELF");
         elfs.push("GAUDIUM_POSTD_K16R2S_ELF");
+        elfs.push("GAUDIUM_POSTB_K16R2S_ELF");
     } else {
         elfs.push("GAUDIUM_POST_K16R2_ELF");
         elfs.push("GAUDIUM_POSTD_K16R2_ELF");
+        elfs.push("GAUDIUM_POSTB_K16R2_ELF");
     }
     if gdn_fast {
         elfs.push("GAUDIUM_GDNV_ELF");
@@ -595,6 +620,7 @@ fn append_q4_gdn_sublayer_cal(
     keep_cal: bool,
 ) -> TensorId {
     let hid = spec.hidden;
+    let hk = spec.gdn_k_heads;
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     let qkv = spec.gdn_qkv_dim();
@@ -630,65 +656,13 @@ fn append_q4_gdn_sublayer_cal(
         gb.add_persistent_tensor(format!("{spfx}cs_in"), SynDataType::Float, &[qkv, 3, ns]);
     let cs_out =
         gb.add_persistent_tensor(format!("{spfx}cs_out"), SynDataType::Float, &[qkv, 3]);
-    let ck_slots = if write_ckpt { t } else { 1 };
-    let cs_ckpt = gb.add_persistent_tensor(
-        format!("{spfx}cs_ckpt"),
-        SynDataType::Float,
-        &[qkv, 3, ck_slots],
-    );
-
-    let q = gb.add_intermediate(format!("{spfx}q"), SynDataType::Float, &[dl, hv, t]);
-    let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Float, &[dl, hv, t]);
-    let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Float, &[dl, hv, t]);
-    // the two kernels read their flags differently: `gaudium_gdn_prep` writes `cs_ckpt` on bit 1
-    // (bit 0 adds the conv bias, which this model does not have), `gaudium_gdn_f32` writes its
-    // per-row state checkpoints on bit 0
-    let prep_flag = u32_params(&[if write_ckpt { 2u32 } else { 0u32 }]);
-    let ck_flag = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
-    gb.add_node(
-        "gaudium_gdn_prep",
-        format!("{spfx}gdn_prep"),
-        &[qkvz, conv_w, cs_in, conv_b, slot],
-        &[q, k, v, cs_out, cs_ckpt],
-        &prep_flag,
-    );
-
     let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), SynDataType::Float, &[hvp]);
     let dt_bias =
         gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), SynDataType::Float, &[hvp]);
-    let eg = gb.add_intermediate(format!("{spfx}eg"), SynDataType::Float, &[hvp, t]);
-    let beta = gb.add_intermediate(format!("{spfx}beta"), SynDataType::Float, &[hvp, t]);
-    gb.add_node(
-        "gaudium_gdn_gate",
-        format!("{spfx}gdn_gate"),
-        &[ba, a_log, dt_bias],
-        &[eg, beta],
-        &[],
-    );
-
     let s_in =
         gb.add_persistent_tensor(format!("{spfx}S_in"), SynDataType::Float, &[64, 256, hv, ns]);
     let s_out =
         gb.add_persistent_tensor(format!("{spfx}S_out"), SynDataType::Float, &[64, 256, hv]);
-    let s_ckpt = gb.add_persistent_tensor(
-        format!("{spfx}S_ckpt"),
-        SynDataType::Float,
-        &[64, 256, hv, ck_slots],
-    );
-    let o = gb.add_intermediate(format!("{spfx}o"), SynDataType::Float, &[dl, hv, t]);
-    let gdn_op = if gdn_fast && t <= 32 {
-        "gaudium_gdn_f32v"
-    } else {
-        "gaudium_gdn_f32"
-    };
-    gb.add_node(
-        gdn_op,
-        format!("{spfx}gdn"),
-        &[s_in, q, k, v, eg, beta, slot],
-        &[o, s_out, s_ckpt],
-        &ck_flag,
-    );
-
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
     let core = if keep_cal {
@@ -696,15 +670,137 @@ fn append_q4_gdn_sublayer_cal(
     } else {
         gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
     };
-    // Flag bit 10 (1024) selects the sigmoid-gate K<hk>R<rep>S build in gdn_glue.cpp.
-    let post_flag = u32_params(&[if sigmoid { 1u32 << 10 } else { 0u32 }]);
-    gb.add_node(
-        "gaudium_gdn_post",
-        format!("{spfx}gdn_post"),
-        &[o, qkvz, norm_w],
-        &[core],
-        &post_flag,
-    );
+
+    if crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt) {
+        let c = Q4_GDN_CHUNK;
+        let nchk = crate::verified::q4_gdn_chunk_count(t, c);
+        let f32t = SynDataType::Float;
+        let cs_ckpt = gb.add_intermediate(format!("{spfx}cs_ckpt"), f32t, &[qkv, 3, 1]);
+        let y = gb.add_intermediate(format!("{spfx}y"), f32t, &[dl, t, 2 * hk]);
+        let q = gb.add_intermediate(format!("{spfx}q"), f32t, &[dl, c, hv, nchk]);
+        let k = gb.add_intermediate(format!("{spfx}k"), f32t, &[dl, c, hv, nchk]);
+        let v = gb.add_intermediate(format!("{spfx}v"), f32t, &[dl, c, hv, nchk]);
+        // bit 5: chunked layout, bit 6: row-parallel build, high 16 bits: chunk size C
+        let pf = 32u32 | ((c as u32) << 16) | 64u32;
+        gb.add_node(
+            "gaudium_gdn_prepa",
+            format!("{spfx}gdn_prepa"),
+            &[qkvz, conv_w, cs_in, conv_b, slot],
+            &[y, v, cs_out, cs_ckpt],
+            &u32_params(&[pf]),
+        );
+        gb.add_node(
+            "gaudium_gdn_prepb",
+            format!("{spfx}gdn_prepb"),
+            &[y],
+            &[q, k],
+            &u32_params(&[c as u32]),
+        );
+        let gate = gb.add_intermediate(format!("{spfx}gb"), f32t, &[128, t]);
+        gb.add_node(
+            "gaudium_gdn_gate",
+            format!("{spfx}gdn_gate"),
+            &[ba, a_log, dt_bias],
+            &[gate],
+            &u32_params(&[c as u32]),
+        );
+        let s0 = gb.add_intermediate(format!("{spfx}mS0"), f32t, &[128, 128, hv, 1]);
+        gb.add_node(
+            "gaudium_gdn_relayout",
+            format!("{spfx}relay_in"),
+            &[s_in, slot],
+            &[s0],
+            &u32_params(&[0u32]),
+        );
+        let (x_all, s_last) =
+            crate::engine::qwen3::prefill::append_chunk_core(gb, spfx, c, nchk, hv, s0, q, k, v, gate);
+        gb.add_node(
+            "gaudium_gdn_relayout",
+            format!("{spfx}relay_out"),
+            &[s_last],
+            &[s_out],
+            &u32_params(&[1u32]),
+        );
+        let rn = gb.add_intermediate(format!("{spfx}rn"), f32t, &[64, t, hv]);
+        gb.add_node(
+            "gaudium_gdn_posta",
+            format!("{spfx}gdn_posta"),
+            &[x_all],
+            &[rn],
+            &u32_params(&[c as u32]),
+        );
+        // Node param bit 30 selects the sigmoid-gate postb build (`GAUDIUM_POSTB_K16R2S_ELF`).
+        let postb_param = (c as u32) | if sigmoid { 1u32 << 30 } else { 0u32 };
+        gb.add_node(
+            "gaudium_gdn_postb",
+            format!("{spfx}gdn_postb"),
+            &[x_all, qkvz, norm_w, rn],
+            &[core],
+            &u32_params(&[postb_param]),
+        );
+    } else {
+        let ck_slots = if write_ckpt { t } else { 1 };
+        let cs_ckpt = gb.add_persistent_tensor(
+            format!("{spfx}cs_ckpt"),
+            SynDataType::Float,
+            &[qkv, 3, ck_slots],
+        );
+
+        let q = gb.add_intermediate(format!("{spfx}q"), SynDataType::Float, &[dl, hv, t]);
+        let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Float, &[dl, hv, t]);
+        let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Float, &[dl, hv, t]);
+        // the two kernels read their flags differently: `gaudium_gdn_prep` writes `cs_ckpt` on bit 1
+        // (bit 0 adds the conv bias, which this model does not have), `gaudium_gdn_f32` writes its
+        // per-row state checkpoints on bit 0
+        let prep_flag = u32_params(&[if write_ckpt { 2u32 } else { 0u32 }]);
+        let ck_flag = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
+        gb.add_node(
+            "gaudium_gdn_prep",
+            format!("{spfx}gdn_prep"),
+            &[qkvz, conv_w, cs_in, conv_b, slot],
+            &[q, k, v, cs_out, cs_ckpt],
+            &prep_flag,
+        );
+
+        let eg = gb.add_intermediate(format!("{spfx}eg"), SynDataType::Float, &[hvp, t]);
+        let beta = gb.add_intermediate(format!("{spfx}beta"), SynDataType::Float, &[hvp, t]);
+        gb.add_node(
+            "gaudium_gdn_gate",
+            format!("{spfx}gdn_gate"),
+            &[ba, a_log, dt_bias],
+            &[eg, beta],
+            &[],
+        );
+
+        let s_ckpt = gb.add_persistent_tensor(
+            format!("{spfx}S_ckpt"),
+            SynDataType::Float,
+            &[64, 256, hv, ck_slots],
+        );
+        let o = gb.add_intermediate(format!("{spfx}o"), SynDataType::Float, &[dl, hv, t]);
+        let gdn_op = if gdn_fast && t <= 32 {
+            "gaudium_gdn_f32v"
+        } else {
+            "gaudium_gdn_f32"
+        };
+        gb.add_node(
+            gdn_op,
+            format!("{spfx}gdn"),
+            &[s_in, q, k, v, eg, beta, slot],
+            &[o, s_out, s_ckpt],
+            &ck_flag,
+        );
+
+        // Flag bit 10 (1024) selects the sigmoid-gate K<hk>R<rep>S build in gdn_glue.cpp.
+        let post_flag = u32_params(&[if sigmoid { 1u32 << 10 } else { 0u32 }]);
+        gb.add_node(
+            "gaudium_gdn_post",
+            format!("{spfx}gdn_post"),
+            &[o, qkvz, norm_w],
+            &[core],
+            &post_flag,
+        );
+    }
 
     add_linear_bf16_interm(
         gb,
@@ -735,7 +831,9 @@ pub fn append_q4_qsa_sublayer(
     nch: u64,
     lmax: u64,
 ) -> TensorId {
-    append_q4_qsa_sublayer_cal(gb, spec, x, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax, false)
+    append_q4_qsa_sublayer_cal(
+        gb, spec, x, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax, false, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -751,6 +849,7 @@ fn append_q4_qsa_sublayer_cal(
     t: u64,
     nch: u64,
     lmax: u64,
+    chunked_qsa: bool,
     keep_cal: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -858,10 +957,195 @@ fn append_q4_qsa_sublayer_cal(
         &zero_coff,
     );
 
-    // 4..12. Gathered QSA sparse core (`qsa_dot` -> `qsa_score` -> `qsa_select` -> `qsa_gather` ->
-    // MME QK/PV -> `qsa_sp_softmax` -> `qsa_sp_out` -> `attn_post_f32` -> `W_o`).
-    append_q4_qsa_core_at_cal(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, 0, wpfx, spfx, t, lmax, keep_cal,
+    // 4..12. Chunked masked QSA core (prefill <= Q4_QSA_CHUNKED_MAX_CHUNKS) or gathered QSA core.
+    if chunked_qsa {
+        append_q4_qsa_chunked_core_cal(
+            gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, wpfx, spfx, t, nch, lmax,
+            keep_cal,
+        )
+    } else {
+        append_q4_qsa_core_at_cal(
+            gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, 0, wpfx, spfx, t, lmax, keep_cal,
+        )
+    }
+}
+
+/// Chunked masked QSA prefill core (`qsa_dot` -> `qsa_score` -> `qsa_select` -> per-chunk
+/// `QK -> gaudium_attn_softmax_chunk(-DQSA -DFASTEXP) -> PV` -> `gaudium_attn_combine` ->
+/// `gaudium_attn_post_f32` -> `W_o`). Avoids per-token `qsa_gather` (`kg`/`vg`) copies when the
+/// active prefix fits within `Q4_QSA_CHUNKED_MAX_CHUNKS` chunks.
+#[allow(clippy::too_many_arguments)]
+fn append_q4_qsa_chunked_core_cal(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qb: TensorId,
+    qi: TensorId,
+    qg: TensorId,
+    kcache: TensorId,
+    vcache: TensorId,
+    ibcache: TensorId,
+    cursor: TensorId,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+    nch: u64,
+    lmax: u64,
+    keep_cal: bool,
+) -> TensorId {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let nh = spec.n_heads;
+    let nkv = spec.n_kv_heads;
+    let dh = spec.head_dim;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
+    let r = gq * t;
+    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
+    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
+    let nw = lmax.div_ceil(2048);
+
+    // 4. Indexer block scores over the active prefix: isc {NB, 4T} = qi @ ibcache^T
+    let isc = gb.add_intermediate(
+        format!("{spfx}isc"),
+        SynDataType::Float,
+        &[nb, q4.indexer_n_heads * t],
+    );
+    gb.op_gemm(format!("{spfx}qsa_dot"), qi, ibcache, isc, false, true);
+
+    // 5. ReLU-sum across 4 indexer heads -> iss {NB, T}
+    let iss = gb.add_intermediate(format!("{spfx}iss"), SynDataType::Float, &[nb, t]);
+    let qsa_sel_params = u32_params(&[0u32, 0u32, nblk as u32]); // coff=0, mode=0, nblk
+    gb.add_node(
+        "gaudium_qsa_score",
+        format!("{spfx}qsa_score"),
+        &[isc, cursor, cursor],
+        &[iss],
+        &qsa_sel_params,
+    );
+
+    // 6. Exact top-K block selection -> mask words qsel {64, NW, T} (no bitmap needed)
+    let qsel = gb.add_intermediate(format!("{spfx}qsel"), SynDataType::Int32, &[64, nw, t]);
+    gb.add_node(
+        "gaudium_qsa_select",
+        format!("{spfx}qsa_select"),
+        &[iss, cursor, cursor],
+        &[qsel],
+        &qsa_sel_params,
+    );
+
+    // 7..10. Per-chunk QK -> QSA masked fastexp softmax -> PV over active chunks 0..nch
+    let (kc_views, vc_views) = if nch == 1 {
+        (vec![kcache], vec![vcache])
+    } else {
+        let kc: Vec<TensorId> = (0..nch)
+            .map(|c0| {
+                gb.add_intermediate(
+                    format!("{spfx}kc{c0}"),
+                    SynDataType::Bf16,
+                    &[dh, KV_CHUNK, nkv],
+                )
+            })
+            .collect();
+        let vc: Vec<TensorId> = (0..nch)
+            .map(|c0| {
+                gb.add_intermediate(
+                    format!("{spfx}vc{c0}"),
+                    SynDataType::Bf16,
+                    &[dh, KV_CHUNK, nkv],
+                )
+            })
+            .collect();
+        gb.op_split(format!("{spfx}kc_sp"), kcache, &kc, 2);
+        gb.op_split(format!("{spfx}vc_sp"), vcache, &vc, 2);
+        (kc, vc)
+    };
+    let mut aops = Vec::with_capacity(nch as usize);
+    let mut sts = Vec::with_capacity(nch as usize);
+    let mut prev_pv = None;
+    for c0 in 0..nch as usize {
+        let cp = format!("{spfx}c{c0}_");
+        let sc = gb.add_intermediate(format!("{cp}scores"), SynDataType::Float, &[KV_CHUNK, r, nkv]);
+        let qk_node = gb.op_batch_gemm(format!("{cp}qk"), qb, kc_views[c0], sc, false, true);
+        if let Some(prev) = prev_pv {
+            // Serialize chunk score/P buffers so Synapse reuses one chunk's workspace across chunks.
+            gb.add_dependency(prev, qk_node);
+        }
+        let pg = gb.add_intermediate(format!("{cp}P"), SynDataType::Bf16, &[KV_CHUNK, r, nkv]);
+        let stg = gb.add_intermediate(
+            format!("{cp}stats"),
+            SynDataType::Float,
+            &[64, 2, r, nkv],
+        );
+        let pbase = (c0 as u64 * KV_CHUNK) as u32;
+        gb.add_node(
+            "gaudium_attn_softmax_chunk",
+            format!("{cp}qsa_soft"),
+            &[sc, cursor, qsel],
+            &[pg, stg],
+            &u32_params(&[
+                t as u32,
+                1u32,
+                0u32,
+                0u32,
+                1u32,
+                pbase,
+                q4.indexer_budget as u32,
+            ]),
+        );
+        let ag = gb.add_intermediate(format!("{cp}ao_part"), SynDataType::Float, &[dh, r, nkv]);
+        let pv_node = gb.op_batch_gemm(format!("{cp}pv"), pg, vc_views[c0], ag, false, false);
+        prev_pv = Some(pv_node);
+        aops.push(ag);
+        sts.push(stg);
+    }
+
+    // 11. Merge chunks -> ao {256, GQ*T, NKV}
+    let ao = gb.add_intermediate(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+    let comb_params = u32_params(&[nch as u32, 2u32]); // paired-row unrolled combine
+    if nch == 1 {
+        gb.add_node(
+            "gaudium_attn_combine",
+            format!("{spfx}combine"),
+            &[aops[0], sts[0]],
+            &[ao],
+            &comb_params,
+        );
+    } else {
+        let b = nkv * nch;
+        let ao_part = gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
+        let stats =
+            gb.add_intermediate(format!("{spfx}stats"), SynDataType::Float, &[64, 2, r, b]);
+        gb.op_concat(format!("{spfx}ao_cat"), &aops, ao_part, 2);
+        gb.op_concat(format!("{spfx}st_cat"), &sts, stats, 3);
+        gb.add_node(
+            "gaudium_attn_combine",
+            format!("{spfx}combine"),
+            &[ao_part, stats],
+            &[ao],
+            &comb_params,
+        );
+    }
+
+    // 12. Output gate (`* sigmoid(gate)`) -> core {NH*DH, T} -> W_o -> attn {H, T}
+    let core = if keep_cal {
+        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    } else {
+        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    };
+    gb.add_node(
+        "gaudium_attn_post_f32",
+        format!("{spfx}attn_post"),
+        &[ao, qg],
+        &[core],
+        &[],
+    );
+    add_linear_bf16_interm(
+        gb,
+        core,
+        &format!("{wpfx}W_o"),
+        nh * dh,
+        hid,
+        t,
+        &format!("{spfx}attn"),
     )
 }
 
@@ -1051,6 +1335,7 @@ fn append_q4_decoder_layer(
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
+    chunked_qsa: bool,
     keep_cal: bool,
 ) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -1058,7 +1343,7 @@ fn append_q4_decoder_layer(
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
-    let fuse_hc = hc_comb_norm_ok(hid, hc);
+    let fuse_hc = hc_comb_norm_ok(hid, hc) && t <= 64;
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
     let h_name = format!("{spfx}h");
@@ -1092,7 +1377,19 @@ fn append_q4_decoder_layer(
     };
     let attn_out = if is_full_attn {
         append_q4_qsa_sublayer_cal(
-            gb, spec, x_attn, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax, keep_cal,
+            gb,
+            spec,
+            x_attn,
+            cursor,
+            rope_c,
+            rope_s,
+            wpfx,
+            spfx,
+            t,
+            nch,
+            lmax,
+            chunked_qsa,
+            keep_cal,
         )
     } else {
         append_q4_gdn_sublayer_cal(
@@ -1315,7 +1612,12 @@ pub fn build_q4_prefill_gdn_layer_graph_with(
     } else {
         ""
     };
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn_T{t}{tag}"));
+    let mme_tag = if crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, false) {
+        "_mme"
+    } else {
+        ""
+    };
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn{mme_tag}_T{t}{tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -1346,6 +1648,7 @@ pub fn build_q4_prefill_gdn_layer_graph_with(
         false,
         false,
         t,
+        false,
         keep_cal,
     );
     gb
@@ -1372,6 +1675,8 @@ pub fn build_q4_prefill_qsa_layer_graph_with(
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
     let rw = hc_stream_width(spec);
+    let chunked_qsa = crate::verified::q4_qsa_use_chunked(nch, Q4_QSA_CHUNKED_MAX_CHUNKS);
+    let qsa_tag = if chunked_qsa { "_qchk" } else { "" };
     let tag = if spec.fp8_weights {
         "_fp8"
     } else if keep_cal {
@@ -1379,7 +1684,7 @@ pub fn build_q4_prefill_qsa_layer_graph_with(
     } else {
         ""
     };
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa_T{t}_C{nch}{tag}"));
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa{qsa_tag}_T{t}_C{nch}{tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -1411,6 +1716,7 @@ pub fn build_q4_prefill_qsa_layer_graph_with(
         false,
         false,
         t,
+        chunked_qsa,
         keep_cal,
     );
     gb
@@ -1552,6 +1858,7 @@ pub fn build_q4_decode_step_graph_with(
             false,
             gdn_fast,
             MOE_GROUP_ROWS,
+            false,
             false,
         );
         r = r_next;
@@ -1699,6 +2006,7 @@ pub(super) fn append_q4_spec_trunk_verify(
             true,
             gdn_fast,
             MOE_GROUP_ROWS,
+            false,
             false,
         );
         r = r_next;

@@ -12,6 +12,10 @@
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 
+// VLM staging for one stream when HID <= 2048 (<= 16 bfloat128 = 4 KiB for x, <= 32 float64 = 8 KiB for 1+w).
+__local__ bfloat128 XB[16];
+__local__ float64   WG[32];
+
 void main(tensor x, tensor w, tensor y, int HID)
 {
     const int5 idx = get_index_space_offset();
@@ -22,6 +26,42 @@ void main(tensor x, tensor w, tensor y, int HID)
     const int NB = HID / 256;
     const float eps = 1e-6f, inv_n = 1.f / (float)HID;
     const float64 one = 1.f;
+    if (NB <= 8) {
+        for (int s = idx[0]; s < idx[0] + isz[0]; ++s) {
+            const int base = s * HID;
+            for (int b = 0; b < NB; ++b) {
+                int5 wc = {b * 256, s, 0, 0, 0};
+                bfloat128 wb0 = v_bf16_ld_tnsr_b(wc, w); wc[0] += 128; bfloat128 wb1 = v_bf16_ld_tnsr_b(wc, w);
+                float128 g0 = v_convert_bf16_to_f32_all_b(wb0), g1 = v_convert_bf16_to_f32_all_b(wb1);
+                WG[4 * b]     = g0.v1 + one;
+                WG[4 * b + 1] = g0.v2 + one;
+                WG[4 * b + 2] = g1.v1 + one;
+                WG[4 * b + 3] = g1.v2 + one;
+            }
+            for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
+                float64 sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
+                for (int b = 0; b < NB; ++b) {
+                    int5 xc = {base + b * 256, t, 0, 0, 0};
+                    bfloat128 xb0 = v_bf16_ld_tnsr_b(xc, x); xc[0] += 128; bfloat128 xb1 = v_bf16_ld_tnsr_b(xc, x);
+                    XB[2 * b] = xb0; XB[2 * b + 1] = xb1;
+                    float128 f0 = v_convert_bf16_to_f32_all_b(xb0), f1 = v_convert_bf16_to_f32_all_b(xb1);
+                    sq0 = sq0 + f0.v1 * f0.v1; sq1 = sq1 + f0.v2 * f0.v2; sq2 = sq2 + f1.v1 * f1.v1; sq3 = sq3 + f1.v2 * f1.v2;
+                }
+                const float64 ss = REDUCE64((sq0 + sq1) + (sq2 + sq3), P8, P4, P2, P1);
+                const float64 inv = v_rsqrt_f32(ss * inv_n + eps);
+                for (int b = 0; b < NB; ++b) {
+                    float128 f0 = v_convert_bf16_to_f32_all_b(XB[2 * b]);
+                    float128 f1 = v_convert_bf16_to_f32_all_b(XB[2 * b + 1]);
+                    float128 o0; o0.v1 = (f0.v1 * inv) * WG[4 * b];     o0.v2 = (f0.v2 * inv) * WG[4 * b + 1];
+                    float128 o1; o1.v1 = (f1.v1 * inv) * WG[4 * b + 2]; o1.v2 = (f1.v2 * inv) * WG[4 * b + 3];
+                    int5 oc = {base + b * 256, t, 0, 0, 0};
+                    v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o0)); oc[0] += 128;
+                    v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o1));
+                }
+            }
+        }
+        return;
+    }
     for (int s = idx[0]; s < idx[0] + isz[0]; ++s)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         const int base = s * HID;

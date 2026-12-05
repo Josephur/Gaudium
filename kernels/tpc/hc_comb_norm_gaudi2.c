@@ -37,13 +37,10 @@ void main(tensor R, tensor blk, tensor inj, tensor w, tensor Ro, tensor y, int H
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         int5 ic = {0, t, 0, 0, 0};
         float128 iv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ic, inj));
-        float128 sg = RBF(v_sigmoid_f32(iv.v1), v_sigmoid_f32(iv.v2));
-        const float64 we = sg.v1 * two, wo = sg.v2 * two;
-        float64 ws;
-        if (s == 0) ws = BCAST(we, 0);
-        else if (s == 1) ws = BCAST(wo, 0);
-        else if (s == 2) ws = BCAST(we, 1);
-        else ws = BCAST(wo, 1);
+        float64 sv = (s & 1) ? iv.v2 : iv.v1;
+        float128 sg = RBF(v_sigmoid_f32(sv), sv);
+        const float64 wv = sg.v1 * two;
+        float64 ws = (s < 2) ? BCAST(wv, 0) : BCAST(wv, 1);
 
         const int base = s * HID;
         float64 sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;

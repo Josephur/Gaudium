@@ -47,8 +47,10 @@ use crate::verified::{align_up, AttnGroupOutputPlan};
 /// Rows of one DeltaNet chunk of the MME recurrence (the solve kernel's blocks are 16 rows; 64
 /// rows is the largest chunk whose coefficient rows fit the TPC's local memory beside a table).
 pub const GDN_CHUNK: u64 = 64;
-/// Widest prefill tile the engine plans for.
+/// Widest prefill tile Qwen3 plans for.
 pub const TILE_MAX: u64 = 512;
+/// Widest prefill tile `--prefill tile=N` accepts across all Qwen engines (Qwen4 up to 2048).
+pub const PREFILL_OPT_TILE_MAX: u64 = 2048;
 /// Tile widths tried in order when the width is not fixed: the widest whose scratch fits.
 const TILE_CANDIDATES: [u64; 2] = [512, 256];
 /// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`), measured on the card
@@ -147,9 +149,9 @@ impl PrefillOpts {
                 "stats" => o.stats = v.is_none_or(|v| v != "0"),
                 "tile" => {
                     let t = num("tile")?;
-                    if t != 0 && (t % 64 != 0 || t > TILE_MAX) {
+                    if t != 0 && (t % 64 != 0 || t > PREFILL_OPT_TILE_MAX) {
                         return Err(format!(
-                            "prefill tile {t}: must be a multiple of 64 up to {TILE_MAX} (0 = automatic)"
+                            "prefill tile {t}: must be a multiple of 64 up to {PREFILL_OPT_TILE_MAX} (0 = automatic)"
                         ));
                     }
                     o.tile = t;
@@ -191,7 +193,11 @@ impl PrefillOpts {
                 Err(_) => Self::default(),
             },
         };
-        // an explicit narrower `Qwen3Config::prefill_tile` still caps the tile
+        // an explicit narrower `Qwen3Config::prefill_tile` still caps the tile, and Qwen3 never
+        // exceeds its own `TILE_MAX`
+        if o.tile > TILE_MAX {
+            o.tile = TILE_MAX;
+        }
         if cfg.prefill_tile < TILE_MAX && (o.tile == 0 || o.tile > cfg.prefill_tile) {
             o.tile = cfg.prefill_tile.max(1);
         }
@@ -713,7 +719,7 @@ fn append_attn_first_tile(
 /// chain. Returns `(X {128, 2c, hv, nchk}, state after the last chunk)`; rows `< c` of chunk `j`
 /// of `X` are the outputs of rows `j*c ..`.
 #[allow(clippy::too_many_arguments)]
-fn append_chunk_core(
+pub(crate) fn append_chunk_core(
     gb: &mut GraphBuilder,
     lpfx: &str,
     c: u64,
@@ -812,8 +818,12 @@ fn append_chunk_core(
     gb.op_batch_gemm(format!("{lpfx}CX"), m3, un, cx, false, false);
     gemm3(gb, format!("{lpfx}AX"), m2, k, gq0, ax, false);
 
-    // per-chunk operands: views along the outermost axis
+    // per-chunk operands: views along the outermost axis (for a single chunk, use the tensor
+    // directly without a degenerate 1-way split/concat)
     let split = |gb: &mut GraphBuilder, src: TensorId, n: &str, dims: &[u64]| -> Vec<TensorId> {
+        if nchk == 1 {
+            return vec![src];
+        }
         let parts: Vec<TensorId> = (0..nchk)
             .map(|j| gb.add_intermediate(format!("{lpfx}{n}_{j}"), f32t, dims))
             .collect();
@@ -843,6 +853,9 @@ fn append_chunk_core(
         gemm3(gb, format!("{lpfx}Supd_{j}"), akj[j], xj, sd, sn, true);
         xs.push(xj);
         s = sn;
+    }
+    if nchk == 1 {
+        return (xs[0], s);
     }
     let x_all = a(gb, "X", &[D, 2 * c, hv, nchk]);
     gb.op_concat(format!("{lpfx}Xcat"), &xs, x_all, 3);
@@ -2342,7 +2355,8 @@ mod tests {
         let p = PrefillOpts::parse("stats,plain").unwrap();
         assert!(p.stats && !p.mme && !p.fastexp && p.tile == 256);
         assert!(PrefillOpts::parse("tile=100").is_err());
-        assert!(PrefillOpts::parse("tile=1024").is_err());
+        assert_eq!(PrefillOpts::parse("tile=2048").unwrap().tile, 2048);
+        assert!(PrefillOpts::parse("tile=4096").is_err());
         assert!(PrefillOpts::parse("s16=3").is_err());
         assert!(PrefillOpts::parse("warp=9").is_err());
     }

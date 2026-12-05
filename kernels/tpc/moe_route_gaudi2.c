@@ -25,24 +25,20 @@
 #define MOVDG_F(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define MOVDG_I(a, s0, s1, s2, s3, inc) v_i32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 // max / min over all 64 lanes, broadcast to every lane (xor-butterfly shuffles inside each 16-lane dual group)
-#define REDUCE_MAX_F(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
-    _r = MOVDG_F(_a, 1, 2, 3, 0, _a); _a = v_f32_max_b(_a, _r); _r = MOVDG_F(_a, 2, 3, 0, 1, _a); _a = v_f32_max_b(_a, _r); \
-    _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P8, 0, _a)); _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P4, 0, _a)); \
-    _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P2, 0, _a)); _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P1, 0, _a)); _a; })
-#define REDUCE_MIN_I(a, P8, P4, P2, P1) ({ int64 _a = (a); int64 _r; \
-    _r = MOVDG_I(_a, 1, 2, 3, 0, _a); _a = v_i32_min_b(_a, _r); _r = MOVDG_I(_a, 2, 3, 0, 1, _a); _a = v_i32_min_b(_a, _r); \
-    _a = v_i32_min_b(_a, v_i32_shuffle_b(_a, P8, 0, _a)); _a = v_i32_min_b(_a, v_i32_shuffle_b(_a, P4, 0, _a)); \
-    _a = v_i32_min_b(_a, v_i32_shuffle_b(_a, P2, 0, _a)); _a = v_i32_min_b(_a, v_i32_shuffle_b(_a, P1, 0, _a)); _a; })
+#define REDUCE_MAX_I(a, P8, P4, P2, P1) ({ int64 _a = (a); int64 _r; \
+    _r = MOVDG_I(_a, 1, 2, 3, 0, _a); _a = v_i32_max_b(_a, _r); _r = MOVDG_I(_a, 2, 3, 0, 1, _a); _a = v_i32_max_b(_a, _r); \
+    _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P8, 0, _a)); _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P4, 0, _a)); \
+    _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P2, 0, _a)); _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P1, 0, _a)); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-#define NEG (-3.0e38f)
+#define NEG_KEY ((int)0x80000000)
 #define BIG 0x7fffffff
 #define MAXV 8    // f32 vectors of one row's logits: E <= 512
 #define MAXK 12
 
 #ifdef SG
-void main(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K)
+void main(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K, int flags)
 #else
-void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K)
+void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K, int flags)
 #endif
 {
     const int5 idx = get_index_space_offset();
@@ -52,41 +48,62 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
     const int NB = get_dim_size(logits, 0) / 128;       // bf16 vectors per row; each converts to two f32 vectors (even / odd channels)
-    float64 X[MAXV]; int64 ID[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
+    int64 PK[MAXV]; int64 ID[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
         for (int b = 0; b < NB; ++b) {
             int5 xc = {128 * b, t, 0, 0, 0};
             float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));
-            X[2 * b] = x.v1; X[2 * b + 1] = x.v2;
             ID[2 * b] = lane * 2 + 128 * b; ID[2 * b + 1] = ID[2 * b] + 1;        // expert id of each lane
+            // Pack (order-preserving bf16 upper 16 bits, 0xFFFF - expert_id) into signed i32 so one
+            // REDUCE_MAX_I picks the largest logit and breaks exact ties to the lowest expert id.
+            int64 b0 = __builtin_astype(x.v1 + 0.0f, int64);
+            int64 b1 = __builtin_astype(x.v2 + 0.0f, int64);
+            int64 o0 = v_i32_sel_less_i32_b(b0, 0, b0 ^ 0x7FFF0000, b0);
+            int64 o1 = v_i32_sel_less_i32_b(b1, 0, b1 ^ 0x7FFF0000, b1);
+            PK[2 * b]     = o0 | (0xFFFF - ID[2 * b]);
+            PK[2 * b + 1] = o1 | (0xFFFF - ID[2 * b + 1]);
         }
         // the K largest, in descending order; ties to the lower id
-        float64 M0 = 0.f, S = 0.f;
+        float64 M0 = 0.f, m_vec = 0.f;
         for (int k = 0; k < K; ++k) {
-            float64 mx = X[0];
-            for (int v = 1; v < 2 * NB; ++v) mx = v_f32_max_b(mx, X[v]);
-            const float64 m = REDUCE_MAX_F(mx, P8, P4, P2, P1);
-            int64 cand = v_i32_sel_eq_f32_b(X[0], m, ID[0], BIG);
-            for (int v = 1; v < 2 * NB; ++v) cand = v_i32_min_b(cand, v_i32_sel_eq_f32_b(X[v], m, ID[v], BIG));
-            const int64 wi = REDUCE_MIN_I(cand, P8, P4, P2, P1);
-            for (int v = 0; v < 2 * NB; ++v) X[v] = v_f32_sel_eq_i32_b(ID[v], wi, NEG, X[v]);
+            int64 mx = PK[0];
+            for (int v = 1; v < 2 * NB; ++v) mx = v_i32_max_b(mx, PK[v]);
+            const int64 win = REDUCE_MAX_I(mx, P8, P4, P2, P1);
+            for (int v = 0; v < 2 * NB; ++v) PK[v] = v_i32_sel_eq_i32_b(PK[v], win, NEG_KEY, PK[v]);
+            const int64 wi = 0xFFFF - (win & 0xFFFF);
+            const int64 hi = win & (int)0xFFFF0000;
+            const int64 raw = v_i32_sel_less_i32_b(hi, 0, hi ^ 0x7FFF0000, hi);
+            const float64 m = __builtin_astype(raw, float64);
             if (k == 0) M0 = m;
-            const float64 p = v_exp_f32(m - M0);
-            S = S + p; WV[k] = p; WI[k] = wi;
+            m_vec = v_f32_sel_eq_i32_b(lane, k, m, m_vec);
+            WI[k] = wi;
+        }
+        // One vectorized exp + bf16 round for all K winners (summed in descending order 0..K-1).
+        const float64 p_vec = v_exp_f32(m_vec - M0);
+        const float64 p_dg0 = MOVDG_F(p_vec, 0, 0, 0, 0, p_vec);
+        float64 S = 0.f;
+        for (int k = 0; k < K; ++k) {
+            const uchar256 pk = (unsigned char)(((k & 7) | ((k >> 3) << 5)) | 0x80);
+            S = S + v_f32_shuffle_b(p_dg0, pk, 0, p_dg0);
         }
         const float64 invS = v_reciprocal_f32(S);
-        for (int k = 0; k < K; ++k) {     // round to bf16 once; every consumer reads this value
-            float128 pr; pr.v1 = WV[k] * invS; pr.v2 = pr.v1;
-            WV[k] = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(pr)).v1;
+        float128 wpr; wpr.v1 = p_vec * invS; wpr.v2 = wpr.v1;
+        const float64 w_vec = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(wpr)).v1;
+        const float64 w_dg0 = MOVDG_F(w_vec, 0, 0, 0, 0, w_vec);
+        for (int k = 0; k < K; ++k) {
+            const uchar256 pk = (unsigned char)(((k & 7) | ((k >> 3) << 5)) | 0x80);
+            WV[k] = v_f32_shuffle_b(w_dg0, pk, 0, w_dg0);
         }
-        // dense table
-        for (int b = 0; b < NB; ++b) {
-            float128 d; d.v1 = 0.f; d.v2 = 0.f;
-            for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(ID[2 * b], WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(ID[2 * b + 1], WI[k], WV[k], d.v2); }
-            int5 oc = {128 * b, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, wd, v_convert_f32_to_bf16_all_b(d));
-            int5 o2 = {64 * b, 0, t, 0, 0};                    // lane j of d.v1 is expert 128 b + 2 j: slot [64 b + j, 0]; d.v2: the odd experts, [.., 1]
-            v_f32_st_tnsr(o2, wd2, d.v1); o2[1] = 1; v_f32_st_tnsr(o2, wd2, d.v2);
+        // dense table (skipped when flags & 1 for routed-only callers that read only ids/w/wb and shared slot E/2)
+        if ((flags & 1) == 0) {
+            for (int b = 0; b < NB; ++b) {
+                float128 d; d.v1 = 0.f; d.v2 = 0.f;
+                for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(ID[2 * b], WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(ID[2 * b + 1], WI[k], WV[k], d.v2); }
+                int5 oc = {128 * b, t, 0, 0, 0};
+                v_bf16_st_tnsr(oc, wd, v_convert_f32_to_bf16_all_b(d));
+                int5 o2 = {64 * b, 0, t, 0, 0};                    // lane j of d.v1 is expert 128 b + 2 j: slot [64 b + j, 0]; d.v2: the odd experts, [.., 1]
+                v_f32_st_tnsr(o2, wd2, d.v1); o2[1] = 1; v_f32_st_tnsr(o2, wd2, d.v2);
+            }
         }
         {   // the shared expert's block weight in slot [E/2, 0] (the 64 slots from E/2 are padding, so the vector store stays in bounds)
             int5 o2 = {64 * NB, 0, t, 0, 0}; float64 sg = 0.f;
@@ -97,16 +114,21 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
 #endif
             v_f32_st_tnsr(o2, wd2, sg); o2[1] = 1; const float64 z0 = 0.f; v_f32_st_tnsr(o2, wd2, z0);
         }
-        // the K (id, weight) pairs in ascending id: K selection passes over the K broadcast vectors
+        // the K (id, weight) pairs in ascending id, packed into one vector store per output tensor
+        int64 id_out = 0;
+        float64 w_out = 0.f;
         for (int j = 0; j < K; ++j) {
             int64 cur = WI[0];
             for (int k = 1; k < K; ++k) cur = v_i32_min_b(cur, WI[k]);
             float64 ws = 0.f;
             for (int k = 0; k < K; ++k) ws = v_f32_sel_eq_i32_b(WI[k], cur, WV[k], ws);
             for (int k = 0; k < K; ++k) WI[k] = v_i32_sel_eq_i32_b(WI[k], cur, BIG, WI[k]);
-            int5 oc = {j, t, 0, 0, 0};
-            v_i32_st_tnsr(oc, ids, cur); v_f32_st_tnsr(oc, w, ws);     // a full-vector store clipped at the row's end; j ascending, so entry j is final
-            { float128 wp; wp.v1 = ws; wp.v2 = ws; v_bf16_st_tnsr(oc, wb, v_convert_f32_to_bf16_all_b(wp)); }
+            id_out = v_i32_sel_eq_i32_b(lane, j, cur, id_out);
+            w_out = v_f32_sel_eq_i32_b(lane, j, ws, w_out);
         }
+        int5 oc = {0, t, 0, 0, 0};
+        v_i32_st_tnsr(oc, ids, id_out);
+        v_f32_st_tnsr(oc, w, w_out);
+        { float128 wp; wp.v1 = w_out; wp.v2 = w_out; v_bf16_st_tnsr(oc, wb, v_convert_f32_to_bf16_all_b(wp, SW_LINEAR | SW_RHNE)); }
     }
 }
