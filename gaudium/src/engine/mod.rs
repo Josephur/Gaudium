@@ -43,6 +43,8 @@ pub struct LaneJob {
     pub params: GenParams,
     /// Tower inputs of a request with images, in prompt order (such a request runs alone).
     pub images: Option<Vec<crate::vision::PreparedImage>>,
+    /// Decoded audio clips of a request with audio, in prompt order (such a request runs alone).
+    pub audio: Option<Vec<crate::audio::ClipFeatures>>,
     /// Set by the caller to stop the request; checked between synced launches.
     pub cancel: Arc<AtomicBool>,
     /// Receives this request's events, on the engine's thread: it must not block.
@@ -50,9 +52,12 @@ pub struct LaneJob {
 }
 
 impl LaneJob {
-    /// The request must run alone (it has images).
+    /// The request must run alone (it carries images or audio).
     pub fn exclusive(&self) -> bool {
-        self.images.as_ref().is_some_and(|v| !v.is_empty())
+        crate::verified::g4l_job_exclusive(
+            self.images.as_ref().is_some_and(|v| !v.is_empty()),
+            self.audio.as_ref().is_some_and(|v| !v.is_empty()),
+        )
     }
 }
 
@@ -133,6 +138,7 @@ pub fn serve_lanes_serially(
             prompt,
             params,
             images,
+            audio,
             cancel,
             mut out,
         } = job;
@@ -148,6 +154,23 @@ pub fn serve_lanes_serially(
         let set = match images {
             Some(im) => eng.set_request_images(im),
             None => Ok(()),
+        };
+        let set = match set {
+            Ok(()) => match audio {
+                Some(clips) if !clips.is_empty() => eng.set_request_audio(clips).inspect_err(|_| {
+                    if had_images {
+                        let _ = eng.set_request_images(Vec::new());
+                    }
+                    let _ = eng.set_request_audio(Vec::new());
+                }),
+                _ => Ok(()),
+            },
+            Err(e) => {
+                if had_images {
+                    let _ = eng.set_request_images(Vec::new());
+                }
+                Err(e)
+            }
         };
         let report = set.and_then(|()| {
             eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
@@ -418,6 +441,16 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn set_speculative(&mut self, on: bool) -> Result<(), String> {
         gemma4::Gemma4Engine::set_speculative(self, on)
     }
+    fn lanes(&self) -> usize {
+        gemma4::Gemma4Engine::lanes(self)
+    }
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
+        if gemma4::Gemma4Engine::lanes(self) > 1 {
+            gemma4::Gemma4Engine::serve_lanes(self, feed)
+        } else {
+            serve_lanes_serially(self, feed)
+        }
+    }
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         gemma4::Gemma4Engine::vision_spec(self)
     }
@@ -521,17 +554,31 @@ pub struct MoeLanes {
 /// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
-    matches!(
-        spec.family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
-    ) && crate::verified::ln_moe_lanes_ok(
-        spec.is_moe(),
-        moe.asked,
-        moe.routed,
-        moe.cached,
-        moe.cache_batches,
-        d,
-    )
+    match spec.family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
+            crate::verified::ln_moe_lanes_ok(
+                spec.is_moe(),
+                moe.asked,
+                moe.routed,
+                moe.cached,
+                moe.cache_batches,
+                d,
+            )
+        }
+        ModelFamily::Gemma4 => {
+            let g4_drafter = match d {
+                crate::verified::LaneDrafter::LdNone => crate::verified::G4LaneDrafter::G4LdNone,
+                crate::verified::LaneDrafter::LdBatched => {
+                    crate::verified::G4LaneDrafter::G4LdAssist
+                }
+                crate::verified::LaneDrafter::LdDSpine | crate::verified::LaneDrafter::LdOther => {
+                    crate::verified::G4LaneDrafter::G4LdOther
+                }
+            };
+            crate::verified::g4l_lanes_allowed(false, g4_drafter)
+        }
+        _ => false,
+    }
 }
 
 /// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine, DFlash2
@@ -789,4 +836,53 @@ mod lane_drafter_tests {
         o.gdn_verify = GdnVerify::Mme;
         assert_eq!(lane_verify(&o, 4), GdnVerify::Mme);
     }
+
+    #[test]
+    fn gemma4_lane_job_exclusive_and_lanes_supported_rules() {
+        use super::{lanes_supported, GenParams, LaneJob, MoeLanes};
+        use crate::audio::ClipFeatures;
+        use crate::vision::PreparedImage;
+
+        let mk_job = |has_img: bool, has_aud: bool| LaneJob {
+            id: 1,
+            prompt: vec![1, 2],
+            params: GenParams::default(),
+            images: has_img.then(|| {
+                vec![PreparedImage {
+                    src_width: 1,
+                    src_height: 1,
+                    width: 1,
+                    height: 1,
+                    grid_h: 1,
+                    grid_w: 1,
+                    row_len: 1,
+                    merge: 1,
+                    pixels: vec![0],
+                }]
+            }),
+            audio: has_aud.then(|| {
+                vec![ClipFeatures {
+                    frames: 1,
+                    tokens: 1,
+                    mel: vec![0.0],
+                }]
+            }),
+            cancel: Default::default(),
+            out: Box::new(|_| {}),
+        };
+        assert!(!mk_job(false, false).exclusive());
+        assert!(mk_job(true, false).exclusive());
+        assert!(mk_job(false, true).exclusive());
+        assert!(mk_job(true, true).exclusive());
+
+        let g4 = super::gemma4::tests::e2b();
+        let moe = MoeLanes::default();
+        assert!(lanes_supported(&g4, moe, LaneDrafter::LdNone));
+        assert!(lanes_supported(&g4, moe, LaneDrafter::LdBatched));
+        assert!(!lanes_supported(&g4, moe, LaneDrafter::LdDSpine));
+        assert!(!lanes_supported(&g4, moe, LaneDrafter::LdOther));
+    }
 }
+
+#[cfg(test)]
+mod serial_tests;

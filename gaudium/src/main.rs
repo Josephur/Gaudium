@@ -837,8 +837,8 @@ fn print_usage() {
          \x20                       attention core (1 = enable on BF16 KV layers; default off).\n\
          \n\
          Gemma 4 environment variables:\n\
-         \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: tile for sizes with\n\
-         \x20                       per-layer inputs, else vendor). Changes compiled graphs; streams may\n\
+         \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
+         \x20                       --parallel > 1 require row). Changes compiled graphs; streams may\n\
          \x20                       differ between settings at exact BF16 logit ties.\n\
          \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\

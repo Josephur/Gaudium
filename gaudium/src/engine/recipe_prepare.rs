@@ -13,6 +13,13 @@ pub enum DecodeRecipe {
     QwenDraft(u64),
     GemmaVerify(u64, u64, u64),
     GemmaDraft(u64, u64),
+    GemmaLane {
+        b: u64,
+        t: u64,
+        kd: u64,
+        nch: u64,
+        sampled: bool,
+    },
     InklingStep {
         rows: u64,
         bucket: u64,

@@ -27,15 +27,16 @@ What the engine does today:
   time: a context that does not fit is refused at start with the exact shortfall.
 - An FP8 K/V cache for the Qwen3.5 / 3.8 hybrids (`--kv-cache fp8`, scale tables from
   `--kv-calibrate`): half the K/V bytes per position, so a longer context fits.
-- Prefix reuse between consecutive requests, and from host memory when the card no longer
+- Prefix reuse between consecutive Qwen requests, and from host memory when the card no longer
   holds a conversation (another conversation or model in between, the idle release of the
   card): `--cache-ram`.
 - Several requests at once (`--parallel N`): each in a lane of its own (its own K/V rows,
-  recurrent state and prefix reuse), the decoding lanes stepped together in one launch that
-  reads the weights once, every stream token-identical to the same request run alone. Dense
-  Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, DFlash2 or their own MTP
-  head, and Qwen3.6 mixture-of-experts models (text and images, without a drafter or with
-  their MTP head or DFlash2), for now.
+  recurrent state, and prefix reuse on Qwen models), the decoding lanes stepped together in
+  one launch that reads the weights once, every stream token-identical to the same request run
+  alone. Dense Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, DFlash2 or
+  their own MTP head, Qwen3.6 mixture-of-experts models (text and images, without a drafter or
+  with their MTP head or DFlash2), and Gemma 4 models (K = 0, `-assistant`, or text-only
+  DFlash; media requests run exclusively, without cross-request prefix reuse), for now.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the
@@ -55,7 +56,7 @@ family from it. The Checkpoints column names the ones the engine is developed an
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | yes: dense or routed form, text and images, K = 0, MTP head or DFlash2 (`--moe-lanes <id>=off` for one lane; a host-spilled expert cache stays at one lane) |
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | one at a time |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | one at a time |
+| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse) |
 | Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | one at a time |
 
 Notes:

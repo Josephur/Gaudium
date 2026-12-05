@@ -1651,12 +1651,13 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     use crate::verified::{ln_lanes_ok, ln_served_lanes};
     // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
     // the lanes' rule
-    let drafter = crate::engine::lane_drafter(
-        planned_drafter_of(cfg, id)
-            .and_then(|(dir, kind, _)| planned_method(kind, dir))
-            .map(|m| m.lane_kind()),
-        crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
-    );
+    let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
+    let verify = if spec.family == ModelFamily::Gemma4 {
+        crate::engine::step_opts::GdnVerify::Checkpoint
+    } else {
+        crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel)
+    };
+    let drafter = crate::engine::lane_drafter(method.as_ref().map(|m| m.lane_kind()), verify);
     let defaults = ModelRunOptions::default();
     let own = cfg
         .per_model
@@ -1674,7 +1675,27 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
             own.moe_cache_mb,
         ),
     };
-    let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
+    let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
+    if spec.family == ModelFamily::Gemma4 {
+        use crate::engine::qwen3::spec::SpecMethod;
+        let g4_drafter = match &method {
+            None => crate::verified::G4LaneDrafter::G4LdNone,
+            Some(SpecMethod::DFlash2 { .. }) => crate::verified::G4LaneDrafter::G4LdDFlash,
+            Some(SpecMethod::Assistant { .. }) => crate::verified::G4LaneDrafter::G4LdAssist,
+            Some(_) => crate::verified::G4LaneDrafter::G4LdOther,
+        };
+        let drafter_kind = match &method {
+            Some(SpecMethod::DFlash2 { .. }) => Some("dflash2"),
+            Some(SpecMethod::Assistant { .. }) => Some("mtp"),
+            _ => None,
+        };
+        let has_vision = cfg.models.iter().find(|m| m.id == id).is_some_and(|m| {
+            vision_plan_of(cfg, id, &m.dir, served_max_ctx(cfg, id, &m.dir)).is_some()
+        });
+        engine_ok = engine_ok
+            && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
+            && crate::verified::g4l_lanes_allowed(false, g4_drafter);
+    }
     // (the server never calibrates)
     let n = ln_served_lanes(
         cfg.parallel,
@@ -5680,8 +5701,15 @@ fn run_prompt(
     // A model served with lanes: the request joins the model's lane session, which takes the
     // card's turn and loads the model (`drive_lanes`). Otherwise the request takes them itself.
     let lane_mode = m.lanes > 1;
-    if lane_mode && !audio.is_empty() {
-        refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", "audio input is not served with --parallel lanes");
+    if lane_mode && !audio.is_empty() && m.audio.is_none() {
+        refuse(
+            api,
+            stream,
+            begun.as_ref(),
+            400,
+            "invalid_request_error",
+            "audio input is not served with --parallel lanes without an audio budget",
+        );
         return;
     }
     // One turn covers the model load and the generation, so no request for another model can swap the card
@@ -5851,6 +5879,7 @@ fn run_prompt(
     // lanes of the model's lane session (its generations queued together). Every generation, and
     // a reply resumed after its thinking budget, gives the engine the same images.
     let tower = media.map(|md| md.into_tower_inputs());
+    let audio_clips = (!audio.is_empty()).then(|| audio.clone());
     let mut lane_feed: Option<LaneEvents> = None;
     let mut _op = None;
     let (mut engine, hbm_bytes) = if lane_mode {
@@ -5860,6 +5889,7 @@ fn run_prompt(
                 prompt: prompt_ids.clone(),
                 params: run_params(r),
                 images: tower.clone(),
+                audio: audio_clips.clone(),
                 cancel: group.flag(r),
                 out: Box::new(|_| {}),
             })
@@ -6286,6 +6316,7 @@ fn run_prompt(
                         prompt: prompt.to_vec(),
                         params: params.clone(),
                         images,
+                        audio: (!audio.is_empty()).then(|| audio.clone()),
                         cancel: flag,
                         out: Box::new(|_| {}),
                     };
