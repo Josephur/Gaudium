@@ -476,3 +476,22 @@ def ikl_lanes_unbatched_mtp_refused(cal):
   match cal:
     case True{}: {==}
     case False{}: {==}
+
+# promise: non-calibrating plain K=0 Inkling 2 loads allow multiple parallel lanes.
+# harm: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.
+# catches: ikl_lanes_ok returns False{} unconditionally or refuses K=0 when mtp_batches is False{}
+law ikl_lanes_allows_plain_k0:
+  for +b: Bool
+  {ikl_lanes_ok(False{}, False{}, b) == True{} : Bool}
+
+def ikl_lanes_allows_plain_k0(b):
+  {==}
+
+# promise: non-calibrating Inkling 2 loads with batched MTP graphs allow multiple parallel lanes.
+# harm: batched MTP Inkling 2 decode is needlessly blocked from parallel lanes.
+# catches: ikl_lanes_ok requires Bool.not(has_mtp) unconditionally and blocks batched MTP
+law ikl_lanes_allows_batched_mtp:
+  {ikl_lanes_ok(False{}, True{}, True{}) == True{} : Bool}
+
+def ikl_lanes_allows_batched_mtp():
+  {==}
