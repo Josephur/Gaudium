@@ -119,7 +119,9 @@ Give each of those Rust tests, and say so in the hand-off.
 Per section 5: check each new law yourself first (it belongs in Bend, states a bound, names the
 function the shell calls, bounds both sides, and its `# catches:` body fails). Then one
 independent review, by a second agent that did not write the laws, on the most capable model
-available at high reasoning effort or above, run on the final code. The reviewer writes a verdict
+available at high reasoning effort or above. It runs on the first push, before any automated
+reviewer (such as Codex) is asked to look at the pull request. Laws added or changed later get a
+re-review of those laws only, and sealing waits for the final code. The reviewer writes a verdict
 per law in the pull request. Seal the laws that pass with `RUSTY_BENDS_UPDATE_LAWS=<law>,<law>`,
 naming exactly those, and check that the lock's diff only adds their lines. `BEND_VERDICT=require
 cargo check` must pass on the branch.
