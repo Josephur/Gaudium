@@ -1347,6 +1347,17 @@ law g4l_draft_rope_assist_reaches_ctx:
 def g4l_draft_rope_assist_reaches_ctx(m, pad, kd):
   L.nat_le_refl(m)
 
+# promise: DFlash's declared RoPE table length always covers the full target context `max_ctx` for prefill independently of speculative admission.
+# harm: undersizing the DFlash RoPE table below `max_ctx` leaves prefill positions out of bounds in `rope128_c`/`rope128_s`.
+# catches: g4l_draft_rope_table_len returns rope_pad alone for G4LdDFlash{} instead of max_ctx + rope_pad
+law g4l_draft_rope_dflash_table_covers_ctx:
+  for +m: Nat
+  for +pad: Nat
+  {Nat.is_le(m, g4l_draft_rope_table_len(G4LdDFlash{}, m, pad)) == True{} : Bool}
+
+def g4l_draft_rope_dflash_table_covers_ctx(m, pad):
+  L.nat_add_le_r(m, pad)
+
 # promise: any positive DFlash RoPE limit plus draft_k candidate positions stays within the allocated padded DFlash RoPE table length.
 # harm: omitting draft_k headroom or computing max_ctx + (rope_pad - draft_k) overruns rope128_c/rope128_s when drafting from cursor_out.
 # catches: g4l_draft_rope_limit omits subtracting draft_k or adds rope_pad - draft_k which overruns when draft_k > rope_pad
