@@ -4203,6 +4203,9 @@ dcffb4bb6b0d74ba  q4_moe_amax_only_on_trunk_cal  law q4_moe_amax_only_on_trunk_c
 da771157b2229138  q4_moe_chunk_bounds  law q4_moe_chunk_bounds : for + t : Nat for + ne : Nat for + ch : Nat for + mr : Nat { Bool.or ( Bool.not ( Nat.is_gt ( q4_moe_chunk_size ( t , ne , ch , mr ) , 0n ) ) , Bool.and ( Nat.is_le ( q4_moe_chunk_size ( t , ne , ch , mr ) , t ) , Nat.is_lt ( Nat.div ( Nat.sub ( t , 1n ) , q4_moe_chunk_size ( t , ne , ch , mr ) ) , mr ) ) ) == True { } : Bool }
 # promise q4_moe_chunk_bounds: whenever q4_moe_chunk_size returns a non-zero chunk c, c <= t and ceil(t / c) <= max_ratio (checked as (t - 1) / c < max_ratio).
 # harm q4_moe_chunk_bounds: a chunk larger than the tile or splitting a tile into too many chunks per expert overflows the vendor MoE kernel and zeroes outputs.
+3acafe60054a805f  q4_moe_chunk_grants_some  law q4_moe_chunk_grants_some : { Nat.is_gt ( q4_moe_chunk_size ( 256n , 256n , 256n , 1n ) , 0n ) == True { } : Bool }
+# promise q4_moe_chunk_grants_some: q4_moe_chunk_size grants a non-zero chunk for some valid request: one 256-row chunk over a 256-row tile with 256 routed experts and one chunk per expert allowed.
+# harm q4_moe_chunk_grants_some: a chunk size that is always 0 silently turns custom MoE prefill chunking off at every call site.
 a3dfb0047bcd24f9  q4_moe_chunk_requires_experts  law q4_moe_chunk_requires_experts : for + t : Nat for + ch : Nat for + mr : Nat { q4_moe_chunk_size ( t , 0n , ch , mr ) == 0n : Nat }
 # promise q4_moe_chunk_requires_experts: with zero routed experts, q4_moe_chunk_size returns 0 (vendor default).
 # harm q4_moe_chunk_requires_experts: passing a non-zero custom chunk size for an empty expert table would configure an invalid MoE node.
@@ -4459,6 +4462,12 @@ dfaaf03b582fe6f8  q4_slot_ok_first  law q4_slot_ok_first : for + sp : Nat { q4_s
 # promise q4_spec_width_ok_refuses_zero: a step that verifies no draft is never a speculative width.
 eb764d6eca3b171e  q4_spec_width_ok_within  law q4_spec_width_ok_within : for + kp : Nat for + e : Nat { q4_spec_width_ok ( 1n + kp , Nat.add ( 1n + kp , 1n + e ) ) == True { } : Bool }
 # promise q4_spec_width_ok_within: every width from one draft up to a whole block less its anchor is accepted.
+ba480f9ebad19da0  q4_stage_io_covers  law q4_stage_io_covers : for + rows : Nat for + pl : Nat for + rb : Nat for + sp : Nat for + al : Nat for + fl : Nat { Bool.and ( Nat.is_le ( fl , q4_stage_io_bytes ( rows , pl , rb , sp , al , fl ) ) , Nat.is_le ( Nat.add ( Nat.mul ( sp , Nat.add ( Nat.mul ( rows , 4n ) , al ) ) , Nat.mul ( pl , Nat.add ( Nat.mul ( rows , rb ) , al ) ) ) , q4_stage_io_bytes ( rows , pl , rb , sp , al , fl ) ) ) == True { } : Bool }
+# promise q4_stage_io_covers: the step-input buffer is never smaller than its floor, nor than all pieces of a step's layout (each piece's payload plus one alignment, every PLE layer included).
+# harm q4_stage_io_covers: a buffer sized for fewer PLE layers or without alignment room refuses the step inputs of a full prefill tile, so long prompts fail.
+3affdedceabfd041  q4_stage_io_within  law q4_stage_io_within : for + rows : Nat for + pl : Nat for + rb : Nat for + sp : Nat for + al : Nat for + fl : Nat { Nat.is_le ( q4_stage_io_bytes ( rows , pl , rb , sp , al , fl ) , Nat.add ( fl , Nat.mul ( Nat.add ( sp , pl ) , Nat.add ( Nat.mul ( rows , Nat.add ( 4n , rb ) ) , al ) ) ) ) == True { } : Bool }
+# promise q4_stage_io_within: the step-input buffer never exceeds its floor plus one full-width row block (all IDs and PLE bytes of `rows` rows, plus one alignment) per piece.
+# harm q4_stage_io_within: an oversized formula pins far more host memory than a step can use.
 fd4b95f3e1d34ee7  q4_tile_take_le_cap  law q4_tile_take_le_cap : for + left : Nat for + cap : Nat { Nat.is_le ( q4_tile_take ( left , cap ) , cap ) == True { } : Bool }
 # promise q4_tile_take_le_cap: a prefill tile never carries more rows than the planned tile, whose row buffers it writes.
 # harm q4_tile_take_le_cap: a wider tile writes its activations past the end of the planned row buffers.

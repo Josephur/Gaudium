@@ -3075,3 +3075,63 @@ law q4_moe_chunk_requires_experts:
 
 def q4_moe_chunk_requires_experts(t, ch, mr):
   {==}
+
+# promise: q4_moe_chunk_size grants a non-zero chunk for some valid request: one 256-row chunk over a 256-row tile with 256 routed experts and one chunk per expert allowed.
+# harm: a chunk size that is always 0 silently turns custom MoE prefill chunking off at every call site.
+# catches: q4_moe_chunk_size replaced by the constant 0n
+law q4_moe_chunk_grants_some:
+  {Nat.is_gt(q4_moe_chunk_size(256n, 256n, 256n, 1n), 0n) == True{} : Bool}
+
+def q4_moe_chunk_grants_some():
+  {==}
+
+# ============================================================================
+# Pinned host buffer of the per-step inputs (step IDs, cursors, drafter inputs, PLE rows)
+# ============================================================================
+
+# Bytes of the pinned host buffer that stages one step's inputs for a single batched H2D copy:
+# `small_pieces` pieces of up to `rows` 4-byte IDs and `ple_layers` PLE pieces of `rows` rows of
+# `ple_row_bytes` each. Every piece starts on an `align` boundary, so each may take its payload
+# plus `align` bytes. `floor` covers the buffer's other uses (logits and ID read-backs).
+def q4_stage_io_bytes(+rows: Nat, +ple_layers: Nat, +ple_row_bytes: Nat, +small_pieces: Nat, +align: Nat, +floor: Nat) -> Nat:
+  Nat.add(floor, Nat.add(Nat.mul(small_pieces, Nat.add(Nat.mul(rows, 4n), align)), Nat.mul(ple_layers, Nat.add(Nat.mul(rows, ple_row_bytes), align))))
+
+def q4_stage_io_covers_go(+f: Nat, +x: Nat) -> {Bool.and(Nat.is_le(f, Nat.add(f, x)), Nat.is_le(x, Nat.add(f, x))) == True{} : Bool}:
+  G.g_bool_and_tt(Nat.is_le(f, Nat.add(f, x)), Nat.is_le(x, Nat.add(f, x)), L.nat_add_le_r(f, x), L.nat_add_le_l(f, x))
+
+# promise: the step-input buffer is never smaller than its floor, nor than all pieces of a step's layout (each piece's payload plus one alignment, every PLE layer included).
+# harm: a buffer sized for fewer PLE layers or without alignment room refuses the step inputs of a full prefill tile, so long prompts fail.
+# catches: the PLE term sized for a single layer (ple_layers dropped from q4_stage_io_bytes)
+law q4_stage_io_covers:
+  for +rows: Nat
+  for +pl: Nat
+  for +rb: Nat
+  for +sp: Nat
+  for +al: Nat
+  for +fl: Nat
+  {Bool.and(Nat.is_le(fl, q4_stage_io_bytes(rows, pl, rb, sp, al, fl)), Nat.is_le(Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al))), q4_stage_io_bytes(rows, pl, rb, sp, al, fl))) == True{} : Bool}
+
+def q4_stage_io_covers(rows, pl, rb, sp, al, fl):
+  q4_stage_io_covers_go(fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al))))
+
+def q4_stage_io_row_le(+rows: Nat, +w: Nat, +rb: Nat, +al: Nat) -> {Nat.is_le(Nat.add(Nat.mul(rows, w), al), Nat.add(Nat.mul(rows, Nat.add(w, rb)), al)) == True{} : Bool}:
+  L.nat_add_le_mono(Nat.mul(rows, w), Nat.mul(rows, Nat.add(w, rb)), al, al, L.nat_mul_le_mono_l(rows, w, Nat.add(w, rb), L.nat_add_le_r(w, rb)), L.nat_le_refl(al))
+
+def q4_stage_io_row_le_r(+rows: Nat, +w: Nat, +rb: Nat, +al: Nat) -> {Nat.is_le(Nat.add(Nat.mul(rows, rb), al), Nat.add(Nat.mul(rows, Nat.add(w, rb)), al)) == True{} : Bool}:
+  L.nat_add_le_mono(Nat.mul(rows, rb), Nat.mul(rows, Nat.add(w, rb)), al, al, L.nat_mul_le_mono_l(rows, rb, Nat.add(w, rb), L.nat_add_le_l(w, rb)), L.nat_le_refl(al))
+
+# promise: the step-input buffer never exceeds its floor plus one full-width row block (all IDs and PLE bytes of `rows` rows, plus one alignment) per piece.
+# harm: an oversized formula pins far more host memory than a step can use.
+# catches: the PLE term counted once per layer squared (Nat.mul(ple_layers, Nat.mul(ple_layers, ...)))
+law q4_stage_io_within:
+  for +rows: Nat
+  for +pl: Nat
+  for +rb: Nat
+  for +sp: Nat
+  for +al: Nat
+  for +fl: Nat
+  {Nat.is_le(q4_stage_io_bytes(rows, pl, rb, sp, al, fl), Nat.add(fl, Nat.mul(Nat.add(sp, pl), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)))) == True{} : Bool}
+
+def q4_stage_io_within(rows, pl, rb, sp, al, fl):
+  %Equal.sym(Nat, Nat.mul(Nat.add(sp, pl), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_mul_add_dist_r(sp, pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))) : {Nat.is_le(Nat.add(fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)))), Nat.add(fl, _)) == True{} : Bool}
+  L.nat_add_le_mono(fl, fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al))), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_le_refl(fl), L.nat_add_le_mono(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), L.nat_mul_le_mono_l(sp, Nat.add(Nat.mul(rows, 4n), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le(rows, 4n, rb, al)), L.nat_mul_le_mono_l(pl, Nat.add(Nat.mul(rows, rb), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le_r(rows, 4n, rb, al))))

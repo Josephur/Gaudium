@@ -87,8 +87,12 @@ const Q4_TILE_LADDER: &[u64] = &[2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1]
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 /// Pinned host buffer of the weight upload.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
-/// Pinned host buffer of the per-step inputs and outputs (covers up to 2048-row PLE tiles).
-const STAGE_IO_BYTES: usize = 16 * 1024 * 1024;
+/// Part of the pinned per-step IO buffer kept for its other uses (logits and token read-backs);
+/// the step inputs are sized on top of it by `verified::q4_stage_io_bytes`.
+const STAGE_IO_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
+/// 4-byte-per-row pieces one step stages besides the PLE rows: step IDs, cursor, drafter
+/// context cursor, MTP context IDs.
+const STAGE_IO_SMALL_PIECES: u64 = 4;
 /// HBM left free beside the plan.
 const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// Offset alignment of the pieces of one batched host-to-device copy.
@@ -2452,8 +2456,20 @@ impl Qwen4Engine {
                 .prepare_launch(&addrs.model_bindings(&decode_step, true)?)
                 .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
         ];
+        // every step's inputs fit: the widest ladder tile, every PLE layer, one alignment a piece
+        let stage_io_bytes = crate::verified::q4_stage_io_bytes(
+            Q4_LADDER_MAX,
+            ple.as_ref().map_or(0, |p| p.tables.len() as u64),
+            ple.as_ref().map_or(0, |p| p.dim as u64 * 2),
+            STAGE_IO_SMALL_PIECES,
+            IO_ALIGN as u64,
+            STAGE_IO_FLOOR_BYTES,
+        );
         let stage_io = dev
-            .alloc_pinned(STAGE_IO_BYTES)
+            .alloc_pinned(
+                usize::try_from(stage_io_bytes)
+                    .map_err(|_| format!("qwen4: IO buffer of {stage_io_bytes} bytes"))?,
+            )
             .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
 
         full_tile.prepare_launches(&spec, &ple_layers, &addrs)?;
@@ -4147,6 +4163,46 @@ mod tests {
         // today's ladder: 100 rows run as 64 + 32 + 4
         assert_eq!(decompose_prefill_tiles(100, 64).unwrap(), vec![64, 32, 4]);
         assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
+    }
+
+    /// End of the step-input layout `upload_step_inputs_*` writes: each piece starts on an
+    /// `IO_ALIGN` boundary after the previous one.
+    fn stage_layout_end(pieces: &[usize]) -> usize {
+        let mut off = 0usize;
+        let mut end = 0usize;
+        for &n in pieces {
+            end = off + n;
+            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
+        }
+        end
+    }
+
+    #[test]
+    fn stage_io_holds_a_full_tile_for_every_ple_layer() {
+        let rows = Q4_LADDER_MAX as usize;
+        for layers in 0..=4usize {
+            for dim in [0usize, 7, 256, 2048, 4097] {
+                let bytes = crate::verified::q4_stage_io_bytes(
+                    Q4_LADDER_MAX,
+                    layers as u64,
+                    dim as u64 * 2,
+                    STAGE_IO_SMALL_PIECES,
+                    IO_ALIGN as u64,
+                    STAGE_IO_FLOOR_BYTES,
+                );
+                // the widest prefill step: IDs, cursor, drafter cursor, MTP IDs, then PLE rows
+                let mut pieces = vec![rows * 4, 4, 4, rows * 4];
+                pieces.extend(std::iter::repeat(rows * dim * 2).take(layers));
+                let end = stage_layout_end(&pieces);
+                assert!(end as u64 <= bytes, "layers={layers} dim={dim}: {end} > {bytes}");
+                assert!(STAGE_IO_FLOOR_BYTES <= bytes);
+            }
+        }
+        // today's sizing for the released 35B-A3B (one PLE layer of 2048 BF16 values)
+        assert_eq!(
+            crate::verified::q4_stage_io_bytes(2048, 1, 4096, 4, 256, STAGE_IO_FLOOR_BYTES),
+            8 * 1024 * 1024 + 4 * (2048 * 4 + 256) + (2048 * 4096 + 256)
+        );
     }
 
     #[test]
