@@ -3279,7 +3279,10 @@ mod tests {
                 weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
             }
             let widest = build_batched_step_graph(&spec, max_ctx, max_chunks, n_lanes as u64, &[], true);
-            let family = LaneFamily::K0 { hashes: Vec::new() };
+            let family = LaneFamily::K0 {
+                hashes: Vec::new(),
+                per_lane_rope: false,
+            };
             let mut lane_act_specs = BTreeMap::new();
             for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
                 if weight_specs.contains_key(&name)

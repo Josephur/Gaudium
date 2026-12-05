@@ -223,13 +223,18 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             );
         }
         if n_lanes > 1 {
+            let has_vision = cfg.vision_plan_patches() > 0 && spec.has_vision;
+            let has_rope = build_decode_step_graph(&spec, max_ctx, 1, &elf_hashes)
+                .find_persistent_tensor("rope_c")
+                .is_some();
+            let per_lane_rope = has_vision && has_rope;
             let (family, lane_sampler) = match specdec.as_ref() {
                 Some(sd) => (
-                    lanes_rt::LaneFamily::Spec(sd.lane_graph()),
+                    lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
                     samp.is_some() && sd.handles_sampled(),
                 ),
                 None => (
-                    lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some())?,
+                    lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
                     samp.is_some(),
                 ),
             };
