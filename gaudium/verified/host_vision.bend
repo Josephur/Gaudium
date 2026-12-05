@@ -140,23 +140,19 @@ def vis_hbm_within_plan(d, b):
     case VisHost{}:
       L.nat_le_zero(b)
 
-# promise: host working memory covers linear per-patch activations plus fixed scratch plus output embeddings.
-# harm: under-counting any component could admit an image that OOMs the host or container during encode.
-# catches: Nat.add replaced by Nat.max in vis_host_work_bytes
+# promise: host working memory covers the page_align-rounded linear slab (n * per_patch + fixed) plus output embeddings.
+# harm: under-counting any component or dropping huge-page slab rounding could admit an image whose mapped slab exceeds the budget.
+# catches: Nat.add replaced by Nat.max or page_align padding dropped in vis_host_work_bytes
 law vis_host_work_covers_linear:
   for +n: Nat
   for +pb: Nat
   for +fb: Nat
   for +eb: Nat
   for +pa: Nat
-  {Nat.is_le(Nat.add(Nat.mul(n, pb), Nat.add(fb, eb)), vis_host_work_bytes(n, pb, fb, eb, pa)) == True{} : Bool}
+  {Nat.is_le(Nat.add(Nat.add(Nat.add(Nat.mul(n, pb), fb), Bool.pick(Nat, Nat.is_eq(Nat.mod(Nat.add(Nat.mul(n, pb), fb), pa), 0n), 0n, Nat.sub(pa, Nat.mod(Nat.add(Nat.mul(n, pb), fb), pa)))), eb), vis_host_work_bytes(n, pb, fb, eb, pa)) == True{} : Bool}
 
 def vis_host_work_covers_linear(n, pb, fb, eb, pa):
-  +slab = Nat.add(Nat.mul(n, pb), fb)
-  +rem = Nat.mod(slab, pa)
-  +pad = Bool.pick(Nat, Nat.is_eq(rem, 0n), 0n, Nat.sub(pa, rem))
-  %L.nat_add_assoc(Nat.mul(n, pb), fb, eb) : {Nat.is_le(_, Nat.add(Nat.add(slab, pad), eb)) == True{} : Bool}
-  L.nat_add_le_mono(slab, Nat.add(slab, pad), eb, eb, L.nat_add_le_r(slab, pad), L.nat_le_refl(eb))
+  L.nat_le_refl(vis_host_work_bytes(n, pb, fb, eb, pa))
 
 # promise: host working memory stays linear in patch count, within at most one page_align quantum above n * per_patch + fixed + emb.
 # harm: quadratic working memory growth would cap large images unnecessarily and reject images that fit with tiled attention.
