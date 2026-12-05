@@ -484,6 +484,72 @@ fn compile_family_recipes(
     Ok((eager, max_ws, hits, built))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compile_family_chunks(
+    family: &LaneFamily,
+    n: usize,
+    spec: &ModelSpec,
+    lmax: u64,
+    buckets: &[u64],
+    sampled: bool,
+    eager: &[(StepKey, CompiledRecipe)],
+    api: &Arc<SynapseApi>,
+    cache: &RecipeCache,
+    driver_version: &str,
+    label: &str,
+    verbose: bool,
+) -> Result<(), String> {
+    let families: &[bool] = if sampled { &[false, true] } else { &[false] };
+    let mut keys = Vec::new();
+    for &samp in families {
+        for &nch in buckets {
+            for b in 1..=n as u64 {
+                for ts in family.slot_rows(b) {
+                    let key = (ts, nch, samp);
+                    if !eager.iter().any(|(k, _)| k == &key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let t0 = Instant::now();
+    let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
+    let mut cached = crate::synapse::graph::load_cached_parallel(
+        keys.len(),
+        crate::synapse::graph::recipe_load_threads(),
+        api,
+        cache,
+        driver_version,
+        describe,
+    );
+    let (mut hits, mut built) = (0u64, 0u64);
+    for (i, key) in keys.iter().enumerate() {
+        let r = match std::mem::replace(&mut cached[i], Ok(None)) {
+            Ok(Some(r)) => r,
+            _ => describe(i)
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?,
+        };
+        if r.from_cache {
+            hits += 1;
+        } else {
+            built += 1;
+        }
+    }
+    if verbose {
+        eprintln!(
+            "[gaudium] lanes{label}: {} chunk bucket(s), batched step recipes {hits} from the cache, {built} compiled ({:.1}s)",
+            buckets.len(),
+            t0.elapsed().as_secs_f64(),
+        );
+    }
+    Ok(())
+}
+
 impl LanePlan {
     /// Plans `n` lanes: the buffers of the widest batched step (`n` slots, every chunk), and the
     /// recipes a load compiles (every width at one chunk, and the widest at every chunk, which
@@ -609,54 +675,35 @@ impl LanePlan {
             .collect();
         buckets.sort_unstable();
         buckets.dedup();
-        let families: &[bool] = if self.sampled { &[false, true] } else { &[false] };
-        let mut keys = Vec::new();
-        for &samp in families {
-            for &nch in &buckets {
-                for b in 1..=self.n as u64 {
-                    for ts in self.family.slot_rows(b) {
-                        let key = (ts, nch, samp);
-                        if !self.eager.iter().any(|(k, _)| k == &key) {
-                            keys.push(key);
-                        }
-                    }
-                }
-            }
-        }
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let t0 = Instant::now();
-        let family = &self.family;
-        let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
-        let mut cached = crate::synapse::graph::load_cached_parallel(
-            keys.len(),
-            crate::synapse::graph::recipe_load_threads(),
+        compile_family_chunks(
+            &self.family,
+            self.n,
+            spec,
+            lmax,
+            &buckets,
+            self.sampled,
+            &self.eager,
             api,
             cache,
             driver_version,
-            describe,
-        );
-        let (mut hits, mut built) = (0u64, 0u64);
-        for (i, key) in keys.iter().enumerate() {
-            let r = match std::mem::replace(&mut cached[i], Ok(None)) {
-                Ok(Some(r)) => r,
-                _ => describe(i)
-                    .compile(Arc::clone(api), cache, driver_version)
-                    .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?,
-            };
-            if r.from_cache {
-                hits += 1;
-            } else {
-                built += 1;
-            }
-        }
-        if verbose {
-            eprintln!(
-                "[gaudium] lanes: {} chunk bucket(s), batched step recipes {hits} from the cache, {built} compiled ({:.1}s)",
-                buckets.len(),
-                t0.elapsed().as_secs_f64(),
-            );
+            "",
+            verbose,
+        )?;
+        if let Some(k0_fam) = &self.k0_family {
+            compile_family_chunks(
+                k0_fam,
+                self.n,
+                spec,
+                lmax,
+                &buckets,
+                self.k0_sampled,
+                &self.k0_eager,
+                api,
+                cache,
+                driver_version,
+                " (K=0)",
+                verbose,
+            )?;
         }
         Ok(())
     }
