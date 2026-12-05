@@ -1845,9 +1845,10 @@ fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
     crate::core::lanes::k0_on_card_sampled(sampled, host_picked)
 }
 
-/// Resolves whether a prefill failure on one lane aborts the whole lane session (`ends_session ==
-/// true`) or stays local to failing and releasing only that lane (`false`), delegating to the
-/// verified `prefill_err_ends_session` policy.
+/// Resolves whether a prefill failure (`run_prefill`, `commit_host_picked`, or `lp_rt::row_now`)
+/// or a `K = 0` decode host-pick failure (`k0_group_step`) aborts the lane session
+/// (`ends_session == true`) or stays local to failing and releasing only that lane (`false`),
+/// delegating to the verified `prefill_err_ends_session` policy.
 fn classify_prefill_failure(
     pe: super::PrefillErr,
     drain_err: Option<&str>,
@@ -2055,26 +2056,31 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             None
         },
     };
-    match pre {
-        Err(pe) => {
-            eng.lp_pen_row = None;
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
-            let sync_res = eng.dev.sync_all();
-            let undrained = eng.dev.is_undrained() || sync_res.is_err();
-            if undrained {
-                eng.preserve_resources_for_teardown();
-            }
-            let drain_err = sync_res.as_ref().err().map(|e| e.to_string());
-            let (msg, ends_session) =
-                classify_prefill_failure(pe, drain_err.as_deref(), !undrained);
-            fail(eng, &mut run.out, msg.clone(), run.vision_report.take());
-            if ends_session {
-                return Err(msg);
-            }
-            Ok(None)
+    let fail_start = |eng: &mut Qwen3Engine,
+                      out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                      vision: Option<crate::vision::VisionReport>,
+                      pe: super::PrefillErr|
+     -> Result<Option<Run>, String> {
+        eng.lp_pen_row = None;
+        if live_alone(eng) {
+            eng.live.end_request();
         }
+        let sync_res = eng.dev.sync_all();
+        let undrained = eng.dev.is_undrained() || sync_res.is_err();
+        if undrained {
+            eng.preserve_resources_for_teardown();
+        }
+        let drain_err = sync_res.as_ref().err().map(|se| se.to_string());
+        let (msg, ends_session) =
+            classify_prefill_failure(pe, drain_err.as_deref(), !undrained);
+        fail(eng, out, msg.clone(), vision);
+        if ends_session {
+            return Err(msg);
+        }
+        Ok(None)
+    };
+    match pre {
+        Err(pe) => fail_start(eng, &mut run.out, run.vision_report.take(), pe),
         Ok(Prefilled::Cancelled(rep)) => {
             eng.lp_pen_row = None;
             run.stopped_by_cancel = true;
@@ -2122,22 +2128,23 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             if !run.done() {
                 if run.host_picked {
                     if let Err(e) = run.commit_host_picked(f.first_tok) {
-                        eng.lp_pen_row = None;
-                        if live_alone(eng) {
-                            eng.live.end_request();
-                        }
-                        fail(eng, &mut run.out, e, run.vision_report.take());
-                        return Ok(None);
+                        return fail_start(
+                            eng,
+                            &mut run.out,
+                            run.vision_report.take(),
+                            super::PrefillErr::RequestLocal(e),
+                        );
                     }
                 }
                 let lp = match lp_rt::row_now(eng, f.first_logits_hbm, f.first_tok, &run.params) {
                     Ok(lp) => lp,
                     Err(e) => {
-                        if live_alone(eng) {
-                            eng.live.end_request();
-                        }
-                        fail(eng, &mut run.out, e, run.vision_report.take());
-                        return Ok(None);
+                        return fail_start(
+                            eng,
+                            &mut run.out,
+                            run.vision_report.take(),
+                            super::PrefillErr::Device(e),
+                        );
                     }
                 };
                 eng.live.first_token(Some(f.ttft_ms), 1);
@@ -2737,12 +2744,26 @@ fn k0_group_step(
                 }
             }
             Err(e) => {
+                let sync_res = eng.dev.sync_all();
+                let undrained = eng.dev.is_undrained() || sync_res.is_err();
+                if undrained {
+                    eng.preserve_resources_for_teardown();
+                }
+                let drain_err = sync_res.as_ref().err().map(|se| se.to_string());
+                let (msg, ends_session) = classify_prefill_failure(
+                    super::PrefillErr::RequestLocal(e),
+                    drain_err.as_deref(),
+                    !undrained,
+                );
                 if let Some(run) = runs[lane].take() {
-                    fail_active_lane(eng, lane, run, e);
+                    fail_active_lane(eng, lane, run, msg.clone());
                 }
                 let t = &mut eng.lanes.as_mut().expect("lanes").table;
                 t.fail(lane).map_err(|le| format!("lanes: {le}"))?;
                 t.release(lane).map_err(|le| format!("lanes: {le}"))?;
+                if ends_session {
+                    return Err(msg);
+                }
             }
         }
     }
@@ -4190,7 +4211,7 @@ mod tests {
             params: params0.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             out: Box::new(|_| {}),
-            exclusive: false,
+            vision_report: None,
             prompt_len: prompt0.len() as u64,
             budget: budget0,
             eos: vec![7],
@@ -4304,5 +4325,114 @@ mod tests {
             assert_eq!(gt, rt, "step {i}");
             assert!((glp - rlp).abs() < 1e-12, "step {i} logprob mismatch");
         }
+    }
+
+    #[test]
+    fn row_now_commit_and_decode_host_pick_failures_follow_verified_policy() {
+        use crate::grammar::build::schema_doc;
+        use crate::grammar::constraint::{Constraint, Plan};
+        use crate::grammar::vocab::{Kind, TokenTable};
+        use crate::json::parse_json;
+        use crate::sampler_penalty::{Bias, Penalties, PenaltyState, TokenMask};
+
+        // 1. P2: first-token lp_rt::row_now failure (PrefillErr::Device) ends session even when
+        //    stream drain succeeds, and preserves drain error text if drain fails.
+        let (m_dev_ok, end_dev_ok) = classify_prefill_failure(
+            super::PrefillErr::Device("read first-token logits D2H: synStatus 5".into()),
+            None,
+            true,
+        );
+        assert!(end_dev_ok);
+        assert!(m_dev_ok.contains("synStatus 5"));
+
+        let (m_dev_bad, end_dev_bad) = classify_prefill_failure(
+            super::PrefillErr::Device("read first-token logits D2H: synStatus 5".into()),
+            Some("stream sync err"),
+            false,
+        );
+        assert!(end_dev_bad);
+        assert!(m_dev_bad.contains("stream sync err"));
+
+        // 2. P3 (start_lane): Run::commit_host_picked failure produces RequestLocal error;
+        //    verified policy isolates only when drain succeeds and aborts when undrained.
+        let tok_table = Arc::new(TokenTable::new(
+            vec![b"{".to_vec(), b"a".to_vec(), b"</s>".to_vec()],
+            vec![Kind::Text, Kind::Text, Kind::End],
+        ));
+        let schema = parse_json(r#"{"type":"object"}"#).unwrap();
+        let g = schema_doc(&schema).unwrap();
+        let start = g.start().unwrap();
+        let mut params_commit = Qwen3GenParams::default();
+        params_commit.penalties = Penalties::for_vocab(3);
+        let budget = SequenceBudget::admit(1, Some(2), 4096).unwrap();
+        let mut bad_run = Run {
+            id: 99,
+            params: params_commit,
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| {}),
+            vision_report: None,
+            prompt_len: 1,
+            budget,
+            eos: vec![2],
+            cursor: 1,
+            cur_tok: 0,
+            parity: 0,
+            first_pending: false,
+            sampled: false,
+            uses_spec: false,
+            host_picked: true,
+            want_logprobs: false,
+            pen: PenaltyState::begin(1),
+            gram: Some(Constraint::begin(Arc::new(Plan::new(
+                g,
+                tok_table,
+                None,
+                start,
+                "strict_json".into(),
+            )))),
+            generated: Vec::new(),
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            t_start: Instant::now(),
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            reused: 0,
+            drafted: 0,
+            accepted: 0,
+            policy: None,
+        };
+        let commit_err = bad_run.commit_host_picked(1).unwrap_err();
+        assert_eq!(
+            classify_prefill_failure(super::PrefillErr::RequestLocal(commit_err.clone()), None, true),
+            (commit_err.clone(), false)
+        );
+        assert_eq!(
+            classify_prefill_failure(super::PrefillErr::RequestLocal(commit_err), None, false).1,
+            true
+        );
+
+        // 3. P3 (k0_group_step): decode host-pick failure (e.g. every token banned) isolates
+        //    the offending lane when drain_ok is true, but aborts session when undrained.
+        bad_run.gram = None;
+        bad_run.params.penalties.bias = TokenMask::new(vec![
+            (0, Bias::Ban),
+            (1, Bias::Ban),
+            (2, Bias::Ban),
+        ]);
+        let stage = vec![0u8; 6];
+        let decode_err = run_k0_host_pick(&mut bad_run, &stage, 6, 3, 1).unwrap_err();
+        assert!(
+            !classify_prefill_failure(super::PrefillErr::RequestLocal(decode_err.clone()), None, true).1
+        );
+        let (msg_undrained, end_undrained) = classify_prefill_failure(
+            super::PrefillErr::RequestLocal(decode_err),
+            Some("decode drain fail"),
+            false,
+        );
+        assert!(end_undrained);
+        assert!(msg_undrained.contains("decode drain fail"));
     }
 }
