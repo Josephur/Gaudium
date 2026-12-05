@@ -39,7 +39,7 @@ const KC_BLOCK: usize = 256;
 const STRIP_PATCHES: usize = 1024;
 const MERGE_STRIP_TOKENS: usize = 512;
 
-/// Tiled FlashAttention block sizes (O(1) scratch per thread).
+/// Tiled online-softmax attention block sizes (O(1) scratch per thread).
 const ATTN_BQ: usize = 48; // multiple of MR (6)
 const ATTN_BK: usize = 128; // multiple of NR (16)
 
@@ -656,7 +656,7 @@ impl HostVision {
                 p0 += m;
             }
 
-            // 3c. Tiled bidirectional FlashAttention: [nh, N, dh] -> unheaded `norm_x [N, H]`
+            // 3c. Tiled bidirectional online-softmax attention: [nh, N, dh] -> unheaded `norm_x [N, H]`
             tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads);
 
             // 3d. Attention output projection + residual directly into `x`
@@ -1299,7 +1299,7 @@ fn gemm_bf16_linear(
 }
 
 // ============================================================================
-// Tiled Bidirectional FlashAttention (O(1) working memory per thread)
+// Tiled bidirectional online-softmax attention (O(1) working memory per thread)
 // ============================================================================
 
 /// Computes bidirectional multi-head attention in tiles (`ATTN_BQ x ATTN_BK`) with online
