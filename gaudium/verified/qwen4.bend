@@ -2006,7 +2006,7 @@ def q4_fp8_expert_bytes_covers_both(h, ef, ne):
   L.nat_le_refl(q4_fp8_expert_bytes(h, ef, ne))
 
 # promise: one layer's FP8 routed expert weight bytes never exceed EW12 + EW3 at 1 byte per element.
-# harm: over-allocating at BF16 width would lose half the FP8 routed-expert HBM savings.
+# harm: over-allocating at BF16 width would lose the FP8 routed-expert HBM savings.
 # catches: multiplying by 2n (BF16 width) in q4_fp8_expert_bytes
 law q4_fp8_expert_bytes_within:
   for +h: Nat
