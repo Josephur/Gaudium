@@ -191,6 +191,8 @@ pub(super) struct BuildCtx<'a> {
     pub elf: &'a [(String, String)],
     pub vision: Option<(&'a G4Vision, &'a VisLoad)>,
     pub specrt: Option<&'a spec::G4SpecRt>,
+    pub lane_plan: Option<&'a lanes_rt::G4LanePlan>,
+    pub spec_cfg: Option<&'a spec::G4SpecCfg>,
     /// The shared workspace the load plans (a further recipe that needs more is reported).
     pub ws_bytes: u64,
     pub verbose: bool,
@@ -267,6 +269,19 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
     if let Some(rt) = c.specrt {
         let rows: Vec<u64> = rows.iter().copied().collect();
         spec::build_cache_recipes(rt, d, c.max_ctx, &buckets, &rows, c.api, c.cache, c.driver, &mut note)?;
+    }
+    if let Some(lp) = c.lane_plan {
+        lanes_rt::G4LaneRt::build_cache_recipes(
+            lp,
+            d,
+            c.spec_cfg,
+            c.max_ctx,
+            c.max_chunks,
+            c.api,
+            c.cache,
+            c.driver,
+            &mut note,
+        )?;
     }
     if let Some((v, _)) = c.vision {
         for &n in &sizes {
