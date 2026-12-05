@@ -515,6 +515,7 @@ pub fn append_step_drafter_slots(
     slots: &[StepSlot],
     nch: u64,
     lmax: u64,
+    per_lane_rope: bool,
 ) {
     let (hid, nh, nkv, dh) = (spec.hidden, spec.n_heads, spec.n_kv_heads, spec.head_dim);
     let ts: Vec<u64> = slots.iter().map(|s| s.t).collect();
@@ -523,8 +524,31 @@ pub fn append_step_drafter_slots(
     let rows = packed_rows(&ts);
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
-    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let shared_rope = (!per_lane_rope).then(|| {
+        (
+            gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]),
+            gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]),
+        )
+    });
+    let slot_rope: Vec<(TensorId, TensorId)> = slots
+        .iter()
+        .map(|sl| {
+            shared_rope.unwrap_or_else(|| {
+                (
+                    gb.get_or_add_persistent_tensor(
+                        format!("{}rope_c", sl.pfx),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                    gb.get_or_add_persistent_tensor(
+                        format!("{}rope_s", sl.pfx),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                )
+            })
+        })
+        .collect();
     let zero = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
 
     // the catch-up rows: every slot's verify tokens and hidden rows
@@ -570,11 +594,13 @@ pub fn append_step_drafter_slots(
             k: ks[j],
             v: vs[j],
             cursor: sl.cursor,
+            rope_c: slot_rope[j].0,
+            rope_s: slot_rope[j].1,
             spfx: format!("{}M_", sl.pfx),
             t: sl.t,
         })
         .collect();
-    let cores = append_attn_core_slots(gb, spec, &attn_slots, rope_c, rope_s, "M_", nch);
+    let cores = append_attn_core_slots(gb, spec, &attn_slots, "M_", nch);
 
     // the accepted row of every slot: its attention core and its fused input
     let xs = split(gb, x, hid, "x");
@@ -663,6 +689,8 @@ pub fn append_step_drafter_slots(
                 qg: qgs[j],
                 k: ks[j],
                 v: vs[j],
+                rope_c: slot_rope[j].0,
+                rope_s: slot_rope[j].1,
                 kf_in: win[j].0,
                 vf_in: win[j].1,
                 pos_cursor: sl.cursor_out,
@@ -670,7 +698,7 @@ pub fn append_step_drafter_slots(
             })
             .collect();
         let slot = (d - 2) as u32;
-        let o = append_draft_attn_slots(gb, spec, &ap, &rows, slot, rope_c, rope_s, zero, fpos, nch);
+        let o = append_draft_attn_slots(gb, spec, &ap, &rows, slot, zero, fpos, nch);
         let cores: Vec<TensorId> = o.iter().map(|r| r.0).collect();
         win = o.iter().map(|r| (r.1, r.2)).collect();
         let core = cat_slot_cols(
@@ -728,6 +756,8 @@ struct DraftRow {
     qg: TensorId,
     k: TensorId,
     v: TensorId,
+    rope_c: TensorId,
+    rope_s: TensorId,
     kf_in: TensorId,
     vf_in: TensorId,
     pos_cursor: TensorId,
@@ -744,8 +774,6 @@ fn append_draft_attn_slots(
     ap: &str,
     rows: &[DraftRow],
     slot: u32,
-    rope_c: TensorId,
-    rope_s: TensorId,
     zero: TensorId,
     fpos: TensorId,
     nch: u64,
@@ -779,8 +807,8 @@ fn append_draft_attn_slots(
                 row.v,
                 qn_w,
                 kn_w,
-                rope_c,
-                rope_s,
+                row.rope_c,
+                row.rope_s,
                 row.pos_cursor,
                 row.kf_in,
                 row.vf_in,
@@ -1451,6 +1479,16 @@ impl Mtp {
             if let Some(a) = self.pool.get_mut(name) {
                 std::mem::swap(a, addr);
             }
+        }
+    }
+
+    /// [lanes] Keeps `rope_c` / `rope_s` in the MTP pool matching the active lane's `weights_addr`.
+    pub fn sync_rope(&mut self, weights: &BTreeMap<String, u64>) {
+        if let Some(&a) = weights.get("rope_c") {
+            self.pool.insert("rope_c".to_string(), a);
+        }
+        if let Some(&a) = weights.get("rope_s") {
+            self.pool.insert("rope_s".to_string(), a);
         }
     }
 

@@ -50,9 +50,15 @@ pub struct LaneJob {
 }
 
 impl LaneJob {
-    /// The request must run alone (it has images).
-    pub fn exclusive(&self) -> bool {
+    /// Whether this request carries images.
+    pub fn has_images(&self) -> bool {
         self.images.as_ref().is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether this request must run alone across lanes, given whether the loaded engine shares
+    /// its decode RoPE tables across lanes (`ln_vision_exclusive`).
+    pub fn exclusive(&self, shares_decode_rope: bool) -> bool {
+        crate::verified::ln_vision_exclusive(self.has_images(), shares_decode_rope)
     }
 }
 
@@ -288,6 +294,14 @@ pub trait GenEngine: Send {
     fn lanes(&self) -> usize {
         1
     }
+    /// Whether this engine's vision path shares mutable decode RoPE tables across lanes.
+    ///
+    /// Returns `true` by default so engines without per-lane decoder M-RoPE serialize image
+    /// requests via `ln_vision_exclusive`. Multi-lane engines that give each lane private decode
+    /// RoPE return `false` to admit concurrent vision requests.
+    fn vision_shares_decode_rope(&self) -> bool {
+        true
+    }
     /// Serves the requests of `feed` until it ends the session: each request in a lane of its
     /// own, the decoding lanes stepped together. An engine without batched steps runs them one
     /// at a time. Every request taken gets its `Done`, also when this returns an error.
@@ -371,6 +385,9 @@ impl GenEngine for qwen3::Qwen3Engine {
     }
     fn lanes(&self) -> usize {
         qwen3::Qwen3Engine::lanes(self)
+    }
+    fn vision_shares_decode_rope(&self) -> bool {
+        qwen3::Qwen3Engine::vision_shares_decode_rope(self)
     }
     fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
         if qwen3::Qwen3Engine::lanes(self) > 1 {

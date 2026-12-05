@@ -1180,6 +1180,18 @@ impl VisionTower {
     pub fn compile_ms(&self) -> f64 {
         self.compile_ms
     }
+
+    /// Which `[lo, hi)` decoder RoPE rows were last overwritten by a vision prompt on the active
+    /// decode tables (`None` when clean).
+    pub fn rope_dirty(&self) -> Option<(usize, usize)> {
+        self.rope_dirty
+    }
+
+    /// Mutable handle to the decoder M-RoPE dirty span so lane switching swaps it alongside the
+    /// lane's private `rope_c` / `rope_s` device tables.
+    pub fn rope_dirty_mut(&mut self) -> &mut Option<(usize, usize)> {
+        &mut self.rope_dirty
+    }
 }
 
 #[cfg(test)]
