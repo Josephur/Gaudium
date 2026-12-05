@@ -441,7 +441,12 @@ impl G4LaneSpecs {
         })
     }
 
-    /// Arena bytes for `io_specs` + `act_specs` + `(n - 1)` extra per-lane `sp_lane_specs`,
+    /// Number of extra per-lane speculative state buffer copies owned by `G4LaneRt` (`lanes - 1`).
+    pub fn extra_sp_copies(&self) -> usize {
+        self.n.saturating_sub(1)
+    }
+
+    /// Arena bytes for `io_specs` + `act_specs` + `extra_sp_copies` copies of `sp_lane_specs`,
     /// computed by verified `g4l_lane_act_bytes`.
     pub fn act_bytes(&self) -> Result<u64, String> {
         let io: u64 = self
@@ -456,7 +461,7 @@ impl G4LaneSpecs {
             .sp_lane_specs
             .iter()
             .fold(0u64, |acc, (_, b)| g4v_add_part(acc, *b));
-        crate::verified::g4l_lane_act_bytes(io, acts, sp_one, self.n.max(1) as u64)
+        crate::verified::g4l_lane_act_bytes(io, acts, sp_one, self.extra_sp_copies() as u64)
             .ok_or_else(|| "multi-lane Gemma 4 lane activation arena overflows u64".to_string())
     }
 
@@ -560,21 +565,19 @@ fn lane_kv_accounting(
     rings_per_lane: &BTreeMap<String, u64>,
 ) -> (u64, u64, u64, u64) {
     let mut unshared_target_kv = 0u64;
+    let mut unshared_target_rings = 0u64;
     for l in 0..d.n_layers {
-        if !d.is_shared(l) && d.is_global(l) {
-            let kb = kv_per_lane.get(&format!("L{l}_kcache")).copied().unwrap_or(0);
-            let vb = kv_per_lane.get(&format!("L{l}_vcache")).copied().unwrap_or(0);
+        let src = d.kv_source(l);
+        if d.is_global(l) {
+            let kb = kv_per_lane.get(&format!("L{src}_kcache")).copied().unwrap_or(0);
+            let vb = kv_per_lane.get(&format!("L{src}_vcache")).copied().unwrap_or(0);
             let layer_bytes = g4v_part_bytes(kb).saturating_add(g4v_part_bytes(vb));
             unshared_target_kv = unshared_target_kv.saturating_add(
                 crate::verified::g4l_layer_kv_bytes(l as u64, d.first_shared as u64, layer_bytes),
             );
-        }
-    }
-    let mut unshared_target_rings = 0u64;
-    for l in 0..d.n_layers {
-        if !d.is_shared(l) && !d.is_global(l) {
-            let kb = rings_per_lane.get(&format!("L{l}_kring")).copied().unwrap_or(0);
-            let vb = rings_per_lane.get(&format!("L{l}_vring")).copied().unwrap_or(0);
+        } else {
+            let kb = rings_per_lane.get(&format!("L{src}_kring")).copied().unwrap_or(0);
+            let vb = rings_per_lane.get(&format!("L{src}_vring")).copied().unwrap_or(0);
             let layer_bytes = g4v_part_bytes(kb).saturating_add(g4v_part_bytes(vb));
             unshared_target_rings = unshared_target_rings.saturating_add(
                 crate::verified::g4l_layer_kv_bytes(l as u64, d.first_shared as u64, layer_bytes),
@@ -731,9 +734,11 @@ impl G4LaneRt {
     ) -> Result<Self, String> {
         let specs = plan.specs;
         let n = specs.n;
+        let extra_sp_copies = specs.extra_sp_copies();
+        assert_eq!(n.saturating_sub(1), extra_sp_copies);
         let mut bufs = Vec::with_capacity(n);
         bufs.push(G4LaneBufs::active_placeholder(n_layers));
-        for _ in 1..n {
+        for _ in 0..extra_sp_copies {
             let mut kv_addr = BTreeMap::new();
             for (name, &bytes) in kv_per_lane {
                 kv_addr.insert(name.clone(), (suballoc_kv(bytes)?, bytes));
@@ -1187,6 +1192,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
 
     match pre {
         Err(e) => {
+            let _ = eng.dev.sync_all();
             if live_alone(eng) {
                 eng.live.end_request();
             }
@@ -1214,10 +1220,17 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
             let lane_kd = eng.lanes.as_ref().expect("lanes").family.spec_rows().1;
+            let rope_len = draft_rope_len(eng, lane_kd);
             if !run.done()
                 && spec_active
                 && lane_kd > 0
-                && crate::verified::g4l_spec_step_fits(run.cursor, lane_kd + 1, lane_kd, eng.max_ctx)
+                && crate::verified::g4l_spec_step_fits(
+                    run.cursor,
+                    lane_kd + 1,
+                    lane_kd,
+                    eng.max_ctx,
+                    rope_len,
+                )
             {
                 let bucket = step_bucket((run.cursor + lane_kd + 1).div_ceil(G4_CHUNK), eng.max_chunks);
                 spec::stage_block_for_lane(eng, first_tok, run.cursor, lane_kd, bucket, h_addr)?;
@@ -1454,6 +1467,19 @@ fn k0_step(
         .collect())
 }
 
+fn draft_rope_len(eng: &Gemma4Engine, kd: u64) -> u64 {
+    if eng
+        .specrt
+        .as_ref()
+        .is_some_and(|rt| rt.cfg().reads_prompt_rows())
+    {
+        eng.max_ctx
+            .saturating_add(spec::dflash::ROPE_PAD.saturating_sub(kd))
+    } else {
+        eng.max_ctx
+    }
+}
+
 struct G4LaneLaunch {
     lanes: Vec<usize>,
     parities: Vec<usize>,
@@ -1470,11 +1496,12 @@ fn spec_launch(
     kd: u64,
     sampled: bool,
 ) -> Result<G4LaneLaunch, String> {
+    let rope_len = draft_rope_len(eng, kd);
     let slots: Vec<(u64, u64)> = cursors.iter().map(|&c| (c, t)).collect();
     for (j, &(c, r)) in slots.iter().enumerate() {
-        if !crate::verified::g4l_spec_step_fits(c, r, kd, eng.max_ctx) {
+        if !crate::verified::g4l_spec_step_fits(c, r, kd, eng.max_ctx, rope_len) {
             return Err(format!(
-                "gemma4 batched speculative step: slot {j} (lane {}, cursor={c}, verify_rows={r}, draft_k={kd}) violates context/RoPE bound max_ctx={}",
+                "gemma4 batched speculative step: slot {j} (lane {}, cursor={c}, verify_rows={r}, draft_k={kd}) violates context/RoPE bound max_ctx={} draft_rope_len={rope_len}",
                 lanes[j], eng.max_ctx
             ));
         }
@@ -1598,6 +1625,7 @@ fn spec_group_step(
 ) -> Result<(), String> {
     let (t, kd) = eng.lanes.as_ref().expect("lanes").family.spec_rows();
     let max_ctx = eng.max_ctx;
+    let rope_len = draft_rope_len(eng, kd);
     let parity = |runs: &[Option<Run>], l: usize| runs[l].as_ref().expect("decoding lane").parity;
 
     if let Some(a) = ahead.take() {
@@ -1620,7 +1648,7 @@ fn spec_group_step(
             one_group && lanes_a == lanes_g && same_buckets,
             cursors_next
                 .iter()
-                .all(|&c| crate::verified::g4l_spec_step_fits(c, t, kd, max_ctx)),
+                .all(|&c| crate::verified::g4l_spec_step_fits(c, t, kd, max_ctx, rope_len)),
         ) {
             let parities: Vec<usize> = a
                 .parities
@@ -1669,7 +1697,7 @@ fn spec_group_step(
 
     let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
         let run = runs[l].as_ref().expect("decoding lane");
-        crate::verified::g4l_spec_step_fits(run.cursor, t, kd, max_ctx)
+        crate::verified::g4l_spec_step_fits(run.cursor, t, kd, max_ctx, rope_len)
     });
 
     if !stepping.is_empty() {
@@ -2005,11 +2033,47 @@ mod tests {
     }
 
     #[test]
-    fn norm_mode_is_forced_to_row_for_lanes_and_fp8() {
-        assert!(crate::verified::g4l_norm_row_required(2, false));
-        assert!(crate::verified::g4l_norm_row_required(4, true));
-        assert!(crate::verified::g4l_norm_row_required(1, true));
-        assert!(!crate::verified::g4l_norm_row_required(1, false));
+    fn norm_mode_admission_checks_lanes_and_fp8() {
+        assert!(!crate::verified::g4l_norm_allowed(2, false, false, true));
+        assert!(crate::verified::g4l_norm_allowed(2, false, true, true));
+        assert!(!crate::verified::g4l_norm_allowed(1, true, true, false));
+        assert!(crate::verified::g4l_norm_allowed(4, true, true, true));
+        assert!(crate::verified::g4l_norm_allowed(1, false, false, false));
+    }
+
+    #[test]
+    fn kv_source_and_tight_ring_pinning_on_real_models() {
+        for (label, s) in [("e2b", e2b()), ("12b", b12()), ("31b", b31(false))] {
+            let d = G4Dims::from_spec(&s, 256, G4NormMode::Row).unwrap();
+            for l in 0..d.n_layers {
+                let src = d.kv_source(l);
+                assert!(crate::verified::g4l_kv_source_valid(
+                    l as u64,
+                    d.first_shared as u64,
+                    src as u64,
+                    d.is_global(l) == d.is_global(src),
+                ), "{label} layer {l}");
+                if d.is_shared(l) {
+                    assert!(src < d.first_shared, "{label} shared layer {l} -> {src}");
+                } else {
+                    assert_eq!(src, l);
+                }
+            }
+            // Mismatched attention kind must be refused by g4l_kv_source_valid.
+            assert!(!crate::verified::g4l_kv_source_valid(
+                d.first_shared as u64,
+                d.first_shared as u64,
+                0,
+                false,
+            ));
+        }
+        // Tight boundary rings remain pinned in Rust tests for plain/DFlash and Assistant.
+        assert!(crate::verified::g4l_ring_ok(512, 512, 1, false, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(514, 512, 1, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(513, 512, 1, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(512, 512, 1, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_lanes_allowed(false, false, false, false, false));
+        assert!(!crate::verified::g4l_lanes_allowed(true, false, false, false, false));
     }
 
     #[test]
@@ -2253,16 +2317,18 @@ mod tests {
     }
 
     #[test]
-    fn spec_step_fits_enforces_assistant_rope_headroom_and_allowances() {
-        // With draft_k > 0 and verify_rows = t = 4 in max_ctx = 8192:
-        // cursor = 8188 gives cursor_out = 8192 (out of bounds for rope_c[0..8192]) -> refused.
-        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 3, 8192));
+    fn spec_step_fits_enforces_assistant_rope_headroom_and_dflash_pad() {
+        // Assistant (draft_rope_len == max_ctx = 8192): cursor = 8188 + t = 4 reaches 8192 -> refused.
+        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 3, 8192, 8192));
         // cursor = 8187 keeps cursor_out <= 8191 < 8192 -> admitted.
-        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 3, 8192));
-        // With draft_k = 0, no draft pass indexes cursor_out, so cursor + verify_rows == max_ctx fits.
-        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 0, 8192));
-        assert!(!crate::verified::g4l_spec_step_fits(8189, 4, 0, 8192));
-        assert!(!crate::verified::g4l_spec_step_fits(8187, 0, 3, 8192));
+        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 3, 8192, 8192));
+        // DFlash (draft_rope_len == max_ctx + ROPE_PAD - kd > max_ctx): cursor = 8188 + t = 4 fits.
+        let df_rope = 8192 + spec::dflash::ROPE_PAD - 3;
+        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 3, 8192, df_rope));
+        // With draft_k = 0, cursor + verify_rows == max_ctx fits regardless of draft_rope_len.
+        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 0, 8192, 8192));
+        assert!(!crate::verified::g4l_spec_step_fits(8189, 4, 0, 8192, df_rope));
+        assert!(!crate::verified::g4l_spec_step_fits(8187, 0, 3, 8192, df_rope));
     }
 
     #[test]
@@ -2291,9 +2357,23 @@ mod tests {
             .iter()
             .map(|(_, b)| g4v_part_bytes(*b))
             .sum();
-        let expected_act =
-            crate::verified::g4l_lane_act_bytes(io_b, act_b, sp_b, 4).unwrap();
+        let expected_act = crate::verified::g4l_lane_act_bytes(
+            io_b,
+            act_b,
+            sp_b,
+            lane_specs.extra_sp_copies() as u64,
+        )
+        .unwrap();
+        assert_eq!(lane_specs.extra_sp_copies(), 3);
         assert_eq!(lane_specs.act_bytes().unwrap(), expected_act);
+        assert_eq!(
+            crate::verified::g4l_lane_act_bytes(io_b, act_b, sp_b, 0).unwrap(),
+            io_b + act_b
+        );
+        assert_eq!(
+            crate::verified::g4l_lane_act_bytes(io_b, act_b, sp_b, 4).unwrap(),
+            io_b + act_b + sp_b * 4
+        );
 
         // Place usable HBM strictly between the narrower tile (128) and wider tile (256) plans
         // when lane overhead is included, proving prefill-tile selection observes lane overhead.

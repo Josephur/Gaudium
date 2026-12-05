@@ -44,7 +44,7 @@ const D_KVD: u64 = D_NKV * D_DH;
 /// Block rows the block-attention front end stages keys for.
 const MAX_BLOCK: u64 = 16;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
-const ROPE_PAD: u64 = 256;
+pub(in crate::engine::gemma4) const ROPE_PAD: u64 = 256;
 
 const LAYER_WEIGHTS: &[&str] = &[
     "w_in", "w_post", "W_q", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "qn_w", "kn_w",

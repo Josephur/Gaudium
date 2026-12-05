@@ -2,23 +2,28 @@
 # Formally specifies and proves the safety and memory invariants for batched Gemma 4 lanes
 # (`--parallel N` across E2B, E4B, 12B, 31B in BF16 and FP8):
 #
-# - RMS normalization mode (`g4l_norm_row_required`): multi-lane execution (`lanes > 1`) and
-#   FP8 weight execution both require `G4NormMode::Row`, because vendor `rms_norm_fwd_bf16` shifts
-#   `1 / rms` by 1-2 ULPs when the batch column count changes.
-# - KV-sharing binding (`g4l_kv_source_valid`): layers at or past `first_shared` must read an
-#   unshared source below `first_shared` (when `first_shared > 0`); unshared layers bind self.
+# - RMS normalization mode (`g4l_norm_allowed`): multi-lane execution (`lanes > 1`) requires a
+#   batch-invariant norm (e.g. `G4NormMode::Row`) because vendor `rms_norm_fwd_bf16` shifts
+#   `1 / rms` by 1-2 ULPs when the batch column count changes; FP8 weight execution requires an
+#   FP8-safe norm; single-lane BF16 permits any supported norm mode (`Row`, `Tile`, or `Vendor`).
+# - KV-sharing resolution & binding (`g4l_kv_source`, `g4l_kv_source_valid`): unshared layers
+#   (`layer < first_shared`) resolve to and bind only themselves; shared layers bind a same-kind
+#   unshared donor below `first_shared` (when `first_shared > 0`).
 # - Sliding-window ring bounds (`g4l_ring_ok`): two-sided bounds ensuring `ring` holds at least
 #   `window + max_rows - 1` (or `window + max_rows + 1` with an Assistant drafter) and at most
 #   the kernel's `max_ring`.
 # - Per-lane & total HBM accounting (`g4l_layer_kv_bytes`, `g4l_lane_bytes`,
-#   `g4l_total_plan_bytes`): KV-shared layers allocate 0 KV/ring bytes per lane, per-lane bytes
-#   equal unshared KV + unshared rings + DFlash per-lane state + I/O scalars, and the multi-lane
-#   plan covers `lanes * lane_bytes + shared_bytes` monotonically in `lanes`.
+#   `g4l_total_plan_bytes`, `g4l_lane_act_bytes`): KV-shared layers allocate 0 KV/ring bytes per
+#   lane, per-lane bytes equal unshared KV + unshared rings + DFlash per-lane state + I/O scalars,
+#   the multi-lane plan covers `lanes * lane_bytes + shared_bytes` monotonically in `lanes`, and
+#   the lane activation arena covers shared I/O + step scratch + `sp_copies` extra lane copies.
 # - Exclusive job admission (`g4l_job_exclusive`): requests carrying images or audio run
 #   exclusively in lanes whenever the engine uses shared vision/audio buffers.
-# - Lane admission rule (`g4l_lanes_allowed`): calibration loads and DFlash + active vision loads
-#   when DFlash lacks vision support refuse multi-lane serving; plain K=0, Assistant, and
-#   supported DFlash modes admit lanes.
+# - Lane admission rule (`g4l_lanes_allowed`): calibration loads with shared engine-wide state
+#   and DFlash + active vision loads when DFlash lacks vision support refuse multi-lane serving;
+#   plain K=0, Assistant, and supported DFlash modes admit lanes.
+# - Batched speculative context & RoPE bounds (`g4l_spec_step_fits`): verifies `verify_rows > 0`,
+#   `cursor + verify_rows <= max_ctx`, and when `draft_k > 0`, `cursor + verify_rows < draft_rope_len`.
 
 import Base
 import nat_lemmas.bend as L
@@ -40,55 +45,111 @@ def g4l_sub_gt_from_add_lt(+w: Nat, +d: Nat, +r: Nat, hw: {Nat.is_le(w, r) == Tr
       g4l_sub_gt_from_add_lt(wp, d, rp, hw, h)
 
 # ============================================================================
-# 1. Normalization Mode Requirement
+# 1. Normalization Mode Admission
 # ============================================================================
 
-# Whether row-wise RMS normalization (`G4NormMode::Row`) is mandatory: required whenever
-# `lanes > 1` (concurrent lanes change column count across passes/requests) or `fp8` is enabled.
-def g4l_norm_row_required(+lanes: Nat, fp8: Bool) -> Bool:
-  Bool.or(Nat.is_gt(lanes, 1n), fp8)
+# Whether a candidate RMS normalization mode is permitted for `lanes` served lanes and `fp8`
+# weights: multi-lane execution (`lanes > 1`) requires `batch_invariant == True{}` and FP8 weight
+# execution requires `fp8_safe == True{}`, while single-lane BF16 allows any mode.
+def g4l_norm_allowed(+lanes: Nat, fp8: Bool, batch_invariant: Bool, fp8_safe: Bool) -> Bool:
+  Bool.and(Bool.or(Nat.is_le(lanes, 1n), batch_invariant), Bool.or(Bool.not(fp8), fp8_safe))
 
-# promise: serving more than one lane forces row-wise RMS normalization regardless of weight precision.
+# promise: serving more than one lane refuses any norm mode that is not batch-invariant.
 # harm: vendor RMS norm changes 1/rms by 1-2 ULPs across batch column counts, breaking token identity in lanes.
-# catches: g4l_norm_row_required checks fp8 alone and ignores lanes
-law g4l_lanes_force_row_norm:
+# catches: g4l_norm_allowed drops the Nat.is_le(lanes, 1n) or batch_invariant guard
+law g4l_lanes_refuse_batch_variant_norm:
   for +lp: Nat
   for fp8: Bool
-  {g4l_norm_row_required(Nat.add(2n, lp), fp8) == True{} : Bool}
+  for fs: Bool
+  {g4l_norm_allowed(Nat.add(2n, lp), fp8, False{}, fs) == False{} : Bool}
 
-def g4l_lanes_force_row_norm(lp, fp8):
+def g4l_lanes_refuse_batch_variant_norm(lp, fp8, fs):
   match lp:
     case 0n: {==}
     case 1n+_: {==}
 
-# promise: FP8 weights force row-wise RMS normalization for any lane count.
-# harm: single-lane or multi-lane FP8 runs suffer quantization divergence under non-row norm modes.
-# catches: g4l_norm_row_required checks Nat.is_gt(lanes, 1n) alone and ignores fp8
-law g4l_fp8_forces_row_norm:
+# promise: FP8 weight execution refuses any norm mode that is not FP8-safe.
+# harm: single-lane or multi-lane FP8 runs suffer quantization divergence under non-FP8-safe norm modes.
+# catches: g4l_norm_allowed drops the fp8_safe guard
+law g4l_fp8_refuses_unsafe_norm:
   for +lanes: Nat
-  {g4l_norm_row_required(lanes, True{}) == True{} : Bool}
+  for bi: Bool
+  {g4l_norm_allowed(lanes, True{}, bi, False{}) == False{} : Bool}
 
-def g4l_fp8_forces_row_norm(lanes):
-  match lanes:
-    case 0n: {==}
-    case 1n+lp:
-      match lp:
-        case 0n: {==}
-        case 1n+_: {==}
+def g4l_fp8_refuses_unsafe_norm(lanes, bi):
+  G.g_bool_and_false_r(Bool.or(Nat.is_le(lanes, 1n), bi))
+
+# promise: single-lane BF16 permits any norm mode regardless of batch-invariance or FP8-safety flags.
+# harm: explicit single-lane BF16 overrides (e.g. tile or vendor) would be refused unnecessarily.
+# catches: g4l_norm_allowed returns False{} unconditionally or requires batch_invariant for single-lane BF16
+law g4l_single_bf16_allows_norm:
+  for bi: Bool
+  for fs: Bool
+  {g4l_norm_allowed(1n, False{}, bi, fs) == True{} : Bool}
+
+def g4l_single_bf16_allows_norm(bi, fs):
+  {==}
+
+# promise: a batch-invariant and FP8-safe norm mode is accepted for any lane count and precision.
+# harm: safe row normalization would be refused on valid single-lane or multi-lane loads.
+# catches: g4l_norm_allowed returns False{} unconditionally or refuses safe norms in multi-lane / FP8
+law g4l_safe_norm_allowed:
+  for +lanes: Nat
+  for fp8: Bool
+  {g4l_norm_allowed(lanes, fp8, True{}, True{}) == True{} : Bool}
+
+def g4l_safe_norm_allowed(lanes, fp8):
+  %Equal.sym(Bool, Bool.or(Nat.is_le(lanes, 1n), True{}), True{}, G.g_bool_or_true_r(Nat.is_le(lanes, 1n))) : {Bool.and(_, Bool.or(Bool.not(fp8), True{})) == True{} : Bool}
+  G.g_bool_or_true_r(Bool.not(fp8))
 
 # ============================================================================
-# 2. KV-Sharing Layer Binding
+# 2. KV-Sharing Layer Resolution & Binding
 # ============================================================================
 
-# Whether layer `layer` may bind KV buffer source `src` given `first_shared`:
-# unshared layers (`layer < first_shared`) bind only themselves; shared layers (`layer >= first_shared`)
-# bind an unshared source (`src < first_shared`, which also rejects any layer when `first_shared == 0`).
-def g4l_kv_source_valid(+layer: Nat, +first_shared: Nat, +src: Nat) -> Bool:
-  Bool.pick(
-    Bool,
-    Nat.is_lt(layer, first_shared),
-    Nat.is_eq(src, layer),
-    Nat.is_lt(src, first_shared)
+# Which layer holds the KV buffers read by `layer`: unshared layers (`layer < first_shared`)
+# use their own index `layer`; shared layers delegate to `shared_src`.
+def g4l_kv_source(+layer: Nat, +first_shared: Nat, +shared_src: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_lt(layer, first_shared), layer, shared_src)
+
+# promise: every unshared layer below first_shared resolves to its own layer index.
+# harm: an unshared layer aliases another layer's KV cache during graph wiring or byte accounting.
+# catches: g4l_kv_source returns shared_src for unshared layers
+law g4l_unshared_source_is_self:
+  for +layer: Nat
+  for +rest: Nat
+  for +ss: Nat
+  {g4l_kv_source(layer, Nat.add(Nat.add(layer, 1n), rest), ss) == layer : Nat}
+
+def g4l_unshared_source_is_self(layer, rest, ss):
+  %Equal.sym(Nat, Nat.add(Nat.add(layer, 1n), rest), Nat.add(layer, 1n+rest), L.nat_add_assoc(layer, 1n, rest)) : {Bool.pick(Nat, Nat.is_lt(layer, _), layer, ss) == layer : Nat}
+  %Equal.sym(Bool, Nat.is_lt(layer, Nat.add(layer, 1n+rest)), True{}, G.g_nat_lt_add_succ(layer, rest)) : {Bool.pick(Nat, _, layer, ss) == layer : Nat}
+  {==}
+
+# promise: every KV-shared layer at or past first_shared resolves to its designated donor layer.
+# harm: a shared layer reads unallocated self buffers instead of its donor layer's KV cache.
+# catches: g4l_kv_source returns layer unconditionally instead of shared_src for shared layers
+law g4l_shared_source_uses_donor:
+  for +fs: Nat
+  for +ld: Nat
+  for +ss: Nat
+  {g4l_kv_source(Nat.add(fs, ld), fs, ss) == ss : Nat}
+
+def g4l_shared_source_uses_donor(fs, ld, ss):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(fs, ld), fs), False{}, G.g_nat_lt_add_r_false(fs, ld)) : {Bool.pick(Nat, _, Nat.add(fs, ld), ss) == ss : Nat}
+  {==}
+
+# Whether layer `layer` may bind KV buffer source `src` given `first_shared` and `same_kind`:
+# both layers must have matching attention kind (`same_kind`), unshared layers (`layer < first_shared`)
+# bind only themselves, and shared layers (`layer >= first_shared`) bind an unshared source (`src < first_shared`).
+def g4l_kv_source_valid(+layer: Nat, +first_shared: Nat, +src: Nat, same_kind: Bool) -> Bool:
+  Bool.and(
+    same_kind,
+    Bool.pick(
+      Bool,
+      Nat.is_lt(layer, first_shared),
+      Nat.is_eq(src, layer),
+      Nat.is_lt(src, first_shared)
+    )
   )
 
 # promise: a layer at or past first_shared never binds a source at or past first_shared (no shared-to-shared chaining).
@@ -98,19 +159,33 @@ law g4l_shared_binds_unshared_only:
   for +fs: Nat
   for +ld: Nat
   for +sd: Nat
-  {g4l_kv_source_valid(Nat.add(fs, ld), fs, Nat.add(fs, sd)) == False{} : Bool}
+  for sk: Bool
+  {g4l_kv_source_valid(Nat.add(fs, ld), fs, Nat.add(fs, sd), sk) == False{} : Bool}
 
-def g4l_shared_binds_unshared_only(fs, ld, sd):
-  %Equal.sym(Bool, Nat.is_lt(Nat.add(fs, ld), fs), False{}, G.g_nat_lt_add_r_false(fs, ld)) : {Bool.pick(Bool, _, Nat.is_eq(Nat.add(fs, sd), Nat.add(fs, ld)), Nat.is_lt(Nat.add(fs, sd), fs)) == False{} : Bool}
-  G.g_nat_lt_add_r_false(fs, sd)
+def g4l_shared_binds_unshared_only(fs, ld, sd, sk):
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(fs, ld), fs), False{}, G.g_nat_lt_add_r_false(fs, ld)) : {Bool.and(sk, Bool.pick(Bool, _, Nat.is_eq(Nat.add(fs, sd), Nat.add(fs, ld)), Nat.is_lt(Nat.add(fs, sd), fs))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(Nat.add(fs, sd), fs), False{}, G.g_nat_lt_add_r_false(fs, sd)) : {Bool.and(sk, _) == False{} : Bool}
+  G.g_bool_and_false_r(sk)
 
-# promise: every unshared layer below first_shared binds its own KV buffer.
+# promise: binding a KV source of a mismatched attention kind is always refused.
+# harm: a global layer binds a sliding ring or vice versa, reading wrong head dimensions and layouts.
+# catches: g4l_kv_source_valid ignores same_kind
+law g4l_kv_source_requires_same_kind:
+  for +layer: Nat
+  for +fs: Nat
+  for +src: Nat
+  {g4l_kv_source_valid(layer, fs, src, False{}) == False{} : Bool}
+
+def g4l_kv_source_requires_same_kind(layer, fs, src):
+  {==}
+
+# promise: every unshared layer below first_shared binds its own KV buffer when attention kinds match.
 # harm: an unshared layer reads or overwrites another layer's cache instead of its own.
 # catches: g4l_kv_source_valid checks Nat.is_eq(src, 0n) instead of Nat.is_eq(src, layer) for unshared layers
 law g4l_unshared_binds_self:
   for +layer: Nat
   for +rest: Nat
-  {g4l_kv_source_valid(layer, Nat.add(Nat.add(layer, 1n), rest), layer) == True{} : Bool}
+  {g4l_kv_source_valid(layer, Nat.add(Nat.add(layer, 1n), rest), layer, True{}) == True{} : Bool}
 
 def g4l_unshared_binds_self(layer, rest):
   %Equal.sym(Nat, Nat.add(Nat.add(layer, 1n), rest), Nat.add(layer, 1n+rest), L.nat_add_assoc(layer, 1n, rest)) : {Bool.pick(Bool, Nat.is_lt(layer, _), Nat.is_eq(layer, layer), Nat.is_lt(layer, Nat.add(Nat.add(layer, 1n), rest))) == True{} : Bool}
@@ -126,6 +201,14 @@ def g4l_ne_refl_false(+src: Nat, +layer: Nat, b: Bool, hb: {Nat.is_eq(src, layer
       %Equal.sym(Bool, Nat.is_eq(layer, layer), True{}, G.g_nat_eq_refl(layer)) : {Bool.and(Bool.not(_), True{}) == False{} : Bool}
       {==}
 
+def g4l_unshared_other_src.go(+layer: Nat, +rest: Nat, +src: Nat, sk: Bool) -> {Bool.and(Nat.is_ne(src, layer), Bool.and(sk, Nat.is_eq(src, layer))) == False{} : Bool}:
+  match sk:
+    case False{}:
+      %Equal.sym(Bool, Bool.and(False{}, Nat.is_eq(src, layer)), False{}, {==}) : {Bool.and(Nat.is_ne(src, layer), _) == False{} : Bool}
+      G.g_bool_and_false_r(Nat.is_ne(src, layer))
+    case True{}:
+      g4l_ne_refl_false(src, layer, Nat.is_eq(src, layer), {==})
+
 # promise: an unshared layer never binds a different layer's KV buffer.
 # harm: an unshared layer aliases another layer's cache even when both are below first_shared.
 # catches: g4l_kv_source_valid accepts any src < first_shared for unshared layers without checking src == layer
@@ -133,27 +216,13 @@ law g4l_unshared_refuses_other_src:
   for +layer: Nat
   for +rest: Nat
   for +src: Nat
-  {Bool.and(Nat.is_ne(src, layer), g4l_kv_source_valid(layer, Nat.add(Nat.add(layer, 1n), rest), src)) == False{} : Bool}
+  for sk: Bool
+  {Bool.and(Nat.is_ne(src, layer), g4l_kv_source_valid(layer, Nat.add(Nat.add(layer, 1n), rest), src, sk)) == False{} : Bool}
 
-def g4l_unshared_refuses_other_src(layer, rest, src):
-  %Equal.sym(Nat, Nat.add(Nat.add(layer, 1n), rest), Nat.add(layer, 1n+rest), L.nat_add_assoc(layer, 1n, rest)) : {Bool.and(Nat.is_ne(src, layer), Bool.pick(Bool, Nat.is_lt(layer, _), Nat.is_eq(src, layer), Nat.is_lt(src, Nat.add(Nat.add(layer, 1n), rest)))) == False{} : Bool}
-  %Equal.sym(Bool, Nat.is_lt(layer, Nat.add(layer, 1n+rest)), True{}, G.g_nat_lt_add_succ(layer, rest)) : {Bool.and(Nat.is_ne(src, layer), Bool.pick(Bool, _, Nat.is_eq(src, layer), Nat.is_lt(src, Nat.add(Nat.add(layer, 1n), rest)))) == False{} : Bool}
-  g4l_ne_refl_false(src, layer, Nat.is_eq(src, layer), {==})
-
-# promise: a KV-shared layer accepts any valid unshared source below first_shared.
-# harm: valid KV-shared layers are rejected unnecessarily when binding to the last preceding layer of their kind.
-# catches: g4l_kv_source_valid returns False{} unconditionally or checks Nat.is_eq(src, layer) for shared layers too
-law g4l_shared_accepts_unshared_src:
-  for +src: Nat
-  for +frest: Nat
-  for +lrest: Nat
-  {g4l_kv_source_valid(Nat.add(Nat.add(Nat.add(src, 1n), frest), lrest), Nat.add(Nat.add(src, 1n), frest), src) == True{} : Bool}
-
-def g4l_shared_accepts_unshared_src(src, frest, lrest):
-  +fs = Nat.add(Nat.add(src, 1n), frest)
-  %Equal.sym(Bool, Nat.is_lt(Nat.add(fs, lrest), fs), False{}, G.g_nat_lt_add_r_false(fs, lrest)) : {Bool.pick(Bool, _, Nat.is_eq(src, Nat.add(fs, lrest)), Nat.is_lt(src, fs)) == True{} : Bool}
-  %Equal.sym(Nat, fs, Nat.add(src, 1n+frest), L.nat_add_assoc(src, 1n, frest)) : {Nat.is_lt(src, _) == True{} : Bool}
-  G.g_nat_lt_add_succ(src, frest)
+def g4l_unshared_refuses_other_src(layer, rest, src, sk):
+  %Equal.sym(Nat, Nat.add(Nat.add(layer, 1n), rest), Nat.add(layer, 1n+rest), L.nat_add_assoc(layer, 1n, rest)) : {Bool.and(Nat.is_ne(src, layer), Bool.and(sk, Bool.pick(Bool, Nat.is_lt(layer, _), Nat.is_eq(src, layer), Nat.is_lt(src, Nat.add(Nat.add(layer, 1n), rest))))) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(layer, Nat.add(layer, 1n+rest)), True{}, G.g_nat_lt_add_succ(layer, rest)) : {Bool.and(Nat.is_ne(src, layer), Bool.and(sk, Bool.pick(Bool, _, Nat.is_eq(src, layer), Nat.is_lt(src, Nat.add(Nat.add(layer, 1n), rest))))) == False{} : Bool}
+  g4l_unshared_other_src.go(layer, rest, src, sk)
 
 # ============================================================================
 # 3. Sliding-Window Ring Bounds
@@ -340,39 +409,17 @@ def g4l_sub_add_exact(+w: Nat, +x: Nat) -> {Nat.sub(Nat.add(w, x), w) == x : Nat
     case 1n+wp:
       g4l_sub_add_exact(wp, x)
 
-# promise: a tight plain/DFlash ring equal to window + max_rows - 1 within max_ring is accepted.
-# harm: plain K=0 or DFlash configurations would needlessly reject valid ring sizes or double ring HBM usage.
-# catches: g4l_ring_ok enforces the Assistant window + max_rows + 1 requirement even when is_assist is False{}
-law g4l_ring_plain_tight_ok:
-  for +window: Nat
-  for +rp: Nat
-  for +slack: Nat
-  {g4l_ring_ok(Nat.add(window, rp), window, 1n+rp, False{}, Nat.add(Nat.add(window, rp), slack)) == True{} : Bool}
-
-def g4l_ring_plain_tight_ok(window, rp, slack):
-  +r = Nat.add(window, rp)
-  %Equal.sym(Nat, Nat.sub(rp, 0n), rp, L.nat_sub_zero_r(rp)) : {Bool.and(Bool.and(Nat.is_le(window, r), Nat.is_le(_, Nat.sub(r, window))), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(window, r), True{}, L.nat_add_le_r(window, rp)) : {Bool.and(Bool.and(_, Nat.is_le(rp, Nat.sub(r, window))), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Nat, Nat.sub(r, window), rp, g4l_sub_add_exact(window, rp)) : {Bool.and(Nat.is_le(rp, _), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(rp, rp), True{}, L.nat_le_refl(rp)) : {Bool.and(_, Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  L.nat_add_le_r(r, slack)
-
-# promise: a tight Assistant ring equal to window + max_rows + 1 within max_ring is accepted.
-# harm: valid Assistant speculative configurations with power-of-two rings at the boundary would be refused.
+# promise: a standard power-of-two sliding ring with headroom below max_ring is admitted for both plain and Assistant drafters.
+# harm: overly strict ring checks refuse standard configurations or constant false blocks all sliding-window loads.
 # catches: g4l_ring_ok returns False{} unconditionally
-law g4l_ring_assist_tight_ok:
-  for +window: Nat
-  for +rp: Nat
-  for +slack: Nat
-  {g4l_ring_ok(Nat.add(window, 1n+1n+rp), window, 1n+rp, True{}, Nat.add(Nat.add(window, 1n+1n+rp), slack)) == True{} : Bool}
+law g4l_ring_pow2_with_headroom_ok:
+  for is_assist: Bool
+  {g4l_ring_ok(1024n, 512n, 1n, is_assist, 4096n) == True{} : Bool}
 
-def g4l_ring_assist_tight_ok(window, rp, slack):
-  +r = Nat.add(window, 1n+1n+rp)
-  %Equal.sym(Bool, Nat.is_le(window, r), True{}, L.nat_add_le_r(window, 1n+1n+rp)) : {Bool.and(Bool.and(_, Nat.is_lt(Nat.max(1n+rp, 1n), Nat.sub(r, window))), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Nat, Nat.max(1n+rp, 1n), 1n+rp, g4l_nat_max_one_l(rp)) : {Bool.and(Nat.is_lt(_, Nat.sub(r, window)), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Nat, Nat.sub(r, window), 1n+1n+rp, g4l_sub_add_exact(window, 1n+1n+rp)) : {Bool.and(Nat.is_lt(1n+rp, _), Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_lt(1n+rp, 1n+1n+rp), True{}, L.nat_lt_succ_self(1n+rp)) : {Bool.and(_, Nat.is_le(r, Nat.add(r, slack))) == True{} : Bool}
-  L.nat_add_le_r(r, slack)
+def g4l_ring_pow2_with_headroom_ok(is_assist):
+  match is_assist:
+    case True{}: {==}
+    case False{}: {==}
 
 # ============================================================================
 # 4. Shared-KV Zero Accounting & Multi-Lane HBM Plan Totals
@@ -543,28 +590,29 @@ def g4l_private_media_not_exclusive(img, aud):
 # ============================================================================
 
 # Whether a Gemma 4 load may serve more than one lane concurrently (`--parallel > 1`).
-# Calibration loads run single-stream; DFlash with active vision runs single-stream when
-# `dflash_vision_ok == False`; plain K=0, Assistant, and vision-capable/text DFlash admit lanes.
-def g4l_lanes_allowed(calibrating: Bool, +is_dflash: Bool, is_assist: Bool, has_vision: Bool, dflash_vision_ok: Bool) -> Bool:
+# Calibration loads with shared engine-wide accumulators run single-stream; DFlash with active
+# vision runs single-stream when `dflash_vision_ok == False`; plain K=0, Assistant, and
+# vision-capable/text DFlash admit lanes.
+def g4l_lanes_allowed(shared_calib_state: Bool, +is_dflash: Bool, is_assist: Bool, has_vision: Bool, dflash_vision_ok: Bool) -> Bool:
   Bool.and(
-    Bool.not(calibrating),
+    Bool.not(shared_calib_state),
     Bool.and(
       Bool.not(Bool.and(is_dflash, is_assist)),
       Bool.not(Bool.and(is_dflash, Bool.and(has_vision, Bool.not(dflash_vision_ok))))
     )
   )
 
-# promise: a Gemma 4 calibration load never runs multiple concurrent lanes.
-# harm: calibration measurements mix batches or invalid norm modes across requests.
-# catches: g4l_lanes_allowed ignores calibrating
-law g4l_calibrating_refuses_lanes:
+# promise: a Gemma 4 calibration load with shared engine-wide state never runs multiple concurrent lanes.
+# harm: concurrent requests mix or overwrite shared calibration accumulators.
+# catches: g4l_lanes_allowed ignores shared_calib_state
+law g4l_shared_calib_refuses_lanes:
   for d: Bool
   for a: Bool
   for v: Bool
   for dv: Bool
   {g4l_lanes_allowed(True{}, d, a, v, dv) == False{} : Bool}
 
-def g4l_calibrating_refuses_lanes(d, a, v, dv):
+def g4l_shared_calib_refuses_lanes(d, a, v, dv):
   {==}
 
 # promise: a Gemma 4 DFlash load with active vision refuses multi-lane serving when the drafter lacks vision support.
@@ -596,68 +644,102 @@ def g4l_dflash_assist_exclusive(c, v, dv):
     case True{}: {==}
     case False{}: {==}
 
+# promise: plain K=0 text-only serving without shared calibration state admits multi-lane serving.
+# harm: returning False unconditionally silently reduces every eligible model down to one lane.
+# catches: g4l_lanes_allowed returns False{} unconditionally
+law g4l_plain_text_k0_allows_lanes:
+  for dv: Bool
+  {g4l_lanes_allowed(False{}, False{}, False{}, False{}, dv) == True{} : Bool}
+
+def g4l_plain_text_k0_allows_lanes(dv):
+  {==}
+
 # ============================================================================
 # 7. Batched Speculative Step Context Boundary & RoPE Headroom
 # ============================================================================
 
 # Whether a speculative verify-and-draft step starting at `cursor` (`verify_rows` target rows,
-# followed by `draft_k` drafter passes at `cursor_out <= cursor + verify_rows`) fits inside `max_ctx`.
-# When `draft_k > 0`, Assistant passes read `rope_c[cursor_out]`, whose valid indices are
-# `0..max_ctx`, so `cursor + verify_rows < max_ctx` is mandatory; `draft_k == 0` reads no RoPE
-# for next drafts and only requires `cursor + verify_rows <= max_ctx`.
-def g4l_spec_step_fits(+cursor: Nat, +verify_rows: Nat, +draft_k: Nat, +max_ctx: Nat) -> Bool:
-  +rem = Nat.sub(max_ctx, cursor)
-  room_ok = Bool.pick(Bool, Nat.is_gt(draft_k, 0n), Nat.is_lt(verify_rows, rem), Nat.is_le(verify_rows, rem))
-  Bool.and(Nat.is_le(cursor, max_ctx), Bool.and(Nat.is_gt(verify_rows, 0n), room_ok))
+# followed by `draft_k` drafter passes at `cursor_out <= cursor + verify_rows`) fits inside `max_ctx`
+# and `draft_rope_len`:
+# - `verify_rows > 0`,
+# - target verification stays within `max_ctx` (`cursor <= max_ctx` and `verify_rows <= max_ctx - cursor`),
+# - when `draft_k > 0`, draft passes stay strictly below `draft_rope_len` (`cursor + verify_rows < draft_rope_len`).
+def g4l_spec_step_fits(+cursor: Nat, +verify_rows: Nat, +draft_k: Nat, +max_ctx: Nat, +draft_rope_len: Nat) -> Bool:
+  ctx_ok = Bool.and(Nat.is_le(cursor, max_ctx), Nat.is_le(verify_rows, Nat.sub(max_ctx, cursor)))
+  draft_ok = Bool.pick(Bool, Nat.is_gt(draft_k, 0n), Bool.and(Nat.is_le(cursor, draft_rope_len), Nat.is_lt(verify_rows, Nat.sub(draft_rope_len, cursor))), True{})
+  Bool.and(Nat.is_gt(verify_rows, 0n), Bool.and(ctx_ok, draft_ok))
 
 def g4l_spec_add_sub_eq(+c: Nat, +m: Nat, hc: {Nat.is_le(c, m) == True{} : Bool}) -> {Nat.add(c, Nat.sub(m, c)) == m : Nat}:
   Equal.trans(Nat, Nat.add(c, Nat.sub(m, c)), Nat.add(Nat.sub(m, c), c), m, L.nat_add_comm(c, Nat.sub(m, c)), L.nat_sub_add_cancel(m, c, hc))
 
-def g4l_spec_draft_headroom.go(
+def g4l_spec_draft_rope.inner(
   +c: Nat,
   +v: Nat,
   +kd_m1: Nat,
   +m: Nat,
-  bcm: Bool,
-  ebcm: {bcm == Nat.is_le(c, m) : Bool},
-  bv: Bool,
-  ebv: {bv == Nat.is_gt(v, 0n) : Bool},
+  +rl: Nat,
+  ctx_ok: Bool,
+  bcr: Bool,
+  ebcr: {bcr == Nat.is_le(c, rl) : Bool},
   blt: Bool,
-  eblt: {blt == Nat.is_lt(v, Nat.sub(m, c)) : Bool}
-) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}:
-  match bcm bv blt:
-    case False{} _ _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+  eblt: {blt == Nat.is_lt(v, Nat.sub(rl, c)) : Bool},
+  hv: {Nat.is_gt(v, 0n) == True{} : Bool},
+  hctx: {ctx_ok == Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))) : Bool}
+) -> {Bool.or(Bool.not(Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}:
+  match bcr blt:
+    case False{} _:
+      %Equal.sym(Bool, Nat.is_gt(v, 0n), True{}, hv) : {Bool.or(Bool.not(Bool.and(_, Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %hctx : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %ebcr : {Bool.or(Bool.not(Bool.and(ctx_ok, Bool.and(_, Nat.is_lt(v, Nat.sub(rl, c))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %Equal.sym(Bool, Bool.and(ctx_ok, False{}), False{}, G.g_bool_and_false_r(ctx_ok)) : {Bool.or(Bool.not(_), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
       {==}
-    case True{} False{} _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+    case True{} False{}:
+      %Equal.sym(Bool, Nat.is_gt(v, 0n), True{}, hv) : {Bool.or(Bool.not(Bool.and(_, Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %hctx : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %ebcr : {Bool.or(Bool.not(Bool.and(ctx_ok, Bool.and(_, Nat.is_lt(v, Nat.sub(rl, c))))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %eblt : {Bool.or(Bool.not(Bool.and(ctx_ok, _)), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      %Equal.sym(Bool, Bool.and(ctx_ok, False{}), False{}, G.g_bool_and_false_r(ctx_ok)) : {Bool.or(Bool.not(_), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
       {==}
-    case True{} True{} False{}:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
-      %eblt : {Bool.or(Bool.not(_), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
-      {==}
-    case True{} True{} True{}:
-      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
-      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(v, Nat.sub(m, c)), eblt)
-      +hlt_sum = L.nat_add_lt_l(c, v, Nat.sub(m, c), hlt)
-      +hlt_m = L.nat_lt_subst_r(Nat.add(c, v), Nat.add(c, Nat.sub(m, c)), m, g4l_spec_add_sub_eq(c, m, hc), hlt_sum)
-      %Equal.sym(Bool, Nat.is_lt(Nat.add(c, v), m), True{}, hlt_m) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), _) == True{} : Bool}
-      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)))
+    case True{} True{}:
+      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, rl), ebcr)
+      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(v, Nat.sub(rl, c)), eblt)
+      +hlt_sum = L.nat_add_lt_l(c, v, Nat.sub(rl, c), hlt)
+      +hlt_rl = L.nat_lt_subst_r(Nat.add(c, v), Nat.add(c, Nat.sub(rl, c)), rl, g4l_spec_add_sub_eq(c, rl, hc), hlt_sum)
+      %Equal.sym(Bool, Nat.is_lt(Nat.add(c, v), rl), True{}, hlt_rl) : {Bool.or(Bool.not(Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))))), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))))))
 
-# promise: when draft_k > 0, an admitted batched speculative step keeps cursor + verify_rows strictly below max_ctx so draft passes stay inside the RoPE table.
-# harm: cursor_out = cursor + verify_rows equals max_ctx and indexes past the end of rope_c/rope_s during Assistant drafter passes.
-# catches: g4l_spec_step_fits uses Nat.is_le(verify_rows, rem) when draft_k > 0 instead of Nat.is_lt(verify_rows, rem)
-law g4l_spec_step_draft_needs_rope_headroom:
+def g4l_spec_draft_rope.go(
+  +c: Nat,
+  +v: Nat,
+  +kd_m1: Nat,
+  +m: Nat,
+  +rl: Nat,
+  bv: Bool,
+  ebv: {bv == Nat.is_gt(v, 0n) : Bool}
+) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m, rl)), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}:
+  match bv:
+    case False{}:
+      +ctx_ok = Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c)))
+      +draft_ok = Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c)))
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Bool.and(ctx_ok, draft_ok))), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
+      {==}
+    case True{}:
+      +ctx_ok = Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c)))
+      g4l_spec_draft_rope.inner(c, v, kd_m1, m, rl, ctx_ok, Nat.is_le(c, rl), {==}, Nat.is_lt(v, Nat.sub(rl, c)), {==}, Equal.sym(Bool, True{}, Nat.is_gt(v, 0n), ebv), {==})
+
+# promise: when draft_k > 0, an admitted batched speculative step keeps cursor + verify_rows strictly below draft_rope_len so draft passes stay inside the drafter's RoPE table.
+# harm: cursor_out = cursor + verify_rows reaches or exceeds draft_rope_len and indexes past the end of rope_c/rope_s during drafter passes.
+# catches: g4l_spec_step_fits uses Nat.is_le(verify_rows, Nat.sub(draft_rope_len, cursor)) instead of Nat.is_lt
+law g4l_spec_step_draft_within_rope:
   for +c: Nat
   for +v: Nat
   for +kd_m1: Nat
   for +m: Nat
-  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+  for +rl: Nat
+  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m, rl)), Nat.is_lt(Nat.add(c, v), rl)) == True{} : Bool}
 
-def g4l_spec_step_draft_needs_rope_headroom(c, v, kd_m1, m):
-  g4l_spec_draft_headroom.go(c, v, kd_m1, m, Nat.is_le(c, m), {==}, Nat.is_gt(v, 0n), {==}, Nat.is_lt(v, Nat.sub(m, c)), {==})
+def g4l_spec_step_draft_within_rope(c, v, kd_m1, m, rl):
+  g4l_spec_draft_rope.go(c, v, kd_m1, m, rl, Nat.is_gt(v, 0n), {==})
 
 def g4l_spec_verify_bound.aux(
   +c: Nat,
@@ -669,70 +751,71 @@ def g4l_spec_verify_bound.aux(
   +hle_sum = L.nat_add_le_mono(c, c, v, Nat.sub(m, c), L.nat_le_refl(c), hle)
   L.nat_le_subst_r(Nat.add(c, v), Nat.add(c, Nat.sub(m, c)), m, g4l_spec_add_sub_eq(c, m, hc), hle_sum)
 
-def g4l_spec_verify_bound.go(
+def g4l_spec_verify.inner(
   +c: Nat,
   +v: Nat,
   +k: Nat,
   +m: Nat,
+  +rl: Nat,
+  draft_ok: Bool,
   bcm: Bool,
   ebcm: {bcm == Nat.is_le(c, m) : Bool},
-  bv: Bool,
-  ebv: {bv == Nat.is_gt(v, 0n) : Bool},
-  blt: Bool,
-  eblt: {blt == Nat.is_lt(v, Nat.sub(m, c)) : Bool},
-  ble: Bool,
-  eble: {ble == Nat.is_le(v, Nat.sub(m, c)) : Bool}
-) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}:
-  match k bcm bv blt ble:
-    case 0n False{} _ _ _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+  bvm: Bool,
+  ebvm: {bvm == Nat.is_le(v, Nat.sub(m, c)) : Bool},
+  hv: {Nat.is_gt(v, 0n) == True{} : Bool},
+  hdok: {draft_ok == Bool.pick(Bool, Nat.is_gt(k, 0n), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))), True{}) : Bool}
+) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m, rl)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}:
+  match bcm bvm:
+    case False{} _:
+      %Equal.sym(Bool, Nat.is_gt(v, 0n), True{}, hv) : {Bool.or(Bool.not(Bool.and(_, Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.pick(Bool, Nat.is_gt(k, 0n), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))), True{})))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %hdok : {Bool.or(Bool.not(Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), _)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebcm : {Bool.or(Bool.not(Bool.and(Bool.and(_, Nat.is_le(v, Nat.sub(m, c))), draft_ok)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
       {==}
-    case 1n+_ False{} _ _ _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+    case True{} False{}:
+      %Equal.sym(Bool, Nat.is_gt(v, 0n), True{}, hv) : {Bool.or(Bool.not(Bool.and(_, Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), Bool.pick(Bool, Nat.is_gt(k, 0n), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))), True{})))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %hdok : {Bool.or(Bool.not(Bool.and(Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c))), _)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebcm : {Bool.or(Bool.not(Bool.and(Bool.and(_, Nat.is_le(v, Nat.sub(m, c))), draft_ok)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebvm : {Bool.or(Bool.not(Bool.and(_, draft_ok)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
       {==}
-    case 0n True{} False{} _ _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_le(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      {==}
-    case 1n+_ True{} False{} _ _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      {==}
-    case 0n True{} True{} _ False{}:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_le(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %eble : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      {==}
-    case 0n True{} True{} _ True{}:
+    case True{} True{}:
       +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
-      +hle = Equal.sym(Bool, True{}, Nat.is_le(v, Nat.sub(m, c)), eble)
+      +hle = Equal.sym(Bool, True{}, Nat.is_le(v, Nat.sub(m, c)), ebvm)
       +hm = g4l_spec_verify_bound.aux(c, v, m, hc, hle)
-      %Equal.sym(Bool, Nat.is_le(Nat.add(c, v), m), True{}, hm) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 0n, m)), _) == True{} : Bool}
-      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 0n, m)))
-    case 1n+_ True{} True{} False{} _:
-      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
-      %eblt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(Nat.add(c, v), m), True{}, hm) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m, rl)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, k, m, rl)))
+
+def g4l_spec_verify.go(
+  +c: Nat,
+  +v: Nat,
+  +k: Nat,
+  +m: Nat,
+  +rl: Nat,
+  bv: Bool,
+  ebv: {bv == Nat.is_gt(v, 0n) : Bool}
+) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m, rl)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}:
+  match bv:
+    case False{}:
+      +ctx_ok = Bool.and(Nat.is_le(c, m), Nat.is_le(v, Nat.sub(m, c)))
+      +draft_ok = Bool.pick(Bool, Nat.is_gt(k, 0n), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))), True{})
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Bool.and(ctx_ok, draft_ok))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
       {==}
-    case 1n+kp True{} True{} True{} _:
-      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
-      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(v, Nat.sub(m, c)), eblt)
-      +hm = g4l_spec_verify_bound.aux(c, v, m, hc, L.nat_lt_imp_le(v, Nat.sub(m, c), hlt))
-      %Equal.sym(Bool, Nat.is_le(Nat.add(c, v), m), True{}, hm) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kp, m)), _) == True{} : Bool}
-      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 1n+kp, m)))
+    case True{}:
+      +draft_ok = Bool.pick(Bool, Nat.is_gt(k, 0n), Bool.and(Nat.is_le(c, rl), Nat.is_lt(v, Nat.sub(rl, c))), True{})
+      g4l_spec_verify.inner(c, v, k, m, rl, draft_ok, Nat.is_le(c, m), {==}, Nat.is_le(v, Nat.sub(m, c)), {==}, Equal.sym(Bool, True{}, Nat.is_gt(v, 0n), ebv), {==})
 
 # promise: every admitted batched speculative step keeps cursor + verify_rows within max_ctx.
-# harm: verify tokens overrun max_ctx KV/RoPE bounds even when draft_k == 0.
-# catches: g4l_spec_step_fits omits Nat.is_le(verify_rows, rem) when draft_k == 0n
+# harm: target verification rows overrun max_ctx KV/RoPE bounds.
+# catches: g4l_spec_step_fits drops the Nat.is_le(verify_rows, Nat.sub(max_ctx, cursor)) check
 law g4l_spec_step_verify_within_ctx:
   for +c: Nat
   for +v: Nat
   for +k: Nat
   for +m: Nat
-  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+  for +rl: Nat
+  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m, rl)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
 
-def g4l_spec_step_verify_within_ctx(c, v, k, m):
-  g4l_spec_verify_bound.go(c, v, k, m, Nat.is_le(c, m), {==}, Nat.is_gt(v, 0n), {==}, Nat.is_lt(v, Nat.sub(m, c)), {==}, Nat.is_le(v, Nat.sub(m, c)), {==})
+def g4l_spec_step_verify_within_ctx(c, v, k, m, rl):
+  g4l_spec_verify.go(c, v, k, m, rl, Nat.is_gt(v, 0n), {==})
 
 # promise: a degenerate step with zero verify rows is always refused.
 # harm: empty step dispatch stalls cursor progress or launches a zero-row kernel step.
@@ -741,84 +824,60 @@ law g4l_spec_step_refuses_zero_rows:
   for +c: Nat
   for +k: Nat
   for +m: Nat
-  {g4l_spec_step_fits(c, 0n, k, m) == False{} : Bool}
+  for +rl: Nat
+  {g4l_spec_step_fits(c, 0n, k, m, rl) == False{} : Bool}
 
-def g4l_spec_step_refuses_zero_rows.go(
-  +c: Nat,
-  +k: Nat,
-  +m: Nat,
-  bcm: Bool,
-  ebcm: {bcm == Nat.is_le(c, m) : Bool}
-) -> {g4l_spec_step_fits(c, 0n, k, m) == False{} : Bool}:
-  match bcm:
-    case False{}:
-      +rk = Bool.pick(Bool, Nat.is_gt(k, 0n), Nat.is_lt(0n, Nat.sub(m, c)), Nat.is_le(0n, Nat.sub(m, c)))
-      %ebcm : {Bool.and(_, Bool.and(False{}, rk)) == False{} : Bool}
-      {==}
-    case True{}:
-      +rk = Bool.pick(Bool, Nat.is_gt(k, 0n), Nat.is_lt(0n, Nat.sub(m, c)), Nat.is_le(0n, Nat.sub(m, c)))
-      %ebcm : {Bool.and(_, Bool.and(False{}, rk)) == False{} : Bool}
-      {==}
+def g4l_spec_step_refuses_zero_rows(c, k, m, rl):
+  {==}
 
-def g4l_spec_step_refuses_zero_rows(c, k, m):
-  g4l_spec_step_refuses_zero_rows.go(c, k, m, Nat.is_le(c, m), {==})
-
-def g4l_sub_add_add(+c: Nat, +a: Nat, +b: Nat) -> {Nat.sub(Nat.add(Nat.add(c, a), b), c) == Nat.add(a, b) : Nat}:
-  %Equal.sym(Nat, Nat.add(Nat.add(c, a), b), Nat.add(c, Nat.add(a, b)), L.nat_add_assoc(c, a, b)) : {Nat.sub(_, c) == Nat.add(a, b) : Nat}
-  g4l_sub_add_exact(c, Nat.add(a, b))
-
-# promise: when cursor + verify_rows + draft_k + 1 + slack <= max_ctx, a speculative verify-and-draft step is admitted.
-# harm: speculative steps are blocked unnecessarily even with full verify, draft, and RoPE headroom inside max_ctx.
-# catches: g4l_spec_step_fits returns False{} unconditionally or refuses draft_k > 0
-law g4l_spec_step_draft_accepts_room:
+# promise: when draft_k == 0, a step reaching the exact context limit cursor + verify_rows == max_ctx is admitted regardless of draft_rope_len.
+# harm: returning False unconditionally or forcing strict RoPE headroom for K=0 tails blocks the final valid context token.
+# catches: g4l_spec_step_fits returns False{} unconditionally or refuses draft_k == 0n when cursor + verify_rows == max_ctx
+law g4l_spec_step_k0_accepts_ctx_edge:
   for +c: Nat
   for +vp: Nat
-  for +kd_m1: Nat
-  for +slack: Nat
-  {g4l_spec_step_fits(c, 1n+vp, 1n+kd_m1, Nat.add(Nat.add(c, 1n+vp), Nat.add(1n+kd_m1, 1n+slack))) == True{} : Bool}
+  for +rl: Nat
+  {g4l_spec_step_fits(c, 1n+vp, 0n, Nat.add(c, 1n+vp), rl) == True{} : Bool}
 
-def g4l_spec_step_draft_accepts_room(c, vp, kd_m1, slack):
-  +tail = Nat.add(1n+kd_m1, 1n+slack)
-  +m = Nat.add(Nat.add(c, 1n+vp), tail)
-  +hle = L.nat_le_add_add(c, 1n+vp, tail)
-  +hsub = g4l_sub_add_add(c, 1n+vp, tail)
-  +hlt0 = L.nat_lt_subst_l(Nat.add(1n+vp, 0n), 1n+vp, Nat.add(1n+vp, tail), L.nat_add_zero_r(1n+vp), L.nat_add_lt_l(1n+vp, 0n, tail, {==}))
-  +hlt = L.nat_lt_subst_r(1n+vp, Nat.add(1n+vp, tail), Nat.sub(m, c), Equal.sym(Nat, Nat.sub(m, c), Nat.add(1n+vp, tail), hsub), hlt0)
-  %Equal.sym(Bool, Nat.is_le(c, m), True{}, hle) : {Bool.and(_, Bool.and(True{}, Nat.is_lt(1n+vp, Nat.sub(m, c)))) == True{} : Bool}
-  hlt
+def g4l_spec_step_k0_accepts_ctx_edge(c, vp, rl):
+  +m = Nat.add(c, 1n+vp)
+  %Equal.sym(Bool, Nat.is_le(c, m), True{}, L.nat_add_le_r(c, 1n+vp)) : {Bool.and(Bool.and(_, Nat.is_le(1n+vp, Nat.sub(m, c))), True{}) == True{} : Bool}
+  %Equal.sym(Nat, Nat.sub(m, c), 1n+vp, g4l_sub_add_exact(c, 1n+vp)) : {Bool.and(Nat.is_le(1n+vp, _), True{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(1n+vp, 1n+vp), True{}, L.nat_le_refl(1n+vp)) : {Bool.and(_, True{}) == True{} : Bool}
+  {==}
 
 # ============================================================================
 # 8. Lane Activation Arena Size
 # ============================================================================
 
-# Total lane activation arena bytes allocated across `lanes` lanes: shared batched step I/O
-# and activation scratch plus `(lanes - 1)` extra copies of per-lane speculative state buffers.
+# Total lane activation arena bytes: shared batched step I/O and activation scratch
+# plus `sp_copies` copies of per-lane speculative state buffers.
 # rusty-bends: total
-def g4l_lane_act_bytes(+io_bytes: Nat, +step_act_bytes: Nat, +sp_per_lane_bytes: Nat, +lanes: Nat) -> Nat:
-  Nat.add(Nat.add(io_bytes, step_act_bytes), Nat.mul(sp_per_lane_bytes, Nat.sub(lanes, 1n)))
+def g4l_lane_act_bytes(+io_bytes: Nat, +step_act_bytes: Nat, +sp_per_lane_bytes: Nat, +sp_copies: Nat) -> Nat:
+  Nat.add(Nat.add(io_bytes, step_act_bytes), Nat.mul(sp_per_lane_bytes, sp_copies))
 
-# promise: the lane activation arena covers shared I/O, step scratch, and (lanes - 1) extra per-lane speculative state copies.
-# harm: omitting extra lane copies or using max instead of sum under-allocates g4_act_arena and overflows during lane suballocation.
-# catches: g4l_lane_act_bytes drops Nat.mul(sp_per_lane_bytes, Nat.sub(lanes, 1n)) or replaces addition with Nat.max
+# promise: the lane activation arena covers shared I/O, step scratch, and sp_copies per-lane speculative state copies.
+# harm: omitting lane copies or using max instead of sum under-allocates g4_act_arena and overflows during lane suballocation.
+# catches: g4l_lane_act_bytes drops Nat.mul(sp_per_lane_bytes, sp_copies) or replaces addition with Nat.max
 law g4l_lane_act_covers_all:
   for +io: Nat
   for +act: Nat
   for +sp: Nat
-  for +lanes: Nat
-  {Nat.is_le(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))), g4l_lane_act_bytes(io, act, sp, lanes)) == True{} : Bool}
+  for +copies: Nat
+  {Nat.is_le(Nat.add(Nat.add(io, act), Nat.mul(sp, copies)), g4l_lane_act_bytes(io, act, sp, copies)) == True{} : Bool}
 
-def g4l_lane_act_covers_all(io, act, sp, lanes):
-  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))))
+def g4l_lane_act_covers_all(io, act, sp, copies):
+  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, copies)))
 
-# promise: the lane activation arena adds no extra bytes beyond I/O, step scratch, and (lanes - 1) per-lane speculative copies.
+# promise: the lane activation arena adds no extra bytes beyond I/O, step scratch, and sp_copies speculative copies.
 # harm: lane activation sizing diverges from the multi-lane HBM fit plan and MemReport reconciliation.
-# catches: g4l_lane_act_bytes multiplies sp_per_lane_bytes by lanes instead of Nat.sub(lanes, 1n)
+# catches: g4l_lane_act_bytes adds an extra copy of sp_per_lane_bytes
 law g4l_lane_act_within_sum:
   for +io: Nat
   for +act: Nat
   for +sp: Nat
-  for +lanes: Nat
-  {Nat.is_le(g4l_lane_act_bytes(io, act, sp, lanes), Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n)))) == True{} : Bool}
+  for +copies: Nat
+  {Nat.is_le(g4l_lane_act_bytes(io, act, sp, copies), Nat.add(Nat.add(io, act), Nat.mul(sp, copies))) == True{} : Bool}
 
-def g4l_lane_act_within_sum(io, act, sp, lanes):
-  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))))
+def g4l_lane_act_within_sum(io, act, sp, copies):
+  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, copies)))

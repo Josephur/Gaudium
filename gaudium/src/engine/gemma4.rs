@@ -164,6 +164,14 @@ impl G4NormMode {
             Self::Row => true,
         }
     }
+
+    fn is_batch_invariant(self) -> bool {
+        matches!(self, Self::Row)
+    }
+
+    fn is_fp8_safe(self) -> bool {
+        matches!(self, Self::Row)
+    }
 }
 
 /// The four layer shapes a Gemma 4 decoder can hold; one generic prefill recipe per shape.
@@ -325,19 +333,33 @@ impl G4Dims {
                 src_s = Some(l);
             }
         }
-        for (l, &is_g) in global.iter().enumerate().skip(first_shared) {
-            let src = if is_g { src_g } else { src_s };
-            let valid = src.is_some_and(|s| {
-                crate::verified::g4l_kv_source_valid(l as u64, first_shared as u64, s as u64)
-            });
-            if !valid {
-                return Err(format!(
-                    "layer {l} has no keys of its own and no layer of its kind below layer {first_shared} to read them from"
-                ));
-            }
-        }
         if !global.iter().take(first_shared).any(|&g| g) {
             return Err("no full_attention layer with keys of its own".into());
+        }
+        for l in 0..n_layers {
+            let donor = if l < first_shared {
+                0
+            } else {
+                let d_opt = if global[l] { src_g } else { src_s };
+                d_opt.ok_or_else(|| {
+                    format!(
+                        "layer {l} has no keys of its own and no layer of its kind below layer {first_shared} to read them from"
+                    )
+                })?
+            };
+            let src = crate::verified::g4l_kv_source(l as u64, first_shared as u64, donor as u64)
+                as usize;
+            let same_kind = src < n_layers && global[l] == global[src];
+            if !crate::verified::g4l_kv_source_valid(
+                l as u64,
+                first_shared as u64,
+                src as u64,
+                same_kind,
+            ) {
+                return Err(format!(
+                    "layer {l} has invalid KV source {src} (first_shared={first_shared})"
+                ));
+            }
         }
 
         let need = g4.sliding_window + max_pass_rows.max(1) - 1;
@@ -438,13 +460,12 @@ impl G4Dims {
 
     /// The layer whose K / V layer `l` attends (itself unless it has no keys of its own).
     pub fn kv_source(&self, l: usize) -> usize {
-        if !self.is_shared(l) {
-            l
-        } else if self.is_global(l) {
-            self.src_g.expect("checked in from_spec")
+        let donor = if self.is_global(l) {
+            self.src_g.unwrap_or(0)
         } else {
-            self.src_s.expect("checked in from_spec")
-        }
+            self.src_s.unwrap_or(0)
+        };
+        crate::verified::g4l_kv_source(l as u64, self.first_shared as u64, donor as u64) as usize
     }
 
     fn rope_width(&self, glob: bool) -> u64 {
@@ -1517,10 +1538,11 @@ pub(super) fn append_g4_trunk_batched(
         let glob = d.is_global(l);
         let lpfx = format!("L{l}_");
         let kv_src = d.kv_source(l);
-        debug_assert!(crate::verified::g4l_kv_source_valid(
+        assert!(crate::verified::g4l_kv_source_valid(
             l as u64,
             d.first_shared as u64,
-            kv_src as u64
+            kv_src as u64,
+            d.is_global(l) == d.is_global(kv_src),
         ));
         let slots: Vec<G4SlotLayerIo> = cursors
             .iter()
@@ -1945,7 +1967,7 @@ impl G4Plan {
             for (name, bytes) in &lp.specs.io_specs {
                 r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
             }
-            for _ in 1..lp.specs.n {
+            for _ in 0..lp.specs.extra_sp_copies() {
                 for (name, bytes) in &lp.specs.sp_lane_specs {
                     r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
                 }
@@ -2349,13 +2371,17 @@ impl Gemma4Engine {
         if cfg.lanes > 1 && n_lanes == 1 && cfg.verbose {
             eprintln!("[gaudium] gemma4: parallel lanes unavailable for this configuration; serving 1 lane");
         }
-        // Row norm is required for FP8 AND for multi-lane batches (the vendor node's 1/rms can
-        // drift by 1-2 ULPs with column count). Verified rule: `g4l_norm_row_required`.
-        let row_required = crate::verified::g4l_norm_row_required(served_lanes, fp8);
+        // Multi-lane execution requires a batch-invariant norm, and FP8 weights require an FP8-safe
+        // norm. Verified rule: `g4l_norm_allowed`.
         let norm = match std::env::var("GAUDIUM_G4_NORM") {
             Ok(v) if !v.is_empty() => {
                 let m = G4NormMode::parse(&v)?;
-                if row_required && m != G4NormMode::Row {
+                if !crate::verified::g4l_norm_allowed(
+                    served_lanes,
+                    fp8,
+                    m.is_batch_invariant(),
+                    m.is_fp8_safe(),
+                ) {
                     let why = if fp8 {
                         "FP8 weights"
                     } else {
@@ -2369,13 +2395,19 @@ impl Gemma4Engine {
             }
             // Default to Row norm across all Gemma 4 loads (p=1 and p>1, BF16 and FP8) so
             // default --parallel 1 and --parallel N decode steps are token-identical (AGENTS.md §7).
-            // Explicit GAUDIUM_G4_NORM=tile|vendor remains available only when !row_required.
+            // Explicit GAUDIUM_G4_NORM=tile|vendor remains available when `g4l_norm_allowed` permits.
             _ => G4NormMode::Row,
         };
+        assert!(crate::verified::g4l_norm_allowed(
+            served_lanes,
+            fp8,
+            norm.is_batch_invariant(),
+            norm.is_fp8_safe(),
+        ));
 
         // ---- Plan + compile: find the largest prefill tile whose exact post-compile plan fits ----
         let mut tile = cfg.prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
-        let mut ws_floor = MIN_SHARED_WORKSPACE_BYTES;
+        let mut fixed_ws_floor = MIN_SHARED_WORKSPACE_BYTES;
         let (
             dims,
             plan,
@@ -2440,7 +2472,7 @@ impl Gemma4Engine {
                         Some(ls_ref),
                         p.weights_bytes(),
                         p.act_bytes(),
-                        ws_floor,
+                        fixed_ws_floor,
                     )?;
                     // `--build-cache`: the widest tile (a load that finds it does not fit settles
                     // on a narrower one and compiles that width's recipes on the card)
@@ -2453,7 +2485,7 @@ impl Gemma4Engine {
                             Some(ls_ref),
                             p.weights_bytes(),
                             p.act_bytes(),
-                            ws_floor,
+                            fixed_ws_floor,
                             free_hbm,
                             HBM_HEADROOM_BYTES,
                         )
@@ -2462,7 +2494,7 @@ impl Gemma4Engine {
                     };
                     (res, planned.total, planned.act_bytes)
                 } else {
-                    let planned = p.total(ws_floor);
+                    let planned = p.total(fixed_ws_floor);
                     let res = match &dev_opt {
                         Some(dev) => dev
                             .check_plan_fits(planned, HBM_HEADROOM_BYTES)
@@ -2485,7 +2517,7 @@ impl Gemma4Engine {
                             gib(p.kv_bytes()),
                             gib(p.ring_bytes()),
                             gib(est_acts),
-                            gib(ws_floor),
+                            gib(fixed_ws_floor),
                             p.aud.as_ref().map_or(String::new(), |a| format!(
                                 "; the audio encoder's {:.2} GiB of weights and {:.2} GiB of buffers are in these, --audio-max-tokens 0 frees them",
                                 gib(a.weights_bytes()),
@@ -2561,6 +2593,7 @@ impl Gemma4Engine {
                 .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
             note(&step1);
             let mut max_ws = head.ws_size.max(step1.ws_size);
+            let mut tile_indep_ws = head.ws_size;
             // FP8 graphs compile with the persistent-output reuse off, so their intermediates live in
             // the workspace: compile the widest prefill recipes now, before the workspace is sized.
             let mut pre_layers: Vec<((G4LayerKind, u64, u64), CompiledRecipe)> = Vec::new();
@@ -2607,7 +2640,9 @@ impl Gemma4Engine {
                 .transpose()?;
             let mut pre_vis: Vec<((units::VisRecipe, u64), CompiledRecipe)> = Vec::new();
             if let (Some(v), Some(vl)) = (vision.as_mut(), vis_load.as_ref()) {
-                max_ws = max_ws.max(v.compile_planned(&api, &cache, &driver_version)?);
+                let vis_tower_ws = v.compile_planned(&api, &cache, &driver_version)?;
+                max_ws = max_ws.max(vis_tower_ws);
+                tile_indep_ws = tile_indep_ws.max(vis_tower_ws);
                 let mut elf = elf_hashes.clone();
                 elf.extend_from_slice(v.elf());
                 let mut gbs = vec![(
@@ -2653,7 +2688,9 @@ impl Gemma4Engine {
                 })
                 .transpose()?;
             if let Some(a) = audio.as_mut() {
-                max_ws = max_ws.max(a.compile_planned(&api, &cache, &driver_version)?);
+                let aud_ws = a.compile_planned(&api, &cache, &driver_version)?;
+                max_ws = max_ws.max(aud_ws);
+                tile_indep_ws = tile_indep_ws.max(aud_ws);
                 if cfg.verbose {
                     eprintln!(
                         "[gaudium] gemma4 audio: clips of up to {} soft tokens, {} per request, recipes of up to {} rows, {:.2} GiB weights + {:.2} GiB buffers",
@@ -2694,7 +2731,7 @@ impl Gemma4Engine {
             };
 
             // ---- Exact arena sizes and post-compile fit check (retry smaller tile if needed) ----
-            let ws_bytes = align_up(max_ws.max(ws_floor), 256);
+            let ws_bytes = align_up(max_ws.max(MIN_SHARED_WORKSPACE_BYTES), 256);
             let weights_bytes = plan.weights_bytes();
             let single_act_bytes = plan.act_bytes();
             let (kv_bytes, ring_bytes, act_bytes, planned_total) = if n_lanes > 1 {
@@ -2713,7 +2750,7 @@ impl Gemma4Engine {
                         HBM_HEADROOM_BYTES,
                     ) {
                         Ok(ml) => ml,
-                        Err(_) if prefill_tile > G4_MIN_PREFILL_TILE && ws_bytes > ws_floor => {
+                        Err(_) if prefill_tile > G4_MIN_PREFILL_TILE => {
                             let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
                             if cfg.verbose {
                                 eprintln!(
@@ -2721,7 +2758,7 @@ impl Gemma4Engine {
                                     mib(ws_bytes),
                                 );
                             }
-                            ws_floor = ws_bytes;
+                            fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
                             tile = next_tile;
                             continue 'tile_fit;
                         }
@@ -2747,7 +2784,7 @@ impl Gemma4Engine {
                 let planned_total = plan.total(ws_bytes);
                 if let Some(dev) = &dev_opt {
                     if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
-                        if prefill_tile > G4_MIN_PREFILL_TILE && ws_bytes > ws_floor {
+                        if prefill_tile > G4_MIN_PREFILL_TILE {
                             let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
                             if cfg.verbose {
                                 eprintln!(
@@ -2755,7 +2792,7 @@ impl Gemma4Engine {
                                     mib(ws_bytes),
                                 );
                             }
-                            ws_floor = ws_bytes;
+                            fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
                             tile = next_tile;
                             continue 'tile_fit;
                         }
@@ -3778,8 +3815,23 @@ impl Gemma4Engine {
     }
 
     /// Prefills `prompt_ids` (and any `images`/audio clips) into the active lane's KV/rings
-    /// and produces the first generated token + final-norm address.
+    /// and produces the first generated token + final-norm address. Drains device streams on error
+    /// before returning so callers can release shared prefill/staging buffers safely.
     pub(super) fn prefill_only(
+        &mut self,
+        prompt_ids: &[i32],
+        images: &[(MediaItem, u64)],
+        params: &GenParams,
+        is_cancelled: &impl Fn() -> bool,
+    ) -> Result<G4PrefillOut, String> {
+        let res = self.prefill_only_inner(prompt_ids, images, params, is_cancelled);
+        if res.is_err() {
+            let _ = self.dev.sync_all();
+        }
+        res
+    }
+
+    fn prefill_only_inner(
         &mut self,
         prompt_ids: &[i32],
         images: &[(MediaItem, u64)],
