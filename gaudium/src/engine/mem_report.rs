@@ -155,26 +155,35 @@ impl MemReport {
     }
 
     /// Records every buffer of a shared [`crate::vision::vit::VisionTower`] under `(CatOther, "vision")`
-    /// (matching Qwen3, Gemma 4 and Inkling 2 so one number reports what vision costs).
-    /// In host-vision mode, zero HBM is planned and nothing is added here.
+    /// (matching Qwen3, Gemma 4 and Inkling 2 so one number reports what vision costs), sized
+    /// directly through the verified `vis_hbm_bytes` plan (`0` in host-vision mode).
     pub fn add_vision_tower(&mut self, v: &crate::vision::vit::VisionTower) {
-        if v.is_host() {
-            debug_assert_eq!(v.hbm_weights_bytes(), 0);
-            debug_assert_eq!(v.hbm_act_bytes(), 0);
+        if v.hbm_weights_bytes() == 0 && v.hbm_act_bytes() == 0 {
             return;
         }
+        let dev = v.device();
         let plan = v.memory_plan();
-        self.add_classified_map(HbmCat::CatOther, &plan.weights, vision_tower_weight_part);
-        self.add_classified_map(HbmCat::CatOther, &plan.acts, vision_tower_act_part);
-        let xbuf = align256(plan.xbuf_bytes);
-        self.add(HbmCat::CatOther, "vision", "block rows A", xbuf);
-        self.add(HbmCat::CatOther, "vision", "block rows B", xbuf);
-        self.add(
-            HbmCat::CatOther,
-            "vision",
-            "image embeddings",
-            align256(plan.emb_bytes),
-        );
+        for (name, &bytes) in &plan.weights {
+            let b = crate::verified::vis_hbm_bytes(dev, align256(bytes));
+            if b > 0 {
+                self.add_classified(HbmCat::CatOther, vision_tower_weight_part(name), name, b);
+            }
+        }
+        for (name, &bytes) in &plan.acts {
+            let b = crate::verified::vis_hbm_bytes(dev, align256(bytes));
+            if b > 0 {
+                self.add_classified(HbmCat::CatOther, vision_tower_act_part(name), name, b);
+            }
+        }
+        let xbuf = crate::verified::vis_hbm_bytes(dev, align256(plan.xbuf_bytes));
+        if xbuf > 0 {
+            self.add(HbmCat::CatOther, "vision", "block rows A", xbuf);
+            self.add(HbmCat::CatOther, "vision", "block rows B", xbuf);
+        }
+        let emb = crate::verified::vis_hbm_bytes(dev, align256(plan.emb_bytes));
+        if emb > 0 {
+            self.add(HbmCat::CatOther, "vision", "image embeddings", emb);
+        }
         self.set_source(
             "vision",
             format!(

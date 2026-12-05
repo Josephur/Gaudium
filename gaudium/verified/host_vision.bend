@@ -31,12 +31,22 @@ def vis_hbm_bytes(dev: VisDevice, +planned: Nat) -> Nat:
 # ============================================================================
 
 # Host working memory (bytes) required for one image encode of `n_patches` patches:
-# linear per-patch activations (`n_patches * per_patch_bytes`), fixed scratch (tiled
-# attention and strip buffers), and output embeddings (`emb_bytes`).
+# linear per-patch activations (`n_patches * per_patch_bytes`) plus fixed scratch
+# (`fixed_bytes`), rounded up to `page_align` for huge-page slab mapping, plus output
+# embeddings (`emb_bytes`).
 # Overflow-safe total def: emits `Option<u64>` in Rust (`None` on u64 overflow).
 # rusty-bends: total
-def vis_host_work_bytes(+n_patches: Nat, +per_patch_bytes: Nat, +fixed_bytes: Nat, +emb_bytes: Nat) -> Nat:
-  Nat.add(Nat.add(Nat.mul(n_patches, per_patch_bytes), fixed_bytes), emb_bytes)
+def vis_host_work_bytes(
+  +n_patches: Nat,
+  +per_patch_bytes: Nat,
+  +fixed_bytes: Nat,
+  +emb_bytes: Nat,
+  +page_align: Nat
+) -> Nat:
+  +slab = Nat.add(Nat.mul(n_patches, per_patch_bytes), fixed_bytes)
+  +rem = Nat.mod(slab, page_align)
+  +pad = Bool.pick(Nat, Nat.is_eq(rem, 0n), 0n, Nat.sub(page_align, rem))
+  Nat.add(Nat.add(slab, pad), emb_bytes)
 
 # Effective host-memory budget for one image encode: usable host memory (`host_avail - reserve`),
 # capped by a positive explicit `configured` budget (`0n` means no explicit cap beyond usable memory).
@@ -53,13 +63,6 @@ def vis_host_budget(+configured: Nat, +host_avail: Nat, +reserve: Nat) -> Nat:
 def vis_host_admit(+need: Nat, +configured: Nat, +host_avail: Nat, +reserve: Nat) -> Bool:
   Nat.is_le(need, vis_host_budget(configured, host_avail, reserve))
 
-# Largest multiple of `ppt` (patches per token) patches whose linear working memory
-# (`n * per_patch_bytes + fixed_bytes`) fits inside `budget`. Overflow-free and total
-# (returns 0n when per_patch_bytes == 0n or ppt == 0n).
-def vis_host_max_patches(+budget: Nat, +fixed_bytes: Nat, +per_patch_bytes: Nat, +ppt: Nat) -> Nat:
-  +raw = Nat.div(Nat.sub(budget, fixed_bytes), per_patch_bytes)
-  Nat.sub(raw, Nat.mod(raw, ppt))
-
 # ============================================================================
 # 3. Helper lemmas (erased before Rust codegen)
 # ============================================================================
@@ -75,19 +78,28 @@ def hv_min_zero_r(+a: Nat) -> {Nat.min(a, 0n) == 0n : Nat}:
     case 0n: {==}
     case 1n+_: {==}
 
-def hv_align_down_eq_mul(+a: Nat, +bp: Nat) -> {Nat.sub(a, Nat.mod(a, 1n+bp)) == Nat.mul(Nat.div(a, 1n+bp), 1n+bp) : Nat}:
-  +q = Nat.div(a, 1n+bp)
-  +r = Nat.mod(a, 1n+bp)
-  %L.nat_div_mod_r(a, bp) : {Nat.sub(_, r) == Nat.mul(q, 1n+bp) : Nat}
-  L.nat_add_sub_cancel_r(Nat.mul(q, 1n+bp), r)
-
-def hv_div_ge_one(+raw: Nat, +pptp: Nat, h: {Nat.is_le(1n+pptp, raw) == True{} : Bool}) -> {Nat.is_le(1n, Nat.div(raw, 1n+pptp)) == True{} : Bool}:
-  %L.nat_sub_add_cancel(raw, 1n+pptp, h) : {Nat.is_le(1n, Nat.div(_, 1n+pptp)) == True{} : Bool}
-  %L.nat_add_comm(1n+pptp, Nat.sub(raw, 1n+pptp)) : {Nat.is_le(1n, Nat.div(_, 1n+pptp)) == True{} : Bool}
-  G.g_div_holds_one(pptp, Nat.sub(raw, 1n+pptp))
-
 def hv_le_false_of_bound(+x: Nat, +b: Nat, +extra: Nat, h: {Nat.is_le(b, x) == True{} : Bool}) -> {Nat.is_le(Nat.add(x, 1n+extra), b) == False{} : Bool}:
   L.nat_lt_le_false(b, Nat.add(x, 1n+extra), L.nat_le_lt_trans(b, x, Nat.add(x, 1n+extra), h, G.g_nat_lt_add_succ(x, extra)))
+
+def hv_budget_le_sub(+cfg: Nat, +avail: Nat, +res: Nat) -> {Nat.is_le(vis_host_budget(cfg, avail, res), Nat.sub(avail, res)) == True{} : Bool}:
+  match cfg:
+    case 0n:
+      L.nat_le_refl(Nat.sub(avail, res))
+    case 1n+cp:
+      L.nat_min_le_r(1n+cp, Nat.sub(avail, res))
+
+def hv_pad_le_align(c: Bool, +pa: Nat, +rem: Nat) -> {Nat.is_le(Bool.pick(Nat, c, 0n, Nat.sub(pa, rem)), pa) == True{} : Bool}:
+  match c:
+    case True{}:
+      L.nat_le_zero(pa)
+    case False{}:
+      G.g_nat_sub_le_self(pa, rem)
+
+def hv_add_mid_le(+a: Nat, +b: Nat, +c: Nat, +d: Nat, h: {Nat.is_le(b, d) == True{} : Bool}) -> {Nat.is_le(Nat.add(Nat.add(a, b), c), Nat.add(Nat.add(a, c), d)) == True{} : Bool}:
+  %Equal.sym(Nat, Nat.add(Nat.add(a, b), c), Nat.add(a, Nat.add(b, c)), L.nat_add_assoc(a, b, c)) : {Nat.is_le(_, Nat.add(Nat.add(a, c), d)) == True{} : Bool}
+  %L.nat_add_comm(c, b) : {Nat.is_le(Nat.add(a, _), Nat.add(Nat.add(a, c), d)) == True{} : Bool}
+  %L.nat_add_assoc(a, c, b) : {Nat.is_le(_, Nat.add(Nat.add(a, c), d)) == True{} : Bool}
+  L.nat_add_le_mono(Nat.add(a, c), Nat.add(a, c), b, d, L.nat_le_refl(Nat.add(a, c)), h)
 
 # ============================================================================
 # 4. Laws and proofs
@@ -136,13 +148,17 @@ law vis_host_work_covers_linear:
   for +pb: Nat
   for +fb: Nat
   for +eb: Nat
-  {Nat.is_le(Nat.add(Nat.mul(n, pb), Nat.add(fb, eb)), vis_host_work_bytes(n, pb, fb, eb)) == True{} : Bool}
+  for +pa: Nat
+  {Nat.is_le(Nat.add(Nat.mul(n, pb), Nat.add(fb, eb)), vis_host_work_bytes(n, pb, fb, eb, pa)) == True{} : Bool}
 
-def vis_host_work_covers_linear(n, pb, fb, eb):
-  %L.nat_add_assoc(Nat.mul(n, pb), fb, eb) : {Nat.is_le(_, Nat.add(Nat.add(Nat.mul(n, pb), fb), eb)) == True{} : Bool}
-  L.nat_le_refl(Nat.add(Nat.add(Nat.mul(n, pb), fb), eb))
+def vis_host_work_covers_linear(n, pb, fb, eb, pa):
+  +slab = Nat.add(Nat.mul(n, pb), fb)
+  +rem = Nat.mod(slab, pa)
+  +pad = Bool.pick(Nat, Nat.is_eq(rem, 0n), 0n, Nat.sub(pa, rem))
+  %L.nat_add_assoc(Nat.mul(n, pb), fb, eb) : {Nat.is_le(_, Nat.add(Nat.add(slab, pad), eb)) == True{} : Bool}
+  L.nat_add_le_mono(slab, Nat.add(slab, pad), eb, eb, L.nat_add_le_r(slab, pad), L.nat_le_refl(eb))
 
-# promise: host working memory stays linear in patch count and never exceeds n * per_patch + fixed + emb.
+# promise: host working memory stays linear in patch count, within at most one page_align quantum above n * per_patch + fixed + emb.
 # harm: quadratic working memory growth would cap large images unnecessarily and reject images that fit with tiled attention.
 # catches: extra n * n term added to vis_host_work_bytes
 law vis_host_work_linear_bound:
@@ -150,11 +166,15 @@ law vis_host_work_linear_bound:
   for +pb: Nat
   for +fb: Nat
   for +eb: Nat
-  {Nat.is_le(vis_host_work_bytes(n, pb, fb, eb), Nat.add(Nat.mul(n, pb), Nat.add(fb, eb))) == True{} : Bool}
+  for +pa: Nat
+  {Nat.is_le(vis_host_work_bytes(n, pb, fb, eb, pa), Nat.add(Nat.add(Nat.mul(n, pb), Nat.add(fb, eb)), pa)) == True{} : Bool}
 
-def vis_host_work_linear_bound(n, pb, fb, eb):
-  %L.nat_add_assoc(Nat.mul(n, pb), fb, eb) : {Nat.is_le(Nat.add(Nat.add(Nat.mul(n, pb), fb), eb), _) == True{} : Bool}
-  L.nat_le_refl(Nat.add(Nat.add(Nat.mul(n, pb), fb), eb))
+def vis_host_work_linear_bound(n, pb, fb, eb, pa):
+  +slab = Nat.add(Nat.mul(n, pb), fb)
+  +rem = Nat.mod(slab, pa)
+  +pad = Bool.pick(Nat, Nat.is_eq(rem, 0n), 0n, Nat.sub(pa, rem))
+  %L.nat_add_assoc(Nat.mul(n, pb), fb, eb) : {Nat.is_le(Nat.add(Nat.add(slab, pad), eb), Nat.add(_, pa)) == True{} : Bool}
+  hv_add_mid_le(slab, pad, eb, pa, hv_pad_le_align(Nat.is_eq(rem, 0n), pa, rem))
 
 # promise: the effective host budget never dips into the host safety reserve.
 # harm: ignoring the reserve could let an image encode exhaust host or cgroup memory and trigger the OOM killer.
@@ -203,18 +223,18 @@ def vis_host_budget_zero_when_exhausted(cfg, avail, extra):
       %Equal.sym(Nat, Nat.sub(avail, Nat.add(avail, extra)), 0n, hv_sub_ge_zero(avail, extra)) : {Nat.min(1n+cp, _) == 0n : Nat}
       hv_min_zero_r(1n+cp)
 
-# promise: any image encode needing strictly more than usable host memory (host_avail - reserve) is refused.
-# harm: admitting an image past usable host memory could trigger the OOM killer even if a higher budget was configured.
-# catches: vis_host_admit ignoring reserve or returning True unconditionally
+# promise: any image encode needing strictly more than usable host memory (saturating host_avail - reserve, including when host_avail <= reserve) is refused.
+# harm: admitting an image past usable host memory or when memory is below reserve could trigger the OOM killer even if a higher budget was configured.
+# catches: vis_host_admit ignoring reserve or admitting below reserve
 law vis_host_admit_rejects_over_usable:
   for +cfg: Nat
+  for +avail: Nat
   for +res: Nat
-  for +rem: Nat
   for +extra: Nat
-  {vis_host_admit(Nat.add(rem, 1n+extra), cfg, Nat.add(res, rem), res) == False{} : Bool}
+  {vis_host_admit(Nat.add(Nat.sub(avail, res), 1n+extra), cfg, avail, res) == False{} : Bool}
 
-def vis_host_admit_rejects_over_usable(cfg, res, rem, extra):
-  hv_le_false_of_bound(rem, vis_host_budget(cfg, Nat.add(res, rem), res), extra, vis_host_budget_keeps_reserve(cfg, res, rem))
+def vis_host_admit_rejects_over_usable(cfg, avail, res, extra):
+  hv_le_false_of_bound(Nat.sub(avail, res), vis_host_budget(cfg, avail, res), extra, hv_budget_le_sub(cfg, avail, res))
 
 # promise: any image encode needing strictly more than a positive configured budget is refused.
 # harm: ignoring --vision-host-mb in admission would allow images past the operator's host RAM cap.
@@ -242,120 +262,18 @@ def vis_host_admit_accepts_within_usable(need, res, extra):
   %Equal.sym(Nat, Nat.sub(Nat.add(res, Nat.add(need, extra)), res), Nat.add(need, extra), L.nat_add_sub_cancel_l(res, Nat.add(need, extra))) : {Nat.is_le(need, _) == True{} : Bool}
   L.nat_add_le_r(need, extra)
 
-# promise: with a positive configured budget, an image fitting both the configured budget and usable host memory is admitted.
-# harm: subtracting the reserve from the configured budget or refusing positive budgets would reject valid images.
-# catches: vis_host_budget returning 0 for positive configured budgets
+# promise: with a positive configured budget, any positive request fitting both the configured budget (including exact equality) and usable host memory is admitted.
+# harm: subtracting the reserve from the configured budget or rejecting exact-equality fits would refuse valid images.
+# catches: vis_host_budget returning 0 for positive configured budgets or vis_host_admit using strict Nat.is_lt
 law vis_host_admit_accepts_within_configured:
-  for +need: Nat
+  for +needp: Nat
   for +c_extra: Nat
   for +a_extra: Nat
   for +res: Nat
-  {vis_host_admit(need, Nat.add(need, 1n+c_extra), Nat.add(res, Nat.add(need, a_extra)), res) == True{} : Bool}
+  {vis_host_admit(1n+needp, Nat.add(1n+needp, c_extra), Nat.add(res, Nat.add(1n+needp, a_extra)), res) == True{} : Bool}
 
-def vis_host_admit_accepts_within_configured(need, c_extra, a_extra, res):
-  +h_cfg = L.nat_add_le_r(need, 1n+c_extra)
-  +h_ava = L.nat_add_le_r(need, a_extra)
-  %Equal.sym(Nat, Nat.add(need, 1n+c_extra), 1n+Nat.add(need, c_extra), L.nat_add_succ_r(need, c_extra)) : {Nat.is_le(need, vis_host_budget(_, Nat.add(res, Nat.add(need, a_extra)), res)) == True{} : Bool}
-  %Equal.sym(Nat, Nat.sub(Nat.add(res, Nat.add(need, a_extra)), res), Nat.add(need, a_extra), L.nat_add_sub_cancel_l(res, Nat.add(need, a_extra))) : {Nat.is_le(need, Nat.min(1n+Nat.add(need, c_extra), _)) == True{} : Bool}
-  %L.nat_add_succ_r(need, c_extra) : {Nat.is_le(need, Nat.min(_, Nat.add(need, a_extra))) == True{} : Bool}
-  G.g_nat_le_min(Nat.add(need, 1n+c_extra), Nat.add(need, a_extra), need, h_cfg, h_ava)
-
-# promise: the maximum patch count derived from a host budget always keeps its linear working memory within that budget.
-# harm: over-estimating max patches would admit images that fail or OOM during host encode.
-# catches: vis_host_max_patches ignoring fixed_bytes
-law vis_host_max_patches_fits_budget:
-  for +rem: Nat
-  for +fb: Nat
-  for +pbp: Nat
-  for +pptp: Nat
-  {Nat.is_le(Nat.add(Nat.mul(vis_host_max_patches(Nat.add(fb, rem), fb, 1n+pbp, 1n+pptp), 1n+pbp), fb), Nat.add(fb, rem)) == True{} : Bool}
-
-def vis_host_max_patches_fits_budget(rem, fb, pbp, pptp):
-  %Equal.sym(Nat, Nat.sub(Nat.add(fb, rem), fb), rem, L.nat_add_sub_cancel_l(fb, rem)) : {Nat.is_le(Nat.add(Nat.mul(Nat.sub(Nat.div(_, 1n+pbp), Nat.mod(Nat.div(_, 1n+pbp), 1n+pptp)), 1n+pbp), fb), Nat.add(fb, rem)) == True{} : Bool}
-  +raw = Nat.div(rem, 1n+pbp)
-  +aligned = Nat.sub(raw, Nat.mod(raw, 1n+pptp))
-  +h_al_le_raw = G.g_nat_sub_le_self(raw, Nat.mod(raw, 1n+pptp))
-  +h_mul_le = L.nat_mul_le_mono_r(aligned, raw, 1n+pbp, h_al_le_raw)
-  +h_bytes_le = L.nat_le_trans(Nat.mul(aligned, 1n+pbp), Nat.mul(raw, 1n+pbp), rem, h_mul_le, L.nat_align_down_le(rem, pbp))
-  %L.nat_add_comm(fb, Nat.mul(aligned, 1n+pbp)) : {Nat.is_le(_, Nat.add(fb, rem)) == True{} : Bool}
-  L.nat_add_le_mono(fb, fb, Nat.mul(aligned, 1n+pbp), rem, L.nat_le_refl(fb), h_bytes_le)
-
-# promise: the maximum patch count derived from a host budget is always an exact multiple of patches per token.
-# harm: an unaligned patch cap would fail VisionTower validation and reject images at startup or request time.
-# catches: vis_host_max_patches returning raw without aligning down to a multiple of ppt
-law vis_host_max_patches_aligned:
-  for +b: Nat
-  for +fb: Nat
-  for +pb: Nat
-  for +pptp: Nat
-  {Nat.is_eq(Nat.mod(vis_host_max_patches(b, fb, pb, 1n+pptp), 1n+pptp), 0n) == True{} : Bool}
-
-def vis_host_max_patches_aligned(b, fb, pb, pptp):
-  match pb:
-    case 0n: {==}
-    case 1n+pbp:
-      +raw = Nat.div(Nat.sub(b, fb), 1n+pbp)
-      %Equal.sym(Nat, Nat.sub(raw, Nat.mod(raw, 1n+pptp)), Nat.mul(Nat.div(raw, 1n+pptp), 1n+pptp), hv_align_down_eq_mul(raw, pptp)) : {Nat.is_eq(Nat.mod(_, 1n+pptp), 0n) == True{} : Bool}
-      %Equal.sym(Nat, Nat.mod(Nat.mul(Nat.div(raw, 1n+pptp), 1n+pptp), 1n+pptp), 0n, L.nat_mod_mul(Nat.div(raw, 1n+pptp), pptp)) : {Nat.is_eq(_, 0n) == True{} : Bool}
-      {==}
-
-# promise: when the host budget does not exceed fixed scratch overhead, zero patches fit.
-# harm: returning a positive patch cap when even fixed scratch does not fit would admit impossible images.
-# catches: vis_host_max_patches ignoring fixed_bytes when budget <= fixed_bytes
-law vis_host_max_patches_zero_when_short:
-  for +b: Nat
-  for +extra: Nat
-  for +pb: Nat
-  for +ppt: Nat
-  {vis_host_max_patches(b, Nat.add(b, extra), pb, ppt) == 0n : Nat}
-
-def vis_host_max_patches_zero_when_short(b, extra, pb, ppt):
-  match pb:
-    case 0n: {==}
-    case 1n+pbp:
-      %Equal.sym(Nat, Nat.sub(b, Nat.add(b, extra)), 0n, hv_sub_ge_zero(b, extra)) : {Nat.sub(Nat.div(_, 1n+pbp), Nat.mod(Nat.div(_, 1n+pbp), ppt)) == 0n : Nat}
-      {==}
-
-# promise: a zero per-patch byte cost yields zero max patches safely without dividing by zero.
-# harm: returning budget instead of dividing by per_patch_bytes would yield an invalid huge patch count on degenerate specs.
-# catches: vis_host_max_patches returning budget unchanged
-law vis_host_max_patches_zero_per_patch:
-  for +b: Nat
-  for +fb: Nat
-  for +ppt: Nat
-  {vis_host_max_patches(b, fb, 0n, ppt) == 0n : Nat}
-
-def vis_host_max_patches_zero_per_patch(b, fb, ppt):
-  {==}
-
-# promise: a zero patches-per-token divisor yields zero max patches safely without dividing by zero.
-# harm: dropping alignment subtraction would leave raw nonzero patches when ppt == 0.
-# catches: vis_host_max_patches returning raw without subtracting raw % ppt
-law vis_host_max_patches_zero_ppt:
-  for +b: Nat
-  for +fb: Nat
-  for +pb: Nat
-  {vis_host_max_patches(b, fb, pb, 0n) == 0n : Nat}
-
-def vis_host_max_patches_zero_ppt(b, fb, pb):
-  L.nat_sub_self(Nat.div(Nat.sub(b, fb), pb))
-
-# promise: when the host budget covers fixed scratch plus at least one full token of patches, at least one token of patches is admitted.
-# harm: returning 0 unconditionally would disable host vision even when host RAM is ample.
-# catches: vis_host_max_patches returning 0 unconditionally
-law vis_host_max_patches_liveness:
-  for +fb: Nat
-  for +pbp: Nat
-  for +pptp: Nat
-  for +extra: Nat
-  {Nat.is_le(1n+pptp, vis_host_max_patches(Nat.add(fb, Nat.add(Nat.mul(1n+pptp, 1n+pbp), extra)), fb, 1n+pbp, 1n+pptp)) == True{} : Bool}
-
-def vis_host_max_patches_liveness(fb, pbp, pptp, extra):
-  +rem = Nat.add(Nat.mul(1n+pptp, 1n+pbp), extra)
-  %Equal.sym(Nat, Nat.sub(Nat.add(fb, rem), fb), rem, L.nat_add_sub_cancel_l(fb, rem)) : {Nat.is_le(1n+pptp, Nat.sub(Nat.div(_, 1n+pbp), Nat.mod(Nat.div(_, 1n+pbp), 1n+pptp))) == True{} : Bool}
-  +raw = Nat.div(rem, 1n+pbp)
-  %Equal.sym(Nat, Nat.sub(raw, Nat.mod(raw, 1n+pptp)), Nat.mul(Nat.div(raw, 1n+pptp), 1n+pptp), hv_align_down_eq_mul(raw, pptp)) : {Nat.is_le(1n+pptp, _) == True{} : Bool}
-  +h_q_ge_1 = hv_div_ge_one(raw, pptp, G.g_div_mul_add_ge(1n+pptp, pbp, extra))
-  +h_mul = L.nat_mul_le_mono_r(1n, Nat.div(raw, 1n+pptp), 1n+pptp, h_q_ge_1)
-  %L.nat_add_zero_r(1n+pptp) : {Nat.is_le(_, Nat.mul(Nat.div(raw, 1n+pptp), 1n+pptp)) == True{} : Bool}
-  h_mul
+def vis_host_admit_accepts_within_configured(needp, c_extra, a_extra, res):
+  +h_cfg = L.nat_add_le_r(1n+needp, c_extra)
+  +h_ava = L.nat_add_le_r(1n+needp, a_extra)
+  %Equal.sym(Nat, Nat.sub(Nat.add(res, Nat.add(1n+needp, a_extra)), res), Nat.add(1n+needp, a_extra), L.nat_add_sub_cancel_l(res, Nat.add(1n+needp, a_extra))) : {Nat.is_le(1n+needp, Nat.min(1n+Nat.add(needp, c_extra), _)) == True{} : Bool}
+  G.g_nat_le_min(1n+Nat.add(needp, c_extra), Nat.add(1n+needp, a_extra), 1n+needp, h_cfg, h_ava)

@@ -697,36 +697,58 @@ impl VisionTower {
         Ok((hit, compiled, ws))
     }
 
-    /// Sub-allocates every weight and buffer of the plan from the engine's arenas (pre-seal).
-    /// In `VisHost` mode, reserves zero HBM.
+    /// Sub-allocates every weight and buffer of the plan from the engine's arenas (pre-seal),
+    /// governed directly by the verified `vis_hbm_bytes` totals (`0` in `VisHost` mode).
     pub fn allocate(
         &mut self,
         weights_arena: &mut HbmArena,
         act_arena: &mut HbmArena,
     ) -> Result<(), String> {
-        if self.is_host() {
-            debug_assert_eq!(self.hbm_weights_bytes(), 0);
-            debug_assert_eq!(self.hbm_act_bytes(), 0);
+        let w_budget = self.hbm_weights_bytes();
+        let a_budget = self.hbm_act_bytes();
+        if w_budget == 0 && a_budget == 0 {
             return Ok(());
         }
-        let sub = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
-            arena
-                .suballoc(bytes.max(256), 256)
-                .map(|(addr, _)| addr)
-                .map_err(|e| format!("vision arena suballoc: {e}"))
+        let dev = self.device;
+        let sub = |arena: &mut HbmArena,
+                   bytes: u64,
+                   used: &mut u64,
+                   budget: u64,
+                   kind: &str|
+         -> Result<u64, String> {
+            let need = vis_hbm_bytes(dev, align256(bytes));
+            if need == 0 {
+                return Ok(0);
+            }
+            let next = used
+                .checked_add(need)
+                .ok_or_else(|| format!("vision {kind} suballoc overflow"))?;
+            if next > budget {
+                return Err(format!(
+                    "vision {kind} suballoc ({next} B) exceeds verified HBM plan ({budget} B)"
+                ));
+            }
+            let (addr, _) = arena
+                .suballoc(need, 256)
+                .map_err(|e| format!("vision arena suballoc: {e}"))?;
+            *used = next;
+            Ok(addr)
         };
+        let mut w_used = 0u64;
         for (name, &bytes) in &self.plan.weights {
-            self.weights_addr
-                .insert(name.clone(), sub(weights_arena, bytes)?);
+            let addr = sub(weights_arena, bytes, &mut w_used, w_budget, "weights")?;
+            self.weights_addr.insert(name.clone(), addr);
         }
+        let mut a_used = 0u64;
         for (name, &bytes) in &self.plan.acts {
-            self.act_addr.insert(name.clone(), sub(act_arena, bytes)?);
+            let addr = sub(act_arena, bytes, &mut a_used, a_budget, "activations")?;
+            self.act_addr.insert(name.clone(), addr);
         }
         self.xbuf = [
-            sub(act_arena, self.plan.xbuf_bytes)?,
-            sub(act_arena, self.plan.xbuf_bytes)?,
+            sub(act_arena, self.plan.xbuf_bytes, &mut a_used, a_budget, "activations")?,
+            sub(act_arena, self.plan.xbuf_bytes, &mut a_used, a_budget, "activations")?,
         ];
-        self.emb_addr = sub(act_arena, self.plan.emb_bytes)?;
+        self.emb_addr = sub(act_arena, self.plan.emb_bytes, &mut a_used, a_budget, "activations")?;
         Ok(())
     }
 

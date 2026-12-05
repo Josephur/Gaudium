@@ -2873,6 +2873,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     emb.len()
                 );
             }
+            engine.release_vision_embeddings();
         }
     }
     gaudium::vision::cli::run_extra_requests(

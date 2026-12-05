@@ -16,9 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::{AnonMap, HostMemory, HUGE_PAGE};
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{
-    align_up, vis_host_admit, vis_host_budget, vis_host_max_patches, vis_host_work_bytes,
-};
+use crate::verified::{align_up, vis_host_admit, vis_host_budget, vis_host_work_bytes};
 use crate::vision::packer::{merge_order, pos_embed, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
 use crate::vision::VisionSpec;
@@ -66,18 +64,26 @@ pub fn host_per_patch_bytes(vs: &VisionSpec) -> u64 {
     (5 * vs.hidden + vs.head_dim()) * 4
 }
 
-/// Fixed (patch-count-independent) working bytes for one image encode:
-/// strip scratch (shared across QKV, MLP, Merger), merger output strip, `AnonMap` huge-page
-/// alignment padding, and per-thread packing/attention scratch.
-pub fn host_fixed_work_bytes(vs: &VisionSpec) -> u64 {
+/// Fixed (patch-count-independent) working bytes inside the per-image `AnonMap` slab:
+/// strip scratch (shared across patch-embed `patch_row`, QKV `3*hidden`, MLP `intermediate`,
+/// and Merger `merged_width`), merger output strip, and 64-byte section alignment slack across
+/// all 9 slab partitions.
+pub fn host_fixed_slab_bytes(vs: &VisionSpec) -> u64 {
     let strip_elems = (STRIP_PATCHES as u64 * vs.intermediate)
         .max(STRIP_PATCHES as u64 * 3 * vs.hidden)
+        .max(STRIP_PATCHES as u64 * vs.patch_row())
         .max(MERGE_STRIP_TOKENS as u64 * vs.merged_width());
     let strip_bytes = align_up(strip_elems * 4, 64);
     let merge_out_bytes = align_up(MERGE_STRIP_TOKENS as u64 * vs.out_hidden * 4, 64);
+    // 9 slab partitions, each rounded up to 64 bytes (at most 64 bytes slack per partition).
+    strip_bytes + merge_out_bytes + 9 * 64
+}
+
+/// Fixed (patch-count-independent) working bytes for one image encode:
+/// fixed slab buffers plus per-thread packing/attention scratch.
+pub fn host_fixed_work_bytes(vs: &VisionSpec) -> u64 {
     let threads = host_vision_threads() as u64;
-    // Extra 4 MiB covers 64-byte internal section alignment + 2 MiB `AnonMap` huge-page rounding.
-    strip_bytes + merge_out_bytes + threads * PER_THREAD_SCRATCH_BYTES + 2 * HUGE_PAGE
+    host_fixed_slab_bytes(vs) + threads * PER_THREAD_SCRATCH_BYTES
 }
 
 /// Output embedding bytes (BF16) for `image_tokens` decoder tokens.
@@ -88,7 +94,8 @@ pub fn host_emb_bytes(vs: &VisionSpec, image_tokens: u64) -> Option<u64> {
 }
 
 /// Total host working bytes needed to encode an image of `n_patches` patches while holding
-/// `request_image_tokens` BF16 embedding rows, via the verified `vis_host_work_bytes`.
+/// `request_image_tokens` BF16 embedding rows, via the verified `vis_host_work_bytes`
+/// (huge-page aligned slab + embeddings).
 pub fn host_encode_need_bytes(
     vs: &VisionSpec,
     n_patches: u64,
@@ -100,28 +107,32 @@ pub fn host_encode_need_bytes(
         host_per_patch_bytes(vs),
         host_fixed_work_bytes(vs),
         emb,
+        HUGE_PAGE,
     )
 }
 
-/// Largest patch count (multiple of `patches_per_token`) that fits `budget_bytes` of host
-/// working memory (accounting for linear activations + embedding output per patch), via the
-/// verified `vis_host_max_patches`.
+/// Diagnostic estimate of the largest patch count (multiple of `patches_per_token`) whose linear
+/// working memory fits inside `budget_bytes` (used only for error message reporting).
 pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
     let ppt = vs.patches_per_token();
     if ppt == 0 {
         return 0;
     }
-    // Include each patch's share of output embedding bytes (`ceil(out_hidden * 2 / ppt)`).
     let emb_per_patch = (vs.out_hidden * 2).div_ceil(ppt);
     let per_patch = host_per_patch_bytes(vs).saturating_add(emb_per_patch);
-    vis_host_max_patches(budget_bytes, host_fixed_work_bytes(vs), per_patch, ppt)
+    if per_patch == 0 {
+        return 0;
+    }
+    let fixed = host_fixed_work_bytes(vs).saturating_add(HUGE_PAGE);
+    let raw = budget_bytes.saturating_sub(fixed) / per_patch;
+    raw - (raw % ppt)
 }
 
 /// Checks whether encoding an image of `n_patches` patches (within a request of
 /// `request_image_tokens` total image tokens) fits the host-memory budget (`configured_budget_bytes`
 /// where 0 = automatic against live available host/cgroup memory minus reserve).
-/// Delegates every decision to the verified `vis_host_work_bytes`, `vis_host_budget`,
-/// `vis_host_admit`, and `vis_host_max_patches`.
+/// Delegates every decision to the verified `vis_host_work_bytes`, `vis_host_budget`, and
+/// `vis_host_admit`.
 pub fn check_host_vision_admit(
     vs: &VisionSpec,
     n_patches: u64,
@@ -532,6 +543,19 @@ impl HostVision {
 
         let total_slab = b_x + b_norm + b_q + b_k + b_v + b_cos + b_sin + b_strip + b_merge_out;
         let mapped_bytes = AnonMap::mapped_len(total_slab as u64);
+        let verified_slab_bytes = vis_host_work_bytes(
+            n as u64,
+            host_per_patch_bytes(vs),
+            host_fixed_slab_bytes(vs),
+            0,
+            HUGE_PAGE,
+        )
+        .ok_or("host vision working slab size overflow")?;
+        if mapped_bytes > verified_slab_bytes {
+            return Err(format!(
+                "host vision working slab ({mapped_bytes} B) exceeds verified plan ({verified_slab_bytes} B)"
+            ));
+        }
         let mut leave = mem.admit("host vision working slab", mapped_bytes)?;
         let mut slab = AnonMap::new(total_slab as u64, &mut leave)?;
 
@@ -1889,5 +1913,64 @@ mod tests {
         // Exhausted host (<= 1 GiB reserve) refuses even a tiny image
         let low = HostMemory::of_host(512 << 20);
         assert!(check_host_vision_admit(&vs, 256, 64, 0, &low).is_err());
+        // Exact positive-cap equality is admitted
+        let need = host_encode_need_bytes(&vs, 256, 64).unwrap();
+        assert!(check_host_vision_admit(&vs, 256, 64, need, &mem).is_ok());
+        assert!(check_host_vision_admit(&vs, 256, 64, need - 1, &mem).is_err());
+        // Diagnostic max-patches estimate stays aligned and scales with budget
+        let max_small = host_max_patches_for_budget(&vs, 128 << 20);
+        let max_large = host_max_patches_for_budget(&vs, 512 << 20);
+        assert_eq!(max_small % vs.patches_per_token(), 0);
+        assert_eq!(max_large % vs.patches_per_token(), 0);
+        assert!(max_large > max_small);
+        assert_eq!(host_max_patches_for_budget(&vs, 0), 0);
+    }
+
+    #[test]
+    fn host_slab_mapped_bytes_stay_within_verified_plan() {
+        let mut wide = qwen38_vision_spec();
+        // Exercise the patch_row-dominated strip branch as well as standard Qwen4/Qwen3.8 specs.
+        wide.intermediate = 64;
+        wide.hidden = 128;
+        wide.n_heads = 4;
+        wide.patch = 32;
+        for vs in [qwen38_vision_spec(), wide] {
+            for &n in &[4usize, 256, 1024, 8192] {
+                let m_tok = n / vs.patches_per_token() as usize;
+                let h = vs.hidden as usize;
+                let half = (vs.head_dim() / 2) as usize;
+                let inter = vs.intermediate as usize;
+                let mw = vs.merged_width() as usize;
+                let out_h = vs.out_hidden as usize;
+                let patch_row = vs.patch_row() as usize;
+                let align64 = |b: usize| (b + 63) & !63;
+                let strip_elems = (STRIP_PATCHES.min(n) * inter)
+                    .max(STRIP_PATCHES.min(n) * 3 * h)
+                    .max(STRIP_PATCHES.min(n) * patch_row)
+                    .max(MERGE_STRIP_TOKENS.min(m_tok) * mw);
+                let total_slab = 5 * align64(n * h * 4)
+                    + 2 * align64(n * half * 4)
+                    + align64(strip_elems * 4)
+                    + align64(MERGE_STRIP_TOKENS.min(m_tok) * out_h * 4);
+                let mapped = AnonMap::mapped_len(total_slab as u64);
+                let verified_slab = vis_host_work_bytes(
+                    n as u64,
+                    host_per_patch_bytes(&vs),
+                    host_fixed_slab_bytes(&vs),
+                    0,
+                    HUGE_PAGE,
+                )
+                .unwrap();
+                let need = host_encode_need_bytes(&vs, n as u64, m_tok as u64).unwrap();
+                assert!(
+                    mapped <= verified_slab,
+                    "mapped {mapped} > verified_slab {verified_slab} (n={n})"
+                );
+                assert!(
+                    verified_slab <= need,
+                    "verified_slab {verified_slab} > need {need} (n={n})"
+                );
+            }
+        }
     }
 }
