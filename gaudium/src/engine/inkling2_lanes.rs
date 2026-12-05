@@ -404,6 +404,7 @@ fn append_ik_app_batched(
     lpfx: &str,
     apfx: &str,
     x_in: TensorId,
+    x_in_s: &[TensorId],
     states: [TensorId; 4],
     msg: Option<([TensorId; 4], TensorId, TensorId)>,
     cursors: &[TensorId],
@@ -413,7 +414,7 @@ fn append_ik_app_batched(
     nch: u64,
     keep_out: bool,
     routed_plan_cap: Option<u64>,
-) -> Result<TensorId, String> {
+) -> Result<(TensorId, Vec<TensorId>), String> {
     let hid = d.hid;
     let total_rows: u64 = ts.iter().copied().sum();
     let b_slots = ts.len();
@@ -485,7 +486,6 @@ fn append_ik_app_batched(
     let sink_s = split_cols(gb, sink, bf, d.nh, ts, &format!("{apfx}sink"));
     let kx_s = split_cols(gb, kx, bf, kxw, ts, &format!("{apfx}kx"));
     let vx_s = split_cols(gb, vx, bf, kxw, ts, &format!("{apfx}vx"));
-    let x_in_s = split_cols(gb, x_in, bf, hid, ts, &format!("{apfx}xin"));
 
     let kvw = 128 * d.nkv;
     let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
@@ -714,7 +714,7 @@ fn append_ik_app_batched(
             &[out],
             &u32_params(&[0, f32_bits(isd)]),
         );
-        return Ok(out);
+        return Ok((out, vec![out]));
     }
 
     let mut out_s = Vec::with_capacity(b_slots);
@@ -733,7 +733,10 @@ fn append_ik_app_batched(
         );
         out_s.push(out_j);
     }
-    Ok(concat_cols(gb, &out_name, &out_s, bf, hid, total_rows, keep_out))
+    Ok((
+        concat_cols(gb, &out_name, &out_s, bf, hid, total_rows, keep_out),
+        out_s,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -860,7 +863,9 @@ pub fn try_build_batched_step_graph_with_cap(
     gb.op_gather_bf16("embed_gather", table, ids, e, 1);
     gb.add_node("gaudium_ga_rmsnorm", "embed_norm", &[e, w_embed], &[x0], &d.eps.to_le_bytes());
 
+    let x0_s = split_cols(&mut gb, x0, bf, d.hid, ts, "x0");
     let mut src = vec![x0];
+    let mut src_slots = vec![x0_s];
     let ctl_msg = d
         .run_apps()
         .iter()
@@ -869,6 +874,7 @@ pub fn try_build_batched_step_graph_with_cap(
     for app in d.run_apps() {
         let w = &d.wires[app.index];
         let x_in = src[w.x_in];
+        let x_in_s = &src_slots[w.x_in];
         let st: Vec<TensorId> = w.attn_states.iter().map(|&s| src[s]).collect();
         let msg = match (app.msgs, w.msg_prev) {
             (true, Some(prev)) => {
@@ -889,12 +895,13 @@ pub fn try_build_batched_step_graph_with_cap(
             expert_fmt: d.routed.then(|| d.layer_fmt[app.layer]),
         };
         let keep_out = keep_taps && d.keep_srcs.contains(&(app.index + 1));
-        let out = append_ik_app_batched(
+        let (out, out_s) = append_ik_app_batched(
             &mut gb,
             d,
             &lpfx,
             &apfx,
             x_in,
+            x_in_s,
             four(&st, x_in),
             msg,
             &cursors,
@@ -906,6 +913,7 @@ pub fn try_build_batched_step_graph_with_cap(
             routed_plan_cap,
         )?;
         src.push(out);
+        src_slots.push(out_s);
     }
 
     let last = *src.last().ok_or_else(|| "at least the embedding".to_string())?;
@@ -1966,6 +1974,7 @@ struct Run {
     fidx: u64,
     drafted: u64,
     accepted: u64,
+    used_mtp: bool,
 }
 
 impl Run {
@@ -2257,6 +2266,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         fidx: eng.mtp.as_ref().map_or(0, |m| m.fidx),
         drafted: 0,
         accepted: 0,
+        used_mtp: false,
     };
     match pre {
         Err(e) => {
@@ -2290,6 +2300,22 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     }
 }
 
+fn lane_report_method(
+    draft_method: Option<&str>,
+    used_mtp: bool,
+    spec_rows: u64,
+    prec: &str,
+    sampled: bool,
+) -> String {
+    let mode = if sampled { "sampled" } else { "greedy" };
+    match draft_method {
+        Some(name) if used_mtp => {
+            format!("{name} K={} {prec} {mode}", spec_rows - 1)
+        }
+        _ => format!("K=0 {prec} {mode}"),
+    }
+}
+
 fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
     activate(eng, lane);
     let decode_ms = run
@@ -2297,13 +2323,13 @@ fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let n_dec = run.generated.len().saturating_sub(1) as u64;
     let prec = super::readout::precision_label(eng.dims.fp8, eng.dims.kv_fp8);
-    let mode = if run.sampled { "sampled" } else { "greedy" };
-    let method = match &eng.draft {
-        Some(sc) if run.drafted > 0 || eng.mtp.is_some() => {
-            format!("{} K={} {prec} {mode}", sc.method_name(), eng.spec_rows - 1)
-        }
-        _ => format!("K=0 {prec} {mode}"),
-    };
+    let method = lane_report_method(
+        eng.draft.as_ref().map(|s| s.method_name()),
+        run.used_mtp || run.drafted > 0,
+        eng.spec_rows,
+        prec,
+        run.sampled,
+    );
     let generated = std::mem::take(&mut run.generated);
     eng.reuse_request_done(run.prompt_len as usize, &generated);
     eng.requests += 1;
@@ -2787,6 +2813,7 @@ fn step_mtp_group(
         let got_slot = &all_got[slot * rows..(slot + 1) * rows];
         let accepted = super::chain_accept(&t_slot[..=draft_cnt], &got_slot[..=draft_cnt]);
         let run = runs[lane].as_mut().expect("decoding lane");
+        run.used_mtp = true;
         run.fidx = mtp_frnn_row(accepted as u64, eng.spec_rows);
         run.drafted += draft_cnt as u64;
         run.accepted += accepted as u64;
@@ -3347,7 +3374,94 @@ mod tests {
         assert!(!lane_uses_mtp(true, false, false, 4094, 4, 4096));
         assert!(ikl_batch_routed_rows_ok(8, 16, 704));
         assert!(!ikl_batch_routed_rows_ok(8, 16, 640));
+        // Verify overflow-free checks do not panic near u64::MAX and preserve exact routed boundaries.
+        assert!(!ikl_lanes_fit(u64::MAX, 2, 10, 100));
+        assert!(!ikl_lanes_fit(2, u64::MAX, 10, 100));
+        assert!(ikl_lanes_fit(0, u64::MAX, 100, 100));
+        assert!(ikl_lanes_fit(4, 0, 100, 100));
         assert!(!ikl_batch_routed_rows_ok(u64::MAX / 2, 4, u64::MAX));
+        assert!(!ikl_batch_routed_rows_ok(u64::MAX, 1, 100));
+        assert!(!ikl_batch_routed_rows_ok(1, u64::MAX, 100));
+        assert!(!ikl_batch_routed_rows_ok(1, 1, 5));
+        assert!(ikl_batch_routed_rows_ok(1, 1, 6));
+        assert!(!ikl_batch_routed_rows_ok(1, 1, 4));
+    }
+
+    #[test]
+    fn batched_graphs_never_feed_concat_into_split() {
+        let assert_no_concat_split = |label: &str, gb: &GraphBuilder| {
+            let views = gb.node_io_views();
+            let mut concat_outs: std::collections::BTreeSet<(usize, String)> =
+                std::collections::BTreeSet::new();
+            for n in &views {
+                if n.guid == "concat" {
+                    for o in &n.outputs {
+                        if !o.persistent {
+                            concat_outs.insert((o.id, o.name.to_string()));
+                        }
+                    }
+                }
+            }
+            for n in &views {
+                if n.guid == "split" {
+                    for inp in &n.inputs {
+                        assert!(
+                            !concat_outs.contains(&(inp.id, inp.name.to_string())),
+                            "{label}: split node '{}' consumes intermediate concat output '{}' (Synapse removeOppositeConcatSplitSequence hazard)",
+                            n.name,
+                            inp.name
+                        );
+                    }
+                }
+            }
+        };
+
+        let mut spec = super::super::tests::mini();
+        spec.inkling2.as_mut().unwrap().rel_extent = 64;
+        let cfg = test_mtp_config();
+        let mut d = IkDims::from_spec(&spec, 8).unwrap();
+        let fmt = routed_fmt(&d);
+        d = d.with_routed(true, fmt);
+        let taps = cfg.check_target(&d).unwrap();
+        d.keep_srcs = taps
+            .iter()
+            .filter_map(|t| match t {
+                MtpTap::Source(s) => Some(*s),
+                MtpTap::Final => None,
+            })
+            .collect();
+        let g = MtpGeom::new(cfg, &d, 8192, 8).unwrap().with_fp8(false, false);
+
+        for keep_taps in [false, true] {
+            let ts = if keep_taps { [4u64, 4] } else { [1u64, 1] };
+            let step_gb =
+                try_build_batched_step_graph(&d, 8192, 2, &ts, &[], true, keep_taps).unwrap();
+            assert_no_concat_split(&format!("bstep(keep_taps={keep_taps})"), &step_gb);
+        }
+        let ctx_gb = try_build_batched_mtp_ctx_graph(&g, &[4, 4], &[]).unwrap();
+        assert_no_concat_split("mtp_ctx", &ctx_gb);
+        let blk_gb = try_build_batched_mtp_block_graph(&g, 2, 2, &[], true).unwrap();
+        assert_no_concat_split("mtp_block", &blk_gb);
+    }
+
+    #[test]
+    fn lane_report_method_reflects_actual_decode_path() {
+        assert_eq!(
+            lane_report_method(Some("mtp"), false, 4, "bf16", false),
+            "K=0 bf16 greedy"
+        );
+        assert_eq!(
+            lane_report_method(Some("mtp"), false, 4, "fp8", true),
+            "K=0 fp8 sampled"
+        );
+        assert_eq!(
+            lane_report_method(Some("mtp"), true, 4, "bf16", false),
+            "mtp K=3 bf16 greedy"
+        );
+        assert_eq!(
+            lane_report_method(None, true, 4, "bf16", true),
+            "K=0 bf16 sampled"
+        );
     }
 
     #[test]
@@ -3406,8 +3520,12 @@ mod tests {
         assert_eq!(ikl_pick_resume(true, min_rows, 599, 2000, 599, 600, 1020), IkResume::IrSnap);
         // With zero live overlap (`r_live = 0`), both off and on return IrFresh even if rs > 0.
         assert_eq!(ikl_pick_resume(true, min_rows, 0, 0, 599, 600, 1020), IkResume::IrFresh);
-        // Live-ring resume stays active when snap_on is false and hi_live is within slack.
+        // Live-ring resume stays active when snap_on is false and hi_live is within slack,
+        // and prefers live over snapshot when both are safe.
         assert_eq!(ikl_pick_resume(false, min_rows, 599, 1000, 599, 600, 1020), IkResume::IrLive);
+        assert_eq!(ikl_pick_resume(true, min_rows, 599, 1000, 599, 600, 1020), IkResume::IrLive);
+        // When r_snap > r_live and live exceeded slack while clamped min(r_snap, r_live) stays intact, snapshot resumes.
+        assert_eq!(ikl_pick_resume(true, 64, 80, 120, 90, 90, 20), IkResume::IrSnap);
 
         let o_on = ru_on.offer(&prompt, -1, &[], true);
         assert_eq!(o_on.resume, 599);

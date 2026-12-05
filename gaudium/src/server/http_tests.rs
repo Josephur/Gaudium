@@ -3804,6 +3804,249 @@ fn failed_teardown_blocks_subsequent_card_reuse() {
     assert!(err.contains("injected synDeviceRelease failure"), "{err}");
 }
 
+#[test]
+fn failed_load_teardown_blocks_subsequent_opens_even_with_force_unpark() {
+    let h = lane_harness(2);
+    {
+        let mut s = h.state.slot.lock().unwrap();
+        s.engine = None;
+        s.resident_idx = None;
+        s.lifecycle = Lifecycle::Parked;
+    }
+    let err = h
+        .state
+        .ensure_loaded_using(0, false, &|| false, &|| false, |cfg| {
+            if let Some(slot) = &cfg.teardown_err {
+                *slot.lock().unwrap() = Some("injected load synDeviceRelease failure".into());
+            }
+            Err("injected weight upload failure".into())
+        })
+        .unwrap_err();
+    assert!(err.contains("injected weight upload failure"), "{err}");
+    assert!(err.contains("injected load synDeviceRelease failure"), "{err}");
+    {
+        let s = h.state.slot.lock().unwrap();
+        assert!(s.admin_parked);
+        assert!(s
+            .teardown_failed
+            .as_deref()
+            .is_some_and(|m| m.contains("injected load synDeviceRelease failure")));
+    }
+    // Even an explicit force_unpark attempt must be blocked without invoking loader.
+    let err2 = h
+        .state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_cfg| {
+            panic!("must not reopen card after failed-load teardown failure")
+        })
+        .unwrap_err();
+    assert!(err2.contains("injected load synDeviceRelease failure"), "{err2}");
+}
+
+#[test]
+fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
+    let base = harness();
+    let tier = Arc::new(Mutex::new(ScriptedTier {
+        recipe_jobs: vec![1],
+        recipe_results: VecDeque::from([Err("injected eager compile error".into())]),
+        drop_teardown_err: Some("injected eager synDestroy failure".into()),
+        ..Default::default()
+    }));
+    let mut cfg = base.state.cfg.clone();
+    cfg.recipe_preparation = RecipePreparation::Eager;
+    let m = &base.state.models[0];
+    let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
+    let model = RegisteredModel {
+        id: m.id.clone(),
+        dir: m.dir.clone(),
+        spec: m.spec.clone(),
+        format: m.format.clone(),
+        chat: Some(chat),
+        qwen4_protocol: false,
+        tokenizer: Arc::clone(&m.tokenizer),
+        extra_eos_ids: m.extra_eos_ids.clone(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        audio: None,
+        lanes: 1,
+    };
+    let state = Arc::new(AppState {
+        card: None,
+        cfg,
+        models: vec![model],
+        slot: Mutex::new(EngineSlot {
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Parked,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0],
+            switches: 0,
+            last_switch_s: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            decode_recipes: VecDeque::new(),
+            insight_off: vec![None],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(1),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
+        files: None,
+    });
+    let tok = Arc::clone(&state.models[0].tokenizer);
+    let spec = state.models[0].spec.clone();
+    let tier_c = Arc::clone(&tier);
+    let err = state
+        .ensure_loaded_using_with_stop(0, false, &|| false, &|| false, &|| true, move |_| {
+            Ok(Box::new(ScriptedEngine {
+                spec,
+                tok,
+                replies: Arc::new(Mutex::new(VecDeque::new())),
+                prompts: Arc::new(Mutex::new(Vec::new())),
+                pending_images: Vec::new(),
+                images: Arc::new(Mutex::new(Vec::new())),
+                held: Vec::new(),
+                prefix: Default::default(),
+                tier: tier_c,
+            }) as Box<dyn GenEngine>)
+        })
+        .unwrap_err();
+    assert!(err.contains("eager recipe preparation"), "{err}");
+    assert!(err.contains("injected eager synDestroy failure"), "{err}");
+    let err2 = state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
+            panic!("must not reopen after eager-prepare teardown failure")
+        })
+        .unwrap_err();
+    assert!(err2.contains("injected eager synDestroy failure"), "{err2}");
+}
+
+#[test]
+fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
+    let d = std::env::temp_dir().join(format!("gaudium-http-tdq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("queue")).unwrap();
+    let q = super::card_queue::CardQueue::new(super::card_queue::tests::test_config(&d));
+    q.start();
+    let w = q.want();
+    std::fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    assert_eq!(q.state(), crate::verified::CsState::CsHeld);
+
+    let h = harness();
+    h.tier.lock().unwrap().drop_teardown_err = Some("injected drop synDeviceRelease failure".into());
+    let eng = h.state.slot.lock().unwrap().engine.take().unwrap();
+    let m = &h.state.models[0];
+    let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
+    let model = RegisteredModel {
+        id: m.id.clone(),
+        dir: m.dir.clone(),
+        spec: m.spec.clone(),
+        format: m.format.clone(),
+        chat: Some(chat),
+        qwen4_protocol: false,
+        tokenizer: Arc::clone(&m.tokenizer),
+        extra_eos_ids: m.extra_eos_ids.clone(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        audio: None,
+        lanes: 1,
+    };
+    let state = Arc::new(AppState {
+        card: Some(Arc::clone(&q)),
+        cfg: h.state.cfg.clone(),
+        models: vec![model],
+        slot: Mutex::new(EngineSlot {
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Stopping,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0],
+            switches: 0,
+            last_switch_s: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            decode_recipes: VecDeque::new(),
+            insight_off: vec![None],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(1),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
+        files: None,
+    });
+
+    let err = state.finish_engine_drop(eng, "park").unwrap_err();
+    assert!(err.contains("injected drop synDeviceRelease failure"), "{err}");
+    assert_eq!(q.state(), crate::verified::CsState::CsStuck);
+    assert!(d.join("holder").exists(), "queue holder lock must stay held");
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("unlock"), "queue must not unlock: {calls}");
+    let reopen_err = state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
+            panic!("must not reopen while teardown_failed is latched")
+        })
+        .unwrap_err();
+    assert!(reopen_err.contains("injected drop synDeviceRelease failure"), "{reopen_err}");
+
+    q.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
 #[test]
 fn sampled_n_choices_run_one_generation_each_with_their_seeds() {

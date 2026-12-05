@@ -151,6 +151,8 @@ pub struct Qwen3Config {
     /// Requests served at once (`--parallel`): lanes with their own K/V rows, recurrent state
     /// and prefix table, decoded together in batched steps. 1 = one request at a time.
     pub lanes: u64,
+    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
+    pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl Qwen3Config {
@@ -193,6 +195,7 @@ impl Qwen3Config {
             kv_calibrate: false,
 
             lanes: 1,
+            teardown_err: None,
         }
     }
 }
@@ -2128,7 +2131,7 @@ impl Qwen3Engine {
         } else {
             None
         };
-        let dev_opt = if plan_only {
+        let mut dev_opt = if plan_only {
             None
         } else {
             Some(
@@ -2136,6 +2139,9 @@ impl Qwen3Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        if let (Some(dev), Some(slot)) = (dev_opt.as_mut(), &cfg.teardown_err) {
+            dev.set_teardown_slot(Arc::clone(slot));
+        }
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()

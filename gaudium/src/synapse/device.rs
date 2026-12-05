@@ -230,6 +230,12 @@ impl HpuDevice {
         Arc::clone(&self.teardown_err)
     }
 
+    /// Replaces the shared teardown status slot so upper layers can observe `Drop` teardown errors
+    /// even when engine initialization fails before an engine struct is constructed.
+    pub fn set_teardown_slot(&mut self, slot: Arc<std::sync::Mutex<Option<String>>>) {
+        self.teardown_err = slot;
+    }
+
     /// Marks this device as having undrained stream work so `Drop` skips freeing HBM allocations
     /// and stream handles prior to device release.
     pub fn mark_undrained(&mut self) {

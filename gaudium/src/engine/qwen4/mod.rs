@@ -1988,6 +1988,9 @@ impl Qwen4Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        if let (Some(d), Some(slot)) = (dev.as_mut(), &cfg.teardown_err) {
+            d.set_teardown_slot(Arc::clone(slot));
+        }
         let prof_obj = match &dev {
             Some(d) if !cfg.step.profile.is_empty() => Some(
                 crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())

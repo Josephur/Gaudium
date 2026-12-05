@@ -2752,7 +2752,7 @@ impl Inkling2Engine {
         } else {
             None
         };
-        let dev_opt = if plan_only {
+        let mut dev_opt = if plan_only {
             eprintln!(
                 "[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened"
             );
@@ -2763,6 +2763,9 @@ impl Inkling2Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        if let (Some(dev), Some(slot)) = (dev_opt.as_mut(), &cfg.teardown_err) {
+            dev.set_teardown_slot(Arc::clone(slot));
+        }
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()

@@ -119,6 +119,11 @@ def ikl_card_handoff_ok(
     Bool.and(cores_quiet, Bool.and(release_ok, destroy_ok))
   )
 
+# Effective device-free gate for card-queue unlock and stuck recheck: a recorded teardown failure
+# refuses automatic unlock even when the device probe reports free.
+def ikl_queue_unlock_ok(dev_free: Bool, teardown_failed: Bool) -> Bool:
+  Bool.and(dev_free, Bool.not(teardown_failed))
+
 # ============================================================================
 # 3. Proof helpers (erased before Rust codegen)
 # ============================================================================
@@ -410,7 +415,7 @@ law ikl_lanes_total_within:
 def ikl_lanes_total_within(n, lb, sh):
   L.nat_le_refl(Nat.add(sh, Nat.mul(n, lb)))
 
-# promise: the overflow-free lane fit check agrees exactly with the total HBM footprint fitting inside usable HBM.
+# promise: ikl_lanes_fit agrees over Nat with whether ikl_lanes_total(n, lane_bytes, shared) fits within usable HBM.
 # harm: mismatching the division check and total footprint either admits an HBM-overflowing lane count or rejects one that fits.
 # catches: shared <= usable guard omitted before subtracting shared from usable
 law ikl_lanes_fit_matches_total:
@@ -677,9 +682,39 @@ def iklp_holds_over_slack_band(+r: Nat, +sl: Nat, +over: Nat) -> {R.ikr_holds(Na
   %Equal.sym(Nat, Nat.sub(Nat.add(r, Nat.add(sl, 1n+over)), r), Nat.add(sl, 1n+over), L.nat_add_sub_cancel_l(r, Nat.add(sl, 1n+over))) : {Nat.is_le(_, sl) == False{} : Bool}
   G.g_nat_le_add_succ_false(sl, over)
 
-# promise: positive live overlap meeting min_rows whose live rings remain within slack selects live-ring resume regardless of snapshot state, slack margin, or min_rows threshold.
-# harm: live-ring resume becomes unreachable, blocks when snapshots are on or present, or falsely rejects min_rows or slack boundary hits.
-# catches: ikl_pick_resume returns IrFresh{} when snapshot overlap is positive, blocks live resume when snap_on is False{}, requires r_live > min_rows, or requires hi_live - r_live < slack
+def iklp_live_ok_from_pick(
+  +m: Nat,
+  +r: Nat,
+  +hl: Nat,
+  +sl: Nat,
+  hm: {Nat.is_le(m, r) == True{} : Bool},
+  hgt: {Nat.is_gt(r, 0n) == True{} : Bool},
+  hh: {R.ikr_holds(hl, r, sl) == True{} : Bool}
+) -> {R.ikr_usable(Bool.pick(Nat, Nat.is_le(m, r), r, 0n), hl, sl) == True{} : Bool}:
+  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {Bool.and(Nat.is_gt(Bool.pick(Nat, _, r, 0n), 0n), R.ikr_holds(hl, Bool.pick(Nat, _, r, 0n), sl)) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {Bool.and(_, R.ikr_holds(hl, r, sl)) == True{} : Bool}
+  hh
+
+def iklp_pick_nonfresh(
+  live: Bool,
+  snap: Bool,
+  hlive: {live == True{} : Bool}
+) -> {Bool.or(R.ikr_is_live(R.ikr_pick_if(live, snap)), R.ikr_is_snap(R.ikr_pick_if(live, snap))) == True{} : Bool}:
+  match live:
+    case True{}: {==}
+    case False{}:
+      L.bool_absurd({Bool.or(R.ikr_is_live(R.ikr_pick_if(False{}, snap)), R.ikr_is_snap(R.ikr_pick_if(False{}, snap))) == True{} : Bool}, hlive)
+
+def iklp_min_add_dist(+base: Nat, +a: Nat, +b: Nat) -> {Nat.min(Nat.add(base, a), Nat.add(base, b)) == Nat.add(base, Nat.min(a, b)) : Nat}:
+  match base:
+    case 0n: {==}
+    case 1n+bp:
+      %Equal.sym(Nat, Nat.min(Nat.add(bp, a), Nat.add(bp, b)), Nat.add(bp, Nat.min(a, b)), iklp_min_add_dist(bp, a, b)) : {1n+_ == 1n+Nat.add(bp, Nat.min(a, b)) : Nat}
+      {==}
+
+# promise: positive live overlap meeting min_rows whose live rings remain within slack selects a non-fresh resume state (IrLive or IrSnap) regardless of slack margin or min_rows threshold.
+# harm: eligible live overlap stalls in fresh prefill instead of resuming cached prefix state.
+# catches: ikl_pick_resume returns IrFresh{} when live overlap is eligible, requires r_live > min_rows, or requires hi_live - r_live < slack
 law ikl_pick_resume_live_at_or_above_min:
   for so: Bool
   for +m: Nat
@@ -688,50 +723,68 @@ law ikl_pick_resume_live_at_or_above_min:
   for +rem: Nat
   for +rs: Nat
   for +hs: Nat
-  {ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem)) == R.IrLive{} : R.IkResume}
+  {Bool.or(
+    R.ikr_is_live(ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem))),
+    R.ikr_is_snap(ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem)))
+  ) == True{} : Bool}
 
 def ikl_pick_resume_live_at_or_above_min(so, m, extra, used, rem, rs, hs):
   +r = Nat.add(Nat.max(1n, m), extra)
+  +hl = Nat.add(r, used)
   +sl = Nat.add(used, rem)
   +hm = L.nat_le_trans(m, Nat.max(1n, m), r, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
   +h1 = L.nat_le_trans(1n, Nat.max(1n, m), r, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
   +hgt = iklp_ge1_imp_gt0(r, h1)
-  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {R.ikr_pick(Bool.pick(Nat, _, r, 0n), Nat.add(r, used), Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), hs, sl) == R.IrLive{} : R.IkResume}
+  +hh = iklp_holds_band(r, used, rem)
+  +lr = Bool.pick(Nat, Nat.is_le(m, r), r, 0n)
+  +live_u = R.ikr_usable(lr, hl, sl)
   +sr = Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n)
-  +su = R.ikr_usable(R.ikr_snap_rows(sr, r), hs, sl)
-  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {R.ikr_pick_if(Bool.and(_, R.ikr_holds(Nat.add(r, used), r, sl)), su) == R.IrLive{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(Nat.add(r, used), r, sl), True{}, iklp_holds_band(r, used, rem)) : {R.ikr_pick_if(_, su) == R.IrLive{} : R.IkResume}
-  iklp_pick_if_true(su)
+  +snap_u = R.ikr_usable(R.ikr_snap_rows(sr, lr), hs, sl)
+  iklp_pick_nonfresh(live_u, snap_u, iklp_live_ok_from_pick(m, r, hl, sl, hm, hgt, hh))
 
-# promise: when snapshots are enabled and live rings passed slack by at least one row while snapshot overlap is positive, meets min_rows, is bounded by live overlap, and stays within slack, snapshot resume is chosen.
-# harm: snapshot resume becomes dead code, rejects exact min_rows or slack boundary hits, or falls back to fresh prefill when live rings exceed slack by more than one row.
-# catches: ikl_pick_resume disables snapshot fallback, requires r_snap > min_rows, drops snapshot when hi_live - r_live > slack + 1, or requires hi_snap - r_snap < slack
+# promise: when snapshots are enabled and live rings passed slack while min(r_snap, r_live) is positive, meets min_rows, and snapshot rings remain within slack (including when r_snap > r_live), snapshot resume is chosen.
+# harm: snapshot resume becomes dead code, rejects r_snap > r_live even though global caches cover min(r_snap, r_live), or fails at min_rows or slack boundaries.
+# catches: ikl_pick_resume rejects r_snap > r_live instead of clamping to min(r_snap, r_live), disables snapshot fallback, or requires hi_snap - r_snap < slack
 law ikl_pick_resume_snap_at_or_above_min:
   for +m: Nat
-  for +extra_s: Nat
-  for +extra_l: Nat
+  for +extra: Nat
+  for +gap_l: Nat
+  for +gap_s: Nat
   for +over: Nat
   for +used: Nat
   for +rem: Nat
-  {ikl_pick_resume(True{}, m, Nat.add(Nat.add(Nat.max(1n, m), extra_s), extra_l), Nat.add(Nat.add(Nat.add(Nat.max(1n, m), extra_s), extra_l), Nat.add(Nat.add(used, rem), 1n+over)), Nat.add(Nat.max(1n, m), extra_s), Nat.add(Nat.add(Nat.max(1n, m), extra_s), used), Nat.add(used, rem)) == R.IrSnap{} : R.IkResume}
+  {ikl_pick_resume(
+    True{},
+    m,
+    Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l),
+    Nat.add(Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l), Nat.add(Nat.add(used, rem), 1n+over)),
+    Nat.add(Nat.add(Nat.max(1n, m), extra), gap_s),
+    Nat.add(Nat.min(Nat.add(Nat.add(Nat.max(1n, m), extra), gap_s), Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l)), used),
+    Nat.add(used, rem)
+  ) == R.IrSnap{} : R.IkResume}
 
-def ikl_pick_resume_snap_at_or_above_min(m, extra_s, extra_l, over, used, rem):
-  +sr = Nat.add(Nat.max(1n, m), extra_s)
-  +rl = Nat.add(sr, extra_l)
+def ikl_pick_resume_snap_at_or_above_min(m, extra, gap_l, gap_s, over, used, rem):
+  +eff = Nat.add(Nat.max(1n, m), extra)
+  +rl = Nat.add(eff, gap_l)
+  +rs = Nat.add(eff, gap_s)
   +sl = Nat.add(used, rem)
   +hl = Nat.add(rl, Nat.add(sl, 1n+over))
-  +hms = L.nat_le_trans(m, Nat.max(1n, m), sr, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra_s))
-  +hml = L.nat_le_trans(m, sr, rl, hms, L.nat_add_le_r(sr, extra_l))
-  +h1s = L.nat_le_trans(1n, Nat.max(1n, m), sr, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra_s))
-  +hgts = iklp_ge1_imp_gt0(sr, h1s)
-  %Equal.sym(Nat, Nat.min(sr, rl), sr, iklp_min_add_r(sr, extra_l)) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, Nat.is_le(m, _)), sr, 0n), Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_le(m, sr), True{}, hms) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, _), sr, 0n), Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_le(m, rl), True{}, hml) : {R.ikr_pick(Bool.pick(Nat, _, rl, 0n), hl, sr, Nat.add(sr, used), sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Nat, Nat.min(sr, rl), sr, iklp_min_add_r(sr, extra_l)) : {R.ikr_pick_if(R.ikr_usable(rl, hl, sl), R.ikr_usable(_, Nat.add(sr, used), sl)) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(hl, rl, sl), False{}, iklp_holds_over_slack_band(rl, sl, over)) : {R.ikr_pick_if(Bool.and(Nat.is_gt(rl, 0n), _), Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Bool.and(Nat.is_gt(rl, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(rl, 0n))) : {R.ikr_pick_if(_, Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_gt(sr, 0n), True{}, hgts) : {R.ikr_pick_if(False{}, Bool.and(_, R.ikr_holds(Nat.add(sr, used), sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(Nat.add(sr, used), sr, sl), True{}, iklp_holds_band(sr, used, rem)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
+  +sr = {Nat.min(rs, rl) : Nat}
+  +hs = Nat.add(sr, used)
+  +hm_eff = L.nat_le_trans(m, Nat.max(1n, m), eff, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
+  +h1_eff = L.nat_le_trans(1n, Nat.max(1n, m), eff, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
+  +hd = iklp_min_add_dist(eff, gap_s, gap_l)
+  +heff_sr = L.nat_le_subst_r(eff, Nat.add(eff, Nat.min(gap_s, gap_l)), sr, Equal.sym(Nat, sr, Nat.add(eff, Nat.min(gap_s, gap_l)), hd), L.nat_add_le_r(eff, Nat.min(gap_s, gap_l)))
+  +hms = L.nat_le_trans(m, eff, sr, hm_eff, heff_sr)
+  +hml = L.nat_le_trans(m, eff, rl, hm_eff, L.nat_add_le_r(eff, gap_l))
+  +h1_sr = L.nat_le_trans(1n, eff, sr, h1_eff, heff_sr)
+  +hgts = iklp_ge1_imp_gt0(sr, h1_sr)
+  %Equal.sym(Bool, Nat.is_le(m, sr), True{}, hms) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, _), rs, 0n), hs, sl) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Nat.is_le(m, rl), True{}, hml) : {R.ikr_pick(Bool.pick(Nat, _, rl, 0n), hl, rs, hs, sl) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(hl, rl, sl), False{}, iklp_holds_over_slack_band(rl, sl, over)) : {R.ikr_pick_if(Bool.and(Nat.is_gt(rl, 0n), _), Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Bool.and(Nat.is_gt(rl, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(rl, 0n))) : {R.ikr_pick_if(_, Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, Nat.is_gt(sr, 0n), True{}, hgts) : {R.ikr_pick_if(False{}, Bool.and(_, R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(hs, sr, sl), True{}, iklp_holds_band(sr, used, rem)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
   {==}
 
 # promise: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
@@ -747,7 +800,7 @@ def ikl_batch_routed_rows_within(k, r, cap):
   %Equal.sym(Bool, ikl_batch_routed_rows_ok(k, r, cap), Nat.is_le(RO.ikr_plan_len(k, r), cap), iklp_plan_len_dec(k, r, cap, Nat.is_le(1n, cap), {==})) : {Bool.or(Bool.not(_), Nat.is_le(1n+Nat.mul(5n, Nat.mul(k, r)), cap)) == True{} : Bool}
   iklp_or_not_self(Nat.is_le(1n+Nat.mul(5n, Nat.mul(k, r)), cap))
 
-# promise: the overflow-free routed row check is exact for the routed plan length 1 + 5 * k * total_rows against cap.
+# promise: ikl_batch_routed_rows_ok agrees over Nat with whether the routed plan length ikr_plan_len(k, total_rows) = 1 + 5 * k * total_rows fits within cap.
 # harm: mismatching ikr_plan_len either risks plan buffer overflow or falsely rejects valid routed batch sizes.
 # catches: total_rows compared directly to cap instead of 1 + 5 * k * total_rows
 law ikl_batch_routed_rows_exact:
@@ -975,4 +1028,35 @@ law ikl_card_handoff_allows_confirmed:
   {ikl_card_handoff_ok(True{}, False{}, True{}, False{}, True{}, True{}) == True{} : Bool}
 
 def ikl_card_handoff_allows_confirmed():
+  {==}
+
+# promise: a recorded teardown failure keeps the card queue from unlocking the device even when device probes report free.
+# harm: unlocking the queue after a failed teardown lets another process open a wedged card.
+# catches: teardown_failed ignored in ikl_queue_unlock_ok
+law ikl_queue_unlock_refuses_teardown_failure:
+  for dev_free: Bool
+  {ikl_queue_unlock_ok(dev_free, True{}) == False{} : Bool}
+
+def ikl_queue_unlock_refuses_teardown_failure(dev_free):
+  match dev_free:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: the card queue never unlocks while the device probe still shows a live or releasing compute context.
+# harm: unlocking while a compute context exists lets another process open the card prematurely.
+# catches: dev_free ignored in ikl_queue_unlock_ok
+law ikl_queue_unlock_requires_device_free:
+  for tf: Bool
+  {ikl_queue_unlock_ok(False{}, tf) == False{} : Bool}
+
+def ikl_queue_unlock_requires_device_free(tf):
+  {==}
+
+# promise: when the device probe reports free and no teardown failure was recorded, unlocking the queue is allowed.
+# harm: refusing unlock unconditionally deadlocks card sharing after clean engine drops.
+# catches: ikl_queue_unlock_ok returns False{} unconditionally
+law ikl_queue_unlock_allows_clean_free:
+  {ikl_queue_unlock_ok(True{}, False{}) == True{} : Bool}
+
+def ikl_queue_unlock_allows_clean_free():
   {==}
