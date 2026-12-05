@@ -938,7 +938,7 @@ def q4_qsa_gather_slots_covers_budget(nblk):
 # One less than the ladder tile for `n` rows: the widest of 64, 32, 16, 8 and 4 rows that is not
 # above `n`, else 1 row. The ladder keeps the set of compiled tile widths small; any width runs.
 def q4_ladder_pred(+n: Nat) -> Nat:
-  Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))))
+  Bool.pick(Nat, Nat.is_ge(n, 2048n), 2047n, Bool.pick(Nat, Nat.is_ge(n, 1024n), 1023n, Bool.pick(Nat, Nat.is_ge(n, 512n), 511n, Bool.pick(Nat, Nat.is_ge(n, 256n), 255n, Bool.pick(Nat, Nat.is_ge(n, 128n), 127n, Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n))))))))))
 
 # Prompt rows the next prefill tile carries: the ladder tile for the rows `left`, at most `cap`
 # (the planned tile). Exact rows, never padded: the recurrent state would take the padding in.
@@ -2306,3 +2306,353 @@ law q4_expert_scale_valid_uses_expert:
 
 def q4_expert_scale_valid_uses_expert():
   {==}
+
+# ============================================================================
+# 10. Prefill chunked MME GDN, active QSA chunk bucketing, and tile stepping
+# ============================================================================
+
+# Chunked MME GDN prefill eligibility: requires no per-row checkpoints, a positive tile width,
+# a positive chunk width, and exact divisibility so every row is covered without padding.
+def q4_gdn_chunked_ok(+t: Nat, +chunk: Nat, write_ckpt: Bool) -> Bool:
+  match write_ckpt:
+    case True{}: False{}
+    case False{}:
+      Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_gt(chunk, 0n), Nat.is_eq(Nat.mod(t, chunk), 0n)))
+
+# Number of GDN MME chunks covering `t` rows at chunk size `chunk`.
+def q4_gdn_chunk_count(+t: Nat, +chunk: Nat) -> Nat:
+  Nat.div(t, chunk)
+
+# promise: speculative passes that require per-row checkpoints never take the chunked MME GDN path.
+# harm: chunked MME GDN writes only the final chunk state, leaving rollback checkpoints unwritten.
+# catches: ignoring write_ckpt and allowing chunked GDN when write_ckpt is True{}
+law q4_gdn_chunked_no_ckpt:
+  for +t: Nat
+  for +chunk: Nat
+  {q4_gdn_chunked_ok(t, chunk, True{}) == False{} : Bool}
+
+def q4_gdn_chunked_no_ckpt(t, chunk):
+  {==}
+
+# promise: zero tile rows or zero chunk size never enables chunked MME GDN.
+# harm: zero chunk size or empty tiles would build degenerate zero-dimension batch GEMMs.
+# catches: dropping the Nat.is_gt(t, 0n) or Nat.is_gt(chunk, 0n) guard
+law q4_gdn_chunked_zero_rejected:
+  for +t: Nat
+  for +chunk: Nat
+  {Bool.or(q4_gdn_chunked_ok(0n, chunk, False{}), q4_gdn_chunked_ok(t, 0n, False{})) == False{} : Bool}
+
+def q4_gdn_chunked_zero_rejected(t, chunk):
+  match t:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def q4_gdn_mul_eq_of_mod_zero(+tp: Nat, +cp: Nat, h_mod: {Nat.mod(1n+tp, 1n+cp) == 0n : Nat}) -> {Nat.mul(Nat.div(1n+tp, 1n+cp), 1n+cp) == 1n+tp : Nat}:
+  +h_dm = L.nat_div_mod(1n+tp, cp)
+  %h_mod : {Nat.add(_, Nat.mul(Nat.div(1n+tp, 1n+cp), 1n+cp)) == 1n+tp : Nat}
+  h_dm
+
+def q4_gdn_div_pos_of_mul_succ(+q: Nat, +cp: Nat, +tp: Nat, h_eq: {Nat.mul(q, 1n+cp) == 1n+tp : Nat}) -> {Nat.is_gt(q, 0n) == True{} : Bool}:
+  match q:
+    case 0n:
+      %Equal.sym(Nat, 0n, 1n+tp, h_eq) : {Nat.is_gt(_, 0n) == True{} : Bool}
+      {==}
+    case 1n+_:
+      {==}
+
+def q4_is_eq_true_of_eq(+a: Nat, +b: Nat, h: {a == b : Nat}) -> {Nat.is_eq(a, b) == True{} : Bool}:
+  %Equal.sym(Nat, a, b, h) : {Nat.is_eq(_, b) == True{} : Bool}
+  G.g_nat_eq_refl(b)
+
+def q4_gdn_chunked_exact_cover.case(b: Bool, +tp: Nat, +cp: Nat, eb: {Nat.is_eq(Nat.mod(1n+tp, 1n+cp), 0n) == b : Bool}) -> {Bool.or(Bool.not(b), Bool.and(Nat.is_eq(Nat.mul(Nat.div(1n+tp, 1n+cp), 1n+cp), 1n+tp), Nat.is_gt(Nat.div(1n+tp, 1n+cp), 0n))) == True{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +h_mod = G.g_nat_eq_of_is_eq(Nat.mod(1n+tp, 1n+cp), 0n, eb)
+      +h_mul = q4_gdn_mul_eq_of_mod_zero(tp, cp, h_mod)
+      +h_mul_b = q4_is_eq_true_of_eq(Nat.mul(Nat.div(1n+tp, 1n+cp), 1n+cp), 1n+tp, h_mul)
+      +h_pos = q4_gdn_div_pos_of_mul_succ(Nat.div(1n+tp, 1n+cp), cp, tp, h_mul)
+      G.g_bool_and_tt(Nat.is_eq(Nat.mul(Nat.div(1n+tp, 1n+cp), 1n+cp), 1n+tp), Nat.is_gt(Nat.div(1n+tp, 1n+cp), 0n), h_mul_b, h_pos)
+
+# promise: whenever chunked MME GDN is selected, its chunk count is positive and covers all t rows with zero remainder.
+# harm: a non-divisible tile or wrong chunk count would drop tail rows or read uninitialised padding into the GDN state.
+# catches: dropping the Nat.mod(t, chunk) == 0 check or using Nat.sub(Nat.div(t, chunk), 1n) in q4_gdn_chunk_count
+law q4_gdn_chunked_exact_cover:
+  for +t: Nat
+  for +chunk: Nat
+  {Bool.or(Bool.not(q4_gdn_chunked_ok(t, chunk, False{})), Bool.and(Nat.is_eq(Nat.mul(q4_gdn_chunk_count(t, chunk), chunk), t), Nat.is_gt(q4_gdn_chunk_count(t, chunk), 0n))) == True{} : Bool}
+
+def q4_gdn_chunked_exact_cover(t, chunk):
+  match t chunk:
+    case 0n 0n: {==}
+    case 0n 1n+_: {==}
+    case 1n+_ 0n: {==}
+    case 1n+tp 1n+cp:
+      q4_gdn_chunked_exact_cover.case(Nat.is_eq(Nat.mod(1n+tp, 1n+cp), 0n), tp, cp, {==})
+
+# Active QSA cache chunk bucket covering `need` chunks inside an engine of `nch_max` chunks.
+def q4_qsa_bucket(+need: Nat, +nch_max: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_le(need, 1n), 1n,
+  Bool.pick(Nat, Nat.is_le(need, 2n), 2n,
+  Bool.pick(Nat, Nat.is_le(need, 4n), 4n,
+  Bool.pick(Nat, Nat.is_le(need, 8n), 8n, nch_max))))
+
+# Number of leading KV chunks bound for a QSA prefill tile ending at `end_pos` (exclusive)
+# inside an engine with `nch_max` chunks of `chunk_len` tokens each.
+def q4_qsa_active_chunks(+end_pos: Nat, +chunk_len: Nat, +nch_max: Nat) -> Nat:
+  match chunk_len:
+    case 0n: 0n
+    case 1n+cp:
+      +need = Nat.max(1n, Nat.div(Nat.add(end_pos, cp), 1n+cp))
+      Nat.min(nch_max, Nat.max(need, q4_qsa_bucket(need, nch_max)))
+
+# Whether a QSA prefill tile over `nch_run` active chunks uses chunked masked attention
+# (`gaudium_attn_softmax_chunk -DQSA`) instead of the gathered sparse core.
+def q4_qsa_use_chunked(+nch_run: Nat, +chunked_cap: Nat) -> Bool:
+  Bool.and(Nat.is_gt(nch_run, 0n), Nat.is_le(nch_run, chunked_cap))
+
+# promise: the active QSA chunk count never exceeds the engine's allocated KV chunk count.
+# harm: binding more chunks than allocated would read and write past the end of kcache, vcache, ikcache, and ibcache.
+# catches: returning q4_qsa_bucket(need, nch_max) without clamping by Nat.min(nch_max, ...)
+law q4_qsa_active_chunks_within:
+  for +end_pos: Nat
+  for +chunk_len: Nat
+  for +nch_max: Nat
+  {Nat.is_le(q4_qsa_active_chunks(end_pos, chunk_len, nch_max), nch_max) == True{} : Bool}
+
+def q4_qsa_active_chunks_within(end_pos, chunk_len, nch_max):
+  match chunk_len:
+    case 0n:
+      L.nat_le_zero(nch_max)
+    case 1n+cp:
+      +need = Nat.max(1n, Nat.div(Nat.add(end_pos, cp), 1n+cp))
+      L.nat_min_le_l(nch_max, Nat.max(need, q4_qsa_bucket(need, nch_max)))
+
+def q4_gt_zero_of_ge_one(+x: Nat, h: {Nat.is_le(1n, x) == True{} : Bool}) -> {Nat.is_gt(x, 0n) == True{} : Bool}:
+  match x:
+    case 0n:
+      L.bool_absurd({Nat.is_gt(0n, 0n) == True{} : Bool}, h)
+    case 1n+_:
+      {==}
+
+def q4_nat_min_ge_one(+a: Nat, +b: Nat, ha: {Nat.is_le(1n, a) == True{} : Bool}, hb: {Nat.is_le(1n, b) == True{} : Bool}) -> {Nat.is_gt(Nat.min(a, b), 0n) == True{} : Bool}:
+  q4_gt_zero_of_ge_one(Nat.min(a, b), G.g_nat_le_min(a, b, 1n, ha, hb))
+
+# promise: for any positive chunk size and positive KV cache capacity, at least one chunk is bound.
+# harm: binding zero chunks would produce invalid zero-size cache tensors in Synapse graph compilation.
+# catches: omitting Nat.max(1n, ...) when end_pos is 0n
+law q4_qsa_active_chunks_pos:
+  for +end_pos: Nat
+  for +cp: Nat
+  for +mp: Nat
+  {Nat.is_gt(q4_qsa_active_chunks(end_pos, 1n+cp, 1n+mp), 0n) == True{} : Bool}
+
+def q4_qsa_active_chunks_pos(end_pos, cp, mp):
+  +need = Nat.max(1n, Nat.div(Nat.add(end_pos, cp), 1n+cp))
+  +b = q4_qsa_bucket(need, 1n+mp)
+  +h_need = L.nat_max_ge_l(1n, Nat.div(Nat.add(end_pos, cp), 1n+cp))
+  +h_max = L.nat_le_trans(1n, need, Nat.max(need, b), h_need, L.nat_max_ge_l(need, b))
+  q4_nat_min_ge_one(1n+mp, Nat.max(need, b), L.nat_le_zero(mp), h_max)
+
+def q4_succ_add_mul_eq(+m: Nat, +cp: Nat) -> {1n+Nat.add(Nat.mul(m, 1n+cp), cp) == Nat.mul(1n+m, 1n+cp) : Nat}:
+  +h_add_s = L.nat_add_succ_r(Nat.mul(m, 1n+cp), cp)
+  +h_comm = L.nat_add_comm(Nat.mul(m, 1n+cp), 1n+cp)
+  %h_add_s : {_ == Nat.mul(1n+m, 1n+cp) : Nat}
+  h_comm
+
+def q4_ceil_le_of_le_mul(+n: Nat, +cp: Nat, +m: Nat, h: {Nat.is_le(n, Nat.mul(m, 1n+cp)) == True{} : Bool}) -> {Nat.is_le(Nat.div(Nat.add(n, cp), 1n+cp), m) == True{} : Bool}:
+  +h1 = L.nat_add_le_mono(n, Nat.mul(m, 1n+cp), cp, cp, h, L.nat_le_refl(cp))
+  +h2 = L.nat_lt_succ_self(Nat.add(Nat.mul(m, 1n+cp), cp))
+  +h_rhs = q4_succ_add_mul_eq(m, cp)
+  +h_lt = L.nat_le_lt_trans(Nat.add(n, cp), Nat.add(Nat.mul(m, 1n+cp), cp), 1n+Nat.add(Nat.mul(m, 1n+cp), cp), h1, h2)
+  +h_lt2 = L.nat_lt_subst_r(Nat.add(n, cp), 1n+Nat.add(Nat.mul(m, 1n+cp), cp), Nat.mul(1n+m, 1n+cp), h_rhs, h_lt)
+  +h_div_lt = L.nat_div_lt_of_lt_mul(Nat.add(n, cp), 1n+m, cp, h_lt2)
+  %L.nat_lt_succ_eq_le(Nat.div(Nat.add(n, cp), 1n+cp), m) : {_ == True{} : Bool}
+  h_div_lt
+
+def q4_qsa_active_chunks_covers.case(b: Bool, +end_pos: Nat, +cp: Nat, +nch_max: Nat, eb: {Nat.is_le(end_pos, Nat.mul(nch_max, 1n+cp)) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_le(end_pos, Nat.mul(q4_qsa_active_chunks(end_pos, 1n+cp, nch_max), 1n+cp))) == True{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +c = Nat.div(Nat.add(end_pos, cp), 1n+cp)
+      +need = Nat.max(1n, c)
+      +bkt = q4_qsa_bucket(need, nch_max)
+      +h_c_le_m = q4_ceil_le_of_le_mul(end_pos, cp, nch_max, eb)
+      +h_c_le_need = L.nat_max_ge_r(1n, c)
+      +h_c_le_max = L.nat_le_trans(c, need, Nat.max(need, bkt), h_c_le_need, L.nat_max_ge_l(need, bkt))
+      +h_c_le_res = G.g_nat_le_min(nch_max, Nat.max(need, bkt), c, h_c_le_m, h_c_le_max)
+      +h_cov = G.g_nat_ceil_div_covers(end_pos, cp)
+      +h_mul = L.nat_mul_le_mono_r(c, Nat.min(nch_max, Nat.max(need, bkt)), 1n+cp, h_c_le_res)
+      L.nat_le_trans(end_pos, Nat.mul(c, 1n+cp), Nat.mul(Nat.min(nch_max, Nat.max(need, bkt)), 1n+cp), h_cov, h_mul)
+
+# promise: whenever end_pos fits within nch_max chunks, the active QSA chunk prefix covers every position up to end_pos.
+# harm: binding too few chunks would drop visible KV history or write past the bound cache prefix.
+# catches: using floor division Nat.div(end_pos, chunk_len) instead of ceiling division in q4_qsa_active_chunks
+law q4_qsa_active_chunks_covers:
+  for +end_pos: Nat
+  for +cp: Nat
+  for +nch_max: Nat
+  {Bool.or(Bool.not(Nat.is_le(end_pos, Nat.mul(nch_max, 1n+cp))), Nat.is_le(end_pos, Nat.mul(q4_qsa_active_chunks(end_pos, 1n+cp, nch_max), 1n+cp))) == True{} : Bool}
+
+def q4_qsa_active_chunks_covers(end_pos, cp, nch_max):
+  q4_qsa_active_chunks_covers.case(Nat.is_le(end_pos, Nat.mul(nch_max, 1n+cp)), end_pos, cp, nch_max, {==})
+
+def q4_use_chunked_false_of_le_false(+x: Nat, +cap: Nat, h: {Nat.is_le(x, cap) == False{} : Bool}) -> {q4_qsa_use_chunked(x, cap) == False{} : Bool}:
+  match x:
+    case 0n:
+      {==}
+    case 1n+_:
+      h
+
+# promise: chunked QSA is never chosen for zero active chunks or past the chunked-attention cap.
+# harm: running chunked QSA past the cap would blow up scores/P workspace above the planned shared workspace.
+# catches: dropping the Nat.is_le(nch_run, chunked_cap) check or allowing nch_run == 0n
+law q4_qsa_use_chunked_bounds:
+  for +cap: Nat
+  for +extra: Nat
+  {Bool.or(q4_qsa_use_chunked(0n, cap), q4_qsa_use_chunked(Nat.add(cap, 1n+extra), cap)) == False{} : Bool}
+
+def q4_qsa_use_chunked_bounds(cap, extra):
+  q4_use_chunked_false_of_le_false(Nat.add(cap, 1n+extra), cap, G.g_nat_le_add_succ_false(cap, extra))
+
+def q4_prefill_step_pick(below: Bool, +pos: Nat, +left: Nat, +planned_tile: Nat, +chunked_limit: Nat, +gather_tile: Nat) -> Nat:
+  match below:
+    case True{}:
+      q4_tile_take(left, Nat.min(planned_tile, Nat.sub(chunked_limit, pos)))
+    case False{}:
+      q4_tile_take(left, Nat.min(planned_tile, gather_tile))
+
+# Next prefill tile width at cursor `pos` with `left` prompt rows remaining:
+# below `chunked_limit`, stays inside `chunked_limit` at up to `planned_tile` rows;
+# at or past `chunked_limit`, caps to `gather_tile` so gathered-QSA workspace stays bounded.
+def q4_prefill_step(+pos: Nat, +left: Nat, +planned_tile: Nat, +chunked_limit: Nat, +gather_tile: Nat) -> Nat:
+  q4_prefill_step_pick(Nat.is_lt(pos, chunked_limit), pos, left, planned_tile, chunked_limit, gather_tile)
+
+def q4_prefill_step_le_left.case(b: Bool, +pos: Nat, +left: Nat, +planned: Nat, +lim: Nat, +gather: Nat) -> {Nat.is_le(q4_prefill_step_pick(b, pos, left, planned, lim, gather), left) == True{} : Bool}:
+  match b:
+    case True{}:
+      q4_tile_take_le_left(left, Nat.min(planned, Nat.sub(lim, pos)))
+    case False{}:
+      q4_tile_take_le_left(left, Nat.min(planned, gather))
+
+# promise: a prefill step never takes more rows than remain in the prompt.
+# harm: overrunning the prompt reads garbage token ids and advances KV/GDN state past the prompt.
+# catches: passing planned_tile instead of left as the first argument to q4_tile_take
+law q4_prefill_step_le_left:
+  for +pos: Nat
+  for +left: Nat
+  for +planned: Nat
+  for +lim: Nat
+  for +gather: Nat
+  {Nat.is_le(q4_prefill_step(pos, left, planned, lim, gather), left) == True{} : Bool}
+
+def q4_prefill_step_le_left(pos, left, planned, lim, gather):
+  q4_prefill_step_le_left.case(Nat.is_lt(pos, lim), pos, left, planned, lim, gather)
+
+def q4_prefill_step_le_planned.case(b: Bool, +pos: Nat, +left: Nat, +planned: Nat, +lim: Nat, +gather: Nat) -> {Nat.is_le(q4_prefill_step_pick(b, pos, left, planned, lim, gather), planned) == True{} : Bool}:
+  match b:
+    case True{}:
+      L.nat_le_trans(q4_tile_take(left, Nat.min(planned, Nat.sub(lim, pos))), Nat.min(planned, Nat.sub(lim, pos)), planned, q4_tile_take_le_cap(left, Nat.min(planned, Nat.sub(lim, pos))), L.nat_min_le_l(planned, Nat.sub(lim, pos)))
+    case False{}:
+      L.nat_le_trans(q4_tile_take(left, Nat.min(planned, gather)), Nat.min(planned, gather), planned, q4_tile_take_le_cap(left, Nat.min(planned, gather)), L.nat_min_le_l(planned, gather))
+
+# promise: a prefill step never exceeds the planned prefill tile width whose scratch buffers were allocated.
+# harm: a tile wider than planned_tile writes past R_in, R_out, x0, and PLE buffers.
+# catches: dropping Nat.min(planned_tile, ...) in either branch of q4_prefill_step
+law q4_prefill_step_le_planned:
+  for +pos: Nat
+  for +left: Nat
+  for +planned: Nat
+  for +lim: Nat
+  for +gather: Nat
+  {Nat.is_le(q4_prefill_step(pos, left, planned, lim, gather), planned) == True{} : Bool}
+
+def q4_prefill_step_le_planned(pos, left, planned, lim, gather):
+  q4_prefill_step_le_planned.case(Nat.is_lt(pos, lim), pos, left, planned, lim, gather)
+
+def q4_prefill_step_progress.sub(+d: Nat, +lp: Nat, +pp: Nat, h_nz: {Nat.is_eq(d, 0n) == False{} : Bool}) -> {Nat.is_gt(q4_tile_take(1n+lp, Nat.min(1n+pp, d)), 0n) == True{} : Bool}:
+  match d:
+    case 0n:
+      L.bool_absurd_tf({Nat.is_gt(q4_tile_take(1n+lp, Nat.min(1n+pp, 0n)), 0n) == True{} : Bool}, h_nz)
+    case 1n+dp:
+      q4_tile_take_progress(lp, Nat.min(pp, dp))
+
+def q4_prefill_step_progress.case(b: Bool, +pos: Nat, +lp: Nat, +pp: Nat, +lim: Nat, +gp: Nat, eb: {Nat.is_lt(pos, lim) == b : Bool}) -> {Nat.is_gt(q4_prefill_step_pick(b, pos, 1n+lp, 1n+pp, lim, 1n+gp), 0n) == True{} : Bool}:
+  match b:
+    case True{}:
+      q4_prefill_step_progress.sub(Nat.sub(lim, pos), lp, pp, q4_lt_imp_sub_succ(pos, lim, eb))
+    case False{}:
+      q4_tile_take_progress(lp, Nat.min(pp, gp))
+
+# promise: while prompt rows remain and both planned_tile and gather_tile are positive, every prefill step advances by at least one row.
+# harm: returning zero rows would cause the prefill loop to spin forever without finishing.
+# catches: returning 0n in either branch of q4_prefill_step
+law q4_prefill_step_progress:
+  for +pos: Nat
+  for +lp: Nat
+  for +pp: Nat
+  for +lim: Nat
+  for +gp: Nat
+  {Nat.is_gt(q4_prefill_step(pos, 1n+lp, 1n+pp, lim, 1n+gp), 0n) == True{} : Bool}
+
+def q4_prefill_step_progress(pos, lp, pp, lim, gp):
+  q4_prefill_step_progress.case(Nat.is_lt(pos, lim), pos, lp, pp, lim, gp, {==})
+
+def q4_add_sub_eq_of_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.add(a, Nat.sub(b, a)) == b : Nat}:
+  match a b:
+    case 0n 0n: {==}
+    case 0n 1n+_: {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.add(1n+ap, 0n) == 0n : Nat}, h)
+    case 1n+ap 1n+bp:
+      +ih = q4_add_sub_eq_of_le(ap, bp, h)
+      %Equal.sym(Nat, Nat.add(ap, Nat.sub(bp, ap)), bp, ih) : {1n+_ == 1n+bp : Nat}
+      {==}
+
+def q4_prefill_step_chunked_stays_in.case(b: Bool, +pos: Nat, +left: Nat, +planned: Nat, +lim: Nat, +gather: Nat, eb: {Nat.is_lt(pos, lim) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_le(Nat.add(pos, q4_prefill_step_pick(b, pos, left, planned, lim, gather)), lim)) == True{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +t = q4_tile_take(left, Nat.min(planned, Nat.sub(lim, pos)))
+      +h_le_rem = L.nat_le_trans(t, Nat.min(planned, Nat.sub(lim, pos)), Nat.sub(lim, pos), q4_tile_take_le_cap(left, Nat.min(planned, Nat.sub(lim, pos))), L.nat_min_le_r(planned, Nat.sub(lim, pos)))
+      +h_add = L.nat_add_le_mono(pos, pos, t, Nat.sub(lim, pos), L.nat_le_refl(pos), h_le_rem)
+      +h_eq = q4_add_sub_eq_of_le(pos, lim, L.nat_lt_imp_le(pos, lim, eb))
+      L.nat_le_subst_r(Nat.add(pos, t), Nat.add(pos, Nat.sub(lim, pos)), lim, h_eq, h_add)
+
+# promise: a prefill tile starting below chunked_limit never crosses past chunked_limit into the gathered-QSA region.
+# harm: crossing chunked_limit with a wide tile would launch a gathered-QSA recipe wider than gather_tile and overflow workspace.
+# catches: dropping Nat.sub(chunked_limit, pos) from the cap in the pos < chunked_limit branch
+law q4_prefill_step_chunked_stays_in:
+  for +pos: Nat
+  for +left: Nat
+  for +planned: Nat
+  for +lim: Nat
+  for +gather: Nat
+  {Bool.or(Bool.not(Nat.is_lt(pos, lim)), Nat.is_le(Nat.add(pos, q4_prefill_step(pos, left, planned, lim, gather)), lim)) == True{} : Bool}
+
+def q4_prefill_step_chunked_stays_in(pos, left, planned, lim, gather):
+  q4_prefill_step_chunked_stays_in.case(Nat.is_lt(pos, lim), pos, left, planned, lim, gather, {==})
+
+def q4_prefill_step_gather_bounded.case(b: Bool, +pos: Nat, +left: Nat, +planned: Nat, +lim: Nat, +gather: Nat) -> {Bool.or(b, Nat.is_le(q4_prefill_step_pick(b, pos, left, planned, lim, gather), gather)) == True{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      L.nat_le_trans(q4_tile_take(left, Nat.min(planned, gather)), Nat.min(planned, gather), gather, q4_tile_take_le_cap(left, Nat.min(planned, gather)), L.nat_min_le_r(planned, gather))
+
+# promise: at or past chunked_limit, every prefill tile is bounded by gather_tile so gathered-QSA workspace stays within the plan.
+# harm: launching gathered QSA at a wider tile would exceed the planned shared workspace.
+# catches: ignoring gather_tile in the pos >= chunked_limit branch of q4_prefill_step
+law q4_prefill_step_gather_bounded:
+  for +pos: Nat
+  for +left: Nat
+  for +planned: Nat
+  for +lim: Nat
+  for +gather: Nat
+  {Bool.or(Nat.is_lt(pos, lim), Nat.is_le(q4_prefill_step(pos, left, planned, lim, gather), gather)) == True{} : Bool}
+
+def q4_prefill_step_gather_bounded(pos, left, planned, lim, gather):
+  q4_prefill_step_gather_bounded.case(Nat.is_lt(pos, lim), pos, left, planned, lim, gather)

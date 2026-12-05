@@ -71,21 +71,24 @@ use graphs::{
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_with,
     build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_with,
     build_q4_spec_dflash2_step_graph_with, hc_stream_width, qwen4_required_elfs_with,
-    validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, QSA_KERNEL_GROUP,
-    QSA_SELECT_MAX_BLOCKS,
+    validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, Q4_QSA_CHUNKED_MAX_CHUNKS,
+    Q4_QSA_GATHER_TILE, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
-/// Widest prefill tile.
-pub const Q4_MAX_PREFILL_TILE: u64 = 64;
+/// Default widest prefill tile (measured on Gaudi 2 to amortize 60 GiB MoE expert reads while
+/// keeping workspace and activation buffers within the 253,952-ctx + drafter + vision HBM plan).
+pub const Q4_MAX_PREFILL_TILE: u64 = 1024;
+/// Absolute widest tile supported by the verified ladder (`--prefill tile=2048`).
+const Q4_LADDER_MAX: u64 = 2048;
 /// Prefill tile widths a prompt runs with (`verified::q4_tile_take`), widest first.
-const Q4_TILE_LADDER: &[u64] = &[64, 32, 16, 8, 4, 1];
+const Q4_TILE_LADDER: &[u64] = &[2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1];
 /// Floor of the shared recipe workspace, so tiles compiled after the seal fit in it.
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 /// Pinned host buffer of the weight upload.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
-/// Pinned host buffer of the per-step inputs and outputs.
-const STAGE_IO_BYTES: usize = 8 * 1024 * 1024;
+/// Pinned host buffer of the per-step inputs and outputs (covers up to 2048-row PLE tiles).
+const STAGE_IO_BYTES: usize = 16 * 1024 * 1024;
 /// HBM left free beside the plan.
 const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// Offset alignment of the pieces of one batched host-to-device copy.
@@ -99,31 +102,62 @@ fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
 }
 
-/// Splits `n` prompt rows into prefill tiles of at most `max_tile` rows
-/// (`verified::q4_tile_take`: never past the rows left or the planned tile, at least one row
-/// while rows are left).
+/// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
+/// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and at most
+/// `Q4_QSA_GATHER_TILE` past it so gathered-QSA workspace stays bounded.
 pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String> {
+    let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
     let mut out = Vec::new();
+    let mut pos = 0u64;
     let mut left = n;
     while left > 0 {
-        let t = crate::verified::q4_tile_take(left, max_tile);
+        let t = crate::verified::q4_prefill_step(
+            pos,
+            left,
+            max_tile,
+            chunked_limit,
+            Q4_QSA_GATHER_TILE,
+        );
         if t == 0 {
             return Err(format!("qwen4: a prefill tile of {max_tile} rows takes no row"));
         }
         out.push(t);
+        pos += t;
         left -= t;
     }
     Ok(out)
 }
 
-/// The planned prefill tile for a requested width (`0`: the widest).
+/// The planned prefill tile for a requested width (`0`: the default widest).
 fn ladder_tile(requested: u64) -> u64 {
     let want = if requested == 0 {
         Q4_MAX_PREFILL_TILE
     } else {
         requested
     };
-    crate::verified::q4_tile_take(want, Q4_MAX_PREFILL_TILE)
+    crate::verified::q4_tile_take(want, Q4_LADDER_MAX)
+}
+
+/// Resolves the Qwen4 prefill tile width from `EngineConfig` (`--prefill tile=N` /
+/// `GAUDIUM_PREFILL`, else `Q4_MAX_PREFILL_TILE` unless `cfg.prefill_tile` was explicitly narrowed).
+fn resolve_q4_prefill_tile(cfg: &EngineConfig) -> Result<u64, String> {
+    let opt_tile = match &cfg.prefill {
+        Some(s) => crate::engine::qwen3::prefill::PrefillOpts::parse(s)?.tile,
+        None => match std::env::var("GAUDIUM_PREFILL") {
+            Ok(s) => crate::engine::qwen3::prefill::PrefillOpts::parse(&s)
+                .map_err(|e| format!("GAUDIUM_PREFILL: {e}"))?
+                .tile,
+            Err(_) => 0,
+        },
+    };
+    if opt_tile > 0 {
+        return Ok(ladder_tile(opt_tile));
+    }
+    if cfg.prefill_tile == 0 || cfg.prefill_tile == crate::engine::qwen3::MAX_PREFILL_TILE {
+        Ok(Q4_MAX_PREFILL_TILE)
+    } else {
+        Ok(ladder_tile(cfg.prefill_tile))
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -695,11 +729,13 @@ impl Q4LoadGraphs {
         };
         let head_g = build_q4_head_t1_graph(spec, elf_hashes);
         let step_g = build_q4_decode_step_graph_with(spec, lmax, nch, gdn_fast, elf_hashes);
+        let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
         let tile_g = TileGraphs::build(
             spec,
             tile,
             lmax,
             nch,
+            qsa_nch_init,
             !ple_layers.is_empty(),
             has_df2,
             has_mtp_ctx,
@@ -919,6 +955,7 @@ struct TileGraphs {
     hc_expand: GraphBuilder,
     ple: Option<GraphBuilder>,
     gdn: GraphBuilder,
+    qsa_nch: u64,
     qsa: GraphBuilder,
     /// With DFlash2: the stream mean of a tapped layer's output into a drafter tap.
     tap: Option<GraphBuilder>,
@@ -936,6 +973,7 @@ impl TileGraphs {
         t: u64,
         lmax: u64,
         nch: u64,
+        qsa_nch: u64,
         has_ple: bool,
         taps: bool,
         mtp_ctx: bool,
@@ -943,12 +981,16 @@ impl TileGraphs {
         keep_cal: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
+        let qsa_lmax = qsa_nch * KV_CHUNK;
         Self {
             embed: build_q4_embed_graph(spec, t),
             hc_expand: build_q4_hc_expand_graph(spec, t),
             ple: has_ple.then(|| build_q4_prefill_ple_graph(spec, t, elf_hashes)),
             gdn: build_q4_prefill_gdn_layer_graph_with(spec, t, keep_cal, elf_hashes),
-            qsa: build_q4_prefill_qsa_layer_graph_with(spec, t, lmax, nch, keep_cal, elf_hashes),
+            qsa_nch,
+            qsa: build_q4_prefill_qsa_layer_graph_with(
+                spec, t, qsa_lmax, qsa_nch, keep_cal, elf_hashes,
+            ),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
             mtp_ctx: mtp_ctx.then(|| mtp::build_q4_mtp_ctx_graph(spec, t, lmax, nch, elf_hashes)),
             mtp_ctxi: (mtp_ctx && with_vision)
@@ -961,17 +1003,30 @@ impl TileGraphs {
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         driver_version: &str,
+        log_ws: bool,
     ) -> Result<TileRecipes, String> {
-        let c = |gb: &GraphBuilder, what: &str| {
-            gb.compile(Arc::clone(api), cache, driver_version)
-                .map_err(|e| format!("compile qwen4 {what} recipe: {e}"))
+        let c = |gb: &GraphBuilder, what: &str| -> Result<CompiledRecipe, String> {
+            let r = gb
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile qwen4 {what} recipe: {e}"))?;
+            if log_ws {
+                eprintln!(
+                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                    r.name,
+                    r.from_cache,
+                    mib(r.ws_size)
+                );
+            }
+            Ok(r)
         };
+        let mut qsa = HashMap::new();
+        qsa.insert(self.qsa_nch, c(&self.qsa, "full-attention layer")?);
         Ok(TileRecipes {
             embed: c(&self.embed, "embed")?,
             hc_expand: c(&self.hc_expand, "stream expand")?,
             ple: self.ple.as_ref().map(|g| c(g, "PLE")).transpose()?,
             gdn: c(&self.gdn, "linear-attention layer")?,
-            qsa: c(&self.qsa, "full-attention layer")?,
+            qsa,
             tap: self.tap.as_ref().map(|g| c(g, "drafter tap")).transpose()?,
             mtp_ctx: self
                 .mtp_ctx
@@ -983,8 +1038,21 @@ impl TileGraphs {
                 .as_ref()
                 .map(|g| c(g, "MTP image context"))
                 .transpose()?,
+            prep: None,
         })
     }
+}
+
+/// Pre-bound `PreparedLaunch` tables for a prefill tile width (zero `BTreeMap` allocation per layer).
+struct TilePrepared {
+    embed: [PreparedLaunch; 2],
+    hc_expand: [PreparedLaunch; 2],
+    /// Keyed by `(layer, parity, cur)` for PLE layers.
+    ple: HashMap<(usize, usize, usize), PreparedLaunch>,
+    /// Keyed by `(layer, parity, cur)` for GDN layers.
+    gdn: HashMap<(usize, usize, usize), PreparedLaunch>,
+    /// Keyed by `(nch_run, layer, parity, cur)` for QSA layers.
+    qsa: HashMap<(u64, usize, usize, usize), PreparedLaunch>,
 }
 
 /// The compiled recipes of one prefill tile width.
@@ -993,16 +1061,19 @@ struct TileRecipes {
     hc_expand: CompiledRecipe,
     ple: Option<CompiledRecipe>,
     gdn: CompiledRecipe,
-    qsa: CompiledRecipe,
+    /// QSA prefill layer recipes keyed by active KV chunk bucket `nch_run`.
+    qsa: HashMap<u64, CompiledRecipe>,
     tap: Option<CompiledRecipe>,
     mtp_ctx: Option<CompiledRecipe>,
     mtp_ctxi: Option<CompiledRecipe>,
+    prep: Option<TilePrepared>,
 }
 
 impl TileRecipes {
     fn all(&self) -> impl Iterator<Item = &CompiledRecipe> {
-        [&self.embed, &self.hc_expand, &self.gdn, &self.qsa]
+        [&self.embed, &self.hc_expand, &self.gdn]
             .into_iter()
+            .chain(self.qsa.values())
             .chain(self.ple.as_ref())
             .chain(self.tap.as_ref())
             .chain(self.mtp_ctx.as_ref())
@@ -1010,17 +1081,13 @@ impl TileRecipes {
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut CompiledRecipe> {
-        [
-            &mut self.embed,
-            &mut self.hc_expand,
-            &mut self.gdn,
-            &mut self.qsa,
-        ]
-        .into_iter()
-        .chain(self.ple.as_mut())
-        .chain(self.tap.as_mut())
-        .chain(self.mtp_ctx.as_mut())
-        .chain(self.mtp_ctxi.as_mut())
+        [&mut self.embed, &mut self.hc_expand, &mut self.gdn]
+            .into_iter()
+            .chain(self.qsa.values_mut())
+            .chain(self.ple.as_mut())
+            .chain(self.tap.as_mut())
+            .chain(self.mtp_ctx.as_mut())
+            .chain(self.mtp_ctxi.as_mut())
     }
 
     fn max_ws(&self) -> u64 {
@@ -1031,6 +1098,127 @@ impl TileRecipes {
         for r in self.all_mut() {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_launches(
+        &mut self,
+        spec: &ModelSpec,
+        ple_layers: &[usize],
+        addrs: &Addrs,
+    ) -> Result<(), String> {
+        let r_bufs = [addrs.scratch("R_in")?, addrs.scratch("R_out")?];
+        let embed = [
+            self.embed
+                .prepare_launch(&addrs.model_bindings(&self.embed, false)?)
+                .map_err(|e| format!("prepare {}: {e}", self.embed.name))?,
+            self.embed
+                .prepare_launch(&addrs.model_bindings(&self.embed, true)?)
+                .map_err(|e| format!("prepare {}: {e}", self.embed.name))?,
+        ];
+        let hc_expand = [
+            self.hc_expand
+                .prepare_launch(&addrs.layer_bindings(
+                    &self.hc_expand,
+                    0,
+                    false,
+                    &[("R_out", r_bufs[0])],
+                )?)
+                .map_err(|e| format!("prepare {}: {e}", self.hc_expand.name))?,
+            self.hc_expand
+                .prepare_launch(&addrs.layer_bindings(
+                    &self.hc_expand,
+                    0,
+                    true,
+                    &[("R_out", r_bufs[0])],
+                )?)
+                .map_err(|e| format!("prepare {}: {e}", self.hc_expand.name))?,
+        ];
+        let mut ple = HashMap::new();
+        if let Some(r) = &self.ple {
+            for &l in ple_layers {
+                let emb = addrs.scratch(&format!("L{l}_ple_emb"))?;
+                for parity in [false, true] {
+                    for cur in 0..2 {
+                        let m = addrs.layer_bindings(
+                            r,
+                            l,
+                            parity,
+                            &[("R_in", r_bufs[cur]), ("R_out", r_bufs[1 - cur]), ("ple_emb", emb)],
+                        )?;
+                        ple.insert(
+                            (l, usize::from(parity), cur),
+                            r.prepare_launch(&m)
+                                .map_err(|e| format!("prepare {} L{l}: {e}", r.name))?,
+                        );
+                    }
+                }
+            }
+        }
+        let mut gdn = HashMap::new();
+        for l in 0..spec.n_layers as usize {
+            if spec.is_full_attention_layer(l) {
+                continue;
+            }
+            for parity in [false, true] {
+                for cur in 0..2 {
+                    let m = addrs.layer_bindings(
+                        &self.gdn,
+                        l,
+                        parity,
+                        &[("R_in", r_bufs[cur]), ("R_out", r_bufs[1 - cur])],
+                    )?;
+                    gdn.insert(
+                        (l, usize::from(parity), cur),
+                        self.gdn
+                            .prepare_launch(&m)
+                            .map_err(|e| format!("prepare {} L{l}: {e}", self.gdn.name))?,
+                    );
+                }
+            }
+        }
+        let mut qsa = HashMap::new();
+        for (&nch_run, r) in &self.qsa {
+            Self::prepare_qsa_bucket(spec, addrs, r_bufs, nch_run, r, &mut qsa)?;
+        }
+        self.prep = Some(TilePrepared {
+            embed,
+            hc_expand,
+            ple,
+            gdn,
+            qsa,
+        });
+        Ok(())
+    }
+
+    fn prepare_qsa_bucket(
+        spec: &ModelSpec,
+        addrs: &Addrs,
+        r_bufs: [u64; 2],
+        nch_run: u64,
+        r: &CompiledRecipe,
+        out: &mut HashMap<(u64, usize, usize, usize), PreparedLaunch>,
+    ) -> Result<(), String> {
+        for l in 0..spec.n_layers as usize {
+            if !spec.is_full_attention_layer(l) {
+                continue;
+            }
+            for parity in [false, true] {
+                for cur in 0..2 {
+                    let m = addrs.layer_bindings(
+                        r,
+                        l,
+                        parity,
+                        &[("R_in", r_bufs[cur]), ("R_out", r_bufs[1 - cur])],
+                    )?;
+                    out.insert(
+                        (nch_run, l, usize::from(parity), cur),
+                        r.prepare_launch(&m)
+                            .map_err(|e| format!("prepare {} L{l}: {e}", r.name))?,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -1635,7 +1823,7 @@ impl Qwen4Engine {
         let keep_cal = cfg.fp8_calibrate;
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
-        let prefill_tile = ladder_tile(cfg.prefill_tile);
+        let prefill_tile = resolve_q4_prefill_tile(cfg)?;
         // the drafter (its checkpoint or native MTP head is checked against the model before the card is touched)
         let mut df2 = match cfg.spec.as_ref().map(|sc| &sc.method) {
             Some(SpecMethod::DFlash2 { draft_model }) => Some(DFlash2::open(draft_model, &spec)?),
@@ -1884,7 +2072,7 @@ impl Qwen4Engine {
         let mut head_t1 = compile(&head_g, "readout")?;
         let mut decode_step = compile(&step_g, "decode step")?;
         drop((head_g, step_g));
-        let mut full_tile = tile_g.compile(&api, &cache, &driver_version)?;
+        let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
         drop(tile_g);
         let mut max_ws = head_t1
             .ws_size
@@ -1942,12 +2130,14 @@ impl Qwen4Engine {
         }
         if plan_only {
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
+            let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
                 let r = TileGraphs::build(
                     &spec,
                     t,
                     lmax,
                     nch,
+                    qsa_nch_init,
                     !ple_layers.is_empty(),
                     df2.is_some(),
                     mtp_cfg.is_some() || mtp_gate,
@@ -1955,7 +2145,7 @@ impl Qwen4Engine {
                     keep_cal,
                     &elf_hashes,
                 )
-                .compile(&api, &cache, &driver_version)?;
+                .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
                 max_ws = max_ws.max(r.max_ws());
                 if let Some(d) = df2.as_ref() {
                     let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
@@ -2254,6 +2444,7 @@ impl Qwen4Engine {
             .alloc_pinned(STAGE_IO_BYTES)
             .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
 
+        full_tile.prepare_launches(&spec, &ple_layers, &addrs)?;
         let mut tiles = HashMap::new();
         tiles.insert(prefill_tile, full_tile);
         let (w, kv, ck, sc, _) = ledger.breakdown();
@@ -2365,10 +2556,11 @@ impl Qwen4Engine {
         self.calib.as_ref().map(ActCalibrator::table)
     }
 
-    /// Compiles the recipes of tile width `t` on first use (into the sealed shared workspace).
-    fn ensure_tile(&mut self, t: u64) -> Result<f64, String> {
+    /// Compiles the recipes of tile width `t` (with initial QSA bucket `qsa_nch`) on first use
+    /// (into the sealed shared workspace) and prepares their per-layer launch descriptors.
+    fn ensure_tile(&mut self, t: u64, qsa_nch: u64) -> Result<f64, String> {
         if self.tiles.contains_key(&t) {
-            return Ok(0.0);
+            return self.ensure_qsa_bucket(t, qsa_nch);
         }
         let t0 = Instant::now();
         let mut r = TileGraphs::build(
@@ -2376,6 +2568,7 @@ impl Qwen4Engine {
             t,
             self.lmax,
             self.nch,
+            qsa_nch,
             !self.ple_layers.is_empty(),
             self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2),
             self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx),
@@ -2383,9 +2576,62 @@ impl Qwen4Engine {
             self.calib.is_some(),
             &self.elf_hashes,
         )
-        .compile(&self.api, &self.cache, &self.driver_version)?;
+        .compile(&self.api, &self.cache, &self.driver_version, self.verbose)?;
         r.bind_ws(&self.dev)?;
+        r.prepare_launches(&self.spec, &self.ple_layers, &self.addrs)?;
         self.tiles.insert(t, r);
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Compiles and prepares the QSA prefill recipe of tile width `t` for active chunk bucket
+    /// `nch_run` on first use.
+    fn ensure_qsa_bucket(&mut self, t: u64, nch_run: u64) -> Result<f64, String> {
+        let have = self
+            .tiles
+            .get(&t)
+            .is_some_and(|tr| tr.qsa.contains_key(&nch_run));
+        if have {
+            return Ok(0.0);
+        }
+        let t0 = Instant::now();
+        let qsa_lmax = nch_run * KV_CHUNK;
+        let gb = build_q4_prefill_qsa_layer_graph_with(
+            &self.spec,
+            t,
+            qsa_lmax,
+            nch_run,
+            self.calib.is_some(),
+            &self.elf_hashes,
+        );
+        let mut r = gb
+            .compile(Arc::clone(&self.api), &self.cache, &self.driver_version)
+            .map_err(|e| format!("compile qwen4 full-attention layer T={t} C={nch_run}: {e}"))?;
+        if self.verbose {
+            eprintln!(
+                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                r.name,
+                r.from_cache,
+                mib(r.ws_size)
+            );
+        }
+        r.bind_shared_workspace(&self.dev)
+            .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
+        let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
+        let tr = self
+            .tiles
+            .get_mut(&t)
+            .ok_or_else(|| format!("qwen4: missing tile {t} for QSA bucket {nch_run}"))?;
+        if let Some(prep) = tr.prep.as_mut() {
+            TileRecipes::prepare_qsa_bucket(
+                &self.spec,
+                &self.addrs,
+                r_bufs,
+                nch_run,
+                &r,
+                &mut prep.qsa,
+            )?;
+        }
+        tr.qsa.insert(nch_run, r);
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -2667,7 +2913,9 @@ impl Qwen4Engine {
                 self.sync()?;
                 return Ok((parity, compile_ms, launches, true, 0));
             }
-            compile_ms += self.ensure_tile(t)?;
+            let nch_run =
+                crate::verified::q4_qsa_active_chunks(pos as u64 + t, KV_CHUNK, self.nch);
+            compile_ms += self.ensure_tile(t, nch_run)?;
             let slice = &prompt[pos..pos + t as usize];
             // the previous tile's launches read these buffers
             self.sync()?;
@@ -2692,13 +2940,17 @@ impl Qwen4Engine {
             }
             self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
 
+            let pi = usize::from(parity);
             let mut cur = 0usize;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, launches, true)?;
             }
             {
                 let tr = &self.tiles[&t];
-                self.launch(&tr.embed, &self.addrs.model_bindings(&tr.embed, parity)?)?;
+                let prep = tr.prep.as_ref().expect("tile prepared");
+                tr.embed
+                    .launch_prepared(&self.dev, &prep.embed[pi])
+                    .map_err(|e| format!("launch {}: {e}", tr.embed.name))?;
             }
             launches += 1;
             if let Some(layout) = vis_layout {
@@ -2710,10 +2962,10 @@ impl Qwen4Engine {
             }
             {
                 let tr = &self.tiles[&t];
-                let m = self
-                    .addrs
-                    .layer_bindings(&tr.hc_expand, 0, parity, &[("R_out", r_bufs[cur])])?;
-                self.launch(&tr.hc_expand, &m)?;
+                let prep = tr.prep.as_ref().expect("tile prepared");
+                tr.hc_expand
+                    .launch_prepared(&self.dev, &prep.hc_expand[pi])
+                    .map_err(|e| format!("launch {}: {e}", tr.hc_expand.name))?;
             }
             launches += 1;
             for l in 0..n_layers {
@@ -2723,14 +2975,9 @@ impl Qwen4Engine {
                     }
                     let tr = &self.tiles[&t];
                     let r = tr.ple.as_ref().ok_or("qwen4: PLE recipe missing")?;
-                    let emb = self.addrs.scratch(&format!("L{l}_ple_emb"))?;
-                    let m = self.addrs.layer_bindings(
-                        r,
-                        l,
-                        parity,
-                        &[("R_in", r_bufs[cur]), ("R_out", r_bufs[1 - cur]), ("ple_emb", emb)],
-                    )?;
-                    self.launch(r, &m)?;
+                    let pl = &tr.prep.as_ref().expect("tile prepared").ple[&(l, pi, cur)];
+                    r.launch_prepared(&self.dev, pl)
+                        .map_err(|e| format!("launch {}: {e}", r.name))?;
                     cur = 1 - cur;
                     launches += 1;
                 }
@@ -2738,18 +2985,18 @@ impl Qwen4Engine {
                     p.before_launch(&self.dev, launches, true)?;
                 }
                 let tr = &self.tiles[&t];
-                let r = if self.spec.is_full_attention_layer(l) {
-                    &tr.qsa
+                let prep = tr.prep.as_ref().expect("tile prepared");
+                if self.spec.is_full_attention_layer(l) {
+                    let r = &tr.qsa[&nch_run];
+                    let pl = &prep.qsa[&(nch_run, l, pi, cur)];
+                    r.launch_prepared(&self.dev, pl)
+                        .map_err(|e| format!("launch {}: {e}", r.name))?;
                 } else {
-                    &tr.gdn
-                };
-                let m = self.addrs.layer_bindings(
-                    r,
-                    l,
-                    parity,
-                    &[("R_in", r_bufs[cur]), ("R_out", r_bufs[1 - cur])],
-                )?;
-                self.launch(r, &m)?;
+                    let pl = &prep.gdn[&(l, pi, cur)];
+                    tr.gdn
+                        .launch_prepared(&self.dev, pl)
+                        .map_err(|e| format!("launch {}: {e}", tr.gdn.name))?;
+                }
                 cur = 1 - cur;
                 launches += 1;
                 if self.calib.is_some() {
@@ -3686,7 +3933,19 @@ mod tests {
         let (lmax, nch) = (KV_CHUNK, 1);
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, false, false, false, &[]);
+        let tg = TileGraphs::build(
+            &spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let mut next = 0u64;
         let addrs = Addrs::assign(&plan, &mut |_, _| {
@@ -3723,7 +3982,8 @@ mod tests {
         assert_eq!(ladder_tile(0), Q4_MAX_PREFILL_TILE);
         assert_eq!(ladder_tile(3), 1);
         assert_eq!(ladder_tile(48), 32);
-        assert_eq!(ladder_tile(512), Q4_MAX_PREFILL_TILE);
+        assert_eq!(ladder_tile(512), 512);
+        assert_eq!(ladder_tile(4096), Q4_LADDER_MAX);
     }
 
     #[test]
@@ -3850,7 +4110,19 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, false, false, false, &[]);
+        let tg = TileGraphs::build(
+            &spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
+            true,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
         let mut plan =
             Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
         let sg = build_q4_spec_dflash2_step_graph(&spec, &dc, lmax, nch, dc.block, dc.block, &[]);
@@ -4217,7 +4489,19 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, false, true, true, false, &[]);
+        let tg = TileGraphs::build(
+            &spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
+            true,
+            false,
+            true,
+            true,
+            false,
+            &[],
+        );
         let s1 = mtp::build_q4_spec_mtp_step_graph_with(
             &spec,
             lmax,
@@ -4388,7 +4672,19 @@ mod tests {
         let nch = lmax / KV_CHUNK;
         let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
         let head = build_q4_head_t1_graph(&spec, &[]);
-        let tg = TileGraphs::build(&spec, tile, lmax, nch, true, true, true, true, false, &[]);
+        let tg = TileGraphs::build(
+            &spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
+            true,
+            true,
+            true,
+            true,
+            false,
+            &[],
+        );
         let sg = graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
             &spec, &dc, lmax, nch, 4, dc.block, true, &[],
         );
