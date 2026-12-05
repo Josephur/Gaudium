@@ -587,6 +587,14 @@ fn print_usage() {
          \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
          \x20                       0 = automatic against available host/cgroup memory minus reserve;\n\
          \x20                       images exceeding the budget are refused with HTTP 400)\n\
+         \x20 --vdec <mode>         Hardware media decoder routing: auto (default), cpu, or gaudi2\n\
+         \x20                       (uses GAUDIUM_VDEC_LIB if set to override libhvldec.so path;\n\
+         \x20                       falls back cleanly to CPU when hardware library is absent)\n\
+         \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
+         \x20                       (e.g. 512M, 2G, 16G; default: 512M)\n\
+         \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
+         \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
+         \x20                       HBM within remaining margin; default: 0,1)\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per\n\
@@ -3674,6 +3682,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision_host = false;
     let mut vision_host_mb = 0u64;
     let mut audio_max_tokens = gaudium::server::DEFAULT_AUDIO_MAX_TOKENS;
+    let mut vdec = gaudium::media::VdecConfig::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut cache_ram_bytes: Option<u64> = None;
@@ -3864,6 +3873,18 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                         opts.vision_patches = Some(n);
                     }
                 }
+            }
+            "--vdec" => {
+                let s = next_val(&mut i, "--vdec")?;
+                vdec.mode = gaudium::media::parse_vdec_mode(&s)?;
+            }
+            "--vdec-pool" => {
+                let s = next_val(&mut i, "--vdec-pool")?;
+                vdec.pool_bytes = gaudium::media::parse_vdec_pool_size(&s)?;
+            }
+            "--vdec-split" => {
+                let s = next_val(&mut i, "--vdec-split")?;
+                vdec.hbm_bps = gaudium::media::parse_vdec_split(&s)?;
             }
             "--fp8-act" => {
                 let raw = next_val(&mut i, "--fp8-act")?;
@@ -4375,6 +4396,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         response_store,
         files,
         turn_prefill,
+        vdec,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {

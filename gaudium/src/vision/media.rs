@@ -364,9 +364,24 @@ fn prepare_one_image(
     bytes: &[u8],
     serve: &VisionServe,
     with_pixels: bool,
+    media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
 ) -> Result<PreparedImage, String> {
     let (rgb, width, height) = if with_pixels {
-        let rgb = decode::decode_image(bytes, &serve.decode_limits())?;
+        let rgb = if let Some(rt_mu) = media_rt {
+            let mut rt = rt_mu.lock().unwrap();
+            let frame = rt
+                .decode_still_image(bytes, &serve.decode_limits())
+                .map_err(|e| match e {
+                    crate::media::MediaError::Decode(msg) => msg,
+                    other => other.to_string(),
+                })?;
+            let w = frame.surface.width as usize;
+            let h = frame.surface.height as usize;
+            let pixels = frame.into_rgb8()?;
+            crate::vision::preprocess::RgbImage::from_raw(w, h, pixels)?
+        } else {
+            decode::decode_image(bytes, &serve.decode_limits())?
+        };
         let (w, h) = (rgb.width, rgb.height);
         (Some(rgb), w, h)
     } else {
@@ -385,9 +400,21 @@ fn prepare_one_image(
     }
 }
 
+/// Returns true when `bytes` looks like an ISOBMFF/MP4 video container (excluding AVIF/HEIC).
+fn is_mp4_container(bytes: &[u8]) -> bool {
+    let at = |off: usize, sig: &[u8]| bytes.get(off..off + sig.len()) == Some(sig);
+    at(4, b"ftyp")
+        && !at(8, b"avif")
+        && !at(8, b"avis")
+        && !at(8, b"heic")
+        && !at(8, b"heix")
+        && !at(8, b"mif1")
+}
+
 /// Where a video's frames come from, after the request's references are resolved.
 enum VideoSource<'a> {
     Animation(Vec<u8>),
+    Mp4(Vec<u8>),
     Frames {
         frames: &'a [String],
         fps: Option<f64>,
@@ -400,6 +427,7 @@ fn prepare_one_video(
     serve: &VisionServe,
     rows_left: u64,
     with_pixels: bool,
+    media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
 ) -> Result<PreparedVideo, String> {
     let vs = &serve.spec;
     let Some(vsp) = vs.video else {
@@ -425,6 +453,27 @@ fn prepare_one_video(
             } else {
                 DEFAULT_FRAME_RATE
             };
+            (n, t, fps)
+        }
+        VideoSource::Mp4(bytes) => {
+            let track = crate::media::mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
+            let n = track.samples.len();
+            let fps = track
+                .fps
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(DEFAULT_FRAME_RATE);
+            let t: Vec<f64> = track
+                .samples
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if track.timescale > 0 {
+                        (s.pts_ticks.max(0) as f64) / f64::from(track.timescale)
+                    } else {
+                        i as f64 / fps
+                    }
+                })
+                .collect();
             (n, t, fps)
         }
         VideoSource::Frames { frames, fps, times } => {
@@ -481,13 +530,19 @@ fn prepare_one_video(
             VideoSource::Frames { frames, .. } => {
                 inline_bytes(&frames[k], &serve.limits).map_err(|e| format!("frame {}: {e}", k + 1))
             }
-            VideoSource::Animation(_) => unreachable!("an animation is one file"),
+            VideoSource::Animation(_) | VideoSource::Mp4(_) => {
+                unreachable!("a container video is one file")
+            }
         }
     };
     let (src_w, src_h) = match &src {
         VideoSource::Animation(bytes) => {
             let scan = decode::scan_frames(bytes)?;
             (scan.width, scan.height)
+        }
+        VideoSource::Mp4(bytes) => {
+            let track = crate::media::mp4::demux_mp4_video(bytes).map_err(|e| e.to_string())?;
+            (track.width as usize, track.height as usize)
         }
         VideoSource::Frames { .. } => {
             let p = decode::probe(&frame_bytes(kept[0])?)
@@ -526,6 +581,16 @@ fn prepare_one_video(
                     resized.push(resize_rgb(rgb, w, h, rw, rh));
                     Ok(())
                 })?;
+            }
+            VideoSource::Mp4(bytes) => {
+                let rt_mu = media_rt.ok_or_else(|| {
+                    "MP4 video decoding requires an active Gaudi 2 VDEC media runtime (--vdec gaudi2/auto with libhvldec.so), or send frames / animated GIF / WebP".to_string()
+                })?;
+                let mut rt = rt_mu.lock().unwrap();
+                let (_track, frames) = rt.decode_mp4_video(bytes, &kept)?;
+                for img in frames {
+                    resized.push(resize_rgb(&img.data, img.width, img.height, rw, rh));
+                }
             }
             VideoSource::Frames { .. } => {
                 for &k in &kept {
@@ -573,6 +638,17 @@ impl RequestMedia {
         serve: &VisionServe,
         with_pixels: bool,
     ) -> Result<Self, String> {
+        Self::prepare_with_media(refs, serve, with_pixels, None)
+    }
+
+    /// Like [`Self::prepare`], but routes image and MP4 video decoding through a live
+    /// [`crate::media::MediaRuntime`] (exercising verified VDEC routing and slot pool accounting).
+    pub fn prepare_with_media(
+        refs: &[MediaRef],
+        serve: &VisionServe,
+        with_pixels: bool,
+        media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         serve.limits.check_count(refs.len())?;
         let mut rows = EmbRows::new(serve.max_tokens);
@@ -591,7 +667,8 @@ impl RequestMedia {
                     n_img += 1;
                     let named = |e: String| format!("image {n_img}: {e}");
                     let bytes = inline_bytes(url, &serve.limits).map_err(named)?;
-                    let img = prepare_one_image(&bytes, serve, with_pixels).map_err(named)?;
+                    let img =
+                        prepare_one_image(&bytes, serve, with_pixels, media_rt).map_err(named)?;
                     take(
                         &mut rows,
                         grid_tokens(img.grid_h, img.grid_w, serve.spec.merge),
@@ -607,7 +684,14 @@ impl RequestMedia {
                     let named = |e: String| format!("video {n_vid}: {e}");
                     let src = match r {
                         MediaRef::Animation(url) => {
-                            VideoSource::Animation(inline_bytes(url, &serve.limits).map_err(named)?)
+                            let bytes = inline_bytes(url, &serve.limits).map_err(named)?;
+                            let hw_vdec_ready = media_rt
+                                .is_some_and(|mu| mu.lock().unwrap().hw_backend_available());
+                            if hw_vdec_ready && is_mp4_container(&bytes) {
+                                VideoSource::Mp4(bytes)
+                            } else {
+                                VideoSource::Animation(bytes)
+                            }
                         }
                         MediaRef::Frames { frames, fps, times } => VideoSource::Frames {
                             frames,
@@ -616,8 +700,8 @@ impl RequestMedia {
                         },
                         MediaRef::Image(_) | MediaRef::Audio(_) => unreachable!(),
                     };
-                    let v =
-                        prepare_one_video(src, serve, rows.left(), with_pixels).map_err(named)?;
+                    let v = prepare_one_video(src, serve, rows.left(), with_pixels, media_rt)
+                        .map_err(named)?;
                     let tokens: u64 = v
                         .patches
                         .iter()
@@ -845,10 +929,10 @@ mod tests {
         let (w, h) = (40_000usize, 1usize);
         let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
         f.extend(std::iter::repeat_n(7u8, w * h * 3));
-        let e = prepare_one_image(&f, &serve, true).unwrap_err();
+        let e = prepare_one_image(&f, &serve, true, None).unwrap_err();
         assert!(e.contains("planned for 1024"), "{e}");
         // the same image without its pixels gives the same refusal
-        let e2 = prepare_one_image(&f, &serve, false).unwrap_err();
+        let e2 = prepare_one_image(&f, &serve, false, None).unwrap_err();
         assert_eq!(e, e2);
     }
 
