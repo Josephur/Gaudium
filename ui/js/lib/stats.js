@@ -23,6 +23,8 @@ export function methodInfo(label) {
   if (/^ds-a/.test(base)) { const t = /\+L(\d+)/.exec(base); return { label: t ? `DSpine adaptive + ${t[1]} leaves` : 'DSpine adaptive', short: 'DSpine', family: 'ds', maxTok: 16, base }; }
   if (/^ds\d/.test(base)) { const k = parseInt(base.slice(2), 10), t = /\+L(\d+)/.exec(base); return { label: `DSpine K=${k}${t ? ` + ${t[1]} leaves` : ''}`, short: 'DSpine', family: 'ds', maxTok: k + 1, base }; }
   if (/^ds/.test(base)) return { label: `DSpine ${base.slice(2).replace(/^[-:]/, '')}`.trim(), short: 'DSpine', family: 'ds', maxTok: 16, base };
+  const gated = /^dflash2\+mtpgate:(\d+(?:,\d+)*)$/.exec(base);
+  if (gated) return { label: 'DFlash2 + MTP gate', short: 'DFlash2', family: 'df', maxTok: Math.max(...gated[1].split(',').map(Number)) + 1, base };
   if (/^df-a/.test(base)) { const t = /\+L(\d+)/.exec(base); return { label: `${DF_NAME} adaptive${t ? ` + ${t[1]} leaves` : ''}`, short: DF_NAME, family: 'df', maxTok: 8, base }; }
   if (/^df\d/.test(base)) { const k = parseInt(base.slice(2), 10), t = /\+L(\d+)/.exec(base); return { label: `${DF_NAME} K=${k}${t ? ` + ${t[1]} leaves` : ''}`, short: DF_NAME, family: 'df', maxTok: t ? 8 : k + 1, base }; }
   if (/^df/.test(base)) return { label: `${DF_NAME} ${base.slice(2).replace(/^[-:]/, '')}`.trim(), short: DF_NAME, family: 'df', maxTok: 8, base };

@@ -199,7 +199,7 @@ const methodNoteOf = (seg, snap) => {
   if (f) return { text: `${methodInfo(f.asked).label} is greedy-only: sampled with ${methodInfo(f.used).label}`, title: f.why };
   const p = snap && snap.methodPlan;
   if (p && p.kind === 'fallback') return { text: `${methodInfo(p.method).label} is greedy-only: sampled with ${methodInfo(p.used).label}`, title: 'the server runs a sampled request on its sampled method (the temperature is set)' };
-  if (snap && snap.forcedGreedy) return { text: `greedy: ${methodInfo(snap.method).label} is greedy-only`, title: `${methodInfo(snap.method).label} does not sample, so this request ran at temperature 0. Pick MTP adaptive or the engine default to sample.` };
+  if (snap && snap.forcedGreedy) return { text: `greedy: ${methodInfo(snap.method).label} is greedy-only`, title: `${methodInfo(snap.method).label} does not sample, so this request ran at temperature 0. Pick the engine default to sample.` };
   return null;
 };
 const samplingOf = (seg, snap) => (seg && seg.gaudium && seg.gaudium.sampling) || (snap ? { temperature: snap.temperature, seed: snap.seed, greedy: snap.greedy } : null);
