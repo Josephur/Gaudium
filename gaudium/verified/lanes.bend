@@ -14,6 +14,7 @@ import Base
 import nat_lemmas.bend as L
 import tensor_bounds.bend as TB
 import prefix_reuse.bend as PR
+import lemmas.bend as G
 
 # ============================================================================
 # 1. Lane lifecycle
@@ -3450,3 +3451,60 @@ def ln_lane_rope_bytes_aligned(v, tb, n):
       {==}
     case True{}:
       ln_rope_aligned_aux(Nat.sub(n, 1n), tb)
+
+def ln_max_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.max(a, b) == b : Nat}:
+  match a b:
+    case 0n _:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.max(1n+ap, 0n) == 0n : Nat}, h)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.max(ap, bp), bp, ln_max_le(ap, bp, h)) : {1n+_ == 1n+bp : Nat}
+      {==}
+
+def ln_max_ge(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.max(a, b) == a : Nat}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      L.bool_absurd({Nat.max(0n, 1n+bp) == 0n : Nat}, h)
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.max(ap, bp), ap, ln_max_ge(ap, bp, h)) : {1n+_ == 1n+ap : Nat}
+      {==}
+
+def ln_lane_buf_within_unit_go(
+  +tb: Nat,
+  b: Bool,
+  eb: {b == Nat.is_le(tb, 256n) : Bool}
+) -> {Nat.is_le(TB.align_up(Nat.max(tb, 256n), 256n), Nat.add(tb, 256n)) == True{} : Bool}:
+  match b:
+    case True{}:
+      h_le = Equal.sym(Bool, True{}, Nat.is_le(tb, 256n), eb)
+      %Equal.sym(Nat, Nat.max(tb, 256n), 256n, ln_max_le(tb, 256n, h_le)) : {Nat.is_le(TB.align_up(_, 256n), Nat.add(tb, 256n)) == True{} : Bool}
+      L.nat_add_le_l(tb, 256n)
+    case False{}:
+      h_lt = G.g_nat_not_le_imp_lt(tb, 256n, Equal.sym(Bool, False{}, Nat.is_le(tb, 256n), eb))
+      h_le = L.nat_lt_imp_le(256n, tb, h_lt)
+      %Equal.sym(Nat, Nat.max(tb, 256n), tb, ln_max_ge(tb, 256n, h_le)) : {Nat.is_le(TB.align_up(_, 256n), Nat.add(tb, 256n)) == True{} : Bool}
+      L.nat_lt_imp_le(TB.align_up(tb, 256n), Nat.add(tb, 256n), TB.align_up_tight(tb, 255n))
+
+def ln_lane_buf_within_unit(+tb: Nat) -> {Nat.is_le(ln_lane_buf_bytes(tb), Nat.add(tb, ln_arena_unit())) == True{} : Bool}:
+  +t2 = {tb : Nat}
+  ln_lane_buf_within_unit_go(t2, Nat.is_le(t2, 256n), {==})
+
+# promise: when per-lane vision is enabled, planned extra RoPE bytes allocate at most one arena unit of overhead per RoPE table beyond two tables per extra lane (1..n).
+# catches: ln_lane_rope_bytes charges n lanes instead of Nat.sub(n, 1n) or adds an extra copy beyond two aligned tables per extra lane
+law ln_lane_rope_bytes_within_aligned_sum:
+  for +tb: Nat
+  for +n: Nat
+  {Nat.is_le(ln_lane_rope_bytes(True{}, tb, n), Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, Nat.add(tb, ln_arena_unit())))) == True{} : Bool}
+
+def ln_lane_rope_bytes_within_aligned_sum(tb, n):
+  L.nat_mul_le_mono_l(
+    Nat.sub(n, 1n),
+    Nat.mul(2n, ln_lane_buf_bytes(tb)),
+    Nat.mul(2n, Nat.add(tb, ln_arena_unit())),
+    L.nat_mul_le_mono_l(2n, ln_lane_buf_bytes(tb), Nat.add(tb, ln_arena_unit()), ln_lane_buf_within_unit(tb))
+  )
