@@ -1939,14 +1939,14 @@ impl G4Plan {
             }
         }
         if let Some(lp) = lane_plan {
-            for (name, &bytes) in &lp.act_specs {
+            for (name, &bytes) in &lp.specs.act_specs {
                 r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(bytes));
             }
-            for (name, bytes) in &lp.io_specs {
+            for (name, bytes) in &lp.specs.io_specs {
                 r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
             }
-            for _ in 1..lp.n {
-                for (name, bytes) in &lp.sp_lane_specs {
+            for _ in 1..lp.specs.n {
+                for (name, bytes) in &lp.specs.sp_lane_specs {
                     r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
                 }
             }
@@ -2373,291 +2373,418 @@ impl Gemma4Engine {
             _ => G4NormMode::Row,
         };
 
-        // ---- Plan: the largest prefill tile whose exact plan fits the card ----
+        // ---- Plan + compile: find the largest prefill tile whose exact post-compile plan fits ----
         let mut tile = cfg.prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
-        let (dims, plan, vis_load) = loop {
-            // a sliding layer's ring holds its window beside the widest pass (tile or verify)
-            let pass_rows = tile.max(spec_cfg.as_ref().map_or(1, |s| s.max_rows()));
-            let d = G4Dims::from_spec(&spec, pass_rows, norm)?;
-            if let Some(sc) = spec_cfg.as_mut() {
-                sc.tile = tile;
-                sc.check_target(&d)?;
-            }
-            let vl = match &vis_geo {
-                Some(g) => Some(units::VisLoad::new(g.clone(), &spec, &d, tile)?),
-                None => None,
-            };
-            let p = G4Plan::build(&d, max_ctx, max_chunks, tile, spec_cfg.as_ref(), vl.as_ref(), aud_geo.as_ref());
-            let total = if n_lanes == 1 {
-                p.total(MIN_SHARED_WORKSPACE_BYTES)
-            } else {
-                p.weights_bytes()
-                    .saturating_add(p.kv_bytes().saturating_mul(served_lanes))
-                    .saturating_add(p.ring_bytes().saturating_mul(served_lanes))
-                    .saturating_add(p.act_bytes())
-                    .saturating_add(MIN_SHARED_WORKSPACE_BYTES)
-            };
-            // `--build-cache`: the widest tile (a load that finds it does not fit settles on a
-            // narrower one and compiles that width's recipes on the card)
-            let fits = match &dev_opt {
-                Some(dev) => {
-                    if n_lanes > 1 {
-                        lanes_rt::check_multilane_fit(
+        let mut ws_floor = MIN_SHARED_WORKSPACE_BYTES;
+        let (
+            dims,
+            plan,
+            vis_load,
+            prefill_tile,
+            mut head,
+            mut step1,
+            mut pre_layers,
+            specrt,
+            mut vision,
+            mut pre_vis,
+            mut audio,
+            lane_plan,
+            ws_bytes,
+            weights_bytes,
+            kv_bytes,
+            ring_bytes,
+            act_bytes,
+            planned_total,
+        ) = 'tile_fit: loop {
+            let (dims, plan, vis_load, lane_specs) = loop {
+                // a sliding layer's ring holds its window beside the widest pass (tile or verify)
+                let pass_rows = tile.max(spec_cfg.as_ref().map_or(1, |s| s.max_rows()));
+                let d = G4Dims::from_spec(&spec, pass_rows, norm)?;
+                if let Some(sc) = spec_cfg.as_mut() {
+                    sc.tile = tile;
+                    sc.check_target(&d)?;
+                }
+                let vl = match &vis_geo {
+                    Some(g) => Some(units::VisLoad::new(g.clone(), &spec, &d, tile)?),
+                    None => None,
+                };
+                let p = G4Plan::build(
+                    &d,
+                    max_ctx,
+                    max_chunks,
+                    tile,
+                    spec_cfg.as_ref(),
+                    vl.as_ref(),
+                    aud_geo.as_ref(),
+                );
+                let ls = if n_lanes > 1 {
+                    Some(lanes_rt::G4LaneSpecs::build(
+                        n_lanes,
+                        &d,
+                        spec_cfg.as_ref(),
+                        &kenv,
+                        &elf_hashes,
+                        max_ctx,
+                        max_chunks,
+                    )?)
+                } else {
+                    None
+                };
+                let (fits, total, est_acts) = if n_lanes > 1 {
+                    let ls_ref = ls.as_ref().expect("lane_specs");
+                    let planned = lanes_rt::plan_multilane_bytes(
+                        &d,
+                        n_lanes,
+                        &p.kv,
+                        &p.rings,
+                        Some(ls_ref),
+                        p.weights_bytes(),
+                        p.act_bytes(),
+                        ws_floor,
+                    )?;
+                    // `--build-cache`: the widest tile (a load that finds it does not fit settles
+                    // on a narrower one and compiles that width's recipes on the card)
+                    let res = match &dev_opt {
+                        Some(_) => lanes_rt::check_multilane_fit(
                             &d,
                             n_lanes,
                             &p.kv,
                             &p.rings,
-                            None,
+                            Some(ls_ref),
                             p.weights_bytes(),
                             p.act_bytes(),
-                            MIN_SHARED_WORKSPACE_BYTES,
+                            ws_floor,
                             free_hbm,
                             HBM_HEADROOM_BYTES,
                         )
-                    } else {
-                        dev.check_plan_fits(total, HBM_HEADROOM_BYTES)
+                        .map(|_| ()),
+                        None => Ok(()),
+                    };
+                    (res, planned.total, planned.act_bytes)
+                } else {
+                    let planned = p.total(ws_floor);
+                    let res = match &dev_opt {
+                        Some(dev) => dev
+                            .check_plan_fits(planned, HBM_HEADROOM_BYTES)
                             .map(|_| ())
-                            .map_err(|e| format!("{e}"))
-                    }
-                }
-                None => Ok(()),
-            };
-            match fits {
-                Ok(()) => break (d, p, vl),
-                Err(e) if tile <= G4_MIN_PREFILL_TILE => {
-                    if n_lanes > 1 {
-                        return Err(e);
-                    }
-                    return Err(format!(
-                        "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}{}) of {:.2} GiB free: {e}",
-                        gib(total),
-                        gib(p.weights_bytes()),
-                        gib(p.kv_bytes()),
-                        gib(p.ring_bytes()),
-                        gib(p.act_bytes()),
-                        gib(MIN_SHARED_WORKSPACE_BYTES),
-                        p.aud.as_ref().map_or(String::new(), |a| format!(
-                            "; the audio encoder's {:.2} GiB of weights and {:.2} GiB of buffers are in these, --audio-max-tokens 0 frees them",
-                            gib(a.weights_bytes()),
-                            gib(a.act_bytes())
-                        )),
-                        gib(free_hbm),
-                    ));
-                }
-                Err(_) => {
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] gemma4: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {}",
+                            .map_err(|e| format!("{e}")),
+                        None => Ok(()),
+                    };
+                    (res, planned, p.act_bytes())
+                };
+                match fits {
+                    Ok(()) => break (d, p, vl, ls),
+                    Err(e) if tile <= G4_MIN_PREFILL_TILE => {
+                        if n_lanes > 1 {
+                            return Err(e);
+                        }
+                        return Err(format!(
+                            "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}{}) of {:.2} GiB free: {e}",
                             gib(total),
-                            gib(p.act_bytes()),
-                            tile / 2
-                        );
+                            gib(p.weights_bytes()),
+                            gib(p.kv_bytes()),
+                            gib(p.ring_bytes()),
+                            gib(est_acts),
+                            gib(ws_floor),
+                            p.aud.as_ref().map_or(String::new(), |a| format!(
+                                "; the audio encoder's {:.2} GiB of weights and {:.2} GiB of buffers are in these, --audio-max-tokens 0 frees them",
+                                gib(a.weights_bytes()),
+                                gib(a.act_bytes())
+                            )),
+                            gib(free_hbm),
+                        ));
                     }
-                    tile /= 2;
+                    Err(_) => {
+                        let next_tile = (tile / 2).max(G4_MIN_PREFILL_TILE);
+                        if cfg.verbose {
+                            eprintln!(
+                                "[gaudium] gemma4: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {next_tile}",
+                                gib(total),
+                                gib(est_acts),
+                            );
+                        }
+                        tile = next_tile;
+                    }
                 }
-            }
-        };
-        let prefill_tile = tile;
+            };
+            let prefill_tile = tile;
 
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Gemma4 weights={} layers={} (global={}, sliding={}, without keys={}) hidden={} heads={}q s={}x{} g={}x{} keqv={} ple={} window={} ring={} norm={:?} max_ctx={} ({} chunks) tile={}",
-                driver_version,
-                gib(free_hbm),
-                gib(total_hbm),
-                if dims.fp8 { "FP8" } else { "BF16" },
-                dims.n_layers,
-                (0..dims.n_layers).filter(|&l| dims.is_global(l)).count(),
-                (0..dims.n_layers).filter(|&l| !dims.is_global(l)).count(),
-                dims.n_layers - dims.first_shared,
-                dims.hid,
-                dims.nh,
-                dims.s_nkv,
-                dims.s_dh,
-                dims.g_nkv,
-                dims.g_dh,
-                dims.keqv,
-                dims.ple,
-                dims.window,
-                dims.ring,
-                dims.norm,
-                max_ctx,
-                max_chunks,
-                prefill_tile,
-            );
-            if let Some(sc) = &spec_cfg {
-                eprintln!("[gaudium] {}", sc.describe(&dims));
-            }
-        }
-
-        // ---- Compile the recipes every request needs, before any device allocation ----
-        let t_comp = Instant::now();
-        let note = |r: &CompiledRecipe| {
             if cfg.verbose {
                 eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    mib(r.ws_size)
+                    "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Gemma4 weights={} layers={} (global={}, sliding={}, without keys={}) hidden={} heads={}q s={}x{} g={}x{} keqv={} ple={} window={} ring={} norm={:?} max_ctx={} ({} chunks) tile={}",
+                    driver_version,
+                    gib(free_hbm),
+                    gib(total_hbm),
+                    if dims.fp8 { "FP8" } else { "BF16" },
+                    dims.n_layers,
+                    (0..dims.n_layers).filter(|&l| dims.is_global(l)).count(),
+                    (0..dims.n_layers).filter(|&l| !dims.is_global(l)).count(),
+                    dims.n_layers - dims.first_shared,
+                    dims.hid,
+                    dims.nh,
+                    dims.s_nkv,
+                    dims.s_dh,
+                    dims.g_nkv,
+                    dims.g_dh,
+                    dims.keqv,
+                    dims.ple,
+                    dims.window,
+                    dims.ring,
+                    dims.norm,
+                    max_ctx,
+                    max_chunks,
+                    prefill_tile,
                 );
-            }
-        };
-        let mut head = build_head_graph(&dims, &elf_hashes)
-            .compile(Arc::clone(&api), &cache, &driver_version)
-            .map_err(|e| format!("compile head: {e}"))?;
-        note(&head);
-        let mut step1 = build_step_graph(&dims, max_ctx, 1, &elf_hashes)
-            .compile(Arc::clone(&api), &cache, &driver_version)
-            .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
-        note(&step1);
-        let mut max_ws = head.ws_size.max(step1.ws_size);
-        // FP8 graphs compile with the persistent-output reuse off, so their intermediates live in
-        // the workspace: compile the widest prefill recipes now, before the workspace is sized.
-        let mut pre_layers: Vec<((G4LayerKind, u64, u64), CompiledRecipe)> = Vec::new();
-        if dims.fp8 {
-            for kind in dims.kinds() {
-                let mut chunk_counts = vec![1u64];
-                if kind.is_global() && max_chunks > 1 {
-                    chunk_counts.push(max_chunks);
+                if let Some(sc) = &spec_cfg {
+                    eprintln!("[gaudium] {}", sc.describe(&dims));
                 }
-                for nch in chunk_counts {
-                    let r = build_layer_graph(&dims, kind, prefill_tile, max_ctx, nch, &elf_hashes)
+            }
+
+            // ---- Compile the recipes every request needs, before any device allocation ----
+            let t_comp = Instant::now();
+            let note = |r: &CompiledRecipe| {
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                        r.name,
+                        r.from_cache,
+                        mib(r.ws_size)
+                    );
+                }
+            };
+            let head = build_head_graph(&dims, &elf_hashes)
+                .compile(Arc::clone(&api), &cache, &driver_version)
+                .map_err(|e| format!("compile head: {e}"))?;
+            note(&head);
+            let step1 = build_step_graph(&dims, max_ctx, 1, &elf_hashes)
+                .compile(Arc::clone(&api), &cache, &driver_version)
+                .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
+            note(&step1);
+            let mut max_ws = head.ws_size.max(step1.ws_size);
+            // FP8 graphs compile with the persistent-output reuse off, so their intermediates live in
+            // the workspace: compile the widest prefill recipes now, before the workspace is sized.
+            let mut pre_layers: Vec<((G4LayerKind, u64, u64), CompiledRecipe)> = Vec::new();
+            if dims.fp8 {
+                for kind in dims.kinds() {
+                    let mut chunk_counts = vec![1u64];
+                    if kind.is_global() && max_chunks > 1 {
+                        chunk_counts.push(max_chunks);
+                    }
+                    for nch in chunk_counts {
+                        let r = build_layer_graph(&dims, kind, prefill_tile, max_ctx, nch, &elf_hashes)
+                            .compile(Arc::clone(&api), &cache, &driver_version)
+                            .map_err(|e| format!("compile prefill layer {kind:?}: {e}"))?;
+                        note(&r);
+                        max_ws = max_ws.max(r.ws_size);
+                        pre_layers.push((recipes::layer_key(kind, prefill_tile, nch), r));
+                    }
+                }
+            }
+            let specrt = match &spec_cfg {
+                Some(sc) => {
+                    let rt = spec::G4SpecRt::prepare(
+                        sc.clone(),
+                        &dims,
+                        max_ctx,
+                        &api,
+                        &cache,
+                        &driver_version,
+                        cfg.verbose,
+                    )?;
+                    max_ws = max_ws.max(rt.max_ws());
+                    Some(rt)
+                }
+                None => None,
+            };
+            // image input: the image path's largest recipes and the decoder's image-tile recipes at
+            // the planned tile, so the shared workspace covers them
+            let mut vision = vis_load
+                .as_ref()
+                .map(|vl| -> Result<vision::run::G4Vision, String> {
+                    let elf = kenv.fingerprint_hashes(vision::graphs::G4V_ELFS)?;
+                    Ok(vision::run::G4Vision::new(vl.geo.clone(), elf))
+                })
+                .transpose()?;
+            let mut pre_vis: Vec<((units::VisRecipe, u64), CompiledRecipe)> = Vec::new();
+            if let (Some(v), Some(vl)) = (vision.as_mut(), vis_load.as_ref()) {
+                max_ws = max_ws.max(v.compile_planned(&api, &cache, &driver_version)?);
+                let mut elf = elf_hashes.clone();
+                elf.extend_from_slice(v.elf());
+                let mut gbs = vec![(
+                    units::VisRecipe::Embed,
+                    vision::graphs::build_embed_vis_graph(&dims, vl.geo.feat_cols, prefill_tile, &elf),
+                )];
+                if vl.bidir {
+                    for (kind, kv) in [
+                        (units::VisRecipe::SlidingExt, false),
+                        (units::VisRecipe::SlidingKv, true),
+                    ] {
+                        gbs.push((kind, build_sliding_vis_graph(&dims, prefill_tile, max_ctx, kv, &elf)));
+                    }
+                }
+                for (kind, gb) in gbs {
+                    let r = gb
                         .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile prefill layer {kind:?}: {e}"))?;
+                        .map_err(|e| format!("compile vision {kind:?}: {e}"))?;
                     note(&r);
                     max_ws = max_ws.max(r.ws_size);
-                    pre_layers.push((recipes::layer_key(kind, prefill_tile, nch), r));
+                    pre_vis.push(((kind, prefill_tile), r));
+                }
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] gemma4 vision: {:?} path, images of up to {} soft tokens, {} per request, feature buffer {} columns, two-way blocks {} (units of up to {} tiles), {:.2} GiB weights + {:.2} GiB buffers",
+                        vl.geo.d.kind,
+                        vision::soft_budget(&vl.geo.spec),
+                        vl.geo.max_tokens,
+                        vl.geo.feat_cols,
+                        vl.bidir,
+                        vl.unit_tiles,
+                        gib(plan.vis.as_ref().map_or(0, |p| p.weights_bytes())),
+                        gib(plan.vis.as_ref().map_or(0, |p| p.act_bytes())),
+                    );
                 }
             }
-        }
-        let specrt = match spec_cfg {
-            Some(sc) => {
-                let rt = spec::G4SpecRt::prepare(
-                    sc,
+            // audio input: the encoder's recipes for the longest clip, so the workspace covers them
+            let mut audio = aud_geo
+                .as_ref()
+                .map(|g| -> Result<audio::run::G4Audio, String> {
+                    let elf = kenv.fingerprint_hashes(audio::graphs::G4A_ELFS)?;
+                    Ok(audio::run::G4Audio::new(g.clone(), elf))
+                })
+                .transpose()?;
+            if let Some(a) = audio.as_mut() {
+                max_ws = max_ws.max(a.compile_planned(&api, &cache, &driver_version)?);
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] gemma4 audio: clips of up to {} soft tokens, {} per request, recipes of up to {} rows, {:.2} GiB weights + {:.2} GiB buffers",
+                        a.geo.budget.clip_tokens,
+                        a.geo.budget.request_tokens,
+                        a.geo.budget.max_rows,
+                        gib(plan.aud.as_ref().map_or(0, |p| p.weights_bytes())),
+                        gib(plan.aud.as_ref().map_or(0, |p| p.act_bytes())),
+                    );
+                }
+            }
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
+                    t_comp.elapsed().as_secs_f64(),
+                    mib(max_ws)
+                );
+            }
+
+            let lane_plan = if let Some(ls) = lane_specs {
+                let lp = lanes_rt::G4LanePlan::prepare(
+                    ls,
                     &dims,
+                    specrt.as_ref().map(|rt| rt.cfg()),
                     max_ctx,
+                    max_chunks,
                     &api,
                     &cache,
                     &driver_version,
                     cfg.verbose,
+                    false,
+                    false,
                 )?;
-                max_ws = max_ws.max(rt.max_ws());
-                Some(rt)
-            }
-            None => None,
-        };
-        // image input: the image path's largest recipes and the decoder's image-tile recipes at
-        // the planned tile, so the shared workspace covers them
-        let mut vision = vis_load
-            .as_ref()
-            .map(|vl| -> Result<vision::run::G4Vision, String> {
-                let elf = kenv.fingerprint_hashes(vision::graphs::G4V_ELFS)?;
-                Ok(vision::run::G4Vision::new(vl.geo.clone(), elf))
-            })
-            .transpose()?;
-        let mut pre_vis: Vec<((units::VisRecipe, u64), CompiledRecipe)> = Vec::new();
-        if let (Some(v), Some(vl)) = (vision.as_mut(), vis_load.as_ref()) {
-            max_ws = max_ws.max(v.compile_planned(&api, &cache, &driver_version)?);
-            let mut elf = elf_hashes.clone();
-            elf.extend_from_slice(v.elf());
-            let mut gbs = vec![(
-                units::VisRecipe::Embed,
-                vision::graphs::build_embed_vis_graph(&dims, vl.geo.feat_cols, prefill_tile, &elf),
-            )];
-            if vl.bidir {
-                for (kind, kv) in [
-                    (units::VisRecipe::SlidingExt, false),
-                    (units::VisRecipe::SlidingKv, true),
-                ] {
-                    gbs.push((kind, build_sliding_vis_graph(&dims, prefill_tile, max_ctx, kv, &elf)));
+                max_ws = max_ws.max(lp.max_ws);
+                Some(lp)
+            } else {
+                None
+            };
+
+            // ---- Exact arena sizes and post-compile fit check (retry smaller tile if needed) ----
+            let ws_bytes = align_up(max_ws.max(ws_floor), 256);
+            let weights_bytes = plan.weights_bytes();
+            let single_act_bytes = plan.act_bytes();
+            let (kv_bytes, ring_bytes, act_bytes, planned_total) = if n_lanes > 1 {
+                let lp = lane_plan.as_ref().expect("lane_plan");
+                let ml = if dev_opt.is_some() {
+                    match lanes_rt::check_multilane_fit(
+                        &dims,
+                        n_lanes,
+                        &plan.kv,
+                        &plan.rings,
+                        Some(&lp.specs),
+                        weights_bytes,
+                        single_act_bytes,
+                        ws_bytes,
+                        free_hbm,
+                        HBM_HEADROOM_BYTES,
+                    ) {
+                        Ok(ml) => ml,
+                        Err(_) if prefill_tile > G4_MIN_PREFILL_TILE && ws_bytes > ws_floor => {
+                            let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
+                            if cfg.verbose {
+                                eprintln!(
+                                    "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
+                                    mib(ws_bytes),
+                                );
+                            }
+                            ws_floor = ws_bytes;
+                            tile = next_tile;
+                            continue 'tile_fit;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    lanes_rt::plan_multilane_bytes(
+                        &dims,
+                        n_lanes,
+                        &plan.kv,
+                        &plan.rings,
+                        Some(&lp.specs),
+                        weights_bytes,
+                        single_act_bytes,
+                        ws_bytes,
+                    )?
+                };
+                (ml.kv_bytes, ml.ring_bytes, ml.act_bytes, ml.total)
+            } else {
+                let kv_bytes = plan.kv_bytes();
+                let ring_bytes = plan.ring_bytes();
+                let act_bytes = single_act_bytes;
+                let planned_total = plan.total(ws_bytes);
+                if let Some(dev) = &dev_opt {
+                    if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
+                        if prefill_tile > G4_MIN_PREFILL_TILE && ws_bytes > ws_floor {
+                            let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
+                            if cfg.verbose {
+                                eprintln!(
+                                    "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
+                                    mib(ws_bytes),
+                                );
+                            }
+                            ws_floor = ws_bytes;
+                            tile = next_tile;
+                            continue 'tile_fit;
+                        }
+                        return Err(format!("HBM plan check failed: {e}"));
+                    }
                 }
-            }
-            for (kind, gb) in gbs {
-                let r = gb
-                    .compile(Arc::clone(&api), &cache, &driver_version)
-                    .map_err(|e| format!("compile vision {kind:?}: {e}"))?;
-                note(&r);
-                max_ws = max_ws.max(r.ws_size);
-                pre_vis.push(((kind, prefill_tile), r));
-            }
-            if cfg.verbose {
-                eprintln!(
-                    "[gaudium] gemma4 vision: {:?} path, images of up to {} soft tokens, {} per request, feature buffer {} columns, two-way blocks {} (units of up to {} tiles), {:.2} GiB weights + {:.2} GiB buffers",
-                    vl.geo.d.kind,
-                    vision::soft_budget(&vl.geo.spec),
-                    vl.geo.max_tokens,
-                    vl.geo.feat_cols,
-                    vl.bidir,
-                    vl.unit_tiles,
-                    gib(plan.vis.as_ref().map_or(0, |p| p.weights_bytes())),
-                    gib(plan.vis.as_ref().map_or(0, |p| p.act_bytes())),
-                );
-            }
-        }
-        // audio input: the encoder's recipes for the longest clip, so the workspace covers them
-        let mut audio = aud_geo
-            .as_ref()
-            .map(|g| -> Result<audio::run::G4Audio, String> {
-                let elf = kenv.fingerprint_hashes(audio::graphs::G4A_ELFS)?;
-                Ok(audio::run::G4Audio::new(g.clone(), elf))
-            })
-            .transpose()?;
-        if let Some(a) = audio.as_mut() {
-            max_ws = max_ws.max(a.compile_planned(&api, &cache, &driver_version)?);
-            if cfg.verbose {
-                eprintln!(
-                    "[gaudium] gemma4 audio: clips of up to {} soft tokens, {} per request, recipes of up to {} rows, {:.2} GiB weights + {:.2} GiB buffers",
-                    a.geo.budget.clip_tokens,
-                    a.geo.budget.request_tokens,
-                    a.geo.budget.max_rows,
-                    gib(plan.aud.as_ref().map_or(0, |p| p.weights_bytes())),
-                    gib(plan.aud.as_ref().map_or(0, |p| p.act_bytes())),
-                );
-            }
-        }
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
-                t_comp.elapsed().as_secs_f64(),
-                mib(max_ws)
+                (kv_bytes, ring_bytes, act_bytes, planned_total)
+            };
+            break 'tile_fit (
+                dims,
+                plan,
+                vis_load,
+                prefill_tile,
+                head,
+                step1,
+                pre_layers,
+                specrt,
+                vision,
+                pre_vis,
+                audio,
+                lane_plan,
+                ws_bytes,
+                weights_bytes,
+                kv_bytes,
+                ring_bytes,
+                act_bytes,
+                planned_total,
             );
-        }
-
-        let lane_plan = if n_lanes > 1 {
-            let lp = lanes_rt::G4LanePlan::prepare(
-                n_lanes,
-                &dims,
-                specrt.as_ref().map(|rt| rt.cfg()),
-                &kenv,
-                &elf_hashes,
-                max_ctx,
-                max_chunks,
-                &api,
-                &cache,
-                &driver_version,
-                cfg.verbose,
-                false,
-                false,
-            )?;
-            max_ws = max_ws.max(lp.max_ws);
-            Some(lp)
-        } else {
-            None
         };
-
-        // ---- Exact arena sizes, final fit check, allocation, seal ----
-        let ws_bytes = align_up(max_ws.max(MIN_SHARED_WORKSPACE_BYTES), 256);
-        let weights_bytes = plan.weights_bytes();
-        let kv_bytes = plan.kv_bytes().saturating_mul(served_lanes);
-        let ring_bytes = plan.ring_bytes().saturating_mul(served_lanes);
-        let single_act_bytes = plan.act_bytes();
-        let act_bytes =
-            single_act_bytes.saturating_add(lane_plan.as_ref().map_or(0, |lp| lp.act_bytes()));
-        let planned_total = weights_bytes
-            .saturating_add(kv_bytes)
-            .saturating_add(ring_bytes)
-            .saturating_add(act_bytes)
-            .saturating_add(ws_bytes);
         let mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             specrt.is_some(),
@@ -2714,20 +2841,7 @@ impl Gemma4Engine {
         if cfg.verbose && mem_report_ok {
             mem_report.log_plan();
         }
-        if n_lanes > 1 {
-            lanes_rt::check_multilane_fit(
-                &dims,
-                n_lanes,
-                &plan.kv,
-                &plan.rings,
-                lane_plan.as_ref(),
-                weights_bytes,
-                single_act_bytes,
-                ws_bytes,
-                free_hbm,
-                HBM_HEADROOM_BYTES,
-            )?;
-        }
+        // Fit checks already ran inside `'tile_fit`; retain device-level sanity check before alloc.
         dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
             .map_err(|e| format!("HBM plan check failed: {e}"))?;
         if cfg.verbose {

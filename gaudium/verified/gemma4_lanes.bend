@@ -595,3 +595,230 @@ def g4l_dflash_assist_exclusive(c, v, dv):
   match c:
     case True{}: {==}
     case False{}: {==}
+
+# ============================================================================
+# 7. Batched Speculative Step Context Boundary & RoPE Headroom
+# ============================================================================
+
+# Whether a speculative verify-and-draft step starting at `cursor` (`verify_rows` target rows,
+# followed by `draft_k` drafter passes at `cursor_out <= cursor + verify_rows`) fits inside `max_ctx`.
+# When `draft_k > 0`, Assistant passes read `rope_c[cursor_out]`, whose valid indices are
+# `0..max_ctx`, so `cursor + verify_rows < max_ctx` is mandatory; `draft_k == 0` reads no RoPE
+# for next drafts and only requires `cursor + verify_rows <= max_ctx`.
+def g4l_spec_step_fits(+cursor: Nat, +verify_rows: Nat, +draft_k: Nat, +max_ctx: Nat) -> Bool:
+  +rem = Nat.sub(max_ctx, cursor)
+  room_ok = Bool.pick(Bool, Nat.is_gt(draft_k, 0n), Nat.is_lt(verify_rows, rem), Nat.is_le(verify_rows, rem))
+  Bool.and(Nat.is_le(cursor, max_ctx), Bool.and(Nat.is_gt(verify_rows, 0n), room_ok))
+
+def g4l_spec_add_sub_eq(+c: Nat, +m: Nat, hc: {Nat.is_le(c, m) == True{} : Bool}) -> {Nat.add(c, Nat.sub(m, c)) == m : Nat}:
+  Equal.trans(Nat, Nat.add(c, Nat.sub(m, c)), Nat.add(Nat.sub(m, c), c), m, L.nat_add_comm(c, Nat.sub(m, c)), L.nat_sub_add_cancel(m, c, hc))
+
+def g4l_spec_draft_headroom.go(
+  +c: Nat,
+  +v: Nat,
+  +kd_m1: Nat,
+  +m: Nat,
+  bcm: Bool,
+  ebcm: {bcm == Nat.is_le(c, m) : Bool},
+  bv: Bool,
+  ebv: {bv == Nat.is_gt(v, 0n) : Bool},
+  blt: Bool,
+  eblt: {blt == Nat.is_lt(v, Nat.sub(m, c)) : Bool}
+) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}:
+  match bcm bv blt:
+    case False{} _ _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case True{} False{} _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case True{} True{} False{}:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      %eblt : {Bool.or(Bool.not(_), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case True{} True{} True{}:
+      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
+      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(v, Nat.sub(m, c)), eblt)
+      +hlt_sum = L.nat_add_lt_l(c, v, Nat.sub(m, c), hlt)
+      +hlt_m = L.nat_lt_subst_r(Nat.add(c, v), Nat.add(c, Nat.sub(m, c)), m, g4l_spec_add_sub_eq(c, m, hc), hlt_sum)
+      %Equal.sym(Bool, Nat.is_lt(Nat.add(c, v), m), True{}, hlt_m) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)))
+
+# promise: when draft_k > 0, an admitted batched speculative step keeps cursor + verify_rows strictly below max_ctx so draft passes stay inside the RoPE table.
+# harm: cursor_out = cursor + verify_rows equals max_ctx and indexes past the end of rope_c/rope_s during Assistant drafter passes.
+# catches: g4l_spec_step_fits uses Nat.is_le(verify_rows, rem) when draft_k > 0 instead of Nat.is_lt(verify_rows, rem)
+law g4l_spec_step_draft_needs_rope_headroom:
+  for +c: Nat
+  for +v: Nat
+  for +kd_m1: Nat
+  for +m: Nat
+  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kd_m1, m)), Nat.is_lt(Nat.add(c, v), m)) == True{} : Bool}
+
+def g4l_spec_step_draft_needs_rope_headroom(c, v, kd_m1, m):
+  g4l_spec_draft_headroom.go(c, v, kd_m1, m, Nat.is_le(c, m), {==}, Nat.is_gt(v, 0n), {==}, Nat.is_lt(v, Nat.sub(m, c)), {==})
+
+def g4l_spec_verify_bound.aux(
+  +c: Nat,
+  +v: Nat,
+  +m: Nat,
+  hc: {Nat.is_le(c, m) == True{} : Bool},
+  hle: {Nat.is_le(v, Nat.sub(m, c)) == True{} : Bool}
+) -> {Nat.is_le(Nat.add(c, v), m) == True{} : Bool}:
+  +hle_sum = L.nat_add_le_mono(c, c, v, Nat.sub(m, c), L.nat_le_refl(c), hle)
+  L.nat_le_subst_r(Nat.add(c, v), Nat.add(c, Nat.sub(m, c)), m, g4l_spec_add_sub_eq(c, m, hc), hle_sum)
+
+def g4l_spec_verify_bound.go(
+  +c: Nat,
+  +v: Nat,
+  +k: Nat,
+  +m: Nat,
+  bcm: Bool,
+  ebcm: {bcm == Nat.is_le(c, m) : Bool},
+  bv: Bool,
+  ebv: {bv == Nat.is_gt(v, 0n) : Bool},
+  blt: Bool,
+  eblt: {blt == Nat.is_lt(v, Nat.sub(m, c)) : Bool},
+  ble: Bool,
+  eble: {ble == Nat.is_le(v, Nat.sub(m, c)) : Bool}
+) -> {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}:
+  match k bcm bv blt ble:
+    case 0n False{} _ _ _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 1n+_ False{} _ _ _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 0n True{} False{} _ _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_le(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 1n+_ True{} False{} _ _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 0n True{} True{} _ False{}:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_le(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_le(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %eble : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 0n True{} True{} _ True{}:
+      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
+      +hle = Equal.sym(Bool, True{}, Nat.is_le(v, Nat.sub(m, c)), eble)
+      +hm = g4l_spec_verify_bound.aux(c, v, m, hc, hle)
+      %Equal.sym(Bool, Nat.is_le(Nat.add(c, v), m), True{}, hm) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 0n, m)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 0n, m)))
+    case 1n+_ True{} True{} False{} _:
+      %ebcm : {Bool.or(Bool.not(Bool.and(_, Bool.and(Nat.is_gt(v, 0n), Nat.is_lt(v, Nat.sub(m, c))))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %ebv : {Bool.or(Bool.not(Bool.and(_, Nat.is_lt(v, Nat.sub(m, c)))), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      %eblt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+      {==}
+    case 1n+kp True{} True{} True{} _:
+      +hc = Equal.sym(Bool, True{}, Nat.is_le(c, m), ebcm)
+      +hlt = Equal.sym(Bool, True{}, Nat.is_lt(v, Nat.sub(m, c)), eblt)
+      +hm = g4l_spec_verify_bound.aux(c, v, m, hc, L.nat_lt_imp_le(v, Nat.sub(m, c), hlt))
+      %Equal.sym(Bool, Nat.is_le(Nat.add(c, v), m), True{}, hm) : {Bool.or(Bool.not(g4l_spec_step_fits(c, v, 1n+kp, m)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(g4l_spec_step_fits(c, v, 1n+kp, m)))
+
+# promise: every admitted batched speculative step keeps cursor + verify_rows within max_ctx.
+# harm: verify tokens overrun max_ctx KV/RoPE bounds even when draft_k == 0.
+# catches: g4l_spec_step_fits omits Nat.is_le(verify_rows, rem) when draft_k == 0n
+law g4l_spec_step_verify_within_ctx:
+  for +c: Nat
+  for +v: Nat
+  for +k: Nat
+  for +m: Nat
+  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, k, m)), Nat.is_le(Nat.add(c, v), m)) == True{} : Bool}
+
+def g4l_spec_step_verify_within_ctx(c, v, k, m):
+  g4l_spec_verify_bound.go(c, v, k, m, Nat.is_le(c, m), {==}, Nat.is_gt(v, 0n), {==}, Nat.is_lt(v, Nat.sub(m, c)), {==}, Nat.is_le(v, Nat.sub(m, c)), {==})
+
+# promise: a degenerate step with zero verify rows is always refused.
+# harm: empty step dispatch stalls cursor progress or launches a zero-row kernel step.
+# catches: g4l_spec_step_fits drops the Nat.is_gt(verify_rows, 0n) guard
+law g4l_spec_step_refuses_zero_rows:
+  for +c: Nat
+  for +k: Nat
+  for +m: Nat
+  {g4l_spec_step_fits(c, 0n, k, m) == False{} : Bool}
+
+def g4l_spec_step_refuses_zero_rows.go(
+  +c: Nat,
+  +k: Nat,
+  +m: Nat,
+  bcm: Bool,
+  ebcm: {bcm == Nat.is_le(c, m) : Bool}
+) -> {g4l_spec_step_fits(c, 0n, k, m) == False{} : Bool}:
+  match bcm:
+    case False{}:
+      +rk = Bool.pick(Bool, Nat.is_gt(k, 0n), Nat.is_lt(0n, Nat.sub(m, c)), Nat.is_le(0n, Nat.sub(m, c)))
+      %ebcm : {Bool.and(_, Bool.and(False{}, rk)) == False{} : Bool}
+      {==}
+    case True{}:
+      +rk = Bool.pick(Bool, Nat.is_gt(k, 0n), Nat.is_lt(0n, Nat.sub(m, c)), Nat.is_le(0n, Nat.sub(m, c)))
+      %ebcm : {Bool.and(_, Bool.and(False{}, rk)) == False{} : Bool}
+      {==}
+
+def g4l_spec_step_refuses_zero_rows(c, k, m):
+  g4l_spec_step_refuses_zero_rows.go(c, k, m, Nat.is_le(c, m), {==})
+
+def g4l_sub_add_add(+c: Nat, +a: Nat, +b: Nat) -> {Nat.sub(Nat.add(Nat.add(c, a), b), c) == Nat.add(a, b) : Nat}:
+  %Equal.sym(Nat, Nat.add(Nat.add(c, a), b), Nat.add(c, Nat.add(a, b)), L.nat_add_assoc(c, a, b)) : {Nat.sub(_, c) == Nat.add(a, b) : Nat}
+  g4l_sub_add_exact(c, Nat.add(a, b))
+
+# promise: when cursor + verify_rows + draft_k + 1 + slack <= max_ctx, a speculative verify-and-draft step is admitted.
+# harm: speculative steps are blocked unnecessarily even with full verify, draft, and RoPE headroom inside max_ctx.
+# catches: g4l_spec_step_fits returns False{} unconditionally or refuses draft_k > 0
+law g4l_spec_step_draft_accepts_room:
+  for +c: Nat
+  for +vp: Nat
+  for +kd_m1: Nat
+  for +slack: Nat
+  {g4l_spec_step_fits(c, 1n+vp, 1n+kd_m1, Nat.add(Nat.add(c, 1n+vp), Nat.add(1n+kd_m1, 1n+slack))) == True{} : Bool}
+
+def g4l_spec_step_draft_accepts_room(c, vp, kd_m1, slack):
+  +tail = Nat.add(1n+kd_m1, 1n+slack)
+  +m = Nat.add(Nat.add(c, 1n+vp), tail)
+  +hle = L.nat_le_add_add(c, 1n+vp, tail)
+  +hsub = g4l_sub_add_add(c, 1n+vp, tail)
+  +hlt0 = L.nat_lt_subst_l(Nat.add(1n+vp, 0n), 1n+vp, Nat.add(1n+vp, tail), L.nat_add_zero_r(1n+vp), L.nat_add_lt_l(1n+vp, 0n, tail, {==}))
+  +hlt = L.nat_lt_subst_r(1n+vp, Nat.add(1n+vp, tail), Nat.sub(m, c), Equal.sym(Nat, Nat.sub(m, c), Nat.add(1n+vp, tail), hsub), hlt0)
+  %Equal.sym(Bool, Nat.is_le(c, m), True{}, hle) : {Bool.and(_, Bool.and(True{}, Nat.is_lt(1n+vp, Nat.sub(m, c)))) == True{} : Bool}
+  hlt
+
+# ============================================================================
+# 8. Lane Activation Arena Size
+# ============================================================================
+
+# Total lane activation arena bytes allocated across `lanes` lanes: shared batched step I/O
+# and activation scratch plus `(lanes - 1)` extra copies of per-lane speculative state buffers.
+# rusty-bends: total
+def g4l_lane_act_bytes(+io_bytes: Nat, +step_act_bytes: Nat, +sp_per_lane_bytes: Nat, +lanes: Nat) -> Nat:
+  Nat.add(Nat.add(io_bytes, step_act_bytes), Nat.mul(sp_per_lane_bytes, Nat.sub(lanes, 1n)))
+
+# promise: the lane activation arena covers shared I/O, step scratch, and (lanes - 1) extra per-lane speculative state copies.
+# harm: omitting extra lane copies or using max instead of sum under-allocates g4_act_arena and overflows during lane suballocation.
+# catches: g4l_lane_act_bytes drops Nat.mul(sp_per_lane_bytes, Nat.sub(lanes, 1n)) or replaces addition with Nat.max
+law g4l_lane_act_covers_all:
+  for +io: Nat
+  for +act: Nat
+  for +sp: Nat
+  for +lanes: Nat
+  {Nat.is_le(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))), g4l_lane_act_bytes(io, act, sp, lanes)) == True{} : Bool}
+
+def g4l_lane_act_covers_all(io, act, sp, lanes):
+  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))))
+
+# promise: the lane activation arena adds no extra bytes beyond I/O, step scratch, and (lanes - 1) per-lane speculative copies.
+# harm: lane activation sizing diverges from the multi-lane HBM fit plan and MemReport reconciliation.
+# catches: g4l_lane_act_bytes multiplies sp_per_lane_bytes by lanes instead of Nat.sub(lanes, 1n)
+law g4l_lane_act_within_sum:
+  for +io: Nat
+  for +act: Nat
+  for +sp: Nat
+  for +lanes: Nat
+  {Nat.is_le(g4l_lane_act_bytes(io, act, sp, lanes), Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n)))) == True{} : Bool}
+
+def g4l_lane_act_within_sum(io, act, sp, lanes):
+  L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, Nat.sub(lanes, 1n))))
