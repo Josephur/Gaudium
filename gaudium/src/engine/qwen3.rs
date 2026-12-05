@@ -2713,7 +2713,7 @@ impl Qwen3Engine {
                     base_plan.fixed.rope_table_bytes > 0,
                 );
                 return Err(format!(
-                    "--parallel {n_lanes} at {max_ctx} tokens per lane does not fit: each lane needs {:.2} GiB (K/V caches and DeltaNet state), the shared part (weights, step buffers, workspace) {:.2} GiB, together {:.2} GiB of the {:.2} GiB the card has usable, {:.2} GiB short. At this context {fit} lane(s) fit; or lower the context per lane (--max-ctx / --model-ctx)",
+                    "--parallel {n_lanes} at {max_ctx} tokens per lane does not fit: each lane needs {:.2} GiB (K/V caches and DeltaNet state), the shared part (weights, step buffers, workspace) {:.2} GiB, together {:.2} GiB of the {:.2} GiB the card has usable, {:.2} GiB short. At this context at least {fit} lane(s) fit (conservative estimate using {n_lanes}-lane shared buffers and workspace; --parallel 1 needs no batched lane buffers); or lower the context per lane (--max-ctx / --model-ctx)",
                     gib(lane_bytes),
                     gib(shared),
                     gib(shared.saturating_add(lane_bytes.saturating_mul(n_lanes as u64))),
