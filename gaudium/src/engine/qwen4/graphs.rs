@@ -89,6 +89,11 @@ pub const QWEN4_BASE_ELFS: &[&str] = &[
     // MoE
     "GAUDIUM_MOEROUTESG_ELF",
     "GAUDIUM_MOEACT_ELF",
+    "GAUDIUM_MOEIDXGU_ELF",
+    "GAUDIUM_MOEIDXGU8_ELF",
+    "GAUDIUM_MOEIDXDN_ELF",
+    "GAUDIUM_MOEIDXDN8_ELF",
+    "GAUDIUM_MOEIDXSUM_ELF",
 ];
 
 /// Returns all kernel ELF env-var keys required for a Qwen4 configuration (and optional DFlash2).

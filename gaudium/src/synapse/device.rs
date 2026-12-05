@@ -887,6 +887,39 @@ impl HpuDevice {
         unsafe { self.sync_stream(self.d2h) }
     }
 
+    /// Enqueues a batch of host-to-device transfers from `src` directly on the compute stream,
+    /// ordered ahead of subsequent recipe launches without a host synchronisation barrier.
+    pub fn enqueue_h2d_compute_batch(
+        &self,
+        src: &PinnedBuf,
+        xfers: &[(usize, usize, u64)],
+    ) -> Result<(), SynapseError> {
+        self.guard
+            .check_dma()
+            .map_err(|e| SynapseError::Guard(format!("h2d refused: {e:?}")))?;
+        for &(off, bytes, dst_hbm) in xfers {
+            if bytes == 0 {
+                continue;
+            }
+            if off.checked_add(bytes).is_none_or(|end| end > src.len) {
+                return Err(SynapseError::InvalidArg(format!(
+                    "enqueue_h2d_compute_batch: {bytes} bytes at {off} > pinned capacity {}",
+                    src.len
+                )));
+            }
+            syn_check("synMemCopyAsync(H2D compute)", unsafe {
+                (self.api.syn_mem_copy_async)(
+                    self.compute,
+                    (src.ptr as u64) + (off as u64),
+                    bytes as u64,
+                    dst_hbm,
+                    SynDmaDir::HostToDram as u32,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Enqueues a device-to-host copy of `bytes` from `src_hbm` into `dst[dst_off..]` on the
     /// compute stream, ordered with the recipe launches of that stream: it reads what the launch
     /// enqueued before it wrote, and a launch enqueued after it writes only once it is done. NOT

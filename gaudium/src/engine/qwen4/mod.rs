@@ -3837,6 +3837,17 @@ impl Qwen4Engine {
         let fast_greedy_tok = (params.temperature <= 0.0 && params.logprobs.is_none())
             .then(|| self.addrs.scratch("tokens"))
             .transpose()?;
+        let dec_ids_addr = self.addrs.scratch("ids")?;
+        let dec_cur_addr = self.addrs.scratch("cursor")?;
+        let dec_ple_addrs: Vec<u64> = match &self.ple {
+            Some(p) => p
+                .tables
+                .iter()
+                .map(|(l, _)| self.addrs.scratch(&format!("L{l}_ple_emb")))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
+        let mut dec_xfers: Vec<(usize, usize, u64)> = Vec::with_capacity(2 + dec_ple_addrs.len());
         let decode_input = |gen: &Vec<i32>| prompt_len + gen.len() as u64 - 1;
         while !use_spec && !stopped_by_eos && budget.remaining() > 0 {
             if is_cancelled() {
@@ -3844,7 +3855,31 @@ impl Qwen4Engine {
                 break;
             }
             let cursor = decode_input(&generated);
-            self.upload_step_inputs(&[cur], cursor, &[], &mut ctx, true)?;
+            // Stage H2D inputs at offset IO_ALIGN (leaving [0..4) reserved for enqueue_d2h_compute)
+            // and enqueue them directly on the compute stream so no host DMA sync sits before launch.
+            dec_xfers.clear();
+            {
+                let buf = self.stage_io.as_mut_slice();
+                let mut off = IO_ALIGN;
+                buf[off..off + 4].copy_from_slice(&cur.to_le_bytes());
+                dec_xfers.push((off, 4, dec_ids_addr));
+                off += IO_ALIGN;
+                buf[off..off + 4].copy_from_slice(&(cursor as i32).to_le_bytes());
+                dec_xfers.push((off, 4, dec_cur_addr));
+                off += IO_ALIGN;
+                if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
+                    let nbytes = p.dim * 2;
+                    for ((_, table), &addr) in p.tables.iter().zip(&dec_ple_addrs) {
+                        table.lookup_bf16_bytes(c, &[cur], &mut buf[off..off + nbytes])?;
+                        dec_xfers.push((off, nbytes, addr));
+                        off += nbytes.div_ceil(IO_ALIGN) * IO_ALIGN;
+                    }
+                    c.advance(&[cur]);
+                }
+            }
+            self.dev
+                .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
+                .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, steps, false)?;
             }
@@ -4991,7 +5026,8 @@ mod tests {
             tot_fp8 as f64 / (1u64 << 30) as f64,
         );
 
-        // Verify decode step and native MTP verify graphs use moe_hf8 on trunk and moe_bf16 on MTP
+        // Verify decode step uses direct TPC indexed FP8 MoE on trunk (zero moe_bf16 / moe_hf8),
+        // while prefill T=64 uses moe_hf8 with static EW_int_sa.
         let step_fp8 = build_q4_decode_step_graph(&fp8_spec, 4096, 1, &[]);
         let specs = step_fp8.persistent_tensor_specs();
         let find = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
@@ -4999,7 +5035,6 @@ mod tests {
         assert_eq!(find("L0_EW3").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
         assert_eq!(find("L0_EW12_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_EW3_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
-        assert_eq!(find("L0_EW_int_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_W_qkvz").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
         assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
@@ -5008,13 +5043,31 @@ mod tests {
         assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(
-            step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
             fp8_spec.n_layers as usize
+        );
+        assert_eq!(
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_dn_fp8").count(),
+            fp8_spec.n_layers as usize
+        );
+        assert_eq!(
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_sum").count(),
+            fp8_spec.n_layers as usize
+        );
+        assert_eq!(
+            step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            0
         );
         assert_eq!(
             step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
             0
         );
+        let pf_fp8 = build_q4_prefill_gdn_layer_graph(&fp8_spec, 64, &[]);
+        assert_eq!(
+            pf_fp8.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            1
+        );
+        assert!(pf_fp8.persistent_tensor_specs().iter().any(|s| s.0 == "L_EW_int_sa"));
 
         // Native MTP FP8 report: zero unclassified, MTP layer stays BF16
         fp8_spec.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 1;

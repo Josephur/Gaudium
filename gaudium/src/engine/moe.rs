@@ -889,6 +889,105 @@ fn append_routed_experts_amax(
     );
 }
 
+/// Maximum batch rows for direct 24-TPC indexed routed-MoE matvec (covers K=0 decode and
+/// speculative verify widths; wider prefill tiles use the MME `moe_bf16` / `moe_hf8` node).
+pub const Q4_TPC_MOE_MAX_ROWS: u64 = 32;
+/// Maximum `hidden` / `moe_intermediate` width staged in static VLM by `moe_idx_gaudi2.c` (`32 * 128`).
+pub const Q4_TPC_MOE_VLM_CAP: u64 = 4096;
+
+/// Direct 24-TPC indexed routed-MoE pass (`gaudium_moe_idx_gu[_fp8]` -> `gaudium_moe_idx_dn[_fp8]`
+/// -> `gaudium_moe_idx_sum`) reading only the `K` selected experts from the stacked `EW12` / `EW3`
+/// tensors in place and fusing the shared-expert residual add `mo + r -> sr`.
+#[allow(clippy::too_many_arguments)]
+fn append_tpc_indexed_experts(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    fp8: bool,
+) {
+    let hid = spec.hidden;
+    let ne = spec.n_experts;
+    let ek = spec.experts_per_tok;
+    let ef = spec.moe_intermediate;
+    let act = gb.add_intermediate(format!("{lpfx}idx_act"), SynDataType::Float, &[ef, ek, t]);
+    let yp = gb.add_intermediate(format!("{lpfx}idx_yp"), SynDataType::Float, &[hid, ek, t]);
+    if fp8 {
+        let ew12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12"),
+            SynDataType::Fp8_143,
+            &[hid, 2 * ef, ne],
+        );
+        let s12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12_scale"),
+            SynDataType::Float,
+            &[2 * ef, ne],
+        );
+        let ew3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3"),
+            SynDataType::Fp8_143,
+            &[ef, hid, ne],
+        );
+        let s3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3_scale"),
+            SynDataType::Float,
+            &[hid, ne],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_gu_fp8",
+            format!("{lpfx}moe_idx_gu"),
+            &[h2, rid, ew12, s12],
+            &[act],
+            &[],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_dn_fp8",
+            format!("{lpfx}moe_idx_dn"),
+            &[act, rid, ew3, s3],
+            &[yp],
+            &[],
+        );
+    } else {
+        let ew12 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW12"),
+            SynDataType::Bf16,
+            &[hid, 2 * ef, ne],
+        );
+        let ew3 = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}EW3"),
+            SynDataType::Bf16,
+            &[ef, hid, ne],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_gu",
+            format!("{lpfx}moe_idx_gu"),
+            &[h2, rid, ew12],
+            &[act],
+            &[],
+        );
+        gb.add_node(
+            "gaudium_moe_idx_dn",
+            format!("{lpfx}moe_idx_dn"),
+            &[act, rid, ew3],
+            &[yp],
+            &[],
+        );
+    }
+    gb.add_node(
+        "gaudium_moe_idx_sum",
+        format!("{lpfx}moe_idx_sum"),
+        &[yp, rw, mo],
+        &[sr],
+        &[],
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer(
     gb: &mut GraphBuilder,
@@ -1002,21 +1101,45 @@ pub(crate) fn append_moe_sublayer_with(
     let mut mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
 
     if routed && include_routed {
-        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-        match moe_mode {
-            crate::verified::Q4MoeMode::Q4MoeHf8Static => {
-                append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
+        let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
+        let align = if fp8_routed { 256 } else { 128 };
+        let all_resident = spec.moe_slots.spill(ne).is_none()
+            && !trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
+        let use_tpc_idx = all_resident
+            && spec.family == ModelFamily::Qwen4Moe
+            && crate::verified::q4_use_tpc_indexed_moe(
+                routed,
+                keep_cal,
+                t,
+                Q4_TPC_MOE_MAX_ROWS,
+                hid,
+                ef,
+                ek,
+                ne,
+                align,
+                Q4_TPC_MOE_VLM_CAP,
+            );
+        if use_tpc_idx {
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            append_tpc_indexed_experts(gb, spec, h2, rid, rw, mo, sr, wpfx, lpfx, t, fp8_routed);
+            mo = sr;
+        } else {
+            let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+            match moe_mode {
+                crate::verified::Q4MoeMode::Q4MoeHf8Static => {
+                    append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
+                }
+                crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
+                    append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
+                }
+                crate::verified::Q4MoeMode::Q4MoeBf16 => {
+                    append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
+                }
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
-                append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
-            }
-            crate::verified::Q4MoeMode::Q4MoeBf16 => {
-                append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
-            }
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
+            mo = sr;
         }
-        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
-        gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
-        mo = sr;
     }
 
     mo
