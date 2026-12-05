@@ -3422,6 +3422,9 @@ pub(super) fn decode(
             gdn_parity,
         );
     }
+    if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+        return Err("speculative decode: device or staging buffer unavailable after an unconfirmed drain".into());
+    }
     let t_decode = Instant::now();
     let first_tok = *generated.last().expect("prefill produced the first token");
     let n0 = generated.len();
@@ -3634,7 +3637,7 @@ pub(super) fn decode(
         let rt = eng.specdec.as_ref().unwrap();
         [rt.addr["sp_ids0"], rt.addr["sp_ids1"]]
     };
-    let events = if depth > 1 {
+    let mut events = if depth > 1 {
         let mk = || {
             eng.dev
                 .create_event(false)
@@ -3715,21 +3718,38 @@ pub(super) fn decode(
     let mut last_done = Instant::now();
     // [step] completion-interval sums per verify width (verbose report)
     let mut width_ms: BTreeMap<u64, (f64, u64)> = BTreeMap::new();
-    // From here on a launch may be queued: every error path drains the device before returning.
-    macro_rules! tryd {
-        ($e:expr) => {
-            match $e {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = eng.dev.sync_all();
-                    return Err(e);
+    // From here on a launch may be queued: every error or unwind drains the device first.
+    fn drain_or_preserve_spec(
+        eng: &mut Qwen3Engine,
+        events: &mut Option<[crate::synapse::device::DeviceEvent; 2]>,
+    ) -> Result<(), crate::synapse::ffi::SynapseError> {
+        let res = eng.dev.sync_all();
+        if res.is_err() || eng.dev.is_undrained() {
+            eng.preserve_resources_for_teardown();
+            if let Some(evs) = events.as_mut() {
+                for ev in evs {
+                    ev.leak_for_device_teardown();
                 }
             }
-        };
+        }
+        res
     }
-
     let defer = std::env::var("GAUDIUM_SPEC_DEFER").as_deref() == Ok("1");
-    loop {
+    let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+        macro_rules! tryd {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Err(se) = drain_or_preserve_spec(eng, &mut events) {
+                            return Err(format!("{e}; stream drain failed ({se})"));
+                        }
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        loop {
         // ---- enqueue ----
         while flights.len() < depth
             && crate::verified::spec_submit_ready(defer, !flights.is_empty())
@@ -3891,9 +3911,11 @@ pub(super) fn decode(
         let emitted = tryd!(read_i32s(eng, emit_addr[f.p], t as usize));
         let n_emit = emitted.iter().take_while(|&&v| v >= 0).count();
         if n_emit == 0 {
-            let _ = eng.dev.sync_all();
+            let drain_note = drain_or_preserve_spec(eng, &mut events)
+                .err()
+                .map_or(String::new(), |se| format!("; stream drain failed ({se})"));
             return Err(format!(
-                "spec step at cursor {cursor}: the accept kernel emitted no token ({emitted:?})"
+                "spec step at cursor {cursor}: the accept kernel emitted no token ({emitted:?}){drain_note}"
             ));
         }
         let a = n_emit - 1;
@@ -3902,8 +3924,11 @@ pub(super) fn decode(
             let tokens = tryd!(read_i32s(eng, addr_tokens, t as usize));
             let want = chain_accept(&cur_ids[..t as usize], &tokens);
             if want != a || emitted[a] != tokens[a] || emitted[..a] != cur_ids[1..=a] {
+                let drain_note = drain_or_preserve_spec(eng, &mut events)
+                    .err()
+                    .map_or(String::new(), |se| format!("; stream drain failed ({se})"));
                 return Err(format!(
-                    "spec step at cursor {cursor}: device accept {a} / emitted {emitted:?} disagrees with the host twin {want} (ids {:?}, tokens {tokens:?})",
+                    "spec step at cursor {cursor}: device accept {a} / emitted {emitted:?} disagrees with the host twin {want} (ids {:?}, tokens {tokens:?}){drain_note}",
                     &cur_ids[..t as usize]
                 ));
             }
@@ -3942,9 +3967,11 @@ pub(super) fn decode(
         // draft from a row that was not computed would not be the target's token.
         let cap = accept_cap(gate_on, gate_rows, k);
         if a as u64 > cap {
-            let _ = eng.dev.sync_all();
+            let drain_note = drain_or_preserve_spec(eng, &mut events)
+                .err()
+                .map_or(String::new(), |se| format!("; stream drain failed ({se})"));
             return Err(format!(
-                "spec step at cursor {cursor}: the card accepted {a} drafts in a step of {t} rows with {gate_rows} valid rows (at most {cap})"
+                "spec step at cursor {cursor}: the card accepted {a} drafts in a step of {t} rows with {gate_rows} valid rows (at most {cap}){drain_note}"
             ));
         }
         let valid = cap + 1;
@@ -4053,14 +4080,35 @@ pub(super) fn decode(
             let ids_addr = eng.specdec.as_ref().unwrap().addr[&format!("sp_ids{p}")];
             tryd!(write_i32s(eng, &[(ids_addr, &cur_ids)]));
         }
+        }
+        Ok(())
+    }));
+    match loop_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(panic) => {
+            let _ = drain_or_preserve_spec(eng, &mut events);
+            std::panic::resume_unwind(panic);
+        }
     }
     // Decode time ends with the last token; a step enqueued ahead of an EOS / cancel still runs
     // on the card: wait for it and drop its tokens.
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     if !flights.is_empty() {
         let t_drain = Instant::now();
-        unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-            .map_err(|e| format!("drain spec steps: {e}"))?;
+        let sync_res = unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) };
+        if sync_res.is_err() || eng.dev.is_undrained() {
+            eng.preserve_resources_for_teardown();
+            if let Some(evs) = events.as_mut() {
+                for ev in evs {
+                    ev.leak_for_device_teardown();
+                }
+            }
+            return Err(match sync_res {
+                Err(e) => format!("drain spec steps: {e}"),
+                Ok(()) => "drain spec steps: device drainage unconfirmed".into(),
+            });
+        }
         stats.drain_ms = t_drain.elapsed().as_secs_f64() * 1000.0;
     }
     prof_rt::end_request(eng, stats.launches + flights.len() as u64)?;

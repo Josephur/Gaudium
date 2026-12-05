@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use crate::hostmem::{Admitted, AnonMap};
 use crate::synapse::device::{DeviceEvent, HpuDevice, PinnedBuf};
-use crate::synapse::ffi::{SynDeviceId, SynStreamHandle, SynapseApi, SynapseError};
+use crate::synapse::ffi::{SYN_SUCCESS, SynDeviceId, SynStreamHandle, SynapseApi, SynapseError};
 use crate::verified::{
     hc_budget_fits, xf_buf_full, xf_cmd_joins, xf_next_buf, xf_part_full, xf_part_take,
     xf_probe_dev_off, xf_probe_host_need, xf_probe_span, xf_probe_span_fits, xf_slice_fits,
@@ -70,10 +70,11 @@ pub enum RingKind {
 
 enum RingMem {
     Mapped {
-        map: AnonMap,
+        map: Option<AnonMap>,
         api: Arc<SynapseApi>,
         dev_id: SynDeviceId,
         dev_open: Arc<AtomicBool>,
+        leaked: bool,
     },
     Pinned(PinnedBuf),
     /// Host memory that is mapped for no device (a ring driven by a made-up link in tests).
@@ -84,10 +85,29 @@ enum RingMem {
 impl RingMem {
     fn ptr(&self) -> *mut u8 {
         match self {
-            Self::Mapped { map, .. } => map.as_ptr() as *mut u8,
+            Self::Mapped { map, .. } => map.as_ref().map_or_else(
+                || std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                |m| m.as_ptr() as *mut u8,
+            ),
             Self::Pinned(p) => p.as_slice().as_ptr() as *mut u8,
             #[cfg(test)]
             Self::Plain(map) => map.as_ptr() as *mut u8,
+        }
+    }
+
+    fn leak_for_device_teardown(&mut self) {
+        match self {
+            Self::Pinned(p) => p.leak_for_device_teardown(),
+            Self::Mapped { map, leaked, .. } => {
+                *leaked = true;
+                if let Some(m) = map.take() {
+                    // Keep the virtual mapping live until context teardown rather than
+                    // unmapping host memory while an unconfirmed DMA may still touch it.
+                    std::mem::forget(m);
+                }
+            }
+            #[cfg(test)]
+            Self::Plain(_) => {}
         }
     }
 }
@@ -99,15 +119,19 @@ impl Drop for RingMem {
             api,
             dev_id,
             dev_open,
+            leaked,
         } = self
         {
-            // A device that is closed took its mappings with it.
-            if dev_open.load(Ordering::Acquire) {
-                // SAFETY: the pointer was mapped by `synHostMap` in `XferRing::new`; no
-                // transfer reads or writes it now (`XferRing::drop` drained both transfer
-                // streams before its buffers are dropped).
-                unsafe {
-                    (api.syn_host_unmap)(*dev_id, map.as_ptr() as *const std::ffi::c_void);
+            // A device that is closed took its mappings with it; an undrained ring abandons
+            // both `synHostUnmap` and `munmap` until the context tears down.
+            if !*leaked && dev_open.load(Ordering::Acquire) {
+                if let Some(m) = map.as_ref() {
+                    // SAFETY: the pointer was mapped by `synHostMap` in `XferRing::new`; no
+                    // transfer reads or writes it now (`XferRing::drop` confirmed both transfer
+                    // streams drained before its buffers are dropped).
+                    unsafe {
+                        (api.syn_host_unmap)(*dev_id, m.as_ptr() as *const std::ffi::c_void);
+                    }
                 }
             }
         }
@@ -178,6 +202,7 @@ pub struct XferRing {
     buf_bytes: usize,
     threads: usize,
     kind: RingKind,
+    poisoned: bool,
     /// The device's two transfer streams, drained before the buffers are unmapped (`None`: a
     /// ring no device reads).
     drain: Option<RingDrain>,
@@ -188,22 +213,53 @@ struct RingDrain {
     d2h: SynStreamHandle,
     h2d: SynStreamHandle,
     dev_open: Arc<AtomicBool>,
+    dev_undrained: Arc<AtomicBool>,
 }
 
 // SAFETY: the ring owns its buffers and events; they are used by one thread at a time.
 unsafe impl Send for XferRing {}
 
+impl XferRing {
+    fn is_poisoned(&self, dev: &HpuDevice) -> bool {
+        crate::core::qwen4::drain_poison_next(self.poisoned, !dev.is_undrained())
+    }
+
+    pub(crate) fn preserve_for_teardown(&mut self) {
+        self.poisoned = crate::core::qwen4::drain_poison_next(self.poisoned, false);
+        if let Some(d) = self.drain.as_ref() {
+            d.dev_undrained.store(true, Ordering::Release);
+        }
+        for b in &mut self.bufs {
+            b.leak_for_device_teardown();
+        }
+        for ev in &mut self.events {
+            ev.leak_for_device_teardown();
+        }
+    }
+}
+
 impl Drop for XferRing {
     fn drop(&mut self) {
         // Runs before the buffers (fields) are dropped and unmapped. Every copy drains what it
         // queued before it returns; this is for the path that did not.
+        if self.poisoned {
+            return;
+        }
         if let Some(d) = self.drain.as_ref() {
             if d.dev_open.load(Ordering::Acquire) {
+                let mut all_ok = true;
                 for stream in [d.d2h, d.h2d] {
                     // SAFETY: the device is open, so its streams are live.
-                    unsafe {
-                        (d.api.syn_stream_synchronize)(stream);
+                    let st = unsafe { (d.api.syn_stream_synchronize)(stream) };
+                    if st != SYN_SUCCESS {
+                        all_ok = false;
                     }
+                }
+                if crate::core::qwen4::drain_poison_next(
+                    d.dev_undrained.load(Ordering::Acquire),
+                    all_ok,
+                ) {
+                    self.preserve_for_teardown();
                 }
             }
         }
@@ -290,7 +346,11 @@ impl Link for DevLink<'_> {
 
     fn drain(&self, to_host: bool) -> Result<(), SynapseError> {
         // SAFETY: the stream belongs to `dev`.
-        unsafe { self.dev.sync_stream(self.stream(to_host)) }
+        let res = unsafe { self.dev.sync_stream(self.stream(to_host)) };
+        if res.is_err() {
+            self.dev.mark_undrained();
+        }
+        res
     }
 }
 
@@ -339,10 +399,11 @@ impl XferRing {
                         dev.host_map_extents(map.as_ptr(), &[map.len() as u64], "a transfer buffer")?
                     };
                     RingMem::Mapped {
-                        map,
+                        map: Some(map),
                         api: Arc::clone(dev.api()),
                         dev_id: dev.device_id(),
                         dev_open: dev.open_flag(),
+                        leaked: false,
                     }
                 }
             };
@@ -355,11 +416,13 @@ impl XferRing {
             buf_bytes,
             threads: threads.clamp(1, 16),
             kind,
+            poisoned: false,
             drain: Some(RingDrain {
                 api: Arc::clone(dev.api()),
                 d2h: dev.d2h_stream(),
                 h2d: dev.h2d_stream(),
                 dev_open: dev.open_flag(),
+                dev_undrained: dev.undrained_flag(),
             }),
         })
     }
@@ -377,6 +440,7 @@ impl XferRing {
             buf_bytes,
             threads: threads.clamp(1, 16),
             kind: RingKind::MappedHuge,
+            poisoned: false,
             drain: None,
         }
     }
@@ -428,12 +492,36 @@ impl XferRing {
         pieces: &[Piece],
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(usize, XferStats), SynapseError> {
-        let link = DevLink {
-            dev,
-            events: &self.events,
+        if self.is_poisoned(dev) {
+            self.preserve_for_teardown();
+            return Err(SynapseError::Guard(
+                "xfer ring cannot run while device stream drainage is unconfirmed".into(),
+            ));
+        }
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let link = DevLink {
+                dev,
+                events: &self.events,
+            };
+            // SAFETY: the caller's contract.
+            unsafe { self.d2h_on(&link, pieces, stop) }
+        }));
+        let res = match run_res {
+            Ok(r) => r,
+            Err(panic) => {
+                // SAFETY: `d2h_stream()` is owned by `dev`.
+                let sync_res = unsafe { dev.sync_stream(dev.d2h_stream()) };
+                let drain_ok = sync_res.is_ok() && !dev.is_undrained();
+                if crate::core::qwen4::drain_poison_next(self.poisoned, drain_ok) {
+                    self.preserve_for_teardown();
+                }
+                std::panic::resume_unwind(panic);
+            }
         };
-        // SAFETY: the caller's contract.
-        unsafe { self.d2h_on(&link, pieces, stop) }
+        if dev.is_undrained() {
+            self.preserve_for_teardown();
+        }
+        res
     }
 
     /// [`Self::d2h`] over any [`Link`].
@@ -636,12 +724,36 @@ impl XferRing {
         dev: &HpuDevice,
         pieces: &[Piece],
     ) -> Result<XferStats, SynapseError> {
-        let link = DevLink {
-            dev,
-            events: &self.events,
+        if self.is_poisoned(dev) {
+            self.preserve_for_teardown();
+            return Err(SynapseError::Guard(
+                "xfer ring cannot run while device stream drainage is unconfirmed".into(),
+            ));
+        }
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let link = DevLink {
+                dev,
+                events: &self.events,
+            };
+            // SAFETY: the caller's contract.
+            unsafe { self.h2d_on(&link, pieces) }
+        }));
+        let res = match run_res {
+            Ok(r) => r,
+            Err(panic) => {
+                // SAFETY: `h2d_stream()` is owned by `dev`.
+                let sync_res = unsafe { dev.sync_stream(dev.h2d_stream()) };
+                let drain_ok = sync_res.is_ok() && !dev.is_undrained();
+                if crate::core::qwen4::drain_poison_next(self.poisoned, drain_ok) {
+                    self.preserve_for_teardown();
+                }
+                std::panic::resume_unwind(panic);
+            }
         };
-        // SAFETY: the caller's contract.
-        unsafe { self.h2d_on(&link, pieces) }
+        if dev.is_undrained() {
+            self.preserve_for_teardown();
+        }
+        res
     }
 
     /// [`Self::h2d`] over any [`Link`].
@@ -764,11 +876,34 @@ impl XferRing {
         bytes: u64,
         cmd_bytes: usize,
     ) -> Result<(u64, u64), SynapseError> {
-        let link = DevLink {
-            dev,
-            events: &self.events,
+        if self.is_poisoned(dev) {
+            self.preserve_for_teardown();
+            return Err(SynapseError::Guard(
+                "xfer ring cannot run while device stream drainage is unconfirmed".into(),
+            ));
+        }
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let link = DevLink {
+                dev,
+                events: &self.events,
+            };
+            self.link_rates_on(&link, dev_addr, dev_bytes, bytes, cmd_bytes)
+        }));
+        let res = match run_res {
+            Ok(r) => r,
+            Err(panic) => {
+                let sync_res = dev.sync_all();
+                let drain_ok = sync_res.is_ok() && !dev.is_undrained();
+                if crate::core::qwen4::drain_poison_next(self.poisoned, drain_ok) {
+                    self.preserve_for_teardown();
+                }
+                std::panic::resume_unwind(panic);
+            }
         };
-        self.link_rates_on(&link, dev_addr, dev_bytes, bytes, cmd_bytes)
+        if dev.is_undrained() {
+            self.preserve_for_teardown();
+        }
+        res
     }
 
     /// [`Self::link_rates`] over any [`Link`].
@@ -1680,5 +1815,207 @@ mod tests {
         };
         assert_eq!(s.rate(), 2 << 30);
         assert_eq!(XferStats::default().rate(), 0);
+    }
+
+    #[test]
+    fn xfer_ring_drain_failure_preserves_buffers_events_and_poisons_reuse() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+
+        let api = mock_api();
+        let leave_all = || Admitted::ask(XferRing::planned_bytes(2, 4096) * 4, u64::MAX).unwrap();
+
+        // 1. `XferRing::drop` with `RingKind::Malloc`: H2D sync failure marks device undrained and
+        // skips `synHostFree` and `synEventDestroy`.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev1 = mock_device(Arc::clone(&api), 0);
+        let ring1 = XferRing::new(&dev1, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        drop(ring1);
+        assert!(dev1.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev1);
+
+        // 2. `XferRing::drop` with `RingKind::MappedHuge`: D2H sync failure marks device
+        // undrained and skips `synHostUnmap` and `synEventDestroy`.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(4, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev2 = mock_device(Arc::clone(&api), 0);
+        let ring2 = XferRing::new(&dev2, 2, 4096, RingKind::MappedHuge, 1, leave_all()).unwrap();
+        drop(ring2);
+        assert!(dev2.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_unmaps, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev2);
+
+        // 3. `XferRing::h2d`: end-of-copy H2D drain failure preserves ring, refuses reuse, and
+        // marks device undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev3 = mock_device(Arc::clone(&api), 0);
+        let mut ring3 = XferRing::new(&dev3, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        let src3 = [1u8; 64];
+        let pieces3 = [Piece {
+            dev: 0x1000,
+            host: src3.as_ptr() as *mut u8,
+            len: src3.len(),
+        }];
+        assert!(unsafe { ring3.h2d(&dev3, &pieces3) }.is_err());
+        assert!(dev3.is_undrained());
+        assert!(matches!(
+            unsafe { ring3.h2d(&dev3, &pieces3) },
+            Err(SynapseError::Guard(_))
+        ));
+        drop(ring3);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev3);
+
+        // 4. `XferRing::d2h`: error + D2H drain failure preserves ring, refuses reuse, and marks
+        // device undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy = Some(-1);
+            st.fail_stream_sync = vec![(4, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev4 = mock_device(Arc::clone(&api), 0);
+        let mut ring4 = XferRing::new(&dev4, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        let mut dst4 = [0u8; 64];
+        let pieces4 = [Piece {
+            dev: 0x2000,
+            host: dst4.as_mut_ptr(),
+            len: dst4.len(),
+        }];
+        let mut never_stop = || false;
+        assert!(unsafe { ring4.d2h(&dev4, &pieces4, &mut never_stop) }.is_err());
+        assert!(dev4.is_undrained());
+        assert!(matches!(
+            unsafe { ring4.d2h(&dev4, &pieces4, &mut never_stop) },
+            Err(SynapseError::Guard(_))
+        ));
+        drop(ring4);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev4);
+
+        // 5. `XferRing::link_rates`: D2H drain failure preserves buffers/events and refuses reuse.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(4, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev5 = mock_device(Arc::clone(&api), 0);
+        let mut ring5 = XferRing::new(&dev5, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        assert!(ring5.link_rates(&dev5, 0x3000, 8 * 1024 * 1024, 8 * 1024 * 1024, 4096).is_err());
+        assert!(dev5.is_undrained());
+        assert!(matches!(
+            ring5.link_rates(&dev5, 0x3000, 8 * 1024 * 1024, 8 * 1024 * 1024, 4096),
+            Err(SynapseError::Guard(_))
+        ));
+        drop(ring5);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev5);
+
+        // 6. `XferRing::d2h` unwind via `stop` panic:
+        // 6a. Clean D2H drain before unwind completes allows reuse and normal drop.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev6 = mock_device(Arc::clone(&api), 0);
+        let mut ring6 = XferRing::new(&dev6, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        let mut dst6 = vec![0u8; 8192];
+        let pieces6 = [Piece {
+            dev: 0x4000,
+            host: dst6.as_mut_ptr(),
+            len: dst6.len(),
+        }];
+        let mut calls6 = 0usize;
+        let unwind6 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = unsafe {
+                ring6.d2h(&dev6, &pieces6, &mut || {
+                    calls6 += 1;
+                    if calls6 >= 2 {
+                        panic!("stop callback unwind");
+                    }
+                    false
+                })
+            };
+        }));
+        assert!(unwind6.is_err());
+        assert!(!dev6.is_undrained());
+        MOCK.with(|m| assert!(m.borrow().synced_streams.contains(&4)));
+        let mut stop_ok = || false;
+        assert!(unsafe { ring6.d2h(&dev6, &pieces6, &mut stop_ok) }.is_ok());
+        drop(ring6);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 2);
+            assert_eq!(st.event_destroys, 2);
+        });
+        drop(dev6);
+
+        // 6b. Failed D2H drain during unwind poisons ring, marks device undrained, and skips frees.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(4, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev7 = mock_device(api, 0);
+        let mut ring7 = XferRing::new(&dev7, 2, 4096, RingKind::Malloc, 1, leave_all()).unwrap();
+        let mut dst7 = vec![0u8; 8192];
+        let pieces7 = [Piece {
+            dev: 0x5000,
+            host: dst7.as_mut_ptr(),
+            len: dst7.len(),
+        }];
+        let mut calls7 = 0usize;
+        let unwind7 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = unsafe {
+                ring7.d2h(&dev7, &pieces7, &mut || {
+                    calls7 += 1;
+                    if calls7 >= 2 {
+                        panic!("stop callback unwind with bad d2h");
+                    }
+                    false
+                })
+            };
+        }));
+        assert!(unwind7.is_err());
+        assert!(dev7.is_undrained());
+        assert!(matches!(
+            unsafe { ring7.d2h(&dev7, &pieces7, &mut stop_ok) },
+            Err(SynapseError::Guard(_))
+        ));
+        drop(ring7);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev7);
     }
 }

@@ -121,6 +121,8 @@ pub struct HpuDevice {
     /// `--nic-firmware`: the NIC cores that run the engine's firmware, stopped in `Drop` after
     /// the drain and before any device memory is freed.
     nic: Option<crate::nic::cores::NicCores>,
+    /// Set by upper layers when an operation fails to confirm stream drainage before teardown.
+    undrained: Arc<AtomicBool>,
 }
 
 impl HpuDevice {
@@ -214,7 +216,25 @@ impl HpuDevice {
             net_edma: None,
             flight,
             nic,
+            undrained: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Marks that an upper layer observed unconfirmed stream drainage, preventing `Drop` from
+    /// freeing HBM allocations or destroying streams ahead of `synDeviceRelease`.
+    pub fn mark_undrained(&self) {
+        self.undrained.store(true, Ordering::Release);
+    }
+
+    /// Returns whether an upper layer flagged unconfirmed stream drainage on this device.
+    pub fn is_undrained(&self) -> bool {
+        self.undrained.load(Ordering::Acquire)
+    }
+
+    /// Shared handle to this device's sticky undrained flag (e.g. for async staging rings whose
+    /// `Drop` may run after `sync_stream` failures).
+    pub fn undrained_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.undrained)
     }
 
     /// The NIC cores that run the engine's firmware (`--nic-firmware`), if any answered.
@@ -516,27 +536,79 @@ impl HpuDevice {
         self.guard.check_alloc().is_err() && self.guard.check_launch().is_ok()
     }
 
-    /// Synchronizes a single stream.
+    /// Synchronizes a single stream. Marks the device undrained if synchronization fails so
+    /// subsequent launches are refused and teardown preserves any resources streams may reference.
     ///
     /// # Safety
     /// `stream` must be a live stream handle belonging to this `HpuDevice`.
     pub unsafe fn sync_stream(&self, stream: SynStreamHandle) -> Result<(), SynapseError> {
         // SAFETY: Caller supplies a valid stream owned by this device.
-        syn_check("synStreamSynchronize", unsafe {
+        let res = syn_check("synStreamSynchronize", unsafe {
             (self.api.syn_stream_synchronize)(stream)
-        })
+        });
+        if res.is_err() {
+            self.mark_undrained();
+        }
+        res
     }
 
-    /// Synchronizes all 4 device streams (compute, compute2, h2d, d2h).
+    /// Synchronizes all device streams (`compute`, `compute2`, `h2d`, `d2h`, and `extra`).
+    /// Attempts every non-null stream without short-circuiting so callers draining after an error
+    /// do not skip later streams, returning the first failure encountered.
     pub fn sync_all(&self) -> Result<(), SynapseError> {
+        let mut first_err: Option<SynapseError> = None;
         for s in [self.compute, self.compute2, self.h2d, self.d2h]
             .into_iter()
             .chain(self.extra.iter().copied())
         {
             if !s.is_null() {
                 // SAFETY: Streams are owned by `self` and alive until `Drop`.
-                unsafe { self.sync_stream(s)? };
+                if let Err(e) = unsafe { self.sync_stream(s) } {
+                    first_err.get_or_insert(e);
+                }
             }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Synchronizes `stream` after at least one DMA or memset op was accepted onto it. If sync
+    /// fails, marks the device undrained so teardown skips `synDeviceFree` and `synStreamDestroy`
+    /// while any still-queued DMA may touch device or pinned host memory.
+    fn sync_accepted_dma(&self, stream: SynStreamHandle) -> Result<(), SynapseError> {
+        // SAFETY: `stream` is owned by `self`.
+        let res = unsafe { self.sync_stream(stream) };
+        if res.is_err() {
+            self.mark_undrained();
+        }
+        res
+    }
+
+    /// Synchronizes `stream` after an accepted DMA op using `buf`, marking both the device
+    /// undrained and `buf` leaked on sync failure so `Drop` never calls `synHostFree` while an
+    /// unconfirmed transfer may still reference the buffer.
+    fn sync_pinned_dma(&self, stream: SynStreamHandle, buf: &PinnedBuf) -> Result<(), SynapseError> {
+        let res = self.sync_accepted_dma(stream);
+        if res.is_err() {
+            buf.mark_leaked_for_device_teardown();
+        }
+        res
+    }
+
+    /// Synchronizes `stream` after an accepted temporary DMA copy using raw staging allocation
+    /// `stage`, freeing `stage` only when synchronization confirms the transfer finished. On sync
+    /// failure, marks the device undrained and leaves `stage` pinned until context teardown.
+    fn finish_temp_dma_sync(
+        &self,
+        stream: SynStreamHandle,
+        stage: *mut c_void,
+    ) -> Result<(), SynapseError> {
+        self.sync_accepted_dma(stream)?;
+        // SAFETY: Synchronization succeeded, so DMA no longer references `stage`.
+        unsafe {
+            (self.api.syn_host_free)(self.dev_id, stage, 0);
         }
         Ok(())
     }
@@ -626,7 +698,7 @@ impl HpuDevice {
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), stage as *mut u8, src.len());
         }
-        let copy_res = syn_check("synMemCopyAsync(H2D)", unsafe {
+        let enq_res = syn_check("synMemCopyAsync(H2D)", unsafe {
             (self.api.syn_mem_copy_async)(
                 self.h2d,
                 stage as u64,
@@ -634,13 +706,15 @@ impl HpuDevice {
                 dst_hbm,
                 SynDmaDir::HostToDram as u32,
             )
-        })
-        .and_then(|()| unsafe { self.sync_stream(self.h2d) });
-        // SAFETY: Always free staging buffer after sync (or failed enqueue).
-        unsafe {
-            (self.api.syn_host_free)(self.dev_id, stage, 0);
+        });
+        if let Err(e) = enq_res {
+            // SAFETY: Enqueue was rejected; no DMA references `stage`.
+            unsafe {
+                (self.api.syn_host_free)(self.dev_id, stage, 0);
+            }
+            return Err(e);
         }
-        copy_res
+        self.finish_temp_dma_sync(self.h2d, stage)
     }
 
     /// Copies bytes from device HBM to host memory via a Synapse-pinned host staging buffer (blocking).
@@ -655,7 +729,7 @@ impl HpuDevice {
         syn_check("synHostMalloc", unsafe {
             (self.api.syn_host_malloc)(self.dev_id, dst.len() as u64, 0, &mut stage)
         })?;
-        let copy_res = syn_check("synMemCopyAsync(D2H)", unsafe {
+        let enq_res = syn_check("synMemCopyAsync(D2H)", unsafe {
             (self.api.syn_mem_copy_async)(
                 self.d2h,
                 src_hbm,
@@ -663,18 +737,21 @@ impl HpuDevice {
                 stage as u64,
                 SynDmaDir::DramToHost as u32,
             )
-        })
-        .and_then(|()| unsafe { self.sync_stream(self.d2h) });
-        if copy_res.is_ok() {
-            // SAFETY: Sync completed; `stage` holds `dst.len()` valid bytes.
+        });
+        if let Err(e) = enq_res {
+            // SAFETY: Enqueue was rejected; no DMA references `stage`.
             unsafe {
-                std::ptr::copy_nonoverlapping(stage as *const u8, dst.as_mut_ptr(), dst.len());
+                (self.api.syn_host_free)(self.dev_id, stage, 0);
             }
+            return Err(e);
         }
+        self.sync_accepted_dma(self.d2h)?;
+        // SAFETY: Sync completed; `stage` holds `dst.len()` valid bytes and stays pinned until copied.
         unsafe {
+            std::ptr::copy_nonoverlapping(stage as *const u8, dst.as_mut_ptr(), dst.len());
             (self.api.syn_host_free)(self.dev_id, stage, 0);
         }
-        copy_res
+        Ok(())
     }
 
     /// Allocates a reusable Synapse-pinned host staging buffer (eliminates per-step `synHostMalloc`).
@@ -689,6 +766,7 @@ impl HpuDevice {
             dev_id: self.dev_id,
             ptr: ptr as *mut u8,
             len: alloc_bytes,
+            leaked: AtomicBool::new(false),
         })
     }
 
@@ -705,10 +783,10 @@ impl HpuDevice {
         if bytes == 0 {
             return Ok(());
         }
-        if bytes > src.len {
+        let cap = src.len();
+        if bytes > cap {
             return Err(SynapseError::InvalidArg(format!(
-                "copy_h2d_pinned_sync: {bytes} > pinned capacity {}",
-                src.len
+                "copy_h2d_pinned_sync: {bytes} > pinned capacity {cap}",
             )));
         }
         syn_check("synMemCopyAsync(H2D)", unsafe {
@@ -720,11 +798,13 @@ impl HpuDevice {
                 SynDmaDir::HostToDram as u32,
             )
         })?;
-        unsafe { self.sync_stream(self.h2d) }
+        self.sync_pinned_dma(self.h2d, src)
     }
 
     /// Enqueues multiple `(src_offset, bytes, dst_hbm)` H2D transfers from one `PinnedBuf`
-    /// back-to-back and synchronizes the H2D stream once.
+    /// back-to-back and synchronizes the H2D stream once. Drains any already-enqueued transfers
+    /// on failure; if draining or final sync fails, marks the device undrained and leaks `src` so
+    /// dropping it skips `synHostFree`.
     pub fn copy_h2d_pinned_batch_sync(
         &self,
         src: &PinnedBuf,
@@ -736,19 +816,25 @@ impl HpuDevice {
         if transfers.is_empty() {
             return Ok(());
         }
+        let cap = src.len();
+        for &(off, bytes, _) in transfers {
+            if bytes == 0 {
+                continue;
+            }
+            if off.checked_add(bytes).is_none_or(|end| end > cap) {
+                return Err(SynapseError::InvalidArg(format!(
+                    "copy_h2d_pinned_batch_sync: {}..{} > pinned capacity {cap}",
+                    off,
+                    off.saturating_add(bytes),
+                )));
+            }
+        }
+        let mut enqueued = false;
         for &(off, bytes, dst_hbm) in transfers {
             if bytes == 0 {
                 continue;
             }
-            if off.saturating_add(bytes) > src.len {
-                return Err(SynapseError::InvalidArg(format!(
-                    "copy_h2d_pinned_batch_sync: {}..{} > pinned capacity {}",
-                    off,
-                    off.saturating_add(bytes),
-                    src.len
-                )));
-            }
-            syn_check("synMemCopyAsync(H2D)", unsafe {
+            if let Err(e) = syn_check("synMemCopyAsync(H2D)", unsafe {
                 (self.api.syn_mem_copy_async)(
                     self.h2d,
                     (src.ptr as u64) + (off as u64),
@@ -756,9 +842,23 @@ impl HpuDevice {
                     dst_hbm,
                     SynDmaDir::HostToDram as u32,
                 )
-            })?;
+            }) {
+                if enqueued {
+                    if let Err(se) = self.sync_pinned_dma(self.h2d, src) {
+                        return Err(SynapseError::Guard(format!(
+                            "copy_h2d_pinned_batch_sync failed ({e}); H2D drain also failed ({se})"
+                        )));
+                    }
+                }
+                return Err(e);
+            }
+            enqueued = true;
         }
-        unsafe { self.sync_stream(self.h2d) }
+        if enqueued {
+            self.sync_pinned_dma(self.h2d, src)
+        } else {
+            Ok(())
+        }
     }
 
     /// Enqueues one H2D transfer of `bytes` at `src_off` of a pinned buffer, NOT synchronized:
@@ -777,12 +877,12 @@ impl HpuDevice {
         if bytes == 0 {
             return Ok(());
         }
-        if src_off.saturating_add(bytes) > src.len {
+        let cap = src.len();
+        if src_off.checked_add(bytes).is_none_or(|end| end > cap) {
             return Err(SynapseError::InvalidArg(format!(
-                "enqueue_h2d_pinned: {}..{} > pinned capacity {}",
+                "enqueue_h2d_pinned: {}..{} > pinned capacity {cap}",
                 src_off,
                 src_off.saturating_add(bytes),
-                src.len
             )));
         }
         syn_check("synMemCopyAsync(H2D)", unsafe {
@@ -869,10 +969,10 @@ impl HpuDevice {
         if bytes == 0 {
             return Ok(());
         }
-        if bytes > dst.len {
+        let cap = dst.len();
+        if bytes > cap {
             return Err(SynapseError::InvalidArg(format!(
-                "copy_d2h_pinned_sync: {bytes} > pinned capacity {}",
-                dst.len
+                "copy_d2h_pinned_sync: {bytes} > pinned capacity {cap}",
             )));
         }
         syn_check("synMemCopyAsync(D2H)", unsafe {
@@ -884,11 +984,17 @@ impl HpuDevice {
                 SynDmaDir::DramToHost as u32,
             )
         })?;
-        unsafe { self.sync_stream(self.d2h) }
+        self.sync_pinned_dma(self.d2h, dst)
     }
 
     /// Enqueues a batch of host-to-device transfers from `src` directly on the compute stream,
     /// ordered ahead of subsequent recipe launches without a host synchronisation barrier.
+    ///
+    /// On `Ok(())`, `src` must remain live and unmodified until `self.compute` (or an event
+    /// recorded on `self.compute` after this call) has synchronized. On `Err(_)`, if any
+    /// transfer was already enqueued, this drains `self.compute` before returning (and marks
+    /// `src` leaked until device teardown alongside marking the device undrained if that
+    /// drain fails).
     pub fn enqueue_h2d_compute_batch(
         &self,
         src: &PinnedBuf,
@@ -897,17 +1003,23 @@ impl HpuDevice {
         self.guard
             .check_dma()
             .map_err(|e| SynapseError::Guard(format!("h2d refused: {e:?}")))?;
+        let cap = src.len();
+        for &(off, bytes, _) in xfers {
+            if bytes == 0 {
+                continue;
+            }
+            if off.checked_add(bytes).is_none_or(|end| end > cap) {
+                return Err(SynapseError::InvalidArg(format!(
+                    "enqueue_h2d_compute_batch: {bytes} bytes at {off} > pinned capacity {cap}",
+                )));
+            }
+        }
+        let mut enqueued = false;
         for &(off, bytes, dst_hbm) in xfers {
             if bytes == 0 {
                 continue;
             }
-            if off.checked_add(bytes).is_none_or(|end| end > src.len) {
-                return Err(SynapseError::InvalidArg(format!(
-                    "enqueue_h2d_compute_batch: {bytes} bytes at {off} > pinned capacity {}",
-                    src.len
-                )));
-            }
-            syn_check("synMemCopyAsync(H2D compute)", unsafe {
+            if let Err(e) = syn_check("synMemCopyAsync(H2D compute)", unsafe {
                 (self.api.syn_mem_copy_async)(
                     self.compute,
                     (src.ptr as u64) + (off as u64),
@@ -915,7 +1027,17 @@ impl HpuDevice {
                     dst_hbm,
                     SynDmaDir::HostToDram as u32,
                 )
-            })?;
+            }) {
+                if enqueued {
+                    if let Err(se) = self.sync_pinned_dma(self.compute, src) {
+                        return Err(SynapseError::Guard(format!(
+                            "enqueue_h2d_compute_batch failed ({e}); compute drain also failed ({se})"
+                        )));
+                    }
+                }
+                return Err(e);
+            }
+            enqueued = true;
         }
         Ok(())
     }
@@ -938,10 +1060,10 @@ impl HpuDevice {
         if bytes == 0 {
             return Ok(());
         }
-        if dst_off.checked_add(bytes).is_none_or(|end| end > dst.len) {
+        let cap = dst.len();
+        if dst_off.checked_add(bytes).is_none_or(|end| end > cap) {
             return Err(SynapseError::InvalidArg(format!(
-                "enqueue_d2h_compute: {bytes} bytes at {dst_off} > pinned capacity {}",
-                dst.len
+                "enqueue_d2h_compute: {bytes} bytes at {dst_off} > pinned capacity {cap}",
             )));
         }
         syn_check("synMemCopyAsync(D2H, compute)", unsafe {
@@ -987,12 +1109,25 @@ impl HpuDevice {
         dst_hbm: u64,
         stage: &mut PinnedBuf,
     ) -> Result<(), SynapseError> {
+        if src.is_empty() {
+            return Ok(());
+        }
         let cap = stage.len();
+        if cap == 0 {
+            return Err(SynapseError::InvalidArg(
+                "upload_h2d_chunked: pinned staging buffer is empty or abandoned".into(),
+            ));
+        }
         let mut off = 0usize;
         while off < src.len() {
             let n = (src.len() - off).min(cap);
             stage.as_mut_slice()[..n].copy_from_slice(&src[off..off + n]);
-            self.copy_h2d_pinned_sync(stage, n, dst_hbm + off as u64)?;
+            if let Err(e) = self.copy_h2d_pinned_sync(stage, n, dst_hbm + off as u64) {
+                if self.is_undrained() {
+                    stage.leak_for_device_teardown();
+                }
+                return Err(e);
+            }
             off += n;
         }
         Ok(())
@@ -1035,8 +1170,7 @@ impl HpuDevice {
     ) -> Result<(), SynapseError> {
         let body = bytes & !3;
         self.zero_hbm_compute(dst_hbm, body)?;
-        // SAFETY: the compute stream is owned by `self`.
-        unsafe { self.sync_stream(self.compute)? };
+        self.sync_accepted_dma(self.compute)?;
         if body < bytes {
             self.copy_h2d_pinned_sync(zero_stage, (bytes - body) as usize, dst_hbm + body)?;
         }
@@ -1044,18 +1178,22 @@ impl HpuDevice {
     }
 
     /// Drains all streams immediately and moves `DeviceGuard` to `DevDraining` (`AGENTS.md` §8).
-    pub fn drain_all(&mut self) {
+    /// Attempts every non-null stream without short-circuiting and returns `true` iff all synced.
+    pub fn drain_all(&mut self) -> bool {
         self.guard.emergency_drain();
+        let mut all_ok = true;
         for s in [self.compute, self.compute2, self.h2d, self.d2h]
             .into_iter()
             .chain(self.extra.iter().copied())
         {
             if !s.is_null() {
-                unsafe {
-                    (self.api.syn_stream_synchronize)(s);
+                let st = unsafe { (self.api.syn_stream_synchronize)(s) };
+                if st != SYN_SUCCESS {
+                    all_ok = false;
                 }
             }
         }
+        all_ok
     }
 
     pub fn create_event(&self, collect_time: bool) -> Result<DeviceEvent, SynapseError> {
@@ -1067,6 +1205,7 @@ impl HpuDevice {
         Ok(DeviceEvent {
             api: Arc::clone(&self.api),
             handle: h,
+            dev_undrained: self.undrained_flag(),
         })
     }
 }
@@ -1074,7 +1213,7 @@ impl HpuDevice {
 impl Drop for HpuDevice {
     fn drop(&mut self) {
         // CRITICAL: Drain EVERY stream before freeing HBM or destroying streams/device!
-        self.drain_all();
+        let streams_drained = self.drain_all();
         // nothing is queued: the recorder's read-only mapping goes before anything is freed and
         // before the device is released
         if let Some(f) = self.flight.take() {
@@ -1085,10 +1224,12 @@ impl Drop for HpuDevice {
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
         // The network-engine transport: its ring goes when nothing of it can still be running
-        // (its own `Drop`). When a copy of it may still be running, neither its ring nor any
-        // device memory is freed here: the release of the card below ends the context in one
-        // step, and a free before that would unmap memory under a live copy.
-        let memory_may_go = self.net_edma.as_ref().is_none_or(|t| t.may_free());
+        // (its own `Drop`). When a copy of it may still be running or stream drain failed, neither
+        // its ring nor any device memory/stream is freed here: the release of the card below ends
+        // the context in one step instead of unmapping resources under live DMA/compute.
+        let memory_may_go = streams_drained
+            && !self.is_undrained()
+            && self.net_edma.as_ref().is_none_or(|t| t.may_free());
         drop(self.net_edma.take());
         if cores_quiet && memory_may_go {
             for alloc in self.allocs.drain(..) {
@@ -1105,6 +1246,11 @@ impl Drop for HpuDevice {
                     "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
                     self.allocs.len()
                 );
+            } else if !streams_drained || self.is_undrained() {
+                eprintln!(
+                    "[gaudium] stream drain did not complete cleanly: {} device allocations and streams are left to the device release",
+                    self.allocs.len()
+                );
             }
             self.allocs.clear();
         }
@@ -1119,6 +1265,8 @@ impl Drop for HpuDevice {
                     }
                 }
             }
+        } else {
+            self.extra.clear();
         }
         unsafe {
             (self.api.syn_device_release)(self.dev_id);
@@ -1167,37 +1315,67 @@ pub struct PinnedBuf {
     dev_id: SynDeviceId,
     ptr: *mut u8,
     len: usize,
+    leaked: AtomicBool,
 }
 
 impl PinnedBuf {
+    fn is_leaked(&self) -> bool {
+        self.leaked.load(Ordering::Acquire)
+    }
+
+    /// Marks this buffer leaked on teardown via shared reference (e.g. when a synced DMA helper
+    /// fails synchronization while borrowing `&PinnedBuf`) so `Drop` never calls `synHostFree`.
+    pub fn mark_leaked_for_device_teardown(&self) {
+        self.leaked.store(true, Ordering::Release);
+    }
+
     /// The start of the buffer, for a copy enqueued from another thread (the buffer must outlive
-    /// the copy).
+    /// the copy). Returns a dangling pointer once abandoned.
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
+        if self.is_leaked() {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            self.ptr
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        if self.is_leaked() { 0 } else { self.len }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`.
+        if self.is_leaked() {
+            return &[];
+        }
+        // SAFETY: `ptr` is non-null (dangling when leaked) and valid for `len` bytes.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is uniquely owned & valid for `len` bytes.
+        if self.is_leaked() {
+            return &mut [];
+        }
+        // SAFETY: `ptr` is non-null (dangling when leaked), uniquely owned, and valid for `len` bytes.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    /// Abandons host unmapping on drop when stream teardown could not be confirmed, preventing
+    /// `synHostFree` while an unconfirmed DMA may still reference this pinned buffer while keeping
+    /// zero-length slice views valid without null-pointer UB.
+    pub fn leak_for_device_teardown(&mut self) {
+        self.mark_leaked_for_device_teardown();
+        self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        self.len = 0;
     }
 }
 
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if !*self.leaked.get_mut() && !self.ptr.is_null() {
             unsafe {
                 (self.api.syn_host_free)(self.dev_id, self.ptr as *mut c_void, 0);
             }
@@ -1209,9 +1387,16 @@ impl Drop for PinnedBuf {
 pub struct DeviceEvent {
     api: Arc<SynapseApi>,
     handle: SynEventHandle,
+    dev_undrained: Arc<AtomicBool>,
 }
 
 impl DeviceEvent {
+    /// Abandons event destruction on unconfirmed device teardown so `Drop` will not call
+    /// `synEventDestroy` while an undrained stream could still reference this event.
+    pub fn leak_for_device_teardown(&mut self) {
+        self.handle = std::ptr::null_mut();
+    }
+
     /// Records this event onto `dev`'s primary compute stream.
     pub fn record_compute(&self, dev: &HpuDevice) -> Result<(), SynapseError> {
         // SAFETY: `dev.compute_stream()` is a valid live stream owned by `dev`.
@@ -1247,7 +1432,7 @@ impl DeviceEvent {
 
 impl Drop for DeviceEvent {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.handle.is_null() && !self.dev_undrained.load(Ordering::Acquire) {
             unsafe {
                 (self.api.syn_event_destroy)(self.handle);
             }
@@ -1256,8 +1441,393 @@ impl Drop for DeviceEvent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::synapse::ffi::*;
+    use std::cell::RefCell;
+    use std::ffi::{c_char, c_int, c_uint};
+
+    #[derive(Default)]
+    pub(crate) struct MockLog {
+        pub synced_streams: Vec<usize>,
+        pub fail_stream_sync: Vec<(usize, SynStatus)>,
+        pub fail_event_sync: Option<SynStatus>,
+        pub fail_mem_copy: Option<SynStatus>,
+        pub mem_copy_calls: usize,
+        pub fail_mem_copy_on_call: Option<(usize, SynStatus)>,
+        pub host_allocs: Vec<Vec<u8>>,
+        pub device_frees: usize,
+        pub stream_destroys: usize,
+        pub device_releases: usize,
+        pub syn_destroys: usize,
+        pub host_frees: usize,
+        pub host_unmaps: usize,
+        pub event_destroys: usize,
+        pub recipe_destroys: usize,
+        pub launch_calls: usize,
+        pub fail_launch_on_call: Option<(usize, SynStatus)>,
+    }
+
+    thread_local! {
+        pub(crate) static MOCK: RefCell<MockLog> = RefCell::new(MockLog::default());
+    }
+
+    unsafe extern "C" fn stub_ok0() -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_syn_destroy() -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().syn_destroys += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_driver_ver(_: *mut c_char, _: c_int) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_acq(_: *mut SynDeviceId, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_release(_: SynDeviceId) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().device_releases += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_mem_info(_: SynDeviceId, _: *mut u64, _: *mut u64) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_dmalloc(_: SynDeviceId, _: u64, _: u64, _: u32, _: *mut u64) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_dfree(_: SynDeviceId, _: u64, _: u32) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().device_frees += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_map(_: SynDeviceId, _: u64, _: *const c_void) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_unmap(_: SynDeviceId, _: *const c_void) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().host_unmaps += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_malloc(
+        _: SynDeviceId,
+        size: u64,
+        _: u32,
+        out: *mut *mut c_void,
+    ) -> SynStatus {
+        if !out.is_null() {
+            let n = usize::try_from(size).unwrap_or(0).max(1);
+            let mut buf = vec![0x5Au8; n];
+            let ptr = buf.as_mut_ptr() as *mut c_void;
+            MOCK.with(|m| m.borrow_mut().host_allocs.push(buf));
+            // SAFETY: `out` is a valid caller slot and `buf` lives in `MOCK` until reset.
+            unsafe {
+                *out = ptr;
+            }
+        }
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_free(_: SynDeviceId, _: *const c_void, _: u32) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().host_frees += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_stream_create(_: *mut SynStreamHandle, _: SynDeviceId, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_stream_destroy(_: SynStreamHandle) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().stream_destroys += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_stream_sync(s: SynStreamHandle) -> SynStatus {
+        let id = s as usize;
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.synced_streams.push(id);
+            st.fail_stream_sync
+                .iter()
+                .find(|&&(target, _)| target == id)
+                .map_or(SYN_SUCCESS, |&(_, code)| code)
+        })
+    }
+    unsafe extern "C" fn stub_stream_wait(_: SynStreamHandle, _: SynEventHandle, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ev_create(out: *mut SynEventHandle, _: SynDeviceId, _: u32) -> SynStatus {
+        if !out.is_null() {
+            // SAFETY: Valid caller output slot in tests; `stub_ev_destroy` never dereferences it.
+            unsafe {
+                *out = 1usize as SynEventHandle;
+            }
+        }
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ev_destroy(_: SynEventHandle) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().event_destroys += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ev_record(_: SynEventHandle, _: SynStreamHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ev_sync(_: SynEventHandle) -> SynStatus {
+        MOCK.with(|m| m.borrow().fail_event_sync.unwrap_or(SYN_SUCCESS))
+    }
+    unsafe extern "C" fn stub_ev_elapsed(_: *mut u64, _: SynEventHandle, _: SynEventHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_memcpy(_: SynStreamHandle, _: u64, _: u64, _: u64, _: u32) -> SynStatus {
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.mem_copy_calls += 1;
+            let call = st.mem_copy_calls;
+            if let Some((target_call, code)) = st.fail_mem_copy_on_call {
+                if call == target_call {
+                    return code;
+                }
+            }
+            st.fail_mem_copy.unwrap_or(SYN_SUCCESS)
+        })
+    }
+    unsafe extern "C" fn stub_memset(_: u64, _: u32, _: usize, _: SynStreamHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_g_create(_: *mut SynGraphHandle, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_g_destroy(_: SynGraphHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_g_compile(
+        out: *mut SynRecipeHandle,
+        _: SynGraphHandle,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> SynStatus {
+        if !out.is_null() {
+            // SAFETY: Valid caller output slot in tests; `stub_r_destroy` never dereferences it.
+            unsafe {
+                *out = 1usize as SynRecipeHandle;
+            }
+        }
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_g_attr(_: SynGraphHandle, _: *const u32, _: *const u64, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_sec_create(_: *mut SynSectionHandle, _: u64, _: SynGraphHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_sec_bool(_: SynSectionHandle, _: bool) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_sec_destroy(_: SynSectionHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_create(
+        _: *mut SynTensor,
+        _: SynGraphHandle,
+        _: u32,
+        _: *const c_char,
+    ) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_assign(_: SynTensor, _: SynSectionHandle, _: u64) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_geom(_: SynTensor, _: *const SynTensorGeometry, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_dtype(_: SynTensor, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_layout(_: SynTensor, _: *const SynTensorDeviceFullLayout) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_perm(_: SynTensor, _: i8) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_t_destroy(_: SynTensor) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_node_create(
+        _: SynGraphHandle,
+        _: *const SynTensor,
+        _: *const SynTensor,
+        _: u32,
+        _: u32,
+        _: *const c_void,
+        _: c_uint,
+        _: *const c_char,
+        _: *const c_char,
+        _: *mut SynNodeId,
+        _: *const *const c_char,
+        _: *const *const c_char,
+    ) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_node_dep(
+        _: SynGraphHandle,
+        _: *const SynNodeId,
+        _: *const SynNodeId,
+        _: u32,
+        _: u32,
+    ) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_r_path(_: SynRecipeHandle, _: *const c_char) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_r_deser(_: *mut SynRecipeHandle, _: *const c_char) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_r_destroy(_: SynRecipeHandle) -> SynStatus {
+        MOCK.with(|m| m.borrow_mut().recipe_destroys += 1);
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_r_attr(
+        _: *mut u64,
+        _: *const u32,
+        _: c_uint,
+        _: SynRecipeHandle,
+    ) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ws_size(_: *mut u64, _: SynRecipeHandle) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ret_amt(_: SynRecipeHandle, _: *mut u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ret_ids(_: SynRecipeHandle, _: *mut u64, _: u32) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_ret_info(
+        _: SynRecipeHandle,
+        _: u32,
+        _: *mut SynRetrievedLaunchTensorInfoExt,
+    ) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_launch(
+        _: SynStreamHandle,
+        _: *const SynLaunchTensorInfoExt,
+        _: u32,
+        _: u64,
+        _: SynRecipeHandle,
+        _: *mut SynEventHandle,
+        _: u32,
+        _: u32,
+    ) -> SynStatus {
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.launch_calls += 1;
+            if let Some((target, code)) = st.fail_launch_on_call {
+                if st.launch_calls == target {
+                    return code;
+                }
+            }
+            SYN_SUCCESS
+        })
+    }
+    unsafe extern "C" fn stub_cfg_set(_: *const c_char, _: *const c_char) -> SynStatus {
+        SYN_SUCCESS
+    }
+    unsafe extern "C" fn stub_cfg_get(_: *const c_char, _: *mut c_char, _: u64) -> SynStatus {
+        SYN_SUCCESS
+    }
+
+    pub(crate) fn mock_api() -> Arc<SynapseApi> {
+        let mut slot = std::mem::MaybeUninit::<SynapseApi>::zeroed();
+        let p = slot.as_mut_ptr();
+        // SAFETY: All `pub` fields are initialized below; the sole private `handle` pointer
+        // remains null, which `SynapseApi::drop` checks before calling `dlclose`.
+        unsafe {
+            std::ptr::addr_of_mut!((*p).syn_initialize).write(stub_ok0);
+            std::ptr::addr_of_mut!((*p).syn_destroy).write(stub_syn_destroy);
+            std::ptr::addr_of_mut!((*p).syn_driver_get_version).write(stub_driver_ver);
+            std::ptr::addr_of_mut!((*p).syn_device_acquire_by_type).write(stub_acq);
+            std::ptr::addr_of_mut!((*p).syn_device_release).write(stub_release);
+            std::ptr::addr_of_mut!((*p).syn_device_get_memory_info).write(stub_mem_info);
+            std::ptr::addr_of_mut!((*p).syn_device_malloc).write(stub_dmalloc);
+            std::ptr::addr_of_mut!((*p).syn_device_free).write(stub_dfree);
+            std::ptr::addr_of_mut!((*p).syn_host_map).write(stub_host_map);
+            std::ptr::addr_of_mut!((*p).syn_host_unmap).write(stub_host_unmap);
+            std::ptr::addr_of_mut!((*p).syn_host_malloc).write(stub_host_malloc);
+            std::ptr::addr_of_mut!((*p).syn_host_free).write(stub_host_free);
+            std::ptr::addr_of_mut!((*p).syn_stream_create_generic).write(stub_stream_create);
+            std::ptr::addr_of_mut!((*p).syn_stream_destroy).write(stub_stream_destroy);
+            std::ptr::addr_of_mut!((*p).syn_stream_synchronize).write(stub_stream_sync);
+            std::ptr::addr_of_mut!((*p).syn_stream_wait_event).write(stub_stream_wait);
+            std::ptr::addr_of_mut!((*p).syn_event_create).write(stub_ev_create);
+            std::ptr::addr_of_mut!((*p).syn_event_destroy).write(stub_ev_destroy);
+            std::ptr::addr_of_mut!((*p).syn_event_record).write(stub_ev_record);
+            std::ptr::addr_of_mut!((*p).syn_event_synchronize).write(stub_ev_sync);
+            std::ptr::addr_of_mut!((*p).syn_event_elapsed_time).write(stub_ev_elapsed);
+            std::ptr::addr_of_mut!((*p).syn_mem_copy_async).write(stub_memcpy);
+            std::ptr::addr_of_mut!((*p).syn_memset_d32_async).write(stub_memset);
+            std::ptr::addr_of_mut!((*p).syn_graph_create).write(stub_g_create);
+            std::ptr::addr_of_mut!((*p).syn_graph_destroy).write(stub_g_destroy);
+            std::ptr::addr_of_mut!((*p).syn_graph_compile).write(stub_g_compile);
+            std::ptr::addr_of_mut!((*p).syn_graph_set_attribute).write(stub_g_attr);
+            std::ptr::addr_of_mut!((*p).syn_section_create).write(stub_sec_create);
+            std::ptr::addr_of_mut!((*p).syn_section_set_persistent).write(stub_sec_bool);
+            std::ptr::addr_of_mut!((*p).syn_section_set_rmw).write(stub_sec_bool);
+            std::ptr::addr_of_mut!((*p).syn_section_destroy).write(stub_sec_destroy);
+            std::ptr::addr_of_mut!((*p).syn_tensor_handle_create).write(stub_t_create);
+            std::ptr::addr_of_mut!((*p).syn_tensor_assign_to_section).write(stub_t_assign);
+            std::ptr::addr_of_mut!((*p).syn_tensor_set_geometry).write(stub_t_geom);
+            std::ptr::addr_of_mut!((*p).syn_tensor_set_device_data_type).write(stub_t_dtype);
+            std::ptr::addr_of_mut!((*p).syn_tensor_set_device_full_layout).write(stub_t_layout);
+            std::ptr::addr_of_mut!((*p).syn_tensor_set_allow_permutation).write(stub_t_perm);
+            std::ptr::addr_of_mut!((*p).syn_tensor_destroy).write(stub_t_destroy);
+            std::ptr::addr_of_mut!((*p).syn_node_create_with_id).write(stub_node_create);
+            std::ptr::addr_of_mut!((*p).syn_node_dependency_set).write(stub_node_dep);
+            std::ptr::addr_of_mut!((*p).syn_node_set_user_programmability).write(None);
+            std::ptr::addr_of_mut!((*p).syn_recipe_serialize).write(stub_r_path);
+            std::ptr::addr_of_mut!((*p).syn_recipe_deserialize).write(stub_r_deser);
+            std::ptr::addr_of_mut!((*p).syn_recipe_destroy).write(stub_r_destroy);
+            std::ptr::addr_of_mut!((*p).syn_recipe_get_attribute).write(stub_r_attr);
+            std::ptr::addr_of_mut!((*p).syn_workspace_get_size).write(stub_ws_size);
+            std::ptr::addr_of_mut!((*p).syn_tensor_retrieve_launch_amount).write(stub_ret_amt);
+            std::ptr::addr_of_mut!((*p).syn_tensor_retrieve_launch_ids).write(stub_ret_ids);
+            std::ptr::addr_of_mut!((*p).syn_tensor_retrieve_launch_info_by_id_ext).write(stub_ret_info);
+            std::ptr::addr_of_mut!((*p).syn_launch_with_external_events_ext).write(stub_launch);
+            std::ptr::addr_of_mut!((*p).syn_configuration_set).write(stub_cfg_set);
+            std::ptr::addr_of_mut!((*p).syn_configuration_get).write(stub_cfg_get);
+            Arc::new(slot.assume_init())
+        }
+    }
+
+    pub(crate) fn mock_device(api: Arc<SynapseApi>, extra_stream: usize) -> HpuDevice {
+        let mut guard = DeviceGuard::new();
+        guard.transition(DevEvent::EvSynInit).unwrap();
+        guard.transition(DevEvent::EvDevAcquire).unwrap();
+        guard.transition(DevEvent::EvStreamsCreate).unwrap();
+        HpuDevice {
+            api,
+            guard,
+            dev_id: 0,
+            compute: 1usize as SynStreamHandle,
+            compute2: 2usize as SynStreamHandle,
+            h2d: 3usize as SynStreamHandle,
+            d2h: 4usize as SynStreamHandle,
+            extra: if extra_stream == 0 {
+                Vec::new()
+            } else {
+                vec![extra_stream as SynStreamHandle]
+            },
+            ledger: HbmLedgerGuard::new(),
+            allocs: vec![HbmAllocRecord {
+                addr: 0x1000,
+                bytes: 4096,
+                category: HbmCat::CatOther,
+                label: "test".into(),
+            }],
+            shared_ws_addr: 0,
+            shared_ws_size: 0,
+            open: Arc::new(AtomicBool::new(true)),
+            net_edma: None,
+            flight: None,
+            nic: None,
+            undrained: Arc::new(AtomicBool::new(false)),
+        }
+    }
 
     #[test]
     fn hbm_arena_suballocates_aligned_and_checks_bounds() {
@@ -1267,5 +1837,398 @@ mod tests {
         let (a1, o1) = arena.suballoc(4096, 4096).unwrap();
         assert_eq!((a1, o1), (0x1000_1000, 4096));
         assert!(arena.suballoc(1, 128).is_err()); // 4096 + 4096 == 8192 full!
+    }
+
+    #[test]
+    fn pinned_buf_leak_for_teardown_keeps_slices_sound_and_skips_free() {
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let api = mock_api();
+        let mut backing = vec![0xABu8; 64];
+        let mut pinned = PinnedBuf {
+            api: Arc::clone(&api),
+            dev_id: 0,
+            ptr: backing.as_mut_ptr(),
+            len: backing.len(),
+            leaked: AtomicBool::new(false),
+        };
+        assert_eq!(pinned.len(), 64);
+        assert_eq!(pinned.as_slice().len(), 64);
+        pinned.leak_for_device_teardown();
+        assert!(pinned.is_empty());
+        assert_eq!(pinned.as_slice(), &[]);
+        assert_eq!(pinned.as_mut_slice(), &[]);
+        drop(pinned);
+        assert_eq!(MOCK.with(|m| m.borrow().host_frees), 0);
+
+        // Normal PinnedBuf frees on drop.
+        let normal = PinnedBuf {
+            api,
+            dev_id: 0,
+            ptr: backing.as_mut_ptr(),
+            len: backing.len(),
+            leaked: AtomicBool::new(false),
+        };
+        drop(normal);
+        assert_eq!(MOCK.with(|m| m.borrow().host_frees), 1);
+    }
+
+    #[test]
+    fn sync_all_visits_every_stream_even_after_failures() {
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(1, 11), (3, 33)];
+            *m.borrow_mut() = st;
+        });
+        let api = mock_api();
+        let dev = mock_device(api, 5);
+        let err = dev.sync_all().unwrap_err();
+        assert_eq!(
+            err,
+            SynapseError::Status {
+                op: "synStreamSynchronize",
+                code: 11
+            }
+        );
+        assert!(dev.is_undrained());
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            assert_eq!(st.synced_streams, vec![1, 2, 3, 4, 5]);
+            // Clear injected failure so `Drop` takes the clean path here.
+            st.fail_stream_sync.clear();
+        });
+        drop(dev);
+    }
+
+    #[test]
+    fn device_drop_skips_frees_and_stream_destroys_when_undrained_or_sync_fails() {
+        // Case 1: upper layer marks undrained even though stream sync returns 0.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let api = mock_api();
+        let dev = mock_device(Arc::clone(&api), 0);
+        dev.mark_undrained();
+        drop(dev);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.device_frees, 0);
+            assert_eq!(st.stream_destroys, 0);
+            assert_eq!(st.device_releases, 1);
+            assert_eq!(st.syn_destroys, 1);
+        });
+
+        // Case 2: `synStreamSynchronize` fails on one stream during `drain_all()`.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(1, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev2 = mock_device(Arc::clone(&api), 0);
+        drop(dev2);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.synced_streams, vec![1, 2, 3, 4]);
+            assert_eq!(st.device_frees, 0);
+            assert_eq!(st.stream_destroys, 0);
+            assert_eq!(st.device_releases, 1);
+            assert_eq!(st.syn_destroys, 1);
+        });
+
+        // Case 3: healthy drain frees HBM allocations and destroys all streams.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev3 = mock_device(api, 0);
+        drop(dev3);
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.synced_streams, vec![1, 2, 3, 4]);
+            assert_eq!(st.device_frees, 1);
+            assert_eq!(st.stream_destroys, 4);
+            assert_eq!(st.device_releases, 1);
+            assert_eq!(st.syn_destroys, 1);
+        });
+    }
+
+    #[test]
+    fn dma_helpers_preserve_staging_and_mark_undrained_on_sync_failure() {
+        let api = mock_api();
+
+        // 1a. `copy_h2d_sync`: enqueue failure frees temp stage without marking undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy = Some(SYN_FAIL);
+            *m.borrow_mut() = st;
+        });
+        let dev1 = mock_device(Arc::clone(&api), 0);
+        assert!(dev1.copy_h2d_sync(&[1, 2, 3, 4], 0x1000).is_err());
+        assert!(!dev1.is_undrained());
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 1));
+        drop(dev1);
+
+        // 1b. `copy_h2d_sync`: post-enqueue sync failure preserves temp stage and marks undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev2 = mock_device(Arc::clone(&api), 0);
+        assert!(dev2.copy_h2d_sync(&[1, 2, 3, 4], 0x1000).is_err());
+        assert!(dev2.is_undrained());
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev2);
+
+        // 2a. `copy_d2h_sync`: enqueue failure frees temp stage without marking undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy = Some(SYN_FAIL);
+            *m.borrow_mut() = st;
+        });
+        let dev3 = mock_device(Arc::clone(&api), 0);
+        let mut out3 = [0x11u8; 4];
+        assert!(dev3.copy_d2h_sync(0x1000, &mut out3).is_err());
+        assert!(!dev3.is_undrained());
+        assert_eq!(out3, [0x11u8; 4]);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 1));
+        drop(dev3);
+
+        // 2b. `copy_d2h_sync`: post-enqueue sync failure preserves temp stage, leaves `dst` untouched,
+        // and marks undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(4, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev4 = mock_device(Arc::clone(&api), 0);
+        let mut out4 = [0x22u8; 4];
+        assert!(dev4.copy_d2h_sync(0x1000, &mut out4).is_err());
+        assert!(dev4.is_undrained());
+        assert_eq!(out4, [0x22u8; 4]);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev4);
+
+        // 3. `upload_h2d_chunked`: post-enqueue H2D sync failure leaks `stage` and marks undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev5 = mock_device(Arc::clone(&api), 0);
+        let mut stage5 = dev5.alloc_pinned(64).unwrap();
+        assert!(dev5.upload_h2d_chunked(&[7u8; 16], 0x2000, &mut stage5).is_err());
+        assert!(dev5.is_undrained());
+        assert!(stage5.is_empty());
+        drop(stage5);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev5);
+
+        // 4. `zero_hbm_chunked`: compute sync failure marks undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(1, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev6 = mock_device(Arc::clone(&api), 0);
+        let zero_stage = dev6.alloc_pinned(64).unwrap();
+        assert!(dev6.zero_hbm_chunked(0x3000, 16, &zero_stage).is_err());
+        assert!(dev6.is_undrained());
+        drop(zero_stage);
+        drop(dev6);
+
+        // 5. `copy_h2d_pinned_sync`: post-enqueue H2D sync failure leaks `src`, rejects reuse,
+        // and skips `synHostFree` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev7 = mock_device(Arc::clone(&api), 0);
+        let mut buf7 = dev7.alloc_pinned(64).unwrap();
+        assert!(dev7.copy_h2d_pinned_sync(&buf7, 8, 0x4000).is_err());
+        assert!(dev7.is_undrained());
+        assert!(buf7.is_empty());
+        assert!(matches!(
+            dev7.copy_h2d_pinned_sync(&buf7, 4, 0x4000),
+            Err(SynapseError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            dev7.upload_h2d_chunked(&[1u8; 8], 0x4000, &mut buf7),
+            Err(SynapseError::InvalidArg(_))
+        ));
+        assert!(dev7.upload_h2d_chunked(&[], 0x4000, &mut buf7).is_ok());
+        drop(buf7);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev7);
+
+        // 6a. `copy_h2d_pinned_batch_sync`: mid-batch enqueue failure with failing H2D prefix drain
+        // marks undrained, leaks `src`, and skips `synHostFree` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy_on_call = Some((2, SYN_FAIL));
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev8 = mock_device(Arc::clone(&api), 0);
+        let buf8 = dev8.alloc_pinned(64).unwrap();
+        assert!(matches!(
+            dev8.copy_h2d_pinned_batch_sync(&buf8, &[(0, 4, 0x5000), (8, 4, 0x5010)]),
+            Err(SynapseError::Guard(_))
+        ));
+        assert!(dev8.is_undrained());
+        assert!(buf8.is_empty());
+        drop(buf8);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev8);
+
+        // 6b. `copy_h2d_pinned_batch_sync`: mid-batch enqueue failure with clean H2D prefix drain
+        // does NOT mark undrained and frees `src` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy_on_call = Some((2, SYN_FAIL));
+            *m.borrow_mut() = st;
+        });
+        let dev9 = mock_device(Arc::clone(&api), 0);
+        let buf9 = dev9.alloc_pinned(64).unwrap();
+        assert!(matches!(
+            dev9.copy_h2d_pinned_batch_sync(&buf9, &[(0, 4, 0x5000), (8, 4, 0x5010)]),
+            Err(SynapseError::Status { .. })
+        ));
+        assert!(!dev9.is_undrained());
+        assert!(!buf9.is_empty());
+        drop(buf9);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 1));
+        drop(dev9);
+
+        // 6c. `copy_h2d_pinned_batch_sync`: final H2D sync failure marks undrained and skips
+        // `synHostFree` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev10 = mock_device(Arc::clone(&api), 0);
+        let buf10 = dev10.alloc_pinned(64).unwrap();
+        assert!(
+            dev10
+                .copy_h2d_pinned_batch_sync(&buf10, &[(0, 4, 0x5000), (8, 4, 0x5010)])
+                .is_err()
+        );
+        assert!(dev10.is_undrained());
+        assert!(buf10.is_empty());
+        drop(buf10);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev10);
+
+        // 7. `copy_d2h_pinned_sync`: post-enqueue D2H sync failure marks undrained, leaks `dst`,
+        // rejects reuse, and skips `synHostFree` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(4, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev11 = mock_device(Arc::clone(&api), 0);
+        let mut buf11 = dev11.alloc_pinned(64).unwrap();
+        assert!(dev11.copy_d2h_pinned_sync(0x6000, &mut buf11, 8).is_err());
+        assert!(dev11.is_undrained());
+        assert!(buf11.is_empty());
+        assert!(matches!(
+            dev11.copy_d2h_pinned_sync(0x6000, &mut buf11, 4),
+            Err(SynapseError::InvalidArg(_))
+        ));
+        drop(buf11);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev11);
+
+        // 8. `zero_hbm_chunked` H2D tail: compute sync succeeds, H2D tail sync fails -> undrained,
+        // `zero_stage` leaked, and `synHostFree` skipped on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev12 = mock_device(Arc::clone(&api), 0);
+        let zero_stage12 = dev12.alloc_pinned(64).unwrap();
+        assert!(dev12.zero_hbm_chunked(0x7000, 6, &zero_stage12).is_err());
+        assert!(dev12.is_undrained());
+        assert!(zero_stage12.is_empty());
+        drop(zero_stage12);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev12);
+
+        // 9. `DeviceEvent`: healthy drop destroys event; undrained drop (including via panic
+        // unwind) skips `synEventDestroy`.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev13 = mock_device(Arc::clone(&api), 0);
+        let ev13 = dev13.create_event(false).unwrap();
+        drop(ev13);
+        MOCK.with(|m| assert_eq!(m.borrow().event_destroys, 1));
+        drop(dev13);
+
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev14 = mock_device(Arc::clone(&api), 0);
+        let ev14 = dev14.create_event(false).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ev = ev14;
+            dev14.mark_undrained();
+            panic!("simulated logprob unwind");
+        }));
+        assert!(res.is_err());
+        MOCK.with(|m| assert_eq!(m.borrow().event_destroys, 0));
+        drop(dev14);
+
+        // 10. `enqueue_h2d_compute_batch`: refuses a leaked `PinnedBuf` before issuing any DMA.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev15 = mock_device(Arc::clone(&api), 0);
+        let buf15 = dev15.alloc_pinned(64).unwrap();
+        buf15.mark_leaked_for_device_teardown();
+        assert!(matches!(
+            dev15.enqueue_h2d_compute_batch(&buf15, &[(0, 4, 0x8000)]),
+            Err(SynapseError::InvalidArg(_))
+        ));
+        MOCK.with(|m| {
+            let log = m.borrow();
+            assert_eq!(log.mem_copy_calls, 0);
+            assert_eq!(log.host_frees, 0);
+        });
+        drop(buf15);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev15);
+
+        // 11a. `enqueue_h2d_compute_batch`: mid-batch failure after an earlier enqueue drains the
+        // compute stream; when drain succeeds, `src` remains usable and frees normally on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy_on_call = Some((2, SYN_FAIL));
+            *m.borrow_mut() = st;
+        });
+        let dev16 = mock_device(Arc::clone(&api), 0);
+        let buf16 = dev16.alloc_pinned(64).unwrap();
+        assert!(matches!(
+            dev16.enqueue_h2d_compute_batch(&buf16, &[(0, 4, 0x8000), (8, 4, 0x8010)]),
+            Err(SynapseError::Status { .. })
+        ));
+        MOCK.with(|m| assert_eq!(m.borrow().synced_streams, vec![1]));
+        assert!(!dev16.is_undrained());
+        assert_eq!(buf16.len(), 64);
+        drop(buf16);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 1));
+        drop(dev16);
+
+        // 11b. `enqueue_h2d_compute_batch`: mid-batch failure with failing compute drain marks
+        // device undrained, leaks `src`, and skips `synHostFree` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_mem_copy_on_call = Some((2, SYN_FAIL));
+            st.fail_stream_sync = vec![(1, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev17 = mock_device(api, 0);
+        let buf17 = dev17.alloc_pinned(64).unwrap();
+        assert!(matches!(
+            dev17.enqueue_h2d_compute_batch(&buf17, &[(0, 4, 0x8000), (8, 4, 0x8010)]),
+            Err(SynapseError::Guard(_))
+        ));
+        MOCK.with(|m| assert_eq!(m.borrow().synced_streams, vec![1]));
+        assert!(dev17.is_undrained());
+        assert!(buf17.is_empty());
+        drop(buf17);
+        MOCK.with(|m| assert_eq!(m.borrow().host_frees, 0));
+        drop(dev17);
     }
 }

@@ -27,7 +27,7 @@
 //!   matching prefix on the card and drafts the next block. The next step reads the state
 //!   checkpoint of the accepted row, so a rejected draft never reaches the state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -57,6 +57,7 @@ use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::HbmCat;
 
 pub mod graphs;
+pub mod lanes;
 pub mod mtp;
 pub mod packer;
 mod prof;
@@ -69,18 +70,19 @@ pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 use graphs::{
     build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_with,
-    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_with,
-    build_q4_spec_dflash2_step_graph_with, hc_stream_width, qwen4_required_elfs_with,
-    validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS, Q4_QSA_CHUNKED_MAX_CHUNKS,
-    Q4_QSA_GATHER_TILE, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
+    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_with, hc_stream_width,
+    qwen4_required_elfs_for, validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS,
+    Q4_QSA_CHUNKED_MAX_CHUNKS, Q4_QSA_GATHER_TILE, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };
+use crate::engine::qwen3::spec::replay as spec_replay;
+use crate::engine::step_opts::GdnVerify;
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
 /// Default widest prefill tile (measured on Gaudi 2 to amortize 60 GiB MoE expert reads while
 /// keeping workspace and activation buffers within the 253,952-ctx + drafter + vision HBM plan).
 pub const Q4_MAX_PREFILL_TILE: u64 = 2048;
 /// Absolute widest tile supported by the verified ladder (`--prefill tile=2048`).
-const Q4_LADDER_MAX: u64 = 2048;
+pub(super) const Q4_LADDER_MAX: u64 = 2048;
 /// Prefill tile widths a prompt runs with (`verified::q4_tile_take`), widest first.
 const Q4_TILE_LADDER: &[u64] = &[2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 1];
 /// Floor of the shared recipe workspace, so tiles compiled after the seal fit in it.
@@ -89,20 +91,20 @@ const MIN_SHARED_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 /// Part of the pinned per-step IO buffer kept for its other uses (logits and token read-backs);
 /// the step inputs are sized on top of it by `verified::q4_stage_io_bytes`.
-const STAGE_IO_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const STAGE_IO_FLOOR_BYTES: u64 = 8 * 1024 * 1024;
 /// 4-byte-per-row pieces one step stages besides the PLE rows: step IDs, cursor, drafter
 /// context cursor, MTP context IDs.
 const STAGE_IO_SMALL_PIECES: u64 = 4;
 /// HBM left free beside the plan.
 const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 /// Offset alignment of the pieces of one batched host-to-device copy.
-const IO_ALIGN: usize = 256;
+pub(super) const IO_ALIGN: usize = 256;
 
 fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 
-fn mib(b: u64) -> f64 {
+pub(super) fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
 }
 
@@ -185,6 +187,12 @@ const STATE_PAIRS: [(&str, &str, &str); 3] = [
     ("S_in", "S_out", "S"),
     ("ps_in", "ps_out", "ps"),
 ];
+/// Replay-form state pairs (`gaudium_gdn_f32r`): `(input suffix, output suffix, pair suffix)`.
+const REPLAY_PAIRS: [(&str, &str, &str); 3] = [
+    ("rpk_in", "rpk_out", "rpk"),
+    ("rpd_in", "rpd_out", "rpd"),
+    ("rpg_in", "rpg_out", "rpg"),
+];
 /// Checkpoint outputs of the state kernels (written only by a speculative verify; a K = 0 pass
 /// still binds one buffer per layer).
 const STATE_CKPTS: [&str; 3] = ["cs_ckpt", "S_ckpt", "ps_ck"];
@@ -192,7 +200,7 @@ const KV_SUFFIXES: [&str; 4] = ["kcache", "vcache", "ikcache", "ibcache"];
 
 /// Where a per-model buffer lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BufKind {
+pub(super) enum BufKind {
     /// Packed from the checkpoint (or a built table) at load.
     Weight,
     /// A KV cache of one attention layer.
@@ -205,12 +213,15 @@ enum BufKind {
     Scratch,
 }
 
-fn classify(name: &str) -> BufKind {
+pub(super) fn classify(name: &str) -> BufKind {
     if is_q4_weight_or_table(name) || is_drafter_table(name) || mtp::is_q4_mtp_weight(name) {
         return BufKind::Weight;
     }
     if dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name) {
         return BufKind::Kv;
+    }
+    if name == "sp_rp_first" {
+        return BufKind::Ckpt;
     }
     if let Some((l, sfx)) = split_layer(name) {
         if KV_SUFFIXES.contains(&sfx) {
@@ -223,6 +234,20 @@ fn classify(name: &str) -> BufKind {
                     side: usize::from(sfx == o),
                 };
             }
+        }
+        for (i, o, p) in REPLAY_PAIRS {
+            if sfx == i || sfx == o {
+                return BufKind::Pair {
+                    pair: format!("L{l}_{p}"),
+                    side: usize::from(sfx == o),
+                };
+            }
+        }
+        if sfx == "S_base" {
+            return BufKind::Pair {
+                pair: format!("L{l}_S"),
+                side: 1,
+            };
         }
         if STATE_CKPTS.contains(&sfx) {
             return BufKind::Ckpt;
@@ -260,7 +285,7 @@ fn chain_table(name: &str, bytes: u64) -> Vec<u8> {
 /// the verify accepted, as its input side. Its final-row state outputs (`S_out`, `cs_out`,
 /// `ps_out`), which nothing reads, go to the one-row checkpoint buffer the `K = 0` passes bind.
 /// Every other tensor lives where [`classify`] puts it. Returns the kind and the planned name.
-fn classify_step(name: &str) -> (BufKind, String) {
+pub(super) fn classify_step(name: &str) -> (BufKind, String) {
     if let Some((l, sfx)) = split_layer(name) {
         for ((_, o, p), ck) in STATE_PAIRS.iter().zip(STATE_CKPTS) {
             if sfx == ck {
@@ -299,13 +324,13 @@ fn layers_of(spec: &ModelSpec, ple_layers: &[usize], set: LayerSet) -> Vec<usize
 
 /// Every persistent buffer of the model, by name, with its byte size.
 #[derive(Debug, Default, Clone)]
-struct Q4Plan {
-    weights: BTreeMap<String, u64>,
-    kv: BTreeMap<String, u64>,
+pub(super) struct Q4Plan {
+    pub weights: BTreeMap<String, u64>,
+    pub kv: BTreeMap<String, u64>,
     /// State pairs `L<l>_<pair>`: two buffers each.
-    pairs: BTreeMap<String, u64>,
-    ckpts: BTreeMap<String, u64>,
-    scratch: BTreeMap<String, u64>,
+    pub pairs: BTreeMap<String, u64>,
+    pub ckpts: BTreeMap<String, u64>,
+    pub scratch: BTreeMap<String, u64>,
 }
 
 fn grow(m: &mut BTreeMap<String, u64>, name: &str, bytes: u64) {
@@ -433,27 +458,43 @@ impl Q4Plan {
         plan
     }
 
-    fn weights_bytes(&self) -> Result<u64, String> {
+    pub(super) fn weights_bytes(&self) -> Result<u64, String> {
         sum_planned(self.weights.values().copied())
     }
 
-    fn kv_bytes(&self) -> Result<u64, String> {
+    pub(super) fn kv_bytes(&self) -> Result<u64, String> {
         sum_planned(self.kv.values().copied())
     }
 
-    fn state_bytes(&self) -> Result<u64, String> {
+    pub(super) fn kv_split_bytes(&self) -> Result<(u64, u64), String> {
+        let target = sum_planned(
+            self.kv
+                .iter()
+                .filter(|(n, _)| !(dflash2::is_drafter_kv(n) || mtp::is_q4_mtp_kv(n)))
+                .map(|(_, &b)| b),
+        )?;
+        let drafter = sum_planned(
+            self.kv
+                .iter()
+                .filter(|(n, _)| dflash2::is_drafter_kv(n) || mtp::is_q4_mtp_kv(n))
+                .map(|(_, &b)| b),
+        )?;
+        Ok((target, drafter))
+    }
+
+    pub(super) fn state_bytes(&self) -> Result<u64, String> {
         let pairs = sum_planned(self.pairs.values().flat_map(|&b| [b, b]))?;
         let ckpts = sum_planned(self.ckpts.values().copied())?;
         crate::verified::ikh_bytes_add(pairs, ckpts)
             .ok_or_else(|| "state plan overflows u64".to_owned())
     }
 
-    fn scratch_bytes(&self) -> Result<u64, String> {
+    pub(super) fn scratch_bytes(&self) -> Result<u64, String> {
         sum_planned(self.scratch.values().copied())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mem_report(
+    pub(super) fn mem_report(
         &self,
         ws_bytes: u64,
         has_spec: bool,
@@ -465,26 +506,77 @@ impl Q4Plan {
         mtp_label: Option<&str>,
         vision: Option<&crate::vision::vit::VisionTower>,
     ) -> Result<crate::engine::mem_report::MemReport, String> {
+        self.mem_report_with_lanes(
+            ws_bytes,
+            has_spec,
+            model_name,
+            spec,
+            max_ctx,
+            prefill_tile,
+            drafter_label,
+            mtp_label,
+            vision,
+            1,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mem_report_with_lanes(
+        &self,
+        ws_bytes: u64,
+        has_spec: bool,
+        model_name: &str,
+        spec: &ModelSpec,
+        max_ctx: u64,
+        prefill_tile: u64,
+        drafter_label: Option<&str>,
+        mtp_label: Option<&str>,
+        vision: Option<&crate::vision::vit::VisionTower>,
+        n_lanes: usize,
+        lane_plan: Option<&lanes::Q4LanePlan>,
+        replay: bool,
+    ) -> Result<crate::engine::mem_report::MemReport, String> {
         use crate::engine::mem_report::{
             qwen4_ckpt_part, qwen4_kv_part, qwen4_pair_part, qwen4_scratch_cat_part,
             qwen4_weight_part, MemReport,
         };
         let mut r = MemReport::new();
         r.add_classified_map(HbmCat::CatWeights, &self.weights, qwen4_weight_part);
-        r.add_classified_map(HbmCat::CatKv, &self.kv, qwen4_kv_part);
-        for (name, &bytes) in &self.pairs {
-            let b = planned_bytes(bytes)?;
-            let part = qwen4_pair_part(name);
-            r.add_classified(HbmCat::CatCheckpoints, part, name, b);
-            r.add_classified(HbmCat::CatCheckpoints, part, name, b);
-        }
-        for (name, &bytes) in &self.ckpts {
-            r.add_classified(
-                HbmCat::CatCheckpoints,
-                qwen4_ckpt_part(name),
-                name,
-                planned_bytes(bytes)?,
-            );
+        for lane_idx in 0..n_lanes {
+            for (name, &b) in &self.kv {
+                let part = if lane_idx > 0
+                    && (dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name))
+                {
+                    Some("kv-drafter-lanes")
+                } else {
+                    qwen4_kv_part(name)
+                };
+                r.add_classified(HbmCat::CatKv, part, name, planned_bytes(b)?);
+            }
+            if lane_idx > 0 && lane_plan.is_some_and(|lp| lp.df_nofix_extra_bytes > 0) {
+                r.add(
+                    HbmCat::CatKv,
+                    "kv-drafter-lanes",
+                    "df_nofix",
+                    lanes::IO_SCALAR,
+                );
+            }
+            for (name, &bytes) in &self.pairs {
+                let b = planned_bytes(bytes)?;
+                let part = qwen4_pair_part(name);
+                r.add_classified(HbmCat::CatCheckpoints, part, name, b);
+                r.add_classified(HbmCat::CatCheckpoints, part, name, b);
+            }
+            for (name, &bytes) in &self.ckpts {
+                r.add_classified(
+                    HbmCat::CatCheckpoints,
+                    qwen4_ckpt_part(name),
+                    name,
+                    planned_bytes(bytes)?,
+                );
+            }
         }
         for (name, &bytes) in &self.scratch {
             let b = planned_bytes(bytes)?;
@@ -495,6 +587,29 @@ impl Q4Plan {
         }
         if let Some(v) = vision {
             r.add_vision_tower(v);
+        }
+        if let Some(lp) = lane_plan {
+            for (name, &b) in &lp.act_specs {
+                r.add(HbmCat::CatOther, "lanes", name, b);
+            }
+            r.add(
+                HbmCat::CatOther,
+                "lanes",
+                "step inputs and outputs",
+                lp.io_layout.fixed_io_bytes,
+            );
+            if lp.io_layout.spec_step_io_bytes > 0 {
+                r.add(
+                    HbmCat::CatOther,
+                    "lanes",
+                    "speculative step inputs and outputs",
+                    lp.io_layout.spec_step_io_bytes,
+                );
+            }
+            r.set_source(
+                "lanes",
+                format!("{n_lanes} lanes: batched decode step buffers and IO at {max_ctx} tokens"),
+            );
         }
         r.add(
             HbmCat::CatOther,
@@ -510,6 +625,19 @@ impl Q4Plan {
                 if spec.moe_routed { "routed MoE" } else { "dense MoE" },
             ),
         );
+        if n_lanes > 1 {
+            r.set_source(
+                "kv-target",
+                format!("target K/V and indexer caches across {n_lanes} lane(s)"),
+            );
+            r.set_source(
+                "rings",
+                format!(
+                    "DeltaNet recurrent state across {n_lanes} lane(s) ({})",
+                    if replay { "replay form" } else { "checkpointed form" }
+                ),
+            );
+        }
         if r.part_bytes("prefill-scratch") > 0 {
             r.set_source(
                 "prefill-scratch",
@@ -559,15 +687,7 @@ impl Q4Plan {
         ledger.record(HbmCat::CatCheckpoints, state_bytes);
         ledger.record(HbmCat::CatScratch, scratch_bytes);
         ledger.record(HbmCat::CatScratch, ws_bytes);
-        Ok(Q4LoadLedger {
-            ledger,
-            weights_bytes,
-            kv_bytes,
-            state_bytes,
-            scratch_bytes,
-            vis_weights_bytes,
-            vis_act_bytes,
-        })
+        Ok(Q4LoadLedger { ledger })
     }
 
     /// Refuses a plan that files a weight-named buffer as scratch: scratch is zero-filled, not
@@ -667,27 +787,21 @@ fn sum_planned(sizes: impl Iterator<Item = u64>) -> Result<u64, String> {
 }
 
 /// One buffer's share of its arena (`verified::ikh_buf_bytes`, in units of `ikh_buf_unit`).
-fn planned_bytes(bytes: u64) -> Result<u64, String> {
+pub(super) fn planned_bytes(bytes: u64) -> Result<u64, String> {
     crate::verified::ikh_buf_bytes(bytes)
         .ok_or_else(|| format!("buffer of {bytes} bytes overflows u64 when rounded"))
 }
 
-fn suballoc(arena: &mut HbmArena, bytes: u64) -> Result<u64, String> {
+pub(super) fn suballoc(arena: &mut HbmArena, bytes: u64) -> Result<u64, String> {
     let (addr, _off) = arena
         .suballoc(planned_bytes(bytes)?, crate::verified::ikh_buf_unit())
         .map_err(|e| format!("arena suballoc: {e}"))?;
     Ok(addr)
 }
 
-/// Verified arena totals and ledger for one Qwen4-MoE load.
+/// Verified arena ledger for one Qwen4-MoE load.
 struct Q4LoadLedger {
     ledger: HbmLedgerGuard,
-    weights_bytes: u64,
-    kv_bytes: u64,
-    state_bytes: u64,
-    scratch_bytes: u64,
-    vis_weights_bytes: u64,
-    vis_act_bytes: u64,
 }
 
 /// Validated speculative mode for [`Q4LoadGraphs::build`].
@@ -721,6 +835,7 @@ impl Q4LoadGraphs {
         lmax: u64,
         nch: u64,
         gdn_fast: bool,
+        replay: bool,
         has_vision: bool,
         keep_cal: bool,
         mode: Q4LoadMode<'_>,
@@ -753,15 +868,16 @@ impl Q4LoadGraphs {
                 .widths
                 .iter()
                 .map(|&k| {
-                    let g = mtp::build_q4_spec_mtp_step_graph_with(
+                    let g = mtp::build_q4_spec_mtp_step_graph_slots(
                         spec,
                         lmax,
                         nch,
-                        k + 1,
+                        &[k + 1],
                         m.kd,
                         m.ckpt_slots(),
                         m.nvd,
                         gdn_fast,
+                        replay,
                         elf_hashes,
                     );
                     (k, g)
@@ -771,25 +887,27 @@ impl Q4LoadGraphs {
                 .iter()
                 .map(|&k| {
                     let g = if mtp_gate {
-                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_with(
+                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_slots(
                             spec,
                             dc,
                             lmax,
                             nch,
-                            k + 1,
+                            &[k + 1],
                             dc.block,
                             gdn_fast,
+                            replay,
                             elf_hashes,
                         )
                     } else {
-                        build_q4_spec_dflash2_step_graph_with(
+                        graphs::build_q4_spec_dflash2_step_graph_slots(
                             spec,
                             dc,
                             lmax,
                             nch,
-                            k + 1,
+                            &[k + 1],
                             dc.block,
                             gdn_fast,
+                            replay,
                             elf_hashes,
                         )
                     };
@@ -928,6 +1046,7 @@ pub fn hbm_plan_report_with(
         lmax,
         nch,
         true,
+        false,
         vision.is_some(),
         false,
         load_mode,
@@ -954,13 +1073,13 @@ pub fn hbm_plan_report_with(
 // ------------------------------------------------------------------------------------------------
 
 /// The graphs of one prefill tile width.
-struct TileGraphs {
+pub(super) struct TileGraphs {
     embed: GraphBuilder,
     hc_expand: GraphBuilder,
-    ple: Option<GraphBuilder>,
-    gdn: GraphBuilder,
+    pub(super) ple: Option<GraphBuilder>,
+    pub(super) gdn: GraphBuilder,
     qsa_nch: u64,
-    qsa: GraphBuilder,
+    pub(super) qsa: GraphBuilder,
     /// With DFlash2: the stream mean of a tapped layer's output into a drafter tap.
     tap: Option<GraphBuilder>,
     /// With native MTP: writes the MTP layer's K/V and QSA indexer caches for the tile.
@@ -972,7 +1091,7 @@ struct TileGraphs {
 
 impl TileGraphs {
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(super) fn build(
         spec: &ModelSpec,
         t: u64,
         lmax: u64,
@@ -1042,13 +1161,13 @@ impl TileGraphs {
                 .as_ref()
                 .map(|g| c(g, "MTP image context"))
                 .transpose()?,
-            prep: None,
+            prep: HashMap::new(),
         })
     }
 }
 
 /// Pre-bound `PreparedLaunch` tables for a prefill tile width (zero `BTreeMap` allocation per layer).
-struct TilePrepared {
+pub(super) struct TilePrepared {
     embed: [PreparedLaunch; 2],
     hc_expand: [PreparedLaunch; 2],
     /// Keyed by `(layer, parity, cur)` for PLE layers.
@@ -1057,10 +1176,12 @@ struct TilePrepared {
     gdn: HashMap<(usize, usize, usize), PreparedLaunch>,
     /// Keyed by `(nch_run, layer, parity, cur)` for QSA layers.
     qsa: HashMap<(u64, usize, usize, usize), PreparedLaunch>,
+    /// QSA active-chunk buckets already prepared for this lane.
+    prepared_qsa_buckets: BTreeSet<u64>,
 }
 
 /// The compiled recipes of one prefill tile width.
-struct TileRecipes {
+pub(super) struct TileRecipes {
     embed: CompiledRecipe,
     hc_expand: CompiledRecipe,
     ple: Option<CompiledRecipe>,
@@ -1070,7 +1191,9 @@ struct TileRecipes {
     tap: Option<CompiledRecipe>,
     mtp_ctx: Option<CompiledRecipe>,
     mtp_ctxi: Option<CompiledRecipe>,
-    prep: Option<TilePrepared>,
+    /// Per-lane pre-bound launch descriptors (keyed by active lane index so lane switches never
+    /// alias another lane's `kv`/`pairs`/`ckpts` addresses).
+    prep: HashMap<usize, TilePrepared>,
 }
 
 impl TileRecipes {
@@ -1106,13 +1229,26 @@ impl TileRecipes {
         Ok(())
     }
 
-    fn prepare_launches(
+    pub(super) fn ensure_prepared_for(
         &mut self,
+        lane: usize,
+        nch_run: u64,
         spec: &ModelSpec,
         ple_layers: &[usize],
         addrs: &Addrs,
     ) -> Result<(), String> {
         let r_bufs = [addrs.scratch("R_in")?, addrs.scratch("R_out")?];
+        if let Some(prep) = self.prep.get_mut(&lane) {
+            if !prep.prepared_qsa_buckets.contains(&nch_run) {
+                let r = self
+                    .qsa
+                    .get(&nch_run)
+                    .ok_or_else(|| format!("qwen4: missing QSA bucket {nch_run} to prepare"))?;
+                Self::prepare_qsa_bucket(spec, addrs, r_bufs, nch_run, r, &mut prep.qsa)?;
+                prep.prepared_qsa_buckets.insert(nch_run);
+            }
+            return Ok(());
+        }
         let embed = [
             self.embed
                 .prepare_launch(&addrs.model_bindings(&self.embed, false)?)
@@ -1183,16 +1319,25 @@ impl TileRecipes {
             }
         }
         let mut qsa = HashMap::new();
-        for (&nch_run, r) in &self.qsa {
-            Self::prepare_qsa_bucket(spec, addrs, r_bufs, nch_run, r, &mut qsa)?;
+        let mut prepared_qsa_buckets = BTreeSet::new();
+        for (&bkt, r) in &self.qsa {
+            Self::prepare_qsa_bucket(spec, addrs, r_bufs, bkt, r, &mut qsa)?;
+            prepared_qsa_buckets.insert(bkt);
         }
-        self.prep = Some(TilePrepared {
-            embed,
-            hc_expand,
-            ple,
-            gdn,
-            qsa,
-        });
+        if !prepared_qsa_buckets.contains(&nch_run) {
+            return Err(format!("qwen4: missing QSA bucket {nch_run} to prepare"));
+        }
+        self.prep.insert(
+            lane,
+            TilePrepared {
+                embed,
+                hc_expand,
+                ple,
+                gdn,
+                qsa,
+                prepared_qsa_buckets,
+            },
+        );
         Ok(())
     }
 
@@ -1229,11 +1374,11 @@ impl TileRecipes {
 }
 
 /// The host side of the n-gram embedding: one table per PLE layer.
-struct HostPle {
-    cfg: PleConfig,
+pub(super) struct HostPle {
+    pub cfg: PleConfig,
     /// `(decoder layer, table)`, in layer order.
-    tables: Vec<(usize, Qwen4Ple)>,
-    dim: usize,
+    pub tables: Vec<(usize, Qwen4Ple)>,
+    pub dim: usize,
 }
 
 impl HostPle {
@@ -1274,14 +1419,14 @@ impl HostPle {
 
 /// Device addresses of the plan's buffers.
 #[derive(Debug, Default)]
-struct Addrs {
-    weights: BTreeMap<String, u64>,
-    kv: BTreeMap<String, u64>,
-    pairs: BTreeMap<String, [u64; 2]>,
+pub(super) struct Addrs {
+    pub weights: BTreeMap<String, u64>,
+    pub kv: BTreeMap<String, u64>,
+    pub pairs: BTreeMap<String, [u64; 2]>,
     /// Bytes of each buffer of a pair.
-    pair_bytes: BTreeMap<String, u64>,
-    ckpts: BTreeMap<String, u64>,
-    scratch: BTreeMap<String, u64>,
+    pub pair_bytes: BTreeMap<String, u64>,
+    pub ckpts: BTreeMap<String, u64>,
+    pub scratch: BTreeMap<String, u64>,
 }
 
 impl Addrs {
@@ -1375,7 +1520,7 @@ impl Addrs {
         out
     }
 
-    fn scratch(&self, name: &str) -> Result<u64, String> {
+    pub(super) fn scratch(&self, name: &str) -> Result<u64, String> {
         self.scratch
             .get(name)
             .copied()
@@ -1401,7 +1546,7 @@ impl Addrs {
 
     /// Bindings of a generic per-layer prefill recipe's tensors `names` for layer `l` at state
     /// parity `parity`; `fixed` binds the launch-bound names.
-    fn layer_names<'a>(
+    pub(super) fn layer_names<'a>(
         &self,
         label: &str,
         names: impl Iterator<Item = &'a str>,
@@ -1435,7 +1580,7 @@ impl Addrs {
         self.model_names(&recipe.name, recipe.tensors().iter().map(|t| t.name.as_str()), parity)
     }
 
-    fn layer_bindings(
+    pub(super) fn layer_bindings(
         &self,
         recipe: &CompiledRecipe,
         l: usize,
@@ -1461,7 +1606,7 @@ struct Q4Width {
 }
 
 /// The active speculative drafter of a loaded Qwen4-MoE engine.
-enum Q4Drafter {
+pub(super) enum Q4Drafter {
     DFlash2 {
         dflash2: DFlash2,
         /// Experimental `GAUDIUM_MTP_GATE=1`: 1-row MTP first-block recipe for gating verify width.
@@ -1474,20 +1619,22 @@ enum Q4Drafter {
 }
 
 /// The speculative drafter (DFlash2 or native MTP) and the speculative steps it runs in.
-struct Q4Spec {
+pub(super) struct Q4Spec {
     /// The verify widths, narrowest first.
     widths: Vec<Q4Width>,
-    drafter: Q4Drafter,
+    pub drafter: Q4Drafter,
     /// Rows of the drafter's block: the anchor and its drafts (`next_ids` length).
-    block: u64,
+    pub block: u64,
     /// The widths' launch times, kept from one request to the next (`WidthPolicy::with_cost`).
-    cost: TreeCost,
+    pub cost: TreeCost,
     /// Requests take the step only while on (`set_speculative`).
-    on: bool,
+    pub on: bool,
+    /// Replay-form GDN verify steps (`gaudium_gdn_f32r`).
+    pub(super) replay: bool,
 }
 
 impl Q4Spec {
-    fn ks(&self) -> Vec<u64> {
+    pub fn ks(&self) -> Vec<u64> {
         self.widths.iter().map(|w| w.k).collect()
     }
 
@@ -1512,6 +1659,24 @@ impl Q4Spec {
 
     fn has_mtp_gate(&self) -> bool {
         matches!(self.drafter, Q4Drafter::DFlash2 { mtp_gate: Some(_), .. })
+    }
+
+    /// Abandons compiled verify step and drafter recipe handles on unconfirmed device teardown.
+    pub(super) fn leak_recipes_for_device_teardown(&mut self) {
+        for w in &mut self.widths {
+            w.step.leak_for_device_teardown();
+        }
+        match &mut self.drafter {
+            Q4Drafter::DFlash2 { dflash2, mtp_gate } => {
+                dflash2.leak_recipes_for_device_teardown();
+                if let Some(gate) = mtp_gate.as_mut() {
+                    gate.leak_for_device_teardown();
+                }
+            }
+            Q4Drafter::Mtp { first, .. } => {
+                first.leak_for_device_teardown();
+            }
+        }
     }
 }
 
@@ -1569,32 +1734,32 @@ struct SpecRun {
 ///
 /// Field order is drop order: the recipes and pinned buffers go before the device.
 pub struct Qwen4Engine {
-    spec_rt: Option<Q4Spec>,
-    vision: Option<crate::vision::vit::VisionTower>,
+    pub(super) spec_rt: Option<Q4Spec>,
+    pub(super) vision: Option<crate::vision::vit::VisionTower>,
     vision_req: vision::VisionRequestState,
     tiles: HashMap<u64, TileRecipes>,
     head_t1: CompiledRecipe,
     decode_step: CompiledRecipe,
     decode_launches: [PreparedLaunch; 2],
-    stage_io: PinnedBuf,
+    pub(super) stage_io: PinnedBuf,
 
-    spec: ModelSpec,
+    pub(super) spec: ModelSpec,
     /// The served context: what admission allows.
-    max_ctx: u64,
+    pub(super) max_ctx: u64,
     /// Positions the caches, RoPE tables and graphs are planned for (`verified::q4_spec_rows`:
     /// the served context and the rows a speculative step may write past it).
-    lmax: u64,
-    nch: u64,
-    prefill_tile: u64,
-    ple_layers: Vec<usize>,
-    ple: Option<HostPle>,
-    verbose: bool,
-    cache: RecipeCache,
-    driver_version: String,
-    elf_hashes: Vec<(String, String)>,
-    addrs: Addrs,
+    pub(super) lmax: u64,
+    pub(super) nch: u64,
+    pub(super) prefill_tile: u64,
+    pub(super) ple_layers: Vec<usize>,
+    pub(super) ple: Option<HostPle>,
+    pub(super) verbose: bool,
+    pub(super) cache: RecipeCache,
+    pub(super) driver_version: String,
+    pub(super) elf_hashes: Vec<(String, String)>,
+    pub(super) addrs: Addrs,
     hbm_bytes: [u64; 5],
-    vocab: u64,
+    pub(super) vocab: u64,
     last_reset_ms: f64,
     /// `--sample-check` of the current request: rows checked, rows where card and host differ.
     check: (u64, u64),
@@ -1603,11 +1768,23 @@ pub struct Qwen4Engine {
     /// Device-trace windows (`--profile-steps`).
     prof: Option<prof::Q4ProfRt>,
     /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
-    live: LiveReporter,
+    pub(super) live: LiveReporter,
+    pub(super) drain_failed: bool,
+    lanes: Option<lanes::Q4LaneRt>,
 
     _arenas: Vec<HbmArena>,
-    dev: HpuDevice,
-    api: Arc<SynapseApi>,
+    pub(super) dev: HpuDevice,
+    pub(super) api: Arc<SynapseApi>,
+}
+
+impl Drop for Qwen4Engine {
+    fn drop(&mut self) {
+        let drain_ok = self.dev.sync_all().is_ok() && !self.dev.is_undrained();
+        self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
+        if self.drain_failed {
+            self.preserve_resources_for_teardown();
+        }
+    }
 }
 
 /// Opens the checkpoint's spec and checks it is a Qwen4-MoE model this engine runs.
@@ -1684,6 +1861,21 @@ fn check_kernels(spec: &ModelSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// Shared Qwen4-MoE parallel-lane eligibility decision used by both [`served_lanes`] and
+/// [`check_options`].
+fn lanes_policy_ok(cfg: &EngineConfig) -> bool {
+    let cal = cfg.fp8_calibrate || cfg.kv_calibrate;
+    let verify = crate::engine::lane_verify(&cfg.step, cfg.lanes);
+    let ld = crate::engine::lane_drafter(cfg.spec.as_ref().map(|sc| sc.method.lane_kind()), verify);
+    crate::core::qwen4::lanes_policy_ok(cfg.moe_lanes, cfg.moe_cache_mb > 0, false, ld, cal)
+}
+
+/// Lanes `Qwen4Engine` serves for `cfg` (`1` when parallel lanes are disabled or refused).
+pub(super) fn served_lanes(cfg: &EngineConfig) -> usize {
+    crate::verified::ln_served_lanes(cfg.lanes, crate::engine::MAX_LANES, lanes_policy_ok(cfg))
+        as usize
+}
+
 /// What load refuses before touching the card: options this engine does not run yet.
 fn check_options(cfg: &EngineConfig) -> Result<(), String> {
     if let Some(sc) = &cfg.spec {
@@ -1714,12 +1906,31 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
             "Qwen4Engine: --mtp-gate requires --spec dflash2 --draft-model <dir>".into(),
         );
     }
-    if cfg.lanes > 1 {
-        return Err("Qwen4Engine: parallel lanes are not wired up for Qwen4-MoE yet".into());
-    }
     if cfg.moe_cache_mb > 0 {
         return Err(
             "Qwen4Engine: a capped expert cache (--moe-cache-mb) is not wired up for Qwen4-MoE yet; every expert is resident in HBM"
+                .into(),
+        );
+    }
+    if cfg.step.gdn_verify_asked && cfg.step.gdn_verify == GdnVerify::Mme {
+        return Err(
+            "Qwen4Engine: --gdn-verify mme is not wired up for Qwen4-MoE yet; use checkpoint or replay"
+                .into(),
+        );
+    }
+    if cfg.lanes > 1 && !lanes_policy_ok(cfg) {
+        if !cfg.moe_lanes {
+            return Err(
+                "Qwen4Engine: parallel lanes disabled by --moe-lanes=off (moe_lanes=false)".into(),
+            );
+        }
+        if cfg.fp8_calibrate || cfg.kv_calibrate {
+            return Err(
+                "Qwen4Engine: calibration runs one request at a time (--parallel 1)".into(),
+            );
+        }
+        return Err(
+            "Qwen4Engine: the requested drafter or verify form is not supported for parallel lanes"
                 .into(),
         );
     }
@@ -1828,6 +2039,10 @@ impl Qwen4Engine {
         let ple_layers = validated_ple_layers(&spec)?;
         let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let prefill_tile = resolve_q4_prefill_tile(cfg)?;
+        // Declared before every host-pinned buffer, arena, drafter, vision tower, or compiled
+        // recipe so clean-drain error paths drop device resources before `HpuDevice::drop`
+        // calls `synDestroy`.
+        let mut dev_slot: Option<HpuDevice> = None;
         // the drafter (its checkpoint or native MTP head is checked against the model before the card is touched)
         let mut df2 = match cfg.spec.as_ref().map(|sc| &sc.method) {
             Some(SpecMethod::DFlash2 { draft_model }) => Some(DFlash2::open(draft_model, &spec)?),
@@ -1939,11 +2154,52 @@ impl Qwen4Engine {
         if mtp_gate {
             let _ = mtp::Q4MtpCfg::validate(&spec, &[1], 0)?;
         }
-        let mut req_elfs = qwen4_required_elfs_with(
+        let n_lanes = served_lanes(cfg);
+        let step_verify = crate::engine::lane_verify(&cfg.step, n_lanes as u64);
+        let has_drafter = df2.is_some() || mtp_cfg.is_some();
+        let have_replay = spec.n_linear_layers() > 0
+            && has_drafter
+            && kenv.present_elfs.contains_key(spec_replay::GDNR_ELF)
+            && kenv.step_glue_hash().is_some();
+        if cfg.step.gdn_verify_asked
+            && step_verify == GdnVerify::Replay
+            && spec.n_linear_layers() > 0
+            && has_drafter
+            && !have_replay
+        {
+            return Err(format!(
+                "--gdn-verify replay: {} or {} is missing from {}",
+                spec_replay::GDNR_ELF,
+                crate::kernels::STEP_GLUE,
+                kenv.kernels_dir.display()
+            ));
+        }
+        let replay = step_verify == GdnVerify::Replay
+            && spec.n_linear_layers() > 0
+            && has_drafter
+            && have_replay;
+        if cfg.verbose && has_drafter && spec.n_linear_layers() > 0 {
+            eprintln!(
+                "[gaudium] qwen4: speculative GDN verify form = {}",
+                if replay { "replay (gaudium_gdn_f32r)" } else { "checkpoint" }
+            );
+        }
+        let have_samp = crate::engine::sampler::vocab_supported(spec.vocab)
+            && crate::engine::sampler::SAMPLER_ELFS
+                .iter()
+                .all(|e| kenv.present_elfs.contains_key(*e))
+            && kenv.step_glue_hash().is_some();
+        let batched_sampled = n_lanes > 1 && have_samp;
+        let mut req_elfs = qwen4_required_elfs_for(
             &spec,
             df2.as_ref().map(|d| &d.cfg),
             gdn_fast,
+            replay,
+            n_lanes > 1,
         );
+        if n_lanes > 1 && !batched_sampled {
+            req_elfs.retain(|e| !crate::engine::sampler::SAMPLER_ELFS.contains(e));
+        }
         if let Some(m) = &mtp_cfg {
             for elf in mtp::q4_mtp_required_elfs(&spec, m.has_rec()) {
                 if !req_elfs.contains(&elf) {
@@ -1980,15 +2236,13 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mut dev = if plan_only {
-            None
-        } else {
-            Some(
+        if !plan_only {
+            dev_slot = Some(
                 HpuDevice::open_gaudi2(Arc::clone(&api))
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
-            )
-        };
-        let prof_obj = match &dev {
+            );
+        }
+        let prof_obj = match &dev_slot {
             Some(d) if !cfg.step.profile.is_empty() => Some(
                 crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
                     .map_err(|e| format!("profiler: {e}"))?,
@@ -2048,6 +2302,7 @@ impl Qwen4Engine {
             lmax,
             nch,
             gdn_fast,
+            replay,
             vision.is_some(),
             keep_cal,
             load_mode,
@@ -2171,6 +2426,45 @@ impl Qwen4Engine {
                 }
             }
         }
+        let lane_plan = if n_lanes > 1 {
+            let lane_draft = if let Some(d) = df2.as_ref() {
+                Some(lanes::Q4LaneDraftCfg::DFlash2 {
+                    cfg: d.cfg.clone(),
+                    mtp_gate,
+                })
+            } else {
+                mtp_cfg
+                    .as_ref()
+                    .map(|m| lanes::Q4LaneDraftCfg::Mtp { cfg: m.clone() })
+            };
+            let family = lanes::Q4LaneFamily {
+                fp8: spec.fp8_weights,
+                gdn_fast,
+                replay,
+                ks: ks.clone(),
+                draft: lane_draft,
+            };
+            let lp = lanes::Q4LanePlan::prepare(
+                n_lanes,
+                &spec,
+                lmax,
+                nch,
+                family,
+                batched_sampled,
+                &|name| matches!(classify(name), BufKind::Weight),
+                &elf_hashes,
+                &api,
+                &cache,
+                &driver_version,
+                cfg.verbose,
+                plan_only,
+                !cfg.step.profile.is_empty(),
+            )?;
+            max_ws = max_ws.max(lp.max_ws);
+            Some(lp)
+        } else {
+            None
+        };
         let ws_bytes = planned_bytes(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
         if cfg.verbose || plan_only {
             eprintln!(
@@ -2181,16 +2475,59 @@ impl Qwen4Engine {
         }
 
         // ---- the ledger and the fit check ----
-        let Q4LoadLedger {
-            ledger,
+        let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
+            (v.hbm_weights_bytes(), v.hbm_act_bytes())
+        });
+        let weights_bytes =
+            crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights_bytes)
+                .ok_or_else(|| "weights plan overflows u64".to_owned())?;
+        let (per_lane_target_kv, per_lane_drafter_kv) = plan.kv_split_bytes()?;
+        let per_lane_state = plan.state_bytes()?;
+        let df_nofix_extra = lane_plan.as_ref().map_or(0, |lp| lp.df_nofix_extra_bytes);
+        let n_lanes_u64 = n_lanes as u64;
+        let kv_bytes = crate::core::qwen4::lane_kv_arena(
+            n_lanes_u64,
+            per_lane_target_kv,
+            per_lane_drafter_kv,
+            df_nofix_extra,
+        )
+        .ok_or_else(|| "KV cache plan overflows u64".to_owned())?;
+        let state_bytes = crate::core::qwen4::lane_state_arena(n_lanes_u64, per_lane_state)
+            .ok_or_else(|| "state plan overflows u64".to_owned())?;
+        let scratch_bytes = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act_bytes)
+            .ok_or_else(|| "activation plan overflows u64".to_owned())?;
+        let lane_other_bytes = lane_plan
+            .as_ref()
+            .map_or(Ok(0), lanes::Q4LanePlan::other_bytes)?;
+        let other_bytes = crate::verified::ikh_bytes_add(lane_other_bytes, ws_bytes)
+            .ok_or_else(|| "other/workspace plan overflows u64".to_owned())?;
+        let mut ledger = HbmLedgerGuard::new();
+        ledger.record(HbmCat::CatWeights, weights_bytes);
+        ledger.record(HbmCat::CatKv, kv_bytes);
+        ledger.record(HbmCat::CatCheckpoints, state_bytes);
+        ledger.record(HbmCat::CatScratch, scratch_bytes);
+        ledger.record(HbmCat::CatOther, other_bytes);
+        let per_lane = crate::core::qwen4::lane_per_lane_bytes(
+            per_lane_target_kv,
+            per_lane_state,
+            per_lane_drafter_kv,
+        )
+        .ok_or_else(|| "per-lane HBM bytes overflow u64".to_owned())?;
+        let shared_total = crate::core::qwen4::lane_shared_bytes(
             weights_bytes,
-            kv_bytes,
-            state_bytes,
             scratch_bytes,
-            vis_weights_bytes,
-            vis_act_bytes,
-        } = plan.load_ledger(ws_bytes, vision.as_ref())?;
-        let total = ledger.total_bytes();
+            df_nofix_extra,
+            other_bytes,
+        )
+        .ok_or_else(|| "shared HBM bytes overflow u64".to_owned())?;
+        let total = crate::core::qwen4::lane_plan_total(n_lanes_u64, per_lane, shared_total)
+            .ok_or_else(|| "multi-lane HBM plan overflows u64".to_owned())?;
+        let ledger_total = ledger.total_bytes();
+        if ledger_total != total {
+            return Err(format!(
+                "qwen4 internal: verified per-lane HBM plan ({total}) disagrees with ledger ({ledger_total})"
+            ));
+        }
         let vis_note = match vision.as_ref() {
             Some(v) if v.is_host() => format!(
                 "host <= {}p/{}t (0.00 GiB HBM)",
@@ -2222,7 +2559,7 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mem_report = plan.mem_report(
+        let mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             df2.is_some() || mtp_cfg.is_some(),
             model_name,
@@ -2232,10 +2569,13 @@ impl Qwen4Engine {
             df2.as_ref().map(|_| "dflash2 drafter"),
             mtp_label.as_deref(),
             vision.as_ref(),
+            n_lanes,
+            lane_plan.as_ref(),
+            replay,
         )?;
         let mem_report_ok = mem_report.matches_plan(total);
         let plan_line = format!(
-            "qwen4 HBM plan (max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}, vision={vis_note}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + workspace {:.2}",
+            "qwen4 HBM plan (lanes={n_lanes}, max_ctx={max_ctx}, positions={lmax}, tile={prefill_tile}, moe={}, drafter={}{}, vision={vis_note}): {:.2} GiB = weights {:.2} + kv {:.2} + state {:.2} + activations {:.2} + lanes {:.2} + workspace {:.2}",
             if spec.moe_routed { "routed" } else { "dense" },
             if df2.is_some() {
                 if mtp_gate { "dflash2+mtpgate" } else { "dflash2" }
@@ -2244,14 +2584,20 @@ impl Qwen4Engine {
             } else {
                 "none"
             },
+            if has_drafter && spec.n_linear_layers() > 0 {
+                if replay { "+replay" } else { "+ckpt" }
+            } else {
+                ""
+            },
             gib(total),
             gib(weights_bytes),
             gib(kv_bytes),
             gib(state_bytes),
             gib(scratch_bytes),
+            gib(lane_other_bytes),
             gib(ws_bytes),
         );
-        let Some(dev_ref) = dev.as_mut() else {
+        let Some(dev_ref) = dev_slot.as_ref() else {
             eprintln!("[gaudium] {plan_line}");
             if mem_report_ok {
                 mem_report.log_plan();
@@ -2268,15 +2614,29 @@ impl Qwen4Engine {
         let (free_hbm, _) = dev_ref
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
-        dev_ref
-            .check_plan_fits(total, HBM_HEADROOM_BYTES)
-            .map_err(|e| format!("{plan_line} does not fit in {:.2} GiB free: {e}", gib(free_hbm)))?;
+        let usable_hbm = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
+        if !crate::core::qwen4::lane_plan_fits(n_lanes_u64, per_lane, shared_total, usable_hbm) {
+            let shortfall = crate::core::qwen4::lane_plan_shortfall(
+                n_lanes_u64,
+                per_lane,
+                shared_total,
+                usable_hbm,
+            )
+            .unwrap_or(u64::MAX);
+            return Err(format!(
+                "{plan_line} does not fit in {:.2} GiB usable HBM ({:.2} GiB free - {:.2} GiB headroom): short by {:.2} GiB ({shortfall} bytes)",
+                gib(usable_hbm),
+                gib(free_hbm),
+                gib(HBM_HEADROOM_BYTES),
+                gib(shortfall),
+            ));
+        }
         if cfg.verbose {
             eprintln!("[gaudium] {plan_line} fits ({:.2} GiB free)", gib(free_hbm));
         }
 
         // ---- allocate, seal ----
-        let mut dev = dev.take().expect("device opened");
+        let dev = dev_slot.as_mut().expect("device opened");
         let mut arenas = vec![
             dev.alloc_arena(weights_bytes.max(256), HbmCat::CatWeights, "q4_weights")
                 .map_err(|e| format!("alloc weights arena: {e}"))?,
@@ -2287,6 +2647,12 @@ impl Qwen4Engine {
             dev.alloc_arena(scratch_bytes.max(256), HbmCat::CatScratch, "q4_scratch")
                 .map_err(|e| format!("alloc activation arena: {e}"))?,
         ];
+        if lane_other_bytes > 0 {
+            arenas.push(
+                dev.alloc_arena(lane_other_bytes.max(256), HbmCat::CatOther, "q4_lanes")
+                    .map_err(|e| format!("alloc batched lanes arena: {e}"))?,
+            );
+        }
         let addrs = Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
         if let Some(p) = &prof_obj {
             if prof_bytes > 0 {
@@ -2304,179 +2670,291 @@ impl Qwen4Engine {
         if mem_report_ok {
             mem_report.publish_live(&live);
         } else {
-            let (w, kv, ck, sc, _) = ledger.breakdown();
-            live.set_hbm_bytes(w, kv, ck, sc - ws_bytes, ws_bytes);
+            let (w, kv, ck, sc, o) = ledger.breakdown();
+            live.set_hbm_bytes(w, kv, ck, sc, o);
         }
         live.set_phase("loading", "uploading weights to HBM");
         head_t1
-            .bind_shared_workspace(&dev)
+            .bind_shared_workspace(dev)
             .map_err(|e| format!("bind workspace of {}: {e}", head_t1.name))?;
         decode_step
-            .bind_shared_workspace(&dev)
+            .bind_shared_workspace(dev)
             .map_err(|e| format!("bind workspace of {}: {e}", decode_step.name))?;
-        full_tile.bind_ws(&dev)?;
+        full_tile.bind_ws(dev)?;
         for (_, r) in spec_steps.iter_mut() {
-            r.bind_shared_workspace(&dev)
+            r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
         }
         if let Some(r) = mtp_first.as_mut() {
-            r.bind_shared_workspace(&dev)
+            r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
         }
 
         // ---- upload the weights and tables ----
         let t_up = Instant::now();
-        let mut stage = dev
-            .alloc_pinned(STAGE_BUF_BYTES)
-            .map_err(|e| format!("alloc pinned staging buffer: {e}"))?;
-        let ext = ExtPacker::new(&store, &spec, fp8_act_table, cache_dir_of(cfg));
-        let mut base = WeightPacker::new(&store, &spec);
-        base.ext = Some(&ext);
-        let q4p = Qwen4Packer::with_base(base, &spec);
-        let mtp_packer = if let Some(m) = mtp_cfg.as_ref() {
-            Some(mtp::Q4MtpPacker::new(&store, &spec, m.nvd))
-        } else if mtp_gate {
-            Some(mtp::Q4MtpPacker::new(&store, &spec, 0))
-        } else {
-            None
-        };
-        let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
-        let mut uploaded = 0u64;
-        for (name, &addr) in &addrs.weights {
-            let want = plan.weights[name];
-            let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
-                "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
-                "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
-                n if is_chain_table(n) => std::borrow::Cow::Owned(chain_table(n, want)),
-                // the DFlash2 drafter uploads its own (`DFlash2::finish`, after the zero fill)
-                n if is_drafter_table(n) => continue,
-                n if mtp::is_q4_mtp_weight(n) => mtp_packer
-                    .as_ref()
-                    .ok_or_else(|| format!("MTP weight '{n}' planned without MTP config"))?
-                    .pack_weight(n, &q4p)?,
-                _ => q4p.pack_weight(name)?,
-            };
-            if data.len() as u64 != want {
-                return Err(format!(
-                    "weight '{name}': packed {} bytes, the recipe tensor holds {want}",
-                    data.len()
-                ));
-            }
-            dev.upload_h2d_chunked(&data, addr, &mut stage)
-                .map_err(|e| format!("upload weight '{name}': {e}"))?;
-            uploaded += want;
-        }
-        if let Some(d) = df2.as_ref().filter(|d| d.cfg.nvd > 0) {
-            let lm_name = if spec.tie_word_embeddings {
-                "embed_table"
-            } else {
-                "W_lm"
-            };
-            let full_lm = q4p.pack_weight(lm_name)?;
-            d.upload_draft_vocab_from(&dev, &spec, &full_lm, &mut stage, &addrs.weights)?;
-            uploaded += plan.weights.get(dflash2::DV_HEAD).copied().unwrap_or(0)
-                + plan.weights.get(dflash2::DV_IDS).copied().unwrap_or(0);
-        }
-        ext.log_summary(cfg.verbose);
-        drop(mtp_packer);
-        drop(q4p);
-        drop(ext);
-        if let Some(v) = vision.as_mut() {
-            v.finish_load(&dev)?;
-            uploaded += v.upload_weights(&dev, &store, &mut stage)?;
-        }
-        // caches, state and activations start as zeros (no stale NaN is ever read)
-        for arena in &arenas[1..] {
-            dev.zero_hbm_compute(arena.base(), arena.used() & !3)
-                .map_err(|e| format!("zero HBM arena: {e}"))?;
-        }
-        // SAFETY: the compute stream belongs to `dev`.
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync after zero fill: {e}"))?;
-        let prepare_widths = |steps: Vec<(u64, CompiledRecipe)>| -> Result<Vec<Q4Width>, String> {
-            let mut widths = Vec::with_capacity(steps.len());
-            for (k, step) in steps {
-                let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                    step.prepare_launch(&addrs.step_bindings(&step, parity)?)
-                        .map_err(|e| {
-                            format!(
-                                "prepare speculative step K={k} (parity {}): {e}",
-                                u8::from(parity)
-                            )
-                        })
-                };
-                let launches = [prepare(false)?, prepare(true)?];
-                widths.push(Q4Width { k, launches, step });
-            }
-            Ok(widths)
-        };
-        let spec_rt = match (df2, mtp_cfg, mtp_first) {
-            (Some(mut d), _, gate_first) => {
-                let pool = addrs.pool();
-                d.finish(&dev, &spec, &mut stage, &plan.weights, &pool, &pool, lmax, cfg.verbose)?;
-                let widths = prepare_widths(spec_steps)?;
-                Some(Q4Spec {
-                    widths,
-                    drafter: Q4Drafter::DFlash2 {
-                        dflash2: d,
-                        mtp_gate: gate_first,
-                    },
-                    block,
-                    cost: TreeCost::default(),
-                    on: true,
-                })
-            }
-            (None, Some(m), Some(first)) => {
-                let widths = prepare_widths(spec_steps)?;
-                Some(Q4Spec {
-                    widths,
-                    drafter: Q4Drafter::Mtp { cfg: m, first },
-                    block,
-                    cost: TreeCost::default(),
-                    on: true,
-                })
-            }
-            _ => None,
-        };
-        drop(stage);
-        crate::hostmem::trim_allocator_heap();
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] qwen4 weights uploaded: {:.2} GiB in {:.1}s",
-                gib(uploaded),
-                t_up.elapsed().as_secs_f64()
+        let mut lane_plan = lane_plan;
+        let mut stage: Option<PinnedBuf> = None;
+        let mut spec_rt: Option<Q4Spec> = None;
+        let mut lanes: Option<lanes::Q4LaneRt> = None;
+        let init_res: Result<([PreparedLaunch; 2], PinnedBuf), String> = (|| {
+            stage = Some(
+                dev.alloc_pinned(STAGE_BUF_BYTES)
+                    .map_err(|e| format!("alloc pinned staging buffer: {e}"))?,
             );
-        }
+            let ext = ExtPacker::new(&store, &spec, fp8_act_table, cache_dir_of(cfg));
+            let mut base = WeightPacker::new(&store, &spec);
+            base.ext = Some(&ext);
+            let q4p = Qwen4Packer::with_base(base, &spec);
+            let mtp_packer = if let Some(m) = mtp_cfg.as_ref() {
+                Some(mtp::Q4MtpPacker::new(&store, &spec, m.nvd))
+            } else if mtp_gate {
+                Some(mtp::Q4MtpPacker::new(&store, &spec, 0))
+            } else {
+                None
+            };
+            let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
+            let mut uploaded = 0u64;
+            for (name, &addr) in &addrs.weights {
+                let want = plan.weights[name];
+                let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
+                    "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
+                    "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
+                    n if is_chain_table(n) => std::borrow::Cow::Owned(chain_table(n, want)),
+                    // the DFlash2 drafter uploads its own (`DFlash2::finish`, after the zero fill)
+                    n if is_drafter_table(n) => continue,
+                    n if mtp::is_q4_mtp_weight(n) => mtp_packer
+                        .as_ref()
+                        .ok_or_else(|| format!("MTP weight '{n}' planned without MTP config"))?
+                        .pack_weight(n, &q4p)?,
+                    _ => q4p.pack_weight(name)?,
+                };
+                if data.len() as u64 != want {
+                    return Err(format!(
+                        "weight '{name}': packed {} bytes, the recipe tensor holds {want}",
+                        data.len()
+                    ));
+                }
+                dev.upload_h2d_chunked(&data, addr, stage.as_mut().expect("staging buffer"))
+                    .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                uploaded += want;
+            }
+            if let Some(d) = df2.as_ref().filter(|d| d.cfg.nvd > 0) {
+                let lm_name = if spec.tie_word_embeddings {
+                    "embed_table"
+                } else {
+                    "W_lm"
+                };
+                let full_lm = q4p.pack_weight(lm_name)?;
+                d.upload_draft_vocab_from(
+                    dev,
+                    &spec,
+                    &full_lm,
+                    stage.as_mut().expect("staging buffer"),
+                    &addrs.weights,
+                )?;
+                uploaded += plan.weights.get(dflash2::DV_HEAD).copied().unwrap_or(0)
+                    + plan.weights.get(dflash2::DV_IDS).copied().unwrap_or(0);
+            }
+            ext.log_summary(cfg.verbose);
+            drop(mtp_packer);
+            drop(q4p);
+            drop(ext);
+            if let Some(v) = vision.as_mut() {
+                v.finish_load(dev)?;
+                uploaded +=
+                    v.upload_weights(dev, &store, stage.as_mut().expect("staging buffer"))?;
+            }
+            // caches, state and activations start as zeros (no stale NaN is ever read)
+            for arena in &arenas[1..] {
+                dev.zero_hbm_compute(arena.base(), arena.used() & !3)
+                    .map_err(|e| format!("zero HBM arena: {e}"))?;
+            }
+            // SAFETY: the compute stream belongs to `dev`.
+            unsafe { dev.sync_stream(dev.compute_stream()) }
+                .map_err(|e| format!("sync after zero fill: {e}"))?;
+            let prepare_step_launches =
+                |steps: &[(u64, CompiledRecipe)]| -> Result<Vec<[PreparedLaunch; 2]>, String> {
+                    let mut all = Vec::with_capacity(steps.len());
+                    for (k, step) in steps {
+                        let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
+                            step.prepare_launch(&addrs.step_bindings(step, parity)?)
+                                .map_err(|e| {
+                                    format!(
+                                        "prepare speculative step K={k} (parity {}): {e}",
+                                        u8::from(parity)
+                                    )
+                                })
+                        };
+                        all.push([prepare(false)?, prepare(true)?]);
+                    }
+                    Ok(all)
+                };
+            if let Some(d) = df2.as_mut() {
+                let pool = addrs.pool();
+                d.finish(
+                    dev,
+                    &spec,
+                    stage.as_mut().expect("staging buffer"),
+                    &plan.weights,
+                    &pool,
+                    &pool,
+                    lmax,
+                    cfg.verbose,
+                )?;
+            }
+            spec_rt = match (df2.is_some(), mtp_cfg, mtp_first.is_some()) {
+                (true, _, _) => {
+                    let launches = prepare_step_launches(&spec_steps)?;
+                    let d = df2.take().expect("dflash2 initialized");
+                    let gate_first = mtp_first.take();
+                    let widths = spec_steps
+                        .drain(..)
+                        .zip(launches)
+                        .map(|((k, step), launches)| Q4Width { k, launches, step })
+                        .collect();
+                    Some(Q4Spec {
+                        widths,
+                        drafter: Q4Drafter::DFlash2 {
+                            dflash2: d,
+                            mtp_gate: gate_first,
+                        },
+                        block,
+                        cost: TreeCost::default(),
+                        on: true,
+                        replay,
+                    })
+                }
+                (false, Some(m), true) => {
+                    let launches = prepare_step_launches(&spec_steps)?;
+                    let first = mtp_first.take().expect("mtp_first initialized");
+                    let widths = spec_steps
+                        .drain(..)
+                        .zip(launches)
+                        .map(|((k, step), launches)| Q4Width { k, launches, step })
+                        .collect();
+                    Some(Q4Spec {
+                        widths,
+                        drafter: Q4Drafter::Mtp { cfg: m, first },
+                        block,
+                        cost: TreeCost::default(),
+                        on: true,
+                        replay,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(lp) = lane_plan.take() {
+                let df2_ref = spec_rt.as_ref().and_then(|s| match &s.drafter {
+                    Q4Drafter::DFlash2 { dflash2, .. } => Some(dflash2),
+                    Q4Drafter::Mtp { .. } => None,
+                });
+                let (a_head, a_other) = arenas.split_at_mut(4);
+                let (a_kv_slice, a_state_slice) = a_head[1..3].split_at_mut(1);
+                let (kv_arena, state_arena, other_arena) =
+                    (&mut a_kv_slice[0], &mut a_state_slice[0], &mut a_other[0]);
+                lanes = Some(lanes::allocate_and_init(
+                    dev,
+                    stage.as_mut().expect("staging buffer"),
+                    lp,
+                    &addrs,
+                    &plan,
+                    df2_ref,
+                    kv_arena,
+                    state_arena,
+                    other_arena,
+                )?);
+            }
+            drop(stage.take());
+            crate::hostmem::trim_allocator_heap();
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] qwen4 weights uploaded: {:.2} GiB in {:.1}s",
+                    gib(uploaded),
+                    t_up.elapsed().as_secs_f64()
+                );
+            }
 
-        let decode_launches = [
-            decode_step
-                .prepare_launch(&addrs.model_bindings(&decode_step, false)?)
-                .map_err(|e| format!("prepare decode step (parity 0): {e}"))?,
-            decode_step
-                .prepare_launch(&addrs.model_bindings(&decode_step, true)?)
-                .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
-        ];
-        // every step's inputs fit: the widest ladder tile, every PLE layer, one alignment a piece
-        let stage_io_bytes = crate::verified::q4_stage_io_bytes(
-            Q4_LADDER_MAX,
-            ple.as_ref().map_or(0, |p| p.tables.len() as u64),
-            ple.as_ref().map_or(0, |p| p.dim as u64 * 2),
-            STAGE_IO_SMALL_PIECES,
-            IO_ALIGN as u64,
-            STAGE_IO_FLOOR_BYTES,
-        );
-        let stage_io = dev
-            .alloc_pinned(
-                usize::try_from(stage_io_bytes)
-                    .map_err(|_| format!("qwen4: IO buffer of {stage_io_bytes} bytes"))?,
-            )
-            .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
+            let decode_launches = [
+                decode_step
+                    .prepare_launch(&addrs.model_bindings(&decode_step, false)?)
+                    .map_err(|e| format!("prepare decode step (parity 0): {e}"))?,
+                decode_step
+                    .prepare_launch(&addrs.model_bindings(&decode_step, true)?)
+                    .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
+            ];
+            let max_ple_slots = (n_lanes as u64)
+                .checked_mul(block.max(1))
+                .ok_or_else(|| "qwen4 lanes: max PLE slot count overflow".to_string())?;
+            // Every step's inputs fit: the widest ladder tile, every PLE layer, one alignment a
+            // piece, AND batched multi-lane PLE step uploads.
+            let prefill_stage_io = crate::verified::q4_stage_io_bytes(
+                Q4_LADDER_MAX,
+                ple.as_ref().map_or(0, |p| p.tables.len() as u64),
+                ple.as_ref().map_or(0, |p| p.dim as u64 * 2),
+                STAGE_IO_SMALL_PIECES,
+                IO_ALIGN as u64,
+                STAGE_IO_FLOOR_BYTES,
+            );
+            let stage_bytes = lanes::min_stage_io_bytes(
+                &spec,
+                ple_layers.len(),
+                max_ple_slots,
+                prefill_stage_io,
+            )?;
+            let stage_io = dev
+                .alloc_pinned(stage_bytes)
+                .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
+            Ok((decode_launches, stage_io))
+        })();
+        let (decode_launches, stage_io) = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                if dev.is_undrained() || dev.sync_all().is_err() {
+                    dev.mark_undrained();
+                    if let Some(st) = stage.as_mut() {
+                        st.leak_for_device_teardown();
+                    }
+                    if let Some(d) = df2.as_mut() {
+                        d.leak_recipes_for_device_teardown();
+                    }
+                    if let Some(r) = mtp_first.as_mut() {
+                        r.leak_for_device_teardown();
+                    }
+                    if let Some(lp) = lane_plan.as_mut() {
+                        lp.preserve_for_teardown();
+                    }
+                    if let Some(sr) = spec_rt.as_mut() {
+                        sr.leak_recipes_for_device_teardown();
+                    }
+                    if let Some(rt) = lanes.as_mut() {
+                        rt.preserve_for_teardown();
+                    }
+                    if let Some(v) = vision.as_mut() {
+                        v.preserve_for_teardown();
+                    }
+                    for r in full_tile.all_mut() {
+                        r.leak_for_device_teardown();
+                    }
+                    for (_, r) in spec_steps.iter_mut() {
+                        r.leak_for_device_teardown();
+                    }
+                    head_t1.leak_for_device_teardown();
+                    decode_step.leak_for_device_teardown();
+                }
+                return Err(e);
+            }
+        };
 
-        full_tile.prepare_launches(&spec, &ple_layers, &addrs)?;
+        full_tile.ensure_prepared_for(
+            0,
+            nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
+            &spec,
+            &ple_layers,
+            &addrs,
+        )?;
         let mut tiles = HashMap::new();
         tiles.insert(prefill_tile, full_tile);
-        let (w, kv, ck, sc, _) = ledger.breakdown();
-        let hbm_bytes = [w, kv, ck, sc - ws_bytes, ws_bytes];
+        let hbm_bytes = mem_report.totals();
         if cfg.verbose {
             eprintln!(
                 "[gaudium] Qwen4Engine ready in {:.1}s: {} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
@@ -2561,10 +3039,60 @@ impl Qwen4Engine {
             calib: cfg.fp8_calibrate.then(ActCalibrator::new),
             prof: prof_obj.map(prof::Q4ProfRt::new),
             live,
+            drain_failed: false,
+            lanes,
             _arenas: arenas,
-            dev,
+            dev: dev_slot.take().expect("device opened"),
             api,
         }))
+    }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        crate::core::qwen4::drain_poison_next(self.drain_failed, !self.dev.is_undrained())
+    }
+
+    pub(super) fn check_unpoisoned(&self) -> Result<(), String> {
+        if self.is_poisoned() {
+            return Err("Qwen4 engine is poisoned after a failed stream drain".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn preserve_resources_for_teardown(&mut self) {
+        self.dev.mark_undrained();
+        self.stage_io.leak_for_device_teardown();
+        if let Some(v) = self.vision.as_mut() {
+            v.preserve_for_teardown();
+        }
+        if let Some(sr) = self.spec_rt.as_mut() {
+            sr.leak_recipes_for_device_teardown();
+        }
+        for tile in self.tiles.values_mut() {
+            for r in tile.all_mut() {
+                r.leak_for_device_teardown();
+            }
+        }
+        self.head_t1.leak_for_device_teardown();
+        self.decode_step.leak_for_device_teardown();
+        if let Some(rt) = self.lanes.as_mut() {
+            rt.preserve_for_teardown();
+        }
+    }
+
+    fn record_drain(
+        &mut self,
+        context: &str,
+        sync_res: Result<(), crate::synapse::ffi::SynapseError>,
+    ) -> Result<(), String> {
+        let drain_ok = sync_res.is_ok() && !self.dev.is_undrained();
+        self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
+        if self.drain_failed {
+            self.dev.mark_undrained();
+        }
+        if let Err(se) = sync_res {
+            return Err(format!("stream drain failed after error ({context}): {se}"));
+        }
+        self.check_unpoisoned()
     }
 
     pub fn spec(&self) -> &ModelSpec {
@@ -2584,8 +3112,56 @@ impl Qwen4Engine {
         self.calib.as_ref().map(ActCalibrator::table)
     }
 
+    pub fn lanes(&self) -> usize {
+        self.lanes.as_ref().map_or(1, |rt| rt.n)
+    }
+
+    pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
+        if self.lanes.is_some() {
+            lanes::serve(self, feed)
+        } else {
+            crate::engine::serve_lanes_serially(self, feed)
+        }
+    }
+
+    pub(super) fn decode_recipes(&self) -> Vec<crate::engine::DecodeRecipe> {
+        self.lanes
+            .as_ref()
+            .map_or_else(Vec::new, |rt| rt.deferred_steps(self.nch))
+    }
+
+    pub(super) fn prepare_decode_recipe(
+        &self,
+        job: &crate::engine::DecodeRecipe,
+    ) -> Result<crate::engine::PreparedDecodeRecipe, String> {
+        let rt = self
+            .lanes
+            .as_ref()
+            .ok_or("qwen4: no deferred batched decode recipes")?;
+        let (rows, nch, sampled) = match job {
+            crate::engine::DecodeRecipe::Lane(rows, nch, sampled) => (rows, *nch, *sampled),
+            _ => return Err("qwen4: unexpected decode recipe kind".into()),
+        };
+        crate::engine::recipe_prepare::prepare(
+            || {
+                rt.describe_deferred(
+                    &self.spec,
+                    self.lmax,
+                    rows,
+                    nch,
+                    sampled,
+                    &self.elf_hashes,
+                )
+            },
+            &self.dev,
+            &self.cache,
+            &self.driver_version,
+        )
+    }
+
     /// Compiles the recipes of tile width `t` (with initial QSA bucket `qsa_nch`) on first use
-    /// (into the sealed shared workspace) and prepares their per-layer launch descriptors.
+    /// (into the sealed shared workspace) and prepares per-lane launch descriptors for the
+    /// active lane.
     fn ensure_tile(&mut self, t: u64, qsa_nch: u64) -> Result<f64, String> {
         if self.tiles.contains_key(&t) {
             return self.ensure_qsa_bucket(t, qsa_nch);
@@ -2606,72 +3182,68 @@ impl Qwen4Engine {
         )
         .compile(&self.api, &self.cache, &self.driver_version, self.verbose)?;
         r.bind_ws(&self.dev)?;
-        r.prepare_launches(&self.spec, &self.ple_layers, &self.addrs)?;
+        let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
+        r.ensure_prepared_for(active_lane, qsa_nch, &self.spec, &self.ple_layers, &self.addrs)?;
         self.tiles.insert(t, r);
         Ok(t0.elapsed().as_secs_f64() * 1000.0)
     }
 
-    /// Compiles and prepares the QSA prefill recipe of tile width `t` for active chunk bucket
-    /// `nch_run` on first use.
+    /// Compiles the QSA prefill recipe of tile width `t` for active chunk bucket `nch_run` on
+    /// first use and ensures per-lane launch descriptors exist for the active lane.
     fn ensure_qsa_bucket(&mut self, t: u64, nch_run: u64) -> Result<f64, String> {
         let have = self
             .tiles
             .get(&t)
             .is_some_and(|tr| tr.qsa.contains_key(&nch_run));
-        if have {
-            return Ok(0.0);
-        }
-        let t0 = Instant::now();
-        let qsa_lmax = nch_run * KV_CHUNK;
-        let gb = build_q4_prefill_qsa_layer_graph_with(
-            &self.spec,
-            t,
-            qsa_lmax,
-            nch_run,
-            self.calib.is_some(),
-            &self.elf_hashes,
-        );
-        let mut r = gb
-            .compile(Arc::clone(&self.api), &self.cache, &self.driver_version)
-            .map_err(|e| format!("compile qwen4 full-attention layer T={t} C={nch_run}: {e}"))?;
-        if self.verbose {
-            eprintln!(
-                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                r.name,
-                r.from_cache,
-                mib(r.ws_size)
+        let mut compile_ms = 0.0;
+        if !have {
+            let t0 = Instant::now();
+            let qsa_lmax = nch_run * KV_CHUNK;
+            let gb = build_q4_prefill_qsa_layer_graph_with(
+                &self.spec,
+                t,
+                qsa_lmax,
+                nch_run,
+                self.calib.is_some(),
+                &self.elf_hashes,
             );
+            let mut r = gb
+                .compile(Arc::clone(&self.api), &self.cache, &self.driver_version)
+                .map_err(|e| format!("compile qwen4 full-attention layer T={t} C={nch_run}: {e}"))?;
+            if self.verbose {
+                eprintln!(
+                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                    r.name,
+                    r.from_cache,
+                    mib(r.ws_size)
+                );
+            }
+            r.bind_shared_workspace(&self.dev)
+                .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
+            let tr = self
+                .tiles
+                .get_mut(&t)
+                .ok_or_else(|| format!("qwen4: missing tile {t} for QSA bucket {nch_run}"))?;
+            tr.qsa.insert(nch_run, r);
+            compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
         }
-        r.bind_shared_workspace(&self.dev)
-            .map_err(|e| format!("bind workspace of {}: {e}", r.name))?;
-        let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
+        let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
         let tr = self
             .tiles
             .get_mut(&t)
             .ok_or_else(|| format!("qwen4: missing tile {t} for QSA bucket {nch_run}"))?;
-        if let Some(prep) = tr.prep.as_mut() {
-            TileRecipes::prepare_qsa_bucket(
-                &self.spec,
-                &self.addrs,
-                r_bufs,
-                nch_run,
-                &r,
-                &mut prep.qsa,
-            )?;
-        }
-        tr.qsa.insert(nch_run, r);
-        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+        tr.ensure_prepared_for(active_lane, nch_run, &self.spec, &self.ple_layers, &self.addrs)?;
+        Ok(compile_ms)
     }
 
-    fn sync(&self) -> Result<(), String> {
+    pub(super) fn sync(&self) -> Result<(), String> {
         // SAFETY: the compute stream belongs to `self.dev`.
         unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
             .map_err(|e| format!("qwen4: sync compute stream: {e}"))
     }
 
-
     /// Zeroes the buffer of every state pair that a request's first pass (parity `false`) reads.
-    fn reset_state(&mut self) -> Result<(), String> {
+    pub(super) fn reset_state(&mut self) -> Result<(), String> {
         let t0 = Instant::now();
         let first = usize::from(crate::verified::q4_pair_slot(false, false));
         for (name, a) in &self.addrs.pairs {
@@ -2851,7 +3423,7 @@ impl Qwen4Engine {
     }
 
     /// The request's sampler parameters in the device layout (`row_logprobs` and `sample_row`).
-    fn dev_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
+    pub(super) fn dev_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
         SampleParams {
             temperature: params.temperature,
             top_k: params.top_k,
@@ -2867,7 +3439,11 @@ impl Qwen4Engine {
     /// The token after the row whose logits the last launch wrote: the device argmax, or a host
     /// sample of the logits at sequence position `seq_pos`. Also returns the logits row when it
     /// was read.
-    fn pick(&mut self, params: &GenParams, seq_pos: u64) -> Result<(i32, Option<Vec<u16>>), String> {
+    pub(super) fn pick(
+        &mut self,
+        params: &GenParams,
+        seq_pos: u64,
+    ) -> Result<(i32, Option<Vec<u16>>), String> {
         if params.temperature <= 0.0 {
             let a = self.addrs.scratch("tokens")?;
             self.dev
@@ -2889,7 +3465,7 @@ impl Qwen4Engine {
     /// its logits row (`row`, when `pick` read it): under teacher forcing the forced token
     /// (a disagreement is recorded in `forks` with both logits), and with a log-probability tap
     /// the emitted token's entry pushed before it is handed over.
-    fn emit(
+    pub(super) fn emit(
         &mut self,
         params: &GenParams,
         gen_pos: usize,
@@ -2986,8 +3562,27 @@ impl Qwen4Engine {
 
     /// Runs the prompt through every layer in ladder tiles and the last row through the readout;
     /// with `drafter`, also the drafter's taps and context pass of every tile.
+    /// Drains streams before returning an error so shared prefill buffers are never overwritten.
     /// Returns `(parity, compile_ms, launches, cancelled, r_last)`.
-    fn prefill(
+    pub(super) fn prefill(
+        &mut self,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        cancel: Option<&AtomicBool>,
+        drafter: bool,
+        vis_layout: Option<&crate::vision::PromptLayout>,
+    ) -> Result<(bool, f64, u64, bool, u64), String> {
+        let res = self.prefill_inner(prompt, ctx, cancel, drafter, vis_layout);
+        if let Err(ref e) = res {
+            self.clear_vision_request();
+            if let Err(drain_err) = self.record_drain(e, self.dev.sync_all()) {
+                return Err(drain_err);
+            }
+        }
+        res
+    }
+
+    fn prefill_inner(
         &mut self,
         prompt: &[i32],
         ctx: &mut Option<PleContext>,
@@ -3078,13 +3673,17 @@ impl Qwen4Engine {
             let t_l = Instant::now();
 
             let pi = usize::from(parity);
+            let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
             let mut cur = 0usize;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, launches, true)?;
             }
             {
                 let tr = &self.tiles[&t];
-                let prep = tr.prep.as_ref().expect("tile prepared");
+                let prep = tr
+                    .prep
+                    .get(&active_lane)
+                    .expect("tile prepared for active lane");
                 tr.embed
                     .launch_prepared(&self.dev, &prep.embed[pi])
                     .map_err(|e| format!("launch {}: {e}", tr.embed.name))?;
@@ -3099,7 +3698,10 @@ impl Qwen4Engine {
             }
             {
                 let tr = &self.tiles[&t];
-                let prep = tr.prep.as_ref().expect("tile prepared");
+                let prep = tr
+                    .prep
+                    .get(&active_lane)
+                    .expect("tile prepared for active lane");
                 tr.hc_expand
                     .launch_prepared(&self.dev, &prep.hc_expand[pi])
                     .map_err(|e| format!("launch {}: {e}", tr.hc_expand.name))?;
@@ -3112,7 +3714,11 @@ impl Qwen4Engine {
                     }
                     let tr = &self.tiles[&t];
                     let r = tr.ple.as_ref().ok_or("qwen4: PLE recipe missing")?;
-                    let pl = &tr.prep.as_ref().expect("tile prepared").ple[&(l, pi, cur)];
+                    let pl = &tr
+                        .prep
+                        .get(&active_lane)
+                        .expect("tile prepared for active lane")
+                        .ple[&(l, pi, cur)];
                     r.launch_prepared(&self.dev, pl)
                         .map_err(|e| format!("launch {}: {e}", r.name))?;
                     cur = 1 - cur;
@@ -3122,7 +3728,10 @@ impl Qwen4Engine {
                     p.before_launch(&self.dev, launches, true)?;
                 }
                 let tr = &self.tiles[&t];
-                let prep = tr.prep.as_ref().expect("tile prepared");
+                let prep = tr
+                    .prep
+                    .get(&active_lane)
+                    .expect("tile prepared for active lane");
                 if self.spec.is_full_attention_layer(l) {
                     let r = &tr.qsa[&nch_run];
                     let pl = &prep.qsa[&(nch_run, l, pi, cur)];
@@ -3469,6 +4078,12 @@ impl Qwen4Engine {
             ..SpecRun::default()
         };
         let (mut cursor, mut a_in) = (prompt_len, 0i32);
+        if let Some(&rp_first_addr) = self.addrs.ckpts.get("sp_rp_first") {
+            self.stage_io.as_mut_slice()[..4].copy_from_slice(&(prompt_len as i32).to_le_bytes());
+            self.dev
+                .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 4, rp_first_addr)])
+                .map_err(|e| format!("qwen4: write sp_rp_first: {e}"))?;
+        }
         // `--verbose`: tokens per step over windows of the reply, to see acceptance move with it
         const WINDOW: u64 = 32;
         let mut window = (cursor, 0u64);
@@ -3629,6 +4244,9 @@ impl Qwen4Engine {
             cursor += a as u64 + 1;
             ids = next;
         }
+        if self.verbose && has_gate {
+            eprintln!("[gaudium] qwen4 decode_spec finished (replay={})", self.spec_rt.as_ref().is_some_and(|s| s.replay));
+        }
         if has_gate && self.verbose {
             eprintln!(
                 "[gaudium] qwen4 mtp-gate: agree {g_ag_n} steps (P(d1)={:.2}, {:.2} acc/step) | disagree {g_dis_n} steps (P(d1)={:.2}, {:.2} acc/step)",
@@ -3649,7 +4267,7 @@ impl Qwen4Engine {
 
     /// The method label of a request (live record and report): `<method> K=<drafts> <precision>
     /// <sampling>`, the form the other engines use.
-    fn method_label(&self, use_spec: bool, params: &GenParams) -> String {
+    pub(super) fn method_label(&self, use_spec: bool, params: &GenParams) -> String {
         let sampling = if params.temperature > 0.0 {
             format!("T={:.2}", params.temperature)
         } else {
@@ -3675,6 +4293,8 @@ impl Qwen4Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
+        self.check_unpoisoned()?;
+        lanes::activate(self, 0);
         // the speculative step for this request (`verified::q4_spec_path`)
         let use_spec = crate::verified::q4_spec_path(
             self.spec_rt.as_ref().is_some_and(|s| s.on)
@@ -3687,10 +4307,27 @@ impl Qwen4Engine {
         let label = self.method_label(use_spec, params);
         self.live.begin_request(prompt_ids.len() as u64, &label, "");
         self.live.prefill_progress(0);
-        let res = self.generate_inner(prompt_ids, params, cancel, on_token, use_spec, label);
-        if res.is_err() {
+        let gen_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.generate_inner(prompt_ids, params, cancel, on_token, use_spec, label)
+        }));
+        let mut res = match gen_res {
+            Ok(r) => r,
+            Err(panic) => {
+                let _ = self.record_drain("panic", self.dev.sync_all());
+                if self.drain_failed {
+                    self.preserve_resources_for_teardown();
+                }
+                self.live.end_request_with("error");
+                std::panic::resume_unwind(panic);
+            }
+        };
+        if let Err(e) = res {
             // never leave a launch queued behind an error
-            let _ = self.dev.sync_all();
+            let drain_res = self.record_drain(&e, self.dev.sync_all());
+            if self.drain_failed {
+                self.preserve_resources_for_teardown();
+            }
+            res = Err(drain_res.err().unwrap_or(e));
         }
         self.live.end_request_with(match &res {
             Ok(r) if r.stopped_by_cancel => "cancelled",
@@ -3888,16 +4525,25 @@ impl Qwen4Engine {
             {
                 let buf = self.stage_io.as_mut_slice();
                 let mut off = IO_ALIGN;
-                buf[off..off + 4].copy_from_slice(&cur.to_le_bytes());
+                let id_dst = buf
+                    .get_mut(off..off + 4)
+                    .ok_or_else(|| "qwen4: step IO staging buffer too small for id".to_string())?;
+                id_dst.copy_from_slice(&cur.to_le_bytes());
                 dec_xfers.push((off, 4, dec_ids_addr));
                 off += IO_ALIGN;
-                buf[off..off + 4].copy_from_slice(&(cursor as i32).to_le_bytes());
+                let cur_dst = buf
+                    .get_mut(off..off + 4)
+                    .ok_or_else(|| "qwen4: step IO staging buffer too small for cursor".to_string())?;
+                cur_dst.copy_from_slice(&(cursor as i32).to_le_bytes());
                 dec_xfers.push((off, 4, dec_cur_addr));
                 off += IO_ALIGN;
                 if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
                     let nbytes = p.dim * 2;
                     for ((_, table), &addr) in p.tables.iter().zip(&dec_ple_addrs) {
-                        table.lookup_bf16_bytes(c, &[cur], &mut buf[off..off + nbytes])?;
+                        let dst = buf
+                            .get_mut(off..off + nbytes)
+                            .ok_or_else(|| "qwen4: step IO staging buffer too small for PLE".to_string())?;
+                        table.lookup_bf16_bytes(c, &[cur], dst)?;
                         dec_xfers.push((off, nbytes, addr));
                         off += nbytes.div_ceil(IO_ALIGN) * IO_ALIGN;
                     }
@@ -3996,6 +4642,21 @@ impl Qwen4Engine {
 }
 
 impl GenEngine for Qwen4Engine {
+    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
+        Qwen4Engine::decode_recipes(self)
+    }
+    fn prepare_decode_recipe(
+        &self,
+        job: &super::DecodeRecipe,
+    ) -> Result<super::PreparedDecodeRecipe, String> {
+        Qwen4Engine::prepare_decode_recipe(self, job)
+    }
+    fn lanes(&self) -> usize {
+        Qwen4Engine::lanes(self)
+    }
+    fn serve_lanes(&mut self, feed: &mut dyn super::LaneFeed) -> Result<(), String> {
+        Qwen4Engine::serve_lanes(self, feed)
+    }
     fn spec(&self) -> &ModelSpec {
         Qwen4Engine::spec(self)
     }
@@ -4069,12 +4730,15 @@ unsafe impl Send for Qwen4Engine {}
 
 #[cfg(test)]
 mod tests {
-    use super::graphs::{build_q4_decode_step_graph, build_q4_spec_dflash2_step_graph};
+    use super::graphs::{
+        build_q4_decode_step_graph, build_q4_spec_dflash2_step_graph,
+        build_q4_spec_dflash2_step_graph_with, qwen4_required_elfs_with,
+    };
     use super::*;
     use std::collections::BTreeSet;
 
     /// The released 35B-A3B text geometry.
-    fn spec_35b() -> ModelSpec {
+    pub(super) fn spec_35b() -> ModelSpec {
         let cfg = r#"{
           "architectures": ["Qwen4MoeForConditionalGeneration"],
           "model_type": "qwen4_moe",
@@ -4305,7 +4969,7 @@ mod tests {
     }
 
     /// The released DFlash2 drafter's config (its geometry; no weights are read).
-    fn drafter_cfg() -> dflash2::DFlash2Cfg {
+    pub(super) fn drafter_cfg() -> dflash2::DFlash2Cfg {
         dflash2::DFlash2Cfg::from_json(
             r#"{
           "architectures": ["DFlash2DraftModel"], "is_causal": true,
@@ -4551,7 +5215,22 @@ mod tests {
         };
         assert!(check_options(&capped).unwrap_err().contains("--moe-cache-mb"));
         let lanes = EngineConfig { lanes: 2, ..base() };
-        assert!(check_options(&lanes).is_err());
+        assert!(check_options(&lanes).is_ok());
+        let mut cal_lanes = lanes.clone();
+        cal_lanes.fp8_calibrate = true;
+        assert!(check_options(&cal_lanes).is_err());
+        assert_eq!(served_lanes(&cal_lanes), 1);
+
+        let mut optout_lanes = lanes;
+        optout_lanes.moe_lanes = false;
+        assert!(check_options(&optout_lanes).is_err());
+        assert_eq!(served_lanes(&optout_lanes), 1);
+        let optout_single = EngineConfig {
+            moe_lanes: false,
+            ..base()
+        };
+        assert!(check_options(&optout_single).is_ok());
+        assert_eq!(served_lanes(&optout_single), 1);
     }
 
     /// Today's gather width: `4 * nblk + 4` slots rounded up to 128. The laws bound it from below
@@ -4661,7 +5340,7 @@ mod tests {
         assert_eq!(sviews.iter().filter(|n| n.guid == "gaudium_hc_combine").count(), 0);
     }
 
-    fn spec_35b_mtp() -> ModelSpec {
+    pub(super) fn spec_35b_mtp() -> ModelSpec {
         let mut s = spec_35b();
         let q = s.qwen4.as_mut().unwrap();
         q.mtp_num_hidden_layers = 1;

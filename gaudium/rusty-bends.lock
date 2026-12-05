@@ -4075,12 +4075,33 @@ c33898efdb0d53e6  px_write_idle_gives_up  law px_write_idle_gives_up : for + t :
 161ef990493105b8  px_write_spent_gives_up  law px_write_spent_gives_up : for + i : Nat { px_write_gives_up ( i , 0n ) == True { } : Bool }
 2b1ee1dcff89fe96  px_write_wait_within_idle  law px_write_wait_within_idle : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , i ) == True { } : Bool }
 6f3ad6c263405dff  px_write_wait_within_total  law px_write_wait_within_total : for + i : Nat for + t : Nat { Nat.is_le ( px_write_wait ( i , t ) , t ) == True { } : Bool }
+cccb56b9a19ddc0b  q4_active_ctx_rows_covers_active  law q4_active_ctx_rows_covers_active : for + nch : Nat for + chunk : Nat for + lmax : Nat { Nat.is_le ( Nat.min ( Nat.mul ( nch , chunk ) , lmax ) , q4_active_ctx_rows ( nch , chunk , lmax ) ) == True { } : Bool }
+# promise q4_active_ctx_rows_covers_active: active QSA context row extent covers `min(nch * chunk, lmax)` active cache rows
+# harm q4_active_ctx_rows_covers_active: scanning fewer rows than `min(nch * chunk, lmax)` drops tail KV blocks and breaks token identity
+efa95984bc6a8263  q4_active_ctx_rows_pos  law q4_active_ctx_rows_pos : for + nch : Nat for + chunk : Nat for + lmax : Nat { Nat.is_le ( 1n , q4_active_ctx_rows ( nch , chunk , lmax ) ) == True { } : Bool }
+# promise q4_active_ctx_rows_pos: active QSA context row extent is always at least 1 row
+# harm q4_active_ctx_rows_pos: passing a zero row extent into QSA buffers and rotary kernels produces empty/invalid shapes
+d58c05ed73b9f221  q4_active_ctx_rows_within_chunks  law q4_active_ctx_rows_within_chunks : for + np : Nat for + cp : Nat for + lmax : Nat { Nat.is_le ( q4_active_ctx_rows ( 1n + np , 1n + cp , lmax ) , Nat.mul ( 1n + np , 1n + cp ) ) == True { } : Bool }
+# promise q4_active_ctx_rows_within_chunks: active QSA context row extent for positive `nch` and `chunk` never exceeds `nch * chunk`
+# harm q4_active_ctx_rows_within_chunks: over-sizing active QSA rows to `lmax` defeats active-chunk shrinking and degrades step throughput
+36f831042ac8ce7d  q4_active_ctx_rows_within_lmax  law q4_active_ctx_rows_within_lmax : for + nch : Nat for + chunk : Nat for + lm : Nat { Nat.is_le ( q4_active_ctx_rows ( nch , chunk , 1n + lm ) , 1n + lm ) == True { } : Bool }
+# promise q4_active_ctx_rows_within_lmax: active QSA context row extent never exceeds positive capacity `lmax`
+# harm q4_active_ctx_rows_within_lmax: exceeding `lmax` over-allocates QSA step KV caches past planned HBM capacity and out-of-bounds rotary tables
 864ab7a9608d5673  q4_attn_group_covers  law q4_attn_group_covers : for + g : Nat for + kp : Nat { Nat.is_le ( Nat.mul ( g , 1n + kp ) , Nat.mul ( q4_attn_group ( Nat.mul ( g , 1n + kp ) , 1n + kp ) , 1n + kp ) ) == True { } : Bool }
 # promise q4_attn_group_covers: when the query heads are a multiple of the KV heads, the groups cover every query head.
 # harm q4_attn_group_covers: an undersized group would drop query heads from attention, changing the drafts.
 377c9acb5b852327  q4_attn_group_within  law q4_attn_group_within : for + nh : Nat for + kp : Nat { Nat.is_le ( Nat.mul ( q4_attn_group ( nh , 1n + kp ) , 1n + kp ) , nh ) == True { } : Bool }
 # promise q4_attn_group_within: a query group times the KV head count never exceeds the query heads.
 # harm q4_attn_group_within: an oversized group would lay out more query rows per KV head than the projection holds, reading past it.
+12066fccf5ab7afa  q4_df_nofix_extra_covers_extra_lanes  law q4_df_nofix_extra_covers_extra_lanes : for + n : Nat for + u : Nat { Nat.is_le ( Nat.mul ( Nat.sub ( n , 1n ) , u ) , q4_df_nofix_extra_bytes ( True { } , n , u ) ) == True { } : Bool }
+# promise q4_df_nofix_extra_covers_extra_lanes: when DFlash2 is active, extra `df_nofix` bytes cover `unit` bytes for every extra lane `1..n`
+# harm q4_df_nofix_extra_covers_extra_lanes: under-sizing `df_nofix_extra` leaves extra lanes short of their private `df_nofix` buffer
+e36cc1e490a2be83  q4_df_nofix_extra_within_extra_lanes  law q4_df_nofix_extra_within_extra_lanes : for + n : Nat for + u : Nat { Nat.is_le ( q4_df_nofix_extra_bytes ( True { } , n , u ) , Nat.mul ( Nat.sub ( n , 1n ) , u ) ) == True { } : Bool }
+# promise q4_df_nofix_extra_within_extra_lanes: when DFlash2 is active, extra `df_nofix` bytes never exceed `unit` bytes for each extra lane `1..n`
+# harm q4_df_nofix_extra_within_extra_lanes: over-charging `df_nofix_extra` (for example `n * unit` instead of `(n - 1) * unit`) wastes HBM
+3800ce477afe3f39  q4_df_nofix_extra_zero_without_df2  law q4_df_nofix_extra_zero_without_df2 : for + n : Nat for + u : Nat { q4_df_nofix_extra_bytes ( False { } , n , u ) == 0n : Nat }
+# promise q4_df_nofix_extra_zero_without_df2: loads without DFlash2 charge zero extra `df_nofix` arena bytes beyond the base engine
+# harm q4_df_nofix_extra_zero_without_df2: charging `df_nofix` extra bytes for plain or MTP loads wastes HBM across lanes
 7ca87a043a7b1ab7  q4_dflash2_heads_liveness  law q4_dflash2_heads_liveness : { Bool.and ( q4_dflash2_heads_valid ( 16n , 2n , 128n ) , q4_dflash2_heads_valid ( 32n , 8n , 128n ) ) == True { } : Bool }
 # promise q4_dflash2_heads_liveness: DFlash2 accepts both the 16Q/2KV (Qwen4) and 32Q/8KV (Qwen3.6) head geometries.
 # harm q4_dflash2_heads_liveness: an overly restrictive head check would block either Qwen4 or Qwen3.6 DFlash2 drafters.
@@ -4099,6 +4120,15 @@ df47fb17788d3820  q4_dflash2_tap_oob_rejected  law q4_dflash2_tap_oob_rejected :
 56ed9a3da9a7bd6c  q4_dflash2_zero_kv_rejected  law q4_dflash2_zero_kv_rejected : for + nh : Nat for + dh : Nat { q4_dflash2_heads_valid ( nh , 0n , dh ) == False { } : Bool }
 # promise q4_dflash2_zero_kv_rejected: DFlash2 drafter configs with zero KV heads are always rejected.
 # harm q4_dflash2_zero_kv_rejected: zero KV heads would divide by zero when computing GQA group size.
+dad547c1d8857068  q4_drain_poison_healthy  law q4_drain_poison_healthy : { q4_drain_poison_next ( False { } , True { } ) == False { } : Bool }
+# promise q4_drain_poison_healthy: an unpoisoned engine whose stream drain succeeds stays unpoisoned.
+# harm q4_drain_poison_healthy: false poison permanently locks the lane session after recoverable request errors.
+c4bb33fdf6a5d18b  q4_drain_poison_on_fail  law q4_drain_poison_on_fail : for p : Bool { q4_drain_poison_next ( p , False { } ) == True { } : Bool }
+# promise q4_drain_poison_on_fail: any failed stream drain transitions the engine into the poisoned state.
+# harm q4_drain_poison_on_fail: ignoring a failed stream drain allows subsequent lanes to overwrite in-flight `stage_io` DMA transfers.
+7fa14d10e8394aad  q4_drain_poison_sticky  law q4_drain_poison_sticky : for d : Bool { q4_drain_poison_next ( True { } , d ) == True { } : Bool }
+# promise q4_drain_poison_sticky: once stream drain poison is set, subsequent operations keep the engine poisoned.
+# harm q4_drain_poison_sticky: clearing poison on an unrelated step lets later requests overwrite pinned staging or reuse corrupted device state.
 b7c2beea9193e2c6  q4_expert_scale_missing_falls_back  law q4_expert_scale_missing_falls_back : for pos : Bool { q4_uses_expert_scale ( q4_expert_scale_source ( False { } , pos ) ) == False { } : Bool }
 # promise q4_expert_scale_missing_falls_back: a missing per-expert calibration entry always falls back to the layer-wide scale.
 # harm q4_expert_scale_missing_falls_back: reading an uncalibrated expert scale would feed zero or arbitrary scale into moe_hf8 and break token identity.
@@ -4138,6 +4168,30 @@ a3efbf9569a3d398  q4_fp8_never_during_cal  law q4_fp8_never_during_cal : for req
 adb827389728947e  q4_fp8_scale_bytes_within  law q4_fp8_scale_bytes_within : for + h : Nat for + ef : Nat for + ne : Nat { Nat.is_le ( q4_fp8_expert_scale_bytes ( h , ef , ne ) , Nat.add ( Nat.add ( Nat.mul ( 4n , Nat.mul ( Nat.mul ( 2n , ef ) , ne ) ) , Nat.mul ( 4n , Nat.mul ( h , ne ) ) ) , Nat.mul ( 4n , ne ) ) ) == True { } : Bool }
 # promise q4_fp8_scale_bytes_within: one layer's FP8 routed expert scale bytes never exceed the exact F32 sizes of EW12_scale, EW3_scale, and EW_int_sa.
 # harm q4_fp8_scale_bytes_within: over-sizing the scale tensors would disagree with the graph tensor sizes and fail the load check.
+4bb232fe3434b3a9  q4_gate_slot_rows_empty_planned_falls_back  law q4_gate_slot_rows_empty_planned_falls_back : for + agree : Bool for + nk : Nat for + wk : Nat for + ms : Nat for + c : Nat for + lm : Nat { Nat.is_le ( q4_gate_slot_rows ( agree , nk , wk , Nil { } , ms , c , lm ) , 1n ) == True { } : Bool }
+# promise q4_gate_slot_rows_empty_planned_falls_back: when the planned recipe width list is empty, `q4_gate_slot_rows` never returns a speculative width (`<= 1`).
+# harm q4_gate_slot_rows_empty_planned_falls_back: ignoring an empty `planned` list selects an uncompiled speculative width at runtime.
+ea5b424ea5620f5b  q4_gate_slot_rows_falls_back_to_one_near_end  law q4_gate_slot_rows_falls_back_to_one_near_end : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + msp : Nat for + c : Nat { q4_gate_slot_rows ( agree , nk , wk , planned , 1n + msp , c , Nat.add ( c , 1n ) ) == 1n : Nat }
+# promise q4_gate_slot_rows_falls_back_to_one_near_end: with one context slot remaining (`lmax = cursor + 1`) and `max_slots >= 1`, `q4_gate_slot_rows` falls back to `1`.
+# harm q4_gate_slot_rows_falls_back_to_one_near_end: refusing or keeping narrow width `> 1` at the last context position stalls or overflows near `lmax`.
+39a2070190071da3  q4_gate_slot_rows_ge_one_when_rem_positive  law q4_gate_slot_rows_ge_one_when_rem_positive : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + msp : Nat for + c : Nat for + ep : Nat { Nat.is_le ( 1n , q4_gate_slot_rows ( agree , nk , wk , planned , 1n + msp , c , Nat.add ( c , 1n + ep ) ) ) == True { } : Bool }
+# promise q4_gate_slot_rows_ge_one_when_rem_positive: whenever `max_slots >= 1` and at least one context slot remains (`lmax > cursor`), `q4_gate_slot_rows` advances by at least `1` row.
+# harm q4_gate_slot_rows_ge_one_when_rem_positive: returning zero rows while context remains stalls batched decode indefinitely.
+1384ba8ccf0d95df  q4_gate_slot_rows_honors_admitted_pin  law q4_gate_slot_rows_honors_admitted_pin : for + agree : Bool for + pin : Nat for + planned : List < & 2 , Nat > for + extra_ms : Nat for + c : Nat for + extra_rem : Nat { Bool.or ( Bool.not ( q4_pin_k_admitted ( pin , planned ) ) , Nat.is_eq ( q4_gate_slot_rows ( agree , pin , pin , planned , Nat.add ( 1n + pin , extra_ms ) , c , Nat.add ( Nat.add ( c , 1n + pin ) , extra_rem ) ) , 1n + pin ) ) == True { } : Bool }
+# promise q4_gate_slot_rows_honors_admitted_pin: whenever a pinned draft count `pin` is admitted by `planned` (`q4_pin_k_admitted(pin, planned)` is True) and `1 + pin` fits `max_slots` and remaining context `lmax - cursor`, `q4_gate_slot_rows` with both bounds pinned to `pin` returns `1 + pin` (leaving adaptive `narrow_k != wide_k` selection unconstrained).
+# harm q4_gate_slot_rows_honors_admitted_pin: ignoring an admitted pinned draft width or collapsing pinned steps to `1` breaks user-pinned `--draft-k` execution.
+fd976413be396e5e  q4_gate_slot_rows_spec_in_planned  law q4_gate_slot_rows_spec_in_planned : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + ms : Nat for + c : Nat for + lm : Nat { Bool.or ( Nat.is_le ( q4_gate_slot_rows ( agree , nk , wk , planned , ms , c , lm ) , 1n ) , q4_pin_k_admitted ( Nat.sub ( q4_gate_slot_rows ( agree , nk , wk , planned , ms , c , lm ) , 1n ) , planned ) ) == True { } : Bool }
+# promise q4_gate_slot_rows_spec_in_planned: whenever `q4_gate_slot_rows` returns a speculative width (`>= 2`), that width belongs to `planned` (checked independently via `q4_pin_k_admitted`).
+# harm q4_gate_slot_rows_spec_in_planned: selecting an uncompiled step width fails batched recipe lookup at runtime.
+4f0ed1ad2dabba7b  q4_gate_slot_rows_within_configured_max  law q4_gate_slot_rows_within_configured_max : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + ms : Nat for + c : Nat for + lm : Nat { Nat.is_le ( q4_gate_slot_rows ( agree , nk , wk , planned , ms , c , lm ) , Nat.max ( 1n + nk , 1n + wk ) ) == True { } : Bool }
+# promise q4_gate_slot_rows_within_configured_max: `q4_gate_slot_rows` never exceeds `max(1 + narrow_k, 1 + wide_k)`, permitting narrower or middle widths without overrunning the wide buffer.
+# harm q4_gate_slot_rows_within_configured_max: drafting past the widest configured step width overflows per-step buffers and compiled graphs.
+5c88845bfd6d8a45  q4_gate_slot_rows_within_max_slots  law q4_gate_slot_rows_within_max_slots : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + ms : Nat for + c : Nat for + lm : Nat { Nat.is_le ( q4_gate_slot_rows ( agree , nk , wk , planned , ms , c , lm ) , ms ) == True { } : Bool }
+# promise q4_gate_slot_rows_within_max_slots: `q4_gate_slot_rows` never exceeds `max_slots`.
+# harm q4_gate_slot_rows_within_max_slots: verifying more rows than the slot's buffers and replay/checkpoint rings hold overflows state storage.
+febe5ed093ad62cf  q4_gate_slot_rows_within_remaining_ctx  law q4_gate_slot_rows_within_remaining_ctx : for + agree : Bool for + nk : Nat for + wk : Nat for + planned : List < & 2 , Nat > for + ms : Nat for + c : Nat for + lm : Nat { Nat.is_le ( q4_gate_slot_rows ( agree , nk , wk , planned , ms , c , lm ) , Nat.sub ( lm , c ) ) == True { } : Bool }
+# promise q4_gate_slot_rows_within_remaining_ctx: `q4_gate_slot_rows` never exceeds remaining context `lmax - cursor`.
+# harm q4_gate_slot_rows_within_remaining_ctx: stepping past `lmax` writes KV, indexer, and RoPE slots out of bounds.
 5ddca95576c63901  q4_gdn_chunked_accepts_exact  law q4_gdn_chunked_accepts_exact : for + kp : Nat for + cp : Nat { q4_gdn_chunked_ok ( Nat.mul ( 1n + kp , 1n + cp ) , 1n + cp , False { } ) == True { } : Bool }
 # promise q4_gdn_chunked_accepts_exact: chunked MME GDN accepts every positive exact multiple of a positive chunk size when checkpoints are off.
 # harm q4_gdn_chunked_accepts_exact: refusing valid multiples would silently fall back to the slow per-row TPC GDN kernel on prefill tiles.
@@ -4191,6 +4245,87 @@ f335a9ffb65f6e01  q4_hc_zero_lowrank_rejected  law q4_hc_zero_lowrank_rejected :
 2f3da385c200a64e  q4_hc_zero_streams_rejected  law q4_hc_zero_streams_rejected : for + lr : Nat for + h : Nat { q4_hc_dims_valid ( 0n , lr , h ) == False { } : Bool }
 # promise q4_hc_zero_streams_rejected: hyper-connection configs with zero streams are always rejected.
 # harm q4_hc_zero_streams_rejected: a zero-stream config would allocate empty residual tensors and divide by zero in stream mixing.
+680cca7006373b67  q4_lane_arenas_conserve_total  law q4_lane_arenas_conserve_total : for + n : Nat for + tkv : Nat for + dkv : Nat for + st : Nat for + nofix : Nat for + w : Nat for + scratch : Nat for + other : Nat { Nat.add ( w , Nat.add ( scratch , Nat.add ( Nat.add ( q4_lane_kv_arena ( n , tkv , dkv , nofix ) , q4_lane_state_arena ( n , st ) ) , other ) ) ) == q4_lane_plan_total ( n , q4_lane_per_lane_bytes ( tkv , st , dkv ) , q4_lane_shared_bytes ( w , scratch , nofix , other ) ) : Nat }
+# promise q4_lane_arenas_conserve_total: the Qwen4 per-arena HBM breakdown (weights, KV arena, state checkpoint arena, scratch/activations, lane/workspace other) conserves exact total planned bytes.
+# harm q4_lane_arenas_conserve_total: arena allocation sizes could drift from the multi-lane fit check and panic during HBM allocation or misreport capacity.
+3613437c52386b3b  q4_lane_fixed_io_covers_layout  law q4_lane_fixed_io_covers_layout : for + n : Nat for + sh : Nat for + pl : Nat { Nat.is_le ( Nat.add ( sh , Nat.mul ( n , pl ) ) , q4_lane_fixed_io_bytes ( n , sh , pl ) ) == True { } : Bool }
+# promise q4_lane_fixed_io_covers_layout: fixed batched IO bytes cover `shared_bytes + n_lanes * per_lane_bytes` from the planned IO layout.
+# harm q4_lane_fixed_io_covers_layout: under-charging shared or per-lane fixed IO overflows the `CatOther` HBM arena during suballocation.
+4a32f550c8385b4e  q4_lane_fixed_io_within_layout  law q4_lane_fixed_io_within_layout : for + n : Nat for + sh : Nat for + pl : Nat { Nat.is_le ( q4_lane_fixed_io_bytes ( n , sh , pl ) , Nat.add ( sh , Nat.mul ( n , pl ) ) ) == True { } : Bool }
+# promise q4_lane_fixed_io_within_layout: fixed batched IO bytes add no phantom padding beyond `shared_bytes + n_lanes * per_lane_bytes`.
+# harm q4_lane_fixed_io_within_layout: over-charging fixed batched IO diverges from shared suballocation and falsely rejects fitting loads.
+d1207547d6f60377  q4_lane_kv_arena_covers_all  law q4_lane_kv_arena_covers_all : for + n : Nat for + tkv : Nat for + dkv : Nat for + nofix : Nat { Nat.is_le ( Nat.add ( Nat.mul ( n , Nat.add ( tkv , dkv ) ) , nofix ) , q4_lane_kv_arena ( n , tkv , dkv , nofix ) ) == True { } : Bool }
+# promise q4_lane_kv_arena_covers_all: the Qwen4 KV arena covers n_lanes * (target_kv + drafter_kv) plus df_nofix_extra.
+# harm q4_lane_kv_arena_covers_all: omitting target_kv, drafter_kv, df_nofix_extra, or using n_lanes - 1 under-allocates the KV arena and overflows on bind.
+df740f2a69cfa644  q4_lane_kv_arena_within_sum  law q4_lane_kv_arena_within_sum : for + n : Nat for + tkv : Nat for + dkv : Nat for + nofix : Nat { Nat.is_le ( q4_lane_kv_arena ( n , tkv , dkv , nofix ) , Nat.add ( Nat.mul ( n , Nat.add ( tkv , dkv ) ) , nofix ) ) == True { } : Bool }
+# promise q4_lane_kv_arena_within_sum: the Qwen4 KV arena adds no extra bytes beyond n_lanes * (target_kv + drafter_kv) + df_nofix_extra.
+# harm q4_lane_kv_arena_within_sum: over-charging KV arena bytes disagrees with total planned HBM and falsely refuses fitting configurations.
+f2554f9a17f0e475  q4_lane_parity_flips_active  law q4_lane_parity_flips_active : for p : Bool { q4_lane_parity_step ( True { } , Bool.pick ( Nat , p , 1n , 0n ) ) == Bool.pick ( Nat , p , 0n , 1n ) : Nat }
+# promise q4_lane_parity_flips_active: participating in a step flips binary recurrent-state parity (`0 <-> 1`).
+# harm q4_lane_parity_flips_active: reusing the same buffer parity for input and output clobbers state in place.
+cafac7689d5a4b93  q4_lane_parity_stays_when_idle  law q4_lane_parity_stays_when_idle : for + p : Nat { q4_lane_parity_step ( False { } , p ) == p : Nat }
+# promise q4_lane_parity_stays_when_idle: idle or draining lanes that did not participate keep their recurrent-state parity untouched.
+# harm q4_lane_parity_stays_when_idle: flipping parity on an idle lane causes the next step or eviction to read stale/zero state buffers.
+5e07d965ce05b24d  q4_lane_per_lane_counts_all  law q4_lane_per_lane_counts_all : for + kv : Nat for + st : Nat for + dkv : Nat { Nat.is_le ( Nat.add ( kv , Nat.add ( st , dkv ) ) , q4_lane_per_lane_bytes ( kv , st , dkv ) ) == True { } : Bool }
+# promise q4_lane_per_lane_counts_all: per-lane HBM bytes include KV caches, state rings, and per-lane drafter caches together.
+# harm q4_lane_per_lane_counts_all: omitting or taking max over per-lane buffers underplans multi-lane HBM and fails device allocation.
+3a575af1423ac788  q4_lane_per_lane_within_sum  law q4_lane_per_lane_within_sum : for + kv : Nat for + st : Nat for + dkv : Nat { Nat.is_le ( q4_lane_per_lane_bytes ( kv , st , dkv ) , Nat.add ( kv , Nat.add ( st , dkv ) ) ) == True { } : Bool }
+# promise q4_lane_per_lane_within_sum: per-lane HBM bytes add no extra padding beyond KV caches, state rings, and per-lane drafter caches.
+# harm q4_lane_per_lane_within_sum: over-charging per-lane HBM refuses valid multi-lane contexts and diverges from MemReport.
+a2bdba5fb1181c59  q4_lane_plan_counts_all_lanes  law q4_lane_plan_counts_all_lanes : for + np : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( Nat.add ( sh , Nat.mul ( 1n + np , lb ) ) , q4_lane_plan_total ( 1n + np , lb , sh ) ) == True { } : Bool }
+# promise q4_lane_plan_counts_all_lanes: the Qwen4 multi-lane HBM total counts shared buffers and every lane's per-lane bytes.
+# harm q4_lane_plan_counts_all_lanes: charging per-lane allocations once instead of n_lanes times causes OOM when sealing HBM.
+6998dd8bec5704b2  q4_lane_plan_fits_iff_within_usable  law q4_lane_plan_fits_iff_within_usable : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { q4_lane_plan_fits ( n , lb , sh , u ) == Nat.is_le ( Nat.add ( sh , Nat.mul ( n , lb ) ) , u ) : Bool }
+# promise q4_lane_plan_fits_iff_within_usable: the HBM plan fits usable HBM if and only if shared_bytes + n_lanes * per_lane_bytes <= usable.
+# harm q4_lane_plan_fits_iff_within_usable: mismatched or overflow-prone fit checks admit out-of-memory loads or refuse fitting configurations.
+6af3218559c45e8e  q4_lane_plan_shortfall_covers_deficit  law q4_lane_plan_shortfall_covers_deficit : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { Nat.is_le ( Nat.add ( sh , Nat.mul ( n , lb ) ) , Nat.add ( u , q4_lane_plan_shortfall ( n , lb , sh , u ) ) ) == True { } : Bool }
+# promise q4_lane_plan_shortfall_covers_deficit: adding the computed shortfall to `usable` HBM always covers shared_bytes + n_lanes * per_lane_bytes.
+# harm q4_lane_plan_shortfall_covers_deficit: an undercounted shortfall misleads operators or hides positive HBM deficits.
+0405b66150c97f3c  q4_lane_plan_shortfall_within_deficit  law q4_lane_plan_shortfall_within_deficit : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { Nat.is_le ( q4_lane_plan_shortfall ( n , lb , sh , u ) , Nat.sub ( Nat.add ( sh , Nat.mul ( n , lb ) ) , u ) ) == True { } : Bool }
+# promise q4_lane_plan_shortfall_within_deficit: the computed shortfall never exceeds the exact deficit `(shared_bytes + n_lanes * per_lane_bytes) - usable`.
+# harm q4_lane_plan_shortfall_within_deficit: an overstated shortfall exaggerates required HBM headroom and reports spurious deficits on fitting plans.
+52c0ebd6855133a6  q4_lane_plan_within_sum  law q4_lane_plan_within_sum : for + n : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( q4_lane_plan_total ( n , lb , sh ) , Nat.add ( sh , Nat.mul ( n , lb ) ) ) == True { } : Bool }
+# promise q4_lane_plan_within_sum: the Qwen4 multi-lane HBM total adds no phantom bytes beyond shared_bytes + n_lanes * per_lane_bytes.
+# harm q4_lane_plan_within_sum: over-charging the plan total breaks arena reconciliation and falsely refuses valid loads.
+dee58db08d4be552  q4_lane_shared_bytes_covers_all  law q4_lane_shared_bytes_covers_all : for + w : Nat for + sc : Nat for + nf : Nat for + ot : Nat { Nat.is_le ( Nat.add ( w , Nat.add ( sc , Nat.add ( nf , ot ) ) ) , q4_lane_shared_bytes ( w , sc , nf , ot ) ) == True { } : Bool }
+# promise q4_lane_shared_bytes_covers_all: the Qwen4 shared HBM total covers weights, scratch, df_nofix_extra, and other overhead together.
+# harm q4_lane_shared_bytes_covers_all: omitting or taking max over shared buffers under-budgets HBM and fails device allocation.
+acc2a731598e4425  q4_lane_shared_bytes_within_sum  law q4_lane_shared_bytes_within_sum : for + w : Nat for + sc : Nat for + nf : Nat for + ot : Nat { Nat.is_le ( q4_lane_shared_bytes ( w , sc , nf , ot ) , Nat.add ( w , Nat.add ( sc , Nat.add ( nf , ot ) ) ) ) == True { } : Bool }
+# promise q4_lane_shared_bytes_within_sum: the Qwen4 shared HBM total adds nothing beyond weights, scratch, df_nofix_extra, and other overhead.
+# harm q4_lane_shared_bytes_within_sum: over-charging shared bytes disagrees with arena breakdown totals.
+a09f6a5f56d53b58  q4_lane_spec_io_covers_layout  law q4_lane_spec_io_covers_layout : for + n : Nat for + pl : Nat { Nat.is_le ( Nat.mul ( n , pl ) , q4_lane_spec_io_bytes ( n , True { } , pl ) ) == True { } : Bool }
+# promise q4_lane_spec_io_covers_layout: when a speculative drafter is attached, speculative step IO covers `n_lanes * per_lane_bytes` from the planned per-lane IO specs.
+# harm q4_lane_spec_io_covers_layout: under-charging speculative step IO overflows the `CatOther` HBM arena when suballocating per-lane buffers.
+92cf75b9f4403d0f  q4_lane_spec_io_within_layout  law q4_lane_spec_io_within_layout : for + n : Nat for + pl : Nat { Nat.is_le ( q4_lane_spec_io_bytes ( n , True { } , pl ) , Nat.mul ( n , pl ) ) == True { } : Bool }
+# promise q4_lane_spec_io_within_layout: when a speculative drafter is attached, speculative step IO adds no phantom padding beyond `n_lanes * per_lane_bytes`.
+# harm q4_lane_spec_io_within_layout: over-charging speculative step IO diverges from suballocation and falsely refuses large-context loads.
+7b9331f0293c4a04  q4_lane_spec_io_zero_without_draft  law q4_lane_spec_io_zero_without_draft : for + n : Nat for + pl : Nat { q4_lane_spec_io_bytes ( n , False { } , pl ) == 0n : Nat }
+# promise q4_lane_spec_io_zero_without_draft: without an attached speculative drafter, speculative step IO reserves zero bytes across all lanes.
+# harm q4_lane_spec_io_zero_without_draft: allocating speculative step IO buffers on K=0 loads wastes shared HBM.
+a7b6f9e8a86fd69c  q4_lane_state_arena_covers_all  law q4_lane_state_arena_covers_all : for + n : Nat for + st : Nat { Nat.is_le ( Nat.mul ( n , st ) , q4_lane_state_arena ( n , st ) ) == True { } : Bool }
+# promise q4_lane_state_arena_covers_all: the Qwen4 recurrent-state checkpoint arena covers n_lanes * per_lane_state.
+# harm q4_lane_state_arena_covers_all: under-allocating state checkpoints causes neighbor lanes to overwrite each other's recurrent state.
+487db9cac6fe9a99  q4_lane_state_arena_within_sum  law q4_lane_state_arena_within_sum : for + n : Nat for + st : Nat { Nat.is_le ( q4_lane_state_arena ( n , st ) , Nat.mul ( n , st ) ) == True { } : Bool }
+# promise q4_lane_state_arena_within_sum: the Qwen4 recurrent-state checkpoint arena adds no extra bytes beyond n_lanes * per_lane_state.
+# harm q4_lane_state_arena_within_sum: over-charging state arena bytes diverges from MemReport and refuses fitting loads.
+cf62c767f3a93de3  q4_lanes_allows_batched_uncached  law q4_lanes_allows_batched_uncached : for b : Bool { q4_lanes_ok ( True { } , False { } , b , True { } , True { } , False { } ) == True { } : Bool }
+# promise q4_lanes_allows_batched_uncached: Qwen4-MoE allows requested parallel lanes with a batch-capable drafter when experts are uncached and calibration state is not shared.
+# harm q4_lanes_allows_batched_uncached: spuriously refusing batched speculative lanes disables speculative multi-lane decoding.
+94daec1e0645def6  q4_lanes_allows_plain_uncached  law q4_lanes_allows_plain_uncached : for b : Bool for db : Bool { q4_lanes_ok ( True { } , False { } , b , False { } , db , False { } ) == True { } : Bool }
+# promise q4_lanes_allows_plain_uncached: Qwen4-MoE allows requested plain K=0 parallel lanes when experts are uncached and calibration state is not shared.
+# harm q4_lanes_allows_plain_uncached: spuriously refusing valid plain multi-lane loads disables parallel batching.
+1634ddf72c7a3d7d  q4_lanes_refuses_shared_calib  law q4_lanes_refuses_shared_calib : for asked : Bool for c : Bool for b : Bool for hd : Bool for db : Bool { q4_lanes_ok ( asked , c , b , hd , db , True { } ) == False { } : Bool }
+# promise q4_lanes_refuses_shared_calib: Qwen4-MoE refuses lanes whenever calibration shares state across lanes.
+# harm q4_lanes_refuses_shared_calib: running batched steps with shared calibration state mixes multiple streams into per-tensor activation statistics.
+292f3d313f68b9e2  q4_lanes_refuses_unasked  law q4_lanes_refuses_unasked : for c : Bool for b : Bool for hd : Bool for db : Bool for cal : Bool { q4_lanes_ok ( False { } , c , b , hd , db , cal ) == False { } : Bool }
+# promise q4_lanes_refuses_unasked: Qwen4-MoE refuses lanes when parallel lanes were not requested (`lanes_asked == False`).
+# harm q4_lanes_refuses_unasked: enabling batched steps on a single-lane load wastes activation HBM and recipe compile time.
+5eb3d0f4252ac82b  q4_lanes_refuses_unbatched_cache  law q4_lanes_refuses_unbatched_cache : for asked : Bool for hd : Bool for db : Bool for cal : Bool { q4_lanes_ok ( asked , True { } , False { } , hd , db , cal ) == False { } : Bool }
+# promise q4_lanes_refuses_unbatched_cache: Qwen4-MoE refuses lanes whenever experts sit behind an unbatched expert cache.
+# harm q4_lanes_refuses_unbatched_cache: batched execution with an unbatched or host-spilled expert cache corrupts single-stream expert slot residency.
+937e5bac846fa1d1  q4_lanes_refuses_unbatched_drafter  law q4_lanes_refuses_unbatched_drafter : for asked : Bool for c : Bool for b : Bool for cal : Bool { q4_lanes_ok ( asked , c , b , True { } , False { } , cal ) == False { } : Bool }
+# promise q4_lanes_refuses_unbatched_drafter: Qwen4-MoE refuses lanes whenever an attached drafter lacks batched Qwen4 step recipes.
+# harm q4_lanes_refuses_unbatched_drafter: dispatching batched steps for a drafter without batched recipes fails at recipe lookup or breaks token identity.
 3e62898c778139b9  q4_last_row_ends_tile  law q4_last_row_ends_tile : for + k : Nat for + b : Nat { Nat.add ( q4_last_row_off ( 1n + k , b ) , b ) == Nat.mul ( 1n + k , b ) : Nat }
 # promise q4_last_row_ends_tile: the readout reads the tile's last row: the row ends exactly where the tile's rows end.
 # harm q4_last_row_ends_tile: a row past the tile (or an earlier row) is not the last prompt token, and the first generated token is picked from it.
@@ -4308,6 +4443,30 @@ dbe51fc62a062e90  q4_mtp_layers_refuses_zero  law q4_mtp_layers_refuses_zero : f
 758099a18374656b  q4_pair_in_out_differ  law q4_pair_in_out_differ : for p : Bool { q4_pair_slot ( True { } , p ) == Bool.not ( q4_pair_slot ( False { } , p ) ) : Bool }
 # promise q4_pair_in_out_differ: a pass writes the other buffer of a recurrent-state pair than the one it reads.
 # harm q4_pair_in_out_differ: the state kernels read state they are overwriting in the same launch, and the launch check refuses a buffer bound twice.
+7c07c19defaf247e  q4_pin_k_admitted_cons_exact  law q4_pin_k_admitted_cons_exact : for + k : Nat for + h : Nat for + tail : List < & 2 , Nat > { q4_pin_k_admitted ( k , Con { h , tail } ) == Bool.or ( Bool.and ( Nat.is_gt ( h , 0n ) , Nat.is_eq ( k , Nat.sub ( h , 1n ) ) ) , q4_pin_k_admitted ( k , tail ) ) : Bool }
+# promise q4_pin_k_admitted_cons_exact: prepending `h` to `batch_widths` admits `pin_k` iff either `h > 0 && pin_k == h - 1` or `tail` admits `pin_k`.
+# harm q4_pin_k_admitted_cons_exact: admitting uncompiled pinned counts or stopping before scanning `tail` misroutes pinned draft requests.
+bf8db847bfb73181  q4_pin_k_admitted_empty_refuses  law q4_pin_k_admitted_empty_refuses : for + k : Nat { q4_pin_k_admitted ( k , Nil { } ) == False { } : Bool }
+# promise q4_pin_k_admitted_empty_refuses: an empty `batch_widths` plan refuses every pinned draft count.
+# harm q4_pin_k_admitted_empty_refuses: admitting a pin against an empty compiled width plan dispatches a missing batched recipe.
+f68c3d31d7b91651  q4_pin_k_admitted_head_allows  law q4_pin_k_admitted_head_allows : for + k : Nat for + tail : List < & 2 , Nat > { q4_pin_k_admitted ( k , Con { Nat.add ( 1n , k ) , tail } ) == True { } : Bool }
+# promise q4_pin_k_admitted_head_allows: prepending the matching compiled width `1 + k` to `batch_widths` admits pinned draft count `k`.
+# harm q4_pin_k_admitted_head_allows: refusing an admitted width breaks user-pinned `--draft-k` requests.
+d1d2bb40ca21088c  q4_ple_advance_accepts_a_plus_one  law q4_ple_advance_accepts_a_plus_one : for + a : Nat for + e : Nat { q4_ple_advance ( a , Nat.add ( 1n + a , e ) ) == 1n + a : Nat }
+# promise q4_ple_advance_accepts_a_plus_one: when `1 + a_out <= slot_rows`, host `PleContext` advances by exactly `1 + a_out` accepted tokens.
+# harm q4_ple_advance_accepts_a_plus_one: clamping lower than `1 + a_out` drops accepted draft tokens from PLE n-gram history and breaks K=0 exactness.
+bd7b5e3231d3c419  q4_ple_advance_ge_one  law q4_ple_advance_ge_one : for + a : Nat for + srp : Nat { Nat.is_le ( 1n , q4_ple_advance ( a , 1n + srp ) ) == True { } : Bool }
+# promise q4_ple_advance_ge_one: host `PleContext` advances by at least one token whenever `slot_rows > 0`.
+# harm q4_ple_advance_ge_one: failing to advance on a zero acceptance index (`a_out == 0`) leaves PLE history out of sync with KV slots.
+f89c4ba3b6bd78b0  q4_ple_advance_le_slot_rows  law q4_ple_advance_le_slot_rows : for + a : Nat for + sr : Nat { Nat.is_le ( q4_ple_advance ( a , sr ) , sr ) == True { } : Bool }
+# promise q4_ple_advance_le_slot_rows: host `PleContext` advance never exceeds the verified slot's token count (`slot_rows`).
+# harm q4_ple_advance_le_slot_rows: advancing past `slot_rows` reads unverified draft tokens or panics on slice indexing.
+de74a8c476cd424b  q4_ple_batch_bytes_covers_bf16  law q4_ple_batch_bytes_covers_bf16 : for + r : Nat for + d : Nat { Nat.is_le ( Nat.mul ( r , Nat.mul ( d , 2n ) ) , q4_ple_batch_bytes ( r , d ) ) == True { } : Bool }
+# promise q4_ple_batch_bytes_covers_bf16: the packed `ple_emb` batch buffer holds at least `2 * rows * ple_dim` bytes for BF16 rows.
+# harm q4_ple_batch_bytes_covers_bf16: under-sizing the concatenated BF16 PLE staging buffer truncates rows or overflows staging memory.
+cb3bfd0d43a11bf2  q4_ple_batch_bytes_within_bf16  law q4_ple_batch_bytes_within_bf16 : for + r : Nat for + d : Nat { Nat.is_le ( q4_ple_batch_bytes ( r , d ) , Nat.mul ( r , Nat.mul ( d , 2n ) ) ) == True { } : Bool }
+# promise q4_ple_batch_bytes_within_bf16: the packed `ple_emb` batch buffer adds no phantom bytes beyond `2 * rows * ple_dim` for BF16 elements.
+# harm q4_ple_batch_bytes_within_bf16: charging extra padding or 3-byte elements diverges from graph destination sizing and causes overflow or false batch refusal.
 3caf9cab2be62dff  q4_ple_bounds_liveness  law q4_ple_bounds_liveness : for + pp : Nat for + sp : Nat { q4_ple_bounds_ok ( 0n , 1n + pp , 1n + sp ) == True { } : Bool }
 # promise q4_ple_bounds_liveness: row 0 is always accepted for any positive shard count and shard size.
 # harm q4_ple_bounds_liveness: an overly strict bounds check could reject valid lookups in shard 0.
@@ -4338,12 +4497,48 @@ a5e1ef869802402f  q4_ple_layer_id_valid_within  law q4_ple_layer_id_valid_within
 0785ae935d59307e  q4_ple_layer_idx_in_bounds  law q4_ple_layer_idx_in_bounds : for + pid : Nat for + nl : Nat for h : { q4_ple_layer_id_valid ( pid , nl ) == True { } : Bool } { Nat.is_lt ( q4_ple_layer_idx ( pid ) , nl ) == True { } : Bool }
 # promise q4_ple_layer_idx_in_bounds: converting any valid 1-based PLE layer id produces a 0-based index strictly below n_layers.
 # harm q4_ple_layer_idx_in_bounds: an off-by-one conversion would index past the decoder layer table during PLE binding.
+d6408bc23a950058  q4_ple_prefix_add_covers  law q4_ple_prefix_add_covers : for + p : Nat for + r : Nat { Nat.is_le ( Nat.add ( p , r ) , q4_ple_prefix_add ( p , r ) ) == True { } : Bool }
+# promise q4_ple_prefix_add_covers: accumulated PLE prefix row count covers `prefix + rows` without silent wrap
+# harm q4_ple_prefix_add_covers: short prefix accumulation causes batched PLE slots to alias earlier slots' embeddings
+415dd5b29337dd15  q4_ple_prefix_add_within  law q4_ple_prefix_add_within : for + p : Nat for + r : Nat { Nat.is_le ( q4_ple_prefix_add ( p , r ) , Nat.add ( p , r ) ) == True { } : Bool }
+# promise q4_ple_prefix_add_within: accumulated PLE prefix row count adds no padding rows beyond `prefix + rows`
+# harm q4_ple_prefix_add_within: over-advancing prefix rows indexes past the packed PLE staging buffer
 b15ee203dcd24f31  q4_ple_shard_in_bounds  law q4_ple_shard_in_bounds : for + row : Nat for + parts : Nat for + sp : Nat for h : { q4_ple_bounds_ok ( row , parts , 1n + sp ) == True { } : Bool } { Nat.is_lt ( q4_ple_shard_of ( row , 1n + sp ) , parts ) == True { } : Bool }
 # promise q4_ple_shard_in_bounds: whenever a PLE row passes the shard bounds check, its shard index is strictly below split_parts.
 # harm q4_ple_shard_in_bounds: an out-of-range shard index would panic or read past the safetensors shard table.
 556c38369d0bf2fc  q4_ple_shard_reconstruct  law q4_ple_shard_reconstruct : for + row : Nat for + sp : Nat { Nat.add ( Nat.mul ( q4_ple_shard_of ( row , 1n + sp ) , 1n + sp ) , q4_ple_in_shard ( row , 1n + sp ) ) == row : Nat }
 # promise q4_ple_shard_reconstruct: shard index and within-shard offset reconstruct the exact flat n-gram row index.
 # harm q4_ple_shard_reconstruct: mismatched shard division and remainder would fetch the wrong n-gram embedding rows and corrupt logits.
+2bd0e33ca2150e18  q4_ple_slot_off_covers_prefix  law q4_ple_slot_off_covers_prefix : for + p : Nat for + d : Nat { Nat.is_le ( Nat.mul ( p , Nat.mul ( d , 2n ) ) , q4_ple_slot_off ( p , d ) ) == True { } : Bool }
+# promise q4_ple_slot_off_covers_prefix: every slot's BF16 `ple_emb` slice starts after at least `2 * prefix_rows * ple_dim` bytes.
+# harm q4_ple_slot_off_covers_prefix: computing row offsets without the 2-byte BF16 width overwrites preceding slots' PLE embeddings.
+1da6fe7716b4d200  q4_ple_slot_off_within_bf16  law q4_ple_slot_off_within_bf16 : for + p : Nat for + d : Nat { Nat.is_le ( q4_ple_slot_off ( p , d ) , Nat.mul ( p , Nat.mul ( d , 2n ) ) ) == True { } : Bool }
+# promise q4_ple_slot_off_within_bf16: every slot's BF16 `ple_emb` slice offset stays within `2 * prefix_rows * ple_dim` bytes.
+# harm q4_ple_slot_off_within_bf16: adding extra bytes or 3-byte elements shifts every slot offset past its graph slice boundary.
+9f6de5ce1062ab27  q4_ple_slot_within_batch  law q4_ple_slot_within_batch : for + p : Nat for + ts : Nat for + d : Nat { Nat.is_le ( Nat.add ( q4_ple_slot_off ( p , d ) , q4_ple_batch_bytes ( ts , d ) ) , q4_ple_batch_bytes ( q4_ple_prefix_add ( p , ts ) , d ) ) == True { } : Bool }
+# promise q4_ple_slot_within_batch: any slot's slice `[slot_off(p), slot_off(p) + ts * 2 * ple_dim)` stays inside the packed `q4_ple_batch_bytes(q4_ple_prefix_add(p, ts), ple_dim)` BF16 batch buffer.
+# harm q4_ple_slot_within_batch: under-accumulating prefix rows or under-sizing the concatenated BF16 buffer lets later slots overwrite adjacent IO slices or overflow the graph tensor.
+885009afb7657356  q4_ple_slots_disjoint  law q4_ple_slots_disjoint : for + p : Nat for + ts : Nat for + d : Nat { Nat.is_le ( Nat.add ( q4_ple_slot_off ( p , d ) , q4_ple_batch_bytes ( ts , d ) ) , q4_ple_slot_off ( q4_ple_prefix_add ( p , ts ) , d ) ) == True { } : Bool }
+# promise q4_ple_slots_disjoint: consecutive slots in the packed `ple_emb` buffer are byte-disjoint when placed at `q4_ple_slot_off(q4_ple_prefix_add(p, ts), ple_dim)`.
+# harm q4_ple_slots_disjoint: stalling prefix accumulation or ignoring prefix_rows causes later slots to overwrite an earlier slot's n-gram embeddings and corrupt token identity.
+00eccec728123465  q4_ple_stage_fits_allows_exact  law q4_ple_stage_fits_allows_exact : for + o : Nat for + b : Nat for + a : Nat for + extra : Nat { q4_ple_stage_fits ( o , b , a , Nat.add ( q4_ple_stage_next_off ( o , b , a ) , extra ) ) == True { } : Bool }
+# promise q4_ple_stage_fits_allows_exact: when `cap` is at least `q4_ple_stage_next_off(off, total_bytes, align)` (`cap = next_off + extra`), `q4_ple_stage_fits` admits the staging write.
+# harm q4_ple_stage_fits_allows_exact: rejecting capacities above exact fit (`==` instead of `<=`) breaks valid PLE staging budgets with headroom.
+4c26b8ac2cf4211c  q4_ple_stage_fits_covers_span  law q4_ple_stage_fits_covers_span : for + o : Nat for + b : Nat for + a : Nat for + cap : Nat { Bool.or ( Bool.not ( q4_ple_stage_fits ( o , b , a , cap ) ) , Nat.is_le ( Nat.add ( o , b ) , cap ) ) == True { } : Bool }
+# promise q4_ple_stage_fits_covers_span: when `q4_ple_stage_fits` succeeds, `[off, off + total_bytes)` lies wholly inside `[0, cap)`.
+# harm q4_ple_stage_fits_covers_span: ignoring `total_bytes` inside `q4_ple_stage_fits` lets a PLE H2D write read/write past the staging buffer end.
+17e25a64651ddbee  q4_ple_stage_fits_within_cap  law q4_ple_stage_fits_within_cap : for + o : Nat for + b : Nat for + a : Nat for + cap : Nat { Bool.or ( Bool.not ( q4_ple_stage_fits ( o , b , a , cap ) ) , Nat.is_le ( q4_ple_stage_next_off ( o , b , a ) , cap ) ) == True { } : Bool }
+# promise q4_ple_stage_fits_within_cap: when `q4_ple_stage_fits` succeeds, the aligned next offset stays at or below staging capacity `cap`.
+# harm q4_ple_stage_fits_within_cap: advancing the staging cursor past `cap` corrupts out-of-bounds staging offsets on subsequent transfers.
+a816b7bd16e290ce  q4_ple_stage_next_aligned  law q4_ple_stage_next_aligned : for + o : Nat for + b : Nat for + ap : Nat { Nat.mod ( q4_ple_stage_next_off ( o , b , 1n + ap ) , 1n + ap ) == 0n : Nat }
+# promise q4_ple_stage_next_aligned: next PLE staging offset is always aligned to positive `align`
+# harm q4_ple_stage_next_aligned: unaligned H2D transfer offset fails Synapse alignment requirements
+090442a988cd2403  q4_ple_stage_next_covers_span  law q4_ple_stage_next_covers_span : for + o : Nat for + b : Nat for + a : Nat { Nat.is_le ( Nat.add ( o , b ) , q4_ple_stage_next_off ( o , b , a ) ) == True { } : Bool }
+# promise q4_ple_stage_next_covers_span: next PLE staging offset never overlaps `[off, off + total_bytes)`
+# harm q4_ple_stage_next_covers_span: overlapping pinned staging offsets corrupt queued PLE H2D transfers
+1309fb13d63aa2b8  q4_ple_stage_next_padding_bounded  law q4_ple_stage_next_padding_bounded : for + o : Nat for + b : Nat for + a : Nat { Nat.is_le ( q4_ple_stage_next_off ( o , b , a ) , Nat.add ( Nat.add ( o , b ) , Nat.sub ( a , 1n ) ) ) == True { } : Bool }
+# promise q4_ple_stage_next_padding_bounded: alignment padding in `q4_ple_stage_next_off` never reaches `align` bytes (`next_off <= off + total_bytes + (align - 1)`).
+# harm q4_ple_stage_next_padding_bounded: over-padding pinned staging beyond `align - 1` bytes wastes staging capacity and falsely rejects valid allocations.
 4dfdd2e79b6f4e0c  q4_ple_zero_conv_rejected  law q4_ple_zero_conv_rejected : for + ed : Nat for + ns : Nat for + hpn : Nat { q4_ple_dims_valid ( ed , ns , hpn , 0n ) == False { } : Bool }
 # promise q4_ple_zero_conv_rejected: PLE configs with zero conv kernel size are always rejected.
 # harm q4_ple_zero_conv_rejected: a zero-tap conv1d kernel would allocate an empty weight tensor and fail graph compilation.
@@ -4356,6 +4551,18 @@ d871ca655c92a6dd  q4_ple_zero_parts_rejected  law q4_ple_zero_parts_rejected : f
 8248bac7b717c83f  q4_ple_zero_shard_rows_rejected  law q4_ple_zero_shard_rows_rejected : for + row : Nat for + parts : Nat { q4_ple_bounds_ok ( row , parts , 0n ) == False { } : Bool }
 # promise q4_ple_zero_shard_rows_rejected: zero shard row count is always rejected by the PLE shard bounds check.
 # harm q4_ple_zero_shard_rows_rejected: dividing an n-gram row index by zero shard rows would map every lookup to shard 0 out of bounds.
+a2f69a788b8c9a88  q4_policy_refuses_other_drafter  law q4_policy_refuses_other_drafter : for asked : Bool for c : Bool for b : Bool for cal : Bool { q4_lanes_policy_ok ( asked , c , b , LdOther { } , cal ) == False { } : Bool }
+# promise q4_policy_refuses_other_drafter: Qwen4-MoE never runs parallel lanes with a drafter classified as having no batched steps (`LdOther`).
+# harm q4_policy_refuses_other_drafter: batched steps dispatched for a drafter without batched recipes fail at recipe lookup or break token identity.
+e97819cee1ab7f6b  q4_policy_runs_batched_drafter  law q4_policy_runs_batched_drafter : { q4_lanes_policy_ok ( True { } , False { } , False { } , LdBatched { } , False { } ) == True { } : Bool }
+# promise q4_policy_runs_batched_drafter: some Qwen4-MoE load asking for lanes with a batched drafter is admitted.
+# harm q4_policy_runs_batched_drafter: refusing every batched drafter disables speculative multi-lane decoding.
+e26e1ae7a0520cfa  q4_policy_runs_plain  law q4_policy_runs_plain : { q4_lanes_policy_ok ( True { } , False { } , False { } , LdNone { } , False { } ) == True { } : Bool }
+# promise q4_policy_runs_plain: some Qwen4-MoE load asking for lanes with no drafter is admitted.
+# harm q4_policy_runs_plain: refusing every drafter-free lane load silently serves one stream.
+76dbceec52162e1d  q4_policy_within_base  law q4_policy_within_base : for d : LaneDrafter for + asked : Bool for + c : Bool for + b : Bool for + cal : Bool { Bool.and ( q4_lanes_policy_ok ( asked , c , b , d , cal ) , Bool.not ( q4_lanes_ok ( asked , c , b , False { } , False { } , cal ) ) ) == False { } : Bool }
+# promise q4_policy_within_base: the drafter only ever narrows Qwen4 lane admission: a load the drafter-free checks refuse (lanes not asked, an expert cache without batched steps, shared calibration state) is never admitted, whatever drafter is attached.
+# harm q4_policy_within_base: lanes over a host-slot expert cache or shared calibration state corrupt other lanes' outputs.
 ecbe9d13567bb6fb  q4_prefill_step_chunked_stays_in  law q4_prefill_step_chunked_stays_in : for + pos : Nat for + left : Nat for + planned : Nat for + lim : Nat for + gather : Nat { Bool.or ( Bool.not ( Nat.is_lt ( pos , lim ) ) , Nat.is_le ( Nat.add ( pos , q4_prefill_step ( pos , left , planned , lim , gather ) ) , lim ) ) == True { } : Bool }
 # promise q4_prefill_step_chunked_stays_in: a prefill tile starting below chunked_limit never crosses past chunked_limit into the gathered-QSA region.
 # harm q4_prefill_step_chunked_stays_in: crossing chunked_limit with a wide tile would launch a gathered-QSA recipe wider than gather_tile and overflow workspace.
@@ -4424,6 +4631,15 @@ d67f21108fde379f  q4_qsa_use_chunked_bounds  law q4_qsa_use_chunked_bounds : for
 5531c9f0297a7883  q4_qsa_zero_ratio_rejected  law q4_qsa_zero_ratio_rejected : for + nh : Nat for + nkv : Nat for + hd : Nat for + rd : Nat for + b : Nat { q4_qsa_dims_valid ( nh , nkv , hd , rd , b , 0n ) == False { } : Bool }
 # promise q4_qsa_zero_ratio_rejected: QSA configs with compress_ratio == 0 are always rejected.
 # harm q4_qsa_zero_ratio_rejected: a zero compression ratio would divide by zero when grouping tokens into index blocks.
+b1d36ffb5b6e954e  q4_queue_ahead_allows_when_self_contained  law q4_queue_ahead_allows_when_self_contained : { q4_queue_ahead_ok ( False { } , False { } ) == True { } : Bool }
+# promise q4_queue_ahead_allows_when_self_contained: Qwen4's observation-dependency gate allows queue-ahead when neither host PLE nor a live unpinned MTP gate depends on the in-flight step.
+# harm q4_queue_ahead_allows_when_self_contained: refusing queue-ahead when neither host PLE nor a live MTP gate is active serializes independent async launches and degrades throughput.
+01a6203f5dc83dc8  q4_queue_ahead_refuses_live_gate  law q4_queue_ahead_refuses_live_gate : for p : Bool { q4_queue_ahead_ok ( p , True { } ) == False { } : Bool }
+# promise q4_queue_ahead_refuses_live_gate: queue-ahead pipelining without observing step outputs is refused whenever an unpinned MTP gate selects the next width.
+# harm q4_queue_ahead_refuses_live_gate: launching the next step before spec_collect reads the in-flight MTP gate output selects the wrong step width from stale agreement state.
+faa113845dda7727  q4_queue_ahead_refuses_ple  law q4_queue_ahead_refuses_ple : for g : Bool { q4_queue_ahead_ok ( True { } , g ) == False { } : Bool }
+# promise q4_queue_ahead_refuses_ple: queue-ahead pipelining without observing step outputs is refused whenever host-gathered PLE is active.
+# harm q4_queue_ahead_refuses_ple: launching the next step before host `PleContext` observes accepted tokens feeds wrong n-gram rows and breaks exactness.
 57c114ad0f648eea  q4_rows_bytes_covers  law q4_rows_bytes_covers : for + w : Nat for + r : Nat for + e : Nat { Nat.is_le ( Nat.mul ( Nat.mul ( w , r ) , e ) , q4_rows_bytes ( w , r , e ) ) == True { } : Bool }
 # promise q4_rows_bytes_covers: a row block's byte count holds every element of every row.
 # harm q4_rows_bytes_covers: an undersized prefill residual or PLE staging buffer would let a tile's launch write past its suballocation into the next buffer.
