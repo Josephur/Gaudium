@@ -2212,11 +2212,9 @@ impl Gemma4Engine {
             .map_err(|e| format!("load config.json: {e}"))?;
         spec.validate()
             .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
-        let ple_dim = spec
-            .gemma4
+        spec.gemma4
             .as_ref()
-            .ok_or("Gemma4Engine: config.json is not a Gemma 4 model")?
-            .ple_dim;
+            .ok_or("Gemma4Engine: config.json is not a Gemma 4 model")?;
         // Weight precision. FP8 needs this model's own activation-scale table; it is read (and a
         // missing or foreign one refused) before the device is opened.
         // (`auto` with an explicitly named table means FP8 for this family: its checkpoints are
@@ -2369,9 +2367,10 @@ impl Gemma4Engine {
                 }
                 m
             }
-            _ if row_required || cfg.fp8_calibrate => G4NormMode::Row,
-            _ if ple_dim > 0 => G4NormMode::Tile,
-            _ => G4NormMode::Vendor,
+            // Default to Row norm across all Gemma 4 loads (p=1 and p>1, BF16 and FP8) so
+            // default --parallel 1 and --parallel N decode steps are token-identical (AGENTS.md §7).
+            // Explicit GAUDIUM_G4_NORM=tile|vendor remains available only when !row_required.
+            _ => G4NormMode::Row,
         };
 
         // ---- Plan: the largest prefill tile whose exact plan fits the card ----
