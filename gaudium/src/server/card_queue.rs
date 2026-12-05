@@ -563,6 +563,9 @@ struct Inner {
     last_beat: Option<Instant>,
     last_recheck: Option<Instant>,
     stuck_reason: Option<String>,
+    /// Set when device teardown failed to confirm clean release (`ikl_queue_unlock_ok`),
+    /// refusing automatic queue unlock until operator intervention.
+    teardown_failed: Option<String>,
     view: QueueView,
     view_at: Option<Instant>,
     history: History,
@@ -684,6 +687,7 @@ impl CardQueue {
                 last_beat: None,
                 last_recheck: None,
                 stuck_reason: None,
+                teardown_failed: None,
                 view: QueueView::default(),
                 view_at: None,
                 history: History::default(),
@@ -821,6 +825,9 @@ impl CardQueue {
     pub fn begin_load(&self) -> Result<(), String> {
         {
             let mut g = self.lock();
+            if let Some(err) = &g.teardown_failed {
+                return Err(err.clone());
+            }
             if !g.member.may_open() {
                 return Err(format!(
                     "not opening the device: the server does not have the card's turn (card queue state: {})",
@@ -853,6 +860,16 @@ impl CardQueue {
         if g.member.state() != CsState::CsOpening {
             return;
         }
+        if !ok && g.teardown_failed.is_some() {
+            g.parked = true;
+            g.stuck_reason = g.teardown_failed.clone();
+            g.last_recheck = Some(Instant::now());
+            g.member.apply(CsEvent::CsEvLoadFailed);
+            g.member.apply(CsEvent::CsEvReleaseStuck);
+            drop(g);
+            self.changed();
+            return;
+        }
         if ok {
             g.member.apply(CsEvent::CsEvLoaded);
             drop(g);
@@ -868,6 +885,10 @@ impl CardQueue {
     /// dropped): reopen for the next model if the device is free and the lock still this
     /// server's (it is kept), else release. Nothing to do when the queue has just granted the card.
     pub fn reopen_if_held(&self) -> Result<(), String> {
+        let latched = self.lock().teardown_failed.clone();
+        if let Some(err) = latched {
+            return Err(err);
+        }
         if self.state() != CsState::CsHeld {
             return Ok(());
         }
@@ -895,9 +916,43 @@ impl CardQueue {
         Err(why)
     }
 
+    /// Records an unconfirmed device teardown, keeps the queue lock (`CsStuck`), and blocks
+    /// automatic unlock or re-queueing until operator intervention.
+    pub fn teardown_failed(&self, why: &str) {
+        {
+            let mut g = self.lock();
+            g.parked = true;
+            g.loading = false;
+            g.opening_since = None;
+            g.teardown_failed = Some(why.to_string());
+            g.stuck_reason = Some(why.to_string());
+            g.last_recheck = Some(Instant::now());
+            match g.member.state() {
+                CsState::CsOpening => {
+                    g.member.apply(CsEvent::CsEvLoadFailed);
+                    g.member.apply(CsEvent::CsEvReleaseStuck);
+                }
+                CsState::CsHeld => {
+                    g.member.apply(CsEvent::CsEvYield);
+                    g.member.apply(CsEvent::CsEvReleaseStuck);
+                }
+                CsState::CsYielding => {
+                    g.member.apply(CsEvent::CsEvReleaseStuck);
+                }
+                _ => {}
+            }
+        }
+        self.changed();
+    }
+
     /// The engine was dropped (a yield, a park, the stop): give the card back through the device
     /// check.
     pub fn released_engine(&self, why: &str) {
+        let latched = self.lock().teardown_failed.clone();
+        if let Some(err) = latched {
+            self.teardown_failed(&err);
+            return;
+        }
         let mut g = self.lock();
         g.member.apply(CsEvent::CsEvYield);
         let yielding = g.member.state() == CsState::CsYielding;
@@ -914,11 +969,18 @@ impl CardQueue {
         let wait = Duration::from_secs(self.cfg.release_wait_s);
         let dev = wait_device_free(&self.cfg.control, wait);
         let free = dev.as_ref().is_ok_and(DevState::free);
-        if self.lock().member.may_unlock(free) {
+        let tf = self.lock().teardown_failed.is_some();
+        let unlock_ok = crate::verified::ikl_queue_unlock_ok(free, tf);
+        if self.lock().member.may_unlock(unlock_ok) {
             self.run_tool(&["unlock", "--owner", &self.cfg.owner], &[]);
         }
-        let done = release_done(free, self.holder_may_be_this_server());
+        let done = release_done(unlock_ok, self.holder_may_be_this_server());
         let released = match dev {
+            _ if tf && !done => Err(self
+                .lock()
+                .teardown_failed
+                .clone()
+                .unwrap_or_else(|| "device teardown failed".into())),
             _ if done => Ok(()),
             Err(e) => Err(e),
             Ok(_) => Err("the queue did not take the lock back".to_string()),
@@ -945,8 +1007,12 @@ impl CardQueue {
     }
 
     /// An explicit park: no ticket while it lasts; waiting requests fail.
+    /// Once `teardown_failed` is set, parking cannot be cleared until operator intervention.
     pub fn set_parked(&self, parked: bool) {
-        self.lock().parked = parked;
+        {
+            let mut g = self.lock();
+            g.parked = parked || g.teardown_failed.is_some();
+        }
         self.changed();
     }
 
@@ -1340,9 +1406,11 @@ impl CardQueue {
                 }) {
                     g.last_recheck = Some(Instant::now());
                     // (a lock broken meanwhile is released whatever the next job has on the
-                    // device)
+                    // device; a recorded teardown failure keeps the lock unless externally broken)
                     let free = device_state(&self.cfg.control).is_ok_and(|d| d.free());
-                    if free || release_done(free, self.holder_may_be_this_server()) {
+                    let unlock_ok =
+                        crate::verified::ikl_queue_unlock_ok(free, g.teardown_failed.is_some());
+                    if unlock_ok || release_done(unlock_ok, self.holder_may_be_this_server()) {
                         g.member.apply(CsEvent::CsEvRecheck);
                         late_grant = true;
                     }
@@ -2081,6 +2149,52 @@ esac
         drop(w);
         q.shutdown();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_teardown_failure_keeps_the_lock_without_unlocking_even_when_device_is_free() {
+        for from_opening in [false, true] {
+            let suffix = if from_opening { "td_open" } else { "td_held" };
+            let (d, q) = queue(suffix);
+            let w = q.want();
+            fs::write(d.join("grant"), "").unwrap();
+            q.wait_turn(&|| false).unwrap();
+            q.begin_load().unwrap();
+            if !from_opening {
+                q.end_load(true);
+            }
+            drop(w);
+            assert!(device_state(&q.cfg.control).unwrap().free());
+            assert!(d.join("holder").exists());
+
+            q.teardown_failed("injected synDestroy failure");
+            assert_eq!(q.state(), CsState::CsStuck);
+            assert!(d.join("holder").exists(), "lock must remain held");
+            assert!(!calls(&d).contains("unlock"), "must never unlock: {}", calls(&d));
+
+            // Defensive `released_engine` after `teardown_failed` is already latched must not deadlock.
+            q.released_engine("defensive release while latched");
+            assert_eq!(q.state(), CsState::CsStuck);
+            assert!(d.join("holder").exists(), "lock must remain held");
+
+            // Clearing park or waiting across recheck ticks must not unlock or allow opening.
+            q.set_parked(false);
+            assert!(q.lock().parked);
+            thread::sleep(Duration::from_millis(1200));
+            assert_eq!(q.state(), CsState::CsStuck);
+            assert!(d.join("holder").exists());
+            assert!(!calls(&d).contains("unlock"), "recheck unlocked: {}", calls(&d));
+            assert!(q.reopen_if_held().unwrap_err().contains("injected synDestroy failure"));
+            assert!(q.begin_load().unwrap_err().contains("injected synDestroy failure"));
+            if from_opening {
+                q.end_load(false);
+                assert_eq!(q.state(), CsState::CsStuck);
+            }
+            assert!(q.wait_turn(&|| false).unwrap_err().contains("injected synDestroy failure"));
+
+            q.shutdown();
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

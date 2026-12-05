@@ -35,8 +35,9 @@ What the engine does today:
   reads the weights once, every stream token-identical to the same request run alone. Dense
   Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, DFlash2 or their own MTP
   head, Qwen3.6 mixture-of-experts models (text and images, without a drafter or with their
-  MTP head or DFlash2), and Qwen4 mixture-of-experts models (text and images, without a drafter
-  or with their MTP head or DFlash2), for now.
+  MTP head or DFlash2), Qwen4 mixture-of-experts models (text and images, without a drafter
+  or with their MTP head or DFlash2), and Inkling 2 models (text and images, without a drafter
+  or with `--draft-model <id>=mtp`), for now.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the
@@ -57,7 +58,7 @@ family from it. The Checkpoints column names the ones the engine is developed an
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
 | Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | one at a time |
-| Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | one at a time |
+| Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, K = 0 or own MTP drafter (`--draft-model <id>=mtp`) |
 
 Notes:
 

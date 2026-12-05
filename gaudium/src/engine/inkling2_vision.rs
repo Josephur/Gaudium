@@ -1322,6 +1322,27 @@ pub struct IkVision {
 }
 
 impl IkVision {
+    /// Intentionally leaks pinned host staging memory when device teardown cannot prove streams
+    /// have drained cleanly.
+    pub fn leak_pinned_for_device_teardown(&mut self) {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.leak_for_device_teardown();
+        }
+    }
+
+    /// Preserves vision recipe handles without calling `synRecipeDestroy` when device teardown
+    /// cannot prove streams have drained cleanly.
+    pub fn leak_recipes_for_device_teardown(&mut self) {
+        for set in self.sets.values_mut() {
+            set.embed.leak_for_device_teardown();
+            set.block.leak_for_device_teardown();
+            set.merge.leak_for_device_teardown();
+        }
+        for r in self.text_embed.values_mut() {
+            r.leak_for_device_teardown();
+        }
+    }
+
     /// Plans the tower when the configuration asks for image input and the model has a tower
     /// (`None`: text only): a checkpoint's `vision_config`, or for a GGUF model (`main`, opened
     /// from `cfg.model_dir`) the projector file beside it. Nothing is compiled or allocated here.
@@ -1426,6 +1447,14 @@ impl IkVision {
         self.plan.record_mem_report(r);
     }
 
+    pub(super) fn merge(&self) -> usize {
+        self.plan.d.merge as usize
+    }
+
+    pub(super) fn image_token_id(&self) -> i32 {
+        self.image_token_id
+    }
+
     /// Compiles the recipes of the planned buckets (the largest image among them), so the shared
     /// workspace covers them. Returns the largest workspace.
     pub fn compile_planned(
@@ -1448,6 +1477,61 @@ impl IkVision {
                     layers: Vec::new(),
                 },
             );
+        }
+        Ok(ws)
+    }
+
+    /// Compiles additional off-card cache buckets (`cache_sizes` in patch counts) and vision-aware
+    /// text embedding graphs (`build_text_embed_graph`) for `--build-cache`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_offcard(
+        &self,
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver: &str,
+        cache_sizes: &[u64],
+        req_token_counts: &[u64],
+        text: &IkDims,
+        tiles: &[u64],
+        elf_hashes: &[(String, String)],
+        verbose: bool,
+    ) -> Result<u64, String> {
+        let d = &self.plan.d;
+        let mut ws = 0u64;
+        let mut buckets: Vec<u64> = self.precompile.clone();
+        for &p in cache_sizes {
+            let need = p / d.ppt();
+            if let Some(rung) = ikv_round(need) {
+                let b = ikv_bucket(need, rung, self.plan.cap);
+                if b > 0 {
+                    buckets.push(b);
+                }
+            }
+        }
+        for &need in req_token_counts {
+            if let Some(rung) = ikv_round(need) {
+                let b = ikv_bucket(need, rung, self.plan.cap);
+                if b > 0 {
+                    buckets.push(b);
+                }
+            }
+        }
+        buckets.sort_unstable();
+        buckets.dedup();
+        for b in buckets {
+            if !self.sets.contains_key(&b) {
+                let (e, k, m) = self.compile_bucket(api, cache, driver, b, verbose)?;
+                ws = ws.max(e.ws_size).max(k.ws_size).max(m.ws_size);
+            }
+        }
+        for &t in tiles {
+            if t > 0 {
+                let gb = build_text_embed_graph(text, self.plan.feat_cols, t, elf_hashes);
+                let r = gb
+                    .compile(Arc::clone(api), cache, driver)
+                    .map_err(|e| format!("compile image embed T={t}: {e}"))?;
+                ws = ws.max(r.ws_size);
+            }
         }
         Ok(ws)
     }
