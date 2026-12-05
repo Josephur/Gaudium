@@ -698,20 +698,14 @@ pub fn qwen4_weight_part(name: &str) -> Option<&'static str> {
             }
             match layer_suffix(name) {
                 Some(
-                    "ahc_norm_w" | "ahc_W_dn" | "ahc_W_up" | "ahc_W_inj" | "ahc_W_dn_inj"
-                    | "mhc_norm_w" | "mhc_W_dn" | "mhc_W_up" | "mhc_W_inj" | "mhc_W_dn_inj",
+                    "ahc_norm_w" | "ahc_W_dn" | "ahc_W_up" | "ahc_W_inj" | "mhc_norm_w"
+                    | "mhc_W_dn" | "mhc_W_up" | "mhc_W_inj",
                 ) => Some("target-hc"),
                 Some("W_ple_k" | "W_ple_v" | "ple_nk_w" | "ple_nq_w" | "ple_nc_w" | "ple_conv_w") => {
                     Some("target-ple")
                 }
                 Some("W_iqk" | "iqn_w" | "ikn_w") => Some("target-qsa"),
-                Some("W_qkvzba") => Some("target-deltanet"),
-                Some("W_qkv_iqk" | "W_qkv") => Some("target-attn"),
-                Some("W_gurs" | "W_gu") => Some("target-mlp"),
-                Some("W_rsg") => Some("target-moe"),
-                Some("EW12_scale" | "EW3_scale" | "EW_int_sa" | "W_qkv_scale" | "W_gu_scale") => {
-                    Some("target-scales")
-                }
+                Some("EW12_scale" | "EW3_scale" | "EW_int_sa") => Some("target-scales"),
                 _ => None,
             }
         }

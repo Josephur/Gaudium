@@ -39,17 +39,15 @@ use crate::safetensors::{SafetensorsStore, TensorMeta};
 use crate::verified::lane256;
 
 /// Per-layer Qwen4 device tensors (`L<l>_<suffix>`) this packer builds.
-const Q4_LAYER_SUFFIXES: [&str; 27] = [
+const Q4_LAYER_SUFFIXES: [&str; 17] = [
     "ahc_norm_w",
     "ahc_W_dn",
     "ahc_W_up",
     "ahc_W_inj",
-    "ahc_W_dn_inj",
     "mhc_norm_w",
     "mhc_W_dn",
     "mhc_W_up",
     "mhc_W_inj",
-    "mhc_W_dn_inj",
     "W_ple_k",
     "W_ple_v",
     "ple_nk_w",
@@ -59,14 +57,6 @@ const Q4_LAYER_SUFFIXES: [&str; 27] = [
     "W_iqk",
     "iqn_w",
     "ikn_w",
-    "W_qkvzba",
-    "W_qkv_iqk",
-    "W_qkv",
-    "W_qkv_scale",
-    "W_gurs",
-    "W_gu",
-    "W_gu_scale",
-    "W_rsg",
 ];
 
 /// Global Qwen4 device tensors this packer builds.
@@ -284,14 +274,6 @@ impl<'a> Qwen4Packer<'a> {
             "W_inj" => {
                 self.bf16_div_streams(&format!("{module}block_inject_weight.weight"), &[s, rw])
             }
-            "W_dn_inj" => {
-                let dn = self.hc_tensor(module, "W_dn")?;
-                let inj = self.hc_tensor(module, "W_inj")?;
-                let mut out = Vec::with_capacity(dn.len() + inj.len());
-                out.extend_from_slice(&dn);
-                out.extend_from_slice(&inj);
-                Ok(Cow::Owned(out))
-            }
             _ => Err(format!("unknown hyper-connection tensor '{what}'")),
         }
     }
@@ -376,10 +358,10 @@ impl<'a> Qwen4Packer<'a> {
         let pe = q4.ple_embed_dim;
         let id = q4.indexer_head_dim;
         match what {
-            "ahc_norm_w" | "ahc_W_dn" | "ahc_W_up" | "ahc_W_inj" | "ahc_W_dn_inj" => {
+            "ahc_norm_w" | "ahc_W_dn" | "ahc_W_up" | "ahc_W_inj" => {
                 self.hc_tensor(&format!("{lpfx}attn_hyper_connection."), &what[4..])
             }
-            "mhc_norm_w" | "mhc_W_dn" | "mhc_W_up" | "mhc_W_inj" | "mhc_W_dn_inj" => {
+            "mhc_norm_w" | "mhc_W_dn" | "mhc_W_up" | "mhc_W_inj" => {
                 self.hc_tensor(&format!("{lpfx}mlp_hyper_connection."), &what[4..])
             }
             "W_ple_k" => self.bf16(&format!("{lpfx}ple.key_proj.weight"), &[rw, pe]),
@@ -406,53 +388,8 @@ impl<'a> Qwen4Packer<'a> {
             "ikn_w" => {
                 self.lane_norm_plus1(&format!("{lpfx}self_attn.indexer.k_layernorm.weight"), id)
             }
-            "W_qkvzba" => self.concat_weights(&[&format!("L{l}_W_qkvz"), &format!("L{l}_W_ba")]),
-            "W_qkv_iqk" => self.concat_weights(&[
-                &format!("L{l}_W_qg"),
-                &format!("L{l}_W_k"),
-                &format!("L{l}_W_v"),
-                &format!("L{l}_W_iqk"),
-            ]),
-            "W_qkv" => self.concat_weights(&[
-                &format!("L{l}_W_qg"),
-                &format!("L{l}_W_k"),
-                &format!("L{l}_W_v"),
-            ]),
-            "W_qkv_scale" => self.concat_weights(&[
-                &format!("L{l}_W_qg_scale"),
-                &format!("L{l}_W_k_scale"),
-                &format!("L{l}_W_v_scale"),
-            ]),
-            "W_gurs" => self.concat_weights(&[
-                &format!("L{l}_W_gate"),
-                &format!("L{l}_W_up"),
-                &format!("L{l}_W_router"),
-                &format!("L{l}_W_sgate"),
-            ]),
-            "W_gu" => self.concat_weights(&[&format!("L{l}_W_gate"), &format!("L{l}_W_up")]),
-            "W_gu_scale" => {
-                self.concat_weights(&[&format!("L{l}_W_gate_scale"), &format!("L{l}_W_up_scale")])
-            }
-            "W_rsg" => self.concat_weights(&[&format!("L{l}_W_router"), &format!("L{l}_W_sgate")]),
             _ => unreachable!("every Qwen4 layer suffix is matched above"),
         }
-    }
-
-    /// Concatenates packed output-channel matrices (or per-channel scale vectors) along the
-    /// output-channel axis.
-    fn concat_weights(&self, names: &[&str]) -> Result<Cow<'a, [u8]>, String> {
-        let mut parts = Vec::with_capacity(names.len());
-        let mut total = 0usize;
-        for &n in names {
-            let p = self.pack_weight(n)?;
-            total += p.len();
-            parts.push(p);
-        }
-        let mut out = Vec::with_capacity(total);
-        for p in parts {
-            out.extend_from_slice(&p);
-        }
-        Ok(Cow::Owned(out))
     }
 
     /// The LM head: the checkpoint's `lm_head.weight` through the shared packer, or the token

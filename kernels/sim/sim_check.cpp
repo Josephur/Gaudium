@@ -728,7 +728,7 @@ static const Case CASES[] = {
          return std::string();
      }},
      {"moe_idx_bf16", [](Glue& g) -> std::string {
-          const uint64_t H = 256, EF = 256, K = 2, NE = 4, T = 2;
+          const uint64_t H = 256, EF = 512, K = 2, NE = 4, T = 2;
           Buf x(DATA_BF16, {H, T}), rid(DATA_I32, {K, T}), rw(DATA_F32, {K, T}), mo(DATA_BF16, {H, T});
           Buf ew12(DATA_BF16, {H, 2 * EF, NE}), ew3(DATA_BF16, {EF, H, NE});
           uint32_t st = 0x12345678u;
@@ -804,7 +804,7 @@ static const Case CASES[] = {
           return std::string();
       }},
      {"moe_idx_fp8", [](Glue& g) -> std::string {
-          const uint64_t H = 256, EF = 256, K = 2, NE = 4, T = 2;
+          const uint64_t H = 256, EF = 512, K = 2, NE = 4, T = 2;
           Buf x(DATA_BF16, {H, T}), rid(DATA_I32, {K, T}), rw(DATA_F32, {K, T}), mo(DATA_BF16, {H, T});
           Buf ew12(DATA_F8_143, {H, 2 * EF, NE}), s12(DATA_F32, {2 * EF, NE});
           Buf ew3(DATA_F8_143, {EF, H, NE}), s3(DATA_F32, {H, NE});
@@ -876,6 +876,95 @@ static const Case CASES[] = {
           g_note = "gu8 " + std::to_string(c1) + ", dn8 " + std::to_string(c2);
           return std::string();
       }},
+     {"moe_route", [](Glue& g) -> std::string {
+          const uint64_t E = 256, T = 4, K = 8;
+          Buf logits(DATA_BF16, {E, T}), sgl(DATA_BF16, {1, T});
+          uint32_t st = 0x12345678u;
+          auto rnd = [&](float sc) { st = st * 1664525u + 1013904223u; return (float(int(st >> 16) - 32768) / 32768.0f) * sc; };
+          for (uint64_t t = 0; t < T; ++t) {
+              for (uint64_t e = 0; e < E; ++e) {
+                  float v = rnd(3.0f);
+                  if (t == 1 && (e == 5 || e == 17 || e == 140)) v = 2.5f;   // exact positive tie
+                  if (t == 2 && (e == 3 || e == 131)) v = -0.0f;             // -0.0 vs +0.0
+                  if (t == 2 && e == 64) v = 0.0f;
+                  if (t == 3) v = -std::fabs(v) - 0.5f;                      // all negative
+                  logits.bf16()[t * E + e] = f32_to_bf16(v);
+              }
+              sgl.bf16()[t] = f32_to_bf16(rnd(2.0f));
+          }
+          Buf ids(DATA_I32, {K, T}), w(DATA_F32, {K, T}), wd(DATA_BF16, {E, T});
+          Buf wd2(DATA_F32, {E / 2 + 64, 2, T}), wb(DATA_BF16, {K, T});
+          std::string err = simulate(g, "gaudium_moe_route", {&logits, &sgl}, {&ids, &w, &wd, &wd2, &wb}, {0u});
+          if (!err.empty()) return "route: " + err;
+          const auto c0 = g_cycles;
+          auto* idsp = reinterpret_cast<const int32_t*>(ids.bytes.data());
+          for (uint64_t t = 0; t < T; ++t) {
+              std::vector<std::pair<float, int>> cand;
+              for (uint64_t e = 0; e < E; ++e) cand.push_back({bf16_to_f32(logits.bf16()[t * E + e]), int(e)});
+              std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return a.second < b.second;
+              });
+              float m0 = cand[0].first, S = 0.f;
+              std::vector<float> p(K);
+              for (uint64_t k = 0; k < K; ++k) { p[k] = std::exp(cand[k].first - m0); S += p[k]; }
+              std::vector<std::pair<int, float>> pairs;
+              for (uint64_t k = 0; k < K; ++k) pairs.push_back({cand[k].second, round_bf16(p[k] * (1.f / S))});
+              std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+              for (uint64_t k = 0; k < K; ++k) {
+                  int got_id = idsp[t * K + k];
+                  if (got_id != pairs[k].first) {
+                      char msg[160];
+                      snprintf(msg, sizeof(msg), "t=%u k=%u id got %d want %d", unsigned(t), unsigned(k), got_id, pairs[k].first);
+                      return msg;
+                  }
+                  uint16_t got_wb = wb.bf16()[t * K + k], want_wb = f32_to_bf16(pairs[k].second);
+                  if (bf16_ulps(got_wb, want_wb) > 1) {
+                      char msg[160];
+                      snprintf(msg, sizeof(msg), "t=%u k=%u wb got %g want %g", unsigned(t), unsigned(k),
+                               bf16_to_f32(got_wb), bf16_to_f32(want_wb));
+                      return msg;
+                  }
+              }
+          }
+          err = simulate(g, "gaudium_moe_route", {&logits, &sgl}, {&ids, &w, &wd, &wd2, &wb}, {1u});
+          if (!err.empty()) return "route_fl1: " + err;
+          g_note = "fl0 " + std::to_string(c0) + ", fl1 " + std::to_string(g_cycles);
+          return std::string();
+      }},
+     {"hc_norm", [](Glue& g) -> std::string {
+          const uint64_t HID = 2048, S = 4, T = 3;
+          Buf x(DATA_BF16, {S * HID, T}), w(DATA_BF16, {HID, S}), y(DATA_BF16, {S * HID, T});
+          uint32_t st = 0xfeedfaceu;
+          auto rnd = [&](float sc) { st = st * 1664525u + 1013904223u; return (float(int(st >> 16) - 32768) / 32768.0f) * sc; };
+          for (uint64_t i = 0; i < S * HID * T; ++i) x.bf16()[i] = f32_to_bf16(rnd(2.0f));
+          for (uint64_t i = 0; i < S * HID; ++i) w.bf16()[i] = f32_to_bf16(rnd(0.5f));
+          std::string err = simulate(g, "gaudium_hc_norm", {&x, &w}, {&y});
+          if (!err.empty()) return "hc_norm: " + err;
+          for (uint64_t s = 0; s < S; ++s) {
+              for (uint64_t t = 0; t < T; ++t) {
+                  float ss = 0.f;
+                  for (uint64_t c = 0; c < HID; ++c) {
+                      float xv = bf16_to_f32(x.bf16()[t * S * HID + s * HID + c]);
+                      ss += xv * xv;
+                  }
+                  float inv = 1.f / std::sqrt(ss / float(HID) + 1e-6f);
+                  for (uint64_t c = 0; c < HID; ++c) {
+                      float xv = bf16_to_f32(x.bf16()[t * S * HID + s * HID + c]);
+                      float wv = bf16_to_f32(w.bf16()[s * HID + c]);
+                      uint16_t want = f32_to_bf16((xv * inv) * (wv + 1.f));
+                      uint16_t got = y.bf16()[t * S * HID + s * HID + c];
+                      if (bf16_ulps(got, want) > 1) {
+                          char msg[160];
+                          snprintf(msg, sizeof(msg), "s=%u t=%u c=%u got %g want %g",
+                                   unsigned(s), unsigned(t), unsigned(c), bf16_to_f32(got), bf16_to_f32(want));
+                          return msg;
+                      }
+                  }
+              }
+          }
+          return std::string();
+      }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -923,7 +1012,10 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEIDXGU8_ELF", "moe_idx_gu_fp8_gaudi2.o"},
                              {"GAUDIUM_MOEIDXDN_ELF", "moe_idx_dn_gaudi2.o"},
                              {"GAUDIUM_MOEIDXDN8_ELF", "moe_idx_dn_fp8_gaudi2.o"},
-                             {"GAUDIUM_MOEIDXSUM_ELF", "moe_idx_sum_gaudi2.o"}};
+                             {"GAUDIUM_MOEIDXSUM_ELF", "moe_idx_sum_gaudi2.o"},
+                             {"GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"},
+                             {"GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"},
+                             {"GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;

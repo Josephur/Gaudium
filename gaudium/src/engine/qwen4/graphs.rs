@@ -215,46 +215,15 @@ fn append_hc_read_from_xn_as(
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
     let rw = hc_width(hc, hid);
-    let (dn, inj) = if use_combine && wpfx.starts_with('L') {
-        // Trunk HC layers always compute both W_dn and W_inj on xn; fuse into one BF16 GEMM.
-        let dn_inj = add_linear_bf16_interm(
-            gb,
-            xn,
-            &format!("{wpfx}W_dn_inj"),
-            rw,
-            lr + hc,
-            t,
-            &format!("{apfx}dn_inj"),
-        );
-        let dn = gb.add_intermediate(format!("{apfx}dn"), SynDataType::Bf16, &[lr, t]);
-        let inj = gb.add_intermediate(format!("{apfx}inj"), SynDataType::Bf16, &[hc, t]);
-        gb.op_split(format!("{apfx}dn_inj_sp"), dn_inj, &[dn, inj], 0);
-        (dn, Some(inj))
-    } else {
-        let dn = add_linear_bf16_interm(
-            gb,
-            xn,
-            &format!("{wpfx}W_dn"),
-            rw,
-            lr,
-            t,
-            &format!("{apfx}dn"),
-        );
-        let inj = if use_combine {
-            Some(add_linear_bf16_interm(
-                gb,
-                xn,
-                &format!("{wpfx}W_inj"),
-                rw,
-                hc,
-                t,
-                &format!("{apfx}inj"),
-            ))
-        } else {
-            None
-        };
-        (dn, inj)
-    };
+    let dn = add_linear_bf16_interm(
+        gb,
+        xn,
+        &format!("{wpfx}W_dn"),
+        rw,
+        lr,
+        t,
+        &format!("{apfx}dn"),
+    );
     let dn_act = gb.add_intermediate(format!("{apfx}dn_act"), SynDataType::Bf16, &[lr, t]);
     gb.op_silu_bf16(format!("{apfx}silu"), dn, dn_act);
 
@@ -280,6 +249,20 @@ fn append_hc_read_from_xn_as(
         &[mixed],
         &[],
     );
+
+    let inj = if use_combine {
+        Some(add_linear_bf16_interm(
+            gb,
+            xn,
+            &format!("{wpfx}W_inj"),
+            rw,
+            hc,
+            t,
+            &format!("{apfx}inj"),
+        ))
+    } else {
+        None
+    };
 
     (mixed, inj)
 }
@@ -646,41 +629,24 @@ fn append_q4_gdn_sublayer_cal(
     let hvp = spec.gdn_hvp();
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
 
-    let (qkvz, ba) = if wpfx.starts_with('L') && !gb.fp8_weights() {
-        let qkvzba = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_qkvzba"),
-            hid,
-            qkvz_dim + ba_dim,
-            t,
-            &format!("{spfx}qkvzba"),
-        );
-        let qkvz = gb.add_intermediate(format!("{spfx}qkvz"), SynDataType::Bf16, &[qkvz_dim, t]);
-        let ba = gb.add_intermediate(format!("{spfx}ba"), SynDataType::Bf16, &[ba_dim, t]);
-        gb.op_split(format!("{spfx}qkvzba_sp"), qkvzba, &[qkvz, ba], 0);
-        (qkvz, ba)
-    } else {
-        let qkvz = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_qkvz"),
-            hid,
-            qkvz_dim,
-            t,
-            &format!("{spfx}qkvz"),
-        );
-        let ba = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_ba"),
-            hid,
-            ba_dim,
-            t,
-            &format!("{spfx}ba"),
-        );
-        (qkvz, ba)
-    };
+    let qkvz = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_qkvz"),
+        hid,
+        qkvz_dim,
+        t,
+        &format!("{spfx}qkvz"),
+    );
+    let ba = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_ba"),
+        hid,
+        ba_dim,
+        t,
+        &format!("{spfx}ba"),
+    );
 
     let conv_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), SynDataType::Float, &[qkv, 4]);
@@ -900,86 +866,43 @@ fn append_q4_qsa_sublayer_cal(
     let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let cache_b = nkv * nch;
 
-    // 1. Q+gate, K, V, and indexer QK projections (fused on trunk layers)
-    let (qg, k, v, iqk) = if wpfx.starts_with('L') && !gb.fp8_weights() {
-        let all = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_qkv_iqk"),
-            hid,
-            qg_dim + kvd + kvd + iqk_dim,
-            t,
-            &format!("{spfx}qkv_iqk"),
-        );
-        let qg = gb.add_intermediate(format!("{spfx}qg"), SynDataType::Bf16, &[qg_dim, t]);
-        let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Bf16, &[kvd, t]);
-        let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Bf16, &[kvd, t]);
-        let iqk = gb.add_intermediate(format!("{spfx}iqk"), SynDataType::Bf16, &[iqk_dim, t]);
-        gb.op_split(format!("{spfx}qkv_iqk_sp"), all, &[qg, k, v, iqk], 0);
-        (qg, k, v, iqk)
-    } else if wpfx.starts_with('L') {
-        let qkv = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_qkv"),
-            hid,
-            qg_dim + kvd + kvd,
-            t,
-            &format!("{spfx}qkv"),
-        );
-        let qg = gb.add_intermediate(format!("{spfx}qg"), SynDataType::Bf16, &[qg_dim, t]);
-        let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Bf16, &[kvd, t]);
-        let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Bf16, &[kvd, t]);
-        gb.op_split(format!("{spfx}qkv_sp"), qkv, &[qg, k, v], 0);
-        let iqk = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_iqk"),
-            hid,
-            iqk_dim,
-            t,
-            &format!("{spfx}iqk"),
-        );
-        (qg, k, v, iqk)
-    } else {
-        let qg = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_qg"),
-            hid,
-            qg_dim,
-            t,
-            &format!("{spfx}qg"),
-        );
-        let k = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_k"),
-            hid,
-            kvd,
-            t,
-            &format!("{spfx}k"),
-        );
-        let v = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_v"),
-            hid,
-            kvd,
-            t,
-            &format!("{spfx}v"),
-        );
-        let iqk = add_linear_bf16_interm(
-            gb,
-            x,
-            &format!("{wpfx}W_iqk"),
-            hid,
-            iqk_dim,
-            t,
-            &format!("{spfx}iqk"),
-        );
-        (qg, k, v, iqk)
-    };
+    // 1. Q+gate, K, V, and indexer QK projections
+    let qg = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_qg"),
+        hid,
+        qg_dim,
+        t,
+        &format!("{spfx}qg"),
+    );
+    let k = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_k"),
+        hid,
+        kvd,
+        t,
+        &format!("{spfx}k"),
+    );
+    let v = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_v"),
+        hid,
+        kvd,
+        t,
+        &format!("{spfx}v"),
+    );
+    let iqk = add_linear_bf16_interm(
+        gb,
+        x,
+        &format!("{wpfx}W_iqk"),
+        hid,
+        iqk_dim,
+        t,
+        &format!("{spfx}iqk"),
+    );
 
     // 2. Attention prep with compact Q (`qb` has nch = 1 while kcache/vcache hold nch chunks)
     let qn_w = gb.get_or_add_persistent_tensor(format!("{wpfx}qn_w"), SynDataType::Float, &[dh]);
@@ -1420,7 +1343,7 @@ fn append_q4_decoder_layer(
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
-    let fuse_hc = hc_comb_norm_ok(hid, hc);
+    let fuse_hc = hc_comb_norm_ok(hid, hc) && t <= 64;
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
     let h_name = format!("{spfx}h");

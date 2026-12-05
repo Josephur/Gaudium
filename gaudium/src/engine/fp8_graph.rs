@@ -62,8 +62,8 @@ impl WeightPrecision {
 }
 
 /// Weight-name suffixes of the matrices stored as FP8 when a graph runs FP8 weights.
-pub const FP8_MATRIX_SUFFIXES: [&str; 10] = [
-    "W_qkvz", "W_o", "W_gate", "W_up", "W_gu", "W_down", "W_qg", "W_k", "W_v", "W_qkv",
+pub const FP8_MATRIX_SUFFIXES: [&str; 8] = [
+    "W_qkvz", "W_o", "W_gate", "W_up", "W_down", "W_qg", "W_k", "W_v",
 ];
 
 /// Splits a layer tensor name into its layer index and suffix: `"L12_W_o"` -> `(Some(12), "W_o")`,

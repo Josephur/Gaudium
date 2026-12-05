@@ -5050,8 +5050,8 @@ mod tests {
         assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_ms_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
-        assert_eq!(find("L0_W_rsg").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
-        assert_eq!(find("L0_ahc_W_dn_inj").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("L0_W_router").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(
             step_fp8.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),

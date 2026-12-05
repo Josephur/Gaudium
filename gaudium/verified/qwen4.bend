@@ -2391,6 +2391,22 @@ def q4_gdn_chunked_exact_cover(t, chunk):
     case 1n+tp 1n+cp:
       q4_gdn_chunked_exact_cover.case(Nat.is_eq(Nat.mod(1n+tp, 1n+cp), 0n), tp, cp, {==})
 
+# promise: chunked MME GDN accepts every positive exact multiple of a positive chunk size when checkpoints are off.
+# harm: refusing valid multiples would silently fall back to the slow per-row TPC GDN kernel on prefill tiles.
+# catches: flipping Nat.is_eq to Nat.is_ne or returning False{} unconditionally in q4_gdn_chunked_ok
+law q4_gdn_chunked_accepts_exact:
+  for +kp: Nat
+  for +cp: Nat
+  {q4_gdn_chunked_ok(Nat.mul(1n+kp, 1n+cp), 1n+cp, False{}) == True{} : Bool}
+
+def q4_mul_succ_gt_zero(+kp: Nat, +cp: Nat) -> {Nat.is_gt(Nat.mul(1n+kp, 1n+cp), 0n) == True{} : Bool}:
+  {==}
+
+def q4_gdn_chunked_accepts_exact(kp, cp):
+  +h_mod = L.nat_mod_mul(1n+kp, cp)
+  %Equal.sym(Nat, Nat.mod(Nat.mul(1n+kp, 1n+cp), 1n+cp), 0n, h_mod) : {Bool.and(Nat.is_gt(Nat.mul(1n+kp, 1n+cp), 0n), Nat.is_eq(_, 0n)) == True{} : Bool}
+  q4_mul_succ_gt_zero(kp, cp)
+
 # Active QSA cache chunk bucket covering `need` chunks inside an engine of `nch_max` chunks.
 def q4_qsa_bucket(+need: Nat, +nch_max: Nat) -> Nat:
   Bool.pick(Nat, Nat.is_le(need, 1n), 1n,
@@ -2516,6 +2532,16 @@ law q4_qsa_use_chunked_bounds:
 
 def q4_qsa_use_chunked_bounds(cap, extra):
   q4_use_chunked_false_of_le_false(Nat.add(cap, 1n+extra), cap, G.g_nat_le_add_succ_false(cap, extra))
+
+# promise: chunked QSA accepts a positive active chunk count right at the inclusive chunked-attention cap.
+# harm: using strict < instead of <= would drop the top chunked bucket to the slower sparse gather path.
+# catches: replacing Nat.is_le with Nat.is_lt in q4_qsa_use_chunked
+law q4_qsa_use_chunked_accepts_cap:
+  for +cp: Nat
+  {q4_qsa_use_chunked(1n+cp, 1n+cp) == True{} : Bool}
+
+def q4_qsa_use_chunked_accepts_cap(cp):
+  L.nat_le_refl(1n+cp)
 
 def q4_prefill_step_pick(below: Bool, +pos: Nat, +left: Nat, +planned_tile: Nat, +chunked_limit: Nat, +gather_tile: Nat) -> Nat:
   match below:
@@ -2872,6 +2898,70 @@ def q4_tpc_moe_accepts_valid(mp, ap, np):
   %Equal.sym(Nat, Nat.mod(1n+ap, 1n+ap), 0n, q4_mod_self(ap)) : {Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_eq(_, 0n), True{})) == True{} : Bool}
   {==}
 
+def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
+  match a:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: whenever the direct TPC indexed-expert path is taken, hidden, ef, ek, and ne are positive and ek fits within the 12-expert kernel ABI cap.
+# harm: zero dimensions or ek > 12 would be rejected by the TPC glue or divide by zero in index-space calculation.
+# catches: dropping Nat.is_gt(hidden, 0n), Nat.is_gt(ef, 0n), Nat.is_gt(ek, 0n), Nat.is_le(ek, 12n), or Nat.is_gt(ne, 0n) from q4_use_tpc_indexed_moe
+law q4_tpc_moe_valid_shape:
+  for +r: Bool
+  for +kc: Bool
+  for +t: Nat
+  for +mt: Nat
+  for +h: Nat
+  for +ef: Nat
+  for +ek: Nat
+  for +ne: Nat
+  for +al: Nat
+  for +vc: Nat
+  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc)), Bool.and(Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n)))))) == True{} : Bool}
+
+def q4_tpc_moe_valid_shape(r, kc, t, mt, h, ef, ek, ne, al, vc):
+  +t0 = Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n))
+  +t1 = Bool.and(Nat.is_gt(ek, 0n), t0)
+  +t2 = Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), t1)
+  +t3 = Bool.and(Nat.is_le(ef, vc), t2)
+  +t4 = Bool.and(Nat.is_gt(ef, 0n), t3)
+  +t5 = Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), t4)
+  +t6 = Bool.and(Nat.is_le(h, vc), t5)
+  +t7 = Bool.and(Nat.is_gt(h, 0n), t6)
+  +t8 = Bool.and(Nat.is_gt(al, 0n), t7)
+  +t9 = Bool.and(Nat.is_le(t, mt), t8)
+  +t10 = Bool.and(Nat.is_gt(t, 0n), t9)
+  +t11 = Bool.and(Bool.not(kc), t10)
+  +hh = q4_and_imp_r(r, t11, Nat.is_gt(h, 0n),
+        q4_and_imp_r(Bool.not(kc), t10, Nat.is_gt(h, 0n),
+        q4_and_imp_r(Nat.is_gt(t, 0n), t9, Nat.is_gt(h, 0n),
+        q4_and_imp_r(Nat.is_le(t, mt), t8, Nat.is_gt(h, 0n),
+        q4_and_imp_r(Nat.is_gt(al, 0n), t7, Nat.is_gt(h, 0n),
+        q4_and_imp_l(Nat.is_gt(h, 0n), t6))))))
+  +he = q4_and_imp_r(r, t11, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Bool.not(kc), t10, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_gt(t, 0n), t9, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_le(t, mt), t8, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_gt(al, 0n), t7, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_gt(h, 0n), t6, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_le(h, vc), t5, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(Nat.is_eq(Nat.mod(h, al), 0n), t4, Nat.is_gt(ef, 0n),
+        q4_and_imp_l(Nat.is_gt(ef, 0n), t3)))))))))
+  +hk = q4_and_imp_r(r, t11, t1,
+        q4_and_imp_r(Bool.not(kc), t10, t1,
+        q4_and_imp_r(Nat.is_gt(t, 0n), t9, t1,
+        q4_and_imp_r(Nat.is_le(t, mt), t8, t1,
+        q4_and_imp_r(Nat.is_gt(al, 0n), t7, t1,
+        q4_and_imp_r(Nat.is_gt(h, 0n), t6, t1,
+        q4_and_imp_r(Nat.is_le(h, vc), t5, t1,
+        q4_and_imp_r(Nat.is_eq(Nat.mod(h, al), 0n), t4, t1,
+        q4_and_imp_r(Nat.is_gt(ef, 0n), t3, t1,
+        q4_and_imp_r(Nat.is_le(ef, vc), t2, t1,
+        q4_and_imp_r(Nat.is_eq(Nat.mod(ef, al), 0n), t1, t1,
+        q4_imp_refl(t1))))))))))))
+  q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), t1),
+    hh, q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_gt(ef, 0n), t1, he, hk))
+
 # ---- Routed MoE prefill chunk-size gate ----
 
 # Selects a non-zero `chunk_size` for the vendor `moe_bf16` / `moe_hf8` prefill node only when
@@ -2880,11 +2970,6 @@ def q4_tpc_moe_accepts_valid(mp, ap, np):
 # `Nat.div(Nat.sub(t, 1n), chunk) < max_chunks_per_expert`). Returns `0n` (vendor default) otherwise.
 def q4_moe_chunk_size(+t: Nat, +ne: Nat, +chunk: Nat, +max_ratio: Nat) -> Nat:
   Bool.pick(Nat, Bool.and(Nat.is_gt(ne, 0n), Bool.and(Nat.is_gt(chunk, 0n), Bool.and(Nat.is_le(chunk, t), Bool.and(Nat.is_eq(Nat.mod(chunk, 64n), 0n), Nat.is_lt(Nat.div(Nat.sub(t, 1n), chunk), max_ratio))))), chunk, 0n)
-
-def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
-  match a:
-    case True{}: {==}
-    case False{}: {==}
 
 def q4_moe_chunk_bounds_aux(+ok: Bool, +t: Nat, +ch: Nat, +mr: Nat, h: {Bool.or(Bool.not(ok), Bool.and(Nat.is_le(ch, t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr))) == True{} : Bool}) -> {Bool.or(Bool.not(Nat.is_gt(Bool.pick(Nat, ok, ch, 0n), 0n)), Bool.and(Nat.is_le(Bool.pick(Nat, ok, ch, 0n), t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), Bool.pick(Nat, ok, ch, 0n)), mr))) == True{} : Bool}:
   match ok:
