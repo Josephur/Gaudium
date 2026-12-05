@@ -598,7 +598,7 @@ fn lane_kv_accounting(
 }
 
 /// Computes the verified multi-lane Gemma 4 arena sizes (`g4l_layer_kv_bytes`,
-/// `g4l_lane_act_bytes`, `g4l_lane_bytes`, `g4l_total_plan_bytes`).
+/// `g4l_lane_act_bytes`, `g4l_arena_cache_bytes`, `g4l_lane_bytes`, `g4l_total_plan_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_multilane_bytes(
     d: &G4Dims,
@@ -612,7 +612,9 @@ pub(super) fn plan_multilane_bytes(
 ) -> Result<G4MultiLanePlan, String> {
     let (unshared_target_kv, unshared_target_rings, dflash_kv, dflash_rings) =
         lane_kv_accounting(d, kv_per_lane, rings_per_lane);
-    let dflash_state = dflash_kv.saturating_add(dflash_rings);
+    let dflash_state = dflash_kv
+        .checked_add(dflash_rings)
+        .ok_or("multi-lane Gemma 4 drafter state plan overflows u64")?;
     let per_lane_io_sp = lane_specs.map_or(0, G4LaneSpecs::per_lane_io_and_sp_bytes);
     let lane_bytes = crate::verified::g4l_lane_bytes(
         unshared_target_kv,
@@ -627,15 +629,34 @@ pub(super) fn plan_multilane_bytes(
     let act_bytes = single_act_bytes
         .checked_add(lane_act_bytes)
         .ok_or("multi-lane Gemma 4 activation arena overflows u64")?;
-    let shared_acts = act_bytes.saturating_sub(per_lane_io_sp.saturating_mul(n));
+    let per_lane_acts_total = per_lane_io_sp
+        .checked_mul(n)
+        .ok_or("multi-lane Gemma 4 per-lane activation bytes overflow u64")?;
+    let shared_acts = act_bytes
+        .checked_sub(per_lane_acts_total)
+        .ok_or("multi-lane Gemma 4 activation arena smaller than per-lane IO/spec state")?;
     let shared_bytes = weights_bytes
         .checked_add(shared_acts)
         .and_then(|v| v.checked_add(ws_bytes))
         .ok_or("multi-lane Gemma 4 shared HBM plan overflows u64")?;
     let total = crate::verified::g4l_total_plan_bytes(n, lane_bytes, shared_bytes)
         .ok_or("multi-lane Gemma 4 total memory plan overflows u64")?;
-    let kv_bytes = unshared_target_kv.saturating_add(dflash_kv).saturating_mul(n);
-    let ring_bytes = unshared_target_rings.saturating_add(dflash_rings).saturating_mul(n);
+    let kv_bytes = crate::verified::g4l_arena_cache_bytes(unshared_target_kv, dflash_kv, n)
+        .ok_or("multi-lane Gemma 4 KV arena plan overflows u64")?;
+    let ring_bytes =
+        crate::verified::g4l_arena_cache_bytes(unshared_target_rings, dflash_rings, n)
+            .ok_or("multi-lane Gemma 4 ring arena plan overflows u64")?;
+    let arena_sum = weights_bytes
+        .checked_add(kv_bytes)
+        .and_then(|v| v.checked_add(ring_bytes))
+        .and_then(|v| v.checked_add(act_bytes))
+        .and_then(|v| v.checked_add(ws_bytes))
+        .ok_or("multi-lane Gemma 4 arena breakdown overflows u64")?;
+    if arena_sum != total {
+        return Err(format!(
+            "multi-lane Gemma 4 internal: arena sum ({arena_sum}) disagrees with verified plan total ({total})"
+        ));
+    }
     Ok(G4MultiLanePlan {
         kv_bytes,
         ring_bytes,
@@ -2224,6 +2245,20 @@ mod tests {
         )
         .unwrap();
         let total = ml.total;
+        assert_eq!(
+            p_e2b.weights_bytes() + ml.kv_bytes + ml.ring_bytes + ml.act_bytes + ws,
+            total
+        );
+        let expected_kv_per_lane: u64 = p_e2b.kv.values().map(|&b| g4v_part_bytes(b)).sum();
+        let expected_ring_per_lane: u64 = p_e2b.rings.values().map(|&b| g4v_part_bytes(b)).sum();
+        assert_eq!(
+            ml.kv_bytes,
+            crate::verified::g4l_arena_cache_bytes(expected_kv_per_lane, 0, 4).unwrap()
+        );
+        assert_eq!(
+            ml.ring_bytes,
+            crate::verified::g4l_arena_cache_bytes(expected_ring_per_lane, 0, 4).unwrap()
+        );
         let mr = p_e2b.mem_report_with_lanes(
             ws,
             true,

@@ -531,6 +531,96 @@ law g4l_total_plan_mono_lanes:
 def g4l_total_plan_mono_lanes(n, d, lb, sh):
   L.nat_add_le_mono(sh, sh, Nat.mul(n, lb), Nat.mul(Nat.add(n, d), lb), L.nat_le_refl(sh), L.nat_mul_le_mono_r(n, Nat.add(n, d), lb, L.nat_add_le_r(n, d)))
 
+# Replicated multi-lane cache arena bytes (global KV or sliding-window rings):
+# every one of the `lanes` lanes gets its own copy of `target_bytes + dflash_bytes`.
+# rusty-bends: total
+def g4l_arena_cache_bytes(+target_bytes: Nat, +dflash_bytes: Nat, +lanes: Nat) -> Nat:
+  Nat.mul(lanes, Nat.add(target_bytes, dflash_bytes))
+
+# promise: each multi-lane cache arena (KV or rings) covers lanes * (target_bytes + dflash_bytes).
+# harm: using lanes - 1 or dropping drafter state under-allocates the arena and panics during G4LaneRt suballocation.
+# catches: g4l_arena_cache_bytes multiplies Nat.sub(lanes, 1n) instead of lanes or drops dflash_bytes
+law g4l_arena_cache_covers_all:
+  for +tb: Nat
+  for +df: Nat
+  for +lanes: Nat
+  {Nat.is_le(Nat.mul(lanes, Nat.add(tb, df)), g4l_arena_cache_bytes(tb, df, lanes)) == True{} : Bool}
+
+def g4l_arena_cache_covers_all(tb, df, lanes):
+  L.nat_le_refl(Nat.mul(lanes, Nat.add(tb, df)))
+
+# promise: each multi-lane cache arena adds no extra bytes beyond lanes * (target_bytes + dflash_bytes).
+# harm: over-charging KV or ring arenas disagrees with the verified multi-lane HBM fit total.
+# catches: g4l_arena_cache_bytes adds an extra lane copy or extra byte beyond lanes * (target + dflash)
+law g4l_arena_cache_within_sum:
+  for +tb: Nat
+  for +df: Nat
+  for +lanes: Nat
+  {Nat.is_le(g4l_arena_cache_bytes(tb, df, lanes), Nat.mul(lanes, Nat.add(tb, df))) == True{} : Bool}
+
+def g4l_arena_cache_within_sum(tb, df, lanes):
+  L.nat_le_refl(Nat.mul(lanes, Nat.add(tb, df)))
+
+def g4l_add_comm3_mid(+a: Nat, +b: Nat, +c: Nat) -> {Nat.add(a, Nat.add(b, c)) == Nat.add(b, Nat.add(a, c)) : Nat}:
+  %L.nat_add_assoc(a, b, c) : {_ == Nat.add(b, Nat.add(a, c)) : Nat}
+  %L.nat_add_comm(b, a) : {Nat.add(_, c) == Nat.add(b, Nat.add(a, c)) : Nat}
+  L.nat_add_assoc(b, a, c)
+
+def g4l_add4_inner(+a: Nat, +b: Nat, +c: Nat, +d: Nat) -> {Nat.add(Nat.add(a, b), Nat.add(c, d)) == Nat.add(Nat.add(a, c), Nat.add(b, d)) : Nat}:
+  %Equal.sym(Nat, Nat.add(Nat.add(a, b), Nat.add(c, d)), Nat.add(a, Nat.add(b, Nat.add(c, d))), L.nat_add_assoc(a, b, Nat.add(c, d))) : {_ == Nat.add(Nat.add(a, c), Nat.add(b, d)) : Nat}
+  %Equal.sym(Nat, Nat.add(b, Nat.add(c, d)), Nat.add(c, Nat.add(b, d)), g4l_add_comm3_mid(b, c, d)) : {Nat.add(a, _) == Nat.add(Nat.add(a, c), Nat.add(b, d)) : Nat}
+  Equal.sym(Nat, Nat.add(Nat.add(a, c), Nat.add(b, d)), Nat.add(a, Nat.add(c, Nat.add(b, d))), L.nat_add_assoc(a, c, Nat.add(b, d)))
+
+def g4l_mul_dist_caches(+l: Nat, +uk: Nat, +ur: Nat, +dk: Nat, +dr: Nat, +io: Nat) -> {Nat.add(Nat.add(Nat.mul(l, Nat.add(uk, dk)), Nat.mul(l, Nat.add(ur, dr))), Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}:
+  %Equal.sym(Nat, Nat.mul(l, Nat.add(uk, dk)), Nat.add(Nat.mul(l, uk), Nat.mul(l, dk)), L.nat_mul_add_dist_l(l, uk, dk)) : {Nat.add(Nat.add(_, Nat.mul(l, Nat.add(ur, dr))), Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %Equal.sym(Nat, Nat.mul(l, Nat.add(ur, dr)), Nat.add(Nat.mul(l, ur), Nat.mul(l, dr)), L.nat_mul_add_dist_l(l, ur, dr)) : {Nat.add(Nat.add(Nat.add(Nat.mul(l, uk), Nat.mul(l, dk)), _), Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.mul(l, uk), Nat.mul(l, dk)), Nat.add(Nat.mul(l, ur), Nat.mul(l, dr))), Nat.add(Nat.add(Nat.mul(l, uk), Nat.mul(l, ur)), Nat.add(Nat.mul(l, dk), Nat.mul(l, dr))), g4l_add4_inner(Nat.mul(l, uk), Nat.mul(l, dk), Nat.mul(l, ur), Nat.mul(l, dr))) : {Nat.add(_, Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %L.nat_mul_add_dist_l(l, uk, ur) : {Nat.add(Nat.add(_, Nat.add(Nat.mul(l, dk), Nat.mul(l, dr))), Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %L.nat_mul_add_dist_l(l, dk, dr) : {Nat.add(Nat.add(Nat.mul(l, Nat.add(uk, ur)), _), Nat.mul(l, io)) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(Nat.mul(l, Nat.add(uk, ur)), Nat.mul(l, Nat.add(dk, dr))), Nat.mul(l, io)), Nat.add(Nat.mul(l, Nat.add(uk, ur)), Nat.add(Nat.mul(l, Nat.add(dk, dr)), Nat.mul(l, io))), L.nat_add_assoc(Nat.mul(l, Nat.add(uk, ur)), Nat.mul(l, Nat.add(dk, dr)), Nat.mul(l, io))) : {_ == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  %L.nat_mul_add_dist_l(l, Nat.add(dk, dr), io) : {Nat.add(Nat.mul(l, Nat.add(uk, ur)), _) == Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))) : Nat}
+  Equal.sym(Nat, Nat.mul(l, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io))), Nat.add(Nat.mul(l, Nat.add(uk, ur)), Nat.mul(l, Nat.add(Nat.add(dk, dr), io))), L.nat_mul_add_dist_l(l, Nat.add(uk, ur), Nat.add(Nat.add(dk, dr), io)))
+
+# promise: the Gemma 4 per-arena breakdown (weights, KV arena, ring arena, activation arena, workspace) conserves exact total planned bytes.
+# harm: arena allocation sizes could drift from the multi-lane fit check and panic during HBM allocation or misreport capacity.
+# catches: g4l_arena_cache_bytes multiplies Nat.sub(lanes, 1n) instead of lanes while g4l_total_plan_bytes keeps lanes
+law g4l_arenas_conserve_total:
+  for +lanes: Nat
+  for +uk: Nat
+  for +ur: Nat
+  for +df_kv: Nat
+  for +df_ring: Nat
+  for +io: Nat
+  for +sh_act: Nat
+  for +w: Nat
+  for +ws: Nat
+  {Nat.add(
+    Nat.add(w, ws),
+    Nat.add(
+      Nat.add(g4l_arena_cache_bytes(uk, df_kv, lanes), g4l_arena_cache_bytes(ur, df_ring, lanes)),
+      Nat.add(sh_act, Nat.mul(lanes, io))
+    )
+  ) == g4l_total_plan_bytes(
+    lanes,
+    g4l_lane_bytes(uk, ur, Nat.add(df_kv, df_ring), io),
+    Nat.add(w, Nat.add(sh_act, ws))
+  ) : Nat}
+
+def g4l_arenas_conserve_total(lanes, uk, ur, df_kv, df_ring, io, sh_act, w, ws):
+  +kv = Nat.mul(lanes, Nat.add(uk, df_kv))
+  +rg = Nat.mul(lanes, Nat.add(ur, df_ring))
+  +li = Nat.mul(lanes, io)
+  +ml = Nat.mul(lanes, Nat.add(Nat.add(uk, ur), Nat.add(Nat.add(df_kv, df_ring), io)))
+  +rhs = Nat.add(Nat.add(w, Nat.add(sh_act, ws)), ml)
+  %L.nat_add_comm(li, sh_act) : {Nat.add(Nat.add(w, ws), Nat.add(Nat.add(kv, rg), _)) == rhs : Nat}
+  %L.nat_add_assoc(Nat.add(kv, rg), li, sh_act) : {Nat.add(Nat.add(w, ws), _) == rhs : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(kv, rg), li), ml, g4l_mul_dist_caches(lanes, uk, ur, df_kv, df_ring, io)) : {Nat.add(Nat.add(w, ws), Nat.add(_, sh_act)) == rhs : Nat}
+  %L.nat_add_comm(sh_act, ml) : {Nat.add(Nat.add(w, ws), _) == rhs : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(w, ws), Nat.add(sh_act, ml)), Nat.add(Nat.add(w, sh_act), Nat.add(ws, ml)), g4l_add4_inner(w, ws, sh_act, ml)) : {_ == rhs : Nat}
+  %Equal.sym(Nat, Nat.add(Nat.add(w, sh_act), Nat.add(ws, ml)), Nat.add(w, Nat.add(sh_act, Nat.add(ws, ml))), L.nat_add_assoc(w, sh_act, Nat.add(ws, ml))) : {_ == rhs : Nat}
+  %L.nat_add_assoc(sh_act, ws, ml) : {Nat.add(w, _) == rhs : Nat}
+  Equal.sym(Nat, Nat.add(Nat.add(w, Nat.add(sh_act, ws)), ml), Nat.add(w, Nat.add(Nat.add(sh_act, ws), ml)), L.nat_add_assoc(w, Nat.add(sh_act, ws), ml))
+
 # ============================================================================
 # 5. Exclusive Job Admission (Images & Audio)
 # ============================================================================
