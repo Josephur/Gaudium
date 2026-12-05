@@ -803,25 +803,27 @@ def iklp_sub_self(+n: Nat) -> {Nat.sub(n, n) == 0n : Nat}:
     case 1n+np:
       iklp_sub_self(np)
 
-# promise: an eligible prompt matching at least `min_rows` held rows with zero overwrite past the match point and positive ring slack resumes (`IrLive` or `IrSnap`) rather than forcing `IrFresh`.
-# harm: a degenerate resume rule that always returns `IrFresh` silently disables prefix caching across lanes.
-# catches: ikl_pick_resume always returns IrFresh{}
+# promise: an eligible prompt matching at least `min_rows` live held rows with zero overwrite past the match point and positive ring slack resumes (`IrLive` or `IrSnap`) for any snapshot row/held counts (including `r_snap == 0`), rather than forcing `IrFresh`.
+# harm: a degenerate resume rule that returns `IrFresh` (including when `r_snap == 0` in live-only mode) silently disables prefix caching across lanes.
+# catches: ikl_pick_resume returns IrFresh{} when r_snap == 0 (or always returns IrFresh{})
 law ikl_pick_resume_admits_eligible:
   for so: Bool
   for +m: Nat
   for +extra: Nat
+  for +rs: Nat
+  for +hs: Nat
   for +slp: Nat
   {Bool.or(
-    R.ikr_is_live(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), 1n+slp)),
-    R.ikr_is_snap(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), 1n+slp))
+    R.ikr_is_live(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), rs, hs, 1n+slp)),
+    R.ikr_is_snap(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), rs, hs, 1n+slp))
   ) == True{} : Bool}
 
-def ikl_pick_resume_admits_eligible(so, m, extra, slp):
+def ikl_pick_resume_admits_eligible(so, m, extra, rs, hs, slp):
   +r = Nat.add(m, 1n+extra)
   +hm = L.nat_add_le_r(m, 1n+extra)
-  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {Bool.or(R.ikr_is_live(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r, 1n+slp)), R.ikr_is_snap(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r, 1n+slp))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, iklp_add_succ_gt0(m, extra)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp)))) == True{} : Bool}
-  %Equal.sym(Nat, Nat.sub(r, r), 0n, iklp_sub_self(r)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp)))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {Bool.or(R.ikr_is_live(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), hs, 1n+slp)), R.ikr_is_snap(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), hs, 1n+slp))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, iklp_add_succ_gt0(m, extra)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), r), hs, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), r), hs, 1n+slp)))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.sub(r, r), 0n, iklp_sub_self(r)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), r), hs, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n), r), hs, 1n+slp)))) == True{} : Bool}
   {==}
 
 # promise: when shared prefix overlap is strictly below min_rows, resume selection always chooses fresh prefill from position 0 regardless of snap_on or ring slack.
