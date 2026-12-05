@@ -1038,9 +1038,13 @@ impl GraphBuilder {
         let cname = CString::new(self.recipe_name.as_str())
             .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
         let mut recipe: SynRecipeHandle = std::ptr::null_mut();
+        // the live record shows this compile while it runs (`busy`): a card-lock watchdog stops
+        // an engine whose one compile runs far past any real one
+        let busy = crate::live_report::busy(format!("compile recipe {}", self.recipe_name));
         let compile_st = unsafe {
             (api.syn_graph_compile)(&mut recipe, graph, cname.as_ptr(), std::ptr::null())
         };
+        drop(busy);
 
         // Clean up temporary tensor and section handles before returning (graph itself is destroyed by caller)
         for th in tensor_handles {
