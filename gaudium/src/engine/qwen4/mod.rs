@@ -4543,4 +4543,25 @@ mod tests {
         let mut spec = spec_35b();
         assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
     }
+
+    #[test]
+    fn mtp_packer_clears_fp8_weights_for_bf16_mtp_layer() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium_mtp_bf16_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = 2u64.to_le_bytes().to_vec();
+        buf.extend_from_slice(b"{}");
+        std::fs::write(dir.join("model.safetensors"), &buf).unwrap();
+        let store = crate::safetensors::SafetensorsStore::open(&dir).unwrap();
+        let mut spec = spec_35b();
+        spec.fp8_weights = true;
+        let packer = mtp::Q4MtpPacker::new(&store, &spec, 16_384);
+        assert!(!packer.mtp_spec.fp8_weights);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
