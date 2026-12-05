@@ -804,14 +804,18 @@ impl G4LaneRt {
     }
 }
 
-fn swap_lane_fields(eng: &mut Gemma4Engine, buf: &mut G4LaneBufs) {
-    std::mem::swap(&mut eng.kv_addr, &mut buf.kv_addr);
-    std::mem::swap(&mut eng.pf_prepared, &mut buf.pf_prepared);
-    for (name, slot_addr) in buf.sp_addr.iter_mut() {
-        if let Some(eng_addr) = eng.step_act_addr.get_mut(name) {
-            std::mem::swap(eng_addr, slot_addr);
+fn swap_sp_addrs(
+    active_step_act: &mut BTreeMap<String, u64>,
+    next_sp: BTreeMap<String, u64>,
+) -> BTreeMap<String, u64> {
+    let mut parked = BTreeMap::new();
+    for (name, next_addr) in next_sp {
+        if let Some(eng_addr) = active_step_act.get_mut(&name) {
+            parked.insert(name, *eng_addr);
+            *eng_addr = next_addr;
         }
     }
+    parked
 }
 
 /// Swaps `lane`'s KV caches, sliding rings, prefill launch cache, and speculative step buffers
@@ -822,8 +826,15 @@ pub(super) fn activate(eng: &mut Gemma4Engine, lane: usize) {
     };
     if rt.active != lane {
         let cur = rt.active;
-        swap_lane_fields(eng, &mut rt.bufs[cur]);
-        swap_lane_fields(eng, &mut rt.bufs[lane]);
+        std::mem::swap(&mut eng.kv_addr, &mut rt.bufs[cur].kv_addr);
+        std::mem::swap(&mut eng.kv_addr, &mut rt.bufs[lane].kv_addr);
+        std::mem::swap(&mut eng.pf_prepared, &mut rt.bufs[cur].pf_prepared);
+        std::mem::swap(&mut eng.pf_prepared, &mut rt.bufs[lane].pf_prepared);
+        // The active lane's `bufs[cur].sp_addr` is an empty placeholder while its addresses live
+        // in `eng.step_act_addr`; swap directly into `parked` instead of iterating an empty map.
+        debug_assert!(rt.bufs[cur].sp_addr.is_empty());
+        let next_sp = std::mem::take(&mut rt.bufs[lane].sp_addr);
+        rt.bufs[cur].sp_addr = swap_sp_addrs(&mut eng.step_act_addr, next_sp);
         rt.active = lane;
     }
     eng.lanes = Some(rt);
@@ -2144,5 +2155,40 @@ mod tests {
         assert_eq!(slot_bound("s1_samp_f"), Some((1, "samp_f")));
         assert_eq!(slot_bound("L0_W_qg"), None);
         assert_eq!(slot_bound("samp_rsel"), None);
+    }
+
+    #[test]
+    fn swap_sp_addrs_preserves_lane_zero_and_all_inactive_lanes() {
+        let specs = spec::lane_state_specs();
+        let make_lane_map = |base: u64| -> BTreeMap<String, u64> {
+            specs
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| (name.clone(), base + (i as u64 + 1) * 0x100))
+                .collect()
+        };
+        let mut active_step_act = make_lane_map(0x10_000);
+        active_step_act.insert("sp_parent".into(), 0x99_0000);
+        let mut sp_bufs = vec![BTreeMap::new(), make_lane_map(0x20_000), make_lane_map(0x30_000)];
+        let expected = [make_lane_map(0x10_000), make_lane_map(0x20_000), make_lane_map(0x30_000)];
+        let mut active = 0usize;
+
+        for next in [1usize, 2, 0, 1, 2, 0] {
+            if active != next {
+                let next_sp = std::mem::take(&mut sp_bufs[next]);
+                sp_bufs[active] = swap_sp_addrs(&mut active_step_act, next_sp);
+                active = next;
+            }
+            assert!(sp_bufs[active].is_empty(), "active lane {active} buffer should be placeholder");
+            assert_eq!(active_step_act.get("sp_parent"), Some(&0x99_0000));
+            for (k, &v) in &expected[active] {
+                assert_eq!(active_step_act.get(k), Some(&v), "active={active} key={k}");
+            }
+            for lane in 0..3 {
+                if lane != active {
+                    assert_eq!(sp_bufs[lane], expected[lane], "inactive lane={lane} while active={active}");
+                }
+            }
+        }
     }
 }
