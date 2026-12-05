@@ -402,7 +402,8 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report_fp8.part_bytes("target-scales") > 0);
                 assert!(report_fp8.part_bytes("arena") > 0);
 
-                // Multi-lane vision: extra lanes account for per-lane decoder M-RoPE tables under `"lanes"`.
+                // Multi-lane vision: extra lanes account for batched step activations/IO plus
+                // per-lane decoder M-RoPE tables (`rope_c` + `rope_s`) under `"lanes"`.
                 let spec_vl = qwen35_dense_spec();
                 let tower = qwen4_vision_tower(spec_vl.hidden);
                 let (report_vl, total_vl) =
@@ -410,10 +411,11 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen35Dense vision lanes", &report_vl, total_vl);
                 assert!(report_vl.part_bytes("vision") > 0);
                 let each_rope = gaudium::verified::ln_lane_buf_bytes(128 * 4096 * 4);
-                assert_eq!(
-                    report_vl.part_bytes("lanes"),
-                    3 * 2 * each_rope,
-                    "expected 3 extra lanes * (rope_c + rope_s)"
+                let rope_tables = 3 * 2 * each_rope;
+                assert!(
+                    report_vl.part_bytes("lanes") > rope_tables,
+                    "expected lanes part ({}) to cover batched acts plus {rope_tables} of per-lane RoPE tables",
+                    report_vl.part_bytes("lanes")
                 );
                 let live =
                     gaudium::live_report::LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");

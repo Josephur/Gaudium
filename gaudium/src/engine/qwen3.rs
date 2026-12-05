@@ -2392,7 +2392,11 @@ impl Qwen3Engine {
             max_ws = max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose)?);
         }
         let rope_table_bytes = weight_specs.get("rope_c").copied().unwrap_or(0);
-        let per_lane_rope = n_lanes > 1 && vision.is_some() && rope_table_bytes > 0;
+        let per_lane_rope = crate::verified::ln_use_per_lane_rope(
+            n_lanes as u64,
+            vision.is_some(),
+            rope_table_bytes > 0,
+        );
 
         if n_lanes > 1 && specdec.as_ref().is_some_and(|sd| sd.rows_limited()) {
             return Err(
@@ -6004,7 +6008,25 @@ fn hbm_plan_report_with(
         (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
     let rope_table_bytes = base_specs.weight_specs.get("rope_c").copied().unwrap_or(0);
-    let per_lane_rope = n_lanes > 1 && vision.is_some() && rope_table_bytes > 0;
+    let per_lane_rope = crate::verified::ln_use_per_lane_rope(
+        n_lanes as u64,
+        vision.is_some(),
+        rope_table_bytes > 0,
+    );
+    let lane_plan = (n_lanes > 1).then(|| {
+        lanes_rt::LanePlan::host_plan(
+            n_lanes,
+            spec,
+            max_ctx,
+            max_chunks,
+            lanes_rt::LaneFamily::K0 {
+                hashes: Vec::new(),
+                per_lane_rope,
+            },
+            false,
+            &|name| base_specs.weight_specs.contains_key(name) || is_weight_or_table(name),
+        )
+    });
     let fixed = Qwen3FixedPlan::new(
         spec,
         &base_specs.weight_specs,
@@ -6016,7 +6038,7 @@ fn hbm_plan_report_with(
         1,
         1,
         &[],
-        0,
+        lane_plan.as_ref().map_or(0, |p| p.act_bytes()),
         rope_table_bytes,
         per_lane_rope,
         vis_weights_bytes,
@@ -6049,7 +6071,7 @@ fn hbm_plan_report_with(
         prefill_tile,
         max_ctx,
         max_chunks,
-        None,
+        lane_plan.as_ref(),
         None,
         vision,
         None,
@@ -6404,11 +6426,19 @@ mod tests {
         assert_eq!(host_r.part_bytes("vision"), 0);
         assert!(host_r.matches_plan(host_total));
 
+        let (text_lanes_r, text_lanes_total) =
+            hbm_plan_report_with(&spec, 4096, 64, None, 0, 0, 4).unwrap();
+        assert!(text_lanes_r.matches_plan(text_lanes_total));
         let (host_lanes_r, host_lanes_total) =
             hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0, 4).unwrap();
         assert_eq!(host_lanes_r.part_bytes("vision"), 0);
-        assert!(host_lanes_r.part_bytes("lanes") > 0);
+        assert!(host_lanes_r.part_bytes("lanes") > text_lanes_r.part_bytes("lanes"));
         assert!(host_lanes_r.matches_plan(host_lanes_total));
+        let expected_rope_delta = 3 * 2 * crate::verified::ln_lane_buf_bytes(128 * 4096 * 4);
+        assert_eq!(
+            host_lanes_r.part_bytes("lanes") - text_lanes_r.part_bytes("lanes"),
+            expected_rope_delta
+        );
 
         let (full_r, full_total) =
             hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30, 1).unwrap();

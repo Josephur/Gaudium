@@ -488,6 +488,56 @@ pub fn io_names(n: usize) -> Vec<String> {
 }
 
 impl LanePlan {
+    fn collect_buffers(
+        n: usize,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        family: &LaneFamily,
+        sampler: bool,
+        weights: &dyn Fn(&str) -> bool,
+    ) -> (BTreeMap<String, u64>, u64) {
+        let widest = family.graph(spec, lmax, &(vec![family.rows().1; n], max_chunks, sampler));
+        let mut act_specs = BTreeMap::new();
+        for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
+            if weights(&name)
+                || crate::engine::sampler::is_sampler_param(&name)
+                || family.bound(&name)
+                || is_step_io(&name)
+            {
+                continue;
+            }
+            act_specs.insert(name, bytes);
+        }
+        let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
+        (act_specs, io_bytes)
+    }
+
+    /// Builds the activation and I/O buffer layout for `n` lanes without compiling Synapse
+    /// recipes, for host-side HBM planning and memory reporting.
+    pub fn host_plan(
+        n: usize,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        family: LaneFamily,
+        sampler: bool,
+        weights: &dyn Fn(&str) -> bool,
+    ) -> Self {
+        let (act_specs, io_bytes) =
+            Self::collect_buffers(n, spec, lmax, max_chunks, &family, sampler, weights);
+        Self {
+            n,
+            act_specs,
+            io_bytes,
+            eager: Vec::new(),
+            max_ws: 0,
+            sampled: sampler,
+            family,
+            fresh: false,
+        }
+    }
+
     /// Plans `n` lanes: the buffers of the widest batched step (`n` slots, every chunk), and the
     /// recipes a load compiles (every width at one chunk, and the widest at every chunk, which
     /// sizes the shared workspace). `weights`: names the single-stream engine binds as weights.
@@ -511,19 +561,8 @@ impl LanePlan {
         // recipes compiled in the process); the engine's other recipes still load from the cache
         let off = RecipeCache::disabled();
         let cache = if fresh { &off } else { cache };
-        let widest = family.graph(spec, lmax, &(vec![family.rows().1; n], max_chunks, sampler));
-        let mut act_specs = BTreeMap::new();
-        for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
-            if weights(&name)
-                || crate::engine::sampler::is_sampler_param(&name)
-                || family.bound(&name)
-                || is_step_io(&name)
-            {
-                continue;
-            }
-            act_specs.insert(name, bytes);
-        }
-        let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
+        let (act_specs, io_bytes) =
+            Self::collect_buffers(n, spec, lmax, max_chunks, &family, sampler, weights);
         // All slot shapes at one chunk (all buckets with `compile_all`), and the widest
         // step at the largest chunk count to size the workspace.
         let resident_keys = recipe_keys(&family, n, max_chunks, sampler, false);

@@ -3347,6 +3347,12 @@ def ln_lane_rope_bytes(has_vision: Bool, table_bytes: Nat, +n: Nat) -> Nat:
     case False{}:
       0n
 
+# Whether multi-lane decode gives each lane its own decoder M-RoPE tables (`s{j}_rope_c` /
+# `s{j}_rope_s`): enabled only when running multiple lanes with vision and when the model uses a
+# decoder `rope_c` table.
+def ln_use_per_lane_rope(+n: Nat, has_vision: Bool, has_rope: Bool) -> Bool:
+  Bool.and(Nat.is_gt(n, 1n), Bool.and(has_vision, has_rope))
+
 # promise: a text-only request never requires exclusive lane access even when decode RoPE is shared.
 # catches: ln_vision_exclusive returns shares_decode_rope directly, making text requests exclusive on shared-RoPE engines
 law ln_vision_exclusive_text_never:
@@ -3406,20 +3412,15 @@ def ln_lane_rope_bytes_zero_within_one_lane(v, tb, n):
         case 1n: {==}
         case 1n+1n+_: {==}
 
-# promise: when per-lane vision is enabled, planned extra RoPE bytes hold at least two raw RoPE tables (cos and sin) for every extra lane (1..n).
-# catches: ln_lane_rope_bytes drops the factor of 2, reserving only one RoPE table instead of both cos and sin per extra lane
+# promise: when per-lane vision is enabled, planned extra RoPE bytes cover two separately arena-aligned RoPE tables (cos and sin) for every extra lane (1..n).
+# catches: ln_lane_rope_bytes drops the factor of 2 or rounds the combined table sum once instead of aligning each table allocation separately
 law ln_lane_rope_bytes_covers_extra_lanes:
   for +tb: Nat
   for +n: Nat
-  {Nat.is_le(Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, tb)), ln_lane_rope_bytes(True{}, tb, n)) == True{} : Bool}
+  {Nat.is_le(Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, ln_lane_buf_bytes(tb))), ln_lane_rope_bytes(True{}, tb, n)) == True{} : Bool}
 
 def ln_lane_rope_bytes_covers_extra_lanes(tb, n):
-  L.nat_mul_le_mono_l(
-    Nat.sub(n, 1n),
-    Nat.mul(2n, tb),
-    Nat.mul(2n, ln_lane_buf_bytes(tb)),
-    L.nat_mul_le_mono_l(2n, tb, ln_lane_buf_bytes(tb), ln_lane_buf_holds_it(tb))
-  )
+  L.nat_le_refl(Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, ln_lane_buf_bytes(tb))))
 
 def ln_lane_buf_mul_256(+tb: Nat) -> {Nat.mul(Nat.div(ln_lane_buf_bytes(tb), 256n), 256n) == ln_lane_buf_bytes(tb) : Nat}:
   +buf = {ln_lane_buf_bytes(tb) : Nat}
@@ -3508,3 +3509,52 @@ def ln_lane_rope_bytes_within_aligned_sum(tb, n):
     Nat.mul(2n, Nat.add(tb, ln_arena_unit())),
     L.nat_mul_le_mono_l(2n, ln_lane_buf_bytes(tb), Nat.add(tb, ln_arena_unit()), ln_lane_buf_within_unit(tb))
   )
+
+# promise: single-lane loads never allocate private per-lane decoder RoPE tables.
+# catches: ln_use_per_lane_rope uses Nat.is_ge(n, 1n) or omits the multi-lane check
+law ln_per_lane_rope_single_lane_off:
+  for +n: Nat
+  for v: Bool
+  for r: Bool
+  {Bool.or(Nat.is_gt(n, 1n), Bool.not(ln_use_per_lane_rope(n, v, r))) == True{} : Bool}
+
+def ln_per_lane_rope_single_lane_off(n, v, r):
+  match n:
+    case 0n: {==}
+    case 1n: {==}
+    case 1n+1n+_: {==}
+
+# promise: loads without vision never enable private per-lane decoder RoPE tables.
+# catches: ln_use_per_lane_rope ignores has_vision and allocates per-lane RoPE on text-only loads
+law ln_per_lane_rope_needs_vision:
+  for +n: Nat
+  for r: Bool
+  {ln_use_per_lane_rope(n, False{}, r) == False{} : Bool}
+
+def ln_per_lane_rope_needs_vision(n, r):
+  match n:
+    case 0n: {==}
+    case 1n: {==}
+    case 1n+1n+_: {==}
+
+# promise: models without a decoder rope_c table never enable private per-lane decoder RoPE tables.
+# catches: ln_use_per_lane_rope ignores has_rope and tries to allocate zero-sized RoPE tables
+law ln_per_lane_rope_needs_rope:
+  for +n: Nat
+  for v: Bool
+  {ln_use_per_lane_rope(n, v, False{}) == False{} : Bool}
+
+def ln_per_lane_rope_needs_rope(n, v):
+  match n v:
+    case 0n _: {==}
+    case 1n _: {==}
+    case 1n+1n+_ False{}: {==}
+    case 1n+1n+_ True{}: {==}
+
+# promise: two-lane vision loads with a decoder rope_c table enable private per-lane RoPE so image requests can decode concurrently.
+# catches: ln_use_per_lane_rope returns False{} unconditionally, disabling concurrent vision decode
+law ln_per_lane_rope_two_lanes_enabled:
+  {ln_use_per_lane_rope(2n, True{}, True{}) == True{} : Bool}
+
+def ln_per_lane_rope_two_lanes_enabled():
+  {==}

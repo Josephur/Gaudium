@@ -227,7 +227,8 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             let has_rope = build_decode_step_graph(&spec, max_ctx, 1, &elf_hashes)
                 .find_persistent_tensor("rope_c")
                 .is_some();
-            let per_lane_rope = has_vision && has_rope;
+            let per_lane_rope =
+                crate::verified::ln_use_per_lane_rope(n_lanes as u64, has_vision, has_rope);
             let (family, lane_sampler) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
