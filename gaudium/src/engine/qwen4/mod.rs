@@ -4411,7 +4411,7 @@ mod tests {
         assert_eq!(host_tower.hbm_weights_bytes(), 0);
         assert_eq!(host_tower.hbm_act_bytes(), 0);
         assert_eq!(host_tower.embeddings_addr(), None);
-        let (rep_none, tot_none) =
+        let (_rep_none, tot_none) =
             hbm_plan_report_with(&spec, 253_952, 64, Q4PlanReportMode::Plain, None).unwrap();
         let (rep_host, tot_host) = hbm_plan_report_with(
             &spec,

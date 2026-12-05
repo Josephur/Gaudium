@@ -689,9 +689,11 @@ impl HostVision {
             sz_rope,
             sz_strip,
             sz_merge,
-            raw_bytes,
-            mapped_bytes,
+            _,
+            _,
         ) = plan.slab;
+        let raw_bytes = plan.raw_bytes();
+        let mapped_bytes = plan.mapped_bytes();
 
         let actual_mapped = AnonMap::mapped_len(raw_bytes);
         if actual_mapped > mapped_bytes {
@@ -703,12 +705,12 @@ impl HostVision {
         let mut slab = AnonMap::new(raw_bytes, &mut leave)?;
 
         // Carve all 9 disjoint mutable slices strictly from the verified offsets and sizes.
-        let raw = slab.as_mut_slice();
-        let carve = |buf: &mut [u8],
-                     cursor: &mut usize,
-                     want_off: u64,
-                     want_sz: u64|
-         -> Result<(&mut [u8], &mut [u8]), String> {
+        fn carve<'a>(
+            buf: &'a mut [u8],
+            cursor: &mut usize,
+            want_off: u64,
+            want_sz: u64,
+        ) -> Result<(&'a mut [u8], &'a mut [u8]), String> {
             let off = want_off as usize;
             let sz = want_sz as usize;
             if off < *cursor {
@@ -729,7 +731,8 @@ impl HostVision {
             let (part, rest) = after_gap.split_at_mut(sz);
             *cursor = off + sz;
             Ok((part, rest))
-        };
+        }
+        let raw = slab.as_mut_slice();
         let mut cursor = 0usize;
         let (s_x, rest) = carve(raw, &mut cursor, off_x, sz_nh)?;
         let (s_norm, rest) = carve(rest, &mut cursor, off_norm, sz_nh)?;
