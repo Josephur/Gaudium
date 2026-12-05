@@ -583,6 +583,19 @@ impl RecipeCache {
         }
     }
 
+    /// Returns cached recipe path iff the `.recipe` file exists and matches its stored `.sha256`
+    /// without marking the entry held in `IN_USE` or bumping sidecar recency (for non-resident
+    /// workspace-size inspection that must stay evictable under `--cache-max-gb`).
+    pub(crate) fn lookup_verified_readonly(
+        &self,
+        name: &str,
+        fingerprint_hex: &str,
+    ) -> Option<PathBuf> {
+        let rpath = self.recipe_path(name, fingerprint_hex)?;
+        let mpath = self.meta_path(name, fingerprint_hex)?;
+        self.verified_path(rpath, &mpath)
+    }
+
     /// Returns cached recipe path iff the `.recipe` file exists and matches its stored `.sha256`.
     ///
     /// A hit sets the sidecar's modification time to now (the entry's recency for trims). The
@@ -602,7 +615,7 @@ impl RecipeCache {
     }
 
     /// Preparation tests the digest without loading the recipe or protecting it from evictions.
-    pub(super) fn contains_verified(&self, name: &str, fp: &str) -> bool {
+    pub(crate) fn contains_verified(&self, name: &str, fp: &str) -> bool {
         self.recipe_path(name, fp)
             .zip(self.meta_path(name, fp))
             .is_some_and(|(recipe, meta)| self.verified_path(recipe, &meta).is_some())
@@ -979,5 +992,46 @@ mod tests {
                 tensor_name: "arena_slice".into(),
             })
         );
+    }
+
+    #[test]
+    fn lookup_verified_readonly_skips_in_use_registration() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-ro-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = RecipeCache::at_dir(&dir);
+        let fp = "0123456789abcdef0123456789abcdef";
+
+        let miss_stem = RecipeCache::stem("ro_miss_recipe", fp);
+        assert!(cache.lookup_verified_readonly("ro_miss_recipe", fp).is_none());
+        assert!(!in_use_registry().lock().unwrap().contains(&miss_stem));
+
+        let ro_r = cache.recipe_path("ro_hit_recipe", fp).unwrap();
+        let ro_m = cache.meta_path("ro_hit_recipe", fp).unwrap();
+        fs::write(&ro_r, b"recipe-bytes-ro").unwrap();
+        fs::write(&ro_m, format!("{}\n", file_sha256(&ro_r).unwrap())).unwrap();
+        let ro_stem = RecipeCache::stem("ro_hit_recipe", fp);
+        assert_eq!(
+            cache.lookup_verified_readonly("ro_hit_recipe", fp).as_deref(),
+            Some(ro_r.as_path())
+        );
+        assert!(!in_use_registry().lock().unwrap().contains(&ro_stem));
+
+        let rw_r = cache.recipe_path("rw_hit_recipe", fp).unwrap();
+        let rw_m = cache.meta_path("rw_hit_recipe", fp).unwrap();
+        fs::write(&rw_r, b"recipe-bytes-rw").unwrap();
+        fs::write(&rw_m, format!("{}\n", file_sha256(&rw_r).unwrap())).unwrap();
+        let rw_stem = RecipeCache::stem("rw_hit_recipe", fp);
+        assert_eq!(
+            cache.lookup_verified("rw_hit_recipe", fp).as_deref(),
+            Some(rw_r.as_path())
+        );
+        assert!(in_use_registry().lock().unwrap().contains(&rw_stem));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

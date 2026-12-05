@@ -38,8 +38,17 @@ use crate::vision::{PreparedImage, PromptLayout, VisionReport, VisionSpec};
 pub(super) struct VisionRequestState {
     /// Images (or video temporal patches) of the next `generate_cancellable` call.
     pending: Vec<PreparedImage>,
-    last_report: Option<VisionReport>,
-    last_layout: Option<PromptLayout>,
+    pub(super) last_report: Option<VisionReport>,
+    pub(super) last_layout: Option<PromptLayout>,
+}
+
+impl VisionRequestState {
+    /// Clears published per-request vision metadata and layout (for example after a failed or
+    /// cancelled prefill so later `LaneDone` events or requests cannot observe stale state).
+    pub(super) fn clear_published(&mut self) {
+        self.last_report = None;
+        self.last_layout = None;
+    }
 }
 
 /// Plans the vision tower when the configuration asks for image input.
@@ -155,11 +164,17 @@ impl Qwen4Engine {
         }
     }
 
+    /// Clears published per-request vision metadata and releases host vision embedding buffers
+    /// after a cancelled or failed prefill.
+    pub(super) fn clear_vision_request(&mut self) {
+        self.vision_req.clear_published();
+        self.release_vision_embeddings();
+    }
+
     /// Takes the pending images at request entry so an early validation error never leaks them
     /// into a later request.
     pub(super) fn take_pending_images(&mut self) -> Vec<PreparedImage> {
-        self.vision_req.last_report = None;
-        self.vision_req.last_layout = None;
+        self.vision_req.clear_published();
         std::mem::take(&mut self.vision_req.pending)
     }
 
@@ -200,8 +215,12 @@ impl Qwen4Engine {
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Option<PromptLayout>, f64, bool), String> {
         let Some(tower) = self.vision.as_mut() else {
+            self.vision_req.last_report = None;
+            self.vision_req.last_layout = None;
             return Ok((None, 0.0, false));
         };
+        self.vision_req.last_report = None;
+        self.vision_req.last_layout = None;
         let rope_c = self.addrs.weights["rope_c"];
         let rope_s = self.addrs.weights["rope_s"];
         let theta = self.spec.rope_theta;
@@ -266,10 +285,14 @@ impl Qwen4Engine {
                 self.vision_req.last_layout = Some(layout.clone());
                 Ok((Some(layout), compile_ms, false))
             }
-            Ok(None) => Ok((None, 0.0, true)),
+            Ok(None) => {
+                tower.release_host_embeddings();
+                Ok((None, 0.0, true))
+            }
             Err(e) => {
-                // never return with tower launches queued
+                // never return with tower launches queued or host embeddings retained
                 let _ = tower.sync(dev);
+                tower.release_host_embeddings();
                 Err(e)
             }
         }
@@ -308,5 +331,31 @@ impl Qwen4Engine {
             .overlaps_shifted(pos, pos + tile_len, shift)
             .collect();
         tower.splice_tile_runs(&self.dev, &runs, pos, shift, x0_addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_published_resets_report_and_layout() {
+        let mut st = VisionRequestState {
+            pending: Vec::new(),
+            last_report: Some(VisionReport {
+                images: 1,
+                image_tokens: 16,
+                ..VisionReport::default()
+            }),
+            last_layout: Some(PromptLayout {
+                pos3: vec![[0, 0, 0]],
+                spans: Vec::new(),
+                delta: 0,
+            }),
+        };
+        assert!(st.last_report.is_some() && st.last_layout.is_some());
+        st.clear_published();
+        assert!(st.last_report.is_none());
+        assert!(st.last_layout.is_none());
     }
 }

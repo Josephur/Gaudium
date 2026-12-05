@@ -2,13 +2,20 @@
 //! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`verified/qwen4.bend`).
 
 use crate::verified::{
-    q4_attn_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim, q4_dflash2_tap_in_bounds,
-    q4_hc_dims_valid, q4_hc_fold_exact, q4_hc_stream_dim,
-    q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter, q4_mtp_draft_vocab_ok,
-    q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
+    q4_active_ctx_rows, q4_attn_group, q4_df_nofix_extra_bytes, q4_dflash2_heads_valid,
+    q4_dflash2_proj_dim,
+    q4_dflash2_tap_in_bounds, q4_drain_poison_next, q4_gate_slot_rows, q4_hc_dims_valid,
+    q4_hc_fold_exact, q4_hc_stream_dim, q4_lane_fixed_io_bytes, q4_lane_kv_arena,
+    q4_lane_parity_step, q4_lane_per_lane_bytes, q4_lane_plan_fits, q4_lane_plan_shortfall,
+    q4_lane_plan_total, q4_lane_shared_bytes, q4_lane_spec_io_bytes, q4_lane_state_arena,
+    q4_lanes_ok, q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter,
+    q4_mtp_draft_vocab_ok, q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok,
+    q4_mtp_slack_rows, q4_pin_k_admitted, q4_ple_advance, q4_ple_batch_bytes, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
-    q4_ple_layer_idx, q4_ple_shard_of, q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_proj_dim,
-    q4_qsa_gather_slots, q4_qsa_tail_len, q4_qsa_use_sparse, q4_vision_rope_hi,
+    q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
+    q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_gather_slots,
+    q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
+    LaneDrafter, List as VerifiedList,
 };
 
 /// Validated hyper-connection stream width (`hc_count * hidden`).
@@ -217,4 +224,275 @@ pub fn q4_vision_rope_hi_checked(
     lmax: u64,
 ) -> Option<u64> {
     q4_vision_rope_hi(prompt_len, max_new, margin, lmax)
+}
+
+/// Maps a classified `LaneDrafter` to `(has_drafter, drafter_batched)` capability flags
+/// consumed by `verified/qwen4_lanes.bend` (`q4_lanes_ok`).
+pub fn drafter_lane_caps(drafter: LaneDrafter) -> (bool, bool) {
+    match drafter {
+        LaneDrafter::LdNone => (false, false),
+        LaneDrafter::LdBatched => (true, true),
+        LaneDrafter::LdDSpine | LaneDrafter::LdOther => (true, false),
+    }
+}
+
+/// Verified check for whether a Qwen4-MoE configuration permits parallel batched lanes
+/// (`verified/qwen4_lanes.bend`: `q4_lanes_ok`).
+pub fn lanes_ok(
+    lanes_asked: bool,
+    cached: bool,
+    cache_batches: bool,
+    has_drafter: bool,
+    drafter_batched: bool,
+    shared_calib_state: bool,
+) -> bool {
+    q4_lanes_ok(
+        lanes_asked,
+        cached,
+        cache_batches,
+        has_drafter,
+        drafter_batched,
+        shared_calib_state,
+    )
+}
+
+/// Verified check for whether queue-ahead pipelining without reading `a_out`, `next_ids`, or
+/// live MTP gate decisions is permitted (`verified/qwen4_lanes.bend`: `q4_queue_ahead_ok`).
+pub fn queue_ahead_ok(has_ple: bool, has_live_gate: bool) -> bool {
+    q4_queue_ahead_ok(has_ple, has_live_gate)
+}
+
+/// Byte size of a concatenated BF16 `ple_emb` batch tensor (`verified/qwen4_lanes.bend`:
+/// `q4_ple_batch_bytes`), returning `None` on `u64` overflow.
+pub fn ple_batch_bytes(rows: u64, ple_dim: u64) -> Option<u64> {
+    q4_ple_batch_bytes(rows, ple_dim)
+}
+
+/// Byte offset of a slot slice after `prefix_rows` in a packed BF16 `ple_emb` buffer
+/// (`verified/qwen4_lanes.bend`: `q4_ple_slot_off`), returning `None` on `u64` overflow.
+pub fn ple_slot_off(prefix_rows: u64, ple_dim: u64) -> Option<u64> {
+    q4_ple_slot_off(prefix_rows, ple_dim)
+}
+
+/// Clamped token count to advance host `PleContext` after observing `a_out` across `slot_rows`
+/// (`verified/qwen4_lanes.bend`: `q4_ple_advance`), returning `None` on `u64` overflow.
+pub fn ple_advance(a_out: u64, slot_rows: u64) -> Option<u64> {
+    q4_ple_advance(a_out, slot_rows)
+}
+
+fn to_verified_nat_list(vals: &[u64]) -> VerifiedList<u64> {
+    let mut out = VerifiedList::Nil;
+    for &v in vals.iter().rev() {
+        out = VerifiedList::Con(v, Box::new(out));
+    }
+    out
+}
+
+/// Verify row count `T` for a Qwen4 slot under MTP-gate width control, bounded by
+/// `planned` compiled widths, `max_slots`, and remaining context `lmax - cursor`
+/// (`verified/qwen4_lanes.bend`: `q4_gate_slot_rows`).
+pub fn gate_slot_rows(
+    agree: bool,
+    narrow_k: u64,
+    wide_k: u64,
+    planned: &[u64],
+    max_slots: u64,
+    cursor: u64,
+    lmax: u64,
+) -> u64 {
+    q4_gate_slot_rows(
+        agree,
+        narrow_k,
+        wide_k,
+        to_verified_nat_list(planned),
+        max_slots,
+        cursor,
+        lmax,
+    )
+}
+
+/// Whether `pin_k` matches at least one compiled speculative width `w = 1 + pin_k` in
+/// `batch_widths` (`verified/qwen4_lanes.bend`: `q4_pin_k_admitted`).
+pub fn pin_k_admitted(pin_k: u64, batch_widths: &[u64]) -> bool {
+    q4_pin_k_admitted(pin_k, to_verified_nat_list(batch_widths))
+}
+
+/// Recurrent-state buffer parity (`0` or `1`) after a step: flips iff `participated`
+/// (`verified/qwen4_lanes.bend`: `q4_lane_parity_step`).
+pub fn lane_parity_step(participated: bool, parity: u64) -> u64 {
+    q4_lane_parity_step(participated, parity)
+}
+
+/// Per-lane HBM bytes (`kv + state + drafter_kv`), returning `None` on `u64` overflow
+/// (`verified/qwen4_lanes.bend`: `q4_lane_per_lane_bytes`).
+pub fn lane_per_lane_bytes(
+    kv_bytes: u64,
+    state_bytes: u64,
+    drafter_kv_bytes: u64,
+) -> Option<u64> {
+    q4_lane_per_lane_bytes(kv_bytes, state_bytes, drafter_kv_bytes)
+}
+
+/// Verified Qwen4 KV arena bytes (`n_lanes * (target_kv + drafter_kv) + df_nofix_extra`),
+/// returning `None` on `u64` overflow (`verified/qwen4_lanes.bend`: `q4_lane_kv_arena`).
+pub fn lane_kv_arena(
+    n_lanes: u64,
+    target_kv: u64,
+    drafter_kv: u64,
+    df_nofix_extra: u64,
+) -> Option<u64> {
+    q4_lane_kv_arena(n_lanes, target_kv, drafter_kv, df_nofix_extra)
+}
+
+/// Verified Qwen4 recurrent-state checkpoint arena bytes (`n_lanes * per_lane_state`), returning
+/// `None` on `u64` overflow (`verified/qwen4_lanes.bend`: `q4_lane_state_arena`).
+pub fn lane_state_arena(n_lanes: u64, per_lane_state: u64) -> Option<u64> {
+    q4_lane_state_arena(n_lanes, per_lane_state)
+}
+
+/// Verified Qwen4 shared HBM bytes (`weights + scratch + df_nofix_extra + other`), returning
+/// `None` on `u64` overflow (`verified/qwen4_lanes.bend`: `q4_lane_shared_bytes`).
+pub fn lane_shared_bytes(
+    weights: u64,
+    scratch: u64,
+    df_nofix_extra: u64,
+    other: u64,
+) -> Option<u64> {
+    q4_lane_shared_bytes(weights, scratch, df_nofix_extra, other)
+}
+
+/// Total HBM bytes across `n_lanes` lanes and `shared_bytes`, returning `None` on `u64` overflow
+/// (`verified/qwen4_lanes.bend`: `q4_lane_plan_total`).
+pub fn lane_plan_total(n_lanes: u64, per_lane_bytes: u64, shared_bytes: u64) -> Option<u64> {
+    q4_lane_plan_total(n_lanes, per_lane_bytes, shared_bytes)
+}
+
+/// Whether the planned `n_lanes` HBM footprint fits within `usable`
+/// (`verified/qwen4_lanes.bend`: `q4_lane_plan_fits`).
+pub fn lane_plan_fits(n_lanes: u64, per_lane_bytes: u64, shared_bytes: u64, usable: u64) -> bool {
+    q4_lane_plan_fits(n_lanes, per_lane_bytes, shared_bytes, usable)
+}
+
+/// HBM deficit in bytes (`0` when fitting), returning `None` on `u64` overflow
+/// (`verified/qwen4_lanes.bend`: `q4_lane_plan_shortfall`).
+pub fn lane_plan_shortfall(
+    n_lanes: u64,
+    per_lane_bytes: u64,
+    shared_bytes: u64,
+    usable: u64,
+) -> Option<u64> {
+    q4_lane_plan_shortfall(n_lanes, per_lane_bytes, shared_bytes, usable)
+}
+
+/// Verified extra `df_nofix` KV-arena bytes across extra lanes `1..n_lanes`, returning `None` on
+/// `u64` overflow (`verified/qwen4_lanes.bend`: `q4_df_nofix_extra_bytes`).
+pub fn df_nofix_extra_bytes(has_df2: bool, n_lanes: u64, unit: u64) -> Option<u64> {
+    q4_df_nofix_extra_bytes(has_df2, n_lanes, unit)
+}
+
+/// Sticky stream drain poison transition (`verified/qwen4_lanes.bend`: `q4_drain_poison_next`).
+pub fn drain_poison_next(poisoned: bool, drain_ok: bool) -> bool {
+    q4_drain_poison_next(poisoned, drain_ok)
+}
+
+/// Verified shared fixed batched IO bytes across `n_lanes` (`verified/qwen4_lanes.bend`:
+/// `q4_lane_fixed_io_bytes`), returning `None` on `u64` overflow.
+pub fn lane_fixed_io_bytes(
+    n_lanes: u64,
+    shared_bytes: u64,
+    per_lane_bytes: u64,
+) -> Option<u64> {
+    q4_lane_fixed_io_bytes(n_lanes, shared_bytes, per_lane_bytes)
+}
+
+/// Verified total speculative step IO bytes across `n_lanes` (`verified/qwen4_lanes.bend`:
+/// `q4_lane_spec_io_bytes`), returning `None` on `u64` overflow.
+pub fn lane_spec_io_bytes(
+    n_lanes: u64,
+    has_draft: bool,
+    per_lane_bytes: u64,
+) -> Option<u64> {
+    q4_lane_spec_io_bytes(n_lanes, has_draft, per_lane_bytes)
+}
+
+/// Verified PLE prefix row accumulation (`prefix + rows`), returning `None` on `u64` overflow
+/// (`verified/qwen4_lanes.bend`: `q4_ple_prefix_add`).
+pub fn ple_prefix_add(prefix: u64, rows: u64) -> Option<u64> {
+    q4_ple_prefix_add(prefix, rows)
+}
+
+/// Verified aligned staging offset after a `total_bytes` transfer at `off`, returning `None` on
+/// `u64` overflow (`verified/qwen4_lanes.bend`: `q4_ple_stage_next_off`).
+pub fn ple_stage_next_off(off: u64, total_bytes: u64, align: u64) -> Option<u64> {
+    q4_ple_stage_next_off(off, total_bytes, align)
+}
+
+/// Whether advancing the pinned PLE staging cursor past `[off, off + total_bytes)` with
+/// alignment `align` fits inside buffer capacity `cap` (`verified/qwen4_lanes.bend`:
+/// `q4_ple_stage_fits`). Returns `false` on `u64` overflow.
+pub fn ple_stage_fits(off: u64, total_bytes: u64, align: u64, cap: u64) -> bool {
+    q4_ple_stage_fits(off, total_bytes, align, cap).unwrap_or(false)
+}
+
+/// Verified active context row extent exposed to QSA step/prefill recipes
+/// (`verified/qwen4_lanes.bend`: `q4_active_ctx_rows`): `max(1, min(nch * chunk, lmax))`
+/// computed without `nch * chunk` overflow.
+pub fn active_ctx_rows(nch: u64, chunk: u64, lmax: u64) -> u64 {
+    q4_active_ctx_rows(nch, chunk, lmax)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_active_ctx_rows_bounds_and_overflow_safety() {
+        assert_eq!(active_ctx_rows(0, 0, 0), 1);
+        assert_eq!(active_ctx_rows(4, 0, 4096), 1);
+        assert_eq!(active_ctx_rows(0, 4096, 32_768), 1);
+        assert_eq!(active_ctx_rows(0, 4096, 0), 1);
+        assert_eq!(active_ctx_rows(2, 4096, 32_768), 8192);
+        assert_eq!(active_ctx_rows(8, 4096, 32_768), 32_768);
+        assert_eq!(active_ctx_rows(12, 4096, 32_768), 32_768);
+        assert_eq!(active_ctx_rows(u64::MAX, 4096, 32_768), 32_768);
+        assert_eq!(active_ctx_rows(u64::MAX, 4096, 0), 1);
+    }
+
+    #[test]
+    fn q4_drain_poison_and_io_layout_basics() {
+        assert!(!drain_poison_next(false, true));
+        assert!(drain_poison_next(false, false));
+        assert!(drain_poison_next(true, true));
+        assert!(drain_poison_next(true, false));
+
+        assert_eq!(lane_fixed_io_bytes(4, 1280, 768), Some(4352));
+        assert_eq!(lane_fixed_io_bytes(4, u64::MAX, 1), None);
+        assert_eq!(lane_spec_io_bytes(4, false, 999), Some(0));
+        assert_eq!(lane_spec_io_bytes(4, true, 2048), Some(8192));
+        assert_eq!(lane_spec_io_bytes(u64::MAX, true, 2), None);
+    }
+
+    #[test]
+    fn q4_pin_k_admitted_and_ple_stage_fits_boundaries() {
+        assert!(!pin_k_admitted(1, &[]));
+        assert!(!pin_k_admitted(0, &[2, 8]));
+        assert!(pin_k_admitted(1, &[2, 8]));
+        assert!(pin_k_admitted(7, &[2, 8]));
+        assert!(!pin_k_admitted(3, &[2, 8]));
+        assert!(pin_k_admitted(3, &[2, 4, 8]));
+        assert!(pin_k_admitted(3, &[4]));
+        assert!(!pin_k_admitted(u64::MAX, &[0, 2, 8]));
+        assert!(!pin_k_admitted(0, &[0, 2]));
+        assert!(pin_k_admitted(0, &[1]));
+
+        // Exact aligned fit is admitted; headroom above aligned boundary is admitted; exceeding by
+        // even 1 byte past aligned boundary is refused.
+        assert_eq!(ple_stage_next_off(0, 65, 64), Some(128));
+        assert!(ple_stage_fits(0, 65, 64, 128));
+        assert!(ple_stage_fits(0, 65, 64, 192));
+        assert!(!ple_stage_fits(0, 65, 64, 127));
+        assert!(!ple_stage_fits(0, 65, 64, 65));
+        assert!(ple_stage_fits(128, 64, 64, 192));
+        assert!(!ple_stage_fits(u64::MAX - 10, 20, 64, u64::MAX));
+    }
 }

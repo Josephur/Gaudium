@@ -1987,6 +1987,14 @@ pub struct Qwen3Engine {
 // behind a `Mutex` in the HTTP server) is safe because no handle is accessed concurrently.
 unsafe impl Send for Qwen3Engine {}
 
+impl Drop for Qwen3Engine {
+    fn drop(&mut self) {
+        if self.dev.sync_all().is_err() || self.dev.is_undrained() {
+            self.preserve_resources_for_teardown();
+        }
+    }
+}
+
 impl Qwen3Engine {
     /// Initializes the Gaudi 2 device, validates the model against the verified core, compiles/loads
     /// core recipes, plans & seals HBM arenas (`AllocGuard`), and uploads Safetensors weights.
@@ -3761,10 +3769,27 @@ impl Qwen3Engine {
         self.idle_save(waiting);
     }
 
+    /// Abandons pinned staging buffers, logprob ring, and vision host staging so `Drop` never
+    /// frees memory an unconfirmed stream may still reference, and marks `dev` undrained.
+    pub(super) fn preserve_resources_for_teardown(&mut self) {
+        self.dev.mark_undrained();
+        self.lp_ring.leak_for_device_teardown();
+        self.stage_io.leak_for_device_teardown();
+        if let Some(rt) = self.moe_slots.as_mut() {
+            rt.preserve_for_teardown();
+        }
+        if let Some(x) = self.xfer.as_mut() {
+            x.preserve_for_teardown();
+        }
+        if let Some(v) = self.vision.as_mut() {
+            v.preserve_for_teardown();
+        }
+    }
+
     /// The host-tier save of the active lane while the card is idle (`waiting`: requests that
     /// wait for the card; a save gives way to one).
     pub(super) fn idle_save(&mut self, waiting: &dyn Fn() -> u64) {
-        if !self.host.as_ref().is_some_and(|t| t.has_unsaved()) {
+        if self.dev.is_undrained() || !self.host.as_ref().is_some_and(|t| t.has_unsaved()) {
             return;
         }
         let mut stop = || !crate::verified::hc_idle_may_run(waiting());
@@ -3778,25 +3803,44 @@ impl Qwen3Engine {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        if let Err(e) = host_tier::save(self, &mut stop) {
-            eprintln!("[cache-ram] save failed: {e}");
+        let save_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host_tier::save(self, &mut stop)
+        }));
+        match save_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("[cache-ram] save failed: {e}");
+                if self.dev.is_undrained() {
+                    self.preserve_resources_for_teardown();
+                }
+            }
+            Err(panic) => {
+                if self.dev.sync_all().is_err() || self.dev.is_undrained() {
+                    self.preserve_resources_for_teardown();
+                }
+                std::panic::resume_unwind(panic);
+            }
         }
     }
 
     /// Before the card is released (idle release, another model, shutdown): everything the
     /// device holds for its prompt goes to the host-RAM tier, and every stream is drained.
     pub fn before_release(&mut self) {
-        // [lanes] every lane's share of the tier
-        let n = self.lanes.as_ref().map_or(1, |rt| rt.lanes());
-        for lane in 0..n {
-            if n > 1 {
-                lanes_rt::activate(self, lane);
-            }
-            if let Err(e) = host_tier::save(self, &mut || false) {
-                eprintln!("[cache-ram] save before the release failed: {e}");
+        if !self.dev.is_undrained() {
+            // [lanes] every lane's share of the tier
+            let n = self.lanes.as_ref().map_or(1, |rt| rt.lanes());
+            for lane in 0..n {
+                if n > 1 {
+                    lanes_rt::activate(self, lane);
+                }
+                if let Err(e) = host_tier::save(self, &mut || false) {
+                    eprintln!("[cache-ram] save before the release failed: {e}");
+                }
             }
         }
-        let _ = self.dev.sync_all();
+        if self.dev.sync_all().is_err() || self.dev.is_undrained() {
+            self.preserve_resources_for_teardown();
+        }
     }
 
     /// The host-RAM tier's measured rates, its sizes and what it did for the last request
@@ -3813,6 +3857,12 @@ impl Qwen3Engine {
     /// Serves the requests of `feed` in the engine's lanes (`lanes_rt`); an engine loaded with
     /// one lane runs them one at a time.
     pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
+        if self.dev.is_undrained() || self.stage_io.is_empty() {
+            return Err(
+                "Qwen3 engine is poisoned after an unconfirmed stream drain; reload the model"
+                    .into(),
+            );
+        }
         if self.lanes.is_some() {
             lanes_rt::serve(self, feed)
         } else {
@@ -4196,6 +4246,12 @@ impl Qwen3Engine {
         cancel: Option<&AtomicBool>,
         mut on_token: impl FnMut(i32),
     ) -> Result<Qwen3GenReport, String> {
+        if self.dev.is_undrained() || self.stage_io.is_empty() {
+            return Err(
+                "Qwen3 engine is poisoned after an unconfirmed stream drain; reload the model"
+                    .into(),
+            );
+        }
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
@@ -4282,14 +4338,30 @@ impl Qwen3Engine {
         if let Some(rt) = &self.moe_slots {
             rt.set_busy(true); // [moe] serve the slot gates without pause
         }
-        let res = self.run_generate_inner(
-            prompt_ids,
-            params,
-            &mut budget,
-            &is_eos,
-            &is_cancelled,
-            &mut watched,
-        );
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_generate_inner(
+                prompt_ids,
+                params,
+                &mut budget,
+                &is_eos,
+                &is_cancelled,
+                &mut watched,
+            )
+        }));
+        let res = match run_res {
+            Ok(r) => r,
+            Err(panic) => {
+                if let Some(rt) = &self.moe_slots {
+                    rt.set_busy(false);
+                }
+                self.breaker = None;
+                self.live.end_request();
+                if self.dev.sync_all().is_err() || self.dev.is_undrained() {
+                    self.preserve_resources_for_teardown();
+                }
+                std::panic::resume_unwind(panic);
+            }
+        };
         // [moe] a gate that gave up ran its layer on slots the host never filled
         let verbose = self.verbose;
         let res = match self.moe_slots.as_ref().map(|rt| {
@@ -4308,7 +4380,7 @@ impl Qwen3Engine {
         };
         // a request the breaker ended fails with its reason; a failure it did not cause (a launch,
         // a grammar or a capture error, ...) is recorded as the guard's fault event
-        let res = match (&breaker, res) {
+        let mut res = match (&breaker, res) {
             (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
             (Some(b), Err(e)) if !b.ended() => {
                 b.fault(&e);
@@ -4316,6 +4388,20 @@ impl Qwen3Engine {
             }
             (_, r) => r,
         };
+        if res.is_err() || self.dev.is_undrained() {
+            let drain_res = self.dev.sync_all();
+            if drain_res.is_err() || self.dev.is_undrained() {
+                self.preserve_resources_for_teardown();
+            }
+            res = match (res, drain_res) {
+                (Err(e), Err(se)) => Err(format!("{e}; stream drain failed ({se})")),
+                (Ok(_), Err(se)) => Err(format!("stream drain failed ({se})")),
+                (Ok(_), Ok(())) if self.dev.is_undrained() => {
+                    Err("Qwen3 engine is poisoned after an unconfirmed stream drain".into())
+                }
+                (r, Ok(())) => r,
+            };
+        }
         // the watcher is this request's only: the lane sessions' host-side row reads after it
         // must not see it (nor an end it reached)
         self.breaker = None;
@@ -4342,7 +4428,16 @@ impl Qwen3Engine {
         // [prefill] measurement of the half-layer recipe forms, once, after the first request
         if res.is_ok() && self.pf.opts.half_probe > 0 {
             let n = std::mem::take(&mut self.pf.opts.half_probe);
-            halfprobe::run(self, n)?;
+            if let Err(e) = halfprobe::run(self, n) {
+                let drain_res = self.dev.sync_all();
+                if drain_res.is_err() || self.dev.is_undrained() {
+                    self.preserve_resources_for_teardown();
+                }
+                return Err(match drain_res {
+                    Err(se) => format!("{e}; stream drain failed ({se})"),
+                    Ok(()) => e,
+                });
+            }
         }
         res
     }

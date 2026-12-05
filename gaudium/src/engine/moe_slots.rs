@@ -285,6 +285,7 @@ struct ThreadIo {
     api: Arc<SynapseApi>,
     d2h: SynStreamHandle,
     h2d: SynStreamHandle,
+    dev_undrained: Arc<AtomicBool>,
     poll: *mut u8,
     poll_bytes: usize,
     one: *mut u8,
@@ -308,10 +309,13 @@ impl ThreadIo {
 
     fn sync(&self, stream: SynStreamHandle) -> Result<(), String> {
         // SAFETY: a stream of this device, alive until the device is dropped after the join.
-        syn_check("synStreamSynchronize(moe slots)", unsafe {
+        let res = syn_check("synStreamSynchronize(moe slots)", unsafe {
             (self.api.syn_stream_synchronize)(stream)
-        })
-        .map_err(|e| e.to_string())
+        });
+        if res.is_err() {
+            self.dev_undrained.store(true, Ordering::Release);
+        }
+        res.map_err(|e| e.to_string())
     }
 }
 
@@ -326,14 +330,37 @@ struct LayerAddr {
 /// Host copies of every expert of the spilled layers, mapped for the device: layer `i`'s expert
 /// `e` is `e12` bytes of `EW12` at `(i * E + e) * (e12 + e3)`, then `e3` bytes of `EW3`.
 struct HostExperts {
-    map: AnonMap,
+    map: Option<AnonMap>,
     mapped: Vec<(*const u8, u64)>,
     api: Arc<SynapseApi>,
     dev_id: SynDeviceId,
     dev_open: Arc<AtomicBool>,
+    dev_undrained: Arc<AtomicBool>,
+    leaked: bool,
 }
 
 impl HostExperts {
+    fn as_ptr(&self) -> *const u8 {
+        self.map
+            .as_ref()
+            .map_or_else(|| std::ptr::NonNull::<u8>::dangling().as_ptr(), AnonMap::as_ptr)
+    }
+
+    fn as_mut_slice(&mut self) -> Result<&mut [u8], String> {
+        self.map.as_mut().map(AnonMap::as_mut_slice).ok_or_else(|| {
+            "moe cache: host expert store is unavailable after an unconfirmed drain".into()
+        })
+    }
+
+    fn leak_for_device_teardown(&mut self) {
+        self.leaked = true;
+        if let Some(m) = self.map.take() {
+            // Keep the virtual mapping live until context teardown rather than unmapping host
+            // memory while an unconfirmed DMA may still read it.
+            std::mem::forget(m);
+        }
+    }
+
     /// `stride`: bytes of one expert (both of its slices); a copy reads one expert, and a copy
     /// must lie inside one mapping, so every piece holds whole experts.
     fn new(dev: &HpuDevice, bytes: u64, stride: u64) -> Result<Self, String> {
@@ -351,21 +378,29 @@ impl HostExperts {
         let mapped = unsafe { dev.host_map_extents(map.as_ptr(), &extents, "the MoE expert store") }
             .map_err(|e| format!("map the MoE expert store for the device: {e}"))?;
         Ok(Self {
-            map,
+            map: Some(map),
             mapped,
             api: Arc::clone(dev.api()),
             dev_id: dev.device_id(),
             dev_open: dev.open_flag(),
+            dev_undrained: dev.undrained_flag(),
+            leaked: false,
         })
     }
 }
 
 impl Drop for HostExperts {
     fn drop(&mut self) {
+        if self.leaked || self.dev_undrained.load(Ordering::Acquire) {
+            if let Some(m) = self.map.take() {
+                std::mem::forget(m);
+            }
+            return;
+        }
         if self.dev_open.load(Ordering::Acquire) {
             for &(p, _) in &self.mapped {
-                // SAFETY: mapped in `new`; no copy reads it now (`SlotRt` joined its thread and
-                // synchronized its streams first).
+                // SAFETY: mapped in `new`; `SlotRt` joined its thread and confirmed streams drained
+                // before `HostExperts` drops.
                 unsafe {
                     (self.api.syn_host_unmap)(self.dev_id, p as *const std::ffi::c_void);
                 }
@@ -419,6 +454,7 @@ pub struct SlotRt {
     host: HostExperts,
     h2d: SynStreamHandle,
     d2h: SynStreamHandle,
+    dev_undrained: Arc<AtomicBool>,
     api: Arc<SynapseApi>,
 }
 
@@ -463,7 +499,7 @@ impl SlotRt {
             ));
         }
         let ls = self.plan.store_layers();
-        let dst = self.host.map.as_mut_slice();
+        let dst = self.host.as_mut_slice()?;
         let stride = e12 + e3;
         for e in 0..ne {
             let rec = store_off(li as u64, ls, e, ne, stride)?;
@@ -545,6 +581,7 @@ impl SlotRt {
             host,
             h2d,
             d2h,
+            dev_undrained: dev.undrained_flag(),
             api: Arc::clone(dev.api()),
         })
     }
@@ -590,6 +627,7 @@ impl SlotRt {
             api: Arc::clone(&self.api),
             d2h: self.d2h,
             h2d: self.h2d,
+            dev_undrained: Arc::clone(&self.dev_undrained),
             poll: self._poll_buf.as_mut_ptr(),
             poll_bytes: blk_elems * 4 * self.layers.len(),
             one: self._one_buf.as_mut_ptr(),
@@ -602,7 +640,7 @@ impl SlotRt {
             addr: self.addr.clone(),
             region: a.gate_region,
             blk_elems,
-            host: self.host.map.as_ptr() as usize,
+            host: self.host.as_ptr() as usize,
             ctl: self.ctl,
             store_layers: self.plan.store_layers(),
             ne: self.plan.n_experts,
@@ -702,7 +740,10 @@ impl SlotRt {
         let mut stage_of = vec![-1i64; ne];
         let mut staged = 0u64;
         let stride = self.plan.e12 + self.plan.e3;
-        let base = self.host.map.as_ptr();
+        if self.dev_undrained.load(Ordering::Acquire) {
+            return Err("moe cache: host expert store is unavailable after an unconfirmed drain".into());
+        }
+        let base = self.host.as_ptr();
         let mut sid = Vec::with_capacity(n);
         for &id in &ids {
             let e = usize::try_from(id)
@@ -812,7 +853,10 @@ impl SlotRt {
         let ne = self.plan.n_experts;
         let (e12, e3) = (self.plan.e12, self.plan.e3);
         let ls = self.plan.store_layers();
-        let base = self.host.map.as_ptr();
+        if self.dev_undrained.load(Ordering::Acquire) {
+            return Err("moe cache: host expert store is unavailable after an unconfirmed drain".into());
+        }
+        let base = self.host.as_ptr();
         let books = self.shared.books.lock().map_err(|_| "moe cache: book lock poisoned")?;
         let book = &books[li];
         let mut table = Vec::with_capacity(ne as usize);
@@ -865,6 +909,17 @@ impl SlotRt {
         st.stage_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(staged)
     }
+    /// Abandons all pinned buffers and mapped expert store when stream drainage is unconfirmed so
+    /// `Drop` never calls `synHostFree`, `synHostUnmap`, or `munmap` ahead of context teardown.
+    pub fn preserve_for_teardown(&mut self) {
+        self.dev_undrained.store(true, Ordering::Release);
+        self.rid_buf.leak_for_device_teardown();
+        self.ctl_buf.leak_for_device_teardown();
+        self._poll_buf.leak_for_device_teardown();
+        self._one_buf.leak_for_device_teardown();
+        self._table_buf.leak_for_device_teardown();
+        self.host.leak_for_device_teardown();
+    }
 }
 
 impl Drop for SlotRt {
@@ -875,10 +930,13 @@ impl Drop for SlotRt {
         }
         // No fill is in flight any more: let any gate that still waits go, so the steps behind
         // it drain when the device is dropped (their tokens are no longer read).
-        if self.ctl != 0 {
+        if self.ctl != 0
+            && !self.ctl_buf.is_empty()
+            && !self.dev_undrained.load(Ordering::Acquire)
+        {
             self.ctl_buf.as_mut_slice()[..4].copy_from_slice(&GATE_RELEASE.to_le_bytes());
             // SAFETY: the pinned control buffer of this device to the control word it planned;
-            // the stream is synchronized below, before the buffer is freed.
+            // the stream is synchronized below before buffers are freed or preserved.
             unsafe {
                 (self.api.syn_mem_copy_async)(
                     self.h2d,
@@ -889,11 +947,19 @@ impl Drop for SlotRt {
                 );
             }
         }
+        let mut all_ok = true;
         for s in [self.h2d, self.d2h] {
             // SAFETY: streams of the device, which is dropped after this runtime.
-            unsafe {
-                (self.api.syn_stream_synchronize)(s);
+            let st = unsafe { (self.api.syn_stream_synchronize)(s) };
+            if st != crate::synapse::ffi::SYN_SUCCESS {
+                all_ok = false;
             }
+        }
+        if crate::core::qwen4::drain_poison_next(
+            self.dev_undrained.load(Ordering::Acquire),
+            all_ok,
+        ) {
+            self.preserve_for_teardown();
         }
     }
 }
@@ -980,8 +1046,11 @@ fn fail(cx: &ServiceCtx, e: String) {
     }
     cx.sh.failed.store(true, Ordering::Release);
     let io = &cx.io;
-    let _ = io.sync(io.h2d);
-    // SAFETY: the pinned table buffer's first word; nothing else is in flight on this stream.
+    if io.sync(io.h2d).is_err() || io.dev_undrained.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the pinned table buffer's first word; H2D just synchronized cleanly so no earlier
+    // transfer still reads it.
     unsafe {
         std::ptr::copy_nonoverlapping(GATE_RELEASE.to_le_bytes().as_ptr(), io.table_buf, 4);
     }
@@ -1079,4 +1148,151 @@ fn serve(cx: &ServiceCtx, li: usize, tick: u64) -> Result<(), String> {
     st.fills.fetch_add(jobs.len() as u64, Ordering::Relaxed);
     st.serve_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_rt_drop_preserves_pinned_and_host_store_on_drain_failure() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+        use crate::synapse::ffi::SYN_FAIL;
+
+        let api = mock_api();
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(5, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let dev = mock_device(Arc::clone(&api), 0);
+        let h2d = 5usize as SynStreamHandle;
+        let d2h = 6usize as SynStreamHandle;
+        let len = AnonMap::mapped_len(4096);
+        let mut leave = crate::hostmem::Admitted::ask(len, u64::MAX).unwrap();
+        let map = AnonMap::new(len, &mut leave).unwrap();
+        let mapped = unsafe { dev.host_map_extents(map.as_ptr(), &[len], "test") }.unwrap();
+        let host = HostExperts {
+            map: Some(map),
+            mapped,
+            api: Arc::clone(&api),
+            dev_id: dev.device_id(),
+            dev_open: dev.open_flag(),
+            dev_undrained: dev.undrained_flag(),
+            leaked: false,
+        };
+        let rt = SlotRt {
+            plan: SlotPlan {
+                plan: MsPlan::MsRefused,
+                n_layers: 1,
+                n_experts: 1,
+                e12: 64,
+                e3: 64,
+                need: 1,
+                rows: 1,
+            },
+            layers: vec![0],
+            addr: Vec::new(),
+            stage_ew12: 0,
+            stage_ew3: 0,
+            ctl: 0x1000,
+            shared: Arc::new(Shared {
+                books: Mutex::new(Vec::new()),
+                failed: Arc::new(AtomicBool::new(false)),
+                stop: AtomicBool::new(false),
+                busy: AtomicBool::new(false),
+                fatal: Mutex::new(None),
+                stats: SlotStats::default(),
+            }),
+            last_report: Mutex::new([0; 5]),
+            thread: None,
+            rid_buf: dev.alloc_pinned(64).unwrap(),
+            ctl_buf: dev.alloc_pinned(64).unwrap(),
+            _poll_buf: dev.alloc_pinned(64).unwrap(),
+            _one_buf: dev.alloc_pinned(64).unwrap(),
+            _table_buf: dev.alloc_pinned(64).unwrap(),
+            host,
+            h2d,
+            d2h,
+            dev_undrained: dev.undrained_flag(),
+            api,
+        };
+        drop(rt);
+        assert!(dev.is_undrained());
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.host_unmaps, 0);
+            st.fail_stream_sync.clear();
+        });
+        drop(dev);
+    }
+
+    #[test]
+    fn worker_fail_skips_table_buf_overwrite_and_dma_when_h2d_sync_fails() {
+        use crate::synapse::device::tests::{mock_api, MockLog, MOCK};
+        use crate::synapse::ffi::SYN_FAIL;
+
+        let api = mock_api();
+        let make_ctx = |table_buf: &mut [u8; 16], dev_undrained: Arc<AtomicBool>| ServiceCtx {
+            io: ThreadIo {
+                api: Arc::clone(&api),
+                d2h: 6usize as SynStreamHandle,
+                h2d: 5usize as SynStreamHandle,
+                dev_undrained,
+                poll: std::ptr::null_mut(),
+                poll_bytes: 0,
+                one: std::ptr::null_mut(),
+                table_buf: table_buf.as_mut_ptr(),
+                table_cap: 4,
+            },
+            sh: Arc::new(Shared {
+                books: Mutex::new(Vec::new()),
+                failed: Arc::new(AtomicBool::new(false)),
+                stop: AtomicBool::new(false),
+                busy: AtomicBool::new(false),
+                fatal: Mutex::new(None),
+                stats: SlotStats::default(),
+            }),
+            addr: Vec::new(),
+            region: 0,
+            blk_elems: 0,
+            host: 0,
+            ctl: 0x1000,
+            store_layers: 1,
+            ne: 1,
+            slots: 1,
+            e12: 64,
+            e3: 64,
+        };
+
+        // Case 1: H2D sync fails -> leaves `table_buf` untouched, queues no DMA, marks undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(5, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let sentinel = 0xAA55_AA55u32.to_le_bytes();
+        let mut table1 = [0u8; 16];
+        table1[..4].copy_from_slice(&sentinel);
+        let undrained1 = Arc::new(AtomicBool::new(false));
+        let cx1 = make_ctx(&mut table1, Arc::clone(&undrained1));
+        fail(&cx1, "simulated h2d fail".into());
+        assert!(cx1.sh.failed.load(Ordering::Acquire));
+        assert!(undrained1.load(Ordering::Acquire));
+        assert_eq!(&table1[..4], &sentinel);
+        MOCK.with(|m| assert_eq!(m.borrow().mem_copy_calls, 0));
+
+        // Case 2: clean H2D sync -> writes `GATE_RELEASE`, queues one DMA, leaves undrained false.
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let mut table2 = [0u8; 16];
+        table2[..4].copy_from_slice(&sentinel);
+        let undrained2 = Arc::new(AtomicBool::new(false));
+        let cx2 = make_ctx(&mut table2, Arc::clone(&undrained2));
+        fail(&cx2, "simulated clean stop".into());
+        assert!(cx2.sh.failed.load(Ordering::Acquire));
+        assert!(!undrained2.load(Ordering::Acquire));
+        assert_eq!(&table2[..4], &GATE_RELEASE.to_le_bytes());
+        MOCK.with(|m| assert_eq!(m.borrow().mem_copy_calls, 1));
+    }
 }

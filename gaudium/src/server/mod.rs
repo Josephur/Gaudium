@@ -1688,6 +1688,14 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
+    } else if spec.family == ModelFamily::Qwen4Moe {
+        if !moe.asked {
+            "parallel lanes disabled by --moe-lanes <id>=off"
+        } else if moe.cached {
+            "Qwen4-MoE refuses --moe-cache-mb with parallel lanes"
+        } else {
+            "its drafter has no batched steps yet"
+        }
     } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
          its MTP head or a DFlash2 drafter, and without host-spilled expert slots"
