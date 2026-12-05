@@ -595,6 +595,7 @@ mod tests {
             routed: true,
             cached: false,
             cache_batches: true,
+            serial_only: false,
         };
         // K=0 and batched drafters (MTP / DFlash2) get lanes on MoE; DSpine and Other do not.
         for d in [LaneDrafter::LdNone, LaneDrafter::LdBatched] {

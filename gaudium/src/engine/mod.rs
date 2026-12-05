@@ -322,6 +322,9 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         qwen3::Qwen3Engine::hbm_bytes(self)
     }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        qwen3::Qwen3Engine::teardown_status(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -406,6 +409,9 @@ impl GenEngine for gemma4::Gemma4Engine {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         gemma4::Gemma4Engine::hbm_bytes(self)
+    }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        gemma4::Gemma4Engine::teardown_status(self)
     }
     fn generate_cancellable(
         &mut self,
@@ -535,6 +541,8 @@ pub struct MoeLanes {
     pub cached: bool,
     /// The expert cache keeps every expert on the card without host slots (`moe_pack::tier_batches`).
     pub cache_batches: bool,
+    /// Load requires serial execution (e.g., calibration or single-stream debug/verification flags).
+    pub serial_only: bool,
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
@@ -550,7 +558,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             LdBatched => (true, true),
             LdDSpine | LdOther => (true, false),
         };
-        return ikl_lanes_ok(moe.asked, false, has_mtp, mtp_batches);
+        return ikl_lanes_ok(moe.asked, moe.serial_only, has_mtp, mtp_batches);
     }
     matches!(
         spec.family,
@@ -818,6 +826,12 @@ mod tests {
             let optout = MoeLanes::default();
             assert!(!lanes_supported(&spec, optout, LaneDrafter::LdNone));
             assert!(!lanes_supported(&spec, optout, LaneDrafter::LdBatched));
+            let serial = MoeLanes {
+                serial_only: true,
+                ..asked
+            };
+            assert!(!lanes_supported(&spec, serial, LaneDrafter::LdNone));
+            assert!(!lanes_supported(&spec, serial, LaneDrafter::LdBatched));
         }
     }
 }

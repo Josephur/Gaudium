@@ -452,6 +452,7 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
                     cfg.moe_cache_tier,
                     cfg.moe_cache_mb,
                 ),
+                serial_only: false,
             },
             lane_drafter,
         ),
@@ -2131,17 +2132,14 @@ impl Qwen3Engine {
         } else {
             None
         };
-        let mut dev_opt = if plan_only {
+        let dev_opt = if plan_only {
             None
         } else {
             Some(
-                HpuDevice::open_gaudi2(Arc::clone(&api))
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
-        if let (Some(dev), Some(slot)) = (dev_opt.as_mut(), &cfg.teardown_err) {
-            dev.set_teardown_slot(Arc::clone(slot));
-        }
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
@@ -3736,6 +3734,11 @@ impl Qwen3Engine {
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes
+    }
+
+    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
+    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        Some(self.dev.teardown_status_handle())
     }
 
     /// [fp8 hook] The activation-scale table of a calibration load (`Qwen3Config::fp8_calibrate`).

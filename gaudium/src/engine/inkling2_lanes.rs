@@ -14,10 +14,10 @@ use crate::core::lanes::{batch_chunks, run_done, step_chunks, LaneTable, Offer};
 use crate::engine::sampler::{append_sampler_as, is_sampler_param, SamplerAt, SAMP_F, SAMP_I, SAMP_RSEL};
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::verified::{
-    ikl_batch_routed_rows_ok, ikl_lane_bytes, ikl_lanes_fit, ikl_lanes_shortfall,
-    ikl_lanes_total, ikr_plan_len, ln_lane_cursor_next, ln_lanes_fit, ln_spec_batched,
-    mtp_ctx_chunks, mtp_ctx_seen, mtp_frnn_row, pen_path_allowed, sampling_request_admitted,
-    MtpW,
+    ikl_batch_routed_rows_ok, ikl_lane_bytes, ikl_lane_io_arena, ikl_lane_kv_arena,
+    ikl_lane_ring_arena, ikl_lanes_fit, ikl_lanes_shortfall, ikl_lanes_total, ikr_plan_len,
+    ln_lane_cursor_next, ln_lanes_fit, ln_spec_batched, mtp_ctx_chunks, mtp_ctx_seen, mtp_frnn_row,
+    pen_path_allowed, sampling_request_admitted, MtpW,
 };
 
 /// Slot tensor name prefix (`s0_`, `s1_`, ...).
@@ -1357,12 +1357,18 @@ pub(super) struct IkLanePlan {
     pub routed_plan_cap: u64,
     /// Per-lane aligned global KV caches (`plan.kv` + global `mts_L*`).
     pub global_kv_bytes: u64,
+    /// Per-lane aligned trunk sliding/conv rings (`plan.rings`).
+    pub trunk_rings_bytes: u64,
     /// Per-lane aligned sliding/conv/drafter-ring buffers (`plan.rings` + windowed `mts_L*`).
     pub rings_bytes: u64,
     /// Per-lane non-ring drafter state (`mt_c3`).
     pub mtp_state_bytes: u64,
-    /// Per-lane aligned I/O buffers (`cursor`, `samp_{f,i}`, `mt_{anchor,fidx,ctl,drafts}`).
-    pub io_bytes: u64,
+    /// Exact verified per-lane KV arena size (`ikl_lane_kv_arena`).
+    pub kv_arena_bytes: u64,
+    /// Exact verified per-lane ring arena size (`ikl_lane_ring_arena`).
+    pub ring_arena_bytes: u64,
+    /// Exact verified per-lane I/O and drafter-scratch arena size (`ikl_lane_io_arena`).
+    pub io_arena_bytes: u64,
     /// Exact verified footprint of one lane (`ikl_lane_bytes`).
     pub lane_bytes: u64,
     /// Aligned shared buffers outside all lanes (`shared` in `ikl_lanes_total`).
@@ -1437,14 +1443,26 @@ impl IkLanePlan {
                 }
             }
         }
+        let trunk_kv_bytes = p.kv_bytes();
+        let drafter_kv_bytes = mtp.map(|(mp, _)| mp.state_bytes()).unwrap_or(0);
+        let kv_arena_bytes = ikl_lane_kv_arena(trunk_kv_bytes, drafter_kv_bytes)
+            .ok_or_else(|| "Inkling 2 per-lane KV arena overflows u64".to_string())?;
         let global_kv_bytes = sum_aligned(
             p.kv.values()
                 .copied()
                 .chain(mtp_global_state.values().copied()),
         )?;
+        if global_kv_bytes.checked_add(mp_rings_bytes) != Some(kv_arena_bytes) {
+            return Err(format!(
+                "Inkling 2 KV arena mismatch: global={global_kv_bytes} + mp_rings={mp_rings_bytes} != kv_arena={kv_arena_bytes}"
+            ));
+        }
         let trunk_rings_bytes = p.ring_bytes();
         let rings_bytes = crate::verified::ikh_bytes_add(trunk_rings_bytes, mp_rings_bytes)
             .ok_or_else(|| "lane ring bytes overflow".to_string())?;
+        let snap_bytes = if snap_on { rings_bytes } else { 0 };
+        let ring_arena_bytes = ikl_lane_ring_arena(trunk_rings_bytes, snap_on, snap_bytes)
+            .ok_or_else(|| "Inkling 2 per-lane ring arena overflows u64".to_string())?;
 
         // Per-lane MTP `mt_c3` and shared MTP acts.
         let mut mtp_shared_acts = BTreeMap::new();
@@ -1473,8 +1491,26 @@ impl IkLanePlan {
             io_items.push(("mt_drafts".to_string(), 4 * (g.c.block - 1)));
         }
         let io_bytes = sum_aligned(io_items.iter().map(|&(_, b)| b))?;
-        let lane_bytes = ikl_lane_bytes(global_kv_bytes, rings_bytes, snap_on, mtp_state_bytes, io_bytes)
-            .ok_or_else(|| "Inkling 2 per-lane HBM footprint overflows u64".to_string())?;
+        let io_arena_bytes = ikl_lane_io_arena(mtp_state_bytes, io_bytes)
+            .ok_or_else(|| "Inkling 2 per-lane I/O arena overflows u64".to_string())?;
+        let lane_bytes = ikl_lane_bytes(
+            trunk_kv_bytes,
+            drafter_kv_bytes,
+            trunk_rings_bytes,
+            snap_on,
+            snap_bytes,
+            mtp_state_bytes,
+            io_bytes,
+        )
+        .ok_or_else(|| "Inkling 2 per-lane HBM footprint overflows u64".to_string())?;
+        let arena_sum = kv_arena_bytes
+            .checked_add(ring_arena_bytes)
+            .and_then(|s| s.checked_add(io_arena_bytes));
+        if arena_sum != Some(lane_bytes) {
+            return Err(format!(
+                "Inkling 2 per-lane arena conservation mismatch: sum={arena_sum:?} != lane_bytes={lane_bytes}"
+            ));
+        }
 
         // Batched step shared I/O + taps (keep names excluding per-slot & weights & samp_rsel).
         let mut batched_shared_acts = BTreeMap::new();
@@ -1538,9 +1574,12 @@ impl IkLanePlan {
             snap_on,
             routed_plan_cap,
             global_kv_bytes,
+            trunk_rings_bytes,
             rings_bytes,
             mtp_state_bytes,
-            io_bytes,
+            kv_arena_bytes,
+            ring_arena_bytes,
+            io_arena_bytes,
             lane_bytes,
             shared_bytes: shared,
             batched_shared_acts,
@@ -2851,14 +2890,89 @@ fn step_mtp_group(
     Ok(())
 }
 
+fn needs_serial_fallback(samp_ready: bool, sampled: bool) -> bool {
+    !sampling_request_admitted(samp_ready, sampled)
+}
+
+fn run_serial_job(
+    eng: &mut Inkling2Engine,
+    feed: &mut dyn LaneFeed,
+    runs: &[Option<Run>],
+    job: LaneJob,
+) -> Result<(), String> {
+    let exclusive = job.exclusive();
+    let LaneJob {
+        id,
+        prompt,
+        params,
+        images,
+        cancel,
+        mut out,
+    } = job;
+    let prompt_tokens = prompt.len() as u64;
+    activate(eng, 0);
+    eng.lanes
+        .as_mut()
+        .expect("lanes")
+        .table
+        .admit(0, true)
+        .map_err(|e| format!("lanes: {e}"))?;
+    let mut serial_view = view(eng.lanes.as_ref().expect("lanes"), runs);
+    serial_view[0] = LaneView {
+        state: "prefill",
+        job: Some(id),
+        prompt_tokens,
+        busy: true,
+        ..LaneView::default()
+    };
+    feed.lanes(&serial_view);
+    out(LaneOut::Started { lane: 0 });
+
+    let set = match images.filter(|v| !v.is_empty()) {
+        Some(im) => eng.set_request_images(im),
+        None => Ok(()),
+    };
+    let report = set.and_then(|()| {
+        eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
+            out(LaneOut::Token(t))
+        })
+    });
+    let drain_res = match &report {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
+            record_drain_result(eng.lanes.as_mut(), e, sync_res)
+        }
+    };
+    let req_ok = report.is_ok();
+    out(done_event(report, eng, exclusive));
+    {
+        let t = &mut eng.lanes.as_mut().expect("lanes").table;
+        if req_ok {
+            t.finish(0).map_err(|e| format!("lanes: {e}"))?;
+        } else {
+            t.fail(0).map_err(|e| format!("lanes: {e}"))?;
+        }
+        t.release(0).map_err(|e| format!("lanes: {e}"))?;
+    }
+    publish(eng, feed, runs);
+    drain_res
+}
+
 /// Runs the lane session against `feed` until all queued work drains and `feed.head(true)` returns `End`.
 pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
     check_unpoisoned(eng.is_poisoned())?;
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
-    let mut res = serve_loop(eng, feed, &mut runs);
+    let mut pending_serial: Option<LaneJob> = None;
+    let mut res = serve_loop(eng, feed, &mut runs, &mut pending_serial);
     if let Err(e) = &res {
         let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
+        if let Some(job) = pending_serial.take() {
+            let exclusive = job.exclusive();
+            let mut out = job.out;
+            out(done_event(Err(e.clone()), eng, exclusive));
+        }
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
@@ -2885,13 +2999,24 @@ fn serve_loop(
     eng: &mut Inkling2Engine,
     feed: &mut dyn LaneFeed,
     runs: &mut [Option<Run>],
+    pending_serial: &mut Option<LaneJob>,
 ) -> Result<(), String> {
     loop {
+        if eng.lanes.as_ref().expect("lanes").table.busy() == 0 {
+            if let Some(job) = pending_serial.take() {
+                run_serial_job(eng, feed, runs, job)?;
+                continue;
+            }
+        }
+
         // 1. Admission loop.
-        loop {
+        while pending_serial.is_none() {
             let idle = eng.lanes.as_ref().expect("lanes").table.busy() == 0;
             let exclusive = match feed.head(idle) {
-                FeedHead::End => return Ok(()),
+                FeedHead::End => {
+                    debug_assert!(pending_serial.is_none());
+                    return Ok(());
+                }
                 FeedHead::Empty => break,
                 FeedHead::Job { exclusive } => exclusive,
             };
@@ -2905,6 +3030,15 @@ fn serve_loop(
                 break;
             }
             let Some(job) = feed.take() else { break };
+            let sampled = job.params.temperature > 0.0;
+            if needs_serial_fallback(eng.samp_ready, sampled) {
+                if eng.lanes.as_ref().expect("lanes").table.busy() == 0 {
+                    run_serial_job(eng, feed, runs, job)?;
+                    break;
+                }
+                *pending_serial = Some(job);
+                break;
+            }
             let lane = {
                 let rt = eng.lanes.as_ref().expect("lanes");
                 rt.table.route(|i| lane_offer(eng, i, &job))
@@ -3325,8 +3459,21 @@ mod tests {
                 lp_snap.lane_bytes - lp_nosnap.lane_bytes,
                 lp_snap.rings_bytes
             );
+            assert_eq!(
+                lp_snap.ring_arena_bytes - lp_nosnap.ring_arena_bytes,
+                lp_snap.rings_bytes
+            );
+            assert_eq!(
+                lp_snap.ring_arena_bytes,
+                lp_snap.trunk_rings_bytes + lp_snap.rings_bytes
+            );
+            assert_eq!(lp_nosnap.ring_arena_bytes, lp_nosnap.trunk_rings_bytes);
 
             for lp in [&lp_snap, &lp_nosnap] {
+                assert_eq!(
+                    lp.kv_arena_bytes + lp.ring_arena_bytes + lp.io_arena_bytes,
+                    lp.lane_bytes
+                );
                 let ledger = lp.record_ledger(&p, ws, None, Some((&mp, &g)));
                 let report = super::super::build_mem_report_with_lanes(
                     &p,
@@ -3592,5 +3739,13 @@ mod tests {
         // Prior poison stays sticky even if a later call passes `Ok(())`.
         assert!(record_drain_result(Some(&mut rt), "later check", Ok(())).is_ok());
         assert!(rt.drain_failed);
+    }
+
+    #[test]
+    fn needs_serial_fallback_only_when_sampled_without_card_sampler() {
+        assert!(!needs_serial_fallback(false, false));
+        assert!(needs_serial_fallback(false, true));
+        assert!(!needs_serial_fallback(true, false));
+        assert!(!needs_serial_fallback(true, true));
     }
 }

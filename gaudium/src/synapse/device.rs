@@ -133,12 +133,25 @@ impl HpuDevice {
     /// Initializes SynapseAI, acquires one Intel Gaudi 2 card (with retry loop under transient
     /// driver ENOMEM), and creates the 4 generic streams (`compute`, `compute2`, `h2d`, `d2h`).
     pub fn open_gaudi2(api: Arc<SynapseApi>) -> Result<Self, SynapseError> {
+        Self::open_gaudi2_with_teardown(api, None)
+    }
+
+    /// Initializes SynapseAI and opens a Gaudi 2 device with an optional shared teardown-status
+    /// slot installed from the start so partial-open cleanup failures (failed `synDeviceRelease` /
+    /// `synDestroy` on acquire or stream-creation failure) are always reported to the server.
+    pub fn open_gaudi2_with_teardown(
+        api: Arc<SynapseApi>,
+        teardown_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    ) -> Result<Self, SynapseError> {
+        let teardown_slot = teardown_err.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         let mut guard = DeviceGuard::new();
         // SAFETY: First Synapse lifecycle call.
         syn_check("synInitialize", unsafe { (api.syn_initialize)() })?;
-        guard
-            .transition(DevEvent::EvSynInit)
-            .map_err(|e| SynapseError::Guard(format!("{e:?}")))?;
+        if let Err(e) = guard.transition(DevEvent::EvSynInit) {
+            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
+            finish_partial_open_cleanup(&[], |_| {}, Ok(()), dst_res, &teardown_slot);
+            return Err(SynapseError::Guard(format!("{e:?}")));
+        }
 
         let retries: usize = std::env::var("GAUDIUM_ACQUIRE_RETRIES")
             .ok()
@@ -161,36 +174,77 @@ impl HpuDevice {
             }
         }
         if last_st != SYN_SUCCESS {
-            // SAFETY: Clean up Synapse on acquire failure.
-            unsafe {
-                (api.syn_destroy)();
-            }
+            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
+            finish_partial_open_cleanup(&[], |_| {}, Ok(()), dst_res, &teardown_slot);
             return Err(SynapseError::Status {
                 op: "synDeviceAcquireByDeviceType(Gaudi2)",
                 code: last_st,
             });
         }
-        guard
-            .transition(DevEvent::EvDevAcquire)
-            .map_err(|e| SynapseError::Guard(format!("{e:?}")))?;
+        let abort_acquired = |streams: &[SynStreamHandle]| {
+            let rel_res = syn_check("synDeviceRelease", unsafe {
+                (api.syn_device_release)(dev_id)
+            });
+            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
+            finish_partial_open_cleanup(
+                streams,
+                |s| unsafe {
+                    (api.syn_stream_destroy)(s);
+                },
+                rel_res,
+                dst_res,
+                &teardown_slot,
+            );
+        };
+        if let Err(e) = guard.transition(DevEvent::EvDevAcquire) {
+            abort_acquired(&[]);
+            return Err(SynapseError::Guard(format!("{e:?}")));
+        }
 
-        let create_stream = |label: &'static str| -> Result<SynStreamHandle, SynapseError> {
+        let mut created_streams: Vec<SynStreamHandle> = Vec::with_capacity(4);
+        let mut create_stream = |label: &'static str| -> Result<SynStreamHandle, SynapseError> {
             let mut h: SynStreamHandle = std::ptr::null_mut();
             // SAFETY: Device is acquired; valid output pointer.
             syn_check(label, unsafe {
                 (api.syn_stream_create_generic)(&mut h, dev_id, 0)
             })?;
+            created_streams.push(h);
             Ok(h)
         };
 
-        let compute = create_stream("synStreamCreateGeneric(compute)")?;
-        let compute2 = create_stream("synStreamCreateGeneric(compute2)")?;
-        let h2d = create_stream("synStreamCreateGeneric(h2d)")?;
-        let d2h = create_stream("synStreamCreateGeneric(d2h)")?;
+        let compute = match create_stream("synStreamCreateGeneric(compute)") {
+            Ok(h) => h,
+            Err(e) => {
+                abort_acquired(&created_streams);
+                return Err(e);
+            }
+        };
+        let compute2 = match create_stream("synStreamCreateGeneric(compute2)") {
+            Ok(h) => h,
+            Err(e) => {
+                abort_acquired(&created_streams);
+                return Err(e);
+            }
+        };
+        let h2d = match create_stream("synStreamCreateGeneric(h2d)") {
+            Ok(h) => h,
+            Err(e) => {
+                abort_acquired(&created_streams);
+                return Err(e);
+            }
+        };
+        let d2h = match create_stream("synStreamCreateGeneric(d2h)") {
+            Ok(h) => h,
+            Err(e) => {
+                abort_acquired(&created_streams);
+                return Err(e);
+            }
+        };
 
-        guard
-            .transition(DevEvent::EvStreamsCreate)
-            .map_err(|e| SynapseError::Guard(format!("{e:?}")))?;
+        if let Err(e) = guard.transition(DevEvent::EvStreamsCreate) {
+            abort_acquired(&created_streams);
+            return Err(SynapseError::Guard(format!("{e:?}")));
+        }
 
         // The runtime replaces the signal dispositions while initializing; a signal it handles
         // terminates in-flight API calls (`synSynapseTerminated`) instead of letting the engine
@@ -221,19 +275,13 @@ impl HpuDevice {
             flight,
             nic,
             undrained: false,
-            teardown_err: Arc::new(std::sync::Mutex::new(None)),
+            teardown_err: teardown_slot,
         })
     }
 
     /// Shared teardown status slot populated if [`Drop`] cannot confirm clean device teardown.
     pub fn teardown_status_handle(&self) -> Arc<std::sync::Mutex<Option<String>>> {
         Arc::clone(&self.teardown_err)
-    }
-
-    /// Replaces the shared teardown status slot so upper layers can observe `Drop` teardown errors
-    /// even when engine initialization fails before an engine struct is constructed.
-    pub fn set_teardown_slot(&mut self, slot: Arc<std::sync::Mutex<Option<String>>>) {
-        self.teardown_err = slot;
     }
 
     /// Marks this device as having undrained stream work so `Drop` skips freeing HBM allocations
@@ -1269,6 +1317,20 @@ pub(crate) fn record_teardown_outcome(
     handoff_ok
 }
 
+fn finish_partial_open_cleanup(
+    streams: &[SynStreamHandle],
+    mut destroy_stream: impl FnMut(SynStreamHandle),
+    rel_res: Result<(), SynapseError>,
+    dst_res: Result<(), SynapseError>,
+    teardown_err: &std::sync::Mutex<Option<String>>,
+) {
+    for &s in streams.iter().filter(|s| !s.is_null()) {
+        destroy_stream(s);
+    }
+    record_teardown_outcome(teardown_err, true, false, true, false, rel_res, dst_res);
+    crate::signals::reassert();
+}
+
 /// Releases ownership of a `PinnedBuf` pointer without freeing it (`synHostFree`) when device
 /// teardown cannot prove all streams have drained.
 fn leak_pinned_raw(ptr: &mut *mut u8, len: &mut usize) {
@@ -1446,5 +1508,49 @@ mod tests {
         ));
         let msg2 = slot.lock().unwrap().take().unwrap();
         assert!(msg2.contains("streams did not drain"), "{msg2}");
+
+        // Partial open: clean release+destroy destroys created streams and leaves slot empty.
+        let mut s1 = 1u8;
+        let mut s2 = 2u8;
+        let mut destroyed = Vec::new();
+        finish_partial_open_cleanup(
+            &[&mut s1 as *mut u8 as SynStreamHandle, std::ptr::null_mut(), &mut s2 as *mut u8 as SynStreamHandle],
+            |h| destroyed.push(h as usize),
+            Ok(()),
+            Ok(()),
+            &slot,
+        );
+        assert_eq!(destroyed.len(), 2);
+        assert!(slot.lock().unwrap().is_none());
+
+        // Acquire/destroy failure before streams exist still populates teardown slot.
+        finish_partial_open_cleanup(
+            &[],
+            |_| {},
+            Ok(()),
+            Err(SynapseError::Status {
+                op: "synDestroy",
+                code: -2,
+            }),
+            &slot,
+        );
+        let msg3 = slot.lock().unwrap().take().unwrap();
+        assert!(msg3.contains("synDestroy"), "{msg3}");
+
+        // Stream-creation abort with failed release still records teardown failure after destroying streams.
+        destroyed.clear();
+        finish_partial_open_cleanup(
+            &[&mut s1 as *mut u8 as SynStreamHandle],
+            |h| destroyed.push(h as usize),
+            Err(SynapseError::Status {
+                op: "synDeviceRelease",
+                code: -3,
+            }),
+            Ok(()),
+            &slot,
+        );
+        assert_eq!(destroyed.len(), 1);
+        let msg4 = slot.lock().unwrap().take().unwrap();
+        assert!(msg4.contains("synDeviceRelease"), "{msg4}");
     }
 }

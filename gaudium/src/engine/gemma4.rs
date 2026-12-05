@@ -1832,18 +1832,15 @@ impl Gemma4Engine {
         } else {
             None
         };
-        let mut dev_opt = if plan_only {
+        let dev_opt = if plan_only {
             eprintln!("[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened");
             None
         } else {
             Some(
-                HpuDevice::open_gaudi2(Arc::clone(&api))
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
-        if let (Some(dev), Some(slot)) = (dev_opt.as_mut(), &cfg.teardown_err) {
-            dev.set_teardown_slot(Arc::clone(slot));
-        }
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
@@ -2689,6 +2686,11 @@ impl Gemma4Engine {
     /// Exact HBM ledger bytes `[weights, global K/V caches, sliding rings, scratch, workspace]`.
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes
+    }
+
+    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
+    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        Some(self.dev.teardown_status_handle())
     }
 
     /// The activation-scale table of a calibration load (`EngineConfig::fp8_calibrate`): the

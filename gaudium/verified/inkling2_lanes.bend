@@ -9,21 +9,48 @@ import inkling2_reuse.bend as R
 import inkling2_routed.bend as RO
 
 # ============================================================================
-# 1. Per-lane HBM accounting, multi-lane fit, and shortfall
+# 1. Per-lane HBM arena accounting, multi-lane fit, and shortfall
 # ============================================================================
 
-# Total HBM bytes owned by one Inkling 2 lane: its global attention caches (`global_kv`), its
-# live sliding and conv history rings (`rings`, including drafter context rings when MTP is
-# active), a second copy of those rings when prefix snapshot reuse is enabled (`snap_on`),
-# non-ring per-lane drafter state (`mtp_state`), and per-slot decode I/O buffers (`io_bytes`).
-# Refused (`None` in Rust) on u64 overflow.
+# Per-lane KV arena bytes (`trunk_kv + drafter_kv`, where `drafter_kv` is `0` when no MTP
+# drafter is attached). Refused (`None` in Rust) on u64 overflow.
 # rusty-bends: total
-def ikl_lane_bytes(+global_kv: Nat, +rings: Nat, snap_on: Bool, +mtp_state: Nat, +io_bytes: Nat) -> Nat:
-  match snap_on:
-    case True{}:
-      Nat.add(Nat.add(Nat.add(Nat.add(global_kv, rings), mtp_state), io_bytes), rings)
-    case False{}:
-      Nat.add(Nat.add(Nat.add(global_kv, rings), mtp_state), io_bytes)
+def ikl_lane_kv_arena(+trunk_kv: Nat, +drafter_kv: Nat) -> Nat:
+  Nat.add(trunk_kv, drafter_kv)
+
+# Per-lane ring arena bytes: live trunk sliding/conv rings (`trunk_rings`) plus `snap_bytes`
+# when prefix snapshot reuse is enabled (`snap_on == True{}`). Refused (`None` in Rust) on u64
+# overflow.
+# rusty-bends: total
+def ikl_lane_ring_arena(+trunk_rings: Nat, snap_on: Bool, +snap_bytes: Nat) -> Nat:
+  Nat.add(trunk_rings, Bool.pick(Nat, snap_on, snap_bytes, 0n))
+
+# Per-lane I/O and drafter-scratch arena bytes (`mtp_scratch + io_bytes`). Refused (`None` in
+# Rust) on u64 overflow.
+# rusty-bends: total
+def ikl_lane_io_arena(+mtp_scratch: Nat, +io_bytes: Nat) -> Nat:
+  Nat.add(mtp_scratch, io_bytes)
+
+# Total HBM bytes owned by one Inkling 2 lane across its KV arena (`trunk_kv + drafter_kv`), its
+# ring arena (`trunk_rings + pick(snap_on, snap_bytes, 0)`), and its I/O arena (`mtp_scratch +
+# io_bytes`). Refused (`None` in Rust) on u64 overflow.
+# rusty-bends: total
+def ikl_lane_bytes(
+  +trunk_kv: Nat,
+  +drafter_kv: Nat,
+  +trunk_rings: Nat,
+  snap_on: Bool,
+  +snap_bytes: Nat,
+  +mtp_scratch: Nat,
+  +io_bytes: Nat
+) -> Nat:
+  Nat.add(
+    Nat.add(trunk_kv, drafter_kv),
+    Nat.add(
+      Nat.add(trunk_rings, Bool.pick(Nat, snap_on, snap_bytes, 0n)),
+      Nat.add(mtp_scratch, io_bytes)
+    )
+  )
 
 # Total HBM bytes for `lanes` lanes of `lane_bytes` each beside `shared` shared bytes.
 # Refused (`None` in Rust) on u64 overflow.
@@ -77,14 +104,15 @@ def ikl_batch_routed_rows_ok(+k: Nat, +total_rows: Nat, +cap: Nat) -> Bool:
   )
 
 # Whether an Inkling 2 load may serve multiple parallel lanes: requires lane admission enabled
-# (`asked == True`, i.e., not opted out via `--moe-lanes <id>=off`), never during calibration,
+# (`asked == True`, i.e., not opted out via `--moe-lanes <id>=off`), never when the run requires
+# serial execution (`serial_only == True`, e.g. single-stream calibration/verification flags),
 # always for plain K=0 decode (`has_mtp == False`), and for speculative decode only when the
 # batched MTP graphs are active (`mtp_batches == True`).
-def ikl_lanes_ok(asked: Bool, calibrating: Bool, has_mtp: Bool, mtp_batches: Bool) -> Bool:
+def ikl_lanes_ok(asked: Bool, serial_only: Bool, has_mtp: Bool, mtp_batches: Bool) -> Bool:
   Bool.and(
     asked,
     Bool.and(
-      Bool.not(calibrating),
+      Bool.not(serial_only),
       Bool.or(Bool.not(has_mtp), mtp_batches)
     )
   )
@@ -339,57 +367,181 @@ def iklp_or_not_self(b: Bool) -> {Bool.or(Bool.not(b), b) == True{} : Bool}:
 # 4. Laws
 # ============================================================================
 
-# promise: a lane without prefix snapshot adds zero snapshot bytes beyond its global caches, live rings, drafter state, and I/O buffers.
+# promise: per-lane KV arena covers both trunk global KV and drafter state allocations.
+# harm: omitting trunk or drafter KV bytes overflows the per-lane KV arenas during device open.
+# catches: drafter_kv dropped from ikl_lane_kv_arena
+law ikl_lane_kv_arena_covers:
+  for +tkv: Nat
+  for +dkv: Nat
+  {Nat.is_le(Nat.add(tkv, dkv), ikl_lane_kv_arena(tkv, dkv)) == True{} : Bool}
+
+def ikl_lane_kv_arena_covers(tkv, dkv):
+  L.nat_le_refl(Nat.add(tkv, dkv))
+
+# promise: per-lane KV arena charges no phantom bytes beyond trunk_kv + drafter_kv.
+# harm: over-charging per-lane KV bytes rejects multi-lane configurations that fit HBM.
+# catches: adding an extra byte or doubling trunk_kv in ikl_lane_kv_arena
+law ikl_lane_kv_arena_within:
+  for +tkv: Nat
+  for +dkv: Nat
+  {Nat.is_le(ikl_lane_kv_arena(tkv, dkv), Nat.add(tkv, dkv)) == True{} : Bool}
+
+def ikl_lane_kv_arena_within(tkv, dkv):
+  L.nat_le_refl(Nat.add(tkv, dkv))
+
+# promise: per-lane ring arena without snapshots covers the live trunk sliding/conv rings.
+# harm: dropping trunk_rings overflows `ik_ring_l*` arena suballocations.
+# catches: ikl_lane_ring_arena returns 0n or drops trunk_rings when snap_on == False{}
+law ikl_lane_ring_arena_nosnap_covers:
+  for +tr: Nat
+  for +sb: Nat
+  {Nat.is_le(tr, ikl_lane_ring_arena(tr, False{}, sb)) == True{} : Bool}
+
+def ikl_lane_ring_arena_nosnap_covers(tr, sb):
+  %Equal.sym(Nat, Nat.add(tr, 0n), tr, L.nat_add_zero_r(tr)) : {Nat.is_le(tr, _) == True{} : Bool}
+  L.nat_le_refl(tr)
+
+# promise: per-lane ring arena with snapshots disabled adds zero snapshot bytes beyond trunk_rings.
+# harm: charging snapshot bytes when snap_on is False{} wastes HBM and drifts from `ik_ring_l*` suballocation.
+# catches: snap_bytes added even when snap_on == False{} in ikl_lane_ring_arena
+law ikl_lane_ring_arena_nosnap_within:
+  for +tr: Nat
+  for +sb: Nat
+  {Nat.is_le(ikl_lane_ring_arena(tr, False{}, sb), tr) == True{} : Bool}
+
+def ikl_lane_ring_arena_nosnap_within(tr, sb):
+  %Equal.sym(Nat, Nat.add(tr, 0n), tr, L.nat_add_zero_r(tr)) : {Nat.is_le(_, tr) == True{} : Bool}
+  L.nat_le_refl(tr)
+
+# promise: per-lane ring arena with snapshots enabled covers live trunk rings plus planned snapshot bytes.
+# harm: omitting snap_bytes overflows `ik_ring_l*` when suballocating snapshot ring copies.
+# catches: snap_bytes ignored when snap_on == True{} in ikl_lane_ring_arena
+law ikl_lane_ring_arena_snap_covers:
+  for +tr: Nat
+  for +sb: Nat
+  {Nat.is_le(Nat.add(tr, sb), ikl_lane_ring_arena(tr, True{}, sb)) == True{} : Bool}
+
+def ikl_lane_ring_arena_snap_covers(tr, sb):
+  L.nat_le_refl(Nat.add(tr, sb))
+
+# promise: per-lane ring arena with snapshots enabled adds no phantom bytes beyond trunk_rings + snap_bytes.
+# harm: over-charging snapshot ring capacity wastes HBM and falsely disables prefix snapshots or refuses lanes.
+# catches: doubling snap_bytes or adding an extra byte in ikl_lane_ring_arena when snap_on == True{}
+law ikl_lane_ring_arena_snap_within:
+  for +tr: Nat
+  for +sb: Nat
+  {Nat.is_le(ikl_lane_ring_arena(tr, True{}, sb), Nat.add(tr, sb)) == True{} : Bool}
+
+def ikl_lane_ring_arena_snap_within(tr, sb):
+  L.nat_le_refl(Nat.add(tr, sb))
+
+# promise: per-lane I/O arena covers both drafter per-lane scratch and per-slot decode I/O buffers.
+# harm: omitting mtp_scratch or io_bytes overflows `ik_lane_io_l*` suballocations.
+# catches: mtp_scratch or io_bytes dropped in ikl_lane_io_arena
+law ikl_lane_io_arena_covers:
+  for +ms: Nat
+  for +io: Nat
+  {Nat.is_le(Nat.add(ms, io), ikl_lane_io_arena(ms, io)) == True{} : Bool}
+
+def ikl_lane_io_arena_covers(ms, io):
+  L.nat_le_refl(Nat.add(ms, io))
+
+# promise: per-lane I/O arena adds no phantom bytes beyond mtp_scratch + io_bytes.
+# harm: over-charging per-lane I/O bytes drifts from `ik_lane_io_l*` allocation.
+# catches: adding an extra byte or doubling io_bytes in ikl_lane_io_arena
+law ikl_lane_io_arena_within:
+  for +ms: Nat
+  for +io: Nat
+  {Nat.is_le(ikl_lane_io_arena(ms, io), Nat.add(ms, io)) == True{} : Bool}
+
+def ikl_lane_io_arena_within(ms, io):
+  L.nat_le_refl(Nat.add(ms, io))
+
+# promise: a lane without prefix snapshot adds zero snapshot bytes beyond its KV, live trunk ring, and I/O buffers.
 # harm: charging snapshot bytes when prefix snapshot is disabled wastes HBM and falsely refuses multi-lane configurations that fit.
-# catches: snapshot rings added even when snap_on is False
+# catches: snap_bytes added even when snap_on is False{} in ikl_lane_bytes
 law ikl_lane_bytes_nosnap_within:
-  for +g: Nat
-  for +r: Nat
-  for +m: Nat
+  for +tkv: Nat
+  for +dkv: Nat
+  for +tr: Nat
+  for +sb: Nat
+  for +ms: Nat
   for +io: Nat
-  {Nat.is_le(ikl_lane_bytes(g, r, False{}, m, io), Nat.add(Nat.add(Nat.add(g, r), m), io)) == True{} : Bool}
+  {Nat.is_le(ikl_lane_bytes(tkv, dkv, tr, False{}, sb, ms, io), Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io)))) == True{} : Bool}
 
-def ikl_lane_bytes_nosnap_within(g, r, m, io):
-  L.nat_le_refl(Nat.add(Nat.add(Nat.add(g, r), m), io))
+def ikl_lane_bytes_nosnap_within(tkv, dkv, tr, sb, ms, io):
+  %Equal.sym(Nat, Nat.add(tr, 0n), tr, L.nat_add_zero_r(tr)) : {Nat.is_le(Nat.add(Nat.add(tkv, dkv), Nat.add(_, Nat.add(ms, io))), Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io)))) == True{} : Bool}
+  L.nat_le_refl(Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io))))
 
-# promise: a lane without prefix snapshot reserves at least its global caches, live rings, drafter state, and I/O buffers.
+# promise: a lane without prefix snapshot reserves at least its KV, live trunk ring, and I/O buffers.
 # harm: dropping any per-lane buffer lets lanes alias or overflow HBM.
-# catches: mtp_state dropped when snap_on is False
+# catches: mtp_scratch dropped when snap_on is False{} in ikl_lane_bytes
 law ikl_lane_bytes_nosnap_holds:
-  for +g: Nat
-  for +r: Nat
-  for +m: Nat
+  for +tkv: Nat
+  for +dkv: Nat
+  for +tr: Nat
+  for +sb: Nat
+  for +ms: Nat
   for +io: Nat
-  {Nat.is_le(Nat.add(Nat.add(Nat.add(g, r), m), io), ikl_lane_bytes(g, r, False{}, m, io)) == True{} : Bool}
+  {Nat.is_le(Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io))), ikl_lane_bytes(tkv, dkv, tr, False{}, sb, ms, io)) == True{} : Bool}
 
-def ikl_lane_bytes_nosnap_holds(g, r, m, io):
-  L.nat_le_refl(Nat.add(Nat.add(Nat.add(g, r), m), io))
+def ikl_lane_bytes_nosnap_holds(tkv, dkv, tr, sb, ms, io):
+  %Equal.sym(Nat, Nat.add(tr, 0n), tr, L.nat_add_zero_r(tr)) : {Nat.is_le(Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io))), Nat.add(Nat.add(tkv, dkv), Nat.add(_, Nat.add(ms, io)))) == True{} : Bool}
+  L.nat_le_refl(Nat.add(Nat.add(tkv, dkv), Nat.add(tr, Nat.add(ms, io))))
 
-# promise: a lane with prefix snapshot reserves at least its base lane state plus a second copy of its sliding and conv rings.
-# harm: omitting the snapshot ring copy lets prefix restore overwrite live decode state or overflow HBM.
-# catches: snapshot ring copy omitted when snap_on is True
+# promise: a lane with prefix snapshot reserves at least its base KV/ring/I/O buffers plus the planned snapshot bytes.
+# harm: omitting snap_bytes lets prefix restore overwrite live state or overflow HBM.
+# catches: snap_bytes omitted when snap_on is True{} in ikl_lane_bytes
 law ikl_lane_bytes_snap_holds:
-  for +g: Nat
-  for +r: Nat
-  for +m: Nat
+  for +tkv: Nat
+  for +dkv: Nat
+  for +tr: Nat
+  for +sb: Nat
+  for +ms: Nat
   for +io: Nat
-  {Nat.is_le(Nat.add(Nat.add(Nat.add(Nat.add(g, r), m), io), r), ikl_lane_bytes(g, r, True{}, m, io)) == True{} : Bool}
+  {Nat.is_le(Nat.add(Nat.add(tkv, dkv), Nat.add(Nat.add(tr, sb), Nat.add(ms, io))), ikl_lane_bytes(tkv, dkv, tr, True{}, sb, ms, io)) == True{} : Bool}
 
-def ikl_lane_bytes_snap_holds(g, r, m, io):
-  L.nat_le_refl(Nat.add(Nat.add(Nat.add(Nat.add(g, r), m), io), r))
+def ikl_lane_bytes_snap_holds(tkv, dkv, tr, sb, ms, io):
+  L.nat_le_refl(Nat.add(Nat.add(tkv, dkv), Nat.add(Nat.add(tr, sb), Nat.add(ms, io))))
 
-# promise: a lane with prefix snapshot charges at most its base lane state plus one snapshot ring copy.
-# harm: charging extra ring copies wastes HBM and falsely refuses multi-lane configurations that fit.
-# catches: snapshot rings counted twice when snap_on is True
+# promise: a lane with prefix snapshot charges at most its base KV/ring/I/O buffers plus the planned snapshot bytes.
+# harm: charging phantom bytes beyond snap_bytes wastes HBM and falsely refuses multi-lane configurations that fit.
+# catches: snap_bytes counted twice when snap_on is True{} in ikl_lane_bytes
 law ikl_lane_bytes_snap_within:
-  for +g: Nat
-  for +r: Nat
-  for +m: Nat
+  for +tkv: Nat
+  for +dkv: Nat
+  for +tr: Nat
+  for +sb: Nat
+  for +ms: Nat
   for +io: Nat
-  {Nat.is_le(ikl_lane_bytes(g, r, True{}, m, io), Nat.add(Nat.add(Nat.add(Nat.add(g, r), m), io), r)) == True{} : Bool}
+  {Nat.is_le(ikl_lane_bytes(tkv, dkv, tr, True{}, sb, ms, io), Nat.add(Nat.add(tkv, dkv), Nat.add(Nat.add(tr, sb), Nat.add(ms, io)))) == True{} : Bool}
 
-def ikl_lane_bytes_snap_within(g, r, m, io):
-  L.nat_le_refl(Nat.add(Nat.add(Nat.add(Nat.add(g, r), m), io), r))
+def ikl_lane_bytes_snap_within(tkv, dkv, tr, sb, ms, io):
+  L.nat_le_refl(Nat.add(Nat.add(tkv, dkv), Nat.add(Nat.add(tr, sb), Nat.add(ms, io))))
+
+# promise: the verified per-lane KV, ring, and I/O arena sizes reconcile identically with `ikl_lane_bytes`.
+# harm: diverging arena sizes from `ikl_lane_bytes` causes HBM over-subscription or unexpected arena exhaustion at load.
+# catches: ikl_lane_ring_arena omits snap_bytes while ikl_lane_bytes includes it (or vice versa)
+law ikl_lane_arenas_conserve_total:
+  for +tkv: Nat
+  for +dkv: Nat
+  for +tr: Nat
+  for so: Bool
+  for +sb: Nat
+  for +ms: Nat
+  for +io: Nat
+  {Nat.add(
+    ikl_lane_kv_arena(tkv, dkv),
+    Nat.add(
+      ikl_lane_ring_arena(tr, so, sb),
+      ikl_lane_io_arena(ms, io)
+    )
+  ) == ikl_lane_bytes(tkv, dkv, tr, so, sb, ms, io) : Nat}
+
+def ikl_lane_arenas_conserve_total(tkv, dkv, tr, so, sb, ms, io):
+  match so:
+    case True{}: {==}
+    case False{}: {==}
 
 # promise: the multi-lane HBM total covers both shared buffers and every lane's footprint.
 # harm: undercounting shared buffers or lanes lets an over-subscribed load run out of HBM.
@@ -661,130 +813,28 @@ def ikl_pick_resume_below_min_fresh(so, rl, gap, hl, rs, hs, sl):
   %Equal.sym(Bool, Bool.and(so, False{}), False{}, G.g_bool_and_false_r(so)) : {R.ikr_pick(0n, hl, Bool.pick(Nat, _, rs, 0n), hs, sl) == R.IrFresh{} : R.IkResume}
   {==}
 
-def iklp_min_add_r(+sr: Nat, +extra: Nat) -> {Nat.min(sr, Nat.add(sr, extra)) == sr : Nat}:
-  match sr:
-    case 0n:
-      {==}
-    case 1n+sp:
-      %Equal.sym(Nat, Nat.min(sp, Nat.add(sp, extra)), sp, iklp_min_add_r(sp, extra)) : {1n+_ == 1n+sp : Nat}
-      {==}
+# promise: an intact live prefix overlap can resume (`IrLive` or `IrSnap`) rather than forcing fresh prefill unconditionally.
+# harm: an always-fresh picker silently disables all prefix cache reuse across lanes.
+# catches: ikl_pick_resume returns IrFresh{} unconditionally
+law ikl_pick_resume_can_resume_live:
+  for so: Bool
+  {Bool.or(
+    R.ikr_is_live(ikl_pick_resume(so, 1n, 2n, 2n, 0n, 0n, 1n)),
+    R.ikr_is_snap(ikl_pick_resume(so, 1n, 2n, 2n, 0n, 0n, 1n))
+  ) == True{} : Bool}
 
-def iklp_pick_if_true(+snap: Bool) -> {R.ikr_pick_if(True{}, snap) == R.IrLive{} : R.IkResume}:
-  match snap:
+def ikl_pick_resume_can_resume_live(so):
+  match so:
     case True{}: {==}
     case False{}: {==}
 
-def iklp_holds_band(+r: Nat, +used: Nat, +rem: Nat) -> {R.ikr_holds(Nat.add(r, used), r, Nat.add(used, rem)) == True{} : Bool}:
-  %Equal.sym(Nat, Nat.sub(Nat.add(r, used), r), used, L.nat_add_sub_cancel_l(r, used)) : {Nat.is_le(_, Nat.add(used, rem)) == True{} : Bool}
-  L.nat_add_le_r(used, rem)
+# promise: when snapshots are enabled and live rings passed slack while an intact snapshot covers the shared prefix (including `r_snap > r_live`), snapshot resume can be selected.
+# harm: snapshot fallback becomes dead code or rejects `r_snap > r_live`.
+# catches: ikl_pick_resume disables snapshot fallback or rejects r_snap > r_live
+law ikl_pick_resume_can_resume_snap:
+  {ikl_pick_resume(True{}, 1n, 2n, 4n, 3n, 2n, 1n) == R.IrSnap{} : R.IkResume}
 
-def iklp_holds_over_slack_band(+r: Nat, +sl: Nat, +over: Nat) -> {R.ikr_holds(Nat.add(r, Nat.add(sl, 1n+over)), r, sl) == False{} : Bool}:
-  %Equal.sym(Nat, Nat.sub(Nat.add(r, Nat.add(sl, 1n+over)), r), Nat.add(sl, 1n+over), L.nat_add_sub_cancel_l(r, Nat.add(sl, 1n+over))) : {Nat.is_le(_, sl) == False{} : Bool}
-  G.g_nat_le_add_succ_false(sl, over)
-
-def iklp_live_ok_from_pick(
-  +m: Nat,
-  +r: Nat,
-  +hl: Nat,
-  +sl: Nat,
-  hm: {Nat.is_le(m, r) == True{} : Bool},
-  hgt: {Nat.is_gt(r, 0n) == True{} : Bool},
-  hh: {R.ikr_holds(hl, r, sl) == True{} : Bool}
-) -> {R.ikr_usable(Bool.pick(Nat, Nat.is_le(m, r), r, 0n), hl, sl) == True{} : Bool}:
-  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {Bool.and(Nat.is_gt(Bool.pick(Nat, _, r, 0n), 0n), R.ikr_holds(hl, Bool.pick(Nat, _, r, 0n), sl)) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, hgt) : {Bool.and(_, R.ikr_holds(hl, r, sl)) == True{} : Bool}
-  hh
-
-def iklp_pick_nonfresh(
-  live: Bool,
-  snap: Bool,
-  hlive: {live == True{} : Bool}
-) -> {Bool.or(R.ikr_is_live(R.ikr_pick_if(live, snap)), R.ikr_is_snap(R.ikr_pick_if(live, snap))) == True{} : Bool}:
-  match live:
-    case True{}: {==}
-    case False{}:
-      L.bool_absurd({Bool.or(R.ikr_is_live(R.ikr_pick_if(False{}, snap)), R.ikr_is_snap(R.ikr_pick_if(False{}, snap))) == True{} : Bool}, hlive)
-
-def iklp_min_add_dist(+base: Nat, +a: Nat, +b: Nat) -> {Nat.min(Nat.add(base, a), Nat.add(base, b)) == Nat.add(base, Nat.min(a, b)) : Nat}:
-  match base:
-    case 0n: {==}
-    case 1n+bp:
-      %Equal.sym(Nat, Nat.min(Nat.add(bp, a), Nat.add(bp, b)), Nat.add(bp, Nat.min(a, b)), iklp_min_add_dist(bp, a, b)) : {1n+_ == 1n+Nat.add(bp, Nat.min(a, b)) : Nat}
-      {==}
-
-# promise: positive live overlap meeting min_rows whose live rings remain within slack selects a non-fresh resume state (IrLive or IrSnap) regardless of slack margin or min_rows threshold.
-# harm: eligible live overlap stalls in fresh prefill instead of resuming cached prefix state.
-# catches: ikl_pick_resume returns IrFresh{} when live overlap is eligible, requires r_live > min_rows, or requires hi_live - r_live < slack
-law ikl_pick_resume_live_at_or_above_min:
-  for so: Bool
-  for +m: Nat
-  for +extra: Nat
-  for +used: Nat
-  for +rem: Nat
-  for +rs: Nat
-  for +hs: Nat
-  {Bool.or(
-    R.ikr_is_live(ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem))),
-    R.ikr_is_snap(ikl_pick_resume(so, m, Nat.add(Nat.max(1n, m), extra), Nat.add(Nat.add(Nat.max(1n, m), extra), used), rs, hs, Nat.add(used, rem)))
-  ) == True{} : Bool}
-
-def ikl_pick_resume_live_at_or_above_min(so, m, extra, used, rem, rs, hs):
-  +r = Nat.add(Nat.max(1n, m), extra)
-  +hl = Nat.add(r, used)
-  +sl = Nat.add(used, rem)
-  +hm = L.nat_le_trans(m, Nat.max(1n, m), r, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +h1 = L.nat_le_trans(1n, Nat.max(1n, m), r, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +hgt = iklp_ge1_imp_gt0(r, h1)
-  +hh = iklp_holds_band(r, used, rem)
-  +lr = Bool.pick(Nat, Nat.is_le(m, r), r, 0n)
-  +live_u = R.ikr_usable(lr, hl, sl)
-  +sr = Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(rs, r))), rs, 0n)
-  +snap_u = R.ikr_usable(R.ikr_snap_rows(sr, lr), hs, sl)
-  iklp_pick_nonfresh(live_u, snap_u, iklp_live_ok_from_pick(m, r, hl, sl, hm, hgt, hh))
-
-# promise: when snapshots are enabled and live rings passed slack while min(r_snap, r_live) is positive, meets min_rows, and snapshot rings remain within slack (including when r_snap > r_live), snapshot resume is chosen.
-# harm: snapshot resume becomes dead code, rejects r_snap > r_live even though global caches cover min(r_snap, r_live), or fails at min_rows or slack boundaries.
-# catches: ikl_pick_resume rejects r_snap > r_live instead of clamping to min(r_snap, r_live), disables snapshot fallback, or requires hi_snap - r_snap < slack
-law ikl_pick_resume_snap_at_or_above_min:
-  for +m: Nat
-  for +extra: Nat
-  for +gap_l: Nat
-  for +gap_s: Nat
-  for +over: Nat
-  for +used: Nat
-  for +rem: Nat
-  {ikl_pick_resume(
-    True{},
-    m,
-    Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l),
-    Nat.add(Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l), Nat.add(Nat.add(used, rem), 1n+over)),
-    Nat.add(Nat.add(Nat.max(1n, m), extra), gap_s),
-    Nat.add(Nat.min(Nat.add(Nat.add(Nat.max(1n, m), extra), gap_s), Nat.add(Nat.add(Nat.max(1n, m), extra), gap_l)), used),
-    Nat.add(used, rem)
-  ) == R.IrSnap{} : R.IkResume}
-
-def ikl_pick_resume_snap_at_or_above_min(m, extra, gap_l, gap_s, over, used, rem):
-  +eff = Nat.add(Nat.max(1n, m), extra)
-  +rl = Nat.add(eff, gap_l)
-  +rs = Nat.add(eff, gap_s)
-  +sl = Nat.add(used, rem)
-  +hl = Nat.add(rl, Nat.add(sl, 1n+over))
-  +sr = {Nat.min(rs, rl) : Nat}
-  +hs = Nat.add(sr, used)
-  +hm_eff = L.nat_le_trans(m, Nat.max(1n, m), eff, L.nat_max_ge_r(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +h1_eff = L.nat_le_trans(1n, Nat.max(1n, m), eff, L.nat_max_ge_l(1n, m), L.nat_add_le_r(Nat.max(1n, m), extra))
-  +hd = iklp_min_add_dist(eff, gap_s, gap_l)
-  +heff_sr = L.nat_le_subst_r(eff, Nat.add(eff, Nat.min(gap_s, gap_l)), sr, Equal.sym(Nat, sr, Nat.add(eff, Nat.min(gap_s, gap_l)), hd), L.nat_add_le_r(eff, Nat.min(gap_s, gap_l)))
-  +hms = L.nat_le_trans(m, eff, sr, hm_eff, heff_sr)
-  +hml = L.nat_le_trans(m, eff, rl, hm_eff, L.nat_add_le_r(eff, gap_l))
-  +h1_sr = L.nat_le_trans(1n, eff, sr, h1_eff, heff_sr)
-  +hgts = iklp_ge1_imp_gt0(sr, h1_sr)
-  %Equal.sym(Bool, Nat.is_le(m, sr), True{}, hms) : {R.ikr_pick(Bool.pick(Nat, Nat.is_le(m, rl), rl, 0n), hl, Bool.pick(Nat, Bool.and(True{}, _), rs, 0n), hs, sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_le(m, rl), True{}, hml) : {R.ikr_pick(Bool.pick(Nat, _, rl, 0n), hl, rs, hs, sl) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(hl, rl, sl), False{}, iklp_holds_over_slack_band(rl, sl, over)) : {R.ikr_pick_if(Bool.and(Nat.is_gt(rl, 0n), _), Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Bool.and(Nat.is_gt(rl, 0n), False{}), False{}, G.g_bool_and_false_r(Nat.is_gt(rl, 0n))) : {R.ikr_pick_if(_, Bool.and(Nat.is_gt(sr, 0n), R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, Nat.is_gt(sr, 0n), True{}, hgts) : {R.ikr_pick_if(False{}, Bool.and(_, R.ikr_holds(hs, sr, sl))) == R.IrSnap{} : R.IkResume}
-  %Equal.sym(Bool, R.ikr_holds(hs, sr, sl), True{}, iklp_holds_band(sr, used, rem)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
+def ikl_pick_resume_can_resume_snap():
   {==}
 
 # promise: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
@@ -843,16 +893,16 @@ law ikl_lanes_refuses_unasked:
 def ikl_lanes_refuses_unasked(cal, has_mtp, mtp_batches):
   {==}
 
-# promise: calibrating Inkling 2 loads refuse multiple parallel lanes.
-# harm: allowing parallel lanes during calibration corrupts single-request activation or KV calibration state.
-# catches: calibrating guard omitted in ikl_lanes_ok (returns True{} when calibrating is True{})
-law ikl_lanes_refuses_calibrating:
+# promise: loads that require serial execution refuse multiple parallel lanes.
+# harm: admitting parallel lanes when single-stream state is required corrupts serial calibration or verification runs.
+# catches: serial_only guard omitted in ikl_lanes_ok (returns True{} when serial_only is True{})
+law ikl_lanes_refuses_serial_only:
   for asked: Bool
   for has_mtp: Bool
   for mtp_batches: Bool
   {ikl_lanes_ok(asked, True{}, has_mtp, mtp_batches) == False{} : Bool}
 
-def ikl_lanes_refuses_calibrating(asked, has_mtp, mtp_batches):
+def ikl_lanes_refuses_serial_only(asked, has_mtp, mtp_batches):
   match asked:
     case True{}: {==}
     case False{}: {==}

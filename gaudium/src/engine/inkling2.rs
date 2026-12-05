@@ -98,6 +98,36 @@ mod lanes;
 pub const IK_RO_MAX_NE: u64 = 512;
 pub const IK_RO_MAX_K: u64 = 12;
 
+/// Whether `GAUDIUM_IK_STEP_PREFILL=1` is enabled in the environment.
+pub fn step_prefill_from_env() -> bool {
+    std::env::var("GAUDIUM_IK_STEP_PREFILL").is_ok_and(|v| v == "1")
+}
+
+/// Parses `GAUDIUM_IK_VERIFY_CHECK` (`2..=64`), returning `0` when unset or out of range.
+pub fn verify_check_from_env() -> u64 {
+    std::env::var("GAUDIUM_IK_VERIFY_CHECK")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&t| t > 1 && t <= 64)
+        .unwrap_or(0)
+}
+
+/// Whether Inkling 2 must run serially (`serial_only` in `ikl_lanes_ok`) because calibration or a
+/// single-stream debug check shares non-lane state.
+pub fn lanes_serial_only(
+    fp8_calibrate: bool,
+    draft_fp8_calibrate: bool,
+    step_prefill: bool,
+    verify_check: u64,
+) -> bool {
+    fp8_calibrate || draft_fp8_calibrate || step_prefill || verify_check > 0
+}
+
+/// Environment-driven serial-only constraint for Inkling 2 registration in the server.
+pub fn serial_only_from_env() -> bool {
+    lanes_serial_only(false, false, step_prefill_from_env(), verify_check_from_env())
+}
+
 /// Whether `spec`'s MoE dimensions fit the Inkling 2 routed expert kernels and fit in u64 pools.
 pub fn inkling2_routed_ok(spec: &ModelSpec) -> bool {
     if !crate::verified::ikr_dims_valid(
@@ -2656,15 +2686,11 @@ impl Inkling2Engine {
         let apps_cut = std::env::var("GAUDIUM_IK_APPS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
-        let step_prefill = std::env::var("GAUDIUM_IK_STEP_PREFILL").is_ok_and(|v| v == "1");
+        let step_prefill = step_prefill_from_env();
         let dump_dir = std::env::var_os("GAUDIUM_IK_DUMP").map(std::path::PathBuf::from);
         // Debug: after a greedy request, its tokens are run again in passes of this many rows and
         // every row's logits are compared with the one-row step's, bit for bit.
-        let verify_check = std::env::var("GAUDIUM_IK_VERIFY_CHECK")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&t| t > 1 && t <= 64)
-            .unwrap_or(0);
+        let verify_check = verify_check_from_env();
         let step_rows = verify_check.max(1).max(spec_rows);
         if mtp_cfg.is_some() && step_prefill {
             return Err("Inkling 2: the drafter needs the tiled prefill (GAUDIUM_IK_STEP_PREFILL leaves its context unwritten)".into());
@@ -2722,17 +2748,21 @@ impl Inkling2Engine {
         };
 
         let lanes_n = cfg.lanes.max(1).min(crate::engine::MAX_LANES) as usize;
-        let calibrating =
-            cfg.fp8_calibrate || cfg.step.draft_fp8_calibrate.is_some() || step_prefill || verify_check > 0;
+        let serial_only = lanes_serial_only(
+            cfg.fp8_calibrate,
+            cfg.step.draft_fp8_calibrate.is_some(),
+            step_prefill,
+            verify_check,
+        );
         let has_mtp = spec_cfg.is_some();
         let mtp_batches = mtp_cfg.is_some();
         if lanes_n > 1
-            && !crate::verified::ikl_lanes_ok(cfg.moe_lanes, calibrating, has_mtp, mtp_batches)
+            && !crate::verified::ikl_lanes_ok(cfg.moe_lanes, serial_only, has_mtp, mtp_batches)
         {
             return Err(if !cfg.moe_lanes {
                 "Inkling 2: --parallel > 1 was disabled for this model by --moe-lanes <id>=off"
                     .into()
-            } else if calibrating {
+            } else if serial_only {
                 "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, or GAUDIUM_IK_VERIFY_CHECK".into()
             } else {
                 "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
@@ -2752,20 +2782,17 @@ impl Inkling2Engine {
         } else {
             None
         };
-        let mut dev_opt = if plan_only {
+        let dev_opt = if plan_only {
             eprintln!(
                 "[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened"
             );
             None
         } else {
             Some(
-                HpuDevice::open_gaudi2(Arc::clone(&api))
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
-        if let (Some(dev), Some(slot)) = (dev_opt.as_mut(), &cfg.teardown_err) {
-            dev.set_teardown_slot(Arc::clone(slot));
-        }
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
@@ -3416,23 +3443,34 @@ impl Inkling2Engine {
             let mut bufs = Vec::with_capacity(lanes_n);
             for lane in 0..lanes_n {
                 let mut lane_kv_addr = BTreeMap::new();
+                let mut lane_mtp_addr = BTreeMap::new();
                 let mut kva = dev
                     .alloc_arena(
-                        kv_bytes.max(256),
+                        lp.kv_arena_bytes.max(256),
                         HbmCat::CatKv,
-                        &format!("ik_global_kv_l{lane}"),
+                        &format!("ik_lane_kv_l{lane}"),
                     )
-                    .map_err(|e| format!("alloc lane {lane} global KV arena: {e}"))?;
+                    .map_err(|e| format!("alloc lane {lane} KV arena: {e}"))?;
                 for (name, &bytes) in &plan.kv {
                     lane_kv_addr.insert(name.clone(), (suballoc(&mut kva, bytes)?, bytes));
                 }
+                if mtp_geo.is_some() {
+                    let mp = mtp_plan.as_ref().expect("mtp_plan");
+                    for (name, &bytes) in &mp.state {
+                        lane_mtp_addr.insert(name.clone(), suballoc(&mut kva, bytes)?);
+                    }
+                }
+                if kva.used() != lp.kv_arena_bytes {
+                    return Err(format!(
+                        "lane {lane} KV arena used {} bytes where the plan has {}",
+                        kva.used(),
+                        lp.kv_arena_bytes
+                    ));
+                }
 
-                let ring_cap = ring_bytes
-                    .saturating_add(if lp.snap_on { lp.rings_bytes } else { 0 })
-                    .max(256);
                 let mut ra = dev
                     .alloc_arena(
-                        ring_cap,
+                        lp.ring_arena_bytes.max(256),
                         HbmCat::CatCheckpoints,
                         &format!("ik_ring_l{lane}"),
                     )
@@ -3450,32 +3488,24 @@ impl Inkling2Engine {
                 );
                 if reuse_on {
                     let (lo, used) = (ra.base(), ra.used());
-                    if used != ring_bytes {
+                    if used != lp.trunk_rings_bytes {
                         return Err(format!(
-                            "lane {lane} ring arena holds {used} bytes where the plan has {ring_bytes}"
+                            "lane {lane} ring arena holds {used} bytes where the plan has {}",
+                            lp.trunk_rings_bytes
                         ));
                     }
                     let copy = if lp.snap_on {
-                        suballoc(&mut ra, ring_bytes)?
+                        suballoc(&mut ra, lp.trunk_rings_bytes)?
                     } else {
                         0
                     };
-                    lane_reuse.bind(lo, ring_bytes, copy);
+                    lane_reuse.bind(lo, lp.trunk_rings_bytes, copy);
+                } else if lp.snap_on {
+                    suballoc(&mut ra, lp.trunk_rings_bytes)?;
                 }
 
-                let mut lane_mtp_addr = BTreeMap::new();
                 if let Some((ref g, _)) = mtp_geo {
                     let mp = mtp_plan.as_ref().expect("mtp_plan");
-                    let mut mka = dev
-                        .alloc_arena(
-                            mp.state_bytes().max(256),
-                            HbmCat::CatKv,
-                            &format!("ikd_kv_l{lane}"),
-                        )
-                        .map_err(|e| format!("alloc lane {lane} drafter state arena: {e}"))?;
-                    for (name, &bytes) in &mp.state {
-                        lane_mtp_addr.insert(name.clone(), suballoc(&mut mka, bytes)?);
-                    }
                     if reuse_on {
                         lane_reuse.with_drafter(g.ring, g.c.window);
                         for (name, bytes) in mp.rings(g) {
@@ -3486,13 +3516,23 @@ impl Inkling2Engine {
                             };
                             lane_reuse.bind(lane_mtp_addr[&name], bytes, copy);
                         }
+                    } else if lp.snap_on {
+                        for (_, bytes) in mp.rings(g) {
+                            suballoc(&mut ra, bytes)?;
+                        }
                     }
                 }
+                if ra.used() != lp.ring_arena_bytes {
+                    return Err(format!(
+                        "lane {lane} ring arena used {} bytes where the plan has {}",
+                        ra.used(),
+                        lp.ring_arena_bytes
+                    ));
+                }
 
-                let io_arena_sz = lp.mt_c3_bytes.saturating_add(lp.io_bytes).max(256);
                 let mut ioa = dev
                     .alloc_arena(
-                        io_arena_sz,
+                        lp.io_arena_bytes.max(256),
                         HbmCat::CatScratch,
                         &format!("ik_lane_io_l{lane}"),
                     )
@@ -3517,6 +3557,13 @@ impl Inkling2Engine {
                             lane_mtp_addr.insert(name.clone(), addr);
                         }
                     }
+                }
+                if ioa.used() != lp.io_arena_bytes {
+                    return Err(format!(
+                        "lane {lane} I/O arena used {} bytes where the plan has {}",
+                        ioa.used(),
+                        lp.io_arena_bytes
+                    ));
                 }
                 bufs.push(lanes::IkLaneBufs {
                     kv_addr: lane_kv_addr,
@@ -6102,5 +6149,14 @@ mod tests {
         assert_eq!(t_retry, 32);
         assert!(snap_retry);
         assert!(lp_retry.unwrap().total_bytes().unwrap() <= usable);
+    }
+
+    #[test]
+    fn lanes_serial_only_matches_shared_state_flags() {
+        assert!(!lanes_serial_only(false, false, false, 0));
+        assert!(lanes_serial_only(true, false, false, 0));
+        assert!(lanes_serial_only(false, true, false, 0));
+        assert!(lanes_serial_only(false, false, true, 0));
+        assert!(lanes_serial_only(false, false, false, 2));
     }
 }

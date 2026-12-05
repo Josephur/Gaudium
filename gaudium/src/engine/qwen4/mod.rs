@@ -1984,13 +1984,10 @@ impl Qwen4Engine {
             None
         } else {
             Some(
-                HpuDevice::open_gaudi2(Arc::clone(&api))
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
-        if let (Some(d), Some(slot)) = (dev.as_mut(), &cfg.teardown_err) {
-            d.set_teardown_slot(Arc::clone(slot));
-        }
         let prof_obj = match &dev {
             Some(d) if !cfg.step.profile.is_empty() => Some(
                 crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
@@ -2580,6 +2577,11 @@ impl Qwen4Engine {
 
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes
+    }
+
+    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
+    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        Some(self.dev.teardown_status_handle())
     }
 
     /// Activation-scale table gathered by an FP8 calibration load (`EngineConfig::fp8_calibrate`).
@@ -4007,6 +4009,9 @@ impl GenEngine for Qwen4Engine {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         Qwen4Engine::hbm_bytes(self)
+    }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        Qwen4Engine::teardown_status(self)
     }
     fn fp8_calibration(&self) -> Option<BTreeMap<String, crate::fp8::ActScale>> {
         Qwen4Engine::fp8_calibration(self)

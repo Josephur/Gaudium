@@ -1775,6 +1775,8 @@ fn served_lanes_with_opts(
         .find(|(k, _)| k == id)
         .map_or(&defaults, |(_, o)| o);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+    let serial_only =
+        spec.family == ModelFamily::Inkling2 && crate::engine::inkling2::serial_only_from_env();
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -1784,6 +1786,7 @@ fn served_lanes_with_opts(
             own.moe_cache_tier,
             own.moe_cache_mb,
         ),
+        serial_only,
     };
     let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     // (the server never calibrates)
@@ -1792,7 +1795,9 @@ fn served_lanes_with_opts(
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
+    let why = (cfg.parallel > 1 && n <= 1).then_some(if spec.family == ModelFamily::Inkling2 && moe.serial_only {
+        "GAUDIUM_IK_STEP_PREFILL or GAUDIUM_IK_VERIFY_CHECK requires one lane"
+    } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
