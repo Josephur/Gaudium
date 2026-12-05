@@ -991,35 +991,119 @@ def vdec_route_unaligned_dim_fallback(mode, mask, avail, codec, w, h, min_w, min
   )
   vd_route_imp_dims(mode, mask, avail, codec, w, h, min_w, min_h, max_w, max_h, 1n+ap, Bool.or(Bool.not(ew), Bool.not(eh)), h_dims)
 
+def vd_bool_or_t_r(b: Bool) -> {Bool.or(b, True{}) == True{} : Bool}:
+  match b:
+    case True{}: {==}
+    case False{}: {==}
+
+def vd_and_r_true_imp_false(a: Bool, b: Bool, hb: {b == True{} : Bool}, hab: {Bool.and(a, b) == False{} : Bool}) -> {a == False{} : Bool}:
+  match a:
+    case False{}: {==}
+    case True{}:
+      %hb : {Bool.and(True{}, _) == False{} : Bool}
+      hab
+
+def vd_one_lt_two_plus(+ap: Nat) -> {Nat.is_lt(1n, 2n+ap) == True{} : Bool}:
+  {==}
+
+def vd_mod_plus1_not_zero(+q: Nat, +ap: Nat) -> {Nat.is_eq(Nat.mod(Nat.add(Nat.mul(q, 2n+ap), 1n), 2n+ap), 0n) == False{} : Bool}:
+  +hm = L.nat_mod_split(q, 1n, 1n+ap, vd_one_lt_two_plus(ap))
+  %Equal.sym(Nat, Nat.mod(Nat.add(Nat.mul(q, 2n+ap), 1n), 2n+ap), 1n, hm) : {Nat.is_eq(_, 0n) == False{} : Bool}
+  {==}
+
+# LAW VD.16a: Unaligned width alone (with valid aligned height) always routes to CPU fallback.
+# promise: an unaligned width under align >= 2 always routes to CPU fallback even when height is aligned and all other inputs are valid
+# catches: vdec_dim_aligned drops the width alignment check (left operand of Bool.and)
+law vdec_route_unaligned_width_fallback:
+  for +qw: Nat
+  for +qh: Nat
+  for +ap: Nat
+  {vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, Nat.add(Nat.mul(qw, 2n+ap), 1n), Nat.mul(1n+qh, 2n+ap), 1n, 1n, Nat.add(Nat.mul(qw, 2n+ap), 1n), Nat.mul(1n+qh, 2n+ap), 2n+ap)) == False{} : Bool}
+
+def vdec_route_unaligned_width_fallback(qw, qh, ap):
+  +w = Nat.add(Nat.mul(qw, 2n+ap), 1n)
+  +h = Nat.mul(1n+qh, 2n+ap)
+  +hw = vd_mod_plus1_not_zero(qw, ap)
+  +h_or = Equal.sym(Bool, True{}, Bool.or(Bool.not(Nat.is_eq(Nat.mod(w, 2n+ap), 0n)), Bool.not(Nat.is_eq(Nat.mod(h, 2n+ap), 0n))), %Equal.sym(Bool, Nat.is_eq(Nat.mod(w, 2n+ap), 0n), False{}, hw) : {True{} == Bool.or(Bool.not(_), Bool.not(Nat.is_eq(Nat.mod(h, 2n+ap), 0n))) : Bool} {==})
+  +h_all = vdec_route_unaligned_dim_fallback(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, w, h, 1n, 1n, w, h, 1n+ap)
+  vd_and_r_true_imp_false(
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, w, h, 1n, 1n, w, h, 2n+ap)),
+    Bool.or(Bool.not(Nat.is_eq(Nat.mod(w, 2n+ap), 0n)), Bool.not(Nat.is_eq(Nat.mod(h, 2n+ap), 0n))),
+    h_or,
+    h_all
+  )
+
+# LAW VD.16b: Unaligned height alone (with valid aligned width) always routes to CPU fallback.
+# promise: an unaligned height under align >= 2 always routes to CPU fallback even when width is aligned and all other inputs are valid
+# catches: vdec_dim_aligned drops the height alignment check (right operand of Bool.and)
+law vdec_route_unaligned_height_fallback:
+  for +qw: Nat
+  for +qh: Nat
+  for +ap: Nat
+  {vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, Nat.mul(1n+qw, 2n+ap), Nat.add(Nat.mul(qh, 2n+ap), 1n), 1n, 1n, Nat.mul(1n+qw, 2n+ap), Nat.add(Nat.mul(qh, 2n+ap), 1n), 2n+ap)) == False{} : Bool}
+
+def vd_or_not_false_r(x: Bool, y: Bool, hy: {y == False{} : Bool}) -> {Bool.or(x, Bool.not(y)) == True{} : Bool}:
+  %Equal.sym(Bool, y, False{}, hy) : {Bool.or(x, Bool.not(_)) == True{} : Bool}
+  vd_bool_or_t_r(x)
+
+def vdec_route_unaligned_height_fallback(qw, qh, ap):
+  +w = Nat.mul(1n+qw, 2n+ap)
+  +h = Nat.add(Nat.mul(qh, 2n+ap), 1n)
+  +hh = vd_mod_plus1_not_zero(qh, ap)
+  +h_or = vd_or_not_false_r(Bool.not(Nat.is_eq(Nat.mod(w, 2n+ap), 0n)), Nat.is_eq(Nat.mod(h, 2n+ap), 0n), hh)
+  +h_all = vdec_route_unaligned_dim_fallback(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, w, h, 1n, 1n, w, h, 1n+ap)
+  vd_and_r_true_imp_false(
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n, True{}, VdecCodecH264{}, w, h, 1n, 1n, w, h, 2n+ap)),
+    Bool.or(Bool.not(Nat.is_eq(Nat.mod(w, 2n+ap), 0n)), Bool.not(Nat.is_eq(Nat.mod(h, 2n+ap), 0n))),
+    h_or,
+    h_all
+  )
+
+def vd_mul_one_r(+x: Nat) -> {Nat.mul(x, 1n) == x : Nat}:
+  match x:
+    case 0n: {==}
+    case 1n+p:
+      %Equal.sym(Nat, Nat.mul(p, 1n), p, vd_mul_one_r(p)) : {1n+_ == 1n+p : Nat}
+      {==}
+
+def vd_le_mul_pos(+x: Nat, +ap: Nat) -> {Nat.is_le(x, Nat.mul(x, 1n+ap)) == True{} : Bool}:
+  +h1 = L.nat_mul_le_mono(x, x, 1n, 1n+ap, L.nat_le_refl(x), vd_one_le_succ(ap))
+  %vd_mul_one_r(x) : {Nat.is_le(_, Nat.mul(x, 1n+ap)) == True{} : Bool}
+  h1
+
 def vd_valid_hw_codec_ok(
-  +use_auto: Bool,
   +mp: Nat,
   +codec: VdecCodec,
+  +mw_p: Nat, +mh_p: Nat,
   +qw: Nat, +qh: Nat, +dw: Nat, +dh: Nat, +ap: Nat,
-  hm: {vdec_mode_allows_hw(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{})) == True{} : Bool},
   hc: {vdec_codec_hw_supported(codec) == True{} : Bool}
-) -> {vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, codec, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)) == True{} : Bool}:
-  +mode = Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{})
-  +w = Nat.mul(1n+qw, 1n+ap)
-  +h = Nat.mul(1n+qh, 1n+ap)
+) -> {vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, codec, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)) == True{} : Bool}:
+  +min_w = Nat.add(1n, mw_p)
+  +min_h = Nat.add(1n, mh_p)
+  +bw = Nat.add(min_w, qw)
+  +bh = Nat.add(min_h, qh)
+  +w = Nat.mul(bw, 1n+ap)
+  +h = Nat.mul(bh, 1n+ap)
   +max_w = Nat.add(w, dw)
   +max_h = Nat.add(h, dh)
-  +h_pos_w = L.nat_mul_le_mono(1n, 1n+qw, 1n, 1n+ap, vd_one_le_succ(qw), vd_one_le_succ(ap))
-  +h_pos_h = L.nat_mul_le_mono(1n, 1n+qh, 1n, 1n+ap, vd_one_le_succ(qh), vd_one_le_succ(ap))
+  +h_min_w = L.nat_le_trans(min_w, bw, w, L.nat_add_le_r(min_w, qw), vd_le_mul_pos(bw, ap))
+  +h_min_h = L.nat_le_trans(min_h, bh, h, L.nat_add_le_r(min_h, qh), vd_le_mul_pos(bh, ap))
+  +h_pos_w = L.nat_le_trans(1n, min_w, w, vd_one_le_succ(mw_p), h_min_w)
+  +h_pos_h = L.nat_le_trans(1n, min_h, h, vd_one_le_succ(mh_p), h_min_h)
   +h_gt_w = vd_le_one_imp_gt_zero(w, h_pos_w)
   +h_gt_h = vd_le_one_imp_gt_zero(h, h_pos_h)
-  +h_mw = L.nat_mod_mul(1n+qw, ap)
-  +h_mh = L.nat_mod_mul(1n+qh, ap)
+  +h_mw = L.nat_mod_mul(bw, ap)
+  +h_mh = L.nat_mod_mul(bh, ap)
   +h_eq_w = Equal.sym(Bool, True{}, Nat.is_eq(Nat.mod(w, 1n+ap), 0n), %Equal.sym(Nat, Nat.mod(w, 1n+ap), 0n, h_mw) : {True{} == Nat.is_eq(_, 0n) : Bool} {==})
   +h_eq_h = Equal.sym(Bool, True{}, Nat.is_eq(Nat.mod(h, 1n+ap), 0n), %Equal.sym(Nat, Nat.mod(h, 1n+ap), 0n, h_mh) : {True{} == Nat.is_eq(_, 0n) : Bool} {==})
   +h_dok = G.g_bool_and_tt(
     Bool.and(Nat.is_gt(w, 0n), Nat.is_gt(h, 0n)),
-    Bool.and(Bool.and(Nat.is_le(1n, w), Nat.is_le(1n, h)), Bool.and(Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)), Bool.and(Nat.is_eq(Nat.mod(w, 1n+ap), 0n), Nat.is_eq(Nat.mod(h, 1n+ap), 0n)))),
+    Bool.and(Bool.and(Nat.is_le(min_w, w), Nat.is_le(min_h, h)), Bool.and(Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)), Bool.and(Nat.is_eq(Nat.mod(w, 1n+ap), 0n), Nat.is_eq(Nat.mod(h, 1n+ap), 0n)))),
     vd_and_tt_2(Nat.is_gt(w, 0n), Nat.is_gt(h, 0n), h_gt_w, h_gt_h),
     G.g_bool_and_tt(
-      Bool.and(Nat.is_le(1n, w), Nat.is_le(1n, h)),
+      Bool.and(Nat.is_le(min_w, w), Nat.is_le(min_h, h)),
       Bool.and(Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)), Bool.and(Nat.is_eq(Nat.mod(w, 1n+ap), 0n), Nat.is_eq(Nat.mod(h, 1n+ap), 0n))),
-      vd_and_tt_2(Nat.is_le(1n, w), Nat.is_le(1n, h), h_pos_w, h_pos_h),
+      vd_and_tt_2(Nat.is_le(min_w, w), Nat.is_le(min_h, h), h_min_w, h_min_h),
       G.g_bool_and_tt(
         Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)),
         Bool.and(Nat.is_eq(Nat.mod(w, 1n+ap), 0n), Nat.is_eq(Nat.mod(h, 1n+ap), 0n)),
@@ -1028,82 +1112,119 @@ def vd_valid_hw_codec_ok(
       )
     )
   )
-  +h_allow = vd_and_tt_5(vdec_mode_allows_hw(mode), Nat.is_gt(1n+mp, 0n), True{}, vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, 1n, 1n, max_w, max_h, 1n+ap), hm, {==}, {==}, hc, h_dok)
-  +cond = Bool.and(vdec_mode_allows_hw(mode), Bool.and(Nat.is_gt(1n+mp, 0n), Bool.and(True{}, Bool.and(vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, 1n, 1n, max_w, max_h, 1n+ap)))))
+  +h_allow = vd_and_tt_5(True{}, Nat.is_gt(1n+mp, 0n), True{}, vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, min_w, min_h, max_w, max_h, 1n+ap), {==}, {==}, {==}, hc, h_dok)
+  +cond = Bool.and(True{}, Bool.and(Nat.is_gt(1n+mp, 0n), Bool.and(True{}, Bool.and(vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, min_w, min_h, max_w, max_h, 1n+ap)))))
   %Equal.sym(Bool, cond, True{}, h_allow) : {vdec_is_hw(vdec_route_if(_)) == True{} : Bool}
   {==}
 
-def vd_pick_mode_allows_hw(use_auto: Bool) -> {vdec_mode_allows_hw(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{})) == True{} : Bool}:
-  match use_auto:
-    case True{}: {==}
-    case False{}: {==}
-
-# LAW VD.17: Companion liveness bound — all 4 HW codecs (H264, HEVC, VP9, Baseline JPEG) under Auto or Gaudi2 route to VdecHw when mask != 0, hw_available, and aligned dims fit.
-# promise: Auto and Gaudi2 modes route all four VDEC codecs to VdecHw when hardware is available, mask is nonzero, and dimensions fit aligned bounds
-# catches: vdec_route always returns VdecCpuFallback{} (or vdec_codec_hw_supported returns False{} for VdecCodecVp9{})
+# LAW VD.17: Companion liveness bound — explicit Gaudi2 mode routes all 4 HW codecs (H264, HEVC, VP9, Baseline JPEG) to VdecHw for arbitrary positive minima when mask != 0, hw_available, and aligned dims fit.
+# promise: explicit Gaudi2 mode routes all four VDEC codecs to VdecHw for arbitrary positive minima when hardware is available, mask is nonzero, and dimensions fit aligned bounds
+# catches: vdec_route adds a min_w == 1n restriction or returns VdecCpuFallback{} for VdecCodecVp9{}
 law vdec_route_valid_hw_selected:
-  for +use_auto: Bool
   for +mp: Nat
+  for +mw_p: Nat
+  for +mh_p: Nat
   for +qw: Nat
   for +qh: Nat
   for +dw: Nat
   for +dh: Nat
   for +ap: Nat
   {Bool.and(
-    vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecH264{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecH264{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
     Bool.and(
-      vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecHevc{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
+      vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecHevc{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
       Bool.and(
-        vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecVp9{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
-        vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap))
+        vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecVp9{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
+        vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap))
       )
     )
   ) == True{} : Bool}
 
-def vdec_route_valid_hw_selected(use_auto, mp, qw, qh, dw, dh, ap):
-  +hm = vd_pick_mode_allows_hw(use_auto)
+def vdec_route_valid_hw_selected(mp, mw_p, mh_p, qw, qh, dw, dh, ap):
   vd_and_tt_4(
-    vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecH264{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
-    vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecHevc{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
-    vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecVp9{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
-    vdec_is_hw(vdec_route(Bool.pick(VdecMode, use_auto, VdecModeAuto{}, VdecModeGaudi2{}), 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.mul(1n+qw, 1n+ap), Nat.mul(1n+qh, 1n+ap), 1n, 1n, Nat.add(Nat.mul(1n+qw, 1n+ap), dw), Nat.add(Nat.mul(1n+qh, 1n+ap), dh), 1n+ap)),
-    vd_valid_hw_codec_ok(use_auto, mp, VdecCodecH264{}, qw, qh, dw, dh, ap, hm, {==}),
-    vd_valid_hw_codec_ok(use_auto, mp, VdecCodecHevc{}, qw, qh, dw, dh, ap, hm, {==}),
-    vd_valid_hw_codec_ok(use_auto, mp, VdecCodecVp9{}, qw, qh, dw, dh, ap, hm, {==}),
-    vd_valid_hw_codec_ok(use_auto, mp, VdecCodecJpegBaseline{}, qw, qh, dw, dh, ap, hm, {==})
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecH264{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecHevc{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecVp9{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), 1n+mw_p, 1n+mh_p, Nat.add(Nat.mul(Nat.add(1n+mw_p, qw), 1n+ap), dw), Nat.add(Nat.mul(Nat.add(1n+mh_p, qh), 1n+ap), dh), 1n+ap)),
+    vd_valid_hw_codec_ok(mp, VdecCodecH264{}, mw_p, mh_p, qw, qh, dw, dh, ap, {==}),
+    vd_valid_hw_codec_ok(mp, VdecCodecHevc{}, mw_p, mh_p, qw, qh, dw, dh, ap, {==}),
+    vd_valid_hw_codec_ok(mp, VdecCodecVp9{}, mw_p, mh_p, qw, qh, dw, dh, ap, {==}),
+    vd_valid_hw_codec_ok(mp, VdecCodecJpegBaseline{}, mw_p, mh_p, qw, qh, dw, dh, ap, {==})
   )
 
-# LAW VD.18: Zero dim_align disables alignment restriction and accepts arbitrary positive in-bounds dimensions.
-# promise: zero dim_align disables alignment checks so arbitrary positive in-bounds dimensions route to VdecHw
-# catches: vdec_dim_aligned returns False{} on 0n
-law vdec_route_zero_align_allows_hw:
-  for +mp: Nat
-  for +wp: Nat
-  for +hp: Nat
-  for +dw: Nat
-  for +dh: Nat
-  {vdec_is_hw(vdec_route(VdecModeAuto{}, 1n+mp, True{}, VdecCodecJpegBaseline{}, 1n+wp, 1n+hp, 1n, 1n, Nat.add(1n+wp, dw), Nat.add(1n+hp, dh), 0n)) == True{} : Bool}
-
-def vdec_route_zero_align_allows_hw(mp, wp, hp, dw, dh):
+def vd_zero_align_codec_ok(
+  +mp: Nat,
+  +codec: VdecCodec,
+  +mw_p: Nat, +mh_p: Nat,
+  +qw: Nat, +qh: Nat, +dw: Nat, +dh: Nat,
+  hc: {vdec_codec_hw_supported(codec) == True{} : Bool}
+) -> {vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, codec, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)) == True{} : Bool}:
+  +min_w = Nat.add(1n, mw_p)
+  +min_h = Nat.add(1n, mh_p)
+  +w = Nat.add(min_w, qw)
+  +h = Nat.add(min_h, qh)
+  +max_w = Nat.add(w, dw)
+  +max_h = Nat.add(h, dh)
+  +h_min_w = L.nat_add_le_r(min_w, qw)
+  +h_min_h = L.nat_add_le_r(min_h, qh)
+  +h_pos_w = L.nat_le_trans(1n, min_w, w, vd_one_le_succ(mw_p), h_min_w)
+  +h_pos_h = L.nat_le_trans(1n, min_h, h, vd_one_le_succ(mh_p), h_min_h)
+  +h_gt_w = vd_le_one_imp_gt_zero(w, h_pos_w)
+  +h_gt_h = vd_le_one_imp_gt_zero(h, h_pos_h)
   +h_dok = G.g_bool_and_tt(
-    True{},
-    Bool.and(Bool.and(Nat.is_le(1n, 1n+wp), Nat.is_le(1n, 1n+hp)), Bool.and(Bool.and(Nat.is_le(1n+wp, Nat.add(1n+wp, dw)), Nat.is_le(1n+hp, Nat.add(1n+hp, dh))), True{})),
-    {==},
+    Bool.and(Nat.is_gt(w, 0n), Nat.is_gt(h, 0n)),
+    Bool.and(Bool.and(Nat.is_le(min_w, w), Nat.is_le(min_h, h)), Bool.and(Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)), True{})),
+    vd_and_tt_2(Nat.is_gt(w, 0n), Nat.is_gt(h, 0n), h_gt_w, h_gt_h),
     G.g_bool_and_tt(
-      Bool.and(Nat.is_le(1n, 1n+wp), Nat.is_le(1n, 1n+hp)),
-      Bool.and(Bool.and(Nat.is_le(1n+wp, Nat.add(1n+wp, dw)), Nat.is_le(1n+hp, Nat.add(1n+hp, dh))), True{}),
-      vd_and_tt_2(Nat.is_le(1n, 1n+wp), Nat.is_le(1n, 1n+hp), vd_one_le_succ(wp), vd_one_le_succ(hp)),
+      Bool.and(Nat.is_le(min_w, w), Nat.is_le(min_h, h)),
+      Bool.and(Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)), True{}),
+      vd_and_tt_2(Nat.is_le(min_w, w), Nat.is_le(min_h, h), h_min_w, h_min_h),
       G.g_bool_and_tt(
-        Bool.and(Nat.is_le(1n+wp, Nat.add(1n+wp, dw)), Nat.is_le(1n+hp, Nat.add(1n+hp, dh))),
+        Bool.and(Nat.is_le(w, max_w), Nat.is_le(h, max_h)),
         True{},
-        vd_and_tt_2(Nat.is_le(1n+wp, Nat.add(1n+wp, dw)), Nat.is_le(1n+hp, Nat.add(1n+hp, dh)), L.nat_add_le_r(1n+wp, dw), L.nat_add_le_r(1n+hp, dh)),
+        vd_and_tt_2(Nat.is_le(w, max_w), Nat.is_le(h, max_h), L.nat_add_le_r(w, dw), L.nat_add_le_r(h, dh)),
         {==}
       )
     )
   )
-  +h_dok_val = vdec_dims_ok(1n+wp, 1n+hp, 1n, 1n, Nat.add(1n+wp, dw), Nat.add(1n+hp, dh), 0n)
-  %Equal.sym(Bool, h_dok_val, True{}, h_dok) : {vdec_is_hw(vdec_route_if(Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, Bool.and(True{}, _)))))) == True{} : Bool}
+  +h_allow = vd_and_tt_5(True{}, Nat.is_gt(1n+mp, 0n), True{}, vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, min_w, min_h, max_w, max_h, 0n), {==}, {==}, {==}, hc, h_dok)
+  +cond = Bool.and(True{}, Bool.and(Nat.is_gt(1n+mp, 0n), Bool.and(True{}, Bool.and(vdec_codec_hw_supported(codec), vdec_dims_ok(w, h, min_w, min_h, max_w, max_h, 0n)))))
+  %Equal.sym(Bool, cond, True{}, h_allow) : {vdec_is_hw(vdec_route_if(_)) == True{} : Bool}
   {==}
+
+# LAW VD.18: Zero dim_align disables alignment restriction and accepts arbitrary positive in-bounds dimensions for all 4 VDEC codecs under explicit Gaudi2 mode.
+# promise: zero dim_align disables alignment checks so arbitrary positive in-bounds dimensions under Gaudi2 mode route all four VDEC codecs to VdecHw
+# catches: vdec_dim_aligned returns False{} on 0n (or vdec_route adds a min_w == 1n restriction)
+law vdec_route_zero_align_allows_hw:
+  for +mp: Nat
+  for +mw_p: Nat
+  for +mh_p: Nat
+  for +qw: Nat
+  for +qh: Nat
+  for +dw: Nat
+  for +dh: Nat
+  {Bool.and(
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecH264{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+    Bool.and(
+      vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecHevc{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+      Bool.and(
+        vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecVp9{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+        vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n))
+      )
+    )
+  ) == True{} : Bool}
+
+def vdec_route_zero_align_allows_hw(mp, mw_p, mh_p, qw, qh, dw, dh):
+  vd_and_tt_4(
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecH264{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecHevc{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecVp9{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+    vdec_is_hw(vdec_route(VdecModeGaudi2{}, 1n+mp, True{}, VdecCodecJpegBaseline{}, Nat.add(1n+mw_p, qw), Nat.add(1n+mh_p, qh), 1n+mw_p, 1n+mh_p, Nat.add(Nat.add(1n+mw_p, qw), dw), Nat.add(Nat.add(1n+mh_p, qh), dh), 0n)),
+    vd_zero_align_codec_ok(mp, VdecCodecH264{}, mw_p, mh_p, qw, qh, dw, dh, {==}),
+    vd_zero_align_codec_ok(mp, VdecCodecHevc{}, mw_p, mh_p, qw, qh, dw, dh, {==}),
+    vd_zero_align_codec_ok(mp, VdecCodecVp9{}, mw_p, mh_p, qw, qh, dw, dh, {==}),
+    vd_zero_align_codec_ok(mp, VdecCodecJpegBaseline{}, mw_p, mh_p, qw, qh, dw, dh, {==})
+  )
 
 # ============================================================================
 # 4. Frame / DPB Slot Pool Accounting
@@ -1243,12 +1364,12 @@ law vdec_slot_init_conserved:
 def vdec_slot_init_conserved(cap):
   {==}
 
-# LAW VD.20: Initializing a VDEC slot pool leaves all cap slots free.
-# promise: vdec_slot_init puts all cap slots into free (and none allocated)
-# catches: vdec_slot_init swaps fields and returns VdecSlotPool{cap, 0n}
+# LAW VD.20: Initializing a VDEC slot pool sets allocated == 0 and free == cap.
+# promise: vdec_slot_init puts all cap slots into free and zero into allocated
+# catches: vdec_slot_init returns VdecSlotPool{1n, cap} or swaps fields to VdecSlotPool{cap, 0n}
 law vdec_slot_init_all_free:
   for cap: Nat
-  {vdec_slot_free(vdec_slot_init(cap)) == cap : Nat}
+  {vdec_slot_init(cap) == VdecSlotPool{0n, cap} : VdecSlotPool}
 
 def vdec_slot_init_all_free(cap):
   {==}

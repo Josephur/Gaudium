@@ -572,6 +572,8 @@ struct AppState {
     files: Option<Arc<file_store::FileStore>>,
     /// The pending and running turn prefill (`--turn-prefill`, `turn_prefill.rs`).
     turn: turn_prefill::TurnPrefill,
+    /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
+    media: Mutex<crate::media::MediaRuntime>,
 }
 
 impl AppState {
@@ -2299,10 +2301,20 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     if let Some(p) = &cfg.a2ui_prompt {
         a2ui::use_prompt_file(p.clone());
     }
-    match crate::media::MediaRuntime::init(&cfg.vdec, None, 32) {
-        Ok(rt) => eprintln!("[server] vdec: {}", rt.status_summary()),
-        Err(e) => eprintln!("[server] vdec init warning ({e}); using CPU media fallback"),
-    }
+    let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
+        Ok(rt) => {
+            eprintln!("[server] vdec: {}", rt.status_summary());
+            rt
+        }
+        Err(e) => {
+            eprintln!("[server] vdec init warning ({e}); using CPU media fallback");
+            let mut fallback = cfg.vdec;
+            fallback.mode = crate::verified::VdecMode::VdecModeCpu;
+            fallback.hbm_bps = 0;
+            crate::media::MediaRuntime::init(&fallback, Some(0), 32)
+                .expect("CPU fallback MediaRuntime must initialize")
+        }
+    };
 
     let mut models = Vec::with_capacity(cfg.models.len());
     for entry in &cfg.models {
@@ -2532,6 +2544,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
+        media: Mutex::new(media_rt),
     });
     if cfg.card_queue.is_some() {
         // the queue's holder record and log are the queue's own: the live record writes neither
@@ -3735,7 +3748,7 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         }
     };
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let (ids, media, clips) = match tokenize_prompt(m, &prompt, false) {
+    let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(&state.media)) {
         Ok(x) => x,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
@@ -4468,16 +4481,26 @@ fn render_prompt(m: &RegisteredModel, body: &JsonValue) -> Result<ChatPrompt, St
 /// into the text as its timed temporal patches first; after tokenising, every image / video pad
 /// is expanded to its tower input's token count. `with_pixels` false computes sizes only (a
 /// token count without decoding pixels).
+#[cfg(test)]
 fn tokenize_prompt(
     m: &RegisteredModel,
     prompt: &ChatPrompt,
     with_pixels: bool,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
+    tokenize_prompt_with_media(m, prompt, with_pixels, None)
+}
+
+fn tokenize_prompt_with_media(
+    m: &RegisteredModel,
+    prompt: &ChatPrompt,
+    with_pixels: bool,
+    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
+) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     // audio clips: decoded here (their features are small), their runs written into the text
     let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
     let visual: Vec<crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| !r.is_audio()).cloned().collect();
     if let Some(segs) = &prompt.segments {
-        return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels);
+        return tokenize_segments(m, segs, &audio_refs, &visual, with_pixels, media_rt);
     }
     let (clips, text) = if audio_refs.is_empty() {
         (Vec::new(), std::borrow::Cow::Borrowed(prompt.text.as_str()))
@@ -4504,7 +4527,7 @@ fn tokenize_prompt(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare(&visual, serve, with_pixels)?;
+    let media = RequestMedia::prepare_with_media(&visual, serve, with_pixels, media_rt)?;
     let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -4520,6 +4543,7 @@ fn tokenize_segments(
     audio_refs: &[&crate::vision::media::MediaRef],
     visual: &[crate::vision::media::MediaRef],
     with_pixels: bool,
+    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     let mut segs = segs.to_vec();
     let clips = if audio_refs.is_empty() {
@@ -4546,7 +4570,7 @@ fn tokenize_segments(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare(visual, serve, with_pixels)?;
+    let media = RequestMedia::prepare_with_media(visual, serve, with_pixels, media_rt)?;
     expand_control_segments(&mut segs, |t| media.expand_text(t))?;
     let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -4700,7 +4724,8 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
             let _tools = tool_loop::open_server_tools(state, caller, &val, &mut t)?;
             let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
-            Ok(tokenize_prompt(m, &p, false).map(|(ids, _, _)| ids.len())?)
+            Ok(tokenize_prompt_with_media(m, &p, false, Some(&state.media))
+                .map(|(ids, _, _)| ids.len())?)
         });
     match rendered {
         Ok(n) => write_json(stream, 200, &format!("{{\"input_tokens\":{n}}}")),
@@ -5112,7 +5137,8 @@ fn run_chat(
     ignored.extend(prompt.ignored.iter().cloned());
     // Images and videos are decoded and prepared here, on the request's own thread, before the
     // request waits for the card.
-    let (prompt_ids, media, audio) = match tokenize_prompt(m, &prompt, true) {
+    let (prompt_ids, media, audio) =
+        match tokenize_prompt_with_media(m, &prompt, true, Some(&state.media)) {
         Ok(x) => x,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);

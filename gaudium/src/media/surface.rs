@@ -444,7 +444,13 @@ impl SplitMediaPool {
         mapper: Option<HostDeviceMapper<'_>>,
     ) -> Result<MediaSurface, String> {
         let byte_len = validate_surface_spec(&spec)?;
-        let aligned_len = crate::verified::align_up(byte_len as u64, VDEC_POOL_ALIGN_BYTES);
+        let byte_len_u64 = byte_len as u64;
+        if byte_len_u64 > u64::MAX - VDEC_POOL_ALIGN_BYTES {
+            return Err(format!(
+                "surface size {byte_len_u64} overflows {VDEC_POOL_ALIGN_BYTES}-byte alignment"
+            ));
+        }
+        let aligned_len = crate::verified::align_up(byte_len_u64, VDEC_POOL_ALIGN_BYTES);
         let next_host = self
             .host_bytes_used
             .checked_add(aligned_len)
@@ -658,4 +664,98 @@ mod tests {
         assert_eq!(pool.allocated_slots(), 0);
         assert!(pool.release_slots(1).is_err());
     }
+
+    #[test]
+    fn allocate_host_surface_rejects_u64_max_alignment_overflow_without_panicking() {
+        let cfg = VdecConfig {
+            pool_bytes: 32 * MIB,
+            hbm_bps: 0,
+            ..VdecConfig::default()
+        };
+        let mut pool = SplitMediaPool::new(&cfg, 0, 0).unwrap();
+        let spec = MediaSurfaceSpec {
+            width: 1,
+            height: 2_863_311_531,
+            stride: u32::MAX,
+            format: PixelFormat::Nv12,
+            direction: MediaDirection::Decode,
+            slot_id: None,
+        };
+        let err = pool.allocate_host_surface(spec, None).unwrap_err();
+        assert!(
+            err.contains("overflow"),
+            "expected clean overflow error without panic, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nv12_to_rgb8_converts_neutral_grey_and_bounds_checks() {
+        let (w, h, stride) = (4, 4, 4);
+        let mut nv12 = vec![128u8; stride * h * 3 / 2];
+        // Neutral grey in BT.601 full/studio: Y=128, U=128, V=128 -> R=G=B=128
+        let rgb = nv12_to_rgb8(&nv12, w, h, stride).unwrap();
+        assert_eq!(rgb.len(), w * h * 3);
+        for px in rgb.chunks_exact(3) {
+            assert_eq!(px, &[128, 128, 128]);
+        }
+        // Truncated buffer must fail cleanly.
+        nv12.pop();
+        assert!(nv12_to_rgb8(&nv12, w, h, stride).is_err());
+    }
+}
+
+/// Converts a semi-planar NV12 buffer (`Y` plane of `stride * height` followed by interleaved `UV`
+/// plane of `stride * (height / 2)`) into packed 8-bit RGB (`width * height * 3`).
+pub fn nv12_to_rgb8(
+    nv12: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || stride < width || (height % 2) != 0 {
+        return Err(format!(
+            "invalid NV12 geometry {width}x{height} (stride {stride})"
+        ));
+    }
+    let y_bytes = stride
+        .checked_mul(height)
+        .ok_or_else(|| "NV12 Y plane size overflow".to_string())?;
+    let uv_rows = height / 2;
+    let uv_bytes = stride
+        .checked_mul(uv_rows)
+        .ok_or_else(|| "NV12 UV plane size overflow".to_string())?;
+    let total = y_bytes
+        .checked_add(uv_bytes)
+        .ok_or_else(|| "NV12 total size overflow".to_string())?;
+    if nv12.len() < total {
+        return Err(format!(
+            "NV12 buffer too short: need {total} bytes, got {}",
+            nv12.len()
+        ));
+    }
+    let out_len = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "RGB8 output size overflow".to_string())?;
+    let mut rgb = vec![0u8; out_len];
+    let uv_plane = &nv12[y_bytes..total];
+    for row in 0..height {
+        let y_row = &nv12[row * stride..row * stride + width];
+        let uv_row = &uv_plane[(row / 2) * stride..(row / 2) * stride + width];
+        let out_row = &mut rgb[row * width * 3..(row + 1) * width * 3];
+        for col in 0..width {
+            let y = i32::from(y_row[col]);
+            let uv_idx = (col / 2) * 2;
+            let u = i32::from(uv_row[uv_idx]) - 128;
+            let v = i32::from(uv_row[uv_idx + 1]) - 128;
+            let r = (y + ((91_881 * v + 32_768) >> 16)).clamp(0, 255) as u8;
+            let g = (y - ((22_554 * u + 46_802 * v + 32_768) >> 16)).clamp(0, 255) as u8;
+            let b = (y + ((116_130 * u + 32_768) >> 16)).clamp(0, 255) as u8;
+            let dst = col * 3;
+            out_row[dst] = r;
+            out_row[dst + 1] = g;
+            out_row[dst + 2] = b;
+        }
+    }
+    Ok(rgb)
 }

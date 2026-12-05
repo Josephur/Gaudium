@@ -493,6 +493,10 @@ fn harness_with(
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
@@ -1011,6 +1015,10 @@ fn model_harness_edit(
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
@@ -1146,6 +1154,10 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         tls: None,
         host_cache: None,
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
@@ -3653,6 +3665,10 @@ fn lane_harness(n: usize) -> Harness {
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Context::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
