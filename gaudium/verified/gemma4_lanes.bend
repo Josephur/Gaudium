@@ -1323,7 +1323,7 @@ def g4l_dflash_step_in_table_dec(+c: Nat, +v: Nat, +m: Nat, +pad: Nat, +kd: Nat,
 
 # promise: Assistant's draft RoPE limit never exceeds its declared g4l_draft_rope_table_len, and that table never exceeds max_ctx so shared target and Assistant rope_c/rope_s declarations match.
 # harm: an undersized Assistant table lets admitted steps read out of bounds, while a padded table mismatches the target's shared rope_c/rope_s tensor shape.
-# catches: g4l_draft_rope_table_len undersizes G4LdAssist (m - 1) or pads it beyond max_ctx, or g4l_draft_rope_limit gives G4LdAssist the padded DFlash limit
+# catches: g4l_draft_rope_table_len pads G4LdAssist beyond max_ctx (Nat.add(m, pad)), or g4l_draft_rope_limit gives G4LdAssist the padded DFlash limit instead of g4l_draft_rope_table_len
 law g4l_draft_rope_assist_within_ctx:
   for +m: Nat
   for +pad: Nat
@@ -1337,7 +1337,7 @@ def g4l_draft_rope_assist_within_ctx(m, pad, kd):
 
 # promise: Assistant's draft RoPE limit reaches the full allocated max_ctx RoPE table size without over-subtracting padding or draft_k.
 # harm: shrinking Assistant's limit below max_ctx needlessly blocks valid boundary steps before the end of context.
-# catches: g4l_draft_rope_limit returns 0n or subtracts draft_k for G4LdAssist
+# catches: g4l_draft_rope_limit returns 0n or subtracts draft_k, or g4l_draft_rope_table_len undersizes G4LdAssist (Nat.sub(m, 1n))
 law g4l_draft_rope_assist_reaches_ctx:
   for +m: Nat
   for +pad: Nat
@@ -1359,100 +1359,93 @@ law g4l_draft_rope_dflash_span_in_table:
 def g4l_draft_rope_dflash_span_in_table(m, pad, kd):
   g4l_dflash_span_dec(Nat.add(m, pad), kd, Nat.is_le(kd, Nat.add(m, pad)), {==})
 
-# promise: whenever DFlash allocates at least draft_k + 1 padding rows beyond max_ctx, every positive target-safe verify step (cursor + verify_rows <= max_ctx) is admitted against g4l_draft_rope_limit.
-# harm: dropping rope_pad or undercomputing the DFlash RoPE limit stalls reachable speculative verify steps near max_ctx despite allocated padded tables.
-# catches: g4l_draft_rope_limit ignores rope_pad or returns 0n for G4LdDFlash
+def g4l_add_lt_to_lt_sub(+a: Nat, +k: Nat, +t: Nat, hlt: {Nat.is_lt(Nat.add(a, k), t) == True{} : Bool}) -> {Nat.is_lt(a, Nat.sub(t, k)) == True{} : Bool}:
+  match k t:
+    case 0n _:
+      +hsub = Equal.sym(Nat, Nat.sub(t, 0n), t, L.nat_sub_zero_r(t))
+      +hl = L.nat_lt_subst_l(Nat.add(a, 0n), a, t, L.nat_add_zero_r(a), hlt)
+      L.nat_lt_subst_r(a, t, Nat.sub(t, 0n), hsub, hl)
+    case 1n+kp 0n:
+      +hs = Equal.sym(Nat, Nat.add(a, 1n+kp), 1n+Nat.add(a, kp), g4l_add_plus_succ(a, kp))
+      +habs = L.nat_lt_subst_l(Nat.add(a, 1n+kp), 1n+Nat.add(a, kp), 0n, g4l_add_plus_succ(a, kp), hlt)
+      L.bool_absurd({Nat.is_lt(a, Nat.sub(0n, 1n+kp)) == True{} : Bool}, habs)
+    case 1n+kp 1n+tp:
+      +hrec = L.nat_lt_subst_l(Nat.add(a, 1n+kp), 1n+Nat.add(a, kp), 1n+tp, g4l_add_plus_succ(a, kp), hlt)
+      g4l_add_lt_to_lt_sub(a, kp, tp, hrec)
+
+def g4l_dflash_covers_table_aux(
+  +c: Nat,
+  +vp: Nat,
+  +slack: Nat,
+  +pad: Nat,
+  +kd: Nat,
+  fit_b: Bool,
+  efit: {fit_b == Nat.is_lt(Nat.add(Nat.add(c, 1n+vp), kd), Nat.add(Nat.add(Nat.add(c, 1n+vp), slack), pad)) : Bool}
+) -> {Bool.or(Bool.not(fit_b), g4l_spec_step_fits(c, 1n+vp, Nat.add(Nat.add(c, 1n+vp), slack), Nat.sub(Nat.add(Nat.add(Nat.add(c, 1n+vp), slack), pad), kd))) == True{} : Bool}:
+  match fit_b:
+    case False{}:
+      {==}
+    case True{}:
+      +v = {1n+vp : Nat}
+      +cv = Nat.add(c, v)
+      +m = Nat.add(cv, slack)
+      +tlen = Nat.add(m, pad)
+      +lim = Nat.sub(tlen, kd)
+      +m_assoc = Nat.add(c, Nat.add(v, slack))
+      +h_m = L.nat_add_assoc(c, v, slack)
+      +h_c_le_m = L.nat_le_subst_r(
+        c,
+        m_assoc,
+        m,
+        Equal.sym(Nat, m, m_assoc, h_m),
+        L.nat_add_le_r(c, Nat.add(v, slack))
+      )
+      +h_sub_m = Equal.trans(
+        Nat,
+        Nat.sub(m, c),
+        Nat.sub(m_assoc, c),
+        Nat.add(v, slack),
+        g4l_sub_subst_l(m, m_assoc, c, h_m),
+        L.nat_add_sub_cancel_l(c, Nat.add(v, slack))
+      )
+      +h_v_le_sub_m = L.nat_le_subst_r(
+        v,
+        Nat.add(v, slack),
+        Nat.sub(m, c),
+        Equal.sym(Nat, Nat.sub(m, c), Nat.add(v, slack), h_sub_m),
+        L.nat_add_le_r(v, slack)
+      )
+      +hlt_sum = Equal.sym(Bool, True{}, Nat.is_lt(Nat.add(cv, kd), tlen), efit)
+      +hlt_cv_lim = g4l_add_lt_to_lt_sub(cv, kd, tlen, hlt_sum)
+      +h_c_lt_lim = L.nat_le_lt_trans(c, cv, lim, L.nat_add_le_r(c, v), hlt_cv_lim)
+      +h_c_le_lim = L.nat_lt_imp_le(c, lim, h_c_lt_lim)
+      +hlt_vc_lim = L.nat_lt_subst_l(cv, Nat.add(v, c), lim, L.nat_add_comm(c, v), hlt_cv_lim)
+      +h_v_lt_sub_lim = g4l_add_lt_to_lt_sub(v, c, lim, hlt_vc_lim)
+      %Equal.sym(Bool, Nat.is_le(c, m), True{}, h_c_le_m) : {Bool.or(False{}, Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(_, Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, lim), Nat.is_lt(v, Nat.sub(lim, c)))))) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(v, Nat.sub(m, c)), True{}, h_v_le_sub_m) : {Bool.or(False{}, Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(True{}, _), Bool.and(Nat.is_le(c, lim), Nat.is_lt(v, Nat.sub(lim, c)))))) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(c, lim), True{}, h_c_le_lim) : {Bool.or(False{}, Bool.and(Nat.is_gt(v, 0n), Bool.and(True{}, Bool.and(_, Nat.is_lt(v, Nat.sub(lim, c)))))) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_lt(v, Nat.sub(lim, c)), True{}, h_v_lt_sub_lim) : {Bool.or(False{}, Bool.and(Nat.is_gt(v, 0n), Bool.and(True{}, Bool.and(True{}, _)))) == True{} : Bool}
+      {==}
+
+# promise: whenever DFlash's actual RoPE table length strictly exceeds `cursor + verify_rows + draft_k` for a positive target-safe verify step (`cursor + verify_rows <= max_ctx`), `g4l_spec_step_fits` admits the step against `g4l_draft_rope_limit`.
+# harm: dropping rope_pad or reserving extra headroom beyond draft_k stalls reachable speculative verify steps even when the allocated DFlash RoPE table has enough rows.
+# catches: g4l_draft_rope_limit ignores rope_pad, returns 0n, or reserves an extra headroom row beyond draft_k (table_len - kd - 1)
 law g4l_draft_rope_dflash_covers_padded_ctx:
   for +c: Nat
   for +vp: Nat
   for +slack: Nat
+  for +pad: Nat
   for +kd: Nat
-  for +extra: Nat
-  {g4l_spec_step_fits(c, 1n+vp, Nat.add(Nat.add(c, 1n+vp), slack), g4l_draft_rope_limit(G4LdDFlash{}, Nat.add(Nat.add(c, 1n+vp), slack), Nat.add(kd, 1n+extra), kd)) == True{} : Bool}
+  {Bool.or(
+    Bool.not(Nat.is_lt(Nat.add(Nat.add(c, 1n+vp), kd), g4l_draft_rope_table_len(G4LdDFlash{}, Nat.add(Nat.add(c, 1n+vp), slack), pad))),
+    g4l_spec_step_fits(c, 1n+vp, Nat.add(Nat.add(c, 1n+vp), slack), g4l_draft_rope_limit(G4LdDFlash{}, Nat.add(Nat.add(c, 1n+vp), slack), pad, kd))
+  ) == True{} : Bool}
 
-def g4l_draft_rope_dflash_covers_padded_ctx(c, vp, slack, kd, extra):
+def g4l_draft_rope_dflash_covers_padded_ctx(c, vp, slack, pad, kd):
   +v = {1n+vp : Nat}
-  +extra_s = {1n+extra : Nat}
-  +m = Nat.add(Nat.add(c, v), slack)
-  +m_assoc = Nat.add(c, Nat.add(v, slack))
-  +h_m = L.nat_add_assoc(c, v, slack)
-  +h_c_le_m = L.nat_le_subst_r(
-    c,
-    m_assoc,
-    m,
-    Equal.sym(Nat, m, m_assoc, h_m),
-    L.nat_add_le_r(c, Nat.add(v, slack))
-  )
-  +h_sub_m = Equal.trans(
-    Nat,
-    Nat.sub(m, c),
-    Nat.sub(m_assoc, c),
-    Nat.add(v, slack),
-    g4l_sub_subst_l(m, m_assoc, c, h_m),
-    L.nat_add_sub_cancel_l(c, Nat.add(v, slack))
-  )
-  +h_v_le_sub_m = L.nat_le_subst_r(
-    v,
-    Nat.add(v, slack),
-    Nat.sub(m, c),
-    Equal.sym(Nat, Nat.sub(m, c), Nat.add(v, slack), h_sub_m),
-    L.nat_add_le_r(v, slack)
-  )
-  +hsum = Equal.trans(
-    Nat,
-    Nat.add(m, Nat.add(kd, extra_s)),
-    Nat.add(m, Nat.add(extra_s, kd)),
-    Nat.add(Nat.add(m, extra_s), kd),
-    g4l_add_subst_r(m, Nat.add(kd, extra_s), Nat.add(extra_s, kd), L.nat_add_comm(kd, extra_s)),
-    Equal.sym(Nat, Nat.add(Nat.add(m, extra_s), kd), Nat.add(m, Nat.add(extra_s, kd)), L.nat_add_assoc(m, extra_s, kd))
-  )
-  +lim = Nat.add(m, extra_s)
-  +hlim = Equal.trans(
-    Nat,
-    Nat.sub(Nat.add(m, Nat.add(kd, extra_s)), kd),
-    Nat.sub(Nat.add(lim, kd), kd),
-    lim,
-    g4l_sub_subst_l(Nat.add(m, Nat.add(kd, extra_s)), Nat.add(lim, kd), kd, hsum),
-    L.nat_add_sub_cancel_r(lim, kd)
-  )
-  +tail = Nat.add(v, Nat.add(slack, extra_s))
-  +hlim_assoc = Equal.trans(
-    Nat,
-    lim,
-    Nat.add(Nat.add(c, v), Nat.add(slack, extra_s)),
-    Nat.add(c, tail),
-    L.nat_add_assoc(Nat.add(c, v), slack, extra_s),
-    L.nat_add_assoc(c, v, Nat.add(slack, extra_s))
-  )
-  +h_c_le_lim = L.nat_le_subst_r(
-    c,
-    Nat.add(c, tail),
-    lim,
-    Equal.sym(Nat, lim, Nat.add(c, tail), hlim_assoc),
-    L.nat_add_le_r(c, tail)
-  )
-  +h_sub_lim = Equal.trans(
-    Nat,
-    Nat.sub(lim, c),
-    Nat.sub(Nat.add(c, tail), c),
-    tail,
-    g4l_sub_subst_l(lim, Nat.add(c, tail), c, hlim_assoc),
-    L.nat_add_sub_cancel_l(c, tail)
-  )
-  +h_tail_succ = g4l_add_subst_r(v, Nat.add(slack, extra_s), {1n+Nat.add(slack, extra) : Nat}, g4l_add_plus_succ(slack, extra))
-  +h_v_lt_sub_lim = L.nat_lt_subst_r(
-    v,
-    Nat.add(v, {1n+Nat.add(slack, extra) : Nat}),
-    Nat.sub(lim, c),
-    Equal.sym(Nat, Nat.sub(lim, c), Nat.add(v, {1n+Nat.add(slack, extra) : Nat}), Equal.trans(Nat, Nat.sub(lim, c), tail, Nat.add(v, {1n+Nat.add(slack, extra) : Nat}), h_sub_lim, h_tail_succ)),
-    G.g_nat_lt_add_succ(v, Nat.add(slack, extra))
-  )
-  %Equal.sym(Nat, Nat.sub(Nat.add(m, Nat.add(kd, extra_s)), kd), lim, hlim) : {g4l_spec_step_fits(c, v, m, _) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(c, m), True{}, h_c_le_m) : {Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(_, Nat.is_le(v, Nat.sub(m, c))), Bool.and(Nat.is_le(c, lim), Nat.is_lt(v, Nat.sub(lim, c))))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(v, Nat.sub(m, c)), True{}, h_v_le_sub_m) : {Bool.and(Nat.is_gt(v, 0n), Bool.and(Bool.and(True{}, _), Bool.and(Nat.is_le(c, lim), Nat.is_lt(v, Nat.sub(lim, c))))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(c, lim), True{}, h_c_le_lim) : {Bool.and(Nat.is_gt(v, 0n), Bool.and(True{}, Bool.and(_, Nat.is_lt(v, Nat.sub(lim, c))))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_lt(v, Nat.sub(lim, c)), True{}, h_v_lt_sub_lim) : {Bool.and(Nat.is_gt(v, 0n), Bool.and(True{}, Bool.and(True{}, _))) == True{} : Bool}
-  {==}
+  +cv = Nat.add(c, v)
+  +tlen = Nat.add(Nat.add(cv, slack), pad)
+  g4l_dflash_covers_table_aux(c, vp, slack, pad, kd, Nat.is_lt(Nat.add(cv, kd), tlen), {==})
 
 # promise: every DFlash step admitted against g4l_draft_rope_limit keeps cursor + verify_rows + draft_k strictly below the allocated DFlash RoPE table length.
 # harm: omitting draft_k headroom lets DFlash block passes index past rope128_c/rope128_s when drafting from cursor_out = cursor + verify_rows.
