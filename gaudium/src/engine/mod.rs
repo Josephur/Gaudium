@@ -533,15 +533,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             )
         }
         ModelFamily::Qwen4Moe => {
-            let (has_drafter, drafter_batched) = crate::core::qwen4::drafter_lane_caps(d);
-            crate::core::qwen4::lanes_ok(
-                moe.asked,
-                moe.cached,
-                false,
-                has_drafter,
-                drafter_batched,
-                false,
-            )
+            crate::core::qwen4::lanes_policy_ok(moe.asked, moe.cached, false, d, false)
         }
         _ => false,
     }

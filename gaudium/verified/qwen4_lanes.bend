@@ -39,6 +39,42 @@ def q4_lanes_ok(
     )
   )
 
+# How Qwen4-MoE lanes see a classified drafter (`lane_drafter`): whether one is attached, and
+# whether it has batched Qwen4 step recipes. Only drafters classified `LdBatched` have them;
+# DSpine has no Qwen4 step at all, and `LdOther` names drafters without batched steps.
+def q4_drafter_has(d: LN.LaneDrafter) -> Bool:
+  match d:
+    case LN.LdNone{}:
+      False{}
+    case LN.LdDSpine{}:
+      True{}
+    case LN.LdBatched{}:
+      True{}
+    case LN.LdOther{}:
+      True{}
+
+def q4_drafter_batched(d: LN.LaneDrafter) -> Bool:
+  match d:
+    case LN.LdNone{}:
+      False{}
+    case LN.LdDSpine{}:
+      False{}
+    case LN.LdBatched{}:
+      True{}
+    case LN.LdOther{}:
+      False{}
+
+# Whether a Qwen4-MoE load may run parallel lanes, from its classified drafter: the decision the
+# engine and the server make (`q4_lanes_ok` over the drafter's capabilities).
+def q4_lanes_policy_ok(
+  lanes_asked: Bool,
+  cached: Bool,
+  cache_batches: Bool,
+  +d: LN.LaneDrafter,
+  shared_calib_state: Bool
+) -> Bool:
+  q4_lanes_ok(lanes_asked, cached, cache_batches, q4_drafter_has(d), q4_drafter_batched(d), shared_calib_state)
+
 # Whether queue-ahead pipelining without observing step outputs (`a_out`, `next_ids`, and
 # any live MTP gate decision) is allowed: forbidden whenever the model has host-gathered PLE
 # n-gram tables or an unpinned MTP gate decides the next step's width.
@@ -522,6 +558,434 @@ law q4_lanes_refuses_unasked:
   {q4_lanes_ok(False{}, c, b, hd, db, cal) == False{} : Bool}
 
 def q4_lanes_refuses_unasked(c, b, hd, db, cal):
+  {==}
+
+# --- Laws for `q4_lanes_policy_ok` (lane admission from the classified drafter) ---
+
+# promise: Qwen4-MoE never runs parallel lanes with a drafter classified as having no batched steps (`LdOther`).
+# harm: batched steps dispatched for a drafter without batched recipes fail at recipe lookup or break token identity.
+# catches: q4_drafter_batched returns True{} for LdOther
+law q4_policy_refuses_other_drafter:
+  for asked: Bool
+  for c: Bool
+  for b: Bool
+  for cal: Bool
+  {q4_lanes_policy_ok(asked, c, b, LN.LdOther{}, cal) == False{} : Bool}
+
+def q4_policy_refuses_other_drafter(asked, c, b, cal):
+  match asked:
+    case True{}:
+      match c:
+        case True{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+        case False{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+    case False{}:
+      match c:
+        case True{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+        case False{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+
+# promise: Qwen4-MoE never runs parallel lanes with a DSpine drafter, which has no Qwen4 step recipes.
+# harm: lanes would dispatch drafter steps that do not exist for Qwen4 and fail or diverge from K=0.
+# catches: q4_drafter_batched returns True{} for LdDSpine
+law q4_policy_refuses_dspine:
+  for asked: Bool
+  for c: Bool
+  for b: Bool
+  for cal: Bool
+  {q4_lanes_policy_ok(asked, c, b, LN.LdDSpine{}, cal) == False{} : Bool}
+
+def q4_policy_refuses_dspine(asked, c, b, cal):
+  match asked:
+    case True{}:
+      match c:
+        case True{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+        case False{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+    case False{}:
+      match c:
+        case True{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+        case False{}:
+          match b:
+            case True{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+            case False{}:
+              match cal:
+                case True{}:
+                  {==}
+                case False{}:
+                  {==}
+
+# promise: the drafter only ever narrows Qwen4 lane admission: a load the drafter-free checks refuse (lanes not asked, an expert cache without batched steps, shared calibration state) is never admitted, whatever drafter is attached.
+# harm: lanes over a host-slot expert cache or shared calibration state corrupt other lanes' outputs.
+# catches: q4_lanes_policy_ok returns True{} for LdBatched without consulting q4_lanes_ok
+law q4_policy_within_base:
+  for d: LN.LaneDrafter
+  for +asked: Bool
+  for +c: Bool
+  for +b: Bool
+  for +cal: Bool
+  {Bool.and(q4_lanes_policy_ok(asked, c, b, d, cal), Bool.not(q4_lanes_ok(asked, c, b, False{}, False{}, cal))) == False{} : Bool}
+
+def q4_policy_within_base(d, asked, c, b, cal):
+  match d:
+    case LN.LdNone{}:
+      match asked:
+        case True{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+        case False{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+    case LN.LdDSpine{}:
+      match asked:
+        case True{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+        case False{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+    case LN.LdBatched{}:
+      match asked:
+        case True{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+        case False{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+    case LN.LdOther{}:
+      match asked:
+        case True{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+        case False{}:
+          match c:
+            case True{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+            case False{}:
+              match b:
+                case True{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+                case False{}:
+                  match cal:
+                    case True{}:
+                      {==}
+                    case False{}:
+                      {==}
+
+# promise: some Qwen4-MoE load asking for lanes with no drafter is admitted.
+# harm: refusing every drafter-free lane load silently serves one stream.
+# catches: q4_drafter_has returns True{} for LdNone
+law q4_policy_runs_plain:
+  {q4_lanes_policy_ok(True{}, False{}, False{}, LN.LdNone{}, False{}) == True{} : Bool}
+
+def q4_policy_runs_plain():
+  {==}
+
+# promise: some Qwen4-MoE load asking for lanes with a batched drafter is admitted.
+# harm: refusing every batched drafter disables speculative multi-lane decoding.
+# catches: q4_drafter_batched returns False{} for LdBatched
+law q4_policy_runs_batched_drafter:
+  {q4_lanes_policy_ok(True{}, False{}, False{}, LN.LdBatched{}, False{}) == True{} : Bool}
+
+def q4_policy_runs_batched_drafter():
   {==}
 
 # --- Laws for `q4_queue_ahead_ok` ---

@@ -1867,15 +1867,7 @@ fn lanes_policy_ok(cfg: &EngineConfig) -> bool {
     let cal = cfg.fp8_calibrate || cfg.kv_calibrate;
     let verify = crate::engine::lane_verify(&cfg.step, cfg.lanes);
     let ld = crate::engine::lane_drafter(cfg.spec.as_ref().map(|sc| sc.method.lane_kind()), verify);
-    let (has_drafter, drafter_batched) = crate::core::qwen4::drafter_lane_caps(ld);
-    crate::core::qwen4::lanes_ok(
-        cfg.moe_lanes,
-        cfg.moe_cache_mb > 0,
-        false,
-        has_drafter,
-        drafter_batched,
-        cal,
-    )
+    crate::core::qwen4::lanes_policy_ok(cfg.moe_lanes, cfg.moe_cache_mb > 0, false, ld, cal)
 }
 
 /// Lanes `Qwen4Engine` serves for `cfg` (`1` when parallel lanes are disabled or refused).

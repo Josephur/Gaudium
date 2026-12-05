@@ -3613,26 +3613,19 @@ mod tests {
         assert_eq!(served_lanes(&cfg), 1);
         cfg.moe_cache_mb = 0;
 
-        // MME verify and unbatched drafters (e.g. DSpine) refused for Qwen4-MoE lanes.
-        assert_eq!(
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdNone),
-            (false, false)
-        );
-        assert_eq!(
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdBatched),
-            (true, true)
-        );
-        assert_eq!(
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine),
-            (true, false)
-        );
-        assert_eq!(
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdOther),
-            (true, false)
-        );
-        let (hd, db) =
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine);
-        assert!(!crate::core::qwen4::lanes_ok(true, false, false, hd, db, false));
+        // MME verify and unbatched drafters (e.g. DSpine) refused for Qwen4-MoE lanes: today only
+        // no drafter and batched drafters run lanes (verified: `q4_lanes_policy_ok`).
+        {
+            use crate::verified::LaneDrafter as Ld;
+            let pol = |d| crate::core::qwen4::lanes_policy_ok(true, false, false, d, false);
+            assert!(pol(Ld::LdNone));
+            assert!(pol(Ld::LdBatched));
+            assert!(!pol(Ld::LdDSpine));
+            assert!(!pol(Ld::LdOther));
+            assert!(!crate::core::qwen4::lanes_policy_ok(true, true, false, Ld::LdNone, false));
+            assert!(!crate::core::qwen4::lanes_policy_ok(true, false, false, Ld::LdBatched, true));
+            assert!(!crate::core::qwen4::lanes_policy_ok(false, false, false, Ld::LdNone, false));
+        }
         cfg.step.gdn_verify_asked = true;
         cfg.step.gdn_verify = GdnVerify::Mme;
         assert!(check_options(&cfg).is_err());
@@ -4003,12 +3996,13 @@ mod tests {
         let (l, r) = bufs.split_at_mut(active_idx);
         df.switch_lane(&mut r[0], &mut l[0]);
         assert_eq!(df.pool_addr("df_nofix"), Some(expected_nofix[0]));
-        let (hd, db) =
-            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine);
-        assert_eq!(
-            crate::core::qwen4::lanes_ok(true, false, false, hd, db, false),
+        assert!(!crate::core::qwen4::lanes_policy_ok(
+            true,
+            false,
+            false,
+            crate::verified::LaneDrafter::LdDSpine,
             false
-        );
+        ));
         assert!(validate_pinned_k(&[2, 8], 1).is_ok());
         assert!(validate_pinned_k(&[2, 8], 7).is_ok());
         assert!(validate_pinned_k(&[2, 8], 4).is_err());
