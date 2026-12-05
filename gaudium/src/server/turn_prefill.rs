@@ -188,6 +188,7 @@ pub(super) fn run(state: &AppState) {
         return;
     };
     // only an engine with prefix reuse keeps what the prefill writes
+    let mut gen_err: Option<String> = None;
     if engine.prefix_stats().is_some_and(|p| p.slots > 0) {
         let params = Qwen3GenParams {
             max_new: 1,
@@ -203,8 +204,23 @@ pub(super) fn run(state: &AppState) {
                 rep.reused_tokens,
                 t0.elapsed().as_secs_f64() * 1e3,
             ),
-            Err(e) => eprintln!("[turn-prefill] {}: {e}", state.models[job.idx].id),
+            Err(e) => {
+                eprintln!("[turn-prefill] {}: {e}", state.models[job.idx].id);
+                gen_err = Some(e);
+            }
         }
+    }
+    if engine.is_poisoned() {
+        let why = gen_err.unwrap_or_else(|| {
+            "engine stream drain failed during turn prefill; discarded".to_string()
+        });
+        let full_why = state.dispose_poisoned_engine(engine, why, false);
+        eprintln!(
+            "[server] engine '{}' poisoned during turn prefill: {full_why}",
+            state.models[job.idx].id
+        );
+        state.publish_engine_event();
+        return;
     }
     let mut s = state.slot.lock().unwrap();
     s.prefix = engine.prefix_stats();

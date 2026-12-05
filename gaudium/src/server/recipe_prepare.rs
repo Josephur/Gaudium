@@ -182,6 +182,18 @@ impl AppState {
             )
         };
         let prepared = engine.prepare_decode_recipe(&pending.job);
+        if engine.is_poisoned() {
+            let why = match &prepared {
+                Err(e) => e.clone(),
+                Ok(_) => {
+                    "engine stream drain failed during idle recipe preparation; discarded".to_string()
+                }
+            };
+            let full_why = self.dispose_poisoned_engine(engine, why, false);
+            eprintln!("[server] engine poisoned during idle recipe preparation: {full_why}");
+            self.publish_engine_event();
+            return false;
+        }
         let mut s = self.slot.lock().unwrap();
         s.engine = Some(engine);
         let queue_empty = s.decode_recipes.is_empty();

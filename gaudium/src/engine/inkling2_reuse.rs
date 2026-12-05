@@ -18,14 +18,21 @@
 use std::hash::{Hash, Hasher};
 
 use super::Inkling2Engine;
+use crate::core::lanes::Offer;
 use crate::engine::qwen3::prefix_cache::PrefixStats;
-use crate::verified::{ikr_cap, ikr_pick, ikr_slack, ikr_slack_with, ikr_start, IkResume};
+use crate::verified::{
+    ikl_pick_resume, ikr_cap, ikr_slack, ikr_slack_with, ikr_start, ln_route_loss, IkResume,
+};
+
+/// Minimum shared prefix rows required before resuming either live or snapshot state.
+pub(super) const IK_MIN_RESUME_ROWS: u64 = 1;
 
 /// What the card holds for the next request, and the copy of the rings taken at the end of
 /// the last prompt.
 #[derive(Debug, Default)]
 pub(super) struct IkReuse {
     enabled: bool,
+    snap_on: bool,
     slack: u64,
     /// What a copy of the rings is made of: `(rings, bytes, their copy)` (the main model's
     /// ring arena, and each context ring of a drafter).
@@ -49,9 +56,22 @@ pub(super) struct IkReuse {
 impl IkReuse {
     /// `ring` / `hist`: slots of a sliding ring / rows of a history ring; `window` / `taps`:
     /// the rows a pass reads from before its first row.
+    #[cfg(test)]
     pub(super) fn new(enabled: bool, ring: u64, window: u64, hist: u64, taps: u64) -> Self {
+        Self::new_with_snap(enabled, enabled, ring, window, hist, taps)
+    }
+
+    pub(super) fn new_with_snap(
+        enabled: bool,
+        snap_on: bool,
+        ring: u64,
+        window: u64,
+        hist: u64,
+        taps: u64,
+    ) -> Self {
         Self {
             enabled,
+            snap_on: enabled && snap_on,
             slack: ikr_slack(ring, window, hist, taps),
             stats: PrefixStats {
                 slots: enabled as u64,
@@ -59,6 +79,21 @@ impl IkReuse {
             },
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn snap_on(&self) -> bool {
+        self.snap_on
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_for_test(&mut self, prompt: &[i32], hi: u64, snap_hi: u64) {
+        let keys = row_keys(prompt, -1, &[]);
+        self.keys = keys.clone();
+        self.hi = hi;
+        self.snap_keys = keys;
+        self.snap_hi = snap_hi;
+        self.snap_valid = true;
     }
 
     /// A part of the bounded state and its copy (both `bytes` long): the main model's ring
@@ -93,6 +128,46 @@ impl IkReuse {
 
     pub(super) fn stats(&self) -> Option<PrefixStats> {
         self.enabled.then_some(self.stats)
+    }
+
+    /// Evaluates what this lane offers an incoming prompt for `LaneTable::route`, gating the
+    /// snapshot path by `snap_on` via the verified `ikl_pick_resume` rule.
+    pub(super) fn offer(
+        &self,
+        prompt_ids: &[i32],
+        image_token: i32,
+        images: &[(u64, u64)],
+        wanted: bool,
+    ) -> Offer {
+        if !self.enabled || !wanted {
+            return Offer::default();
+        }
+        let keys = row_keys(prompt_ids, image_token, images);
+        let rows = keys.len() as u64;
+        let lcp = common(&keys, &self.keys);
+        let r_live = ikr_cap(lcp as u64, rows);
+        let r_snap = if self.snap_valid {
+            ikr_cap(common(&keys, &self.snap_keys) as u64, rows)
+        } else {
+            0
+        };
+        let pick = ikl_pick_resume(
+            self.snap_on,
+            IK_MIN_RESUME_ROWS,
+            r_live,
+            self.hi,
+            r_snap,
+            self.snap_hi,
+            self.slack,
+        );
+        let resume = ikr_start(pick, r_live, r_snap);
+        let shared = lcp as u64;
+        let held = self.keys.len() as u64;
+        Offer {
+            resume,
+            shared,
+            loss: ln_route_loss(held, shared),
+        }
     }
 }
 
@@ -173,7 +248,15 @@ impl Inkling2Engine {
         } else {
             0
         };
-        let pick = ikr_pick(r_live, ru.hi, r_snap, ru.snap_hi, ru.slack);
+        let pick = ikl_pick_resume(
+            ru.snap_on,
+            IK_MIN_RESUME_ROWS,
+            r_live,
+            ru.hi,
+            r_snap,
+            ru.snap_hi,
+            ru.slack,
+        );
         let start = ikr_start(pick, r_live, r_snap) as usize;
         ru.pending = keys;
         ru.held_cap = None;
@@ -226,7 +309,7 @@ impl Inkling2Engine {
     /// this one generates.
     pub(super) fn reuse_prompt_in(&mut self) -> Result<(), String> {
         let ru = &mut self.reuse;
-        if !ru.enabled {
+        if !ru.enabled || !ru.snap_on || ru.copies.is_empty() {
             return Ok(());
         }
         ru.snap_valid = false;
@@ -262,6 +345,7 @@ impl Inkling2Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verified::ikr_pick;
 
     #[test]
     fn text_rows_are_their_tokens_and_image_rows_their_image() {
@@ -338,5 +422,29 @@ mod tests {
         assert_eq!(ikr_pick(ikr_cap(1, 1), 1, 0, 0, 508), IkResume::IrFresh);
         // an empty prompt takes over nothing either
         assert_eq!(ikr_cap(3, 0), 0);
+    }
+
+    #[test]
+    fn pick_resume_respects_min_rows_threshold() {
+        assert_eq!(
+            ikl_pick_resume(true, 64, 63, 63, 63, 63, 1020),
+            IkResume::IrFresh
+        );
+        assert_eq!(
+            ikl_pick_resume(true, 64, 64, 64, 0, 0, 1020),
+            IkResume::IrLive
+        );
+        assert_eq!(
+            ikl_pick_resume(false, 64, 64, 64, 64, 64, 1020),
+            IkResume::IrLive
+        );
+        assert_eq!(
+            ikl_pick_resume(true, 64, 64, 2000, 64, 64, 1020),
+            IkResume::IrSnap
+        );
+        assert_eq!(
+            ikl_pick_resume(false, 64, 64, 2000, 64, 64, 1020),
+            IkResume::IrFresh
+        );
     }
 }

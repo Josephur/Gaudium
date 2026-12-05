@@ -56,6 +56,21 @@ struct ScriptedTier {
     /// while it waits).
     hold_after: Option<usize>,
     paused: bool,
+    poisoned: bool,
+    drop_teardown_err: Option<String>,
+    teardown_slot: Arc<Mutex<Option<String>>>,
+}
+
+impl Drop for ScriptedEngine {
+    fn drop(&mut self) {
+        let (err, slot) = {
+            let mut tier = self.tier.lock().unwrap();
+            (tier.drop_teardown_err.take(), Arc::clone(&tier.teardown_slot))
+        };
+        if let Some(err) = err {
+            *slot.lock().unwrap() = Some(err);
+        }
+    }
 }
 
 impl GenEngine for ScriptedEngine {
@@ -156,6 +171,14 @@ impl GenEngine for ScriptedEngine {
 
     fn hbm_bytes(&self) -> [u64; 5] {
         [0; 5]
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.tier.lock().unwrap().poisoned
+    }
+
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        Some(Arc::clone(&self.tier.lock().unwrap().teardown_slot))
     }
 
     fn generate_cancellable(
@@ -479,6 +502,7 @@ fn harness_with(
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -1003,6 +1027,7 @@ fn model_harness_edit(
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -1143,6 +1168,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -3651,6 +3677,7 @@ fn lane_harness(n: usize) -> Harness {
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         cancels: Mutex::new(HashMap::new()),
@@ -3730,6 +3757,422 @@ fn lane_requests_run_through_the_lane_session() {
         s(&v, &["choices", "0", "message", "reasoning_content"]),
         "Delta."
     );
+}
+
+#[test]
+fn poisoned_lane_engine_is_dropped_without_reuse() {
+    let h = Arc::new(lane_harness(2));
+    h.tier.lock().unwrap().poisoned = true;
+    // Empty scripted replies triggers a lane session error with `is_poisoned() == true`.
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    let t0 = Instant::now();
+    let dropped = loop {
+        let state_ok = {
+            let s = h.state.slot.lock().unwrap();
+            s.engine.is_none()
+                && s.resident_idx.is_none()
+                && s.active_requests == 0
+                && matches!(s.lifecycle, Lifecycle::Failed(_))
+        };
+        if state_ok {
+            break true;
+        }
+        if t0.elapsed() >= Duration::from_secs(5) {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(dropped, "poisoned lane engine was not discarded from slot");
+}
+
+#[test]
+fn failed_teardown_blocks_subsequent_card_reuse() {
+    let h = Arc::new(lane_harness(2));
+    {
+        let mut t = h.tier.lock().unwrap();
+        t.poisoned = true;
+        t.drop_teardown_err = Some("injected synDeviceRelease failure".into());
+    }
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    let t0 = Instant::now();
+    let failed_msg = loop {
+        let td = h.state.slot.lock().unwrap().teardown_failed.clone();
+        if let Some(msg) = td {
+            break Some(msg);
+        }
+        if t0.elapsed() >= Duration::from_secs(5) {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let msg = failed_msg.expect("teardown_failed was not recorded");
+    assert!(msg.contains("injected synDeviceRelease failure"), "{msg}");
+    let s = h.state.slot.lock().unwrap();
+    assert!(s.admin_parked);
+    assert!(matches!(s.lifecycle, Lifecycle::Failed(ref why) if why.contains("injected synDeviceRelease failure")));
+    drop(s);
+
+    let err = h
+        .state
+        .ensure_loaded_using(0, false, &|| false, &|| false, |_cfg| {
+            panic!("must not reopen card after failed teardown")
+        })
+        .unwrap_err();
+    assert!(err.contains("injected synDeviceRelease failure"), "{err}");
+}
+
+#[test]
+fn poisoned_serial_engine_is_disposed_without_reuse() {
+    let h = harness();
+    h.tier.lock().unwrap().poisoned = true;
+    // Empty scripted replies triggers a generation error while `is_poisoned() == true`.
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    {
+        let s = h.state.slot.lock().unwrap();
+        assert!(s.engine.is_none(), "poisoned engine must not return to slot");
+        assert!(s.resident_idx.is_none());
+        assert_eq!(s.active_requests, 0);
+        assert!(matches!(s.lifecycle, Lifecycle::Failed(_)));
+    }
+
+    // Even with a fresh scripted reply, the slot stays failed and cannot run without reload.
+    h.script("Should never execute.");
+    let before_prompts = h.prompts.lock().unwrap().len();
+    let (status2, _v2) = h.chat("");
+    assert_eq!(status2, 503);
+    assert_eq!(h.prompts.lock().unwrap().len(), before_prompts);
+}
+
+#[test]
+fn park_release_and_unload_preserve_latched_teardown_failure() {
+    let h = harness();
+    {
+        let mut t = h.tier.lock().unwrap();
+        t.poisoned = true;
+        t.drop_teardown_err = Some("injected serial synDeviceRelease failure".into());
+    }
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    {
+        let s = h.state.slot.lock().unwrap();
+        assert!(
+            s.teardown_failed
+                .as_deref()
+                .is_some_and(|m| m.contains("injected serial synDeviceRelease failure")),
+            "{:?}",
+            s.teardown_failed
+        );
+        assert!(s.admin_parked);
+        assert!(matches!(
+            s.lifecycle,
+            Lifecycle::Failed(ref why) if why.contains("injected serial synDeviceRelease failure")
+        ));
+    }
+
+    for (path, body) in [
+        ("/gaudium/engine", r#"{"action":"release"}"#),
+        ("/gaudium/engine", r#"{"action":"park"}"#),
+        ("/models/unload", "{}"),
+    ] {
+        let (st, resp) = h.post(path, body);
+        assert_eq!(st, 409, "{path} {body} -> {resp}");
+        let resp_json = json::parse_json(&resp).unwrap();
+        let msg = s(&resp_json, &["error", "message"]);
+        assert!(
+            msg.contains("injected serial synDeviceRelease failure"),
+            "{path} {body}: {msg}"
+        );
+        let s_guard = h.state.slot.lock().unwrap();
+        assert!(s_guard.admin_parked);
+        assert!(s_guard.teardown_failed.is_some());
+        assert!(matches!(
+            s_guard.lifecycle,
+            Lifecycle::Failed(ref why) if why.contains("injected serial synDeviceRelease failure")
+        ));
+    }
+}
+
+#[test]
+fn poisoned_turn_prefill_engine_is_disposed_without_reuse() {
+    let h = harness();
+    {
+        let mut t = h.tier.lock().unwrap();
+        t.poisoned = true;
+        t.drop_teardown_err = Some("injected turn_prefill synDeviceRelease failure".into());
+    }
+    *h.state.turn.job.lock().unwrap() = Some(super::turn_prefill::TurnJob {
+        idx: 0,
+        ids: vec![1, 2, 3],
+    });
+    h.state.idle_work();
+    let s = h.state.slot.lock().unwrap();
+    assert!(s.engine.is_none(), "poisoned engine must not return to slot");
+    assert!(s.resident_idx.is_none());
+    assert!(
+        s.teardown_failed
+            .as_deref()
+            .is_some_and(|m| m.contains("injected turn_prefill synDeviceRelease failure")),
+        "{:?}",
+        s.teardown_failed
+    );
+    assert!(matches!(
+        s.lifecycle,
+        Lifecycle::Failed(ref why) if why.contains("injected turn_prefill synDeviceRelease failure")
+    ));
+}
+
+#[test]
+fn failed_load_teardown_blocks_subsequent_opens_even_with_force_unpark() {
+    let h = lane_harness(2);
+    {
+        let mut s = h.state.slot.lock().unwrap();
+        s.engine = None;
+        s.resident_idx = None;
+        s.lifecycle = Lifecycle::Parked;
+    }
+    let err = h
+        .state
+        .ensure_loaded_using(0, false, &|| false, &|| false, |cfg| {
+            if let Some(slot) = &cfg.teardown_err {
+                *slot.lock().unwrap() = Some("injected load synDeviceRelease failure".into());
+            }
+            Err("injected weight upload failure".into())
+        })
+        .unwrap_err();
+    assert!(err.contains("injected weight upload failure"), "{err}");
+    assert!(err.contains("injected load synDeviceRelease failure"), "{err}");
+    {
+        let s = h.state.slot.lock().unwrap();
+        assert!(s.admin_parked);
+        assert!(s
+            .teardown_failed
+            .as_deref()
+            .is_some_and(|m| m.contains("injected load synDeviceRelease failure")));
+    }
+    // Even an explicit force_unpark attempt must be blocked without invoking loader.
+    let err2 = h
+        .state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_cfg| {
+            panic!("must not reopen card after failed-load teardown failure")
+        })
+        .unwrap_err();
+    assert!(err2.contains("injected load synDeviceRelease failure"), "{err2}");
+}
+
+#[test]
+fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
+    let base = harness();
+    let tier = Arc::new(Mutex::new(ScriptedTier {
+        recipe_jobs: vec![1],
+        recipe_results: VecDeque::from([Err("injected eager compile error".into())]),
+        drop_teardown_err: Some("injected eager synDestroy failure".into()),
+        ..Default::default()
+    }));
+    let mut cfg = base.state.cfg.clone();
+    cfg.recipe_preparation = RecipePreparation::Eager;
+    let m = &base.state.models[0];
+    let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
+    let model = RegisteredModel {
+        id: m.id.clone(),
+        dir: m.dir.clone(),
+        spec: m.spec.clone(),
+        format: m.format.clone(),
+        chat: Some(chat),
+        qwen4_protocol: false,
+        tokenizer: Arc::clone(&m.tokenizer),
+        extra_eos_ids: m.extra_eos_ids.clone(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        audio: None,
+        lanes: 1,
+    };
+    let state = Arc::new(AppState {
+        card: None,
+        cfg,
+        models: vec![model],
+        slot: Mutex::new(EngineSlot {
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Parked,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0],
+            switches: 0,
+            last_switch_s: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            decode_recipes: VecDeque::new(),
+            insight_off: vec![None],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(1),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
+        files: None,
+    });
+    let tok = Arc::clone(&state.models[0].tokenizer);
+    let spec = state.models[0].spec.clone();
+    let tier_c = Arc::clone(&tier);
+    let err = state
+        .ensure_loaded_using_with_stop(0, false, &|| false, &|| false, &|| true, move |_| {
+            Ok(Box::new(ScriptedEngine {
+                spec,
+                tok,
+                replies: Arc::new(Mutex::new(VecDeque::new())),
+                prompts: Arc::new(Mutex::new(Vec::new())),
+                pending_images: Vec::new(),
+                images: Arc::new(Mutex::new(Vec::new())),
+                held: Vec::new(),
+                prefix: Default::default(),
+                tier: tier_c,
+            }) as Box<dyn GenEngine>)
+        })
+        .unwrap_err();
+    assert!(err.contains("eager recipe preparation"), "{err}");
+    assert!(err.contains("injected eager synDestroy failure"), "{err}");
+    let err2 = state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
+            panic!("must not reopen after eager-prepare teardown failure")
+        })
+        .unwrap_err();
+    assert!(err2.contains("injected eager synDestroy failure"), "{err2}");
+}
+
+#[test]
+fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
+    let d = std::env::temp_dir().join(format!("gaudium-http-tdq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("queue")).unwrap();
+    let q = super::card_queue::CardQueue::new(super::card_queue::tests::test_config(&d));
+    q.start();
+    let w = q.want();
+    std::fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    assert_eq!(q.state(), crate::verified::CsState::CsHeld);
+
+    let h = harness();
+    h.tier.lock().unwrap().drop_teardown_err = Some("injected drop synDeviceRelease failure".into());
+    let eng = h.state.slot.lock().unwrap().engine.take().unwrap();
+    let m = &h.state.models[0];
+    let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
+    let model = RegisteredModel {
+        id: m.id.clone(),
+        dir: m.dir.clone(),
+        spec: m.spec.clone(),
+        format: m.format.clone(),
+        chat: Some(chat),
+        qwen4_protocol: false,
+        tokenizer: Arc::clone(&m.tokenizer),
+        extra_eos_ids: m.extra_eos_ids.clone(),
+        max_ctx: m.max_ctx,
+        gemma_closes_thought: false,
+        gen_defaults: m.gen_defaults,
+        vision: None,
+        n_ctx_train: None,
+        audio: None,
+        lanes: 1,
+    };
+    let state = Arc::new(AppState {
+        card: Some(Arc::clone(&q)),
+        cfg: h.state.cfg.clone(),
+        models: vec![model],
+        slot: Mutex::new(EngineSlot {
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Stopping,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0],
+            switches: 0,
+            last_switch_s: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            decode_recipes: VecDeque::new(),
+            insight_off: vec![None],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(1),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Context::default()),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        turn: super::turn_prefill::TurnPrefill::default(),
+        files: None,
+    });
+
+    let err = state.finish_engine_drop(eng, "park").unwrap_err();
+    assert!(err.contains("injected drop synDeviceRelease failure"), "{err}");
+    assert_eq!(q.state(), crate::verified::CsState::CsStuck);
+    assert!(d.join("holder").exists(), "queue holder lock must stay held");
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("unlock"), "queue must not unlock: {calls}");
+    let reopen_err = state
+        .ensure_loaded_using(0, true, &|| false, &|| false, |_| {
+            panic!("must not reopen while teardown_failed is latched")
+        })
+        .unwrap_err();
+    assert!(reopen_err.contains("injected drop synDeviceRelease failure"), "{reopen_err}");
+
+    q.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
@@ -7386,4 +7829,158 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
     }
     let _ = cfg.parallel;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("gaudium-ik-lanes-{}", std::process::id()));
+    let dir = root.join("ik-model");
+    let oracle_dir = root.join("dspine-drafter");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&oracle_dir).unwrap();
+    let _guard = Guard(root);
+
+    let cfg_json = r#"{
+      "architectures": ["Inkling2LoopForConditionalGeneration"],
+      "model_type": "inkling2_loop",
+      "eos_token_id": 200006,
+      "text_config": {
+        "model_type": "inkling2_loop_text",
+        "hidden_size": 2304, "num_hidden_layers": 24, "vocab_size": 201024,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+        "d_rel": 16, "rel_extent": 1024, "log_scaling_n_floor": 8192,
+        "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-06,
+        "qk_l2_clip_threshold": 22.6, "rel_l2_clip_threshold": 8.0,
+        "local_layer_ids": [0, 1], "sconv_kernel_size": 4,
+        "unpadded_vocab_size": 200058, "final_logit_softcapping": 30.0,
+        "sliding_window_size": 1024, "n_layers_per_attn_res_block": 6,
+        "n_routed_experts": 128, "num_experts_per_tok": 8,
+        "intermediate_size": 1152, "mlp_gate_softcap": 4.0,
+        "mlp_up_softcap": 25.0, "route_scale": 8.0,
+        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
+      },
+      "mtp_config": {
+        "hidden_size": 2304, "num_hidden_layers": 2,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+        "intermediate_size": 1152, "local_layer_ids": [0],
+        "sliding_window_size": 1024, "block_size": 8,
+        "markov_rank": 128, "markov_head_type": "rnn_hidden",
+        "rope_theta": 10000.0, "target_layer_ids": [0, 1, 2, 3]
+      }
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+    std::fs::write(
+        oracle_dir.join("config.json"),
+        r#"{"architectures":["DSpineForCausalLM"],"model_type":"dspine"}"#,
+    )
+    .unwrap();
+    let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
+    assert!(crate::engine::has_offcard_build(ModelFamily::Inkling2));
+
+    let mut cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 8192,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: Vec::new(),
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        cache_ram_bytes: Some(0),
+        parallel: 4,
+        cache_trim: None,
+        profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
+    };
+
+    // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.
+    assert_eq!(served_lanes(&cfg, "ik", &spec), (4, None));
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 4);
+
+    // Checkpoint MTP drafter also supports parallel lanes cleanly.
+    let mut mtp_own = ModelRunOptions::default();
+    mtp_own.own_mtp = true;
+    cfg.per_model = vec![("ik".into(), mtp_own)];
+    assert_eq!(served_lanes(&cfg, "ik", &spec), (4, None));
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 4);
+
+    // Unsupported external drafter falls back to 1 lane with the drafter message (not --moe-lanes).
+    let mut dspine_own = ModelRunOptions::default();
+    dspine_own.draft_model = Some(oracle_dir);
+    cfg.per_model = vec![("ik".into(), dspine_own)];
+    assert_eq!(
+        served_lanes(&cfg, "ik", &spec),
+        (1, Some("its drafter has no batched steps yet"))
+    );
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
+    // DFlash2 drafter also falls back to 1 lane at Inkling 2 registration (matching loader refusal).
+    let dflash_dir = dir.join("dflash-draft");
+    std::fs::create_dir_all(&dflash_dir).unwrap();
+    std::fs::write(dflash_dir.join("config.json"), "{}").unwrap();
+    let mut dflash_own = ModelRunOptions::default();
+    dflash_own.draft_model = Some(dflash_dir);
+    cfg.per_model = vec![("ik".into(), dflash_own)];
+    assert_eq!(
+        served_lanes(&cfg, "ik", &spec),
+        (1, Some("its drafter has no batched steps yet"))
+    );
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
+    // Explicit --moe-lanes <id>=off opt-out disables parallel lanes for Inkling 2 too.
+    let mut optout_own = ModelRunOptions::default();
+    optout_own.moe_lanes = false;
+    cfg.per_model = vec![("ik".into(), optout_own)];
+    let (optout_n, optout_why) = served_lanes(&cfg, "ik", &spec);
+    assert_eq!(optout_n, 1);
+    assert!(optout_why.is_some_and(|w| w.contains("--moe-lanes")));
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
+    // An unrelated DeltaNet verify override (e.g. GAUDIUM_GDN_VERIFY=mme) must not gate Inkling 2 MTP.
+    let mut mtp_own_2 = ModelRunOptions::default();
+    mtp_own_2.own_mtp = true;
+    cfg.per_model = vec![("ik".into(), mtp_own_2)];
+    let mut mme_opts = crate::engine::step_opts::StepOpts::default();
+    mme_opts.gdn_verify = crate::engine::step_opts::GdnVerify::Mme;
+    mme_opts.gdn_verify_asked = true;
+    assert_eq!(served_lanes_with_opts(&cfg, "ik", &spec, &mme_opts), (4, None));
 }
