@@ -733,12 +733,16 @@ pub fn qwen4_pair_part(name: &str) -> Option<&'static str> {
         Some("S") => Some("rings"),
         Some("cs") => Some("conv-rings"),
         Some("ps") => Some("ple-state"),
+        Some("rpk" | "rpd" | "rpg") => Some("replay-rings"),
         _ => None,
     }
 }
 
-/// The part of a Qwen4-MoE state checkpoint buffer (`L<l>_S_ckpt`, `L<l>_cs_ckpt`, `L<l>_ps_ck`), or `None`.
+/// The part of a Qwen4-MoE state checkpoint buffer (`L<l>_S_ckpt`, `L<l>_cs_ckpt`, `L<l>_ps_ck`, `sp_rp_first`), or `None`.
 pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
+    if name == "sp_rp_first" {
+        return Some("replay-rings");
+    }
     match layer_suffix(name) {
         Some("S_ckpt" | "cs_ckpt" | "ps_ck") => Some("checkpoints"),
         _ => None,

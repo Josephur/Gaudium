@@ -1564,6 +1564,11 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     }
     // the lane's sampler parameters, read by its slot of a sampled step
     if sampled {
+        if eng.dev.is_undrained() || eng.stage_io.len() < 96 {
+            let msg = "qwen3 lanes: device or staging buffer unavailable after an unconfirmed drain".to_string();
+            fail(eng, &mut out, msg.clone());
+            return Err(msg);
+        }
         let d = samp_rt::dev_params(&params, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
@@ -1573,9 +1578,23 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         for (i, v) in d.i.iter().enumerate() {
             buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        eng.dev
+        if let Err(e) = eng
+            .dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (64, 32, ai)])
-            .map_err(|e| format!("write lane sampler parameters H2D: {e}"))?;
+        {
+            let msg = format!("write lane sampler parameters H2D: {e}");
+            let sync_res = eng.dev.sync_all();
+            let undrained = eng.dev.is_undrained() || sync_res.is_err();
+            if undrained {
+                eng.preserve_resources_for_teardown();
+            }
+            let full = match sync_res {
+                Err(se) => format!("{msg}; stream drain failed ({se})"),
+                Ok(()) => msg,
+            };
+            fail(eng, &mut out, full.clone());
+            return Err(full);
+        }
     }
     let wprec = if eng.spec.fp8_weights { "FP8" } else { "BF16" };
     let label = if sampled {
@@ -1632,8 +1651,17 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             if live_alone(eng) {
                 eng.live.end_request();
             }
-            fail(eng, &mut run.out, e);
-            Ok(None)
+            let sync_res = eng.dev.sync_all();
+            let undrained = eng.dev.is_undrained() || sync_res.is_err();
+            let msg = match sync_res {
+                Err(se) => format!("{e}; stream drain failed ({se})"),
+                Ok(()) => e,
+            };
+            if undrained {
+                eng.preserve_resources_for_teardown();
+            }
+            fail(eng, &mut run.out, msg.clone());
+            return Err(msg);
         }
         Ok(Prefilled::Cancelled(rep)) => {
             run.stopped_by_cancel = true;
@@ -1644,12 +1672,18 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             // (`run_prefill` defers a one-row prompt only when asked to, which lanes never do: a
             // speculative lane's step buffers are written after its first token)
             eng.live.end_request();
-            fail(
-                eng,
-                &mut run.out,
-                "internal: a speculative lane got a deferred one-row prompt".into(),
-            );
-            Ok(None)
+            let e = "internal: a speculative lane got a deferred one-row prompt".to_string();
+            let sync_res = eng.dev.sync_all();
+            let undrained = eng.dev.is_undrained() || sync_res.is_err();
+            let msg = match sync_res {
+                Err(se) => format!("{e}; stream drain failed ({se})"),
+                Ok(()) => e,
+            };
+            if undrained {
+                eng.preserve_resources_for_teardown();
+            }
+            fail(eng, &mut run.out, msg.clone());
+            return Err(msg);
         }
         Ok(Prefilled::OneRow {
             gdn_parity,
@@ -2444,9 +2478,38 @@ fn single_row_step(
 
 /// Serves the requests of `feed` in the engine's lanes until the feed ends the session.
 pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
+    if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+        return Err(
+            "Qwen3 engine is poisoned after an unconfirmed stream drain; reload the model".into(),
+        );
+    }
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
-    let res = serve_loop(eng, feed, &mut runs);
+    let clear_table = |eng: &mut Qwen3Engine| {
+        let rt = eng.lanes.as_mut().expect("lanes");
+        if let Err(le) = rt.table.fail_all() {
+            // (every move of fail_all is allowed from a busy state: this is an internal error)
+            eprintln!("[gaudium] internal: lanes: {le}; the lane table is reset to free lanes");
+            rt.table = LaneTable::new(n);
+        }
+    };
+    let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serve_loop(eng, feed, &mut runs)
+    }));
+    let res = match loop_res {
+        Ok(r) => r,
+        Err(panic) => {
+            if eng.dev.sync_all().is_err() || eng.dev.is_undrained() {
+                eng.preserve_resources_for_teardown();
+            }
+            runs.iter_mut().for_each(|slot| {
+                let _ = slot.take();
+            });
+            clear_table(eng);
+            activate(eng, 0);
+            std::panic::resume_unwind(panic);
+        }
+    };
     if let Some(line) = eng.lanes.as_mut().expect("lanes").timing.report() {
         if eng.verbose {
             eprintln!("{line}");
@@ -2461,7 +2524,10 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
     let res = res.and(prof_rt::end_lanes(eng, launched));
     if let Err(e) = &res {
         // a launch queued ahead lands first (never leave launches queued behind an error)
-        let _ = eng.dev.sync_all();
+        if eng.dev.sync_all().is_err() || eng.dev.is_undrained() {
+            eng.preserve_resources_for_teardown();
+        }
+        clear_table(eng);
         // every request taken gets its end: the lanes still busy end with the error
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
@@ -2475,13 +2541,7 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
                 (run.out)(ev);
             }
         }
-        let rt = eng.lanes.as_mut().expect("lanes");
-        if let Err(le) = rt.table.fail_all() {
-            // (every move of fail_all is allowed from a busy state: this is an internal error)
-            eprintln!("[gaudium] internal: lanes: {le}; the lane table is reset to free lanes");
-            rt.table = LaneTable::new(n);
-        }
-        let v = view(rt, &runs);
+        let v = view(eng.lanes.as_ref().expect("lanes"), &runs);
         feed.lanes(&v);
     }
     res
@@ -2500,9 +2560,15 @@ fn serve_loop(
     // a speculative launch queued ahead, not collected yet
     let mut ahead: Option<LaneLaunch> = None;
     loop {
+        if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+            return Err("Qwen3 engine is poisoned after an unconfirmed stream drain".into());
+        }
         // 1. admission: the oldest waiting request, while the lane gate lets it in
         let mut waiting = false;
         loop {
+            if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+                return Err("Qwen3 engine is poisoned after an unconfirmed stream drain".into());
+            }
             let idle = eng.lanes.as_ref().expect("lanes").table.busy() == 0;
             let exclusive = match feed.head(idle) {
                 FeedHead::End => {
@@ -2543,6 +2609,9 @@ fn serve_loop(
                 .admit(lane, exclusive)
                 .map_err(|e| format!("lanes: {e}"))?;
             publish(eng, feed, runs);
+            if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+                return Err("Qwen3 engine is poisoned after an unconfirmed stream drain".into());
+            }
             match start_lane(eng, lane, job)? {
                 None => {
                     let t = &mut eng.lanes.as_mut().expect("lanes").table;
@@ -2585,6 +2654,9 @@ fn serve_loop(
                     .collect();
                 apply_spec(eng, runs, live)?;
             }
+        }
+        if eng.dev.is_undrained() || eng.stage_io.is_empty() {
+            return Err("Qwen3 engine is poisoned after an unconfirmed stream drain".into());
         }
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
         for sampled in [false, true] {

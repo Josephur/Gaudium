@@ -63,6 +63,7 @@ pub struct H2dStreamer<'d> {
     fill: usize,
     threads: usize,
     stats: UploadStats,
+    poisoned: bool,
     /// Direct reads are possible: enabled, and the ring is block-aligned.
     direct: bool,
     direct_files: HashMap<PathBuf, Option<Arc<std::fs::File>>>,
@@ -95,6 +96,7 @@ impl<'d> H2dStreamer<'d> {
             fill: 0,
             threads: threads.clamp(1, 16),
             stats: UploadStats::default(),
+            poisoned: false,
             direct: aligned && enabled && O_DIRECT.is_some(),
             direct_files: HashMap::new(),
         })
@@ -109,9 +111,29 @@ impl<'d> H2dStreamer<'d> {
             .clamp(1, 4)
     }
 
+    fn is_poisoned(&self) -> bool {
+        crate::core::qwen4::drain_poison_next(self.poisoned, !self.dev.is_undrained())
+    }
+
+    fn record_op(&mut self, ok: bool) {
+        self.poisoned = crate::core::qwen4::drain_poison_next(self.poisoned, ok);
+    }
+
+    fn check_unpoisoned(&mut self) -> Result<(), SynapseError> {
+        let poisoned = self.is_poisoned();
+        self.poisoned = poisoned;
+        if poisoned {
+            return Err(SynapseError::Guard(
+                "H2dStreamer is poisoned after an unconfirmed stream or event error".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Queues `src` for `dst_hbm`. The bytes are staged before this returns (the caller may drop
     /// `src`); the transfers complete by [`Self::finish`].
     pub fn put(&mut self, src: &[u8], dst_hbm: u64) -> Result<(), SynapseError> {
+        self.check_unpoisoned()?;
         if self.direct
             && src.len() >= DIRECT_MIN_BYTES
             && resident_fraction(src) < DIRECT_RESIDENT_MAX
@@ -148,6 +170,7 @@ impl<'d> H2dStreamer<'d> {
         src: &[u8],
         dst_hbm: u64,
     ) -> Result<(), SynapseError> {
+        self.check_unpoisoned()?;
         let head = ((BLOCK as u64 - file_off % BLOCK as u64) % BLOCK as u64) as usize;
         let head = head.min(src.len());
         self.put_copy(&src[..head], dst_hbm)?;
@@ -155,6 +178,11 @@ impl<'d> H2dStreamer<'d> {
         let mut done = 0usize;
         while done < body {
             let cap = self.ring[self.cur].len();
+            if cap == 0 {
+                return Err(SynapseError::InvalidArg(
+                    "H2dStreamer::put_direct: pinned staging buffer is empty or abandoned".into(),
+                ));
+            }
             let fill = self.fill.next_multiple_of(BLOCK);
             if fill >= cap {
                 self.advance()?;
@@ -191,7 +219,16 @@ impl<'d> H2dStreamer<'d> {
 
     /// Copies `src` into the ring and queues its transfers.
     fn put_copy(&mut self, src: &[u8], dst_hbm: u64) -> Result<(), SynapseError> {
+        self.check_unpoisoned()?;
+        if src.is_empty() {
+            return Ok(());
+        }
         let cap = self.ring[self.cur].len();
+        if cap == 0 {
+            return Err(SynapseError::InvalidArg(
+                "H2dStreamer::put_copy: pinned staging buffer is empty or abandoned".into(),
+            ));
+        }
         let mut off = 0usize;
         while off < src.len() {
             if self.fill == cap {
@@ -217,15 +254,20 @@ impl<'d> H2dStreamer<'d> {
     /// Closes the current ring buffer (marks its last transfer) and moves to the next one,
     /// waiting first if that one still has a transfer in flight.
     fn advance(&mut self) -> Result<(), SynapseError> {
+        self.check_unpoisoned()?;
         if self.busy[self.cur] {
             // SAFETY: the H2D stream belongs to `self.dev`.
-            unsafe { self.events[self.cur].record(self.dev.h2d_stream())? };
+            let rec = unsafe { self.events[self.cur].record(self.dev.h2d_stream()) };
+            self.record_op(rec.is_ok());
+            rec?;
         }
         self.cur = (self.cur + 1) % self.ring.len();
         self.fill = 0;
         if self.busy[self.cur] {
             let t0 = Instant::now();
-            self.events[self.cur].synchronize()?;
+            let sync = self.events[self.cur].synchronize();
+            self.record_op(sync.is_ok());
+            sync?;
             self.stats.wait_s += t0.elapsed().as_secs_f64();
             self.busy[self.cur] = false;
         }
@@ -235,6 +277,7 @@ impl<'d> H2dStreamer<'d> {
     /// Waits for every queued transfer and returns the counters.
     pub fn finish(mut self) -> Result<UploadStats, SynapseError> {
         self.drain()?;
+        self.check_unpoisoned()?;
         Ok(self.stats)
     }
 
@@ -243,6 +286,19 @@ impl<'d> H2dStreamer<'d> {
         // SAFETY: the H2D stream belongs to `self.dev`.
         let res = unsafe { self.dev.sync_stream(self.dev.h2d_stream()) };
         self.stats.wait_s += t0.elapsed().as_secs_f64();
+        let drain_ok = res.is_ok() && !self.dev.is_undrained();
+        self.record_op(drain_ok);
+        if !drain_ok {
+            self.dev.mark_undrained();
+            for (buf, &busy) in self.ring.iter_mut().zip(&self.busy) {
+                if busy {
+                    buf.leak_for_device_teardown();
+                }
+            }
+            for ev in &mut self.events {
+                ev.leak_for_device_teardown();
+            }
+        }
         self.busy.iter_mut().for_each(|b| *b = false);
         res
     }
@@ -470,5 +526,92 @@ mod tests {
         let mut small = vec![0u8; 100];
         copy_parallel(&src[..100], &mut small, 4);
         assert_eq!(small, &src[..100]);
+    }
+
+    #[test]
+    fn streamer_drain_failure_leaks_busy_buffers_and_marks_undrained() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+
+        let api = mock_api();
+
+        // Case 1: `finish()` fails H2D stream sync after queueing into buffer 0; buffer 0 is
+        // preserved (`host_frees == 1` only for the idle buffer 1) and all events stay unfreed.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev1 = mock_device(Arc::clone(&api), 0);
+        let mut s1 = H2dStreamer::new(&dev1, 2, 4096, 1).unwrap();
+        s1.put(&[0xABu8; 128], 0x1000).unwrap();
+        assert!(s1.finish().is_err());
+        assert!(dev1.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 1);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev1);
+
+        // Case 2: dropping an un-finished streamer whose H2D drain fails preserves busy buffers
+        // and events and marks the device undrained.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(3, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev2 = mock_device(Arc::clone(&api), 0);
+        let mut s2 = H2dStreamer::new(&dev2, 2, 4096, 1).unwrap();
+        s2.put(&[0xCDu8; 128], 0x2000).unwrap();
+        drop(s2);
+        assert!(dev2.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 1);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev2);
+
+        // Case 3: `advance()` failing `synEventSynchronize` poisons the streamer so retrying `put`
+        // refuses instead of overwriting the busy buffer; if H2D drain also fails on drop, both
+        // busy buffers stay preserved.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_event_sync = Some(-1);
+            st.fail_stream_sync = vec![(3, -1)];
+            *m.borrow_mut() = st;
+        });
+        let dev3 = mock_device(Arc::clone(&api), 0);
+        let mut s3 = H2dStreamer::new(&dev3, 2, 4096, 1).unwrap();
+        s3.put(&[0x11u8; 4096], 0x3000).unwrap();
+        s3.put(&[0x22u8; 4096], 0x4000).unwrap();
+        assert!(s3.put(&[0x33u8; 64], 0x5000).is_err());
+        assert!(matches!(
+            s3.put(&[0x44u8; 64], 0x6000),
+            Err(SynapseError::Guard(_))
+        ));
+        drop(s3);
+        assert!(dev3.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.host_frees, 0);
+            assert_eq!(st.event_destroys, 0);
+        });
+        drop(dev3);
+
+        // Case 4: `advance()` failure keeps `H2dStreamer` stickily poisoned across `finish()`
+        // even when the final H2D stream sync itself succeeds.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_event_sync = Some(-1);
+            *m.borrow_mut() = st;
+        });
+        let dev4 = mock_device(api, 0);
+        let mut s4 = H2dStreamer::new(&dev4, 2, 4096, 1).unwrap();
+        s4.put(&[0x11u8; 4096], 0x3000).unwrap();
+        s4.put(&[0x22u8; 4096], 0x4000).unwrap();
+        assert!(s4.put(&[0x33u8; 64], 0x5000).is_err());
+        assert!(matches!(s4.finish(), Err(SynapseError::Guard(_))));
+        drop(dev4);
     }
 }

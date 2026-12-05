@@ -23,6 +23,49 @@ const LAYER_WEIGHTS: [&str; 16] = [
 ];
 const LAYER_WEIGHTS_GDN: [&str; 2] = ["A_log", "dt_bias"];
 
+/// Runs the settle + `n` timed launches + final sync on `r`, draining all device streams and
+/// leaking `r` on unconfirmed teardown before returning an error so `r` never drops ahead of an
+/// earlier queued launch.
+fn run_timed_probe(
+    dev: &HpuDevice,
+    r: &mut CompiledRecipe,
+    bind: &BTreeMap<String, u64>,
+    n: u32,
+) -> Result<f64, String> {
+    let run = || -> Result<f64, String> {
+        r.launch_checked(dev, bind)
+            .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
+        unsafe { dev.sync_stream(dev.compute_stream()) }
+            .map_err(|e| format!("halfprobe: sync: {e}"))?;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            r.launch_checked(dev, bind)
+                .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
+        }
+        unsafe { dev.sync_stream(dev.compute_stream()) }
+            .map_err(|e| format!("halfprobe: sync: {e}"))?;
+        Ok(t0.elapsed().as_secs_f64() * 1e6 / f64::from(n.max(1)))
+    };
+    let res = run();
+    if res.is_err() || dev.is_undrained() {
+        if let Err(se) = dev.sync_all() {
+            r.leak_for_device_teardown();
+            let msg = match res {
+                Err(e) => format!("{e}; stream drain failed ({se})"),
+                Ok(_) => format!("halfprobe: stream drain failed ({se})"),
+            };
+            return Err(msg);
+        }
+        if dev.is_undrained() {
+            r.leak_for_device_teardown();
+            return Err(res.err().unwrap_or_else(|| {
+                "halfprobe: stream drainage unconfirmed".to_string()
+            }));
+        }
+    }
+    res
+}
+
 /// One recipe of the probe: (label, first half, second half, node order, compiler settings, whole
 /// layer in one body, recipe name suffix).
 type Case = (String, Option<FirstHalf>, bool, Weave, Vec<(String, String)>, bool, String, Option<String>);
@@ -358,18 +401,7 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
         }
         let bind = select_exact_bindings(&r, &pool)?;
         // one launch to settle, then the timed run
-        r.launch_checked(&eng.dev, &bind)
-            .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
-        unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-            .map_err(|e| format!("halfprobe: sync: {e}"))?;
-        let t0 = Instant::now();
-        for _ in 0..n {
-            r.launch_checked(&eng.dev, &bind)
-                .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
-        }
-        unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-            .map_err(|e| format!("halfprobe: sync: {e}"))?;
-        let us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(n.max(1));
+        let us = run_timed_probe(&eng.dev, &mut r, &bind, n)?;
         eprintln!("[halfprobe] {us:>9.1} us  {label}  ({})", r.name);
         results.push((label, us));
     }
@@ -395,18 +427,7 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
                 r.bind_shared_workspace(&eng.dev)
                     .map_err(|e| format!("halfprobe: workspace of {}: {e}", r.name))?;
                 let bind = select_exact_bindings(&r, &pool)?;
-                r.launch_checked(&eng.dev, &bind)
-                    .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
-                unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-                    .map_err(|e| format!("halfprobe: sync: {e}"))?;
-                let t0 = Instant::now();
-                for _ in 0..n {
-                    r.launch_checked(&eng.dev, &bind)
-                        .map_err(|e| format!("halfprobe: launch {}: {e}", r.name))?;
-                }
-                unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
-                    .map_err(|e| format!("halfprobe: sync: {e}"))?;
-                let us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(n.max(1));
+                let us = run_timed_probe(&eng.dev, &mut r, &bind, n)?;
                 eprintln!(
                     "[halfprobe] {us:>9.1} us  chunk recurrence GEMMs, {dname}, {}  ({})",
                     if chain_only { "state chain only" } else { "all" },
@@ -448,7 +469,7 @@ pub(super) fn run(eng: &mut Qwen3Engine, n: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_cursor;
+    use super::*;
 
     #[test]
     fn full_history_halfprobe_preserves_attention_position_and_rebuilds_v() {
@@ -457,5 +478,70 @@ mod tests {
             assert_eq!(&cursor[..4], &position.to_le_bytes());
             assert_eq!(&cursor[4..], &0_i32.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn timed_probe_drains_before_dropping_recipe_or_leaks_on_drain_failure() {
+        use crate::core::lifecycle::RecipeGuard;
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+        use crate::synapse::ffi::{SynRecipeHandle, SYN_FAIL};
+
+        let api = mock_api();
+        let make_recipe = |name: &str| {
+            let mut guard = RecipeGuard::new();
+            guard.compile();
+            CompiledRecipe::from_handle(
+                Arc::clone(&api),
+                1usize as SynRecipeHandle,
+                guard,
+                name.into(),
+                "fp".into(),
+                false,
+            )
+            .unwrap()
+        };
+
+        // Case 1: launch fails on second timed iteration, drain succeeds -> streams drain while
+        // `r` is still alive and then `r` destroys normally.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_launch_on_call = Some((3, SYN_FAIL));
+            *m.borrow_mut() = st;
+        });
+        let mut dev1 = mock_device(Arc::clone(&api), 0);
+        dev1.seal_with_shared_workspace(0).unwrap();
+        let mut r1 = make_recipe("hp_clean");
+        r1.bind_shared_workspace(&dev1).unwrap();
+        let empty = BTreeMap::new();
+        assert!(run_timed_probe(&dev1, &mut r1, &empty, 2).is_err());
+        assert!(!dev1.is_undrained());
+        // Check streams were drained inside `run_timed_probe` BEFORE `r1` was dropped.
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.recipe_destroys, 0);
+            assert!(st.synced_streams.ends_with(&[1, 2, 3, 4]));
+        });
+        drop(r1);
+        MOCK.with(|m| assert_eq!(m.borrow().recipe_destroys, 1));
+        drop(dev1);
+
+        // Case 2: launch fails and compute drain also fails -> `dev` marked undrained and `r`
+        // skips `synRecipeDestroy` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_launch_on_call = Some((3, SYN_FAIL));
+            st.fail_stream_sync = vec![(1, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let mut dev2 = mock_device(Arc::clone(&api), 0);
+        dev2.seal_with_shared_workspace(0).unwrap();
+        let mut r2 = make_recipe("hp_undrained");
+        r2.bind_shared_workspace(&dev2).unwrap();
+        let err = run_timed_probe(&dev2, &mut r2, &empty, 2).unwrap_err();
+        assert!(err.contains("stream drain failed"));
+        assert!(dev2.is_undrained());
+        drop(r2);
+        MOCK.with(|m| assert_eq!(m.borrow().recipe_destroys, 0));
+        drop(dev2);
     }
 }

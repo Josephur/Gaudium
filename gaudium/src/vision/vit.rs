@@ -1180,6 +1180,19 @@ impl VisionTower {
     pub fn compile_ms(&self) -> f64 {
         self.compile_ms
     }
+
+    /// Abandons host staging and compiled vision recipe handles when device teardown could not
+    /// confirm stream drainage.
+    pub fn preserve_for_teardown(&mut self) {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.leak_for_device_teardown();
+        }
+        for set in self.sets.values_mut() {
+            set.patch.leak_for_device_teardown();
+            set.block.leak_for_device_teardown();
+            set.merge.leak_for_device_teardown();
+        }
+    }
 }
 
 #[cfg(test)]

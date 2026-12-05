@@ -521,17 +521,30 @@ pub struct MoeLanes {
 /// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
-    matches!(
-        spec.family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
-    ) && crate::verified::ln_moe_lanes_ok(
-        spec.is_moe(),
-        moe.asked,
-        moe.routed,
-        moe.cached,
-        moe.cache_batches,
-        d,
-    )
+    match spec.family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
+            crate::verified::ln_moe_lanes_ok(
+                spec.is_moe(),
+                moe.asked,
+                moe.routed,
+                moe.cached,
+                moe.cache_batches,
+                d,
+            )
+        }
+        ModelFamily::Qwen4Moe => {
+            let (has_drafter, drafter_batched) = crate::core::qwen4::drafter_lane_caps(d);
+            crate::core::qwen4::lanes_ok(
+                moe.asked,
+                moe.cached,
+                false,
+                has_drafter,
+                drafter_batched,
+                false,
+            )
+        }
+        _ => false,
+    }
 }
 
 /// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine, DFlash2
@@ -788,5 +801,80 @@ mod lane_drafter_tests {
         assert_eq!(lane_verify(&o, 4), GdnVerify::Checkpoint);
         o.gdn_verify = GdnVerify::Mme;
         assert_eq!(lane_verify(&o, 4), GdnVerify::Mme);
+    }
+
+    #[test]
+    fn lanes_supported_admits_qwen4_without_moe_lanes_and_refuses_cached_experts() {
+        use super::{lanes_supported, MoeLanes};
+        use crate::model_spec::{ModelFamily, ModelSpec};
+        let hybrid = r#"{"text_config": {"hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512}}"#;
+        let q35 = ModelSpec::from_config_json(hybrid).unwrap();
+        assert_eq!(q35.family, ModelFamily::Qwen35Moe);
+        let mut q4 = q35.clone();
+        q4.family = ModelFamily::Qwen4Moe;
+
+        for d in [LaneDrafter::LdNone, LaneDrafter::LdBatched] {
+            // Qwen4-MoE supports lanes by default (`asked: true`) without requiring `--moe-form routed`.
+            assert!(lanes_supported(
+                &q4,
+                MoeLanes {
+                    asked: true,
+                    ..Default::default()
+                },
+                d
+            ));
+            assert!(lanes_supported(
+                &q4,
+                MoeLanes {
+                    asked: true,
+                    routed: true,
+                    cached: false,
+                    ..Default::default()
+                },
+                d
+            ));
+            // Capped expert cache (`--moe-cache-mb > 0`) is refused.
+            assert!(!lanes_supported(
+                &q4,
+                MoeLanes {
+                    asked: true,
+                    routed: true,
+                    cached: true,
+                    ..Default::default()
+                },
+                d
+            ));
+        }
+            // Unsupported drafter is refused.
+        assert!(!lanes_supported(&q4, MoeLanes::default(), LaneDrafter::LdOther));
+        assert!(!lanes_supported(&q4, MoeLanes::default(), LaneDrafter::LdDSpine));
+        // Explicit `--moe-lanes <id>=off` (`asked == false`) is honored for Qwen4-MoE.
+        assert!(!lanes_supported(
+            &q4,
+            MoeLanes {
+                asked: false,
+                ..Default::default()
+            },
+            LaneDrafter::LdNone
+        ));
+        assert!(!lanes_supported(
+            &q4,
+            MoeLanes {
+                asked: false,
+                ..Default::default()
+            },
+            LaneDrafter::LdBatched
+        ));
+
+        // Qwen3 dense / Qwen3.5-MoE still follow `lanes.bend` unchanged.
+        let mut q3 = q35.clone();
+        q3.family = ModelFamily::Qwen3;
+        q3.n_experts = 0;
+        assert!(lanes_supported(&q3, MoeLanes::default(), LaneDrafter::LdNone));
+        assert!(!lanes_supported(&q35, MoeLanes::default(), LaneDrafter::LdNone));
     }
 }

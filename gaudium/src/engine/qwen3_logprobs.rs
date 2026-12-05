@@ -63,6 +63,12 @@ impl LpRing {
         crate::verified::lp_ring_bytes(self.cap_rows, self.row_bytes)
     }
 
+    /// Abandons `synHostFree` on teardown when a compute drain fails while a D2H copy may still
+    /// target this ring.
+    pub(super) fn leak_for_device_teardown(&mut self) {
+        self.buf.leak_for_device_teardown();
+    }
+
     /// Byte range of a copy of `t` rows in slot `p`, when the copy fits the slot (`lp_slot_ok`,
     /// `lp_slot_start`, `lp_copy_bytes`).
     fn slot_range(&self, p: usize, t: u64) -> Result<(usize, usize), String> {
@@ -87,6 +93,9 @@ pub(super) fn wanted(params: &Qwen3GenParams) -> bool {
 /// the ring (`lp_copy_fits`). The ring is sized at load for the engine's widest launch, so this
 /// refuses only a loop the load did not plan for, before anything is queued.
 pub(super) fn loop_fits(eng: &Qwen3Engine, rows: u64) -> Result<(), String> {
+    if eng.dev.is_undrained() || (eng.lp_ring.buf.len() as u64) < eng.lp_ring.bytes() {
+        return Err("logprob readout: device or logprob ring is unavailable after an unconfirmed drain".into());
+    }
     if crate::verified::lp_copy_fits(rows, eng.lp_ring.cap_rows) {
         return Ok(());
     }
@@ -146,7 +155,11 @@ pub(super) fn slot_entries(
     }))
     .map_err(|panic| {
         // nothing may stay queued against the device when the panic leaves the loop
-        let _ = eng.dev.sync_all();
+        if eng.dev.sync_all().is_err() {
+            eng.dev.mark_undrained();
+            eng.lp_ring.buf.mark_leaked_for_device_teardown();
+            eng.stage_io.mark_leaked_for_device_teardown();
+        }
         std::panic::resume_unwind(panic)
     })
 }

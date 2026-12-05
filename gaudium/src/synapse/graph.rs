@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::core::lifecycle::RecipeGuard;
 use crate::synapse::device::HpuDevice;
@@ -1055,10 +1056,18 @@ pub struct CompiledRecipe {
     ws_addr: u64,
     tensors: Vec<RetrievedTensorDesc>,
     raw_infos: Vec<SynRetrievedLaunchTensorInfoExt>,
+    /// Set on first launch to the owning device's sticky undrained flag so teardown skips
+    /// `synRecipeDestroy` while an undrained stream could still reference this recipe.
+    dev_undrained: OnceLock<Arc<AtomicBool>>,
 }
 
 impl CompiledRecipe {
-    fn from_handle(
+    /// Abandons the compiled recipe handle on unconfirmed device teardown so `Drop` will not
+    /// call `synRecipeDestroy` while device streams could still reference it.
+    pub fn leak_for_device_teardown(&mut self) {
+        self.handle = std::ptr::null_mut();
+    }
+    pub(crate) fn from_handle(
         api: Arc<SynapseApi>,
         handle: SynRecipeHandle,
         guard: RecipeGuard,
@@ -1121,6 +1130,7 @@ impl CompiledRecipe {
             ws_addr: 0,
             tensors,
             raw_infos,
+            dev_undrained: OnceLock::new(),
         })
     }
 
@@ -1175,12 +1185,21 @@ impl CompiledRecipe {
         dev: &HpuDevice,
         prepared: &PreparedLaunch,
     ) -> Result<(), SynapseError> {
+        if dev.is_undrained() {
+            return Err(SynapseError::Guard(format!(
+                "recipe {} launch refused: device stream drainage is unconfirmed",
+                self.name
+            )));
+        }
         dev.guard()
             .check_launch()
             .map_err(|e| SynapseError::Guard(format!("device launch refused: {e:?}")))?;
         self.guard.check_launch().map_err(|e| {
             SynapseError::Guard(format!("recipe {} launch refused: {e:?}", self.name))
         })?;
+        if self.dev_undrained.get().is_none() {
+            let _ = self.dev_undrained.set(dev.undrained_flag());
+        }
         debug_assert_eq!(prepared.recipe_name, self.name);
         syn_check("synLaunchWithExternalEventsExt", unsafe {
             (self.api.syn_launch_with_external_events_ext)(
@@ -1279,7 +1298,12 @@ pub struct PreparedLaunch {
 
 impl Drop for CompiledRecipe {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.handle.is_null()
+            && !self
+                .dev_undrained
+                .get()
+                .is_some_and(|u| u.load(Ordering::Acquire))
+        {
             unsafe {
                 (self.api.syn_recipe_destroy)(self.handle);
             }
@@ -1387,5 +1411,66 @@ mod tests {
         assert_eq!(names, ["n2", "n0", "n1"]);
         // the dependency still runs from n0 to n2, at their new places
         assert_eq!(g.deps, vec![(NodeId(1), NodeId(0))]);
+    }
+
+    #[test]
+    fn compiled_recipe_skips_destroy_after_device_fails_drain_and_refuses_relaunch() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+        use crate::synapse::ffi::SYN_FAIL;
+
+        let api = mock_api();
+        let make_recipe = |name: &str| {
+            let mut guard = RecipeGuard::new();
+            guard.compile();
+            CompiledRecipe::from_handle(
+                Arc::clone(&api),
+                1usize as SynRecipeHandle,
+                guard,
+                name.into(),
+                "fp".into(),
+                false,
+            )
+            .unwrap()
+        };
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+
+        // 1. Unlaunched recipe destroys normally on drop even if a device isn't attached.
+        let unlaunched = make_recipe("unlaunched");
+        drop(unlaunched);
+        MOCK.with(|m| assert_eq!(m.borrow().recipe_destroys, 1));
+
+        // 2. Healthy launched recipe destroys normally on drop.
+        let mut dev_ok = mock_device(Arc::clone(&api), 0);
+        dev_ok.seal_with_shared_workspace(0).unwrap();
+        let mut r_ok = make_recipe("healthy");
+        r_ok.bind_shared_workspace(&dev_ok).unwrap();
+        let prep_ok = r_ok.prepare_launch(&BTreeMap::new()).unwrap();
+        r_ok.launch_prepared(&dev_ok, &prep_ok).unwrap();
+        drop(r_ok);
+        MOCK.with(|m| assert_eq!(m.borrow().recipe_destroys, 2));
+        drop(dev_ok);
+
+        // 3. Launched recipe whose device subsequently fails `sync_stream` refuses further
+        // launches and skips `synRecipeDestroy` on drop.
+        MOCK.with(|m| {
+            let mut st = MockLog::default();
+            st.fail_stream_sync = vec![(1, SYN_FAIL)];
+            *m.borrow_mut() = st;
+        });
+        let mut dev_bad = mock_device(Arc::clone(&api), 0);
+        dev_bad.seal_with_shared_workspace(0).unwrap();
+        let mut r_bad = make_recipe("undrained");
+        r_bad.bind_shared_workspace(&dev_bad).unwrap();
+        let prep_bad = r_bad.prepare_launch(&BTreeMap::new()).unwrap();
+        r_bad.launch_prepared(&dev_bad, &prep_bad).unwrap();
+        assert!(unsafe { dev_bad.sync_stream(dev_bad.compute_stream()) }.is_err());
+        assert!(dev_bad.is_undrained());
+        assert!(matches!(
+            r_bad.launch_prepared(&dev_bad, &prep_bad),
+            Err(SynapseError::Guard(_))
+        ));
+        drop(r_bad);
+        MOCK.with(|m| assert_eq!(m.borrow().recipe_destroys, 0));
+        drop(dev_bad);
     }
 }

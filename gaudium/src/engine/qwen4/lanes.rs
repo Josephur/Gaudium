@@ -1,0 +1,4665 @@
+//! Batched multi-lane serving and memory planning for [`super::Qwen4Engine`].
+//!
+//! Each lane `0..n` owns private KV caches (`L*_` and drafter/MTP `M_*`/`D*_`), ping-pong recurrent
+//! state pairs (`L*_S`, `L*_cs`, `L*_ps`), state checkpoints (`L*_cs_ckpt`, `L*_S_ckpt`,
+//! `L*_ps_ck`, `sp_rp_first`), GDN replay rings (`L*_rpk`, `L*_rpd`, `L*_rpg`), sampler parameter
+//! buffers (`samp_f`, `samp_i`), and parity-indexed speculative step IO (`sp_ids`, `sp_cur`,
+//! `sp_a`, `sp_emit`, `sp_gate`).
+//!
+//! Shared engine weights (`W_*`, `embed_table`, `W_lm`, `rope_c`, `rope_s`, `sp_parent`, `sp_depth`,
+//! `zero_slot`, drafter weights, MTP weights) stay shared read-only. Multi-slot steps run linear
+//! projections, routed MoE, norms, and LM head once over packed batch rows, while QSA sparse
+//! attention and GDN/PLE recurrence execute per slot against each lane's own buffers and active
+//! `q4_active_ctx(nch, lmax)` block count.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::core::budget::SequenceBudget;
+use crate::core::lanes::{
+    batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneTable,
+};
+use crate::engine::qwen3::lanes_rt::slot_pfx;
+use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
+use crate::engine::qwen3::spec::dspine::DSpineLane;
+use crate::engine::qwen3::spec::WidthPolicy;
+use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::qwen4_ple::PleContext;
+use crate::engine::{FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
+use crate::model_spec::ModelSpec;
+use crate::synapse::device::{DeviceEvent, HbmArena, HpuDevice, PinnedBuf};
+use crate::synapse::ffi::SynapseApi;
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
+use crate::synapse::recipe_cache::RecipeCache;
+
+use super::graphs::{
+    build_q4_batched_decode_step_graph_with, build_q4_spec_dflash2_mtp_gate_step_graph_slots,
+    build_q4_spec_dflash2_step_graph_slots, q4_batched_step_name, q4_spec_df2_step_name,
+};
+use super::mtp::{self, build_q4_spec_mtp_step_graph_slots, q4_spec_mtp_step_name};
+use super::{classify_step, mib, planned_bytes, BufKind, Q4Drafter, Qwen4Engine};
+
+/// Maximum prepared batched launches kept per engine before clearing.
+const LAUNCH_CACHE: usize = 128;
+
+/// Alignment unit for scalar IO buffers in device memory.
+pub(super) const IO_SCALAR: u64 = 256;
+
+/// Splits a slot-prefixed tensor name `s{j}_<rest>` into `(j, rest)`.
+pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix('s')?;
+    let sep = rest.find('_')?;
+    if sep == 0 {
+        return None;
+    }
+    let j: usize = rest[..sep].parse().ok()?;
+    Some((j, &rest[sep + 1..]))
+}
+
+fn is_q4_slot_bound_rest(rest: &str) -> bool {
+    matches!(
+        classify_step(rest).0,
+        BufKind::Kv | BufKind::Pair { .. } | BufKind::Ckpt
+    ) || dflash2::is_drafter_kv(rest)
+        || rest == "df_nofix"
+        || matches!(
+            rest,
+            "cursor"
+                | "cursor_out"
+                | "ids"
+                | "next_ids"
+                | "a_in"
+                | "a_out"
+                | "emitted"
+                | "mtp_gate_id"
+                | "rp_first"
+                | "samp_f"
+                | "samp_i"
+        )
+}
+
+fn is_q4_slot_bound(name: &str) -> bool {
+    let rest = slot_bound(name).map_or(name, |(_, rest)| rest);
+    is_q4_slot_bound_rest(rest)
+}
+
+fn is_batched_io_global(name: &str) -> bool {
+    matches!(
+        name,
+        "ids" | "tokens" | crate::engine::sampler::SAMP_RSEL
+    )
+}
+
+/// Which step family a [`Q4StepKey`] runs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Q4StepKind {
+    K0 { b: u64, sampled: bool },
+    Spec { widths: Vec<u64>, replay: bool },
+}
+
+/// Key identifying a compiled batched step recipe.
+pub(super) type Q4StepKey = (Q4StepKind, u64);
+
+/// Key identifying a prepared launch binding (`recipe_key`, `slot_lanes`, `slot_parities`).
+type LaunchKey = (Q4StepKey, Vec<u8>, Vec<u8>);
+
+/// Speculative drafter parameters needed by [`Q4LanePlan`] and graph builders (device-free).
+#[derive(Debug, Clone)]
+pub(super) enum Q4LaneDraftCfg {
+    DFlash2 {
+        cfg: DFlash2Cfg,
+        mtp_gate: bool,
+    },
+    Mtp {
+        cfg: mtp::Q4MtpCfg,
+    },
+}
+
+impl Q4LaneDraftCfg {
+    pub fn block(&self) -> u64 {
+        match self {
+            Self::DFlash2 { cfg, .. } => cfg.block,
+            Self::Mtp { cfg } => cfg.ckpt_slots(),
+        }
+    }
+
+    pub fn has_gate(&self) -> bool {
+        matches!(self, Self::DFlash2 { mtp_gate: true, .. })
+    }
+}
+
+/// Complete specification needed to describe any batched Qwen4 step graph.
+#[derive(Debug, Clone)]
+pub(super) struct Q4LaneFamily {
+    pub fp8: bool,
+    pub gdn_fast: bool,
+    pub replay: bool,
+    pub ks: Vec<u64>,
+    pub draft: Option<Q4LaneDraftCfg>,
+}
+
+impl Q4LaneFamily {
+    pub fn rows(&self) -> (u64, u64) {
+        if self.ks.is_empty() {
+            (1, 1)
+        } else {
+            (self.ks[0] + 1, self.ks[self.ks.len() - 1] + 1)
+        }
+    }
+
+    pub fn narrow_k(&self) -> u64 {
+        self.ks.first().copied().unwrap_or(0)
+    }
+
+    pub fn wide_k(&self) -> u64 {
+        self.ks.last().copied().unwrap_or(0)
+    }
+
+    /// Generates all sorted `widths` tuples (widest first) for `b` active speculative slots.
+    pub fn slot_rows(&self, b: u64) -> Vec<Vec<u64>> {
+        let (narrow, wide) = self.rows();
+        let mut out = Vec::new();
+        let b_usz = b as usize;
+        for n_wide in (0..=b_usz).rev() {
+            let mut v = vec![wide; n_wide];
+            v.extend(std::iter::repeat_n(narrow, b_usz - n_wide));
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        // When `b == 1` and `--draft-k` has a middle width (`[1, 3, 7]`), include it so pinned widths work.
+        if b == 1 {
+            for &k in &self.ks {
+                let v = vec![k + 1];
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Distinct verify row widths present in the compiled recipes for `b` active speculative slots.
+    pub fn slot_widths_for(&self, b: u64) -> Vec<u64> {
+        let mut widths = Vec::new();
+        for tuple in self.slot_rows(b) {
+            for w in tuple {
+                if !widths.contains(&w) {
+                    widths.push(w);
+                }
+            }
+        }
+        widths.sort_unstable();
+        widths
+    }
+
+    pub fn name(&self, key: &Q4StepKey) -> String {
+        match &key.0 {
+            Q4StepKind::K0 { b, sampled } => q4_batched_step_name(*b, key.1, *sampled, self.fp8),
+            Q4StepKind::Spec { widths, replay } => match &self.draft {
+                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => {
+                    q4_spec_df2_step_name(widths, key.1, *mtp_gate, cfg.nvd, *replay, self.fp8)
+                }
+                Some(Q4LaneDraftCfg::Mtp { cfg }) => {
+                    q4_spec_mtp_step_name(widths, key.1, cfg.kd, cfg.nvd, *replay, self.fp8)
+                }
+                None => unreachable!("spec key requires drafter"),
+            },
+        }
+    }
+
+    pub fn graph(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        key: &Q4StepKey,
+        elf_hashes: &[(String, String)],
+    ) -> GraphBuilder {
+        let nch = key.1;
+        match &key.0 {
+            Q4StepKind::K0 { b, sampled } => build_q4_batched_decode_step_graph_with(
+                spec,
+                lmax,
+                nch,
+                *b,
+                self.gdn_fast,
+                *sampled,
+                elf_hashes,
+            ),
+            Q4StepKind::Spec { widths, replay } => match &self.draft {
+                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => {
+                    if *mtp_gate {
+                        build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                            spec,
+                            cfg,
+                            lmax,
+                            nch,
+                            widths,
+                            cfg.block,
+                            self.gdn_fast,
+                            *replay,
+                            elf_hashes,
+                        )
+                    } else {
+                        build_q4_spec_dflash2_step_graph_slots(
+                            spec,
+                            cfg,
+                            lmax,
+                            nch,
+                            widths,
+                            cfg.block,
+                            self.gdn_fast,
+                            *replay,
+                            elf_hashes,
+                        )
+                    }
+                }
+                Some(Q4LaneDraftCfg::Mtp { cfg }) => build_q4_spec_mtp_step_graph_slots(
+                    spec,
+                    lmax,
+                    nch,
+                    widths,
+                    cfg.kd,
+                    cfg.ckpt_slots(),
+                    cfg.nvd,
+                    self.gdn_fast,
+                    *replay,
+                    elf_hashes,
+                ),
+                None => unreachable!("spec key requires drafter"),
+            },
+        }
+    }
+}
+
+/// Verified single-source batched IO layout used by both [`Q4LanePlan`] HBM planning and
+/// [`allocate_and_init`] `CatOther` suballocation.
+#[derive(Debug, Clone)]
+pub(super) struct Q4BatchedIoLayout {
+    pub n_lanes: usize,
+    pub fixed_shared_specs: Vec<(&'static str, u64)>,
+    pub fixed_lane_specs: Vec<(&'static str, u64)>,
+    pub fixed_io_bytes: u64,
+    pub spec_step_io_specs: Vec<(String, u64)>,
+    pub spec_step_io_bytes: u64,
+}
+
+pub(super) struct Q4FixedIoAddrs {
+    pub io_ids: u64,
+    pub io_tokens: u64,
+    pub io_samp_rsel: u64,
+    pub io_cursor: Vec<u64>,
+    pub samp_bufs: Vec<(u64, u64)>,
+}
+
+fn checked_sum_specs<'a>(
+    items: impl IntoIterator<Item = (&'a str, u64)>,
+    label: &str,
+) -> Result<u64, String> {
+    let mut sum = 0u64;
+    for (_, b) in items {
+        sum = crate::verified::ikh_bytes_add(sum, b)
+            .ok_or_else(|| format!("qwen4 lanes: {label} overflow u64"))?;
+    }
+    Ok(sum)
+}
+
+impl Q4BatchedIoLayout {
+    pub fn plan(
+        n: usize,
+        sampled: bool,
+        draft: Option<&Q4LaneDraftCfg>,
+    ) -> Result<Self, String> {
+        let n_u64 = n as u64;
+        let vec_bytes = planned_bytes(
+            n_u64
+                .checked_mul(4)
+                .ok_or("qwen4 lanes: batched IO vector elements overflow u64")?,
+        )?;
+        let fixed_shared_specs = vec![
+            ("ids", vec_bytes),
+            ("tokens", vec_bytes),
+            ("samp_rsel", IO_SCALAR),
+        ];
+        let mut fixed_lane_specs = vec![("cursor", IO_SCALAR)];
+        if sampled {
+            fixed_lane_specs.push(("samp_f", IO_SCALAR));
+            fixed_lane_specs.push(("samp_i", IO_SCALAR));
+        }
+        let fixed_shared_bytes = checked_sum_specs(
+            fixed_shared_specs.iter().copied(),
+            "batched fixed shared IO bytes",
+        )?;
+        let fixed_per_lane_bytes = checked_sum_specs(
+            fixed_lane_specs.iter().copied(),
+            "batched fixed per-lane IO bytes",
+        )?;
+        let fixed_io_bytes = crate::core::qwen4::lane_fixed_io_bytes(
+            n_u64,
+            fixed_shared_bytes,
+            fixed_per_lane_bytes,
+        )
+        .ok_or("qwen4 lanes: batched fixed IO bytes overflow u64")?;
+
+        let (has_draft, spec_step_io_specs) = if let Some(d) = draft {
+            let blk = planned_bytes(
+                d.block()
+                    .checked_mul(4)
+                    .ok_or("qwen4 lanes: batched spec block elements overflow u64")?,
+            )?;
+            let hg = d.has_gate();
+            let mut sp = vec![
+                ("sp_ids0".to_string(), blk),
+                ("sp_ids1".to_string(), blk),
+                ("sp_cur0".to_string(), IO_SCALAR),
+                ("sp_cur1".to_string(), IO_SCALAR),
+                ("sp_a0".to_string(), IO_SCALAR),
+                ("sp_a1".to_string(), IO_SCALAR),
+                ("sp_emit0".to_string(), blk),
+                ("sp_emit1".to_string(), blk),
+            ];
+            if hg {
+                sp.push(("sp_gate0".to_string(), IO_SCALAR));
+                sp.push(("sp_gate1".to_string(), IO_SCALAR));
+            }
+            (true, sp)
+        } else {
+            (false, Vec::new())
+        };
+        let spec_per_lane_bytes = checked_sum_specs(
+            spec_step_io_specs.iter().map(|(s, b)| (s.as_str(), *b)),
+            "per-lane spec step IO bytes",
+        )?;
+        let spec_step_io_bytes =
+            crate::core::qwen4::lane_spec_io_bytes(n_u64, has_draft, spec_per_lane_bytes)
+                .ok_or("qwen4 lanes: batched spec step IO bytes overflow u64")?;
+
+        Ok(Self {
+            n_lanes: n,
+            fixed_shared_specs,
+            fixed_lane_specs,
+            fixed_io_bytes,
+            spec_step_io_specs,
+            spec_step_io_bytes,
+        })
+    }
+
+    pub fn suballoc_fixed(&self, other_arena: &mut HbmArena) -> Result<Q4FixedIoAddrs, String> {
+        let start = other_arena.used();
+        let (mut io_ids, mut io_tokens, mut io_samp_rsel) = (0, 0, 0);
+        for &(name, bytes) in &self.fixed_shared_specs {
+            let addr = super::suballoc(other_arena, bytes)?;
+            match name {
+                "ids" => io_ids = addr,
+                "tokens" => io_tokens = addr,
+                "samp_rsel" => io_samp_rsel = addr,
+                _ => unreachable!("unexpected fixed shared IO spec '{name}'"),
+            }
+        }
+        let mut io_cursor = Vec::with_capacity(self.n_lanes);
+        let mut samp_bufs = Vec::with_capacity(self.n_lanes);
+        for _ in 0..self.n_lanes {
+            let (mut cursor_addr, mut samp_f, mut samp_i) = (0, 0, 0);
+            for &(name, bytes) in &self.fixed_lane_specs {
+                let addr = super::suballoc(other_arena, bytes)?;
+                match name {
+                    "cursor" => cursor_addr = addr,
+                    "samp_f" => samp_f = addr,
+                    "samp_i" => samp_i = addr,
+                    _ => unreachable!("unexpected fixed lane IO spec '{name}'"),
+                }
+            }
+            io_cursor.push(cursor_addr);
+            samp_bufs.push((samp_f, samp_i));
+        }
+        let used = other_arena.used().saturating_sub(start);
+        if used != self.fixed_io_bytes {
+            return Err(format!(
+                "qwen4 lanes: suballocated fixed IO {used} != planned {}",
+                self.fixed_io_bytes
+            ));
+        }
+        Ok(Q4FixedIoAddrs {
+            io_ids,
+            io_tokens,
+            io_samp_rsel,
+            io_cursor,
+            samp_bufs,
+        })
+    }
+
+    pub fn suballoc_spec_lane(
+        &self,
+        other_arena: &mut HbmArena,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let mut m = BTreeMap::new();
+        for (name, bytes) in &self.spec_step_io_specs {
+            m.insert(name.clone(), super::suballoc(other_arena, *bytes)?);
+        }
+        Ok(m)
+    }
+}
+
+/// Pre-allocation plan for `n` parallel lanes beside the single-stream Qwen4 engine.
+pub(super) struct Q4LanePlan {
+    pub n: usize,
+    pub family: Q4LaneFamily,
+    pub sampled: bool,
+    pub fresh: bool,
+    /// Shared batched step activations (e.g. packed `L{l}_ple_emb`, multi-slot step scratch).
+    pub act_specs: BTreeMap<String, u64>,
+    /// Verified fixed + per-lane speculative IO layout (`CatOther`).
+    pub io_layout: Q4BatchedIoLayout,
+    /// Extra lanes' `df_nofix` bytes (all lanes `1..n`), in `CatKv` `"kv-drafter-lanes"`.
+    pub df_nofix_extra_bytes: u64,
+    pub eager: Vec<(Q4StepKey, CompiledRecipe)>,
+    pub max_ws: u64,
+}
+
+fn recipe_keys(
+    family: &Q4LaneFamily,
+    n: usize,
+    max_chunks: u64,
+    sampled: bool,
+    all_chunks: bool,
+) -> Vec<Q4StepKey> {
+    let mut keys = Vec::new();
+    let chunks = if all_chunks {
+        step_chunk_counts(max_chunks)
+    } else {
+        vec![1]
+    };
+    let samp_modes: &[bool] = if sampled { &[false, true] } else { &[false] };
+    for &nch in &chunks {
+        for &s in samp_modes {
+            for b in 1..=n as u64 {
+                keys.push((Q4StepKind::K0 { b, sampled: s }, nch));
+            }
+        }
+        if family.draft.is_some() {
+            for b in 1..=n as u64 {
+                for widths in family.slot_rows(b) {
+                    keys.push((
+                        Q4StepKind::Spec {
+                            widths,
+                            replay: family.replay,
+                        },
+                        nch,
+                    ));
+                }
+            }
+        }
+    }
+    if !all_chunks && max_chunks > 1 {
+        for &s in samp_modes {
+            let k = (Q4StepKind::K0 { b: n as u64, sampled: s }, max_chunks);
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        if family.draft.is_some() {
+            let wide = family.rows().1;
+            let k = (
+                Q4StepKind::Spec {
+                    widths: vec![wide; n],
+                    replay: family.replay,
+                },
+                max_chunks,
+            );
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
+fn should_keep_recipe_resident(
+    compile_all: bool,
+    backed_by_cache: bool,
+    in_resident_set: bool,
+) -> bool {
+    (!compile_all && !backed_by_cache) || in_resident_set
+}
+
+fn select_exact_bindings(
+    recipe: &CompiledRecipe,
+    pool: &BTreeMap<String, u64>,
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut out = BTreeMap::new();
+    for t in recipe.tensors() {
+        let addr = pool.get(&t.name).copied().ok_or_else(|| {
+            format!("recipe {}: no buffer for tensor '{}'", recipe.name, t.name)
+        })?;
+        out.insert(t.name.clone(), addr);
+    }
+    Ok(out)
+}
+
+impl Q4LanePlan {
+    /// Scans the widest batched step graphs (`K0` and, if present, `Spec`), prepares shared
+    /// batched scratch specs, and compiles the eager batched step recipes (`C1` and `C{max_chunks}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        n: usize,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        family: Q4LaneFamily,
+        sampled: bool,
+        weights: &dyn Fn(&str) -> bool,
+        elf_hashes: &[(String, String)],
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver_version: &str,
+        verbose: bool,
+        compile_all: bool,
+        fresh: bool,
+    ) -> Result<Self, String> {
+        let off = RecipeCache::disabled();
+        let eff_cache = if fresh { &off } else { cache };
+
+        let act_specs = collect_step_act_specs(
+            &family,
+            spec,
+            lmax,
+            max_chunks,
+            n,
+            sampled,
+            weights,
+            elf_hashes,
+            &planned_bytes,
+        )?;
+
+        let io_layout = Q4BatchedIoLayout::plan(n, sampled, family.draft.as_ref())?;
+
+        let df_nofix_extra_bytes = crate::core::qwen4::df_nofix_extra_bytes(
+            matches!(family.draft, Some(Q4LaneDraftCfg::DFlash2 { .. })),
+            n as u64,
+            IO_SCALAR,
+        )
+        .ok_or("qwen4 lanes: df_nofix extra bytes overflow u64")?;
+
+        let resident_keys = recipe_keys(&family, n, max_chunks, sampled, false);
+        // Inspect every chunk bucket only during `--build-cache` (`compile_all`), matching `qwen3`;
+        // normal loads eagerly prepare `resident_keys` (`C1` plus widest `B=n` at `max_chunks`).
+        let cache_keys = compile_all.then(|| recipe_keys(&family, n, max_chunks, sampled, true));
+        let keys = cache_keys.as_deref().unwrap_or(&resident_keys);
+
+        let t0 = Instant::now();
+        let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i], elf_hashes) };
+        let mut cached = crate::synapse::graph::load_cached_parallel(
+            keys.len(),
+            crate::synapse::graph::recipe_load_threads(),
+            api,
+            eff_cache,
+            driver_version,
+            describe,
+        );
+        let (mut hits, mut built, mut max_ws) = (0u64, 0u64, 0u64);
+        let mut eager = Vec::with_capacity(resident_keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            let t_one = Instant::now();
+            let r = match std::mem::replace(&mut cached[i], Ok(None)) {
+                Ok(Some(r)) => r,
+                _ => describe(i)
+                    .compile(Arc::clone(api), eff_cache, driver_version)
+                    .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?,
+            };
+            if r.from_cache {
+                hits += 1;
+            } else {
+                built += 1;
+                if verbose || compile_all {
+                    eprintln!(
+                        "[gaudium] recipe {} cache_hit=false ws={:.2} MiB ({:.1}s)",
+                        r.name,
+                        mib(r.ws_size),
+                        t_one.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            max_ws = max_ws.max(r.ws_size);
+            let backed_by_cache = eff_cache.is_enabled()
+                && (r.from_cache || eff_cache.contains_verified(&r.name, &r.fingerprint));
+            if backed_by_cache && !r.from_cache {
+                eff_cache.mark_in_use(&r.name, &r.fingerprint);
+            }
+            if should_keep_recipe_resident(
+                compile_all,
+                backed_by_cache,
+                resident_keys.contains(key),
+            ) {
+                eager.push((key.clone(), r));
+            }
+        }
+        let other_total = checked_lane_other_bytes(
+            &act_specs,
+            io_layout.fixed_io_bytes,
+            io_layout.spec_step_io_bytes,
+        )?;
+        if verbose || compile_all {
+            eprintln!(
+                "[gaudium] qwen4 lanes: {n} lanes, batched step recipes {hits} cached, {built} compiled ({:.1}s); max ws {:.2} MiB; lane scratch {:.2} MiB",
+                t0.elapsed().as_secs_f64(),
+                mib(max_ws),
+                other_total as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        Ok(Self {
+            n,
+            family,
+            sampled,
+            fresh,
+            act_specs,
+            io_layout,
+            df_nofix_extra_bytes,
+            eager,
+            max_ws,
+        })
+    }
+
+    pub fn other_bytes(&self) -> Result<u64, String> {
+        checked_lane_other_bytes(
+            &self.act_specs,
+            self.io_layout.fixed_io_bytes,
+            self.io_layout.spec_step_io_bytes,
+        )
+    }
+
+    /// Abandons compiled eager recipe handles on unconfirmed device teardown.
+    pub fn preserve_for_teardown(&mut self) {
+        for (_, r) in &mut self.eager {
+            r.leak_for_device_teardown();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_step_act_specs(
+    family: &Q4LaneFamily,
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    n: usize,
+    sampled: bool,
+    weights: &dyn Fn(&str) -> bool,
+    elf_hashes: &[(String, String)],
+    planned_bytes: &dyn Fn(u64) -> Result<u64, String>,
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut act_specs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut inspect = |key: Q4StepKey| -> Result<(), String> {
+        let gb = family.graph(spec, lmax, &key, elf_hashes);
+        for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
+            if (weights(&name) && name != "df_nofix")
+                || crate::engine::sampler::is_sampler_param(&name)
+                || is_q4_slot_bound(&name)
+                || is_batched_io_global(&name)
+            {
+                continue;
+            }
+            let unit = planned_bytes(bytes)?;
+            let e = act_specs.entry(name).or_insert(0);
+            *e = (*e).max(unit);
+        }
+        Ok(())
+    };
+
+    inspect((
+        Q4StepKind::K0 {
+            b: n as u64,
+            sampled,
+        },
+        nch,
+    ))?;
+    if family.draft.is_some() {
+        let wide = family.rows().1;
+        inspect((
+            Q4StepKind::Spec {
+                widths: vec![wide; n],
+                replay: family.replay,
+            },
+            nch,
+        ))?;
+        // Single-slot Spec graphs omit the `s{j}_` tensor prefix, so inspect `B=1` alongside `B=n`
+        // to reserve unprefixed shared drafter scratch (e.g. `D{i}_kblk`, `D{i}_vblk`, `blk_drafts`).
+        if n > 1 {
+            inspect((
+                Q4StepKind::Spec {
+                    widths: vec![wide],
+                    replay: family.replay,
+                },
+                nch,
+            ))?;
+        }
+    }
+    Ok(act_specs)
+}
+
+fn checked_lane_other_bytes(
+    act_specs: &BTreeMap<String, u64>,
+    io_bytes: u64,
+    spec_step_io_bytes: u64,
+) -> Result<u64, String> {
+    let mut acts = 0u64;
+    for &b in act_specs.values() {
+        acts = crate::verified::ikh_bytes_add(acts, b)
+            .ok_or_else(|| "batched lane scratch overflows u64".to_owned())?;
+    }
+    let io_total = crate::verified::ikh_bytes_add(io_bytes, spec_step_io_bytes)
+        .ok_or_else(|| "batched lane scratch overflows u64".to_owned())?;
+    crate::verified::ikh_bytes_add(acts, io_total)
+        .ok_or_else(|| "batched lane scratch overflows u64".to_owned())
+}
+
+/// Per-lane device buffers (swapped into `eng.addrs` / `dflash2.pool` on [`activate`]).
+pub(super) struct Q4LaneBufs {
+    kv: BTreeMap<String, u64>,
+    pairs: BTreeMap<String, [u64; 2]>,
+    ckpts: BTreeMap<String, u64>,
+    df_lane: Option<DSpineLane>,
+    /// Per-lane speculative step IO buffers (`sp_ids{0,1}`, `sp_cur{0,1}`, ...), never swapped.
+    spec_step_bufs: BTreeMap<String, u64>,
+}
+
+/// Runtime state of `n` parallel lanes attached to `Qwen4Engine`.
+pub(super) struct Q4LaneRt {
+    pub n: usize,
+    pub(super) active: usize,
+    bufs: Vec<Q4LaneBufs>,
+    samp_bufs: Vec<(u64, u64)>,
+    io_ids: u64,
+    io_tokens: u64,
+    io_cursor: Vec<u64>,
+    /// Shared batched activations (`L{l}_ple_emb`, etc.).
+    act_addr: BTreeMap<String, u64>,
+    /// Shared weights (excluding `df_nofix`) + batched IO (`ids`, `tokens`, `samp_rsel`) + `act_addr`.
+    base: BTreeMap<String, u64>,
+    pub family: Q4LaneFamily,
+    pub sampled: bool,
+    pub fresh: bool,
+    recipes: HashMap<Q4StepKey, CompiledRecipe>,
+    launches: HashMap<LaunchKey, PreparedLaunch>,
+    pub table: LaneTable,
+    timing: StepTiming,
+    widths: WidthCosts,
+    events: Vec<(DeviceEvent, DeviceEvent)>,
+    next_event: usize,
+}
+
+impl Q4LaneRt {
+    /// Abandons compiled lane recipe and event handles on unconfirmed device teardown.
+    pub(super) fn preserve_for_teardown(&mut self) {
+        for r in self.recipes.values_mut() {
+            r.leak_for_device_teardown();
+        }
+        for (a, b) in &mut self.events {
+            a.leak_for_device_teardown();
+            b.leak_for_device_teardown();
+        }
+    }
+
+    pub fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
+        if self.fresh {
+            return Vec::new();
+        }
+        recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
+            .into_iter()
+            .filter(|k| !self.recipes.contains_key(k))
+            .map(|(kind, nch)| match kind {
+                Q4StepKind::K0 { b, sampled } => {
+                    crate::engine::DecodeRecipe::Lane(vec![1; b as usize], nch, sampled)
+                }
+                Q4StepKind::Spec { widths, .. } => {
+                    crate::engine::DecodeRecipe::Lane(widths, nch, false)
+                }
+            })
+            .collect()
+    }
+
+    pub fn describe_deferred(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        rows: &[u64],
+        nch: u64,
+        sampled: bool,
+        elf_hashes: &[(String, String)],
+    ) -> Result<GraphBuilder, String> {
+        let kind = if rows.iter().all(|&r| r == 1) {
+            Q4StepKind::K0 {
+                b: rows.len() as u64,
+                sampled,
+            }
+        } else {
+            if self.family.draft.is_none() {
+                return Err("qwen4: no drafter loaded for batched speculative recipe".into());
+            }
+            Q4StepKind::Spec {
+                widths: rows.to_vec(),
+                replay: self.family.replay,
+            }
+        };
+        Ok(self.family.graph(spec, lmax, &(kind, nch), elf_hashes))
+    }
+}
+
+/// Allocates lane buffers for lanes `1..n` and batched IO/scratch for all `0..n` lanes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn allocate_and_init(
+    dev: &HpuDevice,
+    stage: &mut PinnedBuf,
+    mut lp: Q4LanePlan,
+    addrs: &super::Addrs,
+    plan: &super::Q4Plan,
+    dflash2: Option<&crate::engine::qwen3::spec::dflash2::DFlash2>,
+    kv_arena: &mut HbmArena,
+    state_arena: &mut HbmArena,
+    other_arena: &mut HbmArena,
+) -> Result<Q4LaneRt, String> {
+    let n = lp.n;
+    let has_df2 = dflash2.is_some();
+    let kv_start = kv_arena.used();
+    let state_start = state_arena.used();
+    let other_start = other_arena.used();
+
+    // 1. Batched shared activations and global IO buffers (`CatOther`)
+    let mut act_addr = BTreeMap::new();
+    for (name, &bytes) in &lp.act_specs {
+        act_addr.insert(name.clone(), super::suballoc(other_arena, bytes)?);
+    }
+    let Q4FixedIoAddrs {
+        io_ids,
+        io_tokens,
+        io_samp_rsel,
+        io_cursor,
+        samp_bufs,
+    } = lp.io_layout.suballoc_fixed(other_arena)?;
+
+    // 2. Lane 0 placeholder + lanes 1..n private KV / state pairs / ckpts / DFlash2 df_nofix
+    let mut bufs = Vec::with_capacity(n);
+    bufs.push(Q4LaneBufs {
+        kv: BTreeMap::new(),
+        pairs: BTreeMap::new(),
+        ckpts: BTreeMap::new(),
+        df_lane: has_df2.then(|| DSpineLane {
+            pool: BTreeMap::new(),
+            ctx_floor: -1,
+        }),
+        spec_step_bufs: lp.io_layout.suballoc_spec_lane(other_arena)?,
+    });
+
+    let mut nofix_addrs_to_init = Vec::new();
+    for _ in 1..n {
+        let mut kv = BTreeMap::new();
+        for (name, &bytes) in &plan.kv {
+            kv.insert(name.clone(), super::suballoc(kv_arena, bytes)?);
+        }
+        let mut pairs = BTreeMap::new();
+        for (name, &bytes) in &plan.pairs {
+            pairs.insert(
+                name.clone(),
+                [
+                    super::suballoc(state_arena, bytes)?,
+                    super::suballoc(state_arena, bytes)?,
+                ],
+            );
+        }
+        let mut ckpts = BTreeMap::new();
+        for (name, &bytes) in &plan.ckpts {
+            ckpts.insert(name.clone(), super::suballoc(state_arena, bytes)?);
+        }
+        let df_lane = if has_df2 {
+            let mut pool = BTreeMap::new();
+            for (name, &addr) in &kv {
+                if dflash2::is_drafter_kv(name) {
+                    pool.insert(name.clone(), addr);
+                }
+            }
+            let nofix = super::suballoc(kv_arena, IO_SCALAR)?;
+            nofix_addrs_to_init.push(nofix);
+            pool.insert("df_nofix".to_string(), nofix);
+            Some(DSpineLane {
+                pool,
+                ctx_floor: -1,
+            })
+        } else {
+            None
+        };
+        bufs.push(Q4LaneBufs {
+            kv,
+            pairs,
+            ckpts,
+            df_lane,
+            spec_step_bufs: lp.io_layout.suballoc_spec_lane(other_arena)?,
+        });
+    }
+    let other_used = other_arena
+        .used()
+        .checked_sub(other_start)
+        .ok_or("qwen4 lanes: other_arena cursor underflow")?;
+    let planned_other = lp.other_bytes()?;
+    if other_used != planned_other {
+        return Err(format!(
+            "qwen4 lanes: suballocated CatOther {other_used} bytes != planned {planned_other}"
+        ));
+    }
+
+    let mut eager = std::mem::take(&mut lp.eager);
+    let mut recipes = HashMap::with_capacity(eager.len());
+    let preserve_init_err = |dev: &HpuDevice,
+                             stage: &mut PinnedBuf,
+                             eager: &mut [(Q4StepKey, CompiledRecipe)],
+                             recipes: &mut HashMap<Q4StepKey, CompiledRecipe>,
+                             cur: Option<&mut CompiledRecipe>,
+                             err: String|
+     -> String {
+        if dev.is_undrained() || dev.sync_all().is_err() {
+            dev.mark_undrained();
+            stage.leak_for_device_teardown();
+            for (_, r) in eager.iter_mut() {
+                r.leak_for_device_teardown();
+            }
+            for r in recipes.values_mut() {
+                r.leak_for_device_teardown();
+            }
+            if let Some(r) = cur {
+                r.leak_for_device_teardown();
+            }
+        }
+        err
+    };
+
+    // Zero-fill newly suballocated lane KV, state, and IO/scratch arena tails (including `io_samp_rsel`).
+    let mut zeroed_any = false;
+    for (arena, start) in [
+        (&*kv_arena, kv_start),
+        (&*state_arena, state_start),
+        (&*other_arena, other_start),
+    ] {
+        let len = arena.used().saturating_sub(start) & !3;
+        if len > 0 {
+            if let Err(e) = dev.zero_hbm_compute(arena.base() + start, len) {
+                return Err(preserve_init_err(
+                    dev,
+                    stage,
+                    &mut eager,
+                    &mut recipes,
+                    None,
+                    format!("qwen4 lanes: zero HBM arena tail: {e}"),
+                ));
+            }
+            zeroed_any = true;
+        }
+    }
+    if zeroed_any {
+        // SAFETY: the compute stream belongs to `dev`.
+        if let Err(e) = unsafe { dev.sync_stream(dev.compute_stream()) } {
+            return Err(preserve_init_err(
+                dev,
+                stage,
+                &mut eager,
+                &mut recipes,
+                None,
+                format!("qwen4 lanes: sync after zero fill: {e}"),
+            ));
+        }
+    }
+
+    // 3. Explicitly initialize batched `samp_rsel = 0` and extra lanes' `df_nofix = [-1, -1]`
+    // (matching `qwen3` `samp_rsel` init and `DFlash2::finish` for lane 0).
+    if let Err(e) = dev.upload_h2d_chunked(&[0u8; 4], io_samp_rsel, stage) {
+        return Err(preserve_init_err(
+            dev,
+            stage,
+            &mut eager,
+            &mut recipes,
+            None,
+            format!("qwen4 lanes: init samp_rsel: {e}"),
+        ));
+    }
+    if !nofix_addrs_to_init.is_empty() {
+        let neg = [-1i32, -1i32];
+        let buf = stage.as_mut_slice();
+        buf[0..4].copy_from_slice(&neg[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&neg[1].to_le_bytes());
+        let xfers: Vec<(usize, usize, u64)> =
+            nofix_addrs_to_init.into_iter().map(|a| (0, 8, a)).collect();
+        if let Err(e) = dev.copy_h2d_pinned_batch_sync(stage, &xfers) {
+            return Err(preserve_init_err(
+                dev,
+                stage,
+                &mut eager,
+                &mut recipes,
+                None,
+                format!("qwen4 lanes: init df_nofix: {e}"),
+            ));
+        }
+    }
+
+    // 4. Shared base pool (immutable weights except `df_nofix`, plus batched globals and act_addr)
+    let mut base = BTreeMap::new();
+    for (name, &addr) in &addrs.weights {
+        if name != "df_nofix" {
+            base.insert(name.clone(), addr);
+        }
+    }
+    base.insert("ids".to_string(), io_ids);
+    base.insert("tokens".to_string(), io_tokens);
+    base.insert(crate::engine::sampler::SAMP_RSEL.to_string(), io_samp_rsel);
+    for (j, &addr) in io_cursor.iter().enumerate() {
+        base.insert(format!("{}cursor", slot_pfx(j as u64)), addr);
+    }
+    for (name, &addr) in &act_addr {
+        base.insert(name.clone(), addr);
+    }
+
+    // 5. Bind shared workspace on eager recipes
+    while let Some((key, mut r)) = eager.pop() {
+        if let Err(e) = r.bind_shared_workspace(dev) {
+            let msg = format!("bind workspace of {}: {e}", r.name);
+            return Err(preserve_init_err(
+                dev,
+                stage,
+                &mut eager,
+                &mut recipes,
+                Some(&mut r),
+                msg,
+            ));
+        }
+        recipes.insert(key, r);
+    }
+
+    // Events for speculative timing (2 pairs enable async queue-ahead measurement)
+    let mut events = Vec::with_capacity(2);
+    for _ in 0..2 {
+        if let (Ok(a), Ok(b)) = (dev.create_event(true), dev.create_event(true)) {
+            events.push((a, b));
+        }
+    }
+
+    Ok(Q4LaneRt {
+        n,
+        active: 0,
+        bufs,
+        samp_bufs,
+        io_ids,
+        io_tokens,
+        io_cursor,
+        act_addr,
+        base,
+        family: lp.family,
+        sampled: lp.sampled,
+        fresh: lp.fresh,
+        recipes,
+        launches: HashMap::with_capacity(LAUNCH_CACHE),
+        table: LaneTable::new(n),
+        timing: StepTiming::default(),
+        widths: WidthCosts::default(),
+        events,
+        next_event: 0,
+    })
+}
+
+fn swap_target_fields(eng: &mut Qwen4Engine, b: &mut Q4LaneBufs) {
+    std::mem::swap(&mut eng.addrs.kv, &mut b.kv);
+    std::mem::swap(&mut eng.addrs.pairs, &mut b.pairs);
+    std::mem::swap(&mut eng.addrs.ckpts, &mut b.ckpts);
+}
+
+/// Makes `lane` the active lane on `eng.addrs` and `eng.spec_rt`'s drafter pool.
+pub(super) fn activate(eng: &mut Qwen4Engine, lane: usize) {
+    let Some(mut rt) = eng.lanes.take() else {
+        return;
+    };
+    if rt.active != lane {
+        let cur = rt.active;
+        swap_target_fields(eng, &mut rt.bufs[cur]);
+        swap_target_fields(eng, &mut rt.bufs[lane]);
+        if let Some(Q4Drafter::DFlash2 { dflash2, .. }) =
+            eng.spec_rt.as_mut().map(|s| &mut s.drafter)
+        {
+            let (cur_ref, next_ref) = if cur < lane {
+                let (left, right) = rt.bufs.split_at_mut(lane);
+                (&mut left[cur], &mut right[0])
+            } else {
+                let (left, right) = rt.bufs.split_at_mut(cur);
+                (&mut right[0], &mut left[lane])
+            };
+            if let (Some(cur_df), Some(next_df)) =
+                (cur_ref.df_lane.as_mut(), next_ref.df_lane.as_mut())
+            {
+                dflash2.switch_lane(cur_df, next_df);
+            }
+            // Keep `eng.addrs.weights["df_nofix"]` synchronized so single-stream/exclusive vision
+            // runs reading via `Addrs::step_bindings` use the active lane's `df_nofix`.
+            if let Some(nofix) = dflash2.pool_addr("df_nofix") {
+                eng.addrs.weights.insert("df_nofix".to_string(), nofix);
+            }
+        }
+        rt.active = lane;
+    }
+    eng.lanes = Some(rt);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Per-launch width adaptation & timing
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct StepTiming {
+    launches: u64,
+    before_ms: f64,
+    device_ms: f64,
+    after_ms: f64,
+}
+
+impl StepTiming {
+    fn begin(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn end(&mut self, t0: Instant, launched: Instant, synced: Instant) {
+        let now = Instant::now();
+        self.launches += 1;
+        self.before_ms += (launched - t0).as_secs_f64() * 1e3;
+        self.device_ms += (synced - launched).as_secs_f64() * 1e3;
+        self.after_ms += (now - synced).as_secs_f64() * 1e3;
+    }
+
+    fn report(&mut self) -> Option<String> {
+        let n = self.launches;
+        let line = (n > 0).then(|| {
+            let per = |ms: f64| ms / n as f64;
+            format!(
+                "[gaudium] qwen4 lanes: {n} batched launches: {:.2} ms before, {:.2} ms device, {:.2} ms after",
+                per(self.before_ms),
+                per(self.device_ms),
+                per(self.after_ms),
+            )
+        });
+        *self = Self::default();
+        line
+    }
+}
+
+#[derive(Debug, Default)]
+struct WidthCosts {
+    narrow_ms: HashMap<(u64, u64), f64>,
+    extra_ms: HashMap<u64, (f64, u64)>,
+}
+
+impl WidthCosts {
+    const ALPHA: f64 = 0.25;
+
+    fn observe(&mut self, b: u64, nch: u64, wide: u64, ms: f64) {
+        if wide == 0 {
+            let e = self.narrow_ms.entry((b, nch)).or_insert(ms);
+            *e += Self::ALPHA * (ms - *e);
+            return;
+        }
+        if let Some(&t0) = self.narrow_ms.get(&(b, nch)) {
+            let delta = ((ms - t0) / wide as f64).max(0.0);
+            let e = self.extra_ms.entry(b).or_insert((delta, 0));
+            e.0 += Self::ALPHA * (delta - e.0);
+            e.1 += 1;
+        }
+    }
+
+    fn narrow(&self, b: u64, nch: u64) -> Option<f64> {
+        self.narrow_ms.get(&(b, nch)).copied()
+    }
+
+    fn estimate(&self, b: u64, nch: u64) -> Option<(f64, f64)> {
+        let t0 = self.narrow(b, nch)?;
+        let extra = self
+            .extra_ms
+            .get(&b)
+            .or_else(|| self.extra_ms.values().next())
+            .map_or(0.0, |v| v.0);
+        Some((t0, extra))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Active run state & lifecycle
+// ------------------------------------------------------------------------------------------------
+
+struct Run {
+    id: u64,
+    params: GenParams,
+    cancel: Arc<AtomicBool>,
+    out: Box<dyn FnMut(LaneOut) + Send>,
+    exclusive: bool,
+    prompt_len: u64,
+    budget: SequenceBudget,
+    eos: Vec<i32>,
+    cursor: u64,
+    cur_tok: i32,
+    parity: usize,
+    sampled: bool,
+    use_spec: bool,
+    ple_ctx: Option<PleContext>,
+    /// Current draft block `[anchor, d1, ..., d_{block-1}]` on host (used by PLE lookup).
+    spec_ids: Vec<i32>,
+    /// Whether MTP gate agreed with DFlash2 on the next draft token.
+    agree: bool,
+    generated: Vec<i32>,
+    stopped_by_eos: bool,
+    stopped_by_cancel: bool,
+    ttft_ms: f64,
+    prefill_tok_s: f64,
+    ttft_recipe_ms: f64,
+    t_decode: Option<Instant>,
+    steps: u64,
+    drafted: u64,
+    accepted: u64,
+    policy: Option<WidthPolicy>,
+    policy_wide: Option<WidthPolicy>,
+}
+
+impl Run {
+    fn done(&self) -> bool {
+        crate::core::lanes::run_done(
+            self.stopped_by_eos,
+            self.stopped_by_cancel,
+            self.budget.remaining(),
+        )
+    }
+
+    fn advance(&mut self, emitted: u64, rows: u64) {
+        self.cursor = crate::verified::ln_lane_cursor_next(self.cursor, emitted, rows);
+        self.steps += 1;
+    }
+
+    fn observe_cancel(&mut self) {
+        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed);
+    }
+
+    fn emit(&mut self, tok: i32) {
+        self.budget.record_emitted(1);
+        self.generated.push(tok);
+        (self.out)(LaneOut::Token(tok));
+        self.cur_tok = tok;
+        if self.params.stop_on_eos && self.eos.contains(&tok) {
+            self.stopped_by_eos = true;
+        }
+    }
+}
+
+struct LaneLaunch {
+    lanes: Vec<(usize, u64)>,
+    parities: Vec<usize>,
+    nch: u64,
+    event: usize,
+    t0: Instant,
+    launched: Instant,
+}
+
+fn view(rt: &Q4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
+    (0..rt.n)
+        .map(|i| match &runs[i] {
+            Some(r) => LaneView {
+                state: rt.table.state_name(i),
+                job: Some(r.id),
+                prompt_tokens: r.prompt_len,
+                generated: r.generated.len() as u64,
+                reused: 0,
+                busy: rt.table.is_busy(i),
+            },
+            None => LaneView {
+                state: rt.table.state_name(i),
+                busy: rt.table.is_busy(i),
+                ..LaneView::default()
+            },
+        })
+        .collect()
+}
+
+fn live_alone(eng: &Qwen4Engine) -> bool {
+    eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
+}
+
+fn done_event(report: Result<GenReport, String>, eng: &Qwen4Engine, exclusive: bool) -> LaneOut {
+    LaneOut::Done(Box::new(LaneDone {
+        report,
+        vision: exclusive.then(|| eng.last_vision_report().cloned()).flatten(),
+        prefix: None,
+        host_tier: None,
+    }))
+}
+
+fn write_lane_i32s(eng: &mut Qwen4Engine, writes: &[(u64, &[i32])]) -> Result<(), String> {
+    let buf = eng.stage_io.as_mut_slice();
+    let mut off = 0usize;
+    let mut xfers = Vec::with_capacity(writes.len());
+    for &(addr, vals) in writes {
+        let bytes = vals.len() * 4;
+        if off + bytes > buf.len() {
+            return Err("qwen4 lanes: staging buffer too small for lane H2D write".into());
+        }
+        for (dst, &v) in buf[off..off + bytes].chunks_exact_mut(4).zip(vals) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        xfers.push((off, bytes, addr));
+        off = (off + bytes).div_ceil(super::IO_ALIGN) * super::IO_ALIGN;
+    }
+    eng.dev
+        .copy_h2d_pinned_batch_sync(&eng.stage_io, &xfers)
+        .map_err(|e| format!("qwen4 lanes: write lane i32s H2D: {e}"))
+}
+
+fn read_lane_i32s(eng: &mut Qwen4Engine, addr: u64, count: usize) -> Result<Vec<i32>, String> {
+    eng.dev
+        .copy_d2h_pinned_sync(addr, &mut eng.stage_io, count * 4)
+        .map_err(|e| format!("qwen4 lanes: read lane i32s D2H: {e}"))?;
+    Ok(eng.stage_io.as_slice()[..count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect())
+}
+
+fn validate_pinned_k(batch_widths: &[u64], pin: u64) -> Result<(), String> {
+    if !crate::core::qwen4::pin_k_admitted(pin, batch_widths) {
+        let supported: Vec<String> = batch_widths
+            .iter()
+            .filter_map(|&w| w.checked_sub(1))
+            .map(|k| k.to_string())
+            .collect();
+        return Err(format!(
+            "--draft-k / spec_k={pin} is not compiled for multi-lane batches (supported: {}); serve with --parallel 1 to pin other widths",
+            supported.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn check_unpoisoned(drain_failed: bool) -> Result<(), String> {
+    if drain_failed {
+        return Err("Qwen4 engine is poisoned after a failed stream drain".into());
+    }
+    Ok(())
+}
+
+fn fail_start_with_drain(
+    drain_failed: &mut bool,
+    err: &str,
+    sync_res: Result<(), String>,
+) -> Result<Option<Run>, String> {
+    *drain_failed = crate::core::qwen4::drain_poison_next(*drain_failed, sync_res.is_ok());
+    if let Err(se) = sync_res {
+        return Err(format!("qwen4 lanes: stream drain failed after error ({err}): {se}"));
+    }
+    check_unpoisoned(*drain_failed)?;
+    Ok(None)
+}
+
+fn fail_host_start(
+    eng: &mut Qwen4Engine,
+    exclusive: bool,
+    out: &mut dyn FnMut(LaneOut),
+    err: String,
+) -> Result<Option<Run>, String> {
+    if live_alone(eng) {
+        eng.live.end_request_with("error");
+    }
+    out(done_event(Err(err), eng, exclusive));
+    Ok(None)
+}
+
+fn fail_device_start(
+    eng: &mut Qwen4Engine,
+    exclusive: bool,
+    out: &mut dyn FnMut(LaneOut),
+    err: String,
+) -> Result<Option<Run>, String> {
+    let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
+    // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
+    // observe an unpoisoned engine.
+    eng.drain_failed = eng.is_poisoned();
+    let res = fail_start_with_drain(&mut eng.drain_failed, &err, sync_res);
+    if eng.drain_failed {
+        eng.preserve_resources_for_teardown();
+    }
+    eng.clear_vision_request();
+    if live_alone(eng) {
+        eng.live.end_request_with("error");
+    }
+    out(done_event(Err(err), eng, exclusive));
+    res
+}
+
+fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
+    let exclusive = job.exclusive();
+    let LaneJob {
+        id,
+        prompt,
+        params,
+        images,
+        cancel,
+        mut out,
+    } = job;
+    activate(eng, lane);
+    eng.vision_req.last_report = None;
+    eng.vision_req.last_layout = None;
+    out(LaneOut::Started { lane });
+
+    if prompt.is_empty() {
+        return fail_host_start(eng, exclusive, &mut out, "prompt must contain at least 1 token".into());
+    }
+    if let Some(&bad) = prompt
+        .iter()
+        .find(|&&tok| tok < 0 || (tok as u64) >= eng.vocab)
+    {
+        return fail_host_start(
+            eng,
+            exclusive,
+            &mut out,
+            format!("prompt token id {bad} is outside the vocabulary (0..{})", eng.vocab),
+        );
+    }
+    if !crate::verified::pen_path_allowed(params.host_picked(), false) {
+        return fail_host_start(
+            eng,
+            exclusive,
+            &mut out,
+            "sampling penalties, logit_bias and structured output are not applied in a lane: serve the model without --parallel to use them".into(),
+        );
+    }
+    if params.logprobs.is_some() || params.force_tokens.is_some() || params.sample_check {
+        return fail_host_start(
+            eng,
+            exclusive,
+            &mut out,
+            "logprobs, force_tokens and sample_check are not supported in parallel lanes (--parallel above 1)".into(),
+        );
+    }
+    let sampled = params.temperature > 0.0;
+    let can_sample = eng.lanes.as_ref().is_some_and(|rt| rt.sampled);
+    if !crate::verified::sampling_request_admitted(can_sample, sampled) {
+        return fail_host_start(
+            eng,
+            exclusive,
+            &mut out,
+            "a sampled request in a lane needs the on-card sampler".into(),
+        );
+    }
+    let budget =
+        match SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), eng.max_ctx) {
+            Ok(b) => b,
+            Err(e) => {
+                return fail_host_start(
+                    eng,
+                    exclusive,
+                    &mut out,
+                    format!("SequenceBudget rejected prompt/max_new: {e:?}"),
+                );
+            }
+        };
+
+    let use_spec = eng.spec_rt.as_ref().is_some_and(|sr| {
+        crate::verified::q4_spec_path(
+            sr.on && !params.non_speculative && crate::circuit_breaker::fast_paths_kept(),
+            !sampled,
+            params.logprobs.is_some(),
+            params.force_tokens.is_some(),
+        )
+    });
+    if use_spec {
+        if let Some(pin) = params.spec_k.or(params.force_draft_k) {
+            let batch_widths = {
+                let rt = eng.lanes.as_ref().expect("lanes");
+                rt.family.slot_widths_for(rt.n as u64)
+            };
+            if let Err(e) = validate_pinned_k(&batch_widths, pin) {
+                return fail_host_start(eng, exclusive, &mut out, e);
+            }
+        }
+    }
+
+    let vis_prepared = match images.filter(|v| !v.is_empty()) {
+        Some(im) => match eng.vision_prepare(im, &prompt) {
+            Ok(vp) => vp,
+            Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+        },
+        None => None,
+    };
+
+    if sampled {
+        let d = eng.dev_params(&params);
+        let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
+        let buf = eng.stage_io.as_mut_slice();
+        if buf.len() < super::IO_ALIGN + 32 {
+            return fail_device_start(
+                eng,
+                exclusive,
+                &mut out,
+                "qwen4 lanes: staging buffer unavailable for sampler params".into(),
+            );
+        }
+        for (i, v) in d.f.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in d.i.iter().enumerate() {
+            buf[super::IO_ALIGN + i * 4..super::IO_ALIGN + i * 4 + 4]
+                .copy_from_slice(&v.to_le_bytes());
+        }
+        if let Err(e) = eng
+            .dev
+            .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (super::IO_ALIGN, 32, ai)])
+            .map_err(|e| format!("qwen4 lanes: write sampler params H2D: {e}"))
+        {
+            return fail_device_start(eng, exclusive, &mut out, e);
+        }
+    }
+
+    let label = eng.method_label(use_spec, &params);
+    if live_alone(eng) {
+        eng.live.begin_request(prompt.len() as u64, &label, "");
+        eng.live.prefill_progress(0);
+    }
+
+    if let Err(e) = eng.reset_state() {
+        return fail_device_start(eng, exclusive, &mut out, e);
+    }
+    let mut ple_ctx = eng.ple.as_ref().map(|p| PleContext::new(&p.cfg));
+    let t_start = Instant::now();
+    let is_cancelled = || cancel.load(Ordering::Relaxed);
+    let (vis_layout, vis_compile_ms, vis_cancelled) = match eng.vision_begin_request(
+        vis_prepared,
+        prompt.len(),
+        budget.max_new(),
+        &is_cancelled,
+    ) {
+        Ok(v) => v,
+        Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+    };
+    let (parity_bool, tile_compile_ms, _launches, cancelled, r_last) = if vis_cancelled {
+        eng.clear_vision_request();
+        (false, 0.0, 0, true, 0)
+    } else {
+        let pre_res = eng.prefill(
+            &prompt,
+            &mut ple_ctx,
+            Some(cancel.as_ref()),
+            use_spec,
+            vis_layout.as_ref(),
+        );
+        eng.release_vision_embeddings();
+        match pre_res {
+            Ok(p) => p,
+            Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+        }
+    };
+
+    let mut eos = eng.spec.eos_token_ids.clone();
+    for &t in &params.extra_eos_ids {
+        if !eos.contains(&t) {
+            eos.push(t);
+        }
+    }
+    let (policy, policy_wide) = if use_spec {
+        if let Some(sr) = eng.spec_rt.as_ref() {
+            let ks = sr.ks();
+            let wide_ks = if ks.len() >= 2 { ks[1..].to_vec() } else { ks.clone() };
+            (
+                Some(WidthPolicy::with_cost(&ks, sr.cost.clone())),
+                Some(WidthPolicy::new(&wide_ks)),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut run = Run {
+        id,
+        params,
+        cancel: Arc::clone(&cancel),
+        out,
+        exclusive,
+        prompt_len: prompt.len() as u64,
+        budget,
+        eos,
+        cursor: prompt.len() as u64,
+        cur_tok: prompt[0],
+        parity: usize::from(parity_bool),
+        sampled,
+        use_spec,
+        ple_ctx,
+        spec_ids: Vec::new(),
+        agree: false,
+        generated: Vec::new(),
+        stopped_by_eos: false,
+        stopped_by_cancel: cancelled,
+        ttft_ms: 0.0,
+        prefill_tok_s: 0.0,
+        ttft_recipe_ms: vis_compile_ms + tile_compile_ms,
+        t_decode: None,
+        steps: 0,
+        drafted: 0,
+        accepted: 0,
+        policy,
+        policy_wide,
+    };
+
+    if cancelled {
+        run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        return Ok(Some(run));
+    }
+    let init_res: Result<(), String> = (|| {
+        if run.budget.remaining() > 0 {
+            let mut forks = Vec::new();
+            let picked = eng.pick(&run.params, run.prompt_len - 1)?;
+            let first = eng.emit(&run.params, 0, picked, &mut forks)?;
+            let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            let pf_ms = (ttft_ms - run.ttft_recipe_ms).max(1e-9);
+            run.ttft_ms = ttft_ms;
+            run.prefill_tok_s = run.prompt_len as f64 / (pf_ms / 1000.0);
+            run.t_decode = Some(Instant::now());
+            if live_alone(eng) {
+                eng.live.first_token(Some(ttft_ms), 1);
+            }
+            run.emit(first);
+        } else {
+            run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        }
+        run.observe_cancel();
+
+        if !run.done() && run.use_spec {
+            let first = run.cur_tok;
+            let prompt_len = run.prompt_len;
+            let mut sr = eng.spec_rt.take().expect("drafter");
+            let block = sr.block as usize;
+            let mut agree = false;
+            let ids_res: Result<Vec<i32>, String> = (|| match &mut sr.drafter {
+                Q4Drafter::DFlash2 { dflash2, mtp_gate } => {
+                    let drafts = dflash2.launch_block0(
+                        &eng.dev,
+                        &mut eng.stage_io,
+                        first,
+                        prompt_len as i32,
+                    )?;
+                    let mut v = vec![first];
+                    v.extend_from_slice(&drafts);
+                    v.resize(block, *v.last().expect("anchor"));
+                    if let Some(first_r) = mtp_gate.as_ref() {
+                        let tok0 = eng.addrs.scratch("mtp_tok0")?;
+                        let cur0 = eng.addrs.scratch("mtp_cur0")?;
+                        let first_ids = eng.addrs.scratch("mtp_first_ids")?;
+                        write_lane_i32s(
+                            eng,
+                            &[(tok0, &[first]), (cur0, &[(prompt_len - 1) as i32])],
+                        )?;
+                        let m = eng.addrs.layer_bindings(
+                            first_r,
+                            0,
+                            parity_bool,
+                            &[("R_last", r_last)],
+                        )?;
+                        first_r
+                            .launch_checked(&eng.dev, &m)
+                            .map_err(|e| format!("launch {}: {e}", first_r.name))?;
+                        eng.sync()?;
+                        let gate_out = read_lane_i32s(eng, first_ids, 2)?;
+                        agree = v.get(1).copied() == gate_out.get(1).copied();
+                    }
+                    Ok(v)
+                }
+                Q4Drafter::Mtp { cfg, first: first_r } => {
+                    let tok0 = eng.addrs.scratch("mtp_tok0")?;
+                    let cur0 = eng.addrs.scratch("mtp_cur0")?;
+                    let first_ids = eng.addrs.scratch("mtp_first_ids")?;
+                    let cur0_val = [(prompt_len - 1) as i32];
+                    let cur_big_val = [prompt_len as i32];
+                    let cur_big_addr = if cfg.has_rec() {
+                        Some(eng.addrs.scratch("mtp_cur_big")?)
+                    } else {
+                        None
+                    };
+                    let tok_arr = [first];
+                    let mut w: Vec<(u64, &[i32])> = vec![(tok0, &tok_arr), (cur0, &cur0_val)];
+                    if let Some(cb) = cur_big_addr {
+                        w.push((cb, &cur_big_val));
+                    }
+                    write_lane_i32s(eng, &w)?;
+                    let m = eng.addrs.layer_bindings(
+                        first_r,
+                        0,
+                        parity_bool,
+                        &[("R_last", r_last)],
+                    )?;
+                    first_r
+                        .launch_checked(&eng.dev, &m)
+                        .map_err(|e| format!("launch {}: {e}", first_r.name))?;
+                    eng.sync()?;
+                    read_lane_i32s(eng, first_ids, block)
+                }
+            })();
+            eng.spec_rt = Some(sr);
+            let ids = ids_res?;
+
+            let p = run.parity;
+            let cur0 = [prompt_len as i32];
+            let replay = eng.lanes.as_ref().expect("lanes").family.replay;
+            let (a_addr, cur_addr, ids_addr) = {
+                let sb = &eng.lanes.as_ref().expect("lanes").bufs[lane].spec_step_bufs;
+                (
+                    sb[&format!("sp_a{p}")],
+                    sb[&format!("sp_cur{p}")],
+                    sb[&format!("sp_ids{p}")],
+                )
+            };
+            let rp_first_addr = if replay {
+                Some(eng.addrs.ckpts["sp_rp_first"])
+            } else {
+                None
+            };
+            let zero = [0i32];
+            let mut writes: Vec<(u64, &[i32])> =
+                vec![(a_addr, &zero), (cur_addr, &cur0), (ids_addr, &ids)];
+            if let Some(rp) = rp_first_addr {
+                writes.push((rp, &cur0));
+            }
+            write_lane_i32s(eng, &writes)?;
+            run.spec_ids = ids;
+            run.agree = agree;
+        }
+        Ok(())
+    })();
+    if let Err(e) = init_res {
+        return fail_device_start(eng, run.exclusive, &mut run.out, e);
+    }
+
+    Ok(Some(run))
+}
+
+fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
+    activate(eng, lane);
+    let decode_ms = run
+        .t_decode
+        .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let n_dec = run.generated.len().saturating_sub(1) as u64;
+    let method = if run.use_spec {
+        eng.method_label(true, &run.params)
+    } else {
+        eng.method_label(false, &run.params)
+    };
+    let report = GenReport {
+        prompt_tokens: run.prompt_len as usize,
+        generated_tokens: std::mem::take(&mut run.generated),
+        ttft_ms: run.ttft_ms,
+        prefill_tok_s: run.prefill_tok_s,
+        decode_ms,
+        decode_tok_s: if run.steps > 0 {
+            n_dec as f64 / (decode_ms / 1000.0).max(1e-9)
+        } else {
+            0.0
+        },
+        ms_per_step: if run.steps > 0 {
+            decode_ms / run.steps as f64
+        } else {
+            0.0
+        },
+        stopped_by_eos: run.stopped_by_eos,
+        stopped_by_cancel: run.stopped_by_cancel,
+        launches: run.steps,
+        tokens_per_launch: if run.steps > 0 {
+            n_dec as f64 / run.steps as f64
+        } else {
+            0.0
+        },
+        drafted: run.drafted,
+        draft_accepted: run.accepted,
+        method,
+        ttft_recipe_ms: run.ttft_recipe_ms,
+        ..GenReport::default()
+    };
+    if live_alone(eng) {
+        eng.live.end_request_with(if report.stopped_by_cancel {
+            "cancelled"
+        } else {
+            "done"
+        });
+    }
+    let ev = done_event(Ok(report), eng, run.exclusive);
+    (run.out)(ev);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Recipe resolution, launch binding, and K=0 / Spec batched step execution
+// ------------------------------------------------------------------------------------------------
+
+fn ensure_recipe(eng: &mut Qwen4Engine, key: &Q4StepKey) -> Result<f64, String> {
+    let contains = eng
+        .lanes
+        .as_ref()
+        .expect("lanes")
+        .recipes
+        .contains_key(key);
+    if contains {
+        return Ok(0.0);
+    }
+    let t0 = Instant::now();
+    let rt = eng.lanes.as_ref().expect("lanes");
+    let gb = rt.family.graph(&eng.spec, eng.lmax, key, &eng.elf_hashes);
+    let off = RecipeCache::disabled();
+    let cache = if rt.fresh { &off } else { &eng.cache };
+    let mut r = gb
+        .compile(Arc::clone(&eng.api), cache, &eng.driver_version)
+        .map_err(|e| format!("compile batched step {}: {e}", rt.family.name(key)))?;
+    r.bind_shared_workspace(&eng.dev)
+        .map_err(|e| format!("bind batched step {} ws: {e}", r.name))?;
+    if eng.verbose {
+        eprintln!(
+            "[gaudium] qwen4 lanes: compiled {} in {:.1} ms",
+            r.name,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    eng.lanes
+        .as_mut()
+        .expect("lanes")
+        .recipes
+        .insert(key.clone(), r);
+    Ok(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn launch_key(key: &Q4StepKey, lanes: &[usize], parities: &[usize]) -> LaunchKey {
+    (
+        key.clone(),
+        lanes.iter().map(|&l| l as u8).collect(),
+        parities.iter().map(|&p| p as u8).collect(),
+    )
+}
+
+fn split_pair_name(name: &str) -> Option<(&str, &str)> {
+    let sep = name.find('_')?;
+    Some((&name[..sep], &name[sep + 1..]))
+}
+
+fn prepare(
+    eng: &mut Qwen4Engine,
+    key: &Q4StepKey,
+    lanes: &[usize],
+    parities: &[usize],
+) -> Result<(), String> {
+    let lk = launch_key(key, lanes, parities);
+    if eng
+        .lanes
+        .as_ref()
+        .is_some_and(|rt| rt.launches.contains_key(&lk))
+    {
+        return Ok(());
+    }
+    let rt = eng.lanes.as_ref().expect("lanes");
+    let mut pool = rt.base.clone();
+    let is_spec = matches!(key.0, Q4StepKind::Spec { .. });
+    let is_replay = matches!(key.0, Q4StepKind::Spec { replay: true, .. });
+    let multi_prefix = match &key.0 {
+        Q4StepKind::K0 { .. } => true,
+        Q4StepKind::Spec { widths, .. } => widths.len() > 1,
+    };
+
+    for (j, (&lane, &p)) in lanes.iter().zip(parities).enumerate() {
+        let sp = if multi_prefix {
+            slot_pfx(j as u64)
+        } else {
+            String::new()
+        };
+        let q = crate::core::qwen4::lane_parity_step(true, p as u64) as usize;
+        let (kv, pairs, ckpts) = if rt.active == lane {
+            (&eng.addrs.kv, &eng.addrs.pairs, &eng.addrs.ckpts)
+        } else {
+            (
+                &rt.bufs[lane].kv,
+                &rt.bufs[lane].pairs,
+                &rt.bufs[lane].ckpts,
+            )
+        };
+        for (name, &addr) in kv {
+            pool.insert(format!("{sp}{name}"), addr);
+        }
+        if let Some(Q4Drafter::DFlash2 { dflash2, .. }) =
+            eng.spec_rt.as_ref().map(|s| &s.drafter)
+        {
+            let nofix = if rt.active == lane {
+                dflash2.pool_addr("df_nofix")
+            } else {
+                rt.bufs[lane]
+                    .df_lane
+                    .as_ref()
+                    .and_then(|d| d.pool.get("df_nofix").copied())
+            };
+            if let Some(addr) = nofix {
+                pool.insert(format!("{sp}df_nofix"), addr);
+            }
+        }
+        let r_slot = usize::from(crate::verified::q4_pair_slot(false, p != 0));
+        let w_slot = usize::from(crate::verified::q4_pair_slot(true, p != 0));
+        for (pair_name, &[a0, a1]) in pairs {
+            let addrs_arr = [a0, a1];
+            let r = addrs_arr[r_slot];
+            let w = addrs_arr[w_slot];
+            let Some((l_pfx, kind)) = split_pair_name(pair_name) else {
+                continue;
+            };
+            match kind {
+                "cs" => {
+                    pool.insert(format!("{sp}{l_pfx}_cs_in"), r);
+                    let ck = ckpts[&format!("{l_pfx}_cs_ckpt")];
+                    if is_spec {
+                        pool.insert(format!("{sp}{l_pfx}_cs_ckpt"), w);
+                        pool.insert(format!("{sp}{l_pfx}_cs_out"), ck);
+                    } else {
+                        pool.insert(format!("{sp}{l_pfx}_cs_out"), w);
+                        pool.insert(format!("{sp}{l_pfx}_cs_ckpt"), ck);
+                    }
+                }
+                "ps" => {
+                    pool.insert(format!("{sp}{l_pfx}_ps_in"), r);
+                    let ck = ckpts[&format!("{l_pfx}_ps_ck")];
+                    if is_spec {
+                        pool.insert(format!("{sp}{l_pfx}_ps_ck"), w);
+                        pool.insert(format!("{sp}{l_pfx}_ps_out"), ck);
+                    } else {
+                        pool.insert(format!("{sp}{l_pfx}_ps_out"), w);
+                        pool.insert(format!("{sp}{l_pfx}_ps_ck"), ck);
+                    }
+                }
+                "S" => {
+                    pool.insert(format!("{sp}{l_pfx}_S_in"), r);
+                    if is_replay {
+                        pool.insert(format!("{sp}{l_pfx}_S_base"), w);
+                    } else if is_spec {
+                        pool.insert(format!("{sp}{l_pfx}_S_ckpt"), w);
+                        pool.insert(format!("{sp}{l_pfx}_S_out"), ckpts[&format!("{l_pfx}_S_ckpt")]);
+                    } else {
+                        pool.insert(format!("{sp}{l_pfx}_S_out"), w);
+                        pool.insert(format!("{sp}{l_pfx}_S_ckpt"), ckpts[&format!("{l_pfx}_S_ckpt")]);
+                    }
+                }
+                "rpk" | "rpd" | "rpg" => {
+                    pool.insert(format!("{sp}{l_pfx}_{kind}_in"), r);
+                    pool.insert(format!("{sp}{l_pfx}_{kind}_out"), w);
+                }
+                _ => {}
+            }
+        }
+        if is_spec {
+            let sb = &rt.bufs[lane].spec_step_bufs;
+            pool.insert(format!("{sp}ids"), sb[&format!("sp_ids{p}")]);
+            pool.insert(format!("{sp}next_ids"), sb[&format!("sp_ids{q}")]);
+            pool.insert(format!("{sp}cursor"), sb[&format!("sp_cur{p}")]);
+            pool.insert(format!("{sp}cursor_out"), sb[&format!("sp_cur{q}")]);
+            pool.insert(format!("{sp}a_in"), sb[&format!("sp_a{p}")]);
+            pool.insert(format!("{sp}a_out"), sb[&format!("sp_a{q}")]);
+            pool.insert(format!("{sp}emitted"), sb[&format!("sp_emit{p}")]);
+            if let Some(&g) = sb.get(&format!("sp_gate{p}")) {
+                pool.insert(format!("{sp}mtp_gate_id"), g);
+            }
+            if is_replay {
+                let rp_name = if sp.is_empty() {
+                    "sp_rp_first".to_string()
+                } else {
+                    format!("{sp}rp_first")
+                };
+                pool.insert(rp_name, ckpts["sp_rp_first"]);
+            }
+        } else {
+            pool.insert(format!("{sp}samp_f"), rt.samp_bufs[lane].0);
+            pool.insert(format!("{sp}samp_i"), rt.samp_bufs[lane].1);
+        }
+    }
+
+    let recipe = &rt.recipes[key];
+    let exact = select_exact_bindings(recipe, &pool)?;
+    let prepared = recipe
+        .prepare_launch(&exact)
+        .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
+    let rt = eng.lanes.as_mut().expect("lanes");
+    if rt.launches.len() >= LAUNCH_CACHE {
+        rt.launches.clear();
+    }
+    rt.launches.insert(lk, prepared);
+    Ok(())
+}
+
+/// Uploads batched step scalars in `xfers` together with packed PLE rows for all slots.
+fn upload_batched_inputs(
+    dev: &HpuDevice,
+    stage_io: &mut PinnedBuf,
+    ple: Option<&super::HostPle>,
+    act_addr: &BTreeMap<String, u64>,
+    slot_inputs: &[(&[i32], Option<&PleContext>)],
+    extra_xfers: Vec<(usize, usize, u64)>,
+    mut off: usize,
+) -> Result<(), String> {
+    let mut xfers = extra_xfers;
+    if let Some(ple) = ple {
+        let mut total_rows = 0u64;
+        for &(toks, _) in slot_inputs {
+            let nrows = u64::try_from(toks.len())
+                .map_err(|_| "qwen4 lanes: PLE slot row count overflow".to_string())?;
+            total_rows = crate::core::qwen4::ple_prefix_add(total_rows, nrows)
+                .ok_or("qwen4 lanes: PLE total row count overflow")?;
+        }
+        let ple_dim = ple.dim as u64;
+        let total_bytes_u64 = crate::core::qwen4::ple_batch_bytes(total_rows, ple_dim)
+            .ok_or("qwen4 lanes: PLE batch byte size overflow")?;
+        let total_bytes = usize::try_from(total_bytes_u64)
+            .map_err(|_| "qwen4 lanes: PLE batch byte size exceeds host usize".to_string())?;
+        let align_u64 = u64::try_from(super::IO_ALIGN)
+            .map_err(|_| "qwen4 lanes: IO_ALIGN overflow".to_string())?;
+        let buf = stage_io.as_mut_slice();
+        let buf_len_u64 = u64::try_from(buf.len())
+            .map_err(|_| "qwen4 lanes: staging buffer length exceeds u64".to_string())?;
+        for (l, table) in &ple.tables {
+            let addr = act_addr[&format!("L{l}_ple_emb")];
+            let off_u64 = u64::try_from(off)
+                .map_err(|_| "qwen4 lanes: PLE staging offset overflow".to_string())?;
+            if !crate::core::qwen4::ple_stage_fits(
+                off_u64,
+                total_bytes_u64,
+                align_u64,
+                buf_len_u64,
+            ) {
+                return Err(format!(
+                    "qwen4 lanes: PLE step inputs at offset {off} (+ {total_bytes} bytes aligned to {align_u64}) exceed stage buffer capacity {}",
+                    buf.len()
+                ));
+            }
+            let mut prefix_rows = 0u64;
+            for &(toks, ctx_opt) in slot_inputs {
+                let ctx = ctx_opt.ok_or("qwen4 lanes: missing PleContext on PLE lane")?;
+                let nrows = u64::try_from(toks.len())
+                    .map_err(|_| "qwen4 lanes: PLE slot row count overflow".to_string())?;
+                let slot_off_u64 = crate::core::qwen4::ple_slot_off(prefix_rows, ple_dim)
+                    .ok_or("qwen4 lanes: PLE slot offset overflow")?;
+                let slot_off = usize::try_from(slot_off_u64)
+                    .map_err(|_| "qwen4 lanes: PLE slot offset exceeds host usize".to_string())?;
+                let slot_bytes_u64 = crate::core::qwen4::ple_batch_bytes(nrows, ple_dim)
+                    .ok_or("qwen4 lanes: PLE slot byte size overflow")?;
+                let slot_bytes = usize::try_from(slot_bytes_u64)
+                    .map_err(|_| "qwen4 lanes: PLE slot byte size exceeds host usize".to_string())?;
+                let slice_start = off
+                    .checked_add(slot_off)
+                    .ok_or("qwen4 lanes: PLE slice start overflow")?;
+                let slice_end = slice_start
+                    .checked_add(slot_bytes)
+                    .ok_or("qwen4 lanes: PLE slice end overflow")?;
+                let dst = buf
+                    .get_mut(slice_start..slice_end)
+                    .ok_or_else(|| "qwen4 lanes: PLE slice out of staging bounds".to_string())?;
+                table.lookup_bf16_bytes(ctx, toks, dst)?;
+                prefix_rows = crate::core::qwen4::ple_prefix_add(prefix_rows, nrows)
+                    .ok_or("qwen4 lanes: PLE prefix row count overflow")?;
+            }
+            xfers.push((off, total_bytes, addr));
+            off = crate::core::qwen4::ple_stage_next_off(off_u64, total_bytes_u64, align_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("qwen4 lanes: PLE staging offset overflow")?;
+        }
+    }
+    if xfers.is_empty() {
+        return Ok(());
+    }
+    dev.enqueue_h2d_compute_batch(stage_io, &xfers)
+        .map_err(|e| format!("qwen4 lanes: enqueue batched step inputs H2D: {e}"))
+}
+
+fn step_k0(
+    eng: &mut Qwen4Engine,
+    lanes: &[usize],
+    runs: &mut [Option<Run>],
+    sampled: bool,
+) -> Result<Vec<i32>, String> {
+    let t0 = eng.lanes.as_ref().expect("lanes").timing.begin();
+    let b = lanes.len() as u64;
+    let slots: Vec<(u64, u64)> = lanes
+        .iter()
+        .map(|&l| (runs[l].as_ref().expect("decoding lane").cursor, 1))
+        .collect();
+    let nch = step_chunks(batch_chunks(&slots, KV_CHUNK), eng.nch);
+    for (j, &(c, r)) in slots.iter().enumerate() {
+        if !slot_fits(c, r, nch, KV_CHUNK, eng.nch) {
+            return Err(format!(
+                "qwen4 batched K=0: slot {j} (lane {}, rows to {}) does not fit {nch} chunks of {}",
+                lanes[j],
+                c + r,
+                eng.nch
+            ));
+        }
+    }
+    let key: Q4StepKey = (Q4StepKind::K0 { b, sampled }, nch);
+    ensure_recipe(eng, &key)?;
+    let parities: Vec<usize> = lanes
+        .iter()
+        .map(|&l| runs[l].as_ref().expect("decoding lane").parity)
+        .collect();
+    prepare(eng, &key, lanes, &parities)?;
+
+    let (io_ids, io_tokens, io_cursor, act_addr) = {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        (
+            rt.io_ids,
+            rt.io_tokens,
+            rt.io_cursor.clone(),
+            rt.act_addr.clone(),
+        )
+    };
+    let mut xfers = Vec::with_capacity(lanes.len() + 1);
+    // Reserve `[0..IO_ALIGN)` for `enqueue_d2h_compute` output tokens so H2D and D2H staging
+    // ranges never overlap on the compute stream.
+    let mut off = super::IO_ALIGN;
+    {
+        let buf = eng.stage_io.as_mut_slice();
+        let ids_bytes = lanes.len() * 4;
+        if ids_bytes > super::IO_ALIGN {
+            return Err(format!(
+                "qwen4 lanes: batched token id vector ({ids_bytes} B) exceeds reserved IO_ALIGN slot"
+            ));
+        }
+        let ids_end = off + ids_bytes;
+        if ids_end > buf.len() {
+            return Err("qwen4 lanes: staging buffer too small for batched K=0 ids".into());
+        }
+        for (j, &lane) in lanes.iter().enumerate() {
+            let tok = runs[lane].as_ref().expect("decoding lane").cur_tok;
+            let s = off + j * 4;
+            buf[s..s + 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        xfers.push((off, ids_bytes, io_ids));
+        off = ids_end.div_ceil(super::IO_ALIGN) * super::IO_ALIGN;
+        for (j, &lane) in lanes.iter().enumerate() {
+            let cur = runs[lane].as_ref().expect("decoding lane").cursor as i32;
+            let dst = buf
+                .get_mut(off..off + 4)
+                .ok_or_else(|| "qwen4 lanes: staging buffer too small for K=0 cursor".to_string())?;
+            dst.copy_from_slice(&cur.to_le_bytes());
+            xfers.push((off, 4, io_cursor[j]));
+            off += super::IO_ALIGN;
+        }
+    }
+    let tok_vecs: Vec<[i32; 1]> = lanes
+        .iter()
+        .map(|&l| [runs[l].as_ref().expect("decoding lane").cur_tok])
+        .collect();
+    let ple_slots: Vec<(&[i32], Option<&PleContext>)> = lanes
+        .iter()
+        .zip(&tok_vecs)
+        .map(|(&l, t)| (&t[..], runs[l].as_ref().expect("decoding lane").ple_ctx.as_ref()))
+        .collect();
+    upload_batched_inputs(
+        &eng.dev,
+        &mut eng.stage_io,
+        eng.ple.as_ref(),
+        &act_addr,
+        &ple_slots,
+        xfers,
+        off,
+    )?;
+
+    // Advance per-slot PleContext past `cur_tok` (`ple_advance(0, 1) == 1`).
+    for (&lane, tok) in lanes.iter().zip(&tok_vecs) {
+        let adv = crate::core::qwen4::ple_advance(0, 1).unwrap_or(1) as usize;
+        if let Some(ctx) = runs[lane].as_mut().and_then(|r| r.ple_ctx.as_mut()) {
+            ctx.advance(&tok[..adv]);
+        }
+    }
+
+    let lk = launch_key(&key, lanes, &parities);
+    let launched = Instant::now();
+    {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        rt.recipes[&key]
+            .launch_prepared(&eng.dev, &rt.launches[&lk])
+            .map_err(|e| format!("launch {}: {e}", rt.family.name(&key)))?;
+    }
+    eng.dev
+        .enqueue_d2h_compute(io_tokens, lanes.len() * 4, &mut eng.stage_io, 0)
+        .map_err(|e| format!("qwen4 batched K=0: enqueue tokens D2H: {e}"))?;
+    eng.sync()?;
+    let synced = Instant::now();
+    let toks = eng.stage_io.as_slice()[..lanes.len() * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
+        .collect();
+    eng.lanes.as_mut().expect("lanes").timing.end(t0, launched, synced);
+    Ok(toks)
+}
+
+fn lane_rows_of(
+    eng: &Qwen4Engine,
+    stepping: &[usize],
+    runs: &[Option<Run>],
+    cursor_of: &dyn Fn(usize) -> u64,
+) -> Vec<(usize, u64)> {
+    let rt = eng.lanes.as_ref().expect("lanes");
+    let (narrow, wide) = rt.family.rows();
+    let (narrow_k, wide_k) = (rt.family.narrow_k(), rt.family.wide_k());
+    let has_gate = rt
+        .family
+        .draft
+        .as_ref()
+        .is_some_and(Q4LaneDraftCfg::has_gate);
+    let planned_widths = rt.family.slot_widths_for(stepping.len() as u64);
+    let run = |l: usize| runs[l].as_ref().expect("decoding lane");
+    let select_rows = |r: &Run, cursor: u64, unpinned_agree: bool| -> u64 {
+        let (go_wide, nk, wk) = if let Some(pin) = r.params.spec_k.or(r.params.force_draft_k) {
+            (false, pin, pin)
+        } else {
+            (unpinned_agree, narrow_k, wide_k)
+        };
+        crate::core::qwen4::gate_slot_rows(
+            go_wide,
+            nk,
+            wk,
+            &planned_widths,
+            wide,
+            cursor,
+            eng.lmax,
+        )
+    };
+
+    if has_gate {
+        let mut out: Vec<(usize, u64)> = stepping
+            .iter()
+            .map(|&l| {
+                let r = run(l);
+                (l, select_rows(r, cursor_of(l), r.agree))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        return out;
+    }
+
+    let b = stepping.len() as u64;
+    let narrow_slots: Vec<(u64, u64)> = stepping.iter().map(|&l| (cursor_of(l), narrow)).collect();
+    let need = batch_chunks(&narrow_slots, KV_CHUNK);
+    let nch = step_chunks(need, eng.nch);
+    let est = (wide > narrow).then(|| rt.widths.estimate(b, nch)).flatten();
+    let milli = |x: f64| (x.max(0.0) * 1000.0).round() as u64;
+    let expect = |l: usize, rows: u64| {
+        run(l)
+            .policy
+            .as_ref()
+            .map_or(0.0, |p| p.expected_tokens(rows - 1))
+    };
+    let total: u64 = stepping.iter().map(|&l| milli(expect(l, narrow))).sum();
+
+    let mut out: Vec<(usize, u64)> = stepping
+        .iter()
+        .map(|&l| {
+            let r = run(l);
+            let unpinned_agree = r.params.spec_k.or(r.params.force_draft_k).is_none()
+                && est.is_some_and(|(t0, extra)| {
+                    let gain = milli(expect(l, wide)).saturating_sub(milli(expect(l, narrow)));
+                    let nch_wide = step_chunks(
+                        crate::verified::ln_batch_chunks(need, cursor_of(l), wide, KV_CHUNK),
+                        eng.nch,
+                    );
+                    let chunk = rt.widths.narrow(b, nch_wide).map(|t| milli(t - t0));
+                    let cost = crate::core::lanes::wide_cost(milli(extra), nch, nch_wide, chunk);
+                    crate::core::lanes::lane_goes_wide(gain, cost, total, milli(t0))
+                });
+            (l, select_rows(r, cursor_of(l), unpinned_agree))
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+fn spec_launch(
+    eng: &mut Qwen4Engine,
+    lanes: &[(usize, u64)],
+    runs: &[Option<Run>],
+    cursors: &[u64],
+    parities: &[usize],
+) -> Result<LaneLaunch, String> {
+    let t0 = eng.lanes.as_ref().expect("lanes").timing.begin();
+    let slots: Vec<(u64, u64)> = lanes.iter().zip(cursors).map(|(&(_, t), &c)| (c, t)).collect();
+    let nch = step_chunks(batch_chunks(&slots, KV_CHUNK), eng.nch);
+    for (j, &(c, r)) in slots.iter().enumerate() {
+        if !slot_fits(c, r, nch, KV_CHUNK, eng.nch) {
+            return Err(format!(
+                "qwen4 batched spec: slot {j} (lane {}, rows to {}) does not fit {nch} chunks of {}",
+                lanes[j].0,
+                c + r,
+                eng.nch
+            ));
+        }
+    }
+    let replay = eng.lanes.as_ref().expect("lanes").family.replay;
+    let key: Q4StepKey = (
+        Q4StepKind::Spec {
+            widths: lanes.iter().map(|&(_, t)| t).collect(),
+            replay,
+        },
+        nch,
+    );
+    ensure_recipe(eng, &key)?;
+    let ids: Vec<usize> = lanes.iter().map(|&(l, _)| l).collect();
+    prepare(eng, &key, &ids, parities)?;
+
+    if eng.ple.is_some() {
+        let act_addr = eng.lanes.as_ref().expect("lanes").act_addr.clone();
+        let ple_slots: Vec<(&[i32], Option<&PleContext>)> = lanes
+            .iter()
+            .map(|&(l, w)| {
+                let r = runs[l].as_ref().expect("decoding lane");
+                (&r.spec_ids[..w as usize], r.ple_ctx.as_ref())
+            })
+            .collect();
+        upload_batched_inputs(
+            &eng.dev,
+            &mut eng.stage_io,
+            eng.ple.as_ref(),
+            &act_addr,
+            &ple_slots,
+            Vec::new(),
+            0,
+        )?;
+    }
+
+    let lk = launch_key(&key, &ids, parities);
+    let rt = eng.lanes.as_mut().expect("lanes");
+    let event = rt.next_event;
+    if let Some((ev, _)) = rt.events.get(event) {
+        ev.record_compute(&eng.dev)
+            .map_err(|e| format!("record qwen4 lane event: {e}"))?;
+    }
+    rt.recipes[&key]
+        .launch_prepared(&eng.dev, &rt.launches[&lk])
+        .map_err(|e| format!("launch {}: {e}", rt.family.name(&key)))?;
+    if let Some((_, ev)) = rt.events.get(event) {
+        ev.record_compute(&eng.dev)
+            .map_err(|e| format!("record qwen4 lane event: {e}"))?;
+    }
+    rt.next_event = (event + 1) % rt.events.len().max(1);
+    Ok(LaneLaunch {
+        lanes: lanes.to_vec(),
+        parities: parities.to_vec(),
+        nch,
+        event,
+        t0,
+        launched: Instant::now(),
+    })
+}
+
+struct CollectedSlot {
+    lane: usize,
+    rows: u64,
+    emitted: Vec<i32>,
+    a_out: Option<u64>,
+    next_ids: Option<Vec<i32>>,
+    agree: Option<bool>,
+}
+
+fn spec_collect(eng: &mut Qwen4Engine, l: &LaneLaunch) -> Result<Vec<CollectedSlot>, String> {
+    {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        match rt.events.get(l.event) {
+            Some((_, ev)) => ev
+                .synchronize()
+                .map_err(|e| format!("wait for qwen4 batched spec step: {e}"))?,
+            None => eng.sync()?,
+        }
+    }
+    let synced = Instant::now();
+    let has_ple = eng.ple.is_some();
+    let (has_gate, block) = {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        (
+            rt.family.draft.as_ref().is_some_and(Q4LaneDraftCfg::has_gate),
+            rt.family.draft.as_ref().map_or(0, Q4LaneDraftCfg::block) as usize,
+        )
+    };
+    let mut out = Vec::with_capacity(l.lanes.len());
+    for (&(lane, t), &p) in l.lanes.iter().zip(&l.parities) {
+        let q = crate::core::qwen4::lane_parity_step(true, p as u64) as usize;
+        let (emit_addr, a_addr, ids_addr, gate_addr) = {
+            let sb = &eng.lanes.as_ref().expect("lanes").bufs[lane].spec_step_bufs;
+            (
+                sb[&format!("sp_emit{p}")],
+                has_ple.then(|| sb[&format!("sp_a{q}")]),
+                (has_ple || has_gate).then(|| sb[&format!("sp_ids{q}")]),
+                has_gate.then(|| sb[&format!("sp_gate{p}")]),
+            )
+        };
+        let emitted = read_lane_i32s(eng, emit_addr, t as usize)?;
+        let a_out = match a_addr {
+            Some(addr) => {
+                let raw = read_lane_i32s(eng, addr, 1)?[0];
+                let ok = u64::try_from(raw)
+                    .is_ok_and(|a| crate::verified::q4_slot_ok(a, t));
+                if !ok {
+                    return Err(format!("qwen4 lanes: invalid accepted row {raw} of {t}"));
+                }
+                Some(raw as u64)
+            }
+            None => None,
+        };
+        let next_ids = match ids_addr {
+            Some(addr) => Some(read_lane_i32s(eng, addr, block)?),
+            None => None,
+        };
+        let agree = match (gate_addr, next_ids.as_ref()) {
+            (Some(addr), Some(next)) => {
+                let g = read_lane_i32s(eng, addr, 1)?[0];
+                Some(next.get(1).copied() == Some(g))
+            }
+            _ => None,
+        };
+        out.push(CollectedSlot {
+            lane,
+            rows: t,
+            emitted,
+            a_out,
+            next_ids,
+            agree,
+        });
+    }
+
+    let rt = eng.lanes.as_mut().expect("lanes");
+    rt.timing.end(l.t0, l.launched, synced);
+    if let Some((a, b)) = rt.events.get(l.event) {
+        if let Ok(ns) = DeviceEvent::elapsed_ns(a, b) {
+            let wide = l
+                .lanes
+                .iter()
+                .filter(|&&(_, t)| t > rt.family.rows().0)
+                .count() as u64;
+            rt.widths.observe(l.lanes.len() as u64, l.nch, wide, ns as f64 / 1e6);
+        }
+    }
+    Ok(out)
+}
+
+fn step_parities(runs: &mut [Option<Run>], stepped: &[usize]) {
+    for (lane, slot) in runs.iter_mut().enumerate() {
+        if let Some(run) = slot.as_mut() {
+            run.parity =
+                crate::core::qwen4::lane_parity_step(stepped.contains(&lane), run.parity as u64)
+                    as usize;
+        }
+    }
+}
+
+fn apply_spec(
+    eng: &mut Qwen4Engine,
+    runs: &mut [Option<Run>],
+    collected: Vec<CollectedSlot>,
+) -> Result<(), String> {
+    let stepped: Vec<usize> = collected.iter().map(|s| s.lane).collect();
+    for slot in collected {
+        let lane = slot.lane;
+        let rows = slot.rows;
+        let run = runs[lane].as_mut().expect("decoding lane");
+        let n_emit = slot.emitted.iter().take_while(|&&v| v >= 0).count();
+        if n_emit == 0 {
+            return Err(format!(
+                "qwen4 lane {lane}: accept emitted 0 tokens at cursor {} ({:?})",
+                run.cursor, slot.emitted
+            ));
+        }
+        if let Some(ctx) = run.ple_ctx.as_mut() {
+            let a = slot.a_out.unwrap_or((n_emit as u64).saturating_sub(1));
+            let adv = crate::core::qwen4::ple_advance(a, rows)
+                .ok_or("qwen4 lanes: ple_advance on zero-row slot")? as usize;
+            ctx.advance(&run.spec_ids[..adv]);
+        }
+        if let Some(next) = slot.next_ids {
+            run.spec_ids = next;
+        }
+        if let Some(ag) = slot.agree {
+            run.agree = ag;
+        }
+        run.advance(n_emit as u64, rows);
+        let drafted = crate::verified::ln_step_drafted(rows);
+        let kept = crate::verified::ln_step_kept(rows, n_emit as u64);
+        run.drafted += drafted;
+        run.accepted += kept;
+        if drafted > 0 {
+            if let Some(p) = run.policy.as_mut() {
+                p.observe(drafted, kept as usize, 0.0);
+            }
+            if let Some(pw) = run.policy_wide.as_mut() {
+                if rows > eng.lanes.as_ref().expect("lanes").family.rows().0 {
+                    pw.observe(drafted, kept as usize, 0.0);
+                }
+            }
+        }
+        run.observe_cancel();
+        for &tok in &slot.emitted[..n_emit] {
+            if run.done() {
+                break;
+            }
+            run.emit(tok);
+        }
+        if run.done() {
+            eng.lanes
+                .as_mut()
+                .expect("lanes")
+                .table
+                .finish(lane)
+                .map_err(|e| format!("lanes: {e}"))?;
+        }
+    }
+    step_parities(runs, &stepped);
+    Ok(())
+}
+
+fn group_has_live_gate(has_gate: bool, lanes: &[usize], runs: &[Option<Run>]) -> bool {
+    has_gate
+        && lanes.iter().any(|&l| {
+            runs[l]
+                .as_ref()
+                .is_some_and(|r| r.params.spec_k.or(r.params.force_draft_k).is_none())
+        })
+}
+
+fn spec_group_step(
+    eng: &mut Qwen4Engine,
+    runs: &mut [Option<Run>],
+    group: &[usize],
+    waiting: bool,
+    one_group: bool,
+    ahead: &mut Option<LaneLaunch>,
+) -> Result<(), String> {
+    let has_ple = eng.ple.is_some();
+    let (narrow_k, wide_k, wide, has_gate) = {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        (
+            rt.family.narrow_k(),
+            rt.family.wide_k(),
+            rt.family.rows().1,
+            rt.family
+                .draft
+                .as_ref()
+                .is_some_and(Q4LaneDraftCfg::has_gate),
+        )
+    };
+    let lmax = eng.lmax;
+    let parity = |runs: &[Option<Run>], l: usize| runs[l].as_ref().expect("decoding lane").parity;
+
+    if let Some(a) = ahead.take() {
+        let mut lanes_a: Vec<usize> = a.lanes.iter().map(|&(l, _)| l).collect();
+        lanes_a.sort_unstable();
+        let mut lanes_g = group.to_vec();
+        lanes_g.sort_unstable();
+        let bound: BTreeMap<usize, u64> = a
+            .lanes
+            .iter()
+            .map(|&(l, t)| (l, runs[l].as_ref().expect("decoding lane").cursor + t))
+            .collect();
+        let has_live_gate = group_has_live_gate(has_gate, &lanes_a, runs);
+        let queue_widths = eng
+            .lanes
+            .as_ref()
+            .expect("lanes")
+            .family
+            .slot_widths_for(lanes_a.len() as u64);
+        let can_queue = crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+            && crate::core::lanes::queue_ahead(
+                waiting,
+                one_group && lanes_a == lanes_g,
+                bound.iter().all(|(&l, &c)| {
+                    let r = runs[l].as_ref().expect("decoding lane");
+                    let (nk, wk) = r
+                        .params
+                        .spec_k
+                        .or(r.params.force_draft_k)
+                        .map_or((narrow_k, wide_k), |pin| (pin, pin));
+                    crate::core::qwen4::gate_slot_rows(
+                        false,
+                        nk,
+                        wk,
+                        &queue_widths,
+                        wide,
+                        c,
+                        lmax,
+                    ) > 1
+                }),
+            );
+        let next = if can_queue {
+            let lanes: Vec<usize> = a.lanes.iter().map(|&(l, _)| l).collect();
+            let with_rows: Vec<(usize, u64)> = lane_rows_of(eng, &lanes, runs, &|l| bound[&l])
+                .into_iter()
+                .filter(|&(_, w)| w > 1)
+                .collect();
+            if with_rows.len() == lanes.len() {
+                let cursors: Vec<u64> = with_rows.iter().map(|&(l, _)| bound[&l]).collect();
+                let parities: Vec<usize> = with_rows
+                    .iter()
+                    .map(|&(l, _)| {
+                        let p = a.parities[a.lanes.iter().position(|&(x, _)| x == l).expect("lane")];
+                        crate::core::qwen4::lane_parity_step(true, p as u64) as usize
+                    })
+                    .collect();
+                Some(spec_launch(eng, &with_rows, runs, &cursors, &parities)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let em = spec_collect(eng, &a)?;
+        apply_spec(eng, runs, em)?;
+        if let Some(b) = next {
+            let ended = b
+                .lanes
+                .iter()
+                .any(|&(l, _)| runs[l].as_ref().is_none_or(|r| r.done()));
+            if crate::core::lanes::ahead_lands(ended) {
+                let em = spec_collect(eng, &b)?;
+                let live: Vec<CollectedSlot> = em
+                    .into_iter()
+                    .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
+                    .collect();
+                apply_spec(eng, runs, live)?;
+            } else {
+                *ahead = Some(b);
+            }
+        }
+        return Ok(());
+    }
+
+    let planned = lane_rows_of(eng, group, runs, &|l| {
+        runs[l].as_ref().expect("decoding lane").cursor
+    });
+    let with_rows: Vec<(usize, u64)> = planned.iter().copied().filter(|&(_, w)| w > 1).collect();
+    let tail: Vec<usize> = planned
+        .into_iter()
+        .filter_map(|(l, w)| (w <= 1).then_some(l))
+        .collect();
+    if !with_rows.is_empty() {
+        let launched_lanes: Vec<usize> = with_rows.iter().map(|&(l, _)| l).collect();
+        let cursors: Vec<u64> = with_rows
+            .iter()
+            .map(|&(l, _)| runs[l].as_ref().expect("decoding lane").cursor)
+            .collect();
+        let parities: Vec<usize> = with_rows.iter().map(|&(l, _)| parity(runs, l)).collect();
+        let a = spec_launch(eng, &with_rows, runs, &cursors, &parities)?;
+        let has_live_gate = group_has_live_gate(has_gate, &launched_lanes, runs);
+        if crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+            && crate::core::lanes::queue_ahead(waiting, one_group && tail.is_empty(), true)
+        {
+            *ahead = Some(a);
+            return Ok(());
+        }
+        let em = spec_collect(eng, &a)?;
+        apply_spec(eng, runs, em)?;
+    }
+    if !tail.is_empty() {
+        // Fallback single-row step via batched K=0 for any lane within `narrow - 1` of `lmax`.
+        let toks = step_k0(eng, &tail, runs, false)?;
+        for (&lane, tok) in tail.iter().zip(toks) {
+            let run = runs[lane].as_mut().expect("decoding lane");
+            run.advance(1, 1);
+            run.observe_cancel();
+            if !run.done() {
+                run.emit(tok);
+            }
+            if run.done() {
+                eng.lanes
+                    .as_mut()
+                    .expect("lanes")
+                    .table
+                    .finish(lane)
+                    .map_err(|e| format!("lanes: {e}"))?;
+            }
+        }
+        step_parities(runs, &tail);
+    }
+    Ok(())
+}
+
+fn publish(eng: &Qwen4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
+    let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+    feed.lanes(&v);
+}
+
+fn serve_loop(
+    eng: &mut Qwen4Engine,
+    feed: &mut dyn LaneFeed,
+    runs: &mut [Option<Run>],
+) -> Result<(), String> {
+    let mut ahead: Option<LaneLaunch> = None;
+    loop {
+        eng.check_unpoisoned()?;
+        let mut waiting = false;
+        loop {
+            eng.check_unpoisoned()?;
+            let idle = eng.lanes.as_ref().expect("lanes").table.busy() == 0;
+            let exclusive = match feed.head(idle) {
+                FeedHead::End => {
+                    eng.check_unpoisoned()?;
+                    if let Some(a) = ahead.take() {
+                        spec_collect(eng, &a)?;
+                    }
+                    return Ok(());
+                }
+                FeedHead::Empty => break,
+                FeedHead::Job { exclusive } => exclusive,
+            };
+            waiting = true;
+            if !eng
+                .lanes
+                .as_ref()
+                .expect("lanes")
+                .table
+                .can_admit(exclusive)
+            {
+                break;
+            }
+            eng.check_unpoisoned()?;
+            let Some(job) = feed.take() else { break };
+            let lane = eng
+                .lanes
+                .as_ref()
+                .expect("lanes")
+                .table
+                .route(|_| crate::core::lanes::Offer::default())
+                .ok_or("internal: Qwen4 lane gate admitted a request with no free lane")?;
+            eng.lanes
+                .as_mut()
+                .expect("lanes")
+                .table
+                .admit(lane, exclusive)
+                .map_err(|e| format!("lanes: {e}"))?;
+            publish(eng, feed, runs);
+            match start_lane(eng, lane, job)? {
+                None => {
+                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
+                    t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
+                    t.release(lane).map_err(|e| format!("lanes: {e}"))?;
+                }
+                Some(run) => {
+                    let done = run.done();
+                    runs[lane] = Some(run);
+                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
+                    if done {
+                        t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
+                    } else {
+                        t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
+                    }
+                }
+            }
+            publish(eng, feed, runs);
+        }
+
+        eng.check_unpoisoned()?;
+
+        if let Some(a) = ahead.take() {
+            let mut queued: Vec<usize> = a.lanes.iter().map(|&(l, _)| l).collect();
+            queued.sort_unstable();
+            let mut now = eng.lanes.as_ref().expect("lanes").table.batch();
+            now.sort_unstable();
+            if queued == now {
+                ahead = Some(a);
+            } else {
+                let em = spec_collect(eng, &a)?;
+                let live: Vec<CollectedSlot> = em
+                    .into_iter()
+                    .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
+                    .collect();
+                apply_spec(eng, runs, live)?;
+            }
+        }
+
+        let batch = eng.lanes.as_ref().expect("lanes").table.batch();
+        // Partition active decoding lanes by execution kind:
+        // 1) speculative greedy lanes (`use_spec = true, sampled = false`)
+        // 2) non-speculative greedy lanes (`use_spec = false, sampled = false`)
+        // 3) non-speculative sampled lanes (`use_spec = false, sampled = true`)
+        for (use_spec, sampled) in [(true, false), (false, false), (false, true)] {
+            let group: Vec<usize> = batch
+                .iter()
+                .copied()
+                .filter(|&l| {
+                    runs[l].as_ref().is_some_and(|r| {
+                        r.use_spec == use_spec && r.sampled == sampled && !r.done()
+                    })
+                })
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            if use_spec {
+                let one_group = batch.len() == group.len();
+                spec_group_step(eng, runs, &group, waiting, one_group, &mut ahead)?;
+                eng.live.step(group.len() as u64, 0, 0);
+            } else {
+                let toks = step_k0(eng, &group, runs, sampled)?;
+                for (&lane, tok) in group.iter().zip(toks) {
+                    let run = runs[lane].as_mut().expect("decoding lane");
+                    run.advance(1, 1);
+                    run.observe_cancel();
+                    if !run.done() {
+                        run.emit(tok);
+                    }
+                    if run.done() {
+                        eng.lanes
+                            .as_mut()
+                            .expect("lanes")
+                            .table
+                            .finish(lane)
+                            .map_err(|e| format!("lanes: {e}"))?;
+                    }
+                }
+                eng.live.step(group.len() as u64, 0, 0);
+                step_parities(runs, &group);
+            }
+        }
+
+        let drained = eng.lanes.as_ref().expect("lanes").table.drained();
+        for lane in drained.iter().copied() {
+            if let Some(run) = runs[lane].take() {
+                end_lane(eng, lane, run);
+            }
+            eng.lanes
+                .as_mut()
+                .expect("lanes")
+                .table
+                .release(lane)
+                .map_err(|e| format!("lanes: {e}"))?;
+        }
+        if !drained.is_empty() || !batch.is_empty() {
+            publish(eng, feed, runs);
+        }
+    }
+}
+
+/// Serves requests in `feed` across `Qwen4Engine`'s parallel lanes until `feed` ends.
+pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
+    eng.check_unpoisoned()?;
+    let n = eng.lanes.as_ref().expect("lanes").n;
+    let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
+    let clear_table = |eng: &mut Qwen4Engine| {
+        let rt = eng.lanes.as_mut().expect("lanes");
+        if let Err(le) = rt.table.fail_all() {
+            eprintln!("[gaudium] internal: qwen4 lanes: {le}; resetting lane table");
+            rt.table = LaneTable::new(n);
+        }
+    };
+    let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        serve_loop(eng, feed, &mut runs)
+    }));
+    let mut res = match loop_res {
+        Ok(r) => r,
+        Err(panic) => {
+            let drain_ok = eng.dev.sync_all().is_ok() && !eng.dev.is_undrained();
+            eng.drain_failed = crate::core::qwen4::drain_poison_next(eng.is_poisoned(), drain_ok);
+            if eng.drain_failed {
+                eng.preserve_resources_for_teardown();
+            }
+            runs.iter_mut().for_each(|slot| {
+                let _ = slot.take();
+            });
+            clear_table(eng);
+            activate(eng, 0);
+            std::panic::resume_unwind(panic);
+        }
+    };
+    if let Some(line) = eng.lanes.as_mut().expect("lanes").timing.report() {
+        if eng.verbose {
+            eprintln!("{line}");
+        }
+    }
+    if let Err(e) = &res {
+        let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
+        // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
+        // observe an unpoisoned engine.
+        eng.drain_failed = eng.is_poisoned();
+        let drain_err = fail_start_with_drain(&mut eng.drain_failed, e, sync_res).err();
+        if eng.drain_failed {
+            eng.preserve_resources_for_teardown();
+        }
+        clear_table(eng);
+        let err_msg = e.clone();
+        if let Some(de) = drain_err {
+            res = Err(de);
+        }
+        for (lane, slot) in runs.iter_mut().enumerate() {
+            if let Some(mut run) = slot.take() {
+                activate(eng, lane);
+                let ev = done_event(Err(err_msg.clone()), eng, run.exclusive);
+                (run.out)(ev);
+            }
+        }
+        let v = view(eng.lanes.as_ref().expect("lanes"), &runs);
+        feed.lanes(&v);
+    }
+    activate(eng, 0);
+    res
+}
+
+/// Minimum staging buffer size needed for batched PLE uploads across `n` widest slots,
+/// honoring at least `floor_bytes` (which carries single-stream `q4_stage_io_bytes`).
+pub(super) fn min_stage_io_bytes(
+    spec: &ModelSpec,
+    ple_layers: usize,
+    max_slots: u64,
+    floor_bytes: u64,
+) -> Result<usize, String> {
+    let base_off = 32u64
+        .checked_mul(super::IO_ALIGN as u64)
+        .ok_or_else(|| "qwen4 lanes: PLE header staging size overflow".to_string())?;
+    let needed_u64 = if ple_layers > 0 {
+        if let Some(q) = spec.qwen4.as_ref() {
+            let batch_bytes = crate::core::qwen4::ple_batch_bytes(max_slots, q.ple_embed_dim)
+                .ok_or_else(|| "qwen4 lanes: min_stage_io_bytes batch byte size overflow".to_string())?;
+            let align_u64 = u64::try_from(super::IO_ALIGN)
+                .map_err(|_| "qwen4 lanes: IO_ALIGN overflow".to_string())?;
+            let mut off = base_off;
+            for _ in 0..ple_layers {
+                off = crate::core::qwen4::ple_stage_next_off(off, batch_bytes, align_u64)
+                    .ok_or_else(|| "qwen4 lanes: min_stage_io_bytes staging offset overflow".to_string())?;
+            }
+            off
+        } else {
+            base_off
+        }
+    } else {
+        base_off
+    };
+    usize::try_from(floor_bytes.max(needed_u64))
+        .map_err(|_| "qwen4 lanes: min_stage_io_bytes exceeds host usize".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graphs::{
+        build_q4_decode_step_graph, build_q4_head_t1_graph, q4_active_ctx, qwen4_required_elfs_for,
+    };
+    use super::super::tests::{drafter_cfg, spec_35b_mtp};
+    use super::super::{
+        check_options, classify, gib, planned_bytes, served_lanes, validated_ple_layers, Q4Plan,
+        TileGraphs, HBM_HEADROOM_BYTES,
+    };
+    use super::*;
+    use crate::core::hbm::HbmLedgerGuard;
+    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    use crate::engine::qwen4::ref_twin::{
+        test_ckpt::{Dims, Synth},
+        Qwen4RefTwin, RefOptions,
+    };
+    use crate::engine::sampler::SAMPLER_ELFS;
+    use crate::engine::step_opts::GdnVerify;
+    use crate::engine::EngineConfig;
+    use crate::verified::HbmCat;
+    use crate::vision::vit::VisionTower;
+    use crate::vision::VisionSpec;
+    use std::collections::BTreeSet;
+
+    fn test_family(
+        fp8: bool,
+        draft: Option<Q4LaneDraftCfg>,
+        ks: Vec<u64>,
+        replay: bool,
+    ) -> Q4LaneFamily {
+        Q4LaneFamily {
+            fp8,
+            gdn_fast: true,
+            replay,
+            ks,
+            draft,
+        }
+    }
+
+    fn plan_family_specs(
+        spec: &ModelSpec,
+        lmax: u64,
+        nch: u64,
+        n: usize,
+        family: &Q4LaneFamily,
+        sampled: bool,
+    ) -> (Q4Plan, BTreeMap<String, u64>, Option<Q4BatchedIoLayout>, u64) {
+        let ple_layers = validated_ple_layers(spec).unwrap();
+        let tile = 64u64;
+        let head = build_q4_head_t1_graph(spec, &[]);
+        let step = build_q4_decode_step_graph(spec, lmax, nch, &[]);
+        let has_df2 = matches!(family.draft, Some(Q4LaneDraftCfg::DFlash2 { .. }));
+        let has_mtp = matches!(
+            family.draft,
+            Some(Q4LaneDraftCfg::Mtp { .. }) | Some(Q4LaneDraftCfg::DFlash2 { mtp_gate: true, .. })
+        );
+        let tg = TileGraphs::build(
+            spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(super::super::graphs::Q4_QSA_CHUNKED_MAX_CHUNKS),
+            !ple_layers.is_empty(),
+            has_df2,
+            has_mtp,
+            false,
+            false,
+            &[],
+        );
+        let ple_dim = spec.qwen4.as_ref().map_or(0, |q| q.ple_embed_dim);
+        let mut plan = Q4Plan::build(
+            spec,
+            &ple_layers,
+            (!ple_layers.is_empty()).then_some((&ple_layers[..], ple_dim)),
+            tile,
+            [&step, &head],
+            &tg,
+        );
+        for &k in &family.ks {
+            let sg = family.graph(
+                spec,
+                lmax,
+                &(
+                    Q4StepKind::Spec {
+                        widths: vec![k + 1],
+                        replay: family.replay,
+                    },
+                    nch,
+                ),
+                &[],
+            );
+            plan.add_step_graph(&sg);
+        }
+        match &family.draft {
+            Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => {
+                plan.add_model_graph(&dflash2::build_block0_graph(spec, cfg, lmax, &[]));
+                plan.add_model_graph(&dflash2::build_ctx_graph(spec, cfg, tile, lmax, &[]));
+                if *mtp_gate {
+                    plan.add_model_graph(&mtp::build_q4_mtp_first_graph_with_head(
+                        spec,
+                        lmax,
+                        nch,
+                        1,
+                        cfg.nvd,
+                        dflash2::DV_HEAD,
+                        dflash2::DV_IDS,
+                        &[],
+                    ));
+                }
+            }
+            Some(Q4LaneDraftCfg::Mtp { cfg }) => {
+                plan.add_model_graph(&mtp::build_q4_mtp_first_graph(
+                    spec, lmax, nch, cfg.kd, cfg.nvd, &[],
+                ));
+            }
+            None => {}
+        }
+
+        let act_specs = if n > 1 {
+            let weights = |name: &str| matches!(classify(name), BufKind::Weight);
+            collect_step_act_specs(
+                &family,
+                spec,
+                lmax,
+                nch,
+                n,
+                sampled,
+                &weights,
+                &[],
+                &planned_bytes,
+            )
+            .unwrap()
+        } else {
+            BTreeMap::new()
+        };
+        let (io_layout, df_nofix_extra) = if n > 1 {
+            let layout = Q4BatchedIoLayout::plan(n, sampled, family.draft.as_ref()).unwrap();
+            let df_ex = if has_df2 { (n as u64 - 1) * IO_SCALAR } else { 0 };
+            (Some(layout), df_ex)
+        } else {
+            (None, 0)
+        };
+        (plan, act_specs, io_layout, df_nofix_extra)
+    }
+
+    #[test]
+    fn q4_lane_plan_mem_report_and_gdn_replay_savings() {
+        let mut dc = drafter_cfg();
+        let spec_mtp = spec_35b_mtp();
+        dc.check_target(&spec_mtp).unwrap();
+        dc.nvd = 98_304;
+        let mcfg = mtp::Q4MtpCfg::validate(&spec_mtp, &[1, 3], 98_304).unwrap();
+        let vis_json = r#"{
+          "architectures": ["Qwen4MoeForConditionalGeneration"],
+          "model_type": "qwen4_moe",
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "rope_parameters": {
+              "mrope_interleaved": true, "mrope_section": [11, 11, 10],
+              "partial_rotary_factor": 0.25, "rope_theta": 10000000
+            }
+          },
+          "vision_config": {
+            "deepstack_visual_indexes": [], "depth": 27, "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152, "in_channels": 3, "intermediate_size": 4304,
+            "num_heads": 16, "num_position_embeddings": 2304, "out_hidden_size": 2048,
+            "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2
+          }
+        }"#;
+        let vs = VisionSpec::from_json(vis_json, None).unwrap();
+        let lmax = 4 * KV_CHUNK;
+        let nch = lmax / KV_CHUNK;
+        let ws_bytes = planned_bytes(512 * 1024 * 1024).unwrap();
+
+        let modes: [(&str, Option<Q4LaneDraftCfg>, Vec<u64>); 4] = [
+            ("k0", None, vec![]),
+            (
+                "dflash2",
+                Some(Q4LaneDraftCfg::DFlash2 { cfg: dc.clone(), mtp_gate: false }),
+                vec![1, 3, 7],
+            ),
+            (
+                "mtp",
+                Some(Q4LaneDraftCfg::Mtp { cfg: mcfg.clone() }),
+                vec![1, 3],
+            ),
+            (
+                "dflash2+mtpgate",
+                Some(Q4LaneDraftCfg::DFlash2 { cfg: dc.clone(), mtp_gate: true }),
+                vec![1, 3, 7],
+            ),
+        ];
+
+        for (tag, draft, ks) in &modes {
+            let has_draft = draft.is_some();
+            let replays: &[bool] = if has_draft { &[false, true] } else { &[false] };
+            let mut prev_ckpt_b2 = None;
+            let mut prev_ckpt_b4 = None;
+            for &replay in replays {
+                let family = test_family(false, draft.clone(), ks.clone(), replay);
+                for &b in &[1usize, 2, 4] {
+                    let vis = match b {
+                        1 => Some(VisionTower::plan(vs.clone(), spec_mtp.hidden, 4096, 8192, &[4096]).unwrap()),
+                        2 => Some(VisionTower::plan(vs.clone(), spec_mtp.hidden, 8192, 16_384, &[8192]).unwrap()),
+                        _ => None,
+                    };
+                    let (plan, act_specs, io_layout, df_nofix_extra) =
+                        plan_family_specs(&spec_mtp, lmax, nch, b, &family, true);
+                    let lp_dummy = io_layout.map(|io_layout| Q4LanePlan {
+                        n: b,
+                        family: family.clone(),
+                        sampled: true,
+                        fresh: false,
+                        act_specs: act_specs.clone(),
+                        io_layout,
+                        df_nofix_extra_bytes: df_nofix_extra,
+                        eager: Vec::new(),
+                        max_ws: ws_bytes,
+                    });
+                    let (vw, va) = vis.as_ref().map_or((0, 0), |v| {
+                        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+                    });
+                    let w = crate::verified::ikh_bytes_add(plan.weights_bytes().unwrap(), vw).unwrap();
+                    let p_kv = plan.kv_bytes().unwrap();
+                    let p_st = plan.state_bytes().unwrap();
+                    let kv = (b as u64) * p_kv + df_nofix_extra;
+                    let st = (b as u64) * p_st;
+                    let sc = crate::verified::ikh_bytes_add(plan.scratch_bytes().unwrap(), va).unwrap();
+                    let l_other = lp_dummy.as_ref().map_or(0, |lp| lp.other_bytes().unwrap());
+                    let ot = l_other + ws_bytes;
+                    let mut ledger = HbmLedgerGuard::new();
+                    ledger.record(HbmCat::CatWeights, w);
+                    ledger.record(HbmCat::CatKv, kv);
+                    ledger.record(HbmCat::CatCheckpoints, st);
+                    ledger.record(HbmCat::CatScratch, sc);
+                    ledger.record(HbmCat::CatOther, ot);
+                    let total = ledger.total_bytes();
+                    let drafter_label = match draft {
+                        Some(Q4LaneDraftCfg::DFlash2 { .. }) => Some("dflash2 drafter"),
+                        _ => None,
+                    };
+                    let mtp_label = match draft {
+                        Some(Q4LaneDraftCfg::Mtp { .. }) => Some("native MTP head"),
+                        Some(Q4LaneDraftCfg::DFlash2 { mtp_gate: true, .. }) => {
+                            Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)")
+                        }
+                        _ => None,
+                    };
+                    let mr = plan
+                        .mem_report_with_lanes(
+                            ws_bytes,
+                            has_draft,
+                            "Qwen4-MoE",
+                            &spec_mtp,
+                            lmax,
+                            64,
+                            drafter_label,
+                            mtp_label,
+                            vis.as_ref(),
+                            b,
+                            lp_dummy.as_ref(),
+                            replay,
+                        )
+                        .unwrap();
+                    assert!(mr.matches_plan(total), "tag={tag} B={b} replay={replay}");
+                    assert!(
+                        mr.unclassified().is_empty(),
+                        "tag={tag} B={b} replay={replay} unclassified={:?}",
+                        mr.unclassified()
+                    );
+                    assert_eq!(mr.totals()[1], kv, "tag={tag} B={b} replay={replay} kv");
+                    assert_eq!(mr.totals()[2], st, "tag={tag} B={b} replay={replay} st");
+                    if has_draft && b > 1 {
+                        assert!(
+                            mr.part_bytes("kv-drafter-lanes") > 0,
+                            "tag={tag} B={b} replay={replay}"
+                        );
+                    }
+                    let (p_target_kv, p_drafter_kv) = plan.kv_split_bytes().unwrap();
+                    let per_lane =
+                        crate::core::qwen4::lane_per_lane_bytes(p_target_kv, p_st, p_drafter_kv)
+                            .unwrap();
+                    assert_eq!(per_lane, p_kv + p_st);
+                    let shared = w + sc + df_nofix_extra + ot;
+                    assert_eq!(
+                        crate::core::qwen4::lane_plan_total(b as u64, per_lane, shared),
+                        Some(total)
+                    );
+                    let usable_32g = 32 * (1u64 << 30) - HBM_HEADROOM_BYTES;
+                    if total > usable_32g {
+                        assert!(!crate::core::qwen4::lane_plan_fits(b as u64, per_lane, shared, usable_32g));
+                        assert_eq!(
+                            crate::core::qwen4::lane_plan_shortfall(b as u64, per_lane, shared, usable_32g),
+                            Some(total - usable_32g)
+                        );
+                    }
+                    if b == 2 && !replay {
+                        prev_ckpt_b2 = Some(st);
+                    }
+                    if b == 4 && !replay {
+                        prev_ckpt_b4 = Some(st);
+                    }
+                    if b == 2 && replay {
+                        let saved = prev_ckpt_b2.unwrap().saturating_sub(st);
+                        let min_expected = if draft.as_ref().is_some_and(|d| d.block() >= 8) {
+                            12u64 << 27 // >= 1.50 GiB saved on ns=8, 30-layer GDN at B=2 (1.57 GiB)
+                        } else {
+                            5u64 << 27 // >= 0.625 GiB saved on ns=4, 30-layer GDN at B=2 (0.67 GiB)
+                        };
+                        assert!(
+                            saved >= min_expected,
+                            "expected substantial replay HBM savings at B=2 for {tag}, got {:.2} GiB",
+                            gib(saved)
+                        );
+                    }
+                    if b == 4 && replay {
+                        let saved = prev_ckpt_b4.unwrap().saturating_sub(st);
+                        let min_expected = if draft.as_ref().is_some_and(|d| d.block() >= 8) {
+                            24u64 << 27 // >= 3.00 GiB saved on ns=8, 30-layer GDN at B=4 (3.15 GiB)
+                        } else {
+                            10u64 << 27 // >= 1.25 GiB saved on ns=4, 30-layer GDN at B=4 (1.34 GiB)
+                        };
+                        assert!(
+                            saved >= min_expected,
+                            "expected substantial replay HBM savings at B=4 for {tag}, got {:.2} GiB",
+                            gib(saved)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_unique_names(gb: &crate::synapse::graph::GraphBuilder) {
+        let mut seen = BTreeSet::new();
+        for (name, _, _, _) in gb.all_tensor_specs() {
+            assert!(
+                seen.insert(name.clone()),
+                "duplicate tensor name '{name}' in graph {}",
+                gb.recipe_name()
+            );
+        }
+        let mut seen_nodes = BTreeSet::new();
+        for node in gb.node_io_views() {
+            assert!(
+                seen_nodes.insert(node.name.to_string()),
+                "duplicate node name '{}' in graph {}",
+                node.name,
+                gb.recipe_name()
+            );
+        }
+    }
+
+    #[test]
+    fn q4_batched_step_graphs_and_chunk_laddering() {
+        let spec = spec_35b_mtp();
+        spec.validate().unwrap();
+        let mut dc = drafter_cfg();
+        dc.check_target(&spec).unwrap();
+        dc.nvd = 98_304;
+        let mcfg = mtp::Q4MtpCfg::validate(&spec, &[1, 7], 98_304).unwrap();
+        let lmax = 4 * KV_CHUNK;
+
+        // K=0 greedy & sampled B=2,4 + ibcache C1 vs C2 chunk-laddering
+        for &b in &[2u64, 4] {
+            let g_c1 = build_q4_batched_decode_step_graph_with(&spec, lmax, 1, b, true, false, &[]);
+            assert_unique_names(&g_c1);
+            let g_c2 = build_q4_batched_decode_step_graph_with(&spec, lmax, 2, b, true, false, &[]);
+            assert_unique_names(&g_c2);
+            assert_eq!(g_c1.recipe_name(), format!("g_q4_bstep_B{b}_C1"));
+            assert_eq!(g_c2.recipe_name(), format!("g_q4_bstep_B{b}_C2"));
+            let g_samp = build_q4_batched_decode_step_graph_with(&spec, lmax, 1, b, true, true, &[]);
+            assert_unique_names(&g_samp);
+            assert_eq!(g_samp.recipe_name(), format!("g_q4_sbstep_B{b}_C1"));
+            let specs_s: BTreeSet<String> = g_samp
+                .persistent_tensor_specs()
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            assert!(specs_s.contains("ids") && specs_s.contains("tokens") && specs_s.contains("samp_rsel"));
+            for j in 0..b {
+                assert!(specs_s.contains(&format!("s{j}_samp_f")));
+                assert!(specs_s.contains(&format!("s{j}_samp_i")));
+                assert!(specs_s.contains(&format!("s{j}_cursor")));
+            }
+            // Verify C1 QSA blocks < C2 QSA blocks (ibcache chunk-laddering active)
+            assert!(q4_active_ctx(1, lmax) < q4_active_ctx(2, lmax));
+        }
+
+        // DFlash2 + Replay (and Checkpoint) + MTP gate (uniform and mixed [8, 2] widths)
+        for &replay in &[true, false] {
+            for widths in [vec![8u64, 8], vec![8, 2], vec![8, 8, 2, 2]] {
+                let g_df = build_q4_spec_dflash2_step_graph_slots(
+                    &spec, &dc, lmax, 1, &widths, dc.block, true, replay, &[],
+                );
+                assert_unique_names(&g_df);
+                let g_mg = build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                    &spec, &dc, lmax, 1, &widths, dc.block, true, replay, &[],
+                );
+                assert_unique_names(&g_mg);
+                let g_mtp = build_q4_spec_mtp_step_graph_slots(
+                    &spec,
+                    lmax,
+                    1,
+                    &widths,
+                    mcfg.kd,
+                    mcfg.ckpt_slots(),
+                    mcfg.nvd,
+                    true,
+                    replay,
+                    &[],
+                );
+                assert_unique_names(&g_mtp);
+            }
+        }
+        // Replay assertions on DFlash2 / MTP-gate / MTP multi-slot graphs
+        for widths in [vec![8u64, 8], vec![8, 2], vec![8, 8, 2, 2]] {
+            let g_df = build_q4_spec_dflash2_step_graph_slots(
+                &spec, &dc, lmax, 1, &widths, dc.block, true, true, &[],
+            );
+            assert_unique_names(&g_df);
+            let specs_df: BTreeMap<String, Vec<u64>> = g_df
+                .persistent_tensor_specs()
+                .into_iter()
+                .map(|(n, _, d, _)| (n, d))
+                .collect();
+            let ple_layers = validated_ple_layers(&spec).unwrap();
+            let tot: u64 = widths.iter().sum();
+            assert_eq!(
+                specs_df.get(&format!("L{}_ple_emb", ple_layers[0])),
+                Some(&vec![2048, tot])
+            );
+            for (j, &w) in widths.iter().enumerate() {
+                assert_eq!(specs_df.get(&format!("s{j}_ids")), Some(&vec![w]));
+                assert!(specs_df.contains_key(&format!("s{j}_rp_first")));
+                assert!(specs_df.contains_key(&format!("s{j}_cursor_out")));
+                assert!(specs_df.contains_key(&format!("s{j}_L0_S_base")));
+                assert!(specs_df.contains_key(&format!("s{j}_L0_rpk_in")));
+                assert!(specs_df.contains_key(&format!("s{j}_df_nofix")));
+                assert!(!specs_df.contains_key(&format!("s{j}_L0_S_ckpt")));
+            }
+
+            let g_mg = build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                &spec, &dc, lmax, 1, &widths, dc.block, true, true, &[],
+            );
+            assert_unique_names(&g_mg);
+            let specs_mg: BTreeSet<String> = g_mg
+                .persistent_tensor_specs()
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            for j in 0..widths.len() {
+                assert!(specs_mg.contains(&format!("s{j}_mtp_gate_id")));
+            }
+
+            let g_mtp = build_q4_spec_mtp_step_graph_slots(
+                &spec,
+                lmax,
+                1,
+                &widths,
+                mcfg.kd,
+                mcfg.ckpt_slots(),
+                mcfg.nvd,
+                true,
+                true,
+                &[],
+            );
+            assert_unique_names(&g_mtp);
+            let specs_mtp: BTreeMap<String, Vec<u64>> = g_mtp
+                .persistent_tensor_specs()
+                .into_iter()
+                .map(|(n, _, d, _)| (n, d))
+                .collect();
+            for j in 0..widths.len() {
+                assert_eq!(
+                    specs_mtp.get(&format!("s{j}_next_ids")),
+                    Some(&vec![mcfg.kd + 1])
+                );
+            }
+        }
+
+        // ELFs include GDNR, SAMPLER_ELFS, DFLASH2_LANE_ELFS
+        let elfs = qwen4_required_elfs_for(&spec, Some(&dc), true, true, true);
+        assert!(elfs.contains(&crate::engine::qwen3::spec::replay::GDNR_ELF));
+        assert!(SAMPLER_ELFS.iter().all(|e| elfs.contains(e)));
+        assert!(dflash2::DFLASH2_LANE_ELFS.iter().all(|e| elfs.contains(e)));
+    }
+
+    #[test]
+    fn q4_ref_twin_gdn_replay_and_batched_ple_parity() {
+        let d = Dims::tiny();
+        let syn = Synth::write("q4-lanes-parity", d.clone(), false);
+        let tw = Qwen4RefTwin::new(&syn.spec, &syn.store, &syn.ples, RefOptions::default()).unwrap();
+
+        let prompt0 = vec![1i32, 7, 13, 19, 23];
+        let prompt1 = vec![2i32, 11, 17, 29];
+        let mut st0 = tw.new_state();
+        let mut st1 = tw.new_state();
+        tw.forward(&mut st0, &prompt0).unwrap();
+        tw.forward(&mut st1, &prompt1).unwrap();
+
+        // Draft blocks for mixed slots [4, 2] where lane 0 accepts 3 (a=2) and lane 1 accepts 1 (a=0).
+        let drafts0 = vec![5i32, 9, 15, 21];
+        let drafts1 = vec![3i32, 12];
+        let (a0, w0) = (2u64, 4u64);
+        let (a1, w1) = (0u64, 2u64);
+
+        // Solo sequential decode reference over accepted rows
+        let mut st0_seq = st0.clone();
+        let mut out0_seq = Vec::new();
+        for &tok in &drafts0[..=a0 as usize] {
+            out0_seq.extend(tw.forward(&mut st0_seq, &[tok]).unwrap());
+        }
+        let mut st1_seq = st1.clone();
+        let mut out1_seq = Vec::new();
+        for &tok in &drafts1[..=a1 as usize] {
+            out1_seq.extend(tw.forward(&mut st1_seq, &[tok]).unwrap());
+        }
+
+        // Speculative GDN replay from saved base state on accepted prefix matches solo K=0 bit-for-bit
+        let mut st0_replay = st0.clone();
+        let out0_replay = tw.forward(&mut st0_replay, &drafts0[..=a0 as usize]).unwrap();
+        let mut st1_replay = st1.clone();
+        let out1_replay = tw.forward(&mut st1_replay, &drafts1[..=a1 as usize]).unwrap();
+        assert_eq!(st0_replay, st0_seq);
+        assert_eq!(st1_replay, st1_seq);
+        assert_eq!(
+            out0_replay.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            out0_seq.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            out1_replay.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            out1_seq.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Batched packed PLE lookup at verified offsets + `ple_advance` parity
+        let ple = &syn.ples[0];
+        let ple_dim = d.pe;
+        let mut ctx0_batched = PleContext::new(ple.config());
+        ctx0_batched.advance(&prompt0);
+        let mut ctx1_batched = PleContext::new(ple.config());
+        ctx1_batched.advance(&prompt1);
+
+        let batch_bytes = crate::core::qwen4::ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
+        let off0 = crate::core::qwen4::ple_slot_off(0, ple_dim).unwrap() as usize;
+        let off1 = crate::core::qwen4::ple_slot_off(w0, ple_dim).unwrap() as usize;
+        let bytes0 = crate::core::qwen4::ple_batch_bytes(w0, ple_dim).unwrap() as usize;
+        let bytes1 = crate::core::qwen4::ple_batch_bytes(w1, ple_dim).unwrap() as usize;
+        let mut packed = vec![0u8; batch_bytes];
+        ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut packed[off0..off0 + bytes0]).unwrap();
+        ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut packed[off1..off1 + bytes1]).unwrap();
+
+        let mut solo0 = vec![0u8; bytes0];
+        let mut solo1 = vec![0u8; bytes1];
+        ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut solo0).unwrap();
+        ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut solo1).unwrap();
+        assert_eq!(&packed[off0..off0 + bytes0], &solo0[..]);
+        assert_eq!(&packed[off1..off1 + bytes1], &solo1[..]);
+
+        let adv0 = crate::core::qwen4::ple_advance(a0, w0).unwrap() as usize;
+        let adv1 = crate::core::qwen4::ple_advance(a1, w1).unwrap() as usize;
+        ctx0_batched.advance(&drafts0[..adv0]);
+        ctx1_batched.advance(&drafts1[..adv1]);
+
+        let mut ctx0_solo = PleContext::new(ple.config());
+        ctx0_solo.advance(&prompt0);
+        for &tok in &drafts0[..=a0 as usize] {
+            ctx0_solo.advance(&[tok]);
+        }
+        let mut ctx1_solo = PleContext::new(ple.config());
+        ctx1_solo.advance(&prompt1);
+        for &tok in &drafts1[..=a1 as usize] {
+            ctx1_solo.advance(&[tok]);
+        }
+        assert_eq!(ctx0_batched.tokens(), ctx0_solo.tokens());
+        assert_eq!(ctx1_batched.tokens(), ctx1_solo.tokens());
+        syn.cleanup();
+    }
+
+    #[test]
+    fn q4_lanes_verified_policies_and_options() {
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.lanes = 4;
+        assert!(check_options(&cfg).is_ok());
+        assert_eq!(served_lanes(&cfg), 4);
+
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: "df".into() },
+            draft_k: vec![1, 3, 7],
+        });
+        assert!(check_options(&cfg).is_ok());
+        assert_eq!(served_lanes(&cfg), 4);
+
+        cfg.step.mtp_gate = true;
+        assert!(check_options(&cfg).is_ok());
+
+        cfg.step.mtp_gate = false;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::Mtp {
+                reference: Vec::new(),
+                tree: None,
+                draft_vocab: 0,
+            },
+            draft_k: vec![1, 3],
+        });
+        assert!(check_options(&cfg).is_ok());
+        assert_eq!(served_lanes(&cfg), 4);
+
+        // Calibration and capped MoE cache refused cleanly.
+        cfg.fp8_calibrate = true;
+        assert!(check_options(&cfg).is_err());
+        assert_eq!(served_lanes(&cfg), 1);
+        cfg.fp8_calibrate = false;
+        cfg.moe_cache_mb = 256;
+        assert!(check_options(&cfg).is_err());
+        assert_eq!(served_lanes(&cfg), 1);
+        cfg.moe_cache_mb = 0;
+
+        // MME verify and unbatched drafters (e.g. DSpine) refused for Qwen4-MoE lanes.
+        assert_eq!(
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdNone),
+            (false, false)
+        );
+        assert_eq!(
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdBatched),
+            (true, true)
+        );
+        assert_eq!(
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine),
+            (true, false)
+        );
+        assert_eq!(
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdOther),
+            (true, false)
+        );
+        let (hd, db) =
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine);
+        assert!(!crate::core::qwen4::lanes_ok(true, false, false, hd, db, false));
+        cfg.step.gdn_verify_asked = true;
+        cfg.step.gdn_verify = GdnVerify::Mme;
+        assert!(check_options(&cfg).is_err());
+
+        // Verified helpers
+        assert!(crate::core::qwen4::queue_ahead_ok(false, false));
+        assert!(!crate::core::qwen4::queue_ahead_ok(true, false));
+        assert!(!crate::core::qwen4::queue_ahead_ok(false, true));
+        assert!(!crate::core::qwen4::queue_ahead_ok(true, true));
+        let w_pair = [2, 8];
+        let w_mid = [2, 4, 8];
+        assert_eq!(crate::core::qwen4::gate_slot_rows(false, 1, 7, &w_pair, 8, 100, 4096), 2);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 7, &w_pair, 8, 100, 4096), 8);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 7, &w_mid, 8, 100, 4096), 8);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 3, &w_mid, 8, 100, 4096), 4);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 3, &w_pair, 8, 100, 4096), 1);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 7, &w_pair, 2, 100, 4096), 2);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 7, &w_pair, 8, 4095, 4096), 1);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 2, 7, &w_pair, 8, 4094, 4096), 1);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 7, &w_pair, 8, 4096, 4096), 0);
+
+        let fam_mid = test_family(
+            true,
+            Some(Q4LaneDraftCfg::DFlash2 {
+                cfg: drafter_cfg(),
+                mtp_gate: false,
+            }),
+            vec![1, 3, 7],
+            false,
+        );
+        assert_eq!(fam_mid.slot_widths_for(1), vec![2, 4, 8]);
+        assert_eq!(fam_mid.slot_widths_for(2), vec![2, 8]);
+        let all_keys = recipe_keys(&fam_mid, 2, 4, true, true);
+        let chunks = step_chunk_counts(4);
+        for &c in &chunks {
+            for b in 1..=2 {
+                for widths in fam_mid.slot_rows(b) {
+                    assert!(all_keys.contains(&(
+                        Q4StepKind::Spec {
+                            widths,
+                            replay: fam_mid.replay,
+                        },
+                        c,
+                    )));
+                }
+            }
+        }
+        for (draft, has_gate) in [
+            (None, false),
+            (
+                Some(Q4LaneDraftCfg::DFlash2 {
+                    cfg: drafter_cfg(),
+                    mtp_gate: false,
+                }),
+                false,
+            ),
+            (
+                Some(Q4LaneDraftCfg::DFlash2 {
+                    cfg: drafter_cfg(),
+                    mtp_gate: true,
+                }),
+                true,
+            ),
+        ] {
+            for sampled in [false, true] {
+                let lay = Q4BatchedIoLayout::plan(2, sampled, draft.as_ref()).unwrap();
+                let mut arena = HbmArena::new(0x10_0000, lay.fixed_io_bytes + lay.spec_step_io_bytes);
+                let _fixed = lay.suballoc_fixed(&mut arena).unwrap();
+                for _ in 0..2 {
+                    let sp = lay.suballoc_spec_lane(&mut arena).unwrap();
+                    assert_eq!(sp.contains_key("sp_gate0"), has_gate);
+                }
+                assert_eq!(arena.used(), lay.fixed_io_bytes + lay.spec_step_io_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_batched_steps_use_moe_hf8_calibrated_core_site_and_bf16_head_drafter() {
+        let mut spec = spec_35b_mtp();
+        spec.fp8_weights = true;
+        let mut dc = drafter_cfg();
+        dc.check_target(&spec).unwrap();
+        dc.nvd = 98_304;
+        let mcfg = mtp::Q4MtpCfg::validate(&spec, &[1, 3], 98_304).unwrap();
+        let lmax = 4 * KV_CHUNK;
+        let nch = lmax / KV_CHUNK;
+        let ws_bytes = planned_bytes(512 * 1024 * 1024).unwrap();
+
+        for sampled in [false, true] {
+            let fam = test_family(true, None, vec![], false);
+            let k = (Q4StepKind::K0 { b: 2, sampled }, nch);
+            let g = fam.graph(&spec, lmax, &k, &[]);
+            assert_eq!(g.recipe_name(), fam.name(&k));
+            assert!(g.recipe_name().ends_with("_fp8"), "{}", g.recipe_name());
+            assert_unique_names(&g);
+            assert_eq!(
+                g.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
+                spec.n_layers as usize
+            );
+            assert_eq!(
+                g.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0
+            );
+            assert_eq!(
+                g.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+                0
+            );
+            let specs: BTreeMap<String, _> = g
+                .persistent_tensor_specs()
+                .into_iter()
+                .map(|(n, dt, _, _)| (n, dt))
+                .collect();
+            assert_eq!(specs.get("L0_core_cs"), Some(&crate::synapse::ffi::SynDataType::Float));
+            assert_eq!(specs.get("L0_core_sa"), Some(&crate::synapse::ffi::SynDataType::Float));
+            assert!(!specs.contains_key("L0_core_cat_cs"));
+            assert!(!specs.contains_key("L0_core_cat_sa"));
+            assert_eq!(specs.get("W_lm"), Some(&crate::synapse::ffi::SynDataType::Bf16));
+        }
+
+        // Batched DFlash2 + MTP gate in FP8 with replay=true: within row cap (`t=10`), trunk uses
+        // `gaudium_moe_idx_gu_fp8` + 1 BF16 MTP gate (`gaudium_moe_idx_gu`). Over the row cap (`t=40`),
+        // trunk uses `moe_hf8`.
+        let df_fam = test_family(
+            true,
+            Some(Q4LaneDraftCfg::DFlash2 {
+                cfg: dc.clone(),
+                mtp_gate: true,
+            }),
+            vec![1, 7],
+            true,
+        );
+        let df_key = (
+            Q4StepKind::Spec {
+                widths: vec![8, 2],
+                replay: true,
+            },
+            nch,
+        );
+        let g_df = df_fam.graph(&spec, lmax, &df_key, &[]);
+        assert_eq!(g_df.recipe_name(), df_fam.name(&df_key));
+        assert!(g_df.recipe_name().ends_with("_fp8"), "{}", g_df.recipe_name());
+        assert_eq!(
+            g_df.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
+            spec.n_layers as usize
+        );
+        assert_eq!(
+            g_df.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
+            1
+        );
+        assert_eq!(
+            g_df.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            0
+        );
+        assert_eq!(
+            g_df.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            0
+        );
+        let over_key = (
+            Q4StepKind::Spec {
+                widths: vec![8, 8, 8, 8, 8],
+                replay: true,
+            },
+            nch,
+        );
+        let g_df_over = df_fam.graph(&spec, lmax, &over_key, &[]);
+        assert_eq!(
+            g_df_over.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            spec.n_layers as usize * 40usize.div_ceil(crate::engine::moe::MOE_GROUP_ROWS as usize)
+        );
+        assert_eq!(
+            g_df_over.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
+            1
+        );
+        let df_nogate_fam = test_family(
+            true,
+            Some(Q4LaneDraftCfg::DFlash2 {
+                cfg: dc.clone(),
+                mtp_gate: false,
+            }),
+            vec![1, 7],
+            true,
+        );
+        let g_df_nogate = df_nogate_fam.graph(&spec, lmax, &df_key, &[]);
+        assert_eq!(
+            g_df_nogate.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
+            0
+        );
+        assert_eq!(
+            g_df_nogate.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            0
+        );
+        let df_specs: BTreeMap<String, _> = g_df
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, dt, _, _)| (n, dt))
+            .collect();
+        assert!(df_specs.contains_key("L3_core_cs"));
+        assert!(!df_specs.contains_key("L3_core_cat_cs"));
+        assert_eq!(df_specs.get("W_lm"), Some(&crate::synapse::ffi::SynDataType::Bf16));
+
+        // Batched native MTP in FP8: trunk gaudium_moe_idx_gu_fp8 + BF16 MTP M_EW12 (gaudium_moe_idx_gu)
+        let mtp_fam = test_family(
+            true,
+            Some(Q4LaneDraftCfg::Mtp { cfg: mcfg.clone() }),
+            vec![1, 3],
+            true,
+        );
+        let mtp_key = (
+            Q4StepKind::Spec {
+                widths: vec![4, 2],
+                replay: true,
+            },
+            nch,
+        );
+        let g_mtp = mtp_fam.graph(&spec, lmax, &mtp_key, &[]);
+        assert_eq!(g_mtp.recipe_name(), mtp_fam.name(&mtp_key));
+        assert!(g_mtp.recipe_name().ends_with("_fp8"), "{}", g_mtp.recipe_name());
+        assert_eq!(
+            g_mtp.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
+            spec.n_layers as usize
+        );
+        assert_eq!(
+            g_mtp.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
+            mcfg.kd as usize
+        );
+        assert_eq!(
+            g_mtp.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            0
+        );
+        assert_eq!(
+            g_mtp.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            0
+        );
+        let mtp_specs: BTreeMap<String, _> = g_mtp
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, dt, _, _)| (n, dt))
+            .collect();
+        assert_eq!(mtp_specs.get("M_EW12"), Some(&crate::synapse::ffi::SynDataType::Bf16));
+
+        // FP8 Q4Plan validation + MemReport reconciliation at B=2
+        let (plan, act_specs, io_layout, df_nofix_extra) =
+            plan_family_specs(&spec, lmax, nch, 2, &df_fam, true);
+        plan.validate_fp8_experts(&spec, false).unwrap();
+        let lp_dummy = Q4LanePlan {
+            n: 2,
+            family: df_fam,
+            sampled: true,
+            fresh: false,
+            act_specs,
+            io_layout: io_layout.expect("n=2 layout"),
+            df_nofix_extra_bytes: df_nofix_extra,
+            eager: Vec::new(),
+            max_ws: ws_bytes,
+        };
+        let w = plan.weights_bytes().unwrap();
+        let (p_t_kv, p_d_kv) = plan.kv_split_bytes().unwrap();
+        let p_st = plan.state_bytes().unwrap();
+        let kv = 2 * (p_t_kv + p_d_kv) + df_nofix_extra;
+        let st = 2 * p_st;
+        let sc = plan.scratch_bytes().unwrap();
+        let ot = lp_dummy.other_bytes().unwrap() + ws_bytes;
+        let mut ledger = HbmLedgerGuard::new();
+        ledger.record(HbmCat::CatWeights, w);
+        ledger.record(HbmCat::CatKv, kv);
+        ledger.record(HbmCat::CatCheckpoints, st);
+        ledger.record(HbmCat::CatScratch, sc);
+        ledger.record(HbmCat::CatOther, ot);
+        let total = ledger.total_bytes();
+        let per_lane = crate::core::qwen4::lane_per_lane_bytes(p_t_kv, p_st, p_d_kv).unwrap();
+        let shared = crate::core::qwen4::lane_shared_bytes(w, sc, df_nofix_extra, ot).unwrap();
+        assert_eq!(crate::core::qwen4::lane_plan_total(2, per_lane, shared), Some(total));
+        let mr = plan
+            .mem_report_with_lanes(
+                ws_bytes,
+                true,
+                "Qwen4-MoE-FP8",
+                &spec,
+                lmax,
+                64,
+                Some("dflash2 drafter"),
+                Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)"),
+                None,
+                2,
+                Some(&lp_dummy),
+                true,
+            )
+            .unwrap();
+        assert!(mr.matches_plan(total));
+        assert!(mr.unclassified().is_empty(), "{:?}", mr.unclassified());
+        assert!(mr.part_bytes("target-scales") > 0);
+    }
+
+    #[test]
+    fn dflash2_switch_lane_preserves_lane0_and_restore_to_lane0() {
+        let make_pool = |base: u64| -> BTreeMap<String, u64> {
+            BTreeMap::from([
+                ("D0_kcache".to_string(), base + 0x10),
+                ("D0_vcache".to_string(), base + 0x20),
+                ("df_nofix".to_string(), base + 0x30),
+            ])
+        };
+        let cfg = drafter_cfg();
+        let mut df = dflash2::DFlash2::for_test_pool(cfg, make_pool(0x1000), 17);
+        let mut bufs = vec![
+            crate::engine::qwen3::spec::dspine::DSpineLane {
+                pool: BTreeMap::new(),
+                ctx_floor: -1,
+            },
+            crate::engine::qwen3::spec::dspine::DSpineLane {
+                pool: make_pool(0x2000),
+                ctx_floor: -1,
+            },
+            crate::engine::qwen3::spec::dspine::DSpineLane {
+                pool: make_pool(0x3000),
+                ctx_floor: -1,
+            },
+        ];
+        let mut active_idx = 0usize;
+        let expected_nofix = [0x1030u64, 0x2030, 0x3030];
+        let expected_kv = [0x1010u64, 0x2010, 0x3010];
+        let lookup = |df: &dflash2::DFlash2,
+                      bufs: &[crate::engine::qwen3::spec::dspine::DSpineLane],
+                      active: usize,
+                      slot: usize,
+                      key: &str| {
+            if slot == active {
+                df.pool_addr(key)
+            } else {
+                bufs[slot].pool.get(key).copied()
+            }
+        };
+
+        for next in [1usize, 2, 0, 1] {
+            if active_idx != next {
+                let (cur_ref, next_ref) = if active_idx < next {
+                    let (l, r) = bufs.split_at_mut(next);
+                    (&mut l[active_idx], &mut r[0])
+                } else {
+                    let (l, r) = bufs.split_at_mut(active_idx);
+                    (&mut r[0], &mut l[next])
+                };
+                df.switch_lane(cur_ref, next_ref);
+                active_idx = next;
+            }
+            assert!(bufs[active_idx].pool.is_empty());
+            assert_eq!(df.pool_addr("df_nofix"), Some(expected_nofix[active_idx]));
+            for slot in [0usize, 1, 2] {
+                assert_eq!(
+                    lookup(&df, &bufs, active_idx, slot, "df_nofix"),
+                    Some(expected_nofix[slot]),
+                    "active={active_idx} slot={slot}"
+                );
+                assert_eq!(
+                    lookup(&df, &bufs, active_idx, slot, "D0_kcache"),
+                    Some(expected_kv[slot]),
+                    "active={active_idx} slot={slot}"
+                );
+            }
+        }
+        // Batch lookup of [0, 1] while lane 1 is active finds both distinct df_nofix addrs.
+        assert_eq!(active_idx, 1);
+        assert_eq!(lookup(&df, &bufs, active_idx, 0, "df_nofix"), Some(expected_nofix[0]));
+        assert_eq!(lookup(&df, &bufs, active_idx, 1, "df_nofix"), Some(expected_nofix[1]));
+
+        // Restoring lane 0 recovers lane 0's pool + ctx_floor (for serial generation).
+        let (l, r) = bufs.split_at_mut(active_idx);
+        df.switch_lane(&mut r[0], &mut l[0]);
+        assert_eq!(df.pool_addr("df_nofix"), Some(expected_nofix[0]));
+        let (hd, db) =
+            crate::core::qwen4::drafter_lane_caps(crate::verified::LaneDrafter::LdDSpine);
+        assert_eq!(
+            crate::core::qwen4::lanes_ok(true, false, false, hd, db, false),
+            false
+        );
+        assert!(validate_pinned_k(&[2, 8], 1).is_ok());
+        assert!(validate_pinned_k(&[2, 8], 7).is_ok());
+        assert!(validate_pinned_k(&[2, 8], 4).is_err());
+    }
+
+    #[test]
+    fn step_parities_flips_active_and_keeps_idle() {
+        let make_dummy = |parity: usize| Run {
+            id: 0,
+            params: GenParams::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| {}),
+            exclusive: false,
+            prompt_len: 4,
+            budget: SequenceBudget::admit(4, Some(8), 4096).unwrap(),
+            eos: vec![],
+            cursor: 4,
+            cur_tok: 1,
+            parity,
+            sampled: false,
+            use_spec: false,
+            ple_ctx: None,
+            spec_ids: Vec::new(),
+            agree: false,
+            generated: Vec::new(),
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            drafted: 0,
+            accepted: 0,
+            policy: None,
+            policy_wide: None,
+        };
+        let mut runs = vec![Some(make_dummy(0)), Some(make_dummy(1)), Some(make_dummy(1))];
+        step_parities(&mut runs, &[0, 2]);
+        assert_eq!(runs[0].as_ref().unwrap().parity, 1);
+        assert_eq!(runs[1].as_ref().unwrap().parity, 1);
+        assert_eq!(runs[2].as_ref().unwrap().parity, 0);
+        // Immediate-collect speculative path flips each lane once in apply_spec (never double-flipped),
+        // while idle lane 1 remains unchanged across immediate collection, queue-ahead collect, and K=0 tail.
+        let mut imm = vec![Some(make_dummy(0)), Some(make_dummy(1)), Some(make_dummy(0))];
+        step_parities(&mut imm, &[0]); // apply_spec immediate collect of PLE / non-queued lane 0
+        assert_eq!(imm[0].as_ref().unwrap().parity, 1);
+        assert_eq!(imm[1].as_ref().unwrap().parity, 1);
+        assert_eq!(imm[2].as_ref().unwrap().parity, 0);
+        // Queue-ahead: launch reads parity p and next launch reads step(p); collecting once flips to step(p).
+        let launched_p = imm[0].as_ref().unwrap().parity as u64;
+        let next_p = crate::core::qwen4::lane_parity_step(true, launched_p) as usize;
+        assert_eq!(next_p, 0);
+        step_parities(&mut imm, &[0]); // apply_spec on collected launch
+        assert_eq!(imm[0].as_ref().unwrap().parity, next_p);
+        assert_eq!(imm[1].as_ref().unwrap().parity, 1);
+        assert_eq!(
+            crate::core::qwen4::df_nofix_extra_bytes(false, 4, super::IO_SCALAR as u64),
+            Some(0)
+        );
+        assert_eq!(
+            crate::core::qwen4::df_nofix_extra_bytes(true, 4, super::IO_SCALAR as u64),
+            Some(3 * super::IO_SCALAR as u64)
+        );
+        assert_eq!(
+            crate::core::qwen4::ple_stage_next_off(0, 256, super::super::IO_ALIGN as u64),
+            Some(256)
+        );
+        assert_eq!(
+            crate::core::qwen4::ple_stage_next_off(0, 260, super::super::IO_ALIGN as u64),
+            Some(512)
+        );
+        let spec = spec_35b_mtp();
+        let floor = super::super::STAGE_IO_FLOOR_BYTES;
+        let no_ple = min_stage_io_bytes(&spec, 0, 8, floor).unwrap();
+        assert_eq!(no_ple, floor as usize);
+        let mut ple_spec = spec_35b_mtp();
+        if let Some(q) = ple_spec.qwen4.as_mut() {
+            q.ple_embed_dim = 2048;
+        }
+        let ok_ple = min_stage_io_bytes(&ple_spec, 40, 16, floor).unwrap();
+        assert!(ok_ple >= floor as usize);
+        let mut large_ple = ple_spec.clone();
+        if let Some(q) = large_ple.qwen4.as_mut() {
+            q.ple_embed_dim = 65_536;
+        }
+        assert!(min_stage_io_bytes(&large_ple, 32, 32, floor).unwrap() > floor as usize);
+        let prefill_floor = crate::verified::q4_stage_io_bytes(
+            super::super::Q4_LADDER_MAX,
+            1,
+            2048 * 2,
+            4,
+            super::super::IO_ALIGN as u64,
+            floor,
+        );
+        let combined = min_stage_io_bytes(&ple_spec, 1, 32, prefill_floor).unwrap();
+        assert!(combined as u64 >= prefill_floor);
+        assert!(min_stage_io_bytes(&ple_spec, 1, u64::MAX, floor).is_err());
+    }
+
+    #[test]
+    fn q4_owner_2x253952_fp8_dflash2_gate_host_vision_fits_hbm() {
+        let mut spec = spec_35b_mtp();
+        spec.fp8_weights = true;
+        let mut dc = drafter_cfg();
+        dc.check_target(&spec).unwrap();
+        let lmax = crate::verified::align_up(
+            crate::verified::q4_spec_rows(253_952, dc.block),
+            KV_CHUNK,
+        );
+        dc.plan_context(lmax, 64, true);
+        let nch = lmax / KV_CHUNK;
+        let vis_json = r#"{
+          "architectures": ["Qwen4MoeForConditionalGeneration"],
+          "model_type": "qwen4_moe",
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "rope_parameters": {
+              "mrope_interleaved": true, "mrope_section": [11, 11, 10],
+              "partial_rotary_factor": 0.25, "rope_theta": 10000000
+            }
+          },
+          "vision_config": {
+            "deepstack_visual_indexes": [], "depth": 27, "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 1152, "in_channels": 3, "intermediate_size": 4304,
+            "num_heads": 16, "num_position_embeddings": 2304, "out_hidden_size": 2048,
+            "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2
+          }
+        }"#;
+        let vs = VisionSpec::from_json(vis_json, None).unwrap();
+        let host_vision = VisionTower::plan_with_device(
+            vs,
+            spec.hidden,
+            4096,
+            8192,
+            &[4096],
+            crate::verified::VisDevice::VisHost,
+            0,
+        )
+        .unwrap();
+        assert!(host_vision.is_host());
+        assert_eq!(host_vision.hbm_weights_bytes(), 0);
+        assert_eq!(host_vision.hbm_act_bytes(), 0);
+
+        let family = test_family(
+            true,
+            Some(Q4LaneDraftCfg::DFlash2 {
+                cfg: dc,
+                mtp_gate: true,
+            }),
+            vec![1, 3, 7],
+            true,
+        );
+        let ws_bytes = planned_bytes(512 * 1024 * 1024).unwrap();
+        let (plan, act_specs, io_layout, df_nofix_extra) =
+            plan_family_specs(&spec, lmax, nch, 2, &family, true);
+        plan.validate_fp8_experts(&spec, false).unwrap();
+        let lp = Q4LanePlan {
+            n: 2,
+            family,
+            sampled: true,
+            fresh: false,
+            act_specs,
+            io_layout: io_layout.expect("n=2 layout"),
+            df_nofix_extra_bytes: df_nofix_extra,
+            eager: Vec::new(),
+            max_ws: ws_bytes,
+        };
+        let ll = plan.load_ledger(ws_bytes, Some(&host_vision)).unwrap();
+        let w = plan.weights_bytes().unwrap() + host_vision.hbm_weights_bytes();
+        let (p_t_kv, p_d_kv) = plan.kv_split_bytes().unwrap();
+        let p_st = plan.state_bytes().unwrap();
+        let sc = plan.scratch_bytes().unwrap() + host_vision.hbm_act_bytes();
+        let ot = lp.other_bytes().unwrap() + ws_bytes;
+        let per_lane = crate::core::qwen4::lane_per_lane_bytes(p_t_kv, p_st, p_d_kv).unwrap();
+        let shared = crate::core::qwen4::lane_shared_bytes(w, sc, df_nofix_extra, ot).unwrap();
+        let total = crate::core::qwen4::lane_plan_total(2, per_lane, shared).unwrap();
+        // 1-lane load_ledger vs 2-lane total: check full 2-lane breakdown + MemReport match
+        assert!(ll.ledger.total_bytes() < total);
+        let mr = plan
+            .mem_report_with_lanes(
+                ws_bytes,
+                true,
+                "Qwen4-35B-A3B",
+                &spec,
+                lmax,
+                64,
+                Some("dflash2 drafter"),
+                Some("DFlash2 MTP gate (1-row catch-up, shares DFlash2 draft vocab)"),
+                Some(&host_vision),
+                2,
+                Some(&lp),
+                true,
+            )
+            .unwrap();
+        assert!(mr.matches_plan(total));
+        assert_eq!(mr.part_bytes("vision"), 0);
+        // Usable Gaudi 2 HBM (~94.5 GiB) cleanly fits 2 x 253,952 + DFlash2 + gate + host vision.
+        let usable_g2 = (94u64 << 30) + (512 << 20);
+        assert!(
+            crate::core::qwen4::lane_plan_fits(2, per_lane, shared, usable_g2),
+            "2x253952 owner config total={} > usable={usable_g2}",
+            total
+        );
+    }
+
+    #[test]
+    fn live_mtp_gate_blocks_queue_ahead_and_other_bytes_catches_overflow() {
+        let make_run = |spec_k: Option<u64>| Run {
+            id: 0,
+            params: GenParams {
+                spec_k,
+                ..GenParams::default()
+            },
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| {}),
+            exclusive: false,
+            prompt_len: 4,
+            budget: SequenceBudget::admit(4, Some(8), 4096).unwrap(),
+            eos: vec![],
+            cursor: 4,
+            cur_tok: 1,
+            sampled: false,
+            use_spec: true,
+            ple_ctx: None,
+            spec_ids: vec![],
+            agree: false,
+            generated: vec![],
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            drafted: 0,
+            accepted: 0,
+            policy: None,
+            policy_wide: None,
+            parity: 0,
+        };
+
+        let runs = vec![Some(make_run(None)), Some(make_run(Some(7)))];
+        assert!(group_has_live_gate(true, &[0], &runs));
+        assert!(group_has_live_gate(true, &[0, 1], &runs));
+        assert!(!group_has_live_gate(true, &[1], &runs));
+        assert!(!group_has_live_gate(false, &[0, 1], &runs));
+
+        assert!(!crate::core::qwen4::queue_ahead_ok(
+            false,
+            group_has_live_gate(true, &[0], &runs)
+        ));
+        assert!(crate::core::qwen4::queue_ahead_ok(
+            false,
+            group_has_live_gate(true, &[1], &runs)
+        ));
+        assert!(crate::core::qwen4::queue_ahead_ok(
+            false,
+            group_has_live_gate(false, &[0, 1], &runs)
+        ));
+
+        let mut acts_overflow = BTreeMap::new();
+        acts_overflow.insert("a".into(), u64::MAX - 10);
+        acts_overflow.insert("b".into(), 20);
+        assert!(checked_lane_other_bytes(&acts_overflow, 0, 0).is_err());
+
+        let acts_small = BTreeMap::from([("a".into(), 16u64)]);
+        assert!(checked_lane_other_bytes(&acts_small, u64::MAX, 1).is_err());
+        assert_eq!(checked_lane_other_bytes(&acts_small, 32, 64).unwrap(), 112);
+    }
+
+    #[test]
+    fn drain_poison_residency_and_io_layout_pin_contracts() {
+        // P1: sticky stream-drain poison refuses subsequent starts and lane admission.
+        let mut drain_failed = false;
+        assert!(check_unpoisoned(drain_failed).is_ok());
+        assert!(fail_start_with_drain(&mut drain_failed, "prefill error", Ok(()))
+            .unwrap()
+            .is_none());
+        assert!(!drain_failed);
+        let Err(err) = fail_start_with_drain(
+            &mut drain_failed,
+            "sampler H2D error",
+            Err("synStreamSynchronize failed".into()),
+        ) else {
+            panic!("expected stream drain failure error");
+        };
+        assert!(err.contains("stream drain failed after error (sampler H2D error)"), "{err}");
+        assert!(drain_failed);
+        assert!(check_unpoisoned(drain_failed).is_err());
+        // Sticky: even if a retry drain succeeds later, fail_start_with_drain keeps poison set
+        // AND surfaces an error rather than returning Ok(None) into serve_loop.
+        assert!(fail_start_with_drain(&mut drain_failed, "another error", Ok(())).is_err());
+        assert!(drain_failed);
+
+        // Sticky `dev.is_undrained()` (e.g. a failed sampler H2D sync on `stage_io`) also forces
+        // poison even when a retry `sync_all()` later returns `Ok(())`.
+        let mut dev_carried = crate::core::qwen4::drain_poison_next(false, !true);
+        assert!(dev_carried);
+        assert!(fail_start_with_drain(&mut dev_carried, "sampler H2D sync failed", Ok(())).is_err());
+        assert!(dev_carried);
+
+        // P2: `--no-cache` or unverified cache entry retains nonresident recipe in `eager`,
+        // whereas verified cached entries and `--build-cache` scans defer nonresident buckets.
+        assert!(should_keep_recipe_resident(false, false, false));
+        assert!(should_keep_recipe_resident(false, false, true));
+        assert!(should_keep_recipe_resident(false, true, true));
+        assert!(!should_keep_recipe_resident(false, true, false));
+        assert!(!should_keep_recipe_resident(true, false, false));
+        assert!(should_keep_recipe_resident(true, false, true));
+
+        // P2: `validate_pinned_k` delegates directly to `pin_k_admitted` over `slot_widths_for`.
+        let fam_mid = Q4LaneFamily {
+            fp8: false,
+            gdn_fast: true,
+            replay: false,
+            ks: vec![1, 3, 7],
+            draft: None,
+        };
+        let b1_widths = fam_mid.slot_widths_for(1);
+        let b2_widths = fam_mid.slot_widths_for(2);
+        assert!(validate_pinned_k(&b1_widths, 1).is_ok());
+        assert!(validate_pinned_k(&b1_widths, 3).is_ok());
+        assert!(validate_pinned_k(&b1_widths, 7).is_ok());
+        assert!(validate_pinned_k(&b1_widths, 5).is_err());
+        assert!(validate_pinned_k(&b2_widths, 1).is_ok());
+        assert!(validate_pinned_k(&b2_widths, 3).is_err());
+        assert!(validate_pinned_k(&b2_widths, 7).is_ok());
+
+        // Single-width singleton plan admits narrow/wide equality via `q4_gate_slot_rows`.
+        assert_eq!(crate::core::qwen4::gate_slot_rows(false, 1, 1, &[2], 8, 10, 64), 2);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(true, 1, 1, &[2], 8, 10, 64), 2);
+        assert_eq!(crate::core::qwen4::gate_slot_rows(false, 1, 3, &[4], 8, 10, 64), 1);
+
+        // Pin current Q4BatchedIoLayout concrete buffer counts alongside layout-agnostic laws.
+        let unsamp = Q4BatchedIoLayout::plan(4, false, None).unwrap();
+        assert_eq!(unsamp.fixed_shared_specs.len(), 3);
+        assert_eq!(unsamp.fixed_lane_specs.len(), 1);
+        assert_eq!(unsamp.spec_step_io_bytes, 0);
+
+        let samp = Q4BatchedIoLayout::plan(4, true, None).unwrap();
+        assert_eq!(samp.fixed_shared_specs.len(), 3);
+        assert_eq!(samp.fixed_lane_specs.len(), 3);
+
+        let ungated = Q4BatchedIoLayout::plan(
+            4,
+            false,
+            Some(&Q4LaneDraftCfg::DFlash2 {
+                cfg: drafter_cfg(),
+                mtp_gate: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ungated.spec_step_io_specs.len(), 8);
+
+        let gated = Q4BatchedIoLayout::plan(
+            4,
+            true,
+            Some(&Q4LaneDraftCfg::DFlash2 {
+                cfg: drafter_cfg(),
+                mtp_gate: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(gated.spec_step_io_specs.len(), 10);
+
+        // `validate_pinned_k` must refuse `u64::MAX` cleanly without overflow in `q4_pin_k_admitted`.
+        assert!(validate_pinned_k(&[2, 8], u64::MAX).is_err());
+    }
+
+    #[test]
+    fn q4_spec_b1_and_b2_act_specs_and_bindings_cover_unprefixed_drafter_scratch() {
+        let dc = drafter_cfg();
+        let spec = spec_35b_mtp();
+        dc.check_target(&spec).unwrap();
+        let draft = Q4LaneDraftCfg::DFlash2 {
+            cfg: dc.clone(),
+            mtp_gate: true,
+        };
+        let n = 2usize;
+        let lmax = 4096u64;
+        let nch = 1u64;
+        for replay in [true, false] {
+            let family = Q4LaneFamily {
+                fp8: true,
+                gdn_fast: true,
+                replay,
+                ks: vec![7],
+                draft: Some(draft.clone()),
+            };
+            let weights = |name: &str| matches!(classify(name), BufKind::Weight);
+            let act_specs = collect_step_act_specs(
+                &family,
+                &spec,
+                lmax,
+                nch,
+                n,
+                false,
+                &weights,
+                &[],
+                &planned_bytes,
+            )
+            .unwrap();
+            assert!(act_specs.contains_key("D0_kblk"));
+            assert!(act_specs.contains_key("D0_vblk"));
+            assert!(act_specs.contains_key("blk_drafts"));
+            assert!(act_specs.contains_key("s0_D0_kblk"));
+            assert!(act_specs.contains_key("s1_D0_kblk"));
+            assert!(act_specs.contains_key("s0_blk_drafts"));
+            assert!(act_specs.contains_key("s1_blk_drafts"));
+            for name in act_specs.keys() {
+                assert!(
+                    !is_q4_slot_bound(name) && !is_batched_io_global(name),
+                    "slot-bound or batched-IO tensor {name} leaked into act_specs"
+                );
+            }
+
+            let io_layout = Q4BatchedIoLayout::plan(n, false, Some(&draft)).unwrap();
+            let mut next_addr = 0x10_0000u64;
+            let mut alloc = |bytes: u64| {
+                let a = next_addr;
+                next_addr += bytes.max(crate::engine::qwen4::IO_ALIGN as u64);
+                a
+            };
+
+            let mut pool: BTreeMap<String, u64> = BTreeMap::new();
+            for name in act_specs.keys() {
+                pool.insert(name.clone(), alloc(4096));
+            }
+            for &g in &["ids", "tokens", crate::engine::sampler::SAMP_RSEL] {
+                pool.insert(g.to_string(), alloc(64));
+            }
+            let wide = family.rows().1;
+            for widths in [vec![wide], vec![wide; n]] {
+                let key = (
+                    Q4StepKind::Spec {
+                        widths: widths.clone(),
+                        replay,
+                    },
+                    nch,
+                );
+                let gb = family.graph(&spec, lmax, &key, &[]);
+                let multi = widths.len() > 1;
+                let mut call_pool = pool.clone();
+                // Global weights (`embed_table`, `rope_c`, `rope128_c`, etc., excluding `df_nofix`)
+                // and sampler params live unprefixed in `rt.base`.
+                for (name, _, _, _) in gb.persistent_tensor_specs() {
+                    if (weights(&name) && name != "df_nofix")
+                        || crate::engine::sampler::is_sampler_param(&name)
+                    {
+                        call_pool.entry(name).or_insert_with(|| alloc(4096));
+                    }
+                }
+                // Per-slot KV/pairs/ckpts/df_nofix/spec-step-IO buffers inserted in `bind_lane`.
+                for j in 0..widths.len() {
+                    for (name, _, _, _) in gb.persistent_tensor_specs() {
+                        let rest = if multi {
+                            let Some((slot, r)) = slot_bound(&name) else {
+                                continue;
+                            };
+                            if slot != j {
+                                continue;
+                            }
+                            r
+                        } else {
+                            if slot_bound(&name).is_some() {
+                                continue;
+                            }
+                            name.as_str()
+                        };
+                        if is_q4_slot_bound_rest(rest) {
+                            call_pool.entry(name.clone()).or_insert_with(|| alloc(64));
+                        }
+                    }
+                }
+                let _ = &io_layout;
+                for (name, _, _, _) in gb.persistent_tensor_specs() {
+                    assert!(
+                        call_pool.contains_key(&name),
+                        "widths={widths:?} replay={replay}: missing pool entry for {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fail_device_start_records_poison_before_invoking_callback() {
+        let mut drain_failed = false;
+        let seen_poison = std::cell::Cell::new(false);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let drain_res = fail_start_with_drain(&mut drain_failed, "prefill error", Err("sync fail".into()));
+            seen_poison.set(drain_failed);
+            assert!(drain_res.is_err());
+            panic!("caller callback unwind");
+        }));
+        assert!(unwind.is_err());
+        assert!(seen_poison.get());
+        assert!(drain_failed);
+    }
+
+    #[test]
+    fn batched_lanes_use_tpc_indexed_moe_within_row_cap() {
+        let mut spec_bf16 = spec_35b_mtp();
+        spec_bf16.fp8_weights = false;
+        let mut spec_fp8 = spec_35b_mtp();
+        spec_fp8.fp8_weights = true;
+        let mut dc = drafter_cfg();
+        dc.check_target(&spec_bf16).unwrap();
+        dc.nvd = 98_304;
+        let lmax = 4 * KV_CHUNK;
+        let nch = 4;
+
+        for (spec, idx_gu, vendor, gate_extra) in [
+            (&spec_bf16, "gaudium_moe_idx_gu", "moe_bf16", 1usize),
+            (&spec_fp8, "gaudium_moe_idx_gu_fp8", "moe_hf8", 0usize),
+        ] {
+            for b in [1u64, 4] {
+                let g = build_q4_batched_decode_step_graph_with(spec, lmax, nch, b, true, false, &[]);
+                assert_eq!(
+                    g.node_io_views().iter().filter(|n| n.guid == idx_gu).count(),
+                    spec.n_layers as usize
+                );
+                assert_eq!(g.node_io_views().iter().filter(|n| n.guid == vendor).count(), 0);
+            }
+            for widths in [vec![8u64, 8], vec![8, 8, 8, 8]] {
+                let g = build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                    spec, &dc, lmax, nch, &widths, dc.block, true, true, &[],
+                );
+                // Trunk (`t <= 32`) + BF16 MTP gate (`b <= 32`) both use TPC indexed MoE; when
+                // trunk is FP8 (`idx_gu = gaudium_moe_idx_gu_fp8`), the BF16 MTP gate emits one
+                // `gaudium_moe_idx_gu` separately.
+                assert_eq!(
+                    g.node_io_views().iter().filter(|n| n.guid == idx_gu).count(),
+                    spec.n_layers as usize + gate_extra,
+                    "widths={widths:?}"
+                );
+                assert_eq!(
+                    g.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
+                    if spec.fp8_weights { 1 } else { spec.n_layers as usize + 1 },
+                    "widths={widths:?}"
+                );
+                assert_eq!(
+                    g.node_io_views().iter().filter(|n| n.guid == vendor).count(),
+                    0,
+                    "widths={widths:?}"
+                );
+            }
+            let over = build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                spec,
+                &dc,
+                lmax,
+                nch,
+                &[8, 8, 8, 8, 8],
+                dc.block,
+                true,
+                true,
+                &[],
+            );
+            assert_eq!(
+                over.node_io_views().iter().filter(|n| n.guid == idx_gu).count(),
+                gate_extra
+            );
+            assert_eq!(
+                over.node_io_views().iter().filter(|n| n.guid == vendor).count(),
+                spec.n_layers as usize * 40usize.div_ceil(crate::engine::moe::MOE_GROUP_ROWS as usize)
+            );
+        }
+    }
+
+    #[test]
+    fn lane_swap_isolates_prefill_layer_bindings() {
+        let spec = spec_35b_mtp();
+        let ple_layers = validated_ple_layers(&spec).unwrap();
+        let (lmax, nch) = (KV_CHUNK, 1);
+        let tile = 64u64;
+        let head = build_q4_head_t1_graph(&spec, &[]);
+        let step = build_q4_decode_step_graph(&spec, lmax, nch, &[]);
+        let tg = TileGraphs::build(
+            &spec,
+            tile,
+            lmax,
+            nch,
+            nch.min(super::super::graphs::Q4_QSA_CHUNKED_MAX_CHUNKS),
+            !ple_layers.is_empty(),
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let plan = Q4Plan::build(&spec, &ple_layers, Some((&ple_layers, 2048)), tile, [&step, &head], &tg);
+        let mut next = 1000u64;
+        let mut addrs = super::super::Addrs::assign(&plan, &mut |_, bytes| {
+            let a = next;
+            next += bytes.max(256);
+            Ok(a)
+        })
+        .unwrap();
+        let mut lane1_bufs = Q4LaneBufs {
+            kv: addrs.kv.iter().map(|(k, &v)| (k.clone(), v + 100_000_000)).collect(),
+            pairs: addrs
+                .pairs
+                .iter()
+                .map(|(k, &[a, b])| (k.clone(), [a + 100_000_000, b + 100_000_000]))
+                .collect(),
+            ckpts: addrs.ckpts.iter().map(|(k, &v)| (k.clone(), v + 100_000_000)).collect(),
+            df_lane: None,
+            spec_step_bufs: BTreeMap::new(),
+        };
+        let fixed = [("R_in", 9_000_001u64), ("R_out", 9_000_002u64), ("ple_emb", 9_000_003u64)];
+        let layer_names = |gb: &GraphBuilder| -> Vec<String> {
+            gb.persistent_tensor_specs().into_iter().map(|s| s.0).collect()
+        };
+        let gdn_l0_0 = addrs
+            .layer_names("gdn", layer_names(&tg.gdn).iter().map(String::as_str), 0, false, &fixed)
+            .unwrap();
+        let qsa_l3_0 = addrs
+            .layer_names("qsa", layer_names(&tg.qsa).iter().map(String::as_str), 3, false, &fixed)
+            .unwrap();
+        let ple_l = ple_layers[0];
+        let ple_0 = addrs
+            .layer_names(
+                "ple",
+                layer_names(tg.ple.as_ref().unwrap()).iter().map(String::as_str),
+                ple_l,
+                false,
+                &fixed,
+            )
+            .unwrap();
+
+        std::mem::swap(&mut addrs.kv, &mut lane1_bufs.kv);
+        std::mem::swap(&mut addrs.pairs, &mut lane1_bufs.pairs);
+        std::mem::swap(&mut addrs.ckpts, &mut lane1_bufs.ckpts);
+
+        let gdn_l0_1 = addrs
+            .layer_names("gdn", layer_names(&tg.gdn).iter().map(String::as_str), 0, false, &fixed)
+            .unwrap();
+        let qsa_l3_1 = addrs
+            .layer_names("qsa", layer_names(&tg.qsa).iter().map(String::as_str), 3, false, &fixed)
+            .unwrap();
+        let ple_1 = addrs
+            .layer_names(
+                "ple",
+                layer_names(tg.ple.as_ref().unwrap()).iter().map(String::as_str),
+                ple_l,
+                false,
+                &fixed,
+            )
+            .unwrap();
+
+        assert_ne!(gdn_l0_0["L_S_in"], gdn_l0_1["L_S_in"]);
+        assert_ne!(gdn_l0_0["L_cs_in"], gdn_l0_1["L_cs_in"]);
+        assert_ne!(qsa_l3_0["L_kcache"], qsa_l3_1["L_kcache"]);
+        assert_ne!(qsa_l3_0["L_ibcache"], qsa_l3_1["L_ibcache"]);
+        assert_ne!(ple_0["L_ps_in"], ple_1["L_ps_in"]);
+
+        std::mem::swap(&mut addrs.kv, &mut lane1_bufs.kv);
+        std::mem::swap(&mut addrs.pairs, &mut lane1_bufs.pairs);
+        std::mem::swap(&mut addrs.ckpts, &mut lane1_bufs.ckpts);
+        let gdn_l0_back = addrs
+            .layer_names("gdn", layer_names(&tg.gdn).iter().map(String::as_str), 0, false, &fixed)
+            .unwrap();
+        assert_eq!(gdn_l0_0, gdn_l0_back);
+    }
+}

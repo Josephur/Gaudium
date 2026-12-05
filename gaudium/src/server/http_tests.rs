@@ -4828,6 +4828,62 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     );
     let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
     assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
+
+    // `--parallel 4` gives Qwen4-MoE 4 lanes across K=0, DFlash2, and MTP without `--moe-lanes`.
+    let mut df_cfg = vis_cfg.clone();
+    df_cfg.parallel = 4;
+    let df_json = r#"{
+      "architectures": ["DFlash2DraftModel"], "is_causal": true,
+      "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5,
+      "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2,
+      "head_dim": 128, "rms_norm_eps": 1e-06, "sliding_window": 2048,
+      "dflash_config": {
+        "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
+        "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [5, 19, 33, 39]
+      }
+    }"#;
+    std::fs::write(draft_dir.join("config.json"), df_json).unwrap();
+    let mut own_q4 = ModelRunOptions::default();
+    own_q4.draft_model = Some(draft_dir.clone());
+    df_cfg.per_model = vec![("q4".into(), own_q4.clone())];
+    assert_eq!(served_lanes(&df_cfg, "q4", &spec), (4, None));
+    let (qd, _) = engine_config_of(&df_cfg, "q4", &dir, 8192);
+    assert_eq!(qd.lanes, 4);
+
+    // K=0 and native MTP also serve 4 lanes without `--moe-lanes`.
+    let mut k0_cfg = df_cfg.clone();
+    k0_cfg.per_model = vec![("q4".into(), ModelRunOptions::default())];
+    assert_eq!(served_lanes(&k0_cfg, "q4", &spec), (4, None));
+
+    let mut mtp_own = ModelRunOptions::default();
+    mtp_own.own_mtp = true;
+    let mut mtp_cfg = df_cfg.clone();
+    mtp_cfg.per_model = vec![("q4".into(), mtp_own)];
+    assert_eq!(served_lanes(&mtp_cfg, "q4", &spec), (4, None));
+
+    // `--moe-cache-mb > 0` refuses parallel lanes cleanly.
+    let mut cached_own = ModelRunOptions::default();
+    cached_own.moe_cache_mb = 1024;
+    df_cfg.per_model = vec![("q4".into(), cached_own)];
+    let (n_cached, why_cached) = served_lanes(&df_cfg, "q4", &spec);
+    assert_eq!(n_cached, 1);
+    assert!(why_cached.unwrap().contains("--moe-cache-mb"));
+
+    // An unsupported drafter (such as DSpine on Qwen4-MoE) refuses parallel lanes cleanly.
+    let mut dspine_own = ModelRunOptions::default();
+    dspine_own.draft_model = Some(PathBuf::from("/tmp/plain-drafter"));
+    df_cfg.per_model = vec![("q4".into(), dspine_own)];
+    let (n_dspine, why_dspine) = served_lanes(&df_cfg, "q4", &spec);
+    assert_eq!(n_dspine, 1);
+    assert!(why_dspine.unwrap().contains("drafter"));
+
+    // `--moe-lanes q4=off` disables Qwen4-MoE parallel lanes and reports the opt-out reason.
+    let mut off_own = own_q4;
+    off_own.moe_lanes = false;
+    df_cfg.per_model = vec![("q4".into(), off_own)];
+    let (n_off, why_off) = served_lanes(&df_cfg, "q4", &spec);
+    assert_eq!(n_off, 1);
+    assert!(why_off.unwrap().contains("--moe-lanes"));
 }
 /// `gaudium.ignored` of a chat reply (empty when the reply has none).
 fn ignored_of(r: &JsonValue) -> Vec<String> {

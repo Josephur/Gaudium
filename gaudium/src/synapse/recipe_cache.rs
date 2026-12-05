@@ -602,7 +602,7 @@ impl RecipeCache {
     }
 
     /// Preparation tests the digest without loading the recipe or protecting it from evictions.
-    pub(super) fn contains_verified(&self, name: &str, fp: &str) -> bool {
+    pub(crate) fn contains_verified(&self, name: &str, fp: &str) -> bool {
         self.recipe_path(name, fp)
             .zip(self.meta_path(name, fp))
             .is_some_and(|(recipe, meta)| self.verified_path(recipe, &meta).is_some())

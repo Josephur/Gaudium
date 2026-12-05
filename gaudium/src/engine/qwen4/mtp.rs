@@ -31,7 +31,8 @@ use std::collections::BTreeMap;
 
 use super::graphs::{
     append_hc_read, append_hc_read_from_xn, append_hc_write, append_hc_write_norm,
-    append_q4_qsa_core_at, append_q4_spec_trunk_verify, hc_comb_norm_ok, hc_width,
+    append_q4_qsa_core_at, append_q4_qsa_core_pre_wo, append_q4_spec_trunk_verify_slots,
+    hc_comb_norm_ok, hc_width, q4_active_ctx, q4_widths_tag, Q4SpecSlotOut,
 };
 use super::packer::{is_q4_weight_or_table, Qwen4Packer};
 use crate::core::qwen4::{
@@ -41,6 +42,7 @@ use crate::core::qwen4::{
 use crate::engine::fp8_pack::ExtPacker;
 use crate::engine::moe::{append_moe_sublayer, MOE_GROUP_ROWS};
 use crate::engine::packer::WeightPacker;
+use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols};
 use crate::engine::qwen3::spec::mtp::draft_vocab_ids;
 use crate::engine::qwen3::{add_linear_bf16_interm, KV_CHUNK};
 use crate::fp8::f32_to_bf16_rne;
@@ -381,19 +383,7 @@ fn append_q4_mtp_fuse(
 }
 
 /// Appends the MTP final hyper-connection mixer, LM head (or draft vocabulary), and argmax for
-/// `t = 1` row, returning the predicted token id as `Int32 {1}`.
-fn append_q4_mtp_readout(
-    gb: &mut GraphBuilder,
-    spec: &ModelSpec,
-    r_out: TensorId,
-    pre_xn: Option<TensorId>,
-    apfx: &str,
-    nvd: u64,
-) -> TensorId {
-    append_q4_mtp_readout_with(gb, spec, r_out, pre_xn, apfx, nvd, "mtp_W_lmd", "mtp_dv_ids")
-}
-
-#[allow(clippy::too_many_arguments)]
+/// `b = 1` row, returning the predicted token id as `Int32 {1}`.
 fn append_q4_mtp_readout_with(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
@@ -404,14 +394,31 @@ fn append_q4_mtp_readout_with(
     dv_head: &str,
     dv_ids: &str,
 ) -> TensorId {
+    append_q4_mtp_readout_slots(gb, spec, r_out, pre_xn, apfx, 1, nvd, dv_head, dv_ids)[0]
+}
+
+/// Appends the MTP final hyper-connection mixer, LM head (or draft vocabulary), and argmax over
+/// `b >= 1` rows (`r_out {RW, b}`), returning one `Int32 {1}` token id per row.
+#[allow(clippy::too_many_arguments)]
+fn append_q4_mtp_readout_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    r_out: TensorId,
+    pre_xn: Option<TensorId>,
+    apfx: &str,
+    b: u64,
+    nvd: u64,
+    dv_head: &str,
+    dv_ids: &str,
+) -> Vec<TensorId> {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
     let (h_final, _) = match pre_xn {
-        Some(xn) => append_hc_read_from_xn(gb, xn, "mtp_F_hc_", apfx, hid, hc, lr, false, 1),
-        None => append_hc_read(gb, r_out, "mtp_F_hc_", apfx, hid, hc, lr, false, 1),
+        Some(xn) => append_hc_read_from_xn(gb, xn, "mtp_F_hc_", apfx, hid, hc, lr, false, b),
+        None => append_hc_read(gb, r_out, "mtp_F_hc_", apfx, hid, hc, lr, false, b),
     };
     let (lm_w, lm_rows) = if nvd > 0 {
         (dv_head, nvd)
@@ -426,28 +433,51 @@ fn append_q4_mtp_readout_with(
         lm_w,
         hid,
         lm_rows,
-        1,
+        b,
         &format!("{apfx}logits"),
     );
-    let li = gb.add_intermediate(format!("{apfx}tok_li"), SynDataType::Int32, &[1, 1]);
+    let li = gb.add_intermediate(format!("{apfx}tok_li"), SynDataType::Int32, &[1, b]);
     gb.op_argmax_bf16(format!("{apfx}argmax"), logits, li, 0);
-    let flat = gb.add_intermediate(format!("{apfx}tok_flat"), SynDataType::Int32, &[1]);
-    gb.op_reshape(format!("{apfx}tok_rs"), li, flat);
-    if nvd == 0 {
-        return flat;
+    let toks_1b = if nvd == 0 {
+        li
+    } else {
+        let flat = gb.add_intermediate(format!("{apfx}tok_flat"), SynDataType::Int32, &[b]);
+        gb.op_reshape(format!("{apfx}tok_rs"), li, flat);
+        let tab = gb.get_or_add_persistent_tensor(dv_ids, SynDataType::Int32, &[1, nvd]);
+        let o2 = gb.add_intermediate(format!("{apfx}dv_o2"), SynDataType::Int32, &[1, b]);
+        gb.add_node(
+            "gather_fwd_i32",
+            format!("{apfx}dvmap"),
+            &[tab, flat],
+            &[o2],
+            as_param_bytes(&GatherParams { axis: 1 }),
+        );
+        o2
+    };
+    if b == 1 {
+        let tok = gb.add_intermediate(format!("{apfx}tok"), SynDataType::Int32, &[1]);
+        gb.op_reshape(format!("{apfx}dv_rs"), toks_1b, tok);
+        vec![tok]
+    } else {
+        let widths = vec![1u64; b as usize];
+        let cols = split_slot_cols(
+            gb,
+            toks_1b,
+            SynDataType::Int32,
+            1,
+            &widths,
+            &format!("{apfx}tok_sp"),
+            |j| format!("{apfx}s{j}_tok_col"),
+        );
+        cols.into_iter()
+            .enumerate()
+            .map(|(j, col)| {
+                let tok = gb.add_intermediate(format!("{apfx}s{j}_tok"), SynDataType::Int32, &[1]);
+                gb.op_reshape(format!("{apfx}s{j}_tok_rs"), col, tok);
+                tok
+            })
+            .collect()
     }
-    let tab = gb.get_or_add_persistent_tensor(dv_ids, SynDataType::Int32, &[1, nvd]);
-    let o2 = gb.add_intermediate(format!("{apfx}dv_o2"), SynDataType::Int32, &[1, 1]);
-    gb.add_node(
-        "gather_fwd_i32",
-        format!("{apfx}dvmap"),
-        &[tab, flat],
-        &[o2],
-        as_param_bytes(&GatherParams { axis: 1 }),
-    );
-    let tok = gb.add_intermediate(format!("{apfx}tok"), SynDataType::Int32, &[1]);
-    gb.op_reshape(format!("{apfx}dv_rs"), o2, tok);
-    tok
 }
 
 /// Outputs of the in-place QSA front-end (projections + `attn_prep` + `qsa_prep`) for `M_`.
@@ -460,44 +490,48 @@ struct MtpQsaPrep {
     ibcache: TensorId,
 }
 
-/// Appends the MTP attention projections (`W_qg`, `W_k`, `W_v`, `W_iqk`), `gaudium_attn_prep`
-/// (in-place into `M_kcache`, `M_vcache`), and `gaudium_qsa_prep` (in-place into `M_ikcache`,
-/// `M_ibcache`) over `t` rows at `cursor`.
+/// Appends the MTP per-slot QSA cache prep (`gaudium_attn_prep` + `gaudium_qsa_prep`) from already
+/// projected `(qg, k, v, iqk)` tensors, sizing `M_ikcache` / `M_ibcache` to `q4_active_ctx(nch, lmax)`.
 #[allow(clippy::too_many_arguments)]
-fn append_q4_mtp_qsa_prep(
+fn append_q4_mtp_qsa_prep_projected(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
-    x: TensorId,
+    qg: TensorId,
+    k: TensorId,
+    v: TensorId,
+    iqk: TensorId,
     cursor: TensorId,
     rope_c: TensorId,
     rope_s: TensorId,
+    cache_pfx: &str,
     spfx: &str,
     t: u64,
     nch: u64,
     lmax: u64,
 ) -> MtpQsaPrep {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
-    let hid = spec.hidden;
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
     let gq = crate::core::qwen4::attn_group(nh, nkv);
-    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, q4.indexer_head_dim)
-        .expect("QSA indexer dims are checked at load");
     let id = q4.indexer_head_dim;
-    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
+    let act_ctx = q4_active_ctx(nch, lmax);
+    let nb = crate::core::qwen4::qsa_partition(act_ctx, q4.indexer_compress_ratio).0;
     let cache_b = nkv * nch;
-
-    let qg = add_linear_bf16_interm(gb, x, "M_W_qg", hid, spec.qg_dim(), t, &format!("{spfx}qg"));
-    let k = add_linear_bf16_interm(gb, x, "M_W_k", hid, spec.kv_dim(), t, &format!("{spfx}k"));
-    let v = add_linear_bf16_interm(gb, x, "M_W_v", hid, spec.kv_dim(), t, &format!("{spfx}v"));
-    let iqk = add_linear_bf16_interm(gb, x, "M_W_iqk", hid, iqk_dim, t, &format!("{spfx}iqk"));
 
     let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", SynDataType::Float, &[dh]);
     let kn_w = gb.get_or_add_persistent_tensor("M_kn_w", SynDataType::Float, &[dh]);
     let qb = gb.add_intermediate(format!("{spfx}qb"), SynDataType::Bf16, &[dh, gq * t, nkv]);
-    let kcache = gb.add_persistent_tensor("M_kcache", SynDataType::Bf16, &[dh, KV_CHUNK, cache_b]);
-    let vcache = gb.add_persistent_tensor("M_vcache", SynDataType::Bf16, &[dh, KV_CHUNK, cache_b]);
+    let kcache = gb.add_persistent_tensor(
+        format!("{cache_pfx}M_kcache"),
+        SynDataType::Bf16,
+        &[dh, KV_CHUNK, cache_b],
+    );
+    let vcache = gb.add_persistent_tensor(
+        format!("{cache_pfx}M_vcache"),
+        SynDataType::Bf16,
+        &[dh, KV_CHUNK, cache_b],
+    );
     gb.mark_kept(kcache);
     gb.mark_kept(vcache);
     let zero_coff = u32_params(&[0u32]);
@@ -516,8 +550,16 @@ fn append_q4_mtp_qsa_prep(
         SynDataType::Bf16,
         &[id, q4.indexer_n_heads * t],
     );
-    let ikcache = gb.add_persistent_tensor("M_ikcache", SynDataType::Bf16, &[id, lmax]);
-    let ibcache = gb.add_persistent_tensor("M_ibcache", SynDataType::Bf16, &[id, nb]);
+    let ikcache = gb.add_persistent_tensor(
+        format!("{cache_pfx}M_ikcache"),
+        SynDataType::Bf16,
+        &[id, act_ctx],
+    );
+    let ibcache = gb.add_persistent_tensor(
+        format!("{cache_pfx}M_ibcache"),
+        SynDataType::Bf16,
+        &[id, nb],
+    );
     gb.mark_kept(ikcache);
     gb.mark_kept(ibcache);
     gb.add_node(
@@ -538,16 +580,51 @@ fn append_q4_mtp_qsa_prep(
     }
 }
 
-/// Finishes `M_W_o` + HC write + `M_mhc` + MoE + HC write (fusing with `mtp_F_hc_norm_w`) on 1 row,
-/// returning `(r_mtp_out {RW, 1}, opt_next_xn)`.
+/// Appends the MTP attention projections (`W_qg`, `W_k`, `W_v`, `W_iqk`), `gaudium_attn_prep`,
+/// and `gaudium_qsa_prep` over `t` rows at `cursor` (single-slot caches).
 #[allow(clippy::too_many_arguments)]
-fn append_q4_mtp_layer_tail_t1(
+fn append_q4_mtp_qsa_prep(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x: TensorId,
+    cursor: TensorId,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    spfx: &str,
+    t: u64,
+    nch: u64,
+    lmax: u64,
+) -> MtpQsaPrep {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(
+        q4.indexer_n_heads,
+        q4.indexer_kv_heads,
+        q4.indexer_head_dim,
+    )
+    .expect("QSA indexer dims are checked at load");
+
+    let qg = add_linear_bf16_interm(gb, x, "M_W_qg", hid, spec.qg_dim(), t, &format!("{spfx}qg"));
+    let k = add_linear_bf16_interm(gb, x, "M_W_k", hid, spec.kv_dim(), t, &format!("{spfx}k"));
+    let v = add_linear_bf16_interm(gb, x, "M_W_v", hid, spec.kv_dim(), t, &format!("{spfx}v"));
+    let iqk = add_linear_bf16_interm(gb, x, "M_W_iqk", hid, iqk_dim, t, &format!("{spfx}iqk"));
+
+    append_q4_mtp_qsa_prep_projected(
+        gb, spec, qg, k, v, iqk, cursor, rope_c, rope_s, "", spfx, t, nch, lmax,
+    )
+}
+
+/// Finishes `M_W_o` + HC write + `M_mhc` + MoE + HC write (fusing with `mtp_F_hc_norm_w`) on
+/// `b >= 1` rows, returning `(r_mtp_out {RW, b}, opt_next_xn)`.
+#[allow(clippy::too_many_arguments)]
+fn append_q4_mtp_layer_tail(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     r_in: TensorId,
     inj_attn: TensorId,
     core: TensorId,
     apfx: &str,
+    b: u64,
 ) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -562,7 +639,7 @@ fn append_q4_mtp_layer_tail_t1(
         "M_W_o",
         spec.n_heads * spec.head_dim,
         hid,
-        1,
+        b,
         &format!("{apfx}attn"),
     );
     let (r_mid, mhc_xn) = if fuse_hc {
@@ -578,7 +655,7 @@ fn append_q4_mtp_layer_tail_t1(
             &format!("{apfx}mhc_xn"),
             hid,
             hc,
-            1,
+            b,
         );
         (rm, Some(xn))
     } else {
@@ -591,7 +668,7 @@ fn append_q4_mtp_layer_tail_t1(
             &format!("{apfx}r_mid"),
             false,
             rw,
-            1,
+            b,
         );
         (rm, None)
     };
@@ -606,7 +683,7 @@ fn append_q4_mtp_layer_tail_t1(
             hc,
             lr,
             true,
-            1,
+            b,
         ),
         None => append_hc_read(
             gb,
@@ -617,10 +694,10 @@ fn append_q4_mtp_layer_tail_t1(
             hc,
             lr,
             true,
-            1,
+            b,
         ),
     };
-    let mlp_out = append_moe_sublayer(gb, spec, x_mlp, "M_", apfx, 1, true, MOE_GROUP_ROWS, true);
+    let mlp_out = append_moe_sublayer(gb, spec, x_mlp, "M_", apfx, b, true, MOE_GROUP_ROWS, true);
     let inj_mlp = inj_mlp.expect("mlp HC combine");
     if fuse_hc {
         let (r_out, f_xn) = append_hc_write_norm(
@@ -635,7 +712,7 @@ fn append_q4_mtp_layer_tail_t1(
             &format!("{apfx}F_xn"),
             hid,
             hc,
-            1,
+            b,
         );
         (r_out, Some(f_xn))
     } else {
@@ -648,30 +725,32 @@ fn append_q4_mtp_layer_tail_t1(
             &format!("{apfx}R_out"),
             false,
             rw,
-            1,
+            b,
         );
         (r_out, None)
     }
 }
 
-/// Output of one recursive MTP draft pass.
-struct RecDraftOut {
-    r_out: TensorId,
-    tok: TensorId,
+/// Outputs of the fresh-window QSA attention pass for one MTP draft slot (`t = 1`).
+struct RecQsaSlotOut {
+    core: TensorId,
     kf: TensorId,
     vf: TensorId,
     ikf: TensorId,
 }
 
-/// Appends one recursive MTP draft pass (`t = 1`) using fresh-window QSA attention:
-/// reads committed history `< big_cursor` from `(kcache, vcache, ibcache)` with QSA mode-1
-/// top-K selection and attends to this step's earlier drafts in `(kf_in, vf_in)` (slots `0..=slot`).
+/// Runs one slot's fresh-window QSA attention pass (`t = 1`) from prepped projections `(qg, k, v,
+/// iqk)` against committed history `< big_cursor` in `(kcache, vcache, ibcache)` and earlier
+/// fresh drafts `(kf_in, vf_in, ikf_in)` at `slot`, returning `core {nh*dh, 1}` + updated
+/// fresh windows `(kf, vf, ikf)`.
 #[allow(clippy::too_many_arguments)]
-fn append_q4_mtp_rec_draft(
+fn append_q4_mtp_rec_qsa_slot(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
-    prev_r: TensorId,
-    prev_tok: TensorId,
+    qg: TensorId,
+    k: TensorId,
+    v: TensorId,
+    iqk: TensorId,
     kf_in: TensorId,
     vf_in: TensorId,
     ikf_in: TensorId,
@@ -687,49 +766,22 @@ fn append_q4_mtp_rec_draft(
     rope_s: TensorId,
     nch: u64,
     lmax: u64,
-    nvd: u64,
-) -> RecDraftOut {
+) -> RecQsaSlotOut {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
-    let hid = spec.hidden;
-    let hc = q4.hc_count;
-    let lr = q4.hc_lowrank;
     let nh = spec.n_heads;
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
     let gq = crate::core::qwen4::attn_group(nh, nkv);
     let id = q4.indexer_head_dim;
-    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, id)
-        .expect("QSA indexer dims are checked at load");
     let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
-    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
-    let nw = lmax.div_ceil(2048);
+    let act_ctx = q4_active_ctx(nch, lmax);
+    let nb = crate::core::qwen4::qsa_partition(act_ctx, q4.indexer_compress_ratio).0;
+    let nw = act_ctx.div_ceil(2048);
     let nf = Q4_MTP_FRESH_SLOTS;
     let cache_b = nkv * nch;
 
-    let table =
-        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
     let zero = gb.get_or_add_persistent_tensor("mtp_zero", SynDataType::Int32, &[1]);
     let fpos = gb.get_or_add_persistent_tensor("mtp_fpos", SynDataType::Int32, &[nf]);
-
-    let e = gb.add_intermediate(format!("{apfx}e"), SynDataType::Bf16, &[hid, 1]);
-    gb.op_gather_bf16(format!("{apfx}embed"), table, prev_tok, e, 1);
-    let r_in = append_q4_mtp_fuse(gb, spec, e, prev_r, apfx, 1);
-
-    let (x_attn, inj_attn) = append_hc_read(
-        gb,
-        r_in,
-        "M_ahc_",
-        &format!("{apfx}ahc_"),
-        hid,
-        hc,
-        lr,
-        true,
-        1,
-    );
-    let qg = add_linear_bf16_interm(gb, x_attn, "M_W_qg", hid, spec.qg_dim(), 1, &format!("{apfx}qg"));
-    let k = add_linear_bf16_interm(gb, x_attn, "M_W_k", hid, spec.kv_dim(), 1, &format!("{apfx}k"));
-    let v = add_linear_bf16_interm(gb, x_attn, "M_W_v", hid, spec.kv_dim(), 1, &format!("{apfx}v"));
-    let iqk = add_linear_bf16_interm(gb, x_attn, "M_W_iqk", hid, iqk_dim, 1, &format!("{apfx}iqk"));
 
     // 1. Fresh-window KV prep (copies kf_in/vf_in and writes `slot`)
     let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", SynDataType::Float, &[dh]);
@@ -813,7 +865,7 @@ fn append_q4_mtp_rec_draft(
     let aof = gb.add_intermediate(format!("{apfx}ao_f"), SynDataType::Float, &[dh, gq, nkv]);
     gb.op_batch_gemm(format!("{apfx}pv_f"), pf, vf, aof, false, false);
 
-    // 5. Combine big-cache and fresh-window partials + output gate
+    // 5. Combine big-cache and fresh-window partials + output gate -> core {NH*DH, 1}
     let ao = gb.add_intermediate(format!("{apfx}ao"), SynDataType::Float, &[dh, gq, nkv]);
     gb.add_node(
         "gaudium_attn_combine",
@@ -824,27 +876,10 @@ fn append_q4_mtp_rec_draft(
     );
     let core = gb.add_intermediate(format!("{apfx}core"), SynDataType::Bf16, &[nh * dh, 1]);
     gb.add_node("gaudium_attn_post_f32", format!("{apfx}attn_post"), &[ao, qg], &[core], &[]);
-
-    // 6. W_o + HC + MoE + final HC mixer + readout
-    let (r_out, f_xn) = append_q4_mtp_layer_tail_t1(
-        gb,
-        spec,
-        r_in,
-        inj_attn.expect("attn HC combine"),
-        core,
-        apfx,
-    );
-    let tok = append_q4_mtp_readout(gb, spec, r_out, f_xn, &format!("{apfx}F_"), nvd);
-    RecDraftOut {
-        r_out,
-        tok,
-        kf,
-        vf,
-        ikf,
-    }
+    RecQsaSlotOut { core, kf, vf, ikf }
 }
 
-/// Runs `kd - 1` recursive drafts starting from `(r1, d1)` at `pos_cursor` / `big_cursor`.
+/// Runs `kd - 1` recursive drafts for `b = 1` starting from `(r1, d1)` at `pos_cursor` / `big_cursor`.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_mtp_rec_chain(
     gb: &mut GraphBuilder,
@@ -863,59 +898,182 @@ fn append_q4_mtp_rec_chain(
     lmax: u64,
     nvd: u64,
 ) -> Vec<TensorId> {
-    let mut drafts = vec![d1];
+    let mut per_slot = append_q4_mtp_rec_chain_slots(
+        gb,
+        spec,
+        r1,
+        &[d1],
+        &[String::new()],
+        &[pos_cursor],
+        &[big_cursor],
+        kd,
+        &[(kcache, vcache, ibcache)],
+        rope_c,
+        rope_s,
+        nch,
+        lmax,
+        nvd,
+    );
+    per_slot.pop().expect("single slot drafts")
+}
+
+/// Batched `kd - 1` recursive MTP draft passes across `b >= 1` slots: shares `embed_table`,
+/// `mtp_W_fc_*`, `M_ahc`, `M_W_qg/k/v/iqk`, `M_W_o`, `M_` routed MoE, `mtp_F_hc`, and LM head
+/// once per draft step across all `b` rows while keeping per-slot fresh QSA windows and `M_*cache`.
+/// Returns `drafts[j] = [d1_j, ..., d_{kd}_j]`.
+#[allow(clippy::too_many_arguments)]
+fn append_q4_mtp_rec_chain_slots(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    r1_all: TensorId,
+    d1s: &[TensorId],
+    pfxs: &[String],
+    pos_cursors: &[TensorId],
+    big_cursors: &[TensorId],
+    kd: u64,
+    caches: &[(TensorId, TensorId, TensorId)],
+    rope_c: TensorId,
+    rope_s: TensorId,
+    nch: u64,
+    lmax: u64,
+    nvd: u64,
+) -> Vec<Vec<TensorId>> {
+    let b = d1s.len() as u64;
+    let mut drafts: Vec<Vec<TensorId>> = d1s.iter().map(|&d1| vec![d1]).collect();
     if kd < 2 {
         return drafts;
     }
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let hc = q4.hc_count;
+    let lr = q4.hc_lowrank;
+    let nh = spec.n_heads;
+    let dh = spec.head_dim;
+    let id = q4.indexer_head_dim;
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(q4.indexer_n_heads, q4.indexer_kv_heads, id)
+        .expect("QSA indexer dims are checked at load");
     let nf = Q4_MTP_FRESH_SLOTS;
-    let mut kf = gb.get_or_add_persistent_tensor(
+
+    let fz_k = gb.get_or_add_persistent_tensor(
         "mtp_fz_k",
         SynDataType::Bf16,
         &[spec.head_dim, nf, spec.n_kv_heads],
     );
-    let mut vf = gb.get_or_add_persistent_tensor(
+    let fz_v = gb.get_or_add_persistent_tensor(
         "mtp_fz_v",
         SynDataType::Bf16,
         &[spec.head_dim, nf, spec.n_kv_heads],
     );
-    let mut ikf = gb.get_or_add_persistent_tensor(
-        "mtp_fz_ik",
-        SynDataType::Bf16,
-        &[q4.indexer_head_dim, nf],
-    );
-    let mut prev_r = r1;
-    let mut prev_tok = d1;
+    let fz_ik = gb.get_or_add_persistent_tensor("mtp_fz_ik", SynDataType::Bf16, &[id, nf]);
+    let table =
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+
+    let mut fresh: Vec<(TensorId, TensorId, TensorId)> = vec![(fz_k, fz_v, fz_ik); b as usize];
+    let mut prev_r = r1_all;
+    let mut prev_toks: Vec<TensorId> = d1s.to_vec();
+    let widths = vec![1u64; b as usize];
+
     for d in 2..=kd {
         let off = (d - 2) as u32;
-        let out = append_q4_mtp_rec_draft(
+        let dpfx = format!("Md{d}_");
+        let prev_tok_ids = if b == 1 {
+            prev_toks[0]
+        } else {
+            let cat = gb.add_intermediate(format!("{dpfx}prev_toks"), SynDataType::Int32, &[b]);
+            gb.op_concat(format!("{dpfx}ptok_cat"), &prev_toks, cat, 0);
+            cat
+        };
+        let e = gb.add_intermediate(format!("{dpfx}e"), SynDataType::Bf16, &[hid, b]);
+        gb.op_gather_bf16(format!("{dpfx}embed"), table, prev_tok_ids, e, 1);
+        let r_in = append_q4_mtp_fuse(gb, spec, e, prev_r, &dpfx, b);
+        let (x_attn, inj_attn) =
+            append_hc_read(gb, r_in, "M_ahc_", &format!("{dpfx}ahc_"), hid, hc, lr, true, b);
+
+        let qg = add_linear_bf16_interm(gb, x_attn, "M_W_qg", hid, spec.qg_dim(), b, &format!("{dpfx}qg"));
+        let k = add_linear_bf16_interm(gb, x_attn, "M_W_k", hid, spec.kv_dim(), b, &format!("{dpfx}k"));
+        let v = add_linear_bf16_interm(gb, x_attn, "M_W_v", hid, spec.kv_dim(), b, &format!("{dpfx}v"));
+        let iqk = add_linear_bf16_interm(gb, x_attn, "M_W_iqk", hid, iqk_dim, b, &format!("{dpfx}iqk"));
+
+        let (qgs, ks, vs, iqks) = if b == 1 {
+            (vec![qg], vec![k], vec![v], vec![iqk])
+        } else {
+            (
+                split_slot_cols(gb, qg, SynDataType::Bf16, spec.qg_dim(), &widths, &format!("{dpfx}qg"), |j| format!("{}{dpfx}qg", pfxs[j])),
+                split_slot_cols(gb, k, SynDataType::Bf16, spec.kv_dim(), &widths, &format!("{dpfx}k"), |j| format!("{}{dpfx}k", pfxs[j])),
+                split_slot_cols(gb, v, SynDataType::Bf16, spec.kv_dim(), &widths, &format!("{dpfx}v"), |j| format!("{}{dpfx}v", pfxs[j])),
+                split_slot_cols(gb, iqk, SynDataType::Bf16, iqk_dim, &widths, &format!("{dpfx}iqk"), |j| format!("{}{dpfx}iqk", pfxs[j])),
+            )
+        };
+
+        let mut cores = Vec::with_capacity(b as usize);
+        for j in 0..b as usize {
+            let sp = format!("{}{dpfx}", pfxs[j]);
+            let (kf_in, vf_in, ikf_in) = fresh[j];
+            let (kc, vc, ibc) = caches[j];
+            let out = append_q4_mtp_rec_qsa_slot(
+                gb,
+                spec,
+                qgs[j],
+                ks[j],
+                vs[j],
+                iqks[j],
+                kf_in,
+                vf_in,
+                ikf_in,
+                pos_cursors[j],
+                big_cursors[j],
+                off,
+                off,
+                &sp,
+                kc,
+                vc,
+                ibc,
+                rope_c,
+                rope_s,
+                nch,
+                lmax,
+            );
+            fresh[j] = (out.kf, out.vf, out.ikf);
+            cores.push(out.core);
+        }
+
+        let core_all = if b == 1 {
+            cores[0]
+        } else {
+            cat_slot_cols(
+                gb,
+                &cores,
+                SynDataType::Bf16,
+                &[nh * dh, b],
+                1,
+                &format!("{dpfx}core_cat"),
+            )
+        };
+        let (r_out, f_xn) = append_q4_mtp_layer_tail(
             gb,
             spec,
-            prev_r,
-            prev_tok,
-            kf,
-            vf,
-            ikf,
-            pos_cursor,
-            big_cursor,
-            off,
-            off,
-            &format!("Md{d}_"),
-            kcache,
-            vcache,
-            ibcache,
-            rope_c,
-            rope_s,
-            nch,
-            lmax,
-            nvd,
+            r_in,
+            inj_attn.expect("attn HC combine"),
+            core_all,
+            &dpfx,
+            b,
         );
-        prev_r = out.r_out;
-        prev_tok = out.tok;
-        kf = out.kf;
-        vf = out.vf;
-        ikf = out.ikf;
-        drafts.push(out.tok);
+        let toks = append_q4_mtp_readout_slots(
+            gb,
+            spec,
+            r_out,
+            f_xn,
+            &format!("{dpfx}F_"),
+            b,
+            nvd,
+            "mtp_W_lmd",
+            "mtp_dv_ids",
+        );
+        for j in 0..b as usize {
+            drafts[j].push(toks[j]);
+        }
+        prev_r = r_out;
+        prev_toks = toks;
     }
     drafts
 }
@@ -1069,6 +1227,7 @@ pub fn build_q4_mtp_first_graph_with_head(
         "M_",
         "mf_",
         1,
+        nch,
         lmax,
     );
     let fuse_hc = hc_comb_norm_ok(hid, hc);
@@ -1170,38 +1329,38 @@ pub fn build_q4_mtp_first_graph_with_head(
     gb
 }
 
-/// Appends 1-row MTP catch-up (`t` rows QSA prep + gathered sparse core, then pick accepted row
-/// `a_out` for `M_W_o`, MoE, final HC mixer, and readout), returning `(r1, d1, kcache, vcache, ibcache)`.
+/// Multi-slot MTP catch-up (`r_last {RW, total_rows}` across `slots`): writes per-slot
+/// `M_kcache/vcache/ikcache/ibcache` and computes QSA `core_j`, picks each slot's accepted row
+/// `a_out`, then batches `M_W_o`, `M_` routed MoE, `mtp_F_hc`, and readout once across `b` rows.
+/// Returns `(r1_all {RW, b}, d1s, per_slot_caches)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn append_q4_mtp_catchup_d1(
+pub(super) fn append_q4_mtp_catchup_slots(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     r_last: TensorId,
-    tokens: TensorId,
-    cursor: TensorId,
-    a_out: TensorId,
-    t: u64,
+    slots: &[Q4SpecSlotOut],
     nch: u64,
     lmax: u64,
     nvd: u64,
     dv_head: &str,
     dv_ids: &str,
-) -> (TensorId, TensorId, TensorId, TensorId, TensorId) {
+) -> (TensorId, Vec<TensorId>, Vec<(TensorId, TensorId, TensorId)>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
     let nh = spec.n_heads;
-    let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
-    let gq = crate::core::qwen4::attn_group(nh, nkv);
-    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
-    let g_slots = crate::core::qwen4::qsa_gather_slots_checked(nblk).expect("QSA gather slots");
-    let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
-    let nw = lmax.div_ceil(2048);
-    let nbw = nb.div_ceil(2048);
-    let bt = nkv * t;
+    let iqk_dim = crate::core::qwen4::qsa_proj_dim(
+        q4.indexer_n_heads,
+        q4.indexer_kv_heads,
+        q4.indexer_head_dim,
+    )
+    .expect("QSA indexer dims are checked at load");
+    let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
+    let total_rows = packed_rows(&widths);
+    let b = slots.len() as u64;
 
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
@@ -1209,90 +1368,152 @@ pub(super) fn append_q4_mtp_catchup_d1(
     let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
     let zero = gb.get_or_add_persistent_tensor("mtp_zero", SynDataType::Int32, &[1]);
 
-    // 1. MTP catch-up across all `t` verified rows: write K/V/indexer caches and compute QSA `core`
-    let c_ids = gb.add_intermediate("mtp_c_ids", SynDataType::Int32, &[t]);
-    gb.add_node("gaudium_sel", "mtp_c_ids_sel", &[tokens, zero], &[c_ids], &[]);
-    let e = gb.add_intermediate("Mc_e", SynDataType::Bf16, &[hid, t]);
-    gb.op_gather_bf16("Mc_embed", table, c_ids, e, 1);
-    let r_mtp_in = append_q4_mtp_fuse(gb, spec, e, r_last, "Mc_", t);
-    let (x_attn, inj_attn) =
-        append_hc_read(gb, r_mtp_in, "M_ahc_", "Mc_ahc_", hid, hc, lr, true, t);
-    let prep = append_q4_mtp_qsa_prep(
-        gb, spec, x_attn, cursor, rope_c, rope_s, "Mc_", t, nch, lmax,
-    );
-
-    // Gathered QSA sparse core up through `gaudium_attn_post_f32` -> 2D `core {nh*dh, t}`.
-    let isc = gb.add_intermediate("Mc_isc", SynDataType::Float, &[nb, q4.indexer_n_heads * t]);
-    gb.op_gemm("Mc_qsa_dot", prep.qi, prep.ibcache, isc, false, true);
-    let iss = gb.add_intermediate("Mc_iss", SynDataType::Float, &[nb, t]);
-    let qsa_sel_params = u32_params(&[0u32, 0u32, nblk as u32]);
-    gb.add_node(
-        "gaudium_qsa_score",
-        "Mc_qsa_score",
-        &[isc, cursor, cursor],
-        &[iss],
-        &qsa_sel_params,
-    );
-    let qsel = gb.add_intermediate("Mc_qsel", SynDataType::Int32, &[64, nw, t]);
-    let qbm = gb.add_intermediate("Mc_qbm", SynDataType::Int32, &[64, nbw, t]);
-    gb.add_node(
-        "gaudium_qsa_select",
-        "Mc_qsa_select",
-        &[iss, cursor, cursor],
-        &[qsel, qbm],
-        &qsa_sel_params,
-    );
-    let q2 = gb.add_intermediate("Mc_q2", SynDataType::Bf16, &[dh, gq, bt]);
-    let kg = gb.add_intermediate("Mc_kg", SynDataType::Bf16, &[dh, g_slots, bt]);
-    let vg = gb.add_intermediate("Mc_vg", SynDataType::Bf16, &[dh, g_slots, bt]);
-    gb.add_node(
-        "gaudium_qsa_gather",
-        "Mc_qsa_gather",
-        &[prep.qb, prep.kcache, prep.vcache, qbm, cursor],
-        &[q2, kg, vg],
-        &u32_params(&[0u32, nblk as u32]),
-    );
-    let scores = gb.add_intermediate("Mc_scores", SynDataType::Float, &[g_slots, gq, bt]);
-    gb.op_batch_gemm("Mc_qk", q2, kg, scores, false, true);
-    let pm = gb.add_intermediate("Mc_P", SynDataType::Bf16, &[g_slots, gq, bt]);
-    let stats = gb.add_intermediate("Mc_stats", SynDataType::Float, &[64, 2, gq, bt]);
-    gb.add_node(
-        "gaudium_qsa_sp_softmax",
-        "Mc_qsa_soft",
-        &[scores, cursor],
-        &[pm, stats],
-        &u32_params(&[t as u32, 0u32, nblk as u32]),
-    );
-    let ao_part = gb.add_intermediate("Mc_ao_part", SynDataType::Float, &[dh, gq, bt]);
-    gb.op_batch_gemm("Mc_pv", pm, vg, ao_part, false, false);
-    let ao = gb.add_intermediate("Mc_ao", SynDataType::Float, &[dh, gq * t, nkv]);
-    gb.add_node(
-        "gaudium_qsa_sp_out",
-        "Mc_qsa_out",
-        &[ao_part, stats, cursor],
-        &[ao],
-        &u32_params(&[t as u32, 0u32, 0u32]),
-    );
-    let core = gb.add_intermediate("Mc_core", SynDataType::Bf16, &[nh * dh, t]);
-    gb.add_node("gaudium_attn_post_f32", "Mc_attn_post", &[ao, prep.qg], &[core], &[]);
-
-    // 2. Pick only the accepted row `a_out` before `M_W_o`, MoE, final HC mixer, and LM head
-    let inj_attn = inj_attn.expect("attn HC combine");
-    let (r_a, inj_a, core_a) = if t > 1 {
-        let ra = gb.add_intermediate("Mc_r_a", SynDataType::Bf16, &[rw, 1]);
-        gb.op_gather_bf16("Mc_r_pick", r_mtp_in, a_out, ra, 1);
-        let ia = gb.add_intermediate("Mc_inj_a", SynDataType::Bf16, &[hc, 1]);
-        gb.op_gather_bf16("Mc_inj_pick", inj_attn, a_out, ia, 1);
-        let ca = gb.add_intermediate("Mc_core_a", SynDataType::Bf16, &[nh * dh, 1]);
-        gb.op_gather_bf16("Mc_core_pick", core, a_out, ca, 1);
-        (ra, ia, ca)
+    // 1. Gather next tokens across all verified rows of every slot, fuse with `r_last`, read HC
+    let c_ids_all = if b == 1 {
+        let sl = &slots[0];
+        let c_ids = gb.add_intermediate("mtp_c_ids", SynDataType::Int32, &[sl.t]);
+        gb.add_node("gaudium_sel", "mtp_c_ids_sel", &[sl.tokens, zero], &[c_ids], &[]);
+        c_ids
     } else {
-        (r_mtp_in, inj_attn, core)
+        let parts: Vec<TensorId> = slots
+            .iter()
+            .map(|sl| {
+                let c_ids =
+                    gb.add_intermediate(format!("{}mtp_c_ids", sl.pfx), SynDataType::Int32, &[sl.t]);
+                gb.add_node(
+                    "gaudium_sel",
+                    format!("{}mtp_c_ids_sel", sl.pfx),
+                    &[sl.tokens, zero],
+                    &[c_ids],
+                    &[],
+                );
+                c_ids
+            })
+            .collect();
+        let cat = gb.add_intermediate("mtp_c_ids_all", SynDataType::Int32, &[total_rows]);
+        gb.op_concat("mtp_c_ids_cat", &parts, cat, 0);
+        cat
+    };
+    let e_all = gb.add_intermediate("Mc_e", SynDataType::Bf16, &[hid, total_rows]);
+    gb.op_gather_bf16("Mc_embed", table, c_ids_all, e_all, 1);
+    let r_mtp_in_all = append_q4_mtp_fuse(gb, spec, e_all, r_last, "Mc_", total_rows);
+    let (x_attn_all, inj_attn_all) =
+        append_hc_read(gb, r_mtp_in_all, "M_ahc_", "Mc_ahc_", hid, hc, lr, true, total_rows);
+    let inj_attn_all = inj_attn_all.expect("attn HC combine");
+
+    // 2. Project Q/K/V/IQK once across all `total_rows`, then prep & run QSA core per slot
+    let qg_all =
+        add_linear_bf16_interm(gb, x_attn_all, "M_W_qg", hid, spec.qg_dim(), total_rows, "Mc_qg");
+    let k_all =
+        add_linear_bf16_interm(gb, x_attn_all, "M_W_k", hid, spec.kv_dim(), total_rows, "Mc_k");
+    let v_all =
+        add_linear_bf16_interm(gb, x_attn_all, "M_W_v", hid, spec.kv_dim(), total_rows, "Mc_v");
+    let iqk_all =
+        add_linear_bf16_interm(gb, x_attn_all, "M_W_iqk", hid, iqk_dim, total_rows, "Mc_iqk");
+
+    let (qgs, ks, vs, iqks, r_ins, injs) = if b == 1 {
+        (
+            vec![qg_all],
+            vec![k_all],
+            vec![v_all],
+            vec![iqk_all],
+            vec![r_mtp_in_all],
+            vec![inj_attn_all],
+        )
+    } else {
+        (
+            split_slot_cols(gb, qg_all, SynDataType::Bf16, spec.qg_dim(), &widths, "Mc_qg", |j| format!("{}Mc_qg", slots[j].pfx)),
+            split_slot_cols(gb, k_all, SynDataType::Bf16, spec.kv_dim(), &widths, "Mc_k", |j| format!("{}Mc_k", slots[j].pfx)),
+            split_slot_cols(gb, v_all, SynDataType::Bf16, spec.kv_dim(), &widths, "Mc_v", |j| format!("{}Mc_v", slots[j].pfx)),
+            split_slot_cols(gb, iqk_all, SynDataType::Bf16, iqk_dim, &widths, "Mc_iqk", |j| format!("{}Mc_iqk", slots[j].pfx)),
+            split_slot_cols(gb, r_mtp_in_all, SynDataType::Bf16, rw, &widths, "Mc_rin", |j| format!("{}Mc_rin", slots[j].pfx)),
+            split_slot_cols(gb, inj_attn_all, SynDataType::Bf16, hc, &widths, "Mc_inj", |j| format!("{}Mc_inj", slots[j].pfx)),
+        )
     };
 
-    let (r1, f_xn) = append_q4_mtp_layer_tail_t1(gb, spec, r_a, inj_a, core_a, "Mc_");
-    let d1 = append_q4_mtp_readout_with(gb, spec, r1, f_xn, "Mc_F_", nvd, dv_head, dv_ids);
-    (r1, d1, prep.kcache, prep.vcache, prep.ibcache)
+    let mut caches = Vec::with_capacity(slots.len());
+    let mut r_as = Vec::with_capacity(slots.len());
+    let mut inj_as = Vec::with_capacity(slots.len());
+    let mut core_as = Vec::with_capacity(slots.len());
+    for (j, sl) in slots.iter().enumerate() {
+        let ssp = format!("{}Mc_", sl.pfx);
+        let prep = append_q4_mtp_qsa_prep_projected(
+            gb,
+            spec,
+            qgs[j],
+            ks[j],
+            vs[j],
+            iqks[j],
+            sl.cursor,
+            rope_c,
+            rope_s,
+            &sl.pfx,
+            &ssp,
+            sl.t,
+            nch,
+            lmax,
+        );
+        let core = append_q4_qsa_core_pre_wo(
+            gb,
+            spec,
+            prep.qb,
+            prep.qi,
+            prep.qg,
+            prep.kcache,
+            prep.vcache,
+            prep.ibcache,
+            sl.cursor,
+            0,
+            &ssp,
+            sl.t,
+            nch,
+            lmax,
+        );
+        let (ra, ia, ca) = if sl.t > 1 {
+            let ra = gb.add_intermediate(format!("{ssp}r_a"), SynDataType::Bf16, &[rw, 1]);
+            gb.op_gather_bf16(format!("{ssp}r_pick"), r_ins[j], sl.a_out, ra, 1);
+            let ia = gb.add_intermediate(format!("{ssp}inj_a"), SynDataType::Bf16, &[hc, 1]);
+            gb.op_gather_bf16(format!("{ssp}inj_pick"), injs[j], sl.a_out, ia, 1);
+            let ca = gb.add_intermediate(format!("{ssp}core_a"), SynDataType::Bf16, &[nh * dh, 1]);
+            gb.op_gather_bf16(format!("{ssp}core_pick"), core, sl.a_out, ca, 1);
+            (ra, ia, ca)
+        } else {
+            (r_ins[j], injs[j], core)
+        };
+        caches.push((prep.kcache, prep.vcache, prep.ibcache));
+        r_as.push(ra);
+        inj_as.push(ia);
+        core_as.push(ca);
+    }
+
+    // 3. Batch accepted rows across all slots through M_W_o, M_ MoE, mtp_F_hc, and readout
+    let (r_b, inj_b, core_b) = if b == 1 {
+        (r_as[0], inj_as[0], core_as[0])
+    } else {
+        (
+            cat_slot_cols(gb, &r_as, SynDataType::Bf16, &[rw, b], 1, "Mc_r_b"),
+            cat_slot_cols(gb, &inj_as, SynDataType::Bf16, &[hc, b], 1, "Mc_inj_b"),
+            cat_slot_cols(gb, &core_as, SynDataType::Bf16, &[nh * dh, b], 1, "Mc_core_b"),
+        )
+    };
+    let (r1_all, f_xn) = append_q4_mtp_layer_tail(gb, spec, r_b, inj_b, core_b, "Mc_", b);
+    let d1s = append_q4_mtp_readout_slots(gb, spec, r1_all, f_xn, "Mc_F_", b, nvd, dv_head, dv_ids);
+    (r1_all, d1s, caches)
+}
+
+/// Canonical recipe name for a solo or batched native MTP speculative verify + draft step.
+pub fn q4_spec_mtp_step_name(
+    widths: &[u64],
+    nch: u64,
+    kd: u64,
+    nvd: u64,
+    replay: bool,
+    fp8: bool,
+) -> String {
+    let rp = if replay { "r" } else { "" };
+    let wtag = q4_widths_tag(widths);
+    let fp8_tag = if fp8 { "_fp8" } else { "" };
+    format!("g_q4_spec_mtp{rp}_{wtag}_D{kd}_V{nvd}_C{nch}{fp8_tag}")
 }
 
 /// Monolithic speculative verify + native MTP catch-up + recursive draft step (`T = k + 1`
@@ -1309,25 +1530,59 @@ pub fn build_q4_spec_mtp_step_graph_with(
     gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_mtp_T{t}_D{kd}_V{nvd}_C{nch}{fp8_tag}"));
+    build_q4_spec_mtp_step_graph_slots(
+        spec,
+        lmax,
+        nch,
+        &[t],
+        kd,
+        ns,
+        nvd,
+        gdn_fast,
+        false,
+        elf_hashes,
+    )
+}
+
+/// Multi-slot (and optional GDN-replay) native MTP speculative verify + batched catch-up +
+/// batched recursive fresh-window QSA drafting step across `widths`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_mtp_step_graph_slots(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    kd: u64,
+    ns: u64,
+    nvd: u64,
+    gdn_fast: bool,
+    replay: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(q4_spec_mtp_step_name(
+        widths,
+        nch,
+        kd,
+        nvd,
+        replay,
+        spec.fp8_weights,
+    ));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 
-    let tr = append_q4_spec_trunk_verify(&mut gb, spec, lmax, nch, t, ns, gdn_fast);
+    let tr = append_q4_spec_trunk_verify_slots(
+        &mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay,
+    );
     let r_last = *tr.layer_out.last().expect("at least one trunk layer");
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
     let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
 
-    let (r1, d1, kcache, vcache, ibcache) = append_q4_mtp_catchup_d1(
+    let (r1_all, d1s, caches) = append_q4_mtp_catchup_slots(
         &mut gb,
         spec,
         r_last,
-        tr.tokens,
-        tr.cursor,
-        tr.a_out,
-        t,
+        &tr.slots,
         nch,
         lmax,
         nvd,
@@ -1335,18 +1590,19 @@ pub fn build_q4_spec_mtp_step_graph_with(
         "mtp_dv_ids",
     );
 
-    // 3. Recursive fresh-window QSA drafts `d = 2..=kd`
-    let drafts = append_q4_mtp_rec_chain(
+    // 3. Recursive fresh-window QSA drafts `d = 2..=kd` batched across all slots
+    let pfxs: Vec<String> = tr.slots.iter().map(|s| s.pfx.clone()).collect();
+    let cur_outs: Vec<TensorId> = tr.slots.iter().map(|s| s.cursor_out).collect();
+    let per_slot_drafts = append_q4_mtp_rec_chain_slots(
         &mut gb,
         spec,
-        r1,
-        d1,
-        tr.cursor_out,
-        tr.cursor_out,
+        r1_all,
+        &d1s,
+        &pfxs,
+        &cur_outs,
+        &cur_outs,
         kd,
-        kcache,
-        vcache,
-        ibcache,
+        &caches,
         rope_c,
         rope_s,
         nch,
@@ -1354,14 +1610,23 @@ pub fn build_q4_spec_mtp_step_graph_with(
         nvd,
     );
 
-    // 4. Assemble `next_ids {kd + 1} = [tokens[a_out], d1, ..., d_{kd}]`
-    let first_tok = gb.add_intermediate("mtp_next0", SynDataType::Int32, &[1]);
-    gb.add_node("gaudium_sel", "mtp_next0_sel", &[tr.tokens, tr.a_out], &[first_tok], &[]);
-    let mut all_ids = Vec::with_capacity(kd as usize + 1);
-    all_ids.push(first_tok);
-    all_ids.extend(drafts);
-    let next = gb.add_persistent_tensor("next_ids", SynDataType::Int32, &[kd + 1]);
-    gb.op_concat("mtp_next_ids", &all_ids, next, 0);
+    // 4. Assemble `[s{j}_]next_ids {kd + 1} = [tokens[a_out], d1, ..., d_{kd}]` per slot
+    for (sl, slot_drafts) in tr.slots.iter().zip(per_slot_drafts) {
+        let sp = &sl.pfx;
+        let first_tok = gb.add_intermediate(format!("{sp}mtp_next0"), SynDataType::Int32, &[1]);
+        gb.add_node(
+            "gaudium_sel",
+            format!("{sp}mtp_next0_sel"),
+            &[sl.tokens, sl.a_out],
+            &[first_tok],
+            &[],
+        );
+        let mut all_ids = Vec::with_capacity(kd as usize + 1);
+        all_ids.push(first_tok);
+        all_ids.extend(slot_drafts);
+        let next = gb.add_persistent_tensor(format!("{sp}next_ids"), SynDataType::Int32, &[kd + 1]);
+        gb.op_concat(format!("{sp}mtp_next_ids"), &all_ids, next, 0);
+    }
 
     gb
 }
