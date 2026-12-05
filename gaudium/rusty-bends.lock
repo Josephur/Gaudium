@@ -1140,6 +1140,12 @@ a446b030aa7dca39  g4l_arenas_conserve_total  law g4l_arenas_conserve_total : for
 61cc5c26c9d9f1d3  g4l_fp8_refuses_unsafe_norm  law g4l_fp8_refuses_unsafe_norm : for + lanes : Nat for bi : Bool { g4l_norm_allowed ( lanes , True { } , bi , False { } ) == False { } : Bool }
 # promise g4l_fp8_refuses_unsafe_norm: FP8 weight execution refuses any norm mode that is not FP8-safe.
 # harm g4l_fp8_refuses_unsafe_norm: single-lane or multi-lane FP8 runs suffer quantization divergence under non-FP8-safe norm modes.
+a278398ef91c868f  g4l_job_exclusive_audio_input  law g4l_job_exclusive_audio_input : for i : Bool { g4l_job_exclusive ( i , True { } ) == True { } : Bool }
+# promise g4l_job_exclusive_audio_input: a lane request whose audio requires exclusive admission is marked exclusive, whatever its images.
+# harm g4l_job_exclusive_audio_input: a request that needs the card alone runs beside other live lanes
+382f279cb8eaf491  g4l_job_exclusive_images_input  law g4l_job_exclusive_images_input : for a : Bool { g4l_job_exclusive ( True { } , a ) == True { } : Bool }
+# promise g4l_job_exclusive_images_input: a lane request whose images require exclusive admission is marked exclusive, whatever its audio.
+# harm g4l_job_exclusive_images_input: a request that needs the card alone runs beside other live lanes
 00b0489c578c2bde  g4l_k0_allows_lanes  law g4l_k0_allows_lanes : { g4l_lanes_allowed ( False { } , G4LdNone { } ) == True { } : Bool }
 # promise g4l_k0_allows_lanes: plain K=0 Gemma 4 serving without shared calibration state admits multi-lane serving.
 # harm g4l_k0_allows_lanes: returning False unconditionally silently reduces plain Gemma 4 loads down to one lane.
