@@ -254,15 +254,27 @@ pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
     ln_lanes_fit(lane_bytes, shared, usable)
 }
 
-/// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0) that fit beside
-/// `shared` bytes (measured at 1 lane) in `usable` bytes.
+/// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
+/// `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` enables per-lane RoPE) that fit
+/// beside `shared` bytes (measured at 1 lane) in `usable` bytes.
 pub fn lanes_fit_with_extra(
     lane_bytes: u64,
     extra_per_lane: u64,
     shared: u64,
     usable: u64,
+    min_lanes: u64,
+    has_vision: bool,
+    has_rope: bool,
 ) -> u64 {
-    ln_lanes_fit_with_extra(lane_bytes, extra_per_lane, shared, usable)
+    ln_lanes_fit_with_extra(
+        lane_bytes,
+        extra_per_lane,
+        shared,
+        usable,
+        min_lanes,
+        has_vision,
+        has_rope,
+    )
 }
 
 /// Kept prefix positions per lane when `granted` fit for all `n` lanes.

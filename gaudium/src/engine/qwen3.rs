@@ -2699,7 +2699,7 @@ impl Qwen3Engine {
                     lane_bytes,
                 );
                 let rope_per_extra = crate::verified::ln_lane_rope_bytes(
-                    per_lane_rope,
+                    true,
                     base_plan.fixed.rope_table_bytes,
                     2,
                 );
@@ -2708,6 +2708,9 @@ impl Qwen3Engine {
                     rope_per_extra,
                     shared_1,
                     usable,
+                    PER_LANE_ROPE_MIN_LANES,
+                    vision.is_some(),
+                    base_plan.fixed.rope_table_bytes > 0,
                 );
                 return Err(format!(
                     "--parallel {n_lanes} at {max_ctx} tokens per lane does not fit: each lane needs {:.2} GiB (K/V caches and DeltaNet state), the shared part (weights, step buffers, workspace) {:.2} GiB, together {:.2} GiB of the {:.2} GiB the card has usable, {:.2} GiB short. At this context {fit} lane(s) fit; or lower the context per lane (--max-ctx / --model-ctx)",
@@ -6495,7 +6498,15 @@ mod tests {
         let shared_1 = 5000;
         let usable = 7200;
         assert_eq!(
-            crate::core::lanes::lanes_fit_with_extra(lane_bytes, extra_per_lane, shared_1, usable),
+            crate::core::lanes::lanes_fit_with_extra(
+                lane_bytes,
+                extra_per_lane,
+                shared_1,
+                usable,
+                PER_LANE_ROPE_MIN_LANES,
+                true,
+                true,
+            ),
             1
         );
         // Naive shared-inclusive fit understates 0 when charging `extra_per_lane` inside `shared`.
@@ -6506,8 +6517,40 @@ mod tests {
             0
         );
         assert_eq!(
-            crate::core::lanes::lanes_fit_with_extra(lane_bytes, extra_per_lane, shared_1, 6100),
+            crate::core::lanes::lanes_fit_with_extra(
+                lane_bytes,
+                extra_per_lane,
+                shared_1,
+                6100,
+                PER_LANE_ROPE_MIN_LANES,
+                true,
+                true,
+            ),
             1
+        );
+        // Threshold transition at `min_lanes = 3`:
+        // 2 lanes cost 100 + 2*20 = 140 (no extra RoPE below threshold);
+        // 3 lanes cost 100 + 3*20 + 2*10 = 180 (extra RoPE applies from lane 1 onward).
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(20, 10, 100, 140, 3, true, true),
+            2
+        );
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(20, 10, 100, 179, 3, true, true),
+            2
+        );
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(20, 10, 100, 180, 3, true, true),
+            3
+        );
+        // Without vision or decoder RoPE, all 3 lanes fit at 160 without extra RoPE charges.
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(20, 10, 100, 160, 3, false, true),
+            3
+        );
+        assert_eq!(
+            crate::core::lanes::lanes_fit_with_extra(20, 10, 100, 160, 3, true, false),
+            3
         );
     }
 }

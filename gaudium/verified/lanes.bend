@@ -417,14 +417,30 @@ def ln_fit_extra_go(fits1: Bool, +step: Nat, +rem: Nat) -> Nat:
     case True{}:
       1n+Nat.div(rem, step)
 
-# Maximum lanes of `lane_bytes` (plus `extra_per_lane` for each lane past lane 0) that fit beside
-# `shared` bytes in `usable` bytes when extra lanes charge per-lane tables beyond the base lane.
-def ln_lanes_fit_with_extra(+lane_bytes: Nat, +extra_per_lane: Nat, +shared: Nat, +usable: Nat) -> Nat:
+def ln_fit_extra_core(+lane_bytes: Nat, +extra_per_lane: Nat, +shared: Nat, +usable: Nat) -> Nat:
   ln_fit_extra_go(
     Nat.is_le(Nat.add(shared, lane_bytes), usable),
     Nat.add(lane_bytes, extra_per_lane),
     Nat.sub(usable, Nat.add(shared, lane_bytes))
   )
+
+# Maximum lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
+# `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` holds) that fit beside `shared`
+# bytes (measured at 1 lane) in `usable` bytes.
+def ln_lanes_fit_with_extra(
+  +lane_bytes: Nat,
+  +extra_per_lane: Nat,
+  +shared: Nat,
+  +usable: Nat,
+  +min_lanes: Nat,
+  has_vision: Bool,
+  has_rope: Bool
+) -> Nat:
+  +plain = ln_lanes_fit(lane_bytes, shared, usable)
+  +thresh = Nat.max(2n, min_lanes)
+  +extra = ln_fit_extra_core(lane_bytes, extra_per_lane, shared, usable)
+  +below = Nat.min(plain, Nat.sub(thresh, 1n))
+  Bool.pick(Nat, Bool.and(has_vision, has_rope), Bool.pick(Nat, Nat.is_ge(extra, thresh), extra, below), plain)
 
 # Kept prefix positions per lane when `granted` fit for all `n` lanes: the same count each.
 def ln_prefix_per_lane(granted: Nat, n: Nat) -> Nat:
@@ -3469,62 +3485,15 @@ def ln_lane_rope_bytes_aligned(v, tb, n):
     case True{}:
       ln_rope_aligned_aux(Nat.sub(n, 1n), tb)
 
-def ln_max_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.max(a, b) == b : Nat}:
-  match a b:
-    case 0n _:
-      {==}
-    case 1n+ap 0n:
-      L.bool_absurd({Nat.max(1n+ap, 0n) == 0n : Nat}, h)
-    case 1n+ap 1n+bp:
-      %Equal.sym(Nat, Nat.max(ap, bp), bp, ln_max_le(ap, bp, h)) : {1n+_ == 1n+bp : Nat}
-      {==}
-
-def ln_max_ge(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.max(a, b) == a : Nat}:
-  match a b:
-    case 0n 0n:
-      {==}
-    case 0n 1n+bp:
-      L.bool_absurd({Nat.max(0n, 1n+bp) == 0n : Nat}, h)
-    case 1n+ap 0n:
-      {==}
-    case 1n+ap 1n+bp:
-      %Equal.sym(Nat, Nat.max(ap, bp), ap, ln_max_ge(ap, bp, h)) : {1n+_ == 1n+ap : Nat}
-      {==}
-
-def ln_lane_buf_within_unit_go(
-  +tb: Nat,
-  b: Bool,
-  eb: {b == Nat.is_le(tb, 256n) : Bool}
-) -> {Nat.is_le(TB.align_up(Nat.max(tb, 256n), 256n), Nat.add(tb, 256n)) == True{} : Bool}:
-  match b:
-    case True{}:
-      h_le = Equal.sym(Bool, True{}, Nat.is_le(tb, 256n), eb)
-      %Equal.sym(Nat, Nat.max(tb, 256n), 256n, ln_max_le(tb, 256n, h_le)) : {Nat.is_le(TB.align_up(_, 256n), Nat.add(tb, 256n)) == True{} : Bool}
-      L.nat_add_le_l(tb, 256n)
-    case False{}:
-      h_lt = G.g_nat_not_le_imp_lt(tb, 256n, Equal.sym(Bool, False{}, Nat.is_le(tb, 256n), eb))
-      h_le = L.nat_lt_imp_le(256n, tb, h_lt)
-      %Equal.sym(Nat, Nat.max(tb, 256n), tb, ln_max_ge(tb, 256n, h_le)) : {Nat.is_le(TB.align_up(_, 256n), Nat.add(tb, 256n)) == True{} : Bool}
-      L.nat_lt_imp_le(TB.align_up(tb, 256n), Nat.add(tb, 256n), TB.align_up_tight(tb, 255n))
-
-def ln_lane_buf_within_unit(+tb: Nat) -> {Nat.is_le(ln_lane_buf_bytes(tb), Nat.add(tb, ln_arena_unit())) == True{} : Bool}:
-  +t2 = {tb : Nat}
-  ln_lane_buf_within_unit_go(t2, Nat.is_le(t2, 256n), {==})
-
-# promise: when per-lane vision is enabled, planned extra RoPE bytes allocate at most one arena unit of overhead per RoPE table beyond two tables per extra lane (1..n).
-# catches: ln_lane_rope_bytes charges n lanes instead of Nat.sub(n, 1n) or adds an extra copy beyond two aligned tables per extra lane
+# promise: when per-lane vision is enabled, planned extra RoPE bytes never exceed the sum of the two arena-aligned RoPE tables (`cos` and `sin`, `ln_lane_buf_bytes`) for each extra lane `1..n`.
+# catches: ln_lane_rope_bytes charges an extra arena unit per extra lane when already aligned, charges n lanes instead of n - 1, or adds a third table
 law ln_lane_rope_bytes_within_aligned_sum:
   for +tb: Nat
   for +n: Nat
-  {Nat.is_le(ln_lane_rope_bytes(True{}, tb, n), Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, Nat.add(tb, ln_arena_unit())))) == True{} : Bool}
+  {Nat.is_le(ln_lane_rope_bytes(True{}, tb, n), Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, ln_lane_buf_bytes(tb)))) == True{} : Bool}
 
 def ln_lane_rope_bytes_within_aligned_sum(tb, n):
-  L.nat_mul_le_mono_l(
-    Nat.sub(n, 1n),
-    Nat.mul(2n, ln_lane_buf_bytes(tb)),
-    Nat.mul(2n, Nat.add(tb, ln_arena_unit())),
-    L.nat_mul_le_mono_l(2n, ln_lane_buf_bytes(tb), Nat.add(tb, ln_arena_unit()), ln_lane_buf_within_unit(tb))
-  )
+  L.nat_le_refl(Nat.mul(Nat.sub(n, 1n), Nat.mul(2n, ln_lane_buf_bytes(tb))))
 
 def ln_rope_and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
   match b:
@@ -3634,7 +3603,7 @@ def ln_per_lane_rope_at_or_above_min_on(n, m):
       %Equal.sym(Bool, Bool.and(Nat.is_ge(1n+1n+np, m), True{}), Nat.is_ge(1n+1n+np, m), ln_rope_and_true_r(Nat.is_ge(1n+1n+np, m))) : {Bool.or(Nat.is_lt(1n+1n+np, m), _) == True{} : Bool}
       ln_lt_or_ge(1n+1n+np, m)
 
-def ln_fit_extra_fits_go(
+def ln_fit_extra_core_fits_go(
   +bp: Nat,
   +ex: Nat,
   +sh: Nat,
@@ -3663,22 +3632,10 @@ def ln_fit_extra_fits_go(
       %L.nat_add_assoc(sh, 1n+bp, Nat.mul(q, st)) : {Nat.is_le(_, u) == True{} : Bool}
       hle_u
 
-def ln_fit_extra_fits_dec(+bp: Nat, +ex: Nat, +sh: Nat, +u: Nat) -> {Bool.or(Nat.is_eq(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n+bp), Nat.mul(Nat.sub(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n), ex))), u)) == True{} : Bool}:
-  ln_fit_extra_fits_go(bp, ex, sh, u, Nat.is_le(Nat.add(sh, 1n+bp), u), {==})
+def ln_fit_extra_core_fits_dec(+bp: Nat, +ex: Nat, +sh: Nat, +u: Nat) -> {Bool.or(Nat.is_eq(ln_fit_extra_core(1n+bp, ex, sh, u), 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(ln_fit_extra_core(1n+bp, ex, sh, u), 1n+bp), Nat.mul(Nat.sub(ln_fit_extra_core(1n+bp, ex, sh, u), 1n), ex))), u)) == True{} : Bool}:
+  ln_fit_extra_core_fits_go(bp, ex, sh, u, Nat.is_le(Nat.add(sh, 1n+bp), u), {==})
 
-# promise: the lane count reported when extra per-lane tables exist fits inside usable memory alongside lane 0's shared cost.
-# catches: ln_lanes_fit_with_extra drops extra_per_lane or allows the extra lanes' tables to overflow usable memory
-law ln_lanes_fit_with_extra_fits:
-  for +bp: Nat
-  for +ex: Nat
-  for +sh: Nat
-  for +u: Nat
-  {Bool.or(Nat.is_eq(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n+bp), Nat.mul(Nat.sub(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n), ex))), u)) == True{} : Bool}
-
-def ln_lanes_fit_with_extra_fits(bp, ex, sh, u):
-  ln_fit_extra_fits_dec(bp, ex, sh, u)
-
-def ln_fit_extra_max_go(
+def ln_fit_extra_core_max_go(
   +bp: Nat,
   +ex: Nat,
   +sh: Nat,
@@ -3710,17 +3667,348 @@ def ln_fit_extra_max_go(
       %L.nat_add_assoc(sh, 1n+bp, Nat.mul(1n+q, st)) : {Nat.is_lt(u, _) == True{} : Bool}
       hlt_u
 
-def ln_fit_extra_max_dec(+bp: Nat, +ex: Nat, +sh: Nat, +u: Nat) -> {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n+bp), Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), ex)))) == True{} : Bool}:
-  ln_fit_extra_max_go(bp, ex, sh, u, Nat.is_le(Nat.add(sh, 1n+bp), u), {==})
+def ln_fit_extra_core_max_dec(+bp: Nat, +ex: Nat, +sh: Nat, +u: Nat) -> {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+ln_fit_extra_core(1n+bp, ex, sh, u), 1n+bp), Nat.mul(ln_fit_extra_core(1n+bp, ex, sh, u), ex)))) == True{} : Bool}:
+  ln_fit_extra_core_max_go(bp, ex, sh, u, Nat.is_le(Nat.add(sh, 1n+bp), u), {==})
 
-# promise: adding one more lane beyond the reported count would exceed usable memory when extra per-lane tables are billed per extra lane.
-# catches: ln_lanes_fit_with_extra charges extra_per_lane in shared cost and understates fitting lanes (reporting 0 instead of 1)
+def ln_use_rope_off(+k: Nat, +m: Nat, +v: Bool, +r: Bool, hoff: {Bool.and(v, r) == False{} : Bool}) -> {ln_use_per_lane_rope(k, m, v, r) == False{} : Bool}:
+  %Equal.sym(Bool, Bool.and(v, r), False{}, hoff) : {Bool.and(Nat.is_gt(k, 1n), Bool.and(Nat.is_ge(k, m), _)) == False{} : Bool}
+  %Equal.sym(Bool, Bool.and(Nat.is_ge(k, m), False{}), False{}, ln_rope_and_false_r(Nat.is_ge(k, m))) : {Bool.and(Nat.is_gt(k, 1n), _) == False{} : Bool}
+  ln_rope_and_false_r(Nat.is_gt(k, 1n))
+
+def ln_ge_iff_le(+a: Nat, +b: Nat) -> {Nat.is_ge(a, b) == Nat.is_le(b, a) : Bool}:
+  match a b:
+    case 0n 0n: {==}
+    case 0n 1n+_: {==}
+    case 1n+_ 0n: {==}
+    case 1n+ap 1n+bp:
+      ln_ge_iff_le(ap, bp)
+
+def ln_ge_imp_le(+a: Nat, +b: Nat, h: {Nat.is_ge(a, b) == True{} : Bool}) -> {Nat.is_le(b, a) == True{} : Bool}:
+  %ln_ge_iff_le(a, b) : {_ == True{} : Bool}
+  h
+
+def ln_le_imp_ge(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.is_ge(a, b) == True{} : Bool}:
+  %Equal.sym(Bool, Nat.is_ge(a, b), Nat.is_le(b, a), ln_ge_iff_le(a, b)) : {_ == True{} : Bool}
+  h
+
+def ln_ge_false_imp_lt(+a: Nat, +b: Nat, h: {Nat.is_ge(a, b) == False{} : Bool}) -> {Nat.is_lt(a, b) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      L.bool_absurd_tf({Nat.is_lt(0n, 0n) == True{} : Bool}, h)
+    case 0n 1n+_:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd_tf({Nat.is_lt(1n+ap, 0n) == True{} : Bool}, h)
+    case 1n+ap 1n+bp:
+      ln_ge_false_imp_lt(ap, bp, h)
+
+def ln_le2_imp_gt1(+k: Nat, h: {Nat.is_le(2n, k) == True{} : Bool}) -> {Nat.is_gt(k, 1n) == True{} : Bool}:
+  match k:
+    case 0n:
+      L.bool_absurd({Nat.is_gt(0n, 1n) == True{} : Bool}, h)
+    case 1n:
+      L.bool_absurd({Nat.is_gt(1n, 1n) == True{} : Bool}, h)
+    case 1n+1n+kp:
+      {==}
+
+def ln_use_rope_on(+k: Nat, +m: Nat, hge: {Nat.is_ge(k, Nat.max(2n, m)) == True{} : Bool}) -> {ln_use_per_lane_rope(k, m, True{}, True{}) == True{} : Bool}:
+  +hle_max = ln_ge_imp_le(k, Nat.max(2n, m), hge)
+  +hge2 = L.nat_le_trans(2n, Nat.max(2n, m), k, L.nat_max_ge_l(2n, m), hle_max)
+  +hlem = L.nat_le_trans(m, Nat.max(2n, m), k, L.nat_max_ge_r(2n, m), hle_max)
+  +hgem = ln_le_imp_ge(k, m, hlem)
+  +hgt1 = ln_le2_imp_gt1(k, hge2)
+  %Equal.sym(Bool, Nat.is_ge(k, m), True{}, hgem) : {Bool.and(Nat.is_gt(k, 1n), Bool.and(_, True{})) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_gt(k, 1n), True{}, hgt1) : {Bool.and(_, True{}) == True{} : Bool}
+  {==}
+
+def ln_use_rope_below_go(
+  +kp: Nat,
+  +m: Nat,
+  b: Bool,
+  eb: {Nat.is_ge(1n+1n+kp, m) == b : Bool},
+  plt: {Nat.is_lt(1n+1n+kp, Nat.max(2n, m)) == True{} : Bool}
+) -> {Bool.and(b, True{}) == False{} : Bool}:
+  match b:
+    case False{}:
+      {==}
+    case True{}:
+      +hm = ln_ge_imp_le(1n+1n+kp, m, eb)
+      +hmax = G.g_nat_max_le(2n, m, 1n+1n+kp, L.nat_le_zero(kp), hm)
+      Empty.absurd({Bool.and(True{}, True{}) == False{} : Bool}, L.nat_lt_not_le(1n+1n+kp, Nat.max(2n, m), plt, hmax))
+
+def ln_use_rope_below_thresh(+k: Nat, +m: Nat, plt: {Nat.is_lt(k, Nat.max(2n, m)) == True{} : Bool}) -> {ln_use_per_lane_rope(k, m, True{}, True{}) == False{} : Bool}:
+  match k:
+    case 0n:
+      {==}
+    case 1n:
+      {==}
+    case 1n+1n+kp:
+      ln_use_rope_below_go(kp, m, Nat.is_ge(1n+1n+kp, m), {==}, plt)
+
+def ln_sub_zero_of_lt(+u: Nat, +sh: Nat, hlt: {Nat.is_lt(u, sh) == True{} : Bool}) -> {Nat.sub(u, sh) == 0n : Nat}:
+  match u sh:
+    case 0n 0n:
+      {==}
+    case 0n 1n+shp:
+      {==}
+    case 1n+up 0n:
+      L.bool_absurd({Nat.sub(1n+up, 0n) == 0n : Nat}, hlt)
+    case 1n+up 1n+shp:
+      ln_sub_zero_of_lt(up, shp, hlt)
+
+def ln_or_false_l(+x: Bool, +y: Bool, hx: {x == False{} : Bool}, h: {Bool.or(x, y) == True{} : Bool}) -> {y == True{} : Bool}:
+  match x:
+    case False{}:
+      h
+    case True{}:
+      L.bool_absurd_tf({y == True{} : Bool}, hx)
+
+def ln_fit_plain_go(+bp: Nat, +sh: Nat, +u: Nat, b: Bool, eb: {Nat.is_lt(u, sh) == b : Bool}) -> {Bool.or(Nat.is_eq(ln_lanes_fit(1n+bp, sh, u), 0n), Nat.is_le(Nat.add(sh, Nat.mul(ln_lanes_fit(1n+bp, sh, u), 1n+bp)), u)) == True{} : Bool}:
+  match b:
+    case True{}:
+      +hsub = ln_sub_zero_of_lt(u, sh, eb)
+      %Equal.sym(Nat, Nat.sub(u, sh), 0n, hsub) : {Bool.or(Nat.is_eq(Nat.div(_, 1n+bp), 0n), Nat.is_le(Nat.add(sh, Nat.mul(ln_lanes_fit(1n+bp, sh, u), 1n+bp)), u)) == True{} : Bool}
+      {==}
+    case False{}:
+      +hle = ln_or_false_l(Nat.is_lt(u, sh), ln_plan_fits(ln_lanes_fit(1n+bp, sh, u), 1n+bp, sh, u), eb, ln_lanes_fit_fits(bp, sh, u))
+      %Equal.sym(Bool, Nat.is_le(Nat.add(sh, Nat.mul(ln_lanes_fit(1n+bp, sh, u), 1n+bp)), u), True{}, hle) : {Bool.or(Nat.is_eq(ln_lanes_fit(1n+bp, sh, u), 0n), _) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(ln_lanes_fit(1n+bp, sh, u), 0n))
+
+def ln_lanes_fit_plain_fits(+bp: Nat, +sh: Nat, +u: Nat) -> {Bool.or(Nat.is_eq(ln_lanes_fit(1n+bp, sh, u), 0n), Nat.is_le(Nat.add(sh, Nat.mul(ln_lanes_fit(1n+bp, sh, u), 1n+bp)), u)) == True{} : Bool}:
+  ln_fit_plain_go(bp, sh, u, Nat.is_lt(u, sh), {==})
+
+def ln_fit_max_go(+bp: Nat, +sh: Nat, +u: Nat, b: Bool, eb: {Nat.is_lt(u, sh) == b : Bool}) -> {Nat.is_lt(u, Nat.add(sh, Nat.mul(1n+ln_lanes_fit(1n+bp, sh, u), 1n+bp))) == True{} : Bool}:
+  match b:
+    case True{}:
+      L.nat_lt_le_trans(u, sh, Nat.add(sh, Nat.mul(1n+ln_lanes_fit(1n+bp, sh, u), 1n+bp)), eb, L.nat_add_le_r(sh, Nat.mul(1n+ln_lanes_fit(1n+bp, sh, u), 1n+bp)))
+    case False{}:
+      +hle = L.nat_not_lt_imp_le(u, sh, eb)
+      +rem = Nat.sub(u, sh)
+      +q = Nat.div(rem, 1n+bp)
+      +hrem = L.nat_sub_add_cancel(u, sh, hle)
+      +hlt_q = L.nat_add_lt_l(Nat.mul(q, 1n+bp), Nat.mod(rem, 1n+bp), 1n+bp, L.nat_mod_lt(rem, bp))
+      +hlt_q2 = L.nat_lt_subst_r(Nat.add(Nat.mul(q, 1n+bp), Nat.mod(rem, 1n+bp)), Nat.add(Nat.mul(q, 1n+bp), 1n+bp), Nat.add(1n+bp, Nat.mul(q, 1n+bp)), L.nat_add_comm(Nat.mul(q, 1n+bp), 1n+bp), hlt_q)
+      +hlt_rem = L.nat_lt_subst_l(Nat.add(Nat.mul(q, 1n+bp), Nat.mod(rem, 1n+bp)), rem, Nat.add(1n+bp, Nat.mul(q, 1n+bp)), L.nat_div_mod_r(rem, bp), hlt_q2)
+      +hlt_s = L.nat_add_lt_l(sh, rem, Nat.mul(1n+q, 1n+bp), hlt_rem)
+      +hlt_s2 = L.nat_lt_subst_l(Nat.add(sh, rem), Nat.add(rem, sh), Nat.add(sh, Nat.mul(1n+q, 1n+bp)), L.nat_add_comm(sh, rem), hlt_s)
+      L.nat_lt_subst_l(Nat.add(rem, sh), u, Nat.add(sh, Nat.mul(1n+q, 1n+bp)), hrem, hlt_s2)
+
+def ln_lanes_fit_max_core(+bp: Nat, +sh: Nat, +u: Nat) -> {Nat.is_lt(u, Nat.add(sh, Nat.mul(1n+ln_lanes_fit(1n+bp, sh, u), 1n+bp))) == True{} : Bool}:
+  ln_fit_max_go(bp, sh, u, Nat.is_lt(u, sh), {==})
+
+def ln_sub1_lt_of_ge2(+t: Nat, ht: {Nat.is_le(2n, t) == True{} : Bool}) -> {Nat.is_lt(Nat.sub(t, 1n), t) == True{} : Bool}:
+  match t:
+    case 0n:
+      L.bool_absurd({Nat.is_lt(0n, 0n) == True{} : Bool}, ht)
+    case 1n:
+      L.bool_absurd({Nat.is_lt(0n, 1n) == True{} : Bool}, ht)
+    case 1n+1n+tp:
+      L.nat_lt_succ_self(1n+tp)
+
+def ln_succ_sub1_of_ge2(+t: Nat, ht: {Nat.is_le(2n, t) == True{} : Bool}) -> {1n+Nat.sub(t, 1n) == t : Nat}:
+  match t:
+    case 0n:
+      L.bool_absurd({1n == 0n : Nat}, ht)
+    case 1n:
+      L.bool_absurd({1n == 1n : Nat}, ht)
+    case 1n+1n+tp:
+      {==}
+
+def ln_le_subst_l(-x: Nat, -y: Nat, -z: Nat, eq_xy: {x == y : Nat}, h: {Nat.is_le(x, z) == True{} : Bool}) -> {Nat.is_le(y, z) == True{} : Bool}:
+  %eq_xy : {Nat.is_le(_, z) == True{} : Bool}
+  h
+
+def ln_min_eq_l(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.min(a, b) == a : Nat}:
+  match a b:
+    case 0n _:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({0n == 1n+ap : Nat}, h)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.min(ap, bp), ap, ln_min_eq_l(ap, bp, h)) : {1n+_ == 1n+ap : Nat}
+      {==}
+
+def ln_min_eq_r(+a: Nat, +b: Nat, h: {Nat.is_le(b, a) == True{} : Bool}) -> {Nat.min(a, b) == b : Nat}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      L.bool_absurd({0n == 1n+bp : Nat}, h)
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.min(ap, bp), bp, ln_min_eq_r(ap, bp, h)) : {1n+_ == 1n+bp : Nat}
+      {==}
+
+def ln_fit_extra_below_fits_aux(
+  +bp: Nat,
+  +sh: Nat,
+  +u: Nat,
+  +plain: Nat,
+  +tm1: Nat,
+  hp: {Bool.or(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, Nat.mul(plain, 1n+bp)), u)) == True{} : Bool},
+  bz: Bool,
+  ebz: {Nat.is_eq(plain, 0n) == bz : Bool}
+) -> {Bool.or(Nat.is_eq(Nat.min(plain, tm1), 0n), Nat.is_le(Nat.add(sh, Nat.mul(Nat.min(plain, tm1), 1n+bp)), u)) == True{} : Bool}:
+  match bz:
+    case True{}:
+      +hp0 = G.g_nat_eq_of_is_eq(plain, 0n, ebz)
+      %Equal.sym(Nat, plain, 0n, hp0) : {Bool.or(Nat.is_eq(Nat.min(_, tm1), 0n), Nat.is_le(Nat.add(sh, Nat.mul(Nat.min(plain, tm1), 1n+bp)), u)) == True{} : Bool}
+      {==}
+    case False{}:
+      +hle_u = ln_or_false_l(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, Nat.mul(plain, 1n+bp)), u), ebz, hp)
+      +hmin = L.nat_min_le_l(plain, tm1)
+      +hmul = L.nat_mul_le_mono_r(Nat.min(plain, tm1), plain, 1n+bp, hmin)
+      +hadd = L.nat_add_le_mono(sh, sh, Nat.mul(Nat.min(plain, tm1), 1n+bp), Nat.mul(plain, 1n+bp), L.nat_le_refl(sh), hmul)
+      +hle_below = L.nat_le_trans(Nat.add(sh, Nat.mul(Nat.min(plain, tm1), 1n+bp)), Nat.add(sh, Nat.mul(plain, 1n+bp)), u, hadd, hle_u)
+      %Equal.sym(Bool, Nat.is_le(Nat.add(sh, Nat.mul(Nat.min(plain, tm1), 1n+bp)), u), True{}, hle_below) : {Bool.or(Nat.is_eq(Nat.min(plain, tm1), 0n), _) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(Nat.min(plain, tm1), 0n))
+
+def ln_fit_extra_below_fits(
+  +bp: Nat,
+  +ex: Nat,
+  +sh: Nat,
+  +u: Nat,
+  +m: Nat,
+  ge: Bool,
+  ege: {Nat.is_ge(ln_fit_extra_core(1n+bp, ex, sh, u), Nat.max(2n, m)) == ge : Bool}
+) -> {Bool.or(Nat.is_eq(Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), m, True{}, True{}), Nat.mul(Nat.sub(Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), 1n), ex), 0n))), u)) == True{} : Bool}:
+  match ge:
+    case True{}:
+      +extra = ln_fit_extra_core(1n+bp, ex, sh, u)
+      +hon = ln_use_rope_on(extra, m, ege)
+      %Equal.sym(Bool, ln_use_per_lane_rope(extra, m, True{}, True{}), True{}, hon) : {Bool.or(Nat.is_eq(extra, 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(extra, 1n+bp), Bool.pick(Nat, _, Nat.mul(Nat.sub(extra, 1n), ex), 0n))), u)) == True{} : Bool}
+      ln_fit_extra_core_fits_dec(bp, ex, sh, u)
+    case False{}:
+      +plain = ln_lanes_fit(1n+bp, sh, u)
+      +thresh = {Nat.max(2n, m) : Nat}
+      +tm1 = {Nat.sub(thresh, 1n) : Nat}
+      +below = {Nat.min(plain, tm1) : Nat}
+      +hlt = L.nat_le_lt_trans(below, tm1, thresh, L.nat_min_le_r(plain, tm1), ln_sub1_lt_of_ge2(thresh, L.nat_max_ge_l(2n, m)))
+      +hoff = ln_use_rope_below_thresh(below, m, hlt)
+      %Equal.sym(Bool, ln_use_per_lane_rope(below, m, True{}, True{}), False{}, hoff) : {Bool.or(Nat.is_eq(below, 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(below, 1n+bp), Bool.pick(Nat, _, Nat.mul(Nat.sub(below, 1n), ex), 0n))), u)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.add(Nat.mul(below, 1n+bp), 0n), Nat.mul(below, 1n+bp), L.nat_add_zero_r(Nat.mul(below, 1n+bp))) : {Bool.or(Nat.is_eq(below, 0n), Nat.is_le(Nat.add(sh, _), u)) == True{} : Bool}
+      ln_fit_extra_below_fits_aux(bp, sh, u, plain, tm1, ln_lanes_fit_plain_fits(bp, sh, u), Nat.is_eq(plain, 0n), {==})
+
+# promise: when multi-lane RoPE thresholds apply above min_lanes, every positive lane count reported by ln_lanes_fit_with_extra fits alongside shared bytes and any conditional extra per-lane RoPE bytes within usable HBM.
+# catches: ln_lanes_fit_with_extra returns plain ln_lanes_fit without subtracting extra_per_lane when has_vision && has_rope and count >= min_lanes
+law ln_lanes_fit_with_extra_fits:
+  for +bp: Nat
+  for +ex: Nat
+  for +sh: Nat
+  for +u: Nat
+  for +m: Nat
+  for v: Bool
+  for r: Bool
+  {Bool.or(Nat.is_eq(ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), m, v, r), Nat.mul(Nat.sub(ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), 1n), ex), 0n))), u)) == True{} : Bool}
+
+def ln_lanes_fit_with_extra_fits(bp, ex, sh, u, m, v, r):
+  match v r:
+    case False{} _:
+      +plain = ln_lanes_fit(1n+bp, sh, u)
+      %Equal.sym(Bool, ln_use_per_lane_rope(plain, m, False{}, r), False{}, ln_use_rope_off(plain, m, False{}, r, {==})) : {Bool.or(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(plain, 1n+bp), Bool.pick(Nat, _, Nat.mul(Nat.sub(plain, 1n), ex), 0n))), u)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.add(Nat.mul(plain, 1n+bp), 0n), Nat.mul(plain, 1n+bp), L.nat_add_zero_r(Nat.mul(plain, 1n+bp))) : {Bool.or(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, _), u)) == True{} : Bool}
+      ln_lanes_fit_plain_fits(bp, sh, u)
+    case True{} False{}:
+      +plain = ln_lanes_fit(1n+bp, sh, u)
+      %Equal.sym(Bool, ln_use_per_lane_rope(plain, m, True{}, False{}), False{}, ln_use_rope_off(plain, m, True{}, False{}, {==})) : {Bool.or(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, Nat.add(Nat.mul(plain, 1n+bp), Bool.pick(Nat, _, Nat.mul(Nat.sub(plain, 1n), ex), 0n))), u)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.add(Nat.mul(plain, 1n+bp), 0n), Nat.mul(plain, 1n+bp), L.nat_add_zero_r(Nat.mul(plain, 1n+bp))) : {Bool.or(Nat.is_eq(plain, 0n), Nat.is_le(Nat.add(sh, _), u)) == True{} : Bool}
+      ln_lanes_fit_plain_fits(bp, sh, u)
+    case True{} True{}:
+      ln_fit_extra_below_fits(bp, ex, sh, u, m, Nat.is_ge(ln_fit_extra_core(1n+bp, ex, sh, u), Nat.max(2n, m)), {==})
+
+def ln_fit_max_ge_base(
+  +bp: Nat,
+  +ex: Nat,
+  +sh: Nat,
+  +u: Nat,
+  +m: Nat,
+  +v: Bool,
+  +r: Bool,
+  +k: Nat,
+  hmax: {Nat.is_lt(u, Nat.add(sh, Nat.mul(1n+k, 1n+bp))) == True{} : Bool}
+) -> {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+k, 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+k, m, v, r), Nat.mul(k, ex), 0n)))) == True{} : Bool}:
+  +pk = Bool.pick(Nat, ln_use_per_lane_rope(1n+k, m, v, r), Nat.mul(k, ex), 0n)
+  +hle = L.nat_add_le_mono(sh, sh, Nat.mul(1n+k, 1n+bp), Nat.add(Nat.mul(1n+k, 1n+bp), pk), L.nat_le_refl(sh), L.nat_add_le_r(Nat.mul(1n+k, 1n+bp), pk))
+  L.nat_lt_le_trans(u, Nat.add(sh, Nat.mul(1n+k, 1n+bp)), Nat.add(sh, Nat.add(Nat.mul(1n+k, 1n+bp), pk)), hmax, hle)
+
+def ln_fit_extra_max_cap_go(
+  +bp: Nat,
+  +ex: Nat,
+  +sh: Nat,
+  +u: Nat,
+  +m: Nat,
+  hge_false: {Nat.is_ge(ln_fit_extra_core(1n+bp, ex, sh, u), Nat.max(2n, m)) == False{} : Bool},
+  bpmin: Bool,
+  ebpmin: {Nat.is_le(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n)) == bpmin : Bool}
+) -> {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n)), 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n)), m, True{}, True{}), Nat.mul(Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n)), ex), 0n)))) == True{} : Bool}:
+  match bpmin:
+    case True{}:
+      +plain = ln_lanes_fit(1n+bp, sh, u)
+      +thresh = {Nat.max(2n, m) : Nat}
+      +tm1 = {Nat.sub(thresh, 1n) : Nat}
+      +hmineq = ln_min_eq_l(plain, tm1, ebpmin)
+      %Equal.sym(Nat, Nat.min(plain, tm1), plain, hmineq) : {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+_, 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+_, m, True{}, True{}), Nat.mul(_, ex), 0n)))) == True{} : Bool}
+      ln_fit_max_ge_base(bp, ex, sh, u, m, True{}, True{}, plain, ln_lanes_fit_max_core(bp, sh, u))
+    case False{}:
+      +plain = ln_lanes_fit(1n+bp, sh, u)
+      +thresh = {Nat.max(2n, m) : Nat}
+      +tm1 = {Nat.sub(thresh, 1n) : Nat}
+      +extra = ln_fit_extra_core(1n+bp, ex, sh, u)
+      +hlt_tp = G.g_nat_not_le_imp_lt(plain, tm1, ebpmin)
+      +hmineq = ln_min_eq_r(plain, tm1, L.nat_lt_imp_le(tm1, plain, hlt_tp))
+      %Equal.sym(Nat, Nat.min(plain, tm1), tm1, hmineq) : {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+_, 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+_, m, True{}, True{}), Nat.mul(_, ex), 0n)))) == True{} : Bool}
+      +hgt2 = L.nat_max_ge_l(2n, m)
+      +hsucc = ln_succ_sub1_of_ge2(thresh, hgt2)
+      +hge1t = ln_le_imp_ge(1n+tm1, thresh, L.nat_le_subst_r(thresh, thresh, 1n+tm1, Equal.sym(Nat, 1n+tm1, thresh, hsucc), L.nat_le_refl(thresh)))
+      %Equal.sym(Bool, ln_use_per_lane_rope(1n+tm1, m, True{}, True{}), True{}, ln_use_rope_on(1n+tm1, m, hge1t)) : {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+tm1, 1n+bp), Bool.pick(Nat, _, Nat.mul(tm1, ex), 0n)))) == True{} : Bool}
+      +hlt_et = ln_ge_false_imp_lt(extra, thresh, hge_false)
+      +hsle = G.g_nat_lt_imp_succ_le(extra, thresh, hlt_et)
+      +h1esucc = ln_le_subst_l(Nat.add(extra, 1n), 1n+extra, thresh, L.nat_add_comm(extra, 1n), hsle)
+      +hle1 = L.nat_le_subst_r(1n+extra, thresh, 1n+tm1, Equal.sym(Nat, 1n+tm1, thresh, hsucc), h1esucc)
+      +hle_b = hle1
+      +hmul1 = L.nat_mul_le_mono_r(1n+extra, 1n+tm1, 1n+bp, hle1)
+      +hmul2 = L.nat_mul_le_mono_r(extra, tm1, ex, hle_b)
+      +hadd2 = L.nat_add_le_mono(Nat.mul(1n+extra, 1n+bp), Nat.mul(1n+tm1, 1n+bp), Nat.mul(extra, ex), Nat.mul(tm1, ex), hmul1, hmul2)
+      +hadd3 = L.nat_add_le_mono(sh, sh, Nat.add(Nat.mul(1n+extra, 1n+bp), Nat.mul(extra, ex)), Nat.add(Nat.mul(1n+tm1, 1n+bp), Nat.mul(tm1, ex)), L.nat_le_refl(sh), hadd2)
+      L.nat_lt_le_trans(u, Nat.add(sh, Nat.add(Nat.mul(1n+extra, 1n+bp), Nat.mul(extra, ex))), Nat.add(sh, Nat.add(Nat.mul(1n+tm1, 1n+bp), Nat.mul(tm1, ex))), ln_fit_extra_core_max_dec(bp, ex, sh, u), hadd3)
+
+def ln_fit_extra_below_max(
+  +bp: Nat,
+  +ex: Nat,
+  +sh: Nat,
+  +u: Nat,
+  +m: Nat,
+  ge: Bool,
+  ege: {Nat.is_ge(ln_fit_extra_core(1n+bp, ex, sh, u), Nat.max(2n, m)) == ge : Bool}
+) -> {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), m, True{}, True{}), Nat.mul(Bool.pick(Nat, ge, ln_fit_extra_core(1n+bp, ex, sh, u), Nat.min(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n))), ex), 0n)))) == True{} : Bool}:
+  match ge:
+    case True{}:
+      +extra = ln_fit_extra_core(1n+bp, ex, sh, u)
+      +hge1 = ln_le_imp_ge(1n+extra, Nat.max(2n, m), L.nat_le_succ_r(Nat.max(2n, m), extra, ln_ge_imp_le(extra, Nat.max(2n, m), ege)))
+      %Equal.sym(Bool, ln_use_per_lane_rope(1n+extra, m, True{}, True{}), True{}, ln_use_rope_on(1n+extra, m, hge1)) : {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+extra, 1n+bp), Bool.pick(Nat, _, Nat.mul(extra, ex), 0n)))) == True{} : Bool}
+      ln_fit_extra_core_max_dec(bp, ex, sh, u)
+    case False{}:
+      ln_fit_extra_max_cap_go(bp, ex, sh, u, m, ege, Nat.is_le(ln_lanes_fit(1n+bp, sh, u), Nat.sub(Nat.max(2n, m), 1n)), {==})
+
+# promise: adding one more lane beyond the count returned by ln_lanes_fit_with_extra always exceeds usable HBM once all conditional per-lane RoPE costs are included.
+# catches: ln_lanes_fit_with_extra charges extra_per_lane below min_lanes or when has_vision or has_rope is False{}
 law ln_lanes_fit_with_extra_maximal:
   for +bp: Nat
   for +ex: Nat
   for +sh: Nat
   for +u: Nat
-  {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+ln_lanes_fit_with_extra(1n+bp, ex, sh, u), 1n+bp), Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u), ex)))) == True{} : Bool}
+  for +m: Nat
+  for v: Bool
+  for r: Bool
+  {Nat.is_lt(u, Nat.add(sh, Nat.add(Nat.mul(1n+ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), 1n+bp), Bool.pick(Nat, ln_use_per_lane_rope(1n+ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), m, v, r), Nat.mul(ln_lanes_fit_with_extra(1n+bp, ex, sh, u, m, v, r), ex), 0n)))) == True{} : Bool}
 
-def ln_lanes_fit_with_extra_maximal(bp, ex, sh, u):
-  ln_fit_extra_max_dec(bp, ex, sh, u)
+def ln_lanes_fit_with_extra_maximal(bp, ex, sh, u, m, v, r):
+  match v r:
+    case False{} _:
+      ln_fit_max_ge_base(bp, ex, sh, u, m, False{}, r, ln_lanes_fit(1n+bp, sh, u), ln_lanes_fit_max_core(bp, sh, u))
+    case True{} False{}:
+      ln_fit_max_ge_base(bp, ex, sh, u, m, True{}, False{}, ln_lanes_fit(1n+bp, sh, u), ln_lanes_fit_max_core(bp, sh, u))
+    case True{} True{}:
+      ln_fit_extra_below_max(bp, ex, sh, u, m, Nat.is_ge(ln_fit_extra_core(1n+bp, ex, sh, u), Nat.max(2n, m)), {==})
+
