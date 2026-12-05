@@ -59,6 +59,7 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod mtp;
 pub mod packer;
+mod prof;
 mod readout;
 pub mod ref_twin;
 mod vision;
@@ -1407,6 +1408,8 @@ pub struct Qwen4Engine {
     check: (u64, u64),
     /// Active FP8 activation-scale calibrator (`EngineConfig::fp8_calibrate`).
     calib: Option<ActCalibrator>,
+    /// Device-trace windows (`--profile-steps`).
+    prof: Option<prof::Q4ProfRt>,
     /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
     live: LiveReporter,
 
@@ -1793,6 +1796,22 @@ impl Qwen4Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        let prof_obj = match &dev {
+            Some(d) if !cfg.step.profile.is_empty() => Some(
+                crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
+                    .map_err(|e| format!("profiler: {e}"))?,
+            ),
+            _ => None,
+        };
+        let prof_bytes = match &prof_obj {
+            Some(p) => {
+                let raw = p
+                    .required_bytes()
+                    .map_err(|e| format!("profiler memory query: {e}"))?;
+                if raw > 0 { planned_bytes(raw)? } else { 0 }
+            }
+            None => 0,
+        };
         let cache = if cfg.no_cache {
             RecipeCache::disabled()
         } else if let Some(dir) = &cfg.cache_dir {
@@ -1828,7 +1847,7 @@ impl Qwen4Engine {
             tile_g,
             spec_g,
             mtp_first_g,
-            plan,
+            mut plan,
         } = Q4LoadGraphs::build(
             &spec,
             &ple_layers,
@@ -1842,6 +1861,9 @@ impl Qwen4Engine {
             load_mode,
             &elf_hashes,
         )?;
+        if prof_bytes > 0 {
+            grow(&mut plan.scratch, "profiler_trace_buffer", prof_bytes);
+        }
 
         // ---- compile ----
         let t_comp = Instant::now();
@@ -2060,6 +2082,13 @@ impl Qwen4Engine {
                 .map_err(|e| format!("alloc activation arena: {e}"))?,
         ];
         let addrs = Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
+        if let Some(p) = &prof_obj {
+            if prof_bytes > 0 {
+                let paddr = addrs.scratch("profiler_trace_buffer")?;
+                p.set_user_buffer(paddr)
+                    .map_err(|e| format!("profiler set buffer: {e}"))?;
+            }
+        }
         if let Some(v) = vision.as_mut() {
             let (w_slice, rest) = arenas.split_at_mut(1);
             v.allocate(&mut w_slice[0], &mut rest[2])?;
@@ -2311,6 +2340,7 @@ impl Qwen4Engine {
             last_reset_ms: 0.0,
             check: (0, 0),
             calib: cfg.fp8_calibrate.then(ActCalibrator::new),
+            prof: prof_obj.map(prof::Q4ProfRt::new),
             live,
             _arenas: arenas,
             dev,
@@ -2663,22 +2693,35 @@ impl Qwen4Engine {
             self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
 
             let mut cur = 0usize;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, launches, true)?;
+            }
             {
                 let tr = &self.tiles[&t];
                 self.launch(&tr.embed, &self.addrs.model_bindings(&tr.embed, parity)?)?;
             }
+            launches += 1;
             if let Some(layout) = vis_layout {
                 let x0_addr = self.addrs.scratch("x0")?;
                 self.vision_splice_tile(layout, pos, t as usize, x0_addr)?;
             }
-            let tr = &self.tiles[&t];
-            let m = self
-                .addrs
-                .layer_bindings(&tr.hc_expand, 0, parity, &[("R_out", r_bufs[cur])])?;
-            self.launch(&tr.hc_expand, &m)?;
-            launches += 2;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, launches, true)?;
+            }
+            {
+                let tr = &self.tiles[&t];
+                let m = self
+                    .addrs
+                    .layer_bindings(&tr.hc_expand, 0, parity, &[("R_out", r_bufs[cur])])?;
+                self.launch(&tr.hc_expand, &m)?;
+            }
+            launches += 1;
             for l in 0..n_layers {
                 if self.ple_layers.contains(&l) {
+                    if let Some(p) = self.prof.as_mut() {
+                        p.before_launch(&self.dev, launches, true)?;
+                    }
+                    let tr = &self.tiles[&t];
                     let r = tr.ple.as_ref().ok_or("qwen4: PLE recipe missing")?;
                     let emb = self.addrs.scratch(&format!("L{l}_ple_emb"))?;
                     let m = self.addrs.layer_bindings(
@@ -2691,6 +2734,10 @@ impl Qwen4Engine {
                     cur = 1 - cur;
                     launches += 1;
                 }
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, launches, true)?;
+                }
+                let tr = &self.tiles[&t];
                 let r = if self.spec.is_full_attention_layer(l) {
                     &tr.qsa
                 } else {
@@ -2740,6 +2787,10 @@ impl Qwen4Engine {
                     }
                 }
                 if let Some(&(_, tap)) = taps.iter().find(|(tl, _)| *tl == l) {
+                    if let Some(p) = self.prof.as_mut() {
+                        p.before_launch(&self.dev, launches, true)?;
+                    }
+                    let tr = &self.tiles[&t];
                     let r = tr.tap.as_ref().ok_or("qwen4: drafter tap recipe missing")?;
                     let m = self.addrs.layer_bindings(
                         r,
@@ -2752,6 +2803,9 @@ impl Qwen4Engine {
                 }
             }
             if is_dflash2 {
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, launches, true)?;
+                }
                 let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
                 if let Q4Drafter::DFlash2 { dflash2: d, .. } = &mut sr.drafter {
                     d.launch_ctx(
@@ -2779,6 +2833,9 @@ impl Qwen4Engine {
                     let layout = vis_layout.expect("checked above");
                     let x0_addr = self.addrs.scratch("x0")?;
                     let mtp_ids_addr = self.addrs.scratch("mtp_ctx_ids")?;
+                    if let Some(p) = self.prof.as_mut() {
+                        p.before_launch(&self.dev, launches, true)?;
+                    }
                     {
                         let tr = &self.tiles[&t];
                         let em = self.addrs.layer_bindings(
@@ -2789,6 +2846,7 @@ impl Qwen4Engine {
                         )?;
                         self.launch(&tr.embed, &em)?;
                     }
+                    launches += 1;
                     let rows =
                         self.vision_splice_tile_shifted(layout, pos, t as usize, 1, x0_addr)?;
                     if self.verbose {
@@ -2796,7 +2854,11 @@ impl Qwen4Engine {
                             "[gaudium] qwen4 mtp: prefill tile at row {pos} ({t} rows): {rows} rows embed image tokens (image form of the context pass)"
                         );
                     }
-                    let r = self.tiles[&t]
+                    if let Some(p) = self.prof.as_mut() {
+                        p.before_launch(&self.dev, launches, true)?;
+                    }
+                    let tr = &self.tiles[&t];
+                    let r = tr
                         .mtp_ctxi
                         .as_ref()
                         .ok_or("qwen4: image MTP context recipe missing")?;
@@ -2804,12 +2866,13 @@ impl Qwen4Engine {
                         .addrs
                         .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
                     self.launch(r, &m)?;
-                    launches += 2;
+                    launches += 1;
                 } else {
-                    let r = self.tiles[&t]
-                        .mtp_ctx
-                        .as_ref()
-                        .ok_or("qwen4: MTP context recipe missing")?;
+                    if let Some(p) = self.prof.as_mut() {
+                        p.before_launch(&self.dev, launches, true)?;
+                    }
+                    let tr = &self.tiles[&t];
+                    let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
                     let m = self
                         .addrs
                         .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
@@ -2825,16 +2888,23 @@ impl Qwen4Engine {
             pos += t as usize;
         }
         // the readout of the last prompt row
+        if let Some(p) = self.prof.as_mut() {
+            p.before_launch(&self.dev, launches, true)?;
+        }
         let r_last = last.0 + crate::verified::q4_last_row_off(last.1, rw * 2);
         let m = self
             .addrs
             .layer_bindings(&self.head_t1, 0, parity, &[("R_last", r_last)])?;
         self.launch(&self.head_t1, &m)?;
         self.sync()?;
+        launches += 1;
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, launches, true)?;
+        }
         if let Some(&pt) = tiles_done.last() {
             self.report_tile(pos as u64, pt, drafter);
         }
-        Ok((parity, compile_ms, launches + 1, false, r_last))
+        Ok((parity, compile_ms, launches, false, r_last))
     }
 
     /// The live record's prefill progress: `done` prompt rows are in, the last of them by a tile
@@ -3027,6 +3097,9 @@ impl Qwen4Engine {
             let a_in_addr = self.addrs.scratch("a_in")?;
             let a_in_arr = [a_in];
             self.upload_step_inputs(&ids[..rows], cursor, &[(&a_in_arr[..], a_in_addr)], ctx, false)?;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, run.steps, false)?;
+            }
             let sr = self.spec_rt.as_ref().expect("drafter");
             let width = &sr.widths[w];
             self.live.launch_begin_with(readout::step_key(rows as u64, true), || match &sr.drafter {
@@ -3165,6 +3238,9 @@ impl Qwen4Engine {
                 g_dis_acc as f64 / g_dis_n.max(1) as f64,
             );
         }
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, run.steps, false)?;
+        }
         if let Some(sr) = self.spec_rt.as_mut() {
             sr.cost = policy.into_cost();
         }
@@ -3272,6 +3348,9 @@ impl Qwen4Engine {
         }
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
+        if let Some(p) = self.prof.as_mut() {
+            p.begin_request();
+        }
         self.reset_state()?;
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
@@ -3393,6 +3472,9 @@ impl Qwen4Engine {
             }
             let cursor = decode_input(&generated);
             self.upload_step_inputs(&[cur], cursor, &[], &mut ctx, true)?;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, steps, false)?;
+            }
             self.live.launch_begin_with(readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
             });
@@ -3425,6 +3507,9 @@ impl Qwen4Engine {
             if params.stop_on_eos && eos_ids.contains(&next) {
                 stopped_by_eos = true;
             }
+        }
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, steps, false)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         report.decode_ms = decode_ms;
