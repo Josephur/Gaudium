@@ -250,7 +250,7 @@ pub struct ServerConfig {
 const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 
 /// Optional per-model run configuration (speculative drafter, FP8 tables).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ModelRunOptions {
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
@@ -267,7 +267,7 @@ pub struct ModelRunOptions {
     pub moe_cache_host_mb: u64,
     /// Where the experts past the cap are kept (`--moe-cache-tier`).
     pub moe_cache_tier: crate::engine::qwen3::MoeCacheTier,
-    /// Lanes (`--parallel`) for this mixture-of-experts model (`--moe-lanes`).
+    /// Lanes (`--parallel`) for this mixture-of-experts model (default `true`; `--moe-lanes <id>=off` opts out).
     pub moe_lanes: bool,
     /// Context size for this model instead of the server-wide one (still clamped to the
     /// model's own limit).
@@ -285,6 +285,28 @@ pub struct ModelRunOptions {
     pub kv_dtype: Option<crate::verified::KvDtype>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
+}
+
+impl Default for ModelRunOptions {
+    fn default() -> Self {
+        Self {
+            draft_model: None,
+            precision: None,
+            own_mtp: false,
+            moe_form: None,
+            moe_cache_mb: 0,
+            moe_cache_host_mb: 0,
+            moe_cache_tier: crate::engine::qwen3::MoeCacheTier::default(),
+            moe_lanes: true,
+            max_ctx: None,
+            fp8_act: None,
+            fp8_cache: None,
+            vision_patches: None,
+            effort_levels: None,
+            kv_dtype: None,
+            kv_scales: None,
+        }
+    }
 }
 
 struct RegisteredModel {
@@ -1624,12 +1646,23 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
             .map(|m| m.lane_kind()),
         crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
     );
-    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-    let moe = own.map_or_else(Default::default, |o| crate::engine::MoeLanes {
-        asked: o.moe_lanes,
-        routed: matches!(o.moe_form, Some(crate::verified::IkMoeForm::IkMoeRouted)),
-        cached: o.moe_cache_mb > 0,
-    });
+    let defaults = ModelRunOptions::default();
+    let own = cfg
+        .per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .map_or(&defaults, |(_, o)| o);
+    let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+    let moe = crate::engine::MoeLanes {
+        asked: own.moe_lanes,
+        routed: planned_moe_routed(spec, form),
+        cached: own.moe_cache_mb > 0,
+        cache_batches: crate::engine::moe_pack::tier_batches(
+            spec,
+            own.moe_cache_tier,
+            own.moe_cache_mb,
+        ),
+    };
     let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     // (the server never calibrates)
     let n = ln_served_lanes(
@@ -1640,8 +1673,8 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {
-        "a mixture-of-experts model takes lanes with --moe-lanes, --moe-form routed, its MTP head \
-         or a DFlash2 drafter, and no --moe-cache-mb"
+        "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
+         its MTP head or a DFlash2 drafter, and without host-spilled expert slots"
     } else {
         "its engine has no batched steps"
     });
@@ -1943,7 +1976,11 @@ fn engine_config_of(
         qcfg.fp8_cache = opts.fp8_cache.clone();
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
-        qcfg.moe_routed = matches!(form, crate::verified::IkMoeForm::IkMoeRouted);
+        qcfg.moe_routed = spec
+            .as_ref()
+            .map_or(matches!(form, crate::verified::IkMoeForm::IkMoeRouted), |s| {
+                planned_moe_routed(s, form)
+            });
         qcfg.moe_cache_mb = opts.moe_cache_mb;
         qcfg.moe_cache_host_mb = opts.moe_cache_host_mb;
         qcfg.moe_cache_tier = opts.moe_cache_tier;

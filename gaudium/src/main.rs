@@ -369,9 +369,11 @@ fn print_usage() {
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
-         \x20                       Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine\n\
-         \x20                       drafter, a DFlash2 drafter or their own MTP head, with verify\n\
-         \x20                       rows that are replayed or checkpointed:\n\
+         \x20                       Qwen3.5 / Qwen3.8 models and Qwen3.5-MoE (dense or routed,\n\
+         \x20                       uncached or on-card Packed/Hot cache; text or vision) without\n\
+         \x20                       a drafter (K = 0), with a DFlash2 drafter or their own MTP\n\
+         \x20                       head (plus DSpine on dense models), with verify rows that are\n\
+         \x20                       replayed or checkpointed:\n\
          \x20                       lanes take the replay form (no per-row state copies, about\n\
          \x20                       2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY\n\
          \x20                       names a form. With replay each lane verifies at a width of\n\
@@ -509,15 +511,19 @@ fn print_usage() {
          \x20 --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto\n\
          \x20                       (default), hot, packed, packed-slots or slots (see\n\
          \x20                       run --moe-cache-tier)\n\
-         \x20 --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of\n\
-         \x20                       --parallel (default: one lane; text only: it needs\n\
-         \x20                       --model-vision <id>=off). Needs --moe-form <id>=routed and\n\
-         \x20                       its MTP head or a DFlash2 drafter; with --moe-cache-mb the\n\
-         \x20                       model keeps one lane. Its batched steps take minutes each\n\
-         \x20                       to compile and a load or a request waits for them: run\n\
-         \x20                       --serve --build-cache with the same options first. Several\n\
-         \x20                       streams gain with MTP; with a DFlash2 drafter one lane\n\
-         \x20                       serves as many tokens\n\
+         \x20 --moe-lanes <id=off|on> Serve mixture-of-experts model <id> with --parallel lanes\n\
+         \x20                       (default: on for Qwen3.5-MoE with K=0, its MTP head, or a\n\
+         \x20                       DFlash2 drafter, dense or routed, text or vision, and\n\
+         \x20                       uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off\n\
+         \x20                       to force one lane). Compatibility: because it defaults to on,\n\
+         \x20                       existing `--parallel` setups when serving more than one lane\n\
+         \x20                       reject host-picked sampling penalties, logit_bias, and\n\
+         \x20                       structured output with HTTP 400 unless `<id>=off` is set.\n\
+         \x20                       Host-spilled expert slots stay at one lane. Its batched\n\
+         \x20                       steps take minutes each to compile and a load or a\n\
+         \x20                       request waits for them: run --serve --build-cache\n\
+         \x20                       with the same options first. Several streams gain with K=0\n\
+         \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
          \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
@@ -1109,10 +1115,12 @@ fn print_usage() {
          \x20                       full-tile prefill of every chunk count, and what the given\n\
          \x20                       prompts and images launch (their last tiles, image tiles and\n\
          \x20                       image sizes); it plans the widest prefill tile\n\
-         \x20 --build-cache-chunks <csv>  With --build-cache and --spec on a mixture-of-experts\n\
-         \x20                       model: compile the speculative step recipes of exactly these KV\n\
-         \x20                       chunk counts (ceil(position / 4096)) instead of all of them;\n\
-         \x20                       routed-form steps take tens of seconds each\n\
+         \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
+         \x20                       --generate load with --spec: compile the speculative step\n\
+         \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
+         \x20                       4096)) instead of all of them (use --serve --build-cache to\n\
+         \x20                       precompile --parallel lane recipes); routed-form steps take\n\
+         \x20                       tens of seconds each\n\
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 included, is quantised at load per\n\
@@ -4210,14 +4218,6 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         // as for --generate: the template before the device opens (the batched lane recipes
         // compile in the process, the others load from the recipe cache)
         gaudium::synapse::profiler::setup_env();
-    }
-    if let Some((id, _)) = per_model
-        .iter()
-        .find(|(_, o)| o.moe_lanes && o.vision_patches.map_or(vision, |p| p > 0))
-    {
-        return Err(format!(
-            "--moe-lanes {id}=on serves the model text only: add --model-vision {id}=off"
-        ));
     }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());

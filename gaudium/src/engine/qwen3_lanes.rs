@@ -517,6 +517,78 @@ impl LanePlan {
             .values()
             .fold(self.io_bytes, |acc, &b| crate::verified::ln_lane_bufs_add(acc, b))
     }
+
+    /// Precompiles the batched step recipes for each KV chunk bucket touched by `chunks`
+    /// (`--build-cache-chunks`) that was not already compiled in `self.eager`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile_chunks(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        chunks: &[u64],
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        driver_version: &str,
+        verbose: bool,
+    ) -> Result<(), String> {
+        let mut buckets: Vec<u64> = chunks
+            .iter()
+            .map(|&nch| crate::core::lanes::step_chunks(nch, max_chunks))
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        let families: &[bool] = if self.sampled { &[false, true] } else { &[false] };
+        let mut keys = Vec::new();
+        for &samp in families {
+            for &nch in &buckets {
+                for b in 1..=self.n as u64 {
+                    for ts in self.family.slot_rows(b) {
+                        let key = (ts, nch, samp);
+                        if !self.eager.iter().any(|(k, _)| k == &key) {
+                            keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let family = &self.family;
+        let describe = |i: usize| -> GraphBuilder { family.graph(spec, lmax, &keys[i]) };
+        let mut cached = crate::synapse::graph::load_cached_parallel(
+            keys.len(),
+            crate::synapse::graph::recipe_load_threads(),
+            api,
+            cache,
+            driver_version,
+            describe,
+        );
+        let (mut hits, mut built) = (0u64, 0u64);
+        for (i, key) in keys.iter().enumerate() {
+            let r = match std::mem::replace(&mut cached[i], Ok(None)) {
+                Ok(Some(r)) => r,
+                _ => describe(i)
+                    .compile(Arc::clone(api), cache, driver_version)
+                    .map_err(|e| format!("compile batched step {}: {e}", family.name(key)))?,
+            };
+            if r.from_cache {
+                hits += 1;
+            } else {
+                built += 1;
+            }
+        }
+        if verbose {
+            eprintln!(
+                "[gaudium] lanes: {} chunk bucket(s), batched step recipes {hits} from the cache, {built} compiled ({:.1}s)",
+                buckets.len(),
+                t0.elapsed().as_secs_f64(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Key of a batched step recipe: every slot's rows (widest first), the chunk count, sampled.
@@ -2905,6 +2977,207 @@ mod tests {
             assert_eq!(drafted, want_drafted);
             assert_eq!(kept, want_kept);
             assert!(kept <= drafted);
+        }
+    }
+
+    #[test]
+    fn moe_k0_batched_steps_cover_dense_routed_greedy_sampled_packed_and_hot() {
+        use crate::model_spec::MoeSlots;
+        use crate::verified::MpPlan;
+
+        let mut base = crate::engine::moe::tests::qwen36_moe_spec();
+        base.fp8_weights = true;
+        let elfs = vec![
+            ("GAUDIUM_MOEACT_ELF".into(), "a".into()),
+            ("GAUDIUM_MOEEXPAND_ELF".into(), "b".into()),
+            ("GAUDIUM_MOEEXPAND2_ELF".into(), "c".into()),
+            ("GAUDIUM_MOEPACKIDS_ELF".into(), "d".into()),
+            ("GAUDIUM_MOEHOTSTAGE_ELF".into(), "e".into()),
+            ("GAUDIUM_MOEHOTKEEP_ELF".into(), "f".into()),
+        ];
+
+        let configs = [
+            ("dense", false, MpPlan::MpPlain, 0u64, 0u64, 4usize),
+            ("routed", true, MpPlan::MpPlain, 0, 0, 4),
+            ("routed-multi-group", true, MpPlan::MpPlain, 0, 0, 12),
+            ("routed-packed", true, MpPlan::MpPacked(base.n_layers), 0, 0, 4),
+            ("routed-hot", true, MpPlan::MpPacked(base.n_layers), 64, 16, 4),
+        ];
+
+        for (label, routed, pack, hot, hot_rows, b) in configs {
+            let mut spec = base.clone();
+            spec.moe_routed = routed;
+            spec.moe_slots = MoeSlots {
+                pack,
+                hot,
+                hot_rows,
+                ..Default::default()
+            };
+            for sampled in [false, true] {
+                let g = build_batched_step_graph(&spec, 8192, 2, b as u64, &elfs, sampled);
+                let solo = build_decode_step_graph(&spec, 8192, 2, &elfs);
+                let mut written = std::collections::BTreeSet::new();
+                for n in g.node_io_views() {
+                    for o in &n.outputs {
+                        let kept = is_kv_tensor(&o.name) || o.name.ends_with("_HSTATE");
+                        assert!(
+                            written.insert(o.name.to_string()) || kept,
+                            "{label} sampled={sampled}: duplicate write {}",
+                            o.name
+                        );
+                    }
+                }
+                let specs = g.persistent_tensor_specs();
+                let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+                assert_eq!(dims("ids"), Some(vec![b as u64]), "{label}");
+                let readers = |gb: &GraphBuilder, w: &str| {
+                    gb.node_io_views()
+                        .iter()
+                        .filter(|n| n.inputs.iter().any(|t| t.name == w))
+                        .count()
+                };
+                // Every solo trunk weight/table (including EQ*, ES*, HW*, HSTATE, W_router, W_sgate)
+                // is recognized by is_weight_or_table and read at most as expected cleanly.
+                let mut saw_eq = false;
+                let mut saw_hw = false;
+                for (name, ..) in solo.persistent_tensor_specs() {
+                    if is_weight_or_table(&name) {
+                        assert!(dims(&name).is_some(), "{label}: missing weight {name}");
+                        if name.starts_with("L39_EQ") || name.starts_with("L39_ES") {
+                            saw_eq = true;
+                        }
+                        if name.starts_with("L39_HW") || name == "L39_HSTATE" {
+                            saw_hw = true;
+                        }
+                    }
+                    if name.starts_with("L3_W_") {
+                        assert_eq!(readers(&g, &name), readers(&solo, &name), "{label} {name}");
+                    }
+                }
+                assert_eq!(saw_eq, matches!(pack, MpPlan::MpPacked(_)), "{label}");
+                assert_eq!(saw_hw, hot > 0, "{label}");
+                for (name, ..) in &specs {
+                    if name.contains("_EQ")
+                        || name.contains("_ES")
+                        || name.contains("_HW")
+                        || name.ends_with("_HSTATE")
+                        || name.contains("_EW")
+                    {
+                        assert!(
+                            is_weight_or_table(name),
+                            "{label}: tensor {name} must classify as weight/table"
+                        );
+                    }
+                }
+                if sampled {
+                    let gum: Vec<_> = g
+                        .node_io_views()
+                        .into_iter()
+                        .filter(|n| n.guid == "gaudium_samp_gumbel")
+                        .collect();
+                    assert_eq!(gum.len(), b, "{label}");
+                    for (j, n) in gum.iter().enumerate() {
+                        assert_eq!(n.inputs[2].name, format!("s{j}_cursor"));
+                        assert_eq!(n.inputs[3].name, format!("s{j}_samp_f"));
+                        assert_eq!(n.inputs[4].name, format!("s{j}_samp_i"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_lanes_mem_report_accounts_for_all_categories() {
+        use crate::engine::mem_report::{trunk_weight_part, MemReport};
+        use crate::model_spec::MoeSlots;
+        use crate::verified::{ln_lane_arena_bytes, ln_lane_bufs_add, ln_lane_io_bytes, HbmCat, MpPlan};
+
+        let align256 = |b: u64| super::align_up(b, 256);
+        let mut base = crate::engine::moe::tests::qwen36_moe_spec();
+        base.fp8_weights = true;
+        let max_ctx = 8192u64;
+        let max_chunks = 2u64;
+        let n_lanes = 4usize;
+
+        for (label, routed, pack, hot, hot_rows) in [
+            ("dense-k0", false, MpPlan::MpPlain, 0u64, 0u64),
+            ("routed-k0", true, MpPlan::MpPlain, 0, 0),
+            ("routed-packed-k0", true, MpPlan::MpPacked(base.n_layers), 0, 0),
+            ("routed-hot-k0", true, MpPlan::MpPacked(base.n_layers), 64, 16),
+        ] {
+            let mut spec = base.clone();
+            spec.moe_routed = routed;
+            spec.moe_slots = MoeSlots {
+                pack,
+                hot,
+                hot_rows,
+                ..Default::default()
+            };
+            let solo = build_decode_step_graph(&spec, max_ctx, max_chunks, &[]);
+            let mut weight_specs = BTreeMap::new();
+            let mut kv_specs = BTreeMap::new();
+            let mut step_act_specs = BTreeMap::new();
+            let mut ring_bytes = 0u64;
+            for (name, _dt, _dims, bytes) in solo.persistent_tensor_specs() {
+                if name.ends_with("_EGATE") {
+                    continue;
+                }
+                if is_kv_tensor(&name) {
+                    kv_specs.insert(name, bytes);
+                } else if is_gdn_state_tensor(&name) {
+                    ring_bytes += align256(bytes);
+                } else if is_weight_or_table(&name) {
+                    weight_specs.insert(name, bytes);
+                } else {
+                    step_act_specs.insert(name, bytes);
+                }
+            }
+            if matches!(pack, MpPlan::MpPacked(_)) {
+                let (e12, e3) = crate::engine::moe_slots::expert_bytes(&spec);
+                let x = crate::engine::moe_pack::stage_count(&spec);
+                weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), x * e12);
+                weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * e3);
+                weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
+            }
+            let widest = build_batched_step_graph(&spec, max_ctx, max_chunks, n_lanes as u64, &[], true);
+            let family = LaneFamily::K0 { hashes: Vec::new() };
+            let mut lane_act_specs = BTreeMap::new();
+            for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
+                if weight_specs.contains_key(&name)
+                    || is_weight_or_table(&name)
+                    || crate::engine::sampler::is_sampler_param(&name)
+                    || family.bound(&name)
+                    || is_step_io(&name)
+                {
+                    continue;
+                }
+                lane_act_specs.insert(name, bytes);
+            }
+            let io_bytes = ln_lane_io_bytes(io_names(n_lanes).len() as u64, IO_SCALAR);
+            let lane_act_bytes = lane_act_specs.values().fold(io_bytes, |acc, &b| ln_lane_bufs_add(acc, b));
+
+            let weights_bytes: u64 = weight_specs.values().map(|&b| align256(b)).sum();
+            let kv_one = kv_specs.values().map(|&b| align256(b)).sum::<u64>() + ring_bytes;
+            let kv_all = ln_lane_arena_bytes(kv_one, 0, n_lanes as u64);
+            let act_fixed = step_act_specs.values().map(|&b| align256(b)).sum::<u64>() + lane_act_bytes;
+            let planned_total = weights_bytes + kv_all + act_fixed;
+
+            let mut r = MemReport::new();
+            r.add_map(HbmCat::CatWeights, &weight_specs, trunk_weight_part);
+            for _ in 0..n_lanes {
+                r.add_map(HbmCat::CatKv, &kv_specs, |_| "kv-target");
+                r.add(HbmCat::CatCheckpoints, "rings", "DeltaNet state rings", ring_bytes);
+            }
+            r.add_map(HbmCat::CatOther, &lane_act_specs, |_| "lanes");
+            r.add(HbmCat::CatOther, "lanes", "step inputs and outputs", io_bytes);
+            r.add_map(HbmCat::CatOther, &step_act_specs, |_| "activations");
+
+            assert_eq!(
+                r.total_bytes(),
+                planned_total,
+                "{label}: MemReport total ({}) != planned_total ({planned_total})",
+                r.total_bytes()
+            );
         }
     }
 }

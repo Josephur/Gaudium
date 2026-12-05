@@ -126,6 +126,51 @@ def mp_entries(+k: Nat, +t: Nat) -> Nat:
 def mp_pass_ok(+k: Nat, +t: Nat, +cap: Nat) -> Bool:
   Nat.is_le(mp_entries(k, t), cap)
 
+# Expert cache tiers requested by `--moe-cache-tier`.
+type MpTier is Data:
+  MtAuto{}
+  MtHot{}
+  MtPacked{}
+  MtPackedSlots{}
+  MtSlots{}
+
+# Whether a cached expert tier uses host-resident expert slots (`True{}` keeps decode to one
+# lane at a time; on-card packed/hot tiers and `MtAuto{}` when a packed layout fits keep every
+# expert on the card with `False{}`).
+def mp_tier_has_slots(tier: MpTier, pack_ok: Bool) -> Bool:
+  match tier:
+    case MtAuto{}:
+      Bool.not(pack_ok)
+    case MtHot{}:
+      False{}
+    case MtPacked{}:
+      False{}
+    case MtPackedSlots{}:
+      True{}
+    case MtSlots{}:
+      True{}
+
+# Whether a checkpoint's expert tier may run batched decode steps across parallel lanes:
+# uncached checkpoints (`cached = False{}`) always batch; cached checkpoints batch iff their tier
+# keeps every expert on the card (`mp_tier_has_slots(tier, pack_ok) == False{}`).
+def mp_cache_batches(cached: Bool, tier: MpTier, pack_ok: Bool) -> Bool:
+  match cached:
+    case False{}:
+      True{}
+    case True{}:
+      Bool.not(mp_tier_has_slots(tier, pack_ok))
+
+# Whether a cached expert tier that fell past an on-card packed layout may plan host-resident
+# slots for `lanes` lanes: at most one lane (`lanes <= 1`) fits single-step slot gates, while
+# multiple lanes require cache-side batching (`mp_cache_batches`).
+def mp_slots_lanes_ok(+lanes: Nat, tier: MpTier, pack_ok: Bool) -> Bool:
+  Bool.or(Nat.is_le(lanes, 1n), mp_cache_batches(True{}, tier, pack_ok))
+
+# Rows of one batched pass across `lanes` parallel lanes of at most `rows` rows per lane.
+# rusty-bends: total
+def mp_batched_pass(+lanes: Nat, +rows: Nat) -> Nat:
+  Nat.mul(Nat.max(1n, lanes), rows)
+
 # Scale blocks of 128 weights along a matrix side, and whether the side is whole blocks.
 def mp_blocks(+d: Nat) -> Nat:
   Nat.div(d, 128n)
@@ -1139,3 +1184,85 @@ law mp_hot_slots_when_room:
 
 def mp_hot_slots_when_room(pb, need, x, e, y, z, g, lq, d):
   mp_hot_room_go(Nat.sub(Nat.add(1n+lq, d), 1n+lq), Nat.add(1n+lq, d), Nat.add(need, y), 1n+e, pb, Nat.add(mp_bytes(Nat.add(1n+lq, d), Nat.add(need, y), 1n+e, pb, Nat.add(1n+lq, d)), Nat.add(Nat.mul(need, Nat.mul(Nat.add(1n+lq, d), 1n+e)), x)), need, Nat.add(Nat.add(need, y), z), g, 1n+lq, mp_hot_room_at(Nat.add(1n+lq, d), pb, need, x, e, y, z, Nat.add(lq, d)))
+
+# promise: a batched pass covers every row across `max(1, lanes)` parallel lanes of `rows` rows.
+# catches: lanes dropped in mp_batched_pass (returns rows alone)
+law mp_batched_pass_covers_lanes:
+  for +lanes: Nat
+  for +rows: Nat
+  {Nat.is_le(Nat.mul(Nat.max(1n, lanes), rows), mp_batched_pass(lanes, rows)) == True{} : Bool}
+
+def mp_batched_pass_covers_lanes(lanes, rows):
+  L.nat_le_refl(Nat.mul(Nat.max(1n, lanes), rows))
+
+# promise: a cached `Slots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
+# catches: MtSlots{} returning False{} in mp_tier_has_slots
+law mp_slots_refuse_lanes:
+  for +p: Bool
+  {mp_cache_batches(True{}, MtSlots{}, p) == False{} : Bool}
+
+def mp_slots_refuse_lanes(p):
+  {==}
+
+# promise: a cached `PackedSlots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
+# catches: MtPackedSlots{} returning False{} in mp_tier_has_slots
+law mp_packed_slots_refuse_lanes:
+  for +p: Bool
+  {mp_cache_batches(True{}, MtPackedSlots{}, p) == False{} : Bool}
+
+def mp_packed_slots_refuse_lanes(p):
+  {==}
+
+# promise: when `Auto` expert caching falls back past an on-card packed plan (`pack_ok = False{}`), cache-side batched decode is refused.
+# catches: MtAuto{} ignoring pack_ok in mp_tier_has_slots
+law mp_auto_fallback_refuses_lanes:
+  {mp_cache_batches(True{}, MtAuto{}, False{}) == False{} : Bool}
+
+def mp_auto_fallback_refuses_lanes():
+  {==}
+
+# promise: two or more lanes are refused by `mp_slots_lanes_ok` whenever `mp_cache_batches(True{}, tier, pack_ok)` is false.
+# catches: Nat.is_le(lanes, 1n) widened to Nat.is_le(lanes, 2n) in mp_slots_lanes_ok
+law mp_slots_multi_lane_refused:
+  for +k: Nat
+  for +t: MpTier
+  for +p: Bool
+  {Bool.and(Bool.not(mp_cache_batches(True{}, t, p)), mp_slots_lanes_ok(2n+k, t, p)) == False{} : Bool}
+
+def mp_slots_multi_lane_refused(k, t, p):
+  match t p:
+    case MtAuto{} False{}: {==}
+    case MtAuto{} True{}: {==}
+    case MtHot{} _: {==}
+    case MtPacked{} _: {==}
+    case MtPackedSlots{} _: {==}
+    case MtSlots{} _: {==}
+
+# promise: a single lane (`lanes == 1`) is always allowed by `mp_slots_lanes_ok` to plan host-resident expert slots.
+# catches: Nat.is_le(lanes, 1n) tightened to Nat.is_lt(lanes, 1n) in mp_slots_lanes_ok
+law mp_slots_single_lane_allowed:
+  for +t: MpTier
+  for +p: Bool
+  {mp_slots_lanes_ok(1n, t, p) == True{} : Bool}
+
+def mp_slots_single_lane_allowed(t, p):
+  {==}
+
+# promise: an uncached MoE load (`cached = False{}`) keeps cache-side batching enabled regardless of configured tier.
+# catches: mp_cache_batches ignoring cached and refusing uncached MtSlots{}
+law mp_uncached_tier_batches:
+  for +t: MpTier
+  for +p: Bool
+  {mp_cache_batches(False{}, t, p) == True{} : Bool}
+
+def mp_uncached_tier_batches(t, p):
+  {==}
+
+# promise: on-card `Packed`, `Hot`, and fitting `Auto` expert cache tiers allow cache-side batching.
+# catches: mp_cache_batches returning False{} for on-card Packed, Hot, or fitting Auto tiers
+law mp_oncard_tiers_batch:
+  for +p: Bool
+  {Bool.and(mp_cache_batches(True{}, MtPacked{}, p), Bool.and(mp_cache_batches(True{}, MtHot{}, p), mp_cache_batches(True{}, MtAuto{}, True{}))) == True{} : Bool}
+
+def mp_oncard_tiers_batch(p):
+  {==}

@@ -499,23 +499,33 @@ pub const MAX_LANES: u64 = 16;
 /// What the verified lane rule (`ln_moe_lanes_ok`) asks of a mixture-of-experts load.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MoeLanes {
-    /// Lanes were asked for (`--moe-lanes`).
+    /// Lanes were asked for (`--moe-lanes`; defaults to `true`, `--moe-lanes <id>=off` opts out).
     pub asked: bool,
     /// The experts run routed (`--moe-form routed`).
     pub routed: bool,
     /// The experts are held to a cap (`--moe-cache-mb`), in whatever form.
     pub cached: bool,
+    /// The expert cache keeps every expert on the card without host slots (`moe_pack::tier_batches`).
+    pub cache_batches: bool,
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
 /// with drafter `d` may run? The Qwen3 / Qwen3.5 / Qwen3.8 engine has; the others run one request
-/// at a time. A mixture-of-experts model's are judged by the verified `ln_moe_lanes_ok` (no form
-/// of the expert cache serves batched steps).
+/// at a time. A mixture-of-experts model's are judged by the verified `ln_moe_lanes_ok` (K=0,
+/// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
+/// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
     matches!(
         spec.family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
-    ) && crate::verified::ln_moe_lanes_ok(spec.is_moe(), moe.asked, moe.routed, moe.cached, false, d)
+    ) && crate::verified::ln_moe_lanes_ok(
+        spec.is_moe(),
+        moe.asked,
+        moe.routed,
+        moe.cached,
+        moe.cache_batches,
+        d,
+    )
 }
 
 /// The kind of drafter the verified lane rule (`ln_drafter_ok`) judges: none, DSpine, DFlash2

@@ -7041,3 +7041,203 @@ fn qwen4_media_expansion_touches_only_scaffolding() {
     // a model served without a tower refuses the video
     assert!(tokenize_prompt(&m, &p, false).is_err());
 }
+
+#[test]
+fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
+    use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
+    use crate::verified::IkMoeForm;
+
+    // Both engine and server configs now default `moe_lanes` to enabled (`--moe-lanes off` opts out).
+    assert!(ModelRunOptions::default().moe_lanes);
+    assert!(Qwen3Config::new(PathBuf::new(), PathBuf::new()).moe_lanes);
+
+    let dir = std::env::temp_dir().join(format!("gaudium-moe-lanes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_json = crate::vision::test_util::QWEN38_27B_CONFIG
+        .replacen("\"qwen3_5\"", "\"qwen3_5_moe\"", 1)
+        .replacen(
+            "\"qwen3_5_text\"",
+            "\"qwen3_5_moe_text\", \"num_experts\": 256, \"num_experts_per_tok\": 8, \"moe_intermediate_size\": 512, \"shared_expert_intermediate_size\": 512",
+            1,
+        )
+        .replacen("\"hidden_size\": 5120", "\"hidden_size\": 2048", 1)
+        .replacen("\"num_hidden_layers\": 64", "\"num_hidden_layers\": 40", 1)
+        .replacen("\"num_attention_heads\": 24", "\"num_attention_heads\": 16", 1)
+        .replacen("\"num_key_value_heads\": 4", "\"num_key_value_heads\": 2", 1)
+        .replacen("\"linear_num_value_heads\": 48", "\"linear_num_value_heads\": 32", 1)
+        .replacen(
+            "{",
+            "{\"quantization_config\": {\"quant_method\": \"fp8\", \"fmt\": \"e4m3\", \"weight_block_size\": [128, 128]}, ",
+            1,
+        );
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+    std::fs::write(
+        dir.join("preprocessor_config.json"),
+        crate::vision::test_util::QWEN38_27B_PREPROCESSOR,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("video_preprocessor_config.json"),
+        crate::vision::test_util::QWEN38_27B_VIDEO_PREPROCESSOR,
+    )
+    .unwrap();
+
+    let spec = ModelText::open(&dir).unwrap().spec().unwrap();
+    assert_eq!(spec.family, ModelFamily::Qwen35Moe);
+    assert!(spec.is_moe());
+    assert!(spec.fp8_quantized);
+
+    let opt = |f: &dyn Fn(&mut ModelRunOptions)| {
+        let mut o = ModelRunOptions::default();
+        f(&mut o);
+        o
+    };
+    let large_mb = 40 * 1024;
+    let small_mb = 8 * 1024;
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: Vec::new(),
+        kernels_dir: PathBuf::from("/kernels"),
+        ui_dir: None,
+        max_ctx: 8192,
+        cache_dir: None,
+        no_cache: false,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: None,
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: None,
+        a2ui: false,
+        ghost_drafts: false,
+        a2ui_prompt: None,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model: vec![
+            ("moe-routed-k0".into(), opt(&|o| o.moe_form = Some(IkMoeForm::IkMoeRouted))),
+            ("moe-mtp".into(), opt(&|o| o.own_mtp = true)),
+            (
+                "moe-df2".into(),
+                opt(&|o| {
+                    o.draft_model = Some(PathBuf::from("/m/Q-DFlash2"));
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                }),
+            ),
+            (
+                "moe-hot".into(),
+                opt(&|o| {
+                    o.own_mtp = true;
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = large_mb;
+                    o.moe_cache_tier = MoeCacheTier::Hot;
+                }),
+            ),
+            (
+                "moe-packed".into(),
+                opt(&|o| {
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = large_mb;
+                    o.moe_cache_tier = MoeCacheTier::Packed;
+                }),
+            ),
+            (
+                "moe-auto-fit".into(),
+                opt(&|o| {
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = large_mb;
+                    o.moe_cache_tier = MoeCacheTier::Auto;
+                }),
+            ),
+            (
+                "moe-auto-spill".into(),
+                opt(&|o| {
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = small_mb;
+                    o.moe_cache_tier = MoeCacheTier::Auto;
+                }),
+            ),
+            (
+                "moe-slots".into(),
+                opt(&|o| {
+                    o.own_mtp = true;
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = large_mb;
+                    o.moe_cache_tier = MoeCacheTier::Slots;
+                }),
+            ),
+            (
+                "moe-packed-slots".into(),
+                opt(&|o| {
+                    o.own_mtp = true;
+                    o.moe_form = Some(IkMoeForm::IkMoeRouted);
+                    o.moe_cache_mb = large_mb;
+                    o.moe_cache_tier = MoeCacheTier::PackedSlots;
+                }),
+            ),
+            (
+                "moe-dspine".into(),
+                opt(&|o| o.draft_model = Some(PathBuf::from("/m/Q-DSpine-b16"))),
+            ),
+            ("moe-optout".into(), opt(&|o| o.moe_lanes = false)),
+        ],
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: true,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        audio_max_tokens: 0,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        cache_ram_bytes: Some(0),
+        parallel: 4,
+        cache_trim: None,
+        profile: Vec::new(),
+        pdf: crate::pdf::Limits::default(),
+        max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+    };
+    for id in [
+        "moe-default",
+        "moe-routed-k0",
+        "moe-mtp",
+        "moe-df2",
+        "moe-hot",
+        "moe-packed",
+        "moe-auto-fit",
+    ] {
+        let (n, why) = served_lanes(&cfg, id, &spec);
+        assert_eq!(n, 4, "{id}: unexpected refusal {why:?}");
+        assert!(why.is_none(), "{id}");
+        let (q, _) = engine_config_of(&cfg, id, &dir, 8192);
+        assert_eq!(q.lanes, 4, "{id}");
+        assert!(q.moe_lanes, "{id}");
+        assert!(q.vision_max_patches > 0, "{id} should keep vision enabled");
+    }
+    assert!(!engine_config_of(&cfg, "moe-default", &dir, 8192).0.moe_routed);
+    assert!(engine_config_of(&cfg, "moe-routed-k0", &dir, 8192).0.moe_routed);
+
+    for id in [
+        "moe-auto-spill",
+        "moe-slots",
+        "moe-packed-slots",
+        "moe-dspine",
+        "moe-optout",
+    ] {
+        let (n, why) = served_lanes(&cfg, id, &spec);
+        assert_eq!(n, 1, "{id} should fall back to 1 lane");
+        assert!(why.is_some(), "{id}");
+        assert_eq!(engine_config_of(&cfg, id, &dir, 8192).0.lanes, 1, "{id}");
+    }
+    let _ = cfg.parallel;
+    let _ = std::fs::remove_dir_all(&dir);
+}

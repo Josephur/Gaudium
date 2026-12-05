@@ -340,9 +340,11 @@ Serve options:
                         lanes of it is refused with the numbers. A request goes to the
                         free lane where it takes over the most of its prompt for the
                         least of another conversation's rows. Dense Qwen3 /
-                        Qwen3.5 / Qwen3.8 models without a drafter, or with a DSpine
-                        drafter, a DFlash2 drafter or their own MTP head, with verify
-                        rows that are replayed or checkpointed:
+                        Qwen3.5 / Qwen3.8 models and Qwen3.5-MoE (dense or routed,
+                        uncached or on-card Packed/Hot cache; text or vision) without
+                        a drafter (K = 0), with a DFlash2 drafter or their own MTP
+                        head (plus DSpine on dense models), with verify rows that are
+                        replayed or checkpointed:
                         lanes take the replay form (no per-row state copies, about
                         2 GiB less per lane on the 27B) unless GAUDIUM_GDN_VERIFY
                         names a form. With replay each lane verifies at a width of
@@ -480,15 +482,19 @@ Serve options:
   --moe-cache-tier <id=t>  Where model <id>'s experts past --moe-cache-mb are kept: auto
                         (default), hot, packed, packed-slots or slots (see
                         run --moe-cache-tier)
-  --moe-lanes <id=on>   Serve mixture-of-experts model <id> with the lanes of
-                        --parallel (default: one lane; text only: it needs
-                        --model-vision <id>=off). Needs --moe-form <id>=routed and
-                        its MTP head or a DFlash2 drafter; with --moe-cache-mb the
-                        model keeps one lane. Its batched steps take minutes each
-                        to compile and a load or a request waits for them: run
-                        --serve --build-cache with the same options first. Several
-                        streams gain with MTP; with a DFlash2 drafter one lane
-                        serves as many tokens
+  --moe-lanes <id=off|on> Serve mixture-of-experts model <id> with --parallel lanes
+                        (default: on for Qwen3.5-MoE with K=0, its MTP head, or a
+                        DFlash2 drafter, dense or routed, text or vision, and
+                        uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
+                        to force one lane). Compatibility: because it defaults to on,
+                        existing `--parallel` setups when serving more than one lane
+                        reject host-picked sampling penalties, logit_bias, and
+                        structured output with HTTP 400 unless `<id>=off` is set.
+                        Host-spilled expert slots stay at one lane. Its batched
+                        steps take minutes each to compile and a load or a
+                        request waits for them: run --serve --build-cache
+                        with the same options first. Several streams gain with K=0
+                        or MTP; with a DFlash2 drafter one lane serves as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
@@ -1080,10 +1086,12 @@ Generate options:
                         full-tile prefill of every chunk count, and what the given
                         prompts and images launch (their last tiles, image tiles and
                         image sizes); it plans the widest prefill tile
-  --build-cache-chunks <csv>  With --build-cache and --spec on a mixture-of-experts
-                        model: compile the speculative step recipes of exactly these KV
-                        chunk counts (ceil(position / 4096)) instead of all of them;
-                        routed-form steps take tens of seconds each
+  --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
+                        --generate load with --spec: compile the speculative step
+                        recipes of exactly these KV chunk counts (ceil(position /
+                        4096)) instead of all of them (use --serve --build-cache to
+                        precompile --parallel lane recipes); routed-form steps take
+                        tens of seconds each
   --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 included, is quantised at load per

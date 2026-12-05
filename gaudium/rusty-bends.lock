@@ -2497,6 +2497,10 @@ c3fa29078370a38d  ln_lanes_need_engine  law ln_lanes_need_engine : for + d : Lan
 # promise ln_lanes_never_calibrating: a calibration load is never given lanes.
 eabe8653eabd2888  ln_moe_cached_no_lanes  law ln_moe_cached_no_lanes : for + a : Bool for + r : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( True { } , a , r , True { } , False { } , d ) == False { } : Bool }
 # promise ln_moe_cached_no_lanes: a mixture-of-experts load whose experts are kept behind a cache that serves one step at a time is never given lanes.
+41685c86425084cf  ln_moe_opt_out_refused  law ln_moe_opt_out_refused : for + r : Bool for + c : Bool for + b : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( True { } , False { } , r , c , b , d ) == False { } : Bool }
+# promise ln_moe_opt_out_refused: a mixture-of-experts load whose request opts out (`asked = False{}`) never gets lanes, regardless of expert form, cache, or drafter.
+0ab7db9121f4c5d5  ln_moe_other_drafter_refused  law ln_moe_other_drafter_refused : for + a : Bool for + r : Bool for + c : Bool for + b : Bool { ln_moe_lanes_ok ( True { } , a , r , c , b , LdOther { } ) == False { } : Bool }
+# promise ln_moe_other_drafter_refused: a mixture-of-experts load with an unsupported drafter (`LdOther{}`) never gets lanes.
 9077088cb191c7e0  ln_never_passes_younger  law ln_never_passes_younger : for + r : Nat for + e : Nat { ln_passes_over ( Nat.add ( r , e ) , r ) == False { } : Bool }
 # promise ln_never_passes_younger: a request never counts as passing over a waiter for the card that arrived after it.
 ec1806058792e6c2  ln_next_admits_only_waiting  law ln_next_admits_only_waiting : for + i : Bool for + b : Bool { ln_sm_admits ( ln_session_next ( i , False { } , b ) ) == False { } : Bool }
@@ -2971,6 +2975,10 @@ bf2525e5de65e5a6  mmp_unmatched_keeps  law mmp_unmatched_keeps : for best : MmpP
 # promise mmp_wider_never_matches: a projector file whose projection is wider than the model's hidden size never matches
 # harm mmp_wider_never_matches: image features of the wrong width would be written into the prompt rows
 ba223807cabf30d6  moe_zero_experts_rejected  law moe_zero_experts_rejected : for + ek : Nat for + ef : Nat { moe_dims_valid ( 0n , ek , ef ) == False { } : Bool }
+2d7d2ccbea3c15b7  mp_auto_fallback_refuses_lanes  law mp_auto_fallback_refuses_lanes : { mp_cache_batches ( True { } , MtAuto { } , False { } ) == False { } : Bool }
+# promise mp_auto_fallback_refuses_lanes: when `Auto` expert caching falls back past an on-card packed plan (`pack_ok = False{}`), cache-side batched decode is refused.
+2357c5a90b5d7fd8  mp_batched_pass_covers_lanes  law mp_batched_pass_covers_lanes : for + lanes : Nat for + rows : Nat { Nat.is_le ( Nat.mul ( Nat.max ( 1n , lanes ) , rows ) , mp_batched_pass ( lanes , rows ) ) == True { } : Bool }
+# promise mp_batched_pass_covers_lanes: a batched pass covers every row across `max(1, lanes)` parallel lanes of `rows` rows.
 e559764091e63e8d  mp_code_budget_gives_rest  law mp_code_budget_gives_rest : for + nq : Nat for + ne : Nat for + eb : Nat for + sc : Nat for + x : Nat { Bool.and ( mp_reserve_ok ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , Bool.not ( Nat.is_lt ( mp_code_budget ( Nat.add ( Nat.add ( Nat.mul ( mp_stage_count ( 1n + nq , ne ) , eb ) , Nat.mul ( Nat.mul ( 1n + nq , ne ) , sc ) ) , x ) , mp_reserve ( 1n + nq , ne , eb , sc ) ) , x ) ) ) == True { } : Bool }
 # promise mp_code_budget_gives_rest: a cap that holds the prefill's BF16 staging and every expert's scales is taken, and the codes get everything the cap has beyond them.
 # harm mp_code_budget_gives_rest: a cap that can be served would be refused, or HBM the operator granted would stay unused and the passes would copy more experts.
@@ -3022,6 +3030,10 @@ ab0ae19a9c0880f3  mp_hot_layers_within  law mp_hot_layers_within : for + n : Nat
 4cae53612bf0aa38  mp_hot_within_table  law mp_hot_within_table : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat for + need : Nat for + cap : Nat for + goal : Nat for + lp0 : Nat { Nat.is_lt ( cap , mp_hot_each ( mp_hot_plan ( n , ne , eb , pb , budget , need , cap , goal , lp0 ) ) ) == False { } : Bool }
 # promise mp_hot_within_table: the slots of a layer never outnumber the entries of the kernel's slot table.
 # harm mp_hot_within_table: the kernel would keep a slot's expert past the end of its table and lose it, or write over the next layer's tensors.
+80abd08735c957e6  mp_oncard_tiers_batch  law mp_oncard_tiers_batch : for + p : Bool { Bool.and ( mp_cache_batches ( True { } , MtPacked { } , p ) , Bool.and ( mp_cache_batches ( True { } , MtHot { } , p ) , mp_cache_batches ( True { } , MtAuto { } , True { } ) ) ) == True { } : Bool }
+# promise mp_oncard_tiers_batch: on-card `Packed`, `Hot`, and fitting `Auto` expert cache tiers allow cache-side batching.
+b59b7ec615827583  mp_packed_slots_refuse_lanes  law mp_packed_slots_refuse_lanes : for + p : Bool { mp_cache_batches ( True { } , MtPackedSlots { } , p ) == False { } : Bool }
+# promise mp_packed_slots_refuse_lanes: a cached `PackedSlots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
 0a48b8ff1484dd9a  mp_pass_row_admitted  law mp_pass_row_admitted : for + k : Nat for + x : Nat { mp_pass_ok ( k , 1n , Nat.add ( k , x ) ) == True { } : Bool }
 # promise mp_pass_row_admitted: a pass of one row whose experts fit the table is admitted.
 # harm mp_pass_row_admitted: every model would be refused the packed tier.
@@ -3037,12 +3049,20 @@ b7689288842492ad  mp_plan_keeps_all_packed  law mp_plan_keeps_all_packed : for +
 1a0516920f0eb336  mp_plan_keeps_whole  law mp_plan_keeps_whole : for + n : Nat for + ne : Nat for + eb : Nat for + pb : Nat for + budget : Nat { Bool.and ( Nat.is_le ( Nat.mul ( Nat.mul ( n , ne ) , eb ) , budget ) , mp_is_refused ( mp_plan ( n , ne , eb , pb , budget ) ) ) == False { } : Bool }
 # promise mp_plan_keeps_whole: a cap that holds every routed expert in BF16 is never refused.
 # harm mp_plan_keeps_whole: a model that fits would not load.
+38328e7d3d0024a7  mp_slots_multi_lane_refused  law mp_slots_multi_lane_refused : for + k : Nat for + t : MpTier for + p : Bool { Bool.and ( Bool.not ( mp_cache_batches ( True { } , t , p ) ) , mp_slots_lanes_ok ( 2n + k , t , p ) ) == False { } : Bool }
+# promise mp_slots_multi_lane_refused: two or more lanes are refused by `mp_slots_lanes_ok` whenever `mp_cache_batches(True{}, tier, pack_ok)` is false.
+0fd80a6f0c0ae3aa  mp_slots_refuse_lanes  law mp_slots_refuse_lanes : for + p : Bool { mp_cache_batches ( True { } , MtSlots { } , p ) == False { } : Bool }
+# promise mp_slots_refuse_lanes: a cached `Slots` expert tier never permits cache-side batched decode regardless of whether a packed layout fits.
+c1320ec2151e8e06  mp_slots_single_lane_allowed  law mp_slots_single_lane_allowed : for + t : MpTier for + p : Bool { mp_slots_lanes_ok ( 1n , t , p ) == True { } : Bool }
+# promise mp_slots_single_lane_allowed: a single lane (`lanes == 1`) is always allowed by `mp_slots_lanes_ok` to plan host-resident expert slots.
 61e6bf44283d71fe  mp_stage_at_most  law mp_stage_at_most : for + ne : Nat for + p : MpPlan { Nat.is_lt ( Nat.mul ( mp_layers ( p ) , ne ) , mp_stage_count ( mp_layers ( p ) , ne ) ) == False { } : Bool }
 # promise mp_stage_at_most: the staging never holds more than the experts of the packed layers, so a plan that packs none stages none.
 # harm mp_stage_at_most: the staging tensors would take HBM no prefill reads.
 31f04aa722ce1794  mp_stage_covers_layer  law mp_stage_covers_layer : for + ne : Nat for + l : Nat for + n : Nat for + p : MpPlan { Bool.and ( Nat.is_lt ( l , n ) , Bool.and ( mp_layer_packed ( p , l , n ) , Nat.is_lt ( mp_stage_count ( mp_layers ( p ) , ne ) , ne ) ) ) == False { } : Bool }
 # promise mp_stage_covers_layer: a plan that packs a layer of the model stages at least a whole layer's experts for the prefill.
 # harm mp_stage_covers_layer: the prefill of a packed layer would expand experts past the staging tensors' end.
+e6acc0a269d62718  mp_uncached_tier_batches  law mp_uncached_tier_batches : for + t : MpTier for + p : Bool { mp_cache_batches ( False { } , t , p ) == True { } : Bool }
+# promise mp_uncached_tier_batches: an uncached MoE load (`cached = False{}`) keeps cache-side batching enabled regardless of configured tier.
 58005cb4d0b2d00a  ms_alloc_accepts_plan  law ms_alloc_accepts_plan : for + p : MsPlan for + n : Nat for + ne : Nat for + need : Nat { Bool.and ( Bool.not ( ms_alloc_ok ( Nat.add ( Nat.mul ( Nat.sub ( n , ms_spill_layers ( p ) ) , ne ) , Nat.mul ( ms_spill_layers ( p ) , ms_spill_slots ( p , ne ) ) ) , ms_spill_layers ( p ) , p , n , ne ) ) , Bool.and ( Bool.not ( ms_is_refused ( p ) ) , ms_shape_ok ( n , ne , need , p ) ) ) == False { } : Bool }
 # promise ms_alloc_accepts_plan: the load check accepts the layout a plan counts (n - ls whole layers, ls layers of s slots, ls short layers) for every plan that is not refused and passes the plan's shape checks.
 # harm ms_alloc_accepts_plan: every load that spills would be refused although its layout is the plan's own.
