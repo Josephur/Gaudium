@@ -1460,8 +1460,7 @@ impl IkLanePlan {
         let trunk_rings_bytes = p.ring_bytes();
         let rings_bytes = crate::verified::ikh_bytes_add(trunk_rings_bytes, mp_rings_bytes)
             .ok_or_else(|| "lane ring bytes overflow".to_string())?;
-        let snap_bytes = if snap_on { rings_bytes } else { 0 };
-        let ring_arena_bytes = ikl_lane_ring_arena(trunk_rings_bytes, snap_on, snap_bytes)
+        let ring_arena_bytes = ikl_lane_ring_arena(trunk_rings_bytes, snap_on, rings_bytes)
             .ok_or_else(|| "Inkling 2 per-lane ring arena overflows u64".to_string())?;
 
         // Per-lane MTP `mt_c3` and shared MTP acts.
@@ -1498,19 +1497,11 @@ impl IkLanePlan {
             drafter_kv_bytes,
             trunk_rings_bytes,
             snap_on,
-            snap_bytes,
+            rings_bytes,
             mtp_state_bytes,
             io_bytes,
         )
         .ok_or_else(|| "Inkling 2 per-lane HBM footprint overflows u64".to_string())?;
-        let arena_sum = kv_arena_bytes
-            .checked_add(ring_arena_bytes)
-            .and_then(|s| s.checked_add(io_arena_bytes));
-        if arena_sum != Some(lane_bytes) {
-            return Err(format!(
-                "Inkling 2 per-lane arena conservation mismatch: sum={arena_sum:?} != lane_bytes={lane_bytes}"
-            ));
-        }
 
         // Batched step shared I/O + taps (keep names excluding per-slot & weights & samp_rsel).
         let mut batched_shared_acts = BTreeMap::new();
@@ -3509,12 +3500,63 @@ mod tests {
         }
 
         // Verified gate rules and resume bounds
-        assert!(ikl_lanes_ok(true, false, false, false));
-        assert!(ikl_lanes_ok(true, false, true, true));
-        assert!(!ikl_lanes_ok(true, false, true, false));
-        assert!(!ikl_lanes_ok(true, true, false, false));
-        assert!(!ikl_lanes_ok(false, false, false, false));
-        assert!(!ikl_lanes_ok(false, false, true, true));
+        use crate::verified::DraftKind;
+        assert!(ikl_lanes_ok(true, false, false, false, 0, false, false, DraftKind::DkOther, false));
+        assert!(ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, true));
+        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, false));
+        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDFlash2, true));
+        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDSpine, true));
+        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkOther, true));
+        assert!(!ikl_lanes_ok(true, true, false, false, 0, false, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(true, false, true, false, 0, false, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(true, false, false, true, 0, false, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(true, false, false, false, 4, false, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(true, false, false, false, 0, true, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(false, false, false, false, 0, false, false, DraftKind::DkOther, false));
+        assert!(!ikl_lanes_ok(false, false, false, false, 0, false, true, DraftKind::DkMtp, true));
+
+        // Zero global-KV sliding-only model keeps `kv_arena_bytes == 0` with exact arena conservation.
+        let mut sliding_only = super::super::tests::mini();
+        sliding_only.layer_types =
+            vec!["sliding_attention".to_owned(); sliding_only.n_layers as usize];
+        let d_sl = IkDims::from_spec(&sliding_only, 64).unwrap();
+        let p_sl = IkPlan::try_build(&d_sl, 4096, 1, 64, 2).unwrap();
+        assert_eq!(p_sl.kv_bytes(), 0);
+        assert!(p_sl.kv.is_empty());
+        let lp_sl = IkLanePlan::try_build(
+            &d_sl,
+            &p_sl,
+            4096,
+            1,
+            MIN_SHARED_WORKSPACE_BYTES,
+            None,
+            None,
+            true,
+            1,
+            2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lp_sl.kv_arena_bytes, 0);
+        assert_eq!(lp_sl.ring_arena_bytes, lp_sl.trunk_rings_bytes);
+        assert_eq!(
+            lp_sl.kv_arena_bytes + lp_sl.ring_arena_bytes + lp_sl.io_arena_bytes,
+            lp_sl.lane_bytes
+        );
+        let rep_sl = super::super::build_mem_report_with_lanes(
+            &p_sl,
+            MIN_SHARED_WORKSPACE_BYTES,
+            None,
+            None,
+            false,
+            "inkling2-sliding",
+            &d_sl,
+            4096,
+            64,
+            2,
+            Some(&lp_sl),
+        );
+        assert!(rep_sl.matches_plan(lp_sl.total_bytes().unwrap()));
         assert!(lane_uses_mtp(true, false, false, 8, 4, 4096));
         assert!(!lane_uses_mtp(true, true, false, 8, 4, 4096));
         assert!(!lane_uses_mtp(true, false, true, 8, 4, 4096));
@@ -3673,6 +3715,11 @@ mod tests {
         assert_eq!(ikl_pick_resume(true, min_rows, 599, 1000, 599, 600, 1020), IkResume::IrLive);
         // When r_snap > r_live and live exceeded slack while clamped min(r_snap, r_live) stays intact, snapshot resumes.
         assert_eq!(ikl_pick_resume(true, 64, 80, 120, 90, 90, 20), IkResume::IrSnap);
+
+        // Exact positive resume fixtures preserved in Rust tests (laws state the safety bounds).
+        assert_eq!(ikl_pick_resume(false, 1, 2, 2, 0, 0, 1), IkResume::IrLive);
+        assert_eq!(ikl_pick_resume(true, 1, 2, 2, 0, 0, 1), IkResume::IrLive);
+        assert_eq!(ikl_pick_resume(true, 1, 2, 4, 3, 2, 1), IkResume::IrSnap);
 
         let o_on = ru_on.offer(&prompt, -1, &[], true);
         assert_eq!(o_on.resume, 599);

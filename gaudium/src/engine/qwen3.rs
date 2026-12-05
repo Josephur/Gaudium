@@ -452,7 +452,7 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
                     cfg.moe_cache_tier,
                     cfg.moe_cache_mb,
                 ),
-                serial_only: false,
+                ..crate::engine::MoeLanes::default()
             },
             lane_drafter,
         ),

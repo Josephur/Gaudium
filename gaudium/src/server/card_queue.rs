@@ -885,7 +885,8 @@ impl CardQueue {
     /// dropped): reopen for the next model if the device is free and the lock still this
     /// server's (it is kept), else release. Nothing to do when the queue has just granted the card.
     pub fn reopen_if_held(&self) -> Result<(), String> {
-        if let Some(err) = self.lock().teardown_failed.clone() {
+        let latched = self.lock().teardown_failed.clone();
+        if let Some(err) = latched {
             return Err(err);
         }
         if self.state() != CsState::CsHeld {
@@ -947,7 +948,8 @@ impl CardQueue {
     /// The engine was dropped (a yield, a park, the stop): give the card back through the device
     /// check.
     pub fn released_engine(&self, why: &str) {
-        if let Some(err) = self.lock().teardown_failed.clone() {
+        let latched = self.lock().teardown_failed.clone();
+        if let Some(err) = latched {
             self.teardown_failed(&err);
             return;
         }
@@ -2169,6 +2171,11 @@ esac
             assert_eq!(q.state(), CsState::CsStuck);
             assert!(d.join("holder").exists(), "lock must remain held");
             assert!(!calls(&d).contains("unlock"), "must never unlock: {}", calls(&d));
+
+            // Defensive `released_engine` after `teardown_failed` is already latched must not deadlock.
+            q.released_engine("defensive release while latched");
+            assert_eq!(q.state(), CsState::CsStuck);
+            assert!(d.join("holder").exists(), "lock must remain held");
 
             // Clearing park or waiting across recheck ticks must not unlock or allow opening.
             q.set_parked(false);

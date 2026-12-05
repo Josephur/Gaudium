@@ -541,8 +541,18 @@ pub struct MoeLanes {
     pub cached: bool,
     /// The expert cache keeps every expert on the card without host slots (`moe_pack::tier_batches`).
     pub cache_batches: bool,
-    /// Load requires serial execution (e.g., calibration or single-stream debug/verification flags).
-    pub serial_only: bool,
+    /// Target FP8 calibration is enabled (shares single-stream calibration state).
+    pub fp8_calibrate: bool,
+    /// Drafter FP8 calibration is enabled (shares single-stream calibration state).
+    pub draft_fp8_calibrate: bool,
+    /// `GAUDIUM_IK_STEP_PREFILL=1` debug path requested (runs single-stream step prefill).
+    pub step_prefill: bool,
+    /// `GAUDIUM_IK_VERIFY_CHECK` row width requested (`0` when disabled).
+    pub verify_check: u64,
+    /// `GAUDIUM_IK_DUMP` debug tensor dump directory configured.
+    pub dump_on: bool,
+    /// Configured drafter kind (`None` when K=0).
+    pub draft_kind: Option<crate::verified::DraftKind>,
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
@@ -552,13 +562,21 @@ pub struct MoeLanes {
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
     if spec.family == ModelFamily::Inkling2 {
-        use crate::verified::{ikl_lanes_ok, LaneDrafter::*};
-        let (has_mtp, mtp_batches) = match d {
-            LdNone => (false, false),
-            LdBatched => (true, true),
-            LdDSpine | LdOther => (true, false),
-        };
-        return ikl_lanes_ok(moe.asked, moe.serial_only, has_mtp, mtp_batches);
+        use crate::verified::{ikl_lanes_ok, DraftKind, LaneDrafter};
+        let has_drafter = moe.draft_kind.is_some() || !matches!(d, LaneDrafter::LdNone);
+        let kind = moe.draft_kind.unwrap_or(DraftKind::DkOther);
+        let mtp_batches = matches!(d, LaneDrafter::LdBatched);
+        return ikl_lanes_ok(
+            moe.asked,
+            moe.fp8_calibrate,
+            moe.draft_fp8_calibrate,
+            moe.step_prefill,
+            moe.verify_check,
+            moe.dump_on,
+            has_drafter,
+            kind,
+            mtp_batches,
+        );
     }
     matches!(
         spec.family,
@@ -798,7 +816,7 @@ mod tests {
 
     #[test]
     fn inkling2_lanes_supported_covers_k0_and_mtp_only() {
-        use crate::verified::LaneDrafter;
+        use crate::verified::{DraftKind, LaneDrafter};
         let json = r#"{
           "architectures":["Inkling2LoopForConditionalGeneration"],
           "model_type":"inkling2_loop",
@@ -820,18 +838,53 @@ mod tests {
         for routed in [false, true] {
             spec.moe_routed = routed;
             assert!(lanes_supported(&spec, asked, LaneDrafter::LdNone));
-            assert!(lanes_supported(&spec, asked, LaneDrafter::LdBatched));
+            let mtp_ok = MoeLanes {
+                draft_kind: Some(DraftKind::DkMtp),
+                ..asked
+            };
+            assert!(lanes_supported(&spec, mtp_ok, LaneDrafter::LdBatched));
+            let dflash_bad = MoeLanes {
+                draft_kind: Some(DraftKind::DkDFlash2),
+                ..asked
+            };
+            assert!(!lanes_supported(&spec, dflash_bad, LaneDrafter::LdBatched));
             assert!(!lanes_supported(&spec, asked, LaneDrafter::LdDSpine));
             assert!(!lanes_supported(&spec, asked, LaneDrafter::LdOther));
             let optout = MoeLanes::default();
             assert!(!lanes_supported(&spec, optout, LaneDrafter::LdNone));
             assert!(!lanes_supported(&spec, optout, LaneDrafter::LdBatched));
-            let serial = MoeLanes {
-                serial_only: true,
-                ..asked
-            };
-            assert!(!lanes_supported(&spec, serial, LaneDrafter::LdNone));
-            assert!(!lanes_supported(&spec, serial, LaneDrafter::LdBatched));
+            for serial in [
+                MoeLanes {
+                    fp8_calibrate: true,
+                    ..asked
+                },
+                MoeLanes {
+                    draft_fp8_calibrate: true,
+                    ..asked
+                },
+                MoeLanes {
+                    step_prefill: true,
+                    ..asked
+                },
+                MoeLanes {
+                    verify_check: 4,
+                    ..asked
+                },
+                MoeLanes {
+                    dump_on: true,
+                    ..asked
+                },
+            ] {
+                assert!(!lanes_supported(&spec, serial, LaneDrafter::LdNone));
+                assert!(!lanes_supported(
+                    &spec,
+                    MoeLanes {
+                        draft_kind: Some(DraftKind::DkMtp),
+                        ..serial
+                    },
+                    LaneDrafter::LdBatched
+                ));
+            }
         }
     }
 }

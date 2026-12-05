@@ -7765,6 +7765,19 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
     );
     assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
 
+    // DFlash2 drafter also falls back to 1 lane at Inkling 2 registration (matching loader refusal).
+    let dflash_dir = dir.join("dflash-draft");
+    std::fs::create_dir_all(&dflash_dir).unwrap();
+    std::fs::write(dflash_dir.join("config.json"), "{}").unwrap();
+    let mut dflash_own = ModelRunOptions::default();
+    dflash_own.draft_model = Some(dflash_dir);
+    cfg.per_model = vec![("ik".into(), dflash_own)];
+    assert_eq!(
+        served_lanes(&cfg, "ik", &spec),
+        (1, Some("its drafter has no batched steps yet"))
+    );
+    assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
     // Explicit --moe-lanes <id>=off opt-out disables parallel lanes for Inkling 2 too.
     let mut optout_own = ModelRunOptions::default();
     optout_own.moe_lanes = false;

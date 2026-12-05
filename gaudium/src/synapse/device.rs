@@ -148,8 +148,13 @@ impl HpuDevice {
         // SAFETY: First Synapse lifecycle call.
         syn_check("synInitialize", unsafe { (api.syn_initialize)() })?;
         if let Err(e) = guard.transition(DevEvent::EvSynInit) {
-            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
-            finish_partial_open_cleanup(&[], |_| {}, Ok(()), dst_res, &teardown_slot);
+            finish_partial_open_cleanup(
+                &[],
+                |_| Ok(()),
+                || Ok(()),
+                || syn_check("synDestroy", unsafe { (api.syn_destroy)() }),
+                &teardown_slot,
+            );
             return Err(SynapseError::Guard(format!("{e:?}")));
         }
 
@@ -174,25 +179,24 @@ impl HpuDevice {
             }
         }
         if last_st != SYN_SUCCESS {
-            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
-            finish_partial_open_cleanup(&[], |_| {}, Ok(()), dst_res, &teardown_slot);
+            finish_partial_open_cleanup(
+                &[],
+                |_| Ok(()),
+                || Ok(()),
+                || syn_check("synDestroy", unsafe { (api.syn_destroy)() }),
+                &teardown_slot,
+            );
             return Err(SynapseError::Status {
                 op: "synDeviceAcquireByDeviceType(Gaudi2)",
                 code: last_st,
             });
         }
         let abort_acquired = |streams: &[SynStreamHandle]| {
-            let rel_res = syn_check("synDeviceRelease", unsafe {
-                (api.syn_device_release)(dev_id)
-            });
-            let dst_res = syn_check("synDestroy", unsafe { (api.syn_destroy)() });
             finish_partial_open_cleanup(
                 streams,
-                |s| unsafe {
-                    (api.syn_stream_destroy)(s);
-                },
-                rel_res,
-                dst_res,
+                |s| syn_check("synStreamDestroy", unsafe { (api.syn_stream_destroy)(s) }),
+                || syn_check("synDeviceRelease", unsafe { (api.syn_device_release)(dev_id) }),
+                || syn_check("synDestroy", unsafe { (api.syn_destroy)() }),
                 &teardown_slot,
             );
         };
@@ -1205,14 +1209,17 @@ impl Drop for HpuDevice {
             }
             self.allocs.clear();
         }
+        let mut stream_err: Option<SynapseError> = None;
         if memory_may_go {
             for s in [self.compute, self.compute2, self.h2d, self.d2h]
                 .into_iter()
                 .chain(self.extra.drain(..))
             {
                 if !s.is_null() {
-                    unsafe {
-                        (self.api.syn_stream_destroy)(s);
+                    if let Err(e) = syn_check("synStreamDestroy", unsafe {
+                        (self.api.syn_stream_destroy)(s)
+                    }) {
+                        stream_err.get_or_insert(e);
                     }
                 }
             }
@@ -1227,6 +1234,7 @@ impl Drop for HpuDevice {
             self.undrained,
             cores_quiet,
             edma_active,
+            stream_err.as_ref(),
             rel_res,
             dst_res,
         );
@@ -1273,12 +1281,14 @@ pub(crate) fn should_free_device_memory(drained: bool, undrained: bool, edma_act
     crate::verified::ikl_device_may_free(drained, undrained, edma_active)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_teardown_outcome(
     teardown_err: &std::sync::Mutex<Option<String>>,
     drained: bool,
     undrained: bool,
     cores_quiet: bool,
     edma_active: bool,
+    stream_err: Option<&SynapseError>,
     rel_res: Result<(), SynapseError>,
     dst_res: Result<(), SynapseError>,
 ) -> bool {
@@ -1287,7 +1297,7 @@ pub(crate) fn record_teardown_outcome(
         undrained,
         cores_quiet,
         edma_active,
-        rel_res.is_ok(),
+        stream_err.is_none() && rel_res.is_ok(),
         dst_res.is_ok(),
     );
     if !handoff_ok {
@@ -1300,6 +1310,9 @@ pub(crate) fn record_teardown_outcome(
         }
         if edma_active {
             parts.push("EDMA transport remained active".to_string());
+        }
+        if let Some(e) = stream_err {
+            parts.push(e.to_string());
         }
         if let Err(e) = &rel_res {
             parts.push(e.to_string());
@@ -1319,15 +1332,29 @@ pub(crate) fn record_teardown_outcome(
 
 fn finish_partial_open_cleanup(
     streams: &[SynStreamHandle],
-    mut destroy_stream: impl FnMut(SynStreamHandle),
-    rel_res: Result<(), SynapseError>,
-    dst_res: Result<(), SynapseError>,
+    mut destroy_stream: impl FnMut(SynStreamHandle) -> Result<(), SynapseError>,
+    release_device: impl FnOnce() -> Result<(), SynapseError>,
+    destroy_syn: impl FnOnce() -> Result<(), SynapseError>,
     teardown_err: &std::sync::Mutex<Option<String>>,
 ) {
+    let mut stream_err: Option<SynapseError> = None;
     for &s in streams.iter().filter(|s| !s.is_null()) {
-        destroy_stream(s);
+        if let Err(e) = destroy_stream(s) {
+            stream_err.get_or_insert(e);
+        }
     }
-    record_teardown_outcome(teardown_err, true, false, true, false, rel_res, dst_res);
+    let rel_res = release_device();
+    let dst_res = destroy_syn();
+    record_teardown_outcome(
+        teardown_err,
+        true,
+        false,
+        true,
+        false,
+        stream_err.as_ref(),
+        rel_res,
+        dst_res,
+    );
     crate::signals::reassert();
 }
 
@@ -1477,6 +1504,7 @@ mod tests {
             false,
             true,
             false,
+            None,
             Ok(()),
             Ok(())
         ));
@@ -1488,6 +1516,7 @@ mod tests {
             false,
             true,
             false,
+            None,
             Err(SynapseError::Status {
                 op: "synDeviceRelease",
                 code: -1,
@@ -1503,54 +1532,127 @@ mod tests {
             true,
             true,
             false,
+            None,
             Ok(()),
             Ok(())
         ));
         let msg2 = slot.lock().unwrap().take().unwrap();
         assert!(msg2.contains("streams did not drain"), "{msg2}");
 
-        // Partial open: clean release+destroy destroys created streams and leaves slot empty.
+        // Partial open: destroys streams strictly BEFORE synDeviceRelease and synDestroy.
         let mut s1 = 1u8;
         let mut s2 = 2u8;
-        let mut destroyed = Vec::new();
+        let ops = std::cell::RefCell::new(Vec::<&'static str>::new());
         finish_partial_open_cleanup(
-            &[&mut s1 as *mut u8 as SynStreamHandle, std::ptr::null_mut(), &mut s2 as *mut u8 as SynStreamHandle],
-            |h| destroyed.push(h as usize),
-            Ok(()),
-            Ok(()),
+            &[
+                &mut s1 as *mut u8 as SynStreamHandle,
+                std::ptr::null_mut(),
+                &mut s2 as *mut u8 as SynStreamHandle,
+            ],
+            |h| {
+                let tag = if std::ptr::eq(h, (&mut s1) as *mut u8 as SynStreamHandle) {
+                    "stream:1"
+                } else {
+                    "stream:2"
+                };
+                ops.borrow_mut().push(tag);
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("release");
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("destroy");
+                Ok(())
+            },
             &slot,
         );
-        assert_eq!(destroyed.len(), 2);
+        assert_eq!(*ops.borrow(), vec!["stream:1", "stream:2", "release", "destroy"]);
         assert!(slot.lock().unwrap().is_none());
 
         // Acquire/destroy failure before streams exist still populates teardown slot.
+        ops.borrow_mut().clear();
         finish_partial_open_cleanup(
             &[],
-            |_| {},
-            Ok(()),
-            Err(SynapseError::Status {
-                op: "synDestroy",
-                code: -2,
-            }),
+            |_| {
+                ops.borrow_mut().push("stream");
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("release");
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("destroy");
+                Err(SynapseError::Status {
+                    op: "synDestroy",
+                    code: -2,
+                })
+            },
             &slot,
         );
+        assert_eq!(*ops.borrow(), vec!["release", "destroy"]);
         let msg3 = slot.lock().unwrap().take().unwrap();
         assert!(msg3.contains("synDestroy"), "{msg3}");
 
-        // Stream-creation abort with failed release still records teardown failure after destroying streams.
-        destroyed.clear();
+        // Failing synStreamDestroy still destroys remaining streams, releases device, destroys
+        // Synapse in exact order, and latches teardown failure.
+        ops.borrow_mut().clear();
         finish_partial_open_cleanup(
-            &[&mut s1 as *mut u8 as SynStreamHandle],
-            |h| destroyed.push(h as usize),
-            Err(SynapseError::Status {
-                op: "synDeviceRelease",
-                code: -3,
-            }),
-            Ok(()),
+            &[
+                &mut s1 as *mut u8 as SynStreamHandle,
+                &mut s2 as *mut u8 as SynStreamHandle,
+            ],
+            |h| {
+                if std::ptr::eq(h, (&mut s1) as *mut u8 as SynStreamHandle) {
+                    ops.borrow_mut().push("stream:1");
+                    Err(SynapseError::Status {
+                        op: "synStreamDestroy",
+                        code: -4,
+                    })
+                } else {
+                    ops.borrow_mut().push("stream:2");
+                    Ok(())
+                }
+            },
+            || {
+                ops.borrow_mut().push("release");
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("destroy");
+                Ok(())
+            },
             &slot,
         );
-        assert_eq!(destroyed.len(), 1);
+        assert_eq!(*ops.borrow(), vec!["stream:1", "stream:2", "release", "destroy"]);
         let msg4 = slot.lock().unwrap().take().unwrap();
-        assert!(msg4.contains("synDeviceRelease"), "{msg4}");
+        assert!(msg4.contains("synStreamDestroy"), "{msg4}");
+
+        // Stream-creation abort with failed release still runs release before destroy.
+        ops.borrow_mut().clear();
+        finish_partial_open_cleanup(
+            &[&mut s1 as *mut u8 as SynStreamHandle],
+            |_| {
+                ops.borrow_mut().push("stream:1");
+                Ok(())
+            },
+            || {
+                ops.borrow_mut().push("release");
+                Err(SynapseError::Status {
+                    op: "synDeviceRelease",
+                    code: -3,
+                })
+            },
+            || {
+                ops.borrow_mut().push("destroy");
+                Ok(())
+            },
+            &slot,
+        );
+        assert_eq!(*ops.borrow(), vec!["stream:1", "release", "destroy"]);
+        let msg5 = slot.lock().unwrap().take().unwrap();
+        assert!(msg5.contains("synDeviceRelease"), "{msg5}");
     }
 }
