@@ -8,7 +8,7 @@ use crate::verified::{
     q4_hc_fold_exact, q4_hc_stream_dim, q4_lane_fixed_io_bytes, q4_lane_kv_arena,
     q4_lane_parity_step, q4_lane_per_lane_bytes, q4_lane_plan_fits, q4_lane_plan_shortfall,
     q4_lane_plan_total, q4_lane_shared_bytes, q4_lane_spec_io_bytes, q4_lane_state_arena,
-    q4_lanes_ok, q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter,
+    q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter,
     q4_mtp_draft_vocab_ok, q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok,
     q4_mtp_slack_rows, q4_pin_k_admitted, q4_ple_advance, q4_ple_batch_bytes, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
@@ -237,26 +237,6 @@ pub fn lanes_policy_ok(
     shared_calib_state: bool,
 ) -> bool {
     q4_lanes_policy_ok(lanes_asked, cached, cache_batches, drafter, shared_calib_state)
-}
-
-/// Verified check for whether a Qwen4-MoE configuration permits parallel batched lanes
-/// (`verified/qwen4_lanes.bend`: `q4_lanes_ok`).
-pub fn lanes_ok(
-    lanes_asked: bool,
-    cached: bool,
-    cache_batches: bool,
-    has_drafter: bool,
-    drafter_batched: bool,
-    shared_calib_state: bool,
-) -> bool {
-    q4_lanes_ok(
-        lanes_asked,
-        cached,
-        cache_batches,
-        has_drafter,
-        drafter_batched,
-        shared_calib_state,
-    )
 }
 
 /// Verified check for whether queue-ahead pipelining without reading `a_out`, `next_ids`, or

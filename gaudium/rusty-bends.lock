@@ -4551,6 +4551,18 @@ d871ca655c92a6dd  q4_ple_zero_parts_rejected  law q4_ple_zero_parts_rejected : f
 8248bac7b717c83f  q4_ple_zero_shard_rows_rejected  law q4_ple_zero_shard_rows_rejected : for + row : Nat for + parts : Nat { q4_ple_bounds_ok ( row , parts , 0n ) == False { } : Bool }
 # promise q4_ple_zero_shard_rows_rejected: zero shard row count is always rejected by the PLE shard bounds check.
 # harm q4_ple_zero_shard_rows_rejected: dividing an n-gram row index by zero shard rows would map every lookup to shard 0 out of bounds.
+a2f69a788b8c9a88  q4_policy_refuses_other_drafter  law q4_policy_refuses_other_drafter : for asked : Bool for c : Bool for b : Bool for cal : Bool { q4_lanes_policy_ok ( asked , c , b , LdOther { } , cal ) == False { } : Bool }
+# promise q4_policy_refuses_other_drafter: Qwen4-MoE never runs parallel lanes with a drafter classified as having no batched steps (`LdOther`).
+# harm q4_policy_refuses_other_drafter: batched steps dispatched for a drafter without batched recipes fail at recipe lookup or break token identity.
+e97819cee1ab7f6b  q4_policy_runs_batched_drafter  law q4_policy_runs_batched_drafter : { q4_lanes_policy_ok ( True { } , False { } , False { } , LdBatched { } , False { } ) == True { } : Bool }
+# promise q4_policy_runs_batched_drafter: some Qwen4-MoE load asking for lanes with a batched drafter is admitted.
+# harm q4_policy_runs_batched_drafter: refusing every batched drafter disables speculative multi-lane decoding.
+e26e1ae7a0520cfa  q4_policy_runs_plain  law q4_policy_runs_plain : { q4_lanes_policy_ok ( True { } , False { } , False { } , LdNone { } , False { } ) == True { } : Bool }
+# promise q4_policy_runs_plain: some Qwen4-MoE load asking for lanes with no drafter is admitted.
+# harm q4_policy_runs_plain: refusing every drafter-free lane load silently serves one stream.
+76dbceec52162e1d  q4_policy_within_base  law q4_policy_within_base : for d : LaneDrafter for + asked : Bool for + c : Bool for + b : Bool for + cal : Bool { Bool.and ( q4_lanes_policy_ok ( asked , c , b , d , cal ) , Bool.not ( q4_lanes_ok ( asked , c , b , False { } , False { } , cal ) ) ) == False { } : Bool }
+# promise q4_policy_within_base: the drafter only ever narrows Qwen4 lane admission: a load the drafter-free checks refuse (lanes not asked, an expert cache without batched steps, shared calibration state) is never admitted, whatever drafter is attached.
+# harm q4_policy_within_base: lanes over a host-slot expert cache or shared calibration state corrupt other lanes' outputs.
 ecbe9d13567bb6fb  q4_prefill_step_chunked_stays_in  law q4_prefill_step_chunked_stays_in : for + pos : Nat for + left : Nat for + planned : Nat for + lim : Nat for + gather : Nat { Bool.or ( Bool.not ( Nat.is_lt ( pos , lim ) ) , Nat.is_le ( Nat.add ( pos , q4_prefill_step ( pos , left , planned , lim , gather ) ) , lim ) ) == True { } : Bool }
 # promise q4_prefill_step_chunked_stays_in: a prefill tile starting below chunked_limit never crosses past chunked_limit into the gathered-QSA region.
 # harm q4_prefill_step_chunked_stays_in: crossing chunked_limit with a wide tile would launch a gathered-QSA recipe wider than gather_tile and overflow workspace.
