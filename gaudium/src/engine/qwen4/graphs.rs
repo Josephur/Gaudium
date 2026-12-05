@@ -40,9 +40,9 @@ pub const PLE_CONV_DILATION: u64 = 3;
 pub const HC_NORM_EPS: f64 = 1e-6;
 /// Chunk width (rows) of the MME GDN prefill recurrence.
 pub const Q4_GDN_CHUNK: u64 = crate::engine::qwen3::prefill::GDN_CHUNK;
-/// Maximum active KV chunks (× 4096 tokens = 32,768) handled by chunked masked QSA prefill
+/// Maximum active KV chunks (× 4096 tokens = 16,384) handled by chunked masked QSA prefill
 /// before falling back to gathered sparse QSA.
-pub const Q4_QSA_CHUNKED_MAX_CHUNKS: u64 = 8;
+pub const Q4_QSA_CHUNKED_MAX_CHUNKS: u64 = 4;
 /// Maximum tile width for the gathered-QSA prefill fallback past `Q4_QSA_CHUNKED_MAX_CHUNKS`.
 pub const Q4_QSA_GATHER_TILE: u64 = 64;
 
@@ -1055,10 +1055,15 @@ fn append_q4_qsa_chunked_core_cal(
     };
     let mut aops = Vec::with_capacity(nch as usize);
     let mut sts = Vec::with_capacity(nch as usize);
+    let mut prev_pv = None;
     for c0 in 0..nch as usize {
         let cp = format!("{spfx}c{c0}_");
         let sc = gb.add_intermediate(format!("{cp}scores"), SynDataType::Float, &[KV_CHUNK, r, nkv]);
-        gb.op_batch_gemm(format!("{cp}qk"), qb, kc_views[c0], sc, false, true);
+        let qk_node = gb.op_batch_gemm(format!("{cp}qk"), qb, kc_views[c0], sc, false, true);
+        if let Some(prev) = prev_pv {
+            // Serialize chunk score/P buffers so Synapse reuses one chunk's workspace across chunks.
+            gb.add_dependency(prev, qk_node);
+        }
         let pg = gb.add_intermediate(format!("{cp}P"), SynDataType::Bf16, &[KV_CHUNK, r, nkv]);
         let stg = gb.add_intermediate(
             format!("{cp}stats"),
@@ -1082,7 +1087,8 @@ fn append_q4_qsa_chunked_core_cal(
             ]),
         );
         let ag = gb.add_intermediate(format!("{cp}ao_part"), SynDataType::Float, &[dh, r, nkv]);
-        gb.op_batch_gemm(format!("{cp}pv"), pg, vc_views[c0], ag, false, false);
+        let pv_node = gb.op_batch_gemm(format!("{cp}pv"), pg, vc_views[c0], ag, false, false);
+        prev_pv = Some(pv_node);
         aops.push(ag);
         sts.push(stg);
     }

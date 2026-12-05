@@ -41,8 +41,23 @@ fn advise_random(f: &File) {
     let _ = unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
 }
 
+#[cfg(target_os = "linux")]
+fn advise_willneed(f: &File, offset: u64, len: u64) {
+    const POSIX_FADV_WILLNEED: i32 = 3;
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    if let (Ok(off), Ok(l)) = (i64::try_from(offset), i64::try_from(len)) {
+        // SAFETY: `f` is an open file descriptor; `posix_fadvise` is advisory-only.
+        let _ = unsafe { posix_fadvise(f.as_raw_fd(), off, l, POSIX_FADV_WILLNEED) };
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn advise_random(_f: &File) {}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_willneed(_f: &File, _offset: u64, _len: u64) {}
 
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
 use crate::json::JsonValue;
@@ -590,35 +605,131 @@ impl Qwen4Ple {
         let rows = self.ngram_rows(ctx, tokens);
         let head_bytes = self.head_dim * 2;
         let row_bytes = self.head_dim * self.dtype.size() as usize;
-        let mut f32_buf = if self.dtype == RowDtype::F32 {
-            vec![0u8; row_bytes]
-        } else {
-            Vec::new()
-        };
-        for (k, &row) in rows.iter().enumerate() {
-            let (shard, in_shard) = resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
-            let s = self.shards[shard as usize];
-            let at = s.offset + in_shard * row_bytes as u64;
-            let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
-            match self.dtype {
-                RowDtype::Bf16 => {
-                    self.files[s.file]
-                        .read_exact_at(dst, at)
-                        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-                }
-                RowDtype::F32 => {
-                    self.files[s.file]
-                        .read_exact_at(&mut f32_buf, at)
-                        .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-                    for (d, c) in dst.chunks_exact_mut(2).zip(f32_buf.chunks_exact(4)) {
-                        let b = f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes();
-                        d[0] = b[0];
-                        d[1] = b[1];
-                    }
-                }
+        if rows.len() <= 32 {
+            // Decode / small verify batch: issue async readahead for all rows first so the kernel
+            // queues their page reads concurrently, then read each row.
+            let mut locs = Vec::with_capacity(rows.len());
+            for &row in &rows {
+                let (shard, in_shard) =
+                    resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
+                let s = self.shards[shard as usize];
+                let at = s.offset + in_shard * row_bytes as u64;
+                advise_willneed(&self.files[s.file], at, row_bytes as u64);
+                locs.push((row, shard, s.file, at));
             }
+            let mut f32_buf = if self.dtype == RowDtype::F32 {
+                vec![0u8; row_bytes]
+            } else {
+                Vec::new()
+            };
+            for (k, &(row, shard, file, at)) in locs.iter().enumerate() {
+                let dst = &mut out[k * head_bytes..(k + 1) * head_bytes];
+                self.read_row_bf16(row, shard, file, at, dst, &mut f32_buf)?;
+            }
+            return Ok(());
+        }
+
+        // Prefill tile: deduplicate identical rows, sort by `(file, offset)` for NVMe/page-cache
+        // locality, and read unique rows in parallel across worker threads.
+        let mut order: Vec<(u64, usize)> = rows.iter().copied().enumerate().map(|(k, r)| (r, k)).collect();
+        order.sort_unstable_by_key(|&(r, _)| r);
+        let mut uniq: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(order.len());
+        let mut dst_of: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+        let mut prev_row = u64::MAX;
+        for &(row, k) in &order {
+            if row != prev_row || uniq.is_empty() {
+                let (shard, in_shard) =
+                    resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
+                let s = self.shards[shard as usize];
+                let at = s.offset + in_shard * row_bytes as u64;
+                uniq.push((row, shard, s.file, at));
+                prev_row = row;
+            }
+            dst_of.push((uniq.len() - 1, k));
+        }
+        // Re-order unique reads by `(file, at)` while remembering each unique entry's slot.
+        let mut read_order: Vec<usize> = (0..uniq.len()).collect();
+        read_order.sort_unstable_by_key(|&i| (uniq[i].2, uniq[i].3));
+        let mut uniq_buf = vec![0u8; uniq.len() * head_bytes];
+        let n_threads = 64usize.min(uniq.len().div_ceil(16).max(1));
+        let chunk_items = uniq.len().div_ceil(n_threads);
+        // Materialize in read_order so each thread writes a disjoint contiguous slice of `ordered_buf`.
+        let mut ordered_buf = vec![0u8; uniq.len() * head_bytes];
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            let mut rest_buf = ordered_buf.as_mut_slice();
+            let mut rest_idx = read_order.as_slice();
+            while !rest_idx.is_empty() {
+                let take = chunk_items.min(rest_idx.len());
+                let (idx_chunk, idx_next) = rest_idx.split_at(take);
+                let (buf_chunk, buf_next) = rest_buf.split_at_mut(take * head_bytes);
+                rest_idx = idx_next;
+                rest_buf = buf_next;
+                let uniq_ref = &uniq;
+                let err_ref = &first_err;
+                s.spawn(move || {
+                    for &ui in idx_chunk {
+                        let (_, _, file, at) = uniq_ref[ui];
+                        advise_willneed(&self.files[file], at, row_bytes as u64);
+                    }
+                    let mut f32_buf = if self.dtype == RowDtype::F32 {
+                        vec![0u8; row_bytes]
+                    } else {
+                        Vec::new()
+                    };
+                    for (j, &ui) in idx_chunk.iter().enumerate() {
+                        let (row, shard, file, at) = uniq_ref[ui];
+                        let dst = &mut buf_chunk[j * head_bytes..(j + 1) * head_bytes];
+                        if let Err(e) = self.read_row_bf16(row, shard, file, at, dst, &mut f32_buf) {
+                            let mut g = err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        for (j, &ui) in read_order.iter().enumerate() {
+            uniq_buf[ui * head_bytes..(ui + 1) * head_bytes]
+                .copy_from_slice(&ordered_buf[j * head_bytes..(j + 1) * head_bytes]);
+        }
+        for &(ui, k) in &dst_of {
+            out[k * head_bytes..(k + 1) * head_bytes]
+                .copy_from_slice(&uniq_buf[ui * head_bytes..(ui + 1) * head_bytes]);
         }
         Ok(())
+    }
+
+    fn read_row_bf16(
+        &self,
+        row: u64,
+        shard: u64,
+        file: usize,
+        at: u64,
+        dst: &mut [u8],
+        f32_buf: &mut [u8],
+    ) -> Result<(), String> {
+        match self.dtype {
+            RowDtype::Bf16 => self.files[file]
+                .read_exact_at(dst, at)
+                .map_err(|e| format!("PLE row {row} (shard {shard}): {e}")),
+            RowDtype::F32 => {
+                self.files[file]
+                    .read_exact_at(f32_buf, at)
+                    .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
+                for (d, c) in dst.chunks_exact_mut(2).zip(f32_buf.chunks_exact(4)) {
+                    let b = f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes();
+                    d[0] = b[0];
+                    d[1] = b[1];
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Writes the `[tokens.len(), ple_embed_dim]` BF16 embedding rows of `tokens` following the

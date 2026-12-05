@@ -78,7 +78,7 @@ use packer::{is_q4_weight_or_table, Qwen4Packer};
 
 /// Default widest prefill tile (measured on Gaudi 2 to amortize 60 GiB MoE expert reads while
 /// keeping workspace and activation buffers within the 253,952-ctx + drafter + vision HBM plan).
-pub const Q4_MAX_PREFILL_TILE: u64 = 1024;
+pub const Q4_MAX_PREFILL_TILE: u64 = 2048;
 /// Absolute widest tile supported by the verified ladder (`--prefill tile=2048`).
 const Q4_LADDER_MAX: u64 = 2048;
 /// Prefill tile widths a prompt runs with (`verified::q4_tile_take`), widest first.
@@ -2074,6 +2074,18 @@ impl Qwen4Engine {
         drop((head_g, step_g));
         let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
         drop(tile_g);
+        if !full_tile.qsa.contains_key(&1) {
+            let g_c1 = build_q4_prefill_qsa_layer_graph_with(
+                &spec,
+                prefill_tile,
+                KV_CHUNK,
+                1,
+                keep_cal,
+                &elf_hashes,
+            );
+            let r_c1 = compile(&g_c1, "full-attention layer C1")?;
+            full_tile.qsa.insert(1, r_c1);
+        }
         let mut max_ws = head_t1
             .ws_size
             .max(decode_step.ws_size)
@@ -2659,14 +2671,13 @@ impl Qwen4Engine {
     /// Stages `tokens`, `pos`, optional `extra` (`(&[i32], addr)` slices such as `a_in`,
     /// `ctx_cursor` or `mtp_ctx_ids`) and every PLE layer's n-gram rows directly into `stage_io`,
     /// then sends them in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
-    fn upload_step_inputs(
+    fn upload_step_inputs_prefetched(
         &mut self,
         tokens: &[i32],
         pos: u64,
         extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(), String> {
+        prefetched_ple: &[Vec<u8>],
+    ) -> Result<f64, String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
         let ple_addrs: Vec<u64> = match &self.ple {
@@ -2701,6 +2712,69 @@ impl Qwen4Engine {
         for &(vals, addr) in extra {
             push_i32s(vals, addr)?;
         }
+        for (bytes, &addr) in prefetched_ple.iter().zip(&ple_addrs) {
+            let nbytes = bytes.len();
+            let end = off + nbytes;
+            if end > buf.len() {
+                return Err(format!(
+                    "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
+                    buf.len()
+                ));
+            }
+            buf[off..end].copy_from_slice(bytes);
+            xfers.push((off, nbytes, addr));
+            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
+        }
+        let t_h2d = Instant::now();
+        self.dev
+            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        Ok(t_h2d.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn upload_step_inputs_timed(
+        &mut self,
+        tokens: &[i32],
+        pos: u64,
+        extra: &[(&[i32], u64)],
+        ctx: &mut Option<PleContext>,
+        advance_ctx: bool,
+    ) -> Result<(f64, f64), String> {
+        let ids_addr = self.addrs.scratch("ids")?;
+        let cur_addr = self.addrs.scratch("cursor")?;
+        let ple_addrs: Vec<u64> = match &self.ple {
+            Some(p) => p
+                .tables
+                .iter()
+                .map(|(l, _)| self.addrs.scratch(&format!("L{l}_ple_emb")))
+                .collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        };
+        let buf = self.stage_io.as_mut_slice();
+        let mut off = 0usize;
+        let mut xfers = Vec::with_capacity(2 + extra.len() + ple_addrs.len());
+        let mut push_i32s = |vals: &[i32], addr: u64| -> Result<(), String> {
+            let n = vals.len() * 4;
+            let end = off + n;
+            if end > buf.len() {
+                return Err(format!(
+                    "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
+                    buf.len()
+                ));
+            }
+            for (dst, &v) in buf[off..end].chunks_exact_mut(4).zip(vals) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            xfers.push((off, n, addr));
+            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
+            Ok(())
+        };
+        push_i32s(tokens, ids_addr)?;
+        push_i32s(&[pos as i32], cur_addr)?;
+        for &(vals, addr) in extra {
+            push_i32s(vals, addr)?;
+        }
+        let t_ple = Instant::now();
         if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
             let nbytes = tokens.len() * p.dim * 2;
             for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
@@ -2719,9 +2793,25 @@ impl Qwen4Engine {
                 c.advance(tokens);
             }
         }
+        let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
+        let t_h2d = Instant::now();
         self.dev
             .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))
+            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
+        Ok((ple_ms, h2d_ms))
+    }
+
+    fn upload_step_inputs(
+        &mut self,
+        tokens: &[i32],
+        pos: u64,
+        extra: &[(&[i32], u64)],
+        ctx: &mut Option<PleContext>,
+        advance_ctx: bool,
+    ) -> Result<(), String> {
+        let _ = self.upload_step_inputs_timed(tokens, pos, extra, ctx, advance_ctx)?;
+        Ok(())
     }
 
     fn launch(&self, r: &CompiledRecipe, map: &BTreeMap<String, u64>) -> Result<(), String> {
@@ -2906,8 +2996,13 @@ impl Qwen4Engine {
             }
         }
         let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
+        let (mut ple_ms, mut h2d_ms, mut launch_ms, mut sync_ms) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut last = (r_bufs[0], 1u64);
         let mut tiles_done: Vec<u64> = Vec::with_capacity(tiles.len());
+        let mut ple_bufs: Vec<Vec<u8>> = match &self.ple {
+            Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
+            None => Vec::new(),
+        };
         for &t in &tiles {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync()?;
@@ -2917,8 +3012,22 @@ impl Qwen4Engine {
                 crate::verified::q4_qsa_active_chunks(pos as u64 + t, KV_CHUNK, self.nch);
             compile_ms += self.ensure_tile(t, nch_run)?;
             let slice = &prompt[pos..pos + t as usize];
+            // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
+            // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
+            let t_ple = Instant::now();
+            if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
+                let nbytes = slice.len() * p.dim * 2;
+                for ((_, table), dst) in p.tables.iter().zip(&mut ple_bufs) {
+                    dst.resize(nbytes, 0);
+                    table.lookup_bf16_bytes(c, slice, dst)?;
+                }
+                c.advance(slice);
+            }
+            ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
             // the previous tile's launches read these buffers
+            let t_sync = Instant::now();
             self.sync()?;
+            sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
             if let Some(&pt) = tiles_done.last() {
                 self.report_tile(pos as u64, pt, drafter);
             }
@@ -2938,7 +3047,8 @@ impl Qwen4Engine {
             if is_mtp {
                 extra.push((&mtp_ids[..], self.addrs.scratch("mtp_ctx_ids")?));
             }
-            self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
+            h2d_ms += self.upload_step_inputs_prefetched(slice, pos as u64, &extra, &ple_bufs)?;
+            let t_l = Instant::now();
 
             let pi = usize::from(parity);
             let mut cur = 0usize;
@@ -3127,6 +3237,7 @@ impl Qwen4Engine {
                     launches += 1;
                 }
             }
+            launch_ms += t_l.elapsed().as_secs_f64() * 1000.0;
             last = (r_bufs[cur], t);
             if let Some(cal) = self.calib.as_mut() {
                 cal.add_rows(t);
@@ -3143,8 +3254,23 @@ impl Qwen4Engine {
             .addrs
             .layer_bindings(&self.head_t1, 0, parity, &[("R_last", r_last)])?;
         self.launch(&self.head_t1, &m)?;
+        let t_sync_end = Instant::now();
         self.sync()?;
+        sync_ms += t_sync_end.elapsed().as_secs_f64() * 1000.0;
         launches += 1;
+        if self.verbose {
+            eprintln!(
+                "[gaudium] qwen4 prefill breakdown ({} tok, {} tiles, {} launches): ple={:.1} ms h2d={:.1} ms launch={:.1} ms sync={:.1} ms compile={:.1} ms",
+                prompt.len(),
+                tiles.len(),
+                launches,
+                ple_ms,
+                h2d_ms,
+                launch_ms,
+                sync_ms,
+                compile_ms,
+            );
+        }
         if let Some(p) = self.prof.as_mut() {
             p.end_phase(&self.dev, launches, true)?;
         }
