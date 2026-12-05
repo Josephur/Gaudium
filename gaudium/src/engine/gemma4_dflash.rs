@@ -237,7 +237,12 @@ impl G4DFlash {
 
 /// The drafter's RoPE tables (`{128, lmax + pad}`, one row per position).
 fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
-    let n = lmax + ROPE_PAD;
+    let n = crate::verified::g4l_draft_rope_table_len(
+        crate::verified::G4LaneDrafter::G4LdDFlash,
+        lmax,
+        ROPE_PAD,
+    )
+    .expect("dflash rope table length overflow");
     (
         gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
         gb.get_or_add_persistent_tensor("rope128_s", SynDataType::Float, &[128, n]),

@@ -1298,16 +1298,17 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
             let lane_kd = eng.lanes.as_ref().expect("lanes").family.spec_rows().1;
-            let rope_len = draft_rope_len(eng, lane_kd);
             if !run.done()
                 && spec_active
                 && lane_kd > 0
-                && crate::verified::g4l_spec_step_fits(
-                    run.cursor,
-                    lane_kd + 1,
-                    eng.max_ctx,
-                    rope_len,
-                )
+                && draft_rope_len(eng, lane_kd).is_some_and(|rope_len| {
+                    crate::verified::g4l_spec_step_fits(
+                        run.cursor,
+                        lane_kd + 1,
+                        eng.max_ctx,
+                        rope_len,
+                    )
+                })
             {
                 let bucket = step_bucket((run.cursor + lane_kd + 1).div_ceil(G4_CHUNK), eng.max_chunks);
                 if let Err(e) =
@@ -1553,17 +1554,21 @@ fn k0_step(
         .collect())
 }
 
-fn draft_rope_len(eng: &Gemma4Engine, kd: u64) -> u64 {
-    if eng
-        .specrt
-        .as_ref()
-        .is_some_and(|rt| rt.cfg().reads_prompt_rows())
-    {
-        eng.max_ctx
-            .saturating_add(spec::dflash::ROPE_PAD.saturating_sub(kd))
-    } else {
-        eng.max_ctx
-    }
+fn draft_rope_len_for(
+    drafter: crate::verified::G4LaneDrafter,
+    max_ctx: u64,
+    kd: u64,
+) -> Option<u64> {
+    crate::verified::g4l_draft_rope_limit(drafter, max_ctx, spec::dflash::ROPE_PAD, kd)
+}
+
+fn draft_rope_len(eng: &Gemma4Engine, kd: u64) -> Option<u64> {
+    let drafter = match eng.specrt.as_ref() {
+        Some(rt) if rt.cfg().reads_prompt_rows() => crate::verified::G4LaneDrafter::G4LdDFlash,
+        Some(_) => crate::verified::G4LaneDrafter::G4LdAssist,
+        None => crate::verified::G4LaneDrafter::G4LdNone,
+    };
+    draft_rope_len_for(drafter, eng.max_ctx, kd)
 }
 
 struct G4LaneLaunch {
@@ -1582,7 +1587,12 @@ fn spec_launch(
     kd: u64,
     sampled: bool,
 ) -> Result<G4LaneLaunch, String> {
-    let rope_len = draft_rope_len(eng, kd);
+    let Some(rope_len) = draft_rope_len(eng, kd) else {
+        return Err(format!(
+            "gemma4 batched speculative step: draft RoPE limit overflows u64 for max_ctx={} draft_k={kd}",
+            eng.max_ctx
+        ));
+    };
     let slots: Vec<(u64, u64)> = cursors.iter().map(|&c| (c, t)).collect();
     for (j, &(c, r)) in slots.iter().enumerate() {
         if !crate::verified::g4l_spec_step_fits(c, r, eng.max_ctx, rope_len) {
@@ -1711,7 +1721,7 @@ fn spec_group_step(
 ) -> Result<(), String> {
     let (t, kd) = eng.lanes.as_ref().expect("lanes").family.spec_rows();
     let max_ctx = eng.max_ctx;
-    let rope_len = draft_rope_len(eng, kd);
+    let rope_len_opt = draft_rope_len(eng, kd);
     let parity = |runs: &[Option<Run>], l: usize| runs[l].as_ref().expect("decoding lane").parity;
 
     if let Some(a) = ahead.take() {
@@ -1732,9 +1742,11 @@ fn spec_group_step(
         let next = if crate::core::lanes::queue_ahead(
             waiting,
             one_group && lanes_a == lanes_g && same_buckets,
-            cursors_next
-                .iter()
-                .all(|&c| crate::verified::g4l_spec_step_fits(c, t, max_ctx, rope_len)),
+            rope_len_opt.is_some_and(|rope_len| {
+                cursors_next
+                    .iter()
+                    .all(|&c| crate::verified::g4l_spec_step_fits(c, t, max_ctx, rope_len))
+            }),
         ) {
             let parities: Vec<usize> = a
                 .parities
@@ -1783,7 +1795,9 @@ fn spec_group_step(
 
     let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
         let run = runs[l].as_ref().expect("decoding lane");
-        crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
+        rope_len_opt.is_some_and(|rope_len| {
+            crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
+        })
     });
 
     if !stepping.is_empty() {
@@ -2448,15 +2462,45 @@ mod tests {
 
     #[test]
     fn spec_step_fits_enforces_assistant_rope_headroom_and_dflash_pad() {
+        let assist_rope = draft_rope_len_for(crate::verified::G4LaneDrafter::G4LdAssist, 8192, 3)
+            .expect("assist limit");
+        assert_eq!(assist_rope, 8192);
         // Assistant (draft_rope_len == max_ctx = 8192): cursor = 8188 + t = 4 reaches 8192 -> refused.
-        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 8192, 8192));
+        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 8192, assist_rope));
         // cursor = 8187 keeps cursor_out <= 8191 < 8192 -> admitted.
-        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 8192, 8192));
+        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 8192, assist_rope));
+
         // DFlash (draft_rope_len == max_ctx + ROPE_PAD - kd > max_ctx): cursor = 8188 + t = 4 fits.
-        let df_rope = 8192 + spec::dflash::ROPE_PAD - 3;
+        let df_table = crate::verified::g4l_draft_rope_table_len(
+            crate::verified::G4LaneDrafter::G4LdDFlash,
+            8192,
+            spec::dflash::ROPE_PAD,
+        )
+        .expect("dflash table");
+        assert_eq!(df_table, 8192 + spec::dflash::ROPE_PAD);
+        let df_rope = draft_rope_len_for(crate::verified::G4LaneDrafter::G4LdDFlash, 8192, 3)
+            .expect("dflash limit");
+        assert_eq!(df_rope, df_table - 3);
         assert!(crate::verified::g4l_spec_step_fits(8188, 4, 8192, df_rope));
         assert!(!crate::verified::g4l_spec_step_fits(8189, 4, 8192, df_rope));
         assert!(!crate::verified::g4l_spec_step_fits(8187, 0, 8192, df_rope));
+
+        // When draft_k exceeds ROPE_PAD, the verified DFlash limit shrinks below max_ctx so
+        // `cursor + verify_rows + draft_k` remains strictly within `df_table`.
+        let large_kd = spec::dflash::ROPE_PAD + 10;
+        let shrunk_rope =
+            draft_rope_len_for(crate::verified::G4LaneDrafter::G4LdDFlash, 8192, large_kd)
+                .expect("shrunk dflash limit");
+        assert_eq!(shrunk_rope, df_table - large_kd);
+        assert!(shrunk_rope < 8192);
+        assert!(crate::verified::g4l_spec_step_fits(8177, 4, 8192, shrunk_rope));
+        assert!(!crate::verified::g4l_spec_step_fits(8178, 4, 8192, shrunk_rope));
+
+        // Overflow on `max_ctx + ROPE_PAD` refuses safely (`None`).
+        assert_eq!(
+            draft_rope_len_for(crate::verified::G4LaneDrafter::G4LdDFlash, u64::MAX, 3),
+            None
+        );
     }
 
     #[test]

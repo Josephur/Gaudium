@@ -565,14 +565,20 @@ fn assist_kv(gb: &mut GraphBuilder, d: &G4Dims, lmax: u64, nch: u64) -> AssistKv
             gb.get_or_add_persistent_tensor(format!("L{ls}_vring"), bf, &[d.s_dh, d.ring, d.s_nkv]),
         )
     });
+    let rope_len = crate::verified::g4l_draft_rope_table_len(
+        crate::verified::G4LaneDrafter::G4LdAssist,
+        lmax,
+        0,
+    )
+    .expect("assist rope table length overflow");
     let global = (
-        gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]),
-        gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), lmax]),
+        gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), rope_len]),
+        gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), rope_len]),
     );
     let sliding = ring.is_some().then(|| {
         (
-            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), lmax]),
-            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), lmax]),
+            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), rope_len]),
+            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), rope_len]),
         )
     });
     AssistKv {
@@ -1024,14 +1030,20 @@ fn assist_slot_kv(
         });
         rings.push(ring);
     }
+    let rope_len = crate::verified::g4l_draft_rope_table_len(
+        crate::verified::G4LaneDrafter::G4LdAssist,
+        lmax,
+        0,
+    )
+    .expect("assist rope table length overflow");
     let global = (
-        gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]),
-        gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), lmax]),
+        gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), rope_len]),
+        gb.get_or_add_persistent_tensor("rope_s", f32t, &[d.rope_width(true), rope_len]),
     );
     let sliding = d.src_s.map(|_| {
         (
-            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), lmax]),
-            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), lmax]),
+            gb.get_or_add_persistent_tensor("rope_sc", f32t, &[d.rope_width(false), rope_len]),
+            gb.get_or_add_persistent_tensor("rope_ss", f32t, &[d.rope_width(false), rope_len]),
         )
     });
     (caches, rings, G4Rope { global, sliding })

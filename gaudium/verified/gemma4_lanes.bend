@@ -1228,3 +1228,167 @@ law g4l_lane_act_within_sum:
 
 def g4l_lane_act_within_sum(io, act, sp, copies):
   L.nat_le_refl(Nat.add(Nat.add(io, act), Nat.mul(sp, copies)))
+
+# ============================================================================
+# 9. Verified Drafter RoPE Table Length & Admission Limit
+# ============================================================================
+
+# Drafter RoPE table length: DFlash allocates `max_ctx + rope_pad` positions (`rope128_c`/`rope128_s`),
+# whereas Assistant (`G4LdAssist{}`) and other configurations allocate `max_ctx` rows.
+# Refused (`None` in Rust) on u64 overflow.
+# rusty-bends: total
+def g4l_draft_rope_table_len(drafter: G4LaneDrafter, +max_ctx: Nat, +rope_pad: Nat) -> Nat:
+  match drafter:
+    case G4LdDFlash{}:
+      Nat.add(max_ctx, rope_pad)
+    case G4LdAssist{}:
+      max_ctx
+    case G4LdNone{}:
+      max_ctx
+    case G4LdOther{}:
+      max_ctx
+
+# Drafter RoPE admission bound supplied to `g4l_spec_step_fits`: Assistant caps directly at
+# its unpadded `max_ctx`-row table, whereas DFlash reserves `draft_k` positions inside its padded
+# table (`(max_ctx + rope_pad) - draft_k`) so target verify (`cursor_out < limit`) plus block
+# draft never overrun `rope128_c`/`rope128_s`.
+# Refused (`None` in Rust) on u64 overflow of `g4l_draft_rope_table_len`.
+# rusty-bends: total
+def g4l_draft_rope_limit(drafter: G4LaneDrafter, +max_ctx: Nat, +rope_pad: Nat, +draft_k: Nat) -> Nat:
+  match drafter:
+    case G4LdDFlash{}:
+      Nat.sub(g4l_draft_rope_table_len(G4LdDFlash{}, max_ctx, rope_pad), draft_k)
+    case G4LdAssist{}:
+      g4l_draft_rope_table_len(G4LdAssist{}, max_ctx, rope_pad)
+    case G4LdNone{}:
+      g4l_draft_rope_table_len(G4LdNone{}, max_ctx, rope_pad)
+    case G4LdOther{}:
+      g4l_draft_rope_table_len(G4LdOther{}, max_ctx, rope_pad)
+
+def g4l_sub_zero_of_not_le(+t: Nat, +kd: Nat, h: {Nat.is_le(kd, t) == False{} : Bool}) -> {Nat.sub(t, kd) == 0n : Nat}:
+  match t kd:
+    case 0n _:
+      {==}
+    case 1n+tp 0n:
+      L.bool_absurd_tf({Nat.sub(1n+tp, 0n) == 0n : Nat}, h)
+    case 1n+tp 1n+kp:
+      g4l_sub_zero_of_not_le(tp, kp, h)
+
+def g4l_dflash_span_dec(+t: Nat, +kd: Nat, b: Bool, eb: {Nat.is_le(kd, t) == b : Bool}) -> {Bool.or(Nat.is_eq(Nat.sub(t, kd), 0n), Nat.is_le(Nat.add(Nat.sub(t, kd), kd), t)) == True{} : Bool}:
+  match b:
+    case False{}:
+      +hz = g4l_sub_zero_of_not_le(t, kd, eb)
+      %Equal.sym(Nat, Nat.sub(t, kd), 0n, hz) : {Bool.or(Nat.is_eq(_, 0n), Nat.is_le(Nat.add(Nat.sub(t, kd), kd), t)) == True{} : Bool}
+      {==}
+    case True{}:
+      +hcancel = L.nat_sub_add_cancel(t, kd, eb)
+      %Equal.sym(Nat, Nat.add(Nat.sub(t, kd), kd), t, hcancel) : {Bool.or(Nat.is_eq(Nat.sub(t, kd), 0n), Nat.is_le(_, t)) == True{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(t, t), True{}, L.nat_le_refl(t)) : {Bool.or(Nat.is_eq(Nat.sub(t, kd), 0n), _) == True{} : Bool}
+      G.g_bool_or_true_r(Nat.is_eq(Nat.sub(t, kd), 0n))
+
+def g4l_sub_lt_add_le_dec(+x: Nat, +t: Nat, +kd: Nat, b: Bool, eb: {Nat.is_le(kd, t) == b : Bool}, hlt: {Nat.is_lt(x, Nat.sub(t, kd)) == True{} : Bool}) -> {Nat.is_lt(Nat.add(x, kd), t) == True{} : Bool}:
+  match b:
+    case False{}:
+      +hz = g4l_sub_zero_of_not_le(t, kd, eb)
+      G.g_nat_lt_zero_absurd({Nat.is_lt(Nat.add(x, kd), t) == True{} : Bool}, x, L.nat_lt_subst_r(x, Nat.sub(t, kd), 0n, hz, hlt))
+    case True{}:
+      +hsum = L.nat_add_lt_le_mono(x, Nat.sub(t, kd), kd, kd, hlt, L.nat_le_refl(kd))
+      L.nat_lt_subst_r(Nat.add(x, kd), Nat.add(Nat.sub(t, kd), kd), t, L.nat_sub_add_cancel(t, kd, eb), hsum)
+
+def g4l_sub_or_elim(+a: Bool, +b: Bool, ha: {a == True{} : Bool}, hor: {Bool.or(Bool.not(a), b) == True{} : Bool}) -> {b == True{} : Bool}:
+  match a:
+    case True{}:
+      hor
+    case False{}:
+      L.bool_absurd({b == True{} : Bool}, ha)
+
+def g4l_dflash_step_in_table_dec(+c: Nat, +v: Nat, +m: Nat, +pad: Nat, +kd: Nat, admit: Bool, ead: {g4l_spec_step_fits(c, v, m, g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd)) == admit : Bool}) -> {Bool.or(Bool.not(admit), Nat.is_lt(Nat.add(Nat.add(c, v), kd), g4l_draft_rope_table_len(G4LdDFlash{}, m, pad))) == True{} : Bool}:
+  match admit:
+    case False{}:
+      {==}
+    case True{}:
+      +tlen = g4l_draft_rope_table_len(G4LdDFlash{}, m, pad)
+      +lim = g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd)
+      +hw = g4l_spec_step_draft_within_rope(c, v, m, lim)
+      +hlt_lim = g4l_sub_or_elim(g4l_spec_step_fits(c, v, m, lim), Nat.is_lt(Nat.add(c, v), lim), ead, hw)
+      g4l_sub_lt_add_le_dec(Nat.add(c, v), tlen, kd, Nat.is_le(kd, tlen), {==}, hlt_lim)
+
+# promise: Assistant's draft RoPE limit never exceeds the unpadded max_ctx RoPE tables it actually allocates.
+# harm: giving Assistant the padded DFlash RoPE limit would admit boundary speculative steps reading past Assistant's rope_c/rope_s tables.
+# catches: g4l_draft_rope_limit gives G4LdAssist the padded DFlash limit instead of max_ctx
+law g4l_draft_rope_assist_within_ctx:
+  for +m: Nat
+  for +pad: Nat
+  for +kd: Nat
+  {Nat.is_le(g4l_draft_rope_limit(G4LdAssist{}, m, pad, kd), m) == True{} : Bool}
+
+def g4l_draft_rope_assist_within_ctx(m, pad, kd):
+  L.nat_le_refl(m)
+
+# promise: Assistant's draft RoPE limit reaches the full allocated max_ctx RoPE table size without over-subtracting padding or draft_k.
+# harm: shrinking Assistant's limit below max_ctx needlessly blocks valid boundary steps before the end of context.
+# catches: g4l_draft_rope_limit returns 0n or subtracts draft_k for G4LdAssist
+law g4l_draft_rope_assist_reaches_ctx:
+  for +m: Nat
+  for +pad: Nat
+  for +kd: Nat
+  {Nat.is_le(m, g4l_draft_rope_limit(G4LdAssist{}, m, pad, kd)) == True{} : Bool}
+
+def g4l_draft_rope_assist_reaches_ctx(m, pad, kd):
+  L.nat_le_refl(m)
+
+# promise: any positive DFlash RoPE limit plus draft_k candidate positions stays within the allocated padded DFlash RoPE table length.
+# harm: omitting draft_k headroom or computing max_ctx + (rope_pad - draft_k) overruns rope128_c/rope128_s when drafting from cursor_out.
+# catches: g4l_draft_rope_limit omits subtracting draft_k or adds rope_pad - draft_k which overruns when draft_k > rope_pad
+law g4l_draft_rope_dflash_span_in_table:
+  for +m: Nat
+  for +pad: Nat
+  for +kd: Nat
+  {Bool.or(Nat.is_eq(g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd), 0n), Nat.is_le(Nat.add(g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd), kd), g4l_draft_rope_table_len(G4LdDFlash{}, m, pad))) == True{} : Bool}
+
+def g4l_draft_rope_dflash_span_in_table(m, pad, kd):
+  g4l_dflash_span_dec(Nat.add(m, pad), kd, Nat.is_le(kd, Nat.add(m, pad)), {==})
+
+# promise: when DFlash allocates at least kd + extra padding rows beyond max_ctx, its draft RoPE limit covers max_ctx + extra positions.
+# harm: dropping rope_pad for DFlash needlessly stalls speculative decoding near max_ctx despite allocated padded tables.
+# catches: g4l_draft_rope_limit ignores rope_pad or returns 0n for G4LdDFlash
+law g4l_draft_rope_dflash_covers_padded_ctx:
+  for +m: Nat
+  for +kd: Nat
+  for +extra: Nat
+  {Nat.is_le(Nat.add(m, extra), g4l_draft_rope_limit(G4LdDFlash{}, m, Nat.add(kd, extra), kd)) == True{} : Bool}
+
+def g4l_draft_rope_dflash_covers_padded_ctx(m, kd, extra):
+  +hsum = Equal.trans(
+    Nat,
+    Nat.add(m, Nat.add(kd, extra)),
+    Nat.add(m, Nat.add(extra, kd)),
+    Nat.add(Nat.add(m, extra), kd),
+    g4l_add_subst_r(m, Nat.add(kd, extra), Nat.add(extra, kd), L.nat_add_comm(kd, extra)),
+    Equal.sym(Nat, Nat.add(Nat.add(m, extra), kd), Nat.add(m, Nat.add(extra, kd)), L.nat_add_assoc(m, extra, kd))
+  )
+  +hsub = Equal.trans(
+    Nat,
+    Nat.sub(Nat.add(m, Nat.add(kd, extra)), kd),
+    Nat.sub(Nat.add(Nat.add(m, extra), kd), kd),
+    Nat.add(m, extra),
+    g4l_sub_subst_l(Nat.add(m, Nat.add(kd, extra)), Nat.add(Nat.add(m, extra), kd), kd, hsum),
+    L.nat_add_sub_cancel_r(Nat.add(m, extra), kd)
+  )
+  %Equal.sym(Nat, Nat.sub(Nat.add(m, Nat.add(kd, extra)), kd), Nat.add(m, extra), hsub) : {Nat.is_le(Nat.add(m, extra), _) == True{} : Bool}
+  L.nat_le_refl(Nat.add(m, extra))
+
+# promise: every DFlash step admitted against g4l_draft_rope_limit keeps cursor + verify_rows + draft_k strictly below the allocated DFlash RoPE table length.
+# harm: omitting draft_k headroom lets DFlash block passes index past rope128_c/rope128_s when drafting from cursor_out = cursor + verify_rows.
+# catches: g4l_draft_rope_limit drops the draft_k subtraction or g4l_spec_step_fits uses <= instead of <
+law g4l_spec_step_dflash_stays_in_table:
+  for +c: Nat
+  for +v: Nat
+  for +m: Nat
+  for +pad: Nat
+  for +kd: Nat
+  {Bool.or(Bool.not(g4l_spec_step_fits(c, v, m, g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd))), Nat.is_lt(Nat.add(Nat.add(c, v), kd), g4l_draft_rope_table_len(G4LdDFlash{}, m, pad))) == True{} : Bool}
+
+def g4l_spec_step_dflash_stays_in_table(c, v, m, pad, kd):
+  +lim = g4l_draft_rope_limit(G4LdDFlash{}, m, pad, kd)
+  g4l_dflash_step_in_table_dec(c, v, m, pad, kd, g4l_spec_step_fits(c, v, m, lim), {==})
