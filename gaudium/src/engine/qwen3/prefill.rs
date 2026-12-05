@@ -2355,7 +2355,8 @@ mod tests {
         let p = PrefillOpts::parse("stats,plain").unwrap();
         assert!(p.stats && !p.mme && !p.fastexp && p.tile == 256);
         assert!(PrefillOpts::parse("tile=100").is_err());
-        assert!(PrefillOpts::parse("tile=1024").is_err());
+        assert_eq!(PrefillOpts::parse("tile=2048").unwrap().tile, 2048);
+        assert!(PrefillOpts::parse("tile=4096").is_err());
         assert!(PrefillOpts::parse("s16=3").is_err());
         assert!(PrefillOpts::parse("warp=9").is_err());
     }
