@@ -2158,7 +2158,7 @@ fn fail_lane_start(
 }
 
 fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
-    let exclusive = job.exclusive();
+    let exclusive = job.exclusive(true);
     let LaneJob {
         id,
         prompt,
@@ -2927,7 +2927,7 @@ fn run_serial_job(
     runs: &[Option<Run>],
     job: LaneJob,
 ) -> Result<(), String> {
-    let exclusive = job.exclusive();
+    let exclusive = job.exclusive(true);
     let LaneJob {
         id,
         prompt,
@@ -3024,7 +3024,7 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
             eng.preserve_resources_for_teardown();
         }
         if let Some(job) = pending_serial.take() {
-            let exclusive = job.exclusive();
+            let exclusive = job.exclusive(true);
             let mut out = job.out;
             out(done_event(Err(e.clone()), eng, exclusive));
         }

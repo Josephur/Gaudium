@@ -1457,6 +1457,13 @@ impl SpecRuntime {
         self.addr[name]
     }
 
+    /// [lanes] Keeps the active drafter pool's decoder RoPE tables aligned with `weights_addr`.
+    pub(super) fn sync_rope(&mut self, weights: &BTreeMap<String, u64>) {
+        if let Some(m) = self.mtp.as_mut() {
+            m.sync_rope(weights);
+        }
+    }
+
     /// [lanes] Everything a batched step binds the same way for every slot: the runtime's own
     /// weights and buffers.
     pub(super) fn shared_addrs(&self) -> &BTreeMap<String, u64> {
@@ -1479,7 +1486,7 @@ impl SpecRuntime {
     }
 
     /// [lanes] What the batched steps at the lanes' width are built from.
-    pub(super) fn lane_graph(&self) -> lanes::SpecLaneGraph {
+    pub(super) fn lane_graph(&self, per_lane_rope: bool) -> lanes::SpecLaneGraph {
         let with = |h: &[(String, String)]| [h, &self.lane_elf_hashes].concat();
         lanes::SpecLaneGraph {
             lmax: self.lmax,
@@ -1511,6 +1518,7 @@ impl SpecRuntime {
                     }
                 }
             },
+            per_lane_rope,
             hashes: with(&self.elf_hashes),
             samp_hashes: with(&self.samp_elf_hashes),
         }

@@ -166,6 +166,27 @@ impl Qwen3Engine {
         Ok(Some((images, layout)))
     }
 
+    /// Computes image prefix-cache keys for `(prompt_ids, images)` without touching device state.
+    pub(super) fn prompt_image_ids(
+        &self,
+        prompt_ids: &[i32],
+        images: &[PreparedImage],
+    ) -> Vec<super::prefix_cache::ImageId> {
+        let Some(tower) = self.vision.as_ref() else {
+            return Vec::new();
+        };
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let grids: Vec<(usize, usize)> = images.iter().map(|i| (i.grid_h, i.grid_w)).collect();
+        match layout_prompt(prompt_ids, &grids, tower.spec()) {
+            Ok(layout) if (layout.image_tokens() as u64) <= tower.max_tokens() => {
+                super::prefix_cache::image_ids(images, &layout)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Start of a request, after its prefix plan: installs the request's RoPE rows and runs the
     /// tower when the request has images, otherwise restores rows left by an earlier image
     /// request. `resume`: the prefill starts at this row; an image whose rows all lie before it

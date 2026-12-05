@@ -83,7 +83,7 @@ fn serve_serial_clears_staged_images_when_audio_setup_fails() {
         fn head(&mut self, _idle: bool) -> FeedHead {
             match self.0.front() {
                 Some(j) => FeedHead::Job {
-                    exclusive: j.exclusive(),
+                    exclusive: j.exclusive(true),
                 },
                 None => FeedHead::End,
             }

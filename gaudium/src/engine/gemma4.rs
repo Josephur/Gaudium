@@ -3503,6 +3503,17 @@ impl Gemma4Engine {
         self.lanes.as_ref().map_or(1, |rt| rt.n)
     }
 
+    /// Policy value for [`Self::vision_shares_decode_rope`]: always `true` because Gemma 4 holds
+    /// engine-wide request media state (`set_request_images` / `set_request_audio`) across lanes.
+    pub const fn vision_shares_decode_rope_policy() -> bool {
+        true
+    }
+
+    /// Whether this engine requires exclusive lane admission for requests with images.
+    pub const fn vision_shares_decode_rope(&self) -> bool {
+        Self::vision_shares_decode_rope_policy()
+    }
+
     pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
         if self.lanes.is_some() {
             lanes_rt::serve(self, feed)

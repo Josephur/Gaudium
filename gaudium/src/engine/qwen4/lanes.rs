@@ -1438,7 +1438,7 @@ fn fail_device_start(
 }
 
 fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
-    let exclusive = job.exclusive();
+    let exclusive = job.exclusive(true);
     let LaneJob {
         id,
         prompt,

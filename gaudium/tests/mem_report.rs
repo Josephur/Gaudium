@@ -259,22 +259,23 @@ fn qwen4_dflash2_cfg(nvd: u64) -> DFlash2Cfg {
 }
 
 fn qwen4_vision_tower(hidden: u64) -> VisionTower {
-    let cfg = r#"{
+    let cfg = format!(
+        r#"{{
       "architectures": ["Qwen4MoeForConditionalGeneration"],
       "model_type": "qwen4_moe",
       "image_token_id": 248056,
       "video_token_id": 248057,
       "vision_start_token_id": 248053,
       "vision_end_token_id": 248054,
-      "text_config": {
-        "rope_parameters": {
+      "text_config": {{
+        "rope_parameters": {{
           "mrope_interleaved": true,
           "mrope_section": [11, 11, 10],
           "partial_rotary_factor": 0.25,
           "rope_theta": 10000000
-        }
-      },
-      "vision_config": {
+        }}
+      }},
+      "vision_config": {{
         "deepstack_visual_indexes": [],
         "depth": 2,
         "hidden_act": "gelu_pytorch_tanh",
@@ -283,13 +284,14 @@ fn qwen4_vision_tower(hidden: u64) -> VisionTower {
         "intermediate_size": 4304,
         "num_heads": 16,
         "num_position_embeddings": 2304,
-        "out_hidden_size": 2048,
+        "out_hidden_size": {hidden},
         "patch_size": 16,
         "spatial_merge_size": 2,
         "temporal_patch_size": 2
-      }
-    }"#;
-    let vs = VisionSpec::from_json(cfg, None).unwrap();
+      }}
+    }}"#
+    );
+    let vs = VisionSpec::from_json(&cfg, None).unwrap();
     VisionTower::plan(vs, hidden, 1024, 2048, &[1024]).unwrap()
 }
 
@@ -399,6 +401,26 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen35Dense FP8", &report_fp8, total_fp8);
                 assert!(report_fp8.part_bytes("target-scales") > 0);
                 assert!(report_fp8.part_bytes("arena") > 0);
+
+                // Multi-lane vision: extra lanes account for batched step activations/IO plus
+                // per-lane decoder M-RoPE tables (`rope_c` + `rope_s`) under `"lanes"`.
+                let spec_vl = qwen35_dense_spec();
+                let tower = qwen4_vision_tower(spec_vl.hidden);
+                let (report_vl, total_vl) =
+                    qwen3::hbm_plan_report_vision_lanes(&spec_vl, 4096, 64, &tower, 4).unwrap();
+                assert_complete_report("Qwen35Dense vision lanes", &report_vl, total_vl);
+                assert!(report_vl.part_bytes("vision") > 0);
+                let each_rope = gaudium::verified::ln_lane_buf_bytes(128 * 4096 * 4);
+                let rope_tables = 3 * 2 * each_rope;
+                assert!(
+                    report_vl.part_bytes("lanes") > rope_tables,
+                    "expected lanes part ({}) to cover batched acts plus {rope_tables} of per-lane RoPE tables",
+                    report_vl.part_bytes("lanes")
+                );
+                let live =
+                    gaudium::live_report::LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
+                report_vl.log_plan();
+                report_vl.publish_live(&live);
             }
             ModelFamily::Qwen35Moe => {
                 let mut spec = qwen35_moe_spec();

@@ -500,6 +500,17 @@ pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The part of a per-lane decoder M-RoPE table (`s{j}_rope_c` / `s{j}_rope_s`), or `None` when
+/// unrecognized.
+pub fn qwen3_lane_rope_part(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix('s')?;
+    let (idx, tail) = rest.split_once('_')?;
+    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    matches!(tail, "rope_c" | "rope_s").then_some("lanes")
+}
+
 /// The part of a trunk weight or table, from its device name.
 pub fn trunk_weight_part(name: &str) -> &'static str {
     if let Some(p) = qwen3_weight_part(name) {
@@ -945,6 +956,10 @@ mod tests {
         assert_eq!(trunk_weight_part("L5_w_in"), "target-norms");
         assert_eq!(trunk_weight_part("L5_some_scale"), "target-scales");
         assert_eq!(trunk_weight_part("Lx_W_up"), "target");
+        assert_eq!(qwen3_lane_rope_part("s1_rope_c"), Some("lanes"));
+        assert_eq!(qwen3_lane_rope_part("s12_rope_s"), Some("lanes"));
+        assert_eq!(qwen3_lane_rope_part("s_rope_c"), None);
+        assert_eq!(qwen3_lane_rope_part("s1_other"), None);
     }
 
     #[test]
