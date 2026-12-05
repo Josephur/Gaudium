@@ -815,8 +815,10 @@ def g4l_arenas_conserve_total(lanes, uk, ur, df_kv, df_ring, sb, sio, sa, plio, 
 # 5. Exclusive Job Admission (Images & Audio)
 # ============================================================================
 
-# Whether a queued request must take the card alone in lane mode on an engine sharing media
-# buffers across lanes: true whenever the request carries images OR audio clips.
+# Whether a queued request must run exclusively (take the card alone in lane mode).
+# The first argument (`has_images`) means the request's images require exclusive admission
+# (today: images present); the second (`has_audio`) means its audio requires exclusive admission
+# (today: audio present).
 def g4l_job_exclusive(has_images: Bool, has_audio: Bool) -> Bool:
   Bool.or(has_images, has_audio)
 
@@ -828,6 +830,28 @@ law g4l_text_only_not_exclusive:
 
 def g4l_text_only_not_exclusive():
   {==}
+
+# promise: a lane request whose images require exclusive admission is marked exclusive, whatever its audio.
+# harm: a media request runs beside other live lanes and corrupts their shared media state.
+# catches: g4l_job_exclusive returns False{} unconditionally
+law g4l_job_exclusive_images_input:
+  for a: Bool
+  {g4l_job_exclusive(True{}, a) == True{} : Bool}
+
+def g4l_job_exclusive_images_input(a):
+  {==}
+
+# promise: a lane request whose audio requires exclusive admission is marked exclusive, whatever its images.
+# harm: a media request runs beside other live lanes and corrupts their shared media state.
+# catches: g4l_job_exclusive drops has_audio and returns has_images directly
+law g4l_job_exclusive_audio_input:
+  for i: Bool
+  {g4l_job_exclusive(i, True{}) == True{} : Bool}
+
+def g4l_job_exclusive_audio_input(i):
+  match i:
+    case True{}: {==}
+    case False{}: {==}
 
 # ============================================================================
 # 6. Gemma 4 Multi-Lane Enablement Rule
