@@ -2636,7 +2636,6 @@ impl Gemma4Engine {
                         cfg.verbose,
                     )?;
                     max_ws = max_ws.max(rt.max_ws());
-                    tile_indep_ws = tile_indep_ws.max(rt.max_ws());
                     Some(rt)
                 }
                 None => None,
@@ -2737,7 +2736,6 @@ impl Gemma4Engine {
                     false,
                 )?;
                 max_ws = max_ws.max(lp.max_ws);
-                tile_indep_ws = tile_indep_ws.max(lp.max_ws);
                 Some(lp)
             } else {
                 None

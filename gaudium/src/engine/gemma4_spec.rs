@@ -1782,18 +1782,32 @@ impl G4SpecRt {
                 rt.pending.push(((kv + 1, kd, 1), r));
             }
         }
+        let blk0_widths = Self::blk0_prepare_widths(&ks);
         for nch in Self::blk0_prepare_buckets(&rt.cfg.drafter, max_chunks) {
-            for &kd in &ks {
+            for &kd in &blk0_widths {
                 let t0 = Instant::now();
-                let r = build_block0_graph(d, &rt.cfg, max_ctx, nch, kd)
+                let key = Self::blk0_key(&rt.cfg.drafter, kd, nch);
+                let r = build_block0_graph(d, &rt.cfg, max_ctx, key.1, kd)
                     .compile(Arc::clone(api), cache, driver_version)
-                    .map_err(|e| format!("compile first block D={kd} C={nch}: {e}"))?;
+                    .map_err(|e| format!("compile first block D={kd} C={}: {e}", key.1))?;
                 note(&r, t0);
                 rt.max_ws = rt.max_ws.max(r.ws_size);
-                rt.blk0.insert((kd, nch), r);
+                rt.blk0.insert(key, r);
             }
         }
         Ok(rt)
+    }
+
+    pub(super) fn blk0_key(drafter: &G4Drafter, kd: u64, nch: u64) -> (u64, u64) {
+        match drafter {
+            G4Drafter::Assist(_) => (kd, nch),
+            G4Drafter::DFlash(_) => (kd, 1),
+        }
+    }
+
+    pub(super) fn blk0_prepare_widths(ks: &[u64]) -> Vec<u64> {
+        let kmax = ks.iter().copied().max().unwrap_or(0);
+        (1..=kmax).collect()
     }
 
     pub(super) fn blk0_prepare_buckets(drafter: &G4Drafter, max_chunks: u64) -> Vec<u64> {
@@ -2059,9 +2073,13 @@ impl G4SpecRt {
             .into_iter()
             .filter(|&(t, kd)| !self.steps.contains_key(&(t, kd, nch)))
             .map(|(t, kd)| GemmaVerify(t, kd, nch));
-        let blocks = (1..=kmax)
-            .filter(|&kd| !self.blk0.contains_key(&(kd, nch)))
-            .map(|kd| GemmaDraft(kd, nch));
+        let blocks = (1..=kmax).filter_map(|kd| {
+            let key = Self::blk0_key(&self.cfg.drafter, kd, nch);
+            if matches!(self.cfg.drafter, G4Drafter::DFlash(_)) && nch != key.1 {
+                return None;
+            }
+            (!self.blk0.contains_key(&key)).then_some(GemmaDraft(key.0, key.1))
+        });
         steps.chain(blocks).collect()
     }
 
@@ -2122,15 +2140,16 @@ fn ensure_step(eng: &mut Gemma4Engine, t: u64, kd: u64, nch: u64) -> Result<(), 
 /// Compiles (or loads) the first-block recipe `(kd, nch)` on first use.
 fn ensure_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64) -> Result<(), String> {
     let mut rt = eng.specrt.take().expect("spec runtime");
+    let key = G4SpecRt::blk0_key(&rt.cfg.drafter, kd, nch);
     let res = (|| -> Result<(), String> {
-        if !rt.blk0.contains_key(&(kd, nch)) {
-            let job = crate::engine::DecodeRecipe::GemmaDraft(kd, nch);
+        if !rt.blk0.contains_key(&key) {
+            let job = crate::engine::DecodeRecipe::GemmaDraft(key.0, key.1);
             let graph = rt.decode_graph(&eng.dims, eng.max_ctx, &job).expect("draft recipe");
             let mut r = graph.compile(Arc::clone(eng.dev.api()), &eng.cache, &eng.driver_version)
-                .map_err(|e| format!("compile first block D={kd} C={nch}: {e}"))?;
+                .map_err(|e| format!("compile first block D={} C={}: {e}", key.0, key.1))?;
             r.bind_shared_workspace(&eng.dev)
                 .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
-            rt.blk0.insert((kd, nch), r);
+            rt.blk0.insert(key, r);
         }
         Ok(())
     })();
@@ -2182,15 +2201,16 @@ fn stage_block(
 fn launch_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64, h_addr: u64) -> Result<(), String> {
     ensure_block0(eng, kd, nch)?;
     let rt = eng.specrt.take().expect("spec runtime");
+    let key = G4SpecRt::blk0_key(&rt.cfg.drafter, kd, nch);
     let res = (|| -> Result<(), String> {
-        let r = &rt.blk0[&(kd, nch)];
+        let r = &rt.blk0[&key];
         let mut pool = base_pool(eng);
         pool.insert("b0_h".into(), h_addr);
         pool.insert("b0_cur".into(), pool["sp_cur0"]);
         pool.insert("b0_ids".into(), pool["sp_ids0"]);
         let exact = select_exact_bindings(r, &pool)?;
         r.launch_checked(&eng.dev, &exact)
-            .map_err(|e| format!("launch first block D={kd} C={nch}: {e}"))
+            .map_err(|e| format!("launch first block D={} C={}: {e}", key.0, key.1))
     })();
     eng.specrt = Some(rt);
     res
@@ -3012,7 +3032,11 @@ mod tests {
             "rope_parameters": {"rope_theta": 1000000}, "sliding_window": 2048,
             "vocab_size": 262144
         }"#;
+        assert_eq!(G4SpecRt::blk0_prepare_widths(&[2, 4]), vec![1, 2, 3, 4]);
         let df = dflash::G4DFlash::from_config_json(Path::new("df"), cfg).unwrap();
-        assert_eq!(G4SpecRt::blk0_prepare_buckets(&G4Drafter::DFlash(df), 64), vec![1]);
+        let df_drafter = G4Drafter::DFlash(df);
+        assert_eq!(G4SpecRt::blk0_prepare_buckets(&df_drafter, 64), vec![1]);
+        assert_eq!(G4SpecRt::blk0_key(&assist_drafter, 3, 8), (3, 8));
+        assert_eq!(G4SpecRt::blk0_key(&df_drafter, 3, 8), (3, 1));
     }
 }
