@@ -2030,3 +2030,256 @@ law q4_fp8_scale_bytes_within:
 def q4_fp8_scale_bytes_within(h, ef, ne):
   %q4_fp8_scale_eq(h, ef, ne) : {Nat.is_le(q4_fp8_expert_scale_bytes(h, ef, ne), _) == True{} : Bool}
   L.nat_le_refl(q4_fp8_expert_scale_bytes(h, ef, ne))
+
+# ============================================================================
+# 11. Qwen4-MoE FP8 routed-expert row-group partitioning & scale fallback
+# ============================================================================
+
+# Effective row-group cap for an FP8 routed-expert pass of `t` rows: `group_rows == 0` disables
+# splitting (one group of `t` rows); a positive cap clamps at `t`.
+def q4_moe_group_cap(+t: Nat, +group_rows: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_eq(group_rows, 0n), t, Nat.min(t, group_rows))
+
+# Number of contiguous row groups covering `t` rows under cap `group_rows` (`0` iff `t == 0`).
+# rusty-bends: total
+def q4_moe_group_count(+t: Nat, +group_rows: Nat) -> Nat:
+  match t:
+    case 0n:
+      0n
+    case 1n+tp:
+      +g = q4_moe_group_cap(1n+tp, group_rows)
+      1n+Nat.div(tp, g)
+
+# Start row offset of group `i` in `[0, t]`.
+# rusty-bends: total
+def q4_moe_group_start(+i: Nat, +t: Nat, +group_rows: Nat) -> Nat:
+  Nat.min(Nat.mul(i, q4_moe_group_cap(t, group_rows)), t)
+
+# Row count of group `i` (positive for every `i < q4_moe_group_count(t, group_rows)`).
+# rusty-bends: total
+def q4_moe_group_len(+i: Nat, +t: Nat, +group_rows: Nat) -> Nat:
+  +g = q4_moe_group_cap(t, group_rows)
+  Nat.min(g, Nat.sub(t, Nat.mul(i, g)))
+
+# Helper: `min(s, t) + min(g, t - s) == min(g + s, t)` for all `s, t, g : Nat`.
+def q4_min_add_sub_step(+s: Nat, +t: Nat, +g: Nat) -> {Nat.add(Nat.min(s, t), Nat.min(g, Nat.sub(t, s))) == Nat.min(Nat.add(g, s), t) : Nat}:
+  match s t:
+    case 0n 0n:
+      %L.nat_min_comm(0n, g) : {_ == Nat.min(Nat.add(g, 0n), 0n) : Nat}
+      %L.nat_min_comm(0n, Nat.add(g, 0n)) : {0n == _ : Nat}
+      {==}
+    case 0n 1n+tp:
+      %Equal.sym(Nat, Nat.add(g, 0n), g, L.nat_add_zero_r(g)) : {Nat.min(g, 1n+tp) == Nat.min(_, 1n+tp) : Nat}
+      {==}
+    case 1n+sp 0n:
+      %L.nat_min_comm(0n, g) : {_ == Nat.min(Nat.add(g, 1n+sp), 0n) : Nat}
+      %L.nat_min_comm(0n, Nat.add(g, 1n+sp)) : {0n == _ : Nat}
+      {==}
+    case 1n+sp 1n+tp:
+      %Equal.sym(Nat, Nat.add(g, 1n+sp), 1n+Nat.add(g, sp), L.nat_add_succ_r(g, sp)) : {1n+Nat.add(Nat.min(sp, tp), Nat.min(g, Nat.sub(tp, sp))) == Nat.min(_, 1n+tp) : Nat}
+      %Equal.sym(Nat, Nat.add(Nat.min(sp, tp), Nat.min(g, Nat.sub(tp, sp))), Nat.min(Nat.add(g, sp), tp), q4_min_add_sub_step(sp, tp, g)) : {1n+_ == 1n+Nat.min(Nat.add(g, sp), tp) : Nat}
+      {==}
+
+# Helper: `Nat.is_le(a, b) == True` implies `Nat.min(b, a) == a`.
+def q4_min_of_ge(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.min(b, a) == a : Nat}:
+  match a b:
+    case 0n 0n: {==}
+    case 0n 1n+bp:
+      %L.nat_min_comm(0n, 1n+bp) : {_ == 0n : Nat}
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.min(0n, 1n+ap) == 1n+ap : Nat}, h)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.min(bp, ap), ap, q4_min_of_ge(ap, bp, h)) : {1n+_ == 1n+ap : Nat}
+      {==}
+
+# Helper: `q4_moe_group_cap(1n+tp, gr)` is always a successor `1n+x` (`Nat.is_lt(0n, g) == True`).
+def q4_cap_succ_pos(+tp: Nat, +gr: Nat) -> {Nat.is_eq(q4_moe_group_cap(1n+tp, gr), 0n) == False{} : Bool}:
+  match gr:
+    case 0n: {==}
+    case 1n+gp: {==}
+
+# Helper: `(1 + tp / (1 + k)) * (1 + k) >= 1 + tp`.
+def q4_ceil_mul_ge(+tp: Nat, +k: Nat) -> {Nat.is_le(1n+tp, Nat.mul(1n+Nat.div(tp, 1n+k), 1n+k)) == True{} : Bool}:
+  +q = Nat.div(tp, 1n+k)
+  +r = Nat.mod(tp, 1n+k)
+  +h_rlt = L.nat_mod_lt(tp, k)
+  +h_rle = Equal.trans(Bool, Nat.is_le(r, k), Nat.is_lt(r, 1n+k), True{}, Equal.sym(Bool, Nat.is_lt(r, 1n+k), Nat.is_le(r, k), L.nat_lt_succ_eq_le(r, k)), h_rlt)
+  # 1+r <= 1+k, so (1+r) + q*(1+k) <= (1+k) + q*(1+k)
+  +h_add = L.nat_add_le_mono(1n+r, 1n+k, Nat.mul(q, 1n+k), Nat.mul(q, 1n+k), h_rle, L.nat_le_refl(Nat.mul(q, 1n+k)))
+  # 1 + (r + q*(1+k)) == 1 + tp
+  %L.nat_div_mod(tp, k) : {Nat.is_le(1n+_, Nat.add(1n+k, Nat.mul(q, 1n+k))) == True{} : Bool}
+  h_add
+
+# Helper: for positive `a, b`, `Nat.min(1n+a, 1n+b)` is nonzero (`Nat.is_eq(..., 0n) == False`).
+def q4_lt_imp_sub_succ(+a: Nat, +b: Nat, h: {Nat.is_lt(a, b) == True{} : Bool}) -> {Nat.is_eq(Nat.sub(b, a), 0n) == False{} : Bool}:
+  match a b:
+    case 0n 0n:
+      L.bool_absurd({Nat.is_eq(0n, 0n) == False{} : Bool}, h)
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.is_eq(0n, 0n) == False{} : Bool}, h)
+    case 1n+ap 1n+bp:
+      q4_lt_imp_sub_succ(ap, bp, h)
+
+def q4_min_nonzero(+a: Nat, +b: Nat, ha: {Nat.is_eq(a, 0n) == False{} : Bool}, hb: {Nat.is_eq(b, 0n) == False{} : Bool}) -> {Nat.is_eq(Nat.min(a, b), 0n) == False{} : Bool}:
+  match a b:
+    case 0n 0n: L.bool_absurd_tf({True{} == False{} : Bool}, ha)
+    case 0n 1n+bp: L.bool_absurd_tf({True{} == False{} : Bool}, ha)
+    case 1n+ap 0n: L.bool_absurd_tf({True{} == False{} : Bool}, hb)
+    case 1n+ap 1n+bp: {==}
+
+# promise: a positive row-group cap never exceeds either the requested group cap or the total row count.
+# harm: exceeding group_rows would emit wider moe_hf8 nodes than planned; exceeding t would split past the input rows.
+# catches: returning group_rows without clamping to t, or returning t without clamping to group_rows
+law q4_moe_group_cap_within:
+  for +t: Nat
+  for +gp: Nat
+  {Bool.and(Nat.is_le(q4_moe_group_cap(t, 1n+gp), 1n+gp), Nat.is_le(q4_moe_group_cap(t, 1n+gp), t)) == True{} : Bool}
+
+def q4_moe_group_cap_within(t, gp):
+  %Equal.sym(Bool, Nat.is_le(Nat.min(t, 1n+gp), 1n+gp), True{}, L.nat_min_le_r(t, 1n+gp)) : {Bool.and(_, Nat.is_le(Nat.min(t, 1n+gp), t)) == True{} : Bool}
+  L.nat_min_le_l(t, 1n+gp)
+
+# promise: each FP8 expert row group ends at the exact start offset of the next group, with no overlap or gap.
+# harm: overlapping or gapped row partitions would corrupt split/concat token ordering across speculative verify rows.
+# catches: an off-by-one in q4_moe_group_start or q4_moe_group_len
+law q4_moe_group_contiguous:
+  for +i: Nat
+  for +t: Nat
+  for +gr: Nat
+  {Nat.add(q4_moe_group_start(i, t, gr), q4_moe_group_len(i, t, gr)) == q4_moe_group_start(1n+i, t, gr) : Nat}
+
+def q4_moe_group_contiguous(i, t, gr):
+  +g = q4_moe_group_cap(t, gr)
+  q4_min_add_sub_step(Nat.mul(i, g), t, g)
+
+# promise: the q4_moe_group_count(t, gr) contiguous row groups cover all t rows exactly.
+# harm: dropping tail rows (e.g. floor instead of ceiling division) would leave verify rows uncomputed.
+# catches: dropping Nat.succ in q4_moe_group_count so partial tail groups are omitted
+law q4_moe_groups_cover_exact:
+  for +t: Nat
+  for +gr: Nat
+  {q4_moe_group_start(q4_moe_group_count(t, gr), t, gr) == t : Nat}
+
+def q4_moe_groups_cover_exact(t, gr):
+  match t:
+    case 0n:
+      {==}
+    case 1n+tp:
+      match gr:
+        case 0n:
+          q4_min_of_ge(1n+tp, Nat.mul(1n+Nat.div(tp, 1n+tp), 1n+tp), q4_ceil_mul_ge(tp, tp))
+        case 1n+gp:
+          q4_min_of_ge(1n+tp, Nat.mul(1n+Nat.div(tp, 1n+Nat.min(tp, gp)), 1n+Nat.min(tp, gp)), q4_ceil_mul_ge(tp, Nat.min(tp, gp)))
+
+# promise: every FP8 expert row group below q4_moe_group_count(t, gr) has at least one row.
+# harm: an empty zero-row split tensor fails SynapseAI graph validation on moe_hf8.
+# catches: adding an extra group past ceil(t / g) or returning 0n in q4_moe_group_len
+law q4_moe_group_nonempty:
+  for +i: Nat
+  for +t: Nat
+  for +gr: Nat
+  {Bool.and(Nat.is_lt(i, q4_moe_group_count(t, gr)), Nat.is_eq(q4_moe_group_len(i, t, gr), 0n)) == False{} : Bool}
+
+def q4_moe_group_nonempty.case(b: Bool, +i: Nat, +tp: Nat, +k: Nat, +hb: {Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)) == b : Bool}) -> {Bool.and(Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), Nat.is_eq(Nat.min(1n+k, Nat.sub(1n+tp, Nat.mul(i, 1n+k))), 0n)) == False{} : Bool}:
+  match b:
+    case False{}:
+      %Equal.sym(Bool, Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), False{}, hb) : {Bool.and(_, Nat.is_eq(Nat.min(1n+k, Nat.sub(1n+tp, Nat.mul(i, 1n+k))), 0n)) == False{} : Bool}
+      {==}
+    case True{}:
+      +h_le_q = Equal.trans(Bool, Nat.is_le(i, Nat.div(tp, 1n+k)), Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), True{}, Equal.sym(Bool, Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), Nat.is_le(i, Nat.div(tp, 1n+k)), L.nat_lt_succ_eq_le(i, Nat.div(tp, 1n+k))), hb)
+      +h_mul = L.nat_mul_le_mono_r(i, Nat.div(tp, 1n+k), 1n+k, h_le_q)
+      +h_down = L.nat_align_down_le(tp, k)
+      +h_le_tp = L.nat_le_trans(Nat.mul(i, 1n+k), Nat.mul(Nat.div(tp, 1n+k), 1n+k), tp, h_mul, h_down)
+      +h_lt_t = L.nat_le_lt_trans(Nat.mul(i, 1n+k), tp, 1n+tp, h_le_tp, L.nat_lt_succ_self(tp))
+      +h_sub_nz = q4_lt_imp_sub_succ(Nat.mul(i, 1n+k), 1n+tp, h_lt_t)
+      +h_min_nz = q4_min_nonzero(1n+k, Nat.sub(1n+tp, Nat.mul(i, 1n+k)), {==}, h_sub_nz)
+      %Equal.sym(Bool, Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), True{}, hb) : {Bool.and(_, Nat.is_eq(Nat.min(1n+k, Nat.sub(1n+tp, Nat.mul(i, 1n+k))), 0n)) == False{} : Bool}
+      h_min_nz
+
+def q4_moe_group_nonempty.go(+i: Nat, +tp: Nat, +k: Nat) -> {Bool.and(Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), Nat.is_eq(Nat.min(1n+k, Nat.sub(1n+tp, Nat.mul(i, 1n+k))), 0n)) == False{} : Bool}:
+  q4_moe_group_nonempty.case(Nat.is_lt(i, 1n+Nat.div(tp, 1n+k)), i, tp, k, {==})
+
+def q4_moe_group_nonempty(i, t, gr):
+  match i t:
+    case 0n 0n: {==}
+    case 1n+ip 0n: {==}
+    case 0n 1n+tp:
+      match gr:
+        case 0n:
+          q4_moe_group_nonempty.go(0n, tp, tp)
+        case 1n+gp:
+          q4_moe_group_nonempty.go(0n, tp, Nat.min(tp, gp))
+    case 1n+ip 1n+tp:
+      match gr:
+        case 0n:
+          q4_moe_group_nonempty.go(1n+ip, tp, tp)
+        case 1n+gp:
+          q4_moe_group_nonempty.go(1n+ip, tp, Nat.min(tp, gp))
+
+# promise: no FP8 expert row group ever exceeds the effective row-group cap.
+# harm: a group wider than the cap would violate the moe_hf8 row bound used to plan workspace and compile time.
+# catches: returning Nat.sub(t, Nat.mul(i, g)) without clamping by Nat.min(g, ...)
+law q4_moe_group_len_within_cap:
+  for +i: Nat
+  for +t: Nat
+  for +gr: Nat
+  {Nat.is_le(q4_moe_group_len(i, t, gr), q4_moe_group_cap(t, gr)) == True{} : Bool}
+
+def q4_moe_group_len_within_cap(i, t, gr):
+  +g = q4_moe_group_cap(t, gr)
+  L.nat_min_le_l(g, Nat.sub(t, Nat.mul(i, g)))
+
+# Source selection for a routed expert's static intermediate dequantization scale (`EW_int_sa`):
+# use the expert's own calibrated entry when present with a positive finite maximum, else fall
+# back to the layer-wide routed-expert maximum (`L<l>_me`).
+type Q4ScaleSource is Data:
+  Q4UseExpertScale{}
+  Q4UseLayerFallback{}
+
+def q4_expert_scale_source(has_expert: Bool, expert_pos: Bool) -> Q4ScaleSource:
+  match has_expert expert_pos:
+    case True{} True{}: Q4UseExpertScale{}
+    case True{} False{}: Q4UseLayerFallback{}
+    case False{} True{}: Q4UseLayerFallback{}
+    case False{} False{}: Q4UseLayerFallback{}
+
+def q4_uses_expert_scale(s: Q4ScaleSource) -> Bool:
+  match s:
+    case Q4UseExpertScale{}: True{}
+    case Q4UseLayerFallback{}: False{}
+
+# promise: a missing per-expert calibration entry always falls back to the layer-wide scale.
+# harm: reading an uncalibrated expert scale would feed zero or arbitrary scale into moe_hf8 and break token identity.
+# catches: returning Q4UseExpertScale{} when has_expert is False{}
+law q4_expert_scale_missing_falls_back:
+  for pos: Bool
+  {q4_uses_expert_scale(q4_expert_scale_source(False{}, pos)) == False{} : Bool}
+
+def q4_expert_scale_missing_falls_back(pos):
+  match pos:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a per-expert calibration entry whose maximum is not strictly positive and finite falls back to the layer-wide scale.
+# harm: using a zero or non-finite expert amax would produce a degenerate FP8 intermediate scale and corrupt routed outputs.
+# catches: ignoring expert_pos and selecting Q4UseExpertScale{} when has_expert is True{}
+law q4_expert_scale_nonpos_falls_back:
+  for has: Bool
+  {q4_uses_expert_scale(q4_expert_scale_source(has, False{})) == False{} : Bool}
+
+def q4_expert_scale_nonpos_falls_back(has):
+  match has:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a present per-expert calibration entry with a positive finite maximum is selected over the layer-wide fallback.
+# harm: always falling back to the layer-wide maximum wastes up to 5 bits of dynamic range on quiet experts.
+# catches: q4_expert_scale_source always returning Q4UseLayerFallback{} or q4_uses_expert_scale returning False{}
+law q4_expert_scale_valid_uses_expert:
+  {q4_uses_expert_scale(q4_expert_scale_source(True{}, True{})) == True{} : Bool}
+
+def q4_expert_scale_valid_uses_expert():
+  {==}

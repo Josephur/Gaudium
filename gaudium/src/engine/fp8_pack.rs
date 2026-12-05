@@ -1032,12 +1032,14 @@ impl<'a> ExtPacker<'a> {
             };
             let mut out = Vec::with_capacity(m.n_experts as usize * 4);
             for e in 0..m.n_experts {
-                let sc = self
-                    .act
-                    .get(&format!("L{layer}_me{e}"))
-                    .filter(|a| a.amax > 0.0)
-                    .copied()
-                    .unwrap_or(fallback);
+                let entry = self.act.get(&format!("L{layer}_me{e}")).copied();
+                let expert_pos = entry.is_some_and(|a| a.amax.is_finite() && a.amax > 0.0);
+                let src = crate::verified::q4_expert_scale_source(entry.is_some(), expert_pos);
+                let sc = if crate::verified::q4_uses_expert_scale(src) {
+                    entry.expect("q4_expert_scale_missing_falls_back guarantees entry is Some")
+                } else {
+                    fallback
+                };
                 out.extend_from_slice(&sc.sa().to_le_bytes());
             }
             return Some(Ok(Cow::Owned(out)));

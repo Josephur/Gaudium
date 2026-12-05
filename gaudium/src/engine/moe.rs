@@ -780,13 +780,19 @@ fn append_routed_experts_fp8(
     let s12 = stacked_views_1d_typed(gb, wpfx, "EW12_scale", SynDataType::Float, 2 * ef, ne);
     let s3 = stacked_views_1d_typed(gb, wpfx, "EW3_scale", SynDataType::Float, hid, ne);
 
-    let g = if group_rows == 0 || group_rows >= t {
-        t
-    } else {
-        group_rows
-    };
-    let n_groups = t.div_ceil(g);
-    let sizes: Vec<u64> = (0..n_groups).map(|i| g.min(t - i * g)).collect();
+    let _cap = crate::verified::q4_moe_group_cap(t, group_rows);
+    let n_groups = crate::verified::q4_moe_group_count(t, group_rows)
+        .expect("q4_moe_group_count overflow");
+    debug_assert_eq!(
+        crate::verified::q4_moe_group_start(n_groups, t, group_rows),
+        Some(t)
+    );
+    let sizes: Vec<u64> = (0..n_groups)
+        .map(|i| {
+            crate::verified::q4_moe_group_len(i, t, group_rows)
+                .expect("q4_moe_group_len overflow")
+        })
+        .collect();
     let (xs, rids, rwbs, outs) = if n_groups == 1 {
         (vec![h2_xq], vec![rid], vec![rwb], vec![r_out])
     } else {
