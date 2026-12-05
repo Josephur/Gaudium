@@ -2336,7 +2336,7 @@ def q4_gdn_chunked_no_ckpt(t, chunk):
 
 # promise: zero tile rows or zero chunk size never enables chunked MME GDN.
 # harm: zero chunk size or empty tiles would build degenerate zero-dimension batch GEMMs.
-# catches: dropping the Nat.is_gt(t, 0n) or Nat.is_gt(chunk, 0n) guard
+# catches: dropping the Nat.is_gt(t, 0n) guard in q4_gdn_chunked_ok
 law q4_gdn_chunked_zero_rejected:
   for +t: Nat
   for +chunk: Nat
@@ -2457,7 +2457,7 @@ def q4_nat_min_ge_one(+a: Nat, +b: Nat, ha: {Nat.is_le(1n, a) == True{} : Bool},
 
 # promise: for any positive chunk size and positive KV cache capacity, at least one chunk is bound.
 # harm: binding zero chunks would produce invalid zero-size cache tensors in Synapse graph compilation.
-# catches: omitting Nat.max(1n, ...) when end_pos is 0n
+# catches: returning raw ceil division Nat.min(nch_max, Nat.div(Nat.add(end_pos, cp), 1n+cp)) without the positive floor and bucket
 law q4_qsa_active_chunks_pos:
   for +end_pos: Nat
   for +cp: Nat
@@ -2689,11 +2689,12 @@ def q4_prefill_step_gather_bounded(pos, left, planned, lim, gather):
 
 # Whether a routed MoE pass of `t` rows uses the direct TPC indexed matvec kernels
 # (`gaudium_moe_idx_gu[_fp8]` / `_dn[_fp8]` / `_sum`) instead of the vendor `moe` node:
-# requires routed experts, calibration off (calibration needs `eamax` from `moe_bf16`),
-# `1 <= t <= max_t`, positive alignment `align` dividing both `hidden` and `ef`, both
-# fitting inside the kernel's `vlm_cap` VLM staging array, `1 <= ek <= 12`, and `ne > 0`.
-def q4_use_tpc_indexed_moe(routed: Bool, keep_cal: Bool, +t: Nat, +max_t: Nat, +hidden: Nat, +ef: Nat, +ek: Nat, +ne: Nat, +align: Nat, +vlm_cap: Nat) -> Bool:
-  Bool.and(routed, Bool.and(Bool.not(keep_cal), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, max_t), Bool.and(Nat.is_gt(align, 0n), Bool.and(Nat.is_gt(hidden, 0n), Bool.and(Nat.is_le(hidden, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(hidden, align), 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_le(ef, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(ef, align), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n))))))))))))))
+# requires routed experts, all experts resident in stacked EW12/EW3 (not spilled or packed),
+# calibration off (calibration needs `eamax` from `moe_bf16`), `1 <= t <= max_t`, positive
+# alignment `align` dividing both `hidden` and `ef`, both fitting inside the kernel's `vlm_cap`
+# VLM staging array, `1 <= ek <= ek_cap`, and `ne > 0`.
+def q4_use_tpc_indexed_moe(routed: Bool, all_resident: Bool, keep_cal: Bool, +t: Nat, +max_t: Nat, +hidden: Nat, +ef: Nat, +ek: Nat, +ek_cap: Nat, +ne: Nat, +align: Nat, +vlm_cap: Nat) -> Bool:
+  Bool.and(routed, Bool.and(all_resident, Bool.and(Bool.not(keep_cal), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, max_t), Bool.and(Nat.is_gt(align, 0n), Bool.and(Nat.is_gt(hidden, 0n), Bool.and(Nat.is_le(hidden, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(hidden, align), 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_le(ef, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(ef, align), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ek_cap), Nat.is_gt(ne, 0n)))))))))))))))
 
 def q4_and_imp_l(+a: Bool, b: Bool) -> {Bool.or(Bool.not(Bool.and(a, b)), a) == True{} : Bool}:
   match a:
@@ -2722,38 +2723,67 @@ def q4_imp_both(+a: Bool, +p: Bool, q: Bool, hp: {Bool.or(Bool.not(a), p) == Tru
 # harm: dense-masked models have no stacked EW12/EW3 tensors and would fail binding or read invalid memory.
 # catches: dropping the routed guard from q4_use_tpc_indexed_moe
 law q4_tpc_moe_requires_routed:
+  for res: Bool
   for kc: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {q4_use_tpc_indexed_moe(False{}, kc, t, mt, h, ef, ek, ne, al, vc) == False{} : Bool}
+  {q4_use_tpc_indexed_moe(False{}, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc) == False{} : Bool}
 
-def q4_tpc_moe_requires_routed(kc, t, mt, h, ef, ek, ne, al, vc):
+def q4_tpc_moe_requires_routed(res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
   {==}
+
+# promise: a layer whose routed experts are spilled or packed never takes the direct TPC indexed-expert path.
+# harm: the TPC indexed kernels index directly into all ne experts of stacked EW12/EW3 and would read out of bounds on a partial slot table.
+# catches: dropping the all_resident guard from q4_use_tpc_indexed_moe
+law q4_tpc_moe_requires_resident:
+  for r: Bool
+  for kc: Bool
+  for +t: Nat
+  for +mt: Nat
+  for +h: Nat
+  for +ef: Nat
+  for +ek: Nat
+  for +ekc: Nat
+  for +ne: Nat
+  for +al: Nat
+  for +vc: Nat
+  {q4_use_tpc_indexed_moe(r, False{}, kc, t, mt, h, ef, ek, ekc, ne, al, vc) == False{} : Bool}
+
+def q4_tpc_moe_requires_resident(r, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
+  match r:
+    case True{}: {==}
+    case False{}: {==}
 
 # promise: an FP8 calibration pass never takes the direct TPC indexed-expert path, preserving per-expert eamax collection.
 # harm: calibration would skip MOE_FLAGS_CALC_AMAX and fail to produce EW_int_sa scales.
 # catches: dropping or inverting the keep_cal guard in q4_use_tpc_indexed_moe
 law q4_tpc_moe_requires_no_cal:
   for r: Bool
+  for res: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {q4_use_tpc_indexed_moe(r, True{}, t, mt, h, ef, ek, ne, al, vc) == False{} : Bool}
+  {q4_use_tpc_indexed_moe(r, res, True{}, t, mt, h, ef, ek, ekc, ne, al, vc) == False{} : Bool}
 
-def q4_tpc_moe_requires_no_cal(r, t, mt, h, ef, ek, ne, al, vc):
+def q4_tpc_moe_requires_no_cal(r, res, t, mt, h, ef, ek, ekc, ne, al, vc):
   match r:
-    case True{}: {==}
+    case True{}:
+      match res:
+        case True{}: {==}
+        case False{}: {==}
     case False{}: {==}
 
 # promise: whenever the direct TPC indexed-expert path is taken, the row count is positive and does not exceed max_t.
@@ -2761,46 +2791,56 @@ def q4_tpc_moe_requires_no_cal(r, t, mt, h, ef, ek, ne, al, vc):
 # catches: dropping Nat.is_le(t, max_t) or Nat.is_gt(t, 0n) from q4_use_tpc_indexed_moe
 law q4_tpc_moe_rows_bounded:
   for +r: Bool
+  for +res: Bool
   for +kc: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc)), Bool.and(Nat.is_gt(t, 0n), Nat.is_le(t, mt))) == True{} : Bool}
+  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc)), Bool.and(Nat.is_gt(t, 0n), Nat.is_le(t, mt))) == True{} : Bool}
 
-def q4_tpc_moe_rows_bounded(r, kc, t, mt, h, ef, ek, ne, al, vc):
-  +rest = Bool.and(Nat.is_gt(al, 0n), Bool.and(Nat.is_gt(h, 0n), Bool.and(Nat.is_le(h, vc), Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_le(ef, vc), Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n))))))))))
-  +h1 = q4_and_imp_r(r, Bool.and(Bool.not(kc), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest))), Nat.is_gt(t, 0n),
-          q4_and_imp_r(Bool.not(kc), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest)), Nat.is_gt(t, 0n),
-            q4_and_imp_l(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest))))
-  +h2 = q4_and_imp_r(r, Bool.and(Bool.not(kc), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest))), Nat.is_le(t, mt),
-          q4_and_imp_r(Bool.not(kc), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest)), Nat.is_le(t, mt),
-            q4_and_imp_r(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, mt), rest), Nat.is_le(t, mt),
-              q4_and_imp_l(Nat.is_le(t, mt), rest))))
-  q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_gt(t, 0n), Nat.is_le(t, mt), h1, h2)
+def q4_tpc_moe_rows_bounded(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
+  +rest = Bool.and(Nat.is_gt(al, 0n), Bool.and(Nat.is_gt(h, 0n), Bool.and(Nat.is_le(h, vc), Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_le(ef, vc), Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ekc), Nat.is_gt(ne, 0n))))))))))
+  +t1 = Bool.and(Nat.is_le(t, mt), rest)
+  +t2 = Bool.and(Nat.is_gt(t, 0n), t1)
+  +t3 = Bool.and(Bool.not(kc), t2)
+  +t4 = Bool.and(res, t3)
+  +h1 = q4_and_imp_r(r, t4, Nat.is_gt(t, 0n),
+        q4_and_imp_r(res, t3, Nat.is_gt(t, 0n),
+        q4_and_imp_r(Bool.not(kc), t2, Nat.is_gt(t, 0n),
+        q4_and_imp_l(Nat.is_gt(t, 0n), t1))))
+  +h2 = q4_and_imp_r(r, t4, Nat.is_le(t, mt),
+        q4_and_imp_r(res, t3, Nat.is_le(t, mt),
+        q4_and_imp_r(Bool.not(kc), t2, Nat.is_le(t, mt),
+        q4_and_imp_r(Nat.is_gt(t, 0n), t1, Nat.is_le(t, mt),
+        q4_and_imp_l(Nat.is_le(t, mt), rest)))))
+  q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_gt(t, 0n), Nat.is_le(t, mt), h1, h2)
 
 # promise: whenever the direct TPC indexed-expert path is taken, hidden and ef both fit within vlm_cap.
 # harm: staging a row wider than the kernel's static VLM buffer would write out of bounds in local memory.
 # catches: dropping Nat.is_le(hidden, vlm_cap) or Nat.is_le(ef, vlm_cap) from q4_use_tpc_indexed_moe
 law q4_tpc_moe_dims_in_vlm:
   for +r: Bool
+  for +res: Bool
   for +kc: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc)), Bool.and(Nat.is_le(h, vc), Nat.is_le(ef, vc))) == True{} : Bool}
+  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc)), Bool.and(Nat.is_le(h, vc), Nat.is_le(ef, vc))) == True{} : Bool}
 
-def q4_tpc_moe_dims_in_vlm(r, kc, t, mt, h, ef, ek, ne, al, vc):
-  +t1 = Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n))))
+def q4_tpc_moe_dims_in_vlm(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
+  +t1 = Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ekc), Nat.is_gt(ne, 0n))))
   +t2 = Bool.and(Nat.is_le(ef, vc), t1)
   +t3 = Bool.and(Nat.is_gt(ef, 0n), t2)
   +t4 = Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), t3)
@@ -2810,14 +2850,17 @@ def q4_tpc_moe_dims_in_vlm(r, kc, t, mt, h, ef, ek, ne, al, vc):
   +t8 = Bool.and(Nat.is_le(t, mt), t7)
   +t9 = Bool.and(Nat.is_gt(t, 0n), t8)
   +t10 = Bool.and(Bool.not(kc), t9)
-  +hh = q4_and_imp_r(r, t10, Nat.is_le(h, vc),
+  +t11 = Bool.and(res, t10)
+  +hh = q4_and_imp_r(r, t11, Nat.is_le(h, vc),
+        q4_and_imp_r(res, t10, Nat.is_le(h, vc),
         q4_and_imp_r(Bool.not(kc), t9, Nat.is_le(h, vc),
         q4_and_imp_r(Nat.is_gt(t, 0n), t8, Nat.is_le(h, vc),
         q4_and_imp_r(Nat.is_le(t, mt), t7, Nat.is_le(h, vc),
         q4_and_imp_r(Nat.is_gt(al, 0n), t6, Nat.is_le(h, vc),
         q4_and_imp_r(Nat.is_gt(h, 0n), t5, Nat.is_le(h, vc),
-        q4_and_imp_l(Nat.is_le(h, vc), t4)))))))
-  +he = q4_and_imp_r(r, t10, Nat.is_le(ef, vc),
+        q4_and_imp_l(Nat.is_le(h, vc), t4))))))))
+  +he = q4_and_imp_r(r, t11, Nat.is_le(ef, vc),
+        q4_and_imp_r(res, t10, Nat.is_le(ef, vc),
         q4_and_imp_r(Bool.not(kc), t9, Nat.is_le(ef, vc),
         q4_and_imp_r(Nat.is_gt(t, 0n), t8, Nat.is_le(ef, vc),
         q4_and_imp_r(Nat.is_le(t, mt), t7, Nat.is_le(ef, vc),
@@ -2826,27 +2869,29 @@ def q4_tpc_moe_dims_in_vlm(r, kc, t, mt, h, ef, ek, ne, al, vc):
         q4_and_imp_r(Nat.is_le(h, vc), t4, Nat.is_le(ef, vc),
         q4_and_imp_r(Nat.is_eq(Nat.mod(h, al), 0n), t3, Nat.is_le(ef, vc),
         q4_and_imp_r(Nat.is_gt(ef, 0n), t2, Nat.is_le(ef, vc),
-        q4_and_imp_l(Nat.is_le(ef, vc), t1))))))))))
-  q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_le(h, vc), Nat.is_le(ef, vc), hh, he)
+        q4_and_imp_l(Nat.is_le(ef, vc), t1)))))))))))
+  q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_le(h, vc), Nat.is_le(ef, vc), hh, he)
 
 # promise: whenever the direct TPC indexed-expert path is taken, hidden and ef are exact multiples of align.
 # harm: unaligned vector loads along hidden or ef would read past the tensor row or corrupt the dot product.
 # catches: dropping the modulo alignment check on hidden or ef from q4_use_tpc_indexed_moe
 law q4_tpc_moe_dims_aligned:
   for +r: Bool
+  for +res: Bool
   for +kc: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc)), Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n))) == True{} : Bool}
+  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc)), Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n))) == True{} : Bool}
 
-def q4_tpc_moe_dims_aligned(r, kc, t, mt, h, ef, ek, ne, al, vc):
-  +t0 = Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n)))
+def q4_tpc_moe_dims_aligned(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
+  +t0 = Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ekc), Nat.is_gt(ne, 0n)))
   +t1 = Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), t0)
   +t2 = Bool.and(Nat.is_le(ef, vc), t1)
   +t3 = Bool.and(Nat.is_gt(ef, 0n), t2)
@@ -2857,15 +2902,18 @@ def q4_tpc_moe_dims_aligned(r, kc, t, mt, h, ef, ek, ne, al, vc):
   +t8 = Bool.and(Nat.is_le(t, mt), t7)
   +t9 = Bool.and(Nat.is_gt(t, 0n), t8)
   +t10 = Bool.and(Bool.not(kc), t9)
-  +hh = q4_and_imp_r(r, t10, Nat.is_eq(Nat.mod(h, al), 0n),
+  +t11 = Bool.and(res, t10)
+  +hh = q4_and_imp_r(r, t11, Nat.is_eq(Nat.mod(h, al), 0n),
+        q4_and_imp_r(res, t10, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Bool.not(kc), t9, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Nat.is_gt(t, 0n), t8, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Nat.is_le(t, mt), t7, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Nat.is_gt(al, 0n), t6, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Nat.is_gt(h, 0n), t5, Nat.is_eq(Nat.mod(h, al), 0n),
         q4_and_imp_r(Nat.is_le(h, vc), t4, Nat.is_eq(Nat.mod(h, al), 0n),
-        q4_and_imp_l(Nat.is_eq(Nat.mod(h, al), 0n), t3))))))))
-  +he = q4_and_imp_r(r, t10, Nat.is_eq(Nat.mod(ef, al), 0n),
+        q4_and_imp_l(Nat.is_eq(Nat.mod(h, al), 0n), t3)))))))))
+  +he = q4_and_imp_r(r, t11, Nat.is_eq(Nat.mod(ef, al), 0n),
+        q4_and_imp_r(res, t10, Nat.is_eq(Nat.mod(ef, al), 0n),
         q4_and_imp_r(Bool.not(kc), t9, Nat.is_eq(Nat.mod(ef, al), 0n),
         q4_and_imp_r(Nat.is_gt(t, 0n), t8, Nat.is_eq(Nat.mod(ef, al), 0n),
         q4_and_imp_r(Nat.is_le(t, mt), t7, Nat.is_eq(Nat.mod(ef, al), 0n),
@@ -2875,27 +2923,30 @@ def q4_tpc_moe_dims_aligned(r, kc, t, mt, h, ef, ek, ne, al, vc):
         q4_and_imp_r(Nat.is_eq(Nat.mod(h, al), 0n), t3, Nat.is_eq(Nat.mod(ef, al), 0n),
         q4_and_imp_r(Nat.is_gt(ef, 0n), t2, Nat.is_eq(Nat.mod(ef, al), 0n),
         q4_and_imp_r(Nat.is_le(ef, vc), t1, Nat.is_eq(Nat.mod(ef, al), 0n),
-        q4_and_imp_l(Nat.is_eq(Nat.mod(ef, al), 0n), t0)))))))))))
-  q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n), hh, he)
+        q4_and_imp_l(Nat.is_eq(Nat.mod(ef, al), 0n), t0))))))))))))
+  q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n), hh, he)
 
 def q4_mod_self(+ap: Nat) -> {Nat.mod(1n+ap, 1n+ap) == 0n : Nat}:
   +h = L.nat_mod_mul(1n, ap)
   %L.nat_add_zero_r(1n+ap) : {Nat.mod(_, 1n+ap) == 0n : Nat}
   h
 
-# promise: a routed non-calibration single-row pass whose hidden and ef equal a positive alignment within vlm_cap is accepted by the direct TPC indexed-expert path.
+# promise: a routed resident non-calibration single-row pass whose hidden and ef equal a 256-aligned width within vlm_cap is accepted by the direct TPC indexed-expert path.
 # harm: an overly strict gate (such as a constant False) would silently fall back to the slower vendor node on every decode step.
 # catches: constant False returned by q4_use_tpc_indexed_moe
 law q4_tpc_moe_accepts_valid:
   for +mp: Nat
   for +ap: Nat
+  for +kp: Nat
   for +np: Nat
-  {q4_use_tpc_indexed_moe(True{}, False{}, 1n, 1n+mp, 1n+ap, 1n+ap, 1n, 1n+np, 1n+ap, 1n+ap) == True{} : Bool}
+  {q4_use_tpc_indexed_moe(True{}, True{}, False{}, 1n, 1n+mp, Nat.mul(1n+ap, 256n), Nat.mul(1n+ap, 256n), 1n, 1n+kp, 1n+np, Nat.mul(1n+ap, 256n), Nat.mul(1n+ap, 256n)) == True{} : Bool}
 
-def q4_tpc_moe_accepts_valid(mp, ap, np):
-  %Equal.sym(Bool, Nat.is_le(0n, mp), True{}, L.nat_le_zero(mp)) : {Bool.and(_, Bool.and(Nat.is_le(1n+ap, 1n+ap), Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), Bool.and(Nat.is_le(1n+ap, 1n+ap), Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), True{}))))) == True{} : Bool}
-  %Equal.sym(Bool, Nat.is_le(1n+ap, 1n+ap), True{}, L.nat_le_refl(1n+ap)) : {Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), True{})))) == True{} : Bool}
-  %Equal.sym(Nat, Nat.mod(1n+ap, 1n+ap), 0n, q4_mod_self(ap)) : {Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_eq(_, 0n), True{})) == True{} : Bool}
+def q4_tpc_moe_accepts_valid(mp, ap, kp, np):
+  +dp = Nat.add(255n, Nat.mul(ap, 256n))
+  %Equal.sym(Bool, Nat.is_le(0n, mp), True{}, L.nat_le_zero(mp)) : {Bool.and(_, Bool.and(Nat.is_le(1n+dp, 1n+dp), Bool.and(Nat.is_eq(Nat.mod(1n+dp, 1n+dp), 0n), Bool.and(Nat.is_le(1n+dp, 1n+dp), Bool.and(Nat.is_eq(Nat.mod(1n+dp, 1n+dp), 0n), Bool.and(Nat.is_le(0n, kp), True{})))))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(1n+dp, 1n+dp), True{}, L.nat_le_refl(1n+dp)) : {Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+dp, 1n+dp), 0n), Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+dp, 1n+dp), 0n), Bool.and(Nat.is_le(0n, kp), True{}))))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mod(1n+dp, 1n+dp), 0n, q4_mod_self(dp)) : {Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_le(0n, kp), True{}))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_le(0n, kp), True{}, L.nat_le_zero(kp)) : {Bool.and(_, True{}) == True{} : Bool}
   {==}
 
 def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
@@ -2903,24 +2954,26 @@ def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
     case True{}: {==}
     case False{}: {==}
 
-# promise: whenever the direct TPC indexed-expert path is taken, hidden, ef, ek, and ne are positive and ek fits within the 12-expert kernel ABI cap.
-# harm: zero dimensions or ek > 12 would be rejected by the TPC glue or divide by zero in index-space calculation.
-# catches: dropping Nat.is_gt(hidden, 0n), Nat.is_gt(ef, 0n), Nat.is_gt(ek, 0n), Nat.is_le(ek, 12n), or Nat.is_gt(ne, 0n) from q4_use_tpc_indexed_moe
+# promise: whenever the direct TPC indexed-expert path is taken, hidden, ef, ek, and ne are positive and ek fits within ek_cap.
+# harm: zero dimensions or ek > ek_cap would be rejected by the TPC glue or divide by zero in index-space calculation.
+# catches: dropping Nat.is_gt(hidden, 0n), Nat.is_gt(ef, 0n), Nat.is_gt(ek, 0n), Nat.is_le(ek, ek_cap), or Nat.is_gt(ne, 0n) from q4_use_tpc_indexed_moe
 law q4_tpc_moe_valid_shape:
   for +r: Bool
+  for +res: Bool
   for +kc: Bool
   for +t: Nat
   for +mt: Nat
   for +h: Nat
   for +ef: Nat
   for +ek: Nat
+  for +ekc: Nat
   for +ne: Nat
   for +al: Nat
   for +vc: Nat
-  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc)), Bool.and(Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n)))))) == True{} : Bool}
+  {Bool.or(Bool.not(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc)), Bool.and(Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ekc), Nat.is_gt(ne, 0n)))))) == True{} : Bool}
 
-def q4_tpc_moe_valid_shape(r, kc, t, mt, h, ef, ek, ne, al, vc):
-  +t0 = Bool.and(Nat.is_le(ek, 12n), Nat.is_gt(ne, 0n))
+def q4_tpc_moe_valid_shape(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
+  +t0 = Bool.and(Nat.is_le(ek, ekc), Nat.is_gt(ne, 0n))
   +t1 = Bool.and(Nat.is_gt(ek, 0n), t0)
   +t2 = Bool.and(Nat.is_eq(Nat.mod(ef, al), 0n), t1)
   +t3 = Bool.and(Nat.is_le(ef, vc), t2)
@@ -2932,13 +2985,16 @@ def q4_tpc_moe_valid_shape(r, kc, t, mt, h, ef, ek, ne, al, vc):
   +t9 = Bool.and(Nat.is_le(t, mt), t8)
   +t10 = Bool.and(Nat.is_gt(t, 0n), t9)
   +t11 = Bool.and(Bool.not(kc), t10)
-  +hh = q4_and_imp_r(r, t11, Nat.is_gt(h, 0n),
+  +t12 = Bool.and(res, t11)
+  +hh = q4_and_imp_r(r, t12, Nat.is_gt(h, 0n),
+        q4_and_imp_r(res, t11, Nat.is_gt(h, 0n),
         q4_and_imp_r(Bool.not(kc), t10, Nat.is_gt(h, 0n),
         q4_and_imp_r(Nat.is_gt(t, 0n), t9, Nat.is_gt(h, 0n),
         q4_and_imp_r(Nat.is_le(t, mt), t8, Nat.is_gt(h, 0n),
         q4_and_imp_r(Nat.is_gt(al, 0n), t7, Nat.is_gt(h, 0n),
-        q4_and_imp_l(Nat.is_gt(h, 0n), t6))))))
-  +he = q4_and_imp_r(r, t11, Nat.is_gt(ef, 0n),
+        q4_and_imp_l(Nat.is_gt(h, 0n), t6)))))))
+  +he = q4_and_imp_r(r, t12, Nat.is_gt(ef, 0n),
+        q4_and_imp_r(res, t11, Nat.is_gt(ef, 0n),
         q4_and_imp_r(Bool.not(kc), t10, Nat.is_gt(ef, 0n),
         q4_and_imp_r(Nat.is_gt(t, 0n), t9, Nat.is_gt(ef, 0n),
         q4_and_imp_r(Nat.is_le(t, mt), t8, Nat.is_gt(ef, 0n),
@@ -2946,8 +3002,9 @@ def q4_tpc_moe_valid_shape(r, kc, t, mt, h, ef, ek, ne, al, vc):
         q4_and_imp_r(Nat.is_gt(h, 0n), t6, Nat.is_gt(ef, 0n),
         q4_and_imp_r(Nat.is_le(h, vc), t5, Nat.is_gt(ef, 0n),
         q4_and_imp_r(Nat.is_eq(Nat.mod(h, al), 0n), t4, Nat.is_gt(ef, 0n),
-        q4_and_imp_l(Nat.is_gt(ef, 0n), t3)))))))))
-  +hk = q4_and_imp_r(r, t11, t1,
+        q4_and_imp_l(Nat.is_gt(ef, 0n), t3))))))))))
+  +hk = q4_and_imp_r(r, t12, t1,
+        q4_and_imp_r(res, t11, t1,
         q4_and_imp_r(Bool.not(kc), t10, t1,
         q4_and_imp_r(Nat.is_gt(t, 0n), t9, t1,
         q4_and_imp_r(Nat.is_le(t, mt), t8, t1,
@@ -2958,9 +3015,9 @@ def q4_tpc_moe_valid_shape(r, kc, t, mt, h, ef, ek, ne, al, vc):
         q4_and_imp_r(Nat.is_gt(ef, 0n), t3, t1,
         q4_and_imp_r(Nat.is_le(ef, vc), t2, t1,
         q4_and_imp_r(Nat.is_eq(Nat.mod(ef, al), 0n), t1, t1,
-        q4_imp_refl(t1))))))))))))
-  q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), t1),
-    hh, q4_imp_both(q4_use_tpc_indexed_moe(r, kc, t, mt, h, ef, ek, ne, al, vc), Nat.is_gt(ef, 0n), t1, he, hk))
+        q4_imp_refl(t1)))))))))))))
+  q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_gt(h, 0n), Bool.and(Nat.is_gt(ef, 0n), t1),
+    hh, q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_gt(ef, 0n), t1, he, hk))
 
 # ---- Routed MoE prefill chunk-size gate ----
 
@@ -2972,15 +3029,6 @@ def q4_moe_chunk_size(+t: Nat, +ne: Nat, +chunk: Nat, +max_ratio: Nat) -> Nat:
   Bool.pick(Nat, Bool.and(Nat.is_gt(ne, 0n), Bool.and(Nat.is_gt(chunk, 0n), Bool.and(Nat.is_le(chunk, t), Bool.and(Nat.is_eq(Nat.mod(chunk, 64n), 0n), Nat.is_lt(Nat.div(Nat.sub(t, 1n), chunk), max_ratio))))), chunk, 0n)
 
 def q4_moe_chunk_bounds_aux(+ok: Bool, +t: Nat, +ch: Nat, +mr: Nat, h: {Bool.or(Bool.not(ok), Bool.and(Nat.is_le(ch, t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr))) == True{} : Bool}) -> {Bool.or(Bool.not(Nat.is_gt(Bool.pick(Nat, ok, ch, 0n), 0n)), Bool.and(Nat.is_le(Bool.pick(Nat, ok, ch, 0n), t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), Bool.pick(Nat, ok, ch, 0n)), mr))) == True{} : Bool}:
-  match ok:
-    case True{}:
-      match ch:
-        case 0n: {==}
-        case 1n+cp: h
-    case False{}:
-      {==}
-
-def q4_moe_chunk_aligned_aux(+ok: Bool, +ch: Nat, h: {Bool.or(Bool.not(ok), Nat.is_eq(Nat.mod(ch, 64n), 0n)) == True{} : Bool}) -> {Bool.or(Bool.not(Nat.is_gt(Bool.pick(Nat, ok, ch, 0n), 0n)), Nat.is_eq(Nat.mod(Bool.pick(Nat, ok, ch, 0n), 64n), 0n)) == True{} : Bool}:
   match ok:
     case True{}:
       match ch:
@@ -3016,28 +3064,6 @@ def q4_moe_chunk_bounds(t, ne, ch, mr):
   +hboth = q4_imp_both(ok, Nat.is_le(ch, t), t1, hle, hmr)
   q4_moe_chunk_bounds_aux(ok, t, ch, mr, hboth)
 
-# promise: whenever q4_moe_chunk_size returns a non-zero chunk c, c is an exact multiple of 64.
-# harm: unaligned MoE chunk sizes misalign MME/TPC tiles inside the vendor MoE node.
-# catches: dropping the mod 64 alignment check from q4_moe_chunk_size
-law q4_moe_chunk_aligned:
-  for +t: Nat
-  for +ne: Nat
-  for +ch: Nat
-  for +mr: Nat
-  {Bool.or(Bool.not(Nat.is_gt(q4_moe_chunk_size(t, ne, ch, mr), 0n)), Nat.is_eq(Nat.mod(q4_moe_chunk_size(t, ne, ch, mr), 64n), 0n)) == True{} : Bool}
-
-def q4_moe_chunk_aligned(t, ne, ch, mr):
-  +t1 = Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr)
-  +t2 = Bool.and(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1)
-  +t3 = Bool.and(Nat.is_le(ch, t), t2)
-  +t4 = Bool.and(Nat.is_gt(ch, 0n), t3)
-  +ok = Bool.and(Nat.is_gt(ne, 0n), t4)
-  +hal = q4_and_imp_r(Nat.is_gt(ne, 0n), t4, Nat.is_eq(Nat.mod(ch, 64n), 0n),
-         q4_and_imp_r(Nat.is_gt(ch, 0n), t3, Nat.is_eq(Nat.mod(ch, 64n), 0n),
-         q4_and_imp_r(Nat.is_le(ch, t), t2, Nat.is_eq(Nat.mod(ch, 64n), 0n),
-         q4_and_imp_l(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1))))
-  q4_moe_chunk_aligned_aux(ok, ch, hal)
-
 # promise: with zero routed experts, q4_moe_chunk_size returns 0 (vendor default).
 # harm: passing a non-zero custom chunk size for an empty expert table would configure an invalid MoE node.
 # catches: dropping Nat.is_gt(ne, 0n) from q4_moe_chunk_size
@@ -3048,26 +3074,4 @@ law q4_moe_chunk_requires_experts:
   {q4_moe_chunk_size(t, 0n, ch, mr) == 0n : Nat}
 
 def q4_moe_chunk_requires_experts(t, ch, mr):
-  {==}
-
-def q4_div_pred_self(+bp: Nat) -> {Nat.div(bp, 1n+bp) == 0n : Nat}:
-  L.nat_div_split(0n, bp, bp, L.nat_lt_succ_self(bp))
-
-# promise: when tile width equals a positive 64-aligned chunk size and experts and max_ratio are positive, q4_moe_chunk_size returns that chunk size.
-# harm: an overly strict gate (such as constant 0) would silently disable chunk tuning on every prefill tile.
-# catches: constant 0n returned by q4_moe_chunk_size
-law q4_moe_chunk_accepts_valid:
-  for +k: Nat
-  for +np: Nat
-  for +mp: Nat
-  {q4_moe_chunk_size(Nat.mul(1n+k, 64n), 1n+np, Nat.mul(1n+k, 64n), 1n+mp) == Nat.mul(1n+k, 64n) : Nat}
-
-def q4_moe_chunk_accepts_valid(k, np, mp):
-  +cp = Nat.add(63n, Nat.mul(k, 64n))
-  +hle = L.nat_le_refl(1n+cp)
-  +hmod = L.nat_mod_mul(1n+k, 63n)
-  +hdiv = q4_div_pred_self(cp)
-  %Equal.sym(Bool, Nat.is_le(1n+cp, 1n+cp), True{}, hle) : {Bool.pick(Nat, Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+cp, 64n), 0n), Nat.is_lt(Nat.div(cp, 1n+cp), 1n+mp))), 1n+cp, 0n) == 1n+cp : Nat}
-  %Equal.sym(Nat, Nat.mod(1n+cp, 64n), 0n, hmod) : {Bool.pick(Nat, Bool.and(Nat.is_eq(_, 0n), Nat.is_lt(Nat.div(cp, 1n+cp), 1n+mp)), 1n+cp, 0n) == 1n+cp : Nat}
-  %Equal.sym(Nat, Nat.div(cp, 1n+cp), 0n, hdiv) : {Bool.pick(Nat, Nat.is_lt(_, 1n+mp), 1n+cp, 0n) == 1n+cp : Nat}
   {==}

@@ -924,6 +924,8 @@ fn append_routed_experts_amax(
 pub const Q4_TPC_MOE_MAX_ROWS: u64 = 32;
 /// Maximum `hidden` / `moe_intermediate` width staged in static VLM by `moe_idx_gaudi2.c` (`32 * 128`).
 pub const Q4_TPC_MOE_VLM_CAP: u64 = 4096;
+/// Maximum experts-per-token `K` accepted by the `gaudium_moe_idx_*` glue.
+pub const Q4_TPC_MOE_MAX_K: u64 = 12;
 
 /// Direct 24-TPC indexed routed-MoE pass (`gaudium_moe_idx_gu[_fp8]` -> `gaudium_moe_idx_dn[_fp8]`
 /// -> `gaudium_moe_idx_sum`) reading only the `K` selected experts from the stacked `EW12` / `EW3`
@@ -1136,16 +1138,17 @@ pub(crate) fn append_moe_sublayer_with(
         let align = if fp8_routed { 256 } else { 128 };
         let all_resident = spec.moe_slots.spill(ne).is_none()
             && !trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
-        let use_tpc_idx = all_resident
-            && spec.family == ModelFamily::Qwen4Moe
+        let use_tpc_idx = spec.family == ModelFamily::Qwen4Moe
             && crate::verified::q4_use_tpc_indexed_moe(
                 routed,
+                all_resident,
                 keep_cal,
                 t,
                 Q4_TPC_MOE_MAX_ROWS,
                 hid,
                 ef,
                 ek,
+                Q4_TPC_MOE_MAX_K,
                 ne,
                 align,
                 Q4_TPC_MOE_VLM_CAP,
@@ -1871,5 +1874,17 @@ pub(crate) mod tests {
         // and the routed recipe of a layer that holds every expert
         let rx = build_prefill_routed_graph(&spec, 256, false);
         assert_eq!(rx.persistent_tensor_specs().iter().find(|s| s.0 == "L_EW12").unwrap().2, vec![2048, 1024, 256]);
+    }
+
+    #[test]
+    fn q4_moe_chunk_size_pins_current_tuning() {
+        use crate::verified::q4_moe_chunk_size;
+        // Today's preferred 64-row prefill chunk on Qwen4-35B-A3B (T=2048, NE=256, max_ratio=32).
+        assert_eq!(q4_moe_chunk_size(2048, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
+        assert_eq!(q4_moe_chunk_size(64, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
+        // Unaligned chunk, chunk > tile, and ratio > max_ratio fall back to 0 (vendor default).
+        assert_eq!(q4_moe_chunk_size(2048, 256, 65, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
+        assert_eq!(q4_moe_chunk_size(32, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
+        assert_eq!(q4_moe_chunk_size(2049, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
     }
 }
