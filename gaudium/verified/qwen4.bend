@@ -1637,3 +1637,396 @@ law q4_vision_rope_hi_covers_need:
 
 def q4_vision_rope_hi_covers_need(p, m, margin, lmax):
   L.nat_le_refl(Nat.min(Nat.add(Nat.add(p, m), margin), lmax))
+
+# ============================================================================
+# FP8 weights, calibration policy, routed moe_hf8 selection, and expert extents
+# ============================================================================
+
+# Requested precision mode for Qwen4-MoE trunk weights (`--precision auto|bf16|fp8`).
+type Q4PrecReq is Data:
+  Q4PrecAuto{}
+  Q4PrecBf16{}
+  Q4PrecFp8{}
+
+# Verified decision for Qwen4-MoE trunk weight precision at load.
+type Q4Fp8Decision is Data:
+  Q4RunBf16{}
+  Q4RunFp8{}
+  Q4RefuseCalFp8{}
+  Q4RefuseNoTable{}
+
+def q4_is_fp8_run(d: Q4Fp8Decision) -> Bool:
+  match d:
+    case Q4RunBf16{}:
+      False{}
+    case Q4RunFp8{}:
+      True{}
+    case Q4RefuseCalFp8{}:
+      False{}
+    case Q4RefuseNoTable{}:
+      False{}
+
+def q4_is_fp8_refuse(d: Q4Fp8Decision) -> Bool:
+  match d:
+    case Q4RunBf16{}:
+      False{}
+    case Q4RunFp8{}:
+      False{}
+    case Q4RefuseCalFp8{}:
+      True{}
+    case Q4RefuseNoTable{}:
+      True{}
+
+# Decides Qwen4-MoE trunk weight precision from the user's request (`req`), whether this load is
+# an FP8 calibration pass (`cal`), whether the checkpoint is already FP8 (`ckpt_fp8`), and whether
+# a validated activation-scale table for this model was loaded (`has_table`).
+def q4_decide_fp8(req: Q4PrecReq, cal: Bool, ckpt_fp8: Bool, has_table: Bool) -> Q4Fp8Decision:
+  match req:
+    case Q4PrecBf16{}:
+      Q4RunBf16{}
+    case Q4PrecFp8{}:
+      match cal:
+        case True{}:
+          Q4RefuseCalFp8{}
+        case False{}:
+          Bool.pick(Q4Fp8Decision, has_table, Q4RunFp8{}, Q4RefuseNoTable{})
+    case Q4PrecAuto{}:
+      match cal:
+        case True{}:
+          Q4RunBf16{}
+        case False{}:
+          match ckpt_fp8:
+            case True{}:
+              Bool.pick(Q4Fp8Decision, has_table, Q4RunFp8{}, Q4RefuseNoTable{})
+            case False{}:
+              Q4RunBf16{}
+
+# promise: Qwen4-MoE never runs FP8 trunk graphs without a validated activation-scale table.
+# harm: running FP8 graphs without calibrated site and expert scales would quantize activations with arbitrary scales and corrupt token identity.
+# catches: ignoring has_table and returning Q4RunFp8{} for Q4PrecFp8{}
+law q4_fp8_never_without_table:
+  for req: Q4PrecReq
+  for cal: Bool
+  for ckpt: Bool
+  {q4_is_fp8_run(q4_decide_fp8(req, cal, ckpt, False{})) == False{} : Bool}
+
+def q4_fp8_never_without_table(req, cal, ckpt):
+  match req cal ckpt:
+    case Q4PrecAuto{} True{} True{}: {==}
+    case Q4PrecAuto{} True{} False{}: {==}
+    case Q4PrecAuto{} False{} True{}: {==}
+    case Q4PrecAuto{} False{} False{}: {==}
+    case Q4PrecBf16{} True{} True{}: {==}
+    case Q4PrecBf16{} True{} False{}: {==}
+    case Q4PrecBf16{} False{} True{}: {==}
+    case Q4PrecBf16{} False{} False{}: {==}
+    case Q4PrecFp8{} True{} True{}: {==}
+    case Q4PrecFp8{} True{} False{}: {==}
+    case Q4PrecFp8{} False{} True{}: {==}
+    case Q4PrecFp8{} False{} False{}: {==}
+
+# promise: a Qwen4-MoE FP8 calibration load never runs FP8 graphs.
+# harm: measuring activation maxima on already-quantized FP8 graphs would produce clipped scales and fail on missing scale tensors.
+# catches: ignoring cal in Q4PrecFp8{} or Q4PrecAuto{} and returning Q4RunFp8{}
+law q4_fp8_never_during_cal:
+  for req: Q4PrecReq
+  for ckpt: Bool
+  for has_t: Bool
+  {q4_is_fp8_run(q4_decide_fp8(req, True{}, ckpt, has_t)) == False{} : Bool}
+
+def q4_fp8_never_during_cal(req, ckpt, has_t):
+  match req ckpt has_t:
+    case Q4PrecAuto{} True{} True{}: {==}
+    case Q4PrecAuto{} True{} False{}: {==}
+    case Q4PrecAuto{} False{} True{}: {==}
+    case Q4PrecAuto{} False{} False{}: {==}
+    case Q4PrecBf16{} True{} True{}: {==}
+    case Q4PrecBf16{} True{} False{}: {==}
+    case Q4PrecBf16{} False{} True{}: {==}
+    case Q4PrecBf16{} False{} False{}: {==}
+    case Q4PrecFp8{} True{} True{}: {==}
+    case Q4PrecFp8{} True{} False{}: {==}
+    case Q4PrecFp8{} False{} True{}: {==}
+    case Q4PrecFp8{} False{} False{}: {==}
+
+# promise: an explicit BF16 precision request on Qwen4-MoE always runs BF16 and is never refused or run in FP8.
+# harm: ignoring --precision bf16 would prevent BF16 baseline comparison and calibration on FP8 checkpoints.
+# catches: letting ckpt_fp8 override Q4PrecBf16{} or returning Q4RefuseNoTable{} on Q4PrecBf16{}
+law q4_fp8_bf16_req_always_bf16:
+  for cal: Bool
+  for ckpt: Bool
+  for has_t: Bool
+  {Bool.or(q4_is_fp8_run(q4_decide_fp8(Q4PrecBf16{}, cal, ckpt, has_t)), q4_is_fp8_refuse(q4_decide_fp8(Q4PrecBf16{}, cal, ckpt, has_t))) == False{} : Bool}
+
+def q4_fp8_bf16_req_always_bf16(cal, ckpt, has_t):
+  {==}
+
+# promise: an explicit FP8 request on Qwen4-MoE runs FP8 (and is not refused) whenever calibration is off and the activation-scale table is present.
+# harm: an overly restrictive policy or broken predicate that never admits Q4RunFp8{} would disable FP8 execution.
+# catches: q4_decide_fp8 returning Q4RunBf16{} or q4_is_fp8_run returning False{} unconditionally
+law q4_fp8_explicit_with_table_runs:
+  for ckpt: Bool
+  {Bool.and(q4_is_fp8_run(q4_decide_fp8(Q4PrecFp8{}, False{}, ckpt, True{})), Bool.not(q4_is_fp8_refuse(q4_decide_fp8(Q4PrecFp8{}, False{}, ckpt, True{})))) == True{} : Bool}
+
+def q4_fp8_explicit_with_table_runs(ckpt):
+  {==}
+
+# promise: an explicit FP8 request on Qwen4-MoE without a validated activation-scale table is refused rather than silently downgraded.
+# harm: silently running BF16 when the caller asked for FP8 would violate HBM budgets and mislead benchmarks.
+# catches: returning Q4RunBf16{} instead of Q4RefuseNoTable{} when has_table is False
+law q4_fp8_explicit_no_table_refused:
+  for ckpt: Bool
+  {q4_is_fp8_refuse(q4_decide_fp8(Q4PrecFp8{}, False{}, ckpt, False{})) == True{} : Bool}
+
+def q4_fp8_explicit_no_table_refused(ckpt):
+  {==}
+
+# promise: an explicit FP8 request combined with FP8 calibration is refused.
+# harm: allowing --precision fp8 --fp8-calibrate would silently ignore the conflicting precision flag.
+# catches: returning Q4RunBf16{} instead of Q4RefuseCalFp8{} when cal is True on Q4PrecFp8{}
+law q4_fp8_explicit_cal_refused:
+  for ckpt: Bool
+  for has_t: Bool
+  {q4_is_fp8_refuse(q4_decide_fp8(Q4PrecFp8{}, True{}, ckpt, has_t)) == True{} : Bool}
+
+def q4_fp8_explicit_cal_refused(ckpt, has_t):
+  {==}
+
+# Routed MoE kernel mode for one Qwen4 MoE sublayer: plain BF16 `moe_bf16`, BF16 `moe_bf16` with
+# `MOE_FLAGS_CALC_AMAX` per-expert intermediate amax measurement (calibration prefill), or native
+# FP8 `moe_hf8` with per-channel FP8 weights and static per-expert intermediate scales.
+type Q4MoeMode is Data:
+  Q4MoeBf16{}
+  Q4MoeBf16Amax{}
+  Q4MoeHf8Static{}
+
+def q4_moe_is_hf8(m: Q4MoeMode) -> Bool:
+  match m:
+    case Q4MoeBf16{}:
+      False{}
+    case Q4MoeBf16Amax{}:
+      False{}
+    case Q4MoeHf8Static{}:
+      True{}
+
+def q4_moe_is_amax(m: Q4MoeMode) -> Bool:
+  match m:
+    case Q4MoeBf16{}:
+      False{}
+    case Q4MoeBf16Amax{}:
+      True{}
+    case Q4MoeHf8Static{}:
+      False{}
+
+# Selects the routed MoE kernel mode for a Qwen4 sublayer. Only routed trunk layers (`L<l>_` / `L_`)
+# run `moe_hf8` (under FP8 weights, outside calibration) or `MOE_FLAGS_CALC_AMAX` (under calibration,
+# on BF16 weights); non-trunk layers such as the native MTP head (`M_`) and non-routed sublayers
+# stay on plain `moe_bf16`.
+def q4_routed_moe_mode(routed: Bool, fp8_weights: Bool, cal_amax: Bool, is_trunk: Bool) -> Q4MoeMode:
+  match routed fp8_weights cal_amax is_trunk:
+    case True{} True{} False{} True{}: Q4MoeHf8Static{}
+    case True{} False{} True{} True{}: Q4MoeBf16Amax{}
+    case True{} True{} True{} True{}: Q4MoeBf16{}
+    case True{} False{} False{} True{}: Q4MoeBf16{}
+    case True{} True{} False{} False{}: Q4MoeBf16{}
+    case True{} False{} True{} False{}: Q4MoeBf16{}
+    case True{} True{} True{} False{}: Q4MoeBf16{}
+    case True{} False{} False{} False{}: Q4MoeBf16{}
+    case False{} True{} False{} True{}: Q4MoeBf16{}
+    case False{} False{} True{} True{}: Q4MoeBf16{}
+    case False{} True{} True{} True{}: Q4MoeBf16{}
+    case False{} False{} False{} True{}: Q4MoeBf16{}
+    case False{} True{} False{} False{}: Q4MoeBf16{}
+    case False{} False{} True{} False{}: Q4MoeBf16{}
+    case False{} True{} True{} False{}: Q4MoeBf16{}
+    case False{} False{} False{} False{}: Q4MoeBf16{}
+
+# promise: non-trunk MoE layers (such as the MTP head) never enter moe_hf8.
+# harm: applying moe_hf8 to the uncalibrated MTP layer would expect missing M_EW*_scale and M_EW_int_sa tensors.
+# catches: dropping the is_trunk guard in q4_routed_moe_mode
+law q4_moe_hf8_never_non_trunk:
+  for r: Bool
+  for f: Bool
+  for c: Bool
+  {q4_moe_is_hf8(q4_routed_moe_mode(r, f, c, False{})) == False{} : Bool}
+
+def q4_moe_hf8_never_non_trunk(r, f, c):
+  match r f c:
+    case True{} True{} True{}: {==}
+    case True{} True{} False{}: {==}
+    case True{} False{} True{}: {==}
+    case True{} False{} False{}: {==}
+    case False{} True{} True{}: {==}
+    case False{} True{} False{}: {==}
+    case False{} False{} True{}: {==}
+    case False{} False{} False{}: {==}
+
+# promise: moe_hf8 never runs when routed execution is off or FP8 weights are off.
+# harm: emitting moe_hf8 on a BF16 or non-routed graph would bind BF16 weights to an FP8 kernel.
+# catches: dropping the routed or fp8_weights guard in q4_routed_moe_mode
+law q4_moe_hf8_requires_routed_and_fp8:
+  for c: Bool
+  for t: Bool
+  {Bool.or(q4_moe_is_hf8(q4_routed_moe_mode(False{}, True{}, c, t)), q4_moe_is_hf8(q4_routed_moe_mode(True{}, False{}, c, t))) == False{} : Bool}
+
+def q4_moe_hf8_requires_routed_and_fp8(c, t):
+  match c t:
+    case True{} True{}: {==}
+    case True{} False{}: {==}
+    case False{} True{}: {==}
+    case False{} False{}: {==}
+
+# promise: moe_hf8 never runs while intermediate amax calibration is active.
+# harm: calibration must measure BF16 intermediate activations via moe_bf16 with MOE_FLAGS_CALC_AMAX.
+# catches: ignoring cal_amax when fp8_weights is True in q4_routed_moe_mode
+law q4_moe_hf8_never_during_cal:
+  for r: Bool
+  for f: Bool
+  for t: Bool
+  {q4_moe_is_hf8(q4_routed_moe_mode(r, f, True{}, t)) == False{} : Bool}
+
+def q4_moe_hf8_never_during_cal(r, f, t):
+  match r f t:
+    case True{} True{} True{}: {==}
+    case True{} True{} False{}: {==}
+    case True{} False{} True{}: {==}
+    case True{} False{} False{}: {==}
+    case False{} True{} True{}: {==}
+    case False{} True{} False{}: {==}
+    case False{} False{} True{}: {==}
+    case False{} False{} False{}: {==}
+
+# promise: intermediate amax measurement only runs on routed BF16 calibration of a trunk layer (never on FP8, non-cal, non-routed, or non-trunk layers).
+# harm: emitting MOE_FLAGS_CALC_AMAX outside trunk BF16 calibration adds an unbound L_eamax output tensor or conflicts with moe_hf8.
+# catches: ignoring fp8_weights, cal_amax, routed, or is_trunk when selecting Q4MoeBf16Amax{}
+law q4_moe_amax_only_on_trunk_cal:
+  for r: Bool
+  for f: Bool
+  for c: Bool
+  for t: Bool
+  {Bool.and(q4_moe_is_amax(q4_routed_moe_mode(r, f, c, t)), Bool.not(Bool.and(r, Bool.and(Bool.not(f), Bool.and(c, t))))) == False{} : Bool}
+
+def q4_moe_amax_only_on_trunk_cal(r, f, c, t):
+  match r f c t:
+    case True{} True{} True{} True{}: {==}
+    case True{} True{} True{} False{}: {==}
+    case True{} True{} False{} True{}: {==}
+    case True{} True{} False{} False{}: {==}
+    case True{} False{} True{} True{}: {==}
+    case True{} False{} True{} False{}: {==}
+    case True{} False{} False{} True{}: {==}
+    case True{} False{} False{} False{}: {==}
+    case False{} True{} True{} True{}: {==}
+    case False{} True{} True{} False{}: {==}
+    case False{} True{} False{} True{}: {==}
+    case False{} True{} False{} False{}: {==}
+    case False{} False{} True{} True{}: {==}
+    case False{} False{} True{} False{}: {==}
+    case False{} False{} False{} True{}: {==}
+    case False{} False{} False{} False{}: {==}
+
+# promise: a routed trunk layer under FP8 weights outside calibration selects Q4MoeHf8Static.
+# harm: failing to enter moe_hf8 would keep routed experts in BF16 and blow the 60 GiB HBM budget.
+# catches: q4_routed_moe_mode returning Q4MoeBf16{} or q4_moe_is_hf8 returning False{} unconditionally
+law q4_moe_hf8_trunk_liveness:
+  {q4_moe_is_hf8(q4_routed_moe_mode(True{}, True{}, False{}, True{})) == True{} : Bool}
+
+def q4_moe_hf8_trunk_liveness():
+  {==}
+
+# promise: a routed trunk layer under BF16 calibration selects Q4MoeBf16Amax.
+# harm: failing to enable MOE_FLAGS_CALC_AMAX during calibration would leave per-expert intermediate scales unmeasured.
+# catches: dropping the cal_amax branch in q4_routed_moe_mode or q4_moe_is_amax returning False{}
+law q4_moe_amax_trunk_liveness:
+  {q4_moe_is_amax(q4_routed_moe_mode(True{}, False{}, True{}, True{})) == True{} : Bool}
+
+def q4_moe_amax_trunk_liveness():
+  {==}
+
+# Total FP8 (`fp8_143`, 1 byte/element) weight bytes of one layer's stacked routed experts:
+# `EW12 {H, 2*EF, NE}` + `EW3 {EF, H, NE}` = `3 * H * EF * NE` bytes.
+# rusty-bends: total
+def q4_fp8_expert_bytes(+h: Nat, +ef: Nat, +ne: Nat) -> Nat:
+  Nat.mul(3n, Nat.mul(Nat.mul(h, ef), ne))
+
+# Total F32 (4 bytes/element) scale bytes of one layer's FP8 routed experts:
+# `EW12_scale {2*EF, NE}` + `EW3_scale {H, NE}` + `EW_int_sa {1, NE}` = `4 * (2*EF + H + 1) * NE`.
+# rusty-bends: total
+def q4_fp8_expert_scale_bytes(+h: Nat, +ef: Nat, +ne: Nat) -> Nat:
+  Nat.mul(4n, Nat.mul(Nat.add(Nat.add(Nat.mul(2n, ef), h), 1n), ne))
+
+def q4_fp8_expert_eq(+h: Nat, +ef: Nat, +ne: Nat) -> {q4_fp8_expert_bytes(h, ef, ne) == Nat.add(Nat.mul(Nat.mul(h, Nat.mul(2n, ef)), ne), Nat.mul(Nat.mul(ef, h), ne)) : Nat}:
+  +p = Nat.mul(h, ef)
+  +pn = Nat.mul(p, ne)
+  # RHS term 1: (h * (2 * ef)) * ne == 2 * pn
+  %L.nat_mul_assoc(h, 2n, ef) : {Nat.mul(3n, pn) == Nat.add(Nat.mul(_, ne), Nat.mul(Nat.mul(ef, h), ne)) : Nat}
+  %L.nat_mul_comm(2n, h) : {Nat.mul(3n, pn) == Nat.add(Nat.mul(Nat.mul(_, ef), ne), Nat.mul(Nat.mul(ef, h), ne)) : Nat}
+  %Equal.sym(Nat, Nat.mul(Nat.mul(2n, h), ef), Nat.mul(2n, p), L.nat_mul_assoc(2n, h, ef)) : {Nat.mul(3n, pn) == Nat.add(Nat.mul(_, ne), Nat.mul(Nat.mul(ef, h), ne)) : Nat}
+  %Equal.sym(Nat, Nat.mul(Nat.mul(2n, p), ne), Nat.mul(2n, pn), L.nat_mul_assoc(2n, p, ne)) : {Nat.mul(3n, pn) == Nat.add(_, Nat.mul(Nat.mul(ef, h), ne)) : Nat}
+  # RHS term 2: (ef * h) * ne == pn
+  %L.nat_mul_comm(h, ef) : {Nat.mul(3n, pn) == Nat.add(Nat.mul(2n, pn), Nat.mul(_, ne)) : Nat}
+  # LHS: 3 * pn == pn + (pn + (pn + 0)) == (pn + (pn + 0)) + pn == 2 * pn + pn
+  %L.nat_add_comm(pn, Nat.mul(2n, pn)) : {Nat.add(pn, Nat.mul(2n, pn)) == _ : Nat}
+  {==}
+
+# promise: one layer's FP8 routed expert weight bytes cover both EW12 {H, 2*EF, NE} and EW3 {EF, H, NE}.
+# harm: under-sizing the FP8 routed expert allocation would truncate expert weights in HBM.
+# catches: dropping EW3 (using 2n instead of 3n in q4_fp8_expert_bytes)
+law q4_fp8_expert_bytes_covers_both:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {Nat.is_le(Nat.add(Nat.mul(Nat.mul(h, Nat.mul(2n, ef)), ne), Nat.mul(Nat.mul(ef, h), ne)), q4_fp8_expert_bytes(h, ef, ne)) == True{} : Bool}
+
+def q4_fp8_expert_bytes_covers_both(h, ef, ne):
+  %q4_fp8_expert_eq(h, ef, ne) : {Nat.is_le(_, q4_fp8_expert_bytes(h, ef, ne)) == True{} : Bool}
+  L.nat_le_refl(q4_fp8_expert_bytes(h, ef, ne))
+
+# promise: one layer's FP8 routed expert weight bytes never exceed EW12 + EW3 at 1 byte per element.
+# harm: over-allocating at BF16 width would lose the 30 GiB FP8 HBM savings.
+# catches: multiplying by 2n (BF16 width) in q4_fp8_expert_bytes
+law q4_fp8_expert_bytes_within:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {Nat.is_le(q4_fp8_expert_bytes(h, ef, ne), Nat.add(Nat.mul(Nat.mul(h, Nat.mul(2n, ef)), ne), Nat.mul(Nat.mul(ef, h), ne))) == True{} : Bool}
+
+def q4_fp8_expert_bytes_within(h, ef, ne):
+  %q4_fp8_expert_eq(h, ef, ne) : {Nat.is_le(q4_fp8_expert_bytes(h, ef, ne), _) == True{} : Bool}
+  L.nat_le_refl(q4_fp8_expert_bytes(h, ef, ne))
+
+def q4_fp8_scale_eq(+h: Nat, +ef: Nat, +ne: Nat) -> {q4_fp8_expert_scale_bytes(h, ef, ne) == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(Nat.mul(2n, ef), ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}:
+  +a = Nat.mul(2n, ef)
+  +ab = Nat.add(a, h)
+  %Equal.sym(Nat, Nat.mul(Nat.add(ab, 1n), ne), Nat.add(Nat.mul(ab, ne), Nat.mul(1n, ne)), L.nat_mul_add_dist_r(ab, 1n, ne)) : {Nat.mul(4n, _) == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}
+  %Equal.sym(Nat, Nat.mul(ab, ne), Nat.add(Nat.mul(a, ne), Nat.mul(h, ne)), L.nat_mul_add_dist_r(a, h, ne)) : {Nat.mul(4n, Nat.add(_, Nat.mul(1n, ne))) == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}
+  %Equal.sym(Nat, Nat.add(ne, 0n), ne, L.nat_add_zero_r(ne)) : {Nat.mul(4n, Nat.add(Nat.add(Nat.mul(a, ne), Nat.mul(h, ne)), _)) == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}
+  %Equal.sym(Nat, Nat.mul(4n, Nat.add(Nat.add(Nat.mul(a, ne), Nat.mul(h, ne)), ne)), Nat.add(Nat.mul(4n, Nat.add(Nat.mul(a, ne), Nat.mul(h, ne))), Nat.mul(4n, ne)), L.nat_mul_add_dist_l(4n, Nat.add(Nat.mul(a, ne), Nat.mul(h, ne)), ne)) : {_ == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}
+  %Equal.sym(Nat, Nat.mul(4n, Nat.add(Nat.mul(a, ne), Nat.mul(h, ne))), Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), L.nat_mul_add_dist_l(4n, Nat.mul(a, ne), Nat.mul(h, ne))) : {Nat.add(_, Nat.mul(4n, ne)) == Nat.add(Nat.add(Nat.mul(4n, Nat.mul(a, ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)) : Nat}
+  {==}
+
+# promise: one layer's FP8 routed expert scale bytes cover EW12_scale {2*EF, NE}, EW3_scale {H, NE}, and EW_int_sa {1, NE} at 4 bytes each.
+# harm: under-sizing the scale allocation would truncate per-channel or per-expert scales in HBM.
+# catches: dropping the + 1n per-expert EW_int_sa entry from q4_fp8_expert_scale_bytes
+law q4_fp8_scale_bytes_covers_all:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {Nat.is_le(Nat.add(Nat.add(Nat.mul(4n, Nat.mul(Nat.mul(2n, ef), ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne)), q4_fp8_expert_scale_bytes(h, ef, ne)) == True{} : Bool}
+
+def q4_fp8_scale_bytes_covers_all(h, ef, ne):
+  %q4_fp8_scale_eq(h, ef, ne) : {Nat.is_le(_, q4_fp8_expert_scale_bytes(h, ef, ne)) == True{} : Bool}
+  L.nat_le_refl(q4_fp8_expert_scale_bytes(h, ef, ne))
+
+# promise: one layer's FP8 routed expert scale bytes never exceed the exact F32 sizes of EW12_scale, EW3_scale, and EW_int_sa.
+# harm: over-sizing the scale tensors would disagree with the graph tensor sizes and fail the load check.
+# catches: doubling the F32 scale width from 4n to 8n in q4_fp8_expert_scale_bytes
+law q4_fp8_scale_bytes_within:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {Nat.is_le(q4_fp8_expert_scale_bytes(h, ef, ne), Nat.add(Nat.add(Nat.mul(4n, Nat.mul(Nat.mul(2n, ef), ne)), Nat.mul(4n, Nat.mul(h, ne))), Nat.mul(4n, ne))) == True{} : Bool}
+
+def q4_fp8_scale_bytes_within(h, ef, ne):
+  %q4_fp8_scale_eq(h, ef, ne) : {Nat.is_le(q4_fp8_expert_scale_bytes(h, ef, ne), _) == True{} : Bool}
+  L.nat_le_refl(q4_fp8_expert_scale_bytes(h, ef, ne))

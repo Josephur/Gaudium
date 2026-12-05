@@ -241,6 +241,7 @@ pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, 
     } else {
         "m"
     };
+    let need_moe_int = spec.family == crate::model_spec::ModelFamily::Qwen4Moe && spec.moe_routed;
     for l in 0..spec.n_layers {
         for s in ["h", "core", "h2", down] {
             let site = format!("L{l}_{s}");
@@ -250,6 +251,16 @@ pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, 
                     path.display(),
                     act.len(),
                     spec.n_layers
+                ));
+            }
+        }
+        if need_moe_int {
+            let site = format!("L{l}_me");
+            if !act.contains_key(&site) {
+                return Err(format!(
+                    "{} is not a Qwen4 routed-FP8 activation-scale table: routed-expert intermediate site {site} is missing. \
+                     Re-run `gaudium --fp8-calibrate` to record per-expert intermediate maxima.",
+                    path.display()
                 ));
             }
         }
@@ -1002,6 +1013,35 @@ impl<'a> ExtPacker<'a> {
         }
 
         // static activation cast scales of the FP8 graphs
+        let is_q4_fp8_routed = crate::verified::q4_moe_is_hf8(crate::verified::q4_routed_moe_mode(
+            m.moe_routed,
+            m.fp8_weights,
+            false,
+            m.family == crate::model_spec::ModelFamily::Qwen4Moe,
+        ));
+        // Qwen4 routed FP8 experts: per-expert intermediate dequantization scales `L<l>_EW_int_sa`
+        // (`Float32 {1, NE}`), read from per-expert `L<l>_me<e>` with layer-wide `L<l>_me` fallback.
+        if is_q4_fp8_routed && suffix == "EW_int_sa" {
+            let fallback = match self.act.get(&format!("L{layer}_me")) {
+                Some(a) => *a,
+                None => {
+                    return Some(Err(format!(
+                        "no routed-expert intermediate activation scale L{layer}_me"
+                    )));
+                }
+            };
+            let mut out = Vec::with_capacity(m.n_experts as usize * 4);
+            for e in 0..m.n_experts {
+                let sc = self
+                    .act
+                    .get(&format!("L{layer}_me{e}"))
+                    .filter(|a| a.amax > 0.0)
+                    .copied()
+                    .unwrap_or(fallback);
+                out.extend_from_slice(&sc.sa().to_le_bytes());
+            }
+            return Some(Ok(Cow::Owned(out)));
+        }
         if m.fp8_weights {
             if let Some((site, is_cs)) = site_of_cast_scale(name) {
                 return Some(match self.act.get(site) {
@@ -1016,7 +1056,9 @@ impl<'a> ExtPacker<'a> {
 
         // per-output-channel scales: memoised by the matrix request that precedes them
         if let Some(base) = suffix.strip_suffix("_scale") {
-            if !m.fp8_weights || !FP8_MATRIX_SUFFIXES.contains(&base) {
+            let ok = FP8_MATRIX_SUFFIXES.contains(&base)
+                || (is_q4_fp8_routed && matches!(base, "EW12" | "EW3"));
+            if !m.fp8_weights || !ok {
                 return None;
             }
             let wname = &name[..name.len() - "_scale".len()];
@@ -1044,15 +1086,24 @@ impl<'a> ExtPacker<'a> {
             }
         }
 
-        // routed MoE form: the stacked expert tensors are always BF16
+        // routed MoE form: stacked experts are FP8 on Qwen4 FP8 loads, BF16 elsewhere
         if m.is_moe() && matches!(suffix, "EW12" | "EW3") {
-            let res = self
-                .plan(layer, suffix, chunked_attn)
-                .and_then(|plan| self.dequantise(name, &plan))
-                .map(Cow::Owned);
-            let mut st = self.stats.borrow_mut();
-            st.dequantised_matrices += 1;
-            st.pack_seconds += t0.elapsed().as_secs_f64();
+            let res = if is_q4_fp8_routed {
+                self.plan(layer, suffix, chunked_attn)
+                    .and_then(|plan| self.fp8_matrix(name, &plan))
+                    .map(|(w8, sc)| {
+                        *self.memo.borrow_mut() = Some((name.to_owned(), sc));
+                        w8
+                    })
+            } else {
+                let r = self
+                    .plan(layer, suffix, chunked_attn)
+                    .and_then(|plan| self.dequantise(name, &plan))
+                    .map(Cow::Owned);
+                self.stats.borrow_mut().dequantised_matrices += 1;
+                r
+            };
+            self.stats.borrow_mut().pack_seconds += t0.elapsed().as_secs_f64();
             return Some(res);
         }
 
@@ -1212,6 +1263,55 @@ pub fn default_fp8_dir(model_dir: &Path) -> PathBuf {
 
 /// File name of the activation-scale table inside an FP8 directory.
 pub const ACT_TABLE_FILE: &str = "act_scales_lc.txt";
+
+/// Host-only FP8 pre-pack of a Qwen4-MoE checkpoint's trunk matrices and routed experts into
+/// `cache_dir` (`<tensor>.w8` + `<tensor>.scale`), without touching the Gaudi 2 card.
+pub fn prepack_qwen4_fp8_cache(
+    model_dir: &Path,
+    cache_dir: &Path,
+) -> Result<crate::engine::gemma4_fp8::G4Fp8Stats, String> {
+    let t0 = std::time::Instant::now();
+    let cfg_path = model_dir.join("config.json");
+    let text = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+    let mut spec = ModelSpec::from_config_json(&text)
+        .map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
+    if spec.family != crate::model_spec::ModelFamily::Qwen4Moe {
+        return Err(format!(
+            "prepack_qwen4_fp8_cache: expected Qwen4Moe, got {:?}",
+            spec.family
+        ));
+    }
+    spec.validate()
+        .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
+    spec.moe_routed = true;
+    spec.fp8_weights = true;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("create FP8 cache {}: {e}", cache_dir.display()))?;
+    let store = SafetensorsStore::open(model_dir)
+        .map_err(|e| format!("open safetensors in {}: {e}", model_dir.display()))?;
+    let ext = ExtPacker::new(&store, &spec, BTreeMap::new(), Some(cache_dir.to_path_buf()));
+    for l in 0..spec.n_layers as usize {
+        let suffixes: &[&str] = if spec.is_full_attention_layer(l) {
+            &["W_qg", "W_k", "W_v", "W_o", "W_gate", "W_up", "W_down", "EW12", "EW3"]
+        } else {
+            &["W_qkvz", "W_o", "W_gate", "W_up", "W_down", "EW12", "EW3"]
+        };
+        for &sfx in suffixes {
+            let name = format!("L{l}_{sfx}");
+            let _ = ext
+                .pack(&name, true)
+                .ok_or_else(|| format!("ExtPacker declined Qwen4 FP8 matrix '{name}'"))??;
+        }
+    }
+    let st = ext.stats();
+    Ok(crate::engine::gemma4_fp8::G4Fp8Stats {
+        matrices: st.fp8_matrices,
+        from_cache: st.fp8_from_cache,
+        codes: st.fp8_codes,
+        seconds: t0.elapsed().as_secs_f64(),
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1722,5 +1822,86 @@ mod tests {
             default_fp8_dir(Path::new("/models/M-FP8/")),
             PathBuf::from("/models/M-FP8-gaudium-pc")
         );
+    }
+
+    #[test]
+    fn qwen4_routed_fp8_experts_and_int_scales_pack_and_cache() {
+        let (hid, ef, sf, ne) = (128usize, 128usize, 128usize, 2usize);
+        let cfg = r#"{
+          "architectures": ["Qwen4MoeForConditionalGeneration"],
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 128, "num_hidden_layers": 1, "num_attention_heads": 16,
+            "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024,
+            "full_attention_interval": 4, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "hc_count": 4, "hc_lowrank": 64, "ple_embed_dim": 128, "ple_layer_ids": [],
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4, "indexer_budget": 1024
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(cfg).unwrap();
+        spec.moe_routed = true;
+        spec.fp8_weights = true;
+        let bf16_rows = |n: usize, seed: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    f32_to_bf16_rne(((i + seed * 7) % 41) as f32 * 0.01 - 0.2).to_le_bytes()
+                })
+                .collect()
+        };
+        let lp = "model.language_model.layers.0.mlp.";
+        let entries = vec![
+            (
+                format!("{lp}experts.gate_up_proj"),
+                "BF16",
+                vec![ne as u64, (2 * ef) as u64, hid as u64],
+                bf16_rows(ne * 2 * ef * hid, 1),
+            ),
+            (
+                format!("{lp}experts.down_proj"),
+                "BF16",
+                vec![ne as u64, hid as u64, ef as u64],
+                bf16_rows(ne * hid * ef, 2),
+            ),
+            (
+                format!("{lp}shared_expert.gate_proj.weight"),
+                "BF16",
+                vec![sf as u64, hid as u64],
+                bf16_rows(sf * hid, 3),
+            ),
+        ];
+        let store = write_store("q4_fp8", &entries);
+        let mut act = BTreeMap::new();
+        act.insert("L0_me".to_string(), ActScale { k: 2, amax: 20.0, rms: 0.0 });
+        act.insert("L0_me0".to_string(), ActScale { k: 4, amax: 5.0, rms: 0.0 });
+        // expert 1 absent -> must fall back to L0_me (k = 2 -> sa = 0.25)
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let cache = std::env::temp_dir().join(format!("gaudium_q4_fp8_cache_{nanos}"));
+        let p = ExtPacker::new(&store, &spec, act.clone(), Some(cache.clone()));
+        let ew12 = p.pack("L0_EW12", true).unwrap().unwrap();
+        let s12 = p.pack("L0_EW12_scale", true).unwrap().unwrap();
+        let ew3 = p.pack("L0_EW3", true).unwrap().unwrap();
+        let s3 = p.pack("L0_EW3_scale", true).unwrap().unwrap();
+        let sint = p.pack("L0_EW_int_sa", true).unwrap().unwrap();
+        assert_eq!(ew12.len(), ne * 2 * ef * hid);
+        assert_eq!(s12.len(), ne * 2 * ef * 4);
+        assert_eq!(ew3.len(), ne * hid * ef);
+        assert_eq!(s3.len(), ne * hid * 4);
+        assert_eq!(sint.len(), ne * 4);
+        let sa0 = f32::from_le_bytes(sint[0..4].try_into().unwrap());
+        let sa1 = f32::from_le_bytes(sint[4..8].try_into().unwrap());
+        assert_eq!(sa0, 0.0625); // 2^-4 from L0_me0
+        assert_eq!(sa1, 0.25);   // 2^-2 fallback from L0_me
+        // Second packer hits cache with byte-identical outputs
+        let p2 = ExtPacker::new(&store, &spec, act, Some(cache.clone()));
+        assert_eq!(p2.pack("L0_EW12", true).unwrap().unwrap().as_ref(), ew12.as_ref());
+        assert_eq!(p2.pack("L0_EW12_scale", true).unwrap().unwrap().as_ref(), s12.as_ref());
+        assert_eq!(p2.pack("L0_EW3", true).unwrap().unwrap().as_ref(), ew3.as_ref());
+        assert_eq!(p2.pack("L0_EW3_scale", true).unwrap().unwrap().as_ref(), s3.as_ref());
+        assert_eq!(p2.stats().fp8_from_cache, 2);
+        let _ = fs::remove_dir_all(&cache);
     }
 }

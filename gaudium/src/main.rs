@@ -113,8 +113,8 @@ fn print_usage() {
          \x20                                           once on each device, and a server certificate\n\
          \x20                                           signed by it, for --tls-cert and --tls-key\n\
          \x20 gaudium --fp8-pack --model <dir> --fp8-cache <dir>\n\
-         \x20                                           Quantise a Gemma 4 BF16 checkpoint's matrices into an\n\
-         \x20                                           FP8 cache directory (host only, no card)\n\
+         \x20                                           Quantise a Gemma 4 or Qwen4-MoE BF16 checkpoint's\n\
+         \x20                                           matrices into an FP8 cache directory (host only, no card)\n\
          \x20 gaudium --help | -h                       Print this text\n\
          \x20 gaudium --version | -V                    Print the version (and the commit of a release build)\n\
          \n\
@@ -1123,9 +1123,9 @@ fn print_usage() {
          \x20                       tens of seconds each\n\
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a block-FP8 checkpoint,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
-         \x20                       (a BF16 checkpoint, Gemma 4 included, is quantised at load per\n\
-         \x20                       output channel, and so is a GGUF model of any tensor type,\n\
-         \x20                       decoded first; needs the model's table from --fp8-calibrate.\n\
+         \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
+         \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
+         \x20                       type, decoded first; needs the model's table from --fp8-calibrate.\n\
          \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
@@ -3257,7 +3257,7 @@ fn calibration_prompts(
     Ok(prompts)
 }
 
-/// Host-only FP8 pre-pack: quantises a Gemma 4 checkpoint's matrices into `--fp8-cache <dir>`.
+/// Host-only FP8 pre-pack: quantises a Gemma 4 or Qwen4-MoE checkpoint's matrices into `--fp8-cache <dir>`.
 fn run_fp8_pack(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut cache: Option<PathBuf> = env::var_os("GAUDIUM_FP8_CACHE").map(PathBuf::from);
@@ -3286,7 +3286,13 @@ fn run_fp8_pack(args: &[String]) -> Result<(), String> {
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let cache = cache
         .ok_or_else(|| "missing --fp8-cache <dir> (or GAUDIUM_FP8_CACHE env var)".to_string())?;
-    let st = gaudium::engine::gemma4_fp8::prepack_fp8_cache(&model_dir, &cache)?;
+    let spec = gaudium::engine::model_spec(&model_dir)?;
+    let st = match spec.family {
+        gaudium::model_spec::ModelFamily::Qwen4Moe => {
+            gaudium::engine::fp8_pack::prepack_qwen4_fp8_cache(&model_dir, &cache)?
+        }
+        _ => gaudium::engine::gemma4_fp8::prepack_fp8_cache(&model_dir, &cache)?,
+    };
     println!(
         "FP8 PACK OK: {} matrices ({:.2} G codes), {} already cached, {:.1} s -> {}",
         st.matrices,

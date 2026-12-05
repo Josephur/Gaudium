@@ -18,7 +18,7 @@
 //!   `dflash2::append_step_drafter` onto the monolithic verify step graph.
 
 use crate::core::qwen4::{qsa_gather_slots_checked, validate_q4_hc, validate_q4_ple_layer_id};
-use crate::engine::moe::{append_moe_sublayer, MOE_GROUP_ROWS};
+use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::{add_linear_bf16, add_linear_bf16_interm, KV_CHUNK};
 use crate::model_spec::ModelSpec;
@@ -160,6 +160,35 @@ pub fn append_hc_read_from_xn(
     use_combine: bool,
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
+    append_hc_read_from_xn_as(
+        gb,
+        xn,
+        wpfx,
+        apfx,
+        &format!("{apfx}mixed"),
+        false,
+        hid,
+        hc,
+        lr,
+        use_combine,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_hc_read_from_xn_as(
+    gb: &mut GraphBuilder,
+    xn: TensorId,
+    wpfx: &str,
+    apfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    hid: u64,
+    hc: u64,
+    lr: u64,
+    use_combine: bool,
+    t: u64,
+) -> (TensorId, Option<TensorId>) {
     let rw = hc_width(hc, hid);
     let dn = add_linear_bf16_interm(
         gb,
@@ -183,7 +212,11 @@ pub fn append_hc_read_from_xn(
         &format!("{apfx}up"),
     );
 
-    let mixed = gb.add_intermediate(format!("{apfx}mixed"), SynDataType::Bf16, &[hid, t]);
+    let mixed = if out_persistent {
+        gb.add_persistent_tensor(out_name, SynDataType::Bf16, &[hid, t])
+    } else {
+        gb.add_intermediate(out_name, SynDataType::Bf16, &[hid, t])
+    };
     gb.add_node(
         "gaudium_hc_mix",
         format!("{apfx}hc_mix"),
@@ -224,6 +257,35 @@ pub fn append_hc_read(
     use_combine: bool,
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
+    append_hc_read_as(
+        gb,
+        r_in,
+        wpfx,
+        apfx,
+        &format!("{apfx}mixed"),
+        false,
+        hid,
+        hc,
+        lr,
+        use_combine,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_hc_read_as(
+    gb: &mut GraphBuilder,
+    r_in: TensorId,
+    wpfx: &str,
+    apfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    hid: u64,
+    hc: u64,
+    lr: u64,
+    use_combine: bool,
+    t: u64,
+) -> (TensorId, Option<TensorId>) {
     let rw = hc_width(hc, hid);
     let w_norm = gb.get_or_add_persistent_tensor(
         format!("{wpfx}norm_w"),
@@ -238,7 +300,19 @@ pub fn append_hc_read(
         &[xn],
         &[],
     );
-    append_hc_read_from_xn(gb, xn, wpfx, apfx, hid, hc, lr, use_combine, t)
+    append_hc_read_from_xn_as(
+        gb,
+        xn,
+        wpfx,
+        apfx,
+        out_name,
+        out_persistent,
+        hid,
+        hc,
+        lr,
+        use_combine,
+        t,
+    )
 }
 
 /// Appends the Hyper-Connection write-back (`gaudium_hc_combine`):
@@ -503,6 +577,23 @@ pub fn append_q4_gdn_sublayer(
     write_ckpt: bool,
     gdn_fast: bool,
 ) -> TensorId {
+    append_q4_gdn_sublayer_cal(gb, spec, x, slot, wpfx, spfx, t, ns, write_ckpt, gdn_fast, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_gdn_sublayer_cal(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x: TensorId,
+    slot: TensorId,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+    ns: u64,
+    write_ckpt: bool,
+    gdn_fast: bool,
+    keep_cal: bool,
+) -> TensorId {
     let hid = spec.hidden;
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
@@ -600,7 +691,11 @@ pub fn append_q4_gdn_sublayer(
 
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
-    let core = gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+    let core = if keep_cal {
+        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+    } else {
+        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+    };
     // Flag bit 10 (1024) selects the sigmoid-gate K<hk>R<rep>S build in gdn_glue.cpp.
     let post_flag = u32_params(&[if sigmoid { 1u32 << 10 } else { 0u32 }]);
     gb.add_node(
@@ -639,6 +734,24 @@ pub fn append_q4_qsa_sublayer(
     t: u64,
     nch: u64,
     lmax: u64,
+) -> TensorId {
+    append_q4_qsa_sublayer_cal(gb, spec, x, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_qsa_sublayer_cal(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x: TensorId,
+    cursor: TensorId,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+    nch: u64,
+    lmax: u64,
+    keep_cal: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -747,8 +860,8 @@ pub fn append_q4_qsa_sublayer(
 
     // 4..12. Gathered QSA sparse core (`qsa_dot` -> `qsa_score` -> `qsa_select` -> `qsa_gather` ->
     // MME QK/PV -> `qsa_sp_softmax` -> `qsa_sp_out` -> `attn_post_f32` -> `W_o`).
-    append_q4_qsa_core_at(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, 0, wpfx, spfx, t, lmax,
+    append_q4_qsa_core_at_cal(
+        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, 0, wpfx, spfx, t, lmax, keep_cal,
     )
 }
 
@@ -772,6 +885,29 @@ pub(super) fn append_q4_qsa_core_at(
     spfx: &str,
     t: u64,
     lmax: u64,
+) -> TensorId {
+    append_q4_qsa_core_at_cal(
+        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, wpfx, spfx, t, lmax, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_qsa_core_at_cal(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qb: TensorId,
+    qi: TensorId,
+    qg: TensorId,
+    kcache: TensorId,
+    vcache: TensorId,
+    ibcache: TensorId,
+    cursor: TensorId,
+    coff: u32,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+    lmax: u64,
+    keep_cal: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -865,7 +1001,11 @@ pub(super) fn append_q4_qsa_core_at(
     );
 
     // 12. Output gate (`* sigmoid(gate)`) -> core {NH*DH, T} -> W_o -> attn {H, T}
-    let core = gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t]);
+    let core = if keep_cal {
+        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    } else {
+        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    };
     gb.add_node(
         "gaudium_attn_post_f32",
         format!("{spfx}attn_post"),
@@ -911,6 +1051,7 @@ fn append_q4_decoder_layer(
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
+    keep_cal: bool,
 ) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -920,23 +1061,28 @@ fn append_q4_decoder_layer(
     let fuse_hc = hc_comb_norm_ok(hid, hc);
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
+    let h_name = format!("{spfx}h");
     let (x_attn, inj_attn) = match pre_xn {
-        Some(xn) => append_hc_read_from_xn(
+        Some(xn) => append_hc_read_from_xn_as(
             gb,
             xn,
             &format!("{wpfx}ahc_"),
             &format!("{spfx}ahc_"),
+            &h_name,
+            keep_cal,
             hid,
             hc,
             lr,
             true,
             t,
         ),
-        None => append_hc_read(
+        None => append_hc_read_as(
             gb,
             r_in,
             &format!("{wpfx}ahc_"),
             &format!("{spfx}ahc_"),
+            &h_name,
+            keep_cal,
             hid,
             hc,
             lr,
@@ -945,9 +1091,13 @@ fn append_q4_decoder_layer(
         ),
     };
     let attn_out = if is_full_attn {
-        append_q4_qsa_sublayer(gb, spec, x_attn, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax)
+        append_q4_qsa_sublayer_cal(
+            gb, spec, x_attn, cursor, rope_c, rope_s, wpfx, spfx, t, nch, lmax, keep_cal,
+        )
     } else {
-        append_q4_gdn_sublayer(gb, spec, x_attn, slot, wpfx, spfx, t, ns, write_ckpt, gdn_fast)
+        append_q4_gdn_sublayer_cal(
+            gb, spec, x_attn, slot, wpfx, spfx, t, ns, write_ckpt, gdn_fast, keep_cal,
+        )
     };
     let (r_mid, mhc_xn) = if fuse_hc {
         let (rm, xn) = append_hc_write_norm(
@@ -981,23 +1131,28 @@ fn append_q4_decoder_layer(
     };
 
     // 2. MLP Hyper-Connection read -> MoE (or dense MLP) -> HC write (+ optional fused next norm)
+    let h2_name = format!("{spfx}h2");
     let (x_mlp, inj_mlp) = match mhc_xn {
-        Some(xn) => append_hc_read_from_xn(
+        Some(xn) => append_hc_read_from_xn_as(
             gb,
             xn,
             &format!("{wpfx}mhc_"),
             &format!("{spfx}mhc_"),
+            &h2_name,
+            keep_cal,
             hid,
             hc,
             lr,
             true,
             t,
         ),
-        None => append_hc_read(
+        None => append_hc_read_as(
             gb,
             r_mid,
             &format!("{wpfx}mhc_"),
             &format!("{spfx}mhc_"),
+            &h2_name,
+            keep_cal,
             hid,
             hc,
             lr,
@@ -1005,7 +1160,25 @@ fn append_q4_decoder_layer(
             t,
         ),
     };
-    let mlp_out = append_moe_sublayer(gb, spec, x_mlp, wpfx, spfx, t, true, routed_group, true);
+    let moe_mode = crate::verified::q4_routed_moe_mode(
+        spec.moe_routed,
+        gb.fp8_weights(),
+        keep_cal,
+        wpfx.starts_with('L'),
+    );
+    let mlp_out = append_moe_sublayer_with(
+        gb,
+        spec,
+        x_mlp,
+        wpfx,
+        spfx,
+        t,
+        true,
+        routed_group,
+        true,
+        moe_mode,
+        keep_cal,
+    );
     match (fuse_hc, next_norm) {
         (true, Some((nw, nxn))) => {
             let (r_out, next_xn) = append_hc_write_norm(
@@ -1124,8 +1297,26 @@ pub fn build_q4_prefill_gdn_layer_graph(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_prefill_gdn_layer_graph_with(spec, t, false, elf_hashes)
+}
+
+/// [`build_q4_prefill_gdn_layer_graph`] with optional FP8 calibration site persistence (`keep_cal`).
+pub fn build_q4_prefill_gdn_layer_graph_with(
+    spec: &ModelSpec,
+    t: u64,
+    keep_cal: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let rw = hc_stream_width(spec);
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn_T{t}"));
+    let tag = if spec.fp8_weights {
+        "_fp8"
+    } else if keep_cal {
+        "_cal"
+    } else {
+        ""
+    };
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn_T{t}{tag}"));
+    gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1155,6 +1346,7 @@ pub fn build_q4_prefill_gdn_layer_graph(
         false,
         false,
         t,
+        keep_cal,
     );
     gb
 }
@@ -1167,8 +1359,28 @@ pub fn build_q4_prefill_qsa_layer_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_prefill_qsa_layer_graph_with(spec, t, lmax, nch, false, elf_hashes)
+}
+
+/// [`build_q4_prefill_qsa_layer_graph`] with optional FP8 calibration site persistence (`keep_cal`).
+pub fn build_q4_prefill_qsa_layer_graph_with(
+    spec: &ModelSpec,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    keep_cal: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let rw = hc_stream_width(spec);
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa_T{t}_C{nch}"));
+    let tag = if spec.fp8_weights {
+        "_fp8"
+    } else if keep_cal {
+        "_cal"
+    } else {
+        ""
+    };
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa_T{t}_C{nch}{tag}"));
+    gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1199,6 +1411,7 @@ pub fn build_q4_prefill_qsa_layer_graph(
         false,
         false,
         t,
+        keep_cal,
     );
     gb
 }
@@ -1256,7 +1469,9 @@ pub fn build_q4_decode_step_graph_with(
     let rw = hc_width(hc, hid);
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
 
-    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}"));
+    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{fp8_tag}"));
+    gb.set_fp8_weights(spec.fp8_weights);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1337,11 +1552,13 @@ pub fn build_q4_decode_step_graph_with(
             false,
             gdn_fast,
             MOE_GROUP_ROWS,
+            false,
         );
         r = r_next;
         pending_xn = next_xn;
     }
 
+    gb.set_fp8_weights(false);
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, 1),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, 1),
@@ -1403,6 +1620,7 @@ pub(super) fn append_q4_spec_trunk_verify(
     let rw = hc_width(hc, hid);
     let ple_layers = validated_ple_layers(spec).expect("validated PLE layers");
 
+    gb.set_fp8_weights(spec.fp8_weights);
     let i32s = SynDataType::Int32;
     let ids = gb.add_persistent_tensor("ids", i32s, &[t]);
     let cursor = gb.add_persistent_tensor("cursor", i32s, &[1]);
@@ -1481,12 +1699,15 @@ pub(super) fn append_q4_spec_trunk_verify(
             true,
             gdn_fast,
             MOE_GROUP_ROWS,
+            false,
         );
         r = r_next;
         pending_xn = next_xn;
         layer_out.push(r);
     }
 
+    // Drafter / MTP sections appended after the trunk stay BF16.
+    gb.set_fp8_weights(false);
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(gb, xn, "F_hc_", "F_", hid, hc, lr, false, t),
         None => append_hc_read(gb, r, "F_hc_", "F_", hid, hc, lr, false, t),
@@ -1541,7 +1762,8 @@ pub fn build_q4_spec_dflash2_step_graph_with(
     let hid = spec.hidden;
     let hc = q4.hc_count;
 
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_T{t}_C{nch}"));
+    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_T{t}_C{nch}{fp8_tag}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1600,7 +1822,8 @@ pub fn build_q4_spec_dflash2_mtp_gate_step_graph_with(
     let hid = spec.hidden;
     let hc = q4.hc_count;
 
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_mtpg_T{t}_V{}_C{nch}", dc.nvd));
+    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_df2_mtpg_T{t}_V{}_C{nch}{fp8_tag}", dc.nvd));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }

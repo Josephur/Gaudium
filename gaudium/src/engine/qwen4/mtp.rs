@@ -1307,7 +1307,8 @@ pub fn build_q4_spec_mtp_step_graph_with(
     gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!("g_q4_spec_mtp_T{t}_D{kd}_V{nvd}_C{nch}"));
+    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_spec_mtp_T{t}_D{kd}_V{nvd}_C{nch}{fp8_tag}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
