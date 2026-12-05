@@ -909,6 +909,10 @@ def vis_host_slab_overhead_bounded(nh, rp, st, mg, al, pa):
 # harm: misprojecting mapped_bytes, dropping page rounding, or decoupling admission from the mapped slab plus allowances would undersize the slab or exceed the host budget.
 # catches: vis_host_slab_mapped returning raw_bytes or 0n, vis_host_slab_layout omitting page alignment, or vis_host_admit returning True unconditionally
 law vis_host_slab_admitted_fits_budget:
+  for +f0: Nat
+  for +f1: Nat
+  for +f2: Nat
+  for +f3: Nat
   for +nh: Nat
   for +rp: Nat
   for +st: Nat
@@ -921,7 +925,7 @@ law vis_host_slab_admitted_fits_budget:
   for +avail: Nat
   for +res: Nat
   {Bool.and(
-    Nat.is_eq(vis_host_slab_mapped(VisHostSlab{al, rp, st, mg, ts, eb, cfg, avail, res, al, rp, st, mg, pp, nh}), nh),
+    Nat.is_eq(vis_host_slab_mapped(VisHostSlab{f0, f1, f2, f3, ts, eb, cfg, avail, res, al, rp, st, mg, pp, nh}), nh),
     Bool.and(
       Nat.is_le(
         Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(Nat.add(nh, nh), nh), nh), nh), rp), rp), st), mg),
@@ -937,7 +941,7 @@ law vis_host_slab_admitted_fits_budget:
     )
   ) == True{} : Bool}
 
-def vis_host_slab_admitted_fits_budget(nh, rp, st, mg, al, pp, ts, eb, cfg, avail, res):
+def vis_host_slab_admitted_fits_budget(f0, f1, f2, f3, nh, rp, st, mg, al, pp, ts, eb, cfg, avail, res):
   +pa = Nat.add(1n, pp)
   +pnh = Bool.pick(Nat, Nat.is_eq(Nat.mod(nh, al), 0n), 0n, Nat.sub(al, Nat.mod(nh, al)))
   +prp = Bool.pick(Nat, Nat.is_eq(Nat.mod(rp, al), 0n), 0n, Nat.sub(al, Nat.mod(rp, al)))
