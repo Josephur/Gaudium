@@ -1625,7 +1625,8 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const Tensor& w2 = p->outputTensors[3];
         if (p->outputTensors[1].geometry.maxSizes[0] != K || p->outputTensors[2].geometry.maxSizes[0] != E || w2.geometry.dims != 3 || w2.geometry.maxSizes[0] != E / 2 + 64 || w2.geometry.maxSizes[1] != 2 || w2.geometry.maxSizes[2] != T
             || p->outputTensors[4].geometry.maxSizes[0] != K) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-        return simple(sg ? 2 : 1, 5, in, ot, T, sg ? "GAUDIUM_MOEROUTESG_ELF" : "GAUDIUM_MOEROUTE_ELF", {(uint32_t)K});
+        const uint32_t flags = node_u32(p, 0);
+        return simple(sg ? 2 : 1, 5, in, ot, T, sg ? "GAUDIUM_MOEROUTESG_ELF" : "GAUDIUM_MOEROUTE_ELF", {(uint32_t)K, flags});
     }
     if (g == "gaudium_moe_act") {   // g, u bf16 {NB F, T}, wd2 f32 {NE/2 + 64, 2, T} -> a bf16 {NB F, T}; node param: F (channels per block); index space {NB, T}
         const TensorDataType in[3] = {DATA_BF16, DATA_BF16, DATA_F32}, ot[1] = {DATA_BF16};

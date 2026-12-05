@@ -505,7 +505,7 @@ $(foreach k,$(Q4X_KERNELS),$(eval $(call Q4X_RULE,$(k))))
 # -fno-reroll-loops: tpc-clang re-rolls hand-unrolled loops by default (qsa_select: 4 count chains back into one latency-bound chain)
 QSA_KERNELS := qsa_prep:qsa_prep_gaudi2.c: qsa_prepf:qsa_prep_gaudi2.c:-DFRESH qsa_commit:qsa_prep_gaudi2.c:-DCOMMIT \
   qsa_score:qsa_score_gaudi2.c:-fno-reroll-loops qsa_select:qsa_select_gaudi2.c:-fno-reroll-loops \
-  attn_softmax_chunkq:attn_softmax_chunk_gaudi2.c:-DQSA attn_softmax_chunkxq:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DQSA \
+  attn_softmax_chunkq:attn_softmax_chunk_gaudi2.c:-DQSA attn_softmax_chunkxq:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DQSA \
   attn_softmax_chunkx4q:attn_softmax_chunk_gaudi2.c:-DFASTEXP+-DSTAGE+-DUSE_EXP4+-DQSA \
   attn_softmax_chunk8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DQSA attn_softmax_chunkx8q:attn_softmax_chunk_gaudi2.c:-DKV8+-DFASTEXP+-DQSA \
   qsa_selectb:qsa_select_gaudi2.c:-fno-reroll-loops+-DBITMAP qsa_gather:qsa_gather_gaudi2.c: qsa_sp_softmax:qsa_sp_softmax_gaudi2.c: \

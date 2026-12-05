@@ -3010,6 +3010,17 @@ impl Qwen4Engine {
             }
             let nch_run =
                 crate::verified::q4_qsa_active_chunks(pos as u64 + t, KV_CHUNK, self.nch);
+            let need_compile = !self
+                .tiles
+                .get(&t)
+                .is_some_and(|tr| tr.qsa.contains_key(&nch_run));
+            if need_compile && !tiles_done.is_empty() {
+                // Drain in-flight work before a lazy compile so device execution is never hidden
+                // inside compile_ms.
+                let t_sync = Instant::now();
+                self.sync()?;
+                sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
+            }
             compile_ms += self.ensure_tile(t, nch_run)?;
             let slice = &prompt[pos..pos + t as usize];
             // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
@@ -5039,8 +5050,8 @@ mod tests {
         assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_ms_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
-        assert_eq!(find("L0_W_router").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
-        assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("L0_W_rsg").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
+        assert_eq!(find("L0_ahc_W_dn_inj").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(
             step_fp8.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
@@ -5062,7 +5073,7 @@ mod tests {
             step_fp8.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
             0
         );
-        let pf_fp8 = build_q4_prefill_gdn_layer_graph(&fp8_spec, 64, &[]);
+        let pf_fp8 = graphs::build_q4_prefill_gdn_layer_graph(&fp8_spec, 64, &[]);
         assert_eq!(
             pf_fp8.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
             1
@@ -5091,11 +5102,11 @@ mod tests {
             crate::synapse::ffi::SynDataType::Bf16
         );
         assert_eq!(
-            mtp_g.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+            mtp_g.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(),
             fp8_spec.n_layers as usize
         );
         assert_eq!(
-            mtp_g.node_io_views().iter().filter(|n| n.guid == "moe_bf16").count(),
+            mtp_g.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu").count(),
             1
         );
 

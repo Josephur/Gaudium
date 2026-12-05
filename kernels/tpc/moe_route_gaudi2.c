@@ -40,9 +40,9 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define MAXK 12
 
 #ifdef SG
-void main(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K)
+void main(tensor logits, tensor sgl, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K, int flags)
 #else
-void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K)
+void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb, int K, int flags)
 #endif
 {
     const int5 idx = get_index_space_offset();
@@ -79,14 +79,16 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
             float128 pr; pr.v1 = WV[k] * invS; pr.v2 = pr.v1;
             WV[k] = v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(pr)).v1;
         }
-        // dense table
-        for (int b = 0; b < NB; ++b) {
-            float128 d; d.v1 = 0.f; d.v2 = 0.f;
-            for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(ID[2 * b], WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(ID[2 * b + 1], WI[k], WV[k], d.v2); }
-            int5 oc = {128 * b, t, 0, 0, 0};
-            v_bf16_st_tnsr(oc, wd, v_convert_f32_to_bf16_all_b(d));
-            int5 o2 = {64 * b, 0, t, 0, 0};                    // lane j of d.v1 is expert 128 b + 2 j: slot [64 b + j, 0]; d.v2: the odd experts, [.., 1]
-            v_f32_st_tnsr(o2, wd2, d.v1); o2[1] = 1; v_f32_st_tnsr(o2, wd2, d.v2);
+        // dense table (skipped when flags & 1 for routed-only callers that read only ids/w/wb and shared slot E/2)
+        if ((flags & 1) == 0) {
+            for (int b = 0; b < NB; ++b) {
+                float128 d; d.v1 = 0.f; d.v2 = 0.f;
+                for (int k = 0; k < K; ++k) { d.v1 = v_f32_sel_eq_i32_b(ID[2 * b], WI[k], WV[k], d.v1); d.v2 = v_f32_sel_eq_i32_b(ID[2 * b + 1], WI[k], WV[k], d.v2); }
+                int5 oc = {128 * b, t, 0, 0, 0};
+                v_bf16_st_tnsr(oc, wd, v_convert_f32_to_bf16_all_b(d));
+                int5 o2 = {64 * b, 0, t, 0, 0};                    // lane j of d.v1 is expert 128 b + 2 j: slot [64 b + j, 0]; d.v2: the odd experts, [.., 1]
+                v_f32_st_tnsr(o2, wd2, d.v1); o2[1] = 1; v_f32_st_tnsr(o2, wd2, d.v2);
+            }
         }
         {   // the shared expert's block weight in slot [E/2, 0] (the 64 slots from E/2 are padding, so the vector store stays in bounds)
             int5 o2 = {64 * NB, 0, t, 0, 0}; float64 sg = 0.f;
@@ -97,16 +99,21 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
 #endif
             v_f32_st_tnsr(o2, wd2, sg); o2[1] = 1; const float64 z0 = 0.f; v_f32_st_tnsr(o2, wd2, z0);
         }
-        // the K (id, weight) pairs in ascending id: K selection passes over the K broadcast vectors
+        // the K (id, weight) pairs in ascending id, packed into one vector store per output tensor
+        int64 id_out = 0;
+        float64 w_out = 0.f;
         for (int j = 0; j < K; ++j) {
             int64 cur = WI[0];
             for (int k = 1; k < K; ++k) cur = v_i32_min_b(cur, WI[k]);
             float64 ws = 0.f;
             for (int k = 0; k < K; ++k) ws = v_f32_sel_eq_i32_b(WI[k], cur, WV[k], ws);
             for (int k = 0; k < K; ++k) WI[k] = v_i32_sel_eq_i32_b(WI[k], cur, BIG, WI[k]);
-            int5 oc = {j, t, 0, 0, 0};
-            v_i32_st_tnsr(oc, ids, cur); v_f32_st_tnsr(oc, w, ws);     // a full-vector store clipped at the row's end; j ascending, so entry j is final
-            { float128 wp; wp.v1 = ws; wp.v2 = ws; v_bf16_st_tnsr(oc, wb, v_convert_f32_to_bf16_all_b(wp)); }
+            id_out = v_i32_sel_eq_i32_b(lane, j, cur, id_out);
+            w_out = v_f32_sel_eq_i32_b(lane, j, ws, w_out);
         }
+        int5 oc = {0, t, 0, 0, 0};
+        v_i32_st_tnsr(oc, ids, id_out);
+        v_f32_st_tnsr(oc, w, w_out);
+        { float128 wp; wp.v1 = w_out; wp.v2 = w_out; v_bf16_st_tnsr(oc, wb, v_convert_f32_to_bf16_all_b(wp, SW_LINEAR | SW_RHNE)); }
     }
 }

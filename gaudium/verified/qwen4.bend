@@ -2871,3 +2871,118 @@ def q4_tpc_moe_accepts_valid(mp, ap, np):
   %Equal.sym(Bool, Nat.is_le(1n+ap, 1n+ap), True{}, L.nat_le_refl(1n+ap)) : {Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), True{})))) == True{} : Bool}
   %Equal.sym(Nat, Nat.mod(1n+ap, 1n+ap), 0n, q4_mod_self(ap)) : {Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_eq(_, 0n), True{})) == True{} : Bool}
   {==}
+
+# ---- Routed MoE prefill chunk-size gate ----
+
+# Selects a non-zero `chunk_size` for the vendor `moe_bf16` / `moe_hf8` prefill node only when
+# `chunk` is positive, 64-row aligned, does not exceed the tile width `t`, `ne > 0`, and
+# `ceil(t / chunk) <= max_chunks_per_expert` (checked without multiplication overflow as
+# `Nat.div(Nat.sub(t, 1n), chunk) < max_chunks_per_expert`). Returns `0n` (vendor default) otherwise.
+def q4_moe_chunk_size(+t: Nat, +ne: Nat, +chunk: Nat, +max_ratio: Nat) -> Nat:
+  Bool.pick(Nat, Bool.and(Nat.is_gt(ne, 0n), Bool.and(Nat.is_gt(chunk, 0n), Bool.and(Nat.is_le(chunk, t), Bool.and(Nat.is_eq(Nat.mod(chunk, 64n), 0n), Nat.is_lt(Nat.div(Nat.sub(t, 1n), chunk), max_ratio))))), chunk, 0n)
+
+def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
+  match a:
+    case True{}: {==}
+    case False{}: {==}
+
+def q4_moe_chunk_bounds_aux(+ok: Bool, +t: Nat, +ch: Nat, +mr: Nat, h: {Bool.or(Bool.not(ok), Bool.and(Nat.is_le(ch, t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr))) == True{} : Bool}) -> {Bool.or(Bool.not(Nat.is_gt(Bool.pick(Nat, ok, ch, 0n), 0n)), Bool.and(Nat.is_le(Bool.pick(Nat, ok, ch, 0n), t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), Bool.pick(Nat, ok, ch, 0n)), mr))) == True{} : Bool}:
+  match ok:
+    case True{}:
+      match ch:
+        case 0n: {==}
+        case 1n+cp: h
+    case False{}:
+      {==}
+
+def q4_moe_chunk_aligned_aux(+ok: Bool, +ch: Nat, h: {Bool.or(Bool.not(ok), Nat.is_eq(Nat.mod(ch, 64n), 0n)) == True{} : Bool}) -> {Bool.or(Bool.not(Nat.is_gt(Bool.pick(Nat, ok, ch, 0n), 0n)), Nat.is_eq(Nat.mod(Bool.pick(Nat, ok, ch, 0n), 64n), 0n)) == True{} : Bool}:
+  match ok:
+    case True{}:
+      match ch:
+        case 0n: {==}
+        case 1n+cp: h
+    case False{}:
+      {==}
+
+# promise: whenever q4_moe_chunk_size returns a non-zero chunk c, c <= t and ceil(t / c) <= max_ratio (checked as (t - 1) / c < max_ratio).
+# harm: a chunk larger than the tile or splitting a tile into too many chunks per expert overflows the vendor MoE kernel and zeroes outputs.
+# catches: dropping the chunk <= t or (t - 1) / chunk < max_ratio guard from q4_moe_chunk_size
+law q4_moe_chunk_bounds:
+  for +t: Nat
+  for +ne: Nat
+  for +ch: Nat
+  for +mr: Nat
+  {Bool.or(Bool.not(Nat.is_gt(q4_moe_chunk_size(t, ne, ch, mr), 0n)), Bool.and(Nat.is_le(q4_moe_chunk_size(t, ne, ch, mr), t), Nat.is_lt(Nat.div(Nat.sub(t, 1n), q4_moe_chunk_size(t, ne, ch, mr)), mr))) == True{} : Bool}
+
+def q4_moe_chunk_bounds(t, ne, ch, mr):
+  +t1 = Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr)
+  +t2 = Bool.and(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1)
+  +t3 = Bool.and(Nat.is_le(ch, t), t2)
+  +t4 = Bool.and(Nat.is_gt(ch, 0n), t3)
+  +ok = Bool.and(Nat.is_gt(ne, 0n), t4)
+  +hle = q4_and_imp_r(Nat.is_gt(ne, 0n), t4, Nat.is_le(ch, t),
+         q4_and_imp_r(Nat.is_gt(ch, 0n), t3, Nat.is_le(ch, t),
+         q4_and_imp_l(Nat.is_le(ch, t), t2)))
+  +hmr = q4_and_imp_r(Nat.is_gt(ne, 0n), t4, t1,
+         q4_and_imp_r(Nat.is_gt(ch, 0n), t3, t1,
+         q4_and_imp_r(Nat.is_le(ch, t), t2, t1,
+         q4_and_imp_r(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1, t1,
+         q4_imp_refl(t1)))))
+  +hboth = q4_imp_both(ok, Nat.is_le(ch, t), t1, hle, hmr)
+  q4_moe_chunk_bounds_aux(ok, t, ch, mr, hboth)
+
+# promise: whenever q4_moe_chunk_size returns a non-zero chunk c, c is an exact multiple of 64.
+# harm: unaligned MoE chunk sizes misalign MME/TPC tiles inside the vendor MoE node.
+# catches: dropping the mod 64 alignment check from q4_moe_chunk_size
+law q4_moe_chunk_aligned:
+  for +t: Nat
+  for +ne: Nat
+  for +ch: Nat
+  for +mr: Nat
+  {Bool.or(Bool.not(Nat.is_gt(q4_moe_chunk_size(t, ne, ch, mr), 0n)), Nat.is_eq(Nat.mod(q4_moe_chunk_size(t, ne, ch, mr), 64n), 0n)) == True{} : Bool}
+
+def q4_moe_chunk_aligned(t, ne, ch, mr):
+  +t1 = Nat.is_lt(Nat.div(Nat.sub(t, 1n), ch), mr)
+  +t2 = Bool.and(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1)
+  +t3 = Bool.and(Nat.is_le(ch, t), t2)
+  +t4 = Bool.and(Nat.is_gt(ch, 0n), t3)
+  +ok = Bool.and(Nat.is_gt(ne, 0n), t4)
+  +hal = q4_and_imp_r(Nat.is_gt(ne, 0n), t4, Nat.is_eq(Nat.mod(ch, 64n), 0n),
+         q4_and_imp_r(Nat.is_gt(ch, 0n), t3, Nat.is_eq(Nat.mod(ch, 64n), 0n),
+         q4_and_imp_r(Nat.is_le(ch, t), t2, Nat.is_eq(Nat.mod(ch, 64n), 0n),
+         q4_and_imp_l(Nat.is_eq(Nat.mod(ch, 64n), 0n), t1))))
+  q4_moe_chunk_aligned_aux(ok, ch, hal)
+
+# promise: with zero routed experts, q4_moe_chunk_size returns 0 (vendor default).
+# harm: passing a non-zero custom chunk size for an empty expert table would configure an invalid MoE node.
+# catches: dropping Nat.is_gt(ne, 0n) from q4_moe_chunk_size
+law q4_moe_chunk_requires_experts:
+  for +t: Nat
+  for +ch: Nat
+  for +mr: Nat
+  {q4_moe_chunk_size(t, 0n, ch, mr) == 0n : Nat}
+
+def q4_moe_chunk_requires_experts(t, ch, mr):
+  {==}
+
+def q4_div_pred_self(+bp: Nat) -> {Nat.div(bp, 1n+bp) == 0n : Nat}:
+  L.nat_div_split(0n, bp, bp, L.nat_lt_succ_self(bp))
+
+# promise: when tile width equals a positive 64-aligned chunk size and experts and max_ratio are positive, q4_moe_chunk_size returns that chunk size.
+# harm: an overly strict gate (such as constant 0) would silently disable chunk tuning on every prefill tile.
+# catches: constant 0n returned by q4_moe_chunk_size
+law q4_moe_chunk_accepts_valid:
+  for +k: Nat
+  for +np: Nat
+  for +mp: Nat
+  {q4_moe_chunk_size(Nat.mul(1n+k, 64n), 1n+np, Nat.mul(1n+k, 64n), 1n+mp) == Nat.mul(1n+k, 64n) : Nat}
+
+def q4_moe_chunk_accepts_valid(k, np, mp):
+  +cp = Nat.add(63n, Nat.mul(k, 64n))
+  +hle = L.nat_le_refl(1n+cp)
+  +hmod = L.nat_mod_mul(1n+k, 63n)
+  +hdiv = q4_div_pred_self(cp)
+  %Equal.sym(Bool, Nat.is_le(1n+cp, 1n+cp), True{}, hle) : {Bool.pick(Nat, Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+cp, 64n), 0n), Nat.is_lt(Nat.div(cp, 1n+cp), 1n+mp))), 1n+cp, 0n) == 1n+cp : Nat}
+  %Equal.sym(Nat, Nat.mod(1n+cp, 64n), 0n, hmod) : {Bool.pick(Nat, Bool.and(Nat.is_eq(_, 0n), Nat.is_lt(Nat.div(cp, 1n+cp), 1n+mp)), 1n+cp, 0n) == 1n+cp : Nat}
+  %Equal.sym(Nat, Nat.div(cp, 1n+cp), 0n, hdiv) : {Bool.pick(Nat, Nat.is_lt(_, 1n+mp), 1n+cp, 0n) == 1n+cp : Nat}
+  {==}

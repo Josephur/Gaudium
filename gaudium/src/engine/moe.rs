@@ -163,6 +163,11 @@ const MOE_FLAGS_CALC_AMAX: u32 = 1 << 2;
 
 /// Most rows one expert-select node carries in a decode-step pass (see the module docs).
 pub const MOE_GROUP_ROWS: u64 = 8;
+/// Preferred chunk size for Qwen4-MoE prefill `moe_bf16` / `moe_hf8` passes (validated through
+/// `verified::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
+pub const Q4_MOE_PREFILL_CHUNK: u64 = 512;
+/// Upper bound on `ceil(rows / chunk_size)` per expert for Qwen4-MoE vendor MoE chunking.
+pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 8;
 
 /// The `ne` experts of one stacked persistent tensor `{d0, d1, ne}` as per-expert views
 /// `{d0, d1}`: a split along the expert axis and a reshape each (workspace intermediates the
@@ -532,11 +537,28 @@ fn append_routed_experts(
             (ids, Vec::new())
         };
         let ex = if packed { &own } else { &experts };
+        let n_exp = (ex.len() / 2) as u64;
+        let chunk_size = if spec.family == ModelFamily::Qwen4Moe
+            && !packed
+            && !stage
+            && group_rows == 0
+        {
+            crate::verified::q4_moe_chunk_size(
+                rows,
+                n_exp,
+                Q4_MOE_PREFILL_CHUNK,
+                Q4_MOE_MAX_CHUNKS_PER_EXPERT,
+            ) as u32
+        } else {
+            0
+        };
         let mp = MoeParamsV4 {
             activation: MOE_ACTIVATION_MODE_SILU,
             experts_min: 0,
-            experts_max: (ex.len() / 2) as u32 - 1,
+            experts_max: n_exp as u32 - 1,
             flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
+            total_experts: if chunk_size > 0 { n_exp as u32 } else { 0 },
+            chunk_size,
             ..MoeParamsV4::default()
         };
         let mut inputs = vec![h, ids, w];
@@ -812,11 +834,23 @@ fn append_routed_experts_fp8(
         gb.op_split(format!("{lpfx}rx_rwb_sp"), rwb, &rwbs, 1);
         (xs, rids, rwbs, outs)
     };
+    let chunk_size = if spec.family == ModelFamily::Qwen4Moe && group_rows == 0 {
+        crate::verified::q4_moe_chunk_size(
+            t,
+            ne,
+            Q4_MOE_PREFILL_CHUNK,
+            Q4_MOE_MAX_CHUNKS_PER_EXPERT,
+        ) as u32
+    } else {
+        0
+    };
     let mp = MoeParamsV4 {
         activation: MOE_ACTIVATION_MODE_SILU,
         experts_min: 0,
         experts_max: (ne - 1) as u32,
         flags: MOE_FLAGS_FUSED_GEMM | MOE_FLAGS_PERMUTED_WEIGHTS,
+        total_experts: if chunk_size > 0 { ne as u32 } else { 0 },
+        chunk_size,
         ..Default::default()
     };
     for i in 0..n_groups as usize {
@@ -1054,23 +1088,53 @@ pub(crate) fn append_moe_sublayer_with(
         }
     };
 
-    let gate = lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate"));
-    let up = lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up"));
-
-    // Router and shared-expert gate logits, in the model dtype, from the unquantised rows.
-    let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
-    let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
+    let fuse_q4_trunk = spec.family == ModelFamily::Qwen4Moe && wpfx.starts_with('L') && use_interm;
+    let (gate, up, rl, sgl) = if fuse_q4_trunk && !gb.fp8_weights() {
+        // One fused BF16 GEMM for shared gate + up + router + shared-gate logits on the same h2.
+        let gurs = lin(
+            gb,
+            h2,
+            &format!("{wpfx}W_gurs"),
+            hid,
+            2 * inter + ne + 1,
+            &format!("{lpfx}gurs"),
+        );
+        let gate = gb.add_intermediate(format!("{lpfx}gate"), SynDataType::Bf16, &[inter, t]);
+        let up = gb.add_intermediate(format!("{lpfx}up"), SynDataType::Bf16, &[inter, t]);
+        let rl = gb.add_intermediate(format!("{lpfx}rlogit"), SynDataType::Bf16, &[ne, t]);
+        let sgl = gb.add_intermediate(format!("{lpfx}sgl"), SynDataType::Bf16, &[1, t]);
+        gb.op_split(format!("{lpfx}gurs_sp"), gurs, &[gate, up, rl, sgl], 0);
+        (gate, up, rl, sgl)
+    } else if fuse_q4_trunk {
+        // FP8 trunk: one fused FP8 GEMM for shared gate + up, one fused BF16 GEMM for router + sgate.
+        let gu = lin(gb, h2, &format!("{wpfx}W_gu"), hid, 2 * inter, &format!("{lpfx}gu"));
+        let gate = gb.add_intermediate(format!("{lpfx}gate"), SynDataType::Bf16, &[inter, t]);
+        let up = gb.add_intermediate(format!("{lpfx}up"), SynDataType::Bf16, &[inter, t]);
+        gb.op_split(format!("{lpfx}gu_sp"), gu, &[gate, up], 0);
+        let rsg = lin(gb, h2, &format!("{wpfx}W_rsg"), hid, ne + 1, &format!("{lpfx}rsg"));
+        let rl = gb.add_intermediate(format!("{lpfx}rlogit"), SynDataType::Bf16, &[ne, t]);
+        let sgl = gb.add_intermediate(format!("{lpfx}sgl"), SynDataType::Bf16, &[1, t]);
+        gb.op_split(format!("{lpfx}rsg_sp"), rsg, &[rl, sgl], 0);
+        (gate, up, rl, sgl)
+    } else {
+        let gate = lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate"));
+        let up = lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up"));
+        let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
+        let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
+        (gate, up, rl, sgl)
+    };
     let rid = buf(gb, format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
     let rw = buf(gb, format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
     let rwd = buf(gb, format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
     let rw2 = buf(gb, format!("{lpfx}rw2"), SynDataType::Float, &[ne / 2 + 64, 2, t]);
     let rwb = buf(gb, format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
+    let route_flags = u32_params(&[if routed { 1u32 } else { 0u32 }]);
     gb.add_node(
         "gaudium_moe_route",
         format!("{lpfx}route"),
         &[rl, sgl],
         &[rid, rw, rwd, rw2, rwb],
-        &[],
+        &route_flags,
     );
 
     // m = silu(g) * u * w per selected block, zeros elsewhere. Dense-masked: block 0 = expert 0.

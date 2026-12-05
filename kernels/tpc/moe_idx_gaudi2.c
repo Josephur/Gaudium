@@ -14,13 +14,23 @@
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) \
     v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
-#define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
-    _r = MOVDG_ALL(_a, 1, 2, 3, 0, _a); _a = _a + _r; \
-    _r = MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a = _a + _r; \
-    _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
+// Reduce the 4 dual groups of one vector into every dual group (same tree order as REDUCE64).
+#define RED_DG(a) ({ float64 _a = (a); \
+    _a = _a + MOVDG_ALL(_a, 1, 0, 3, 2, _a); \
+    _a = _a + MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a; })
+// Pack 4 row partial sums into DG0..DG3 and run the 4 intra-DG shuffles once for all 4 rows.
+#define REDUCE4_DG(a0, a1, a2, a3, P8, P4, P2, P1) ({ \
+    float64 _p  = RED_DG(a0); \
+    float64 _r1 = RED_DG(a1); \
+    float64 _r2 = RED_DG(a2); \
+    float64 _r3 = RED_DG(a3); \
+    _p = v_f32_mov_dual_group_all_b(_r1, 0xFFFFFFFF, 0, 1, 0, 0, MkWrA(0b00, 0b11, 0b00, 0b00), _p); \
+    _p = v_f32_mov_dual_group_all_b(_r2, 0xFFFFFFFF, 0, 0, 2, 0, MkWrA(0b00, 0b00, 0b11, 0b00), _p); \
+    _p = v_f32_mov_dual_group_all_b(_r3, 0xFFFFFFFF, 0, 0, 0, 3, MkWrA(0b00, 0b00, 0b00, 0b11), _p); \
+    _p = _p + v_f32_shuffle_b(_p, P8, 0, _p); \
+    _p = _p + v_f32_shuffle_b(_p, P4, 0, _p); \
+    _p = _p + v_f32_shuffle_b(_p, P2, 0, _p); \
+    _p = _p + v_f32_shuffle_b(_p, P1, 0, _p); _p; })
 
 static inline uchar256 xor_pat(uchar256 l16, int s)
 {
@@ -49,7 +59,7 @@ void main(tensor x, tensor rid, tensor ew12, tensor act)
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16  = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
-    const int64 lane = (int64)read_lane_id_4b_b();
+    const int64 lane16 = (int64)read_lane_id_4b_b() & 15;
 
     int loaded_t = -1;
     for (int t = off[2]; t < off[2] + sz[2]; ++t) {
@@ -70,7 +80,7 @@ void main(tensor x, tensor rid, tensor ew12, tensor act)
                 }
                 float64 gv = 0.f;
                 float64 uv = 0.f;
-                for (int r = 0; r < 64; r += 4) {
+                for (int r = 0; r < 16; ++r) {
                     const int rg0 = rbase + r;
                     const int ru0 = EF + rg0;
                     float128 ag0 = {0}, ag1 = {0}, ag2 = {0}, ag3 = {0};
@@ -79,10 +89,10 @@ void main(tensor x, tensor rid, tensor ew12, tensor act)
                     for (int j = 0; j < NB; j += 2) {
                         const bfloat128 x0 = XV[j];
                         const bfloat128 x1 = XV[j + 1];
-                        const minifloat256 wg0 = v_f8_ld_tnsr_b(((int5){128 * j, rg0,     e, 0, 0}), ew12);
-                        const minifloat256 wg1 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 1, e, 0, 0}), ew12);
-                        const minifloat256 wg2 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 2, e, 0, 0}), ew12);
-                        const minifloat256 wg3 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 3, e, 0, 0}), ew12);
+                        const minifloat256 wg0 = v_f8_ld_tnsr_b(((int5){128 * j, rg0,      e, 0, 0}), ew12);
+                        const minifloat256 wg1 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 16, e, 0, 0}), ew12);
+                        const minifloat256 wg2 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 32, e, 0, 0}), ew12);
+                        const minifloat256 wg3 = v_f8_ld_tnsr_b(((int5){128 * j, rg0 + 48, e, 0, 0}), ew12);
                         const bfloat256 bg0 = v_convert_f8_to_bf16_all_b(wg0, SW_LINEAR);
                         const bfloat256 bg1 = v_convert_f8_to_bf16_all_b(wg1, SW_LINEAR);
                         const bfloat256 bg2 = v_convert_f8_to_bf16_all_b(wg2, SW_LINEAR);
@@ -92,10 +102,10 @@ void main(tensor x, tensor rid, tensor ew12, tensor act)
                         ag2 = v_bf16_mac_acc32_b(bg2.v1, x0, ag2); ag2 = v_bf16_mac_acc32_b(bg2.v2, x1, ag2);
                         ag3 = v_bf16_mac_acc32_b(bg3.v1, x0, ag3); ag3 = v_bf16_mac_acc32_b(bg3.v2, x1, ag3);
 
-                        const minifloat256 wu0 = v_f8_ld_tnsr_b(((int5){128 * j, ru0,     e, 0, 0}), ew12);
-                        const minifloat256 wu1 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 1, e, 0, 0}), ew12);
-                        const minifloat256 wu2 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 2, e, 0, 0}), ew12);
-                        const minifloat256 wu3 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 3, e, 0, 0}), ew12);
+                        const minifloat256 wu0 = v_f8_ld_tnsr_b(((int5){128 * j, ru0,      e, 0, 0}), ew12);
+                        const minifloat256 wu1 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 16, e, 0, 0}), ew12);
+                        const minifloat256 wu2 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 32, e, 0, 0}), ew12);
+                        const minifloat256 wu3 = v_f8_ld_tnsr_b(((int5){128 * j, ru0 + 48, e, 0, 0}), ew12);
                         const bfloat256 bu0 = v_convert_f8_to_bf16_all_b(wu0, SW_LINEAR);
                         const bfloat256 bu1 = v_convert_f8_to_bf16_all_b(wu1, SW_LINEAR);
                         const bfloat256 bu2 = v_convert_f8_to_bf16_all_b(wu2, SW_LINEAR);
@@ -108,42 +118,34 @@ void main(tensor x, tensor rid, tensor ew12, tensor act)
 #else
                     for (int j = 0; j < NB; ++j) {
                         const bfloat128 xv = XV[j];
-                        const bfloat128 wg0 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0,     e, 0, 0}), ew12);
-                        const bfloat128 wg1 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 1, e, 0, 0}), ew12);
-                        const bfloat128 wg2 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 2, e, 0, 0}), ew12);
-                        const bfloat128 wg3 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 3, e, 0, 0}), ew12);
+                        const bfloat128 wg0 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0,      e, 0, 0}), ew12);
+                        const bfloat128 wg1 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 16, e, 0, 0}), ew12);
+                        const bfloat128 wg2 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 32, e, 0, 0}), ew12);
+                        const bfloat128 wg3 = v_bf16_ld_tnsr_b(((int5){128 * j, rg0 + 48, e, 0, 0}), ew12);
                         ag0 = v_bf16_mac_acc32_b(wg0, xv, ag0);
                         ag1 = v_bf16_mac_acc32_b(wg1, xv, ag1);
                         ag2 = v_bf16_mac_acc32_b(wg2, xv, ag2);
                         ag3 = v_bf16_mac_acc32_b(wg3, xv, ag3);
 
-                        const bfloat128 wu0 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0,     e, 0, 0}), ew12);
-                        const bfloat128 wu1 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 1, e, 0, 0}), ew12);
-                        const bfloat128 wu2 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 2, e, 0, 0}), ew12);
-                        const bfloat128 wu3 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 3, e, 0, 0}), ew12);
+                        const bfloat128 wu0 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0,      e, 0, 0}), ew12);
+                        const bfloat128 wu1 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 16, e, 0, 0}), ew12);
+                        const bfloat128 wu2 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 32, e, 0, 0}), ew12);
+                        const bfloat128 wu3 = v_bf16_ld_tnsr_b(((int5){128 * j, ru0 + 48, e, 0, 0}), ew12);
                         au0 = v_bf16_mac_acc32_b(wu0, xv, au0);
                         au1 = v_bf16_mac_acc32_b(wu1, xv, au1);
                         au2 = v_bf16_mac_acc32_b(wu2, xv, au2);
                         au3 = v_bf16_mac_acc32_b(wu3, xv, au3);
                     }
 #endif
-                    const float64 sg0 = REDUCE64(ag0.v1 + ag0.v2, P8, P4, P2, P1);
-                    const float64 sg1 = REDUCE64(ag1.v1 + ag1.v2, P8, P4, P2, P1);
-                    const float64 sg2 = REDUCE64(ag2.v1 + ag2.v2, P8, P4, P2, P1);
-                    const float64 sg3 = REDUCE64(ag3.v1 + ag3.v2, P8, P4, P2, P1);
-                    gv = v_f32_sel_eq_i32_b(lane, r,     sg0, gv);
-                    gv = v_f32_sel_eq_i32_b(lane, r + 1, sg1, gv);
-                    gv = v_f32_sel_eq_i32_b(lane, r + 2, sg2, gv);
-                    gv = v_f32_sel_eq_i32_b(lane, r + 3, sg3, gv);
+                    const float64 sg = REDUCE4_DG(
+                        ag0.v1 + ag0.v2, ag1.v1 + ag1.v2, ag2.v1 + ag2.v2, ag3.v1 + ag3.v2,
+                        P8, P4, P2, P1);
+                    gv = v_f32_sel_eq_i32_b(lane16, r, sg, gv);
 
-                    const float64 su0 = REDUCE64(au0.v1 + au0.v2, P8, P4, P2, P1);
-                    const float64 su1 = REDUCE64(au1.v1 + au1.v2, P8, P4, P2, P1);
-                    const float64 su2 = REDUCE64(au2.v1 + au2.v2, P8, P4, P2, P1);
-                    const float64 su3 = REDUCE64(au3.v1 + au3.v2, P8, P4, P2, P1);
-                    uv = v_f32_sel_eq_i32_b(lane, r,     su0, uv);
-                    uv = v_f32_sel_eq_i32_b(lane, r + 1, su1, uv);
-                    uv = v_f32_sel_eq_i32_b(lane, r + 2, su2, uv);
-                    uv = v_f32_sel_eq_i32_b(lane, r + 3, su3, uv);
+                    const float64 su = REDUCE4_DG(
+                        au0.v1 + au0.v2, au1.v1 + au1.v2, au2.v1 + au2.v2, au3.v1 + au3.v2,
+                        P8, P4, P2, P1);
+                    uv = v_f32_sel_eq_i32_b(lane16, r, su, uv);
                 }
 #ifdef FP8
                 gv = gv * v_f32_ld_tnsr_b(((int5){rbase,      e, 0, 0, 0}), s12);
@@ -176,7 +178,7 @@ void main(tensor act, tensor rid, tensor ew3, tensor yp)
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16  = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
-    const int64 lane = (int64)read_lane_id_4b_b();
+    const int64 lane16 = (int64)read_lane_id_4b_b() & 15;
 
     for (int t = off[2]; t < off[2] + sz[2]; ++t) {
         for (int k = off[1]; k < off[1] + sz[1]; ++k) {
@@ -197,17 +199,17 @@ void main(tensor act, tensor rid, tensor ew3, tensor yp)
             for (int b = off[0]; b < off[0] + sz[0]; ++b) {
                 const int rbase = 64 * b;
                 float64 yv = 0.f;
-                for (int r = 0; r < 64; r += 4) {
+                for (int r = 0; r < 16; ++r) {
                     const int r0 = rbase + r;
                     float128 ay0 = {0}, ay1 = {0}, ay2 = {0}, ay3 = {0};
 #ifdef FP8
                     for (int j = 0; j < NB; j += 2) {
                         const bfloat128 a0 = AV[j];
                         const bfloat128 a1 = AV[j + 1];
-                        const minifloat256 w0 = v_f8_ld_tnsr_b(((int5){128 * j, r0,     e, 0, 0}), ew3);
-                        const minifloat256 w1 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 1, e, 0, 0}), ew3);
-                        const minifloat256 w2 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 2, e, 0, 0}), ew3);
-                        const minifloat256 w3 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 3, e, 0, 0}), ew3);
+                        const minifloat256 w0 = v_f8_ld_tnsr_b(((int5){128 * j, r0,      e, 0, 0}), ew3);
+                        const minifloat256 w1 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 16, e, 0, 0}), ew3);
+                        const minifloat256 w2 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 32, e, 0, 0}), ew3);
+                        const minifloat256 w3 = v_f8_ld_tnsr_b(((int5){128 * j, r0 + 48, e, 0, 0}), ew3);
                         const bfloat256 b0 = v_convert_f8_to_bf16_all_b(w0, SW_LINEAR);
                         const bfloat256 b1 = v_convert_f8_to_bf16_all_b(w1, SW_LINEAR);
                         const bfloat256 b2 = v_convert_f8_to_bf16_all_b(w2, SW_LINEAR);
@@ -220,24 +222,20 @@ void main(tensor act, tensor rid, tensor ew3, tensor yp)
 #else
                     for (int j = 0; j < NB; ++j) {
                         const bfloat128 av = AV[j];
-                        const bfloat128 w0 = v_bf16_ld_tnsr_b(((int5){128 * j, r0,     e, 0, 0}), ew3);
-                        const bfloat128 w1 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 1, e, 0, 0}), ew3);
-                        const bfloat128 w2 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 2, e, 0, 0}), ew3);
-                        const bfloat128 w3 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 3, e, 0, 0}), ew3);
+                        const bfloat128 w0 = v_bf16_ld_tnsr_b(((int5){128 * j, r0,      e, 0, 0}), ew3);
+                        const bfloat128 w1 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 16, e, 0, 0}), ew3);
+                        const bfloat128 w2 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 32, e, 0, 0}), ew3);
+                        const bfloat128 w3 = v_bf16_ld_tnsr_b(((int5){128 * j, r0 + 48, e, 0, 0}), ew3);
                         ay0 = v_bf16_mac_acc32_b(w0, av, ay0);
                         ay1 = v_bf16_mac_acc32_b(w1, av, ay1);
                         ay2 = v_bf16_mac_acc32_b(w2, av, ay2);
                         ay3 = v_bf16_mac_acc32_b(w3, av, ay3);
                     }
 #endif
-                    const float64 s0 = REDUCE64(ay0.v1 + ay0.v2, P8, P4, P2, P1);
-                    const float64 s1 = REDUCE64(ay1.v1 + ay1.v2, P8, P4, P2, P1);
-                    const float64 s2 = REDUCE64(ay2.v1 + ay2.v2, P8, P4, P2, P1);
-                    const float64 s3v = REDUCE64(ay3.v1 + ay3.v2, P8, P4, P2, P1);
-                    yv = v_f32_sel_eq_i32_b(lane, r,     s0,  yv);
-                    yv = v_f32_sel_eq_i32_b(lane, r + 1, s1,  yv);
-                    yv = v_f32_sel_eq_i32_b(lane, r + 2, s2,  yv);
-                    yv = v_f32_sel_eq_i32_b(lane, r + 3, s3v, yv);
+                    const float64 sy = REDUCE4_DG(
+                        ay0.v1 + ay0.v2, ay1.v1 + ay1.v2, ay2.v1 + ay2.v2, ay3.v1 + ay3.v2,
+                        P8, P4, P2, P1);
+                    yv = v_f32_sel_eq_i32_b(lane16, r, sy, yv);
                 }
 #ifdef FP8
                 yv = yv * v_f32_ld_tnsr_b(((int5){rbase, e, 0, 0, 0}), s3);
