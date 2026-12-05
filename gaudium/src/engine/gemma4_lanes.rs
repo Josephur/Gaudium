@@ -2190,12 +2190,20 @@ mod tests {
                 false,
             ));
         }
-        // Tight boundary rings remain pinned in Rust tests for plain/DFlash and Assistant.
+        // Tight boundary rings remain pinned in Rust tests for plain/DFlash and Assistant
+        // (`ring >= window + max(max_rows, 1) - 1` vs `ring >= window + max_rows + 1`).
         assert!(crate::verified::g4l_ring_ok(512, 512, 1, false, G4_MAX_RING));
-        assert!(crate::verified::g4l_ring_ok(513, 512, 1, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(511, 512, 1, false, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(768, 512, 256, false, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(514, 512, 1, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(513, 512, 1, true, G4_MAX_RING));
         assert!(!crate::verified::g4l_ring_ok(512, 512, 1, true, G4_MAX_RING));
-        assert!(crate::verified::g4l_ring_ok(256, 252, 4, true, G4_MAX_RING));
-        assert!(!crate::verified::g4l_ring_ok(255, 252, 4, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(257, 252, 4, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(256, 252, 4, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(513, 512, 0, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(512, 512, 0, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(1024, 512, 5, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(2048, 1024, 5, true, G4_MAX_RING));
         assert!(crate::verified::g4l_lanes_allowed(
             false,
             crate::verified::G4LaneDrafter::G4LdNone
@@ -2676,8 +2684,28 @@ mod tests {
     #[test]
     fn verified_ring_and_norm_edge_cases_match_contracts() {
         assert!(crate::verified::g4l_ring_ok(512, 512, 1, false, 512));
+        assert!(!crate::verified::g4l_ring_ok(513, 512, 1, false, 512));
+        assert!(crate::verified::g4l_ring_ok(514, 512, 1, true, 514));
+        assert!(!crate::verified::g4l_ring_ok(514, 512, 1, true, 513));
         assert!(!crate::verified::g4l_ring_ok(512, 512, 1, true, 512));
-        assert!(crate::verified::g4l_norm_allowed(1, true, false, true));
+        for bi in [false, true] {
+            assert!(crate::verified::g4l_norm_allowed(1, true, bi, true));
+            for fs in [false, true] {
+                assert!(crate::verified::g4l_norm_allowed(1, false, bi, fs));
+            }
+        }
         assert!(crate::verified::g4l_norm_allowed(2, false, true, false));
+        assert!(crate::verified::g4l_job_exclusive(true, false));
+        assert!(crate::verified::g4l_job_exclusive(false, true));
+        assert!(crate::verified::g4l_job_exclusive(true, true));
+        assert!(!crate::verified::g4l_job_exclusive(false, false));
+        assert!(crate::verified::g4l_lanes_allowed(
+            false,
+            crate::verified::G4LaneDrafter::G4LdAssist
+        ));
+        assert!(crate::verified::g4l_lanes_allowed(
+            false,
+            crate::verified::G4LaneDrafter::G4LdDFlash
+        ));
     }
 }

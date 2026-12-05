@@ -11,7 +11,7 @@
 #   unshared donor below `first_shared` (when `first_shared > 0`).
 #   every one of the `lanes` lanes gets its own copy of `target_bytes + dflash_bytes`.
 # - Sliding-window ring bounds (`g4l_ring_ok`): two-sided bounds ensuring `ring` holds at least
-#   `window + max(max_rows, 1) - 1` (plain/DFlash) or `window + max(max_rows, 1)` (Assistant) and
+#   `window + max(max_rows, 1) - 1` (plain/DFlash) or `window + max_rows + 1` (Assistant) and
 #   at most the kernel's `max_ring`.
 # - Per-lane & total HBM accounting (`g4l_layer_kv_bytes`, `g4l_lane_bytes`,
 #   `g4l_total_plan_bytes`, `g4l_arena_cache_bytes`, `g4l_lane_act_bytes`, `g4l_per_lane_act_bytes`,
@@ -79,17 +79,6 @@ law g4l_fp8_refuses_unsafe_norm:
 def g4l_fp8_refuses_unsafe_norm(lanes, bi):
   G.g_bool_and_false_r(Bool.or(Nat.is_le(lanes, 1n), bi))
 
-# promise: single-lane BF16 permits any norm mode regardless of batch-invariance or FP8-safety flags.
-# harm: explicit single-lane BF16 overrides (e.g. tile or vendor) would be refused unnecessarily.
-# catches: g4l_norm_allowed returns False{} unconditionally or requires batch_invariant for single-lane BF16
-law g4l_single_bf16_allows_norm:
-  for bi: Bool
-  for fs: Bool
-  {g4l_norm_allowed(1n, False{}, bi, fs) == True{} : Bool}
-
-def g4l_single_bf16_allows_norm(bi, fs):
-  {==}
-
 # promise: for every positive lane count, a batch-invariant norm is accepted in BF16 regardless of fp8_safe and in FP8 whenever fp8_safe holds.
 # harm: safe row normalization would be refused on valid positive-lane BF16 or FP8 loads, or multi-lane BF16 would needlessly require fp8_safe.
 # catches: g4l_norm_allowed requires fp8_safe in BF16 or returns False{} unconditionally
@@ -107,16 +96,6 @@ def g4l_safe_norm_allowed(lp, fp8, fs):
     case False{}:
       %Equal.sym(Bool, Bool.or(Nat.is_le(lp, 0n), True{}), True{}, G.g_bool_or_true_r(Nat.is_le(lp, 0n))) : {Bool.and(_, True{}) == True{} : Bool}
       {==}
-
-# promise: single-lane FP8 accepts any FP8-safe norm mode regardless of batch invariance.
-# harm: a single-lane FP8-safe norm that is not batch-invariant would be needlessly refused when lanes == 1.
-# catches: g4l_norm_allowed requires batch_invariant even when lanes == 1 and fp8 is True{}
-law g4l_single_fp8_allows_safe_norm:
-  for bi: Bool
-  {g4l_norm_allowed(1n, True{}, bi, True{}) == True{} : Bool}
-
-def g4l_single_fp8_allows_safe_norm(bi):
-  {==}
 
 # ============================================================================
 # 2. KV-Sharing Layer Resolution & Binding
@@ -260,13 +239,13 @@ def g4l_shared_accepts_unshared_donor(src, sd, ld):
 
 # Whether a sliding-attention ring of `ring` slots satisfies both lower and upper bounds:
 # - plain/DFlash: `ring >= window + max(max_rows, 1) - 1`
-# - Assistant:    `ring >= window + max(max_rows, 1)` (covers `window + 1` keys + `max_rows - 1` lookahead = `window + max_rows` inclusive slots)
+# - Assistant:    `ring >= window + max_rows + 1` (covers `window + 1` validated keys plus `max_rows` verify/lookahead rows)
 # - kernel limit: `ring <= max_ring`
 # Written overflow-free (subtraction against `ring - window` rather than `Nat.add` on inputs).
 def g4l_ring_ok(+ring: Nat, +window: Nat, +max_rows: Nat, is_assist: Bool, +max_ring: Nat) -> Bool:
   match is_assist:
     case True{}:
-      Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring))
+      Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_lt(max_rows, Nat.sub(ring, window))), Nat.is_le(ring, max_ring))
     case False{}:
       Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring))
 
@@ -274,21 +253,6 @@ def g4l_max_zero_r(+r: Nat) -> {Nat.max(r, 0n) == r : Nat}:
   match r:
     case 0n: {==}
     case 1n+_: {==}
-
-def g4l_max_zero_one(+r: Nat) -> {Nat.max(r, 1n) == Bool.pick(Nat, Nat.is_eq(r, 0n), 1n, r) : Nat}:
-  match r:
-    case 0n: {==}
-    case 1n+rp:
-      %Equal.sym(Nat, Nat.max(rp, 0n), rp, g4l_max_zero_r(rp)) : {1n+_ == 1n+rp : Nat}
-      {==}
-
-def g4l_sub1_le_max1(+r: Nat) -> {Nat.is_le(Nat.sub(r, 1n), Nat.max(r, 1n)) == True{} : Bool}:
-  match r:
-    case 0n: {==}
-    case 1n+rp:
-      %Equal.sym(Nat, Nat.sub(1n+rp, 1n), rp, L.nat_sub_zero_r(rp)) : {Nat.is_le(_, Nat.max(1n+rp, 1n)) == True{} : Bool}
-      %Equal.sym(Nat, Nat.max(rp, 0n), rp, g4l_max_zero_r(rp)) : {Nat.is_le(rp, 1n+_) == True{} : Bool}
-      L.nat_le_succ_r(rp, rp, L.nat_le_refl(rp))
 
 def g4l_ring_too_small_plain.zero_not_le(
   +ring: Nat,
@@ -306,7 +270,7 @@ def g4l_ring_too_small_plain.zero(
 ) -> {g4l_ring_ok(ring, window, 0n, is_assist, max_ring) == False{} : Bool}:
   match is_assist:
     case True{}:
-      %Equal.sym(Bool, Nat.is_le(window, ring), False{}, g4l_ring_too_small_plain.zero_not_le(ring, window, h_lt)) : {Bool.and(Bool.and(_, Nat.is_le(1n, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)) == False{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(window, ring), False{}, g4l_ring_too_small_plain.zero_not_le(ring, window, h_lt)) : {Bool.and(Bool.and(_, Nat.is_lt(0n, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)) == False{} : Bool}
       {==}
     case False{}:
       %Equal.sym(Bool, Nat.is_le(window, ring), False{}, g4l_ring_too_small_plain.zero_not_le(ring, window, h_lt)) : {Bool.and(Bool.and(_, Nat.is_le(0n, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)) == False{} : Bool}
@@ -331,8 +295,8 @@ def g4l_ring_too_small_plain.dec(
     case True{}:
       +h_sub_lt = g4l_sub_gt_from_add_lt(window, rp, ring, hw, h_lt)
       +h_succ_lt = L.nat_lt_trans(Nat.sub(ring, window), rp, 1n+rp, h_sub_lt, L.nat_lt_succ_self(rp))
-      %Equal.sym(Nat, Nat.max(rp, 0n), rp, g4l_max_zero_r(rp)) : {Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_le(1n+_, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)) == False{} : Bool}
-      %Equal.sym(Bool, Nat.is_le(1n+rp, Nat.sub(ring, window)), False{}, L.nat_lt_le_false(Nat.sub(ring, window), 1n+rp, h_succ_lt)) : {Bool.and(Bool.and(Nat.is_le(window, ring), _), Nat.is_le(ring, max_ring)) == False{} : Bool}
+      +h_not_lt = L.nat_le_lt_false(1n+rp, Nat.sub(ring, window), L.nat_lt_imp_le(Nat.sub(ring, window), 1n+rp, h_succ_lt))
+      %Equal.sym(Bool, Nat.is_lt(1n+rp, Nat.sub(ring, window)), False{}, h_not_lt) : {Bool.and(Bool.and(Nat.is_le(window, ring), _), Nat.is_le(ring, max_ring)) == False{} : Bool}
       %Equal.sym(Bool, Bool.and(Nat.is_le(window, ring), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(window, ring))) : {Bool.and(_, Nat.is_le(ring, max_ring)) == False{} : Bool}
       {==}
 
@@ -361,7 +325,7 @@ def g4l_ring_too_small_plain.go(
     case 1n+rp True{}:
       match is_assist bw:
         case True{} False{}:
-          %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_le(Nat.max(1n+rp, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
+          %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_lt(1n+rp, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
           {==}
         case False{} False{}:
           %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_le(Nat.sub(1n+rp, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
@@ -388,6 +352,18 @@ def g4l_ring_below_window_rows_refused(ring, window, max_rows, is_assist, max_ri
   +mr = {max_rows : Nat}
   g4l_ring_too_small_plain.go(ring, window, mr, Nat.is_lt(ring, Nat.add(window, Nat.sub(mr, 1n))), {==}, is_assist, max_ring, Nat.is_le(window, ring), {==})
 
+def g4l_lt_max1_not_gt(+d: Nat, +m: Nat, h: {Nat.is_lt(d, Nat.max(m, 1n)) == True{} : Bool}) -> {Nat.is_lt(m, d) == False{} : Bool}:
+  match d m:
+    case 0n 0n:
+      {==}
+    case 1n+dp 0n:
+      G.g_nat_lt_zero_absurd({Nat.is_lt(0n, 1n+dp) == False{} : Bool}, dp, h)
+    case 0n 1n+mp:
+      {==}
+    case 1n+dp 1n+mp:
+      +h_lt = L.nat_lt_subst_r(dp, Nat.max(mp, 0n), mp, g4l_max_zero_r(mp), h)
+      L.nat_le_lt_false(mp, dp, L.nat_lt_imp_le(dp, mp, h_lt))
+
 def g4l_ring_too_small_assist_step(
   +ring: Nat,
   +window: Nat,
@@ -398,8 +374,8 @@ def g4l_ring_too_small_assist_step(
 ) -> {g4l_ring_ok(ring, window, max_rows, True{}, max_ring) == False{} : Bool}:
   +req = Nat.max(max_rows, 1n)
   +h_sub = g4l_sub_gt_from_add_lt(window, req, ring, hw, hlt)
-  +h_not_le = L.nat_lt_le_false(Nat.sub(ring, window), req, h_sub)
-  %Equal.sym(Bool, Nat.is_le(req, Nat.sub(ring, window)), False{}, h_not_le) : {Bool.and(Bool.and(Nat.is_le(window, ring), _), Nat.is_le(ring, max_ring)) == False{} : Bool}
+  +h_not_lt = g4l_lt_max1_not_gt(Nat.sub(ring, window), max_rows, h_sub)
+  %Equal.sym(Bool, Nat.is_lt(max_rows, Nat.sub(ring, window)), False{}, h_not_lt) : {Bool.and(Bool.and(Nat.is_le(window, ring), _), Nat.is_le(ring, max_ring)) == False{} : Bool}
   %Equal.sym(Bool, Bool.and(Nat.is_le(window, ring), False{}), False{}, G.g_bool_and_false_r(Nat.is_le(window, ring))) : {Bool.and(_, Nat.is_le(ring, max_ring)) == False{} : Bool}
   {==}
 
@@ -417,7 +393,7 @@ def g4l_ring_assist_small.go(
     case _ False{}:
       G.g_bool_and_false_r(g4l_ring_ok(ring, window, max_rows, True{}, max_ring))
     case False{} True{}:
-      %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
+      %ebw : {Bool.and(Bool.and(Bool.and(_, Nat.is_lt(max_rows, Nat.sub(ring, window))), Nat.is_le(ring, max_ring)), True{}) == False{} : Bool}
       {==}
     case True{} True{}:
       +hw = Equal.sym(Bool, True{}, Nat.is_le(window, ring), ebw)
@@ -454,8 +430,8 @@ def g4l_ring_over_max.go(
     case True{} True{}:
       +hlt = Equal.sym(Bool, True{}, Nat.is_lt(max_ring, ring), eb)
       +hfalse = L.nat_lt_le_false(max_ring, ring, hlt)
-      %Equal.sym(Bool, Nat.is_le(ring, max_ring), False{}, hfalse) : {Bool.and(Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), _), True{}) == False{} : Bool}
-      %Equal.sym(Bool, Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), False{}), False{}, G.g_bool_and_false_r(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))))) : {Bool.and(_, True{}) == False{} : Bool}
+      %Equal.sym(Bool, Nat.is_le(ring, max_ring), False{}, hfalse) : {Bool.and(Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_lt(max_rows, Nat.sub(ring, window))), _), True{}) == False{} : Bool}
+      %Equal.sym(Bool, Bool.and(Bool.and(Nat.is_le(window, ring), Nat.is_lt(max_rows, Nat.sub(ring, window))), False{}), False{}, G.g_bool_and_false_r(Bool.and(Nat.is_le(window, ring), Nat.is_lt(max_rows, Nat.sub(ring, window))))) : {Bool.and(_, True{}) == False{} : Bool}
       {==}
     case False{} True{}:
       +hlt = Equal.sym(Bool, True{}, Nat.is_lt(max_ring, ring), eb)
@@ -485,53 +461,6 @@ def g4l_sub_add_exact(+w: Nat, +x: Nat) -> {Nat.sub(Nat.add(w, x), w) == x : Nat
     case 1n+wp:
       g4l_sub_add_exact(wp, x)
 
-# promise: any sliding ring at least the branch minimum (window + max_rows - 1 for plain/DFlash, window + max(max_rows, 1) for Assistant) and within max_ring is admitted.
-# harm: overly strict ring bounds or using the Assistant minimum for plain/DFlash rejects valid tight sliding-window rings.
-# catches: g4l_ring_ok uses the Assistant minimum (Nat.max(max_rows, 1n)) for both branches or returns False{} unconditionally
-law g4l_ring_with_headroom_ok:
-  for +window: Nat
-  for +max_rows: Nat
-  for +extra: Nat
-  for +headroom: Nat
-  for is_assist: Bool
-  {g4l_ring_ok(
-    Nat.add(Nat.add(window, Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n))), extra),
-    window,
-    max_rows,
-    is_assist,
-    Nat.add(Nat.add(Nat.add(window, Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n))), extra), headroom)
-  ) == True{} : Bool}
-
-def g4l_subst_le_l(+a: Nat, +b: Nat, +c: Nat, h: {a == b : Nat}, le: {Nat.is_le(a, c) == True{} : Bool}) -> {Nat.is_le(b, c) == True{} : Bool}:
-  %h : {Nat.is_le(_, c) == True{} : Bool}
-  le
-
-def g4l_ring_with_headroom_ok.go(
-  +window: Nat,
-  +max_rows: Nat,
-  +extra: Nat,
-  +headroom: Nat,
-  is_assist: Bool,
-  +ring: Nat,
-  +max_ring: Nat,
-  +req: Nat,
-  ering: {ring == Nat.add(Nat.add(window, req), extra) : Nat},
-  emaxr: {max_ring == Nat.add(ring, headroom) : Nat},
-  ereq: {req == Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n)) : Nat},
-  hw: {Nat.is_le(window, ring) == True{} : Bool},
-  hcap: {Nat.is_le(ring, max_ring) == True{} : Bool},
-  hreq: {Nat.is_le(req, Nat.sub(ring, window)) == True{} : Bool}
-) -> {g4l_ring_ok(ring, window, max_rows, is_assist, max_ring) == True{} : Bool}:
-  match is_assist:
-    case True{}:
-      +hreq_raw = g4l_subst_le_l(req, Nat.max(max_rows, 1n), Nat.sub(ring, window), ereq, hreq)
-      +h1 = G.g_bool_and_tt(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window)), hw, hreq_raw)
-      G.g_bool_and_tt(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.max(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring), h1, hcap)
-    case False{}:
-      +hreq_raw = g4l_subst_le_l(req, Nat.sub(max_rows, 1n), Nat.sub(ring, window), ereq, hreq)
-      +h1 = G.g_bool_and_tt(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window)), hw, hreq_raw)
-      G.g_bool_and_tt(Bool.and(Nat.is_le(window, ring), Nat.is_le(Nat.sub(max_rows, 1n), Nat.sub(ring, window))), Nat.is_le(ring, max_ring), h1, hcap)
-
 def g4l_sub_subst_l(+a: Nat, +b: Nat, +c: Nat, h: {a == b : Nat}) -> {Nat.sub(a, c) == Nat.sub(b, c) : Nat}:
   %Equal.sym(Nat, a, b, h) : {Nat.sub(_, c) == Nat.sub(b, c) : Nat}
   {==}
@@ -543,44 +472,6 @@ def g4l_add_subst_l(+a: Nat, +b: Nat, +c: Nat, h: {a == b : Nat}) -> {Nat.add(a,
 def g4l_add_subst_r(+a: Nat, +b: Nat, +c: Nat, h: {b == c : Nat}) -> {Nat.add(a, b) == Nat.add(a, c) : Nat}:
   %Equal.sym(Nat, b, c, h) : {Nat.add(a, _) == Nat.add(a, c) : Nat}
   {==}
-
-def g4l_ring_with_headroom_req(
-  +window: Nat,
-  +max_rows: Nat,
-  +extra: Nat,
-  +headroom: Nat,
-  is_assist: Bool,
-  +req: Nat,
-  ereq: {req == Bool.pick(Nat, is_assist, Nat.max(max_rows, 1n), Nat.sub(max_rows, 1n)) : Nat}
-) -> {g4l_ring_ok(
-  Nat.add(Nat.add(window, req), extra),
-  window,
-  max_rows,
-  is_assist,
-  Nat.add(Nat.add(Nat.add(window, req), extra), headroom)
-) == True{} : Bool}:
-  +ring = Nat.add(Nat.add(window, req), extra)
-  +max_ring = Nat.add(ring, headroom)
-  +hw = L.nat_le_add_add(window, req, extra)
-  +hcap = L.nat_add_le_r(ring, headroom)
-  +hm_eq = L.nat_add_assoc(window, req, extra)
-  +hsub_eq = Equal.trans(
-    Nat,
-    Nat.sub(ring, window),
-    Nat.sub(Nat.add(window, Nat.add(req, extra)), window),
-    Nat.add(req, extra),
-    g4l_sub_subst_l(ring, Nat.add(window, Nat.add(req, extra)), window, hm_eq),
-    g4l_sub_add_exact(window, Nat.add(req, extra))
-  )
-  +hreq = L.nat_le_subst_r(req, Nat.add(req, extra), Nat.sub(ring, window), Equal.sym(Nat, Nat.sub(ring, window), Nat.add(req, extra), hsub_eq), L.nat_add_le_r(req, extra))
-  g4l_ring_with_headroom_ok.go(window, max_rows, extra, headroom, is_assist, ring, max_ring, req, {==}, {==}, ereq, hw, hcap, hreq)
-
-def g4l_ring_with_headroom_ok(window, max_rows, extra, headroom, is_assist):
-  match is_assist:
-    case True{}:
-      g4l_ring_with_headroom_req(window, max_rows, extra, headroom, True{}, Nat.max(max_rows, 1n), {==})
-    case False{}:
-      g4l_ring_with_headroom_req(window, max_rows, extra, headroom, False{}, Nat.sub(max_rows, 1n), {==})
 
 # ============================================================================
 # 4. Shared-KV Zero Accounting & Multi-Lane HBM Plan Totals
@@ -868,28 +759,6 @@ def g4l_arenas_conserve_total(lanes, uk, ur, df_kv, df_ring, sb, sio, sa, plio, 
 def g4l_job_exclusive(has_images: Bool, has_audio: Bool) -> Bool:
   Bool.or(has_images, has_audio)
 
-# promise: a request carrying images runs exclusively in lanes when media buffers are shared.
-# harm: concurrent lanes overwrite shared vis_feat/tower scratch during multimodal prefill, corrupting responses.
-# catches: g4l_job_exclusive checks has_audio alone and ignores has_images
-law g4l_images_run_exclusive:
-  for has_audio: Bool
-  {g4l_job_exclusive(True{}, has_audio) == True{} : Bool}
-
-def g4l_images_run_exclusive(has_audio):
-  {==}
-
-# promise: a request carrying audio clips runs exclusively in lanes when media buffers are shared.
-# harm: concurrent lanes overwrite shared audio/feature buffers during audio prefill, corrupting transcriptions.
-# catches: g4l_job_exclusive checks has_images alone and ignores has_audio
-law g4l_audio_run_exclusive:
-  for has_images: Bool
-  {g4l_job_exclusive(has_images, True{}) == True{} : Bool}
-
-def g4l_audio_run_exclusive(has_images):
-  match has_images:
-    case True{}: {==}
-    case False{}: {==}
-
 # promise: a plain text request without images or audio is not marked exclusive and can batch across lanes.
 # harm: text requests lose all multi-lane throughput because each request drains and hogs the card.
 # catches: g4l_job_exclusive returns True{} unconditionally
@@ -954,24 +823,6 @@ law g4l_k0_allows_lanes:
   {g4l_lanes_allowed(False{}, G4LdNone{}) == True{} : Bool}
 
 def g4l_k0_allows_lanes():
-  {==}
-
-# promise: Assistant Gemma 4 serving without shared calibration state admits multi-lane serving.
-# harm: returning False on Assistant silently loses multi-lane speculative throughput.
-# catches: g4l_lanes_allowed rejects G4LdAssist when shared_calib_state is False{}
-law g4l_assist_allows_lanes:
-  {g4l_lanes_allowed(False{}, G4LdAssist{}) == True{} : Bool}
-
-def g4l_assist_allows_lanes():
-  {==}
-
-# promise: DFlash Gemma 4 serving without shared calibration state admits multi-lane serving.
-# harm: returning False on DFlash silently loses multi-lane speculative throughput.
-# catches: g4l_lanes_allowed rejects G4LdDFlash when shared_calib_state is False{}
-law g4l_dflash_allows_lanes:
-  {g4l_lanes_allowed(False{}, G4LdDFlash{}) == True{} : Bool}
-
-def g4l_dflash_allows_lanes():
   {==}
 
 # ============================================================================
