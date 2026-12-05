@@ -1673,6 +1673,11 @@ fn done_event(report: Result<Qwen3GenReport, String>, eng: &Qwen3Engine, images:
     }))
 }
 
+/// Whether a `K = 0` lane runs on-card sampling rather than greedy or host-picked decode.
+fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
+    sampled && crate::verified::pen_path_allowed(host_picked, false)
+}
+
 /// Admits `job` into the free lane `lane` and runs its prefill. `Ok(None)`: the request already
 /// ended (its `Done` is sent).
 fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
@@ -1747,7 +1752,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         }
     }
     // the lane's sampler parameters, read by its slot of an on-card sampled step
-    if sampled && !host_picked {
+    if k0_on_card_sampled(sampled, host_picked) {
         let d = samp_rt::dev_params(&params, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
@@ -2398,7 +2403,8 @@ fn k0_group_step(
         let Some(run_ref) = runs[lane].as_ref() else {
             continue;
         };
-        let seq_pos = run_ref.cursor as u32 + 1;
+        let seq_pos = u32::try_from(crate::verified::ln_lane_cursor_next(run_ref.cursor, 1, 1))
+            .map_err(|_| format!("batched step: cursor {} exceeds u32 RNG index", run_ref.cursor))?;
         let host_picked = run_ref.host_picked;
         let want_logprobs = run_ref.want_logprobs;
         if run_ref.cancel.load(Ordering::Relaxed) {
@@ -3029,7 +3035,7 @@ fn serve_loop(
                 .filter(|&l| {
                     runs[l]
                         .as_ref()
-                        .is_some_and(|r| (r.sampled && !r.host_picked) == k0_sampled && !r.done())
+                        .is_some_and(|r| k0_on_card_sampled(r.sampled, r.host_picked) == k0_sampled && !r.done())
                 })
                 .collect();
             if group.is_empty() {
@@ -3742,5 +3748,13 @@ mod tests {
                 .collect(),
         );
         assert!(run_k0_host_pick(&mut run, &stage, stage.len(), vocab, seq_pos + 1).is_err());
+    }
+
+    #[test]
+    fn k0_on_card_sampled_follows_penalty_gate() {
+        assert!(k0_on_card_sampled(true, false));
+        assert!(!k0_on_card_sampled(true, true));
+        assert!(!k0_on_card_sampled(false, false));
+        assert!(!k0_on_card_sampled(false, true));
     }
 }

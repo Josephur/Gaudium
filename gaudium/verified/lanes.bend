@@ -3670,10 +3670,10 @@ def ln_col_disjoint_go(
   +vocab: Nat,
   b_lt: Bool,
   +e_lt: {b_lt == Nat.is_lt(s1, s2) : Bool}
-) -> {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}:
+) -> {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), ln_logits_col_bytes(vocab)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}:
   match b_lt:
     case False{}:
-      %e_lt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
+      %e_lt : {Bool.or(Bool.not(_), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), ln_logits_col_bytes(vocab)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
       {==}
     case True{}:
       +stride = {Nat.mul(vocab, 2n) : Nat}
@@ -3684,14 +3684,14 @@ def ln_col_disjoint_go(
       %L.nat_add_comm(stride, Nat.mul(s1, stride)) : {Nat.is_le(_, Nat.mul(s2, stride)) == True{} : Bool}
       h_mul
 
-# promise: distinct column byte ranges (slot * vocab * 2, +vocab * 2) never overlap
+# promise: distinct column byte ranges [slot * vocab * 2, +ln_logits_col_bytes(vocab)) never overlap
 # harm: host logprobs or penalties for one lane read logits belonging to another lane
-# catches: byte factor 2 dropped in ln_logits_col_offset (Nat.mul(slot, vocab))
+# catches: byte factor 2 dropped in ln_logits_col_offset (Nat.mul(slot, vocab)) or ln_logits_col_bytes widened past offset stride
 law ln_logits_col_disjoint:
   for +s1: Nat
   for +s2: Nat
   for +vocab: Nat
-  {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), Nat.mul(vocab, 2n)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
+  {Bool.or(Bool.not(Nat.is_lt(s1, s2)), Nat.is_le(Nat.add(ln_logits_col_offset(s1, vocab), ln_logits_col_bytes(vocab)), ln_logits_col_offset(s2, vocab))) == True{} : Bool}
 
 def ln_logits_col_disjoint(s1, s2, vocab):
   +a2 = {s1 : Nat}
