@@ -2473,6 +2473,16 @@ c68dfdd510d28d07  ln_lane_kind_none_is_plain  law ln_lane_kind_none_is_plain : f
 # promise ln_lane_kind_unbatched_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes, whichever its drafter.
 f8d87289b37f0fcf  ln_lane_ring_rows_is_asked  law ln_lane_ring_rows_is_asked : for + n : Nat for + w : Nat for + r : Bool { Bool.or ( Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , n ) , Nat.is_eq ( ln_lane_ring_rows ( n , w , r ) , w ) ) == True { } : Bool }
 # promise ln_lane_ring_rows_is_asked: a lane's state rings hold the rows of one of the widths it may verify at.
+e05559cf1e1b02e0  ln_lane_rope_bytes_aligned  law ln_lane_rope_bytes_aligned : for + v : Bool for + tb : Nat for + n : Nat { Nat.mod ( ln_lane_rope_bytes ( v , tb , n ) , ln_arena_unit ( ) ) == 0n : Nat }
+# promise ln_lane_rope_bytes_aligned: extra per-lane RoPE bytes are always a multiple of the activation arena allocation unit.
+f1a69bab1286abdd  ln_lane_rope_bytes_covers_extra_lanes  law ln_lane_rope_bytes_covers_extra_lanes : for + tb : Nat for + n : Nat { Nat.is_le ( Nat.mul ( Nat.sub ( n , 1n ) , Nat.mul ( 2n , ln_lane_buf_bytes ( tb ) ) ) , ln_lane_rope_bytes ( True { } , tb , n ) ) == True { } : Bool }
+# promise ln_lane_rope_bytes_covers_extra_lanes: when per-lane vision is enabled, planned extra RoPE bytes cover two separately arena-aligned RoPE tables (cos and sin) for every extra lane (1..n).
+15f511b3e259ddc0  ln_lane_rope_bytes_within_aligned_sum  law ln_lane_rope_bytes_within_aligned_sum : for + tb : Nat for + n : Nat { Nat.is_le ( ln_lane_rope_bytes ( True { } , tb , n ) , Nat.mul ( Nat.sub ( n , 1n ) , Nat.mul ( 2n , ln_lane_buf_bytes ( tb ) ) ) ) == True { } : Bool }
+# promise ln_lane_rope_bytes_within_aligned_sum: when per-lane vision is enabled, planned extra RoPE bytes never exceed the sum of the two arena-aligned RoPE tables (`cos` and `sin`, `ln_lane_buf_bytes`) for each extra lane `1..n`.
+cf5215ac7c635451  ln_lane_rope_bytes_zero_within_one_lane  law ln_lane_rope_bytes_zero_within_one_lane : for + v : Bool for + tb : Nat for + n : Nat { Bool.or ( Nat.is_gt ( n , 1n ) , Nat.is_eq ( ln_lane_rope_bytes ( v , tb , n ) , 0n ) ) == True { } : Bool }
+# promise ln_lane_rope_bytes_zero_within_one_lane: a load with at most one lane allocates zero extra RoPE bytes because lane 0 reuses the base engine's tables.
+2a0f031dc6600b8d  ln_lane_rope_bytes_zero_without_vision  law ln_lane_rope_bytes_zero_without_vision : for + tb : Nat for + n : Nat { ln_lane_rope_bytes ( False { } , tb , n ) == 0n : Nat }
+# promise ln_lane_rope_bytes_zero_without_vision: a load without per-lane vision allocates zero extra RoPE bytes across lanes.
 6ab9c7ea747fc212  ln_lane_verify_keeps_asked  law ln_lane_verify_keeps_asked : for f : VerifyForm for + n : Nat { ln_lane_verify ( True { } , f , n ) == f : VerifyForm }
 # promise ln_lane_verify_keeps_asked: a verify form that was asked for is the one a load takes.
 d0f1610aab0ce1f9  ln_lane_verify_mme_only_given  law ln_lane_verify_mme_only_given : for + a : Bool for + f : VerifyForm for + n : Nat { Bool.or ( Bool.not ( ln_vf_is_mme ( ln_lane_verify ( a , f , n ) ) ) , ln_vf_is_mme ( f ) ) == True { } : Bool }
@@ -2489,6 +2499,10 @@ be680b4dc4fda51f  ln_lanes_arg_never_zero  law ln_lanes_arg_never_zero : for + m
 # promise ln_lanes_arg_within_max: the command line never accepts more lanes than the batched steps are built for.
 3ba7a01ca8594135  ln_lanes_fit_fits  law ln_lanes_fit_fits : for + bp : Nat for + sh : Nat for + u : Nat { Bool.or ( Nat.is_lt ( u , sh ) , ln_plan_fits ( ln_lanes_fit ( 1n + bp , sh , u ) , 1n + bp , sh , u ) ) == True { } : Bool }
 # promise ln_lanes_fit_fits: the lane count a refused plan reports as fitting does fit, whenever the shared part does.
+f35e365053c3856f  ln_lanes_fit_with_extra_fits  law ln_lanes_fit_with_extra_fits : for + bp : Nat for + ex : Nat for + sh : Nat for + u : Nat for + m : Nat for v : Bool for r : Bool { Bool.or ( Nat.is_eq ( ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , 0n ) , Nat.is_le ( Nat.add ( sh , Nat.add ( Nat.mul ( ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , 1n + bp ) , Bool.pick ( Nat , ln_use_per_lane_rope ( ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , m , v , r ) , Nat.mul ( Nat.sub ( ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , 1n ) , ex ) , 0n ) ) ) , u ) ) == True { } : Bool }
+# promise ln_lanes_fit_with_extra_fits: when multi-lane RoPE thresholds apply above min_lanes, every positive lane count reported by ln_lanes_fit_with_extra fits alongside shared bytes and any conditional extra per-lane RoPE bytes within usable HBM.
+9244d34759936034  ln_lanes_fit_with_extra_maximal  law ln_lanes_fit_with_extra_maximal : for + bp : Nat for + ex : Nat for + sh : Nat for + u : Nat for + m : Nat for v : Bool for r : Bool { Nat.is_lt ( u , Nat.add ( sh , Nat.add ( Nat.mul ( 1n + ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , 1n + bp ) , Bool.pick ( Nat , ln_use_per_lane_rope ( 1n + ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , m , v , r ) , Nat.mul ( ln_lanes_fit_with_extra ( 1n + bp , ex , sh , u , m , v , r ) , ex ) , 0n ) ) ) ) == True { } : Bool }
+# promise ln_lanes_fit_with_extra_maximal: adding one more lane beyond the count returned by ln_lanes_fit_with_extra always exceeds usable HBM once all conditional per-lane RoPE costs are included.
 af6ef3a569dc3bf7  ln_lanes_need_drafter  law ln_lanes_need_drafter : for + e : Bool for + d : LaneDrafter for + c : Bool { Bool.and ( ln_lanes_ok ( e , d , c ) , Bool.not ( ln_drafter_ok ( d ) ) ) == False { } : Bool }
 # promise ln_lanes_need_drafter: a load whose drafter has no batched steps is never given lanes.
 c3fa29078370a38d  ln_lanes_need_engine  law ln_lanes_need_engine : for + d : LaneDrafter for + c : Bool { ln_lanes_ok ( False { } , d , c ) == False { } : Bool }
@@ -2533,6 +2547,16 @@ cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s :
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
 # promise ln_parity_in_range: a lane's next step reads one of its two recurrent-state buffers.
+38c2376ebb8d71da  ln_per_lane_rope_at_or_above_min_on  law ln_per_lane_rope_at_or_above_min_on : for + n : Nat for + m : Nat { Bool.or ( Nat.is_le ( n , 1n ) , Bool.or ( Nat.is_lt ( n , m ) , ln_use_per_lane_rope ( n , m , True { } , True { } ) ) ) == True { } : Bool }
+# promise ln_per_lane_rope_at_or_above_min_on: multi-lane vision loads with a decoder rope_c table at or above min_lanes enable private per-lane RoPE so image requests can decode concurrently.
+8b61bf82eb80be29  ln_per_lane_rope_below_min_off  law ln_per_lane_rope_below_min_off : for + n : Nat for + m : Nat for v : Bool for r : Bool { Bool.or ( Nat.is_ge ( n , m ) , Bool.not ( ln_use_per_lane_rope ( n , m , v , r ) ) ) == True { } : Bool }
+# promise ln_per_lane_rope_below_min_off: loads narrower than the configured private-RoPE threshold never enable per-lane decoder RoPE tables.
+adcacef8c5bef776  ln_per_lane_rope_needs_rope  law ln_per_lane_rope_needs_rope : for + n : Nat for + m : Nat for v : Bool { ln_use_per_lane_rope ( n , m , v , False { } ) == False { } : Bool }
+# promise ln_per_lane_rope_needs_rope: models without a decoder rope_c table never enable private per-lane decoder RoPE tables.
+2417383c34c6215a  ln_per_lane_rope_needs_vision  law ln_per_lane_rope_needs_vision : for + n : Nat for + m : Nat for r : Bool { ln_use_per_lane_rope ( n , m , False { } , r ) == False { } : Bool }
+# promise ln_per_lane_rope_needs_vision: loads without vision never enable private per-lane decoder RoPE tables.
+be5578d3790eb259  ln_per_lane_rope_single_lane_off  law ln_per_lane_rope_single_lane_off : for + n : Nat for + m : Nat for v : Bool for r : Bool { Bool.or ( Nat.is_gt ( n , 1n ) , Bool.not ( ln_use_per_lane_rope ( n , m , v , r ) ) ) == True { } : Bool }
+# promise ln_per_lane_rope_single_lane_off: single-lane loads never allocate private per-lane decoder RoPE tables.
 22c0ff7ad8fc46fa  ln_pfx_ask_counts_every_lane  law ln_pfx_ask_counts_every_lane : for + w : Nat for + n : Nat { Nat.is_le ( Nat.mul ( n , w ) , ln_lane_pfx_ask ( w , n ) ) == True { } : Bool }
 # promise ln_pfx_ask_counts_every_lane: a load asks the plan for the kept positions of every lane.
 29b0c8a6b88363c3  ln_pfx_counts_every_lane  law ln_pfx_counts_every_lane : for + p : Nat for + s : Nat for + n : Nat { Nat.is_le ( Nat.mul ( n , Nat.mul ( p , s ) ) , ln_lane_pfx_bytes ( p , s , n ) ) == True { } : Bool }
@@ -2639,6 +2663,12 @@ ad3088743b14ce44  ln_step_rows_unchosen_narrow  law ln_step_rows_unchosen_narrow
 # promise ln_tier_write_voids_earlier: a write into a host-RAM entry voids every lane's record of the entry taken before it.
 6fee86abb8400a0c  ln_unbatched_verify_no_lanes  law ln_unbatched_verify_no_lanes : for + d : Bool { ln_drafter_ok ( ln_lane_drafter_of ( True { } , d , False { } ) ) == False { } : Bool }
 # promise ln_unbatched_verify_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes.
+3fe48a28321ac17c  ln_vision_exclusive_private_rope_concurrent  law ln_vision_exclusive_private_rope_concurrent : for img : Bool { ln_vision_exclusive ( img , False { } ) == False { } : Bool }
+# promise ln_vision_exclusive_private_rope_concurrent: a request on an engine whose lanes keep private decode RoPE never forces lane exclusivity, permitting concurrent vision.
+077820d85d5ea3ca  ln_vision_exclusive_shared_rope_blocks  law ln_vision_exclusive_shared_rope_blocks : { ln_vision_exclusive ( True { } , True { } ) == True { } : Bool }
+# promise ln_vision_exclusive_shared_rope_blocks: an image request on an engine whose decode RoPE is shared across lanes is always exclusive so concurrent lanes cannot corrupt its M-RoPE rows.
+1d637e1a22452f50  ln_vision_exclusive_text_never  law ln_vision_exclusive_text_never : for sh : Bool { ln_vision_exclusive ( False { } , sh ) == False { } : Bool }
+# promise ln_vision_exclusive_text_never: a text-only request never requires exclusive lane access even when decode RoPE is shared.
 c5d3b802711454af  ln_wide_cost_counts_chunk  law ln_wide_cost_counts_chunk : for + e : Nat for + n : Nat for + d : Nat for + c : Nat { ln_wide_cost_covers ( ln_wide_cost ( e , n , 1n + Nat.add ( n , d ) , True { } , c ) , c ) == True { } : Bool }
 # promise ln_wide_cost_counts_chunk: a wide step that takes a batched step into more K/V chunks is never costed below those chunks' measured time.
 4a0123e64dce595f  ln_wide_cost_counts_extra  law ln_wide_cost_counts_extra : for + e : Nat for + n : Nat for + w : Nat for + k : Bool for + c : Nat { ln_wide_cost_covers ( ln_wide_cost ( e , n , w , k , c ) , e ) == True { } : Bool }
