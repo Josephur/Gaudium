@@ -90,6 +90,12 @@ pub struct Qwen3Config {
     pub vision_cache_sizes: Vec<u64>,
     /// Evaluate the tower's GELU with the BF16 kernel (default: in F32).
     pub vision_gelu_bf16: bool,
+    /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
+    /// zero HBM reserved).
+    pub vision_device: crate::verified::VisDevice,
+    /// Host RAM budget (bytes) for one host-vision image encode (`0` = automatic against live
+    /// available host/cgroup memory minus reserve).
+    pub vision_host_budget_bytes: u64,
     /// Speculative decoding (`--spec`); `None` = the non-speculative `K = 0` engine.
     pub spec: Option<spec::SpecConfig>,
     /// [moe/fp8] Device precision of the projection / MLP weight matrices (`engine/fp8_graph.rs`).
@@ -164,6 +170,8 @@ impl Qwen3Config {
             vision_precompile: Vec::new(),
             vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,
+            vision_device: crate::verified::VisDevice::VisCard,
+            vision_host_budget_bytes: 0,
             spec: None,
             precision: crate::engine::fp8_graph::WeightPrecision::Auto,
             fp8_act: None,
@@ -2448,7 +2456,7 @@ impl Qwen3Engine {
             }
         }
         let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
-            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+            (v.hbm_weights_bytes(), v.hbm_act_bytes())
         });
 
         // 6. Compute exact arena sizes & check HBM fit via verified `core::hbm`!
@@ -2899,13 +2907,21 @@ impl Qwen3Engine {
                 ws_bytes as f64 / (1024.0 * 1024.0),
             );
             if let Some(v) = vision.as_ref() {
-                eprintln!(
-                    "[gaudium] HBM plan vision (included above): weights={:.2} MiB, acts={:.2} MiB (max {} patches, {} image tokens)",
-                    vis_weights_bytes as f64 / (1024.0 * 1024.0),
-                    vis_act_bytes as f64 / (1024.0 * 1024.0),
-                    v.max_patches(),
-                    v.max_tokens(),
-                );
+                if v.is_host() {
+                    eprintln!(
+                        "[gaudium] HBM plan vision: host CPU (0.00 MiB HBM; max {} patches, {} image tokens)",
+                        v.max_patches(),
+                        v.max_tokens(),
+                    );
+                } else {
+                    eprintln!(
+                        "[gaudium] HBM plan vision (included above): weights={:.2} MiB, acts={:.2} MiB (max {} patches, {} image tokens)",
+                        vis_weights_bytes as f64 / (1024.0 * 1024.0),
+                        vis_act_bytes as f64 / (1024.0 * 1024.0),
+                        v.max_patches(),
+                        v.max_tokens(),
+                    );
+                }
             }
         }
 
@@ -4339,7 +4355,7 @@ impl Qwen3Engine {
         prompt_ids: &[i32],
         params: &Qwen3GenParams,
         budget: &mut SequenceBudget,
-        is_cancelled: &dyn Fn() -> bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         defer_one_row: bool,
     ) -> Result<Prefilled, String> {
         // (before the reset: whether it zeroes K/V rows decides what the request may take over)
@@ -4427,8 +4443,35 @@ impl Qwen3Engine {
         }
         // Tower launches + this request's slot-indexed RoPE rows (inside TTFT). `None` for a
         // text-only request, which launches exactly what it did before.
-        let vis_layout =
-            self.vision_begin_request(vis_prepared, prompt_ids.len(), budget.max_new(), resume)?;
+        let (vis_layout, vis_cancelled) = self.vision_begin_request(
+            vis_prepared,
+            prompt_ids.len(),
+            budget.max_new(),
+            resume,
+            is_cancelled,
+        )?;
+        if vis_cancelled {
+            self.prefix
+                .prefill_end(prompt_ids, &self.prefix_images, resume as u64);
+            let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Prefilled::Cancelled(Qwen3GenReport {
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: Vec::new(),
+                ttft_ms,
+                prefill_tok_s: 0.0,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                ms_per_step: 0.0,
+                stopped_by_eos: false,
+                stopped_by_cancel: true,
+                forks: Vec::new(),
+                launches: 0,
+                tokens_per_launch: 0.0,
+                method: String::new(),
+                accept_per_pos: Vec::new(),
+                ..Qwen3GenReport::default()
+            }));
+        }
         let generated: Vec<i32> = Vec::new();
         let mut stopped_by_cancel = false;
         let mut first_logits_hbm = self.step_logits;
@@ -4903,7 +4946,7 @@ impl Qwen3Engine {
         params: &Qwen3GenParams,
         budget: &mut SequenceBudget,
         is_eos: &impl Fn(i32) -> bool,
-        is_cancelled: &impl Fn() -> bool,
+        is_cancelled: &(impl Fn() -> bool + Sync),
         on_token: &mut impl FnMut(i32),
     ) -> Result<Qwen3GenReport, String> {
         let pf = match self.run_prefill(prompt_ids, params, budget, is_cancelled, false)? {
@@ -5881,7 +5924,7 @@ fn hbm_plan_report_with(
     let base_specs =
         Qwen3BaseSpecs::collect(spec, &head_gb, &step_gb, None, None, prefill_tile, None)?;
     let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
-        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+        (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
     let fixed = Qwen3FixedPlan::new(
         spec,
@@ -6254,14 +6297,31 @@ mod tests {
           }
         }"#;
         let vs = crate::vision::VisionSpec::from_json(vis_cfg, None).unwrap();
-        let tower = crate::vision::vit::VisionTower::plan(vs, spec.hidden, 1024, 2048, &[1024])
-            .unwrap();
+        let tower =
+            crate::vision::vit::VisionTower::plan(vs.clone(), spec.hidden, 1024, 2048, &[1024])
+                .unwrap();
+        let host_tower = crate::vision::vit::VisionTower::plan_with_device(
+            vs,
+            spec.hidden,
+            8192,
+            16_384,
+            &[],
+            crate::verified::VisDevice::VisHost,
+            0,
+        )
+        .unwrap();
 
         let (plain_r, plain_total) = hbm_plan_report(&spec, 4096, 64).unwrap();
         assert_eq!(plain_r.total_bytes(), plain_total);
         assert!(plain_r.unclassified().is_empty(), "{:?}", plain_r.unclassified());
         assert!(plain_r.part_bytes("arena") > 0);
         assert!(plain_r.part_bytes("prefill") > 0);
+
+        let (host_r, host_total) =
+            hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0).unwrap();
+        assert_eq!(host_total, plain_total);
+        assert_eq!(host_r.part_bytes("vision"), 0);
+        assert!(host_r.matches_plan(host_total));
 
         let (full_r, full_total) =
             hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30).unwrap();

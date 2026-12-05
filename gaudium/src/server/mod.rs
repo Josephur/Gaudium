@@ -202,6 +202,13 @@ pub struct ServerConfig {
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (the tower's embedding buffer).
     pub vision_max_tokens: u64,
+    /// Run supported vision towers (Qwen4-MoE, Qwen3.5 / 3.8) on the host CPU from system RAM
+    /// instead of planning HBM for them (`--vision-host`, or per model via
+    /// `--model-vision <id>=host[:N]`).
+    pub vision_host: bool,
+    /// Host RAM budget (MiB) for one host-vision image encode (`--vision-host-mb`; 0 = automatic
+    /// against live available host/cgroup memory minus reserve).
+    pub vision_host_mb: u64,
     /// Audio soft tokens one request may hold on a model with audio input (0 = no audio input).
     pub audio_max_tokens: u64,
     /// Prefix reuse across requests: positions of the previous prompt whose recurrent state an
@@ -279,6 +286,9 @@ pub struct ModelRunOptions {
     /// The vision tower of this model instead of the server-wide setting: its largest image in
     /// patches, or 0 for no tower (text only).
     pub vision_patches: Option<u64>,
+    /// Where this model's vision tower runs (`--model-vision <id>=host[:N]` sets `VisHost`,
+    /// `--model-vision <id>=<N>` sets `VisCard`; `None` follows `ServerConfig::vision_host`).
+    pub vision_device: Option<crate::verified::VisDevice>,
     /// The reasoning-effort levels instead of the ones read from the model's chat template.
     pub effort_levels: Option<EffortLevels>,
     /// [kv8] The K/V cache dtype of this model (`None`: BF16).
@@ -302,6 +312,7 @@ impl Default for ModelRunOptions {
             fp8_act: None,
             fp8_cache: None,
             vision_patches: None,
+            vision_device: None,
             effort_levels: None,
             kv_dtype: None,
             kv_scales: None,
@@ -1835,23 +1846,30 @@ fn engine_runs_tower(family: ModelFamily) -> bool {
     )
 }
 
-/// The vision tower the served model `id` is loaded with: `(largest image in patches, image
-/// tokens per request)`, or `None` for text only. A model has a tower when its checkpoint has
-/// one, its engine runs it (`engine_runs_tower`), its drafter is one that runs with image
-/// input (the verified `vis_drafter_ok`), and neither `--no-vision` nor the model's own
-/// `--model-vision <id>=off` turned it off. The token count is held to the context.
-fn vision_plan_of(cfg: &ServerConfig, id: &str, dir: &Path, max_ctx: u64) -> Option<(u64, u64)> {
-    let own = cfg
-        .per_model
-        .iter()
-        .find(|(k, _)| k == id)
-        .and_then(|(_, o)| o.vision_patches);
-    let patches = match own {
-        Some(p) => p,
-        None if cfg.vision => cfg.vision_max_patches,
-        None => 0,
-    };
-    if patches == 0 {
+/// Whether a model family's vision tower supports host-CPU execution (`VisDevice::VisHost`):
+/// Qwen4-MoE and Qwen3.5 / 3.8 (all of which share `vision::vit::VisionTower`).
+fn engine_supports_host_vision(family: ModelFamily) -> bool {
+    matches!(
+        family,
+        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+    )
+}
+
+/// Resolved `(largest image in patches, image tokens per request, execution device)` for a served
+/// model, or `None` for text only.
+fn vision_plan_of(
+    cfg: &ServerConfig,
+    id: &str,
+    dir: &Path,
+    max_ctx: u64,
+) -> Option<(u64, u64, crate::verified::VisDevice)> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let own_patches = own.and_then(|o| o.vision_patches);
+    let own_device = own.and_then(|o| o.vision_device);
+    if own_patches == Some(0) {
+        return None;
+    }
+    if own_patches.is_none() && own_device.is_none() && !cfg.vision {
         return None;
     }
     // vision: a checkpoint with a tower, or a GGUF model with a projector file beside it
@@ -1863,11 +1881,38 @@ fn vision_plan_of(cfg: &ServerConfig, id: &str, dir: &Path, max_ctx: u64) -> Opt
     if !drafter_runs_with_vision(drafter, spec.family) {
         return None;
     }
+    let device = match own_device {
+        Some(d) => d,
+        None if cfg.vision_host && engine_supports_host_vision(spec.family) => {
+            crate::verified::VisDevice::VisHost
+        }
+        None => crate::verified::VisDevice::VisCard,
+    };
+    let patches = match own_patches {
+        Some(p) => p,
+        None if device == crate::verified::VisDevice::VisHost => {
+            // In host-vision mode without an explicit `:N` cap, do not artificially cap images at
+            // the card's 4096-patch HBM default: allow up to the checkpoint's native pixel cap
+            // (bounded per request by the verified host-memory budget).
+            if let Ok(vs) = VisionSpec::from_model_dir(dir) {
+                let p2 = vs.patch.saturating_mul(vs.patch).max(1);
+                let ppt = vs.patches_per_token().max(1);
+                let native = (vs.max_pixels / p2) / ppt * ppt;
+                native.max(cfg.vision_max_patches)
+            } else {
+                cfg.vision_max_patches
+            }
+        }
+        None => cfg.vision_max_patches,
+    };
+    if patches == 0 {
+        return None;
+    }
     let tokens = planned_image_tokens(
         cfg.vision_max_tokens,
         crate::core::budget::advertised_served_ctx(max_ctx),
     );
-    (tokens > 0).then_some((patches, tokens))
+    (tokens > 0).then_some((patches, tokens, device))
 }
 
 /// What requests to the served model `id` may carry as images and videos (`None`: text only).
@@ -1878,9 +1923,18 @@ fn vision_serve_of(
     dir: &Path,
     max_ctx: u64,
 ) -> Result<Option<VisionServe>, String> {
-    let Some((patches, tokens)) = vision_plan_of(cfg, id, dir, max_ctx) else {
+    let Some((patches, tokens, device)) = vision_plan_of(cfg, id, dir, max_ctx) else {
         return Ok(None);
     };
+    if device == crate::verified::VisDevice::VisHost {
+        if let Some(ms) = crate::vision::model_with_tower(dir) {
+            if !engine_supports_host_vision(ms.family) {
+                return Err(format!(
+                    "--model-vision {id}=host is supported on Qwen4-MoE and Qwen3.5/3.8 models only"
+                ));
+            }
+        }
+    }
     let spec = VisionSpec::from_model_dir(dir)?;
     let ppt = spec.patches_per_token();
     // a model whose tokens are 3 x 3 patches (Gemma 4) plans whole tokens of the patch count
@@ -1894,7 +1948,11 @@ fn vision_serve_of(
             "the largest image ({patches} patches) must be a multiple of {ppt} patches"
         ));
     }
-    VisionServe::new(spec, patches, tokens, MediaLimits::default()).map(Some)
+    let mut serve = VisionServe::new(spec, patches, tokens, MediaLimits::default())?;
+    if device == crate::verified::VisDevice::VisHost {
+        serve = serve.with_host_budget(cfg.vision_host_mb.saturating_mul(1 << 20));
+    }
+    Ok(Some(serve))
 }
 
 /// The engine configuration the served model `id` is loaded with, and its drafter checkpoint.
@@ -1954,16 +2012,20 @@ fn engine_config_of(
     let is_qwen4 = spec
         .as_ref()
         .is_some_and(|s| s.family == ModelFamily::Qwen4Moe);
-    if let Some((patches, tokens)) = vision_plan_of(cfg, id, dir, max_ctx) {
-        // The tower's buffers are planned for the largest image. Its recipes are compiled at
-        // load for that size (so the shared workspace covers them); other image sizes compile
-        // on their first use and stay in the recipe cache.
+    if let Some((patches, tokens, device)) = vision_plan_of(cfg, id, dir, max_ctx) {
         qcfg.vision_max_patches = patches;
         qcfg.vision_max_tokens = tokens;
-        qcfg.vision_precompile = vec![patches];
-        // `--build-cache` also compiles the sizes that usual pictures come to
-        if let Ok(Some(serve)) = vision_serve_of(cfg, id, dir, max_ctx) {
-            qcfg.vision_cache_sizes = serve.common_patch_counts();
+        qcfg.vision_device = device;
+        qcfg.vision_host_budget_bytes = cfg.vision_host_mb.saturating_mul(1 << 20);
+        if device == crate::verified::VisDevice::VisCard {
+            // The card tower's buffers are planned for the largest image. Its recipes are compiled
+            // at load for that size (so the shared workspace covers them); other image sizes
+            // compile on their first use and stay in the recipe cache.
+            qcfg.vision_precompile = vec![patches];
+            // `--build-cache` also compiles the sizes that usual pictures come to
+            if let Ok(Some(serve)) = vision_serve_of(cfg, id, dir, max_ctx) {
+                qcfg.vision_cache_sizes = serve.common_patch_counts();
+            }
         }
         // audio input (the encoder's soft tokens land in the image path's feature buffer): the
         // registration's rule, so a load plans what the server advertises
@@ -6214,6 +6276,7 @@ fn run_prompt(
                             on_token(r, t)
                         })
                     });
+                    engine.release_vision_embeddings();
                     (rep, None)
                 }
                 None => {

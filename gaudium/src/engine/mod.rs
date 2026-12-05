@@ -217,10 +217,13 @@ pub trait GenEngine: Send {
     fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
         None
     }
-    /// Image embeddings of the last image request read back from HBM (`tokens x hidden` BF16).
+    /// Image embeddings of the last image request (`tokens x hidden` BF16).
     fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         Err("this engine has no image input".into())
     }
+    /// Releases per-request host vision embeddings once the request has finished (no-op for card
+    /// vision or engines without vision).
+    fn release_vision_embeddings(&mut self) {}
     /// What the engine takes of audio when it was loaded with audio input (`None` otherwise).
     fn audio_budget(&self) -> Option<gemma4::audio::AudioBudget> {
         None
@@ -341,6 +344,9 @@ impl GenEngine for qwen3::Qwen3Engine {
     }
     fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         qwen3::Qwen3Engine::read_vision_embeddings(self)
+    }
+    fn release_vision_embeddings(&mut self) {
+        qwen3::Qwen3Engine::release_vision_embeddings(self);
     }
     fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
         qwen3::Qwen3Engine::fp8_calibration(self)

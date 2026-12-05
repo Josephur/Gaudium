@@ -27,6 +27,7 @@ use crate::json::{parse_json, JsonValue};
 
 pub mod cli;
 pub mod decode;
+pub mod host_vit;
 pub mod media;
 pub mod mrope;
 pub mod packer;

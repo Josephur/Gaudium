@@ -505,7 +505,7 @@ impl Q4Plan {
         vision: Option<&crate::vision::vit::VisionTower>,
     ) -> Result<Q4LoadLedger, String> {
         let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
-            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+            (v.hbm_weights_bytes(), v.hbm_act_bytes())
         });
         let weights_bytes =
             crate::verified::ikh_bytes_add(self.weights_bytes()?, vis_weights_bytes)
@@ -1964,6 +1964,11 @@ impl Qwen4Engine {
         } = plan.load_ledger(ws_bytes, vision.as_ref())?;
         let total = ledger.total_bytes();
         let vis_note = match vision.as_ref() {
+            Some(v) if v.is_host() => format!(
+                "host <= {}p/{}t (0.00 GiB HBM)",
+                v.max_patches(),
+                v.max_tokens(),
+            ),
             Some(v) => format!(
                 "{}p/{}t (w {:.2} + act {:.2})",
                 v.max_patches(),
@@ -2657,13 +2662,16 @@ impl Qwen4Engine {
             }
             self.upload_step_inputs(slice, pos as u64, &extra, ctx, true)?;
 
-            let tr = &self.tiles[&t];
             let mut cur = 0usize;
-            self.launch(&tr.embed, &self.addrs.model_bindings(&tr.embed, parity)?)?;
+            {
+                let tr = &self.tiles[&t];
+                self.launch(&tr.embed, &self.addrs.model_bindings(&tr.embed, parity)?)?;
+            }
             if let Some(layout) = vis_layout {
                 let x0_addr = self.addrs.scratch("x0")?;
                 self.vision_splice_tile(layout, pos, t as usize, x0_addr)?;
             }
+            let tr = &self.tiles[&t];
             let m = self
                 .addrs
                 .layer_bindings(&tr.hc_expand, 0, parity, &[("R_out", r_bufs[cur])])?;
@@ -2771,13 +2779,16 @@ impl Qwen4Engine {
                     let layout = vis_layout.expect("checked above");
                     let x0_addr = self.addrs.scratch("x0")?;
                     let mtp_ids_addr = self.addrs.scratch("mtp_ctx_ids")?;
-                    let em = self.addrs.layer_bindings(
-                        &tr.embed,
-                        0,
-                        parity,
-                        &[("ids", mtp_ids_addr)],
-                    )?;
-                    self.launch(&tr.embed, &em)?;
+                    {
+                        let tr = &self.tiles[&t];
+                        let em = self.addrs.layer_bindings(
+                            &tr.embed,
+                            0,
+                            parity,
+                            &[("ids", mtp_ids_addr)],
+                        )?;
+                        self.launch(&tr.embed, &em)?;
+                    }
                     let rows =
                         self.vision_splice_tile_shifted(layout, pos, t as usize, 1, x0_addr)?;
                     if self.verbose {
@@ -2785,7 +2796,7 @@ impl Qwen4Engine {
                             "[gaudium] qwen4 mtp: prefill tile at row {pos} ({t} rows): {rows} rows embed image tokens (image form of the context pass)"
                         );
                     }
-                    let r = tr
+                    let r = self.tiles[&t]
                         .mtp_ctxi
                         .as_ref()
                         .ok_or("qwen4: image MTP context recipe missing")?;
@@ -2795,7 +2806,10 @@ impl Qwen4Engine {
                     self.launch(r, &m)?;
                     launches += 2;
                 } else {
-                    let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
+                    let r = self.tiles[&t]
+                        .mtp_ctx
+                        .as_ref()
+                        .ok_or("qwen4: MTP context recipe missing")?;
                     let m = self
                         .addrs
                         .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
@@ -3262,8 +3276,22 @@ impl Qwen4Engine {
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
-        let (vis_layout, vis_compile_ms) =
-            self.vision_begin_request(vis_prepared, prompt_ids.len(), budget.max_new())?;
+        let (vis_layout, vis_compile_ms, vis_cancelled) = self.vision_begin_request(
+            vis_prepared,
+            prompt_ids.len(),
+            budget.max_new(),
+            &is_cancelled,
+        )?;
+        if vis_cancelled {
+            return Ok(GenReport {
+                prompt_tokens: prompt_ids.len(),
+                method: label,
+                ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
+                ttft_recipe_ms: vis_compile_ms,
+                stopped_by_cancel: true,
+                ..GenReport::default()
+            });
+        }
         let (mut parity, tile_compile_ms, mut launches, cancelled, r_last) =
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec, vis_layout.as_ref())?;
         let compile_ms = vis_compile_ms + tile_compile_ms;
@@ -3500,6 +3528,9 @@ impl GenEngine for Qwen4Engine {
     }
     fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         Qwen4Engine::read_vision_embeddings(self)
+    }
+    fn release_vision_embeddings(&mut self) {
+        Qwen4Engine::release_vision_embeddings(self);
     }
     fn set_speculative(&mut self, on: bool) -> Result<(), String> {
         match self.spec_rt.as_mut() {
@@ -4364,6 +4395,40 @@ mod tests {
         q4p.add("W_lm", spec.hidden * spec.vocab * 2);
         let w_total = crate::verified::ikh_bytes_add(q4p.weights_bytes().unwrap(), mp.weights_bytes());
         assert_eq!(w_total, Some(q4p.weights_bytes().unwrap() + mp.weights_bytes()));
+
+        // Host-vision mode reserves ZERO HBM (matches text-only plan byte for byte).
+        let host_tower = VisionTower::plan_with_device(
+            vs,
+            spec.hidden,
+            65_536,
+            16_384,
+            &[8192],
+            crate::verified::VisDevice::VisHost,
+            0,
+        )
+        .unwrap();
+        assert!(host_tower.is_host());
+        assert_eq!(host_tower.hbm_weights_bytes(), 0);
+        assert_eq!(host_tower.hbm_act_bytes(), 0);
+        assert_eq!(host_tower.embeddings_addr(), None);
+        let (_rep_none, tot_none) =
+            hbm_plan_report_with(&spec, 253_952, 64, Q4PlanReportMode::Plain, None).unwrap();
+        let (rep_host, tot_host) = hbm_plan_report_with(
+            &spec,
+            253_952,
+            64,
+            Q4PlanReportMode::Plain,
+            Some(&host_tower),
+        )
+        .unwrap();
+        let (rep_card, tot_card) =
+            hbm_plan_report_with(&spec, 253_952, 64, Q4PlanReportMode::Plain, Some(&tower))
+                .unwrap();
+        assert_eq!(tot_host, tot_none);
+        assert_eq!(rep_host.part_bytes("vision"), 0);
+        assert!(rep_host.matches_plan(tot_host));
+        assert!(rep_card.matches_plan(tot_card));
+        assert!(tot_card > tot_host + (12u64 << 30));
     }
 
     #[test]

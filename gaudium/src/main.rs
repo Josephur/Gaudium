@@ -575,8 +575,18 @@ fn print_usage() {
          \x20                       sizes' encoder (about 0.6 GB of weights) and its buffers are\n\
          \x20                       planned for the longest clip this allows; it needs the model's\n\
          \x20                       image path\n\
-         \x20 --model-vision <id=N|off>  The vision tower of model <id> instead of the two options\n\
-         \x20                       above: its largest image in patches, or off for text only\n\
+         \x20 --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the\n\
+         \x20                       options above: its largest image in patches on the card, off for\n\
+         \x20                       text only, or host (optional :N patch cap) to run the image path\n\
+         \x20                       on the host CPU from system RAM with zero HBM planned for vision\n\
+         \x20                       (Qwen4-MoE and Qwen3.5 / 3.8; dynamic host working memory per\n\
+         \x20                       image, bounded by --vision-host-mb and available host RAM)\n\
+         \x20 --vision-host         Run supported vision towers (Qwen4-MoE and Qwen3.5 / 3.8) on the\n\
+         \x20                       host CPU by default with zero HBM reserved (overridden per model\n\
+         \x20                       by --model-vision)\n\
+         \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
+         \x20                       0 = automatic against available host/cgroup memory minus reserve;\n\
+         \x20                       images exceeding the budget are refused with HTTP 400)\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per\n\
@@ -916,6 +926,11 @@ fn print_usage() {
          \x20                       resize larger images down to fit, Inkling 2 refuses them)\n\
          \x20 --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);\n\
          \x20                       slightly faster, slightly less accurate image embeddings\n\
+         \x20 --vision-host         Run the vision tower on the host CPU from system RAM (Qwen4-MoE\n\
+         \x20                       and Qwen3.5 / 3.8): zero HBM planned for vision, host working\n\
+         \x20                       memory allocated per image and freed afterwards\n\
+         \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
+         \x20                       0 = automatic against available host/cgroup memory minus reserve)\n\
          \x20 --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file\n\
          \x20 --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;\n\
          \x20                       the 12B: frames of 640 samples, a clip past the budget refused),\n\
@@ -1542,6 +1557,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut vision_max_patches = 0u64;
     let mut dump_prompt_ids = false;
     let mut vision_gelu_bf16 = false;
+    let mut vision_host = false;
+    let mut vision_host_mb = 0u64;
     let mut dump_vision_emb: Option<String> = None;
     // audio clips of request 0 (WAV files, in prompt order) and what the encoder is planned for
     let mut audio_args: Vec<String> = Vec::new();
@@ -1719,6 +1736,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             }
             "--dump-prompt-ids" => dump_prompt_ids = true,
             "--vision-gelu-bf16" => vision_gelu_bf16 = true,
+            "--vision-host" => vision_host = true,
+            "--vision-host-mb" => {
+                vision_host_mb = next_val(&mut i, "--vision-host-mb")?
+                    .parse()
+                    .map_err(|_| "invalid --vision-host-mb".to_string())?;
+            }
             "--dump-vision-emb" => dump_vision_emb = Some(next_val(&mut i, "--dump-vision-emb")?),
             "--audio" => audio_args.push(next_val(&mut i, "--audio")?),
             "--audio-max-tokens" => {
@@ -2321,7 +2344,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
         cfg.vision_gelu_bf16 = vision_gelu_bf16;
+    } else if vision_max_patches > 0 {
+        cfg.vision_max_patches = vision_max_patches;
+        cfg.vision_gelu_bf16 = vision_gelu_bf16;
     }
+    if vision_host {
+        cfg.vision_device = gaudium::verified::VisDevice::VisHost;
+        cfg.vision_precompile.clear();
+    }
+    cfg.vision_host_budget_bytes = vision_host_mb.saturating_mul(1 << 20);
     // audio soft tokens land in the image path's feature buffer: an audio run plans the image
     // path too (the largest image of --vision-max-patches, else the server's default)
     if cfg.audio_max_tokens > 0 && cfg.vision_max_patches == 0 {
@@ -2842,6 +2873,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     emb.len()
                 );
             }
+            engine.release_vision_embeddings();
         }
     }
     gaudium::vision::cli::run_extra_requests(
@@ -3639,6 +3671,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
+    let mut vision_host = false;
+    let mut vision_host_mb = 0u64;
     let mut audio_max_tokens = gaudium::server::DEFAULT_AUDIO_MAX_TOKENS;
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
@@ -3785,18 +3819,51 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
                     .ok_or_else(|| format!("invalid --audio-max-tokens '{s}' (0 to 16777216)"))?;
             }
+            "--vision-host" => vision_host = true,
+            "--vision-host-mb" => {
+                let s = next_val(&mut i, "--vision-host-mb")?;
+                vision_host_mb = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --vision-host-mb '{s}'"))?;
+            }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--model-vision")?;
-                opts.vision_patches = Some(match v.to_str() {
-                    Some("off") => 0,
-                    other => other
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| {
-                            format!("--model-vision expects <model id>=<patches>|off, got '{raw}'")
-                        })?,
-                });
+                match v.to_str() {
+                    Some("off") => {
+                        opts.vision_patches = Some(0);
+                        opts.vision_device = None;
+                    }
+                    Some("host") => {
+                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_patches = None;
+                    }
+                    Some(s) if s.starts_with("host:") => {
+                        let n = s[5..]
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| {
+                                format!(
+                                    "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
+                                )
+                            })?;
+                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_patches = Some(n);
+                    }
+                    other => {
+                        let n = other
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .filter(|&n| n > 0)
+                            .ok_or_else(|| {
+                                format!(
+                                    "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
+                                )
+                            })?;
+                        opts.vision_device = Some(gaudium::verified::VisDevice::VisCard);
+                        opts.vision_patches = Some(n);
+                    }
+                }
             }
             "--fp8-act" => {
                 let raw = next_val(&mut i, "--fp8-act")?;
@@ -4290,6 +4357,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         vision,
         vision_max_patches,
         vision_max_tokens,
+        vision_host,
+        vision_host_mb,
         audio_max_tokens,
         prefix_slots,
         mcp_proxy,
