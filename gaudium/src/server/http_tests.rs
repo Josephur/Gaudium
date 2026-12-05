@@ -6794,6 +6794,8 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
