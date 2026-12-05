@@ -785,6 +785,7 @@ impl LiveReporter {
     }
 
     pub fn step(&self, emitted: u64, drafted: u64, accepted: u64) {
+        note_progress(); // every decode launch is progress, also between record writes
         let Some(s) = &self.shared else { return };
         // An unmarked launch takes its byte model from the engine's `LaunchModel`, if it set one.
         let modelled = {
@@ -2057,6 +2058,12 @@ mod tests {
         let v = read_record(&path);
         assert!(v.get("busy_since").is_none() && v.get("busy").is_none(), "nothing runs");
         assert!(f(&v, "progress_at").unwrap() > before_end, "an operation's end is progress");
+
+        // every decode launch is progress, also when no record write is due
+        thread::sleep(Duration::from_millis(20));
+        let t_step = wall_now_s() - 0.002;
+        rep.step(1, 0, 0);
+        assert!(progress_at_s().unwrap() >= t_step, "a decode launch is progress");
         let _ = fs::remove_dir_all(&root);
     }
 
