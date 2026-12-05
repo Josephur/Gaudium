@@ -6399,10 +6399,16 @@ mod tests {
         assert!(plain_r.part_bytes("prefill") > 0);
 
         let (host_r, host_total) =
-            hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0).unwrap();
+            hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0, 1).unwrap();
         assert_eq!(host_total, plain_total);
         assert_eq!(host_r.part_bytes("vision"), 0);
         assert!(host_r.matches_plan(host_total));
+
+        let (host_lanes_r, host_lanes_total) =
+            hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0, 4).unwrap();
+        assert_eq!(host_lanes_r.part_bytes("vision"), 0);
+        assert!(host_lanes_r.part_bytes("lanes") > 0);
+        assert!(host_lanes_r.matches_plan(host_lanes_total));
 
         let (full_r, full_total) =
             hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30, 1).unwrap();
