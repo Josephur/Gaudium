@@ -464,6 +464,9 @@ struct EngineSlot {
     /// Per model: the features on the NIC cores asked for that its load left off, and why
     /// (`None`: not loaded in this process yet). Shown in `/props`.
     insight_off: Vec<Option<Vec<crate::nic::options::Unavailable>>>,
+    /// Set when device drain, `synDeviceRelease`, or `synDestroy` failed during engine teardown,
+    /// refusing automatic card handoff/reuse until operator intervention.
+    teardown_failed: Option<String>,
 }
 
 struct EventHubState {
@@ -1245,6 +1248,25 @@ impl AppState {
         prepare_cancelled: &dyn Fn() -> bool,
         load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
     ) -> Result<(), String> {
+        self.ensure_loaded_using_with_stop(
+            target_idx,
+            force_unpark,
+            wait_cancelled,
+            prepare_cancelled,
+            &crate::signals::term_requested,
+            load,
+        )
+    }
+
+    fn ensure_loaded_using_with_stop(
+        &self,
+        target_idx: usize,
+        force_unpark: bool,
+        wait_cancelled: &dyn Fn() -> bool,
+        prepare_cancelled: &dyn Fn() -> bool,
+        prepare_stopping: &dyn Fn() -> bool,
+        load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
+    ) -> Result<(), String> {
         // a member of the card queue waits for its turn before it takes the card's operations; a
         // turn that went again in between (the idle rules, a park) is waited for once more
         let _claim = self.cancel_turn_prefill();
@@ -1253,6 +1275,9 @@ impl AppState {
             if let Some(cq) = &self.card {
                 let ready = {
                     let s = self.slot.lock().unwrap();
+                    if let Some(err) = &s.teardown_failed {
+                        return Err(err.clone());
+                    }
                     if s.admin_parked && !force_unpark {
                         return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
                     }
@@ -1274,6 +1299,9 @@ impl AppState {
         let need_drop_prev;
         {
             let mut s = self.slot.lock().unwrap();
+            if let Some(err) = &s.teardown_failed {
+                return Err(err.clone());
+            }
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
@@ -1298,12 +1326,15 @@ impl AppState {
                 if let Some(e) = s.engine.as_mut() {
                     e.before_release();
                 }
-                s.engine = None; // drops Qwen3Engine -> drains streams & releases /dev/accel/accel0
+                let prev_eng = s.engine.take().expect("need_drop_prev checked above");
+                s.lifecycle = Lifecycle::Parked;
                 s.hbm_bytes = None;
                 s.facts = None;
                 s.prefix = None;
                 s.host_tier = None;
-                s.lifecycle = Lifecycle::Parked;
+                drop(s);
+                self.finish_engine_drop(prev_eng, "model switch")?;
+                s = self.slot.lock().unwrap();
                 if !is_backend_card_released(s.lifecycle.as_backend_state()) {
                     return Err("verified card-release invariant failed before switching model".into());
                 }
@@ -1357,65 +1388,10 @@ impl AppState {
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
-        let loaded = load(&qcfg).and_then(|eng| {
-            let jobs = match self.cfg.recipe_preparation {
-                RecipePreparation::OnDemand => VecDeque::new(),
-                RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
-                RecipePreparation::Eager => {
-                    self.prepare_eager_recipes(&*eng, &m.id, prepare_cancelled, &crate::signals::term_requested)?;
-                    VecDeque::new()
-                }
-            };
-            Ok((eng, jobs))
-        });
-        match loaded {
-            Ok((eng, jobs)) => {
-                let dt = t0.elapsed().as_secs_f64();
-                let hbm = eng.hbm_bytes();
-                let prefix = eng.prefix_stats();
-                let host_tier = eng.host_tier_facts();
-                // what the readout says about this model comes from the engine that loaded it
-                let facts = RunFacts {
-                    from_engine: true,
-                    fp8_weights: eng.spec().fp8_weights,
-                    moe_routed: eng.spec().moe_routed,
-                    moe_slots: eng.spec().moe_slots,
-                    kv_dtype: eng.spec().kv_dtype,
-                    drafter: eng.spec_info().map(|i| {
-                        DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
-                    }),
-                    vision: eng.vision_spec().is_some(),
-                    hbm_bytes: Some(hbm),
-                };
-                let mut s = self.slot.lock().unwrap();
-                if need_drop_prev {
-                    s.switches += 1;
-                    s.last_switch_s = Some(dt);
-                }
-                s.last_warmup_s = Some(dt);
-                s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
-                s.engine = Some(eng);
-                s.decode_recipes = jobs;
-                s.resident_idx = Some(target_idx);
-                s.lifecycle = Lifecycle::Ready(target_idx);
-                s.detail = format!("{} ready ({:.1}s init)", m.id, dt);
-                s.since = Instant::now();
-                s.last_activity = Instant::now();
-                s.hbm_bytes = Some(hbm);
-                s.facts = Some(facts);
-                s.prefix = prefix;
-                s.host_tier = host_tier;
-                drop(s);
-                crate::hostmem::trim_allocator_heap();
-                if let Some(cq) = &self.card {
-                    cq.end_load(true);
-                }
-                self.publish_engine_event();
-                if self.cfg.verbose {
-                    eprintln!("[server] model '{}' ready on Gaudi 2 in {:.2}s", m.id, dt);
-                }
-                Ok(())
-            }
+        let load_td = Arc::new(Mutex::new(None));
+        qcfg.teardown_err = Some(Arc::clone(&load_td));
+        let eng = match load(&qcfg) {
+            Ok(eng) => eng,
             Err(e) => {
                 // a plan that does not fit says what the tower takes of it
                 let e = match (&m.vision, e.contains("HBM")) {
@@ -1425,21 +1401,140 @@ impl AppState {
                     ),
                     _ => e,
                 };
-                let mut s = self.slot.lock().unwrap();
-                s.engine = None;
-                s.facts = None;
-                s.lifecycle = Lifecycle::Failed(e.clone());
-                s.detail = format!("load failed: {e}");
-                s.since = Instant::now();
-                drop(s);
-                crate::hostmem::trim_allocator_heap();
-                if let Some(cq) = &self.card {
-                    cq.end_load(false);
-                }
-                self.publish_engine_event();
-                Err(e)
+                let td = load_td.lock().unwrap().take();
+                return Err(self.finish_failed_load(e, td, "load failed"));
             }
+        };
+        let jobs = match self.cfg.recipe_preparation {
+            RecipePreparation::OnDemand => VecDeque::new(),
+            RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
+            RecipePreparation::Eager => {
+                if let Err(e) = self.prepare_eager_recipes(
+                    &*eng,
+                    &m.id,
+                    prepare_cancelled,
+                    prepare_stopping,
+                ) {
+                    let td_handle = eng.teardown_status();
+                    drop(eng);
+                    let td = td_handle
+                        .and_then(|slot| slot.lock().unwrap().take())
+                        .or_else(|| load_td.lock().unwrap().take());
+                    let e = match (&m.vision, e.contains("HBM")) {
+                        (Some(v), true) => format!(
+                            "{e} (this model is loaded with a vision tower for images of {} patches: a smaller --model-vision {}=<patches>, or =off, needs less device memory)",
+                            v.max_patches, m.id
+                        ),
+                        _ => e,
+                    };
+                    return Err(self.finish_failed_load(e, td, "eager recipe preparation"));
+                }
+                VecDeque::new()
+            }
+        };
+        let dt = t0.elapsed().as_secs_f64();
+        let hbm = eng.hbm_bytes();
+        let prefix = eng.prefix_stats();
+        let host_tier = eng.host_tier_facts();
+        // what the readout says about this model comes from the engine that loaded it
+        let facts = RunFacts {
+            from_engine: true,
+            fp8_weights: eng.spec().fp8_weights,
+            moe_routed: eng.spec().moe_routed,
+            moe_slots: eng.spec().moe_slots,
+            kv_dtype: eng.spec().kv_dtype,
+            drafter: eng.spec_info().map(|i| {
+                DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
+            }),
+            vision: eng.vision_spec().is_some(),
+            hbm_bytes: Some(hbm),
+        };
+        let mut s = self.slot.lock().unwrap();
+        if need_drop_prev {
+            s.switches += 1;
+            s.last_switch_s = Some(dt);
         }
+        s.last_warmup_s = Some(dt);
+        s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
+        s.engine = Some(eng);
+        s.decode_recipes = jobs;
+        s.resident_idx = Some(target_idx);
+        s.lifecycle = Lifecycle::Ready(target_idx);
+        s.detail = format!("{} ready ({:.1}s init)", m.id, dt);
+        s.since = Instant::now();
+        s.last_activity = Instant::now();
+        s.hbm_bytes = Some(hbm);
+        s.facts = Some(facts);
+        s.prefix = prefix;
+        s.host_tier = host_tier;
+        drop(s);
+        crate::hostmem::trim_allocator_heap();
+        if let Some(cq) = &self.card {
+            cq.end_load(true);
+        }
+        self.publish_engine_event();
+        if self.cfg.verbose {
+            eprintln!("[server] model '{}' ready on Gaudi 2 in {:.2}s", m.id, dt);
+        }
+        Ok(())
+    }
+
+    fn finish_failed_load(&self, e: String, td_err: Option<String>, context: &str) -> String {
+        if let Some(td) = td_err {
+            let full = format!("{context} ({e}): {td}");
+            self.record_teardown_failure(&full);
+            crate::hostmem::trim_allocator_heap();
+            return full;
+        }
+        let mut s = self.slot.lock().unwrap();
+        s.engine = None;
+        s.facts = None;
+        s.lifecycle = Lifecycle::Failed(e.clone());
+        s.detail = format!("load failed: {e}");
+        s.since = Instant::now();
+        drop(s);
+        crate::hostmem::trim_allocator_heap();
+        if let Some(cq) = &self.card {
+            cq.end_load(false);
+        }
+        self.publish_engine_event();
+        e
+    }
+
+    fn record_teardown_failure(&self, full: &str) {
+        {
+            let mut s = self.slot.lock().unwrap();
+            s.teardown_failed = Some(full.to_string());
+            s.admin_parked = true;
+            s.lifecycle = Lifecycle::Failed(full.to_string());
+            s.detail = format!("card teardown failed: {full}");
+            s.since = Instant::now();
+            s.hbm_bytes = None;
+            s.facts = None;
+            s.prefix = None;
+            s.host_tier = None;
+            s.resident_idx = None;
+            s.idle_due = false;
+            s.active_requests = 0;
+        }
+        if let Some(cq) = &self.card {
+            cq.teardown_failed(full);
+        }
+        self.publish_engine_event();
+    }
+
+    /// Drops `eng`, checks any recorded device teardown status (`synStreamSynchronize`,
+    /// `synDeviceRelease`, `synDestroy`), and blocks automatic card reuse when teardown failed.
+    fn finish_engine_drop(&self, eng: Box<dyn GenEngine>, context: &str) -> Result<(), String> {
+        let td = eng.teardown_status();
+        drop(eng);
+        let err_opt = td.and_then(|m| m.lock().unwrap().take());
+        if let Some(err) = err_opt {
+            let full = format!("{context}: {err}");
+            self.record_teardown_failure(&full);
+            return Err(full);
+        }
+        Ok(())
     }
 
     /// A card operation claims priority and stops a running turn prefill at its next tile.
@@ -1505,22 +1600,25 @@ impl AppState {
         s.decode_recipes.clear();
         s.idle_due = false;
         self.turn.job.lock().unwrap().take();
-        let had_engine = s.engine.is_some();
-        if had_engine {
+        let mut had_engine = false;
+        if let Some(mut e) = s.engine.take() {
+            had_engine = true;
             s.lifecycle = Lifecycle::Stopping;
             s.detail = reason.to_string();
             s.since = Instant::now();
             // what the card holds for its conversation goes to host memory first, so the next
             // turn after the release does not prefill it again (not when the server is
             // stopping: the store goes with the process)
-            if let Some(e) = s.engine.as_mut().filter(|_| !crate::signals::term_requested()) {
+            if !crate::signals::term_requested() {
                 e.before_release();
             }
-            s.engine = None; // drains streams & releases device + unlinks cardlock holder/live/shm
             s.hbm_bytes = None;
             s.facts = None;
             s.prefix = None;
             s.host_tier = None;
+            drop(s);
+            self.finish_engine_drop(e, reason)?;
+            s = self.slot.lock().unwrap();
         }
         s.lifecycle = Lifecycle::Parked;
         if !is_backend_card_released(s.lifecycle.as_backend_state()) {
@@ -1645,18 +1743,29 @@ fn planned_method(
 }
 
 /// Lanes the configuration serves model `id` with (`--parallel`): its engine and its drafter must
-/// have batched steps (the dense Qwen3 / Qwen3.5 / Qwen3.8 engine), else one lane, with the
-/// reason.
+/// have batched steps, else one lane, with the reason.
 fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Option<&'static str>) {
+    let step_opts = crate::engine::step_opts::StepOpts::from_env();
+    served_lanes_with_opts(cfg, id, spec, &step_opts)
+}
+
+fn served_lanes_with_opts(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+    step_opts: &crate::engine::step_opts::StepOpts,
+) -> (usize, Option<&'static str>) {
     use crate::verified::{ln_lanes_ok, ln_served_lanes};
-    // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
-    // the lanes' rule
-    let drafter = crate::engine::lane_drafter(
-        planned_drafter_of(cfg, id)
-            .and_then(|(dir, kind, _)| planned_method(kind, dir))
-            .map(|m| m.lane_kind()),
-        crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
-    );
+    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`.
+    let verify = if spec.family == ModelFamily::Inkling2 {
+        crate::engine::step_opts::GdnVerify::Replay
+    } else {
+        crate::engine::lane_verify(step_opts, cfg.parallel)
+    };
+    let draft_kind = planned_drafter_of(cfg, id)
+        .and_then(|(dir, kind, _)| planned_method(kind, dir))
+        .map(|m| m.lane_kind());
+    let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let defaults = ModelRunOptions::default();
     let own = cfg
         .per_model
@@ -1664,6 +1773,16 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
         .find(|(k, _)| k == id)
         .map_or(&defaults, |(_, o)| o);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
+        (
+            crate::engine::inkling2::step_prefill_from_env(),
+            crate::engine::inkling2::verify_check_from_env(),
+            crate::engine::inkling2::dump_dir_from_env().is_some(),
+            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
+        )
+    } else {
+        (false, 0, false, false)
+    };
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -1673,6 +1792,13 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
             own.moe_cache_tier,
             own.moe_cache_mb,
         ),
+        fp8_calibrate: false,
+        draft_fp8_calibrate: false,
+        step_prefill,
+        verify_check,
+        dump_on,
+        mtp_dump_on,
+        draft_kind,
     };
     let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     // (the server never calibrates)
@@ -1681,7 +1807,12 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(if engine_ok {
+    let why = (cfg.parallel > 1 && n <= 1).then_some(
+        if spec.family == ModelFamily::Inkling2
+            && (step_prefill || verify_check > 0 || dump_on || mtp_dump_on)
+        {
+            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
+        } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {
         "a mixture-of-experts model takes lanes without --moe-lanes <id>=off, with K=0, \
@@ -2507,6 +2638,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             idle_due: false,
             decode_recipes: VecDeque::new(),
             insight_off: vec![None; n_models],
+            teardown_failed: None,
         }),
         card_op: Mutex::new(()),
         card: cfg.card_queue.clone().map(card_queue::CardQueue::new),
@@ -4137,6 +4269,37 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         let res = engine.serve_lanes(&mut feed);
         let (ended, yielded) = (feed.ended, feed.yielded);
         drop(feed);
+        let poisoned = engine.is_poisoned();
+        if poisoned {
+            let why = res
+                .err()
+                .unwrap_or_else(|| "engine stream drain failed; engine discarded".to_string());
+            {
+                let mut s = state.slot.lock().unwrap();
+                s.engine = None;
+                s.lifecycle = Lifecycle::Failed(why.clone());
+                s.prefix = None;
+                s.host_tier = None;
+                s.facts = None;
+                s.resident_idx = None;
+                s.idle_due = false;
+                s.active_requests = 0;
+                s.last_activity = Instant::now();
+            }
+            let full_why = match state.finish_engine_drop(engine, &why) {
+                Ok(()) => why,
+                Err(td_why) => td_why,
+            };
+            drop(op);
+            drop(turn);
+            eprintln!(
+                "[server] lane session of '{}' poisoned after failed drain: {full_why}",
+                state.models[idx].id
+            );
+            state.lanes.fail_waiting(idx, &full_why);
+            state.publish_engine_event();
+            return;
+        }
         let prefix = engine.prefix_stats();
         let host_tier = engine.host_tier_facts();
         {

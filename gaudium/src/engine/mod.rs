@@ -201,6 +201,16 @@ pub trait GenEngine: Send {
         0.0
     }
 
+    /// Whether a fatal stream-drain failure poisoned this engine instance so it must be dropped.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    /// Optional shared teardown error slot populated if `Drop` cannot confirm clean device release.
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        None
+    }
+
     /// Vision geometry when the engine was loaded with image input (`None` otherwise).
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         None
@@ -312,6 +322,9 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         qwen3::Qwen3Engine::hbm_bytes(self)
     }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        qwen3::Qwen3Engine::teardown_status(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -397,6 +410,9 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         gemma4::Gemma4Engine::hbm_bytes(self)
     }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        gemma4::Gemma4Engine::teardown_status(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -460,6 +476,18 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn hbm_bytes(&self) -> [u64; 5] {
         inkling2::Inkling2Engine::hbm_bytes(self)
     }
+    fn lanes(&self) -> usize {
+        inkling2::Inkling2Engine::lanes(self)
+    }
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
+        inkling2::Inkling2Engine::serve_lanes(self, feed)
+    }
+    fn is_poisoned(&self) -> bool {
+        inkling2::Inkling2Engine::is_poisoned(self)
+    }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        inkling2::Inkling2Engine::teardown_status(self)
+    }
     fn generate_cancellable(
         &mut self,
         prompt_ids: &[i32],
@@ -513,6 +541,20 @@ pub struct MoeLanes {
     pub cached: bool,
     /// The expert cache keeps every expert on the card without host slots (`moe_pack::tier_batches`).
     pub cache_batches: bool,
+    /// Target FP8 calibration is enabled (shares single-stream calibration state).
+    pub fp8_calibrate: bool,
+    /// Drafter FP8 calibration is enabled (shares single-stream calibration state).
+    pub draft_fp8_calibrate: bool,
+    /// `GAUDIUM_IK_STEP_PREFILL=1` debug path requested (runs single-stream step prefill).
+    pub step_prefill: bool,
+    /// `GAUDIUM_IK_VERIFY_CHECK` row width requested (`0` when disabled).
+    pub verify_check: u64,
+    /// `GAUDIUM_IK_DUMP` debug tensor dump directory configured.
+    pub dump_on: bool,
+    /// `GAUDIUM_IK_MTP_DUMP` debug drafter dump directory configured.
+    pub mtp_dump_on: bool,
+    /// Configured drafter kind (`None` when K=0).
+    pub draft_kind: Option<crate::verified::DraftKind>,
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
@@ -521,6 +563,22 @@ pub struct MoeLanes {
 /// MTP, and DFlash2 batch across dense or routed forms, including uncached or on-card
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
+    if spec.family == ModelFamily::Inkling2 {
+        use crate::engine::inkling2::{inkling2_drafter_lane_safe, inkling2_single_stream_only};
+        use crate::verified::{ikl_lanes_ok, LaneDrafter};
+        let has_drafter = moe.draft_kind.is_some() || !matches!(d, LaneDrafter::LdNone);
+        let single_stream_only = inkling2_single_stream_only(
+            moe.fp8_calibrate,
+            moe.draft_fp8_calibrate,
+            moe.step_prefill,
+            moe.verify_check,
+            moe.dump_on,
+            moe.mtp_dump_on,
+        );
+        let mtp_batches = matches!(d, LaneDrafter::LdBatched);
+        let drafter_lane_safe = inkling2_drafter_lane_safe(moe.draft_kind, mtp_batches);
+        return ikl_lanes_ok(moe.asked, single_stream_only, has_drafter, drafter_lane_safe);
+    }
     matches!(
         spec.family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
@@ -676,13 +734,15 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
             | ModelFamily::Qwen35Moe
             | ModelFamily::Gemma4
             | ModelFamily::Qwen4Moe
+            | ModelFamily::Inkling2
     )
 }
 
 /// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card
-/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`). Available for the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine and the Gemma 4 engine; the Gemma 4 build also compiles
-/// the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
+/// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`,
+/// `inkling2::Inkling2Engine::build_cache`). Available for the
+/// Qwen3 / Qwen3.5 / Qwen3.8 engine, Gemma 4, Qwen4-MoE, and Inkling 2; the Gemma 4 and Inkling 2
+/// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
     match spec.family {
@@ -698,6 +758,7 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
             crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
             qwen4::Qwen4Engine::build_cache(cfg)
         }
+        ModelFamily::Inkling2 => inkling2::Inkling2Engine::build_cache(cfg, requests),
         other => Err(format!(
             "--build-cache is not available for model family {other:?} yet"
         )),
@@ -751,7 +812,85 @@ mod tests {
         assert!(has_offcard_build(ModelFamily::Qwen4Moe));
         assert!(has_offcard_build(ModelFamily::Qwen3));
         assert!(has_offcard_build(ModelFamily::Gemma4));
-        assert!(!has_offcard_build(ModelFamily::Inkling2));
+        assert!(has_offcard_build(ModelFamily::Inkling2));
+    }
+
+    #[test]
+    fn inkling2_lanes_supported_covers_k0_and_mtp_only() {
+        use crate::verified::{DraftKind, LaneDrafter};
+        let json = r#"{
+          "architectures":["Inkling2LoopForConditionalGeneration"],
+          "model_type":"inkling2_loop",
+          "text_config":{
+            "model_type":"inkling2_loop_text","hidden_size":2304,"num_hidden_layers":24,
+            "vocab_size":201024,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,
+            "d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,
+            "rms_norm_eps":1e-06,"local_layer_ids":[0],"sconv_kernel_size":4,
+            "sliding_window_size":1024,"n_layers_per_attn_res_block":6,"n_routed_experts":128,
+            "num_experts_per_tok":8,"intermediate_size":1152,
+            "loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(json).unwrap();
+        let asked = MoeLanes {
+            asked: true,
+            ..MoeLanes::default()
+        };
+        for routed in [false, true] {
+            spec.moe_routed = routed;
+            assert!(lanes_supported(&spec, asked, LaneDrafter::LdNone));
+            let mtp_ok = MoeLanes {
+                draft_kind: Some(DraftKind::DkMtp),
+                ..asked
+            };
+            assert!(lanes_supported(&spec, mtp_ok, LaneDrafter::LdBatched));
+            let dflash_bad = MoeLanes {
+                draft_kind: Some(DraftKind::DkDFlash2),
+                ..asked
+            };
+            assert!(!lanes_supported(&spec, dflash_bad, LaneDrafter::LdBatched));
+            assert!(!lanes_supported(&spec, asked, LaneDrafter::LdDSpine));
+            assert!(!lanes_supported(&spec, asked, LaneDrafter::LdOther));
+            let optout = MoeLanes::default();
+            assert!(!lanes_supported(&spec, optout, LaneDrafter::LdNone));
+            assert!(!lanes_supported(&spec, optout, LaneDrafter::LdBatched));
+            for serial in [
+                MoeLanes {
+                    fp8_calibrate: true,
+                    ..asked
+                },
+                MoeLanes {
+                    draft_fp8_calibrate: true,
+                    ..asked
+                },
+                MoeLanes {
+                    step_prefill: true,
+                    ..asked
+                },
+                MoeLanes {
+                    verify_check: 4,
+                    ..asked
+                },
+                MoeLanes {
+                    dump_on: true,
+                    ..asked
+                },
+                MoeLanes {
+                    mtp_dump_on: true,
+                    ..asked
+                },
+            ] {
+                assert!(!lanes_supported(&spec, serial, LaneDrafter::LdNone));
+                assert!(!lanes_supported(
+                    &spec,
+                    MoeLanes {
+                        draft_kind: Some(DraftKind::DkMtp),
+                        ..serial
+                    },
+                    LaneDrafter::LdBatched
+                ));
+            }
+        }
     }
 }
 

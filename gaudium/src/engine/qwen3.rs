@@ -151,6 +151,8 @@ pub struct Qwen3Config {
     /// Requests served at once (`--parallel`): lanes with their own K/V rows, recurrent state
     /// and prefix table, decoded together in batched steps. 1 = one request at a time.
     pub lanes: u64,
+    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
+    pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl Qwen3Config {
@@ -193,6 +195,7 @@ impl Qwen3Config {
             kv_calibrate: false,
 
             lanes: 1,
+            teardown_err: None,
         }
     }
 }
@@ -449,6 +452,7 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
                     cfg.moe_cache_tier,
                     cfg.moe_cache_mb,
                 ),
+                ..crate::engine::MoeLanes::default()
             },
             lane_drafter,
         ),
@@ -2132,7 +2136,7 @@ impl Qwen3Engine {
             None
         } else {
             Some(
-                HpuDevice::open_gaudi2(Arc::clone(&api))
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
@@ -3730,6 +3734,11 @@ impl Qwen3Engine {
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes
+    }
+
+    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
+    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        Some(self.dev.teardown_status_handle())
     }
 
     /// [fp8 hook] The activation-scale table of a calibration load (`Qwen3Config::fp8_calibrate`).

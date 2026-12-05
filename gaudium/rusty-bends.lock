@@ -2001,6 +2001,147 @@ c7992a0ce4e7322d  ikh_stack_holds_each  law ikh_stack_holds_each : for + i : Nat
 4fc36bbdee8e7214  ikh_stack_within  law ikh_stack_within : for + c : Nat for + e : Nat { Nat.is_le ( ikh_stack ( e , c ) , Nat.mul ( c , e ) ) == True { } : Bool }
 # promise ikh_stack_within: a dense layout's extent never exceeds its blocks laid end to end.
 # harm ikh_stack_within: the plan would take more HBM than the tensor needs and refuse a configuration that fits.
+bb8dd27fd9ae32c4  ikl_batch_routed_rows_exact  law ikl_batch_routed_rows_exact : for + k : Nat for + r : Nat for + cap : Nat { ikl_batch_routed_rows_ok ( k , r , cap ) == Nat.is_le ( ikr_plan_len ( k , r ) , cap ) : Bool }
+# promise ikl_batch_routed_rows_exact: ikl_batch_routed_rows_ok agrees over Nat with whether the routed plan length ikr_plan_len(k, total_rows) = 1 + 5 * k * total_rows fits within cap.
+# harm ikl_batch_routed_rows_exact: mismatching ikr_plan_len either risks plan buffer overflow or falsely rejects valid routed batch sizes.
+0e06d13ec3da4518  ikl_batch_routed_rows_within  law ikl_batch_routed_rows_within : for + k : Nat for + r : Nat for + cap : Nat { Bool.or ( Bool.not ( ikl_batch_routed_rows_ok ( k , r , cap ) ) , Nat.is_le ( ikr_plan_len ( k , r ) , cap ) ) == True { } : Bool }
+# promise ikl_batch_routed_rows_within: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
+# harm ikl_batch_routed_rows_within: gaudium_ik_w4_plan would write past the end of the routed plan buffer when batch rows grow.
+57d72b7e4fd6d030  ikl_card_handoff_allows_confirmed  law ikl_card_handoff_allows_confirmed : { ikl_card_handoff_ok ( True { } , False { } , True { } , False { } , True { } , True { } ) == True { } : Bool }
+# promise ikl_card_handoff_allows_confirmed: card handoff succeeds when drain, memory-free, core-quiesce, release, and destroy checks all pass.
+# harm ikl_card_handoff_allows_confirmed: refusing handoff even on confirmed clean teardown permanently jams multi-model card sharing.
+045a87a21d85787f  ikl_card_handoff_implies_may_free  law ikl_card_handoff_implies_may_free : for d : Bool for u : Bool for cq : Bool for ed : Bool for rel : Bool for dst : Bool { Bool.or ( Bool.not ( ikl_card_handoff_ok ( d , u , cq , ed , rel , dst ) ) , ikl_device_may_free ( d , u , ed ) ) == True { } : Bool }
+# promise ikl_card_handoff_implies_may_free: card handoff for reuse never succeeds unless device memory and streams were safe to free.
+# harm ikl_card_handoff_implies_may_free: handing back the card after an undrained teardown lets the next loader open a wedged device.
+250aa3ffb4aec369  ikl_card_handoff_requires_cores_quiet  law ikl_card_handoff_requires_cores_quiet : for d : Bool for u : Bool for ed : Bool for rel : Bool for dst : Bool { ikl_card_handoff_ok ( d , u , False { } , ed , rel , dst ) == False { } : Bool }
+# promise ikl_card_handoff_requires_cores_quiet: card handoff never succeeds when NIC firmware cores did not quiesce cleanly.
+# harm ikl_card_handoff_requires_cores_quiet: handing back the card with active NIC cores risks use-after-release against pinned buffers.
+0f85d3219ec30d80  ikl_card_handoff_requires_destroy  law ikl_card_handoff_requires_destroy : for d : Bool for u : Bool for cq : Bool for ed : Bool for rel : Bool { ikl_card_handoff_ok ( d , u , cq , ed , rel , False { } ) == False { } : Bool }
+# promise ikl_card_handoff_requires_destroy: card handoff never succeeds when synDestroy fails.
+# harm ikl_card_handoff_requires_destroy: ignoring synDestroy errors leaves the process Synapse runtime in an unconfirmed state across reloads.
+4e30c92ec36939e9  ikl_card_handoff_requires_release  law ikl_card_handoff_requires_release : for d : Bool for u : Bool for cq : Bool for ed : Bool for dst : Bool { ikl_card_handoff_ok ( d , u , cq , ed , False { } , dst ) == False { } : Bool }
+# promise ikl_card_handoff_requires_release: card handoff never succeeds when synDeviceRelease fails.
+# harm ikl_card_handoff_requires_release: ignoring synDeviceRelease errors causes subsequent opens to collide with an unreleased device handle.
+686c0064350ca2f5  ikl_device_may_free_allows_clean  law ikl_device_may_free_allows_clean : { ikl_device_may_free ( True { } , False { } , False { } ) == True { } : Bool }
+# promise ikl_device_may_free_allows_clean: when all streams drained cleanly, no undrained flag is set, and no EDMA transfer is active, freeing device memory is permitted.
+# harm ikl_device_may_free_allows_clean: refusing memory release on clean teardown leaks HBM allocations until device destruction.
+98e8064018e27665  ikl_device_may_free_refuses_edma  law ikl_device_may_free_refuses_edma : for drained : Bool for undrained : Bool { ikl_device_may_free ( drained , undrained , True { } ) == False { } : Bool }
+# promise ikl_device_may_free_refuses_edma: device memory and streams may never be freed while EDMA transport may still have an active command.
+# harm ikl_device_may_free_refuses_edma: unmapping device buffers during active EDMA transfer causes bus errors or silent memory corruption.
+b7340b8e3b9bfff0  ikl_device_may_free_refuses_undrained  law ikl_device_may_free_refuses_undrained : for drained : Bool for edma : Bool { ikl_device_may_free ( drained , True { } , edma ) == False { } : Bool }
+# promise ikl_device_may_free_refuses_undrained: device memory and streams may never be freed when upper layers flagged the device undrained.
+# harm ikl_device_may_free_refuses_undrained: freeing HBM or streams despite an upper-layer undrained marker corrupts teardown state.
+2201798e35834523  ikl_device_may_free_requires_drained  law ikl_device_may_free_requires_drained : for undrained : Bool for edma : Bool { ikl_device_may_free ( False { } , undrained , edma ) == False { } : Bool }
+# promise ikl_device_may_free_requires_drained: device memory and streams may never be freed before teardown when stream drain fails.
+# harm ikl_device_may_free_requires_drained: calling synDeviceFree or synStreamDestroy with undrained streams unmaps active DMA/compute buffers.
+c28fe4de6353b4ef  ikl_lane_arenas_conserve_total  law ikl_lane_arenas_conserve_total : for + tkv : Nat for + dkv : Nat for + tr : Nat for so : Bool for + sb : Nat for + ms : Nat for + io : Nat { Nat.add ( ikl_lane_kv_arena ( tkv , dkv ) , Nat.add ( ikl_lane_ring_arena ( tr , so , sb ) , ikl_lane_io_arena ( ms , io ) ) ) == ikl_lane_bytes ( tkv , dkv , tr , so , sb , ms , io ) : Nat }
+# promise ikl_lane_arenas_conserve_total: the verified per-lane KV, ring, and I/O arena sizes reconcile identically with `ikl_lane_bytes`.
+# harm ikl_lane_arenas_conserve_total: diverging arena sizes from `ikl_lane_bytes` causes HBM over-subscription or unexpected arena exhaustion at load.
+bf279ba0b2affc56  ikl_lane_bytes_nosnap_holds  law ikl_lane_bytes_nosnap_holds : for + tkv : Nat for + dkv : Nat for + tr : Nat for + sb : Nat for + ms : Nat for + io : Nat { Nat.is_le ( Nat.add ( Nat.add ( tkv , dkv ) , Nat.add ( tr , Nat.add ( ms , io ) ) ) , ikl_lane_bytes ( tkv , dkv , tr , False { } , sb , ms , io ) ) == True { } : Bool }
+# promise ikl_lane_bytes_nosnap_holds: a lane without prefix snapshot reserves at least its KV, live trunk ring, and I/O buffers.
+# harm ikl_lane_bytes_nosnap_holds: dropping any per-lane buffer lets lanes alias or overflow HBM.
+a66c107b2a748d13  ikl_lane_bytes_nosnap_within  law ikl_lane_bytes_nosnap_within : for + tkv : Nat for + dkv : Nat for + tr : Nat for + sb : Nat for + ms : Nat for + io : Nat { Nat.is_le ( ikl_lane_bytes ( tkv , dkv , tr , False { } , sb , ms , io ) , Nat.add ( Nat.add ( tkv , dkv ) , Nat.add ( tr , Nat.add ( ms , io ) ) ) ) == True { } : Bool }
+# promise ikl_lane_bytes_nosnap_within: a lane without prefix snapshot adds zero snapshot bytes beyond its KV, live trunk ring, and I/O buffers.
+# harm ikl_lane_bytes_nosnap_within: charging snapshot bytes when prefix snapshot is disabled wastes HBM and falsely refuses multi-lane configurations that fit.
+8bd408ecc9457e04  ikl_lane_bytes_snap_holds  law ikl_lane_bytes_snap_holds : for + tkv : Nat for + dkv : Nat for + tr : Nat for + sb : Nat for + ms : Nat for + io : Nat { Nat.is_le ( Nat.add ( Nat.add ( tkv , dkv ) , Nat.add ( Nat.add ( tr , sb ) , Nat.add ( ms , io ) ) ) , ikl_lane_bytes ( tkv , dkv , tr , True { } , sb , ms , io ) ) == True { } : Bool }
+# promise ikl_lane_bytes_snap_holds: a lane with prefix snapshot reserves at least its base KV/ring/I/O buffers plus the planned snapshot bytes.
+# harm ikl_lane_bytes_snap_holds: omitting snap_bytes lets prefix restore overwrite live state or overflow HBM.
+f34e3bd3413caf3b  ikl_lane_bytes_snap_within  law ikl_lane_bytes_snap_within : for + tkv : Nat for + dkv : Nat for + tr : Nat for + sb : Nat for + ms : Nat for + io : Nat { Nat.is_le ( ikl_lane_bytes ( tkv , dkv , tr , True { } , sb , ms , io ) , Nat.add ( Nat.add ( tkv , dkv ) , Nat.add ( Nat.add ( tr , sb ) , Nat.add ( ms , io ) ) ) ) == True { } : Bool }
+# promise ikl_lane_bytes_snap_within: a lane with prefix snapshot charges at most its base KV/ring/I/O buffers plus the planned snapshot bytes.
+# harm ikl_lane_bytes_snap_within: charging phantom bytes beyond snap_bytes wastes HBM and falsely refuses multi-lane configurations that fit.
+fe3435d2aef20e34  ikl_lane_io_arena_covers  law ikl_lane_io_arena_covers : for + ms : Nat for + io : Nat { Nat.is_le ( Nat.add ( ms , io ) , ikl_lane_io_arena ( ms , io ) ) == True { } : Bool }
+# promise ikl_lane_io_arena_covers: per-lane I/O arena covers both drafter per-lane scratch and per-slot decode I/O buffers.
+# harm ikl_lane_io_arena_covers: omitting mtp_scratch or io_bytes overflows `ik_lane_io_l*` suballocations.
+685b51bef8114e75  ikl_lane_io_arena_within  law ikl_lane_io_arena_within : for + ms : Nat for + io : Nat { Nat.is_le ( ikl_lane_io_arena ( ms , io ) , Nat.add ( ms , io ) ) == True { } : Bool }
+# promise ikl_lane_io_arena_within: per-lane I/O arena adds no phantom bytes beyond mtp_scratch + io_bytes.
+# harm ikl_lane_io_arena_within: over-charging per-lane I/O bytes drifts from `ik_lane_io_l*` allocation.
+c184efabf7cd3d04  ikl_lane_kv_arena_covers  law ikl_lane_kv_arena_covers : for + tkv : Nat for + dkv : Nat { Nat.is_le ( Nat.add ( tkv , dkv ) , ikl_lane_kv_arena ( tkv , dkv ) ) == True { } : Bool }
+# promise ikl_lane_kv_arena_covers: per-lane KV arena covers both trunk global KV and drafter state allocations.
+# harm ikl_lane_kv_arena_covers: omitting trunk or drafter KV bytes overflows the per-lane KV arenas during device open.
+1cdab4351a1caa5d  ikl_lane_kv_arena_within  law ikl_lane_kv_arena_within : for + tkv : Nat for + dkv : Nat { Nat.is_le ( ikl_lane_kv_arena ( tkv , dkv ) , Nat.add ( tkv , dkv ) ) == True { } : Bool }
+# promise ikl_lane_kv_arena_within: per-lane KV arena charges no phantom bytes beyond trunk_kv + drafter_kv.
+# harm ikl_lane_kv_arena_within: over-charging per-lane KV bytes rejects multi-lane configurations that fit HBM.
+9423a5478ff596da  ikl_lane_ring_arena_nosnap_covers  law ikl_lane_ring_arena_nosnap_covers : for + tr : Nat for + sb : Nat { Nat.is_le ( tr , ikl_lane_ring_arena ( tr , False { } , sb ) ) == True { } : Bool }
+# promise ikl_lane_ring_arena_nosnap_covers: per-lane ring arena without snapshots covers the live trunk sliding/conv rings.
+# harm ikl_lane_ring_arena_nosnap_covers: dropping trunk_rings overflows `ik_ring_l*` arena suballocations.
+dbe2c848a43a163f  ikl_lane_ring_arena_nosnap_within  law ikl_lane_ring_arena_nosnap_within : for + tr : Nat for + sb : Nat { Nat.is_le ( ikl_lane_ring_arena ( tr , False { } , sb ) , tr ) == True { } : Bool }
+# promise ikl_lane_ring_arena_nosnap_within: per-lane ring arena with snapshots disabled adds zero snapshot bytes beyond trunk_rings.
+# harm ikl_lane_ring_arena_nosnap_within: charging snapshot bytes when snap_on is False{} wastes HBM and drifts from `ik_ring_l*` suballocation.
+b3f75040011d5568  ikl_lane_ring_arena_snap_covers  law ikl_lane_ring_arena_snap_covers : for + tr : Nat for + sb : Nat { Nat.is_le ( Nat.add ( tr , sb ) , ikl_lane_ring_arena ( tr , True { } , sb ) ) == True { } : Bool }
+# promise ikl_lane_ring_arena_snap_covers: per-lane ring arena with snapshots enabled covers live trunk rings plus planned snapshot bytes.
+# harm ikl_lane_ring_arena_snap_covers: omitting snap_bytes overflows `ik_ring_l*` when suballocating snapshot ring copies.
+3d14b812cd93903f  ikl_lane_ring_arena_snap_within  law ikl_lane_ring_arena_snap_within : for + tr : Nat for + sb : Nat { Nat.is_le ( ikl_lane_ring_arena ( tr , True { } , sb ) , Nat.add ( tr , sb ) ) == True { } : Bool }
+# promise ikl_lane_ring_arena_snap_within: per-lane ring arena with snapshots enabled adds no phantom bytes beyond trunk_rings + snap_bytes.
+# harm ikl_lane_ring_arena_snap_within: over-charging snapshot ring capacity wastes HBM and falsely disables prefix snapshots or refuses lanes.
+94143c96804e47db  ikl_lanes_allows_lane_safe_drafter  law ikl_lanes_allows_lane_safe_drafter : { ikl_lanes_ok ( True { } , False { } , True { } , True { } ) == True { } : Bool }
+# promise ikl_lanes_allows_lane_safe_drafter: non-calibrating Inkling 2 loads with a lane-safe drafter and without single-stream-only modes allow multiple parallel lanes.
+# harm ikl_lanes_allows_lane_safe_drafter: batched lane-safe speculative Inkling 2 decode is needlessly blocked from parallel lanes.
+9776336ad65c2132  ikl_lanes_allows_plain_k0  law ikl_lanes_allows_plain_k0 : for dls : Bool { ikl_lanes_ok ( True { } , False { } , False { } , dls ) == True { } : Bool }
+# promise ikl_lanes_allows_plain_k0: non-calibrating plain K=0 Inkling 2 loads without single-stream-only modes or --moe-lanes opt-out allow multiple parallel lanes regardless of drafter_lane_safe.
+# harm ikl_lanes_allows_plain_k0: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.
+c6b39f6fe29ad656  ikl_lanes_fit_iff_no_shortfall  law ikl_lanes_fit_iff_no_shortfall : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { ikl_lanes_fit ( n , lb , sh , u ) == Nat.is_eq ( ikl_lanes_shortfall ( n , lb , sh , u ) , 0n ) : Bool }
+# promise ikl_lanes_fit_iff_no_shortfall: a lane plan fits if and only if its reported shortfall is zero.
+# harm ikl_lanes_fit_iff_no_shortfall: refusing a plan with zero shortfall or accepting one with a positive deficit hides HBM exhaustion.
+065a2d5d5e00b3d3  ikl_lanes_fit_matches_total  law ikl_lanes_fit_matches_total : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { ikl_lanes_fit ( n , lb , sh , u ) == Nat.is_le ( ikl_lanes_total ( n , lb , sh ) , u ) : Bool }
+# promise ikl_lanes_fit_matches_total: ikl_lanes_fit agrees over Nat with whether ikl_lanes_total(n, lane_bytes, shared) fits within usable HBM.
+# harm ikl_lanes_fit_matches_total: mismatching the division check and total footprint either admits an HBM-overflowing lane count or rejects one that fits.
+c6de57ba6ae6ffeb  ikl_lanes_fit_monotone  law ikl_lanes_fit_monotone : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { Bool.or ( Bool.not ( ikl_lanes_fit ( 1n + n , lb , sh , u ) ) , ikl_lanes_fit ( n , lb , sh , u ) ) == True { } : Bool }
+# promise ikl_lanes_fit_monotone: adding another lane never turns a non-fitting plan into a fitting one.
+# harm ikl_lanes_fit_monotone: non-monotone fit checks can admit a larger lane count after rejecting a smaller one.
+e419653296919bed  ikl_lanes_refuses_single_stream_mode  law ikl_lanes_refuses_single_stream_mode : for asked : Bool for hd : Bool for dls : Bool { ikl_lanes_ok ( asked , True { } , hd , dls ) == False { } : Bool }
+# promise ikl_lanes_refuses_single_stream_mode: loads with an active single-stream-only mode refuse multiple parallel lanes.
+# harm ikl_lanes_refuses_single_stream_mode: multi-lane execution runs past single-stream calibration/debug/dump modes that lack lane isolation.
+adeabe81e8172288  ikl_lanes_refuses_unasked  law ikl_lanes_refuses_unasked : for sso : Bool for hd : Bool for dls : Bool { ikl_lanes_ok ( False { } , sso , hd , dls ) == False { } : Bool }
+# promise ikl_lanes_refuses_unasked: loads opting out via --moe-lanes off refuse multiple parallel lanes regardless of single-stream flags or drafter safety.
+# harm ikl_lanes_refuses_unasked: bypassing asked allows multi-lane HBM allocation and serving when single-lane execution was explicitly configured.
+bb06827e2f8b8e37  ikl_lanes_refuses_unsafe_drafter  law ikl_lanes_refuses_unsafe_drafter : for asked : Bool for sso : Bool { ikl_lanes_ok ( asked , sso , True { } , False { } ) == False { } : Bool }
+# promise ikl_lanes_refuses_unsafe_drafter: loads configured with a drafter whose lane safety flag is False refuse multiple parallel lanes.
+# harm ikl_lanes_refuses_unsafe_drafter: admitting parallel lanes without a lane-safe drafter dispatches single-stream drafter paths across active lanes.
+35abb9d8947bd181  ikl_lanes_shortfall_conserved  law ikl_lanes_shortfall_conserved : for + n : Nat for + lb : Nat for + sh : Nat for + u : Nat { Nat.add ( u , ikl_lanes_shortfall ( n , lb , sh , u ) ) == Nat.max ( u , ikl_lanes_total ( n , lb , sh ) ) : Nat }
+# promise ikl_lanes_shortfall_conserved: adding the reported shortfall to usable HBM recovers the maximum of usable HBM and total required HBM.
+# harm ikl_lanes_shortfall_conserved: miscomputing shortfall leaves operators without the exact byte deficit needed to resize context or lanes.
+3d22543ba180b252  ikl_lanes_total_holds  law ikl_lanes_total_holds : for + n : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( Nat.add ( sh , Nat.mul ( n , lb ) ) , ikl_lanes_total ( n , lb , sh ) ) == True { } : Bool }
+# promise ikl_lanes_total_holds: the multi-lane HBM total covers both shared buffers and every lane's footprint.
+# harm ikl_lanes_total_holds: undercounting shared buffers or lanes lets an over-subscribed load run out of HBM.
+896c75947ef2d8db  ikl_lanes_total_within  law ikl_lanes_total_within : for + n : Nat for + lb : Nat for + sh : Nat { Nat.is_le ( ikl_lanes_total ( n , lb , sh ) , Nat.add ( sh , Nat.mul ( n , lb ) ) ) == True { } : Bool }
+# promise ikl_lanes_total_within: the multi-lane HBM total charges no more than the shared buffers plus lanes times per-lane bytes.
+# harm ikl_lanes_total_within: overcounting multi-lane bytes falsely refuses lane counts that fit HBM.
+e0a8380471c8a5d1  ikl_pick_resume_admits_eligible  law ikl_pick_resume_admits_eligible : for so : Bool for + m : Nat for + extra : Nat for + rs : Nat for + hs : Nat for + slp : Nat { Bool.or ( Nat.is_eq ( Nat.add ( m , extra ) , 0n ) , Bool.or ( ikr_is_live ( ikl_pick_resume ( so , m , Nat.add ( m , extra ) , Nat.add ( m , extra ) , rs , hs , 1n + slp ) ) , ikr_is_snap ( ikl_pick_resume ( so , m , Nat.add ( m , extra ) , Nat.add ( m , extra ) , rs , hs , 1n + slp ) ) ) ) == True { } : Bool }
+# promise ikl_pick_resume_admits_eligible: an eligible prompt with positive live rows (`r_live > 0`) matching at least `min_rows` live held rows (`r_live >= min_rows`), zero overwrite past the match point, and positive ring slack resumes (`IrLive` or `IrSnap`) for any snapshot row/held counts (including `r_snap == 0`), rather than forcing `IrFresh`.
+# harm ikl_pick_resume_admits_eligible: a degenerate resume rule that refuses the `r_live == min_rows` boundary or returns `IrFresh` (including when `r_snap == 0` in live-only mode) silently disables prefix caching across lanes.
+5a50e8a17fb4f936  ikl_pick_resume_below_min_fresh  law ikl_pick_resume_below_min_fresh : for so : Bool for + rl : Nat for + gap : Nat for + hl : Nat for + rs : Nat for + hs : Nat for + sl : Nat { ikl_pick_resume ( so , Nat.add ( rl , 1n + gap ) , rl , hl , rs , hs , sl ) == IrFresh { } : IkResume }
+# promise ikl_pick_resume_below_min_fresh: when shared prefix overlap is strictly below min_rows, resume selection always chooses fresh prefill from position 0 regardless of snap_on or ring slack.
+# harm ikl_pick_resume_below_min_fresh: a min_rows policy threshold is ignored or bypassed so tiny overlaps falsely resume card state instead of prefilling fresh.
+e6bcfb076965ae86  ikl_pick_resume_live_safe  law ikl_pick_resume_live_safe : for so : Bool for + m : Nat for + rl : Nat for + hl : Nat for + rs : Nat for + hs : Nat for + sl : Nat { Bool.and ( ikr_is_live ( IrLive { } ) , Bool.or ( Bool.not ( ikr_is_live ( ikl_pick_resume ( so , m , rl , hl , rs , hs , sl ) ) ) , Bool.and ( Nat.is_le ( m , rl ) , Bool.and ( Nat.is_gt ( rl , 0n ) , Nat.is_le ( hl , Nat.add ( rl , sl ) ) ) ) ) ) == True { } : Bool }
+# promise ikl_pick_resume_live_safe: choosing live-ring resume requires meeting min_rows, positive resumed rows, and rings still holding every window/conv row within slack (hi_live <= r_live + slack).
+# harm ikl_pick_resume_live_safe: resuming below min_rows or from overwritten live rings corrupts sliding/conv state and diverges from a fresh prefill.
+c89b3e6b31c3cb5b  ikl_pick_resume_never_snap_when_off  law ikl_pick_resume_never_snap_when_off : for + m : Nat for + rl : Nat for + hl : Nat for + rs : Nat for + hs : Nat for + sl : Nat { Bool.and ( ikr_is_snap ( IrSnap { } ) , Bool.not ( ikr_is_snap ( ikl_pick_resume ( False { } , m , rl , hl , rs , hs , sl ) ) ) ) == True { } : Bool }
+# promise ikl_pick_resume_never_snap_when_off: when per-lane prefix snapshot is disabled, resume selection never chooses IrSnap (and ikr_is_snap classifies IrSnap truthfully).
+# harm ikl_pick_resume_never_snap_when_off: choosing IrSnap without a snapshot buffer would restore from missing or dangling device memory.
+27788b425e86f432  ikl_pick_resume_none_fresh  law ikl_pick_resume_none_fresh : for so : Bool for + m : Nat for + hl : Nat for + rs : Nat for + hs : Nat for + sl : Nat { ikl_pick_resume ( so , m , 0n , hl , rs , hs , sl ) == IrFresh { } : IkResume }
+# promise ikl_pick_resume_none_fresh: a prompt sharing zero prefix rows with the card's held rows always resumes fresh at position 0.
+# harm ikl_pick_resume_none_fresh: resuming live or snapshot rings with zero shared rows skips or corrupts uncached prefix state.
+e00c65203cfc3162  ikl_pick_resume_snap_safe  law ikl_pick_resume_snap_safe : for so : Bool for + m : Nat for + rl : Nat for + hl : Nat for + rs : Nat for + hs : Nat for + sl : Nat { Bool.and ( ikr_is_snap ( IrSnap { } ) , Bool.or ( Bool.not ( ikr_is_snap ( ikl_pick_resume ( so , m , rl , hl , rs , hs , sl ) ) ) , Bool.and ( so , Bool.and ( Nat.is_le ( m , Nat.min ( rs , rl ) ) , Bool.and ( Nat.is_gt ( Nat.min ( rs , rl ) , 0n ) , Nat.is_le ( hs , Nat.add ( Nat.min ( rs , rl ) , sl ) ) ) ) ) ) ) == True { } : Bool }
+# promise ikl_pick_resume_snap_safe: choosing snapshot resume requires snapshot copies enabled, bounded overlap meeting min_rows and above zero, and an intact snapshot within slack (hi_snap <= min(r_snap, r_live) + slack).
+# harm ikl_pick_resume_snap_safe: restoring a below-min or overwritten snapshot corrupts prefix state or reads dangling device memory.
+568d0dfeab7e8174  ikl_poison_next_healthy  law ikl_poison_next_healthy : { ikl_poison_next ( False { } , True { } ) == False { } : Bool }
+# promise ikl_poison_next_healthy: a healthy engine whose recovery drain succeeds remains unpoisoned.
+# harm ikl_poison_next_healthy: unconditionally poisoning healthy engines aborts valid lane sessions on benign recoverable errors.
+026121d2aa6989cb  ikl_poison_next_on_fail  law ikl_poison_next_on_fail : for prev : Bool { ikl_poison_next ( prev , False { } ) == True { } : Bool }
+# promise ikl_poison_next_on_fail: any failed stream drain (drain_ok == False) marks the engine poisoned.
+# harm ikl_poison_next_on_fail: failing to poison on drain failure allows subsequent lane admission on an undrained engine.
+da9d1dcd16b7da2d  ikl_poison_next_sticky  law ikl_poison_next_sticky : for drain_ok : Bool { ikl_poison_next ( True { } , drain_ok ) == True { } : Bool }
+# promise ikl_poison_next_sticky: an engine that was already poisoned stays poisoned even if a later check passes drain_ok=True.
+# harm ikl_poison_next_sticky: clearing prior drain failure permits reuse of a device context with unknown in-flight launches.
+404fdac8acad3056  ikl_queue_unlock_allows_clean_free  law ikl_queue_unlock_allows_clean_free : { ikl_queue_unlock_ok ( True { } , False { } ) == True { } : Bool }
+# promise ikl_queue_unlock_allows_clean_free: when the device probe reports free and no teardown failure was recorded, unlocking the queue is allowed.
+# harm ikl_queue_unlock_allows_clean_free: refusing unlock unconditionally deadlocks card sharing after clean engine drops.
+2c4a941ca5defdd1  ikl_queue_unlock_refuses_teardown_failure  law ikl_queue_unlock_refuses_teardown_failure : for dev_free : Bool { ikl_queue_unlock_ok ( dev_free , True { } ) == False { } : Bool }
+# promise ikl_queue_unlock_refuses_teardown_failure: a recorded teardown failure keeps the card queue from unlocking the device even when device probes report free.
+# harm ikl_queue_unlock_refuses_teardown_failure: unlocking the queue after a failed teardown lets another process open a wedged card.
+6d6fc3570f62ceb7  ikl_queue_unlock_requires_device_free  law ikl_queue_unlock_requires_device_free : for tf : Bool { ikl_queue_unlock_ok ( False { } , tf ) == False { } : Bool }
+# promise ikl_queue_unlock_requires_device_free: the card queue never unlocks while the device probe still shows a live or releasing compute context.
+# harm ikl_queue_unlock_requires_device_free: unlocking while a compute context exists lets another process open the card prematurely.
 1a9a9953675fea84  ikr_auto_non_inkling2_dense  law ikr_auto_non_inkling2_dense : for dims_ok : Bool { ikr_use_routed ( False { } , IkMoeAuto { } , dims_ok ) == False { } : Bool }
 # promise ikr_auto_non_inkling2_dense: automatic MoE selection never enables Inkling 2 routed execution for a non-Inkling 2 model.
 # harm ikr_auto_non_inkling2_dense: `--moe-form auto` on another MoE model family would try to dispatch Inkling 2 routed kernels.
