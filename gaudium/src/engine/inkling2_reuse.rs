@@ -143,7 +143,7 @@ impl IkReuse {
         let rows = keys.len() as u64;
         let lcp = common(&keys, &self.keys);
         let r_live = ikr_cap(lcp as u64, rows);
-        let r_snap = if self.snap_on && self.snap_valid {
+        let r_snap = if self.snap_valid {
             ikr_cap(common(&keys, &self.snap_keys) as u64, rows)
         } else {
             0
@@ -239,7 +239,7 @@ impl Inkling2Engine {
         let ru = &mut self.reuse;
         let lcp = if wanted { common(&keys, &ru.keys) } else { 0 };
         let r_live = ikr_cap(lcp as u64, rows);
-        let r_snap = if ru.snap_on && ru.snap_valid && wanted {
+        let r_snap = if ru.snap_valid && wanted {
             ikr_cap(common(&keys, &ru.snap_keys) as u64, rows)
         } else {
             0

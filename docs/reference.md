@@ -350,8 +350,9 @@ Serve options:
                         names a form. With replay each lane verifies at a width of
                         its own, the narrowest or the widest --draft-k, chosen every
                         step from its own acceptance and the measured step times;
-                        with checkpoint every lane steps at the narrowest. Other
-                        models are
+                        with checkpoint every lane steps at the narrowest. Inkling 2
+                        models (dense or routed, text or vision) run parallel lanes at
+                        K = 0 or with batched MTP (--spec mtp). Other models are
                         served with one lane (the log says why). /props total_slots
                         and /slots show the lanes. With --cache-ram every lane saves
                         to and restores from the one host-RAM store (an entry one

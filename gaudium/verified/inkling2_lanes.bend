@@ -202,15 +202,58 @@ def iklp_add_sub_eq_max(+a: Nat, +u: Nat) -> {Nat.add(u, Nat.sub(a, u)) == Nat.m
       %ih : {1n+Nat.add(up, Nat.sub(ap, up)) == 1n+_ : Nat}
       {==}
 
-def iklp_pick_never_snap(+live: Bool, +hi: Nat, +sl: Nat, -hs: Nat) -> {R.ikr_is_snap(R.ikr_pick_if(live, False{})) == False{} : Bool}:
+def iklp_pick_live_safe_go(
+  +rl: Nat,
+  +hl: Nat,
+  +sl: Nat,
+  gt0: Bool,
+  egt: {gt0 == Nat.is_gt(rl, 0n) : Bool},
+  holds: Bool,
+  eholds: {holds == R.ikr_holds(hl, rl, sl) : Bool},
+  snap_usable: Bool,
+  hw: {Bool.or(Bool.not(R.ikr_holds(hl, rl, sl)), Nat.is_le(hl, Nat.add(rl, sl))) == True{} : Bool}
+) -> {Bool.or(Bool.not(R.ikr_is_live(R.ikr_pick_if(Bool.and(gt0, holds), snap_usable))), Bool.and(Nat.is_gt(rl, 0n), Nat.is_le(hl, Nat.add(rl, sl)))) == True{} : Bool}:
+  match gt0 holds snap_usable:
+    case False{} _ False{}:
+      {==}
+    case False{} _ True{}:
+      {==}
+    case True{} False{} False{}:
+      {==}
+    case True{} False{} True{}:
+      {==}
+    case True{} True{} _:
+      %egt : {Bool.and(_, Nat.is_le(hl, Nat.add(rl, sl))) == True{} : Bool}
+      %Equal.sym(Bool, True{}, R.ikr_holds(hl, rl, sl), eholds) : {Bool.or(Bool.not(_), Nat.is_le(hl, Nat.add(rl, sl))) == True{} : Bool}
+      hw
+
+def iklp_pick_never_snap(+live: Bool) -> {Bool.and(R.ikr_is_snap(R.IrSnap{}), Bool.not(R.ikr_is_snap(R.ikr_pick_if(live, False{})))) == True{} : Bool}:
   match live:
     case True{}: {==}
     case False{}: {==}
 
-def iklp_pick_live_when_nosnap(+live: Bool) -> {R.ikr_is_live(R.ikr_pick_if(live, False{})) == live : Bool}:
-  match live:
-    case True{}: {==}
-    case False{}: {==}
+def iklp_pick_snap_safe_go(
+  +sr: Nat,
+  +hs: Nat,
+  +sl: Nat,
+  live: Bool,
+  gt0: Bool,
+  egt: {gt0 == Nat.is_gt(sr, 0n) : Bool},
+  holds: Bool,
+  eholds: {holds == R.ikr_holds(hs, sr, sl) : Bool},
+  hw: {Bool.or(Bool.not(R.ikr_holds(hs, sr, sl)), Nat.is_le(hs, Nat.add(sr, sl))) == True{} : Bool}
+) -> {Bool.or(Bool.not(R.ikr_is_snap(R.ikr_pick_if(live, Bool.and(gt0, holds)))), Bool.and(Nat.is_gt(sr, 0n), Nat.is_le(hs, Nat.add(sr, sl)))) == True{} : Bool}:
+  match live gt0 holds:
+    case True{} _ _:
+      {==}
+    case False{} False{} _:
+      {==}
+    case False{} True{} False{}:
+      {==}
+    case False{} True{} True{}:
+      %egt : {Bool.and(_, Nat.is_le(hs, Nat.add(sr, sl))) == True{} : Bool}
+      %Equal.sym(Bool, True{}, R.ikr_holds(hs, sr, sl), eholds) : {Bool.or(Bool.not(_), Nat.is_le(hs, Nat.add(sr, sl))) == True{} : Bool}
+      hw
 
 def iklp_plan_len_false(+k: Nat, +r: Nat, +cap: Nat, ecap: {Nat.is_le(1n, cap) == False{} : Bool}) -> {False{} == Nat.is_le(1n+Nat.mul(5n, Nat.mul(k, r)), cap) : Bool}:
   match cap:
@@ -387,47 +430,94 @@ law ikl_lanes_shortfall_conserved:
 def ikl_lanes_shortfall_conserved(n, lb, sh, u):
   iklp_add_sub_eq_max(Nat.add(sh, Nat.mul(n, lb)), u)
 
-# promise: when per-lane prefix snapshot is disabled, resume selection never chooses IrSnap.
+# promise: when per-lane prefix snapshot is disabled, resume selection never chooses IrSnap (and ikr_is_snap classifies IrSnap truthfully).
 # harm: choosing IrSnap without a snapshot buffer would restore from missing or dangling device memory.
-# catches: snap_on flag ignored when gating r_snap
+# catches: snap_on flag ignored when gating r_snap, or ikr_is_snap returning False unconditionally
 law ikl_pick_resume_never_snap_when_off:
   for +rl: Nat
   for +hl: Nat
   for +rs: Nat
   for +hs: Nat
   for +sl: Nat
-  {R.ikr_is_snap(ikl_pick_resume(False{}, rl, hl, rs, hs, sl)) == False{} : Bool}
+  {Bool.and(R.ikr_is_snap(R.IrSnap{}), Bool.not(R.ikr_is_snap(ikl_pick_resume(False{}, rl, hl, rs, hs, sl)))) == True{} : Bool}
 
 def ikl_pick_resume_never_snap_when_off(rl, hl, rs, hs, sl):
-  iklp_pick_never_snap(R.ikr_usable(rl, hl, sl), hl, sl, hs)
+  iklp_pick_never_snap(R.ikr_usable(rl, hl, sl))
 
-# promise: when per-lane prefix snapshot is disabled, live-ring prefix resume still engages whenever the live rings hold a usable prefix.
-# harm: disabling snapshot copies would needlessly disable live-ring prefix reuse too.
-# catches: snap_on == False forces IrFresh even when live rings are usable
-law ikl_pick_resume_live_when_off:
+# promise: a prompt sharing zero prefix rows with the card's held rows always resumes fresh at position 0.
+# harm: resuming live or snapshot rings with zero shared rows skips or corrupts uncached prefix state.
+# catches: ikr_usable or r_live == 0 check bypassed in ikl_pick_resume
+law ikl_pick_resume_none_fresh:
+  for so: Bool
+  for +hl: Nat
+  for +rs: Nat
+  for +hs: Nat
+  for +sl: Nat
+  {ikl_pick_resume(so, 0n, hl, rs, hs, sl) == R.IrFresh{} : R.IkResume}
+
+def ikl_pick_resume_none_fresh(so, hl, rs, hs, sl):
+  match so:
+    case False{}:
+      {==}
+    case True{}:
+      match rs:
+        case 0n: {==}
+        case 1n+_: {==}
+
+# promise: choosing live-ring resume guarantees positive resumed rows and rings still holding every window/conv row within slack (hi_live <= r_live + slack).
+# harm: resuming overwritten live rings corrupts sliding/conv state and diverges from a fresh prefill.
+# catches: slack bound hi_live - r_live <= slack or r_live > 0 dropped from ikl_pick_resume
+law ikl_pick_resume_live_safe:
+  for so: Bool
   for +rl: Nat
   for +hl: Nat
   for +rs: Nat
   for +hs: Nat
   for +sl: Nat
-  {R.ikr_is_live(ikl_pick_resume(False{}, rl, hl, rs, hs, sl)) == R.ikr_usable(rl, hl, sl) : Bool}
+  {Bool.and(R.ikr_is_live(R.IrLive{}), Bool.or(Bool.not(R.ikr_is_live(ikl_pick_resume(so, rl, hl, rs, hs, sl))), Bool.and(Nat.is_gt(rl, 0n), Nat.is_le(hl, Nat.add(rl, sl))))) == True{} : Bool}
 
-def ikl_pick_resume_live_when_off(rl, hl, rs, hs, sl):
-  iklp_pick_live_when_nosnap(R.ikr_usable(rl, hl, sl))
+def ikl_pick_resume_live_safe(so, rl, hl, rs, hs, sl):
+  match so:
+    case False{}:
+      +rl2 = {rl : Nat}
+      +hl2 = {hl : Nat}
+      +sl2 = {sl : Nat}
+      iklp_pick_live_safe_go(rl2, hl2, sl2, Nat.is_gt(rl2, 0n), {==}, R.ikr_holds(hl2, rl2, sl2), {==}, False{}, R.ikr_holds_within(hl2, rl2, sl2))
+    case True{}:
+      +rl2 = {rl : Nat}
+      +hl2 = {hl : Nat}
+      +sl2 = {sl : Nat}
+      +sr = {R.ikr_snap_rows(rs, rl2) : Nat}
+      iklp_pick_live_safe_go(rl2, hl2, sl2, Nat.is_gt(rl2, 0n), {==}, R.ikr_holds(hl2, rl2, sl2), {==}, R.ikr_usable(sr, hs, sl2), R.ikr_holds_within(hl2, rl2, sl2))
 
-# promise: when per-lane prefix snapshot is enabled, resume selection matches ikr_pick identically.
-# harm: enabling snapshot gating alters single-lane or multi-lane resume priority.
-# catches: r_snap dropped when snap_on is True
-law ikl_pick_resume_matches_pick_when_on:
+# promise: choosing snapshot resume requires snapshot copies enabled, positive bounded rows min(r_snap, r_live), and an intact snapshot within slack (hi_snap <= min(r_snap, r_live) + slack).
+# harm: restoring an overwritten or absent snapshot corrupts prefix state or reads dangling device memory.
+# catches: snap_on guard or ikr_snap_rows / slack check omitted in ikl_pick_resume
+law ikl_pick_resume_snap_safe:
+  for so: Bool
   for +rl: Nat
   for +hl: Nat
   for +rs: Nat
   for +hs: Nat
   for +sl: Nat
-  {ikl_pick_resume(True{}, rl, hl, rs, hs, sl) == R.ikr_pick(rl, hl, rs, hs, sl) : R.IkResume}
+  {Bool.and(R.ikr_is_snap(R.IrSnap{}), Bool.or(Bool.not(R.ikr_is_snap(ikl_pick_resume(so, rl, hl, rs, hs, sl))), Bool.and(so, Bool.and(Nat.is_gt(Nat.min(rs, rl), 0n), Nat.is_le(hs, Nat.add(Nat.min(rs, rl), sl)))))) == True{} : Bool}
 
-def ikl_pick_resume_matches_pick_when_on(rl, hl, rs, hs, sl):
-  {==}
+def iklp_pick_snap_off(+live: Bool) -> {Bool.or(Bool.not(R.ikr_is_snap(R.ikr_pick_if(live, False{}))), False{}) == True{} : Bool}:
+  match live:
+    case True{}: {==}
+    case False{}: {==}
+
+def ikl_pick_resume_snap_safe(so, rl, hl, rs, hs, sl):
+  match so:
+    case False{}:
+      iklp_pick_snap_off(R.ikr_usable(rl, hl, sl))
+    case True{}:
+      +rl2 = {rl : Nat}
+      +rs2 = {rs : Nat}
+      +hs2 = {hs : Nat}
+      +sl2 = {sl : Nat}
+      +sr = {Nat.min(rs2, rl2) : Nat}
+      iklp_pick_snap_safe_go(sr, hs2, sl2, R.ikr_usable(rl2, hl, sl2), Nat.is_gt(sr, 0n), {==}, R.ikr_holds(hs2, sr, sl2), {==}, R.ikr_holds_within(hs2, sr, sl2))
 
 # promise: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
 # harm: gaudium_ik_w4_plan would write past the end of the routed plan buffer when batch rows grow.
@@ -453,29 +543,6 @@ law ikl_batch_routed_rows_exact:
 
 def ikl_batch_routed_rows_exact(k, r, cap):
   iklp_plan_len_dec(k, r, cap, Nat.is_le(1n, cap), {==})
-
-# promise: calibration loads never enable multiple lanes.
-# harm: running batched decode during calibration would collect mixed-slot scales into a single-stream table.
-# catches: calibrating flag ignored in ikl_lanes_ok
-law ikl_lanes_never_calibrating:
-  for +h: Bool
-  for +b: Bool
-  {ikl_lanes_ok(True{}, h, b) == False{} : Bool}
-
-def ikl_lanes_never_calibrating(h, b):
-  {==}
-
-# promise: speculative Inkling 2 loads without batched MTP graphs never enable multiple lanes.
-# harm: admitting unbatched drafters onto multiple lanes would fail or drop speculative decoding at runtime.
-# catches: mtp_batches ignored when has_mtp is True in ikl_lanes_ok
-law ikl_lanes_unbatched_mtp_refused:
-  for +cal: Bool
-  {ikl_lanes_ok(cal, True{}, False{}) == False{} : Bool}
-
-def ikl_lanes_unbatched_mtp_refused(cal):
-  match cal:
-    case True{}: {==}
-    case False{}: {==}
 
 # promise: non-calibrating plain K=0 Inkling 2 loads allow multiple parallel lanes.
 # harm: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.

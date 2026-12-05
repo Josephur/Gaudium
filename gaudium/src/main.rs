@@ -379,8 +379,9 @@ fn print_usage() {
          \x20                       names a form. With replay each lane verifies at a width of\n\
          \x20                       its own, the narrowest or the widest --draft-k, chosen every\n\
          \x20                       step from its own acceptance and the measured step times;\n\
-         \x20                       with checkpoint every lane steps at the narrowest. Other\n\
-         \x20                       models are\n\
+         \x20                       with checkpoint every lane steps at the narrowest. Inkling 2\n\
+         \x20                       models (dense or routed, text or vision) run parallel lanes at\n\
+         \x20                       K = 0 or with batched MTP (--spec mtp). Other models are\n\
          \x20                       served with one lane (the log says why). /props total_slots\n\
          \x20                       and /slots show the lanes. With --cache-ram every lane saves\n\
          \x20                       to and restores from the one host-RAM store (an entry one\n\

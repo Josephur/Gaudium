@@ -2642,9 +2642,15 @@ impl Inkling2Engine {
                 )?
                 .total_bytes(),
             };
-            let fit_res = match &dev_opt {
-                Some(dev) => dev.check_plan_fits(total, HBM_HEADROOM_BYTES).map(|_| ()),
-                None => Ok(()),
+            let fit_res = match (&dev_opt, &lp_opt) {
+                (Some(_), Some(lp)) => lp
+                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
+                    .map(|_| ()),
+                (Some(dev), None) => dev
+                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                (None, _) => Ok(()),
             };
             match fit_res {
                 Ok(()) => break (d, p, mtp_geo, mp, lp_opt),
@@ -2659,9 +2665,8 @@ impl Inkling2Engine {
                         }
                         continue;
                     }
-                    if let Some(lp) = lp_opt {
-                        let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
-                        lp.check_fit(usable, max_ctx)?;
+                    if lp_opt.is_some() {
+                        return Err(e);
                     }
                     return Err(format!(
                         "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, drafter {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
@@ -2763,87 +2768,41 @@ impl Inkling2Engine {
             Some(v) => v.compile_planned(&api, &cache, &driver_version, cfg.verbose)?,
             None => 0,
         };
-        let max_ws = head.ws_size.max(step1.ws_size).max(vis_ws);
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
-                t_comp.elapsed().as_secs_f64(),
-                mib(max_ws)
-            );
-        }
-
-        // ---- Exact arena sizes, final fit check, allocation, seal ----
-        let ws_bytes = checked_align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
-        let weights_bytes = plan.weights_bytes();
-        let kv_bytes = plan.kv_bytes();
-        let ring_bytes = plan.ring_bytes();
-        let act_bytes = plan.act_bytes();
-        let lane_plan = match lane_plan_ws0 {
-            Some(_) => Some(lanes::IkLanePlan::try_build(
+        let buckets = super::gemma4::recipes::step_buckets(max_chunks);
+        let mut batched_recipes = match &lane_plan_ws0 {
+            Some(lp) => Some(lanes::prepare_batched_recipes(
+                &api,
+                &cache,
+                &driver_version,
                 &dims,
-                &plan,
                 max_ctx,
-                max_chunks,
-                ws_bytes,
-                vision.as_ref(),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                samp_ready,
-                step_rows,
+                &buckets,
+                &elf_hashes,
+                &samp_elf_hashes,
+                mtp_geo.as_ref().map(|(g, _)| g),
+                &mtp_elf_hashes,
+                &mtp_samp_elf_hashes,
+                dims.routed.then_some(lp.routed_plan_cap),
+                spec_rows,
                 lanes_n,
-                snap_on,
+                samp_ready,
+                cfg.verbose,
             )?),
             None => None,
         };
-        let ledger = match &lane_plan {
-            Some(lp) => lp.record_ledger(
-                &plan,
-                ws_bytes,
-                vision.as_ref().map(vision::IkVision::memory_plan),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-            ),
-            None => try_load_ledger(
-                &plan,
-                ws_bytes,
-                vision.as_ref().map(vision::IkVision::memory_plan),
-                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                snap_on,
-            )?,
-        };
-        let planned_total = ledger.total_bytes();
-        let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
-
-        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
-        let hbm_bytes = [lw, lkv, lck, lsc, lot];
-        let mem_report = build_mem_report_with_lanes(
-            &plan,
-            ws_bytes,
-            vision.as_ref().map(vision::IkVision::memory_plan),
-            mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-            snap_on,
-            &model_name,
-            &dims,
-            max_ctx,
-            prefill_tile,
-            step_rows,
-            lane_plan.as_ref(),
-        );
-        let mem_report_ok = mem_report.matches_plan(planned_total);
-
-        let Some(mut dev) = dev_opt else {
-            eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
-                gib(planned_total),
-                gib(hbm_bytes[0]),
-                gib(hbm_bytes[1]),
-                gib(hbm_bytes[2]),
-                gib(hbm_bytes[3]),
-                mib(hbm_bytes[4]),
-            );
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
-            let mut built = 2u64 - hits;
+        let mut max_ws = head
+            .ws_size
+            .max(step1.ws_size)
+            .max(vis_ws)
+            .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
+        let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
+        let mut built = 2u64 - hits;
+        if let Some(b) = &batched_recipes {
+            hits += b.hits;
+            built += b.built;
+        }
+        if dev_opt.is_none() {
+            batched_recipes = None;
             let mut off_ws = max_ws;
             let mut vis_ws_off = 0u64;
             let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
@@ -2866,8 +2825,6 @@ impl Inkling2Engine {
                 }
                 Ok(())
             };
-            drop(head);
-            drop(step1);
 
             if samp_ready {
                 compile_only(
@@ -2875,7 +2832,6 @@ impl Inkling2Engine {
                     "sampled head",
                 )?;
             }
-            let buckets = super::gemma4::recipes::step_buckets(max_chunks);
             let reqs = build_requests.unwrap_or(&[]);
             let mut tiles = std::collections::BTreeSet::from([prefill_tile]);
             let mut vis_tok_counts = Vec::new();
@@ -2968,118 +2924,103 @@ impl Inkling2Engine {
                     }
                 }
             }
-            if let Some(lp) = &lane_plan {
-                let routed_cap = dims.routed.then_some(lp.routed_plan_cap);
-                for b in 1..=lanes_n {
-                    let ts_k0 = vec![1u64; b];
-                    for &nch in &buckets {
-                        compile_only(
-                            lanes::try_build_batched_step_graph_with_cap(
-                                &dims,
-                                max_ctx,
-                                nch,
-                                &ts_k0,
-                                &elf_hashes,
-                                false,
-                                false,
-                                routed_cap,
-                            )?,
-                            &format!("batched step B={b} C={nch}"),
-                        )?;
-                        if samp_ready {
-                            compile_only(
-                                lanes::try_build_batched_step_graph_with_cap(
-                                    &dims,
-                                    max_ctx,
-                                    nch,
-                                    &ts_k0,
-                                    &samp_elf_hashes,
-                                    true,
-                                    false,
-                                    routed_cap,
-                                )?,
-                                &format!("batched sampled step B={b} C={nch}"),
-                            )?;
-                        }
-                    }
-                    if let Some((ref g, _)) = mtp_geo {
-                        let ts_mtp = vec![spec_rows; b];
-                        compile_only(
-                            lanes::try_build_batched_mtp_ctx_graph(g, &ts_mtp, &mtp_elf_hashes)?,
-                            &format!("batched MTP ctx B={b}"),
-                        )?;
-                        for &nch in &buckets {
-                            compile_only(
-                                lanes::try_build_batched_step_graph_with_cap(
-                                    &dims,
-                                    max_ctx,
-                                    nch,
-                                    &ts_mtp,
-                                    &elf_hashes,
-                                    false,
-                                    true,
-                                    routed_cap,
-                                )?,
-                                &format!("batched verify B={b} C={nch}"),
-                            )?;
-                            if samp_ready {
-                                compile_only(
-                                    lanes::try_build_batched_step_graph_with_cap(
-                                        &dims,
-                                        max_ctx,
-                                        nch,
-                                        &ts_mtp,
-                                        &samp_elf_hashes,
-                                        true,
-                                        true,
-                                        routed_cap,
-                                    )?,
-                                    &format!("batched sampled verify B={b} C={nch}"),
-                                )?;
-                            }
-                            compile_only(
-                                lanes::try_build_batched_mtp_block_graph(
-                                    g,
-                                    b,
-                                    nch,
-                                    &mtp_elf_hashes,
-                                    false,
-                                )?,
-                                &format!("batched MTP block B={b} C={nch}"),
-                            )?;
-                            if samp_ready && !mtp_samp_elf_hashes.is_empty() {
-                                compile_only(
-                                    lanes::try_build_batched_mtp_block_graph(
-                                        g,
-                                        b,
-                                        nch,
-                                        &mtp_samp_elf_hashes,
-                                        true,
-                                    )?,
-                                    &format!("batched MTP sampled block B={b} C={nch}"),
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
             drop(compile_only);
-            off_ws = off_ws.max(vis_ws_off);
+            max_ws = off_ws.max(vis_ws_off);
+        } else if cfg.verbose {
+            eprintln!(
+                "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
+                t_comp.elapsed().as_secs_f64(),
+                mib(max_ws)
+            );
+        }
+
+        // ---- Exact arena sizes, final fit check, allocation, seal ----
+        let ws_bytes = checked_align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
+        let weights_bytes = plan.weights_bytes();
+        let kv_bytes = plan.kv_bytes();
+        let ring_bytes = plan.ring_bytes();
+        let act_bytes = plan.act_bytes();
+        let lane_plan = match lane_plan_ws0 {
+            Some(_) => Some(lanes::IkLanePlan::try_build(
+                &dims,
+                &plan,
+                max_ctx,
+                max_chunks,
+                ws_bytes,
+                vision.as_ref(),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                samp_ready,
+                step_rows,
+                lanes_n,
+                snap_on,
+            )?),
+            None => None,
+        };
+        let ledger = match &lane_plan {
+            Some(lp) => lp.record_ledger(
+                &plan,
+                ws_bytes,
+                vision.as_ref().map(vision::IkVision::memory_plan),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+            ),
+            None => try_load_ledger(
+                &plan,
+                ws_bytes,
+                vision.as_ref().map(vision::IkVision::memory_plan),
+                mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+                snap_on,
+            )?,
+        };
+        let planned_total = ledger.total_bytes();
+        let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
+
+        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
+        let hbm_bytes = [lw, lkv, lck, lsc, lot];
+        let mem_report = build_mem_report_with_lanes(
+            &plan,
+            ws_bytes,
+            vision.as_ref().map(vision::IkVision::memory_plan),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+            snap_on,
+            &model_name,
+            &dims,
+            max_ctx,
+            prefill_tile,
+            step_rows,
+            lane_plan.as_ref(),
+        );
+        let mem_report_ok = mem_report.matches_plan(planned_total);
+
+        let Some(mut dev) = dev_opt else {
+            drop(head);
+            drop(step1);
+            eprintln!(
+                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
+                gib(planned_total),
+                gib(hbm_bytes[0]),
+                gib(hbm_bytes[1]),
+                gib(hbm_bytes[2]),
+                gib(hbm_bytes[3]),
+                mib(hbm_bytes[4]),
+            );
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
             eprintln!(
                 "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
                 hits + built,
-                mib(off_ws),
+                mib(max_ws),
                 t_start.elapsed().as_secs_f64()
             );
             return Ok(None);
         };
 
-        if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
-            if let Some(lp) = &lane_plan {
-                let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
-                lp.check_fit(usable, max_ctx)?;
-            }
-            return Err(format!("HBM plan check failed: {e}"));
+        if let Some(lp) = &lane_plan {
+            let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
+            lp.check_fit(usable, max_ctx)?;
+        } else {
+            dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
+                .map_err(|e| format!("HBM plan check failed: {e}"))?;
         }
         if cfg.verbose {
             eprintln!(
@@ -3145,7 +3086,7 @@ impl Inkling2Engine {
             source_buffers_keep(&dims.wires[..dims.n_apps], dims.fin_states(), &dims.keep_srcs);
 
         let n_apps = dims.n_apps;
-        let (kv_addr, reuse, mtp_state, lanes_rt) = if let Some(lp) = lane_plan {
+        let (kv_addr, reuse, mtp_state, mut lanes_rt) = if let Some(lp) = lane_plan {
             let mut mtp_base_addr = BTreeMap::new();
             if let Some((_, _)) = &mtp_geo {
                 let mp = mtp_plan.as_ref().expect("mtp_plan");
@@ -3479,6 +3420,23 @@ impl Inkling2Engine {
         step1
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind step ws: {e}"))?;
+        if let (Some(rt), Some(mut prepared)) = (lanes_rt.as_mut(), batched_recipes) {
+            for r in prepared.step.values_mut() {
+                r.bind_shared_workspace(&dev)
+                    .map_err(|e| format!("bind batched step ws: {e}"))?;
+            }
+            for r in prepared.mtp_ctx.values_mut() {
+                r.bind_shared_workspace(&dev)
+                    .map_err(|e| format!("bind batched MTP ctx ws: {e}"))?;
+            }
+            for r in prepared.mtp_blk.values_mut() {
+                r.bind_shared_workspace(&dev)
+                    .map_err(|e| format!("bind batched MTP block ws: {e}"))?;
+            }
+            rt.step_recipes = prepared.step;
+            rt.mtp_ctx_recipes = prepared.mtp_ctx;
+            rt.mtp_blk_recipes = prepared.mtp_blk;
+        }
 
         // ---- Upload weights and tables from the mmap'd checkpoint ----
         let t_up = Instant::now();

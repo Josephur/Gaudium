@@ -1662,12 +1662,222 @@ pub(super) struct IkLaneBufs {
     pub mtp_fidx: u64,
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
 pub(super) struct BatchedStepKey {
     pub ts: Vec<u64>,
     pub nch: u64,
     pub sampled: bool,
     pub keep_taps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BatchedRecipeTarget {
+    Step(BatchedStepKey),
+    MtpCtx(Vec<u64>),
+    MtpBlk(usize, u64, bool),
+}
+
+pub(super) struct PreparedBatchedRecipes {
+    pub step: HashMap<BatchedStepKey, CompiledRecipe>,
+    pub mtp_ctx: HashMap<Vec<u64>, CompiledRecipe>,
+    pub mtp_blk: HashMap<(usize, u64, bool), CompiledRecipe>,
+    pub max_ws: u64,
+    pub hits: u64,
+    pub built: u64,
+}
+
+pub(super) fn batched_prepare_keys(
+    lanes_n: usize,
+    buckets: &[u64],
+    samp_ready: bool,
+    has_mtp: bool,
+    spec_rows: u64,
+    mtp_samp_ready: bool,
+) -> Vec<(BatchedRecipeTarget, String)> {
+    let mut keys = Vec::new();
+    for b in 1..=lanes_n {
+        let ts_k0 = vec![1u64; b];
+        for &nch in buckets {
+            keys.push((
+                BatchedRecipeTarget::Step(BatchedStepKey {
+                    ts: ts_k0.clone(),
+                    nch,
+                    sampled: false,
+                    keep_taps: false,
+                }),
+                format!("batched step B={b} C={nch}"),
+            ));
+            if samp_ready {
+                keys.push((
+                    BatchedRecipeTarget::Step(BatchedStepKey {
+                        ts: ts_k0.clone(),
+                        nch,
+                        sampled: true,
+                        keep_taps: false,
+                    }),
+                    format!("batched sampled step B={b} C={nch}"),
+                ));
+            }
+        }
+        if has_mtp {
+            let ts_mtp = vec![spec_rows; b];
+            keys.push((
+                BatchedRecipeTarget::MtpCtx(ts_mtp.clone()),
+                format!("batched MTP ctx B={b}"),
+            ));
+            for &nch in buckets {
+                keys.push((
+                    BatchedRecipeTarget::Step(BatchedStepKey {
+                        ts: ts_mtp.clone(),
+                        nch,
+                        sampled: false,
+                        keep_taps: true,
+                    }),
+                    format!("batched verify B={b} C={nch}"),
+                ));
+                if samp_ready {
+                    keys.push((
+                        BatchedRecipeTarget::Step(BatchedStepKey {
+                            ts: ts_mtp.clone(),
+                            nch,
+                            sampled: true,
+                            keep_taps: true,
+                        }),
+                        format!("batched sampled verify B={b} C={nch}"),
+                    ));
+                }
+                keys.push((
+                    BatchedRecipeTarget::MtpBlk(b, nch, false),
+                    format!("batched MTP block B={b} C={nch}"),
+                ));
+                if mtp_samp_ready {
+                    keys.push((
+                        BatchedRecipeTarget::MtpBlk(b, nch, true),
+                        format!("batched MTP sampled block B={b} C={nch}"),
+                    ));
+                }
+            }
+        }
+    }
+    keys
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_batched_recipes(
+    api: &Arc<SynapseApi>,
+    cache: &RecipeCache,
+    driver_version: &str,
+    dims: &IkDims,
+    max_ctx: u64,
+    buckets: &[u64],
+    elf_hashes: &[(String, String)],
+    samp_elf_hashes: &[(String, String)],
+    mtp_geo: Option<&mtp::MtpGeom>,
+    mtp_elf_hashes: &[(String, String)],
+    mtp_samp_elf_hashes: &[(String, String)],
+    routed_cap: Option<u64>,
+    spec_rows: u64,
+    lanes_n: usize,
+    samp_ready: bool,
+    verbose: bool,
+) -> Result<PreparedBatchedRecipes, String> {
+    let keys = batched_prepare_keys(
+        lanes_n,
+        buckets,
+        samp_ready,
+        mtp_geo.is_some(),
+        spec_rows,
+        samp_ready && !mtp_samp_elf_hashes.is_empty(),
+    );
+    let mut graphs = Vec::with_capacity(keys.len());
+    for (target, _) in &keys {
+        let gb = match target {
+            BatchedRecipeTarget::Step(k) => {
+                let hashes = if k.sampled {
+                    samp_elf_hashes
+                } else {
+                    elf_hashes
+                };
+                try_build_batched_step_graph_with_cap(
+                    dims,
+                    max_ctx,
+                    k.nch,
+                    &k.ts,
+                    hashes,
+                    k.sampled,
+                    k.keep_taps,
+                    routed_cap,
+                )?
+            }
+            BatchedRecipeTarget::MtpCtx(ts) => {
+                let g = mtp_geo.expect("mtp_geo");
+                try_build_batched_mtp_ctx_graph(g, ts, mtp_elf_hashes)?
+            }
+            BatchedRecipeTarget::MtpBlk(b, nch, sampled) => {
+                let g = mtp_geo.expect("mtp_geo");
+                let hashes = if *sampled {
+                    mtp_samp_elf_hashes
+                } else {
+                    mtp_elf_hashes
+                };
+                try_build_batched_mtp_block_graph(g, *b, *nch, hashes, *sampled)?
+            }
+        };
+        graphs.push(gb);
+    }
+    let mut cached = crate::synapse::graph::load_cached_parallel(
+        graphs.len(),
+        crate::synapse::graph::recipe_load_threads(),
+        api,
+        cache,
+        driver_version,
+        |i| graphs[i].clone(),
+    );
+    let mut step = HashMap::new();
+    let mut mtp_ctx = HashMap::new();
+    let mut mtp_blk = HashMap::new();
+    let (mut max_ws, mut hits, mut built) = (0u64, 0u64, 0u64);
+    for (i, ((target, label), gb)) in keys.into_iter().zip(graphs).enumerate() {
+        let r = match std::mem::replace(&mut cached[i], Ok(None)) {
+            Ok(Some(r)) => r,
+            _ => gb
+                .compile(Arc::clone(api), cache, driver_version)
+                .map_err(|e| format!("compile {label}: {e}"))?,
+        };
+        if r.from_cache {
+            hits += 1;
+        } else {
+            built += 1;
+        }
+        max_ws = max_ws.max(r.ws_size);
+        if verbose {
+            eprintln!(
+                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                r.name,
+                r.from_cache,
+                mib(r.ws_size)
+            );
+        }
+        match target {
+            BatchedRecipeTarget::Step(k) => {
+                step.insert(k, r);
+            }
+            BatchedRecipeTarget::MtpCtx(ts) => {
+                mtp_ctx.insert(ts, r);
+            }
+            BatchedRecipeTarget::MtpBlk(b, nch, sampled) => {
+                mtp_blk.insert((b, nch, sampled), r);
+            }
+        }
+    }
+    Ok(PreparedBatchedRecipes {
+        step,
+        mtp_ctx,
+        mtp_blk,
+        max_ws,
+        hits,
+        built,
+    })
 }
 
 pub(super) struct IkLaneRt {
@@ -1826,6 +2036,20 @@ fn lane_offer(eng: &Inkling2Engine, lane: usize, job: &LaneJob) -> Offer {
     ru.offer(&job.prompt, img_tok, &img_keys, job.params.cache_prompt)
 }
 
+fn fail_lane_start(
+    eng: &mut Inkling2Engine,
+    end_live: bool,
+    exclusive: bool,
+    err: String,
+    out: &mut Box<dyn FnMut(LaneOut) + Send>,
+) {
+    if end_live {
+        eng.live.end_request();
+    }
+    let _ = eng.dev.sync_all();
+    out(done_event(Err(err), eng, exclusive));
+}
+
 fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
     let exclusive = job.exclusive();
     let LaneJob {
@@ -1907,7 +2131,10 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     }
 
     if sampled {
-        eng.begin_samp_request(&params, prompt.len())?;
+        if let Err(e) = eng.begin_samp_request(&params, prompt.len()) {
+            fail_lane_start(eng, false, exclusive, e, &mut out);
+            return Ok(None);
+        }
         // Mirror per-lane sampler params into the active slot's `s{j}_samp_{f,i}` buffers.
         let d = eng.dev_sample_params(&params);
         let (af, ai) = {
@@ -1921,9 +2148,19 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         for (i, v) in d.i.iter().enumerate() {
             buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        eng.dev
+        if let Err(e) = eng
+            .dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (64, 32, ai)])
-            .map_err(|e| format!("write lane sampler parameters H2D: {e}"))?;
+        {
+            fail_lane_start(
+                eng,
+                false,
+                exclusive,
+                format!("write lane sampler parameters H2D: {e}"),
+                &mut out,
+            );
+            return Ok(None);
+        }
     }
 
     let method_label = eng.live_method_label(&params);
@@ -1936,10 +2173,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     let (start, prefix_common) = match eng.reuse_begin(&prompt, params.cache_prompt) {
         Ok(v) => v,
         Err(e) => {
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
-            out(done_event(Err(e), eng, exclusive));
+            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out);
             return Ok(None);
         }
     };
@@ -1998,7 +2232,10 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
                 }
                 run.emit(first_tok);
             }
-            eng.reuse_prompt_in()?;
+            if let Err(e) = eng.reuse_prompt_in() {
+                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out);
+                return Ok(None);
+            }
             run.t_decode = Some(Instant::now());
             Ok(Some(run))
         }
@@ -2560,6 +2797,7 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
         }
         publish(eng, feed, &runs);
     }
+    activate(eng, 0);
     res
 }
 
@@ -3023,7 +3261,7 @@ mod tests {
             }
         }
 
-        // Verified gate rules
+        // Verified gate rules and resume bounds
         assert!(ikl_lanes_ok(false, false, false));
         assert!(ikl_lanes_ok(false, true, true));
         assert!(!ikl_lanes_ok(false, true, false));
@@ -3034,15 +3272,62 @@ mod tests {
     }
 
     #[test]
+    fn batched_prepare_keys_covers_all_reachable_shapes() {
+        let buckets = crate::engine::gemma4::recipes::step_buckets(4);
+        let keys = batched_prepare_keys(3, &buckets, true, true, 4, true);
+        for b in 1..=3 {
+            let ts_k0 = vec![1u64; b];
+            let ts_mtp = vec![4u64; b];
+            assert!(
+                keys.iter().any(|(t, _)| *t == BatchedRecipeTarget::MtpCtx(ts_mtp.clone())),
+                "missing batched MTP ctx for B={b}"
+            );
+            for &nch in &buckets {
+                for sampled in [false, true] {
+                    assert!(
+                        keys.iter().any(|(t, _)| {
+                            *t == BatchedRecipeTarget::Step(BatchedStepKey {
+                                ts: ts_k0.clone(),
+                                nch,
+                                sampled,
+                                keep_taps: false,
+                            })
+                        }),
+                        "missing batched K=0 step B={b} C={nch} sampled={sampled}"
+                    );
+                    assert!(
+                        keys.iter().any(|(t, _)| {
+                            *t == BatchedRecipeTarget::Step(BatchedStepKey {
+                                ts: ts_mtp.clone(),
+                                nch,
+                                sampled,
+                                keep_taps: true,
+                            })
+                        }),
+                        "missing batched MTP verify B={b} C={nch} sampled={sampled}"
+                    );
+                    assert!(
+                        keys.iter().any(|(t, _)| *t == BatchedRecipeTarget::MtpBlk(b, nch, sampled)),
+                        "missing batched MTP block B={b} C={nch} sampled={sampled}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ik_reuse_snap_toggle_gates_snapshot_resume() {
         let prompt: Vec<i32> = (1..=600).collect();
         let mut ru_on = IkReuse::new_with_snap(true, true, 2048, 1024, 1024, 4);
         assert!(ru_on.snap_on());
         ru_on.seed_for_test(&prompt, 2000, 600);
         // Live hi=2000 wrote past r_live(599)+slack(1020), while snapshot holds exact prefix.
-        let off_snap_pick = ikl_pick_resume(false, 599, 2000, 599, 600, 1020);
-        assert_eq!(off_snap_pick, IkResume::IrFresh);
+        assert_eq!(ikl_pick_resume(false, 599, 2000, 599, 600, 1020), IkResume::IrFresh);
         assert_eq!(ikl_pick_resume(true, 599, 2000, 599, 600, 1020), IkResume::IrSnap);
+        // With zero live overlap (`r_live = 0`), both off and on return IrFresh even if rs > 0.
+        assert_eq!(ikl_pick_resume(true, 0, 0, 599, 600, 1020), IkResume::IrFresh);
+        // Live-ring resume stays active when snap_on is false and hi_live is within slack.
+        assert_eq!(ikl_pick_resume(false, 599, 1000, 599, 600, 1020), IkResume::IrLive);
 
         let o_on = ru_on.offer(&prompt, -1, &[], true);
         assert_eq!(o_on.resume, 599);
