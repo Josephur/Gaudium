@@ -52,6 +52,13 @@
 //!   engine reports prefill progress. While such an engine prefills, `context_pos` is the prefill
 //!   cursor instead of `prompt_tokens + gen_tokens`.
 //! - `outcome`: how the last request ended, while the phase is `idle`.
+//! - `progress_at`: wall-clock seconds of the process's last unit of real work: a status change
+//!   an engine reported (phase, request, prefill tile, launch, HBM figures) or the end of an
+//!   operation marked with [`busy`]. The 1-second heartbeat refreshes `ts` but never this field,
+//!   so a card-lock watchdog can tell an engine that works from one that only still exists.
+//! - `busy_since`, `busy`: when the oldest operation still running in this process started, and
+//!   what it is ([`busy`]; the graph compile marks every recipe it compiles). Absent when nothing
+//!   runs.
 //! - `profile`: built by the reporter from the launch marks and the engine's byte model
 //!   (`crate::live_profile`) unless the engine supplies its own with `set_profile`. During
 //!   prefill it carries the running `prefill` entry only.
@@ -74,7 +81,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -101,6 +108,68 @@ pub fn set_queue_member() {
 /// the profile block and the launch feed. No file is written for such a reporter.
 pub fn enable_in_memory() {
     IN_MEMORY.store(true, Ordering::Relaxed);
+}
+
+/// Process-wide: wall-clock milliseconds of the last unit of real work ([`note_progress`]).
+static PROGRESS_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide: the operations running now ([`busy`]), by start order: id -> (start, what).
+static BUSY: Mutex<BTreeMap<u64, (f64, String)>> = Mutex::new(BTreeMap::new());
+static BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn wall_now_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Records that the process did a unit of real work now (`progress_at` of every record). Every
+/// status change a reporter is given counts; code with no reporter at hand calls this directly.
+pub fn note_progress() {
+    PROGRESS_AT_MS.fetch_max((wall_now_s() * 1000.0) as u64, Ordering::Relaxed);
+}
+
+/// `progress_at` in wall-clock seconds, once anything noted progress.
+fn progress_at_s() -> Option<f64> {
+    match PROGRESS_AT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(ms as f64 / 1000.0),
+    }
+}
+
+/// The oldest operation running now: (start in wall-clock seconds, what).
+fn oldest_busy() -> Option<(f64, String)> {
+    BUSY.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .next()
+        .cloned()
+}
+
+/// Marks a long operation (a recipe compile) as running until the guard drops: the records show
+/// `busy_since` and `busy` meanwhile, and its end counts as progress. A watchdog outside the
+/// process uses it to tell one operation that runs far too long from an engine that is working.
+#[must_use = "the operation counts as running only while the guard lives"]
+pub fn busy(what: impl Into<String>) -> BusyGuard {
+    let id = BUSY_SEQ.fetch_add(1, Ordering::Relaxed);
+    BUSY.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, (wall_now_s(), what.into()));
+    BusyGuard { id }
+}
+
+/// See [`busy`].
+pub struct BusyGuard {
+    id: u64,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        note_progress();
+    }
 }
 
 /// Most launches the per-request launch log keeps (a request can not run more decode launches
@@ -486,6 +555,7 @@ impl LiveReporter {
         });
         // The first record and the card-lock holder exist before this returns (the caller opens
         // the device next); every later write is the writer thread's, when there is one.
+        note_progress();
         flush(&shared, true, false);
 
         let hb_handle = if heartbeat {
@@ -715,6 +785,7 @@ impl LiveReporter {
     }
 
     pub fn step(&self, emitted: u64, drafted: u64, accepted: u64) {
+        note_progress(); // every decode launch is progress, also between record writes
         let Some(s) = &self.shared else { return };
         // An unmarked launch takes its byte model from the engine's `LaunchModel`, if it set one.
         let modelled = {
@@ -1556,6 +1627,7 @@ fn json_opt_f64(v: Option<f64>, prec: usize) -> String {
 /// A status change is to reach the record. With a writer thread the caller only wakes it (a
 /// forced change) or leaves the change to its next periodic write; without one the caller writes.
 fn request_write(shared: &Shared, force: bool) {
+    note_progress();
     if !shared.write_files {
         return;
     }
@@ -1639,6 +1711,13 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
             st.pid, wall_s
         ));
         j.push_str(&json_quote(&st.phase));
+        if let Some(p) = progress_at_s() {
+            j.push_str(&format!(",\"progress_at\":{p:.3}"));
+        }
+        if let Some((since, what)) = oldest_busy() {
+            j.push_str(&format!(",\"busy_since\":{since:.3},\"busy\":"));
+            j.push_str(&json_quote(&what));
+        }
 
         if !st.model.is_empty() {
             j.push_str(",\"model\":");
@@ -1928,6 +2007,64 @@ mod tests {
 
     fn read_record(path: &Path) -> json::JsonValue {
         json::parse_json(&fs::read_to_string(path).unwrap()).expect("valid JSON record")
+    }
+
+    #[test]
+    fn record_carries_progress_and_the_oldest_running_operation() {
+        let root = env::temp_dir().join(format!("gaudium_live_progress_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("live");
+        fs::create_dir_all(&dir).unwrap();
+        let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+        let path = rep.path().unwrap().to_path_buf();
+        let f = |v: &json::JsonValue, k: &str| v.get(k).and_then(|x| x.as_f64());
+        let st = |v: &json::JsonValue, k: &str| {
+            v.get(k).and_then(|x| x.as_str()).map(str::to_string)
+        };
+
+        // a new reporter's first record already has the field
+        let p0 = f(&read_record(&path), "progress_at").expect("progress_at from the start");
+        let now = wall_now_s();
+        assert!(p0 <= now + 1.0 && p0 > now - 60.0, "progress_at {p0} is wall-clock seconds");
+
+        // a status change moves it forward
+        thread::sleep(Duration::from_millis(20));
+        rep.set_phase("loading", "compiling recipes");
+        let p1 = f(&read_record(&path), "progress_at").unwrap();
+        assert!(p1 > p0, "a phase change is progress ({p1} > {p0})");
+
+        // while operations run, the record names the oldest one; its end is progress
+        let outer = busy("compile recipe g_live_test_outer");
+        thread::sleep(Duration::from_millis(20));
+        let inner = busy("compile recipe g_live_test_inner");
+        rep.set_notes("x"); // no write of its own: the next forced write shows the busy fields
+        rep.set_model("m");
+        let v = read_record(&path);
+        let since = f(&v, "busy_since").expect("busy_since while an operation runs");
+        assert_eq!(
+            st(&v, "busy").as_deref(),
+            Some("compile recipe g_live_test_outer"),
+            "the oldest operation is shown"
+        );
+        drop(outer);
+        rep.set_model("m");
+        let v = read_record(&path);
+        assert_eq!(st(&v, "busy").as_deref(), Some("compile recipe g_live_test_inner"));
+        assert!(f(&v, "busy_since").unwrap() > since);
+        let before_end = f(&v, "progress_at").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        drop(inner);
+        rep.set_model("m");
+        let v = read_record(&path);
+        assert!(v.get("busy_since").is_none() && v.get("busy").is_none(), "nothing runs");
+        assert!(f(&v, "progress_at").unwrap() > before_end, "an operation's end is progress");
+
+        // every decode launch is progress, also when no record write is due
+        thread::sleep(Duration::from_millis(20));
+        let t_step = wall_now_s() - 0.002;
+        rep.step(1, 0, 0);
+        assert!(progress_at_s().unwrap() >= t_step, "a decode launch is progress");
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn holder_progress(root: &Path) -> String {
