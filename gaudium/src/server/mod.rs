@@ -5419,7 +5419,9 @@ fn run_prompt(
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
         lp_top.is_some(),
-        m.lanes <= 1 && drafter.is_some_and(|d| d.tree.is_none()),
+        m.lanes <= 1
+            && m.spec.family != ModelFamily::Qwen4Moe
+            && drafter.is_some_and(|d| d.tree.is_none()),
     );
     let method = if !uses_spec {
         readout::method_label(None, !is_greedy)

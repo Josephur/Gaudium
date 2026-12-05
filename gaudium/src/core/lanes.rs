@@ -441,14 +441,17 @@ pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
     crate::verified::ln_shared_buf_bytes(a, b)
 }
 
-/// Byte offset of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or `None`
-/// when `slot >= batch`, `vocab == 0`, or the `batch * vocab * 2` span would overflow `u64`.
-pub fn logits_col_offset(slot: u64, batch: u64, vocab: u64) -> Option<u64> {
+/// Byte `(offset, len)` of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or
+/// `None` when `slot >= batch`, `vocab == 0`, the `batch * vocab * 2` span would overflow `u64`,
+/// or `len` overflows `usize`.
+pub fn logits_col_span(slot: u64, batch: u64, vocab: u64) -> Option<(u64, usize)> {
     if !crate::verified::ln_logits_col_fits(slot, batch, vocab) {
         return None;
     }
     crate::verified::ln_logits_col_offset(batch, vocab)?;
-    crate::verified::ln_logits_col_offset(slot, vocab)
+    let off = crate::verified::ln_logits_col_offset(slot, vocab)?;
+    let len = usize::try_from(crate::verified::ln_logits_col_bytes(vocab)?).ok()?;
+    Some((off, len))
 }
 
 #[cfg(test)]

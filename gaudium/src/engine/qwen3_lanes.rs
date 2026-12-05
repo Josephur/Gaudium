@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::core::lanes::{
-    batch_chunks, logits_col_offset, slot_fits, slot_needs_host_pick, slot_uses_spec,
+    batch_chunks, logits_col_span, slot_fits, slot_needs_host_pick, slot_uses_spec,
     spec_batched, step_chunk_counts, step_chunks, LaneTable, Offer,
 };
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -2393,7 +2393,6 @@ fn k0_group_step(
     let toks = step(eng, group, runs, k0_sampled)?;
     let b = group.len() as u64;
     let vocab = eng.spec.vocab;
-    let vocab_bytes = (vocab as usize) * 2;
     let mut logits_base: Option<u64> = None;
     for (j, (&lane, raw_tok)) in group.iter().zip(toks).enumerate() {
         let Some(run_ref) = runs[lane].as_ref() else {
@@ -2415,7 +2414,7 @@ fn k0_group_step(
             continue;
         }
         let picked = if slot_needs_host_pick(host_picked, want_logprobs) {
-            let off = logits_col_offset(j as u64, b, vocab).ok_or_else(|| {
+            let (off, vocab_bytes) = logits_col_span(j as u64, b, vocab).ok_or_else(|| {
                 format!("batched step: logits column {j}/{b} (vocab {vocab}) out of bounds")
             })?;
             let base = match logits_base {
@@ -3615,14 +3614,21 @@ mod tests {
         assert_eq!(crate::core::lanes::shared_buf_bytes(256, 256), 256);
 
         let vocab = 151_936u64;
+        let vocab_bytes = (vocab as usize) * 2;
         let batch = 4u64;
-        assert_eq!(logits_col_offset(0, batch, vocab), Some(0));
-        assert_eq!(logits_col_offset(1, batch, vocab), Some(vocab * 2));
-        assert_eq!(logits_col_offset(3, batch, vocab), Some(3 * vocab * 2));
-        assert_eq!(logits_col_offset(batch, batch, vocab), None);
-        assert_eq!(logits_col_offset(0, 0, vocab), None);
-        assert_eq!(logits_col_offset(0, batch, 0), None);
-        assert_eq!(logits_col_offset(0, u64::MAX / 2, 4), None);
+        assert_eq!(logits_col_span(0, batch, vocab), Some((0, vocab_bytes)));
+        assert_eq!(
+            logits_col_span(1, batch, vocab),
+            Some((vocab * 2, vocab_bytes))
+        );
+        assert_eq!(
+            logits_col_span(3, batch, vocab),
+            Some((3 * vocab * 2, vocab_bytes))
+        );
+        assert_eq!(logits_col_span(batch, batch, vocab), None);
+        assert_eq!(logits_col_span(0, 0, vocab), None);
+        assert_eq!(logits_col_span(0, batch, 0), None);
+        assert_eq!(logits_col_span(0, u64::MAX / 2, 4), None);
     }
 
     #[test]

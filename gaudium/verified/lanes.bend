@@ -3342,6 +3342,18 @@ law ln_penalised_needs_host_pick:
 def ln_penalised_needs_host_pick(want_logprobs):
   {==}
 
+# promise: a slot requesting log-probabilities always reads logits to the host
+# harm: host logprobs are silently skipped after token 0 on logprobs-only lane requests
+# catches: ln_slot_needs_host_pick returns penalised directly, ignoring want_logprobs
+law ln_logprobs_needs_host_pick:
+  for penalised: Bool
+  {ln_slot_needs_host_pick(penalised, True{}) == True{} : Bool}
+
+def ln_logprobs_needs_host_pick(penalised):
+  match penalised:
+    case True{}: {==}
+    case False{}: {==}
+
 # Whether a lane slot runs a speculative verify step (`True`) or batched K=0 (`False`).
 # A `host_picked` slot (penalties, logit_bias, or grammar) never runs speculative verify.
 def ln_slot_uses_spec(
@@ -3441,6 +3453,17 @@ def ln_logprobs_no_readout_never_spec(drafter_loaded, host_picked, spec_sampled_
                 case True{}: {==}
                 case False{}: {==}
 
+# promise: an eligible greedy slot with a loaded drafter retains a speculative verify step
+# harm: speculation is silently disabled for every slot even when no exclusion applies
+# catches: ln_slot_uses_spec returns False{} unconditionally
+law ln_eligible_greedy_slot_uses_spec:
+  for spec_sampled_ok: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec(True{}, False{}, spec_sampled_ok, False{}, False{}, spec_logprobs_ok) == True{} : Bool}
+
+def ln_eligible_greedy_slot_uses_spec(spec_sampled_ok, spec_logprobs_ok):
+  {==}
+
 # Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
 def ln_shared_buf_bytes(+a: Nat, +b: Nat) -> Nat:
   Nat.max(a, b)
@@ -3478,10 +3501,25 @@ law ln_shared_buf_within_max:
 def ln_shared_buf_within_max(a, b):
   L.nat_le_refl(Nat.max(a, b))
 
+# Byte width of one BF16 column in persistent `logits` `{vocab, batch}`.
+# rusty-bends: total
+def ln_logits_col_bytes(vocab: Nat) -> Nat:
+  Nat.mul(vocab, 2n)
+
+# promise: one column's byte count covers its BF16 vocabulary span (`vocab * 2` bytes)
+# harm: D2H logits readout truncates the BF16 vocabulary row
+# catches: byte factor 2 dropped in ln_logits_col_bytes (returns vocab)
+law ln_logits_col_bytes_covers_bf16:
+  for +vocab: Nat
+  {Nat.is_le(Nat.mul(vocab, 2n), ln_logits_col_bytes(vocab)) == True{} : Bool}
+
+def ln_logits_col_bytes_covers_bf16(vocab):
+  L.nat_le_refl(Nat.mul(vocab, 2n))
+
 # Byte offset of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`.
 # rusty-bends: total
 def ln_logits_col_offset(slot: Nat, vocab: Nat) -> Nat:
-  Nat.mul(slot, Nat.mul(vocab, 2n))
+  Nat.mul(slot, ln_logits_col_bytes(vocab))
 
 # Whether column `slot` lies within a `batch`-column persistent BF16 logits buffer of non-empty `vocab`.
 def ln_logits_col_fits(slot: Nat, batch: Nat, vocab: Nat) -> Bool:
@@ -3590,16 +3628,16 @@ def ln_col_within_batch_go(
   +e_lt: {b_lt == Nat.is_lt(slot, batch) : Bool},
   b_v: Bool,
   +e_v: {b_v == Nat.is_gt(vocab, 0n) : Bool}
-) -> {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}:
+) -> {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), ln_logits_col_bytes(vocab)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}:
   match b_lt:
     case False{}:
-      %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+      %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), ln_logits_col_bytes(vocab)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
       {==}
     case True{}:
       match b_v:
         case False{}:
-          %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
-          %e_v : {Bool.or(Bool.not(Bool.and(True{}, _)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+          %e_lt : {Bool.or(Bool.not(Bool.and(_, Nat.is_gt(vocab, 0n))), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), ln_logits_col_bytes(vocab)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+          %e_v : {Bool.or(Bool.not(Bool.and(True{}, _)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), ln_logits_col_bytes(vocab)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
           {==}
         case True{}:
           +stride = {Nat.mul(vocab, 2n) : Nat}
@@ -3611,14 +3649,14 @@ def ln_col_within_batch_go(
           %L.nat_add_comm(stride, Nat.mul(slot, stride)) : {Nat.is_le(_, Nat.mul(batch, stride)) == True{} : Bool}
           h_mul
 
-# promise: every fitting column's vocab*2 byte span lies inside the batch*vocab*2 logits buffer
+# promise: every fitting column's verified byte span lies inside the batch*vocab*2 logits buffer
 # harm: host logits read crosses past the allocated persistent logits buffer
 # catches: slot < batch relaxed to slot <= batch in ln_logits_col_fits
 law ln_logits_col_within_batch:
   for +slot: Nat
   for +batch: Nat
   for +vocab: Nat
-  {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), Nat.mul(vocab, 2n)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
+  {Bool.or(Bool.not(ln_logits_col_fits(slot, batch, vocab)), Nat.is_le(Nat.add(ln_logits_col_offset(slot, vocab), ln_logits_col_bytes(vocab)), Nat.mul(batch, Nat.mul(vocab, 2n)))) == True{} : Bool}
 
 def ln_logits_col_within_batch(slot, batch, vocab):
   +s2 = {slot : Nat}
