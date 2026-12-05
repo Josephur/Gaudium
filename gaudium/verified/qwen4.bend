@@ -1861,20 +1861,34 @@ def q4_moe_hf8_never_non_trunk(r, f, c):
     case False{} False{} True{}: {==}
     case False{} False{} False{}: {==}
 
-# promise: moe_hf8 never runs when routed execution is off or FP8 weights are off.
+# promise: moe_hf8 never runs when routed execution is off or FP8 weights are off (including when both are off).
 # harm: emitting moe_hf8 on a BF16 or non-routed graph would bind BF16 weights to an FP8 kernel.
-# catches: dropping the routed or fp8_weights guard in q4_routed_moe_mode
+# catches: returning Q4MoeHf8Static{} when routed is False or fp8_weights is False (including both False)
 law q4_moe_hf8_requires_routed_and_fp8:
+  for r: Bool
+  for f: Bool
   for c: Bool
   for t: Bool
-  {Bool.or(q4_moe_is_hf8(q4_routed_moe_mode(False{}, True{}, c, t)), q4_moe_is_hf8(q4_routed_moe_mode(True{}, False{}, c, t))) == False{} : Bool}
+  {Bool.and(q4_moe_is_hf8(q4_routed_moe_mode(r, f, c, t)), Bool.not(Bool.and(r, f))) == False{} : Bool}
 
-def q4_moe_hf8_requires_routed_and_fp8(c, t):
-  match c t:
-    case True{} True{}: {==}
-    case True{} False{}: {==}
-    case False{} True{}: {==}
-    case False{} False{}: {==}
+def q4_moe_hf8_requires_routed_and_fp8(r, f, c, t):
+  match r f c t:
+    case True{} True{} True{} True{}: {==}
+    case True{} True{} True{} False{}: {==}
+    case True{} True{} False{} True{}: {==}
+    case True{} True{} False{} False{}: {==}
+    case True{} False{} True{} True{}: {==}
+    case True{} False{} True{} False{}: {==}
+    case True{} False{} False{} True{}: {==}
+    case True{} False{} False{} False{}: {==}
+    case False{} True{} True{} True{}: {==}
+    case False{} True{} True{} False{}: {==}
+    case False{} True{} False{} True{}: {==}
+    case False{} True{} False{} False{}: {==}
+    case False{} False{} True{} True{}: {==}
+    case False{} False{} True{} False{}: {==}
+    case False{} False{} False{} True{}: {==}
+    case False{} False{} False{} False{}: {==}
 
 # promise: moe_hf8 never runs while intermediate amax calibration is active.
 # harm: calibration must measure BF16 intermediate activations via moe_bf16 with MOE_FLAGS_CALC_AMAX.
@@ -1926,21 +1940,30 @@ def q4_moe_amax_only_on_trunk_cal(r, f, c, t):
     case False{} False{} False{} False{}: {==}
 
 # promise: a routed trunk layer under FP8 weights outside calibration selects Q4MoeHf8Static.
-# harm: failing to enter moe_hf8 would keep routed experts in BF16 and blow the 60 GiB HBM budget.
-# catches: q4_routed_moe_mode returning Q4MoeBf16{} or q4_moe_is_hf8 returning False{} unconditionally
+# harm: failing to enter moe_hf8 would keep routed experts in BF16 and lose the FP8 weight HBM savings.
+# catches: q4_routed_moe_mode returning Q4MoeBf16{} or Q4MoeBf16Amax{} on a routed FP8 trunk layer
 law q4_moe_hf8_trunk_liveness:
-  {q4_moe_is_hf8(q4_routed_moe_mode(True{}, True{}, False{}, True{})) == True{} : Bool}
+  {q4_routed_moe_mode(True{}, True{}, False{}, True{}) == Q4MoeHf8Static{} : Q4MoeMode}
 
 def q4_moe_hf8_trunk_liveness():
   {==}
 
 # promise: a routed trunk layer under BF16 calibration selects Q4MoeBf16Amax.
 # harm: failing to enable MOE_FLAGS_CALC_AMAX during calibration would leave per-expert intermediate scales unmeasured.
-# catches: dropping the cal_amax branch in q4_routed_moe_mode or q4_moe_is_amax returning False{}
+# catches: dropping the cal_amax branch or returning Q4MoeHf8Static{} on BF16 calibration
 law q4_moe_amax_trunk_liveness:
-  {q4_moe_is_amax(q4_routed_moe_mode(True{}, False{}, True{}, True{})) == True{} : Bool}
+  {q4_routed_moe_mode(True{}, False{}, True{}, True{}) == Q4MoeBf16Amax{} : Q4MoeMode}
 
 def q4_moe_amax_trunk_liveness():
+  {==}
+
+# promise: the Q4MoeMode predicates recognize their exact constructors (Q4MoeHf8Static and Q4MoeBf16Amax).
+# harm: inverted or constant predicates would cause the Rust shell to pack or inspect the wrong MoE mode.
+# catches: q4_moe_is_hf8 or q4_moe_is_amax returning False{} on its constructor or swapping the two predicates
+law q4_moe_predicates_match_ctors:
+  {Bool.and(q4_moe_is_hf8(Q4MoeHf8Static{}), q4_moe_is_amax(Q4MoeBf16Amax{})) == True{} : Bool}
+
+def q4_moe_predicates_match_ctors():
   {==}
 
 # Total FP8 (`fp8_143`, 1 byte/element) weight bytes of one layer's stacked routed experts:
@@ -1983,7 +2006,7 @@ def q4_fp8_expert_bytes_covers_both(h, ef, ne):
   L.nat_le_refl(q4_fp8_expert_bytes(h, ef, ne))
 
 # promise: one layer's FP8 routed expert weight bytes never exceed EW12 + EW3 at 1 byte per element.
-# harm: over-allocating at BF16 width would lose the 30 GiB FP8 HBM savings.
+# harm: over-allocating at BF16 width would lose half the FP8 routed-expert HBM savings.
 # catches: multiplying by 2n (BF16 width) in q4_fp8_expert_bytes
 law q4_fp8_expert_bytes_within:
   for +h: Nat
@@ -2276,7 +2299,7 @@ def q4_expert_scale_nonpos_falls_back(has):
     case False{}: {==}
 
 # promise: a present per-expert calibration entry with a positive finite maximum is selected over the layer-wide fallback.
-# harm: always falling back to the layer-wide maximum wastes up to 5 bits of dynamic range on quiet experts.
+# harm: always falling back to the layer-wide maximum wastes FP8 dynamic range on quieter experts.
 # catches: q4_expert_scale_source always returning Q4UseLayerFallback{} or q4_uses_expert_scale returning False{}
 law q4_expert_scale_valid_uses_expert:
   {q4_uses_expert_scale(q4_expert_scale_source(True{}, True{})) == True{} : Bool}
