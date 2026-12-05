@@ -387,6 +387,16 @@ fn lane_recipe_keys(
     keys
 }
 
+fn is_per_lane_io(name: &str) -> bool {
+    name.starts_with("io_cursor")
+        || name.starts_with("io_samp_f")
+        || name.starts_with("io_samp_i")
+}
+
+fn is_lane0_io(name: &str) -> bool {
+    name == "io_cursor0" || name == "io_samp_f0" || name == "io_samp_i0"
+}
+
 impl G4LaneSpecs {
     pub fn build(
         n: usize,
@@ -446,34 +456,48 @@ impl G4LaneSpecs {
         self.n.saturating_sub(1)
     }
 
+    fn sum_named_parts<'a>(items: impl Iterator<Item = &'a u64>) -> u64 {
+        items.fold(0u64, |acc, &b| g4v_add_part(acc, b))
+    }
+
+    /// Shared I/O bytes across all lanes (`io_ids`, `io_tokens`, and optional `samp_rsel`).
+    pub fn shared_io_bytes(&self) -> u64 {
+        Self::sum_named_parts(
+            self.io_specs
+                .iter()
+                .filter(|(name, _)| !is_per_lane_io(name))
+                .map(|(_, b)| b),
+        )
+    }
+
+    /// Per-lane I/O scalar bytes (`cursor`, `samp_f`, `samp_i`).
+    pub fn per_lane_io_bytes(&self) -> u64 {
+        Self::sum_named_parts(
+            self.io_specs
+                .iter()
+                .filter(|(name, _)| is_lane0_io(name))
+                .map(|(_, b)| b),
+        )
+    }
+
+    /// Shared batched step intermediate scratch bytes.
+    pub fn step_act_bytes(&self) -> u64 {
+        Self::sum_named_parts(self.act_specs.values())
+    }
+
+    /// Single-lane speculative state bytes (`sp_ids0..sp_emit1`).
+    pub fn sp_one_bytes(&self) -> u64 {
+        Self::sum_named_parts(self.sp_lane_specs.iter().map(|(_, b)| b))
+    }
+
     /// Arena bytes for `io_specs` + `act_specs` + `extra_sp_copies` copies of `sp_lane_specs`,
     /// computed by verified `g4l_lane_act_bytes`.
     pub fn act_bytes(&self) -> Result<u64, String> {
-        let io: u64 = self
-            .io_specs
-            .iter()
-            .fold(0u64, |acc, (_, b)| g4v_add_part(acc, *b));
-        let acts: u64 = self
-            .act_specs
-            .values()
-            .fold(0u64, |acc, &b| g4v_add_part(acc, b));
-        let sp_one: u64 = self
-            .sp_lane_specs
-            .iter()
-            .fold(0u64, |acc, (_, b)| g4v_add_part(acc, *b));
+        let io = Self::sum_named_parts(self.io_specs.iter().map(|(_, b)| b));
+        let acts = self.step_act_bytes();
+        let sp_one = self.sp_one_bytes();
         crate::verified::g4l_lane_act_bytes(io, acts, sp_one, self.extra_sp_copies() as u64)
             .ok_or_else(|| "multi-lane Gemma 4 lane activation arena overflows u64".to_string())
-    }
-
-    /// Exact portion of `io_specs` + `sp_lane_specs` that scales per lane (`cursor`, `samp_f`,
-    /// `samp_i`, and `sp_*`).
-    pub fn per_lane_io_and_sp_bytes(&self) -> u64 {
-        let sp_one: u64 = self
-            .sp_lane_specs
-            .iter()
-            .fold(0u64, |acc, (_, b)| g4v_add_part(acc, *b));
-        let per_lane_io = 3 * g4v_part_bytes(IO_SCALAR);
-        sp_one.saturating_add(per_lane_io)
     }
 }
 
@@ -538,8 +562,8 @@ impl G4LanePlan {
             } else {
                 built += 1;
             }
+            max_ws = max_ws.max(r.ws_size);
             if cache_keys.is_none() || resident_keys.contains(key) {
-                max_ws = max_ws.max(r.ws_size);
                 eager.push((*key, r));
             }
         }
@@ -598,6 +622,7 @@ fn lane_kv_accounting(
 }
 
 /// Computes the verified multi-lane Gemma 4 arena sizes (`g4l_layer_kv_bytes`,
+/// `g4l_per_lane_act_bytes`, `g4l_shared_plan_bytes`, `g4l_total_act_arena_bytes`,
 /// `g4l_lane_act_bytes`, `g4l_arena_cache_bytes`, `g4l_lane_bytes`, `g4l_total_plan_bytes`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_multilane_bytes(
@@ -607,7 +632,7 @@ pub(super) fn plan_multilane_bytes(
     rings_per_lane: &BTreeMap<String, u64>,
     lane_specs: Option<&G4LaneSpecs>,
     weights_bytes: u64,
-    single_act_bytes: u64,
+    single_act_base: u64,
     ws_bytes: u64,
 ) -> Result<G4MultiLanePlan, String> {
     let (unshared_target_kv, unshared_target_rings, dflash_kv, dflash_rings) =
@@ -615,30 +640,54 @@ pub(super) fn plan_multilane_bytes(
     let dflash_state = dflash_kv
         .checked_add(dflash_rings)
         .ok_or("multi-lane Gemma 4 drafter state plan overflows u64")?;
-    let per_lane_io_sp = lane_specs.map_or(0, G4LaneSpecs::per_lane_io_and_sp_bytes);
+    let (shared_io, per_lane_io, step_act, sp_one) = lane_specs.map_or((0, 0, 0, 0), |specs| {
+        (
+            specs.shared_io_bytes(),
+            specs.per_lane_io_bytes(),
+            specs.step_act_bytes(),
+            specs.sp_one_bytes(),
+        )
+    });
+    let per_lane_act = crate::verified::g4l_per_lane_act_bytes(sp_one, per_lane_io)
+        .ok_or("multi-lane Gemma 4 per-lane activation plan overflows u64")?;
     let lane_bytes = crate::verified::g4l_lane_bytes(
         unshared_target_kv,
         unshared_target_rings,
         dflash_state,
-        per_lane_io_sp,
+        per_lane_act,
     )
     .ok_or("multi-lane Gemma 4 memory plan overflows u64")?;
 
     let n = n_lanes.max(1) as u64;
-    let lane_act_bytes = lane_specs.map_or(Ok(0), G4LaneSpecs::act_bytes)?;
-    let act_bytes = single_act_bytes
-        .checked_add(lane_act_bytes)
-        .ok_or("multi-lane Gemma 4 activation arena overflows u64")?;
-    let per_lane_acts_total = per_lane_io_sp
-        .checked_mul(n)
-        .ok_or("multi-lane Gemma 4 per-lane activation bytes overflow u64")?;
-    let shared_acts = act_bytes
-        .checked_sub(per_lane_acts_total)
-        .ok_or("multi-lane Gemma 4 activation arena smaller than per-lane IO/spec state")?;
-    let shared_bytes = weights_bytes
-        .checked_add(shared_acts)
-        .and_then(|v| v.checked_add(ws_bytes))
-        .ok_or("multi-lane Gemma 4 shared HBM plan overflows u64")?;
+    let shared_bytes = crate::verified::g4l_shared_plan_bytes(
+        weights_bytes,
+        single_act_base,
+        shared_io,
+        step_act,
+        ws_bytes,
+    )
+    .ok_or("multi-lane Gemma 4 shared HBM plan overflows u64")?;
+    let act_bytes = crate::verified::g4l_total_act_arena_bytes(
+        single_act_base,
+        shared_io,
+        step_act,
+        per_lane_io,
+        sp_one,
+        n,
+    )
+    .ok_or("multi-lane Gemma 4 activation arena overflows u64")?;
+    if let Some(specs) = lane_specs {
+        let lane_act = specs.act_bytes()?;
+        if single_act_base
+            .checked_add(sp_one)
+            .and_then(|v| v.checked_add(lane_act))
+            != Some(act_bytes)
+        {
+            return Err(format!(
+                "multi-lane Gemma 4 internal: lane activation arena ({act_bytes}) disagrees with single_act_base ({single_act_base}) + sp_one ({sp_one}) + g4l_lane_act_bytes ({lane_act})"
+            ));
+        }
+    }
     let total = crate::verified::g4l_total_plan_bytes(n, lane_bytes, shared_bytes)
         .ok_or("multi-lane Gemma 4 total memory plan overflows u64")?;
     let kv_bytes = crate::verified::g4l_arena_cache_bytes(unshared_target_kv, dflash_kv, n)
@@ -678,7 +727,7 @@ pub(super) fn check_multilane_fit(
     rings_per_lane: &BTreeMap<String, u64>,
     lane_specs: Option<&G4LaneSpecs>,
     weights_bytes: u64,
-    single_act_bytes: u64,
+    single_act_base: u64,
     ws_bytes: u64,
     free_hbm: u64,
     headroom: u64,
@@ -690,7 +739,7 @@ pub(super) fn check_multilane_fit(
         rings_per_lane,
         lane_specs,
         weights_bytes,
-        single_act_bytes,
+        single_act_base,
         ws_bytes,
     )?;
     let (unshared_target_kv, unshared_target_rings, dflash_kv, dflash_rings) =
@@ -1134,6 +1183,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         return Ok(None);
     }
     if let Err(e) = eng.set_request_audio(audio.unwrap_or_default()) {
+        let _ = eng.set_request_images(Vec::new());
         out(done_event(Err(e), eng, false));
         return Ok(None);
     }
@@ -1147,9 +1197,16 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         for (i, v) in d.i.iter().enumerate() {
             buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        eng.dev
+        if let Err(e) = eng
+            .dev
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (64, 32, ai)])
-            .map_err(|e| format!("write lane sampler parameters H2D: {e}"))?;
+        {
+            let _ = eng.set_request_images(Vec::new());
+            let _ = eng.set_request_audio(Vec::new());
+            let msg = format!("write lane sampler parameters H2D: {e}");
+            out(done_event(Err(msg.clone()), eng, false));
+            return Err(msg);
+        }
     }
 
     let mut eos = eng.eos_ids.clone();
@@ -1248,13 +1305,21 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
                 && crate::verified::g4l_spec_step_fits(
                     run.cursor,
                     lane_kd + 1,
-                    lane_kd,
                     eng.max_ctx,
                     rope_len,
                 )
             {
                 let bucket = step_bucket((run.cursor + lane_kd + 1).div_ceil(G4_CHUNK), eng.max_chunks);
-                spec::stage_block_for_lane(eng, first_tok, run.cursor, lane_kd, bucket, h_addr)?;
+                if let Err(e) =
+                    spec::stage_block_for_lane(eng, first_tok, run.cursor, lane_kd, bucket, h_addr)
+                {
+                    let _ = eng.dev.sync_all();
+                    if live_alone(eng) {
+                        eng.live.end_request();
+                    }
+                    (run.out)(done_event(Err(e.clone()), eng, false));
+                    return Err(e);
+                }
             }
             Ok(Some(run))
         }
@@ -1520,7 +1585,7 @@ fn spec_launch(
     let rope_len = draft_rope_len(eng, kd);
     let slots: Vec<(u64, u64)> = cursors.iter().map(|&c| (c, t)).collect();
     for (j, &(c, r)) in slots.iter().enumerate() {
-        if !crate::verified::g4l_spec_step_fits(c, r, kd, eng.max_ctx, rope_len) {
+        if !crate::verified::g4l_spec_step_fits(c, r, eng.max_ctx, rope_len) {
             return Err(format!(
                 "gemma4 batched speculative step: slot {j} (lane {}, cursor={c}, verify_rows={r}, draft_k={kd}) violates context/RoPE bound max_ctx={} draft_rope_len={rope_len}",
                 lanes[j], eng.max_ctx
@@ -1669,7 +1734,7 @@ fn spec_group_step(
             one_group && lanes_a == lanes_g && same_buckets,
             cursors_next
                 .iter()
-                .all(|&c| crate::verified::g4l_spec_step_fits(c, t, kd, max_ctx, rope_len)),
+                .all(|&c| crate::verified::g4l_spec_step_fits(c, t, max_ctx, rope_len)),
         ) {
             let parities: Vec<usize> = a
                 .parities
@@ -1718,7 +1783,7 @@ fn spec_group_step(
 
     let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
         let run = runs[l].as_ref().expect("decoding lane");
-        crate::verified::g4l_spec_step_fits(run.cursor, t, kd, max_ctx, rope_len)
+        crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
     });
 
     if !stepping.is_empty() {
@@ -1820,7 +1885,6 @@ fn serve_loop(
             {
                 break;
             }
-            let Some(job) = feed.take() else { break };
             if let Some(a) = ahead.take() {
                 let em = spec_collect(eng, &a)?;
                 let live = a
@@ -1831,20 +1895,44 @@ fn serve_loop(
                     .map(|(&l, e)| (l, a.t, e))
                     .collect();
                 apply_spec(eng, runs, live)?;
+                if !eng
+                    .lanes
+                    .as_ref()
+                    .expect("lanes")
+                    .table
+                    .can_admit(exclusive)
+                {
+                    break;
+                }
             }
-            let lane = eng
+            let Some(job) = feed.take() else { break };
+            let lane = match eng
                 .lanes
                 .as_ref()
                 .expect("lanes")
                 .table
                 .route(|_| crate::core::lanes::Offer::default())
-                .ok_or("internal: lane gate admitted a request with no free lane")?;
-            eng.lanes
+            {
+                Some(l) => l,
+                None => {
+                    let msg = "internal: lane gate admitted a request with no free lane".to_string();
+                    let mut out = job.out;
+                    out(done_event(Err(msg.clone()), eng, false));
+                    return Err(msg);
+                }
+            };
+            if let Err(e) = eng
+                .lanes
                 .as_mut()
                 .expect("lanes")
                 .table
                 .admit(lane, exclusive)
-                .map_err(|e| format!("lanes: {e}"))?;
+            {
+                let msg = format!("lanes: {e}");
+                let mut out = job.out;
+                out(done_event(Err(msg.clone()), eng, false));
+                return Err(msg);
+            }
             publish(eng, feed, runs);
             match start_lane(eng, lane, job)? {
                 None => {
@@ -2090,11 +2178,18 @@ mod tests {
         }
         // Tight boundary rings remain pinned in Rust tests for plain/DFlash and Assistant.
         assert!(crate::verified::g4l_ring_ok(512, 512, 1, false, G4_MAX_RING));
-        assert!(crate::verified::g4l_ring_ok(514, 512, 1, true, G4_MAX_RING));
-        assert!(!crate::verified::g4l_ring_ok(513, 512, 1, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_ring_ok(513, 512, 1, true, G4_MAX_RING));
         assert!(!crate::verified::g4l_ring_ok(512, 512, 1, true, G4_MAX_RING));
-        assert!(crate::verified::g4l_lanes_allowed(false, false, false, false, false));
-        assert!(!crate::verified::g4l_lanes_allowed(true, false, false, false, false));
+        assert!(crate::verified::g4l_ring_ok(256, 252, 4, true, G4_MAX_RING));
+        assert!(!crate::verified::g4l_ring_ok(255, 252, 4, true, G4_MAX_RING));
+        assert!(crate::verified::g4l_lanes_allowed(
+            false,
+            crate::verified::G4LaneDrafter::G4LdNone
+        ));
+        assert!(!crate::verified::g4l_lanes_allowed(
+            true,
+            crate::verified::G4LaneDrafter::G4LdNone
+        ));
     }
 
     #[test]
@@ -2240,7 +2335,7 @@ mod tests {
             &p_e2b.rings,
             Some(&lp_e2b.specs),
             p_e2b.weights_bytes(),
-            p_e2b.act_bytes(),
+            p_e2b.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
             ws,
         )
         .unwrap();
@@ -2288,7 +2383,7 @@ mod tests {
             &p_e2b.rings,
             Some(&lp_e2b.specs),
             p_e2b.weights_bytes(),
-            p_e2b.act_bytes(),
+            p_e2b.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
             ws,
             96 << 30,
             HBM_HEADROOM_BYTES,
@@ -2302,7 +2397,7 @@ mod tests {
             &p_e2b.rings,
             Some(&lp_e2b.specs),
             p_e2b.weights_bytes(),
-            p_e2b.act_bytes(),
+            p_e2b.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
             ws,
             4 << 30,
             HBM_HEADROOM_BYTES,
@@ -2335,7 +2430,7 @@ mod tests {
             &p_12.rings,
             Some(&lp_e2b.specs),
             p_12.weights_bytes(),
-            p_12.act_bytes(),
+            p_12.act_bytes_without_sp(&lp_e2b.specs.sp_lane_specs),
             ws,
         )
         .unwrap()
@@ -2354,16 +2449,14 @@ mod tests {
     #[test]
     fn spec_step_fits_enforces_assistant_rope_headroom_and_dflash_pad() {
         // Assistant (draft_rope_len == max_ctx = 8192): cursor = 8188 + t = 4 reaches 8192 -> refused.
-        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 3, 8192, 8192));
+        assert!(!crate::verified::g4l_spec_step_fits(8188, 4, 8192, 8192));
         // cursor = 8187 keeps cursor_out <= 8191 < 8192 -> admitted.
-        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 3, 8192, 8192));
+        assert!(crate::verified::g4l_spec_step_fits(8187, 4, 8192, 8192));
         // DFlash (draft_rope_len == max_ctx + ROPE_PAD - kd > max_ctx): cursor = 8188 + t = 4 fits.
         let df_rope = 8192 + spec::dflash::ROPE_PAD - 3;
-        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 3, 8192, df_rope));
-        // With draft_k = 0, cursor + verify_rows == max_ctx fits regardless of draft_rope_len.
-        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 0, 8192, 8192));
-        assert!(!crate::verified::g4l_spec_step_fits(8189, 4, 0, 8192, df_rope));
-        assert!(!crate::verified::g4l_spec_step_fits(8187, 0, 3, 8192, df_rope));
+        assert!(crate::verified::g4l_spec_step_fits(8188, 4, 8192, df_rope));
+        assert!(!crate::verified::g4l_spec_step_fits(8189, 4, 8192, df_rope));
+        assert!(!crate::verified::g4l_spec_step_fits(8187, 0, 8192, df_rope));
     }
 
     #[test]
@@ -2422,7 +2515,7 @@ mod tests {
             &p_wide.rings,
             Some(&lane_specs),
             p_wide.weights_bytes(),
-            p_wide.act_bytes(),
+            p_wide.act_bytes_without_sp(&lane_specs.sp_lane_specs),
             MIN_SHARED_WORKSPACE_BYTES,
         )
         .unwrap();
@@ -2437,7 +2530,7 @@ mod tests {
             &p_narrow.rings,
             Some(&lane_specs),
             p_narrow.weights_bytes(),
-            p_narrow.act_bytes(),
+            p_narrow.act_bytes_without_sp(&lane_specs.sp_lane_specs),
             MIN_SHARED_WORKSPACE_BYTES,
         )
         .unwrap();
@@ -2452,7 +2545,7 @@ mod tests {
                 &p_wide.rings,
                 Some(&lane_specs),
                 p_wide.weights_bytes(),
-                p_wide.act_bytes(),
+                p_wide.act_bytes_without_sp(&lane_specs.sp_lane_specs),
                 MIN_SHARED_WORKSPACE_BYTES,
                 free,
                 HBM_HEADROOM_BYTES,
@@ -2467,7 +2560,7 @@ mod tests {
                 &p_narrow.rings,
                 Some(&lane_specs),
                 p_narrow.weights_bytes(),
-                p_narrow.act_bytes(),
+                p_narrow.act_bytes_without_sp(&lane_specs.sp_lane_specs),
                 MIN_SHARED_WORKSPACE_BYTES,
                 free,
                 HBM_HEADROOM_BYTES,
@@ -2477,18 +2570,18 @@ mod tests {
     }
 
     #[test]
-    fn served_lanes_gate_enforces_calibrating_and_dflash_vision_rules() {
+    fn served_lanes_gate_enforces_calibrating_and_drafter_rules() {
+        use crate::verified::G4LaneDrafter;
         let mut cfg = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
         cfg.lanes = 4;
-        assert_eq!(served_lanes_count(&cfg, false, false, false), 4);
-        assert_eq!(served_lanes_count(&cfg, false, false, true), 4);
-        assert_eq!(served_lanes_count(&cfg, false, true, true), 4);
-        assert_eq!(served_lanes_count(&cfg, true, false, false), 4);
-        // DFlash + vision stays single-lane.
-        assert_eq!(served_lanes_count(&cfg, true, false, true), 1);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdNone), 4);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdAssist), 4);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdDFlash), 4);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdOther), 1);
         // Calibration stays single-lane.
         cfg.fp8_calibrate = true;
-        assert_eq!(served_lanes_count(&cfg, false, false, false), 1);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdNone), 1);
+        assert_eq!(served_lanes_count(&cfg, G4LaneDrafter::G4LdAssist), 1);
     }
 
     #[test]

@@ -1795,8 +1795,8 @@ impl G4Plan {
         Self::sum(&self.rings)
     }
 
-    fn act_bytes(&self) -> u64 {
-        Self::sum(&self.step_acts)
+    fn act_bytes_with_step(&self, step_acts: u64) -> u64 {
+        step_acts
             + Self::sum(&self.pf_scratch)
             + 2 * g4v_part_bytes(self.pf_x_bytes)
             + g4v_part_bytes(self.pf_ids_bytes)
@@ -1806,6 +1806,20 @@ impl G4Plan {
             + self.vis.as_ref().map_or(0, |v| v.act_bytes())
             + self.aud.as_ref().map_or(0, |a| a.act_bytes())
             + units::unit_bytes(self.unit_extra, self.pf_x_bytes, self.pf_ids_bytes)
+    }
+
+    fn act_bytes(&self) -> u64 {
+        self.act_bytes_with_step(Self::sum(&self.step_acts))
+    }
+
+    fn act_bytes_without_sp(&self, sp_specs: &[(String, u64)]) -> u64 {
+        let base_step: u64 = self
+            .step_acts
+            .iter()
+            .filter(|(name, _)| !sp_specs.iter().any(|(sp, _)| sp == *name))
+            .map(|(_, &b)| g4v_part_bytes(b))
+            .sum();
+        self.act_bytes_with_step(base_step)
     }
 
     fn total(&self, ws_bytes: u64) -> u64 {
@@ -2170,18 +2184,10 @@ pub struct Gemma4Engine {
 /// `ln_served_lanes`).
 pub(crate) fn served_lanes_count(
     cfg: &EngineConfig,
-    is_dflash: bool,
-    is_assist: bool,
-    has_vision: bool,
+    drafter: crate::verified::G4LaneDrafter,
 ) -> u64 {
     let asked = cfg.lanes.max(1) as u64;
-    let allowed = crate::verified::g4l_lanes_allowed(
-        cfg.fp8_calibrate,
-        is_dflash,
-        is_assist,
-        has_vision,
-        false,
-    );
+    let allowed = crate::verified::g4l_lanes_allowed(cfg.fp8_calibrate, drafter);
     crate::verified::ln_served_lanes(asked, crate::engine::MAX_LANES, allowed)
 }
 
@@ -2364,9 +2370,12 @@ impl Gemma4Engine {
             return Err("image input with a block drafter is not implemented: load without --vision-max-patches or with the size's own -assistant drafter".into());
         }
 
-        let is_dflash = spec_cfg.as_ref().is_some_and(|s| s.reads_prompt_rows());
-        let is_assist = spec_cfg.is_some() && !is_dflash;
-        let served_lanes = served_lanes_count(cfg, is_dflash, is_assist, vis_geo.is_some());
+        let g4_drafter = match &spec_cfg {
+            None => crate::verified::G4LaneDrafter::G4LdNone,
+            Some(s) if s.reads_prompt_rows() => crate::verified::G4LaneDrafter::G4LdDFlash,
+            Some(_) => crate::verified::G4LaneDrafter::G4LdAssist,
+        };
+        let served_lanes = served_lanes_count(cfg, g4_drafter);
         let n_lanes = served_lanes as usize;
         if cfg.lanes > 1 && n_lanes == 1 && cfg.verbose {
             eprintln!("[gaudium] gemma4: parallel lanes unavailable for this configuration; serving 1 lane");
@@ -2464,6 +2473,7 @@ impl Gemma4Engine {
                 };
                 let (fits, total, est_acts) = if n_lanes > 1 {
                     let ls_ref = ls.as_ref().expect("lane_specs");
+                    let single_act_base = p.act_bytes_without_sp(&ls_ref.sp_lane_specs);
                     let planned = lanes_rt::plan_multilane_bytes(
                         &d,
                         n_lanes,
@@ -2471,7 +2481,7 @@ impl Gemma4Engine {
                         &p.rings,
                         Some(ls_ref),
                         p.weights_bytes(),
-                        p.act_bytes(),
+                        single_act_base,
                         fixed_ws_floor,
                     )?;
                     // `--build-cache`: the widest tile (a load that finds it does not fit settles
@@ -2484,7 +2494,7 @@ impl Gemma4Engine {
                             &p.rings,
                             Some(ls_ref),
                             p.weights_bytes(),
-                            p.act_bytes(),
+                            single_act_base,
                             fixed_ws_floor,
                             free_hbm,
                             HBM_HEADROOM_BYTES,
@@ -2721,7 +2731,7 @@ impl Gemma4Engine {
                     &cache,
                     &driver_version,
                     cfg.verbose,
-                    false,
+                    true,
                     false,
                 )?;
                 max_ws = max_ws.max(lp.max_ws);
@@ -2736,6 +2746,7 @@ impl Gemma4Engine {
             let single_act_bytes = plan.act_bytes();
             let (kv_bytes, ring_bytes, act_bytes, planned_total) = if n_lanes > 1 {
                 let lp = lane_plan.as_ref().expect("lane_plan");
+                let single_act_base = plan.act_bytes_without_sp(&lp.specs.sp_lane_specs);
                 let ml = if dev_opt.is_some() {
                     match lanes_rt::check_multilane_fit(
                         &dims,
@@ -2744,7 +2755,7 @@ impl Gemma4Engine {
                         &plan.rings,
                         Some(&lp.specs),
                         weights_bytes,
-                        single_act_bytes,
+                        single_act_base,
                         ws_bytes,
                         free_hbm,
                         HBM_HEADROOM_BYTES,
@@ -2772,7 +2783,7 @@ impl Gemma4Engine {
                         &plan.rings,
                         Some(&lp.specs),
                         weights_bytes,
-                        single_act_bytes,
+                        single_act_base,
                         ws_bytes,
                     )?
                 };

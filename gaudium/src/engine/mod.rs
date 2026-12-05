@@ -57,7 +57,6 @@ impl LaneJob {
         crate::verified::g4l_job_exclusive(
             self.images.as_ref().is_some_and(|v| !v.is_empty()),
             self.audio.as_ref().is_some_and(|v| !v.is_empty()),
-            true,
         )
     }
 }
@@ -155,11 +154,24 @@ pub fn serve_lanes_serially(
         let set = match images {
             Some(im) => eng.set_request_images(im),
             None => Ok(()),
-        }
-        .and_then(|()| match audio {
-            Some(clips) if !clips.is_empty() => eng.set_request_audio(clips),
-            _ => Ok(()),
-        });
+        };
+        let set = match set {
+            Ok(()) => match audio {
+                Some(clips) if !clips.is_empty() => eng.set_request_audio(clips).inspect_err(|_| {
+                    if had_images {
+                        let _ = eng.set_request_images(Vec::new());
+                    }
+                    let _ = eng.set_request_audio(Vec::new());
+                }),
+                _ => Ok(()),
+            },
+            Err(e) => {
+                if had_images {
+                    let _ = eng.set_request_images(Vec::new());
+                }
+                Err(e)
+            }
+        };
         let report = set.and_then(|()| {
             eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
                 out(LaneOut::Token(t))
@@ -554,11 +566,16 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             )
         }
         ModelFamily::Gemma4 => {
-            let is_assist = matches!(d, crate::verified::LaneDrafter::LdBatched);
-            matches!(
-                d,
-                crate::verified::LaneDrafter::LdNone | crate::verified::LaneDrafter::LdBatched
-            ) && crate::verified::g4l_lanes_allowed(false, false, is_assist, false, false)
+            let g4_drafter = match d {
+                crate::verified::LaneDrafter::LdNone => crate::verified::G4LaneDrafter::G4LdNone,
+                crate::verified::LaneDrafter::LdBatched => {
+                    crate::verified::G4LaneDrafter::G4LdAssist
+                }
+                crate::verified::LaneDrafter::LdDSpine | crate::verified::LaneDrafter::LdOther => {
+                    crate::verified::G4LaneDrafter::G4LdOther
+                }
+            };
+            crate::verified::g4l_lanes_allowed(false, g4_drafter)
         }
         _ => false,
     }
@@ -866,3 +883,6 @@ mod lane_drafter_tests {
         assert!(!lanes_supported(&g4, moe, LaneDrafter::LdOther));
     }
 }
+
+#[cfg(test)]
+mod serial_tests;

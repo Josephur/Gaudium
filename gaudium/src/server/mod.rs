@@ -1678,14 +1678,23 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
     if spec.family == ModelFamily::Gemma4 {
         use crate::engine::qwen3::spec::SpecMethod;
-        let is_dflash = matches!(method, Some(SpecMethod::DFlash2 { .. }));
-        let is_assist = matches!(method, Some(SpecMethod::Assistant { .. }));
+        let g4_drafter = match &method {
+            None => crate::verified::G4LaneDrafter::G4LdNone,
+            Some(SpecMethod::DFlash2 { .. }) => crate::verified::G4LaneDrafter::G4LdDFlash,
+            Some(SpecMethod::Assistant { .. }) => crate::verified::G4LaneDrafter::G4LdAssist,
+            Some(_) => crate::verified::G4LaneDrafter::G4LdOther,
+        };
+        let drafter_kind = match &method {
+            Some(SpecMethod::DFlash2 { .. }) => Some("dflash2"),
+            Some(SpecMethod::Assistant { .. }) => Some("mtp"),
+            _ => None,
+        };
         let has_vision = cfg.models.iter().find(|m| m.id == id).is_some_and(|m| {
             vision_plan_of(cfg, id, &m.dir, served_max_ctx(cfg, id, &m.dir)).is_some()
         });
         engine_ok = engine_ok
-            && (method.is_none() || is_dflash || is_assist)
-            && crate::verified::g4l_lanes_allowed(false, is_dflash, is_assist, has_vision, false);
+            && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
+            && crate::verified::g4l_lanes_allowed(false, g4_drafter);
     }
     // (the server never calibrates)
     let n = ln_served_lanes(
