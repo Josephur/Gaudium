@@ -190,15 +190,17 @@ impl Qwen4Engine {
 
     /// Installs the request's slot-indexed M-RoPE rows and runs the vision tower when the request
     /// has images, otherwise restores any RoPE rows dirtied by an earlier image request.
-    /// Everything is synchronized on return (success or error). Returns `(layout, compile_ms)`.
+    /// Everything is synchronized on return (success, cancel, or error). Returns
+    /// `(layout, compile_ms, cancelled)`.
     pub(super) fn vision_begin_request(
         &mut self,
         prepared: Option<(Vec<PreparedImage>, PromptLayout)>,
         prompt_len: usize,
         max_new: u64,
-    ) -> Result<(Option<PromptLayout>, f64), String> {
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Option<PromptLayout>, f64, bool), String> {
         let Some(tower) = self.vision.as_mut() else {
-            return Ok((None, 0.0));
+            return Ok((None, 0.0, false));
         };
         let rope_c = self.addrs.weights["rope_c"];
         let rope_s = self.addrs.weights["rope_s"];
@@ -207,7 +209,7 @@ impl Qwen4Engine {
         let Some((images, layout)) = prepared else {
             tower.release_host_embeddings();
             tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
-            return Ok((None, 0.0));
+            return Ok((None, 0.0, false));
         };
 
         let dev = &self.dev;
@@ -220,7 +222,7 @@ impl Qwen4Engine {
         )
         .ok_or_else(|| "qwen4: RoPE row window overflow".to_owned())? as usize;
 
-        let run = |tower: &mut VisionTower| -> Result<VisionReport, String> {
+        let run = |tower: &mut VisionTower| -> Result<Option<VisionReport>, String> {
             let t_rope = Instant::now();
             let rope_rows =
                 tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, Some(&layout), row_hi)?;
@@ -231,12 +233,20 @@ impl Qwen4Engine {
             tower.begin_request(layout.image_tokens())?;
             let mut prep_ms = 0.0;
             for (img, span) in images.iter().zip(&layout.spans) {
-                prep_ms += tower.encode_image(dev, cache, drv, img, span.emb_row)?;
+                let (p_ms, cancelled) =
+                    tower.encode_image(dev, cache, drv, img, span.emb_row, is_cancelled)?;
+                prep_ms += p_ms;
+                if cancelled {
+                    tower.sync(dev)?;
+                    tower.release_host_embeddings();
+                    tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, None, 0)?;
+                    return Ok(None);
+                }
             }
             tower.sync(dev)?;
             let compile_ms = tower.compile_ms() - compile0;
             let total_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-            Ok(VisionReport {
+            Ok(Some(VisionReport {
                 images: images.len(),
                 reused_images: 0,
                 patches: images.iter().map(|i| i.n_patches() as u64).sum(),
@@ -247,15 +257,16 @@ impl Qwen4Engine {
                 rope_ms,
                 rope_rows,
                 rope_delta: layout.delta,
-            })
+            }))
         };
         match run(tower) {
-            Ok(report) => {
+            Ok(Some(report)) => {
                 let compile_ms = report.compile_ms;
                 self.vision_req.last_report = Some(report);
                 self.vision_req.last_layout = Some(layout.clone());
-                Ok((Some(layout), compile_ms))
+                Ok((Some(layout), compile_ms, false))
             }
+            Ok(None) => Ok((None, 0.0, true)),
             Err(e) => {
                 // never return with tower launches queued
                 let _ = tower.sync(dev);

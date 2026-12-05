@@ -3276,8 +3276,22 @@ impl Qwen4Engine {
         self.check = (0, 0);
         let mut ctx = self.ple.as_ref().map(|p| PleContext::new(&p.cfg));
         let t_prefill = Instant::now();
-        let (vis_layout, vis_compile_ms) =
-            self.vision_begin_request(vis_prepared, prompt_ids.len(), budget.max_new())?;
+        let (vis_layout, vis_compile_ms, vis_cancelled) = self.vision_begin_request(
+            vis_prepared,
+            prompt_ids.len(),
+            budget.max_new(),
+            &is_cancelled,
+        )?;
+        if vis_cancelled {
+            return Ok(GenReport {
+                prompt_tokens: prompt_ids.len(),
+                method: label,
+                ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
+                ttft_recipe_ms: vis_compile_ms,
+                stopped_by_cancel: true,
+                ..GenReport::default()
+            });
+        }
         let (mut parity, tile_compile_ms, mut launches, cancelled, r_last) =
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec, vis_layout.as_ref())?;
         let compile_ms = vis_compile_ms + tile_compile_ms;

@@ -28,7 +28,7 @@ use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, Tensor
 use crate::synapse::ops::{as_param_bytes, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, vis_hbm_bytes, vis_plan_raise, VisDevice};
-use crate::vision::host_vit::HostVision;
+use crate::vision::host_vit::{HostEncodeOutcome, HostVision};
 use crate::vision::mrope::{mrope_rows, PromptLayout};
 use crate::vision::packer::{pos_embed, vit_rope_tables, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
@@ -900,8 +900,18 @@ impl VisionTower {
     /// Prepares per-request host embedding storage for `total_tokens` image tokens (`VisHost`
     /// only; no-op in `VisCard` mode).
     pub fn begin_request(&mut self, total_tokens: usize) -> Result<(), String> {
+        self.begin_request_with_reuse(total_tokens, &[])
+    }
+
+    /// Prepares per-request host embedding storage while preserving any live matching rows in
+    /// `reusable_spans` (`(emb_row, n_tokens, pixel_digest)`).
+    pub fn begin_request_with_reuse(
+        &mut self,
+        total_tokens: usize,
+        reusable_spans: &[(usize, usize, [u64; 2])],
+    ) -> Result<(), String> {
         if let Some(host) = self.host.as_mut() {
-            host.begin_request(total_tokens)?;
+            host.begin_request_with_reuse(total_tokens, reusable_spans)?;
         }
         Ok(())
     }
@@ -987,8 +997,9 @@ impl VisionTower {
     }
 
     /// Enqueues one image on the compute stream (`VisCard`) or encodes it on the host CPU
-    /// (`VisHost`), leaving its merged rows at `emb_row`. Returns host prep+upload time in ms
-    /// (0.0 for `VisHost`, where total elapsed time is reported as `encode_ms`).
+    /// (`VisHost`), leaving its merged rows at `emb_row`. Returns `(prep_ms, cancelled)`.
+    /// Polls `is_cancelled` before starting and (in `VisHost` mode) at block/strip/tile
+    /// boundaries so cancelled requests release the engine promptly.
     pub fn encode_image(
         &mut self,
         dev: &HpuDevice,
@@ -996,14 +1007,19 @@ impl VisionTower {
         driver_version: &str,
         img: &PreparedImage,
         emb_row: usize,
-    ) -> Result<f64, String> {
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(f64, bool), String> {
+        if is_cancelled() {
+            return Ok((0.0, true));
+        }
         if self.is_host() {
             let host = self
                 .host
                 .as_mut()
                 .ok_or("host vision tower is not loaded")?;
-            host.encode_image(img, emb_row)?;
-            return Ok(0.0);
+            let cancelled =
+                host.encode_image(img, emb_row, is_cancelled)? == HostEncodeOutcome::Cancelled;
+            return Ok((0.0, cancelled));
         }
         let n = img.n_patches() as u64;
         if img.row_len as u64 != self.vs.patch_row()
@@ -1090,7 +1106,7 @@ impl VisionTower {
         set.merge
             .launch_prepared(dev, &merge_launch)
             .map_err(|e| format!("launch vision merger: {e}"))?;
-        Ok(prep_ms)
+        Ok((prep_ms, false))
     }
 
     /// Waits for every queued tower launch.

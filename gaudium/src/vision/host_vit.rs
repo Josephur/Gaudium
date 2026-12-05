@@ -13,13 +13,27 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::engine::qwen3::prefix_cache::pixel_digest;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::{AnonMap, HostMemory, HUGE_PAGE};
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{align_up, vis_host_admit, vis_host_budget, vis_host_work_bytes};
+use crate::verified::{
+    vis_host_admit, vis_host_budget, vis_host_slab_layout, vis_host_slab_mapped,
+    vis_host_slab_raw, vis_host_strip_elems, vis_host_work_bytes, VisHostSlab,
+};
 use crate::vision::packer::{merge_order, pos_embed, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
 use crate::vision::VisionSpec;
+
+/// Outcome of one host-CPU vision encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEncodeOutcome {
+    Completed,
+    Cancelled,
+}
+
+/// Partition alignment inside the host-vision working slab (64-byte cache-line / SIMD alignment).
+const SLAB_PART_ALIGN: u64 = 64;
 
 const LAYER_NORM_EPS: f32 = 1e-6;
 
@@ -58,32 +72,59 @@ fn host_vision_threads() -> usize {
     }
 }
 
-/// Linear per-patch working bytes inside the per-image `AnonMap` slab:
-/// `x`, `norm_x`, `q_h`, `k_h`, `v_h` (5 * hidden f32) + `cos`/`sin` (head_dim f32).
-pub fn host_per_patch_bytes(vs: &VisionSpec) -> u64 {
-    (5 * vs.hidden + vs.head_dim()) * 4
+/// Verified working-memory slab plan for one image encode (`n_patches`, `n_tokens`),
+/// shared verbatim by both host-memory admission (`check_host_vision_admit`) and slab
+/// allocation / slicing (`HostVision::encode_into`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSlabPlan {
+    pub strip_elems: u64,
+    pub merge_out_elems: u64,
+    pub slab: VisHostSlab,
 }
 
-/// Fixed (patch-count-independent) working bytes inside the per-image `AnonMap` slab:
-/// strip scratch (shared across patch-embed `patch_row`, QKV `3*hidden`, MLP `intermediate`,
-/// and Merger `merged_width`), merger output strip, and 64-byte section alignment slack across
-/// all 9 slab partitions.
-pub fn host_fixed_slab_bytes(vs: &VisionSpec) -> u64 {
-    let strip_elems = (STRIP_PATCHES as u64 * vs.intermediate)
-        .max(STRIP_PATCHES as u64 * 3 * vs.hidden)
-        .max(STRIP_PATCHES as u64 * vs.patch_row())
-        .max(MERGE_STRIP_TOKENS as u64 * vs.merged_width());
-    let strip_bytes = align_up(strip_elems * 4, 64);
-    let merge_out_bytes = align_up(MERGE_STRIP_TOKENS as u64 * vs.out_hidden * 4, 64);
-    // 9 slab partitions, each rounded up to 64 bytes (at most 64 bytes slack per partition).
-    strip_bytes + merge_out_bytes + 9 * 64
-}
+impl HostSlabPlan {
+    /// Computes the exact verified partition offsets, aligned sizes, raw slab size, and
+    /// huge-page-aligned mapped size via `vis_host_strip_elems` and `vis_host_slab_layout`.
+    pub fn build(vs: &VisionSpec, n_patches: u64, n_tokens: u64) -> Option<Self> {
+        let strip_elems = vis_host_strip_elems(
+            n_patches,
+            n_tokens,
+            vs.hidden,
+            vs.intermediate,
+            vs.patch_row(),
+            vs.merged_width(),
+            STRIP_PATCHES as u64,
+            MERGE_STRIP_TOKENS as u64,
+        )?;
+        let merge_out_elems = n_tokens
+            .min(MERGE_STRIP_TOKENS as u64)
+            .checked_mul(vs.out_hidden)?;
+        let nh_bytes = n_patches.checked_mul(vs.hidden)?.checked_mul(4)?;
+        let rope_bytes = n_patches.checked_mul(vs.head_dim() / 2)?.checked_mul(4)?;
+        let strip_bytes = strip_elems.checked_mul(4)?;
+        let merge_out_bytes = merge_out_elems.checked_mul(4)?;
+        let slab = vis_host_slab_layout(
+            nh_bytes,
+            rope_bytes,
+            strip_bytes,
+            merge_out_bytes,
+            SLAB_PART_ALIGN,
+            HUGE_PAGE,
+        )?;
+        Some(Self {
+            strip_elems,
+            merge_out_elems,
+            slab,
+        })
+    }
 
-/// Fixed (patch-count-independent) working bytes for one image encode:
-/// fixed slab buffers plus per-thread packing/attention scratch.
-pub fn host_fixed_work_bytes(vs: &VisionSpec) -> u64 {
-    let threads = host_vision_threads() as u64;
-    host_fixed_slab_bytes(vs) + threads * PER_THREAD_SCRATCH_BYTES
+    pub fn raw_bytes(&self) -> u64 {
+        vis_host_slab_raw(self.slab)
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        vis_host_slab_mapped(self.slab)
+    }
 }
 
 /// Output embedding bytes (BF16) for `image_tokens` decoder tokens.
@@ -94,45 +135,63 @@ pub fn host_emb_bytes(vs: &VisionSpec, image_tokens: u64) -> Option<u64> {
 }
 
 /// Total host working bytes needed to encode an image of `n_patches` patches while holding
-/// `request_image_tokens` BF16 embedding rows, via the verified `vis_host_work_bytes`
-/// (huge-page aligned slab + embeddings).
+/// `request_image_tokens` BF16 embedding rows, derived directly from the verified
+/// `HostSlabPlan` (`vis_host_slab_layout`) + per-thread scratch + embeddings via
+/// `vis_host_work_bytes`.
 pub fn host_encode_need_bytes(
     vs: &VisionSpec,
     n_patches: u64,
     request_image_tokens: u64,
 ) -> Option<u64> {
-    let emb = host_emb_bytes(vs, request_image_tokens)?;
-    vis_host_work_bytes(
-        n_patches,
-        host_per_patch_bytes(vs),
-        host_fixed_work_bytes(vs),
-        emb,
-        HUGE_PAGE,
-    )
-}
-
-/// Diagnostic estimate of the largest patch count (multiple of `patches_per_token`) whose linear
-/// working memory fits inside `budget_bytes` (used only for error message reporting).
-pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
     let ppt = vs.patches_per_token();
     if ppt == 0 {
+        return None;
+    }
+    let img_tokens = n_patches / ppt;
+    let plan = HostSlabPlan::build(vs, n_patches, img_tokens)?;
+    let emb = host_emb_bytes(vs, request_image_tokens)?;
+    let thread_scratch = (host_vision_threads() as u64).checked_mul(PER_THREAD_SCRATCH_BYTES)?;
+    vis_host_work_bytes(1, plan.mapped_bytes(), thread_scratch, emb, 0)
+}
+
+/// Diagnostic estimate of the largest patch count (multiple of `patches_per_token`) whose exact
+/// verified working memory fits inside `budget_bytes` (used only for error message reporting).
+pub fn host_max_patches_for_budget(vs: &VisionSpec, budget_bytes: u64) -> u64 {
+    let ppt = vs.patches_per_token();
+    if ppt == 0 || budget_bytes == 0 {
         return 0;
     }
-    let emb_per_patch = (vs.out_hidden * 2).div_ceil(ppt);
-    let per_patch = host_per_patch_bytes(vs).saturating_add(emb_per_patch);
-    if per_patch == 0 {
+    let fits = |tokens: u64| -> bool {
+        tokens
+            .checked_mul(ppt)
+            .and_then(|n| host_encode_need_bytes(vs, n, tokens))
+            .is_some_and(|need| need <= budget_bytes)
+    };
+    if !fits(1) {
         return 0;
     }
-    let fixed = host_fixed_work_bytes(vs).saturating_add(HUGE_PAGE);
-    let raw = budget_bytes.saturating_sub(fixed) / per_patch;
-    raw - (raw % ppt)
+    let mut lo = 1u64;
+    let mut hi = 1u64;
+    while hi < (1 << 24) && fits(hi) {
+        lo = hi;
+        hi = hi.saturating_mul(2);
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.saturating_mul(ppt)
 }
 
 /// Checks whether encoding an image of `n_patches` patches (within a request of
 /// `request_image_tokens` total image tokens) fits the host-memory budget (`configured_budget_bytes`
 /// where 0 = automatic against live available host/cgroup memory minus reserve).
-/// Delegates every decision to the verified `vis_host_work_bytes`, `vis_host_budget`, and
-/// `vis_host_admit`.
+/// Delegates every decision to the verified `vis_host_slab_layout`, `vis_host_work_bytes`,
+/// `vis_host_budget`, and `vis_host_admit`.
 pub fn check_host_vision_admit(
     vs: &VisionSpec,
     n_patches: u64,
@@ -284,6 +343,11 @@ pub struct HostVision {
     /// demand for an image request and cleared afterwards.
     request_emb: Vec<u16>,
     request_tokens: usize,
+    /// Per-row validity: true iff that embedding row was encoded (or preserved from an identical
+    /// live prior image) and not left zeroed by prefix reuse or a cancelled encode.
+    row_valid: Vec<bool>,
+    /// `(emb_row, n_tokens, pixel_digest)` for each populated image span currently in `request_emb`.
+    span_sigs: Vec<(usize, usize, [u64; 2])>,
 }
 
 impl HostVision {
@@ -390,6 +454,8 @@ impl HostVision {
             m_fc2,
             request_emb: Vec::new(),
             request_tokens: 0,
+            row_valid: Vec::new(),
+            span_sigs: Vec::new(),
         })
     }
 
@@ -411,12 +477,26 @@ impl HostVision {
     /// Allocates the request's host embedding buffer for `total_tokens` image tokens, or frees it
     /// completely when `total_tokens == 0`.
     pub fn begin_request(&mut self, total_tokens: usize) -> Result<(), String> {
+        self.begin_request_with_reuse(total_tokens, &[])
+    }
+
+    /// Allocates the request's host embedding buffer for `total_tokens` image tokens while
+    /// preserving any already-populated rows matching `(emb_row, n_tokens, pixel_digest)` in
+    /// `reusable_spans` (prefix reuse while embeddings are still live, e.g. `--compare-k0`).
+    /// Any skipped span whose prior rows were already released remains marked unpopulated so
+    /// `embeddings_bytes_slice` reports it unavailable rather than returning zeros.
+    pub fn begin_request_with_reuse(
+        &mut self,
+        total_tokens: usize,
+        reusable_spans: &[(usize, usize, [u64; 2])],
+    ) -> Result<(), String> {
         if total_tokens == 0 {
             self.release_request_embeddings();
             return Ok(());
         }
+        let out_h = self.vs.out_hidden as usize;
         let need_elems = total_tokens
-            .checked_mul(self.vs.out_hidden as usize)
+            .checked_mul(out_h)
             .ok_or("host vision embedding buffer size overflow")?;
         let need_bytes = (need_elems as u64)
             .checked_mul(2)
@@ -433,8 +513,29 @@ impl HostVision {
                 need_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
-        self.request_emb = vec![0u16; need_elems];
+        let mut new_emb = vec![0u16; need_elems];
+        let mut new_valid = vec![false; total_tokens];
+        let mut new_sigs = Vec::new();
+        for &(emb_row, n_tok, sig) in reusable_spans {
+            let Some(end_row) = emb_row.checked_add(n_tok) else {
+                continue;
+            };
+            if end_row <= total_tokens
+                && end_row <= self.request_tokens
+                && self.span_sigs.contains(&(emb_row, n_tok, sig))
+                && self.row_valid[emb_row..end_row].iter().all(|&v| v)
+            {
+                let start = emb_row * out_h;
+                let end = end_row * out_h;
+                new_emb[start..end].copy_from_slice(&self.request_emb[start..end]);
+                new_valid[emb_row..end_row].fill(true);
+                new_sigs.push((emb_row, n_tok, sig));
+            }
+        }
+        self.request_emb = new_emb;
         self.request_tokens = total_tokens;
+        self.row_valid = new_valid;
+        self.span_sigs = new_sigs;
         Ok(())
     }
 
@@ -442,22 +543,39 @@ impl HostVision {
     pub fn release_request_embeddings(&mut self) {
         self.request_emb = Vec::new();
         self.request_tokens = 0;
+        self.row_valid = Vec::new();
+        self.span_sigs = Vec::new();
     }
 
     /// Slice of BF16 bytes for embedding rows `[emb_row .. emb_row + n_rows)`.
+    /// Refuses with an explicit error if any row in the range was not populated (e.g. skipped by
+    /// prefix reuse after embeddings were released, or cancelled mid-encode).
     pub fn embeddings_bytes_slice(&self, emb_row: usize, n_rows: usize) -> Result<&[u8], String> {
         let out_h = self.vs.out_hidden as usize;
+        let end_row = emb_row
+            .checked_add(n_rows)
+            .ok_or("host vision embedding row end overflow")?;
+        if end_row > self.request_tokens || end_row > self.row_valid.len() {
+            return Err(format!(
+                "host vision embeddings out of bounds: requested rows {emb_row}..{end_row} of {}",
+                self.request_tokens
+            ));
+        }
+        if let Some(rel) = self.row_valid[emb_row..end_row].iter().position(|&v| !v) {
+            return Err(format!(
+                "host vision embedding row {} (in requested range {emb_row}..{end_row}) is unavailable (skipped by prefix reuse after release, or encode did not complete)",
+                emb_row + rel
+            ));
+        }
         let start = emb_row
             .checked_mul(out_h)
             .ok_or("host vision embedding row offset overflow")?;
-        let end = emb_row
-            .checked_add(n_rows)
-            .and_then(|r| r.checked_mul(out_h))
+        let end = end_row
+            .checked_mul(out_h)
             .ok_or("host vision embedding row end overflow")?;
         if end > self.request_emb.len() {
             return Err(format!(
-                "host vision embeddings out of bounds: requested rows {emb_row}..{} of {}",
-                emb_row + n_rows,
+                "host vision embeddings out of bounds: requested rows {emb_row}..{end_row} of {}",
                 self.request_tokens
             ));
         }
@@ -469,11 +587,21 @@ impl HostVision {
     }
 
     /// Encodes one image on the host CPU and writes its `img.n_tokens()` BF16 embedding rows at
-    /// `emb_row` in `self.request_emb`.
+    /// `emb_row` in `self.request_emb`, polling `is_cancelled` at block, strip, and compute-tile
+    /// boundaries so cancelled requests release the engine promptly.
     ///
-    /// Allocates its working memory in one `AnonMap` slab (checked against the verified host
-    /// memory budget first) and unmaps it immediately before returning.
-    pub fn encode_image(&mut self, img: &PreparedImage, emb_row: usize) -> Result<(), String> {
+    /// Allocates its working memory in one `AnonMap` slab (sized directly by the verified
+    /// `HostSlabPlan` and checked against the verified host-memory budget first) and unmaps it
+    /// immediately before returning (whether completed, cancelled, or errored).
+    pub fn encode_image(
+        &mut self,
+        img: &PreparedImage,
+        emb_row: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<HostEncodeOutcome, String> {
+        if is_cancelled() {
+            return Ok(HostEncodeOutcome::Cancelled);
+        }
         let n = img.n_patches();
         let m_tok = img.n_tokens();
         let out_h = self.vs.out_hidden as usize;
@@ -501,9 +629,25 @@ impl HostVision {
         )?;
 
         let mut emb = std::mem::take(&mut self.request_emb);
-        let res = self.encode_into(img, &mut emb[emb_row * out_h..emb_end * out_h], &mem);
+        let res = self.encode_into(
+            img,
+            &mut emb[emb_row * out_h..emb_end * out_h],
+            &mem,
+            is_cancelled,
+        );
         self.request_emb = emb;
-        res
+        match res? {
+            HostEncodeOutcome::Completed => {
+                self.row_valid[emb_row..emb_end].fill(true);
+                let sig = pixel_digest(&img.pixels, (img.grid_h, img.grid_w));
+                self.span_sigs.push((emb_row, m_tok, sig));
+                Ok(HostEncodeOutcome::Completed)
+            }
+            HostEncodeOutcome::Cancelled => {
+                self.row_valid[emb_row..emb_end].fill(false);
+                Ok(HostEncodeOutcome::Cancelled)
+            }
+        }
     }
 
     /// Core host ViT forward pass writing BF16 merged rows into `out_bf16`.
@@ -512,7 +656,11 @@ impl HostVision {
         img: &PreparedImage,
         out_bf16: &mut [u16],
         mem: &HostMemory,
-    ) -> Result<(), String> {
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<HostEncodeOutcome, String> {
+        if is_cancelled() {
+            return Ok(HostEncodeOutcome::Cancelled);
+        }
         let vs = &self.vs;
         let n = img.n_patches();
         let m_tok = img.n_tokens();
@@ -520,79 +668,114 @@ impl HostVision {
         let nh = vs.n_heads as usize;
         let dh = vs.head_dim() as usize;
         let half = dh / 2;
-        let inter = vs.intermediate as usize;
         let mw = vs.merged_width() as usize;
         let out_h = vs.out_hidden as usize;
         let patch_row = vs.patch_row() as usize;
 
-        // Partition one anonymous huge-page-backed working slab; dropped (unmapped) at function exit.
-        let align64 = |b: usize| (b + 63) & !63;
-        let b_x = align64(n * h * 4);
-        let b_norm = align64(n * h * 4);
-        let b_q = align64(n * h * 4);
-        let b_k = align64(n * h * 4);
-        let b_v = align64(n * h * 4);
-        let b_cos = align64(n * half * 4);
-        let b_sin = align64(n * half * 4);
-        let strip_elems = (STRIP_PATCHES.min(n) * inter)
-            .max(STRIP_PATCHES.min(n) * 3 * h)
-            .max(STRIP_PATCHES.min(n) * patch_row)
-            .max(MERGE_STRIP_TOKENS.min(m_tok) * mw);
-        let b_strip = align64(strip_elems * 4);
-        let b_merge_out = align64(MERGE_STRIP_TOKENS.min(m_tok) * out_h * 4);
+        // Consume the exact verified layout shared with `check_host_vision_admit`.
+        let plan = HostSlabPlan::build(vs, n as u64, m_tok as u64)
+            .ok_or("host vision working slab layout overflow")?;
+        let VisHostSlab::VisHostSlab(
+            off_x,
+            off_norm,
+            off_q,
+            off_k,
+            off_v,
+            off_cos,
+            off_sin,
+            off_strip,
+            off_merge,
+            sz_nh,
+            sz_rope,
+            sz_strip,
+            sz_merge,
+            raw_bytes,
+            mapped_bytes,
+        ) = plan.slab;
 
-        let total_slab = b_x + b_norm + b_q + b_k + b_v + b_cos + b_sin + b_strip + b_merge_out;
-        let mapped_bytes = AnonMap::mapped_len(total_slab as u64);
-        let verified_slab_bytes = vis_host_work_bytes(
-            n as u64,
-            host_per_patch_bytes(vs),
-            host_fixed_slab_bytes(vs),
-            0,
-            HUGE_PAGE,
-        )
-        .ok_or("host vision working slab size overflow")?;
-        if mapped_bytes > verified_slab_bytes {
+        let actual_mapped = AnonMap::mapped_len(raw_bytes);
+        if actual_mapped > mapped_bytes {
             return Err(format!(
-                "host vision working slab ({mapped_bytes} B) exceeds verified plan ({verified_slab_bytes} B)"
+                "host vision working slab mapping ({actual_mapped} B) exceeds verified plan ({mapped_bytes} B)"
             ));
         }
-        let mut leave = mem.admit("host vision working slab", mapped_bytes)?;
-        let mut slab = AnonMap::new(total_slab as u64, &mut leave)?;
+        let mut leave = mem.admit("host vision working slab", actual_mapped)?;
+        let mut slab = AnonMap::new(raw_bytes, &mut leave)?;
 
-        // Carve disjoint f32 slices out of the single 64-byte-aligned mapping.
+        // Carve all 9 disjoint mutable slices strictly from the verified offsets and sizes.
         let raw = slab.as_mut_slice();
-        let (s_x, rest) = raw.split_at_mut(b_x);
-        let (s_norm, rest) = rest.split_at_mut(b_norm);
-        let (s_q, rest) = rest.split_at_mut(b_q);
-        let (s_k, rest) = rest.split_at_mut(b_k);
-        let (s_v, rest) = rest.split_at_mut(b_v);
-        let (s_cos, rest) = rest.split_at_mut(b_cos);
-        let (s_sin, rest) = rest.split_at_mut(b_sin);
-        let (s_strip, rest) = rest.split_at_mut(b_strip);
-        let (s_merge_out, _) = rest.split_at_mut(b_merge_out);
+        let carve = |buf: &mut [u8],
+                     cursor: &mut usize,
+                     want_off: u64,
+                     want_sz: u64|
+         -> Result<(&mut [u8], &mut [u8]), String> {
+            let off = want_off as usize;
+            let sz = want_sz as usize;
+            if off < *cursor {
+                return Err(format!(
+                    "verified slab partition offset {off} overlaps cursor {}",
+                    *cursor
+                ));
+            }
+            let gap = off - *cursor;
+            if gap + sz > buf.len() {
+                return Err(format!(
+                    "verified slab partition [{off}..{}) exceeds slab ({} B)",
+                    off + sz,
+                    *cursor + buf.len()
+                ));
+            }
+            let (_, after_gap) = buf.split_at_mut(gap);
+            let (part, rest) = after_gap.split_at_mut(sz);
+            *cursor = off + sz;
+            Ok((part, rest))
+        };
+        let mut cursor = 0usize;
+        let (s_x, rest) = carve(raw, &mut cursor, off_x, sz_nh)?;
+        let (s_norm, rest) = carve(rest, &mut cursor, off_norm, sz_nh)?;
+        let (s_q, rest) = carve(rest, &mut cursor, off_q, sz_nh)?;
+        let (s_k, rest) = carve(rest, &mut cursor, off_k, sz_nh)?;
+        let (s_v, rest) = carve(rest, &mut cursor, off_v, sz_nh)?;
+        let (s_cos, rest) = carve(rest, &mut cursor, off_cos, sz_rope)?;
+        let (s_sin, rest) = carve(rest, &mut cursor, off_sin, sz_rope)?;
+        let (s_strip, rest) = carve(rest, &mut cursor, off_strip, sz_strip)?;
+        let (s_merge_out, _) = carve(rest, &mut cursor, off_merge, sz_merge)?;
 
-        let as_f32_mut = |b: &mut [u8], len: usize| -> &mut [f32] {
-            debug_assert!(b.len() >= len * 4);
-            debug_assert!((b.as_ptr() as usize).is_multiple_of(4));
-            // SAFETY: `AnonMap` is page-aligned and every slice offset is 64-byte aligned.
-            unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<f32>(), len) }
+        let as_f32_mut = |b: &mut [u8], len: usize| -> Result<&mut [f32], String> {
+            let need = len.checked_mul(4).ok_or("host vision slice length overflow")?;
+            if b.len() < need {
+                return Err(format!(
+                    "host vision slab partition ({} B) smaller than required {need} B",
+                    b.len()
+                ));
+            }
+            if !(b.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+                return Err("host vision slab partition is not f32-aligned".into());
+            }
+            // SAFETY: `AnonMap` is page-aligned and every verified offset is 64-byte aligned.
+            Ok(unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast::<f32>(), len) })
         };
 
-        let x = as_f32_mut(s_x, n * h);
-        let norm_x = as_f32_mut(s_norm, n * h);
-        let q_h = as_f32_mut(s_q, nh * n * dh);
-        let k_h = as_f32_mut(s_k, nh * n * dh);
-        let v_h = as_f32_mut(s_v, nh * n * dh);
-        let cos = as_f32_mut(s_cos, n * half);
-        let sin = as_f32_mut(s_sin, n * half);
-        let strip = as_f32_mut(s_strip, strip_elems);
-        let merge_out = as_f32_mut(s_merge_out, MERGE_STRIP_TOKENS.min(m_tok) * out_h);
+        let strip_elems = plan.strip_elems as usize;
+        let merge_out_elems = plan.merge_out_elems as usize;
+        let x = as_f32_mut(s_x, n * h)?;
+        let norm_x = as_f32_mut(s_norm, n * h)?;
+        let q_h = as_f32_mut(s_q, nh * n * dh)?;
+        let k_h = as_f32_mut(s_k, nh * n * dh)?;
+        let v_h = as_f32_mut(s_v, nh * n * dh)?;
+        let cos = as_f32_mut(s_cos, n * half)?;
+        let sin = as_f32_mut(s_sin, n * half)?;
+        let strip = as_f32_mut(s_strip, strip_elems)?;
+        let merge_out = as_f32_mut(s_merge_out, merge_out_elems)?;
 
         let threads = host_vision_threads();
 
         // 1. Patch embedding (in strips so input pixels convert BF16->F32 inside `strip`) + pos_embed
         let mut p0 = 0usize;
         while p0 < n {
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             let m = STRIP_PATCHES.min(n - p0);
             let pix_f32 = &mut strip[..m * patch_row];
             let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
@@ -606,8 +789,12 @@ impl HostVision {
                 m,
                 false,
                 threads,
+                is_cancelled,
             );
             p0 += m;
+        }
+        if is_cancelled() {
+            return Ok(HostEncodeOutcome::Cancelled);
         }
         {
             let pos = pos_embed(vs, &self.pos_table, img.grid_h, img.grid_w);
@@ -619,15 +806,25 @@ impl HostVision {
         // 2. Compact 2-D RoPE tables `[N, dh/2]` (shared across all heads)
         build_compact_rope(vs, img.grid_h, img.grid_w, cos, sin);
         let qscale = 1.0f32 / (dh as f32).sqrt();
+        let inter = vs.intermediate as usize;
 
         // 3. Transformer blocks (reusing the same slab across all `depth` blocks)
         for blk in &self.blocks {
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             // 3a. LayerNorm 1
-            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads);
+            layer_norm_rows(x, norm_x, &blk.n1, n, h, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
 
             // 3b. Fused QKV projection in strips + inline 2-D RoPE + scatter to head-major [nh, N, dh]
             let mut p0 = 0usize;
             while p0 < n {
+                if is_cancelled() {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
                 let m = STRIP_PATCHES.min(n - p0);
                 let qkv_buf = &mut strip[..m * 3 * h];
                 gemm_bf16_linear(
@@ -637,7 +834,11 @@ impl HostVision {
                     m,
                     false,
                     threads,
+                    is_cancelled,
                 );
+                if is_cancelled() {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
                 scatter_qkv_rope(
                     qkv_buf,
                     &cos[p0 * half..(p0 + m) * half],
@@ -652,22 +853,38 @@ impl HostVision {
                     dh,
                     qscale,
                     threads,
+                    is_cancelled,
                 );
                 p0 += m;
             }
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
 
             // 3c. Tiled bidirectional online-softmax attention: [nh, N, dh] -> unheaded `norm_x [N, H]`
-            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads);
+            tiled_attention(q_h, k_h, v_h, norm_x, n, nh, dh, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
 
             // 3d. Attention output projection + residual directly into `x`
-            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads);
+            gemm_bf16_linear(norm_x, &blk.o, x, n, true, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
 
             // 3e. LayerNorm 2
-            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads);
+            layer_norm_rows(x, norm_x, &blk.n2, n, h, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
 
             // 3f. Strip-chunked MLP + residual directly into `x`
             let mut p0 = 0usize;
             while p0 < n {
+                if is_cancelled() {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
                 let m = STRIP_PATCHES.min(n - p0);
                 let mlp_buf = &mut strip[..m * inter];
                 gemm_bf16_linear(
@@ -677,8 +894,15 @@ impl HostVision {
                     m,
                     false,
                     threads,
+                    is_cancelled,
                 );
-                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads);
+                if is_cancelled() {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
+                apply_gelu_inplace(mlp_buf, vs.gelu_tanh, threads, is_cancelled);
+                if is_cancelled() {
+                    return Ok(HostEncodeOutcome::Cancelled);
+                }
                 gemm_bf16_linear(
                     mlp_buf,
                     &blk.fc2,
@@ -686,15 +910,22 @@ impl HostVision {
                     m,
                     true,
                     threads,
+                    is_cancelled,
                 );
                 p0 += m;
             }
         }
+        if is_cancelled() {
+            return Ok(HostEncodeOutcome::Cancelled);
+        }
 
         // 4. Merger: LayerNorm -> zero-copy 2x2 merge view [M, 4H] -> fc1 -> exact GELU -> fc2 -> BF16
-        layer_norm_rows(x, norm_x, &self.m_norm, n, h, threads);
+        layer_norm_rows(x, norm_x, &self.m_norm, n, h, threads, is_cancelled);
         let mut t0 = 0usize;
         while t0 < m_tok {
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             let m = MERGE_STRIP_TOKENS.min(m_tok - t0);
             let m_buf = &mut strip[..m * mw];
             gemm_bf16_linear(
@@ -704,11 +935,21 @@ impl HostVision {
                 m,
                 false,
                 threads,
+                is_cancelled,
             );
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             // Merger ALWAYS uses exact GELU (matching `vit.rs:366`).
-            apply_gelu_inplace(m_buf, false, threads);
+            apply_gelu_inplace(m_buf, false, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             let out_f32 = &mut merge_out[..m * out_h];
-            gemm_bf16_linear(m_buf, &self.m_fc2, out_f32, m, false, threads);
+            gemm_bf16_linear(m_buf, &self.m_fc2, out_f32, m, false, threads, is_cancelled);
+            if is_cancelled() {
+                return Ok(HostEncodeOutcome::Cancelled);
+            }
             let dst = &mut out_bf16[t0 * out_h..(t0 + m) * out_h];
             for (o, &v) in dst.iter_mut().zip(out_f32.iter()) {
                 *o = f32_to_bf16_rne(v);
@@ -718,7 +959,7 @@ impl HostVision {
 
         // `slab` drops here -> `munmap` immediately returns all working pages to the OS.
         drop(slab);
-        Ok(())
+        Ok(HostEncodeOutcome::Completed)
     }
 }
 
@@ -764,6 +1005,7 @@ fn layer_norm_rows(
     rows: usize,
     dim: usize,
     threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
     let chunk_rows = rows.div_ceil(threads).max(16);
     let w = &ln.w;
@@ -776,6 +1018,9 @@ fn layer_norm_rows(
             let x_chunk = &x[r0 * dim..(r0 + nr) * dim];
             sc.spawn(move || {
                 for r in 0..nr {
+                    if (r & 15) == 0 && is_cancelled() {
+                        return;
+                    }
                     let xr = &x_chunk[r * dim..(r + 1) * dim];
                     let yr = &mut out_chunk[r * dim..(r + 1) * dim];
                     let mut sum = 0.0f32;
@@ -828,6 +1073,7 @@ fn scatter_qkv_rope(
     dh: usize,
     qscale: f32,
     threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
     let h = nh * dh;
     let half = dh / 2;
@@ -841,6 +1087,9 @@ fn scatter_qkv_rope(
             let r_end = (r_start + rows_per).min(m);
             sc.spawn(move || {
                 for r in r_start..r_end {
+                    if (r & 15) == 0 && is_cancelled() {
+                        return;
+                    }
                     let base = r * 3 * h;
                     let q_src = &qkv[base..base + h];
                     let k_src = &qkv[base + h..base + 2 * h];
@@ -900,13 +1149,23 @@ fn gelu_scalar(x: f32, tanh_approx: bool) -> f32 {
     }
 }
 
-fn apply_gelu_inplace(buf: &mut [f32], tanh_approx: bool, threads: usize) {
+fn apply_gelu_inplace(
+    buf: &mut [f32],
+    tanh_approx: bool,
+    threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) {
     let chunk = buf.len().div_ceil(threads).max(4096);
     std::thread::scope(|sc| {
         for part in buf.chunks_mut(chunk) {
             sc.spawn(move || {
-                for v in part.iter_mut() {
-                    *v = gelu_scalar(*v, tanh_approx);
+                for sub in part.chunks_mut(4096) {
+                    if is_cancelled() {
+                        return;
+                    }
+                    for v in sub.iter_mut() {
+                        *v = gelu_scalar(*v, tanh_approx);
+                    }
                 }
             });
         }
@@ -1160,13 +1419,14 @@ fn gemm_bf16_linear(
     m_rows: usize,
     add_to_y: bool,
     threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
     let k_dim = w.in_dim;
     let n_dim = w.out_dim;
     let n_panels = w.n_panels;
     debug_assert_eq!(a.len(), m_rows * k_dim);
     debug_assert_eq!(y.len(), m_rows * n_dim);
-    if m_rows == 0 || n_dim == 0 {
+    if m_rows == 0 || n_dim == 0 || is_cancelled() {
         return;
     }
 
@@ -1186,6 +1446,9 @@ fn gemm_bf16_linear(
                 let mut a_pack = vec![0.0f32; MC_TILE * KC_BLOCK];
                 let mut tile_acc = vec![0.0f32; MC_TILE * NC_TILE];
                 loop {
+                    if is_cancelled() {
+                        break;
+                    }
                     let tid = next_tile.fetch_add(1, Ordering::Relaxed);
                     if tid >= total_tiles {
                         break;
@@ -1315,7 +1578,11 @@ fn tiled_attention(
     nh: usize,
     dh: usize,
     threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
+    if is_cancelled() {
+        return;
+    }
     let h = nh * dh;
     let use_avx2 = has_avx2_fma();
     let q_tiles = n.div_ceil(ATTN_BQ);
@@ -1344,6 +1611,9 @@ fn tiled_attention(
                 let mut l_row = vec![0.0f32; ATTN_BQ];
 
                 loop {
+                    if is_cancelled() {
+                        break;
+                    }
                     let jid = next_job.fetch_add(1, Ordering::Relaxed);
                     if jid >= total_jobs {
                         break;
@@ -1378,6 +1648,9 @@ fn tiled_attention(
 
                     let mut k0 = 0usize;
                     while k0 < n {
+                        if is_cancelled() {
+                            break;
+                        }
                         let bk = ATTN_BK.min(n - k0);
                         let kp_cnt = bk.div_ceil(NR);
                         let bk_pad = kp_cnt * NR;
@@ -1603,7 +1876,7 @@ mod tests {
 
             let mut y_got = det_f32(4, m * n, 0.3);
             let mut y_ref = y_got.clone();
-            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4);
+            gemm_bf16_linear(&a, &packed, &mut y_got, m, add, 4, &|| false);
 
             for i in 0..m {
                 for j in 0..n {
@@ -1639,7 +1912,7 @@ mod tests {
         let v = det_f32(12, nh * n * dh, 0.5);
 
         let mut got = vec![0.0f32; n * nh * dh];
-        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4);
+        tiled_attention(&q, &k, &v, &mut got, n, nh, dh, 4, &|| false);
 
         let mut want = vec![0.0f32; n * nh * dh];
         for head in 0..nh {
@@ -1738,6 +2011,8 @@ mod tests {
             m_fc2: mk_lin(82, out_h, mw),
             request_emb: Vec::new(),
             request_tokens: 0,
+            row_valid: Vec::new(),
+            span_sigs: Vec::new(),
         };
 
         // 6 x 8 patch grid = 48 patches -> 12 tokens
@@ -1760,8 +2035,34 @@ mod tests {
         };
 
         hv.begin_request(img.n_tokens()).unwrap();
-        hv.encode_image(&img, 0).unwrap();
+        assert_eq!(
+            hv.encode_image(&img, 0, &|| false).unwrap(),
+            HostEncodeOutcome::Completed
+        );
+        let got_bytes = hv.embeddings_bytes_slice(0, img.n_tokens()).unwrap().to_vec();
         let got: Vec<f32> = hv.request_emb.iter().map(|&v| bf16_to_f32(v)).collect();
+
+        // Prefix reuse while live preserves matching rows; after release, skipped rows report unavailable.
+        let sig = pixel_digest(&img.pixels, (img.grid_h, img.grid_w));
+        hv.begin_request_with_reuse(img.n_tokens(), &[(0, img.n_tokens(), sig)])
+            .unwrap();
+        assert_eq!(
+            hv.embeddings_bytes_slice(0, img.n_tokens()).unwrap(),
+            got_bytes.as_slice()
+        );
+        hv.release_request_embeddings();
+        hv.begin_request_with_reuse(img.n_tokens(), &[(0, img.n_tokens(), sig)])
+            .unwrap();
+        let unavail = hv.embeddings_bytes_slice(0, img.n_tokens()).unwrap_err();
+        assert!(unavail.contains("unavailable"), "{unavail}");
+
+        // Cancellation interrupts encode promptly and leaves rows unpopulated.
+        let calls = AtomicUsize::new(0);
+        let outcome = hv
+            .encode_image(&img, 0, &|| calls.fetch_add(1, Ordering::Relaxed) >= 2)
+            .unwrap();
+        assert_eq!(outcome, HostEncodeOutcome::Cancelled);
+        assert!(hv.embeddings_bytes_slice(0, img.n_tokens()).is_err());
 
         // Textbook scalar reference using `vit_rope_tables` from `packer.rs` directly
         let lin_ref = |x: &[f32], rows: usize, l: &PackedLinear| -> Vec<f32> {
@@ -1935,40 +2236,21 @@ mod tests {
         wide.n_heads = 4;
         wide.patch = 32;
         for vs in [qwen38_vision_spec(), wide] {
-            for &n in &[4usize, 256, 1024, 8192] {
-                let m_tok = n / vs.patches_per_token() as usize;
-                let h = vs.hidden as usize;
-                let half = (vs.head_dim() / 2) as usize;
-                let inter = vs.intermediate as usize;
-                let mw = vs.merged_width() as usize;
-                let out_h = vs.out_hidden as usize;
-                let patch_row = vs.patch_row() as usize;
-                let align64 = |b: usize| (b + 63) & !63;
-                let strip_elems = (STRIP_PATCHES.min(n) * inter)
-                    .max(STRIP_PATCHES.min(n) * 3 * h)
-                    .max(STRIP_PATCHES.min(n) * patch_row)
-                    .max(MERGE_STRIP_TOKENS.min(m_tok) * mw);
-                let total_slab = 5 * align64(n * h * 4)
-                    + 2 * align64(n * half * 4)
-                    + align64(strip_elems * 4)
-                    + align64(MERGE_STRIP_TOKENS.min(m_tok) * out_h * 4);
-                let mapped = AnonMap::mapped_len(total_slab as u64);
-                let verified_slab = vis_host_work_bytes(
-                    n as u64,
-                    host_per_patch_bytes(&vs),
-                    host_fixed_slab_bytes(&vs),
-                    0,
-                    HUGE_PAGE,
-                )
-                .unwrap();
-                let need = host_encode_need_bytes(&vs, n as u64, m_tok as u64).unwrap();
-                assert!(
-                    mapped <= verified_slab,
-                    "mapped {mapped} > verified_slab {verified_slab} (n={n})"
+            for &n in &[4u64, 256, 1024, 8192] {
+                let m_tok = n / vs.patches_per_token();
+                let plan = HostSlabPlan::build(&vs, n, m_tok).unwrap();
+                let mapped = AnonMap::mapped_len(plan.raw_bytes());
+                let need = host_encode_need_bytes(&vs, n, m_tok).unwrap();
+                assert_eq!(
+                    mapped,
+                    plan.mapped_bytes(),
+                    "AnonMap::mapped_len ({mapped}) != verified mapped_bytes ({}) (n={n})",
+                    plan.mapped_bytes()
                 );
                 assert!(
-                    verified_slab <= need,
-                    "verified_slab {verified_slab} > need {need} (n={n})"
+                    plan.mapped_bytes() <= need,
+                    "mapped_bytes {} > admitted need {need} (n={n})",
+                    plan.mapped_bytes()
                 );
             }
         }

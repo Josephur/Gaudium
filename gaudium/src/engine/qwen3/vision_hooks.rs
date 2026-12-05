@@ -178,9 +178,10 @@ impl Qwen3Engine {
         prompt_len: usize,
         max_new: u64,
         resume: usize,
-    ) -> Result<Option<PromptLayout>, String> {
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(Option<PromptLayout>, bool), String> {
         let Some(tower) = self.vision.as_mut() else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let rope_c = self.weights_addr["rope_c"];
         let rope_s = self.weights_addr["rope_s"];
@@ -189,13 +190,13 @@ impl Qwen3Engine {
         let Some((images, layout)) = prepared else {
             tower.release_host_embeddings();
             tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
-            return Ok(None);
+            return Ok((None, false));
         };
 
         let dev = &self.dev;
         let (cache, drv) = (&self.cache, self.driver_version.as_str());
         let max_ctx = self.max_ctx as usize;
-        let run = |tower: &mut VisionTower| -> Result<VisionReport, String> {
+        let run = |tower: &mut VisionTower| -> Result<Option<VisionReport>, String> {
             let t_rope = Instant::now();
             let row_hi = (prompt_len + max_new as usize + ROPE_ROW_MARGIN).min(max_ctx);
             let rope_rows =
@@ -204,7 +205,22 @@ impl Qwen3Engine {
 
             let compile0 = tower.compile_ms();
             let t_enc = Instant::now();
-            tower.begin_request(layout.image_tokens())?;
+            let reusable: Vec<(usize, usize, [u64; 2])> = images
+                .iter()
+                .zip(&layout.spans)
+                .filter(|(_, span)| span.end() <= resume)
+                .map(|(img, span)| {
+                    (
+                        span.emb_row,
+                        img.n_tokens(),
+                        crate::engine::qwen3::prefix_cache::pixel_digest(
+                            &img.pixels,
+                            (img.grid_h, img.grid_w),
+                        ),
+                    )
+                })
+                .collect();
+            tower.begin_request_with_reuse(layout.image_tokens(), &reusable)?;
             let mut prep_ms = 0.0;
             let mut reused_images = 0usize;
             for (img, span) in images.iter().zip(&layout.spans) {
@@ -212,12 +228,20 @@ impl Qwen3Engine {
                     reused_images += 1;
                     continue;
                 }
-                prep_ms += tower.encode_image(dev, cache, drv, img, span.emb_row)?;
+                let (p_ms, cancelled) =
+                    tower.encode_image(dev, cache, drv, img, span.emb_row, is_cancelled)?;
+                prep_ms += p_ms;
+                if cancelled {
+                    tower.sync(dev)?;
+                    tower.release_host_embeddings();
+                    tower.apply_request_rope(dev, rope_c, rope_s, theta, rot, None, 0)?;
+                    return Ok(None);
+                }
             }
             tower.sync(dev)?;
             let compile_ms = tower.compile_ms() - compile0;
             let total_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-            Ok(VisionReport {
+            Ok(Some(VisionReport {
                 images: images.len(),
                 reused_images,
                 patches: images.iter().map(|i| i.n_patches() as u64).sum(),
@@ -228,14 +252,15 @@ impl Qwen3Engine {
                 rope_ms,
                 rope_rows,
                 rope_delta: layout.delta,
-            })
+            }))
         };
         match run(tower) {
-            Ok(report) => {
+            Ok(Some(report)) => {
                 self.vision_req.last_report = Some(report);
                 self.vision_req.last_layout = Some(layout.clone());
-                Ok(Some(layout))
+                Ok((Some(layout), false))
             }
+            Ok(None) => Ok((None, true)),
             Err(e) => {
                 // never return with tower launches queued
                 let _ = tower.sync(dev);

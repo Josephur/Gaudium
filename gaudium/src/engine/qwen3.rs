@@ -4355,7 +4355,7 @@ impl Qwen3Engine {
         prompt_ids: &[i32],
         params: &Qwen3GenParams,
         budget: &mut SequenceBudget,
-        is_cancelled: &dyn Fn() -> bool,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         defer_one_row: bool,
     ) -> Result<Prefilled, String> {
         // (before the reset: whether it zeroes K/V rows decides what the request may take over)
@@ -4443,8 +4443,35 @@ impl Qwen3Engine {
         }
         // Tower launches + this request's slot-indexed RoPE rows (inside TTFT). `None` for a
         // text-only request, which launches exactly what it did before.
-        let vis_layout =
-            self.vision_begin_request(vis_prepared, prompt_ids.len(), budget.max_new(), resume)?;
+        let (vis_layout, vis_cancelled) = self.vision_begin_request(
+            vis_prepared,
+            prompt_ids.len(),
+            budget.max_new(),
+            resume,
+            is_cancelled,
+        )?;
+        if vis_cancelled {
+            self.prefix
+                .prefill_end(prompt_ids, &self.prefix_images, resume as u64);
+            let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Prefilled::Cancelled(Qwen3GenReport {
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: Vec::new(),
+                ttft_ms,
+                prefill_tok_s: 0.0,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                ms_per_step: 0.0,
+                stopped_by_eos: false,
+                stopped_by_cancel: true,
+                forks: Vec::new(),
+                launches: 0,
+                tokens_per_launch: 0.0,
+                method: String::new(),
+                accept_per_pos: Vec::new(),
+                ..Qwen3GenReport::default()
+            }));
+        }
         let generated: Vec<i32> = Vec::new();
         let mut stopped_by_cancel = false;
         let mut first_logits_hbm = self.step_logits;
@@ -4919,7 +4946,7 @@ impl Qwen3Engine {
         params: &Qwen3GenParams,
         budget: &mut SequenceBudget,
         is_eos: &impl Fn(i32) -> bool,
-        is_cancelled: &impl Fn() -> bool,
+        is_cancelled: &(impl Fn() -> bool + Sync),
         on_token: &mut impl FnMut(i32),
     ) -> Result<Qwen3GenReport, String> {
         let pf = match self.run_prefill(prompt_ids, params, budget, is_cancelled, false)? {
