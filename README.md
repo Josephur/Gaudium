@@ -35,7 +35,9 @@ What the engine does today:
   reads the weights once, every stream token-identical to the same request run alone. Dense
   Qwen3 / Qwen3.5 / Qwen3.8 models, without a drafter or with DSpine, DFlash2 or their own MTP
   head, and Qwen3.6 mixture-of-experts models (text and images, without a drafter or with
-  their MTP head or DFlash2), for now.
+  their MTP head or DFlash2), for now. Multi-lane loads also serve per-request sampling
+  penalties, `logit_bias`, and structured output / grammars alongside speculative lanes on
+  plain requests.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the

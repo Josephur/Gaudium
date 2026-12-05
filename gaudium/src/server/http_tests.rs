@@ -3586,13 +3586,19 @@ fn the_https_listener_starts_only_with_both_files_and_says_why_not() {
 
 /// The harness with its model served with `n` lanes (`--parallel`).
 fn lane_harness(n: usize) -> Harness {
+    lane_harness_family(n, ModelFamily::Qwen35Dense)
+}
+
+fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let h = harness();
     let m = &h.state.models[0];
     let (chat, _) = ChatTemplate::from_parts(chat::TEST_TEMPLATE, None).unwrap();
+    let mut spec = m.spec.clone();
+    spec.family = family;
     let model = RegisteredModel {
         id: m.id.clone(),
         dir: m.dir.clone(),
-        spec: m.spec.clone(),
+        spec,
         format: m.format.clone(),
         chat: Some(chat),
         qwen4_protocol: false,
@@ -3972,11 +3978,11 @@ fn streamed_choices_carry_their_own_logprobs() {
     }
 }
 
-/// Lanes have no log-probability readout yet (`has_logprob_readout`): a request that asks is
-/// refused with one choice and with several alike, before any generation runs.
+/// A lane model without lane logprob readout (`Qwen4Moe`) still refuses `logprobs` with one
+/// choice and with several alike, before any generation runs.
 #[test]
-fn logprobs_on_a_lane_model_are_refused_whatever_n() {
-    let h = lane_harness(3);
+fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
+    let h = lane_harness_family(3, ModelFamily::Qwen4Moe);
     let before = h.prompts.lock().unwrap().len();
     for extra in [
         r#","logprobs":true"#,
@@ -3987,6 +3993,63 @@ fn logprobs_on_a_lane_model_are_refused_whatever_n() {
         assert!(s(&r, &["error", "message"]).contains("logprobs"), "{}", r.dump());
     }
     assert_eq!(h.prompts.lock().unwrap().len(), before, "no generation ran");
+}
+
+#[test]
+fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
+    let h = lane_harness(3);
+    let tok = Arc::clone(&h.state.models[0].tokenizer);
+    let reply = "a</think>\n\nGreedy lane.";
+    h.script(reply);
+    let (status, r) = h.chat(r#","logprobs":true,"top_logprobs":2"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    let entries = logprob_entries(&[at(&r, &["choices", "0"])]);
+    assert_eq!(entries.len(), tok.encode(reply, true).len());
+    assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), reply);
+
+    for _ in 0..3 {
+        h.script("a</think>\n\nChoice {seed}.");
+    }
+    let (status, r) = h.chat(r#","n":3,"temperature":0.8,"seed":4,"logprobs":true,"top_logprobs":2"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    for (i, want) in [
+        "a</think>\n\nChoice 4.",
+        "a</think>\n\nChoice 5.",
+        "a</think>\n\nChoice 6.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let entries = logprob_entries(&[at(&r, &["choices", &i.to_string()])]);
+        assert_eq!(String::from_utf8(logprob_bytes(&entries)).unwrap(), *want, "choice {i}");
+        assert_eq!(at(&entries[0], &["top_logprobs"]).as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() {
+    let h = lane_harness(3);
+    h.script("p={presence}</think>\n\nDone.");
+    let (status, r) = h.chat(r#","temperature":0.8,"seed":4,"presence_penalty":0.5,"logit_bias":{"7":5}"#);
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "reasoning_content"]), "p=0.5");
+
+    h.script("</think>\n\n{\"name\": \"Ada\", \"age\": 36}");
+    let (status, r) = h.chat(&format!(",{PERSON}"));
+    assert_eq!(status, 200, "{}", r.dump());
+    let content = json::parse_json(s(&r, &["choices", "0", "message", "content"])).unwrap();
+    assert_eq!(content.dump(), "{\"name\":\"Ada\",\"age\":36}");
+
+    // Bad schema output is still rejected in a lane session
+    h.script("</think>\n\n{\"name\": \"Ada\"}");
+    let (status, r) = h.chat(&format!(",{PERSON}"));
+    assert_ne!(status, 200, "{}", r.dump());
+
+    // Unbacked engine families served in lanes still refuse penalties and structured output
+    let h4 = lane_harness_family(3, ModelFamily::Qwen4Moe);
+    let (status, r) = h4.chat(r#","presence_penalty":0.5"#);
+    assert_eq!(status, 400, "{}", r.dump());
+    assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
 }
 
 // ------------------------------------------------------------------------------------------------

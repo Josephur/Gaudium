@@ -10,6 +10,7 @@ pub enum DecodeRecipe {
     Sampled(u64),
     Verify(u64, u64, bool),
     Lane(Vec<u64>, u64, bool),
+    LaneK0(Vec<u64>, u64, bool),
     QwenDraft(u64),
     GemmaVerify(u64, u64, u64),
     GemmaDraft(u64, u64),

@@ -2411,6 +2411,9 @@ ae7e697de821a522  ln_drafter_never_plain  law ln_drafter_never_plain : for + d :
 # promise ln_drain_left_only_by_release: a lane whose request ended leaves that state only when its report is delivered and it is released.
 a1ec6796ab0a929d  ln_due_older_waiter_blocks  law ln_due_older_waiter_blocks : for + w : Nat for + e : Nat { ln_admission_blocked ( True { } , w , Nat.add ( 1n + w , e ) ) == True { } : Bool }
 # promise ln_due_older_waiter_blocks: a waiter whose turn is due and who arrived before a session's next request blocks its admission.
+dd606feaa0fe376a  ln_eligible_greedy_slot_uses_spec  law ln_eligible_greedy_slot_uses_spec : for spec_sampled_ok : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec ( True { } , False { } , spec_sampled_ok , False { } , False { } , spec_logprobs_ok ) == True { } : Bool }
+# promise ln_eligible_greedy_slot_uses_spec: an eligible greedy slot with a loaded drafter retains a speculative verify step
+# harm ln_eligible_greedy_slot_uses_spec: speculation is silently disabled for every slot even when no exclusion applies
 ca6c53e6ce7c6290  ln_fail_leaves_batch  law ln_fail_leaves_batch : for s : LaneState { ln_in_batch ( ln_step ( s , EvLnFail { } ) ) == False { } : Bool }
 # promise ln_fail_leaves_batch: a lane whose request failed takes part in no further step.
 5fef5a8c3062d3ac  ln_finish_leaves_batch  law ln_finish_leaves_batch : for s : LaneState { ln_in_batch ( ln_step ( s , EvLnFinish { } ) ) == False { } : Bool }
@@ -2445,6 +2448,9 @@ be0740605e54f74d  ln_free_left_only_by_admit  law ln_free_left_only_by_admit : f
 # promise ln_goes_wide_at_needs_gain: a lane that expects no more tokens from the wide step never goes wide, whatever its wide step costs.
 c6c45063af08372d  ln_goes_wide_needs_gain  law ln_goes_wide_needs_gain : for + d : Nat for + t : Nat for + s : Nat { ln_lane_goes_wide ( 0n , d , t , s ) == False { } : Bool }
 # promise ln_goes_wide_needs_gain: a lane that expects no more tokens from the wide step never goes wide.
+dafc0f8819cc6747  ln_host_picked_never_spec  law ln_host_picked_never_spec : for drafter_loaded : Bool for spec_sampled_ok : Bool for sampled : Bool for want_logprobs : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec ( drafter_loaded , True { } , spec_sampled_ok , sampled , want_logprobs , spec_logprobs_ok ) == False { } : Bool }
+# promise ln_host_picked_never_spec: a host-picked slot (penalties, logit_bias, or grammar) never enters a speculative verify step
+# harm ln_host_picked_never_spec: speculative draft acceptance diverges from host penalties/grammar or breaks K=0 token identity
 bb557c04a151fa5f  ln_host_tier_never_with_lanes  law ln_host_tier_never_with_lanes : for + k : Nat { ln_host_tier_ok ( Nat.add ( 2n , k ) , False { } ) == False { } : Bool }
 # promise ln_host_tier_never_with_lanes: an engine with more than one lane never gets a host-RAM tier that is not built for several lanes.
 e17bb2f8a04442b6  ln_kv_arena_counts_both  law ln_kv_arena_counts_both : for + a : Nat for + p : Nat { Nat.is_le ( Nat.add ( a , p ) , ln_kv_arena_total ( a , p ) ) == True { } : Bool }
@@ -2495,6 +2501,30 @@ c3fa29078370a38d  ln_lanes_need_engine  law ln_lanes_need_engine : for + d : Lan
 # promise ln_lanes_need_engine: an engine without batched steps is never given lanes, whatever its drafter.
 640e1ce3eba53008  ln_lanes_never_calibrating  law ln_lanes_never_calibrating : for + e : Bool for + d : LaneDrafter { ln_lanes_ok ( e , d , True { } ) == False { } : Bool }
 # promise ln_lanes_never_calibrating: a calibration load is never given lanes.
+b633ca950c2db617  ln_logits_col_at_batch_refused  law ln_logits_col_at_batch_refused : for + slot : Nat for + batch : Nat for + vocab : Nat { Bool.and ( Nat.is_le ( batch , slot ) , ln_logits_col_fits ( slot , batch , vocab ) ) == False { } : Bool }
+# promise ln_logits_col_at_batch_refused: a column index at or past the batch width is refused before computing a logits slice
+# harm ln_logits_col_at_batch_refused: out-of-bounds D2H read past the end of the persistent logits buffer
+1f9f835b1f342e7f  ln_logits_col_below_batch_ok  law ln_logits_col_below_batch_ok : for + slot : Nat for + batch : Nat for + vocab : Nat { Bool.or ( Bool.or ( Bool.not ( Nat.is_lt ( slot , batch ) ) , Nat.is_eq ( vocab , 0n ) ) , ln_logits_col_fits ( slot , batch , vocab ) ) == True { } : Bool }
+# promise ln_logits_col_below_batch_ok: every column strictly below batch with positive vocab is admitted
+# harm ln_logits_col_below_batch_ok: valid lanes fail to locate or read their logits column
+4480b87e611cb30f  ln_logits_col_bytes_covers_bf16  law ln_logits_col_bytes_covers_bf16 : for + vocab : Nat { Nat.is_le ( Nat.mul ( vocab , 2n ) , ln_logits_col_bytes ( vocab ) ) == True { } : Bool }
+# promise ln_logits_col_bytes_covers_bf16: one column's byte count covers its BF16 vocabulary span (`vocab * 2` bytes)
+# harm ln_logits_col_bytes_covers_bf16: D2H logits readout truncates the BF16 vocabulary row
+4f27cb26d2329511  ln_logits_col_disjoint  law ln_logits_col_disjoint : for + s1 : Nat for + s2 : Nat for + vocab : Nat { Bool.or ( Bool.not ( Nat.is_lt ( s1 , s2 ) ) , Nat.is_le ( Nat.add ( ln_logits_col_offset ( s1 , vocab ) , ln_logits_col_bytes ( vocab ) ) , ln_logits_col_offset ( s2 , vocab ) ) ) == True { } : Bool }
+# promise ln_logits_col_disjoint: distinct column byte ranges [slot * vocab * 2, +ln_logits_col_bytes(vocab)) never overlap
+# harm ln_logits_col_disjoint: host logprobs or penalties for one lane read logits belonging to another lane
+d42dd12320761bad  ln_logits_col_within_batch  law ln_logits_col_within_batch : for + slot : Nat for + batch : Nat for + vocab : Nat { Bool.or ( Bool.not ( ln_logits_col_fits ( slot , batch , vocab ) ) , Nat.is_le ( Nat.add ( ln_logits_col_offset ( slot , vocab ) , ln_logits_col_bytes ( vocab ) ) , Nat.mul ( batch , Nat.mul ( vocab , 2n ) ) ) ) == True { } : Bool }
+# promise ln_logits_col_within_batch: every fitting column's verified byte span lies inside the batch*vocab*2 logits buffer
+# harm ln_logits_col_within_batch: host logits read crosses past the allocated persistent logits buffer
+e83bc076dc406e9a  ln_logits_col_zero_vocab_refused  law ln_logits_col_zero_vocab_refused : for slot : Nat for batch : Nat { ln_logits_col_fits ( slot , batch , 0n ) == False { } : Bool }
+# promise ln_logits_col_zero_vocab_refused: a zero-vocab column is refused before reading logits bytes
+# harm ln_logits_col_zero_vocab_refused: host readout runs with a degenerate zero-length logits row
+d387a67b4285699b  ln_logprobs_needs_host_pick  law ln_logprobs_needs_host_pick : for penalised : Bool { ln_slot_needs_host_pick ( penalised , True { } ) == True { } : Bool }
+# promise ln_logprobs_needs_host_pick: a slot requesting log-probabilities always reads logits to the host
+# harm ln_logprobs_needs_host_pick: host logprobs are silently skipped after token 0 on logprobs-only lane requests
+3a5bd8b55b7b3981  ln_logprobs_no_readout_never_spec  law ln_logprobs_no_readout_never_spec : for drafter_loaded : Bool for host_picked : Bool for spec_sampled_ok : Bool for sampled : Bool { ln_slot_uses_spec ( drafter_loaded , host_picked , spec_sampled_ok , sampled , True { } , False { } ) == False { } : Bool }
+# promise ln_logprobs_no_readout_never_spec: a slot requesting logprobs never enters a speculative verify step when no speculative logprobs readout exists
+# harm ln_logprobs_no_readout_never_spec: speculative tokens are emitted without requested logprobs or silently drop logprob entries
 eabe8653eabd2888  ln_moe_cached_no_lanes  law ln_moe_cached_no_lanes : for + a : Bool for + r : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( True { } , a , r , True { } , False { } , d ) == False { } : Bool }
 # promise ln_moe_cached_no_lanes: a mixture-of-experts load whose experts are kept behind a cache that serves one step at a time is never given lanes.
 41685c86425084cf  ln_moe_opt_out_refused  law ln_moe_opt_out_refused : for + r : Bool for + c : Bool for + b : Bool for + d : LaneDrafter { ln_moe_lanes_ok ( True { } , False { } , r , c , b , d ) == False { } : Bool }
@@ -2519,6 +2549,9 @@ a388dd3e65dec6b0  ln_next_never_yields_busy  law ln_next_never_yields_busy : for
 # promise ln_next_never_yields_busy: a lane session never hands the card's turn back while one of its lanes is busy.
 555750e9182df8c0  ln_next_never_yields_unblocked  law ln_next_never_yields_unblocked : for + i : Bool for + w : Bool { ln_sm_yields ( ln_session_next ( i , w , False { } ) ) == False { } : Bool }
 # promise ln_next_never_yields_unblocked: a lane session hands the card's turn back only when its next admission would pass over a due waiter.
+d760bbfdb1808e93  ln_no_drafter_never_spec  law ln_no_drafter_never_spec : for host_picked : Bool for spec_sampled_ok : Bool for sampled : Bool for want_logprobs : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec ( False { } , host_picked , spec_sampled_ok , sampled , want_logprobs , spec_logprobs_ok ) == False { } : Bool }
+# promise ln_no_drafter_never_spec: a slot without a loaded drafter never enters a speculative verify step
+# harm ln_no_drafter_never_spec: engine attempts speculative execution without compiled drafter state
 575524d345a31039  ln_other_drafter_no_lanes  law ln_other_drafter_no_lanes : { ln_drafter_ok ( LdOther { } ) == False { } : Bool }
 # promise ln_other_drafter_no_lanes: a drafter that has no batched steps never gets lanes.
 4437a52916c98c89  ln_other_never_dspine  law ln_other_never_dspine : for + b : Bool { ln_ld_is_dspine ( ln_lane_drafter_of ( True { } , False { } , b ) ) == False { } : Bool }
@@ -2533,6 +2566,9 @@ cd34612b67bcf56e  ln_pack_end_holds_rows  law ln_pack_end_holds_rows : for + s :
 # promise ln_parity_alternates: a lane's next step reads the recurrent-state buffer the step before it wrote, never the one it read.
 da2684c09ec42ceb  ln_parity_in_range  law ln_parity_in_range : for + p : Nat { Nat.is_le ( ln_lane_parity_next ( p ) , 1n ) == True { } : Bool }
 # promise ln_parity_in_range: a lane's next step reads one of its two recurrent-state buffers.
+5deae9d45bba3c7e  ln_penalised_needs_host_pick  law ln_penalised_needs_host_pick : for want_logprobs : Bool { ln_slot_needs_host_pick ( True { } , want_logprobs ) == True { } : Bool }
+# promise ln_penalised_needs_host_pick: a slot with penalties, logit_bias, or structured output always reads logits to the host
+# harm ln_penalised_needs_host_pick: host penalties or grammar constraints are silently skipped on a lane slot
 22c0ff7ad8fc46fa  ln_pfx_ask_counts_every_lane  law ln_pfx_ask_counts_every_lane : for + w : Nat for + n : Nat { Nat.is_le ( Nat.mul ( n , w ) , ln_lane_pfx_ask ( w , n ) ) == True { } : Bool }
 # promise ln_pfx_ask_counts_every_lane: a load asks the plan for the kept positions of every lane.
 29b0c8a6b88363c3  ln_pfx_counts_every_lane  law ln_pfx_counts_every_lane : for + p : Nat for + s : Nat for + n : Nat { Nat.is_le ( Nat.mul ( n , Nat.mul ( p , s ) ) , ln_lane_pfx_bytes ( p , s , n ) ) == True { } : Bool }
@@ -2597,6 +2633,15 @@ dd8859b2c302f08e  ln_session_active_covers_lanes  law ln_session_active_covers_l
 # promise ln_session_waits_for_lanes: a lane session never ends while a lane is busy.
 d4b7d09914eb7e0f  ln_session_waits_for_queue  law ln_session_waits_for_queue : for + i : Bool { ln_session_ends ( i , True { } ) == False { } : Bool }
 # promise ln_session_waits_for_queue: a lane session never ends while a request waits.
+371eb10b220e5d2b  ln_shared_buf_covers_primary  law ln_shared_buf_covers_primary : for + a : Nat for + b : Nat { Nat.is_le ( a , ln_shared_buf_bytes ( a , b ) ) == True { } : Bool }
+# promise ln_shared_buf_covers_primary: a shared lane buffer or workspace is at least as large as the first competing requirement
+# harm ln_shared_buf_covers_primary: under-sizing a shared activation or workspace buffer causes Synapse bind failures or buffer overruns
+c3d47cd8f291388c  ln_shared_buf_covers_secondary  law ln_shared_buf_covers_secondary : for + a : Nat for + b : Nat { Nat.is_le ( b , ln_shared_buf_bytes ( a , b ) ) == True { } : Bool }
+# promise ln_shared_buf_covers_secondary: a shared lane buffer or workspace is at least as large as the second competing requirement
+# harm ln_shared_buf_covers_secondary: under-sizing a shared activation or workspace buffer for the K=0 family fails bind or corrupts logits
+170b86c457c893bc  ln_shared_buf_within_max  law ln_shared_buf_within_max : for + a : Nat for + b : Nat { Nat.is_le ( ln_shared_buf_bytes ( a , b ) , Nat.max ( a , b ) ) == True { } : Bool }
+# promise ln_shared_buf_within_max: a shared lane buffer or workspace uses no extra bytes beyond the larger competing requirement
+# harm ln_shared_buf_within_max: adding instead of taking the maximum wastes HBM and falsely rejects multi-lane contexts
 f6359c44f5f5b85b  ln_skips_count_pass  law ln_skips_count_pass : for + s : Nat { Nat.is_gt ( ln_skips_after ( s , True { } ) , s ) == True { } : Bool }
 # promise ln_skips_count_pass: every time a waiter for the card is passed over, it counts toward its limit.
 71de21616c2d2bf4  ln_skips_never_drop  law ln_skips_never_drop : for + s : Nat for + p : Bool { Nat.is_le ( s , ln_skips_after ( s , p ) ) == True { } : Bool }
@@ -2639,6 +2684,9 @@ ad3088743b14ce44  ln_step_rows_unchosen_narrow  law ln_step_rows_unchosen_narrow
 # promise ln_tier_write_voids_earlier: a write into a host-RAM entry voids every lane's record of the entry taken before it.
 6fee86abb8400a0c  ln_unbatched_verify_no_lanes  law ln_unbatched_verify_no_lanes : for + d : Bool { ln_drafter_ok ( ln_lane_drafter_of ( True { } , d , False { } ) ) == False { } : Bool }
 # promise ln_unbatched_verify_no_lanes: a load whose drafter verifies its rows in a form the batched speculative steps are not built for never gets lanes.
+7b070f946edb63b5  ln_unsampled_spec_blocked  law ln_unsampled_spec_blocked : for drafter_loaded : Bool for host_picked : Bool for want_logprobs : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec ( drafter_loaded , host_picked , False { } , True { } , want_logprobs , spec_logprobs_ok ) == False { } : Bool }
+# promise ln_unsampled_spec_blocked: a sampled slot never enters a speculative verify step when speculative sampling is unavailable
+# harm ln_unsampled_spec_blocked: sampled slot runs greedy speculative verify instead of K=0 sampling
 c5d3b802711454af  ln_wide_cost_counts_chunk  law ln_wide_cost_counts_chunk : for + e : Nat for + n : Nat for + d : Nat for + c : Nat { ln_wide_cost_covers ( ln_wide_cost ( e , n , 1n + Nat.add ( n , d ) , True { } , c ) , c ) == True { } : Bool }
 # promise ln_wide_cost_counts_chunk: a wide step that takes a batched step into more K/V chunks is never costed below those chunks' measured time.
 4a0123e64dce595f  ln_wide_cost_counts_extra  law ln_wide_cost_counts_extra : for + e : Nat for + n : Nat for + w : Nat for + k : Bool for + c : Nat { ln_wide_cost_covers ( ln_wide_cost ( e , n , w , k , c ) , e ) == True { } : Bool }
