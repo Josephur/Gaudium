@@ -1369,3 +1369,63 @@ law ikl_lanes_admit_allows_when_plain_lane_safe:
 
 def ikl_lanes_admit_allows_when_plain_lane_safe(fp8, dfp8, sp, vc, dp, mdp, dk):
   iklp_or_not_true(ikl_single_stream_only(fp8, dfp8, sp, vc, dp, mdp))
+
+def iklp_sso_true_false(+asked: Bool, +hd: Bool, +dls: Bool) -> {ikl_lanes_ok(asked, True{}, hd, dls) == False{} : Bool}:
+  match asked:
+    case True{}: {==}
+    case False{}: {==}
+
+def iklp_dls_other_false(+d: LN.LaneDrafter) -> {False{} == ikl_drafter_lane_safe(True{}, LN.DkOther{}, d) : Bool}:
+  match d:
+    case LN.LdNone{}: {==}
+    case LN.LdDSpine{}: {==}
+    case LN.LdBatched{}: {==}
+    case LN.LdOther{}: {==}
+
+# promise: Inkling 2 loads with target or drafter FP8 calibration active (fp8_calibrate or draft_fp8_calibrate) refuse parallel lanes for every other input.
+# harm: admitting parallel lanes during FP8 calibration mixes activation statistics across concurrent streams.
+# catches: replacing fp8_calibrate with False{} in ikl_single_stream_only
+law ikl_lanes_admit_refuses_calibration:
+  for +asked: Bool
+  for +fp8: Bool
+  for +dfp8: Bool
+  for +sp: Bool
+  for +vc: Nat
+  for +dp: Bool
+  for +mdp: Bool
+  for +hk: Bool
+  for +dk: LN.DraftKind
+  for +d: LN.LaneDrafter
+  {Bool.and(Bool.or(fp8, dfp8), ikl_lanes_admit(asked, fp8, dfp8, sp, vc, dp, mdp, hk, dk, d)) == False{} : Bool}
+
+def ikl_lanes_admit_refuses_calibration(asked, fp8, dfp8, sp, vc, dp, mdp, hk, dk, d):
+  match fp8 dfp8:
+    case False{} False{}: {==}
+    case True{} _:
+      iklp_sso_true_false(asked, ikl_has_drafter(hk, d), ikl_drafter_lane_safe(hk, dk, d))
+    case False{} True{}:
+      iklp_sso_true_false(asked, ikl_has_drafter(hk, d), ikl_drafter_lane_safe(hk, dk, d))
+
+# promise: Inkling 2 loads attaching an unknown or other drafter kind (has_kind == True, LN.DkOther) refuse parallel lanes for every LaneDrafter class and every other input.
+# harm: ignoring DraftKind when LaneDrafter is LdBatched admits an unsupported drafter onto batched Inkling 2 lanes.
+# catches: ignoring draft_kind when d == LN.LdBatched{} in ikl_drafter_lane_safe
+law ikl_lanes_admit_refuses_dk_other:
+  for +asked: Bool
+  for +fp8: Bool
+  for +dfp8: Bool
+  for +sp: Bool
+  for +vc: Nat
+  for +dp: Bool
+  for +mdp: Bool
+  for +d: LN.LaneDrafter
+  {ikl_lanes_admit(asked, fp8, dfp8, sp, vc, dp, mdp, True{}, LN.DkOther{}, d) == False{} : Bool}
+
+def ikl_lanes_admit_refuses_dk_other(asked, fp8, dfp8, sp, vc, dp, mdp, d):
+  iklp_unsafe_drafter_false(
+    asked,
+    ikl_single_stream_only(fp8, dfp8, sp, vc, dp, mdp),
+    ikl_has_drafter(True{}, d),
+    ikl_drafter_lane_safe(True{}, LN.DkOther{}, d),
+    {==},
+    iklp_dls_other_false(d)
+  )
