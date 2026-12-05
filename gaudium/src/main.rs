@@ -381,11 +381,11 @@ fn print_usage() {
          \x20                       step from its own acceptance and the measured step times;\n\
          \x20                       with checkpoint every lane steps at the narrowest. Inkling 2\n\
          \x20                       models (dense or routed, text or vision) run parallel lanes at\n\
-         \x20                       K = 0 or with batched MTP (--spec mtp). Other models are\n\
-         \x20                       served with one lane (the log says why). /props total_slots\n\
-         \x20                       and /slots show the lanes. With --cache-ram every lane saves\n\
-         \x20                       to and restores from the one host-RAM store (an entry one\n\
-         \x20                       lane saved is restored into any lane)\n\
+         \x20                       K = 0 or with batched MTP (--draft-model <id>=mtp). Other models\n\
+         \x20                       are served with one lane (the log says why). /props total_slots\n\
+         \x20                       and /slots show the lanes. With --cache-ram, models with a\n\
+         \x20                       host-RAM tier (Qwen3/3.5/3.8) share one host-RAM store across\n\
+         \x20                       lanes, while Inkling 2 reuses its on-card prefix rings\n\
          \x20 --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at\n\
          \x20                       most 64); a larger n is refused with a 400. A greedy request\n\
          \x20                       runs once and returns that stream as every choice; sampled\n\

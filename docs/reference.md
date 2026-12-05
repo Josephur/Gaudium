@@ -352,11 +352,11 @@ Serve options:
                         step from its own acceptance and the measured step times;
                         with checkpoint every lane steps at the narrowest. Inkling 2
                         models (dense or routed, text or vision) run parallel lanes at
-                        K = 0 or with batched MTP (--spec mtp). Other models are
-                        served with one lane (the log says why). /props total_slots
-                        and /slots show the lanes. With --cache-ram every lane saves
-                        to and restores from the one host-RAM store (an entry one
-                        lane saved is restored into any lane)
+                        K = 0 or with batched MTP (--draft-model <id>=mtp). Other models
+                        are served with one lane (the log says why). /props total_slots
+                        and /slots show the lanes. With --cache-ram, models with a
+                        host-RAM tier (Qwen3/3.5/3.8) share one host-RAM store across
+                        lanes, while Inkling 2 reuses its on-card prefix rings
   --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at
                         most 64); a larger n is refused with a 400. A greedy request
                         runs once and returns that stream as every choice; sampled

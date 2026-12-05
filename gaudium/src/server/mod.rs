@@ -1645,17 +1645,30 @@ fn planned_method(
 }
 
 /// Lanes the configuration serves model `id` with (`--parallel`): its engine and its drafter must
-/// have batched steps (the dense Qwen3 / Qwen3.5 / Qwen3.8 engine), else one lane, with the
-/// reason.
+/// have batched steps, else one lane, with the reason.
 fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Option<&'static str>) {
+    let step_opts = crate::engine::step_opts::StepOpts::from_env();
+    served_lanes_with_opts(cfg, id, spec, &step_opts)
+}
+
+fn served_lanes_with_opts(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+    step_opts: &crate::engine::step_opts::StepOpts,
+) -> (usize, Option<&'static str>) {
     use crate::verified::{ln_lanes_ok, ln_served_lanes};
-    // the engine's verify form comes from the environment (`Qwen3Config::new`), as here, and
-    // the lanes' rule
+    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`.
+    let verify = if spec.family == ModelFamily::Inkling2 {
+        crate::engine::step_opts::GdnVerify::Replay
+    } else {
+        crate::engine::lane_verify(step_opts, cfg.parallel)
+    };
     let drafter = crate::engine::lane_drafter(
         planned_drafter_of(cfg, id)
             .and_then(|(dir, kind, _)| planned_method(kind, dir))
             .map(|m| m.lane_kind()),
-        crate::engine::lane_verify(&crate::engine::step_opts::StepOpts::from_env(), cfg.parallel),
+        verify,
     );
     let defaults = ModelRunOptions::default();
     let own = cfg
@@ -4137,6 +4150,34 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         let res = engine.serve_lanes(&mut feed);
         let (ended, yielded) = (feed.ended, feed.yielded);
         drop(feed);
+        let poisoned = engine.is_poisoned();
+        if poisoned {
+            let why = res
+                .err()
+                .unwrap_or_else(|| "engine stream drain failed; engine discarded".to_string());
+            {
+                let mut s = state.slot.lock().unwrap();
+                s.engine = None;
+                s.lifecycle = Lifecycle::Failed(why.clone());
+                s.prefix = None;
+                s.host_tier = None;
+                s.facts = None;
+                s.resident_idx = None;
+                s.idle_due = false;
+                s.active_requests = 0;
+                s.last_activity = Instant::now();
+            }
+            drop(engine);
+            drop(op);
+            drop(turn);
+            eprintln!(
+                "[server] lane session of '{}' poisoned after failed drain: {why}",
+                state.models[idx].id
+            );
+            state.lanes.fail_waiting(idx, &why);
+            state.publish_engine_event();
+            return;
+        }
         let prefix = engine.prefix_stats();
         let host_tier = engine.host_tier_facts();
         {

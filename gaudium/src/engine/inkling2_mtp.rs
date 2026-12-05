@@ -1122,6 +1122,14 @@ pub fn check_mtp_act_table(
     Ok(())
 }
 
+/// Returns whether a drafter source folds its latent head through the trunk unembedding on-card.
+pub(super) fn weights_fold_on_card(w: &MtpWeights) -> Result<bool, String> {
+    match w {
+        MtpWeights::Checkpoint => Ok(true),
+        MtpWeights::Gguf(path) => Ok(gguf::GgufMtp::open(path)?.folds_on_card()),
+    }
+}
+
 /// Read-only access to the trunk's packed `W_head` BF16 image (`[vocab_pad, hid]`) when
 /// `--draft-head fp8` quantizes a drafter-private FP8 head copy.
 pub(super) trait TrunkHead {
@@ -1564,7 +1572,8 @@ impl Inkling2Engine {
     }
 
     /// Uploads the drafter's weights, zeroes its context state and folds the head's latent map
-    /// through the unembedding on the card.
+    /// through the unembedding on the card. When `pre_fold` is `Some`, uses that precompiled
+    /// (and shared-workspace-bound) fold recipe instead of compiling after sealing.
     pub(super) fn mtp_init(
         &mut self,
         model_dir: &std::path::Path,
@@ -1572,6 +1581,7 @@ impl Inkling2Engine {
         act: BTreeMap<String, ActScale>,
         fp8_cache: Option<&std::path::Path>,
         trunk: Option<&dyn TrunkHead>,
+        pre_fold: Option<&CompiledRecipe>,
     ) -> Result<(), String> {
         let store;
         let st_src;
@@ -1644,9 +1654,16 @@ impl Inkling2Engine {
             // the drafter file stores the fold (uploaded above)
             return Ok(());
         }
-        let gb = build_fold_graph(&self.mtp_ref().g, &self.mtp_ref().elf_hashes);
-        let r = self.compile(&gb, "drafter fold")?;
-        let bind = select_exact_bindings(&r, &self.mtp_pool())?;
+        let compiled_fold;
+        let r = match pre_fold {
+            Some(pre) => pre,
+            None => {
+                let gb = build_fold_graph(&self.mtp_ref().g, &self.mtp_ref().elf_hashes);
+                compiled_fold = self.compile(&gb, "drafter fold")?;
+                &compiled_fold
+            }
+        };
+        let bind = select_exact_bindings(r, &self.mtp_pool())?;
         r.launch_checked(&self.dev, &bind)
             .map_err(|e| format!("launch drafter fold: {e}"))?;
         self.sync_compute("drafter fold")?;

@@ -2768,6 +2768,16 @@ impl Inkling2Engine {
             Some(v) => v.compile_planned(&api, &cache, &driver_version, cfg.verbose)?,
             None => 0,
         };
+        let mut mtp_fold_recipe = match mtp_geo.as_ref() {
+            Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
+                let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
+                    .compile(Arc::clone(&api), &cache, &driver_version)
+                    .map_err(|e| format!("compile drafter fold: {e}"))?;
+                note(&r);
+                Some(r)
+            }
+            _ => None,
+        };
         let buckets = super::gemma4::recipes::step_buckets(max_chunks);
         let mut batched_recipes = match &lane_plan_ws0 {
             Some(lp) => Some(lanes::prepare_batched_recipes(
@@ -2794,15 +2804,24 @@ impl Inkling2Engine {
             .ws_size
             .max(step1.ws_size)
             .max(vis_ws)
+            .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
             .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
         let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
         let mut built = 2u64 - hits;
+        if let Some(r) = &mtp_fold_recipe {
+            if r.from_cache {
+                hits += 1;
+            } else {
+                built += 1;
+            }
+        }
         if let Some(b) = &batched_recipes {
             hits += b.hits;
             built += b.built;
         }
         if dev_opt.is_none() {
             batched_recipes = None;
+            mtp_fold_recipe = None;
             let mut off_ws = max_ws;
             let mut vis_ws_off = 0u64;
             let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
@@ -3286,6 +3305,7 @@ impl Inkling2Engine {
                 step_recipes: HashMap::new(),
                 mtp_ctx_recipes: HashMap::new(),
                 mtp_blk_recipes: HashMap::new(),
+                drain_failed: false,
             };
             (active_kv, active_reuse, mtp_state, Some(rt))
         } else {
@@ -3420,6 +3440,10 @@ impl Inkling2Engine {
         step1
             .bind_shared_workspace(&dev)
             .map_err(|e| format!("bind step ws: {e}"))?;
+        if let Some(ref mut r) = mtp_fold_recipe {
+            r.bind_shared_workspace(&dev)
+                .map_err(|e| format!("bind drafter fold ws: {e}"))?;
+        }
         if let (Some(rt), Some(mut prepared)) = (lanes_rt.as_mut(), batched_recipes) {
             for r in prepared.step.values_mut() {
                 r.bind_shared_workspace(&dev)
@@ -3602,6 +3626,7 @@ impl Inkling2Engine {
                 mtp_act,
                 cache_dir.as_deref(),
                 Some(&trunk_head),
+                mtp_fold_recipe.as_ref(),
             )?;
             if engine.lanes.is_some() {
                 let mut zero_extents = Vec::new();
@@ -3663,6 +3688,11 @@ impl Inkling2Engine {
 
     pub fn lanes(&self) -> usize {
         self.lanes.as_ref().map_or(1, |rt| rt.n)
+    }
+
+    /// Whether a failed stream drain after an earlier lane error left device state unsafe to reuse.
+    pub fn is_poisoned(&self) -> bool {
+        self.lanes.as_ref().is_some_and(|rt| rt.drain_failed)
     }
 
     pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {

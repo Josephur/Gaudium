@@ -56,6 +56,7 @@ struct ScriptedTier {
     /// while it waits).
     hold_after: Option<usize>,
     paused: bool,
+    poisoned: bool,
 }
 
 impl GenEngine for ScriptedEngine {
@@ -156,6 +157,10 @@ impl GenEngine for ScriptedEngine {
 
     fn hbm_bytes(&self) -> [u64; 5] {
         [0; 5]
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.tier.lock().unwrap().poisoned
     }
 
     fn generate_cancellable(
@@ -3711,6 +3716,33 @@ fn lane_requests_run_through_the_lane_session() {
         s(&v, &["choices", "0", "message", "reasoning_content"]),
         "Delta."
     );
+}
+
+#[test]
+fn poisoned_lane_engine_is_dropped_without_reuse() {
+    let h = Arc::new(lane_harness(2));
+    h.tier.lock().unwrap().poisoned = true;
+    // Empty scripted replies triggers a lane session error with `is_poisoned() == true`.
+    let (status, _v) = h.chat("");
+    assert_ne!(status, 200);
+    let t0 = Instant::now();
+    let dropped = loop {
+        let state_ok = {
+            let s = h.state.slot.lock().unwrap();
+            s.engine.is_none()
+                && s.resident_idx.is_none()
+                && s.active_requests == 0
+                && matches!(s.lifecycle, Lifecycle::Failed(_))
+        };
+        if state_ok {
+            break true;
+        }
+        if t0.elapsed() >= Duration::from_secs(5) {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(dropped, "poisoned lane engine was not discarded from slot");
 }
 
 /// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
@@ -7430,4 +7462,13 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         (1, Some("its drafter has no batched steps yet"))
     );
     assert_eq!(engine_config_of(&cfg, "ik", &dir, 8192).0.lanes, 1);
+
+    // An unrelated DeltaNet verify override (e.g. GAUDIUM_GDN_VERIFY=mme) must not gate Inkling 2 MTP.
+    let mut mtp_own_2 = ModelRunOptions::default();
+    mtp_own_2.own_mtp = true;
+    cfg.per_model = vec![("ik".into(), mtp_own_2)];
+    let mut mme_opts = crate::engine::step_opts::StepOpts::default();
+    mme_opts.gdn_verify = crate::engine::step_opts::GdnVerify::Mme;
+    mme_opts.gdn_verify_asked = true;
+    assert_eq!(served_lanes_with_opts(&cfg, "ik", &spec, &mme_opts), (4, None));
 }

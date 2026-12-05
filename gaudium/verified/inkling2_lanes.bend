@@ -519,6 +519,50 @@ def ikl_pick_resume_snap_safe(so, rl, hl, rs, hs, sl):
       +sr = {Nat.min(rs2, rl2) : Nat}
       iklp_pick_snap_safe_go(sr, hs2, sl2, R.ikr_usable(rl2, hl, sl2), Nat.is_gt(sr, 0n), {==}, R.ikr_holds(hs2, sr, sl2), {==}, R.ikr_holds_within(hs2, sr, sl2))
 
+def iklp_usable_over_slack(+rp: Nat, +sl: Nat) -> {R.ikr_usable(1n+rp, Nat.add(1n+rp, 1n+sl), sl) == False{} : Bool}:
+  %Equal.sym(Nat, Nat.sub(Nat.add(rp, 1n+sl), rp), 1n+sl, L.nat_add_sub_cancel_l(rp, 1n+sl)) : {Nat.is_le(_, sl) == False{} : Bool}
+  iklp_lt_imp_le_false(sl, 1n+sl, L.nat_lt_succ_self(sl))
+
+def iklp_min_self(+n: Nat) -> {Nat.min(n, n) == n : Nat}:
+  match n:
+    case 0n:
+      {==}
+    case 1n+np:
+      %Equal.sym(Nat, Nat.min(np, np), np, iklp_min_self(np)) : {1n+_ == 1n+np : Nat}
+      {==}
+
+# promise: positive live overlap matching written rows selects live-ring resume regardless of snapshot settings.
+# harm: live-ring resume becomes unreachable or disabled when snapshots are off.
+# catches: ikl_pick_resume returns IrFresh{} unconditionally or blocks live resume when snap_on is False{}
+law ikl_pick_resume_live_witness:
+  for so: Bool
+  for +rp: Nat
+  for +sl: Nat
+  {ikl_pick_resume(so, 1n+rp, 1n+rp, 0n, 0n, sl) == R.IrLive{} : R.IkResume}
+
+def ikl_pick_resume_live_witness(so, rp, sl):
+  match so:
+    case True{}:
+      %Equal.sym(Bool, R.ikr_holds(1n+rp, 1n+rp, sl), True{}, R.ikr_holds_at(1n+rp, sl)) : {R.ikr_pick_if(_, R.ikr_usable(R.ikr_snap_rows(0n, 1n+rp), 0n, sl)) == R.IrLive{} : R.IkResume}
+      {==}
+    case False{}:
+      %Equal.sym(Bool, R.ikr_holds(1n+rp, 1n+rp, sl), True{}, R.ikr_holds_at(1n+rp, sl)) : {R.ikr_pick_if(_, R.ikr_usable(R.ikr_snap_rows(0n, 1n+rp), 0n, sl)) == R.IrLive{} : R.IkResume}
+      {==}
+
+# promise: when snapshots are enabled and live rings passed slack while snapshot matches its positive rows, snapshot resume is chosen.
+# harm: snapshot resume becomes dead code and prompts re-prefill from position 0 instead of restoring snapshots.
+# catches: ikl_pick_resume disables snapshot fallback or returns IrFresh{} when live rings exceed slack
+law ikl_pick_resume_snap_witness:
+  for +rsp: Nat
+  for +sl: Nat
+  {ikl_pick_resume(True{}, 1n+rsp, Nat.add(1n+rsp, 1n+sl), 1n+rsp, 1n+rsp, sl) == R.IrSnap{} : R.IkResume}
+
+def ikl_pick_resume_snap_witness(rsp, sl):
+  %Equal.sym(Bool, R.ikr_usable(1n+rsp, Nat.add(1n+rsp, 1n+sl), sl), False{}, iklp_usable_over_slack(rsp, sl)) : {R.ikr_pick_if(_, R.ikr_usable(R.ikr_snap_rows(1n+rsp, 1n+rsp), 1n+rsp, sl)) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Nat, Nat.min(1n+rsp, 1n+rsp), 1n+rsp, iklp_min_self(1n+rsp)) : {R.ikr_pick_if(False{}, R.ikr_usable(_, 1n+rsp, sl)) == R.IrSnap{} : R.IkResume}
+  %Equal.sym(Bool, R.ikr_holds(1n+rsp, 1n+rsp, sl), True{}, R.ikr_holds_at(1n+rsp, sl)) : {R.ikr_pick_if(False{}, _) == R.IrSnap{} : R.IkResume}
+  {==}
+
 # promise: an admitted batched routed step never requires a dispatch plan longer than the buffer capacity cap.
 # harm: gaudium_ik_w4_plan would write past the end of the routed plan buffer when batch rows grow.
 # catches: factor of 5 in ikr_plan_len omitted when bounding cap
@@ -562,3 +606,26 @@ law ikl_lanes_allows_batched_mtp:
 
 def ikl_lanes_allows_batched_mtp():
   {==}
+
+# promise: calibrating Inkling 2 loads refuse multiple parallel lanes.
+# harm: allowing parallel lanes during calibration corrupts single-request activation or KV calibration state.
+# catches: calibrating guard omitted in ikl_lanes_ok (returns True{} when calibrating is True{})
+law ikl_lanes_refuses_calibrating:
+  for has_mtp: Bool
+  for mtp_batches: Bool
+  {ikl_lanes_ok(True{}, has_mtp, mtp_batches) == False{} : Bool}
+
+def ikl_lanes_refuses_calibrating(has_mtp, mtp_batches):
+  {==}
+
+# promise: Inkling 2 loads with an unbatched drafter refuse multiple parallel lanes.
+# harm: admitting parallel lanes with an unbatched drafter dispatches single-stream recipes across active lanes.
+# catches: mtp_batches check dropped in ikl_lanes_ok (allows unbatched drafter when has_mtp is True{})
+law ikl_lanes_refuses_unbatched_mtp:
+  for cal: Bool
+  {ikl_lanes_ok(cal, True{}, False{}) == False{} : Bool}
+
+def ikl_lanes_refuses_unbatched_mtp(cal):
+  match cal:
+    case True{}: {==}
+    case False{}: {==}

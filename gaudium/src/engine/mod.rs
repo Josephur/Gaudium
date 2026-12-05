@@ -201,6 +201,11 @@ pub trait GenEngine: Send {
         0.0
     }
 
+    /// Whether a fatal stream-drain failure poisoned this engine instance so it must be dropped.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
     /// Vision geometry when the engine was loaded with image input (`None` otherwise).
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
         None
@@ -465,6 +470,9 @@ impl GenEngine for inkling2::Inkling2Engine {
     }
     fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
         inkling2::Inkling2Engine::serve_lanes(self, feed)
+    }
+    fn is_poisoned(&self) -> bool {
+        inkling2::Inkling2Engine::is_poisoned(self)
     }
     fn generate_cancellable(
         &mut self,

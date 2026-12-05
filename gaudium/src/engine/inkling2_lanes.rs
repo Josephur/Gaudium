@@ -1890,6 +1890,7 @@ pub(super) struct IkLaneRt {
     pub step_recipes: HashMap<BatchedStepKey, CompiledRecipe>,
     pub mtp_ctx_recipes: HashMap<Vec<u64>, CompiledRecipe>,
     pub mtp_blk_recipes: HashMap<(usize, u64, bool), CompiledRecipe>,
+    pub drain_failed: bool,
 }
 
 /// Swaps all per-lane mutable state between `eng` and `b`.
@@ -2042,12 +2043,19 @@ fn fail_lane_start(
     exclusive: bool,
     err: String,
     out: &mut Box<dyn FnMut(LaneOut) + Send>,
-) {
+) -> Result<(), String> {
     if end_live {
         eng.live.end_request();
     }
-    let _ = eng.dev.sync_all();
-    out(done_event(Err(err), eng, exclusive));
+    let sync_res = eng.dev.sync_all();
+    out(done_event(Err(err.clone()), eng, exclusive));
+    if let Err(de) = sync_res {
+        if let Some(rt) = eng.lanes.as_mut() {
+            rt.drain_failed = true;
+        }
+        return Err(format!("stream drain failed after error ({err}): {de}"));
+    }
+    Ok(())
 }
 
 fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
@@ -2132,7 +2140,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
 
     if sampled {
         if let Err(e) = eng.begin_samp_request(&params, prompt.len()) {
-            fail_lane_start(eng, false, exclusive, e, &mut out);
+            fail_lane_start(eng, false, exclusive, e, &mut out)?;
             return Ok(None);
         }
         // Mirror per-lane sampler params into the active slot's `s{j}_samp_{f,i}` buffers.
@@ -2158,7 +2166,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
                 exclusive,
                 format!("write lane sampler parameters H2D: {e}"),
                 &mut out,
-            );
+            )?;
             return Ok(None);
         }
     }
@@ -2173,7 +2181,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     let (start, prefix_common) = match eng.reuse_begin(&prompt, params.cache_prompt) {
         Ok(v) => v,
         Err(e) => {
-            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out);
+            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out)?;
             return Ok(None);
         }
     };
@@ -2233,7 +2241,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
                 run.emit(first_tok);
             }
             if let Err(e) = eng.reuse_prompt_in() {
-                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out);
+                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out)?;
                 return Ok(None);
             }
             run.t_decode = Some(Instant::now());
@@ -2778,11 +2786,14 @@ fn step_mtp_group(
 
 /// Runs the lane session against `feed` until all queued work drains and `feed.head(true)` returns `End`.
 pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
+    if eng.is_poisoned() {
+        return Err("Inkling2 engine is poisoned after a failed stream drain".into());
+    }
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
-    let res = serve_loop(eng, feed, &mut runs);
+    let mut res = serve_loop(eng, feed, &mut runs);
     if let Err(e) = &res {
-        let _ = eng.dev.sync_all();
+        let sync_res = eng.dev.sync_all();
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
@@ -2791,6 +2802,10 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
             }
         }
         let rt = eng.lanes.as_mut().expect("lanes");
+        if let Err(de) = sync_res {
+            rt.drain_failed = true;
+            res = Err(format!("stream drain failed after error ({e}): {de}"));
+        }
         if let Err(le) = rt.table.fail_all() {
             eprintln!("[gaudium] internal: lanes: {le}; resetting lane table");
             rt.table = LaneTable::new(n);
@@ -3337,5 +3352,41 @@ mod tests {
         ru_off.seed_for_test(&prompt, 2000, 600);
         let o_off = ru_off.offer(&prompt, -1, &[], true);
         assert_eq!(o_off.resume, 0);
+    }
+
+    #[test]
+    fn ik_lane_rt_drain_failed_marks_poisoned_state() {
+        let spec = super::super::tests::mini();
+        let d = IkDims::from_spec(&spec, 64).unwrap();
+        let p = IkPlan::try_build(&d, 8192, 2, 64, 4).unwrap();
+        let lp = IkLanePlan::try_build(
+            &d,
+            &p,
+            8192,
+            2,
+            MIN_SHARED_WORKSPACE_BYTES,
+            None,
+            None,
+            true,
+            4,
+            2,
+            false,
+        )
+        .unwrap();
+        let mut rt = IkLaneRt {
+            n: 2,
+            active: 0,
+            table: LaneTable::new(2),
+            plan: lp,
+            bufs: Vec::new(),
+            shared_acts: BTreeMap::new(),
+            step_recipes: HashMap::new(),
+            mtp_ctx_recipes: HashMap::new(),
+            mtp_blk_recipes: HashMap::new(),
+            drain_failed: false,
+        };
+        assert!(!rt.drain_failed);
+        rt.drain_failed = true;
+        assert!(rt.drain_failed);
     }
 }

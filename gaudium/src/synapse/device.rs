@@ -527,18 +527,25 @@ impl HpuDevice {
         })
     }
 
-    /// Synchronizes all 4 device streams (compute, compute2, h2d, d2h).
+    /// Synchronizes all device streams (compute, compute2, h2d, d2h, and any extra streams).
+    /// Attempts every stream even if an earlier one fails, returning the first error.
     pub fn sync_all(&self) -> Result<(), SynapseError> {
+        let mut first_err: Option<SynapseError> = None;
         for s in [self.compute, self.compute2, self.h2d, self.d2h]
             .into_iter()
             .chain(self.extra.iter().copied())
         {
             if !s.is_null() {
                 // SAFETY: Streams are owned by `self` and alive until `Drop`.
-                unsafe { self.sync_stream(s)? };
+                if let Err(e) = unsafe { self.sync_stream(s) } {
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Maps host memory extents atomically for DMA using verified `HostPinGuard` (rolls back ALL
