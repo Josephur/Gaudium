@@ -2428,14 +2428,19 @@ impl Qwen3Engine {
             );
         }
         let lane_plan = if n_lanes > 1 {
-            let (family, sampler) = match specdec.as_ref() {
+            let (family, sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
                     samp.is_some() && sd.handles_sampled(),
+                    Some((
+                        lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
+                        samp.is_some(),
+                    )),
                 ),
                 None => (
                     lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
                     samp.is_some(),
+                    None,
                 ),
             };
             let p = lanes_rt::LanePlan::prepare(
@@ -2445,6 +2450,7 @@ impl Qwen3Engine {
                 max_chunks,
                 family,
                 sampler,
+                k0,
                 &|name| {
                     weight_specs.contains_key(name)
                         || is_weight_or_table(name)
@@ -3972,7 +3978,7 @@ impl Qwen3Engine {
             jobs.extend(rt.deferred_steps(self.max_chunks));
         }
         jobs.sort_by_key(|job| match job {
-            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | QwenDraft(nch) => *nch,
+            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | LaneK0(_, nch, _) | QwenDraft(nch) => *nch,
             _ => unreachable!("a Qwen decode recipe"),
         });
         jobs
@@ -4008,6 +4014,13 @@ impl Qwen3Engine {
                 .as_ref()
                 .ok_or("no Qwen batched decode recipe")?
                 .family
+                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
+            LaneK0(ref rows, nch, sampled) => self
+                .lanes
+                .as_ref()
+                .and_then(|rt| rt.k0_family.as_ref().map(|f| (rt, f)))
+                .ok_or("no Qwen K=0 fallback batched decode recipe")?
+                .1
                 .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
             _ => return Err("invalid Qwen decode recipe key".into()),
         })

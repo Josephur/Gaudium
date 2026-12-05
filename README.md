@@ -31,16 +31,18 @@ What the engine does today:
   holds a conversation (another conversation or model in between, the idle release of the
   card): `--cache-ram`.
 - Several requests at once (`--parallel N`): each in a lane of its own (its own K/V rows,
-  recurrent state, and prefix reuse on Qwen / Inkling 2 models), the decoding lanes stepped
-  together in one launch that reads the weights once, every stream token-identical to the same
-  request run alone. Dense Qwen3 / Qwen3.5 / Qwen3.8 models (including concurrent text and image
-  requests when the engine gives each lane private decode RoPE; without a drafter or with
-  DSpine, DFlash2 or their own MTP head), Qwen3.6 mixture-of-experts models (text and images,
-  without a drafter or with their MTP head or DFlash2), Qwen4 mixture-of-experts models (text
-  and images, without a drafter or with their MTP head or DFlash2), Gemma 4 models (K = 0,
-  `-assistant`, or text-only DFlash; media requests run exclusively, without cross-request
-  prefix reuse), and Inkling 2 models (text and images, without a drafter or with
-  `--draft-model <id>=mtp`), for now.
+  recurrent state, and prefix reuse on Qwen / Inkling 2 models), the decoding lanes in each
+  compatible group (speculative verify or K = 0) stepped together in one launch that reads the
+  weights once, every stream token-identical to the same request run alone. Dense Qwen3 /
+  Qwen3.5 / Qwen3.8 models (including concurrent text and image requests when the engine gives
+  each lane private decode RoPE; without a drafter or with DSpine, DFlash2 or their own MTP
+  head), Qwen3.6 mixture-of-experts models (text and images, without a drafter or with their
+  MTP head or DFlash2), Qwen4 mixture-of-experts models (text and images, without a drafter or
+  with their MTP head or DFlash2), Gemma 4 models (K = 0, `-assistant`, or text-only DFlash;
+  media requests run exclusively, without cross-request prefix reuse), and Inkling 2 models
+  (text and images, without a drafter or with `--draft-model <id>=mtp`), for now. Multi-lane
+  loads also serve per-request sampling penalties, `logit_bias`, structured output / grammars,
+  and per-token `logprobs` alongside speculative lanes on plain requests.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the

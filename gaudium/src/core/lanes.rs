@@ -435,6 +435,49 @@ pub fn slot_fits(cursor: u64, rows: u64, nch: u64, chunk: u64, lane_chunks: u64)
     ln_slot_fits(cursor, rows, nch, chunk, lane_chunks)
 }
 
+/// Whether a batched K=0 decode slot requires D2H logits readout on the host (because penalties /
+/// `logit_bias` / grammar pick the token on host, or because the client requested `logprobs`).
+pub fn slot_needs_host_pick(penalised: bool, want_logprobs: bool) -> bool {
+    crate::verified::ln_slot_needs_host_pick(penalised, want_logprobs)
+}
+
+/// Whether a lane slot runs a speculative verify step (`true`) or batched `K=0` (`false`).
+pub fn slot_uses_spec(
+    drafter_loaded: bool,
+    host_picked: bool,
+    spec_sampled_ok: bool,
+    sampled: bool,
+    want_logprobs: bool,
+    spec_logprobs_ok: bool,
+) -> bool {
+    crate::verified::ln_slot_uses_spec(
+        drafter_loaded,
+        host_picked,
+        spec_sampled_ok,
+        sampled,
+        want_logprobs,
+        spec_logprobs_ok,
+    )
+}
+
+/// Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
+pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
+    crate::verified::ln_shared_buf_bytes(a, b)
+}
+
+/// Byte `(offset, len)` of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or
+/// `None` when `slot >= batch`, `vocab == 0`, the `batch * vocab * 2` span would overflow `u64`,
+/// or `len` overflows `usize`.
+pub fn logits_col_span(slot: u64, batch: u64, vocab: u64) -> Option<(u64, usize)> {
+    if !crate::verified::ln_logits_col_fits(slot, batch, vocab) {
+        return None;
+    }
+    crate::verified::ln_logits_col_offset(batch, vocab)?;
+    let off = crate::verified::ln_logits_col_offset(slot, vocab)?;
+    let len = usize::try_from(crate::verified::ln_logits_col_bytes(vocab)?).ok()?;
+    Some((off, len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
