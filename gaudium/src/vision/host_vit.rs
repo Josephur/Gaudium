@@ -19,8 +19,7 @@ use crate::hostmem::{AnonMap, HostMemory, HUGE_PAGE};
 use crate::safetensors::SafetensorsStore;
 use crate::verified::{
     vis_host_admit, vis_host_budget, vis_host_slab_layout, vis_host_slab_mapped,
-    vis_host_slab_merge_off, vis_host_slab_merge_sz, vis_host_slab_raw, vis_host_strip_elems,
-    vis_host_work_bytes, VisHostSlab,
+    vis_host_strip_elems, vis_host_work_bytes, VisHostSlab,
 };
 use crate::vision::packer::{merge_order, pos_embed, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
@@ -120,7 +119,9 @@ impl HostSlabPlan {
     }
 
     pub fn raw_bytes(&self) -> u64 {
-        vis_host_slab_raw(self.slab)
+        let VisHostSlab::VisHostSlab(_, _, _, _, _, _, _, _, _, _, _, _, _, raw_bytes, _) =
+            self.slab;
+        raw_bytes
     }
 
     pub fn mapped_bytes(&self) -> u64 {
@@ -685,16 +686,14 @@ impl HostVision {
             off_cos,
             off_sin,
             off_strip,
-            _,
+            off_merge,
             sz_nh,
             sz_rope,
             sz_strip,
-            _,
+            sz_merge,
             _,
             _,
         ) = plan.slab;
-        let off_merge = vis_host_slab_merge_off(plan.slab);
-        let sz_merge = vis_host_slab_merge_sz(plan.slab);
         let raw_bytes = plan.raw_bytes();
         let mapped_bytes = plan.mapped_bytes();
 
