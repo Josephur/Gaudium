@@ -5078,6 +5078,42 @@ e3b0d5391fa13f91  vid_keep_le_total  law vid_keep_le_total : for + r : Nat for +
 6ab6e71e1c96ccf6  vid_pixel_budget_le_frames  law vid_pixel_budget_le_frames : for + mx : Nat for + f : Nat for + cap : Nat { Nat.is_le ( vid_pixel_budget ( mx , f , cap ) , Nat.mul ( f , cap ) ) == True { } : Bool }
 84967816919e1d0e  vid_pixel_budget_le_model  law vid_pixel_budget_le_model : for + mx : Nat for + f : Nat for + cap : Nat { Nat.is_le ( vid_pixel_budget ( mx , f , cap ) , mx ) == True { } : Bool }
 d4381dc700340734  vid_rows_budget_zero_groups  law vid_rows_budget_zero_groups : for r : Nat for k : Nat for c : Nat { vid_rows_pixel_budget ( r , k , 0n , c ) == 0n : Nat }
+c169a9bb29888cd9  vis_card_hbm_covers_plan  law vis_card_hbm_covers_plan : for + b : Nat { Nat.is_le ( b , vis_hbm_bytes ( VisCard { } , b ) ) == True { } : Bool }
+# promise vis_card_hbm_covers_plan: card-vision mode reserves at least the full planned HBM bytes for every vision buffer.
+# harm vis_card_hbm_covers_plan: under-planning HBM in card mode would fail allocation or overwrite adjacent device buffers.
+6b0f3a80603eba10  vis_hbm_within_plan  law vis_hbm_within_plan : for d : VisDevice for + b : Nat { Nat.is_le ( vis_hbm_bytes ( d , b ) , b ) == True { } : Bool }
+# promise vis_hbm_within_plan: planned vision HBM bytes never exceed the buffer's planned size under either execution device.
+# harm vis_hbm_within_plan: over-charging HBM beyond the planned buffer size would reject valid contexts that fit on the card.
+1624cb93fb0c61d6  vis_host_admit_accepts_within_configured  law vis_host_admit_accepts_within_configured : for + needp : Nat for + c_extra : Nat for + a_extra : Nat for + res : Nat { vis_host_admit ( 1n + needp , Nat.add ( 1n + needp , c_extra ) , Nat.add ( res , Nat.add ( 1n + needp , a_extra ) ) , res ) == True { } : Bool }
+# promise vis_host_admit_accepts_within_configured: with a positive configured budget, any positive request fitting both the configured budget (including exact equality) and usable host memory is admitted.
+# harm vis_host_admit_accepts_within_configured: subtracting the reserve from the configured budget or rejecting exact-equality fits would refuse valid images.
+133a995e904f8548  vis_host_admit_accepts_within_usable  law vis_host_admit_accepts_within_usable : for + need : Nat for + res : Nat for + extra : Nat { vis_host_admit ( need , 0n , Nat.add ( res , Nat.add ( need , extra ) ) , res ) == True { } : Bool }
+# promise vis_host_admit_accepts_within_usable: with no explicit cap, an image needing at most available host memory minus reserve is admitted.
+# harm vis_host_admit_accepts_within_usable: an overly strict admission check would refuse valid images when the host has plenty of free RAM.
+fb3621278fe165a4  vis_host_admit_rejects_over_configured  law vis_host_admit_rejects_over_configured : for + cp : Nat for + avail : Nat for + res : Nat for + extra : Nat { vis_host_admit ( Nat.add ( 1n + cp , 1n + extra ) , 1n + cp , avail , res ) == False { } : Bool }
+# promise vis_host_admit_rejects_over_configured: any image encode needing strictly more than a positive configured budget is refused.
+# harm vis_host_admit_rejects_over_configured: ignoring --vision-host-mb in admission would allow images past the operator's host RAM cap.
+68ddf95ab89da554  vis_host_admit_rejects_over_usable  law vis_host_admit_rejects_over_usable : for + cfg : Nat for + avail : Nat for + res : Nat for + extra : Nat { vis_host_admit ( Nat.add ( Nat.sub ( avail , res ) , 1n + extra ) , cfg , avail , res ) == False { } : Bool }
+# promise vis_host_admit_rejects_over_usable: any image encode needing strictly more than usable host memory (saturating host_avail - reserve, including when host_avail <= reserve) is refused.
+# harm vis_host_admit_rejects_over_usable: admitting an image past usable host memory or when memory is below reserve could trigger the OOM killer even if a higher budget was configured.
+e0d8b937739516ca  vis_host_budget_keeps_reserve  law vis_host_budget_keeps_reserve : for + cfg : Nat for + res : Nat for + rem : Nat { Nat.is_le ( vis_host_budget ( cfg , Nat.add ( res , rem ) , res ) , rem ) == True { } : Bool }
+# promise vis_host_budget_keeps_reserve: the effective host budget never dips into the host safety reserve.
+# harm vis_host_budget_keeps_reserve: ignoring the reserve could let an image encode exhaust host or cgroup memory and trigger the OOM killer.
+0bcbac57e8767a03  vis_host_budget_le_configured  law vis_host_budget_le_configured : for + cp : Nat for + avail : Nat for + res : Nat { Nat.is_le ( vis_host_budget ( 1n + cp , avail , res ) , 1n + cp ) == True { } : Bool }
+# promise vis_host_budget_le_configured: when a positive host-memory budget is configured, the effective budget never exceeds it.
+# harm vis_host_budget_le_configured: ignoring --vision-host-mb would allow an image encode to exceed the operator's memory cap.
+a5f4f57401cdd4a8  vis_host_budget_zero_when_exhausted  law vis_host_budget_zero_when_exhausted : for + cfg : Nat for + avail : Nat for + extra : Nat { vis_host_budget ( cfg , avail , Nat.add ( avail , extra ) ) == 0n : Nat }
+# promise vis_host_budget_zero_when_exhausted: when available host memory does not exceed the safety reserve, the effective budget is zero.
+# harm vis_host_budget_zero_when_exhausted: admitting work when host memory is already at or below the reserve could OOM the process.
+ed53854f8adb053f  vis_host_reserves_no_hbm  law vis_host_reserves_no_hbm : for + b : Nat { vis_hbm_bytes ( VisHost { } , b ) == 0n : Nat }
+# promise vis_host_reserves_no_hbm: host-vision mode reserves zero HBM for any vision tower buffer.
+# harm vis_host_reserves_no_hbm: reserving device memory when vision runs on the host would waste GiB of HBM needed for context and lanes.
+94aec3e00f72902f  vis_host_work_covers_linear  law vis_host_work_covers_linear : for + n : Nat for + pb : Nat for + fb : Nat for + eb : Nat for + pa : Nat { Nat.is_le ( Nat.add ( Nat.add ( Nat.add ( Nat.mul ( n , pb ) , fb ) , Bool.pick ( Nat , Nat.is_eq ( Nat.mod ( Nat.add ( Nat.mul ( n , pb ) , fb ) , pa ) , 0n ) , 0n , Nat.sub ( pa , Nat.mod ( Nat.add ( Nat.mul ( n , pb ) , fb ) , pa ) ) ) ) , eb ) , vis_host_work_bytes ( n , pb , fb , eb , pa ) ) == True { } : Bool }
+# promise vis_host_work_covers_linear: host working memory covers the page_align-rounded linear slab (n * per_patch + fixed) plus output embeddings.
+# harm vis_host_work_covers_linear: under-counting any component or dropping huge-page slab rounding could admit an image whose mapped slab exceeds the budget.
+30623b0cc9531697  vis_host_work_linear_bound  law vis_host_work_linear_bound : for + n : Nat for + pb : Nat for + fb : Nat for + eb : Nat for + pa : Nat { Nat.is_le ( vis_host_work_bytes ( n , pb , fb , eb , pa ) , Nat.add ( Nat.add ( Nat.mul ( n , pb ) , Nat.add ( fb , eb ) ) , pa ) ) == True { } : Bool }
+# promise vis_host_work_linear_bound: host working memory stays linear in patch count, within at most one page_align quantum above n * per_patch + fixed + emb.
+# harm vis_host_work_linear_bound: quadratic working memory growth would cap large images unnecessarily and reject images that fit with tiled attention.
 73ee8edd604e0b3e  vis_pixel_cap_le_model  law vis_pixel_cap_le_model : for + mx : Nat for + tp : Nat for + ps : Nat { Nat.is_le ( vis_pixel_cap ( mx , tp , ps ) , mx ) == True { } : Bool }
 2288b811fd20aa18  vis_pixel_cap_le_tower  law vis_pixel_cap_le_tower : for + mx : Nat for + tp : Nat for + ps : Nat { Nat.is_le ( vis_pixel_cap ( mx , tp , ps ) , Nat.mul ( tp , ps ) ) == True { } : Bool }
 96dfc9ae72184595  vis_plain_decode_always_ok  law vis_plain_decode_always_ok : { vis_drafter_ok ( VdNone { } ) == True { } : Bool }
