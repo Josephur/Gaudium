@@ -2620,6 +2620,25 @@ fn mtp_slot_addr(eng: &Inkling2Engine, lane: usize, name: &str) -> u64 {
     }
 }
 
+fn emit_mtp_verified_block(run: &mut Run, accepted_toks: &[i32]) -> u64 {
+    run.observe_cancel();
+    if run.done() {
+        return 0;
+    }
+    let mut emitted = 0u64;
+    for &tok in accepted_toks {
+        if run.budget.remaining() == 0 {
+            break;
+        }
+        emitted += 1;
+        run.emit(tok);
+        if run.done() {
+            break;
+        }
+    }
+    emitted
+}
+
 fn step_mtp_group(
     eng: &mut Inkling2Engine,
     runs: &mut [Option<Run>],
@@ -2849,21 +2868,10 @@ fn step_mtp_group(
         run.accepted += accepted as u64;
         total_drafted += draft_cnt as u64;
         total_accepted += accepted as u64;
-        let mut emitted = 0u64;
-        for &tok in &got_slot[..=accepted] {
-            if run.budget.remaining() == 0 {
-                break;
-            }
-            emitted += 1;
-            run.emit(tok);
-            if run.done() {
-                break;
-            }
-        }
+        let emitted = emit_mtp_verified_block(run, &got_slot[..=accepted]);
         total_emitted += emitted;
         run.cursor = ln_lane_cursor_next(run.cursor, emitted, (accepted + 1) as u64);
         run.steps += 1;
-        run.observe_cancel();
         let rt = eng.lanes.as_ref().expect("lanes");
         if rt.active == lane {
             eng.mtp_mut().fidx = run.fidx;
@@ -3499,21 +3507,21 @@ mod tests {
             }
         }
 
-        // Verified gate rules and resume bounds
+        // Verified capability-boundary gate rules and Rust flag/drafter pins
+        use super::{inkling2_drafter_lane_safe, inkling2_single_stream_only};
         use crate::verified::DraftKind;
-        assert!(ikl_lanes_ok(true, false, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, true));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDFlash2, true));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDSpine, true));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkOther, true));
-        assert!(!ikl_lanes_ok(true, true, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, true, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, true, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 4, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, true, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(false, false, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(false, false, false, false, 0, false, true, DraftKind::DkMtp, true));
+        assert!(ikl_lanes_ok(true, false, false, false));
+        assert!(ikl_lanes_ok(true, false, true, true));
+        assert!(!ikl_lanes_ok(true, false, true, false));
+        assert!(!ikl_lanes_ok(true, true, false, false));
+        assert!(!ikl_lanes_ok(false, false, false, false));
+        assert!(!ikl_lanes_ok(false, false, true, true));
+        assert!(!inkling2_drafter_lane_safe(Some(DraftKind::DkMtp), false));
+        assert!(!inkling2_drafter_lane_safe(Some(DraftKind::DkDFlash2), true));
+        assert!(!inkling2_drafter_lane_safe(Some(DraftKind::DkDSpine), true));
+        assert!(!inkling2_drafter_lane_safe(Some(DraftKind::DkOther), true));
+        assert!(inkling2_drafter_lane_safe(Some(DraftKind::DkMtp), true));
+        assert!(inkling2_single_stream_only(false, false, false, 0, false, true));
 
         // Zero global-KV sliding-only model keeps `kv_arena_bytes == 0` with exact arena conservation.
         let mut sliding_only = super::super::tests::mini();
@@ -3794,5 +3802,65 @@ mod tests {
         assert!(needs_serial_fallback(false, true));
         assert!(!needs_serial_fallback(true, false));
         assert!(!needs_serial_fallback(true, true));
+    }
+
+    #[test]
+    fn batched_mtp_cancel_skips_token_emission_and_sets_done() {
+        let make_run = |cancel: Arc<AtomicBool>,
+                        stream: std::sync::Arc<std::sync::Mutex<Vec<i32>>>| Run {
+            id: 1,
+            params: crate::engine::GenParams {
+                stop_on_eos: true,
+                ..crate::engine::GenParams::default()
+            },
+            cancel,
+            out: Box::new(move |ev| {
+                if let LaneOut::Token(tok) = ev {
+                    stream.lock().unwrap().push(tok);
+                }
+            }),
+            exclusive: false,
+            prompt_len: 4,
+            budget: SequenceBudget::admit(4, Some(4), 512).unwrap(),
+            eos: vec![99],
+            cursor: 4,
+            cur_tok: 10,
+            sampled: false,
+            generated: Vec::new(),
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            reused: 0,
+            prefix_common: 0,
+            fidx: 0,
+            drafted: 0,
+            accepted: 0,
+            used_mtp: true,
+        };
+
+        // Case 1: Cancelled before emission -> 0 tokens emitted, stream empty, done=true.
+        let cancel_on = Arc::new(AtomicBool::new(true));
+        let stream1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r1 = make_run(cancel_on, std::sync::Arc::clone(&stream1));
+        assert_eq!(emit_mtp_verified_block(&mut r1, &[11, 12, 13]), 0);
+        assert!(r1.stopped_by_cancel);
+        assert!(r1.done());
+        assert!(r1.generated.is_empty());
+        assert!(stream1.lock().unwrap().is_empty());
+
+        // Case 2: Uncancelled -> emits accepted block cleanly and stops at EOS.
+        let cancel_off = Arc::new(AtomicBool::new(false));
+        let stream2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r2 = make_run(cancel_off, std::sync::Arc::clone(&stream2));
+        assert_eq!(emit_mtp_verified_block(&mut r2, &[21, 99, 23]), 2);
+        assert!(!r2.stopped_by_cancel);
+        assert!(r2.stopped_by_eos);
+        assert!(r2.done());
+        assert_eq!(r2.generated, vec![21, 99]);
+        assert_eq!(&*stream2.lock().unwrap(), &[21, 99]);
     }
 }

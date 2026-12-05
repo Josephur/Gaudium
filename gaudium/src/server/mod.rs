@@ -1773,14 +1773,15 @@ fn served_lanes_with_opts(
         .find(|(k, _)| k == id)
         .map_or(&defaults, |(_, o)| o);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
-    let (step_prefill, verify_check, dump_on) = if spec.family == ModelFamily::Inkling2 {
+    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
         (
             crate::engine::inkling2::step_prefill_from_env(),
             crate::engine::inkling2::verify_check_from_env(),
             crate::engine::inkling2::dump_dir_from_env().is_some(),
+            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
         )
     } else {
-        (false, 0, false)
+        (false, 0, false, false)
     };
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
@@ -1796,6 +1797,7 @@ fn served_lanes_with_opts(
         step_prefill,
         verify_check,
         dump_on,
+        mtp_dump_on,
         draft_kind,
     };
     let engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
@@ -1806,8 +1808,10 @@ fn served_lanes_with_opts(
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
     let why = (cfg.parallel > 1 && n <= 1).then_some(
-        if spec.family == ModelFamily::Inkling2 && (step_prefill || verify_check > 0 || dump_on) {
-            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, or GAUDIUM_IK_DUMP requires one lane"
+        if spec.family == ModelFamily::Inkling2
+            && (step_prefill || verify_check > 0 || dump_on || mtp_dump_on)
+        {
+            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
         } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.is_moe() {

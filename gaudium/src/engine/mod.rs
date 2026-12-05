@@ -551,6 +551,8 @@ pub struct MoeLanes {
     pub verify_check: u64,
     /// `GAUDIUM_IK_DUMP` debug tensor dump directory configured.
     pub dump_on: bool,
+    /// `GAUDIUM_IK_MTP_DUMP` debug drafter dump directory configured.
+    pub mtp_dump_on: bool,
     /// Configured drafter kind (`None` when K=0).
     pub draft_kind: Option<crate::verified::DraftKind>,
 }
@@ -562,21 +564,20 @@ pub struct MoeLanes {
 /// `Packed`/`Hot` caches without host slots).
 pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
     if spec.family == ModelFamily::Inkling2 {
-        use crate::verified::{ikl_lanes_ok, DraftKind, LaneDrafter};
+        use crate::engine::inkling2::{inkling2_drafter_lane_safe, inkling2_single_stream_only};
+        use crate::verified::{ikl_lanes_ok, LaneDrafter};
         let has_drafter = moe.draft_kind.is_some() || !matches!(d, LaneDrafter::LdNone);
-        let kind = moe.draft_kind.unwrap_or(DraftKind::DkOther);
-        let mtp_batches = matches!(d, LaneDrafter::LdBatched);
-        return ikl_lanes_ok(
-            moe.asked,
+        let single_stream_only = inkling2_single_stream_only(
             moe.fp8_calibrate,
             moe.draft_fp8_calibrate,
             moe.step_prefill,
             moe.verify_check,
             moe.dump_on,
-            has_drafter,
-            kind,
-            mtp_batches,
+            moe.mtp_dump_on,
         );
+        let mtp_batches = matches!(d, LaneDrafter::LdBatched);
+        let drafter_lane_safe = inkling2_drafter_lane_safe(moe.draft_kind, mtp_batches);
+        return ikl_lanes_ok(moe.asked, single_stream_only, has_drafter, drafter_lane_safe);
     }
     matches!(
         spec.family,
@@ -872,6 +873,10 @@ mod tests {
                 },
                 MoeLanes {
                     dump_on: true,
+                    ..asked
+                },
+                MoeLanes {
+                    mtp_dump_on: true,
                     ..asked
                 },
             ] {

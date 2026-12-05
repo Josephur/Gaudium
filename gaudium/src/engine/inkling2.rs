@@ -117,6 +117,36 @@ pub fn dump_dir_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("GAUDIUM_IK_DUMP").map(std::path::PathBuf::from)
 }
 
+/// Returns `GAUDIUM_IK_MTP_DUMP` if set in the environment.
+pub fn mtp_dump_dir_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("GAUDIUM_IK_MTP_DUMP").map(std::path::PathBuf::from)
+}
+
+/// Whether any single-stream-only Inkling 2 calibration, debug, or tensor-dump mode is active.
+pub fn inkling2_single_stream_only(
+    fp8_calibrate: bool,
+    draft_fp8_calibrate: bool,
+    step_prefill: bool,
+    verify_check: u64,
+    dump_on: bool,
+    mtp_dump_on: bool,
+) -> bool {
+    fp8_calibrate
+        || draft_fp8_calibrate
+        || step_prefill
+        || verify_check > 0
+        || dump_on
+        || mtp_dump_on
+}
+
+/// Whether an Inkling 2 drafter configuration has lane-safe batched graphs.
+pub fn inkling2_drafter_lane_safe(
+    draft_kind: Option<crate::verified::DraftKind>,
+    mtp_batches: bool,
+) -> bool {
+    matches!(draft_kind, Some(crate::verified::DraftKind::DkMtp)) && mtp_batches
+}
+
 /// Whether `spec`'s MoE dimensions fit the Inkling 2 routed expert kernels and fit in u64 pools.
 pub fn inkling2_routed_ok(spec: &ModelSpec) -> bool {
     if !crate::verified::ikr_dims_valid(
@@ -2677,6 +2707,7 @@ impl Inkling2Engine {
             .and_then(|v| v.parse::<usize>().ok());
         let step_prefill = step_prefill_from_env();
         let dump_dir = dump_dir_from_env();
+        let mtp_dump_dir = mtp_dump_dir_from_env();
         // Debug: after a greedy request, its tokens are run again in passes of this many rows and
         // every row's logits are compared with the one-row step's, bit for bit.
         let verify_check = verify_check_from_env();
@@ -2738,33 +2769,29 @@ impl Inkling2Engine {
 
         let lanes_n = cfg.lanes.max(1).min(crate::engine::MAX_LANES) as usize;
         let has_drafter = spec_cfg.is_some();
-        let draft_kind = spec_cfg
-            .as_ref()
-            .map_or(crate::verified::DraftKind::DkOther, |sc| sc.method.lane_kind());
-        let mtp_batches = mtp_cfg.is_some();
+        let draft_kind = spec_cfg.as_ref().map(|sc| sc.method.lane_kind());
+        let single_stream_only = inkling2_single_stream_only(
+            cfg.fp8_calibrate,
+            cfg.step.draft_fp8_calibrate.is_some(),
+            step_prefill,
+            verify_check,
+            dump_dir.is_some(),
+            mtp_dump_dir.is_some(),
+        );
+        let drafter_lane_safe = inkling2_drafter_lane_safe(draft_kind, mtp_cfg.is_some());
         if lanes_n > 1
             && !crate::verified::ikl_lanes_ok(
                 cfg.moe_lanes,
-                cfg.fp8_calibrate,
-                cfg.step.draft_fp8_calibrate.is_some(),
-                step_prefill,
-                verify_check,
-                dump_dir.is_some(),
+                single_stream_only,
                 has_drafter,
-                draft_kind,
-                mtp_batches,
+                drafter_lane_safe,
             )
         {
             return Err(if !cfg.moe_lanes {
                 "Inkling 2: --parallel > 1 was disabled for this model by --moe-lanes <id>=off"
                     .into()
-            } else if cfg.fp8_calibrate
-                || cfg.step.draft_fp8_calibrate.is_some()
-                || step_prefill
-                || verify_check > 0
-                || dump_dir.is_some()
-            {
-                "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, or GAUDIUM_IK_DUMP".into()
+            } else if single_stream_only {
+                "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP".into()
             } else {
                 "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
             });
@@ -6178,17 +6205,39 @@ mod tests {
 
     #[test]
     fn ikl_lanes_ok_enforces_serial_debug_and_drafter_kind() {
+        use super::{inkling2_drafter_lane_safe, inkling2_single_stream_only};
         use crate::verified::{ikl_lanes_ok, DraftKind};
-        assert!(ikl_lanes_ok(true, false, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, true));
-        assert!(!ikl_lanes_ok(false, false, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, true, false, false, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, true, false, 0, false, true, DraftKind::DkMtp, true));
-        assert!(!ikl_lanes_ok(true, false, false, true, 0, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 2, false, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, true, false, DraftKind::DkOther, false));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDFlash2, true));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkDSpine, true));
-        assert!(!ikl_lanes_ok(true, false, false, false, 0, false, true, DraftKind::DkMtp, false));
+        assert!(ikl_lanes_ok(true, false, false, false));
+        assert!(ikl_lanes_ok(true, false, false, true));
+        assert!(ikl_lanes_ok(true, false, true, true));
+        assert!(!ikl_lanes_ok(false, false, false, false));
+        assert!(!ikl_lanes_ok(true, true, false, false));
+        assert!(!ikl_lanes_ok(true, true, true, true));
+        assert!(!ikl_lanes_ok(true, false, true, false));
+
+        // Pin currently unsupported Inkling 2 single-stream flags and drafters in Rust.
+        assert!(!inkling2_single_stream_only(false, false, false, 0, false, false));
+        for single in [
+            inkling2_single_stream_only(true, false, false, 0, false, false),
+            inkling2_single_stream_only(false, true, false, 0, false, false),
+            inkling2_single_stream_only(false, false, true, 0, false, false),
+            inkling2_single_stream_only(false, false, false, 2, false, false),
+            inkling2_single_stream_only(false, false, false, 0, true, false),
+            inkling2_single_stream_only(false, false, false, 0, false, true),
+        ] {
+            assert!(single);
+            assert!(!ikl_lanes_ok(true, single, false, false));
+            assert!(!ikl_lanes_ok(true, single, true, true));
+        }
+        assert!(inkling2_drafter_lane_safe(Some(DraftKind::DkMtp), true));
+        for unsafe_drafter in [
+            inkling2_drafter_lane_safe(Some(DraftKind::DkMtp), false),
+            inkling2_drafter_lane_safe(Some(DraftKind::DkDFlash2), true),
+            inkling2_drafter_lane_safe(Some(DraftKind::DkDSpine), true),
+            inkling2_drafter_lane_safe(Some(DraftKind::DkOther), true),
+        ] {
+            assert!(!unsafe_drafter);
+            assert!(!ikl_lanes_ok(true, false, true, unsafe_drafter));
+        }
     }
 }

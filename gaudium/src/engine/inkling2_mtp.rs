@@ -1517,7 +1517,7 @@ impl MtpState {
             blk_samp: BTreeMap::new(),
             fidx: 0,
             stats: MtpStats::default(),
-            dump_dir: std::env::var_os("GAUDIUM_IK_MTP_DUMP").map(std::path::PathBuf::from),
+            dump_dir: super::mtp_dump_dir_from_env(),
             calib: None,
         }
     }

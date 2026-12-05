@@ -104,32 +104,17 @@ def ikl_batch_routed_rows_ok(+k: Nat, +total_rows: Nat, +cap: Nat) -> Bool:
     Bool.or(Nat.is_eq(k, 0n), Nat.is_le(total_rows, Nat.div(pair_cap, k)))
   )
 
-# Whether the configured drafter kind is Inkling 2's native MTP head (`DkMtp`).
-def ikl_draft_is_mtp(k: LN.DraftKind) -> Bool:
-  match k:
-    case LN.DkDSpine{}: False{}
-    case LN.DkDFlash2{}: False{}
-    case LN.DkMtp{}: True{}
-    case LN.DkOther{}: False{}
-
 # Whether an Inkling 2 load may serve multiple parallel lanes: requires lane admission enabled
-# (`asked == True`), none of the single-stream calibration/debug modes (`fp8_cal`,
-# `draft_fp8_cal`, `step_prefill`, `verify_check > 0`, `dump_on`), always for plain K=0 decode
-# (`has_drafter == False`), and for speculative decode only when the drafter is Inkling 2's
-# native MTP head (`kind == DkMtp`) with its batched graphs active (`mtp_batches == True`).
+# (`asked == True`), no active single-stream-only mode (`single_stream_only == False`), and
+# either plain K=0 decode (`has_drafter == False`) or a lane-safe drafter
+# (`drafter_lane_safe == True`).
 def ikl_lanes_ok(
   asked: Bool,
-  fp8_cal: Bool,
-  draft_fp8_cal: Bool,
-  step_prefill: Bool,
-  +verify_check: Nat,
-  dump_on: Bool,
+  single_stream_only: Bool,
   has_drafter: Bool,
-  kind: LN.DraftKind,
-  mtp_batches: Bool
+  drafter_lane_safe: Bool
 ) -> Bool:
-  +serial_only = Bool.or(fp8_cal, Bool.or(draft_fp8_cal, Bool.or(step_prefill, Bool.or(Nat.is_gt(verify_check, 0n), dump_on))))
-  Bool.and(asked, Bool.and(Bool.not(serial_only), Bool.or(Bool.not(has_drafter), Bool.and(ikl_draft_is_mtp(kind), mtp_batches))))
+  Bool.and(asked, Bool.and(Bool.not(single_stream_only), Bool.or(Bool.not(has_drafter), drafter_lane_safe)))
 
 # Whether the engine is poisoned after a post-error stream drain attempt (`drain_ok == False`
 # permanently poisons an engine instance until it is dropped).
@@ -807,6 +792,38 @@ def iklp_le_min_add_succ_false.go(+rl: Nat, +gap: Nat, +rs: Nat, b: Bool, eb: {N
 def iklp_le_min_add_succ_false(+rl: Nat, +gap: Nat, +rs: Nat) -> {Nat.is_le(Nat.add(rl, 1n+gap), Nat.min(rs, rl)) == False{} : Bool}:
   iklp_le_min_add_succ_false.go(rl, gap, rs, Nat.is_le(Nat.add(rl, 1n+gap), Nat.min(rs, rl)), {==})
 
+def iklp_add_succ_gt0(+m: Nat, +extra: Nat) -> {Nat.is_gt(Nat.add(m, 1n+extra), 0n) == True{} : Bool}:
+  match m:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def iklp_sub_self(+n: Nat) -> {Nat.sub(n, n) == 0n : Nat}:
+  match n:
+    case 0n: {==}
+    case 1n+np:
+      iklp_sub_self(np)
+
+# promise: an eligible prompt matching at least `min_rows` held rows with zero overwrite past the match point and positive ring slack resumes (`IrLive` or `IrSnap`) rather than forcing `IrFresh`.
+# harm: a degenerate resume rule that always returns `IrFresh` silently disables prefix caching across lanes.
+# catches: ikl_pick_resume always returns IrFresh{}
+law ikl_pick_resume_admits_eligible:
+  for so: Bool
+  for +m: Nat
+  for +extra: Nat
+  for +slp: Nat
+  {Bool.or(
+    R.ikr_is_live(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), 1n+slp)),
+    R.ikr_is_snap(ikl_pick_resume(so, m, Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), Nat.add(m, 1n+extra), 1n+slp))
+  ) == True{} : Bool}
+
+def ikl_pick_resume_admits_eligible(so, m, extra, slp):
+  +r = Nat.add(m, 1n+extra)
+  +hm = L.nat_add_le_r(m, 1n+extra)
+  %Equal.sym(Bool, Nat.is_le(m, r), True{}, hm) : {Bool.or(R.ikr_is_live(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r, 1n+slp)), R.ikr_is_snap(R.ikr_pick(Bool.pick(Nat, _, r, 0n), r, Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r, 1n+slp))) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_gt(r, 0n), True{}, iklp_add_succ_gt0(m, extra)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Bool.and(_, Nat.is_le(Nat.sub(r, r), 1n+slp)), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp)))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.sub(r, r), 0n, iklp_sub_self(r)) : {Bool.or(R.ikr_is_live(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp))), R.ikr_is_snap(R.ikr_pick_if(Nat.is_le(_, 1n+slp), R.ikr_usable(R.ikr_snap_rows(Bool.pick(Nat, Bool.and(so, Nat.is_le(m, Nat.min(r, r))), r, 0n), r), r, 1n+slp)))) == True{} : Bool}
+  {==}
+
 # promise: when shared prefix overlap is strictly below min_rows, resume selection always chooses fresh prefill from position 0 regardless of snap_on or ring slack.
 # harm: a min_rows policy threshold is ignored or bypassed so tiny overlaps falsely resume card state instead of prefilling fresh.
 # catches: min_rows threshold ignored in ikl_pick_resume
@@ -852,236 +869,64 @@ law ikl_batch_routed_rows_exact:
 def ikl_batch_routed_rows_exact(k, r, cap):
   iklp_plan_len_dec(k, r, cap, Nat.is_le(1n, cap), {==})
 
-def iklp_or_true_r(b: Bool) -> {True{} == Bool.or(b, True{}) : Bool}:
-  Equal.sym(Bool, Bool.or(b, True{}), True{}, G.g_bool_or_true_r(b))
+# promise: non-calibrating plain K=0 Inkling 2 loads without single-stream-only modes or --moe-lanes opt-out allow multiple parallel lanes regardless of drafter_lane_safe.
+# harm: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.
+# catches: ikl_lanes_ok returns False{} unconditionally or requires drafter_lane_safe when has_drafter is False{}
+law ikl_lanes_allows_plain_k0:
+  for dls: Bool
+  {ikl_lanes_ok(True{}, False{}, False{}, dls) == True{} : Bool}
 
-def iklp_and_false_r(b: Bool) -> {False{} == Bool.and(b, False{}) : Bool}:
-  Equal.sym(Bool, Bool.and(b, False{}), False{}, G.g_bool_and_false_r(b))
+def ikl_lanes_allows_plain_k0(dls):
+  {==}
 
-def iklp_lanes_false_if_not_serial(asked: Bool, rest: Bool) -> {Bool.and(asked, Bool.and(False{}, rest)) == False{} : Bool}:
+# promise: non-calibrating Inkling 2 loads with a lane-safe drafter and without single-stream-only modes allow multiple parallel lanes.
+# harm: batched lane-safe speculative Inkling 2 decode is needlessly blocked from parallel lanes.
+# catches: ikl_lanes_ok requires Bool.not(has_drafter) unconditionally and blocks lane-safe drafters
+law ikl_lanes_allows_lane_safe_drafter:
+  {ikl_lanes_ok(True{}, False{}, True{}, True{}) == True{} : Bool}
+
+def ikl_lanes_allows_lane_safe_drafter():
+  {==}
+
+# promise: loads opting out via --moe-lanes off refuse multiple parallel lanes regardless of single-stream flags or drafter safety.
+# harm: bypassing asked allows multi-lane HBM allocation and serving when single-lane execution was explicitly configured.
+# catches: asked check omitted in ikl_lanes_ok (returns True{} when asked is False{})
+law ikl_lanes_refuses_unasked:
+  for sso: Bool
+  for hd: Bool
+  for dls: Bool
+  {ikl_lanes_ok(False{}, sso, hd, dls) == False{} : Bool}
+
+def ikl_lanes_refuses_unasked(sso, hd, dls):
+  {==}
+
+# promise: loads with an active single-stream-only mode refuse multiple parallel lanes.
+# harm: multi-lane execution runs past single-stream calibration/debug/dump modes that lack lane isolation.
+# catches: single_stream_only guard omitted in ikl_lanes_ok
+law ikl_lanes_refuses_single_stream_mode:
+  for asked: Bool
+  for hd: Bool
+  for dls: Bool
+  {ikl_lanes_ok(asked, True{}, hd, dls) == False{} : Bool}
+
+def ikl_lanes_refuses_single_stream_mode(asked, hd, dls):
   match asked:
     case True{}: {==}
     case False{}: {==}
 
-def iklp_lanes_false_if_right_false(asked: Bool, ser: Bool, b: Bool, hb: {b == False{} : Bool}) -> {Bool.and(asked, Bool.and(Bool.not(ser), Bool.or(False{}, b))) == False{} : Bool}:
-  match asked:
-    case True{}:
-      %Equal.sym(Bool, b, False{}, hb) : {Bool.and(True{}, Bool.and(Bool.not(ser), Bool.or(False{}, _))) == False{} : Bool}
-      G.g_bool_and_false_r(Bool.not(ser))
-    case False{}:
-      {==}
-
-# promise: non-calibrating plain K=0 Inkling 2 loads without debug flags or --moe-lanes opt-out allow multiple parallel lanes.
-# harm: plain K=0 Inkling 2 decode is needlessly blocked from parallel lanes.
-# catches: ikl_lanes_ok returns False{} unconditionally or refuses K=0 when mtp_batches is False{}
-law ikl_lanes_allows_plain_k0:
-  for k: LN.DraftKind
-  for b: Bool
-  {ikl_lanes_ok(True{}, False{}, False{}, False{}, 0n, False{}, False{}, k, b) == True{} : Bool}
-
-def ikl_lanes_allows_plain_k0(k, b):
-  {==}
-
-# promise: non-calibrating Inkling 2 loads with batched native MTP graphs and without debug flags allow multiple parallel lanes.
-# harm: batched MTP Inkling 2 decode is needlessly blocked from parallel lanes.
-# catches: ikl_lanes_ok requires Bool.not(has_drafter) unconditionally and blocks batched MTP
-law ikl_lanes_allows_batched_mtp:
-  {ikl_lanes_ok(True{}, False{}, False{}, False{}, 0n, False{}, True{}, LN.DkMtp{}, True{}) == True{} : Bool}
-
-def ikl_lanes_allows_batched_mtp():
-  {==}
-
-# promise: loads opting out via --moe-lanes off refuse multiple parallel lanes regardless of flags or drafter.
-# harm: bypassing asked allows multi-lane HBM allocation and serving when single-lane execution was explicitly configured.
-# catches: asked check omitted in ikl_lanes_ok (returns True{} when asked is False{})
-law ikl_lanes_refuses_unasked:
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(False{}, fc, dfc, sp, vc, dp, hd, k, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_unasked(fc, dfc, sp, vc, dp, hd, k, mb):
-  {==}
-
-# promise: loads running target FP8 calibration refuse multiple parallel lanes.
-# harm: multi-lane execution corrupts shared FP8 calibration accumulators.
-# catches: fp8_cal guard omitted in ikl_lanes_ok
-law ikl_lanes_refuses_fp8_cal:
+# promise: loads configured with a drafter whose lane safety flag is False refuse multiple parallel lanes.
+# harm: admitting parallel lanes without a lane-safe drafter dispatches single-stream drafter paths across active lanes.
+# catches: drafter_lane_safe guard omitted in ikl_lanes_ok
+law ikl_lanes_refuses_unsafe_drafter:
   for asked: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(asked, True{}, dfc, sp, vc, dp, hd, k, mb) == False{} : Bool}
+  for sso: Bool
+  {ikl_lanes_ok(asked, sso, True{}, False{}) == False{} : Bool}
 
-def ikl_lanes_refuses_fp8_cal(asked, dfc, sp, vc, dp, hd, k, mb):
-  iklp_lanes_false_if_not_serial(asked, Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))
-
-# promise: loads running drafter FP8 calibration refuse multiple parallel lanes.
-# harm: multi-lane execution corrupts shared drafter FP8 calibration state.
-# catches: draft_fp8_cal guard omitted in ikl_lanes_ok
-law ikl_lanes_refuses_draft_fp8_cal:
-  for asked: Bool
-  for fc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, True{}, sp, vc, dp, hd, k, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_draft_fp8_cal(asked, fc, sp, vc, dp, hd, k, mb):
-  %iklp_or_true_r(fc) : {Bool.and(asked, Bool.and(Bool.not(_), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  iklp_lanes_false_if_not_serial(asked, Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))
-
-# promise: loads with GAUDIUM_IK_STEP_PREFILL enabled refuse multiple parallel lanes.
-# harm: step-prefill debug mode reads and writes single-stream buffers unsupported in parallel lanes.
-# catches: step_prefill guard omitted in ikl_lanes_ok
-law ikl_lanes_refuses_step_prefill:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for +vc: Nat
-  for dp: Bool
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, True{}, vc, dp, hd, k, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_step_prefill(asked, fc, dfc, vc, dp, hd, k, mb):
-  %iklp_or_true_r(dfc) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, _)), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(fc) : {Bool.and(asked, Bool.and(Bool.not(_), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  iklp_lanes_false_if_not_serial(asked, Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))
-
-# promise: loads with GAUDIUM_IK_VERIFY_CHECK active (> 0) refuse multiple parallel lanes.
-# harm: logit-equivalence verification checks single-stream buffers skipped by parallel lanes.
-# catches: verify_check > 0 guard omitted in ikl_lanes_ok
-law ikl_lanes_refuses_verify_check:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vp: Nat
-  for dp: Bool
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, sp, 1n+vp, dp, hd, k, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_verify_check(asked, fc, dfc, sp, vp, dp, hd, k, mb):
-  %iklp_or_true_r(sp) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, Bool.or(dfc, _))), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(dfc) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, _)), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(fc) : {Bool.and(asked, Bool.and(Bool.not(_), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  iklp_lanes_false_if_not_serial(asked, Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))
-
-# promise: loads with GAUDIUM_IK_DUMP enabled refuse multiple parallel lanes so tensor dumps always run.
-# harm: admitting parallel lanes with GAUDIUM_IK_DUMP set silently skips step tensor dumping.
-# catches: dump_on guard omitted in ikl_lanes_ok
-law ikl_lanes_refuses_dump:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for hd: Bool
-  for k: LN.DraftKind
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, sp, vc, True{}, hd, k, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_dump(asked, fc, dfc, sp, vc, hd, k, mb):
-  %iklp_or_true_r(Nat.is_gt(vc, 0n)) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, Bool.or(dfc, Bool.or(sp, _)))), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(sp) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, Bool.or(dfc, _))), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(dfc) : {Bool.and(asked, Bool.and(Bool.not(Bool.or(fc, _)), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  %iklp_or_true_r(fc) : {Bool.and(asked, Bool.and(Bool.not(_), Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))) == False{} : Bool}
-  iklp_lanes_false_if_not_serial(asked, Bool.or(Bool.not(hd), Bool.and(ikl_draft_is_mtp(k), mb)))
-
-# promise: Inkling 2 loads with a drafter whose batched MTP graphs are inactive refuse multiple parallel lanes.
-# harm: admitting parallel lanes without batched MTP graphs dispatches single-stream recipes across active lanes.
-# catches: mtp_batches check dropped in ikl_lanes_ok (allows drafter when mtp_batches is False{})
-law ikl_lanes_refuses_unbatched_mtp:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for k: LN.DraftKind
-  {ikl_lanes_ok(asked, fc, dfc, sp, vc, dp, True{}, k, False{}) == False{} : Bool}
-
-def iklp_unbatched_mtp_go(asked: Bool, ser: Bool, k: LN.DraftKind) -> {Bool.and(asked, Bool.and(Bool.not(ser), Bool.or(False{}, Bool.and(ikl_draft_is_mtp(k), False{})))) == False{} : Bool}:
-  match k:
-    case LN.DkDSpine{}:
-      iklp_lanes_false_if_right_false(asked, ser, False{}, {==})
-    case LN.DkDFlash2{}:
-      iklp_lanes_false_if_right_false(asked, ser, False{}, {==})
-    case LN.DkMtp{}:
-      iklp_lanes_false_if_right_false(asked, ser, False{}, {==})
-    case LN.DkOther{}:
-      iklp_lanes_false_if_right_false(asked, ser, False{}, {==})
-
-def ikl_lanes_refuses_unbatched_mtp(asked, fc, dfc, sp, vc, dp, k):
-  +ser = Bool.or(fc, Bool.or(dfc, Bool.or(sp, Bool.or(Nat.is_gt(vc, 0n), dp))))
-  iklp_unbatched_mtp_go(asked, ser, k)
-
-# promise: Inkling 2 loads configured with a DFlash2 drafter refuse multiple parallel lanes even when mtp_batches is True.
-# harm: advertising lanes for a DFlash2 drafter disagrees with Inkling 2 loader refusal.
-# catches: ikl_draft_is_mtp returns True{} for DkDFlash2{}
-law ikl_lanes_refuses_dflash2:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, sp, vc, dp, True{}, LN.DkDFlash2{}, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_dflash2(asked, fc, dfc, sp, vc, dp, mb):
-  +ser = Bool.or(fc, Bool.or(dfc, Bool.or(sp, Bool.or(Nat.is_gt(vc, 0n), dp))))
-  iklp_lanes_false_if_right_false(asked, ser, Bool.and(False{}, mb), {==})
-
-# promise: Inkling 2 loads configured with a DSpine drafter refuse multiple parallel lanes even when mtp_batches is True.
-# harm: advertising lanes for a DSpine drafter disagrees with Inkling 2 loader refusal.
-# catches: ikl_draft_is_mtp returns True{} for DkDSpine{}
-law ikl_lanes_refuses_dspine:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, sp, vc, dp, True{}, LN.DkDSpine{}, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_dspine(asked, fc, dfc, sp, vc, dp, mb):
-  +ser = Bool.or(fc, Bool.or(dfc, Bool.or(sp, Bool.or(Nat.is_gt(vc, 0n), dp))))
-  iklp_lanes_false_if_right_false(asked, ser, Bool.and(False{}, mb), {==})
-
-# promise: Inkling 2 loads configured with an external or oracle drafter (DkOther) refuse multiple parallel lanes.
-# harm: advertising lanes for an unsupported drafter causes registration/loader mismatch.
-# catches: ikl_draft_is_mtp returns True{} for DkOther{}
-law ikl_lanes_refuses_other_drafter:
-  for asked: Bool
-  for fc: Bool
-  for dfc: Bool
-  for sp: Bool
-  for +vc: Nat
-  for dp: Bool
-  for mb: Bool
-  {ikl_lanes_ok(asked, fc, dfc, sp, vc, dp, True{}, LN.DkOther{}, mb) == False{} : Bool}
-
-def ikl_lanes_refuses_other_drafter(asked, fc, dfc, sp, vc, dp, mb):
-  +ser = Bool.or(fc, Bool.or(dfc, Bool.or(sp, Bool.or(Nat.is_gt(vc, 0n), dp))))
-  iklp_lanes_false_if_right_false(asked, ser, Bool.and(False{}, mb), {==})
+def ikl_lanes_refuses_unsafe_drafter(asked, sso):
+  match asked sso:
+    case True{} False{}: {==}
+    case True{} True{}: {==}
+    case False{} _: {==}
 
 # promise: an engine that was already poisoned stays poisoned even if a later check passes drain_ok=True.
 # harm: clearing prior drain failure permits reuse of a device context with unknown in-flight launches.
