@@ -2206,6 +2206,69 @@ pub struct Inkling2Engine {
     dev: HpuDevice,
 }
 
+impl Drop for Inkling2Engine {
+    fn drop(&mut self) {
+        if self.lanes.as_ref().is_some_and(|rt| rt.drain_failed) && self.dev.sync_all().is_err() {
+            eprintln!(
+                "[gaudium] warning: Inkling2Engine dropping with undrained streams; preserving HBM allocations and leaking pinned host staging buffers until device release"
+            );
+            self.stage_io.leak_for_device_teardown();
+            if let Some(v) = self.vision.as_mut() {
+                v.leak_pinned_for_device_teardown();
+            }
+            self.dev.mark_undrained();
+        }
+    }
+}
+
+fn finalize_multilane_plan(
+    dims: &IkDims,
+    plan: &IkPlan,
+    max_ctx: u64,
+    max_chunks: u64,
+    ws_bytes: u64,
+    vision: Option<&vision::IkVision>,
+    mtp: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
+    samp_ready: bool,
+    step_rows: u64,
+    lanes_n: usize,
+    init_snap_on: bool,
+    usable_opt: Option<u64>,
+) -> Result<(lanes::IkLanePlan, bool), String> {
+    let lp = lanes::IkLanePlan::try_build(
+        dims,
+        plan,
+        max_ctx,
+        max_chunks,
+        ws_bytes,
+        vision,
+        mtp,
+        samp_ready,
+        step_rows,
+        lanes_n,
+        init_snap_on,
+    )?;
+    let Some(usable) = usable_opt else {
+        return Ok((lp, init_snap_on));
+    };
+    if let Err(err) = lp.check_fit(usable, max_ctx) {
+        if init_snap_on {
+            let lp_nosnap = lanes::IkLanePlan::try_build(
+                dims, plan, max_ctx, max_chunks, ws_bytes, vision, mtp, samp_ready, step_rows,
+                lanes_n, false,
+            )?;
+            lp_nosnap.check_fit(usable, max_ctx)?;
+            eprintln!(
+                "[gaudium] inkling2 lanes: ws {:.2} MiB leaves no room for per-lane snapshot rings at {max_ctx} ctx ({err}), disabling prefix snapshot",
+                mib(ws_bytes)
+            );
+            return Ok((lp_nosnap, false));
+        }
+        return Err(err);
+    }
+    Ok((lp, init_snap_on))
+}
+
 // SAFETY: `Inkling2Engine` exclusively owns its SynapseAI device context, streams, compiled
 // recipes, pinned host buffers and launch descriptors; no handle is accessed concurrently, so
 // moving ownership across threads (behind a `Mutex` in the server) is safe.
@@ -2959,8 +3022,11 @@ impl Inkling2Engine {
         let kv_bytes = plan.kv_bytes();
         let ring_bytes = plan.ring_bytes();
         let act_bytes = plan.act_bytes();
-        let lane_plan = match lane_plan_ws0 {
-            Some(_) => Some(lanes::IkLanePlan::try_build(
+        let usable_opt = dev_opt
+            .as_ref()
+            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
+        let lane_plan = if lane_plan_ws0.is_some() {
+            let (lp, next_snap) = finalize_multilane_plan(
                 &dims,
                 &plan,
                 max_ctx,
@@ -2972,8 +3038,12 @@ impl Inkling2Engine {
                 step_rows,
                 lanes_n,
                 snap_on,
-            )?),
-            None => None,
+                usable_opt,
+            )?;
+            snap_on = next_snap;
+            Some(lp)
+        } else {
+            None
         };
         let ledger = match &lane_plan {
             Some(lp) => lp.record_ledger(
@@ -5600,5 +5670,65 @@ mod tests {
         assert!(r.part_bytes("verify") > 0);
         assert!(r.part_bytes("vision") > 0);
         assert!(r.part_bytes("prefill-scratch") > 0);
+    }
+
+    #[test]
+    fn final_workspace_growth_disables_snap_to_preserve_multilane_fit() {
+        let d = IkDims::from_spec(&mini(), 64).unwrap();
+        let p = IkPlan::try_build(&d, 8192, 2, 64, 8).unwrap();
+        let ws_small = MIN_SHARED_WORKSPACE_BYTES;
+        let ws_large = ws_small + 32 * 1024 * 1024;
+        let lp_small_snap = lanes::IkLanePlan::try_build(
+            &d, &p, 8192, 2, ws_small, None, None, true, 8, 2, true,
+        )
+        .unwrap();
+        let lp_large_snap = lanes::IkLanePlan::try_build(
+            &d, &p, 8192, 2, ws_large, None, None, true, 8, 2, true,
+        )
+        .unwrap();
+        let lp_large_nosnap = lanes::IkLanePlan::try_build(
+            &d, &p, 8192, 2, ws_large, None, None, true, 8, 2, false,
+        )
+        .unwrap();
+        // Set usable so `ws_small` + snap fits, `ws_large` + snap overflows, and `ws_large` nosnap fits.
+        let small_total = lp_small_snap.total_bytes().unwrap();
+        let large_snap_total = lp_large_snap.total_bytes().unwrap();
+        let large_nosnap_total = lp_large_nosnap.total_bytes().unwrap();
+        assert!(large_nosnap_total < large_snap_total);
+        let usable = small_total.max(large_nosnap_total);
+        assert!(usable < large_snap_total);
+
+        let (lp_final, snap_on) = finalize_multilane_plan(
+            &d,
+            &p,
+            8192,
+            2,
+            ws_large,
+            None,
+            None,
+            true,
+            8,
+            2,
+            true,
+            Some(usable),
+        )
+        .unwrap();
+        assert!(!snap_on);
+        assert!(!lp_final.snap_on);
+        let ledger = lp_final.record_ledger(&p, ws_large, None, None);
+        let report = build_mem_report_with_lanes(
+            &p,
+            ws_large,
+            None,
+            None,
+            snap_on,
+            "Inkling-2-Mini",
+            &d,
+            8192,
+            64,
+            8,
+            Some(&lp_final),
+        );
+        assert!(report.matches_plan(ledger.total_bytes()));
     }
 }

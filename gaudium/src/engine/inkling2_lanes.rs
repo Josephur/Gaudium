@@ -2037,6 +2037,43 @@ fn lane_offer(eng: &Inkling2Engine, lane: usize, job: &LaneJob) -> Offer {
     ru.offer(&job.prompt, img_tok, &img_keys, job.params.cache_prompt)
 }
 
+fn check_unpoisoned(poisoned: bool) -> Result<(), String> {
+    if poisoned {
+        return Err("Inkling2 engine is poisoned after a failed stream drain".into());
+    }
+    Ok(())
+}
+
+fn record_drain_result(
+    rt_opt: Option<&mut IkLaneRt>,
+    err: &str,
+    sync_res: Result<(), String>,
+) -> Result<(), String> {
+    if let Err(de) = sync_res {
+        if let Some(rt) = rt_opt {
+            rt.drain_failed = true;
+        }
+        return Err(format!("stream drain failed after error ({err}): {de}"));
+    }
+    Ok(())
+}
+
+fn fail_lane_start_with_drain(
+    eng: &mut Inkling2Engine,
+    end_live: bool,
+    exclusive: bool,
+    err: String,
+    out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    drain: impl FnOnce(&mut Inkling2Engine) -> Result<(), String>,
+) -> Result<(), String> {
+    if end_live {
+        eng.live.end_request();
+    }
+    let sync_res = drain(eng);
+    out(done_event(Err(err.clone()), eng, exclusive));
+    record_drain_result(eng.lanes.as_mut(), &err, sync_res)
+}
+
 fn fail_lane_start(
     eng: &mut Inkling2Engine,
     end_live: bool,
@@ -2044,18 +2081,9 @@ fn fail_lane_start(
     err: String,
     out: &mut Box<dyn FnMut(LaneOut) + Send>,
 ) -> Result<(), String> {
-    if end_live {
-        eng.live.end_request();
-    }
-    let sync_res = eng.dev.sync_all();
-    out(done_event(Err(err.clone()), eng, exclusive));
-    if let Err(de) = sync_res {
-        if let Some(rt) = eng.lanes.as_mut() {
-            rt.drain_failed = true;
-        }
-        return Err(format!("stream drain failed after error ({err}): {de}"));
-    }
-    Ok(())
+    fail_lane_start_with_drain(eng, end_live, exclusive, err, out, |e| {
+        e.dev.sync_all().map_err(|se| se.to_string())
+    })
 }
 
 fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
@@ -2215,12 +2243,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     };
     match pre {
         Err(e) => {
-            if live_alone(eng) {
-                eng.live.end_request();
-            }
-            let _ = eng.dev.sync_all();
-            let ev = done_event(Err(e), eng, exclusive);
-            (run.out)(ev);
+            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out)?;
             return Ok(None);
         }
         Ok(None) => {
@@ -2786,14 +2809,12 @@ fn step_mtp_group(
 
 /// Runs the lane session against `feed` until all queued work drains and `feed.head(true)` returns `End`.
 pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result<(), String> {
-    if eng.is_poisoned() {
-        return Err("Inkling2 engine is poisoned after a failed stream drain".into());
-    }
+    check_unpoisoned(eng.is_poisoned())?;
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
     let mut res = serve_loop(eng, feed, &mut runs);
     if let Err(e) = &res {
-        let sync_res = eng.dev.sync_all();
+        let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
@@ -2801,11 +2822,11 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
                 (run.out)(ev);
             }
         }
-        let rt = eng.lanes.as_mut().expect("lanes");
-        if let Err(de) = sync_res {
-            rt.drain_failed = true;
-            res = Err(format!("stream drain failed after error ({e}): {de}"));
+        let drain_res = record_drain_result(eng.lanes.as_mut(), e, sync_res);
+        if let Err(drain_err) = drain_res {
+            res = Err(drain_err);
         }
+        let rt = eng.lanes.as_mut().expect("lanes");
         if let Err(le) = rt.table.fail_all() {
             eprintln!("[gaudium] internal: lanes: {le}; resetting lane table");
             rt.table = LaneTable::new(n);
@@ -3336,13 +3357,14 @@ mod tests {
         let mut ru_on = IkReuse::new_with_snap(true, true, 2048, 1024, 1024, 4);
         assert!(ru_on.snap_on());
         ru_on.seed_for_test(&prompt, 2000, 600);
+        let min_rows = super::reuse::IK_MIN_RESUME_ROWS;
         // Live hi=2000 wrote past r_live(599)+slack(1020), while snapshot holds exact prefix.
-        assert_eq!(ikl_pick_resume(false, 599, 2000, 599, 600, 1020), IkResume::IrFresh);
-        assert_eq!(ikl_pick_resume(true, 599, 2000, 599, 600, 1020), IkResume::IrSnap);
+        assert_eq!(ikl_pick_resume(false, min_rows, 599, 2000, 599, 600, 1020), IkResume::IrFresh);
+        assert_eq!(ikl_pick_resume(true, min_rows, 599, 2000, 599, 600, 1020), IkResume::IrSnap);
         // With zero live overlap (`r_live = 0`), both off and on return IrFresh even if rs > 0.
-        assert_eq!(ikl_pick_resume(true, 0, 0, 599, 600, 1020), IkResume::IrFresh);
+        assert_eq!(ikl_pick_resume(true, min_rows, 0, 0, 599, 600, 1020), IkResume::IrFresh);
         // Live-ring resume stays active when snap_on is false and hi_live is within slack.
-        assert_eq!(ikl_pick_resume(false, 599, 1000, 599, 600, 1020), IkResume::IrLive);
+        assert_eq!(ikl_pick_resume(false, min_rows, 599, 1000, 599, 600, 1020), IkResume::IrLive);
 
         let o_on = ru_on.offer(&prompt, -1, &[], true);
         assert_eq!(o_on.resume, 599);
@@ -3386,7 +3408,24 @@ mod tests {
             drain_failed: false,
         };
         assert!(!rt.drain_failed);
-        rt.drain_failed = true;
+        assert!(check_unpoisoned(rt.drain_failed).is_ok());
+
+        // Ok drain preserves unpoisoned state and returns Ok.
+        assert!(record_drain_result(Some(&mut rt), "prefill failure", Ok(())).is_ok());
+        assert!(!rt.drain_failed);
+
+        // Injected failing drain marks `drain_failed` and blocks subsequent lane admission.
+        let err = record_drain_result(
+            Some(&mut rt),
+            "prefill failure",
+            Err("injected stream sync failure".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("stream drain failed after error (prefill failure)"), "{err}");
+        assert!(err.contains("injected stream sync failure"), "{err}");
         assert!(rt.drain_failed);
+
+        let adm_err = check_unpoisoned(rt.drain_failed).unwrap_err();
+        assert!(adm_err.contains("poisoned"), "{adm_err}");
     }
 }

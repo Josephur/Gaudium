@@ -1322,6 +1322,14 @@ pub struct IkVision {
 }
 
 impl IkVision {
+    /// Intentionally leaks pinned host staging memory when device teardown cannot prove streams
+    /// have drained cleanly.
+    pub fn leak_pinned_for_device_teardown(&mut self) {
+        if let Some(stage) = self.stage.as_mut() {
+            stage.leak_for_device_teardown();
+        }
+    }
+
     /// Plans the tower when the configuration asks for image input and the model has a tower
     /// (`None`: text only): a checkpoint's `vision_config`, or for a GGUF model (`main`, opened
     /// from `cfg.model_dir`) the projector file beside it. Nothing is compiled or allocated here.

@@ -121,6 +121,9 @@ pub struct HpuDevice {
     /// `--nic-firmware`: the NIC cores that run the engine's firmware, stopped in `Drop` after
     /// the drain and before any device memory is freed.
     nic: Option<crate::nic::cores::NicCores>,
+    /// True if upper layers reported an undrained stream on teardown, so `Drop` must preserve
+    /// device memory and streams until `syn_device_release` / `syn_destroy`.
+    undrained: bool,
 }
 
 impl HpuDevice {
@@ -214,7 +217,19 @@ impl HpuDevice {
             net_edma: None,
             flight,
             nic,
+            undrained: false,
         })
+    }
+
+    /// Marks this device as having undrained stream work so `Drop` skips freeing HBM allocations
+    /// and stream handles prior to device release.
+    pub fn mark_undrained(&mut self) {
+        self.undrained = true;
+    }
+
+    /// Whether this device has been marked undrained for teardown.
+    pub fn is_undrained(&self) -> bool {
+        self.undrained
     }
 
     /// The NIC cores that run the engine's firmware (`--nic-firmware`), if any answered.
@@ -1051,18 +1066,24 @@ impl HpuDevice {
     }
 
     /// Drains all streams immediately and moves `DeviceGuard` to `DevDraining` (`AGENTS.md` §8).
-    pub fn drain_all(&mut self) {
+    /// Attempts every stream even if an earlier one fails; returns `true` iff all streams synced.
+    pub fn drain_all(&mut self) -> bool {
         self.guard.emergency_drain();
+        let mut all_ok = true;
         for s in [self.compute, self.compute2, self.h2d, self.d2h]
             .into_iter()
             .chain(self.extra.iter().copied())
         {
             if !s.is_null() {
-                unsafe {
-                    (self.api.syn_stream_synchronize)(s);
+                if let Err(e) = syn_check("synStreamSynchronize", unsafe {
+                    (self.api.syn_stream_synchronize)(s)
+                }) {
+                    all_ok = false;
+                    eprintln!("[gaudium] warning: HpuDevice::drain_all stream sync failed: {e}");
                 }
             }
         }
+        all_ok
     }
 
     pub fn create_event(&self, collect_time: bool) -> Result<DeviceEvent, SynapseError> {
@@ -1081,7 +1102,7 @@ impl HpuDevice {
 impl Drop for HpuDevice {
     fn drop(&mut self) {
         // CRITICAL: Drain EVERY stream before freeing HBM or destroying streams/device!
-        self.drain_all();
+        let drained = self.drain_all();
         // nothing is queued: the recorder's read-only mapping goes before anything is freed and
         // before the device is released
         if let Some(f) = self.flight.take() {
@@ -1092,10 +1113,11 @@ impl Drop for HpuDevice {
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
         // The network-engine transport: its ring goes when nothing of it can still be running
-        // (its own `Drop`). When a copy of it may still be running, neither its ring nor any
-        // device memory is freed here: the release of the card below ends the context in one
-        // step, and a free before that would unmap memory under a live copy.
-        let memory_may_go = self.net_edma.as_ref().is_none_or(|t| t.may_free());
+        // (its own `Drop`). When a copy of it may still be running or any stream could not drain,
+        // neither device memory nor streams are freed here: releasing/destroying the device below
+        // tears down the context in one step instead of unmapping memory under active DMA/compute.
+        let edma_active = !self.net_edma.as_ref().is_none_or(|t| t.may_free());
+        let memory_may_go = should_free_device_memory(drained, self.undrained, edma_active);
         drop(self.net_edma.take());
         if cores_quiet && memory_may_go {
             for alloc in self.allocs.drain(..) {
@@ -1110,6 +1132,11 @@ impl Drop for HpuDevice {
                 // release below, where the driver takes the whole context down.
                 eprintln!(
                     "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
+                    self.allocs.len()
+                );
+            } else if !drained || self.undrained {
+                eprintln!(
+                    "[gaudium] device streams did not drain cleanly: {} device allocations are left to the device release",
                     self.allocs.len()
                 );
             }
@@ -1165,6 +1192,20 @@ impl Drop for CompileSession {
     }
 }
 
+/// Pure gate governing whether [`HpuDevice::drop`] may free HBM allocations and destroy
+/// streams before closing the device: only when every stream drained cleanly, no upper layer
+/// flagged undrained state, and no EDMA transfer may still be active.
+pub(crate) fn should_free_device_memory(drained: bool, undrained: bool, edma_active: bool) -> bool {
+    drained && !undrained && !edma_active
+}
+
+/// Releases ownership of a `PinnedBuf` pointer without freeing it (`synHostFree`) when device
+/// teardown cannot prove all streams have drained.
+fn leak_pinned_raw(ptr: &mut *mut u8, len: &mut usize) {
+    *ptr = std::ptr::null_mut();
+    *len = 0;
+}
+
 /// Reusable Synapse-pinned host staging buffer freed automatically on drop.
 ///
 /// Must be dropped before the owning `HpuDevice` (declare `PinnedBuf` fields before `HpuDevice`
@@ -1177,6 +1218,12 @@ pub struct PinnedBuf {
 }
 
 impl PinnedBuf {
+    /// Intentionally leaks the underlying pinned host buffer so `Drop` will not unmap host DMA
+    /// memory while device streams could still be active.
+    pub fn leak_for_device_teardown(&mut self) {
+        leak_pinned_raw(&mut self.ptr, &mut self.len);
+    }
+
     /// The start of the buffer, for a copy enqueued from another thread (the buffer must outlive
     /// the copy).
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
@@ -1274,5 +1321,21 @@ mod tests {
         let (a1, o1) = arena.suballoc(4096, 4096).unwrap();
         assert_eq!((a1, o1), (0x1000_1000, 4096));
         assert!(arena.suballoc(1, 128).is_err()); // 4096 + 4096 == 8192 full!
+    }
+
+    #[test]
+    fn device_drop_skips_free_when_undrained_or_edma_active() {
+        assert!(should_free_device_memory(true, false, false));
+        assert!(!should_free_device_memory(false, false, false));
+        assert!(!should_free_device_memory(true, true, false));
+        assert!(!should_free_device_memory(false, true, false));
+        assert!(!should_free_device_memory(true, false, true));
+
+        let mut dummy = 1u8;
+        let mut ptr: *mut u8 = &mut dummy;
+        let mut len = 64usize;
+        leak_pinned_raw(&mut ptr, &mut len);
+        assert!(ptr.is_null());
+        assert_eq!(len, 0);
     }
 }

@@ -24,6 +24,9 @@ use crate::verified::{
     ikl_pick_resume, ikr_cap, ikr_slack, ikr_slack_with, ikr_start, ln_route_loss, IkResume,
 };
 
+/// Minimum shared prefix rows required before resuming either live or snapshot state.
+pub(super) const IK_MIN_RESUME_ROWS: u64 = 1;
+
 /// What the card holds for the next request, and the copy of the rings taken at the end of
 /// the last prompt.
 #[derive(Debug, Default)]
@@ -150,6 +153,7 @@ impl IkReuse {
         };
         let pick = ikl_pick_resume(
             self.snap_on,
+            IK_MIN_RESUME_ROWS,
             r_live,
             self.hi,
             r_snap,
@@ -244,7 +248,15 @@ impl Inkling2Engine {
         } else {
             0
         };
-        let pick = ikl_pick_resume(ru.snap_on, r_live, ru.hi, r_snap, ru.snap_hi, ru.slack);
+        let pick = ikl_pick_resume(
+            ru.snap_on,
+            IK_MIN_RESUME_ROWS,
+            r_live,
+            ru.hi,
+            r_snap,
+            ru.snap_hi,
+            ru.slack,
+        );
         let start = ikr_start(pick, r_live, r_snap) as usize;
         ru.pending = keys;
         ru.held_cap = None;
@@ -410,5 +422,29 @@ mod tests {
         assert_eq!(ikr_pick(ikr_cap(1, 1), 1, 0, 0, 508), IkResume::IrFresh);
         // an empty prompt takes over nothing either
         assert_eq!(ikr_cap(3, 0), 0);
+    }
+
+    #[test]
+    fn pick_resume_respects_min_rows_threshold() {
+        assert_eq!(
+            ikl_pick_resume(true, 64, 63, 63, 63, 63, 1020),
+            IkResume::IrFresh
+        );
+        assert_eq!(
+            ikl_pick_resume(true, 64, 64, 64, 0, 0, 1020),
+            IkResume::IrLive
+        );
+        assert_eq!(
+            ikl_pick_resume(false, 64, 64, 64, 64, 64, 1020),
+            IkResume::IrLive
+        );
+        assert_eq!(
+            ikl_pick_resume(true, 64, 64, 2000, 64, 64, 1020),
+            IkResume::IrSnap
+        );
+        assert_eq!(
+            ikl_pick_resume(false, 64, 64, 2000, 64, 64, 1020),
+            IkResume::IrFresh
+        );
     }
 }
