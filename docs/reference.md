@@ -817,8 +817,8 @@ Qwen prefill environment variables:
                         attention core (1 = enable on BF16 KV layers; default off).
 
 Gemma 4 environment variables:
-  GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: tile for sizes with
-                        per-layer inputs, else vendor). Changes compiled graphs; streams may
+  GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
+                        --parallel > 1 require row). Changes compiled graphs; streams may
                         differ between settings at exact BF16 logit ties.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):

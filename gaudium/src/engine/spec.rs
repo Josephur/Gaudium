@@ -112,7 +112,7 @@ impl SpecMethod {
         match self {
             SpecMethod::DSpine { .. } => DraftKind::DkDSpine,
             SpecMethod::DFlash2 { .. } => DraftKind::DkDFlash2,
-            SpecMethod::Mtp { tree: None, .. } => DraftKind::DkMtp,
+            SpecMethod::Mtp { tree: None, .. } | SpecMethod::Assistant { .. } => DraftKind::DkMtp,
             _ => DraftKind::DkOther,
         }
     }

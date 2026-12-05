@@ -240,6 +240,7 @@ mod tests {
             prompt: vec![1, 2, 3],
             params: GenParams::default(),
             images: images.then(Vec::new),
+            audio: None,
             cancel: Arc::new(AtomicBool::new(false)),
             out: Box::new(move |ev| {
                 let _ = tx.send(ev);

@@ -1444,6 +1444,7 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
         prompt,
         params,
         images,
+        audio,
         cancel,
         mut out,
     } = job;
@@ -1465,6 +1466,9 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
             &mut out,
             format!("prompt token id {bad} is outside the vocabulary (0..{})", eng.vocab),
         );
+    }
+    if audio.is_some_and(|clips| !clips.is_empty()) {
+        return fail_host_start(eng, exclusive, &mut out, "this model has no audio input".into());
     }
     if !crate::verified::pen_path_allowed(params.host_picked(), false) {
         return fail_host_start(

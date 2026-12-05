@@ -2164,6 +2164,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         prompt,
         params,
         images,
+        audio,
         cancel,
         mut out,
     } = job;
@@ -2174,6 +2175,14 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     activate(eng, lane);
     out(LaneOut::Started { lane });
 
+    if audio.is_some_and(|clips| !clips.is_empty()) {
+        out(done_event(
+            Err("this model has no audio input".into()),
+            eng,
+            exclusive,
+        ));
+        return Ok(None);
+    }
     if let Some(im) = images.filter(|v| !v.is_empty()) {
         if let Err(e) = eng.set_request_images(im) {
             out(done_event(Err(e), eng, false));
@@ -2924,6 +2933,7 @@ fn run_serial_job(
         prompt,
         params,
         images,
+        audio,
         cancel,
         mut out,
     } = job;
@@ -2950,9 +2960,13 @@ fn run_serial_job(
     feed.lanes(&serial_view);
     out(LaneOut::Started { lane: 0 });
 
-    let set = match images.filter(|v| !v.is_empty()) {
-        Some(im) => eng.set_request_images(im),
-        None => Ok(()),
+    let set = if audio.is_some_and(|clips| !clips.is_empty()) {
+        Err("this model has no audio input".into())
+    } else {
+        match images.filter(|v| !v.is_empty()) {
+            Some(im) => eng.set_request_images(im),
+            None => Ok(()),
+        }
     };
     let report = set.and_then(|()| {
         eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
