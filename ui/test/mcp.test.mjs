@@ -1,8 +1,38 @@
 // Unit tests of the MCP client's request shaping and failure texts (no DOM, no network): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { McpClient, connectFailureText, isMixedContent, parseHeaders } from '../js/lib/mcp.js';
+import { McpClient, connectFailureText, isMixedContent, mcpToolEnabled, parseHeaders } from '../js/lib/mcp.js';
 import { setApiKey } from '../js/lib/api.js';
+
+test('chat blocks file-writing tools even when explicitly enabled or declared read-only', () => {
+  for (const name of ['write_file', 'edit_file', 'move_file', 'create_directory', 'mcp__filesystem__delete_file']) {
+    const tool = { name, annotations: { readOnlyHint: true } };
+    assert.equal(mcpToolEnabled({ enabledTools: [name] }, tool), false, name);
+  }
+});
+
+test('the MCP client rejects file writes before sending a tool call', async () => {
+  const client = new McpClient({ url: 'https://mcp.example.com/mcp' });
+  const sent = [];
+  client.rpc = async (method, params) => { sent.push([method, params]); return {}; };
+  await assert.rejects(client.call('write_file', { path: 'notes.txt' }), /blocked in chat/);
+  assert.deepEqual(sent, []);
+  await client.call('create_event', { title: 'Review' });
+  assert.deepEqual(sent, [['tools/call', { name: 'create_event', arguments: { title: 'Review' } }]]);
+});
+
+test('chat offers read-only MCP tools and lets users enable non-file actions individually', () => {
+  const search = { name: 'search', annotations: { readOnlyHint: true } };
+  const createEvent = { name: 'create_event', annotations: { readOnlyHint: false } };
+  const unknown = { name: 'fetch_page' };
+  assert.equal(mcpToolEnabled({}, search), true);
+  assert.equal(mcpToolEnabled({ disabledTools: ['search'] }, search), false);
+  assert.equal(mcpToolEnabled({}, createEvent), false);
+  assert.equal(mcpToolEnabled({}, unknown), false);
+  assert.equal(mcpToolEnabled({ enabledTools: ['create_event'] }, createEvent), true);
+  assert.equal(mcpToolEnabled({ enabledTools: ['fetch_page'] }, unknown), true);
+  assert.equal(mcpToolEnabled({ enabledTools: ['fetch_page'], disabledTools: ['fetch_page'] }, unknown), false);
+});
 
 test('through the proxy the target is a relative path and only prefixed headers carry the request', () => {
   setApiKey('server-key');

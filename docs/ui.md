@@ -80,9 +80,15 @@ launch.
 ## 5. Tools
 
 - The built-in tool `get_datetime` (setting `builtinTools`) runs in the browser.
-- MCP servers (Settings → MCP): each server's tools are offered to the model. A server is reached directly,
+- MCP servers (Settings → Tools): tools declared read-only are offered by default. To add a tool for a
+  non-file action, enable it individually in the server's tool list. Tools with standard file-writing names
+  such as `write_file`, `edit_file`, and `move_file` are blocked. This applies to existing connections too.
+  A server is reached directly,
   or through the server's MCP proxy (`/cors-proxy`, `--mcp-proxy`, `mcp-proxy-https.md`) when the browser
   cannot reach it itself.
+- The chat asks the model to return requested file contents in its reply. MCP servers enforce their own
+  filesystem permissions. Use accounts without file write access for tools that could write through a
+  general-purpose operation. A tool's read-only declaration comes from the server.
 - A call waits for approval (**Run**, **Decline**, **Always allow**; setting `askTools`) unless the tool
   is in `allowedTools`. Its result goes back to the model and the reply continues, for at most
   `maxToolTurns` rounds.

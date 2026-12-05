@@ -7,6 +7,7 @@ import { placementOf, drafterNames } from '../lib/model.js';
 import { WaterfallPanel } from './readout.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
+import { isFileWriteTool, mcpToolEnabled } from '../lib/mcp.js';
 
 function Dialog({ title, onClose, children, foot, narrow, tabs }) {
   const ref = useRef(null);
@@ -115,7 +116,7 @@ function McpPanel({ s, set, mcp, act, proxyEnabled }) {
   };
   const upd = (id, patch) => set('mcpServers', s.mcpServers.map((x) => (x.id === id ? { ...x, ...patch } : x)));
   return html`
-    <p class="notice" style="margin:0">MCP servers run in your browser: the page connects to each server (Streamable HTTP), lists its tools and offers them to the model; when the model calls one, the page runs it and sends the result back.${proxyEnabled ? ' This server offers its guarded proxy (/cors-proxy) for servers your browser cannot reach directly.' : ' The server proxy is off (start the server with --mcp-proxy to offer it).'}</p>
+    <p class="notice" style="margin:0">The browser connects to MCP servers and offers their enabled tools to the model. Tools the server declares read-only start enabled. Enable other tools individually for actions that leave files alone.${proxyEnabled ? ' Use the server proxy for MCP servers the browser cannot reach directly.' : ''}</p>
     <div class="grid2">
       <label class="check"><input type="checkbox" checked=${s.builtinTools} onChange=${(e) => set('builtinTools', e.target.checked)} /><span>Built-in tool get_datetime</span></label>
       <label class="check"><input type="checkbox" checked=${s.askTools} onChange=${(e) => set('askTools', e.target.checked)} /><span>Ask before running a tool</span></label>
@@ -129,8 +130,18 @@ function McpPanel({ s, set, mcp, act, proxyEnabled }) {
         <button class="icon-btn" title=${`Remove ${x.name}`} onClick=${() => set('mcpServers', s.mcpServers.filter((y) => y.id !== x.id))}><${Icon} name="trash" /></button>
       </div>
       ${st.error ? html`<div class="srv-err" role="alert">${st.error}</div>` : null}
-      ${st.tools && st.tools.length ? html`<div class="srv-tools">${st.tools.map((t) => { const off = (x.disabledTools || []).includes(t.name); return html`<button class=${cx('chip', !off && 'on')} title=${t.description || t.name} aria-pressed=${!off}
-          onClick=${() => upd(x.id, { disabledTools: off ? x.disabledTools.filter((n) => n !== t.name) : [...(x.disabledTools || []), t.name] })}>${t.name}</button>`; })}</div>` : null}
+      ${st.tools && st.tools.length ? html`<div class="srv-tools">${st.tools.map((t) => {
+        const blocked = isFileWriteTool(t.name);
+        const on = mcpToolEnabled(x, t);
+        const toggle = () => {
+          const enabledTools = (x.enabledTools || []).filter((n) => n !== t.name);
+          const disabledTools = (x.disabledTools || []).filter((n) => n !== t.name);
+          if (on) disabledTools.push(t.name);
+          else if (t.annotations?.readOnlyHint !== true) enabledTools.push(t.name);
+          upd(x.id, { enabledTools, disabledTools });
+        };
+        return html`<button class=${cx('chip', on && 'on')} title=${blocked ? 'File-writing tool blocked in chat' : t.description || t.name} aria-pressed=${on} disabled=${blocked} onClick=${toggle}>${t.name}${blocked ? ' (blocked)' : ''}</button>`;
+      })}</div>` : null}
     </div>`; })}
     <div class="srv">
       <div class="lbl" style="font-weight:600">Add an MCP server</div>

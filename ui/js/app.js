@@ -12,7 +12,7 @@ import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog }
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
 import * as db from './lib/db.js';
-import { McpClient, toOpenAiTools, BUILTIN, isNetworkError, connectFailureText } from './lib/mcp.js';
+import { McpClient, toOpenAiTools, mcpToolEnabled, BUILTIN, isNetworkError, connectFailureText } from './lib/mcp.js';
 import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, forkAssistant, titleFrom, toApiMessages, uid,
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
 import { forkPrefixForToken } from './lib/xray.js';
@@ -147,7 +147,11 @@ function collectTools() {
   if (s.builtinTools) for (const [n, b] of Object.entries(BUILTIN)) { entries.push({ tool: b.tool }); map.set(n, { builtin: b }); }
   for (const srv of s.mcpServers) {
     if (!srv.enabled) continue; const c = mcpClients.get(srv.id); if (!c) continue;
-    for (const t of c.tools) { if ((srv.disabledTools || []).includes(t.name) || map.has(t.name)) continue; entries.push({ tool: t }); map.set(t.name, { client: c, server: srv.name }); }
+    for (const t of c.tools) {
+      if (!mcpToolEnabled(srv, t) || map.has(t.name)) continue;
+      entries.push({ tool: t });
+      map.set(t.name, { client: c, server: srv.name, serverId: srv.id, tool: t });
+    }
   }
   // beside other tools, the interface is a tool too (lib/a2ui.js RENDER_TOOL); alone, the model writes the block
   if (entries.length && s.a2ui && a2uiOffered() && !map.has(RENDER_TOOL.name)) entries.push({ tool: RENDER_TOOL });
@@ -372,7 +376,8 @@ async function run(convId, aid, { compactFirst = false } = {}) {
 }
 
 // ------------------------------------------------------------------------------------------------- compaction (docs/ui.md 10)
-const apiOpts = () => ({ system: S().settings.system, sendReasoning: S().settings.sendReasoning });
+const WEB_CHAT_SYSTEM = 'Provide requested file contents in the chat. Never try to create, modify, move, or delete files, and never claim to have done so.';
+const apiOpts = () => ({ system: [WEB_CHAT_SYSTEM, S().settings.system].filter(Boolean).join('\n\n'), sendReasoning: S().settings.sendReasoning });
 const nCtxNow = () => { const s = S(); return (s.hello && s.hello.n_ctx) || (s.props && s.props.default_generation_settings && s.props.default_generation_settings.n_ctx) || 0; };
 const canCount = () => !!(S().hello && S().hello.api && S().hello.api.count_tokens);
 const outputSeg = (g) => !g.error && g.kind !== 'compaction' && !!(String(g.content || '').trim() || (g.toolCalls || []).length);
@@ -488,13 +493,13 @@ let ctxTimer = 0, ctxSeq = 0;
 const hashStr = (t) => { let h = 0; for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
 function ctxKeyOf(conv, path) {
   const leaf = path[path.length - 1]; const s = S().settings;
-  return [conv.id, leaf ? leaf.id : '-', leaf ? (leaf.segments || []).length : 0, hashStr(s.system || ''), s.thinking, s.effort, s.sendReasoning ? 1 : 0, s.a2ui && a2uiOffered() ? 1 : 0,
+  return [conv.id, leaf ? leaf.id : '-', leaf ? (leaf.segments || []).length : 0, hashStr(apiOpts().system), s.thinking, s.effort, s.sendReasoning ? 1 : 0, s.a2ui && a2uiOffered() ? 1 : 0,
     collectTools().defs.map((t) => t.function && t.function.name).join(',')].join('|');
 }
 function measuredContext(path) {
   for (let i = path.length - 1; i >= 0; i--) {
     const n = path[i];
-    if (isCompaction(n)) { const g = nodeSummary(n); if (g) return estimateText(g.content) + estimateText(S().settings.system) + 120; continue; }
+    if (isCompaction(n)) { const g = nodeSummary(n); if (g) return estimateText(g.content) + estimateText(apiOpts().system) + 120; continue; }
     if (n.role !== 'assistant') continue;
     const segs = n.segments || [];
     for (let j = segs.length - 1; j >= 0; j--) {
@@ -539,6 +544,12 @@ async function runTools(convId, aid, segIndex, map, signal) {
     if (signal.aborted) { patch(k, { status: 'skipped' }); continue; }
     const c = calls[k]; const prov = map.get(c.name);
     if (!prov) { patch(k, { status: 'error', error: callIsA2ui(c.name) ? 'The interface could not be read: pass surfaceId and components (a JSON array of component objects, one with the id "root").' : `No connected tool is called ${c.name}.` }); continue; }
+    const stillEnabled = () => {
+      if (prov.builtin) return S().settings.builtinTools;
+      const srv = S().settings.mcpServers.find((s) => s.id === prov.serverId);
+      return srv?.enabled && mcpClients.get(srv.id) === prov.client && mcpToolEnabled(srv, prov.tool);
+    };
+    if (!stillEnabled()) { patch(k, { status: 'skipped' }); continue; }
     const server = prov.server || 'built-in';
     patch(k, { server });
     let args = {};
@@ -547,7 +558,7 @@ async function runTools(convId, aid, segIndex, map, signal) {
     if (S().settings.askTools && !S().settings.allowedTools.includes(key)) {
       patch(k, { status: 'ask' });
       const choice = await new Promise((resolve) => { asks.set(c.id || `${segIndex}-${k}`, resolve); signal.addEventListener('abort', () => resolve('abort'), { once: true }); });
-      if (choice === 'abort') { patch(k, { status: 'skipped' }); continue; }
+      if (signal.aborted || choice === 'abort' || !stillEnabled()) { patch(k, { status: 'skipped' }); continue; }
       if (choice === 'deny') { patch(k, { status: 'denied' }); continue; }
       if (choice === 'always') setSetting('allowedTools', [...S().settings.allowedTools, key]);
     }
