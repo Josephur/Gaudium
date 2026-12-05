@@ -6,12 +6,12 @@
 //! alone) to `lane_can_admit` in `verified/lifecycle.bend`. This module keeps the table and asks.
 
 use crate::verified::{
-    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free,
-    ln_lanes_fit, ln_lanes_fit_with_extra, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall,
-    ln_prefix_per_lane, ln_route_better, ln_admission_blocked, ln_passes_over,
-    ln_route_eligible, ln_run_done, ln_session_ends, ln_session_next, ln_session_starts,
-    ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks, turn_due, LaneEvent, LaneState,
-    SessionMove,
+    lane_can_admit, ln_admission_blocked, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain,
+    ln_is_free, ln_k0_can_sample, ln_k0_on_card_sampled, ln_lanes_fit, ln_lanes_fit_with_extra,
+    ln_passes_over, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefill_err_ends_session,
+    ln_prefix_per_lane, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
+    ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
+    turn_due, LaneEvent, LaneState, LnPrefillErr, SessionMove,
 };
 
 /// What a free lane offers a request (routing).
@@ -463,6 +463,23 @@ pub fn slot_uses_spec(
 /// Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
 pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
     crate::verified::ln_shared_buf_bytes(a, b)
+}
+
+/// Whether a `K = 0` lane joins the on-card sampled step group rather than greedy or host-picked.
+pub fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
+    ln_k0_on_card_sampled(sampled, host_picked)
+}
+
+/// Whether a lane can serve a sampled request (`on_card_sampled` compiled in, or `host_picked`).
+pub fn k0_can_sample(on_card_sampled: bool, host_picked: bool) -> bool {
+    ln_k0_can_sample(on_card_sampled, host_picked)
+}
+
+/// Whether a prefill failure `kind` on one lane ends the whole lane session (`true`) or isolates
+/// to failing and releasing only that lane (`false`, allowed only when `drain_ok` is `true` for
+/// a request-local error).
+pub fn prefill_err_ends_session(kind: LnPrefillErr, drain_ok: bool) -> bool {
+    ln_prefill_err_ends_session(kind, drain_ok)
 }
 
 /// Byte `(offset, len)` of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or

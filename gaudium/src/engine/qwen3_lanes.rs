@@ -1842,7 +1842,27 @@ fn done_event(
 
 /// Whether a `K = 0` lane runs on-card sampling rather than greedy or host-picked decode.
 fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
-    sampled && crate::verified::pen_path_allowed(host_picked, false)
+    crate::core::lanes::k0_on_card_sampled(sampled, host_picked)
+}
+
+/// Resolves whether a prefill failure on one lane aborts the whole lane session (`ends_session ==
+/// true`) or stays local to failing and releasing only that lane (`false`), delegating to the
+/// verified `prefill_err_ends_session` policy.
+fn classify_prefill_failure(
+    pe: super::PrefillErr,
+    drain_err: Option<&str>,
+    drain_ok: bool,
+) -> (String, bool) {
+    let (kind, raw_msg) = match pe {
+        super::PrefillErr::RequestLocal(msg) => (crate::verified::LnPrefillErr::LnErrRequestLocal, msg),
+        super::PrefillErr::Device(msg) => (crate::verified::LnPrefillErr::LnErrDevice, msg),
+    };
+    let msg = match drain_err {
+        Some(se) => format!("{raw_msg}; stream drain failed ({se})"),
+        None => raw_msg,
+    };
+    let ends_session = crate::core::lanes::prefill_err_ends_session(kind, drain_ok);
+    (msg, ends_session)
 }
 
 /// Admits `job` into the free lane `lane` and runs its prefill. `Ok(None)`: the request already
@@ -1867,6 +1887,8 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         let res: Result<Qwen3GenReport, String> = Err(e);
         request_reset::end_request(eng, prompt.len() as u64, &res);
         eng.prefix.request_end(false, 0);
+        let reused = eng.prefix_plan.resume;
+        let _ = host_tier::end_request(eng, &res, reused, 0);
         out(done_event(res, eng, vision));
     };
     if prompt.is_empty() {
@@ -1892,7 +1914,10 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     let sampled = params.temperature > 0.0;
     let host_picked = params.host_picked();
     let want_logprobs = lp_rt::wanted(&params);
-    let can_sample = eng.lanes.as_ref().is_some_and(|rt| rt.k0_sampled) || host_picked;
+    let can_sample = crate::core::lanes::k0_can_sample(
+        eng.lanes.as_ref().is_some_and(|rt| rt.k0_sampled),
+        host_picked,
+    );
     if !crate::verified::sampling_request_admitted(can_sample, sampled) {
         out(done_event(
             Err("a sampled request in a lane needs the on-card sampler, which this model or kernel directory lacks".into()),
@@ -2031,22 +2056,24 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         },
     };
     match pre {
-        Err(e) => {
+        Err(pe) => {
             eng.lp_pen_row = None;
             if live_alone(eng) {
                 eng.live.end_request();
             }
             let sync_res = eng.dev.sync_all();
             let undrained = eng.dev.is_undrained() || sync_res.is_err();
-            let msg = match sync_res {
-                Err(se) => format!("{e}; stream drain failed ({se})"),
-                Ok(()) => e,
-            };
             if undrained {
                 eng.preserve_resources_for_teardown();
             }
+            let drain_err = sync_res.as_ref().err().map(|e| e.to_string());
+            let (msg, ends_session) =
+                classify_prefill_failure(pe, drain_err.as_deref(), !undrained);
             fail(eng, &mut run.out, msg.clone(), run.vision_report.take());
-            return Err(msg);
+            if ends_session {
+                return Err(msg);
+            }
+            Ok(None)
         }
         Ok(Prefilled::Cancelled(rep)) => {
             eng.lp_pen_row = None;
@@ -4049,10 +4076,233 @@ mod tests {
     }
 
     #[test]
-    fn k0_on_card_sampled_follows_penalty_gate() {
+    fn k0_on_card_sampled_and_can_sample_follow_verified_gates() {
         assert!(k0_on_card_sampled(true, false));
         assert!(!k0_on_card_sampled(true, true));
         assert!(!k0_on_card_sampled(false, false));
         assert!(!k0_on_card_sampled(false, true));
+
+        assert!(!crate::core::lanes::k0_can_sample(false, false));
+        assert!(crate::core::lanes::k0_can_sample(false, true));
+        assert!(crate::core::lanes::k0_can_sample(true, false));
+        assert!(crate::core::lanes::k0_can_sample(true, true));
+    }
+
+    #[test]
+    fn request_local_prefill_host_pick_failure_isolates_lane_and_preserves_other_lane() {
+        use crate::grammar::build::schema_doc;
+        use crate::grammar::constraint::{Constraint, Plan};
+        use crate::grammar::vocab::{Kind, TokenTable};
+        use crate::json::parse_json;
+        use crate::sampler_penalty::{Bias, Penalties, PenaltyState, TokenMask};
+
+        // Policy matrix: request-local prefill errors stay local iff stream drain succeeded.
+        let (m1, end1) = classify_prefill_failure(
+            super::PrefillErr::RequestLocal("empty pick set".into()),
+            None,
+            true,
+        );
+        assert_eq!(m1, "empty pick set");
+        assert!(!end1);
+        let (m2, end2) = classify_prefill_failure(
+            super::PrefillErr::RequestLocal("empty pick set".into()),
+            Some("drain timeout"),
+            false,
+        );
+        assert!(m2.contains("drain timeout"));
+        assert!(end2);
+        assert!(
+            classify_prefill_failure(
+                super::PrefillErr::RequestLocal("empty pick set".into()),
+                None,
+                false,
+            )
+            .1
+        );
+        assert!(classify_prefill_failure(super::PrefillErr::Device("DMA fail".into()), None, true).1);
+        assert!(
+            classify_prefill_failure(
+                super::PrefillErr::Device("DMA fail".into()),
+                Some("drain timeout"),
+                false,
+            )
+            .1
+        );
+
+        // Two-lane scenario:
+        // - Lane 0 runs a valid host-picked K=0 request (penalties + logprobs) across prefill + 2 decode steps.
+        // - Lane 1 arrives with a structured-output JSON schema whose initial grammar mask admits
+        //   only `{` (token 0), while logit_bias bans token 0 and leaves token 1 (`a`) unbanned.
+        // - Lane 1 fails its prefill host pick (RequestLocal) after a clean drain and is failed & released,
+        //   while Lane 0 finishes with tokens and logprobs identical to its solo reference.
+        let vocab = 8u64;
+        let prompt0 = vec![1i32, 2, 3];
+        let mut params0 = Qwen3GenParams::default();
+        params0.max_new = 3;
+        params0.temperature = 0.7;
+        params0.seed = 17;
+        params0.penalties = Penalties::for_vocab(vocab);
+        params0.penalties.presence = 1.1;
+        params0.penalties.bias = TokenMask::new(vec![(4, Bias::Add(2.0))]);
+        params0.logprobs = Some(crate::logprobs::LogprobTap::new(2));
+
+        let logits: Vec<Vec<u16>> = (0..3)
+            .map(|step| {
+                (0..vocab)
+                    .map(|i| crate::fp8::f32_to_bf16_rne((i as f32 + step as f32) * 0.2))
+                    .collect()
+            })
+            .collect();
+        let stages: Vec<Vec<u8>> = logits
+            .iter()
+            .map(|row| row.iter().flat_map(|w| w.to_le_bytes()).collect())
+            .collect();
+
+        // Solo reference for Lane 0 (token 0 at prefill pos=3, tokens 1..2 at decode pos=4..5).
+        let dev_sp0 = samp_rt::dev_params(&params0, vocab);
+        let mut pen_ref = PenaltyState::begin(prompt0.len());
+        let mut ref_toks = Vec::new();
+        let mut ref_lps = Vec::new();
+        for (step, row) in logits.iter().enumerate() {
+            let mut r = row.clone();
+            let seq_pos = (prompt0.len() + step) as u32;
+            let tok = crate::sampler_penalty::pick_masked(
+                &params0.penalties,
+                &pen_ref,
+                &mut r,
+                &dev_sp0,
+                seq_pos,
+                None,
+            )
+            .unwrap();
+            let lp = crate::logprobs::row_logprobs_u16(&r, &dev_sp0, tok, 2);
+            pen_ref.commit(&params0.penalties, tok).unwrap();
+            ref_toks.push(tok);
+            ref_lps.push((lp.token, lp.logprob));
+        }
+
+        // Admit Lane 0 in a 2-lane table through prefill first token.
+        let mut table = LaneTable::new(2);
+        table.admit(0, false).unwrap();
+        let budget0 = SequenceBudget::admit(prompt0.len() as u64, Some(params0.max_new), 4096).unwrap();
+        let mut run0 = Run {
+            id: 1,
+            params: params0.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            out: Box::new(|_| {}),
+            exclusive: false,
+            prompt_len: prompt0.len() as u64,
+            budget: budget0,
+            eos: vec![7],
+            cursor: prompt0.len() as u64,
+            cur_tok: ref_toks[0],
+            parity: 0,
+            first_pending: false,
+            sampled: true,
+            uses_spec: false,
+            host_picked: true,
+            want_logprobs: true,
+            pen: PenaltyState::begin(prompt0.len()),
+            gram: None,
+            generated: Vec::new(),
+            stopped_by_eos: false,
+            stopped_by_cancel: false,
+            t_start: Instant::now(),
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_recipe_ms: 0.0,
+            t_decode: None,
+            steps: 0,
+            reused: 0,
+            drafted: 0,
+            accepted: 0,
+            policy: None,
+        };
+        run0.commit_host_picked(ref_toks[0]).unwrap();
+        let mut got_toks = vec![ref_toks[0]];
+        let mut got_lps = vec![ref_lps[0]];
+        run0.emit(ref_toks[0]);
+        table.prefilled(0).unwrap();
+
+        // Admit Lane 1 with structured output `{` banned by logit_bias while token 1 (`a`) is unbanned.
+        let tok_table = Arc::new(TokenTable::new(
+            vec![
+                b"{".to_vec(),
+                b"a".to_vec(),
+                b"\"".to_vec(),
+                b"}".to_vec(),
+                b":".to_vec(),
+                b"1".to_vec(),
+                b"z".to_vec(),
+                b"</s>".to_vec(),
+            ],
+            vec![
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::Text,
+                Kind::End,
+            ],
+        ));
+        let schema = parse_json(r#"{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}}}"#).unwrap();
+        let g = schema_doc(&schema).unwrap();
+        let start = g.start().unwrap();
+        let mut gram1 = Constraint::begin(Arc::new(Plan::new(
+            g,
+            tok_table,
+            None,
+            start,
+            "strict_json".into(),
+        )));
+        let mask1 = gram1.mask().unwrap();
+        assert!(mask1.has(0) && !mask1.has(1), "initial JSON mask allows '{{' and rejects 'a'");
+        let mut pen1 = Penalties::for_vocab(vocab);
+        pen1.bias = TokenMask::new(vec![(0, Bias::Ban)]);
+        let mut row1 = logits[0].clone();
+        let err = crate::sampler_penalty::pick_masked(
+            &pen1,
+            &PenaltyState::begin(2),
+            &mut row1,
+            &samp_rt::dev_params(&Qwen3GenParams::default(), vocab),
+            2,
+            Some(&mask1),
+        )
+        .unwrap_err();
+        assert!(!err.starts_with("internal:"), "expected request-local empty pick error, got: {err}");
+
+        table.admit(1, false).unwrap();
+        let (lane1_msg, ends_session) =
+            classify_prefill_failure(super::PrefillErr::RequestLocal(err.clone()), None, true);
+        assert_eq!(lane1_msg, err);
+        assert!(!ends_session, "clean request-local prefill failure must isolate Lane 1");
+        // Failing and releasing Lane 1 mirrors serve_loop's Ok(None) branch and keeps Lane 0 in LnDecode.
+        table.fail(1).unwrap();
+        table.release(1).unwrap();
+        assert_eq!(table.busy(), 1);
+        assert_eq!(table.batch(), vec![0]);
+
+        // Lane 0 finishes its remaining decode steps cleanly with identical tokens and logprobs.
+        for (step, stage) in stages.iter().enumerate().skip(1) {
+            let seq_pos = (prompt0.len() + step) as u32;
+            let (tok, lp) = run_k0_host_pick(&mut run0, stage, stage.len(), vocab, seq_pos).unwrap();
+            run0.advance(1, 1);
+            run0.emit(tok);
+            got_toks.push(tok);
+            let lp = lp.unwrap();
+            got_lps.push((lp.token, lp.logprob));
+        }
+        assert!(run0.done());
+        table.finish(0).unwrap();
+        table.release(0).unwrap();
+        assert_eq!(table.busy(), 0);
+        assert_eq!(got_toks, ref_toks);
+        assert_eq!(got_lps.len(), ref_lps.len());
+        for (i, ((gt, glp), (rt, rlp))) in got_lps.iter().zip(&ref_lps).enumerate() {
+            assert_eq!(gt, rt, "step {i}");
+            assert!((glp - rlp).abs() < 1e-12, "step {i} logprob mismatch");
+        }
     }
 }

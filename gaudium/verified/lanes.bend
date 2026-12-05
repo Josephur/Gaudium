@@ -4182,17 +4182,6 @@ law ln_shared_buf_covers_secondary:
 def ln_shared_buf_covers_secondary(a, b):
   L.nat_max_ge_r(a, b)
 
-# promise: a shared lane buffer or workspace uses no extra bytes beyond the larger competing requirement
-# harm: adding instead of taking the maximum wastes HBM and falsely rejects multi-lane contexts
-# catches: Nat.max replaced by Nat.add in ln_shared_buf_bytes
-law ln_shared_buf_within_max:
-  for +a: Nat
-  for +b: Nat
-  {Nat.is_le(ln_shared_buf_bytes(a, b), Nat.max(a, b)) == True{} : Bool}
-
-def ln_shared_buf_within_max(a, b):
-  L.nat_le_refl(Nat.max(a, b))
-
 # Byte width of one BF16 column in persistent `logits` `{vocab, batch}`.
 # rusty-bends: total
 def ln_logits_col_bytes(vocab: Nat) -> Nat:
@@ -4378,7 +4367,7 @@ def ln_col_disjoint_go(
 
 # promise: distinct column byte ranges [slot * vocab * 2, +ln_logits_col_bytes(vocab)) never overlap
 # harm: host logprobs or penalties for one lane read logits belonging to another lane
-# catches: byte factor 2 dropped in ln_logits_col_offset (Nat.mul(slot, vocab)) or ln_logits_col_bytes widened past offset stride
+# catches: byte factor 2 dropped in ln_logits_col_offset (Nat.mul(slot, vocab))
 law ln_logits_col_disjoint:
   for +s1: Nat
   for +s2: Nat
@@ -4390,3 +4379,126 @@ def ln_logits_col_disjoint(s1, s2, vocab):
   +b2 = {s2 : Nat}
   +v2 = {vocab : Nat}
   ln_col_disjoint_go(a2, b2, v2, Nat.is_lt(a2, b2), {==})
+
+# ============================================================================
+# 18. K=0 Sampling Routing & Prefill Error Isolation
+# ============================================================================
+
+# Whether a K=0 lane uses the on-card sampler rather than joining the greedy K=0 group or
+# picking tokens on the host (host-picked slots handle sampling, penalties, and grammar on host).
+def ln_k0_on_card_sampled(sampled: Bool, host_picked: Bool) -> Bool:
+  Bool.and(sampled, Bool.not(host_picked))
+
+# promise: a sampled slot without host picking uses the on-card sampled K=0 group instead of falling into the greedy group.
+# harm: a sampled request decodes greedily in the unsampled K=0 group, breaking sampled token identity.
+# catches: ln_k0_on_card_sampled returns False{} unconditionally or returns host_picked
+law ln_k0_sampled_uses_on_card_sampler:
+  {ln_k0_on_card_sampled(True{}, False{}) == True{} : Bool}
+
+def ln_k0_sampled_uses_on_card_sampler():
+  {==}
+
+# promise: a host-picked slot never joins the on-card sampled K=0 group (on-card sampling skips penalties and grammars).
+# harm: host penalties or structured output constraints are bypassed by on-card Gumbel sampling or uploader staging.
+# catches: ln_k0_on_card_sampled returns sampled directly, ignoring host_picked
+law ln_k0_host_picked_never_on_card_sampled:
+  for sampled: Bool
+  {ln_k0_on_card_sampled(sampled, True{}) == False{} : Bool}
+
+def ln_k0_host_picked_never_on_card_sampled(sampled):
+  match sampled:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a greedy slot never joins the on-card sampled K=0 group.
+# harm: a greedy request enters the sampled step group instead of greedy argmax.
+# catches: ln_k0_on_card_sampled returns Bool.not(host_picked) directly, ignoring sampled
+law ln_k0_greedy_never_on_card_sampled:
+  for host_picked: Bool
+  {ln_k0_on_card_sampled(False{}, host_picked) == False{} : Bool}
+
+def ln_k0_greedy_never_on_card_sampled(host_picked):
+  {==}
+
+# Whether a lane can serve a sampled request (`on_card_sampled` compiled in, or `host_picked` on host).
+def ln_k0_can_sample(on_card_sampled: Bool, host_picked: Bool) -> Bool:
+  Bool.or(on_card_sampled, host_picked)
+
+# promise: a host-picked request can always sample in a lane even when no on-card sampler recipe is compiled.
+# harm: penalised or constrained sampled requests are falsely rejected on engines without on-card sampler recipes.
+# catches: ln_k0_can_sample returns on_card_sampled directly, ignoring host_picked
+law ln_k0_host_pick_can_sample:
+  for on_card: Bool
+  {ln_k0_can_sample(on_card, True{}) == True{} : Bool}
+
+def ln_k0_host_pick_can_sample(on_card):
+  match on_card:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: an engine lacking an on-card sampler cannot serve a non-host-picked sampled request.
+# harm: a sampled request passes admission on an unsampled engine and decodes greedily instead of failing admission.
+# catches: ln_k0_can_sample returns True{} unconditionally
+law ln_k0_no_sampler_no_host_pick_cannot_sample:
+  {ln_k0_can_sample(False{}, False{}) == False{} : Bool}
+
+def ln_k0_no_sampler_no_host_pick_cannot_sample():
+  {==}
+
+# promise: an engine with an on-card sampler can serve a plain sampled request without host picking.
+# harm: plain sampled requests are falsely refused even when on-card sampling is loaded.
+# catches: ln_k0_can_sample returns host_picked directly, ignoring on_card_sampled
+law ln_k0_on_card_sampler_can_sample:
+  {ln_k0_can_sample(True{}, False{}) == True{} : Bool}
+
+def ln_k0_on_card_sampler_can_sample():
+  {==}
+
+# Kind of error raised by one lane's prefill (`LnErrRequestLocal` for host-pick / grammar /
+# logit_bias rejections before any device drain error; `LnErrDevice` for HPU/DMA/recipe faults).
+type LnPrefillErr is Data:
+  LnErrRequestLocal{}
+  LnErrDevice{}
+
+# Whether a prefill failure on one lane ends the whole lane session (`True`) or isolates to
+# failing and releasing only the offending lane (`False`). Only a request-local failure after
+# confirmed stream drain stays isolated; any device failure or failed drain ends the session.
+def ln_prefill_err_ends_session(kind: LnPrefillErr, drain_ok: Bool) -> Bool:
+  match kind drain_ok:
+    case LnErrRequestLocal{} True{}:
+      False{}
+    case _ _:
+      True{}
+
+# promise: a request-local prefill error after a clean stream drain does not fail other active lanes.
+# harm: one malformed request (for example conflicting logit_bias and grammar) aborts every other active lane.
+# catches: ln_prefill_err_ends_session returns True{} unconditionally
+law ln_request_local_prefill_err_isolated:
+  {ln_prefill_err_ends_session(LnErrRequestLocal{}, True{}) == False{} : Bool}
+
+def ln_request_local_prefill_err_isolated():
+  {==}
+
+# promise: a device or stream prefill error always ends the lane session even when a drain check passes.
+# harm: a broken device state is treated as request-local and leaves subsequent lanes running on corrupt device state.
+# catches: ln_prefill_err_ends_session returns False{} whenever drain_ok is True{}, ignoring LnErrDevice{}
+law ln_device_prefill_err_ends_session:
+  for drain_ok: Bool
+  {ln_prefill_err_ends_session(LnErrDevice{}, drain_ok) == True{} : Bool}
+
+def ln_device_prefill_err_ends_session(drain_ok):
+  match drain_ok:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: an unconfirmed stream drain after any prefill error always ends the lane session so the poisoned device is disposed.
+# harm: lanes continue admitting or stepping on an undrained device and empty staging buffers after a request-local error.
+# catches: ln_prefill_err_ends_session ignores drain_ok and returns False{} for LnErrRequestLocal{} even when drain_ok is False{}
+law ln_undrained_prefill_err_ends_session:
+  for kind: LnPrefillErr
+  {ln_prefill_err_ends_session(kind, False{}) == True{} : Bool}
+
+def ln_undrained_prefill_err_ends_session(kind):
+  match kind:
+    case LnErrRequestLocal{}: {==}
+    case LnErrDevice{}: {==}

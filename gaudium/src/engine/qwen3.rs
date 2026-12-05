@@ -378,6 +378,29 @@ pub(super) enum Prefilled {
     OneRow { gdn_parity: usize, ttft_recipe_ms: f64 },
 }
 
+/// Failure from [`Qwen3Engine::run_prefill`]: request-local host-pick errors (grammar mask or
+/// conflicting `logit_bias`) fail only the offending lane once stream draining succeeds, whereas
+/// device, DMA, and recipe errors end the lane session.
+#[derive(Debug, Clone)]
+pub(super) enum PrefillErr {
+    RequestLocal(String),
+    Device(String),
+}
+
+impl PrefillErr {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::RequestLocal(msg) | Self::Device(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for PrefillErr {
+    fn from(msg: String) -> Self {
+        Self::Device(msg)
+    }
+}
+
 /// The end of a prefill that read out the first token.
 pub(super) struct PrefillFirst {
     /// The token as the readout gave it (before any teacher forcing).
@@ -4271,20 +4294,36 @@ impl Qwen3Engine {
         params: &Qwen3GenParams,
         n: u32,
     ) -> Result<i32, String> {
+        self.pick_penalised_classified(logits_hbm, params, n)
+            .map_err(PrefillErr::into_message)
+    }
+
+    fn pick_penalised_classified(
+        &mut self,
+        logits_hbm: u64,
+        params: &Qwen3GenParams,
+        n: u32,
+    ) -> Result<i32, PrefillErr> {
         let vocab = self.spec.vocab as usize;
         let bytes = vocab * 2;
         self.dev
             .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
-            .map_err(|e| format!("read logits D2H: {e}"))?;
+            .map_err(|e| PrefillErr::Device(format!("read logits D2H: {e}")))?;
         let mut bf16: Vec<u16> = self.stage_io.as_slice()[..bytes]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
-        self.breaker_logits(&bf16, n)?;
+        self.breaker_logits(&bf16, n)
+            .map_err(PrefillErr::Device)?;
         let dev_sp = samp_rt::dev_params(params, self.spec.vocab);
-        let mask = self.gram.as_mut().map(|g| g.mask()).transpose()?;
+        let mask = self
+            .gram
+            .as_mut()
+            .map(|g| g.mask())
+            .transpose()
+            .map_err(PrefillErr::RequestLocal)?;
         let tok = crate::sampler_penalty::pick_masked(
             &params.penalties,
             &self.pen,
@@ -4292,11 +4331,12 @@ impl Qwen3Engine {
             &dev_sp,
             n,
             mask.as_deref(),
-        );
+        )
+        .map_err(PrefillErr::RequestLocal)?;
         // the readout reports the distribution the token was drawn from: `pick_masked` leaves
         // the row penalised and masked (a token the grammar refuses at -inf), as it sampled it
         self.lp_pen_row = lp_rt::wanted(params).then_some(bf16);
-        tok
+        Ok(tok)
     }
 
     /// The token of a readout row: read from the card (greedy argmax, or the on-card sampler of
@@ -4309,11 +4349,24 @@ impl Qwen3Engine {
         logits_hbm: u64,
         n: u32,
     ) -> Result<i32, String> {
+        self.read_row_token_classified(params, tokens_hbm, logits_hbm, n)
+            .map_err(PrefillErr::into_message)
+    }
+
+    fn read_row_token_classified(
+        &mut self,
+        params: &Qwen3GenParams,
+        tokens_hbm: u64,
+        logits_hbm: u64,
+        n: u32,
+    ) -> Result<i32, PrefillErr> {
         if params.host_picked() {
-            return self.pick_penalised(logits_hbm, params, n);
+            return self.pick_penalised_classified(logits_hbm, params, n);
         }
         if params.temperature > 0.0 && self.samp.is_none() {
-            return self.sample_from_logits(logits_hbm, params, n);
+            return self
+                .sample_from_logits(logits_hbm, params, n)
+                .map_err(PrefillErr::Device);
         }
         let tok = self.read_i32_scalar(tokens_hbm)?;
         if params.temperature > 0.0 && params.sample_check {
@@ -4548,7 +4601,7 @@ impl Qwen3Engine {
         budget: &mut SequenceBudget,
         is_cancelled: &(dyn Fn() -> bool + Sync),
         defer_one_row: bool,
-    ) -> Result<Prefilled, String> {
+    ) -> Result<Prefilled, PrefillErr> {
         // (before the reset: whether it zeroes K/V rows decides what the request may take over)
         let rows_zeroed = self.reset.zeroes_rows();
         self.prefix_plan = prefix_cache::Plan::default();
@@ -4695,7 +4748,7 @@ impl Qwen3Engine {
             gdn_parity ^= 1;
             // a one-row prompt runs as a decode step: nothing of it is a prefill tile's row
             self.prefix.prefill_end(prompt_ids, &self.prefix_images, 0);
-            self.read_row_token(params, self.step_tokens, self.step_logits, 1)?
+            self.read_row_token_classified(params, self.step_tokens, self.step_logits, 1)?
         } else {
             let mut pos = resume;
             let n_layers = self.spec.n_layers as usize;
@@ -5105,7 +5158,7 @@ impl Qwen3Engine {
                 .map_err(|e| format!("sync head_T1: {e}"))?;
             first_logits_hbm = self.head_scratch["logits"];
 
-            self.read_row_token(
+            self.read_row_token_classified(
                 params,
                 self.head_scratch["tokens"],
                 self.head_scratch["logits"],
@@ -5140,7 +5193,10 @@ impl Qwen3Engine {
         is_cancelled: &(impl Fn() -> bool + Sync),
         on_token: &mut impl FnMut(i32),
     ) -> Result<Qwen3GenReport, String> {
-        let pf = match self.run_prefill(prompt_ids, params, budget, is_cancelled, false)? {
+        let pf = match self
+            .run_prefill(prompt_ids, params, budget, is_cancelled, false)
+            .map_err(PrefillErr::into_message)?
+        {
             Prefilled::First(f) => f,
             Prefilled::Cancelled(rep) => return Ok(rep),
             Prefilled::OneRow { .. } => {
