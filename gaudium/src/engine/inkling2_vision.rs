@@ -1333,6 +1333,11 @@ impl IkVision {
         if cfg.vision_max_patches == 0 {
             return Ok(None);
         }
+        if cfg.vision_device == crate::verified::VisDevice::VisHost {
+            return Err(
+                "Inkling2Engine: host-CPU vision (--vision-host / --model-vision <id>=host) is supported on Qwen4-MoE and Qwen3.5/3.8 models only".into(),
+            );
+        }
         let (spec, d, from) = if let Some(g) = main {
             let Some(t) = gguf_tower::model_tower(&cfg.model_dir, g)? else {
                 return Ok(None);

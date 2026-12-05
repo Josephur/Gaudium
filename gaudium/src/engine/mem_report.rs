@@ -156,7 +156,13 @@ impl MemReport {
 
     /// Records every buffer of a shared [`crate::vision::vit::VisionTower`] under `(CatOther, "vision")`
     /// (matching Qwen3, Gemma 4 and Inkling 2 so one number reports what vision costs).
+    /// In host-vision mode, zero HBM is planned and nothing is added here.
     pub fn add_vision_tower(&mut self, v: &crate::vision::vit::VisionTower) {
+        if v.is_host() {
+            debug_assert_eq!(v.hbm_weights_bytes(), 0);
+            debug_assert_eq!(v.hbm_act_bytes(), 0);
+            return;
+        }
         let plan = v.memory_plan();
         self.add_classified_map(HbmCat::CatOther, &plan.weights, vision_tower_weight_part);
         self.add_classified_map(HbmCat::CatOther, &plan.acts, vision_tower_act_part);

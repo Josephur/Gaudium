@@ -546,8 +546,18 @@ Serve options:
                         sizes' encoder (about 0.6 GB of weights) and its buffers are
                         planned for the longest clip this allows; it needs the model's
                         image path
-  --model-vision <id=N|off>  The vision tower of model <id> instead of the two options
-                        above: its largest image in patches, or off for text only
+  --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the
+                        options above: its largest image in patches on the card, off for
+                        text only, or host (optional :N patch cap) to run the image path
+                        on the host CPU from system RAM with zero HBM planned for vision
+                        (Qwen4-MoE and Qwen3.5 / 3.8; dynamic host working memory per
+                        image, bounded by --vision-host-mb and available host RAM)
+  --vision-host         Run supported vision towers (Qwen4-MoE and Qwen3.5 / 3.8) on the
+                        host CPU by default with zero HBM reserved (overridden per model
+                        by --model-vision)
+  --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
+                        0 = automatic against available host/cgroup memory minus reserve;
+                        images exceeding the budget are refused with HTTP 400)
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per
@@ -887,6 +897,11 @@ Generate options:
                         resize larger images down to fit, Inkling 2 refuses them)
   --vision-gelu-bf16    Evaluate the vision tower's GELU in BF16 (default: F32);
                         slightly faster, slightly less accurate image embeddings
+  --vision-host         Run the vision tower on the host CPU from system RAM (Qwen4-MoE
+                        and Qwen3.5 / 3.8): zero HBM planned for vision, host working
+                        memory allocated per image and freed afterwards
+  --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
+                        0 = automatic against available host/cgroup memory minus reserve)
   --dump-vision-emb <p> Write the image embeddings (tokens x hidden, raw BF16) to a file
   --audio <wav>         Audio input (Gemma 4 E2B / E4B: 16 kHz or resampled, cut to 30 s;
                         the 12B: frames of 640 samples, a clip past the budget refused),

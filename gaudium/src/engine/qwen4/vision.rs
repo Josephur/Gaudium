@@ -72,12 +72,14 @@ pub(super) fn plan_vision(
     }
     let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
     vs.gelu_bf16 = cfg.vision_gelu_bf16;
-    VisionTower::plan(
+    VisionTower::plan_with_device(
         vs,
         spec.hidden,
         max_patches,
         cfg.vision_max_tokens,
         &cfg.vision_precompile,
+        cfg.vision_device,
+        cfg.vision_host_budget_bytes,
     )
     .map(Some)
 }
@@ -131,22 +133,26 @@ impl Qwen4Engine {
         self.vision_req.last_layout.as_ref()
     }
 
-    /// HBM address of the image embeddings `{HID, tokens}` BF16 of the current request.
+    /// HBM address of the image embeddings `{HID, tokens}` BF16 of the current request (`None`
+    /// when loaded without vision or in host-vision mode).
     pub fn vision_embeddings_addr(&self) -> Option<u64> {
-        self.vision.as_ref().map(VisionTower::embeddings_addr)
+        self.vision.as_ref().and_then(VisionTower::embeddings_addr)
     }
 
-    /// Reads the image embeddings of the last image request back from HBM: `tokens x HID` BF16
-    /// values, rows in prompt order (validation against a reference tower).
+    /// Reads the image embeddings of the last image request (`tokens x HID` BF16, rows in prompt
+    /// order; from host RAM in host-vision mode, else D2H from HBM).
     pub fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
         let (Some(tower), Some(layout)) = (self.vision.as_ref(), self.last_prompt_layout()) else {
             return Err("no image request has run on this engine".into());
         };
-        let mut out = vec![0u8; layout.image_tokens() * (self.spec.hidden as usize) * 2];
-        self.dev
-            .copy_d2h_sync(tower.embeddings_addr(), &mut out)
-            .map_err(|e| format!("read image embeddings D2H: {e}"))?;
-        Ok(out)
+        tower.read_embeddings(&self.dev, layout.image_tokens())
+    }
+
+    /// Releases per-request host vision embedding buffers after a request finishes.
+    pub fn release_vision_embeddings(&mut self) {
+        if let Some(tower) = self.vision.as_mut() {
+            tower.release_host_embeddings();
+        }
     }
 
     /// Takes the pending images at request entry so an early validation error never leaks them
@@ -199,6 +205,7 @@ impl Qwen4Engine {
         let theta = self.spec.rope_theta;
         let rot = self.spec.rotary_dim as usize;
         let Some((images, layout)) = prepared else {
+            tower.release_host_embeddings();
             tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
             return Ok((None, 0.0));
         };
@@ -221,6 +228,7 @@ impl Qwen4Engine {
 
             let compile0 = tower.compile_ms();
             let t_enc = Instant::now();
+            tower.begin_request(layout.image_tokens())?;
             let mut prep_ms = 0.0;
             for (img, span) in images.iter().zip(&layout.spans) {
                 prep_ms += tower.encode_image(dev, cache, drv, img, span.emb_row)?;
@@ -258,9 +266,10 @@ impl Qwen4Engine {
 
     /// Overwrites the vision-pad rows of the prefill tile `[pos, pos + tile_len)` at `x0_addr`
     /// (`{HID, T}` BF16, 1-stream, feature-fastest) with the tower's embeddings. Enqueued on the
-    /// compute stream right after `embed` and before `hc_expand`.
+    /// compute stream (`VisCard`) or uploaded via H2D (`VisHost`) right after `embed` and before
+    /// `hc_expand`.
     pub(super) fn vision_splice_tile(
-        &self,
+        &mut self,
         layout: &PromptLayout,
         pos: usize,
         tile_len: usize,
@@ -274,31 +283,19 @@ impl Qwen4Engine {
     /// `pos + r + shift` lies in an image/video span (`shift = 0` for the trunk, `shift = 1` for
     /// the MTP fusion whose row `r` embeds token `pos + r + 1`), returning total spliced rows.
     pub(super) fn vision_splice_tile_shifted(
-        &self,
+        &mut self,
         layout: &PromptLayout,
         pos: usize,
         tile_len: usize,
         shift: usize,
         x0_addr: u64,
     ) -> Result<usize, String> {
-        let Some(tower) = self.vision.as_ref() else {
+        let Some(tower) = self.vision.as_mut() else {
             return Ok(0);
         };
-        let row_bytes = self.spec.hidden * 2;
-        let mut total = 0usize;
-        for (emb_row, first, n) in layout.overlaps_shifted(pos, pos + tile_len, shift) {
-            let src = tower.embeddings_addr() + (emb_row as u64) * row_bytes;
-            let dst = x0_addr + ((first - pos) as u64) * row_bytes;
-            if let Err(e) = self.dev.copy_d2d_compute(src, (n as u64) * row_bytes, dst) {
-                // the tile's embedding gather is already queued: drain before reporting
-                // SAFETY: the compute stream belongs to `self.dev`.
-                let _ = unsafe { self.dev.sync_stream(self.dev.compute_stream()) };
-                return Err(format!(
-                    "copy image embeddings into prefill tile at slot {first} (shift {shift}): {e}"
-                ));
-            }
-            total += n;
-        }
-        Ok(total)
+        let runs: Vec<(usize, usize, usize)> = layout
+            .overlaps_shifted(pos, pos + tile_len, shift)
+            .collect();
+        tower.splice_tile_runs(&self.dev, &runs, pos, shift, x0_addr)
     }
 }

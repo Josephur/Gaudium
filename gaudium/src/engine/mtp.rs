@@ -1704,25 +1704,16 @@ pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Re
     } else {
         eng.pf_x1
     };
-    // Rows whose next token is an image token: `(source address, byte offset in the tile's
-    // embedding rows, bytes)` of the image's own embedding rows (row r embeds token r + 1).
-    let row_bytes = eng.spec.hidden * 2;
-    let image_rows: Vec<(u64, u64, u64)> =
-        match (eng.last_prompt_layout(), eng.vision_embeddings_addr()) {
-            (Some(layout), Some(emb)) => layout
-                .overlaps_shifted(pos as usize, (pos + tile_len) as usize, 1)
-                .map(|(row, first, n)| {
-                    (
-                        emb + row as u64 * row_bytes,
-                        (first as u64 - pos) * row_bytes,
-                        n as u64 * row_bytes,
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-    if eng.verbose && !image_rows.is_empty() {
-        let rows: u64 = image_rows.iter().map(|r| r.2 / row_bytes).sum();
+    // Rows whose next token is an image token: `(emb_row, first_slot, count)` of the image's own
+    // embedding rows (row r embeds token r + 1). Works for both card-vision (D2D) and host-vision (H2D).
+    let image_runs: Vec<(usize, usize, usize)> = match eng.last_prompt_layout() {
+        Some(layout) if eng.vision.is_some() => layout
+            .overlaps_shifted(pos as usize, (pos + tile_len) as usize, 1)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if eng.verbose && !image_runs.is_empty() {
+        let rows: usize = image_runs.iter().map(|r| r.2).sum();
         eprintln!(
             "[gaudium] mtp: prefill tile at row {pos} ({tile_len} rows): {rows} rows embed image tokens (image form of the context pass)"
         );
@@ -1736,6 +1727,7 @@ pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Re
         stage_io,
         pf_cursor,
         embed_recipes,
+        vision,
         ..
     } = eng;
     let rt: &mut SpecRuntime = specdec.as_mut().expect("spec runtime");
@@ -1747,7 +1739,7 @@ pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Re
         ..
     } = rt;
     let m = mtp.as_mut().expect("mtp drafter");
-    let image = !image_rows.is_empty();
+    let image = !image_runs.is_empty();
     let recipes = if image { &mut m.ctxi } else { &mut m.ctx };
     if let std::collections::hash_map::Entry::Vacant(slot) = recipes.entry((tile_len, nch)) {
         let form = if image { "ctxi" } else { "ctx" };
@@ -1787,13 +1779,8 @@ pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Re
         emb_recipe
             .launch_checked(dev, &emb_bind)
             .map_err(|e| format!("launch mtp ctxi embed T={tile_len}: {e}"))?;
-        for &(src, off, bytes) in &image_rows {
-            if let Err(e) = dev.copy_d2d_compute(src, bytes, mc_e + off) {
-                // the embed launch is already queued: drain before reporting
-                // SAFETY: the compute stream belongs to `dev`.
-                let _ = unsafe { dev.sync_stream(dev.compute_stream()) };
-                return Err(format!("copy image embeddings into the mtp ctx rows: {e}"));
-            }
+        if let Some(tower) = vision.as_mut() {
+            tower.splice_tile_runs(dev, &image_runs, pos as usize, 1, mc_e)?;
         }
     }
     let r = if image {

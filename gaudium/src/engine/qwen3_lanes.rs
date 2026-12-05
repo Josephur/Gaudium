@@ -1593,6 +1593,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     let is_cancelled = || cancel.load(Ordering::Relaxed);
     // (a one-row prompt runs as the single-stream step, bound to this lane)
     let pre = eng.run_prefill(&prompt, &params, &mut budget, &is_cancelled, false);
+    eng.release_vision_embeddings();
     let mut run = Run {
         id,
         params,

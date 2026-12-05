@@ -61,6 +61,11 @@ impl G4vGeo {
         if cfg.vision_max_patches == 0 {
             return Ok(None);
         }
+        if cfg.vision_device == crate::verified::VisDevice::VisHost {
+            return Err(
+                "Gemma4Engine: host-CPU vision (--vision-host / --model-vision <id>=host) is supported on Qwen4-MoE and Qwen3.5/3.8 models only".into(),
+            );
+        }
         let cfg_text = std::fs::read_to_string(cfg.model_dir.join("config.json"))
             .map_err(|e| format!("read config.json: {e}"))?;
         if !super::is_gemma4_vision(&cfg_text) {

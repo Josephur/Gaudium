@@ -74,6 +74,12 @@ pub struct VisionServe {
     /// Embedding rows (image tokens) one request may fill.
     pub max_tokens: u64,
     pub limits: MediaLimits,
+    /// Run the vision tower on the host CPU (0 HBM reserved), checking each image against the
+    /// host-memory budget before encoding.
+    pub host_vision: bool,
+    /// Explicit host-memory budget in bytes for one image encode (`0` = automatic against live
+    /// available host/cgroup memory minus reserve). Only used when `host_vision` is true.
+    pub host_budget_bytes: u64,
 }
 
 impl VisionServe {
@@ -98,7 +104,17 @@ impl VisionServe {
             max_patches,
             max_tokens,
             limits,
+            host_vision: false,
+            host_budget_bytes: 0,
         })
+    }
+
+    /// Marks this served vision tower as running on the host CPU with an optional explicit
+    /// host-memory budget (`0` = automatic against live available host/cgroup memory minus reserve).
+    pub fn with_host_budget(mut self, host_budget_bytes: u64) -> Self {
+        self.host_vision = true;
+        self.host_budget_bytes = host_budget_bytes;
+        self
     }
 
     fn decode_limits(&self) -> DecodeLimits {
@@ -612,12 +628,27 @@ impl RequestMedia {
                 }
             }
         }
-        Ok(Self {
+        let out = Self {
             items,
             image_block: serve.spec.image_block.clone(),
             image_text: serve.spec.image_text.clone(),
             host_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        })
+        };
+        if serve.host_vision && with_pixels {
+            let total_tokens = rows.used();
+            let mem = crate::hostmem::HostMemory::read();
+            for (k, (img, _)) in out.inputs().enumerate() {
+                crate::vision::host_vit::check_host_vision_admit(
+                    &serve.spec,
+                    img.n_patches() as u64,
+                    total_tokens,
+                    serve.host_budget_bytes,
+                    &mem,
+                )
+                .map_err(|e| format!("image {k}: {e}"))?;
+            }
+        }
+        Ok(out)
     }
 
     pub fn is_empty(&self) -> bool {

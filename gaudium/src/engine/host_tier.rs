@@ -1256,7 +1256,7 @@ pub(super) fn engine_text(cfg: &Qwen3Config, eng: &Qwen3Engine) -> String {
         format!("{sc:?}|{dir}")
     });
     format!(
-        "model={}|files={}|spec={:?}|ctx={}|tile={}|prefill={:?}|precision={:?}|fp8={}|kv8={}|moe_form={:?}|moe_routed={}|reset={:?}|step={:?}|kernels={:?}|kernel_files={}|driver={}|drafter={:?}|ctx_rows={}|vision={}/{}/{}",
+        "model={}|files={}|spec={:?}|ctx={}|tile={}|prefill={:?}|precision={:?}|fp8={}|kv8={}|moe_form={:?}|moe_routed={}|reset={:?}|step={:?}|kernels={:?}|kernel_files={}|driver={}|drafter={:?}|ctx_rows={}|vision={}/{}/{}/{:?}",
         cfg.model_dir.display(),
         files_of(&cfg.model_dir, false),
         eng.spec,
@@ -1282,6 +1282,7 @@ pub(super) fn engine_text(cfg: &Qwen3Config, eng: &Qwen3Engine) -> String {
         cfg.vision_max_patches,
         cfg.vision_max_tokens,
         cfg.vision_gelu_bf16,
+        cfg.vision_device,
     )
 }
 

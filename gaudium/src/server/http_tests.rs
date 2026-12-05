@@ -427,6 +427,8 @@ fn harness_with(
             vision: true,
             vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
             vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
             audio_max_tokens: 0,
             prefix_slots: 0,
             mcp_proxy: ProxyOptions::default(),
@@ -2284,6 +2286,8 @@ fn served_engine_configuration_follows_the_server_options() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 5,
         mcp_proxy: ProxyOptions::default(),
@@ -2890,6 +2894,8 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
@@ -2909,10 +2915,12 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
+    let card = crate::verified::VisDevice::VisCard;
+    let host = crate::verified::VisDevice::VisHost;
     for id in ["plain", "ds", "mtp", "block"] {
         assert_eq!(
             vision_plan_of(&cfg, id, &dir, 262_144),
-            Some((4096, 16_384)),
+            Some((4096, 16_384, card)),
             "{id}"
         );
     }
@@ -2920,12 +2928,12 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
     assert_eq!(vision_plan_of(&cfg, "off", &dir, 262_144), None);
     assert_eq!(
         vision_plan_of(&cfg, "big", &dir, 262_144),
-        Some((8192, 16_384))
+        Some((8192, 16_384, card))
     );
     // the image tokens of a request never exceed the served context
     assert_eq!(
         vision_plan_of(&cfg, "plain", &dir, 4096),
-        Some((4096, 4096 - 128))
+        Some((4096, 4096 - 128, card))
     );
     // what a load and the off-card build are configured with
     let (q, _) = engine_config_of(&cfg, "ds", &dir, 262_144);
@@ -2958,8 +2966,55 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
     assert_eq!(vision_plan_of(&cfg, "plain", &dir, 262_144), None);
     assert_eq!(
         vision_plan_of(&cfg, "big", &dir, 262_144),
-        Some((8192, 16_384))
+        Some((8192, 16_384, card))
     );
+    // host-vision per model: native patch cap (65536), no precompiled card ViT recipes
+    cfg.per_model.push((
+        "host_auto".into(),
+        opt(&|o| o.vision_device = Some(host)),
+    ));
+    cfg.per_model.push((
+        "host_cap".into(),
+        opt(&|o| {
+            o.vision_device = Some(host);
+            o.vision_patches = Some(8192);
+        }),
+    ));
+    assert_eq!(
+        vision_plan_of(&cfg, "host_auto", &dir, 262_144),
+        Some((65_536, 16_384, host))
+    );
+    assert_eq!(
+        vision_plan_of(&cfg, "host_cap", &dir, 262_144),
+        Some((8192, 16_384, host))
+    );
+    let (qh, _) = engine_config_of(&cfg, "host_auto", &dir, 262_144);
+    assert_eq!(qh.vision_device, host);
+    assert_eq!(qh.vision_max_patches, 65_536);
+    assert!(qh.vision_precompile.is_empty());
+    assert!(qh.vision_cache_sizes.is_empty());
+    let serve_h = vision_serve_of(&cfg, "host_auto", &dir, 262_144)
+        .unwrap()
+        .unwrap();
+    assert!(serve_h.host_vision);
+    assert_eq!(serve_h.max_patches, 65_536);
+    // Tight host budget rejects an oversized image cleanly during request preparation (HTTP 400 path)
+    cfg.vision_host_mb = 1;
+    let serve_tight = vision_serve_of(&cfg, "host_cap", &dir, 262_144)
+        .unwrap()
+        .unwrap();
+    assert_eq!(serve_tight.host_budget_bytes, 1 << 20);
+    let req_err = crate::vision::media::RequestMedia::prepare(
+        &[crate::vision::media::MediaRef::Image(image_url(32, 32, 0))],
+        &serve_tight,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        req_err.contains("host vision budget") && req_err.contains("1.0 MiB"),
+        "{req_err}"
+    );
+    cfg.vision_host_mb = 0;
     // the mixture-of-experts family keeps the tower with its own MTP head and in plain decode
     cfg.vision = true;
     let moe = std::fs::read_to_string(dir.join("config.json"))
@@ -2972,11 +3027,11 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
     );
     assert_eq!(
         vision_plan_of(&cfg, "mtp", &dir, 262_144),
-        Some((4096, 16_384))
+        Some((4096, 16_384, card))
     );
     assert_eq!(
         vision_plan_of(&cfg, "plain", &dir, 262_144),
-        Some((4096, 16_384))
+        Some((4096, 16_384, card))
     );
     // a checkpoint without a tower, or a missing one, has none
     std::fs::write(
@@ -4575,6 +4630,8 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         vision: false,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
@@ -4691,6 +4748,8 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         vision: false,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),
@@ -4758,8 +4817,15 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     std::fs::write(dir.join("config.json"), vis_cfg_json).unwrap();
     let mut vis_cfg = cfg;
     vis_cfg.vision = true;
-    assert_eq!(vision_plan_of(&vis_cfg, "q4", &dir, 253_952), Some((4096, 16_384)));
-    assert_eq!(vision_plan_of(&vis_cfg, "plain", &dir, 253_952), Some((4096, 16_384)));
+    let card = crate::verified::VisDevice::VisCard;
+    assert_eq!(
+        vision_plan_of(&vis_cfg, "q4", &dir, 253_952),
+        Some((4096, 16_384, card))
+    );
+    assert_eq!(
+        vision_plan_of(&vis_cfg, "plain", &dir, 253_952),
+        Some((4096, 16_384, card))
+    );
     let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
     assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
 }
@@ -7189,6 +7255,8 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         vision: true,
         vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
         vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
         audio_max_tokens: 0,
         prefix_slots: 0,
         mcp_proxy: ProxyOptions::default(),

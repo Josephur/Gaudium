@@ -90,6 +90,12 @@ pub struct Qwen3Config {
     pub vision_cache_sizes: Vec<u64>,
     /// Evaluate the tower's GELU with the BF16 kernel (default: in F32).
     pub vision_gelu_bf16: bool,
+    /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
+    /// zero HBM reserved).
+    pub vision_device: crate::verified::VisDevice,
+    /// Host RAM budget (bytes) for one host-vision image encode (`0` = automatic against live
+    /// available host/cgroup memory minus reserve).
+    pub vision_host_budget_bytes: u64,
     /// Speculative decoding (`--spec`); `None` = the non-speculative `K = 0` engine.
     pub spec: Option<spec::SpecConfig>,
     /// [moe/fp8] Device precision of the projection / MLP weight matrices (`engine/fp8_graph.rs`).
@@ -164,6 +170,8 @@ impl Qwen3Config {
             vision_precompile: Vec::new(),
             vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,
+            vision_device: crate::verified::VisDevice::VisCard,
+            vision_host_budget_bytes: 0,
             spec: None,
             precision: crate::engine::fp8_graph::WeightPrecision::Auto,
             fp8_act: None,
@@ -2448,7 +2456,7 @@ impl Qwen3Engine {
             }
         }
         let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
-            (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+            (v.hbm_weights_bytes(), v.hbm_act_bytes())
         });
 
         // 6. Compute exact arena sizes & check HBM fit via verified `core::hbm`!
@@ -2899,13 +2907,21 @@ impl Qwen3Engine {
                 ws_bytes as f64 / (1024.0 * 1024.0),
             );
             if let Some(v) = vision.as_ref() {
-                eprintln!(
-                    "[gaudium] HBM plan vision (included above): weights={:.2} MiB, acts={:.2} MiB (max {} patches, {} image tokens)",
-                    vis_weights_bytes as f64 / (1024.0 * 1024.0),
-                    vis_act_bytes as f64 / (1024.0 * 1024.0),
-                    v.max_patches(),
-                    v.max_tokens(),
-                );
+                if v.is_host() {
+                    eprintln!(
+                        "[gaudium] HBM plan vision: host CPU (0.00 MiB HBM; max {} patches, {} image tokens)",
+                        v.max_patches(),
+                        v.max_tokens(),
+                    );
+                } else {
+                    eprintln!(
+                        "[gaudium] HBM plan vision (included above): weights={:.2} MiB, acts={:.2} MiB (max {} patches, {} image tokens)",
+                        vis_weights_bytes as f64 / (1024.0 * 1024.0),
+                        vis_act_bytes as f64 / (1024.0 * 1024.0),
+                        v.max_patches(),
+                        v.max_tokens(),
+                    );
+                }
             }
         }
 
@@ -5881,7 +5897,7 @@ fn hbm_plan_report_with(
     let base_specs =
         Qwen3BaseSpecs::collect(spec, &head_gb, &step_gb, None, None, prefill_tile, None)?;
     let (vis_weights_bytes, vis_act_bytes) = vision.map_or((0, 0), |v| {
-        (v.memory_plan().weights_bytes(), v.memory_plan().act_bytes())
+        (v.hbm_weights_bytes(), v.hbm_act_bytes())
     });
     let fixed = Qwen3FixedPlan::new(
         spec,
@@ -6254,14 +6270,31 @@ mod tests {
           }
         }"#;
         let vs = crate::vision::VisionSpec::from_json(vis_cfg, None).unwrap();
-        let tower = crate::vision::vit::VisionTower::plan(vs, spec.hidden, 1024, 2048, &[1024])
-            .unwrap();
+        let tower =
+            crate::vision::vit::VisionTower::plan(vs.clone(), spec.hidden, 1024, 2048, &[1024])
+                .unwrap();
+        let host_tower = crate::vision::vit::VisionTower::plan_with_device(
+            vs,
+            spec.hidden,
+            8192,
+            16_384,
+            &[],
+            crate::verified::VisDevice::VisHost,
+            0,
+        )
+        .unwrap();
 
         let (plain_r, plain_total) = hbm_plan_report(&spec, 4096, 64).unwrap();
         assert_eq!(plain_r.total_bytes(), plain_total);
         assert!(plain_r.unclassified().is_empty(), "{:?}", plain_r.unclassified());
         assert!(plain_r.part_bytes("arena") > 0);
         assert!(plain_r.part_bytes("prefill") > 0);
+
+        let (host_r, host_total) =
+            hbm_plan_report_with(&spec, 4096, 64, Some(&host_tower), 0, 0).unwrap();
+        assert_eq!(host_total, plain_total);
+        assert_eq!(host_r.part_bytes("vision"), 0);
+        assert!(host_r.matches_plan(host_total));
 
         let (full_r, full_total) =
             hbm_plan_report_with(&spec, 4096, 64, Some(&tower), 2, 96u64 << 30).unwrap();

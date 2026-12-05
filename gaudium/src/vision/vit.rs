@@ -27,7 +27,8 @@ use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
 use crate::synapse::ops::{as_param_bytes, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{align_up, vis_plan_raise};
+use crate::verified::{align_up, vis_hbm_bytes, vis_plan_raise, VisDevice};
+use crate::vision::host_vit::HostVision;
 use crate::vision::mrope::{mrope_rows, PromptLayout};
 use crate::vision::packer::{pos_embed, vit_rope_tables, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
@@ -441,6 +442,8 @@ struct RecipeSet {
 /// request-scoped RoPE row bookkeeping of the decoder's slot-indexed table.
 pub struct VisionTower {
     vs: VisionSpec,
+    device: VisDevice,
+    host_budget_bytes: u64,
     max_patches: u64,
     max_tokens: u64,
     plan: VisionMemoryPlan,
@@ -449,6 +452,7 @@ pub struct VisionTower {
     // recipes and pinned memory (dropped before the device by the owning engine's field order)
     sets: HashMap<u64, RecipeSet>,
     stage: Option<PinnedBuf>,
+    host: Option<HostVision>,
 
     weights_addr: BTreeMap<String, u64>,
     act_addr: BTreeMap<String, u64>,
@@ -466,14 +470,38 @@ pub struct VisionTower {
 }
 
 impl VisionTower {
-    /// Plans the tower for images of up to `max_patches` patches and requests of up to
-    /// `max_tokens` image tokens. Nothing is compiled or allocated here.
+    /// Plans the tower on the card for images of up to `max_patches` patches and requests of up
+    /// to `max_tokens` image tokens. Nothing is compiled or allocated here.
     pub fn plan(
         vs: VisionSpec,
         decoder_hidden: u64,
         max_patches: u64,
         max_tokens: u64,
         precompile: &[u64],
+    ) -> Result<Self, String> {
+        Self::plan_with_device(
+            vs,
+            decoder_hidden,
+            max_patches,
+            max_tokens,
+            precompile,
+            VisDevice::VisCard,
+            0,
+        )
+    }
+
+    /// Plans the tower on either the HPU card (`VisCard`) or host CPU (`VisHost`).
+    /// In `VisHost` mode, zero HBM is planned (`hbm_weights_bytes() == 0`, `hbm_act_bytes() == 0`),
+    /// no tower recipes are precompiled, and `host_budget_bytes` (0 = automatic) bounds each
+    /// image encode's dynamic host working memory.
+    pub fn plan_with_device(
+        vs: VisionSpec,
+        decoder_hidden: u64,
+        max_patches: u64,
+        max_tokens: u64,
+        precompile: &[u64],
+        device: VisDevice,
+        host_budget_bytes: u64,
     ) -> Result<Self, String> {
         vs.validate()?;
         if vs.out_hidden != decoder_hidden {
@@ -490,25 +518,33 @@ impl VisionTower {
         }
         // The token rows also cover the largest image alone (verified `vis_plan_raise`).
         let max_tokens = vis_plan_raise(max_tokens, max_patches / ppt);
-        let mut pre: Vec<u64> = precompile.to_vec();
-        pre.sort_unstable();
-        pre.dedup();
-        for &n in &pre {
-            if n == 0 || !n.is_multiple_of(ppt) || n > max_patches {
-                return Err(format!(
-                    "image of {n} patches does not fit the planned vision buffers ({max_patches} patches)"
-                ));
+        let pre: Vec<u64> = if device == VisDevice::VisHost {
+            Vec::new()
+        } else {
+            let mut pre: Vec<u64> = precompile.to_vec();
+            pre.sort_unstable();
+            pre.dedup();
+            for &n in &pre {
+                if n == 0 || !n.is_multiple_of(ppt) || n > max_patches {
+                    return Err(format!(
+                        "image of {n} patches does not fit the planned vision buffers ({max_patches} patches)"
+                    ));
+                }
             }
-        }
+            pre
+        };
         let plan = VisionMemoryPlan::new(&vs, max_patches, max_tokens);
         Ok(Self {
             vs,
+            device,
+            host_budget_bytes,
             max_patches,
             max_tokens,
             plan,
             precompile: pre,
             sets: HashMap::new(),
             stage: None,
+            host: None,
             weights_addr: BTreeMap::new(),
             act_addr: BTreeMap::new(),
             xbuf: [0; 2],
@@ -519,6 +555,34 @@ impl VisionTower {
             rope_dirty: None,
             compile_ms: 0.0,
         })
+    }
+
+    pub fn device(&self) -> VisDevice {
+        self.device
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.device == VisDevice::VisHost
+    }
+
+    pub fn host_budget_bytes(&self) -> u64 {
+        self.host_budget_bytes
+    }
+
+    /// HBM bytes reserved for vision weights (0 in `VisHost` mode, via verified `vis_hbm_bytes`).
+    pub fn hbm_weights_bytes(&self) -> u64 {
+        vis_hbm_bytes(self.device, self.plan.weights_bytes())
+    }
+
+    /// HBM bytes reserved for vision activations and embeddings (0 in `VisHost` mode, via
+    /// verified `vis_hbm_bytes`).
+    pub fn hbm_act_bytes(&self) -> u64 {
+        vis_hbm_bytes(self.device, self.plan.act_bytes())
+    }
+
+    /// Host RAM permanently held by packed tower weights in `VisHost` mode (0 in `VisCard` mode).
+    pub fn host_weights_bytes(&self) -> u64 {
+        self.host.as_ref().map_or(0, HostVision::weights_bytes)
     }
 
     pub fn spec(&self) -> &VisionSpec {
@@ -538,9 +602,9 @@ impl VisionTower {
     }
 
     /// HBM address of the request's image embeddings `{HID, max_tokens}` BF16, rows in prompt
-    /// order (`ImageSpan::emb_row`). Drafters read image-slot embeddings from here.
-    pub fn embeddings_addr(&self) -> u64 {
-        self.emb_addr
+    /// order (`ImageSpan::emb_row`). `None` in `VisHost` mode (no HBM buffer is allocated).
+    pub fn embeddings_addr(&self) -> Option<u64> {
+        (!self.is_host()).then_some(self.emb_addr)
     }
 
     fn compile_set(
@@ -572,6 +636,9 @@ impl VisionTower {
         driver_version: &str,
         verbose: bool,
     ) -> Result<u64, String> {
+        if self.is_host() {
+            return Ok(0);
+        }
         let mut max_ws = 0u64;
         for n in self.precompile.clone() {
             let t0 = Instant::now();
@@ -604,6 +671,9 @@ impl VisionTower {
         driver_version: &str,
         sizes: &[u64],
     ) -> Result<(usize, usize, u64), String> {
+        if self.is_host() {
+            return Ok((0, 0, 0));
+        }
         let ppt = self.vs.patches_per_token();
         let (mut hit, mut compiled, mut ws) = (0usize, 0usize, 0u64);
         for &n in sizes {
@@ -628,11 +698,17 @@ impl VisionTower {
     }
 
     /// Sub-allocates every weight and buffer of the plan from the engine's arenas (pre-seal).
+    /// In `VisHost` mode, reserves zero HBM.
     pub fn allocate(
         &mut self,
         weights_arena: &mut HbmArena,
         act_arena: &mut HbmArena,
     ) -> Result<(), String> {
+        if self.is_host() {
+            debug_assert_eq!(self.hbm_weights_bytes(), 0);
+            debug_assert_eq!(self.hbm_act_bytes(), 0);
+            return Ok(());
+        }
         let sub = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
             arena
                 .suballoc(bytes.max(256), 256)
@@ -708,12 +784,14 @@ impl VisionTower {
     /// After the engine sealed its allocations: workspaces and launch descriptors of the
     /// precompiled sets, and the pinned staging buffer.
     pub fn finish_load(&mut self, dev: &HpuDevice) -> Result<(), String> {
-        let mut sets = std::mem::take(&mut self.sets);
-        let res = sets
-            .values_mut()
-            .try_for_each(|set| self.finish_set(dev, set));
-        self.sets = sets;
-        res?;
+        if !self.is_host() {
+            let mut sets = std::mem::take(&mut self.sets);
+            let res = sets
+                .values_mut()
+                .try_for_each(|set| self.finish_set(dev, set));
+            self.sets = sets;
+            res?;
+        }
         self.stage = Some(
             dev.alloc_pinned(VISION_STAGE_BYTES)
                 .map_err(|e| format!("alloc pinned vision stage: {e}"))?,
@@ -721,13 +799,18 @@ impl VisionTower {
         Ok(())
     }
 
-    /// Uploads every tower weight and keeps a host copy of the position table.
+    /// Uploads every tower weight to HBM (in `VisCard` mode) or loads compact BF16 weights into
+    /// host RAM (in `VisHost` mode, returning 0 HBM bytes uploaded).
     pub fn upload_weights(
         &mut self,
         dev: &HpuDevice,
         store: &SafetensorsStore,
         stage: &mut PinnedBuf,
     ) -> Result<u64, String> {
+        if self.is_host() {
+            self.host = Some(HostVision::load(store, &self.vs, self.host_budget_bytes)?);
+            return Ok(0);
+        }
         let packer = VisionPacker::new(store, &self.vs);
         let mut total = 0u64;
         for (name, &addr) in &self.weights_addr {
@@ -792,10 +875,98 @@ impl VisionTower {
             .map_err(|e| format!("upload vision {what}: {e}"))
     }
 
-    /// Enqueues one image on the compute stream: uploads its inputs, then patch embedding,
-    /// `depth` block launches and the merger, whose output lands at row `emb_row` of the
-    /// embedding buffer. The caller synchronizes the compute stream after the last image
-    /// (`sync`). Returns the host preparation + upload time in ms.
+    /// Prepares per-request host embedding storage for `total_tokens` image tokens (`VisHost`
+    /// only; no-op in `VisCard` mode).
+    pub fn begin_request(&mut self, total_tokens: usize) -> Result<(), String> {
+        if let Some(host) = self.host.as_mut() {
+            host.begin_request(total_tokens)?;
+        }
+        Ok(())
+    }
+
+    /// Releases per-request host embedding storage back to zero bytes (`VisHost` only).
+    pub fn release_host_embeddings(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            host.release_request_embeddings();
+        }
+    }
+
+    /// Reads the last request's image embeddings (`total_tokens * out_hidden` BF16 bytes).
+    pub fn read_embeddings(&self, dev: &HpuDevice, total_tokens: usize) -> Result<Vec<u8>, String> {
+        if let Some(host) = self.host.as_ref() {
+            return Ok(host.embeddings_bytes_slice(0, total_tokens)?.to_vec());
+        }
+        let mut out = vec![0u8; total_tokens * (self.vs.out_hidden as usize) * 2];
+        dev.copy_d2h_sync(self.emb_addr, &mut out)
+            .map_err(|e| format!("read image embeddings D2H: {e}"))?;
+        Ok(out)
+    }
+
+    /// Overwrites rows of `dst_hbm` (`{HID, tile_len}` BF16, feature-fastest) whose shifted
+    /// prompt slot `pos + r + shift` lies in an image/video span.
+    ///
+    /// In `VisCard` mode, enqueues device-to-device copies on the compute stream.
+    /// In `VisHost` mode, synchronizes the compute stream once (draining the preceding `embed`
+    /// launch) and uploads only the overlapping embedding rows directly from host RAM into
+    /// `dst_hbm` via H2D DMA.
+    pub fn splice_tile_runs(
+        &mut self,
+        dev: &HpuDevice,
+        runs: &[(usize, usize, usize)],
+        pos: usize,
+        shift: usize,
+        dst_hbm: u64,
+    ) -> Result<usize, String> {
+        if runs.is_empty() {
+            return Ok(0);
+        }
+        let row_bytes = self.vs.out_hidden * 2;
+        if self.is_host() {
+            // Drain the tile's `embed` recipe on the compute stream before H2D overwrites `dst_hbm`.
+            // SAFETY: the compute stream belongs to `dev`.
+            unsafe { dev.sync_stream(dev.compute_stream()) }
+                .map_err(|e| format!("sync before host vision splice (shift {shift}): {e}"))?;
+            let mut stage = self.stage.take().ok_or("vision tower is not loaded")?;
+            let host = self.host.as_ref().ok_or("host vision tower is not loaded")?;
+            let mut total = 0usize;
+            let res = (|| -> Result<(), String> {
+                for &(emb_row, first, n) in runs {
+                    let bytes = host.embeddings_bytes_slice(emb_row, n)?;
+                    let dst = dst_hbm + ((first - pos) as u64) * row_bytes;
+                    dev.upload_h2d_chunked(bytes, dst, &mut stage)
+                        .map_err(|e| {
+                            format!(
+                                "upload host image embeddings into prefill tile at slot {first} (shift {shift}): {e}"
+                            )
+                        })?;
+                    total += n;
+                }
+                Ok(())
+            })();
+            self.stage = Some(stage);
+            res?;
+            return Ok(total);
+        }
+        let mut total = 0usize;
+        for &(emb_row, first, n) in runs {
+            let src = self.emb_addr + (emb_row as u64) * row_bytes;
+            let dst = dst_hbm + ((first - pos) as u64) * row_bytes;
+            if let Err(e) = dev.copy_d2d_compute(src, (n as u64) * row_bytes, dst) {
+                // the tile's embedding gather is already queued: drain before reporting
+                // SAFETY: the compute stream belongs to `dev`.
+                let _ = unsafe { dev.sync_stream(dev.compute_stream()) };
+                return Err(format!(
+                    "copy image embeddings into prefill tile at slot {first} (shift {shift}): {e}"
+                ));
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    /// Enqueues one image on the compute stream (`VisCard`) or encodes it on the host CPU
+    /// (`VisHost`), leaving its merged rows at `emb_row`. Returns host prep+upload time in ms
+    /// (0.0 for `VisHost`, where total elapsed time is reported as `encode_ms`).
     pub fn encode_image(
         &mut self,
         dev: &HpuDevice,
@@ -804,6 +975,14 @@ impl VisionTower {
         img: &PreparedImage,
         emb_row: usize,
     ) -> Result<f64, String> {
+        if self.is_host() {
+            let host = self
+                .host
+                .as_mut()
+                .ok_or("host vision tower is not loaded")?;
+            host.encode_image(img, emb_row)?;
+            return Ok(0.0);
+        }
         let n = img.n_patches() as u64;
         if img.row_len as u64 != self.vs.patch_row()
             || img.pixels.len() != img.n_patches() * img.row_len
