@@ -2936,10 +2936,12 @@ fn prefill_turn(
         .take()
         .ok_or("internal: a prefill turn for a lane that does not prefill")?;
     let t0 = Instant::now();
+    // (this lane was taken out of `pre` above: it counts as prefilling for its own slice, as
+    // it does for a middle slice settled in `settle`)
     let counts = |eng: &Qwen4Engine, pre: &[Option<Prefilling>]| {
         (
             eng.lanes.as_ref().expect("lanes").table.batch().len() as u64,
-            pre.iter().flatten().count() as u64,
+            pre.iter().flatten().count() as u64 + 1,
         )
     };
     let started = match prefill_slice(eng, lane, &mut p) {
@@ -3051,7 +3053,10 @@ fn serve_loop(
                     t.release(lane).map_err(|e| format!("lanes: {e}"))?;
                 }
                 // (its prompt runs slice by slice from the next pass on)
-                Some(p) => pre[lane] = Some(p),
+                Some(p) => {
+                    pre[lane] = Some(p);
+                    sched.admitted(lane);
+                }
             }
             publish(eng, feed, runs, pre);
         }
@@ -3077,7 +3082,10 @@ fn serve_loop(
 
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
         let prefilling: Vec<usize> = (0..pre.len()).filter(|&l| pre[l].is_some()).collect();
-        let next_prefill = sched.next_prefill(prefilling.iter().copied());
+        let next_prefill = sched.next_prefill(prefilling.iter().map(|&l| {
+            let left = pre[l].as_ref().and_then(|p| p.st.as_ref()).map_or(0, |st| st.tiles_left());
+            (l, left)
+        }));
         let turn = sched.turn(!prefilling.is_empty(), !batch.is_empty(), ahead.is_some());
         // A tile in flight is drained now unless this turn is the next tile of its own lane.
         // (Draining only raises the decode time owed from its floor, so the turn stands.)

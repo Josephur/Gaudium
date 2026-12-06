@@ -104,14 +104,34 @@ def lt_owed_after_step(+owed: Nat, +step: Nat) -> Nat:
 # 3. Which prefilling lane goes first
 # ============================================================================
 
-# Does a prefilling lane whose last slice was stamped `a` go before one stamped `b`? The lane
-# whose last slice is the oldest goes first (the first in lane order between equals).
-def lt_prefill_before(+a: Nat, +b: Nat) -> Bool:
-  Nat.is_lt(a, b)
-
-# The slice clock after a slice at clock `c`: the lane that ran the slice is stamped with it.
+# The slice clock after a slice at clock `c`: the lane that ran the slice is stamped with it,
+# and a lane that enters prefill is stamped with the clock as it stands.
 def lt_slice_clock(+c: Nat) -> Nat:
   Nat.add(1n, c)
+
+# Has a prefilling lane been passed over too long? `stamp`: the clock at its last slice (or at
+# its admission); `now`: the clock; `patience`: the slices of other lanes it may wait through.
+def lt_prefill_overdue(+stamp: Nat, +now: Nat, +patience: Nat) -> Bool:
+  Nat.is_lt(patience, Nat.sub(now, stamp))
+
+# Between two lanes that are not overdue: the lane with fewer tiles left goes first (a short
+# prompt is not held behind a long one, and of two equal prompts the one that started keeps
+# going instead of both ending last); between equals, the older stamp.
+def lt_prefill_fewer(+a_left: Nat, +a_stamp: Nat, +b_left: Nat, +b_stamp: Nat) -> Bool:
+  Bool.or(Nat.is_lt(a_left, b_left), Bool.and(Nat.is_eq(a_left, b_left), Nat.is_lt(a_stamp, b_stamp)))
+
+# Does prefilling lane a go before prefilling lane b? An overdue lane goes before one that is
+# not (the starvation bound), and of two overdue lanes the one that waited longer.
+def lt_prefill_before(a_over: Bool, b_over: Bool, +a_left: Nat, +a_stamp: Nat, +b_left: Nat, +b_stamp: Nat) -> Bool:
+  match a_over b_over:
+    case True{} True{}:
+      Nat.is_lt(a_stamp, b_stamp)
+    case True{} False{}:
+      True{}
+    case False{} True{}:
+      False{}
+    case False{} False{}:
+      lt_prefill_fewer(a_left, a_stamp, b_left, b_stamp)
 
 # ============================================================================
 # 4. A tile in flight, a prompt's last tile, a step queued ahead
@@ -388,36 +408,89 @@ def lt_owed_step_pays_its_time(o, s):
     case 1n+sp:
       lt_sub_add_le_max(o, 1n+sp)
 
-# promise: of two prefilling lanes, never each goes before the other.
-# catches: the order made non-strict (`Nat.is_lt` replaced by `Nat.is_le`)
-law lt_prefill_order_strict:
-  for +a: Nat
-  for +b: Nat
-  {Bool.and(lt_prefill_before(a, b), lt_prefill_before(b, a)) == False{} : Bool}
-
-def lt_prefill_order_strict(a, b):
-  G.g_lt_lt_excl(a, b)
-
-def lt_gt_or_lt_succ(+s: Nat, +c: Nat) -> {Bool.or(Nat.is_gt(s, c), Nat.is_lt(s, 1n+c)) == True{} : Bool}:
-  match s c:
+def lt_fewer_excl(+al: Nat, +as: Nat, +bl: Nat, +bs: Nat) -> {Bool.and(lt_prefill_fewer(al, as, bl, bs), lt_prefill_fewer(bl, bs, al, as)) == False{} : Bool}:
+  match al bl:
     case 0n 0n:
+      G.g_lt_lt_excl(as, bs)
+    case 0n 1n+bp:
       {==}
-    case 0n 1n+cp:
+    case 1n+ap 0n:
       {==}
-    case 1n+sp 0n:
-      {==}
-    case 1n+sp 1n+cp:
-      lt_gt_or_lt_succ(sp, cp)
+    case 1n+ap 1n+bp:
+      lt_fewer_excl(ap, as, bp, bs)
 
-# promise: the lane that just ran a prefill slice goes after every prefilling lane whose last slice is older, so no prefilling lane is passed over twice by the same lane.
-# catches: the clock not advanced (`lt_slice_clock(c)` returns `c`: the lane that just ran keeps its turn)
-law lt_sliced_lane_goes_last:
+# promise: of two prefilling lanes, never each goes before the other.
+# catches: the order between two overdue lanes made non-strict (`Nat.is_lt` replaced by `Nat.is_le`)
+law lt_prefill_order_strict:
+  for ao: Bool
+  for bo: Bool
+  for +al: Nat
+  for +as: Nat
+  for +bl: Nat
+  for +bs: Nat
+  {Bool.and(lt_prefill_before(ao, bo, al, as, bl, bs), lt_prefill_before(bo, ao, bl, bs, al, as)) == False{} : Bool}
+
+def lt_prefill_order_strict(ao, bo, al, as, bl, bs):
+  match ao bo:
+    case True{} True{}:
+      G.g_lt_lt_excl(as, bs)
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case False{} False{}:
+      lt_fewer_excl(al, as, bl, bs)
+
+# promise: a prefilling lane that was passed over too long goes before every lane that was not, however few tiles the other has left.
+# catches: lt_prefill_before ignores `a_over` (its `True{} False{}` arm decides by the tiles left, as its `False{} False{}` arm does)
+law lt_overdue_lane_goes_first:
+  for +al: Nat
+  for +as: Nat
+  for +bl: Nat
+  for +bs: Nat
+  {lt_prefill_before(True{}, False{}, al, as, bl, bs) == True{} : Bool}
+
+def lt_overdue_lane_goes_first(al, as, bl, bs):
+  {==}
+
+# promise: a prefilling lane is overdue once more slices than its patience ran since its last, so it waits through a bounded number of other lanes' slices.
+# catches: the wait measured the wrong way round (`Nat.sub(stamp, now)`: no waiting lane is ever overdue)
+law lt_waiting_lane_becomes_overdue:
   for +s: Nat
-  for +c: Nat
-  {Bool.or(Nat.is_gt(s, c), lt_prefill_before(s, lt_slice_clock(c))) == True{} : Bool}
+  for +p: Nat
+  for +k: Nat
+  {lt_prefill_overdue(s, Nat.add(s, Nat.add(p, 1n+k)), p) == True{} : Bool}
 
-def lt_sliced_lane_goes_last(s, c):
-  lt_gt_or_lt_succ(s, c)
+def lt_waiting_lane_becomes_overdue(s, p, k):
+  %Equal.sym(Nat, Nat.sub(Nat.add(s, Nat.add(p, 1n+k)), s), Nat.add(p, 1n+k), L.nat_add_sub_cancel_l(s, Nat.add(p, 1n+k))) : {Nat.is_lt(p, _) == True{} : Bool}
+  G.g_nat_lt_add_succ(p, k)
+
+def lt_not_lt_zero(+p: Nat) -> {Nat.is_lt(p, 0n) == False{} : Bool}:
+  match p:
+    case 0n:
+      {==}
+    case 1n+pp:
+      {==}
+
+# promise: the lane whose slice was the last one run is not overdue, so it cannot hold the card against a lane that is.
+# catches: lt_prefill_overdue always `True{}` (every lane is overdue, and the lanes take turns whatever they have left)
+law lt_latest_lane_not_overdue:
+  for +c: Nat
+  for +p: Nat
+  {lt_prefill_overdue(c, c, p) == False{} : Bool}
+
+def lt_latest_lane_not_overdue(c, p):
+  %Equal.sym(Nat, Nat.sub(c, c), 0n, L.nat_sub_self(c)) : {Nat.is_lt(p, _) == False{} : Bool}
+  lt_not_lt_zero(p)
+
+# promise: every prefill slice advances the slice clock, so the wait of a passed-over lane grows with each slice of another lane.
+# catches: the clock not advanced (`lt_slice_clock(c)` returns `c`: no waiting lane ever becomes overdue)
+law lt_slice_clock_advances:
+  for +c: Nat
+  {Nat.is_lt(c, lt_slice_clock(c)) == True{} : Bool}
+
+def lt_slice_clock_advances(c):
+  L.nat_lt_succ_self(c)
 
 # promise: a prefill tile in flight is drained before any other lane's work starts.
 # catches: the `Bool.not` dropped (`Bool.and(in_flight, same)`: a decode step starts over another lane's tile)
