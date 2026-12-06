@@ -10,6 +10,28 @@ The separate [official block-FP8 checkpoint at 4d35041f](https://huggingface.co/
 FP8 PACK FAIL: 'model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv' is F32 [4, 16], expected BF16 [4, 16]
 ```
 
+## Results
+
+On 2026-12-06 both precisions recovered all 20 needles exactly, including all five depths at 1,048,576 total context. Each prompt at that limit consumed 1,048,320 tokens with 256 tokens reserved for generation. All 40 grid requests reported zero reused prompt tokens.
+
+| Total context | Rendered prompt | BF16 exact | FP8 exact | BF16 TTFT / prefill tok/s | FP8 TTFT / prefill tok/s | BF16 decode tok/s | FP8 decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 3,840 | 5/5 | 5/5 | 0.51 s / 7,523.2 | 0.55 s / 6,962.0 | 136.9 | 121.4 |
+| 131,072 | 130,816 | 5/5 | 5/5 | 88.60 s / 1,476.5 | 131.66 s / 993.6 | 125.2 | 112.2 |
+| 524,288 | 524,032 | 5/5 | 5/5 | 433.13 s / 1,209.9 | 624.82 s / 838.7 | 77.9 | 70.5 |
+| 1,048,576 | 1,048,320 | 5/5 | 5/5 | 1,000.10 s / 1,048.2 | 1,394.63 s / 751.7 | 55.9 | 52.8 |
+
+Times are medians over the five depths. TTFT comes from the engine with measured on-card recipe compilation subtracted. Decode counts tokens after the first. The first 4K and 128K BF16 requests included 36.94 s and 8.13 s of compilation. The first FP8 requests at those lengths included 677.14 s and 831.00 s after an off-card recipe build of 3,675.06 s. There was no on-request compilation at 512K or 1M in either run. Millisecond and per-request figures are in the [BF16 CSV](bf16.csv) and [FP8 CSV](fp8.csv).
+
+The low-effort thinking spot check used 1,032,192 prompt tokens and a 16,384-token generation budget. Both precisions returned the exact code at 50% depth and stopped after 40 completion tokens. BF16 measured 987.27 s to first token and 55.5 decode tokens/s. FP8 measured 1,369.55 s and 52.8 decode tokens/s.
+
+| Precision | Largest context loaded | Weights GiB | K/V GiB | State GiB | Activations GiB | Workspace GiB | Total GiB | Free after plan GiB | Peak process RSS GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1,048,576 | 66.27 | 23.12 | 0.18 | 0.08 | 2.35 | 92.01 | 3.05 | 67.17 |
+| FP8 | 1,048,576 | 35.08 | 23.12 | 0.18 | 0.08 | 2.35 | 60.82 | 34.24 | 15.43 |
+
+Both loads had 95.06 GiB available at device open, with 0.50 GiB reserved as headroom. Free HBM after the plan is device-open free HBM minus the planned allocations. Components are rounded independently. FP8 used a warm cache of 300 packed weight matrices. Final process RSS was 1.08 GiB in BF16 and 1.13 GiB in FP8, with 0 KiB locked in both last samples. The BF16 shell wrapper failed while writing a separate final RAM sample after the benchmark. The last request row contains the RAM sample, and the server drained and released the card.
+
 ## Reproduce
 
 Use the matching executable and built kernels. Run each serving command serially under your site's exclusive card lease and shut it down gracefully after the requests finish. The measurements used `HBM_GLOBAL_MEM_SIZE_MEGAS=16` and a SynapseAI SCAL patch that sets the Gaudi 2 control-core `hbm_shared` and `hbm_binary` pool sizes to 128 and 20 MiB. A recipe cache keeps compile overhead from dominating repeat runs.
