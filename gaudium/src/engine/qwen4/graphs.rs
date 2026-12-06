@@ -1470,20 +1470,18 @@ fn append_q4_qsa_chunked_core_cal(
             &[64, 2, r, nkv],
         );
         let pbase = (c0 as u64 * KV_CHUNK) as u32;
+        // `qfull`: the rows that see no more positions run dense and read no mask. It is the
+        // selection's own rule (`gaudium_qsa_select` writes no mask for a row whose complete
+        // blocks fit the budget's), not the budget: the rows just past the budget hold the
+        // budget's blocks and a tail, and their mask words are never written.
+        let qfull =
+            crate::core::qwen4::qsa_dense_limit(q4.indexer_budget, q4.indexer_compress_ratio);
         gb.add_node(
             "gaudium_attn_softmax_chunk",
             format!("{cp}qsa_soft"),
             &[sc, cursor, qsel],
             &[pg, stg],
-            &u32_params(&[
-                t as u32,
-                1u32,
-                0u32,
-                0u32,
-                1u32,
-                pbase,
-                q4.indexer_budget as u32,
-            ]),
+            &u32_params(&[t as u32, 1u32, 0u32, 0u32, 1u32, pbase, qfull as u32]),
         );
         let ag = gb.add_intermediate(format!("{cp}ao_part"), SynDataType::Float, &[dh, r, nkv]);
         let pv_node = gb.op_batch_gemm(format!("{cp}pv"), pg, vc_views[c0], ag, false, false);

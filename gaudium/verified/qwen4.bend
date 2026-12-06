@@ -179,6 +179,16 @@ def q4_qsa_proj_dim(+n_heads: Nat, +kv_heads: Nat, +head_dim: Nat) -> Nat:
 def q4_qsa_use_sparse(+valid_tokens: Nat, +budget: Nat) -> Bool:
   Nat.is_gt(valid_tokens, budget)
 
+# The most positions a query row may see and still be dense for the masked prefill softmax
+# (its `qfull`): the block selection (`gaudium_qsa_select`) writes no mask for a row whose
+# complete blocks all fit the budget's (`q4_qsa_complete_groups` of both), and the softmax
+# must not read a mask for exactly those rows. With a budget of 2048 and blocks of 4 that is
+# 2051 positions, not 2048: the rows that see 2049..2051 positions hold 512 complete blocks.
+def q4_qsa_dense_limit(+budget: Nat, +compress_ratio: Nat) -> Nat:
+  match compress_ratio:
+    case 0n: budget
+    case 1n+rp: Nat.add(Nat.mul(Nat.div(budget, 1n+rp), 1n+rp), rp)
+
 # ============================================================================
 # 5. General MoE independent shared-expert width accounting
 # ============================================================================
@@ -573,6 +583,34 @@ law q4_qsa_sparse_above_budget:
 
 def q4_qsa_sparse_above_budget(b, extra):
   q4_gt_add_succ_true(b, extra)
+
+# promise: a query row at the dense limit holds no more complete blocks than the budget, so the masked prefill softmax skips the mask only for rows whose blocks are all attended.
+# harm: a row past the budget's blocks run as dense would attend to blocks the selection drops, and the prefill would differ from the model.
+# catches: the limit one block too far (`Nat.add(budget, compress_ratio)`: a row with one block more than the budget run as dense)
+law q4_qsa_dense_limit_within:
+  for +b: Nat
+  for +rp: Nat
+  {q4_qsa_complete_groups(q4_qsa_dense_limit(b, 1n+rp), 1n+rp) == q4_qsa_complete_groups(b, 1n+rp) : Nat}
+
+def q4_qsa_dense_limit_within(b, rp):
+  L.nat_div_split(Nat.div(b, 1n+rp), rp, rp, L.nat_lt_succ_self(rp))
+
+def q4_mul_succ_eq_succ_add(+m: Nat, +cp: Nat) -> {Nat.mul(1n+m, 1n+cp) == 1n+Nat.add(Nat.mul(m, 1n+cp), cp) : Nat}:
+  %L.nat_add_succ_r(Nat.mul(m, 1n+cp), cp) : {Nat.mul(1n+m, 1n+cp) == _ : Nat}
+  L.nat_add_comm(1n+cp, Nat.mul(m, 1n+cp))
+
+# promise: one position past the dense limit starts a block the budget does not hold, so every row for which the selection writes no mask is run as dense and the softmax never reads a mask that was not written.
+# harm: a row with the budget's blocks and a tail run as sparse reads mask words nobody wrote (what an earlier launch left in the workspace), so a prefill depends on what ran before it and two lanes prefilling in turn lose token identity.
+# catches: the limit left at the budget (`q4_qsa_dense_limit` returns `budget`: the rows that see up to compress_ratio - 1 positions more read an unwritten mask)
+law q4_qsa_dense_limit_reaches:
+  for +b: Nat
+  for +rp: Nat
+  {q4_qsa_complete_groups(1n+q4_qsa_dense_limit(b, 1n+rp), 1n+rp) == 1n+q4_qsa_complete_groups(b, 1n+rp) : Nat}
+
+def q4_qsa_dense_limit_reaches(b, rp):
+  +k = Nat.div(b, 1n+rp)
+  %q4_mul_succ_eq_succ_add(k, rp) : {Nat.div(_, 1n+rp) == 1n+k : Nat}
+  L.nat_div_mul(1n+k, rp)
 
 # promise: a zero shared-expert width is accepted for MoE models without a shared expert.
 # harm: refusing sf == 0 would block Qwen3-30B-A3B and other shared-expert-free MoE checkpoints.

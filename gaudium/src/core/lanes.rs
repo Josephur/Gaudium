@@ -11,7 +11,9 @@ use crate::verified::{
     ln_passes_over, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefill_err_ends_session,
     ln_prefix_per_lane, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
     ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
-    turn_due, LaneEvent, LaneState, LnPrefillErr, SessionMove,
+    lt_ahead_held, lt_drain_before, lt_owed_after_slice, lt_owed_after_step, lt_prefill_before,
+    lt_prefill_overdue, lt_slice_clock, lt_slice_last, lt_turn, turn_due, LaneEvent, LaneState, LaneTurn,
+    LnPrefillErr, SessionMove,
 };
 
 /// What a free lane offers a request (routing).
@@ -215,6 +217,149 @@ impl LaneTable {
             LaneState::LnDrain => "done",
         }
     }
+}
+
+/// The most decode time owed after one prefill slice, in microseconds: however long a slice
+/// took (a lazy recipe compile inside it, a stall), a prefilling lane gets its next slice after
+/// at most this much decoding.
+pub const LANE_OWED_CAP_US: u64 = 4_000_000;
+
+/// The prefill slices of other lanes a prefilling lane waits through before it gets one of its
+/// own, whatever the others have left: the lane with the fewest tiles left goes first, and
+/// this bounds what that costs a long prompt when shorter ones keep arriving.
+pub const LANE_PREFILL_PATIENCE: u64 = 16;
+
+/// How the lanes of one engine share the card while a prompt is prefilled tile by tile
+/// (`verified/lane_turns.bend`): whose turn it is, the decode time the decoding lanes are owed
+/// after a prefill slice, which prefilling lane goes first, and whether a tile is in flight.
+/// Times are in microseconds.
+#[derive(Debug, Clone)]
+pub struct LaneSched {
+    owed: u64,
+    stamps: Vec<u64>,
+    clock: u64,
+    in_flight: Option<usize>,
+}
+
+impl LaneSched {
+    /// The schedule of `n` lanes: nothing owed, nothing in flight, no lane sliced yet.
+    pub fn new(n: usize) -> Self {
+        Self {
+            owed: 0,
+            stamps: vec![0; n],
+            clock: 0,
+            in_flight: None,
+        }
+    }
+
+    /// What the lane loop does next. `prefilling`: a lane has prompt tiles left; `decoding`: a
+    /// lane decodes; `ahead`: a decode step queued ahead is in flight.
+    pub fn turn(&self, prefilling: bool, decoding: bool, ahead: bool) -> LaneTurn {
+        lt_turn(prefilling, decoding, ahead, self.owed)
+    }
+
+    /// The lane that runs the next prefill slice, of the prefilling lanes given in lane order
+    /// with the tiles each has left: a lane passed over for more than
+    /// [`LANE_PREFILL_PATIENCE`] slices first, else the one with the fewest tiles left
+    /// (`None`: no lane prefills).
+    pub fn next_prefill(&self, prefilling: impl IntoIterator<Item = (usize, u64)>) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (lane, left) in prefilling {
+            let first = best.is_none_or(|(b, b_left)| {
+                lt_prefill_before(
+                    self.overdue(lane),
+                    self.overdue(b),
+                    left,
+                    self.stamps[lane],
+                    b_left,
+                    self.stamps[b],
+                )
+            });
+            if first {
+                best = Some((lane, left));
+            }
+        }
+        best.map(|(lane, _)| lane)
+    }
+
+    /// A request entered lane `lane` to prefill: its wait for a slice counts from now.
+    pub fn admitted(&mut self, lane: usize) {
+        self.stamps[lane] = self.clock;
+    }
+
+    fn overdue(&self, lane: usize) -> bool {
+        lt_prefill_overdue(self.stamps[lane], self.clock, LANE_PREFILL_PATIENCE)
+    }
+
+    /// Must the tile in flight be drained before the next piece of work? `next`: the lane whose
+    /// next prefill tile that work is (`None`: a decode step, or a new request entering a lane).
+    pub fn must_drain(&self, next: Option<usize>) -> bool {
+        lt_drain_before(
+            self.in_flight.is_some(),
+            next.is_some() && self.in_flight == next,
+        )
+    }
+
+    /// Lane `lane` ran a prefill slice whose tile is still in flight: its wait for a slice
+    /// starts again, and the decoding lanes are owed a step at least (the slice's time is not
+    /// known before it is drained).
+    pub fn slice_launched(&mut self, lane: usize) {
+        self.stamp(lane);
+        self.in_flight = Some(lane);
+        self.owe(0, 0, 0);
+    }
+
+    /// The tile in flight is drained, `us` after its slice began, with `decoding` lanes decoding
+    /// and `prefilling` lanes prefilling.
+    pub fn slice_drained(&mut self, us: u64, decoding: u64, prefilling: u64) {
+        self.in_flight = None;
+        self.owe(us, decoding, prefilling);
+    }
+
+    /// Lane `lane` ran a prefill slice that ended drained (its prompt's last), in `us`.
+    pub fn slice_ended(&mut self, lane: usize, us: u64, decoding: u64, prefilling: u64) {
+        self.stamp(lane);
+        self.in_flight = None;
+        self.owe(us, decoding, prefilling);
+    }
+
+    /// The decoding lanes ran a step that took `us`.
+    pub fn step_ended(&mut self, us: u64) {
+        self.owed = lt_owed_after_step(self.owed, us);
+    }
+
+    /// The decode time owed before the next prefill slice.
+    pub fn owed(&self) -> u64 {
+        self.owed
+    }
+
+    /// The lane whose prefill tile is in flight.
+    pub fn in_flight(&self) -> Option<usize> {
+        self.in_flight
+    }
+
+    fn stamp(&mut self, lane: usize) {
+        self.clock = lt_slice_clock(self.clock);
+        self.stamps[lane] = self.clock;
+    }
+
+    fn owe(&mut self, us: u64, decoding: u64, prefilling: u64) {
+        // (`None`: the share overflowed, which the cap rules out for any real lane count)
+        self.owed = lt_owed_after_slice(us, decoding, prefilling, LANE_OWED_CAP_US)
+            .unwrap_or(LANE_OWED_CAP_US);
+    }
+}
+
+/// Is the next tile of a prefill of `total` tiles, `done` of them run, its last (the readout of
+/// the prompt's last row follows it in the same slice)?
+pub fn slice_last(done: u64, total: u64) -> bool {
+    lt_slice_last(done, total)
+}
+
+/// Is queueing a decode step ahead held back (a request `waiting` for a lane, or a lane
+/// `prefilling`)?
+pub fn ahead_held(waiting: bool, prefilling: bool) -> bool {
+    lt_ahead_held(waiting, prefilling)
 }
 
 /// The device plan of `n` lanes of `lane_bytes` each beside `shared` bytes: `Ok(total)` when it
@@ -624,6 +769,137 @@ mod tests {
         assert_eq!(ln_lane_arena_bytes(10, 3, 4), 49, "and lanes 1..4's step buffers");
         assert_eq!(ln_lane_arena_bytes(10, 3, 1), 10, "one lane: the runtime's own buffers");
         assert_eq!(ln_plan_shared(100, 4, 10), 60);
+    }
+
+    /// Runs the lane loop's turns on a schedule: `tiles[l]` prefill tiles left per lane (each
+    /// `tile_us` long), `steps` decode steps left for the decoding lanes (each `step_us`).
+    /// Returns the turns taken, as `P<lane>` and `D`.
+    fn run_turns(
+        sched: &mut LaneSched,
+        tiles: &mut [u64],
+        mut steps: u64,
+        tile_us: u64,
+        step_us: u64,
+    ) -> Vec<String> {
+        let mut log = Vec::new();
+        loop {
+            let prefilling: Vec<usize> = (0..tiles.len()).filter(|&l| tiles[l] > 0).collect();
+            let decoding = steps > 0;
+            let next = sched.next_prefill(prefilling.iter().map(|&l| (l, tiles[l])));
+            let turn = sched.turn(!prefilling.is_empty(), decoding, false);
+            let own = if turn == LaneTurn::LtPrefill { next } else { None };
+            if sched.must_drain(own) {
+                sched.slice_drained(tile_us, u64::from(decoding), prefilling.len() as u64);
+            }
+            match turn {
+                LaneTurn::LtIdle => return log,
+                LaneTurn::LtPrefill => {
+                    let lane = next.expect("a prefilling lane");
+                    tiles[lane] -= 1;
+                    if tiles[lane] == 0 {
+                        sched.slice_ended(lane, tile_us, u64::from(decoding), prefilling.len() as u64);
+                    } else {
+                        sched.slice_launched(lane);
+                    }
+                    log.push(format!("P{lane}"));
+                }
+                LaneTurn::LtDecode => {
+                    steps -= 1;
+                    sched.step_ended(step_us);
+                    log.push("D".to_string());
+                }
+            }
+            assert!(log.len() < 10_000, "the schedule does not end");
+        }
+    }
+
+    #[test]
+    fn a_decoding_lane_steps_between_the_prefill_slices_of_another_lane() {
+        // today's share: every busy lane the same time (a 1,500 ms tile, 30 ms steps)
+        let mut sched = LaneSched::new(2);
+        let mut tiles = [0, 4];
+        let log = run_turns(&mut sched, &mut tiles, 400, 1_500_000, 30_000);
+        let p: Vec<usize> = (0..log.len()).filter(|&i| log[i] == "P1").collect();
+        assert_eq!(p.len(), 4, "every tile ran");
+        for w in p.windows(2) {
+            assert_eq!(w[1] - w[0] - 1, 50, "1,500 ms of 30 ms steps between two slices");
+        }
+        assert_eq!(log.iter().filter(|t| *t == "D").count(), 400, "and every step");
+        assert_eq!(sched.in_flight(), None);
+    }
+
+    #[test]
+    fn a_lone_prefill_runs_its_tiles_back_to_back_without_draining() {
+        let mut sched = LaneSched::new(2);
+        sched.slice_launched(1);
+        assert_eq!(sched.in_flight(), Some(1));
+        assert!(!sched.must_drain(Some(1)), "its own next tile overlaps it");
+        assert!(sched.must_drain(Some(0)), "another lane's tile waits for it");
+        assert!(sched.must_drain(None), "and so does a decode step or a new request");
+        assert_eq!(sched.turn(true, false, false), LaneTurn::LtPrefill);
+        // a lane that starts decoding meanwhile steps before the next tile
+        assert_eq!(sched.turn(true, true, false), LaneTurn::LtDecode);
+        sched.slice_drained(900_000, 1, 1);
+        assert!(!sched.must_drain(None));
+        assert_eq!(sched.owed(), 900_000);
+        let mut tiles = [0, 3];
+        let log = run_turns(&mut LaneSched::new(2), &mut tiles, 0, 1_000, 1_000);
+        assert_eq!(log, ["P1", "P1", "P1"]);
+    }
+
+    #[test]
+    fn the_prefilling_lane_with_fewer_tiles_left_goes_first_and_no_lane_starves() {
+        let run = |tiles: &mut [u64]| run_turns(&mut LaneSched::new(tiles.len()), tiles, 0, 1_000_000, 30_000);
+        // a short prompt is not held behind a long one, whichever lane it is on
+        assert_eq!(run(&mut [5, 0, 2]), ["P2", "P2", "P0", "P0", "P0", "P0", "P0"]);
+        assert_eq!(run(&mut [2, 0, 5]), ["P0", "P0", "P2", "P2", "P2", "P2", "P2"]);
+        // of two equal prompts the one that started keeps going: its first token is not held
+        // back to the end of both
+        assert_eq!(run(&mut [3, 0, 3]), ["P0", "P0", "P0", "P2", "P2", "P2"]);
+        // a long prompt beside a longer one: the longer one is passed over for today's patience
+        // of 16 slices, then gets one of its own, so it never waits without bound
+        assert_eq!(LANE_PREFILL_PATIENCE, 16, "today's patience");
+        let log = run(&mut [40, 50]);
+        let p1: Vec<usize> = (0..log.len()).filter(|&i| log[i] == "P1").collect();
+        assert_eq!(p1[0], 17, "{log:?}");
+        assert_eq!(p1[1], 35, "{log:?}");
+        let first_end = log.iter().rposition(|t| t == "P0").unwrap();
+        assert_eq!(first_end, 41, "the shorter prompt ends two slices later than alone");
+        for w in p1.windows(2) {
+            assert!(w[1] - w[0] <= 18, "never passed over for more than patience + 1 slices");
+        }
+        // a lane's wait counts from its admission, not from the last request that used the lane
+        let mut sched = LaneSched::new(2);
+        for _ in 0..40 {
+            sched.slice_launched(0);
+            sched.slice_drained(1, 0, 1);
+        }
+        sched.admitted(1);
+        assert_eq!(sched.next_prefill([(0, 9), (1, 30)]), Some(0), "not overdue on arrival");
+        assert_eq!(sched.next_prefill([(0, 30), (1, 9)]), Some(1));
+        // three busy lanes: a decoding lane gets a third (half a slice per slice of the two)
+        let mut sched = LaneSched::new(3);
+        let mut tiles = [2, 0, 2];
+        let log = run_turns(&mut sched, &mut tiles, 1_000, 1_000_000, 100_000);
+        assert_eq!(&log[..4], ["P0", "D", "D", "D"], "{log:?}");
+        assert_eq!(log[..12].iter().filter(|t| *t == "D").count(), 10);
+        assert_eq!(log[6], "P0", "the lane with fewer tiles left goes on");
+        // a slice that took very long owes no more than the cap, and never nothing
+        let mut sched = LaneSched::new(2);
+        sched.slice_launched(0);
+        assert_eq!(sched.owed(), 1, "before its time is known: one step at least");
+        sched.slice_drained(3_600_000_000, 1, 1);
+        assert_eq!(sched.owed(), LANE_OWED_CAP_US);
+        assert_eq!(LANE_OWED_CAP_US, 4_000_000, "today's cap");
+        sched.slice_ended(0, 0, 1, 1);
+        assert_eq!(sched.owed(), 1);
+        sched.step_ended(0);
+        assert_eq!(sched.owed(), 0, "a step too short to measure still pays");
+        // a step queued ahead lands before any slice; no step is queued ahead while one may run
+        assert_eq!(sched.turn(true, true, true), LaneTurn::LtDecode);
+        assert!(ahead_held(false, true) && ahead_held(true, false) && !ahead_held(false, false));
+        assert!(!queue_ahead(ahead_held(false, true), true, true));
+        assert!(slice_last(0, 1) && slice_last(4, 5) && !slice_last(3, 5));
     }
 
     #[test]

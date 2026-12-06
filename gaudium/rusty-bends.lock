@@ -3145,6 +3145,64 @@ a07804e4088df0fd  ls_start_off_without_files  law ls_start_off_without_files : f
 2a5a49e54db23152  ls_tls_request_served  law ls_tls_request_served : for t : Bool for m : LsHttpMode for l : Bool { ls_plain_served ( ls_plain_act ( LsTls { } , t , m , l ) ) == True { } : Bool }
 # promise ls_tls_request_served: a request that came over TLS is always answered, never redirected, whatever --tls-http says and wherever the client is
 # harm ls_tls_request_served: an HTTPS client would be sent to the address it already uses, again and again, and reach nothing
+bfd68c5d981eb737  lt_ahead_free_when_alone  law lt_ahead_free_when_alone : { lt_ahead_held ( False { } , False { } ) == False { } : Bool }
+# promise lt_ahead_free_when_alone: with no request waiting and no lane prefilling, queueing a decode step ahead is not held back.
+98a67c73fda56515  lt_decode_follows_slice  law lt_decode_follows_slice : for p : Bool for a : Bool for + s : Nat for + d : Nat for + pf : Nat for + c : Nat { lt_turn ( p , True { } , a , lt_owed_after_slice ( s , d , pf , c ) ) == LtDecode { } : LaneTurn }
+# promise lt_decode_follows_slice: after every prefill slice, a decoding lane steps before the next slice.
+8c0cacde04ddbd0e  lt_is_decode_names_decode  law lt_is_decode_names_decode : { lt_is_decode ( LtDecode { } ) == True { } : Bool }
+# promise lt_is_decode_names_decode: in the laws of this file, a decode turn means `LtDecode{}`.
+323fd11d559e7c7e  lt_is_idle_names_idle  law lt_is_idle_names_idle : { lt_is_idle ( LtIdle { } ) == True { } : Bool }
+# promise lt_is_idle_names_idle: in the laws of this file, an idle turn means `LtIdle{}`.
+b51c02f8d2c971de  lt_is_prefill_names_prefill  law lt_is_prefill_names_prefill : { lt_is_prefill ( LtPrefill { } ) == True { } : Bool }
+# promise lt_is_prefill_names_prefill: in the laws of this file, a prefill turn means `LtPrefill{}`.
+7cf4f894559ff3c1  lt_last_tile_is_last  law lt_last_tile_is_last : for + d : Nat { lt_slice_last ( d , 1n + d ) == True { } : Bool }
+# promise lt_last_tile_is_last: with one tile left, that tile is taken as the prompt's last, so a lane is never left prefilling with no tile to run.
+ce2b0ec4c427daa7  lt_last_tile_not_early  law lt_last_tile_not_early : for + d : Nat for + t : Nat { Bool.and ( lt_slice_last ( d , t ) , Nat.is_lt ( 1n , Nat.sub ( t , d ) ) ) == False { } : Bool }
+# promise lt_last_tile_not_early: a tile is never taken as a prompt's last while two or more tiles remain, so the readout never runs before the whole prompt is in.
+9c138627ee84ce5e  lt_latest_lane_not_overdue  law lt_latest_lane_not_overdue : for + c : Nat for + p : Nat { lt_prefill_overdue ( c , c , p ) == False { } : Bool }
+# promise lt_latest_lane_not_overdue: the lane whose slice was the last one run is not overdue, so it cannot hold the card against a lane that is.
+6006ab9c946e2ec2  lt_no_ahead_while_prefilling  law lt_no_ahead_while_prefilling : for w : Bool for s : Bool for f : Bool { ln_queue_ahead ( lt_ahead_held ( w , True { } ) , s , f ) == False { } : Bool }
+# promise lt_no_ahead_while_prefilling: no decode step is queued ahead while a lane prefills.
+556cbdeda01f2e9b  lt_no_ahead_while_waiting  law lt_no_ahead_while_waiting : for p : Bool for s : Bool for f : Bool { ln_queue_ahead ( lt_ahead_held ( True { } , p ) , s , f ) == False { } : Bool }
+# promise lt_no_ahead_while_waiting: no decode step is queued ahead while a request waits for a lane.
+abbd3f3b577f2ac1  lt_no_drain_without_tile  law lt_no_drain_without_tile : for s : Bool { lt_drain_before ( False { } , s ) == False { } : Bool }
+# promise lt_no_drain_without_tile: with no prefill tile in flight, nothing is drained.
+f687b36fb280af01  lt_other_work_waits_for_tile  law lt_other_work_waits_for_tile : { lt_drain_before ( True { } , False { } ) == True { } : Bool }
+# promise lt_other_work_waits_for_tile: a prefill tile in flight is drained before any other lane's work starts.
+09de60441456c034  lt_overdue_lane_goes_first  law lt_overdue_lane_goes_first : for + al : Nat for + as : Nat for + bl : Nat for + bs : Nat { lt_prefill_before ( True { } , False { } , al , as , bl , bs ) == True { } : Bool }
+# promise lt_overdue_lane_goes_first: a prefilling lane that was passed over too long goes before every lane that was not, however few tiles the other has left.
+8bc4bd4679972546  lt_overdue_longer_wait_first  law lt_overdue_longer_wait_first : for + al : Nat for + as : Nat for + bl : Nat for + k : Nat { lt_prefill_before ( True { } , True { } , al , as , bl , Nat.add ( as , 1n + k ) ) == True { } : Bool }
+# promise lt_overdue_longer_wait_first: of two overdue prefilling lanes, the one passed over longer goes first, so an overdue lane waits only for the lanes that were overdue before it.
+8d96ebd5d58c80ee  lt_owed_at_least_one  law lt_owed_at_least_one : for + s : Nat for + d : Nat for + pf : Nat for + c : Nat { Nat.is_le ( 1n , lt_owed_after_slice ( s , d , pf , c ) ) == True { } : Bool }
+# promise lt_owed_at_least_one: the decode time owed after a slice is never less than one unit.
+f82efc8c1ab71e9e  lt_owed_step_charges_its_time  law lt_owed_step_charges_its_time : for + o : Nat for + s : Nat { Nat.is_le ( o , Nat.add ( lt_owed_after_step ( o , s ) , Nat.max ( 1n , s ) ) ) == True { } : Bool }
+# promise lt_owed_step_charges_its_time: a decode step is charged no more than the time it took (one unit at least), so the decoding lanes get the decode time they are owed.
+1ef21f1385298dca  lt_owed_step_never_grows  law lt_owed_step_never_grows : for + o : Nat for + s : Nat { Nat.is_le ( lt_owed_after_step ( o , s ) , o ) == True { } : Bool }
+# promise lt_owed_step_never_grows: a decode step never adds to the decode time owed.
+489beb705847dc1b  lt_owed_step_pays  law lt_owed_step_pays : for + o : Nat for + s : Nat { Nat.is_lt ( lt_owed_after_step ( 1n + o , s ) , 1n + o ) == True { } : Bool }
+# promise lt_owed_step_pays: every decode step pays some of the decode time owed, so the debt ends and the prefilling lane gets its slice.
+ed2012420fe9993a  lt_owed_step_pays_its_time  law lt_owed_step_pays_its_time : for + o : Nat for + s : Nat { Nat.is_le ( Nat.add ( lt_owed_after_step ( o , s ) , s ) , Nat.max ( o , s ) ) == True { } : Bool }
+# promise lt_owed_step_pays_its_time: a decode step pays all the time it took, so a prefilling lane gets its next slice after no more decode time than is owed (and one step).
+2f255e659fb8e023  lt_owed_within_cap  law lt_owed_within_cap : for + s : Nat for + d : Nat for + pf : Nat for + c : Nat { Nat.is_le ( lt_owed_after_slice ( s , d , pf , c ) , Nat.max ( 1n , c ) ) == True { } : Bool }
+# promise lt_owed_within_cap: the decode time owed after a slice never exceeds the cap (or one unit, when the cap is below it).
+c1f63d8f7d0c80d3  lt_prefill_order_strict  law lt_prefill_order_strict : for ao : Bool for bo : Bool for + al : Nat for + as : Nat for + bl : Nat for + bs : Nat { Bool.and ( lt_prefill_before ( ao , bo , al , as , bl , bs ) , lt_prefill_before ( bo , ao , bl , bs , al , as ) ) == False { } : Bool }
+# promise lt_prefill_order_strict: of two prefilling lanes, never each goes before the other.
+29168efa50cf1e87  lt_slice_clock_advances  law lt_slice_clock_advances : for + c : Nat { Nat.is_lt ( c , lt_slice_clock ( c ) ) == True { } : Bool }
+# promise lt_slice_clock_advances: every prefill slice advances the slice clock, so the wait of a passed-over lane grows with each slice of another lane.
+c215260d71c35978  lt_turn_busy_never_idle  law lt_turn_busy_never_idle : for p : Bool for d : Bool for a : Bool for + o : Nat { Bool.and ( Bool.or ( p , d ) , lt_is_idle ( lt_turn ( p , d , a , o ) ) ) == False { } : Bool }
+# promise lt_turn_busy_never_idle: the lane loop never idles while a lane prefills or decodes.
+c3983c9d531c50b8  lt_turn_decode_needs_lane  law lt_turn_decode_needs_lane : for p : Bool for + o : Nat { lt_is_decode ( lt_turn ( p , False { } , False { } , o ) ) == False { } : Bool }
+# promise lt_turn_decode_needs_lane: a decode step is only run when a lane decodes or a step queued ahead is in flight.
+4adf78d56d15e488  lt_turn_lands_ahead  law lt_turn_lands_ahead : for p : Bool for d : Bool for + o : Nat { lt_is_prefill ( lt_turn ( p , d , True { } , o ) ) == False { } : Bool }
+# promise lt_turn_lands_ahead: no prefill slice starts while a decode step queued ahead is in flight.
+03b3a1113c229d8e  lt_turn_owed_goes_to_decode  law lt_turn_owed_goes_to_decode : for p : Bool for a : Bool for + o : Nat { lt_turn ( p , True { } , a , 1n + o ) == LtDecode { } : LaneTurn }
+# promise lt_turn_owed_goes_to_decode: while decode time is owed, the decoding lanes step before the next prefill slice.
+455afd3598682f7c  lt_turn_paid_goes_to_prefill  law lt_turn_paid_goes_to_prefill : for d : Bool { lt_turn ( True { } , d , False { } , 0n ) == LtPrefill { } : LaneTurn }
+# promise lt_turn_paid_goes_to_prefill: once the decode time owed is paid, a prefilling lane gets the next turn.
+876aae7d6c508446  lt_turn_prefill_needs_lane  law lt_turn_prefill_needs_lane : for d : Bool for a : Bool for + o : Nat { lt_is_prefill ( lt_turn ( False { } , d , a , o ) ) == False { } : Bool }
+# promise lt_turn_prefill_needs_lane: a prefill slice is only run when a lane has prompt tiles left.
+307b78c9ba0740bb  lt_waiting_lane_becomes_overdue  law lt_waiting_lane_becomes_overdue : for + s : Nat for + p : Nat for + k : Nat { lt_prefill_overdue ( s , Nat.add ( s , Nat.add ( p , 1n + k ) ) , p ) == True { } : Bool }
+# promise lt_waiting_lane_becomes_overdue: a prefilling lane is overdue once more slices than its patience ran since its last, so it waits through a bounded number of other lanes' slices.
 45e9542dfddbb97c  mb_call_closes_at_marker  law mb_call_closes_at_marker : for + s : MbState for + e : MbEvent for + split : Bool { Bool.or ( Bool.not ( mb_is_call ( s ) ) , Bool.or ( mb_is_words ( e ) , mb_closes_call ( mb_act ( s , e , split ) ) ) ) == True { } : Bool }
 # promise mb_call_closes_at_marker: every marker that arrives inside a tool-call block closes that call (it is read or dropped, never left open)
 # harm mb_call_closes_at_marker: a call would stay open across a new block and swallow its text
@@ -4999,6 +5057,12 @@ a9dfe394c6125b0f  q4_qsa_blocks_fit_refuses_past  law q4_qsa_blocks_fit_refuses_
 # harm q4_qsa_blocks_fit_refuses_past: the selection's 16-bit block keys wrap past the limit and the last positions attend to the wrong blocks.
 78dd81c5195e4632  q4_qsa_blocks_fit_within  law q4_qsa_blocks_fit_within : for + rp : Nat for + mb : Nat for + d : Nat { q4_qsa_blocks_fit ( Nat.sub ( Nat.mul ( mb , 1n + rp ) , d ) , 1n + rp , mb ) == True { } : Bool }
 # promise q4_qsa_blocks_fit_within: a plan whose positions all fall in index blocks the block selection can rank is accepted.
+b1f85b37f0839be1  q4_qsa_dense_limit_reaches  law q4_qsa_dense_limit_reaches : for + b : Nat for + rp : Nat { q4_qsa_complete_groups ( 1n + q4_qsa_dense_limit ( b , 1n + rp ) , 1n + rp ) == 1n + q4_qsa_complete_groups ( b , 1n + rp ) : Nat }
+# promise q4_qsa_dense_limit_reaches: one position past the dense limit starts a block the budget does not hold, so every row for which the selection writes no mask is run as dense and the softmax never reads a mask that was not written.
+# harm q4_qsa_dense_limit_reaches: a row with the budget's blocks and a tail run as sparse reads mask words nobody wrote (what an earlier launch left in the workspace), so a prefill depends on what ran before it and two lanes prefilling in turn lose token identity.
+85a62c06144613ed  q4_qsa_dense_limit_within  law q4_qsa_dense_limit_within : for + b : Nat for + rp : Nat { q4_qsa_complete_groups ( q4_qsa_dense_limit ( b , 1n + rp ) , 1n + rp ) == q4_qsa_complete_groups ( b , 1n + rp ) : Nat }
+# promise q4_qsa_dense_limit_within: a query row at the dense limit holds no more complete blocks than the budget, so the masked prefill softmax skips the mask only for rows whose blocks are all attended.
+# harm q4_qsa_dense_limit_within: a row past the budget's blocks run as dense would attend to blocks the selection drops, and the prefill would differ from the model.
 62ee42f10a9983a3  q4_qsa_dense_within_budget  law q4_qsa_dense_within_budget : for + n : Nat for + extra : Nat { q4_qsa_use_sparse ( n , Nat.add ( n , extra ) ) == False { } : Bool }
 # promise q4_qsa_dense_within_budget: QSA never enables sparse pruning while the visible causal prefix fits within the token budget.
 # harm q4_qsa_dense_within_budget: pruning keys at or below budget would drop valid tokens that exact QSA must attend to.

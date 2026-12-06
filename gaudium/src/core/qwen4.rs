@@ -14,7 +14,8 @@ use crate::verified::{
     q4_mtp_slack_rows, q4_pin_k_admitted, q4_ple_advance, q4_ple_batch_bytes, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
-    q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_gather_slots,
+    q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
+    q4_qsa_dims_valid, q4_qsa_gather_slots,
     q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
@@ -92,6 +93,13 @@ pub fn validate_q4_qsa(
             "invalid Qwen4 QSA dims: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}, rotary_dim={rotary_dim}, budget={budget}, compress_ratio={compress_ratio}"
         ));
     }
+    // The kernels take the budget's block count and its dense limit (below budget +
+    // compress_ratio) as 32-bit parameters: a larger budget would wrap there.
+    if budget.checked_add(compress_ratio).is_none_or(|v| v > u64::from(u32::MAX)) {
+        return Err(format!(
+            "invalid Qwen4 QSA dims: budget={budget} with compress_ratio={compress_ratio} does not fit the kernels' 32-bit parameters"
+        ));
+    }
     Ok(())
 }
 
@@ -101,6 +109,13 @@ pub fn qsa_partition(valid_tokens: u64, compress_ratio: u64) -> (u64, u64) {
         q4_qsa_complete_groups(valid_tokens, compress_ratio),
         q4_qsa_tail_len(valid_tokens, compress_ratio),
     )
+}
+
+/// The most positions a query row may see and still run dense in the masked prefill softmax
+/// (its `qfull`): the rows for which the block selection writes no mask, those whose complete
+/// blocks all fit the budget's.
+pub fn qsa_dense_limit(budget: u64, compress_ratio: u64) -> u64 {
+    q4_qsa_dense_limit(budget, compress_ratio)
 }
 
 /// Returns `true` iff the visible causal prefix exceeds the QSA token budget and requires sparse pruning.
@@ -452,6 +467,36 @@ mod tests {
         assert_eq!(active_ctx_rows(12, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 0), 1);
+    }
+
+    #[test]
+    fn qsa_budget_past_the_kernels_32_bit_parameters_is_refused() {
+        assert!(validate_q4_qsa(4, 1, 128, 64, 2048, 4).is_ok());
+        let top = u64::from(u32::MAX);
+        // the largest budget in blocks of 4 whose dense limit still fits
+        assert!(validate_q4_qsa(4, 1, 128, 64, top - 7, 4).is_ok());
+        assert!(qsa_dense_limit(top - 7, 4) <= top);
+        for budget in [top - 3, top + 1, 1 << 40, u64::MAX - 3] {
+            let e = validate_q4_qsa(4, 1, 128, 64, budget, 4).unwrap_err();
+            assert!(e.contains("32-bit"), "{e}");
+        }
+    }
+
+    #[test]
+    fn qsa_dense_limit_is_the_selection_kernels_rule() {
+        // today's model: a budget of 2048 positions in blocks of 4
+        assert_eq!(qsa_dense_limit(2048, 4), 2051);
+        // `gaudium_qsa_select` writes no mask for a row that sees `n` positions iff its complete
+        // blocks fit the budget's (`nb <= nblk`); the softmax reads a mask iff `n > qfull`
+        for (budget, ratio) in [(2048u64, 4u64), (2048, 1), (8, 4), (4, 4), (12, 3), (4096, 8)] {
+            let nblk = qsa_partition(budget, ratio).0;
+            let limit = qsa_dense_limit(budget, ratio);
+            assert!(limit >= budget);
+            for n in 0..=budget + 4 * ratio {
+                let no_mask_written = qsa_partition(n, ratio).0 <= nblk;
+                assert_eq!(n <= limit, no_mask_written, "budget {budget} ratio {ratio} n {n}");
+            }
+        }
     }
 
     #[test]
