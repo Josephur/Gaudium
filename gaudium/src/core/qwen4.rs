@@ -93,6 +93,13 @@ pub fn validate_q4_qsa(
             "invalid Qwen4 QSA dims: n_heads={n_heads}, kv_heads={kv_heads}, head_dim={head_dim}, rotary_dim={rotary_dim}, budget={budget}, compress_ratio={compress_ratio}"
         ));
     }
+    // The kernels take the budget's block count and its dense limit (below budget +
+    // compress_ratio) as 32-bit parameters: a larger budget would wrap there.
+    if budget.checked_add(compress_ratio).is_none_or(|v| v > u64::from(u32::MAX)) {
+        return Err(format!(
+            "invalid Qwen4 QSA dims: budget={budget} with compress_ratio={compress_ratio} does not fit the kernels' 32-bit parameters"
+        ));
+    }
     Ok(())
 }
 
@@ -460,6 +467,19 @@ mod tests {
         assert_eq!(active_ctx_rows(12, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 0), 1);
+    }
+
+    #[test]
+    fn qsa_budget_past_the_kernels_32_bit_parameters_is_refused() {
+        assert!(validate_q4_qsa(4, 1, 128, 64, 2048, 4).is_ok());
+        let top = u64::from(u32::MAX);
+        // the largest budget in blocks of 4 whose dense limit still fits
+        assert!(validate_q4_qsa(4, 1, 128, 64, top - 7, 4).is_ok());
+        assert!(qsa_dense_limit(top - 7, 4) <= top);
+        for budget in [top - 3, top + 1, 1 << 40, u64::MAX - 3] {
+            let e = validate_q4_qsa(4, 1, 128, 64, budget, 4).unwrap_err();
+            assert!(e.contains("32-bit"), "{e}");
+        }
     }
 
     #[test]
