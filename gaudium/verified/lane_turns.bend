@@ -311,6 +311,28 @@ law lt_owed_step_never_grows:
 def lt_owed_step_never_grows(o, s):
   G.g_nat_sub_le_self(o, Nat.max(1n, s))
 
+def lt_le_sub_add(+o: Nat, +m: Nat) -> {Nat.is_le(o, Nat.add(Nat.sub(o, m), m)) == True{} : Bool}:
+  match o m:
+    case 0n 0n:
+      {==}
+    case 0n 1n+mp:
+      L.nat_le_zero(Nat.add(Nat.sub(0n, 1n+mp), 1n+mp))
+    case 1n+op 0n:
+      L.nat_add_le_r(op, 0n)
+    case 1n+op 1n+mp:
+      %Equal.sym(Nat, Nat.add(Nat.sub(op, mp), 1n+mp), 1n+Nat.add(Nat.sub(op, mp), mp), L.nat_add_succ_r(Nat.sub(op, mp), mp)) : {Nat.is_le(1n+op, _) == True{} : Bool}
+      lt_le_sub_add(op, mp)
+
+# promise: a decode step is charged no more than the time it took (one unit at least), so the decoding lanes get the decode time they are owed.
+# catches: every step clears the whole debt (lt_owed_after_step returns `0n`: one step per prefill slice, whatever is owed)
+law lt_owed_step_charges_its_time:
+  for +o: Nat
+  for +s: Nat
+  {Nat.is_le(o, Nat.add(lt_owed_after_step(o, s), Nat.max(1n, s))) == True{} : Bool}
+
+def lt_owed_step_charges_its_time(o, s):
+  lt_le_sub_add(o, Nat.max(1n, s))
+
 # promise: of two prefilling lanes, never each goes before the other.
 # catches: the order made non-strict (`Nat.is_lt` replaced by `Nat.is_le`)
 law lt_prefill_order_strict:
