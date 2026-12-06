@@ -1185,8 +1185,8 @@ def q4_spec_path_runs(w):
   {==}
 
 # Whether the QSA block selection can rank every index block of `positions` planned positions in
-# groups of `ratio` tokens (a partial last block is a block): its block keys are 16-bit, so it ranks
-# at most `max_blocks` blocks (a property of the kernel build, passed in by the Rust shell). The
+# groups of `ratio` tokens (a partial last block is a block): it ranks at most `max_blocks` blocks,
+# the blocks its tie bitmap has a bit for (a property of the kernel build, passed in by the Rust shell). The
 # product is of the two kernel constants, never of a value a client sets.
 def q4_qsa_blocks_fit(+positions: Nat, +ratio: Nat, +max_blocks: Nat) -> Bool:
   Nat.is_le(positions, Nat.mul(max_blocks, ratio))

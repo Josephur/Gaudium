@@ -1121,6 +1121,16 @@ impl TileGraphs {
         }
     }
 
+    /// Every graph of the tile (the recipes `compile` produces).
+    fn graphs(&self) -> impl Iterator<Item = &GraphBuilder> {
+        [&self.embed, &self.hc_expand, &self.gdn, &self.qsa]
+            .into_iter()
+            .chain(self.ple.as_ref())
+            .chain(self.tap.as_ref())
+            .chain(self.mtp_ctx.as_ref())
+            .chain(self.mtp_ctxi.as_ref())
+    }
+
     fn compile(
         &self,
         api: &Arc<SynapseApi>,
@@ -2006,21 +2016,187 @@ fn resolve_q4_precision(
     Ok(act)
 }
 
+/// What one pass through the load's steps is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q4Run {
+    /// Opens the card and loads the model.
+    Load,
+    /// Compiles the recipes and prints the memory plan, without the card.
+    Plan,
+    /// The server's check before it starts: no card, nothing compiled.
+    Launch { card_hbm_bytes: Option<u64> },
+}
+
+/// What a pass through the load's steps ends with.
+enum Q4Done {
+    Engine(Box<Qwen4Engine>),
+    Planned,
+    Launch(crate::engine::LaunchCheck),
+}
+
+/// The recipe cache a load of `cfg` reads and writes.
+fn recipe_cache_of(cfg: &EngineConfig) -> RecipeCache {
+    if cfg.no_cache {
+        RecipeCache::disabled()
+    } else if let Some(dir) = &cfg.cache_dir {
+        RecipeCache::at_dir(dir)
+    } else {
+        RecipeCache::from_env()
+    }
+}
+
+/// The largest workspace among those of `graphs` whose recipe is in the recipe cache already,
+/// read without the card and without compiling anything. 0 when none is cached, when the load
+/// runs without a cache, or when the SynapseAI library cannot be used here. A load takes these
+/// same recipes from the cache, so its shared workspace is at least this large.
+fn cached_workspace_bytes<'a>(
+    cfg: &EngineConfig,
+    graphs: impl Iterator<Item = &'a GraphBuilder>,
+) -> u64 {
+    let cache = recipe_cache_of(cfg);
+    if !cache.is_enabled() {
+        return 0;
+    }
+    let Ok(api) = SynapseApi::load_default() else {
+        return 0;
+    };
+    let api = Arc::new(api);
+    let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
+    // declared before every recipe: recipes drop before the session
+    let Ok(_session) = CompileSession::open(Arc::clone(&api)) else {
+        return 0;
+    };
+    graphs
+        .filter_map(|g| {
+            g.load_cached_with_hold(&api, &cache, &driver_version, false)
+                .ok()
+                .flatten()
+        })
+        .map(|r| r.ws_size)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The start check's memory verdict (`verified::q4_launch_plan_fits`): the smallest plan a load
+/// can come to (the load's own weights, caches, state and activations, no lane buffers, and a
+/// shared workspace of `ws_cached` bytes: the largest among the load's recipes found in the
+/// recipe cache, or the smallest a load plans when that is larger) against the card's whole
+/// user HBM less the headroom a load keeps. The largest context named in a refusal is an
+/// estimate from the plan's bytes per position.
+#[allow(clippy::too_many_arguments)]
+fn launch_verdict(
+    plan: &Q4Plan,
+    vision: Option<&crate::vision::vit::VisionTower>,
+    n_lanes: u64,
+    max_ctx: u64,
+    lmax: u64,
+    slack: u64,
+    card_bytes: u64,
+    ws_cached: u64,
+) -> Result<crate::engine::LaunchCheck, String> {
+    use crate::engine::LaunchCheck;
+    let over = || "qwen4 minimum HBM plan overflows u64".to_owned();
+    let (vis_weights, vis_act) = vision.map_or((0, 0), |v| (v.hbm_weights_bytes(), v.hbm_act_bytes()));
+    let weights = crate::verified::ikh_bytes_add(plan.weights_bytes()?, vis_weights).ok_or_else(over)?;
+    let (target_kv, drafter_kv) = plan.kv_split_bytes()?;
+    let state = plan.state_bytes()?;
+    let scratch = crate::verified::ikh_bytes_add(plan.scratch_bytes()?, vis_act).ok_or_else(over)?;
+    let ws_min = planned_bytes(ws_cached.max(MIN_SHARED_WORKSPACE_BYTES))?;
+    let ws_note = if ws_cached >= MIN_SHARED_WORKSPACE_BYTES {
+        " (cached recipes)"
+    } else {
+        " or more"
+    };
+    let per_lane =
+        crate::core::qwen4::lane_per_lane_bytes(target_kv, state, drafter_kv).ok_or_else(over)?;
+    let shared_min =
+        crate::core::qwen4::lane_shared_bytes(weights, scratch, 0, ws_min).ok_or_else(over)?;
+    let card_usable = card_bytes.saturating_sub(HBM_HEADROOM_BYTES);
+    let lanes_bytes = n_lanes.checked_mul(per_lane).ok_or_else(over)?;
+    let total_min = crate::core::qwen4::lane_plan_total(n_lanes, per_lane, shared_min).ok_or_else(over)?;
+    let plan_line = format!(
+        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}",
+        gib(total_min),
+        gib(weights),
+        gib(per_lane),
+        gib(target_kv.saturating_add(drafter_kv)),
+        gib(state),
+        gib(scratch),
+        gib(ws_min),
+    );
+    if crate::core::qwen4::launch_plan_fits(n_lanes, per_lane, shared_min, card_usable) {
+        return Ok(LaunchCheck::Passed(format!(
+            "context {max_ctx} x {n_lanes} lanes plans {plan_line}, within the card's {:.2} GiB usable HBM ({:.2} GiB to spare before the runtime's own share of the card, which is known when the card is opened); the exact plan is checked at load",
+            gib(card_usable),
+            gib(card_usable.saturating_sub(total_min)),
+        )));
+    }
+    let shortfall = crate::core::qwen4::lane_plan_shortfall(n_lanes, per_lane, shared_min, card_usable)
+        .unwrap_or(u64::MAX);
+    // (the message only) the positions the lanes' share of the card holds, at this plan's bytes
+    // per position, in whole KV chunks and less the drafter's rows
+    let hint = match (card_usable.checked_sub(shared_min), lanes_bytes / lmax.max(1)) {
+        (Some(room), per_pos) if per_pos > 0 => {
+            let pos = room / per_pos / KV_CHUNK * KV_CHUNK;
+            let ctx = pos.saturating_sub(slack) / KV_CHUNK * KV_CHUNK;
+            if ctx >= KV_CHUNK {
+                format!("a context of about {ctx} or less fits {n_lanes} lanes (--build-cache prints the exact plan)")
+            } else {
+                format!("no context fits {n_lanes} lanes of this model")
+            }
+        }
+        _ => "the weights alone do not fit: use a smaller precision or model".to_owned(),
+    };
+    Ok(LaunchCheck::Refused(format!(
+        "Qwen4Engine: context {max_ctx} ({lmax} positions) x {n_lanes} lanes plans {plan_line}, and the card has {:.2} GiB usable HBM ({:.2} GiB in all - {:.2} GiB headroom): short by at least {:.2} GiB ({shortfall} bytes); {hint}",
+        gib(card_usable),
+        gib(card_bytes),
+        gib(HBM_HEADROOM_BYTES),
+        gib(shortfall),
+    )))
+}
+
 impl Qwen4Engine {
     /// Loads a Qwen4-MoE checkpoint onto the card.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
-        Self::load_or_plan(cfg, false)?.ok_or_else(|| "qwen4: load returned no engine".into())
+        match Self::load_or_plan(cfg, Q4Run::Load)? {
+            Q4Done::Engine(e) => Ok(*e),
+            _ => Err("qwen4: load returned no engine".into()),
+        }
     }
 
     /// Compiles every recipe a load needs into the recipe cache and prints the memory plan,
     /// without opening the card (it can run beside a process that holds the card).
     pub fn build_cache(cfg: &EngineConfig) -> Result<(), String> {
-        Self::load_or_plan(cfg, true).map(|_| ())
+        Self::load_or_plan(cfg, Q4Run::Plan).map(|_| ())
     }
 
-    fn load_or_plan(cfg: &EngineConfig, plan_only: bool) -> Result<Option<Self>, String> {
+    /// What a server checks before it starts, without the card and without compiling: the
+    /// context is one the block selection can rank, and the smallest device-memory plan a load
+    /// of `cfg` can come to fits `card_hbm_bytes`, the card's whole user HBM (`None`: no card
+    /// is visible, so only the context is checked). It takes the steps of a load up to its
+    /// memory plan, so it plans what the load plans, and counts the shared workspace of the
+    /// load's recipes that are in the recipe cache already (after a load or a `--build-cache`
+    /// of the same configuration that is the load's own workspace). `Err` is a configuration
+    /// it could not plan; the load reports that.
+    pub fn launch_check(
+        cfg: &EngineConfig,
+        card_hbm_bytes: Option<u64>,
+    ) -> Result<crate::engine::LaunchCheck, String> {
+        match Self::load_or_plan(cfg, Q4Run::Launch { card_hbm_bytes })? {
+            Q4Done::Launch(c) => Ok(c),
+            _ => Err("qwen4: the launch check returned no verdict".into()),
+        }
+    }
+
+    fn load_or_plan(cfg: &EngineConfig, run: Q4Run) -> Result<Q4Done, String> {
         let t_start = Instant::now();
-        let live = if plan_only {
+        let plan_only = matches!(run, Q4Run::Plan);
+        let launch = match run {
+            Q4Run::Launch { card_hbm_bytes } => Some(card_hbm_bytes),
+            _ => None,
+        };
+        let live = if plan_only || launch.is_some() {
             LiveReporter::disabled()
         } else {
             LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
@@ -2081,13 +2257,24 @@ impl Qwen4Engine {
             // are added and the sum is rounded up again)
             let top = (QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP) / KV_CHUNK * KV_CHUNK;
             let largest = (top - slack) / KV_CHUNK * KV_CHUNK;
-            return Err(format!(
+            let refusal = format!(
                 "Qwen4Engine: --max-ctx {max_ctx} plans {lmax} positions{}, {} index blocks of {QSA_KERNEL_GROUP} tokens; the sparse-attention block selection ranks at most {QSA_SELECT_MAX_BLOCKS} ({} positions): use --max-ctx {} or less",
                 if slack > 0 { format!(" (with {slack} rows of drafter slack)") } else { String::new() },
                 lmax.div_ceil(QSA_KERNEL_GROUP),
                 QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP,
                 largest
-            ));
+            );
+            return match launch {
+                Some(_) => Ok(Q4Done::Launch(crate::engine::LaunchCheck::Refused(refusal))),
+                None => Err(refusal),
+            };
+        }
+        if launch == Some(None) {
+            // no card to size the plan against
+            return Ok(Q4Done::Launch(crate::engine::LaunchCheck::Passed(format!(
+                "context {max_ctx} ({lmax} positions) is within the block selection's {} positions; no card is visible, so its memory plan is checked at load",
+                QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP
+            ))));
         }
         let mut vision = vision::plan_vision(&spec, cfg)?;
 
@@ -2224,48 +2411,6 @@ impl Qwen4Engine {
         }
         let elf_hashes = kenv.fingerprint_hashes(&req_elfs)?;
 
-        let api =
-            Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
-        let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-        // declared before every recipe: recipes drop before the session
-        let _session = if plan_only {
-            Some(
-                CompileSession::open(Arc::clone(&api))
-                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
-            )
-        } else {
-            None
-        };
-        if !plan_only {
-            dev_slot = Some(
-                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
-                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
-            );
-        }
-        let prof_obj = match &dev_slot {
-            Some(d) if !cfg.step.profile.is_empty() => Some(
-                crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
-                    .map_err(|e| format!("profiler: {e}"))?,
-            ),
-            _ => None,
-        };
-        let prof_bytes = match &prof_obj {
-            Some(p) => {
-                let raw = p
-                    .required_bytes()
-                    .map_err(|e| format!("profiler memory query: {e}"))?;
-                if raw > 0 { planned_bytes(raw)? } else { 0 }
-            }
-            None => 0,
-        };
-        let cache = if cfg.no_cache {
-            RecipeCache::disabled()
-        } else if let Some(dir) = &cfg.cache_dir {
-            RecipeCache::at_dir(dir)
-        } else {
-            RecipeCache::from_env()
-        };
-
         // ---- graphs and the memory plan ----
         // one speculative step per verify width, every one with the block's checkpoint slots
         let ks = match (&df2, &mtp_cfg) {
@@ -2308,6 +2453,60 @@ impl Qwen4Engine {
             load_mode,
             &elf_hashes,
         )?;
+        if let Some(Some(card_bytes)) = launch {
+            let ws_cached = cached_workspace_bytes(
+                cfg,
+                [&head_g, &step_g].into_iter().chain(tile_g.graphs()),
+            );
+            return launch_verdict(
+                &plan,
+                vision.as_ref(),
+                served_lanes(cfg) as u64,
+                max_ctx,
+                lmax,
+                slack,
+                card_bytes,
+                ws_cached,
+            )
+            .map(Q4Done::Launch);
+        }
+
+        let api =
+            Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
+        let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
+        // declared before every recipe: recipes drop before the session
+        let _session = if plan_only {
+            Some(
+                CompileSession::open(Arc::clone(&api))
+                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
+            )
+        } else {
+            None
+        };
+        if !plan_only {
+            dev_slot = Some(
+                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
+                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
+            );
+        }
+        let prof_obj = match &dev_slot {
+            Some(d) if !cfg.step.profile.is_empty() => Some(
+                crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
+                    .map_err(|e| format!("profiler: {e}"))?,
+            ),
+            _ => None,
+        };
+        let prof_bytes = match &prof_obj {
+            Some(p) => {
+                let raw = p
+                    .required_bytes()
+                    .map_err(|e| format!("profiler memory query: {e}"))?;
+                if raw > 0 { planned_bytes(raw)? } else { 0 }
+            }
+            None => 0,
+        };
+        let cache = recipe_cache_of(cfg);
+
         if prof_bytes > 0 {
             grow(&mut plan.scratch, "profiler_trace_buffer", prof_bytes);
         }
@@ -2606,7 +2805,7 @@ impl Qwen4Engine {
                 "[gaudium] qwen4 recipe cache built in {:.2}s",
                 t_start.elapsed().as_secs_f64()
             );
-            return Ok(None);
+            return Ok(Q4Done::Planned);
         };
         if cfg.verbose && mem_report_ok {
             mem_report.log_plan();
@@ -2623,8 +2822,14 @@ impl Qwen4Engine {
                 usable_hbm,
             )
             .unwrap_or(u64::MAX);
+            // (the message only) the checkpoint form keeps one state checkpoint per verify row
+            let replay_hint = if has_drafter && have_replay && !replay {
+                " (the verify rows keep one state checkpoint each: --gdn-verify replay, or GAUDIUM_GDN_VERIFY=replay, needs less device memory)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "{plan_line} does not fit in {:.2} GiB usable HBM ({:.2} GiB free - {:.2} GiB headroom): short by {:.2} GiB ({shortfall} bytes)",
+                "{plan_line} does not fit in {:.2} GiB usable HBM ({:.2} GiB free - {:.2} GiB headroom): short by {:.2} GiB ({shortfall} bytes){replay_hint}",
                 gib(usable_hbm),
                 gib(free_hbm),
                 gib(HBM_HEADROOM_BYTES),
@@ -3013,7 +3218,7 @@ impl Qwen4Engine {
         }
         let vocab = spec.vocab;
         live.set_phase("idle", "ready");
-        Ok(Some(Self {
+        Ok(Q4Done::Engine(Box::new(Self {
             spec_rt,
             vision,
             vision_req: vision::VisionRequestState::default(),
@@ -3046,7 +3251,7 @@ impl Qwen4Engine {
             _arenas: arenas,
             dev: dev_slot.take().expect("device opened"),
             api,
-        }))
+        })))
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -4742,9 +4947,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// The released 35B-A3B text geometry.
-    pub(super) fn spec_35b() -> ModelSpec {
-        let cfg = r#"{
+    /// `config.json` of the released 35B-A3B text geometry.
+    const SPEC_35B_JSON: &str = r#"{
           "architectures": ["Qwen4MoeForConditionalGeneration"],
           "model_type": "qwen4_moe",
           "tie_word_embeddings": false,
@@ -4773,6 +4977,10 @@ mod tests {
                                 "mrope_section": [11, 11, 10]}
           }
         }"#;
+
+    /// The released 35B-A3B text geometry.
+    pub(super) fn spec_35b() -> ModelSpec {
+        let cfg = SPEC_35B_JSON;
         let mut s = ModelSpec::from_config_json(cfg).unwrap();
         s.moe_routed = true;
         s.validate().unwrap();
@@ -5137,14 +5345,12 @@ mod tests {
         assert!(crate::verified::q4_slot_ok(7, 8) && !crate::verified::q4_slot_ok(8, 8));
     }
 
-    /// The block selection ranks at most 65,535 index blocks of 4 tokens: 63 KV chunks of
-    /// positions fit and 64 (256K) do not, so `--max-ctx 262144` is refused with or without the
-    /// drafter's rows, and a partial last block counts.
+    /// The block selection ranks the index blocks its tie bitmap has a bit for: the model's
+    /// native 1,048,576 positions fit with and without the drafter's rows, the limit itself is
+    /// exact, and a partial last block counts.
     #[test]
-    fn qsa_block_limit_refuses_256k() {
+    fn qsa_block_limit_covers_the_native_context() {
         let fit = |p| crate::verified::q4_qsa_blocks_fit(p, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS);
-        assert!(fit(63 * KV_CHUNK));
-        assert!(!fit(64 * KV_CHUNK));
         assert!(fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP));
         assert!(!fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP + 1));
         // the load's order: --max-ctx rounded up to chunks, the drafter's rows added, rounded up
@@ -5152,11 +5358,108 @@ mod tests {
             let m = crate::verified::align_up(max_ctx, KV_CHUNK);
             crate::verified::align_up(crate::verified::q4_spec_rows(m, block), KV_CHUNK)
         };
-        assert!(!fit(positions(262_144, 0)) && !fit(positions(262_144, 8)));
-        assert!(fit(positions(258_048, 0)));
-        // with the drafter one more chunk goes: 62 chunks of context and the step's rows
-        assert!(!fit(positions(258_048 - 8, 8)));
-        assert!(fit(positions(253_952, 8)));
+        for ctx in [262_144, 524_288, 1_048_576] {
+            assert!(fit(positions(ctx, 0)) && fit(positions(ctx, 8)));
+        }
+        assert_eq!(positions(1_048_576, 8), 1_052_672);
+        // past the kernel's limit a plan is refused, with or without the drafter's rows
+        let top = QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP;
+        assert!(fit(positions(top, 0)) && !fit(positions(top, 8)));
+        assert!(!fit(positions(top + 1, 0)));
+    }
+
+    /// The start check holds the smallest plan against the card's usable HBM: it passes at the
+    /// plan's own size, refuses one byte below with the figures, counts every lane, and passes
+    /// whatever the load's own fit check accepts.
+    #[test]
+    fn launch_verdict_refuses_only_what_no_load_fits() {
+        use crate::engine::LaunchCheck;
+        let (_spec, dc, plan, _addrs, _gbs, _tg) = planned_spec();
+        let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(KV_CHUNK, dc.block), KV_CHUNK);
+        let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES).unwrap();
+        // one lane: the minimum is the ledger of a load with the smallest workspace
+        let total1 = plan.load_ledger(ws, None).unwrap().ledger.total_bytes();
+        let (tkv, dkv) = plan.kv_split_bytes().unwrap();
+        let per_lane = tkv + dkv + plan.state_bytes().unwrap();
+        let shared = total1 - per_lane;
+        let run = |n: u64, usable: u64| {
+            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0).unwrap()
+        };
+        // a workspace read from cached recipes replaces the smallest one when it is larger
+        let run_ws = |usable: u64, ws_cached: u64| {
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached)
+                .unwrap()
+        };
+        let big = 2 * MIN_SHARED_WORKSPACE_BYTES;
+        let total_big = plan.load_ledger(planned_bytes(big).unwrap(), None).unwrap().ledger.total_bytes();
+        assert!(total_big > total1);
+        assert!(matches!(run_ws(total_big, big), LaunchCheck::Passed(_)));
+        let LaunchCheck::Refused(why) = run_ws(total_big - 1, big) else {
+            panic!("a card one byte short of the cached workspace's plan passed")
+        };
+        assert!(why.contains("(cached recipes)") && why.contains("(1 bytes)"), "{why}");
+        assert!(matches!(run_ws(total1, MIN_SHARED_WORKSPACE_BYTES / 2), LaunchCheck::Passed(_)));
+        assert!(matches!(run(1, total1), LaunchCheck::Passed(_)));
+        let LaunchCheck::Refused(why) = run(1, total1 - 1) else {
+            panic!("a card one byte short passed")
+        };
+        assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
+        // every lane is counted
+        assert!(matches!(run(2, total1 + per_lane), LaunchCheck::Passed(_)));
+        assert!(matches!(run(2, total1 + per_lane - 1), LaunchCheck::Refused(_)));
+        // a load adds lane buffers and a larger workspace and is given less than the whole card:
+        // whenever its check passes, the start check passed
+        for (n, extra, free) in [(1, 0, total1), (2, 5 << 20, total1 + per_lane + (5 << 20)), (3, 1 << 30, u64::MAX / 2)] {
+            assert!(crate::core::qwen4::lane_plan_fits(n, per_lane, shared + extra, free));
+            assert!(matches!(run(n, free), LaunchCheck::Passed(_)));
+        }
+        // a card smaller than the shared part names no context
+        let LaunchCheck::Refused(why) = run(1, shared - 1) else { panic!("passed") };
+        assert!(why.contains("the weights alone do not fit"), "{why}");
+        // a refusal names a context in whole chunks that the lanes' share of the card holds
+        let LaunchCheck::Refused(why) = run(4, shared + 2 * per_lane) else { panic!("passed") };
+        assert!(why.contains("no context fits 4 lanes"), "{why}");
+    }
+
+    /// The start check refuses a context past the block selection's limit before it reads
+    /// anything but the model's description, and passes the native context with and without
+    /// the drafter's rows.
+    #[test]
+    fn launch_check_refuses_a_context_past_the_block_limit() {
+        use crate::engine::LaunchCheck;
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), SPEC_35B_JSON).unwrap();
+        let mut cfg = EngineConfig::new(dir.clone(), std::path::PathBuf::from("/kernels"));
+        cfg.max_ctx = 1_048_576;
+        let LaunchCheck::Passed(line) = Qwen4Engine::launch_check(&cfg, None).unwrap() else {
+            panic!("the native context was refused")
+        };
+        assert!(line.contains("1048576"), "{line}");
+        let top = QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP;
+        cfg.max_ctx = top;
+        assert!(matches!(Qwen4Engine::launch_check(&cfg, None).unwrap(), LaunchCheck::Passed(_)));
+        cfg.max_ctx = top + 1;
+        let LaunchCheck::Refused(why) = Qwen4Engine::launch_check(&cfg, None).unwrap() else {
+            panic!("a context past the block limit passed")
+        };
+        assert!(why.contains(&format!("ranks at most {QSA_SELECT_MAX_BLOCKS}")), "{why}");
+        assert!(why.contains(&format!("use --max-ctx {top} or less")), "{why}");
+        // the load refuses the same plan with the same words
+        assert_eq!(Qwen4Engine::build_cache(&cfg).unwrap_err(), why);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The engine's block limit is the one the kernel and its glue are built with.
+    #[test]
+    fn qsa_block_limit_matches_the_kernel_sources() {
+        use graphs::{QSA_SELECT_BLOCKS_PER_VECTOR as PER, QSA_SELECT_VLM_VECTORS as NVV};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernels");
+        let kernel = std::fs::read_to_string(root.join("tpc/qsa_select_gaudi2.c")).unwrap();
+        assert!(kernel.contains(&format!("#define NVV {NVV}\n")));
+        assert!(kernel.contains(&format!("NVV * {PER} = {QSA_SELECT_MAX_BLOCKS} blocks")));
+        let glue = std::fs::read_to_string(root.join("glue/gdn_glue.cpp")).unwrap();
+        assert!(glue.contains(&format!("QSA_SELECT_MAX_BLOCKS = {NVV} * {PER};")));
     }
 
     /// The dashboard's byte models: a `K = 0` step reads the active experts, not the whole
