@@ -6,7 +6,8 @@
 #     lane steps after every slice and a prefilling lane gets its slice once the decode time it
 #     owes is paid;
 #   - the decode time owed after a slice, and what a decode step pays of it;
-#   - which prefilling lane goes first (the one whose last slice is the oldest);
+#   - which prefilling lane goes first (one passed over too long, else the one with the fewest
+#     tiles left);
 #   - when a tile in flight must be drained, when a tile is a prompt's last, and when no decode
 #     step may be queued ahead.
 #
@@ -452,6 +453,18 @@ law lt_overdue_lane_goes_first:
 
 def lt_overdue_lane_goes_first(al, as, bl, bs):
   {==}
+
+# promise: of two overdue prefilling lanes, the one passed over longer goes first, so an overdue lane waits only for the lanes that were overdue before it.
+# catches: the stamps compared the wrong way round between two overdue lanes (`Nat.is_gt(a_stamp, b_stamp)`)
+law lt_overdue_longer_wait_first:
+  for +al: Nat
+  for +as: Nat
+  for +bl: Nat
+  for +k: Nat
+  {lt_prefill_before(True{}, True{}, al, as, bl, Nat.add(as, 1n+k)) == True{} : Bool}
+
+def lt_overdue_longer_wait_first(al, as, bl, k):
+  G.g_nat_lt_add_succ(as, k)
 
 # promise: a prefilling lane is overdue once more slices than its patience ran since its last, so it waits through a bounded number of other lanes' slices.
 # catches: the wait measured the wrong way round (`Nat.sub(stamp, now)`: no waiting lane is ever overdue)

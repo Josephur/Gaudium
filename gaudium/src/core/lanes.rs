@@ -300,9 +300,9 @@ impl LaneSched {
         )
     }
 
-    /// Lane `lane` ran a prefill slice whose tile is still in flight: the lane goes after the
-    /// other prefilling lanes, and the decoding lanes are owed a step at least (the slice's time
-    /// is not known before it is drained).
+    /// Lane `lane` ran a prefill slice whose tile is still in flight: its wait for a slice
+    /// starts again, and the decoding lanes are owed a step at least (the slice's time is not
+    /// known before it is drained).
     pub fn slice_launched(&mut self, lane: usize) {
         self.stamp(lane);
         self.in_flight = Some(lane);
