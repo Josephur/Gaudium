@@ -2017,6 +2017,10 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     // admitted beside others must not reset what they report) and ends with the last
     if live_alone(eng) {
         eng.live.begin_request(prompt.len() as u64, &label, "");
+        // a lane step is no single-stream step: a byte model a single-stream request left armed
+        // would charge it the wrong traffic (lane steps have no byte model yet: the dashboard
+        // shows that no profile is recorded)
+        eng.live.set_launch_model(None);
         eng.live.prefill_progress(0);
     }
     let t_start = Instant::now();

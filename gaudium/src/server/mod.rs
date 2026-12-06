@@ -6447,11 +6447,11 @@ fn run_prompt(
             let mut l = lane_launches.borrow_mut();
             match *ev {
                 LaneOut::Started { steps, .. } => {
-                    l[r].started(steps);
+                    let pf = l[r].started(steps);
                     for &c in &gen_choices[r] {
                         outs[c].lock().unwrap().set_feed(steps);
                     }
-                    None
+                    pf
                 }
                 LaneOut::Token(_) => l[r].token(),
                 LaneOut::Step {
