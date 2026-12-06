@@ -2822,8 +2822,14 @@ impl Qwen4Engine {
                 usable_hbm,
             )
             .unwrap_or(u64::MAX);
+            // (the message only) the checkpoint form keeps one state checkpoint per verify row
+            let replay_hint = if has_drafter && have_replay && !replay {
+                " (the verify rows keep one state checkpoint each: --gdn-verify replay, or GAUDIUM_GDN_VERIFY=replay, needs less device memory)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "{plan_line} does not fit in {:.2} GiB usable HBM ({:.2} GiB free - {:.2} GiB headroom): short by {:.2} GiB ({shortfall} bytes)",
+                "{plan_line} does not fit in {:.2} GiB usable HBM ({:.2} GiB free - {:.2} GiB headroom): short by {:.2} GiB ({shortfall} bytes){replay_hint}",
                 gib(usable_hbm),
                 gib(free_hbm),
                 gib(HBM_HEADROOM_BYTES),
