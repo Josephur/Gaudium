@@ -149,7 +149,8 @@ export function applyChunk(seg, data, now = 0) {
 
 export function sampleOf(t, now) {
   return {
-    t: now, n: t.predicted_n || 0, ms: t.predicted_ms || 0, launches: t.launches || 0,
+    // launches: null when the chunk carries no launch count (no bar is drawn from it)
+    t: now, n: t.predicted_n || 0, ms: t.predicted_ms || 0, launches: t.launches == null ? null : t.launches,
     drafts: t.draft_n || 0, acc: t.draft_n_accepted || 0, prompt_n: t.prompt_n || 0, prompt_ms: t.prompt_ms || 0, cache_n: t.cache_n || 0,
   };
 }

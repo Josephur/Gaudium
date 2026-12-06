@@ -3203,8 +3203,10 @@ impl Qwen4Engine {
                 }) else {
                     continue;
                 };
-                live.prime_prefill_tile(readout::tile_key(t, drafter), || {
-                    readout::prefill_tile(&spec, &ple_layers, t, lmax, nch, dc, is_mtp)
+                // a prompt's first tile of `t` rows reads the chunks it fills
+                let nch_first = crate::verified::q4_qsa_active_chunks(t, KV_CHUNK, nch);
+                live.prime_prefill_tile(readout::tile_key(t, nch_first, drafter), || {
+                    readout::prefill_tile(&spec, &ple_layers, t, lmax, nch_first, dc, is_mtp)
                 });
             }
         }
@@ -3819,7 +3821,8 @@ impl Qwen4Engine {
         let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
         let (mut ple_ms, mut h2d_ms, mut launch_ms, mut sync_ms) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut last = (r_bufs[0], 1u64);
-        let mut tiles_done: Vec<u64> = Vec::with_capacity(tiles.len());
+        // `(rows, active cache chunks)` of every tile launched so far
+        let mut tiles_done: Vec<(u64, u64)> = Vec::with_capacity(tiles.len());
         let mut ple_bufs: Vec<Vec<u8>> = match &self.ple {
             Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
             None => Vec::new(),
@@ -3860,10 +3863,10 @@ impl Qwen4Engine {
             let t_sync = Instant::now();
             self.sync()?;
             sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
-            if let Some(&pt) = tiles_done.last() {
-                self.report_tile(pos as u64, pt, drafter);
+            if let Some(&(pt, pn)) = tiles_done.last() {
+                self.report_tile(pos as u64, pt, pn, drafter);
             }
-            tiles_done.push(t);
+            tiles_done.push((t, nch_run));
             let ctx_cur = [pos as i32];
             let mtp_ids: Vec<i32> = if is_mtp {
                 (0..t as usize)
@@ -4120,15 +4123,16 @@ impl Qwen4Engine {
         if let Some(p) = self.prof.as_mut() {
             p.end_phase(&self.dev, launches, true)?;
         }
-        if let Some(&pt) = tiles_done.last() {
-            self.report_tile(pos as u64, pt, drafter);
+        if let Some(&(pt, pn)) = tiles_done.last() {
+            self.report_tile(pos as u64, pt, pn, drafter);
         }
         Ok((parity, compile_ms, launches, false, r_last))
     }
 
     /// The live record's prefill progress: `done` prompt rows are in, the last of them by a tile
-    /// of `t` rows (with the drafter's passes when `drafter`).
-    fn report_tile(&self, done: u64, t: u64, drafter: bool) {
+    /// of `t` rows whose attention ran over `nch` cache chunks (with the drafter's passes when
+    /// `drafter`).
+    fn report_tile(&self, done: u64, t: u64, nch: u64, drafter: bool) {
         let (dc, is_mtp) = match self.spec_rt.as_ref().filter(|_| drafter).map(|s| &s.drafter) {
             Some(Q4Drafter::DFlash2 { dflash2: d, mtp_gate }) => (Some(&d.cfg), mtp_gate.is_some()),
             Some(Q4Drafter::Mtp { .. }) => (None, true),
@@ -4137,18 +4141,8 @@ impl Qwen4Engine {
         self.live.prefill_tile(
             done,
             readout::tile_launches(&self.spec, &self.ple_layers, dc, is_mtp),
-            readout::tile_key(t, drafter),
-            || {
-                readout::prefill_tile(
-                    &self.spec,
-                    &self.ple_layers,
-                    t,
-                    self.lmax,
-                    self.nch,
-                    dc,
-                    is_mtp,
-                )
-            },
+            readout::tile_key(t, nch, drafter),
+            || readout::prefill_tile(&self.spec, &self.ple_layers, t, self.lmax, nch, dc, is_mtp),
         );
     }
 
@@ -5490,9 +5484,36 @@ mod tests {
             readout::tile_launches(&spec, &ple, Some(&dc), false),
             2 + spec.n_layers + ple.len() as u64 + dc.taps.len() as u64 + 1
         );
-        assert_ne!(readout::tile_key(64, true), readout::tile_key(64, false));
+        assert_ne!(readout::tile_key(64, 2, true), readout::tile_key(64, 2, false));
+        assert_ne!(readout::tile_key(64, 2, false), readout::tile_key(64, 3, false));
+        assert_ne!(readout::tile_key(2048, 1, false), readout::tile_key(1024, 2, false));
         let keys = [(1, false), (2, true), (4, true), (8, true)].map(|(r, s)| readout::step_key(r, s));
         assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)));
+    }
+
+    /// The prefill tile byte model: the generic `L_` tensors of the per-layer recipes are classed
+    /// by kind (weights dominate), and past the chunked attention limit the block gather reads
+    /// the selected cache rows, not the whole cache, so a 4x longer context adds little.
+    #[test]
+    fn prefill_tile_byte_model_splits_kinds_and_reads_the_gathered_rows() {
+        use crate::live_profile::Kind;
+        let spec = spec_35b();
+        let ple = validated_ple_layers(&spec).unwrap();
+        let lmax = 256 * KV_CHUNK;
+        let tile = |t, nch| readout::prefill_tile(&spec, &ple, t, lmax, nch, None, false);
+        let kind = |tr: &crate::live_profile::Traffic, k: Kind| tr.by_kind(k as usize);
+        let a = tile(64, 32);
+        let w = kind(&a, Kind::Weight);
+        // 64 rows x 8 of 256 experts read most of the ~66 GB of experts, never more
+        assert!(w > 0.9 * a.total() && w > 50e9 && w < 72e9, "weights {w} of {}", a.total());
+        assert!(kind(&a, Kind::Kv) > 0.0 && kind(&a, Kind::State) > 0.0);
+        let b = tile(64, 128);
+        assert!(kind(&b, Kind::Kv) < 1.25 * kind(&a, Kind::Kv), "{} vs {}", kind(&b, Kind::Kv), kind(&a, Kind::Kv));
+        // ten layers of a 128-chunk cache would be ~21 GB
+        assert!(kind(&b, Kind::Kv) < 5e9);
+        // a 2048-row tile reads every expert once
+        let wide = tile(2048, 4);
+        assert!(kind(&wide, Kind::Weight) > w);
     }
 
     /// A checkpoint the kernels compute differently, and options the engine does not run yet,

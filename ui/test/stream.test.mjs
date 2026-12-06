@@ -75,8 +75,9 @@ test('chunks: a whole message, object arguments, a repeated name, an error mid-s
   assert.deepEqual(s2.progress, { total: 100, processed: 40 });
 });
 
-test('sampleOf fills missing timings with zeros', () => {
-  assert.deepEqual(sampleOf({}, 1), { t: 1, n: 0, ms: 0, launches: 0, drafts: 0, acc: 0, prompt_n: 0, prompt_ms: 0, cache_n: 0 });
+test('sampleOf fills missing timings with zeros, and keeps a missing launch count missing', () => {
+  assert.deepEqual(sampleOf({}, 1), { t: 1, n: 0, ms: 0, launches: null, drafts: 0, acc: 0, prompt_n: 0, prompt_ms: 0, cache_n: 0 });
+  assert.equal(sampleOf({ launches: 0 }, 1).launches, 0);
 });
 
 test('tool-call arguments: empty is {}, broken JSON is kept as text', () => {

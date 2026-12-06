@@ -14,6 +14,10 @@ use super::recipe_prepare::RECIPE_IDLE_DWELL;
 #[path = "completion_http_tests.rs"]
 mod completion_http_tests;
 
+/// The per-step launch feed of every reply, on this file's harness (#315).
+#[path = "launch_feed_tests.rs"]
+mod launch_feed_tests;
+
 const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","description":"Weather.","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}},{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]"#;
 
 /// The tower inputs of each request a scripted engine ran: `(grid rows, grid columns, values)`.

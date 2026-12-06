@@ -3969,7 +3969,13 @@ impl Gemma4Engine {
             spec::prefill_tile_hook(self, pos as u64, t)?;
             self.sync_compute("prefill tile")?;
             pos += t as usize;
-            self.live.prefill_progress(pos as u64);
+            let (d, lmax) = (&self.dims, self.max_ctx);
+            self.live.prefill_tile(
+                pos as u64,
+                readout::prefill_tile_launches(d),
+                readout::tile_key(t, nch),
+                || readout::prefill_tile(d, lmax, t, nch),
+            );
         }
 
         let t_rec = Instant::now();

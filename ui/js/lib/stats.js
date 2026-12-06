@@ -58,11 +58,14 @@ export function stepsFromAseq(aseq) {
 }
 
 // Per-step tokens from timing samples while streaming: each sample is cumulative; a chunk may cover several steps
-// (text held back by the UTF-8 decoder or a stop-string match), which is spread evenly over them.
+// (text held back by the UTF-8 decoder or a stop-string match), which is spread evenly over them. Only chunks that
+// carry the engine's launch count take part: a chunk without one says nothing about steps, and no bar is invented
+// from it (a reply whose chunks carry none has no per-step record: noStepRecord).
 export function stepsFromSamples(samples) {
   const out = [];
   let prev = null;
   for (const s of samples) {
+    if (s.launches == null) continue;
     if (prev && s.launches > prev.launches) {
       const dl = s.launches - prev.launches, dn = s.n - prev.n;
       for (let k = 0; k < dl; k++) out.push(dn / dl);
@@ -70,6 +73,12 @@ export function stepsFromSamples(samples) {
     if (!prev || s.launches >= prev.launches) prev = s;
   }
   return out;
+}
+
+// A reply with tokens but no per-step record (no aseq and no chunk with a launch count): the chart shows why it is
+// empty instead of bars.
+export function noStepRecord(steps, st) {
+  return (!steps || steps.length === 0) && !!st && st.n > 1;
 }
 
 // TTFT counts from the moment the engine took the request (its first chunk): a wait for the card is reported apart (waitMs)
@@ -101,7 +110,7 @@ export function liveStats(seg, windowMs = 1500) {
     const a = S[i];
     if (a && last.ms > a.ms) {
       r.tps = (1000 * (last.n - a.n)) / (last.ms - a.ms);
-      if (last.launches > a.launches) r.perStep = (last.n - a.n) / (last.launches - a.launches);
+      if (last.launches != null && a.launches != null && last.launches > a.launches) r.perStep = (last.n - a.n) / (last.launches - a.launches);
       if (last.drafts > a.drafts) r.accept = (last.acc - a.acc) / (last.drafts - a.drafts);
     }
   }

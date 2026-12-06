@@ -78,6 +78,7 @@ mod files;
 mod insight;
 mod ghost;
 mod jinja;
+mod lane_launches;
 mod lanes;
 mod mcp_client;
 mod multipart;
@@ -5339,7 +5340,11 @@ fn join_lanes(
     };
     let err = loop {
         match next() {
-            Ok((0, LaneOut::Started { .. })) => break None,
+            // (the reader sees it too: it says whether the launches will be reported)
+            Ok((0, ev @ LaneOut::Started { .. })) => {
+                early.push_front((0, ev));
+                break None;
+            }
             Ok((0, LaneOut::Done(d))) => {
                 if let Some(g) = group {
                     g.run_ended();
@@ -6433,6 +6438,36 @@ fn run_prompt(
             }))
         })
         .collect();
+    // A generation served in a lane: its launch feed comes as lane events (`lane_launches.rs`)
+    // and goes to the writers of its choices as an engine's own feed does.
+    let lane_launches: RefCell<Vec<lane_launches::LaneLaunches>> =
+        RefCell::new((0..runs).map(|_| lane_launches::LaneLaunches::default()).collect());
+    let on_launch = |r: usize, ev: &LaneOut| {
+        let launch = {
+            let mut l = lane_launches.borrow_mut();
+            match *ev {
+                LaneOut::Started { steps, .. } => {
+                    l[r].started(steps);
+                    for &c in &gen_choices[r] {
+                        outs[c].lock().unwrap().set_feed(steps);
+                    }
+                    None
+                }
+                LaneOut::Token(_) => l[r].token(),
+                LaneOut::Step {
+                    emitted,
+                    drafted,
+                    accepted,
+                } => l[r].step(emitted, drafted, accepted),
+                LaneOut::Done(_) => None,
+            }
+        };
+        if let Some(launch) = launch {
+            for &c in &gen_choices[r] {
+                outs[c].lock().unwrap().on_event(&launch);
+            }
+        }
+    };
     let mut last_live_pub = Instant::now();
     let mut lane_done: Option<Box<LaneDone>> = None;
     // The thinking budget's gate, which every generated token passes first (one choice:
@@ -6630,8 +6665,13 @@ fn run_prompt(
                     };
                     loop {
                         match feed.recv() {
-                            Some((_, LaneOut::Token(t))) => on_token(r, t),
-                            Some((_, LaneOut::Started { .. })) => {}
+                            Some((_, ev @ LaneOut::Token(t))) => {
+                                on_token(r, t);
+                                on_launch(r, &ev);
+                            }
+                            Some((_, ev @ (LaneOut::Started { .. } | LaneOut::Step { .. }))) => {
+                                on_launch(r, &ev)
+                            }
                             Some((_, LaneOut::Done(mut d))) => {
                                 let rep = std::mem::replace(&mut d.report, Err(String::new()));
                                 break (rep, Some(d));
@@ -6650,8 +6690,13 @@ fn run_prompt(
             Some(mut feed) => {
                 while !group.done() {
                     match feed.recv() {
-                        Some((r, LaneOut::Token(t))) => on_token(r, t),
-                        Some((_, LaneOut::Started { .. })) => {}
+                        Some((r, ev @ LaneOut::Token(t))) => {
+                            on_token(r, t);
+                            on_launch(r, &ev);
+                        }
+                        Some((r, ev @ (LaneOut::Started { .. } | LaneOut::Step { .. }))) => {
+                            on_launch(r, &ev)
+                        }
                         Some((r, LaneOut::Done(mut d))) => {
                             reports[r] = Some(std::mem::replace(&mut d.report, Err(String::new())));
                             lane_done = Some(d);
@@ -6888,10 +6933,20 @@ fn run_prompt(
             c.ids.extend_from_slice(&rep.generated_tokens);
         }
     }
-    let summary = live.as_ref().and_then(|h| h.request_summary());
+    // The reply's launches as its feed reported them: the engine's reporter, or (a lane) the
+    // lane's launch events of the first generation.
+    let lane_summary = lane_launches.borrow()[0].summary();
+    let summary = live
+        .as_ref()
+        .and_then(|h| h.request_summary())
+        .or_else(|| lane_summary.clone());
     // Launches: the engine's report; an engine whose report carries none is taken at its
-    // launch feed; with neither, the count is unknown and left out.
-    let launches = if rep.launches > 0 || n_gen <= 1 {
+    // launch feed; with neither, the count is unknown and left out. A lane's report counts the
+    // lane's steps, its feed the launches that committed tokens of the reply (the `aseq`
+    // digits): the feed's count goes with the digits.
+    let launches = if let Some(s) = lane_summary.as_ref().filter(|_| n_gen > 1) {
+        Some(s.launches)
+    } else if rep.launches > 0 || n_gen <= 1 {
         Some(rep.launches)
     } else {
         summary.as_ref().map(|s| s.launches)

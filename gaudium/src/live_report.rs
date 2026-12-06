@@ -982,7 +982,8 @@ impl LiveReporter {
         let (first, ev) = {
             let mut st = s.state.lock().unwrap();
             let t = st.origin.elapsed().as_secs_f64();
-            st.timeline.prefill_launches(&tr, launches);
+            let t0 = st.t_begin_s;
+            st.timeline.prefill_launches(&tr, launches, t, t0);
             st.profile_auto = true;
             let first = st.on_prefill(t, done_tokens);
             (first, st.launch_event(LaunchKind::Prefill, t, (0, 0, 0)))
@@ -2162,6 +2163,9 @@ mod tests {
                 .and_then(|p| p.get("prefill"))
                 .expect("running entry");
             assert!(f(pf, "gb").unwrap() >= 1.0 && f(pf, "gbps").unwrap() > 0.0);
+            let win = pf.get("hbm").expect("the prefill window from the first tile on");
+            assert!(f(win, "gbps").unwrap() > 0.0 && f(win, "window_ms").unwrap() > 0.0);
+            assert!(f(win, "peak_gbps").is_some());
             assert!(v.get("profile").unwrap().get("busy_pct").is_none());
         }
         assert_eq!(builds, 1, "the tile byte model is built once per key");
