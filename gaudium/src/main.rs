@@ -359,12 +359,14 @@ fn print_usage() {
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\
          \x20 --parallel <N>        Requests a model runs at once (default: 1; at most 16): each in a\n\
          \x20                       lane of its own (its own K/V rows, recurrent state and prefix\n\
-         \x20                       reuse), the decoding lanes stepped together in one launch that\n\
-         \x20                       reads the weights once. Every stream is token-identical to the\n\
-         \x20                       same request run alone. Further requests wait in arrival order;\n\
-         \x20                       a request with images runs alone; one with sampling penalties,\n\
-         \x20                       logit_bias or structured output is refused (they apply one\n\
-         \x20                       request at a time, at K = 0). Each lane holds the full\n\
+         \x20                       reuse), the decoding lanes in each compatible group\n\
+         \x20                       (speculative verify or K = 0) stepped together in one launch\n\
+         \x20                       that reads the weights once. Every stream is token-identical\n\
+         \x20                       to the same request run alone. Further requests wait in\n\
+         \x20                       arrival order; a request with images runs alone; one with\n\
+         \x20                       sampling penalties, logit_bias, structured output or logprobs\n\
+         \x20                       decodes in its lane at K = 0 alongside other K = 0 lanes.\n\
+         \x20                       Each lane holds the full\n\
          \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
          \x20                       lanes of it is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\

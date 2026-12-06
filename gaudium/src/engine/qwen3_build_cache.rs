@@ -229,14 +229,19 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 .is_some();
             let per_lane_rope =
                 crate::engine::qwen3::use_per_lane_rope(n_lanes, has_vision, has_rope);
-            let (family, lane_sampler) = match specdec.as_ref() {
+            let (family, lane_sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
                     samp.is_some() && sd.handles_sampled(),
+                    Some((
+                        lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
+                        samp.is_some(),
+                    )),
                 ),
                 None => (
                     lanes_rt::LaneFamily::k0(&elf_hashes, &kenv, samp.is_some(), per_lane_rope)?,
                     samp.is_some(),
+                    None,
                 ),
             };
             let lane_plan = lanes_rt::LanePlan::prepare(
@@ -246,6 +251,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 max_chunks,
                 family,
                 lane_sampler,
+                k0,
                 &|name| {
                     is_weight_or_table(name)
                         || specdec.as_ref().is_some_and(|sd| sd.is_weight(name))

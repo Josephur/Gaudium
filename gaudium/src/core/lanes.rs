@@ -6,12 +6,12 @@
 //! alone) to `lane_can_admit` in `verified/lifecycle.bend`. This module keeps the table and asks.
 
 use crate::verified::{
-    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free,
-    ln_lanes_fit, ln_lanes_fit_with_extra, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall,
-    ln_prefix_per_lane, ln_route_better, ln_admission_blocked, ln_passes_over,
-    ln_route_eligible, ln_run_done, ln_session_ends, ln_session_next, ln_session_starts,
-    ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks, turn_due, LaneEvent, LaneState,
-    SessionMove,
+    lane_can_admit, ln_admission_blocked, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain,
+    ln_is_free, ln_k0_can_sample, ln_k0_on_card_sampled, ln_lanes_fit, ln_lanes_fit_with_extra,
+    ln_passes_over, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefill_err_ends_session,
+    ln_prefix_per_lane, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
+    ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
+    turn_due, LaneEvent, LaneState, LnPrefillErr, SessionMove,
 };
 
 /// What a free lane offers a request (routing).
@@ -433,6 +433,66 @@ pub fn spec_batched(cursor: u64, rows: u64, max_ctx: u64) -> bool {
 /// May a slot (`cursor`, `rows`) run in a step over `nch` chunks of a lane of `lane_chunks`?
 pub fn slot_fits(cursor: u64, rows: u64, nch: u64, chunk: u64, lane_chunks: u64) -> bool {
     ln_slot_fits(cursor, rows, nch, chunk, lane_chunks)
+}
+
+/// Whether a batched K=0 decode slot requires D2H logits readout on the host (because penalties /
+/// `logit_bias` / grammar pick the token on host, or because the client requested `logprobs`).
+pub fn slot_needs_host_pick(penalised: bool, want_logprobs: bool) -> bool {
+    crate::verified::ln_slot_needs_host_pick(penalised, want_logprobs)
+}
+
+/// Whether a lane slot runs a speculative verify step (`true`) or batched `K=0` (`false`).
+pub fn slot_uses_spec(
+    drafter_loaded: bool,
+    host_picked: bool,
+    spec_sampled_ok: bool,
+    sampled: bool,
+    want_logprobs: bool,
+    spec_logprobs_ok: bool,
+) -> bool {
+    crate::verified::ln_slot_uses_spec(
+        drafter_loaded,
+        host_picked,
+        spec_sampled_ok,
+        sampled,
+        want_logprobs,
+        spec_logprobs_ok,
+    )
+}
+
+/// Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
+pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
+    crate::verified::ln_shared_buf_bytes(a, b)
+}
+
+/// Whether a `K = 0` lane joins the on-card sampled step group rather than greedy or host-picked.
+pub fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
+    ln_k0_on_card_sampled(sampled, host_picked)
+}
+
+/// Whether a lane can serve a sampled request (`on_card_sampled` compiled in, or `host_picked`).
+pub fn k0_can_sample(on_card_sampled: bool, host_picked: bool) -> bool {
+    ln_k0_can_sample(on_card_sampled, host_picked)
+}
+
+/// Whether a prefill failure `kind` on one lane ends the whole lane session (`true`) or isolates
+/// to failing and releasing only that lane (`false`, allowed only when `drain_ok` is `true` for
+/// a request-local error).
+pub fn prefill_err_ends_session(kind: LnPrefillErr, drain_ok: bool) -> bool {
+    ln_prefill_err_ends_session(kind, drain_ok)
+}
+
+/// Byte `(offset, len)` of batch column `slot` inside persistent BF16 `logits` `{vocab, batch}`, or
+/// `None` when `slot >= batch`, `vocab == 0`, the `batch * vocab * 2` span would overflow `u64`,
+/// or `len` overflows `usize`.
+pub fn logits_col_span(slot: u64, batch: u64, vocab: u64) -> Option<(u64, usize)> {
+    if !crate::verified::ln_logits_col_fits(slot, batch, vocab) {
+        return None;
+    }
+    crate::verified::ln_logits_col_offset(batch, vocab)?;
+    let off = crate::verified::ln_logits_col_offset(slot, vocab)?;
+    let len = usize::try_from(crate::verified::ln_logits_col_bytes(vocab)?).ok()?;
+    Some((off, len))
 }
 
 #[cfg(test)]
