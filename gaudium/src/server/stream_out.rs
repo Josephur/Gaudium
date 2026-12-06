@@ -373,6 +373,12 @@ impl StreamOut {
         }
     }
 
+    /// Whether the engine reports this writer's launches (a lane's request says so when its
+    /// lane starts, before its first token).
+    pub fn set_feed(&mut self, feed: bool) {
+        self.feed = feed;
+    }
+
     /// The writer of choice `index` (0 unless set).
     pub fn with_index(mut self, index: u64) -> Self {
         self.index = index;

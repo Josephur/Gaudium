@@ -1033,6 +1033,8 @@ struct Run {
     steps: u64,
     drafted: u64,
     accepted: u64,
+    /// The decode launches reported to the request so far (`LaneOut::Step`).
+    lane_steps: crate::engine::LaneSteps,
 }
 
 impl Run {
@@ -1045,9 +1047,21 @@ impl Run {
     }
 
     fn advance(&mut self, emitted: u64, rows: u64) {
+        // the launch before this one is reported first (one `Step` per launch)
+        self.report_steps();
         self.cursor = crate::verified::ln_lane_cursor_next(self.cursor, emitted, rows);
         self.parity = crate::verified::ln_lane_parity_next(self.parity as u64) as usize;
         self.steps += 1;
+    }
+
+    /// Reports the decode launches whose tokens were handed over since the last call.
+    fn report_steps(&mut self) {
+        self.lane_steps.report(
+            self.generated.len() as u64,
+            self.drafted,
+            self.accepted,
+            &mut self.out,
+        );
     }
 
     fn observe_cancel(&mut self) {
@@ -1062,6 +1076,13 @@ impl Run {
         if self.params.stop_on_eos && self.eos.contains(&tok) {
             self.stopped_by_eos = true;
         }
+    }
+}
+
+/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
+fn report_steps(runs: &mut [Option<Run>]) {
+    for run in runs.iter_mut().flatten() {
+        run.report_steps();
     }
 }
 
@@ -1132,7 +1153,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         mut out,
     } = job;
     activate(eng, lane);
-    out(LaneOut::Started { lane });
+    out(LaneOut::Started { lane, steps: true });
     if prompt.is_empty() {
         out(done_event(
             Err("prompt must contain at least 1 token".into()),
@@ -1266,6 +1287,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         steps: 0,
         drafted: 0,
         accepted: 0,
+        lane_steps: crate::engine::LaneSteps::default(),
     };
 
     match pre {
@@ -1377,6 +1399,7 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
     if live_alone(eng) {
         eng.live.end_request();
     }
+    run.report_steps();
     let ev = done_event(Ok(report), eng, run.has_images);
     (run.out)(ev);
 }
@@ -2006,6 +2029,7 @@ fn serve_loop(
                 let one_group = batch.len() == group.len();
                 spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
                 eng.live.step(group.len() as u64, 0, 0);
+                report_steps(runs);
                 continue;
             }
             let toks = k0_step(eng, &group, runs, sampled)?;
@@ -2026,6 +2050,7 @@ fn serve_loop(
                 }
             }
             eng.live.step(group.len() as u64, 0, 0);
+            report_steps(runs);
         }
 
         let drained = eng.lanes.as_ref().expect("lanes").table.drained();

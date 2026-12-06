@@ -117,7 +117,10 @@ With `"stream": true` the reply is server-sent events: `data: {chunk}` lines, en
 - **One chunk per decode launch.** The text a launch committed goes out as one chunk when the launch is
   complete, so a speculative step that accepted five tokens is one chunk. Each chunk's `timings` are
   cumulative (`predicted_n`, `launches`, `draft_n`, `draft_n_accepted`, section 7.1), which is how a client
-  draws tokens per step. An engine without a launch feed sends one chunk per token.
+  draws tokens per step. This holds in every serving mode: a request served alone takes the launches from
+  the engine's own launch feed, a request in a lane (`--parallel`) from its lane's per-launch reports (each
+  lane's share of a batched step). An engine without a launch feed sends one chunk per token, with no
+  `launches`: a client then has no per-step record and must not draw one.
 - `delta.reasoning_content` carries the reasoning, `delta.content` the answer, `delta.tool_calls` the calls
   (each call's arguments arrive in pieces, as usual).
 - With `return_progress`, chunks with `prompt_progress: {"total", "cache", "processed", "time_ms"}` come at
@@ -173,7 +176,10 @@ Cumulative, in every streamed chunk and the final body:
 The final chunk or body's `gaudium` object: `method` (the label the request ran, 7.4), `engine_method`
 (the engine's own name for it), `queued_ms` (received → the engine took it), `reset_ms`, `prefill_ms`,
 `ttft_ms` (the engine took it → first token), `decode_loop_ms`, `steps`, `ms_per_step`, `tok_per_step`,
-`decode_tok_s`, `aseq` (one base-32 digit per launch: the tokens that launch committed minus one),
+`decode_tok_s`, `aseq` (one base-32 digit per decode launch: the tokens that launch committed minus one,
+at most `v` for 32; the first token is the prefill's and has no digit, so the digits plus one each add up to
+`predicted_n - 1` when no launch committed more than 32; absent without a launch feed; in a lane, `steps`
+counts the same launches as the digits),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.8.
 

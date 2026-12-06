@@ -1732,6 +1732,8 @@ struct Run {
     /// The request's acceptance per draft position at the lanes' two widths (speculative lanes
     /// with a width of their own; it only estimates what a wider step would bring).
     policy: Option<spec::WidthPolicy>,
+    /// The decode launches reported to the request so far (`LaneOut::Step`).
+    lane_steps: crate::engine::LaneSteps,
 }
 
 impl Run {
@@ -1748,9 +1750,21 @@ impl Run {
     /// cursor and the recurrent-state parity of the next step (the verified transition), and the
     /// step count of the report.
     fn advance(&mut self, emitted: u64, rows: u64) {
+        // the launch before this one is reported first (one `Step` per launch)
+        self.report_steps();
         self.cursor = crate::verified::ln_lane_cursor_next(self.cursor, emitted, rows);
         self.parity = crate::verified::ln_lane_parity_next(self.parity as u64) as usize;
         self.steps += 1;
+    }
+
+    /// Reports the decode launches whose tokens were handed over since the last call.
+    fn report_steps(&mut self) {
+        self.lane_steps.report(
+            self.generated.len() as u64,
+            self.drafted,
+            self.accepted,
+            &mut self.out,
+        );
     }
 
     /// Notes a cancellation of the request; whether it ends is then [`Run::done`]'s decision.
@@ -1780,6 +1794,13 @@ impl Run {
             g.commit(tok)?;
         }
         Ok(())
+    }
+}
+
+/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
+fn report_steps(runs: &mut [Option<Run>]) {
+    for run in runs.iter_mut().flatten() {
+        run.report_steps();
     }
 }
 
@@ -1880,7 +1901,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         mut out,
     } = job;
     activate(eng, lane);
-    out(LaneOut::Started { lane });
+    out(LaneOut::Started { lane, steps: true });
     let fail = |eng: &mut Qwen3Engine,
                 out: &mut Box<dyn FnMut(LaneOut) + Send>,
                 e: String,
@@ -2055,6 +2076,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         } else {
             None
         },
+        lane_steps: crate::engine::LaneSteps::default(),
     };
     let fail_start = |eng: &mut Qwen3Engine,
                       out: &mut Box<dyn FnMut(LaneOut) + Send>,
@@ -2303,6 +2325,7 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
     if live_alone(eng) {
         eng.live.end_request();
     }
+    run.report_steps();
     let ev = done_event(res, eng, run.vision_report.take());
     (run.out)(ev);
 }
@@ -3344,6 +3367,7 @@ fn serve_loop(
             let one_group = k0_batch.is_empty() && spec_live.len() == group.len();
             spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
             eng.live.step(group.len() as u64, 0, 0);
+            report_steps(runs);
         }
         for k0_sampled in [false, true] {
             let group: Vec<usize> = k0_batch
@@ -3360,6 +3384,7 @@ fn serve_loop(
             }
             k0_group_step(eng, runs, &group, k0_sampled)?;
             eng.live.step(group.len() as u64, 0, 0);
+            report_steps(runs);
         }
 
         // 3. the lanes whose request ended deliver it and are free again
@@ -4077,6 +4102,7 @@ mod tests {
             drafted: 0,
             accepted: 0,
             policy: None,
+            lane_steps: crate::engine::LaneSteps::default(),
         };
         let (tok_lane, lp_lane) =
             run_k0_host_pick(&mut run, &stage, stage.len(), vocab, seq_pos).unwrap();
@@ -4238,6 +4264,7 @@ mod tests {
             drafted: 0,
             accepted: 0,
             policy: None,
+            lane_steps: crate::engine::LaneSteps::default(),
         };
         run0.commit_host_picked(ref_toks[0]).unwrap();
         let mut got_toks = vec![ref_toks[0]];
@@ -4403,6 +4430,7 @@ mod tests {
             drafted: 0,
             accepted: 0,
             policy: None,
+            lane_steps: crate::engine::LaneSteps::default(),
         };
         let commit_err = bad_run.commit_host_picked(1).unwrap_err();
         assert_eq!(
