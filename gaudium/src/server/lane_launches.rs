@@ -32,10 +32,18 @@ pub(super) struct LaneLaunches {
 
 impl LaneLaunches {
     /// A lane run of the generation started; `steps`: its decode launches will be reported.
-    pub fn started(&mut self, steps: bool) {
+    /// The generation's first run gives a prefill event at position 0, as an engine's reporter
+    /// does at a request's start: a stream that asked for prefill progress gets its first chunk
+    /// now, not with the first token (a reader times its TTFT from that chunk).
+    pub fn started(&mut self, steps: bool) -> Option<LaunchEvent> {
         self.steps = steps;
-        self.started.get_or_insert_with(Instant::now);
         self.prefill_token_due = true;
+        if self.started.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        self.started = Some(now);
+        Some(self.event(LaunchKind::Prefill, now, (0, 0, 0)))
     }
 
     /// A token of the generation came: the first of a run is its prefill's, covered at once.
@@ -124,7 +132,8 @@ mod tests {
     #[test]
     fn launches_cover_the_prefill_token_and_each_step_and_log_one_record_per_step() {
         let mut l = LaneLaunches::default();
-        l.started(true);
+        let pf = l.started(true).unwrap();
+        assert_eq!((pf.kind, pf.prefill_pos, pf.gen_tokens), (LaunchKind::Prefill, 0, 0));
         let first = l.token().unwrap();
         assert_eq!((first.kind, first.gen_tokens, first.launches), (LaunchKind::First, 1, 0));
         // only a run's first token is its prefill's
@@ -136,15 +145,16 @@ mod tests {
         let s = l.summary().unwrap();
         assert_eq!(s.launches, 2);
         assert_eq!(super::super::readout::aseq(&s.log), "20");
-        // a resumed run starts with a prefill token of its own
-        l.started(true);
+        // a resumed run starts with a prefill token of its own (and no second prefill event)
+        assert!(l.started(true).is_none());
         assert_eq!(l.token().unwrap().gen_tokens, 6);
     }
 
     #[test]
     fn an_engine_without_steps_feeds_nothing() {
         let mut l = LaneLaunches::default();
-        l.started(false);
+        // (the prefill event still comes: prefill progress does not depend on launch reports)
+        assert!(l.started(false).is_some());
         assert!(l.token().is_none());
         assert!(l.step(2, 0, 0).is_none());
         assert!(l.summary().is_none());
