@@ -2012,7 +2012,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         }
     }
     let wprec = if eng.spec.fp8_weights { "FP8" } else { "BF16" };
-    let label = k0_method_label(wprec, &params);
+    let label = lane_method_label(eng, uses_spec, wprec, &params);
     // the live record follows the lane session: it begins with the first busy lane (a request
     // admitted beside others must not reset what they report) and ends with the last
     if live_alone(eng) {
@@ -2215,6 +2215,21 @@ fn lane_ks(g: &spec::lanes::SpecLaneGraph) -> String {
     }
 }
 
+/// The method label of a lane's request (its report and the live record): the drafter and its
+/// widths for a speculative lane, `K=0` otherwise.
+fn lane_method_label(eng: &Qwen3Engine, uses_spec: bool, wprec: &str, params: &Qwen3GenParams) -> String {
+    match eng.lanes.as_ref().map(|rt| &rt.family) {
+        Some(LaneFamily::Spec(g)) if uses_spec => {
+            if params.temperature > 0.0 {
+                format!("{} K={} {wprec} T={:.2}", g.draft.label(), lane_ks(g), params.temperature)
+            } else {
+                format!("{} K={} {wprec} greedy", g.draft.label(), lane_ks(g))
+            }
+        }
+        _ => k0_method_label(wprec, params),
+    }
+}
+
 /// Is the lane being started or ended the only busy one (the live record's lifecycle)?
 fn live_alone(eng: &Qwen3Engine) -> bool {
     eng.lanes.as_ref().is_none_or(|rt| rt.table.busy() <= 1)
@@ -2257,22 +2272,7 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
     }
     let wprec = if eng.spec.fp8_weights { "FP8" } else { "BF16" };
     let n_dec = run.generated.len().saturating_sub(1) as u64;
-    let method = if run.uses_spec {
-        match (eng.lanes.as_ref().map(|rt| &rt.family), run.sampled) {
-            (Some(LaneFamily::Spec(g)), true) => format!(
-                "{} K={} {wprec} T={:.2}",
-                g.draft.label(),
-                lane_ks(g),
-                run.params.temperature
-            ),
-            (Some(LaneFamily::Spec(g)), false) => {
-                format!("{} K={} {wprec} greedy", g.draft.label(), lane_ks(g))
-            }
-            _ => k0_method_label(wprec, &run.params),
-        }
-    } else {
-        k0_method_label(wprec, &run.params)
-    };
+    let method = lane_method_label(eng, run.uses_spec, wprec, &run.params);
     let report = Qwen3GenReport {
         prompt_tokens: run.prompt_len as usize,
         generated_tokens: std::mem::take(&mut run.generated),
@@ -3031,7 +3031,10 @@ fn apply_spec(
     runs: &mut [Option<Run>],
     emitted: Vec<(usize, u64, Vec<i32>)>,
 ) -> Result<(), String> {
+    // the launch's totals over its lanes, for the live record (report-only)
+    let (mut live_emitted, mut live_drafted, mut live_kept, mut landed) = (0u64, 0u64, 0u64, false);
     for (lane, rows, em) in emitted {
+        landed = true;
         let run = runs[lane].as_mut().expect("a decoding lane runs");
         let n_emit = em.iter().take_while(|&&v| v >= 0).count();
         if n_emit == 0 {
@@ -3048,6 +3051,8 @@ fn apply_spec(
         let kept = crate::verified::ln_step_kept(rows, n_out);
         run.drafted += drafted;
         run.accepted += kept;
+        live_drafted += drafted;
+        live_kept += kept;
         if drafted > 0 {
             if let Some(p) = run.policy.as_mut() {
                 p.observe(drafted, kept as usize, 0.0);
@@ -3059,6 +3064,7 @@ fn apply_spec(
                 break;
             }
             run.emit(tok);
+            live_emitted += 1;
         }
         if run.done() {
             eng.lanes
@@ -3068,6 +3074,9 @@ fn apply_spec(
                 .finish(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
+    }
+    if landed {
+        eng.live.step(live_emitted, live_drafted, live_kept);
     }
     Ok(())
 }
@@ -3365,8 +3374,8 @@ fn serve_loop(
             // the next step may be queued ahead while this one runs (its inputs are on the
             // device already): one group of speculative lanes, no K=0 lanes, nothing waiting
             let one_group = k0_batch.is_empty() && spec_live.len() == group.len();
+            // (each launch that lands reports its own tokens to the live record: `apply_spec`)
             spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
-            eng.live.step(group.len() as u64, 0, 0);
             report_steps(runs);
         }
         for k0_sampled in [false, true] {
