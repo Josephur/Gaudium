@@ -161,6 +161,9 @@ static uint32_t node_u32(const HabanaKernelParams* p, int i) {
     return (p->nodeParams.nodeParams && p->nodeParams.nodeParamsSize >= (uint32_t)(4 * (i + 1))) ? ((uint32_t*)p->nodeParams.nodeParams)[i] : 0;
 }
 
+// Index blocks gaudium_qsa_select ranks in one row: NVV (304) vectors of 2048 tie-bitmap bits (qsa_select_gaudi2.c).
+static const uint64_t QSA_SELECT_MAX_BLOCKS = 304 * 2048;
+
 extern "C" {
 uint64_t GetLibVersion() { return 78813002322618477ULL; }
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
@@ -967,6 +970,8 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const uint64_t NB = X.geometry.maxSizes[0];
         const uint64_t T = sel ? X.geometry.maxSizes[1] : O.geometry.maxSizes[1];
         if (X.geometry.dims != 2 || T == 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        // the selection's tie bitmap marks 2048 blocks in each of its 304 local-memory vectors (NVV in qsa_select_gaudi2.c)
+        if (sel && NB > QSA_SELECT_MAX_BLOCKS) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (!sel && (X.geometry.maxSizes[1] != 4 * T || O.geometry.maxSizes[0] != NB)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         if (sel && (O.geometry.dims != 3 || O.geometry.maxSizes[0] != 64 || O.geometry.maxSizes[2] != T || O.geometry.maxSizes[1] * 512 < NB)) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         if (sel) { out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = T; }

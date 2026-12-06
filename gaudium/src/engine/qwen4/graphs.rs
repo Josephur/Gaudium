@@ -33,9 +33,14 @@ use crate::synapse::ops::u32_params;
 /// Tokens per QSA index block the QSA kernels are built for (`gaudium_qsa_prep`,
 /// `gaudium_qsa_gather` and `gaudium_qsa_select` group 4 cache rows per block).
 pub const QSA_KERNEL_GROUP: u64 = 4;
-/// Index blocks `gaudium_qsa_select` can rank in one row: its block keys are 16-bit
-/// (`nb - 32768 - b` must stay above the -32768 that marks a block out of the tie).
-pub const QSA_SELECT_MAX_BLOCKS: u64 = 65_535;
+/// Vectors of local memory `gaudium_qsa_select` keeps per row (`NVV` in
+/// `kernels/tpc/qsa_select_gaudi2.c`).
+pub const QSA_SELECT_VLM_VECTORS: u64 = 304;
+/// Index blocks one of those vectors marks in the kernel's tie bitmap (64 lanes of 32 bits).
+pub const QSA_SELECT_BLOCKS_PER_VECTOR: u64 = 2048;
+/// Index blocks `gaudium_qsa_select` can rank in one row: the blocks its tie bitmap has a bit
+/// for. The glue refuses a wider score tensor.
+pub const QSA_SELECT_MAX_BLOCKS: u64 = QSA_SELECT_VLM_VECTORS * QSA_SELECT_BLOCKS_PER_VECTOR;
 /// Taps of the PLE conv `gaudium_ple_conv` is built for (`out[t] = sum_k w[k] x[t - (3 - k) * d]`).
 pub const PLE_CONV_TAPS: u64 = 4;
 /// Dilation of the PLE conv `gaudium_ple_conv` is built for (its taps read `t - 9`, `t - 6`, `t - 3`, `t`).

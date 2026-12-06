@@ -2358,6 +2358,35 @@ fn engine_config_of(
     (qcfg, drafter_dir)
 }
 
+/// The start's check of every served model's context (`engine::launch_check`), with the engine
+/// configuration a load of the model takes ([`engine_config_of`]): a context the engine's
+/// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
+/// user HBM (`card_hbm`, `None` when no card is visible), refuses the start with the numbers.
+/// A model whose configuration cannot be planned here is left to its load, which reports it.
+fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>) -> Result<(), String> {
+    use crate::engine::LaunchCheck;
+    // (the engine decides the NIC-core features as the server it starts in does)
+    crate::nic::options::set_several_models(serves_several_models(cfg));
+    for entry in &cfg.models {
+        let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
+        let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
+        match crate::engine::launch_check(&qcfg, card_hbm) {
+            Ok(Some(LaunchCheck::Passed(line))) => {
+                eprintln!("[server] model '{}': {line}", entry.id)
+            }
+            Ok(Some(LaunchCheck::Refused(why))) => {
+                return Err(format!("model '{}' cannot be served as configured: {why}", entry.id))
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "[server] model '{}': its context could not be checked at the start ({e}); its load reports it",
+                entry.id
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// Whether this server serves several models: the input of the NIC-core feature decision
 /// (`nic::options::set_several_models`), set the same way by the server and by its off-card build.
 fn serves_several_models(cfg: &ServerConfig) -> bool {
@@ -2686,6 +2715,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             audio,
             lanes,
         });
+    }
+
+    // A context no load can run is refused here, not on the first request for the model.
+    if cfg.mock_engine.is_none() {
+        let card_hbm = crate::media::probe::probe_hw_media()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&b| b > 0);
+        launch_checks(&cfg, card_hbm)?;
     }
 
     let host_cache = host_cache_of(&cfg)?;

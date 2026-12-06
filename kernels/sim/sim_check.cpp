@@ -588,6 +588,146 @@ static std::string case_moe_hot(Glue& g) {
     return "";
 }
 
+// gaudium_qsa_select (qsa_select_gaudi2.c, without and with -DBITMAP) against a plain sort: the blocks of a row ordered by score
+// bits descending, then block index ascending, the first K selected; every mask word and every bitmap word of the row compared.
+// `pattern` picks the scores: 0 distinct, 1 eight levels (large ties, the K-th inside one), 2 fewer than K positive scores and
+// zeros of both signs (the tie is the zeros), 3 the K-th inside a tie that fills the upper half of the row, 4 all equal.
+// Entries past the row's blocks hold a value above every score: a block the kernel counted there shows as a wrong word.
+static std::string qsa_select_once(Glue& g, bool bitmap, uint32_t mode, int64_t cursor, int64_t cursor_big, uint64_t NB, uint64_t T,
+                                   uint32_t nblk, int pattern) {
+    const uint64_t NW = (NB + 511) / 512, NBW = (NB + 2047) / 2048;
+    Buf iss(DATA_F32, {NB, T}), cur(DATA_I32, {1}), cb(DATA_I32, {1}), qsel(DATA_I32, {64, NW, T}), qbm(DATA_I32, {64, NBW, T});
+    const int32_t c32 = static_cast<int32_t>(cursor), cb32 = static_cast<int32_t>(cursor_big);
+    memcpy(cur.bytes.data(), &c32, 4);
+    memcpy(cb.bytes.data(), &cb32, 4);
+    const uint32_t FILLW = 0x5a5a5a5au;
+    for (Buf* o : {&qsel, &qbm}) std::fill(o->bytes.begin(), o->bytes.end(), 0x5a);
+    uint32_t st = 0x2545f491u + static_cast<uint32_t>(pattern) * 977u + static_cast<uint32_t>(NB);
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };   // 24 bits
+    std::vector<int64_t> nbs(T), ks(T), hl(T);
+    for (uint64_t t = 0; t < T; ++t) {
+        const int64_t p = cursor + static_cast<int64_t>(t);
+        nbs[t] = mode == 0 ? (p + 1) / 4 : cursor_big / 4;
+        ks[t] = mode == 0 ? nblk : static_cast<int64_t>(nblk) - ((p + 1) / 4 - nbs[t]);
+        hl[t] = mode == 0 ? p + 1 : cursor_big;
+        float* row = iss.f32() + t * NB;
+        const int64_t nb = nbs[t];
+        for (int64_t b = 0; b < static_cast<int64_t>(NB); ++b) {
+            float v;
+            if (b >= nb) v = 3.0e38f;
+            else if (pattern == 0) v = static_cast<float>(rnd() + 1) * (1.0f / 131072.0f);
+            else if (pattern == 1) v = static_cast<float>(rnd() & 7) * 0.25f;
+            else if (pattern == 2) v = (rnd() % 997u == 0) ? static_cast<float>(rnd() + 1) : ((b & 1) ? -0.0f : 0.0f);
+            else if (pattern == 3) v = b >= nb / 2 ? 5.0f : static_cast<float>(rnd() & 0xffff) * (1.0f / 65536.0f);
+            else v = 1.0f;
+            row[b] = v;
+        }
+    }
+    std::vector<Buf*> outs = {&qsel};
+    if (bitmap) outs.push_back(&qbm);
+    std::string e = simulate(g, "gaudium_qsa_select", {&iss, &cur, &cb}, outs, {0u, mode, nblk},
+                             bitmap ? "GAUDIUM_QSASELB_ELF" : "GAUDIUM_QSASEL_ELF");
+    if (!e.empty()) return e;
+    const auto* words = reinterpret_cast<const uint32_t*>(qsel.bytes.data());
+    const auto* bwords = reinterpret_cast<const uint32_t*>(qbm.bytes.data());
+    for (uint64_t t = 0; t < T; ++t) {
+        const int64_t nb = nbs[t], K = ks[t];
+        char where[96];
+        snprintf(where, sizeof(where), " (row %llu, %lld blocks, K %lld, pattern %d)", static_cast<unsigned long long>(t),
+                 static_cast<long long>(nb), static_cast<long long>(K), pattern);
+        const bool skipped = mode == 0 && nb <= K;
+        std::vector<uint8_t> sel(static_cast<size_t>(std::max<int64_t>(nb, 0)), 0);
+        if (!skipped) {
+            if (nb <= K) std::fill(sel.begin(), sel.end(), 1);
+            else if (K > 0) {
+                std::vector<uint64_t> key(static_cast<size_t>(nb));   // (score bits, nb - 1 - b): the larger key ranks first
+                const float* row = iss.f32() + t * NB;
+                for (int64_t b = 0; b < nb; ++b) {
+                    uint32_t u; memcpy(&u, &row[b], 4);
+                    key[static_cast<size_t>(b)] = (static_cast<uint64_t>(u & 0x7fffffffu) << 32) | static_cast<uint64_t>(nb - 1 - b);
+                }
+                std::vector<uint64_t> sorted = key;
+                std::nth_element(sorted.begin(), sorted.begin() + (K - 1), sorted.end(), std::greater<uint64_t>());
+                const uint64_t kth = sorted[static_cast<size_t>(K - 1)];
+                for (int64_t b = 0; b < nb; ++b) sel[static_cast<size_t>(b)] = key[static_cast<size_t>(b)] >= kth;
+            }
+        }
+        const uint64_t nwr = skipped ? 0 : std::min<uint64_t>(static_cast<uint64_t>(hl[t] + 2047) / 2048, NW);
+        for (uint64_t w = 0; w < NW; ++w) {
+            for (uint64_t l = 0; l < 64; ++l) {
+                uint32_t want = FILLW;
+                if (w < nwr) {
+                    want = 0;
+                    for (uint64_t k = 0; k < 32; ++k) {
+                        const int64_t b = static_cast<int64_t>(512 * w + 16 * k + l / 4);
+                        if (b >= nb || sel[static_cast<size_t>(b)]) want |= 1u << k;
+                    }
+                }
+                const uint32_t got = words[(t * NW + w) * 64 + l];
+                if (got != want) {
+                    char m[160];
+                    snprintf(m, sizeof(m), "mask word %llu lane %llu is %08x, not %08x", static_cast<unsigned long long>(w),
+                             static_cast<unsigned long long>(l), got, want);
+                    return std::string(m) + where;
+                }
+            }
+        }
+        if (!bitmap) continue;
+        const uint64_t nbv = (mode == 0 && !skipped) ? (8 * nwr + 31) / 32 : 0;   // bitmap vectors of the row
+        for (uint64_t s2 = 0; s2 < NBW; ++s2) {
+            for (uint64_t l = 0; l < 64; ++l) {
+                uint32_t want = FILLW;
+                if (s2 < nbv) {
+                    want = 0;
+                    for (uint64_t k = 0; k < 32; ++k) {
+                        const int64_t b = static_cast<int64_t>(2048 * s2 + 64 * (l & 31) + (l >= 32 ? 32 : 0) + k);
+                        if (b < nb && sel[static_cast<size_t>(b)]) want |= 1u << k;
+                    }
+                }
+                const uint32_t got = bwords[(t * NBW + s2) * 64 + l];
+                if (got != want) {
+                    char m[160];
+                    snprintf(m, sizeof(m), "bitmap vector %llu lane %llu is %08x, not %08x", static_cast<unsigned long long>(s2),
+                             static_cast<unsigned long long>(l), got, want);
+                    return std::string(m) + where;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// Rows of `blocks` index blocks (the context is 4 tokens a block). `wide` = rows past 65535 blocks, up to the kernel's limit.
+static std::string case_qsa_select(Glue& g, bool wide) {
+    const uint32_t nblk = 512;
+    const std::vector<int64_t> sizes = wide ? std::vector<int64_t>{65536, 65537, 131072, 200003, 262144, 263167, 622592}
+                                            : std::vector<int64_t>{513, 1000, 2047, 16000, 38912, 38977, 63488, 65535};
+    std::string note;
+    for (int64_t blocks : sizes) {
+        const uint64_t NB = static_cast<uint64_t>((blocks + 1023) / 1024 * 1024);
+        const int64_t cursor = 4 * blocks + 2;   // row 0 holds `blocks` blocks and a tail of 3 positions
+        for (int pattern = 0; pattern < 5; ++pattern) {
+            const bool bitmap = (pattern & 1) == 0;
+            std::string e = qsa_select_once(g, bitmap, 0, cursor, 0, NB, 1, nblk, pattern);
+            if (!e.empty()) return e;
+            if (pattern == 0) note += (note.empty() ? "" : ", ") + std::to_string(blocks) + " blocks " + std::to_string(g_cycles);
+        }
+    }
+    if (!wide) {
+        // several rows at once (their block counts differ across a group of 4), rows that fit the budget (left alone), and the
+        // window form (mode 1): a budget shrunk by the window's blocks, a row whose blocks all fit, a row with no budget left
+        std::string e = qsa_select_once(g, true, 0, 4 * 3000 + 1, 0, 4096, 5, nblk, 1);
+        if (e.empty()) e = qsa_select_once(g, false, 0, 4 * 510 + 1, 0, 1024, 9, nblk, 0);
+        if (e.empty()) e = qsa_select_once(g, false, 1, 4 * 5000 + 400, 4 * 5000, 8192, 3, nblk, 1);
+        if (e.empty()) e = qsa_select_once(g, false, 1, 4 * 400 + 8, 4 * 400, 1024, 2, nblk, 0);
+        if (e.empty()) e = qsa_select_once(g, false, 1, 4 * 5000 + 4 * 600, 4 * 5000, 8192, 2, nblk, 3);
+        if (!e.empty()) return e;
+    }
+    g_note = "cycles of one row with distinct scores: " + note;
+    return "";
+}
+
+
 static const Case CASES[] = {
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
@@ -965,6 +1105,8 @@ static const Case CASES[] = {
           }
           return std::string();
       }},
+    {"qsa_select", [](Glue& g) { return case_qsa_select(g, false); }},
+    {"qsa_select_wide", [](Glue& g) { return case_qsa_select(g, true); }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -1015,7 +1157,8 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEIDXSUM_ELF", "moe_idx_sum_gaudi2.o"},
                              {"GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"},
                              {"GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"},
-                             {"GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"}};
+                             {"GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"},
+                             {"GAUDIUM_QSASEL_ELF", "qsa_select_gaudi2.o"}, {"GAUDIUM_QSASELB_ELF", "qsa_selectb_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;

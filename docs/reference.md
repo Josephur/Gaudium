@@ -498,7 +498,12 @@ Serve options:
                         request waits for them: run --serve --build-cache
                         with the same options first. Several streams gain with K=0
                         or MTP; with a DFlash2 drafter one lane serves as many tokens
-  --model-ctx <id=N>    Context size for model <id> instead of --max-ctx
+  --model-ctx <id=N>    Context size for model <id> instead of --max-ctx. A context
+                        that no load of the model can run refuses the start, with the
+                        numbers (a Qwen4-MoE model: one past what its block selection
+                        ranks, or whose memory plan for the served lanes, counted with
+                        the workspace of its recipes already in the recipe cache, is
+                        larger than the card's HBM); the exact plan is checked at load
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
                         without raising): levels of minimal, low, medium, high,

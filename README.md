@@ -67,8 +67,11 @@ family from it. The Checkpoints column names the ones the engine is developed an
 
 Notes:
 
-- **Context.** Up to 256K positions on the models that support it. A Qwen4 MoE model serves
-  up to 258,048 tokens without a drafter and 253,952 with one.
+- **Context.** Up to 256K positions on the Qwen3-family models that support it. A Qwen4 MoE
+  model serves any context up to its native 1,048,576 tokens that the card's memory holds, with
+  or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368
+  positions. A context the card cannot hold is refused when the server starts, with the memory
+  figures.
 - **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters and MTP heads,
   Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
   with any other drafter is served text only.

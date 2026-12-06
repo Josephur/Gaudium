@@ -527,7 +527,12 @@ fn print_usage() {
          \x20                       request waits for them: run --serve --build-cache\n\
          \x20                       with the same options first. Several streams gain with K=0\n\
          \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
-         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx\n\
+         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx. A context\n\
+         \x20                       that no load of the model can run refuses the start, with the\n\
+         \x20                       numbers (a Qwen4-MoE model: one past what its block selection\n\
+         \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
+         \x20                       the workspace of its recipes already in the recipe cache, is\n\
+         \x20                       larger than the card's HBM); the exact plan is checked at load\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
          \x20                       without raising): levels of minimal, low, medium, high,\n\

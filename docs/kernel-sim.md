@@ -27,6 +27,8 @@ simulated cycle count, or what differed.
 | `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
 | `moe_expand` | `gaudium_moe_expand`, `gaudium_moe_expand2` (`moe_expand_gaudi2.c`, without and with `-DTWO`) | every FP8 code times block scales of both expert matrix shapes matches the host expansion bit for bit (a zero weight is +0), codes by the source index and scales by the expert, the entries no expert is named for are left alone, and the two-tensor form reads a source index past the slots from the staged codes |
 | `moe_pack_ids` | `gaudium_moe_pack_ids` (`moe_pack_ids_gaudi2.c`) | each routed expert gets one entry, the first assignment's, and every assignment points at its expert's entry |
+| `qsa_select` | `gaudium_qsa_select` (`qsa_select_gaudi2.c`, without and with `-DBITMAP`) | every selection mask word and every block bitmap word matches a plain sort by score and block index, for five score patterns (distinct, eight levels, sparse with both zeros, a tie over half the row, all equal) at 513 to 65,535 blocks, several rows, and the history mode; words the kernel must not write keep their fill |
+| `qsa_select_wide` | the same | the same at 65,536 to 622,592 blocks (the kernel's limit: a context of 2,490,368 positions), where the keys of most blocks no longer fit in local memory |
 | `check_is_sharp` | the kernel against three wrong references: the other weight form, the plain form without its first rounding, a norm of the unrounded sum | each must fail: proves the comparison sees those errors |
 
 ## What it does not see

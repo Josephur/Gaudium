@@ -7,6 +7,7 @@ use crate::verified::{
     q4_dflash2_tap_in_bounds, q4_drain_poison_next, q4_gate_slot_rows, q4_hc_dims_valid,
     q4_hc_fold_exact, q4_hc_stream_dim, q4_lane_fixed_io_bytes, q4_lane_kv_arena,
     q4_lane_parity_step, q4_lane_per_lane_bytes, q4_lane_plan_fits, q4_lane_plan_shortfall,
+    q4_launch_plan_fits,
     q4_lane_plan_total, q4_lane_shared_bytes, q4_lane_spec_io_bytes, q4_lane_state_arena,
     q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid, q4_moe_wide_inter,
     q4_mtp_draft_vocab_ok, q4_mtp_drafts_fit, q4_mtp_gate_width, q4_mtp_layers_ok,
@@ -354,6 +355,18 @@ pub fn lane_plan_total(n_lanes: u64, per_lane_bytes: u64, shared_bytes: u64) -> 
 /// (`verified/qwen4_lanes.bend`: `q4_lane_plan_fits`).
 pub fn lane_plan_fits(n_lanes: u64, per_lane_bytes: u64, shared_bytes: u64, usable: u64) -> bool {
     q4_lane_plan_fits(n_lanes, per_lane_bytes, shared_bytes, usable)
+}
+
+/// Whether a server may start with this model: the smallest plan a load can come to fits
+/// `card_usable`, the most a load can ever be given (`verified/qwen4_lanes.bend`:
+/// `q4_launch_plan_fits`).
+pub fn launch_plan_fits(
+    n_lanes: u64,
+    per_lane_bytes: u64,
+    shared_min_bytes: u64,
+    card_usable: u64,
+) -> bool {
+    q4_launch_plan_fits(n_lanes, per_lane_bytes, shared_min_bytes, card_usable)
 }
 
 /// HBM deficit in bytes (`0` when fitting), returning `None` on `u64` overflow

@@ -8,11 +8,17 @@
 //  path, so the search state lives in vectors with every lane equal):
 //    L1: k1 = (|s| >> 15) - 32768 as int16 in VLM (one iss pass), 16 steps of count(k1 >= mid) -> bucket k1 = kap1, cab1 = count above it
 //    L2: VLM rewritten with k2 = |s| & 0x7FFF for the bucket's members (others -1), 15 steps with K - cab1 -> tau = exact f32 bits
-//    L3: VLM rewritten with k3 = (nb - 1 - b) - 32767 for blocks with |s| == tau (others -32768), ceil(log2 nb) steps -> kap3
-//  selected(b) = |s| > tau  or  (|s| == tau and nb - 1 - b - 32767 >= kap3);  b >= nb (the tail, or beyond the row) is set.
-//  VLM holds the keys of the first NVV * 128 blocks (38912 = context 155648); blocks beyond are re-keyed from iss in every count.
-//  The count loop runs 4 VLM vectors per iteration into 4 int16 accumulators (VPU-bound: 2 ops per 128 keys per bisection step).
-//  Counts are summed in int16 lanes (<= NVV per lane) and reduced in f32 (exact below 2^24).
+//    L3: VLM rewritten with the TIE BITMAP (one bit per block: |s| == tau; 2048 blocks per VLM vector, lane l bit j = block
+//        2048 g + 64 j + l), ceil(log2 nb) steps of count(tie and nb - 1 - b >= mid) -> kap3: a popcount of each vector under the
+//        lane mask of the blocks <= nb - 1 - mid. The index is compared at full width, so nb is bounded by the bitmap only:
+//        NVV * 2048 = 622592 blocks (2490368 positions); the glue refuses a larger NB.
+//  selected(b) = |s| > tau  or  (|s| == tau and nb - 1 - b >= kap3);  b >= nb (the tail, or beyond the row) is set.
+//  L1 / L2: VLM holds the keys of the first NVV * 128 blocks (38912 = context 155648). Blocks beyond are counted straight from iss, two
+//  operations per 64 blocks and no key: k1 >= mid is |s| bits >= (mid + 32768) << 15, and a k2 count is the count of
+//  |s| bits >= (bucket << 15) + mid less the count above the bucket (taken once per row). The score is a sum of relu terms, so its
+//  sign bit is set on a zero only (never counted: every threshold is >= 1) and the raw bits compare as the |s| bits do.
+//  The VLM count loop runs 4 VLM vectors per iteration into 4 int16 accumulators (VPU-bound: 2 ops per 128 keys per bisection step).
+//  Counts are summed in int16 lanes (<= NVV per lane) / int32 lanes and reduced in f32 (exact below 2^24).
 //  scalars: coff, mode, nblk.   Index space {T}: one row per point (rows spread over the TPCs).
 //  -DBITMAP build (gathered sparse core): + out1 qbm int32 {64, NBW, T}, the row's SELECTED BLOCKS
 //  (tail and blocks >= nb excluded) as a block bitmap a scalar loop can scan in ascending block order: for the 2048-block group s,
@@ -35,15 +41,26 @@ __local__ short128 KV[NVV];
 // level keys of 64 blocks bb with |s| bits u (int64 lanes)
 #define K1(u_, bb_) v_i32_sel_less_i32_b((bb_), nb, (((u_) >> 15) - 32768), -32768)
 #define K2(u_, bb_) v_i32_sel_less_i32_b((bb_), nb, v_i32_sel_eq_i32_b((((u_) >> 15) - 32768), kap1, ((u_) & 0x7FFF), -1), -1)
-#define K3(u_, bb_) v_i32_sel_less_i32_b((bb_), nb, v_i32_sel_eq_i32_b((u_), tau, ((nb - 32768) - (bb_)), -32768), -32768)
 // (re)write the VLM keys of level KEYF for blocks [0, nvv * 128)
 #define FILL(KEYF) for (int v = 0; v < nvv; v += 2) { \
         int5 _c = {128 * v, t, 0, 0, 0}; int64 _u0 = UBITS(v_f32_ld_tnsr_b(_c, iss)); _c[0] += 64; int64 _u1 = UBITS(v_f32_ld_tnsr_b(_c, iss)); \
         _c[0] += 64; int64 _u2 = UBITS(v_f32_ld_tnsr_b(_c, iss)); _c[0] += 64; int64 _u3 = UBITS(v_f32_ld_tnsr_b(_c, iss)); \
         int64 _b0 = lane + 128 * v; int128 _kk, _kl; _kk.v1 = KEYF(_u0, _b0); _kk.v2 = KEYF(_u1, _b0 + 64); _kl.v1 = KEYF(_u2, _b0 + 128); _kl.v2 = KEYF(_u3, _b0 + 192); \
         KV[v] = v_convert_i32_to_i16_all_b(_kk, 0); KV[v + 1] = v_convert_i32_to_i16_all_b(_kl, 0); }
-// count of keys >= thr (thr: int64, every lane equal), VLM part + blocks [nbv, nb) re-keyed from iss; result f32, every lane equal
-#define COUNT(thr_, KEYF) ({ int64 _thr = (thr_); int128 _tt; _tt.v1 = _thr; _tt.v2 = _thr; short128 _th = v_convert_i32_to_i16_all_b(_tt, 0); \
+// blocks [nbv, nb) (beyond the VLM keys) whose raw score bits are >= X (int64, every lane equal, X >= 1): per-lane counts as f32.
+// Four independent accumulators (an add chain is latency-bound); the last vector, when nb is not a multiple of 64, under its lane mask.
+#define TCOUNT(X_) ({ const int64 _x = (X_); int64 _t0 = 0, _t1 = 0, _t2 = 0, _t3 = 0; int _b = nbv; \
+        for (; _b + 256 <= nbf; _b += 256) { int5 _c = {_b, t, 0, 0, 0}; float64 _s0 = v_f32_ld_tnsr_b(_c, iss); _c[0] = _b + 64; float64 _s1 = v_f32_ld_tnsr_b(_c, iss); \
+            _c[0] = _b + 128; float64 _s2 = v_f32_ld_tnsr_b(_c, iss); _c[0] = _b + 192; float64 _s3 = v_f32_ld_tnsr_b(_c, iss); \
+            _t0 = _t0 + v_i32_sel_geq_i32_b(*(int64*)&_s0, _x, 1, 0); _t1 = _t1 + v_i32_sel_geq_i32_b(*(int64*)&_s1, _x, 1, 0); \
+            _t2 = _t2 + v_i32_sel_geq_i32_b(*(int64*)&_s2, _x, 1, 0); _t3 = _t3 + v_i32_sel_geq_i32_b(*(int64*)&_s3, _x, 1, 0); } \
+        for (; _b < nbf; _b += 64) { int5 _c = {_b, t, 0, 0, 0}; float64 _s0 = v_f32_ld_tnsr_b(_c, iss); _t0 = _t0 + v_i32_sel_geq_i32_b(*(int64*)&_s0, _x, 1, 0); } \
+        if (nbf < nb) { int5 _c = {nbf, t, 0, 0, 0}; float64 _s0 = v_f32_ld_tnsr_b(_c, iss); \
+            _t1 = _t1 + v_i32_sel_less_i32_b(lane + nbf, nb, v_i32_sel_geq_i32_b(*(int64*)&_s0, _x, 1, 0), 0); } \
+        v_convert_i32_to_f32_b((_t0 + _t1) + (_t2 + _t3), 0); })
+// count of keys >= thr (thr: int64, every lane equal): the VLM keys, plus the blocks [nbv, nb) at the raw score threshold TX_;
+// result f32, every lane equal
+#define COUNT(thr_, TX_) ({ int64 _thr = (thr_); int128 _tt; _tt.v1 = _thr; _tt.v2 = _thr; short128 _th = v_convert_i32_to_i16_all_b(_tt, 0); \
         short128 _a0 = 0, _a1 = 0, _a2 = 0, _a3 = 0; \
         for (int v = 0; v < nvv; v += 4) { \
             short128 _k0 = KV[v], _k1 = KV[v + 1], _k2 = KV[v + 2], _k3 = KV[v + 3]; \
@@ -52,14 +69,39 @@ __local__ short128 KV[NVV];
             _a2 = v_i16_add_b(_a2, v_i16_sel_less_i16_b(_k2, _th, zero16, one16), 0, _a2, 1, 0); \
             _a3 = v_i16_sub_b(_a3, v_i16_sel_less_i16_b(_k3, _th, zero16, one16), 0, _a3, 1, 0); } \
         float128 _f = v_convert_i16_to_f32_all_b(v_i16_sub_b(v_i16_add_b(_a0, _a2, 0, _a0, 1, 0), v_i16_add_b(_a1, _a3, 0, _a1, 1, 0), 0, _a0, 1, 0), 0); float64 _cf = _f.v1 + _f.v2; \
-        if (nb > nbv) { int64 _a32 = 0; for (int b0 = nbv; b0 < nb; b0 += 64) { int5 _c = {b0, t, 0, 0, 0}; int64 _u = UBITS(v_f32_ld_tnsr_b(_c, iss)); \
-            _a32 = _a32 + v_i32_sel_geq_i32_b(KEYF(_u, lane + b0), _thr, 1, 0); } _cf = _cf + v_convert_i32_to_f32_b(_a32, 0); } \
+        if (nb > nbv) _cf = _cf + TCOUNT(TX_); \
         REDUCE64(_cf, P8, P4, P2, P1); })
-// NIT bisection steps on [lo, hi] for the largest key value kap with count(key >= kap) >= kreq; cab = count(key > kap)
-#define BISECT(KEYF, LO_, HI_, NIT_, kreq_, kap_, cab_) { int64 _lo = (LO_), _hi = (HI_); float64 _cab = 0.f; const float64 _kr = (kreq_); \
-        for (int it = 0; it < (NIT_); ++it) { int64 _mid = _lo + ((_hi - _lo + 1) >> 1); float64 _cnt = COUNT(_mid, KEYF); \
+// raw score thresholds of the level keys: k1 >= m, and k2 >= m inside the bucket whose first score bits are base2
+#define TX1(m_) (((m_) + 32768) << 15)
+#define TX2(m_) (base2 + (m_))
+// NIT bisection steps on [lo, hi] for the largest key value kap with count(key >= kap) >= kreq; cab = count(key > kap).
+// toff: what COUNT counts beyond the level's keys at every threshold (the blocks [nbv, nb) above the bucket, level 2).
+#define BISECT(TXF, LO_, HI_, NIT_, kreq_, toff_, kap_, cab_) { int64 _lo = (LO_), _hi = (HI_); const float64 _to = (toff_); float64 _cab = _to; const float64 _kr = (kreq_) + _to; \
+        for (int it = 0; it < (NIT_); ++it) { int64 _mid = _lo + ((_hi - _lo + 1) >> 1); float64 _cnt = COUNT(_mid, TXF(_mid)); \
             _lo = v_i32_sel_geq_f32_b(_cnt, _kr, _mid, _lo); _hi = v_i32_sel_geq_f32_b(_cnt, _kr, _hi, _mid - 1); _cab = v_f32_sel_geq_f32_b(_cnt, _kr, _cab, _cnt); } \
-        kap_ = _lo; cab_ = _cab; }
+        kap_ = _lo; cab_ = _cab - _to; }
+// ties (|s| == tau) at blocks <= B (int64, every lane equal), over the tie bitmap in VLM; result f32, every lane equal.
+// Lane l of group g holds blocks 2048 g + 64 j + l (bit j): those <= B are its lowest clamp((B + 64 - l - 2048 g) >> 6, 0, 32) bits.
+#define TIECNT(B_) ({ const int64 _bl = (B_) + lane64; int64 _ac = 0; \
+        for (int g = 0; g < ng; ++g) { short128 _ps = KV[g]; const int64 _pg = *(int64*)&_ps; \
+            const int64 _n = v_i32_min_b(v_i32_max_b(_bl - 2048 * g, 0), 2048) >> 6; \
+            const int64 _m = v_i32_sel_eq_i32_b(_n, 32, -1, v_i32_shl_b(one32, _n) - 1); \
+            int64 _q = _pg & _m; uchar256 _pc = v_i32_popcnt_b(_q, SW_COUNT_ONES); _ac = _ac + ((*(int64*)&_pc) & 0xFF); } \
+        REDUCE64(v_convert_i32_to_f32_b(_ac, 0), P8, P4, P2, P1); })
+
+// Output pass, vector i_ of selection word w: the selection bit of each of its 64 blocks (sv_: above tau, or in the tie at an index
+// the tie bisection kept; a block past nb counts as selected in the mask) and its part of the word (a_).
+#define OSEL(i_, sv_, a_) \
+    const int b0##i_ = 512 * w + 64 * i_; int5 c##i_ = {b0##i_, t, 0, 0, 0}; const int64 u##i_ = UBITS(v_f32_ld_tnsr_b(c##i_, iss)); const int64 bb##i_ = lane + b0##i_; \
+    const int64 sv_ = v_i32_sel_eq_i32_b(u##i_, tau, v_i32_sel_geq_i32_b((nb - 1) - bb##i_, kap3, 1, 0), v_i32_sel_grt_i32_b(u##i_, tau, 1, 0)); \
+    const int64 a_ = v_i32_shl_b(v_i32_sel_less_i32_b(bb##i_, nb, sv_, 1), lsh + 4 * i_);
+// Its block bitmap word (32 blocks a word: OR over the lanes of each half, dual groups 0+1 and 2+3), kept in lanes (8w + i_) & 31 (m_).
+#define OBMP(i_, sv_, m_) \
+    int64 x##i_ = v_i32_shl_b(v_i32_sel_less_i32_b(bb##i_, nb, sv_, 0), l31); \
+    x##i_ = x##i_ | MOVDG_ALLI(x##i_, 1, 0, 3, 2); \
+    x##i_ = x##i_ | v_i32_shuffle_b(x##i_, P8, 0, x##i_); x##i_ = x##i_ | v_i32_shuffle_b(x##i_, P4, 0, x##i_); \
+    x##i_ = x##i_ | v_i32_shuffle_b(x##i_, P2, 0, x##i_); x##i_ = x##i_ | v_i32_shuffle_b(x##i_, P1, 0, x##i_); \
+    const int64 m_ = v_i32_sel_eq_i32_b(l31, (8 * w + i_) & 31, x##i_, 0);
 
 #ifdef BITMAP
 void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, tensor qbm, int coff, int mode, int nblk)
@@ -79,6 +121,7 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
     const uchar256 WPAT = ((q8 & 7) | ((q8 >> 3) << 5)) | 0x80;
     const int64 lsh = lane >> 4;
     const short128 one16 = 1, zero16 = 0;
+    const int64 one32 = 1, lane64 = 64 - lane, l31 = lane & 31;
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
     const int cb = s_i32_ld_g(gen_addr(zc, cursor_big));
@@ -95,45 +138,69 @@ void main(tensor iss, tensor cursor, tensor cursor_big, tensor qsel, int coff, i
         else {
             // VLM vectors in use, a multiple of 4 (the count loop's unroll; lanes past nb hold the sentinel)
             const int nvv = ((((nb + 127) >> 7) + 3) & ~3) < NVV ? ((((nb + 127) >> 7) + 3) & ~3) : NVV, nbv = nvv << 7;
+            const int nbf = nb & ~63;                            // blocks in whole 64-block vectors
             int64 kap1, kap2; float64 cab;
-            const float64 kf = (float)K;
+            const float64 kf = (float)K, fz = 0.f;
             FILL(K1)
-            BISECT(K1, -32768, 32767, 16, kf, kap1, cab)
+            BISECT(TX1, -32768, 32767, 16, kf, fz, kap1, cab)
             const float64 kf2 = kf - cab;
+            const int64 base2 = (kap1 + 32768) << 15;
+            // blocks [nbv, nb) above the bucket (bucket 32767 has nothing above it: its limit would wrap)
+            float64 cabt = 0.f;
+            if (nb > nbv) { float64 _c = TCOUNT(base2 + 32768); cabt = v_f32_sel_eq_i32_b(kap1, 32767, fz, REDUCE64(_c, P8, P4, P2, P1)); }
             FILL(K2)
-            BISECT(K2, 0, 32767, 15, kf2, kap2, cab)
+            BISECT(TX2, 0, 32767, 15, kf2, cabt, kap2, cab)
             const float64 kf3 = kf2 - cab;
-            tau = ((kap1 + 32768) << 15) | kap2;
+            tau = base2 | kap2;
+            // the tie bitmap (the L1 / L2 keys are done with): whole vectors in 4 independent or chains, then the row's last, partial one
+            const int ng = ((nb + 2047) >> 11) < NVV ? ((nb + 2047) >> 11) : NVV;
+            for (int g = 0; g < ng; ++g) {
+                const int g0 = 2048 * g, jw = (nbf - g0) >> 6, jf = jw < 32 ? jw : 32;   // whole vectors of this group
+                int64 p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                int j = 0;
+                for (; j + 4 <= jf; j += 4) {
+                    int5 c = {g0 + 64 * j, t, 0, 0, 0}; int64 u0 = UBITS(v_f32_ld_tnsr_b(c, iss)); c[0] += 64; int64 u1 = UBITS(v_f32_ld_tnsr_b(c, iss));
+                    c[0] += 64; int64 u2 = UBITS(v_f32_ld_tnsr_b(c, iss)); c[0] += 64; int64 u3 = UBITS(v_f32_ld_tnsr_b(c, iss));
+                    p0 = p0 | v_i32_sel_eq_i32_b(u0, tau, (int)(1u << j), 0); p1 = p1 | v_i32_sel_eq_i32_b(u1, tau, (int)(2u << j), 0);
+                    p2 = p2 | v_i32_sel_eq_i32_b(u2, tau, (int)(4u << j), 0); p3 = p3 | v_i32_sel_eq_i32_b(u3, tau, (int)(8u << j), 0);
+                }
+                for (; j < jf; ++j) { int5 c = {g0 + 64 * j, t, 0, 0, 0}; int64 u0 = UBITS(v_f32_ld_tnsr_b(c, iss)); p0 = p0 | v_i32_sel_eq_i32_b(u0, tau, (int)(1u << j), 0); }
+                if (jf < 32 && nbf < nb) {   // j == jf: the vector that holds block nb - 1
+                    int5 c = {nbf, t, 0, 0, 0}; int64 u0 = UBITS(v_f32_ld_tnsr_b(c, iss));
+                    p1 = p1 | v_i32_sel_less_i32_b(lane + nbf, nb, v_i32_sel_eq_i32_b(u0, tau, (int)(1u << jf), 0), 0);
+                }
+                int64 pg = (p0 | p1) | (p2 | p3); KV[g] = *(short128*)&pg;
+            }
             int nit3 = 0; while ((1 << nit3) < nb) ++nit3;
-            FILL(K3)
-            BISECT(K3, -32767, nb - 32768, nit3, kf3, kap3, cab)
+            { int64 _lo = 0, _hi = nb - 1;
+              for (int it = 0; it < nit3; ++it) { int64 _mid = _lo + ((_hi - _lo + 1) >> 1); float64 _cnt = TIECNT((nb - 1) - _mid);
+                  _lo = v_i32_sel_geq_f32_b(_cnt, kf3, _mid, _lo); _hi = v_i32_sel_geq_f32_b(_cnt, kf3, _hi, _mid - 1); }
+              kap3 = _lo; }
         }
         const int nwr = ((hlim + 2047) >> 11) < NW ? ((hlim + 2047) >> 11) : NW;
 #ifdef BITMAP
         int64 bmv = 0;
 #endif
         for (int w = 0; w < nwr; ++w) {
-            int64 acc = 0;
-            for (int i = 0; i < 8; ++i) {
-                const int b0 = 512 * w + 64 * i;
-                int5 c = {b0, t, 0, 0, 0}; int64 u = UBITS(v_f32_ld_tnsr_b(c, iss));
-                int64 bb = lane + b0;
-                int64 sv = v_i32_sel_grt_i32_b(u, tau, 1, 0);
-                sv = v_i32_sel_eq_i32_b(u, tau, v_i32_sel_geq_i32_b((nb - 32768) - bb, kap3, 1, 0), sv);
+            // the word's 8 vectors, 4 at a time as independent chains (one block each, so they overlap in the pipeline; 8 at once
+            // spill more vectors than the local memory has beside the keys)
+            int64 acc;
+            { OSEL(0, s0, a0) OSEL(1, s1, a1) OSEL(2, s2, a2) OSEL(3, s3, a3)
+              acc = (a0 | a1) | (a2 | a3);
 #ifdef BITMAP
-                if (mode == 0) {   // block bitmap word of 32 blocks: OR over the lanes of each half (dual groups 0+1, 2+3)
-                    int64 x = v_i32_shl_b(v_i32_sel_less_i32_b(bb, nb, sv, 0), lane & 31);
-                    x = x | MOVDG_ALLI(x, 1, 0, 3, 2);
-                    x = x | v_i32_shuffle_b(x, P8, 0, x); x = x | v_i32_shuffle_b(x, P4, 0, x);
-                    x = x | v_i32_shuffle_b(x, P2, 0, x); x = x | v_i32_shuffle_b(x, P1, 0, x);
-                    const int gi = 8 * w + i;
-                    bmv = v_i32_sel_eq_i32_b(lane & 31, gi & 31, x, bmv);
-                    if ((gi & 31) == 31 || (w == nwr - 1 && i == 7)) { int5 bc = {0, gi >> 5, t, 0, 0}; v_i32_st_tnsr(bc, qbm, bmv); bmv = 0; }
-                }
+              if (mode == 0) { OBMP(0, s0, m0) OBMP(1, s1, m1) OBMP(2, s2, m2) OBMP(3, s3, m3) bmv = bmv | ((m0 | m1) | (m2 | m3)); }
 #endif
-                sv = v_i32_sel_less_i32_b(bb, nb, sv, 1);
-                acc = acc | v_i32_shl_b(sv, lsh + 4 * i);
             }
+            { OSEL(4, s4, a4) OSEL(5, s5, a5) OSEL(6, s6, a6) OSEL(7, s7, a7)
+              acc = acc | ((a4 | a5) | (a6 | a7));
+#ifdef BITMAP
+              if (mode == 0) { OBMP(4, s4, m4) OBMP(5, s5, m5) OBMP(6, s6, m6) OBMP(7, s7, m7) bmv = bmv | ((m4 | m5) | (m6 | m7)); }
+#endif
+            }
+#ifdef BITMAP
+            // 8 bitmap words of 32 blocks a selection word; a qbm vector holds those of 4 selection words
+            if (mode == 0 && ((w & 3) == 3 || w == nwr - 1)) { int5 bc = {0, w >> 2, t, 0, 0}; v_i32_st_tnsr(bc, qbm, bmv); bmv = 0; }
+#endif
             acc = acc | MOVDG_ALLI(acc, 1, 2, 3, 0);
             acc = acc | MOVDG_ALLI(acc, 2, 3, 0, 1);
             int64 wv = v_i32_shuffle_b(acc, WPAT, 0, acc);

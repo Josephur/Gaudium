@@ -209,6 +209,14 @@ def q4_lane_plan_fits(+n_lanes: Nat, +per_lane_bytes: Nat, +shared_bytes: Nat, +
 def q4_lane_plan_shortfall(+n_lanes: Nat, +per_lane_bytes: Nat, +shared_bytes: Nat, +usable: Nat) -> Nat:
   Nat.sub(Nat.add(shared_bytes, Nat.mul(n_lanes, per_lane_bytes)), usable)
 
+# Whether a server may start with this model: the smallest device-memory plan a load of the
+# configuration can come to fits `card_usable`, the most a load can ever be given (the card's
+# whole user HBM, read without opening the card). `shared_min_bytes` holds only what every load
+# plans (no lane buffers, the smallest workspace), so a refusal here is one every load would
+# repeat; a start that passes can still be refused at load, with the exact figures.
+def q4_launch_plan_fits(+n_lanes: Nat, +per_lane_bytes: Nat, +shared_min_bytes: Nat, +card_usable: Nat) -> Bool:
+  q4_lane_plan_fits(n_lanes, per_lane_bytes, shared_min_bytes, card_usable)
+
 # Total shared fixed batched IO bytes across `n_lanes`: `shared_bytes + n_lanes * per_lane_bytes`,
 # where `shared_bytes` and `per_lane_bytes` sum the planner's aligned IO buffer specs.
 # rusty-bends: total
@@ -1733,6 +1741,36 @@ law q4_lane_plan_shortfall_within_deficit:
 
 def q4_lane_plan_shortfall_within_deficit(n, lb, sh, u):
   L.nat_le_refl(Nat.sub(Nat.add(sh, Nat.mul(n, lb)), u))
+
+# promise: a server start is never refused for memory when a load of the same lanes fits: a card that holds the minimum plan, whatever else the load adds to the shared bytes and whatever stays free, passes the start check.
+# harm: a configuration that loads and serves is refused at start, so the user cannot run a context the card holds.
+# catches: the minimum workspace counted twice (shared_min_bytes added a second time) in q4_launch_plan_fits
+law q4_launch_plan_fits_passes_a_fitting_load:
+  for +n: Nat
+  for +lb: Nat
+  for +sh: Nat
+  for +x: Nat
+  for +c: Nat
+  {q4_launch_plan_fits(n, lb, sh, Nat.add(Nat.add(Nat.add(sh, Nat.mul(n, lb)), x), c)) == True{} : Bool}
+
+def q4_launch_plan_fits_passes_a_fitting_load(n, lb, sh, x, c):
+  +card = Nat.add(Nat.add(Nat.add(sh, Nat.mul(n, lb)), x), c)
+  %Equal.sym(Bool, q4_lane_plan_fits(n, lb, sh, card), Nat.is_le(Nat.add(sh, Nat.mul(n, lb)), card), q4_lane_plan_fits_iff_within_usable(n, lb, sh, card)) : {_ == True{} : Bool}
+  L.nat_le_add_add(Nat.add(sh, Nat.mul(n, lb)), x, c)
+
+# promise: a server start is refused when even the minimum plan of all its lanes is larger than the card's whole usable HBM.
+# harm: the server starts with a context that can never load, and the first request for the model gets the refusal instead of the launch.
+# catches: the per-lane bytes counted for one lane only in q4_launch_plan_fits
+law q4_launch_plan_fits_refuses_past_the_card:
+  for +n: Nat
+  for +lb: Nat
+  for +sh: Nat
+  for +c: Nat
+  {Bool.and(q4_launch_plan_fits(n, lb, sh, c), Nat.is_lt(c, Nat.add(sh, Nat.mul(n, lb)))) == False{} : Bool}
+
+def q4_launch_plan_fits_refuses_past_the_card(n, lb, sh, c):
+  %Equal.sym(Bool, q4_lane_plan_fits(n, lb, sh, c), Nat.is_le(Nat.add(sh, Nat.mul(n, lb)), c), q4_lane_plan_fits_iff_within_usable(n, lb, sh, c)) : {Bool.and(_, Nat.is_lt(c, Nat.add(sh, Nat.mul(n, lb)))) == False{} : Bool}
+  G.g_le_lt_excl(Nat.add(sh, Nat.mul(n, lb)), c)
 
 # ============================================================================
 # 5. Verified df_nofix arena delta and PLE batch staging bounds
