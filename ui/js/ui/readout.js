@@ -3,7 +3,7 @@
 // from the engine's level-0 profile (docs/profiling.md) via /gaudium/events; the card state from the same stream.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary } from '../lib/stats.js';
+import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary, noStepRecord } from '../lib/stats.js';
 import { queueLine } from '../lib/card.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
@@ -200,7 +200,8 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
       ${hostRows != null ? html`<${Num} k="host rows" v=${fmt1(hostRows)} unit="/step" />` : html`<${Num} k="steps" v=${fmtInt(st.launches)} unit="" />`}`}
     </div>
     ${spec ? html`<div>
-      <${StepChart} steps=${steps} info=${info} switchStep=${switchStep} live=${mode === 'live'} themeKey=${themeKey} />
+      ${noStepRecord(steps, st) ? html`<div class="ro-chart ro-nostep" role="note" title="The engine sent no launch count with this reply, so the tokens of each step are unknown">per-step record not available</div>`
+        : html`<${StepChart} steps=${steps} info=${info} switchStep=${switchStep} live=${mode === 'live'} themeKey=${themeKey} />`}
       <div class="ro-axis"><span class="ro-legend">${info.auto || info.family === 'df' ? html`<span><i style="background:var(--df)"></i>${stepFamilyName(info, 'df')}</span>` : null}${info.family === 'ds' ? html`<span><i style="background:var(--ds)"></i>DSpine</span>` : null}${info.auto || info.family === 'mtp' ? html`<span><i style="background:var(--mtp)"></i>MTP</span>` : null}<span>${(() => { const { maxY, grid } = chartScale(info, steps); const g = []; for (let y = grid; y <= maxY; y += grid) g.push(y); return `tokens per step (grid ${g.join('/')}, max ${maxY})`; })()}</span></span><span>${fmtInt(steps.length)} steps</span></div>
     </div>` : null}
     <div class="ro-bars">

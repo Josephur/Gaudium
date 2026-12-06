@@ -1262,6 +1262,8 @@ struct Run {
     accepted: u64,
     policy: Option<WidthPolicy>,
     policy_wide: Option<WidthPolicy>,
+    /// The decode launches reported to the request so far (`LaneOut::Step`).
+    lane_steps: crate::engine::LaneSteps,
 }
 
 impl Run {
@@ -1274,8 +1276,20 @@ impl Run {
     }
 
     fn advance(&mut self, emitted: u64, rows: u64) {
+        // the launch before this one is reported first (one `Step` per launch)
+        self.report_steps();
         self.cursor = crate::verified::ln_lane_cursor_next(self.cursor, emitted, rows);
         self.steps += 1;
+    }
+
+    /// Reports the decode launches whose tokens were handed over since the last call.
+    fn report_steps(&mut self) {
+        self.lane_steps.report(
+            self.generated.len() as u64,
+            self.drafted,
+            self.accepted,
+            &mut self.out,
+        );
     }
 
     fn observe_cancel(&mut self) {
@@ -1300,6 +1314,13 @@ struct LaneLaunch {
     event: usize,
     t0: Instant,
     launched: Instant,
+}
+
+/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
+fn report_steps(runs: &mut [Option<Run>]) {
+    for run in runs.iter_mut().flatten() {
+        run.report_steps();
+    }
 }
 
 fn view(rt: &Q4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
@@ -1451,7 +1472,7 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
     activate(eng, lane);
     eng.vision_req.last_report = None;
     eng.vision_req.last_layout = None;
-    out(LaneOut::Started { lane });
+    out(LaneOut::Started { lane, steps: true });
 
     if prompt.is_empty() {
         return fail_host_start(eng, exclusive, &mut out, "prompt must contain at least 1 token".into());
@@ -1654,6 +1675,7 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
         accepted: 0,
         policy,
         policy_wide,
+        lane_steps: crate::engine::LaneSteps::default(),
     };
 
     if cancelled {
@@ -1835,6 +1857,7 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
             "done"
         });
     }
+    run.report_steps();
     let ev = done_event(Ok(report), eng, run.exclusive);
     (run.out)(ev);
 }
@@ -2857,6 +2880,7 @@ fn serve_loop(
                 let one_group = batch.len() == group.len();
                 spec_group_step(eng, runs, &group, waiting, one_group, &mut ahead)?;
                 eng.live.step(group.len() as u64, 0, 0);
+                report_steps(runs);
             } else {
                 let toks = step_k0(eng, &group, runs, sampled)?;
                 for (&lane, tok) in group.iter().zip(toks) {
@@ -2877,6 +2901,7 @@ fn serve_loop(
                 }
                 eng.live.step(group.len() as u64, 0, 0);
                 step_parities(runs, &group);
+                report_steps(runs);
             }
         }
 
@@ -4043,6 +4068,7 @@ mod tests {
             accepted: 0,
             policy: None,
             policy_wide: None,
+            lane_steps: crate::engine::LaneSteps::default(),
         };
         let mut runs = vec![Some(make_dummy(0)), Some(make_dummy(1)), Some(make_dummy(1))];
         step_parities(&mut runs, &[0, 2]);
@@ -4249,6 +4275,7 @@ mod tests {
             accepted: 0,
             policy: None,
             policy_wide: None,
+            lane_steps: crate::engine::LaneSteps::default(),
             parity: 0,
         };
 

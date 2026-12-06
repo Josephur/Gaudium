@@ -75,10 +75,19 @@ impl LaneJob {
 
 /// What an engine tells one lane request.
 pub enum LaneOut {
-    /// The request entered lane `lane`: its prefill starts now.
-    Started { lane: usize },
+    /// The request entered lane `lane`: its prefill starts now. `steps`: the engine reports the
+    /// request's decode launches (`Step`); without them a reader can not tell launches apart.
+    Started { lane: usize, steps: bool },
     /// A generated token, in order.
     Token(i32),
+    /// One decode launch of the request (the lane's own share of a batched step): the decode
+    /// tokens it committed (the request's first token is no decode launch's), and the drafts it
+    /// verified and kept. Its tokens come as `Token`s, before or after this event.
+    Step {
+        emitted: u64,
+        drafted: u64,
+        accepted: u64,
+    },
     /// The request is over (the last event it gets).
     Done(Box<LaneDone>),
 }
@@ -92,6 +101,90 @@ pub struct LaneDone {
     pub prefix: Option<qwen3::prefix_cache::PrefixStats>,
     /// The engine's host-RAM tier as of the request's end.
     pub host_tier: Option<qwen3::host_tier::TierFacts>,
+}
+
+/// A lane request's decode launches as [`LaneOut::Step`] events. A lane engine keeps one per
+/// request and calls [`LaneSteps::report`] once a launch's tokens are handed over (and before the
+/// request's `Done`). Each call reports what was added since the last one, so a call with
+/// nothing new sends nothing and every launch is reported once.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaneSteps {
+    decode: u64,
+    drafted: u64,
+    accepted: u64,
+}
+
+impl LaneSteps {
+    /// The request's totals so far: `generated` tokens (the first one included) and the drafts
+    /// verified / kept. A launch that committed no decode token is no step of the reply: its
+    /// drafts go with the next one.
+    pub fn report(
+        &mut self,
+        generated: u64,
+        drafted: u64,
+        accepted: u64,
+        out: &mut (impl FnMut(LaneOut) + ?Sized),
+    ) {
+        let decode = generated.saturating_sub(1);
+        if decode <= self.decode {
+            return;
+        }
+        out(LaneOut::Step {
+            emitted: decode - self.decode,
+            drafted: drafted.saturating_sub(self.drafted),
+            accepted: accepted.saturating_sub(self.accepted),
+        });
+        *self = Self {
+            decode,
+            drafted,
+            accepted,
+        };
+    }
+}
+
+/// Whether a lane request run on the engine's single-request path gets `Step` events: the engine
+/// has a launch feed ([`generate_in_lane`]).
+pub fn lane_feed_steps(eng: &(impl GenEngine + ?Sized)) -> bool {
+    eng.live_profile().is_some_and(|h| h.is_live())
+}
+
+/// Runs one lane request on the engine's single-request path (`gen`, which calls
+/// `generate_cancellable` with the token callback it is given): its tokens go to `out` as
+/// `Token`s and, when the engine has a launch feed, its decode launches as `Step`s (the feed's
+/// `step` calls, in the order the engine makes them).
+pub fn generate_in_lane<E: GenEngine + ?Sized>(
+    eng: &mut E,
+    out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    gen: impl FnOnce(&mut E, &mut dyn FnMut(i32)) -> Result<GenReport, String>,
+) -> Result<GenReport, String> {
+    use std::sync::Mutex;
+    let feed = eng.live_profile().filter(|h| h.is_live());
+    // the launch sink runs on the engine's thread, as the token callback does: both write to `out`
+    let shared = Arc::new(Mutex::new(std::mem::replace(out, Box::new(|_| {}))));
+    if let Some(h) = &feed {
+        let o = Arc::clone(&shared);
+        h.set_launch_sink(Some(Box::new(move |ev| {
+            if ev.kind == crate::live_report::LaunchKind::Step {
+                (o.lock().unwrap_or_else(|e| e.into_inner()))(LaneOut::Step {
+                    emitted: ev.launch_emitted,
+                    drafted: ev.launch_drafted,
+                    accepted: ev.launch_accepted,
+                });
+            }
+        })));
+    }
+    let report = gen(eng, &mut |t| {
+        (shared.lock().unwrap_or_else(|e| e.into_inner()))(LaneOut::Token(t))
+    });
+    if let Some(h) = &feed {
+        h.set_launch_sink(None);
+    }
+    *out = match Arc::try_unwrap(shared) {
+        Ok(m) => m.into_inner().unwrap_or_else(|e| e.into_inner()),
+        // (the sink was cleared: nothing else holds it)
+        Err(_) => Box::new(|_| {}),
+    };
+    report
 }
 
 /// What `LaneFeed::head` sees.
@@ -162,7 +255,10 @@ pub fn serve_lanes_serially(
             busy: true,
             ..LaneView::default()
         }]);
-        out(LaneOut::Started { lane: 0 });
+        out(LaneOut::Started {
+            lane: 0,
+            steps: lane_feed_steps(eng),
+        });
         let set = match images {
             Some(im) => eng.set_request_images(im),
             None => Ok(()),
@@ -185,8 +281,8 @@ pub fn serve_lanes_serially(
             }
         };
         let report = set.and_then(|()| {
-            eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
-                out(LaneOut::Token(t))
+            generate_in_lane(eng, &mut out, |e, on_token| {
+                e.generate_cancellable(&prompt, &params, Some(&cancel), on_token)
             })
         });
         let done = LaneDone {

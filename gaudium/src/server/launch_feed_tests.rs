@@ -1,0 +1,399 @@
+//! The per-step contract of every reply (#315): whatever serves a request (the engine alone, a
+//! lane of an engine that serves its lanes one at a time, a lane of an engine with batched
+//! steps), whatever its family and whether its launches commit one token (`K = 0`) or several
+//! (speculative), its stream must be cut at whole launches with `timings.launches` on every chunk
+//! that carries text, and its details must carry `aseq` with one digit per step whose tokens add
+//! up to the decode tokens. The Web UI's tokens-per-step chart is drawn from exactly these. A new
+//! family, prediction method or serving mode that does not feed them fails here.
+//!
+//! The engine is scripted; the lane engine with batched steps reports its launches with
+//! `LaneSteps`, as the card's lane engines do (`tests/lane_step_feed.rs` checks that they do).
+
+use super::*;
+use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneOut, LaneSteps};
+use crate::live_report::LiveReporter;
+
+/// A scripted engine whose launches commit up to `k` tokens each (`k = 1`: `K = 0`), reported to
+/// its own launch feed as a card engine reports them. `batched`: it serves its lanes itself, all
+/// stepped together (else one at a time, `serve_lanes_serially`).
+struct StepEngine {
+    spec: ModelSpec,
+    tok: Arc<Tokenizer>,
+    replies: Arc<Mutex<VecDeque<String>>>,
+    k: u64,
+    batched: bool,
+    live: LiveReporter,
+}
+
+impl StepEngine {
+    fn reply(&self, max_new: u64) -> Result<Vec<i32>, String> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or("no scripted reply")?;
+        let mut ids = self.tok.encode(&reply, true);
+        ids.truncate(max_new as usize);
+        if ids.is_empty() {
+            return Err("empty scripted reply".into());
+        }
+        Ok(ids)
+    }
+
+    fn method(&self) -> String {
+        if self.k > 1 {
+            format!("scripted K={}", self.k - 1)
+        } else {
+            "scripted K=0".into()
+        }
+    }
+}
+
+/// One lane of the batched engine: its reply, how much of it went out, its launch reports.
+struct Lane {
+    out: Box<dyn FnMut(LaneOut) + Send>,
+    toks: Vec<i32>,
+    sent: usize,
+    launches: u64,
+    drafted: u64,
+    accepted: u64,
+    prompt_len: usize,
+    steps: LaneSteps,
+}
+
+impl GenEngine for StepEngine {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    fn max_ctx(&self) -> u64 {
+        16384
+    }
+
+    fn hbm_bytes(&self) -> [u64; 5] {
+        [0; 5]
+    }
+
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        Some(self.live.profile_handle())
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        _cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        let ids = self.reply(params.max_new)?;
+        self.live
+            .begin_request(prompt_ids.len() as u64, self.method(), "");
+        let mut rep = GenReport {
+            prompt_tokens: prompt_ids.len(),
+            method: self.method(),
+            stopped_by_eos: true,
+            ..GenReport::default()
+        };
+        // the prefill's token
+        self.live.first_token(None, 1);
+        on_token(ids[0]);
+        let mut sent = 1;
+        while sent < ids.len() {
+            let n = (self.k as usize).min(ids.len() - sent);
+            let (d, a) = (self.k - 1, n as u64 - 1);
+            if self.k == 1 {
+                // a one-token step reports its launch before its token
+                self.live.step(1, 0, 0);
+                on_token(ids[sent]);
+            } else {
+                // a speculative step hands over its tokens, then reports the launch
+                for &t in &ids[sent..sent + n] {
+                    on_token(t);
+                }
+                self.live.step(n as u64, d, a);
+            }
+            sent += n;
+            rep.launches += 1;
+            rep.drafted += d;
+            rep.draft_accepted += a;
+        }
+        rep.generated_tokens = ids;
+        self.live.end_request();
+        Ok(rep)
+    }
+
+    fn lanes(&self) -> usize {
+        if self.batched {
+            4
+        } else {
+            1
+        }
+    }
+
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
+        if !self.batched {
+            return crate::engine::serve_lanes_serially(self, feed);
+        }
+        let mut lanes: Vec<Lane> = Vec::new();
+        loop {
+            // admission: every waiting request gets a lane and its prefill's token
+            loop {
+                match feed.head(lanes.is_empty()) {
+                    FeedHead::End => return Ok(()),
+                    FeedHead::Empty => break,
+                    FeedHead::Job { .. } => {}
+                }
+                let Some(mut job) = feed.take() else { break };
+                (job.out)(LaneOut::Started {
+                    lane: lanes.len(),
+                    steps: true,
+                });
+                match self.reply(job.params.max_new) {
+                    Ok(toks) => {
+                        (job.out)(LaneOut::Token(toks[0]));
+                        lanes.push(Lane {
+                            out: job.out,
+                            toks,
+                            sent: 1,
+                            launches: 0,
+                            drafted: 0,
+                            accepted: 0,
+                            prompt_len: job.prompt.len(),
+                            steps: LaneSteps::default(),
+                        });
+                    }
+                    Err(e) => (job.out)(LaneOut::Done(Box::new(LaneDone {
+                        report: Err(e),
+                        vision: None,
+                        prefix: None,
+                        host_tier: None,
+                    }))),
+                }
+            }
+            // one batched step: each lane's share of it, then each lane's launch report
+            for l in lanes.iter_mut().filter(|l| l.sent < l.toks.len()) {
+                let n = (self.k as usize).min(l.toks.len() - l.sent);
+                for &t in &l.toks[l.sent..l.sent + n] {
+                    (l.out)(LaneOut::Token(t));
+                }
+                l.sent += n;
+                l.launches += 1;
+                l.drafted += self.k - 1;
+                l.accepted += n as u64 - 1;
+            }
+            for l in &mut lanes {
+                l.steps
+                    .report(l.sent as u64, l.drafted, l.accepted, &mut l.out);
+            }
+            // the lanes whose reply is out deliver it
+            let method = self.method();
+            lanes.retain_mut(|l| {
+                if l.sent < l.toks.len() {
+                    return true;
+                }
+                let report = GenReport {
+                    prompt_tokens: l.prompt_len,
+                    generated_tokens: l.toks.clone(),
+                    launches: l.launches,
+                    drafted: l.drafted,
+                    draft_accepted: l.accepted,
+                    stopped_by_eos: true,
+                    method: method.clone(),
+                    ..GenReport::default()
+                };
+                (l.out)(LaneOut::Done(Box::new(LaneDone {
+                    report: Ok(report),
+                    vision: None,
+                    prefix: None,
+                    host_tier: None,
+                })));
+                false
+            });
+        }
+    }
+}
+
+/// How a request is served.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    /// The engine alone (no lanes).
+    Single,
+    /// A lane of an engine that runs its lanes' requests one at a time.
+    LanesSerial,
+    /// A lane of an engine with batched steps.
+    LanesBatched,
+}
+
+/// Every model family. (A new family fails to compile here until it is listed.)
+fn families() -> Vec<ModelFamily> {
+    use ModelFamily::*;
+    let all = vec![
+        Qwen3,
+        Qwen3Moe,
+        Qwen35Dense,
+        Qwen35Moe,
+        Qwen4Moe,
+        Gemma4,
+        Gemma4Assistant,
+        Inkling2,
+    ];
+    for f in &all {
+        match f {
+            Qwen3 | Qwen3Moe | Qwen35Dense | Qwen35Moe | Qwen4Moe | Gemma4 | Gemma4Assistant
+            | Inkling2 => {}
+        }
+    }
+    all
+}
+
+/// A harness whose one model, of `family`, is served by a [`StepEngine`] in `mode`.
+fn step_harness(family: ModelFamily, mode: Mode, k: u64) -> Harness {
+    let h = lane_harness_family(if mode == Mode::Single { 1 } else { 2 }, family);
+    let m = &h.state.models[0];
+    let engine = StepEngine {
+        spec: m.spec.clone(),
+        tok: Arc::clone(&m.tokenizer),
+        replies: Arc::clone(&h.replies),
+        k,
+        batched: mode == Mode::LanesBatched,
+        live: LiveReporter::in_memory("step-engine", "test", "test"),
+    };
+    h.state.slot.lock().unwrap().engine = Some(Box::new(engine));
+    h
+}
+
+const REPLY: &str = "The launch feed of this reply is cut into whole steps, one chart bar per step, \
+                     and every chunk says how many steps the engine ran so far.";
+
+/// The JSON events of a streamed reply (the `[DONE]` line left out).
+fn events(body: &str) -> Vec<JsonValue> {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| json::parse_json(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+/// The contract, on one streamed reply.
+fn check_reply(label: &str, body: &str, k: u64) {
+    let evs = events(body);
+    let mut text_chunks = 0;
+    let mut fin = None;
+    for e in &evs {
+        if e.get("gaudium").is_some() {
+            fin = Some(e);
+            continue;
+        }
+        let delta = e
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"));
+        let has_text = ["content", "reasoning_content"].iter().any(|f| {
+            delta
+                .and_then(|d| d.get(f))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        });
+        if has_text {
+            text_chunks += 1;
+            let launches = e
+                .get("timings")
+                .and_then(|t| t.get("launches"))
+                .and_then(|l| l.as_u64());
+            assert!(
+                launches.is_some(),
+                "{label}: a chunk with text carries no timings.launches: {}",
+                e.dump()
+            );
+        }
+    }
+    assert!(text_chunks > 1, "{label}: the reply streamed {text_chunks} text chunks");
+    let fin = fin.unwrap_or_else(|| panic!("{label}: no final chunk with details"));
+    let g = fin.get("gaudium").unwrap();
+    let aseq = g
+        .get("aseq")
+        .and_then(|a| a.as_str())
+        .unwrap_or_else(|| panic!("{label}: the details carry no aseq: {}", g.dump()));
+    let steps = g.get("steps").and_then(|s| s.as_u64());
+    assert_eq!(Some(aseq.len() as u64), steps, "{label}: one aseq digit per step");
+    let n = fin
+        .get("timings")
+        .and_then(|t| t.get("predicted_n"))
+        .and_then(|n| n.as_u64())
+        .unwrap();
+    // each digit is a step's tokens less one (up to 31); no step here commits more than 31
+    let sum: u64 = aseq
+        .chars()
+        .map(|c| u64::from(c.to_digit(32).expect("a base-32 digit")) + 1)
+        .sum();
+    assert_eq!(sum, n - 1, "{label}: aseq {aseq:?} against {n} tokens");
+    let widest = char::from_digit((k - 1) as u32, 32).unwrap();
+    assert!(aseq.contains(widest), "{label}: aseq {aseq:?} has no {k}-token step");
+    assert!(
+        aseq.chars().all(|c| c <= widest),
+        "{label}: aseq {aseq:?} has a step wider than {k}"
+    );
+}
+
+const CHAT: &str =
+    r#"{"stream":true,"max_tokens":400,"messages":[{"role":"user","content":"Hi"}]}"#;
+
+#[test]
+fn every_family_mode_and_method_streams_whole_launches_and_reports_its_steps() {
+    for family in families() {
+        for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+            for k in [1, 4] {
+                let label = format!("{family:?} {mode:?} k={k}");
+                let h = step_harness(family, mode, k);
+                h.script(REPLY);
+                let (status, body) = h.post("/v1/chat/completions", CHAT);
+                assert_eq!(status, 200, "{label}: {body}");
+                check_reply(&label, &body, k);
+            }
+        }
+    }
+}
+
+/// Two requests in the lanes of an engine with batched steps: each reply's steps are its own.
+#[test]
+fn concurrent_lane_replies_each_report_their_own_steps() {
+    let h = Arc::new(step_harness(ModelFamily::Qwen4Moe, Mode::LanesBatched, 4));
+    h.script(REPLY);
+    h.script("A shorter second reply, stepped beside the first one.");
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let h = Arc::clone(&h);
+            thread::spawn(move || h.post("/v1/chat/completions", CHAT))
+        })
+        .collect();
+    for (i, t) in threads.into_iter().enumerate() {
+        let (status, body) = t.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        check_reply(&format!("concurrent reply {i}"), &body, 4);
+    }
+}
+
+/// An engine with no launch feed in a lane: its stream goes out token by token (nothing waits
+/// for launch reports that never come), with no launch counts and no `aseq`, so a reader shows
+/// no per-step record rather than an invented one.
+#[test]
+fn a_lane_engine_without_a_launch_feed_streams_every_token_and_claims_no_steps() {
+    let h = lane_harness(2);
+    h.script(REPLY);
+    let (status, body) = h.post("/v1/chat/completions", CHAT);
+    assert_eq!(status, 200, "{body}");
+    let evs = events(&body);
+    let texts = evs
+        .iter()
+        .filter(|e| e.get("gaudium").is_none())
+        .filter(|e| {
+            e.get("timings")
+                .is_some_and(|t| t.get("launches").is_none())
+        })
+        .count();
+    assert!(texts > 10, "token-by-token chunks: {texts}");
+    let fin = evs.iter().find_map(|e| e.get("gaudium")).unwrap();
+    assert!(fin.get("aseq").is_none(), "{}", fin.dump());
+}

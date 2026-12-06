@@ -2005,11 +2005,23 @@ struct Run {
     drafted: u64,
     accepted: u64,
     used_mtp: bool,
+    /// The decode launches reported to the request so far (`LaneOut::Step`).
+    lane_steps: crate::engine::LaneSteps,
 }
 
 impl Run {
     fn done(&self) -> bool {
         run_done(self.stopped_by_eos, self.stopped_by_cancel, self.budget.remaining())
+    }
+
+    /// Reports the decode launches whose tokens were handed over since the last call.
+    fn report_steps(&mut self) {
+        self.lane_steps.report(
+            self.generated.len() as u64,
+            self.drafted,
+            self.accepted,
+            &mut self.out,
+        );
     }
 
     fn observe_cancel(&mut self) {
@@ -2024,6 +2036,13 @@ impl Run {
         if self.params.stop_on_eos && self.eos.contains(&tok) {
             self.stopped_by_eos = true;
         }
+    }
+}
+
+/// Every lane's decode launches handed over since the last report (`Run::report_steps`).
+fn report_steps(runs: &mut [Option<Run>]) {
+    for run in runs.iter_mut().flatten() {
+        run.report_steps();
     }
 }
 
@@ -2173,7 +2192,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         return Err(e);
     }
     activate(eng, lane);
-    out(LaneOut::Started { lane });
+    out(LaneOut::Started { lane, steps: true });
 
     if audio.is_some_and(|clips| !clips.is_empty()) {
         out(done_event(
@@ -2325,6 +2344,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         drafted: 0,
         accepted: 0,
         used_mtp: false,
+        lane_steps: crate::engine::LaneSteps::default(),
     };
     match pre {
         Err(e) => {
@@ -2426,6 +2446,7 @@ fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
     if live_alone(eng) {
         eng.live.end_request();
     }
+    run.report_steps();
     let ev = done_event(Ok(report), eng, run.exclusive);
     (run.out)(ev);
 }
@@ -2585,6 +2606,8 @@ fn step_k0_group(
         }
     }
     eng.live.step(b as u64, 0, 0);
+    // one launch per lane: each lane's share of it
+    report_steps(runs);
     Ok(())
 }
 
@@ -2914,6 +2937,8 @@ fn step_mtp_group(
         }
     }
     eng.live.step(total_emitted, total_drafted, total_accepted);
+    // one launch per lane: each lane's share of it
+    report_steps(runs);
     Ok(())
 }
 
@@ -2958,7 +2983,10 @@ fn run_serial_job(
         ..LaneView::default()
     };
     feed.lanes(&serial_view);
-    out(LaneOut::Started { lane: 0 });
+    out(LaneOut::Started {
+        lane: 0,
+        steps: crate::engine::lane_feed_steps(&*eng),
+    });
 
     let set = if audio.is_some_and(|clips| !clips.is_empty()) {
         Err("this model has no audio input".into())
@@ -2969,8 +2997,8 @@ fn run_serial_job(
         }
     };
     let report = set.and_then(|()| {
-        eng.generate_cancellable(&prompt, &params, Some(&cancel), &mut |t| {
-            out(LaneOut::Token(t))
+        crate::engine::generate_in_lane(eng, &mut out, |e, on_token| {
+            e.generate_cancellable(&prompt, &params, Some(&cancel), on_token)
         })
     });
     let drain_res = if report.is_err() || eng.is_poisoned() {
@@ -3945,6 +3973,7 @@ mod tests {
             drafted: 0,
             accepted: 0,
             used_mtp: true,
+            lane_steps: crate::engine::LaneSteps::default(),
         };
 
         // Case 1: Cancelled before emission -> 0 tokens emitted, stream empty, done=true.
