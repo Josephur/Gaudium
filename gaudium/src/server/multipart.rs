@@ -207,6 +207,9 @@ pub(super) struct Multipart<R: Read> {
     /// `CRLF--boundary`: what ends a part.
     delim: Vec<u8>,
     buf: Vec<u8>,
+    /// Where each read lands before its bytes join `buf`: zeroed once, so a short read does not
+    /// zero a whole step of `buf` each time.
+    scratch: Box<[u8]>,
     start: usize,
     eof: bool,
     at: At,
@@ -221,6 +224,7 @@ impl<R: Read> Multipart<R> {
             delim,
             // a body opens with the delimiter itself, without the CRLF that ends a part
             buf: b"\r\n".to_vec(),
+            scratch: vec![0; READ_STEP].into_boxed_slice(),
             start: 0,
             eof: false,
             at: At::Preamble,
@@ -240,19 +244,14 @@ impl<R: Read> Multipart<R> {
             self.buf.drain(..self.start);
             self.start = 0;
         }
-        let old = self.buf.len();
-        self.buf.resize(old + READ_STEP, 0);
         let n = loop {
-            match self.src.read(&mut self.buf[old..]) {
+            match self.src.read(&mut self.scratch) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    self.buf.truncate(old);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         };
-        self.buf.truncate(old + n);
+        self.buf.extend_from_slice(&self.scratch[..n]);
         if n == 0 {
             self.eof = true;
         }
