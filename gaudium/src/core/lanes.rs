@@ -6,11 +6,12 @@
 //! alone) to `lane_can_admit` in `verified/lifecycle.bend`. This module keeps the table and asks.
 
 use crate::verified::{
-    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free, ln_lanes_fit,
-    ln_plan_bytes, ln_plan_fits, ln_plan_shortfall, ln_prefix_per_lane, ln_route_better,
-    ln_admission_blocked, ln_passes_over, ln_route_eligible, ln_run_done, ln_session_ends,
-    ln_session_next, ln_session_starts, ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks,
-    turn_due, LaneEvent, LaneState, SessionMove,
+    lane_can_admit, ln_allows, ln_batch_chunks, ln_in_batch, ln_is_drain, ln_is_free,
+    ln_lanes_fit, ln_lanes_fit_with_extra, ln_plan_bytes, ln_plan_fits, ln_plan_shortfall,
+    ln_prefix_per_lane, ln_route_better, ln_admission_blocked, ln_passes_over,
+    ln_route_eligible, ln_run_done, ln_session_ends, ln_session_next, ln_session_starts,
+    ln_slot_fits, ln_spec_batched, ln_step, ln_step_chunks, turn_due, LaneEvent, LaneState,
+    SessionMove,
 };
 
 /// What a free lane offers a request (routing).
@@ -251,6 +252,29 @@ pub fn step_chunk_counts(lane_chunks: u64) -> Vec<u64> {
 /// Lanes of `lane_bytes` that fit beside `shared` bytes in `usable` bytes.
 pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
     ln_lanes_fit(lane_bytes, shared, usable)
+}
+
+/// Lanes of `lane_bytes` (plus `extra_per_lane` on each lane past lane 0 whenever
+/// `ln_use_per_lane_rope(n, min_lanes, has_vision, has_rope)` enables per-lane RoPE) that fit
+/// beside `shared` bytes (the n-lane shared part excluding per-lane extra bytes) in `usable` bytes.
+pub fn lanes_fit_with_extra(
+    lane_bytes: u64,
+    extra_per_lane: u64,
+    shared: u64,
+    usable: u64,
+    min_lanes: u64,
+    has_vision: bool,
+    has_rope: bool,
+) -> u64 {
+    ln_lanes_fit_with_extra(
+        lane_bytes,
+        extra_per_lane,
+        shared,
+        usable,
+        min_lanes,
+        has_vision,
+        has_rope,
+    )
 }
 
 /// Kept prefix positions per lane when `granted` fit for all `n` lanes.
@@ -730,5 +754,17 @@ mod tests {
             !slot_fits(0, 1, 5, 4096, 4),
             "the step reaches past the lane"
         );
+        assert!(!crate::verified::ln_vision_shares_rope(false, false));
+        assert!(!crate::verified::ln_vision_shares_rope(false, true));
+        assert!(crate::verified::ln_vision_shares_rope(true, false));
+        assert!(!crate::verified::ln_vision_shares_rope(true, true));
+        for min_lanes in [2u64, 3, 4] {
+            for n in [1u64, 2, 3, 4, 8] {
+                assert_eq!(
+                    crate::verified::ln_use_per_lane_rope(n, min_lanes, true, true),
+                    n > 1 && n >= min_lanes
+                );
+            }
+        }
     }
 }

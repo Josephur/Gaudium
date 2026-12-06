@@ -116,10 +116,11 @@ impl LaneHub {
     }
 
     /// The feed of a session of model `idx`.
-    pub fn feed(&self, idx: usize) -> HubFeed<'_> {
+    pub fn feed(&self, idx: usize, shares_decode_rope: bool) -> HubFeed<'_> {
         HubFeed {
             hub: self,
             idx,
+            shares_decode_rope,
             ended: false,
             yielded: false,
             on_lanes: None,
@@ -153,6 +154,7 @@ impl LaneView {
 pub(super) struct HubFeed<'a> {
     hub: &'a LaneHub,
     idx: usize,
+    shares_decode_rope: bool,
     /// The feed ended the session (`FeedHead::End`): from then on it hands out nothing.
     pub ended: bool,
     /// The feed stopped the session to hand the card's turn back (`FeedHead::End` with requests
@@ -198,7 +200,7 @@ impl LaneFeed for HubFeed<'_> {
                 SessionMove::SmWait => FeedHead::Empty,
                 SessionMove::SmAdmit => match m.queue.front() {
                     Some((_, j)) => FeedHead::Job {
-                        exclusive: j.exclusive(),
+                        exclusive: j.exclusive(self.shares_decode_rope),
                     },
                     None => FeedHead::Empty,
                 },
@@ -277,7 +279,7 @@ mod tests {
         let (b, _rb) = job(2, false);
         assert!(hub.submit_all(0, vec![a]), "the first request starts a session");
         assert!(!hub.submit_all(0, vec![b]), "the second joins it");
-        let mut feed = hub.feed(0);
+        let mut feed = hub.feed(0, true);
         assert_eq!(feed.head(true), FeedHead::Job { exclusive: false });
         assert_eq!(feed.take().map(|j| j.id), Some(1));
         assert_eq!(feed.take().map(|j| j.id), Some(2));
@@ -302,7 +304,7 @@ mod tests {
         let (b1, _rb1) = job(21, false);
         let (b2, _rb2) = job(22, false);
         assert!(!hub.submit_all(0, vec![b0, b1, b2]), "they join the running session");
-        let mut feed = hub.feed(0);
+        let mut feed = hub.feed(0, true);
         let ids: Vec<u64> = std::iter::from_fn(|| feed.take().map(|j| j.id)).collect();
         assert_eq!(ids, vec![1, 20, 21, 22]);
     }
@@ -316,7 +318,7 @@ mod tests {
         assert!(hub.submit_all(0, vec![a]));
         let due = Cell::new(false);
         let admitted = RefCell::new(Vec::new());
-        let mut feed = hub.feed(0);
+        let mut feed = hub.feed(0, true);
         feed.blocks = Some(Box::new(|_| due.get()));
         feed.on_admit = Some(Box::new(|since| admitted.borrow_mut().push(since)));
         assert_eq!(feed.head(true), FeedHead::Job { exclusive: false });
@@ -335,7 +337,7 @@ mod tests {
         drop(feed);
         let (c, _rc) = job(3, false);
         assert!(!hub.submit_all(0, vec![c]), "the yielded session still runs: no second one");
-        let mut next = hub.feed(0);
+        let mut next = hub.feed(0, true);
         assert_eq!(next.head(true), FeedHead::Job { exclusive: false });
         assert_eq!(next.take().map(|j| j.id), Some(2), "its queue kept the arrival order");
     }
@@ -344,10 +346,10 @@ mod tests {
     fn an_empty_image_list_is_not_exclusive_and_waiting_requests_fail_together() {
         let hub = LaneHub::new(2);
         let (a, ra) = job(1, true);
-        assert!(!a.exclusive());
+        assert!(!a.exclusive(true));
         assert!(hub.submit_all(1, vec![a]));
         hub.fail_waiting(1, "no card");
-        assert_eq!(hub.feed(1).head(false), FeedHead::Empty);
+        assert_eq!(hub.feed(1, true).head(false), FeedHead::Empty);
         match ra.recv().unwrap() {
             LaneOut::Done(d) => assert_eq!(d.report.unwrap_err(), "no card"),
             _ => panic!("expected the end of the request"),
@@ -357,5 +359,45 @@ mod tests {
             hub.submit_all(1, vec![b]),
             "a failed session lets the next arrival start one"
         );
+    }
+
+    #[test]
+    fn shared_vs_private_decode_rope_controls_vision_exclusivity() {
+        let hub = LaneHub::new(1);
+        let img = crate::vision::PreparedImage {
+            src_width: 28,
+            src_height: 28,
+            width: 28,
+            height: 28,
+            grid_h: 2,
+            grid_w: 2,
+            row_len: 16,
+            merge: 2,
+            pixels: Vec::new(),
+        };
+        let (mut vision_job_shared, _rs) = job(1, true);
+        vision_job_shared.images = Some(vec![img.clone()]);
+        assert!(vision_job_shared.exclusive(true));
+        assert!(!vision_job_shared.exclusive(false));
+
+        let (text_job, _rt) = job(2, false);
+        assert!(!text_job.exclusive(true));
+        assert!(!text_job.exclusive(false));
+
+        let (mut vision_job_priv, _rp) = job(3, true);
+        vision_job_priv.images = Some(vec![img]);
+        assert!(hub.submit_all(0, vec![text_job, vision_job_shared]));
+        let mut shared = hub.feed(0, true);
+        assert_eq!(shared.head(false), FeedHead::Job { exclusive: false });
+        let _ = shared.take().unwrap();
+        assert_eq!(shared.head(false), FeedHead::Job { exclusive: true });
+        let _ = shared.take().unwrap();
+        assert_eq!(shared.head(true), FeedHead::End);
+
+        assert!(hub.submit_all(0, vec![vision_job_priv]));
+        let mut private = hub.feed(0, false);
+        assert_eq!(private.head(false), FeedHead::Job { exclusive: false });
+        let _ = private.take().unwrap();
+        assert_eq!(private.head(true), FeedHead::End);
     }
 }

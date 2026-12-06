@@ -71,6 +71,21 @@ pub fn build_batched_step_graph(
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> GraphBuilder {
+    build_batched_step_graph_with_rope(spec, lmax, nch, b, elf_hashes, sampled, false)
+}
+
+/// Like [`build_batched_step_graph`], optionally giving each slot its own decoder RoPE tables
+/// (`s{j}_rope_c` / `s{j}_rope_s`) when `per_lane_rope` is true so concurrent vision lanes keep
+/// distinct M-RoPE rows.
+pub fn build_batched_step_graph_with_rope(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    b: u64,
+    elf_hashes: &[(String, String)],
+    sampled: bool,
+    per_lane_rope: bool,
+) -> GraphBuilder {
     let mut gb = GraphBuilder::new(batched_step_name(b, nch, sampled));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -84,8 +99,31 @@ pub fn build_batched_step_graph(
             gb.add_persistent_tensor(format!("{}cursor", slot_pfx(j)), SynDataType::Int32, &[1])
         })
         .collect();
-    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let shared_rope = (!per_lane_rope).then(|| {
+        (
+            gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]),
+            gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]),
+        )
+    });
+    let slot_rope: Vec<(TensorId, TensorId)> = (0..b as usize)
+        .map(|j| {
+            let pfx = slot_pfx(j as u64);
+            shared_rope.unwrap_or_else(|| {
+                (
+                    gb.get_or_add_persistent_tensor(
+                        format!("{pfx}rope_c"),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                    gb.get_or_add_persistent_tensor(
+                        format!("{pfx}rope_s"),
+                        SynDataType::Float,
+                        &[128, lmax],
+                    ),
+                )
+            })
+        })
+        .collect();
     let slot = (spec.n_linear_layers() > 0)
         .then(|| gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]));
 
@@ -136,11 +174,13 @@ pub fn build_batched_step_graph(
                     k: ks[j],
                     v: vs[j],
                     cursor: cursors[j],
+                    rope_c: slot_rope[j].0,
+                    rope_s: slot_rope[j].1,
                     spfx: format!("{}{lpfx}", slot_pfx(j as u64)),
                     t: 1,
                 })
                 .collect();
-            let cores = append_attn_core_slots(&mut gb, spec, &slots, rope_c, rope_s, &lpfx, nch);
+            let cores = append_attn_core_slots(&mut gb, spec, &slots, &lpfx, nch);
             let core = gb.add_intermediate(format!("{lpfx}core"), SynDataType::Bf16, &[nh * dh, b]);
             gb.op_concat(format!("{lpfx}core_cat"), &cores, core, 1);
             add_linear_bf16(
@@ -258,7 +298,7 @@ pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
     let sep = rest.find('_')?;
     let j: usize = rest[..sep].parse().ok()?;
     let own = &rest[sep + 1..];
-    let lane_owned = matches!(own, "cursor" | "samp_f" | "samp_i")
+    let lane_owned = matches!(own, "cursor" | "samp_f" | "samp_i" | "rope_c" | "rope_s")
         || is_kv_tensor(own)
         || is_gdn_state_tensor(own);
     lane_owned.then_some((j, own))
@@ -273,14 +313,22 @@ fn is_step_io(name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub(super) enum LaneFamily {
     /// Plain decode, one row per slot ([`build_batched_step_graph`]; the kernels' hashes).
-    K0 { hashes: Vec<(String, String)> },
+    K0 {
+        hashes: Vec<(String, String)>,
+        per_lane_rope: bool,
+    },
     /// Speculative: verify rows, accept and the drafter's next block per slot (`spec::lanes`).
     Spec(spec::lanes::SpecLaneGraph),
 }
 
 impl LaneFamily {
     /// The plain family's kernel hashes: the trunk's, and the sampler's when it is there.
-    pub fn k0(trunk: &[(String, String)], kenv: &KernelEnv, sampler: bool) -> Result<Self, String> {
+    pub fn k0(
+        trunk: &[(String, String)],
+        kenv: &KernelEnv,
+        sampler: bool,
+        per_lane_rope: bool,
+    ) -> Result<Self, String> {
         let mut hashes = trunk.to_vec();
         if sampler {
             for (k, h) in kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)? {
@@ -289,15 +337,34 @@ impl LaneFamily {
                 }
             }
         }
-        Ok(Self::K0 { hashes })
+        Ok(Self::K0 {
+            hashes,
+            per_lane_rope,
+        })
+    }
+
+    pub(super) fn per_lane_rope(&self) -> bool {
+        match self {
+            Self::K0 { per_lane_rope, .. } => *per_lane_rope,
+            Self::Spec(g) => g.per_lane_rope,
+        }
     }
 
     pub(super) fn graph(&self, spec: &ModelSpec, lmax: u64, key: &StepKey) -> GraphBuilder {
         let (ts, nch, sampled) = (&key.0, key.1, key.2);
         match self {
-            Self::K0 { hashes } => {
-                build_batched_step_graph(spec, lmax, nch, ts.len() as u64, hashes, sampled)
-            }
+            Self::K0 {
+                hashes,
+                per_lane_rope,
+            } => build_batched_step_graph_with_rope(
+                spec,
+                lmax,
+                nch,
+                ts.len() as u64,
+                hashes,
+                sampled,
+                *per_lane_rope,
+            ),
             Self::Spec(g) => g.build(spec, ts, nch, sampled),
         }
     }
@@ -353,6 +420,12 @@ pub(super) struct LaneBufs {
     prefix_slots: Vec<prefix_cache::SlotAddrs>,
     prefix_plan: prefix_cache::Plan,
     prefix_images: Vec<prefix_cache::ImageId>,
+    /// This lane's private decoder RoPE tables (`rope_c`, `rope_s`) when `per_lane_rope` is
+    /// enabled (`0` while lane 0's live tables are active in `eng.weights_addr`).
+    pub(super) rope_c: u64,
+    pub(super) rope_s: u64,
+    /// `[lo, hi)` decoder RoPE rows dirtied by the lane's last vision request (`None` when clean).
+    rope_dirty: Option<(usize, usize)>,
     /// The lane's share of the speculative runtime (`None` without a drafter).
     pub spec: Option<spec::SpecLane>,
     /// Where that share was allocated (until the runtime is finished and `spec` is made).
@@ -372,6 +445,9 @@ impl LaneBufs {
             prefix_slots: Vec::new(),
             prefix_plan: prefix_cache::Plan::default(),
             prefix_images: Vec::new(),
+            rope_c: 0,
+            rope_s: 0,
+            rope_dirty: None,
             spec: None,
             spec_addr: BTreeMap::new(),
             host: None,
@@ -412,6 +488,56 @@ pub fn io_names(n: usize) -> Vec<String> {
 }
 
 impl LanePlan {
+    fn collect_buffers(
+        n: usize,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        family: &LaneFamily,
+        sampler: bool,
+        weights: &dyn Fn(&str) -> bool,
+    ) -> (BTreeMap<String, u64>, u64) {
+        let widest = family.graph(spec, lmax, &(vec![family.rows().1; n], max_chunks, sampler));
+        let mut act_specs = BTreeMap::new();
+        for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
+            if weights(&name)
+                || crate::engine::sampler::is_sampler_param(&name)
+                || family.bound(&name)
+                || is_step_io(&name)
+            {
+                continue;
+            }
+            act_specs.insert(name, bytes);
+        }
+        let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
+        (act_specs, io_bytes)
+    }
+
+    /// Builds the activation and I/O buffer layout for `n` lanes without compiling Synapse
+    /// recipes, for host-side HBM planning and memory reporting.
+    pub fn host_plan(
+        n: usize,
+        spec: &ModelSpec,
+        lmax: u64,
+        max_chunks: u64,
+        family: LaneFamily,
+        sampler: bool,
+        weights: &dyn Fn(&str) -> bool,
+    ) -> Self {
+        let (act_specs, io_bytes) =
+            Self::collect_buffers(n, spec, lmax, max_chunks, &family, sampler, weights);
+        Self {
+            n,
+            act_specs,
+            io_bytes,
+            eager: Vec::new(),
+            max_ws: 0,
+            sampled: sampler,
+            family,
+            fresh: false,
+        }
+    }
+
     /// Plans `n` lanes: the buffers of the widest batched step (`n` slots, every chunk), and the
     /// recipes a load compiles (every width at one chunk, and the widest at every chunk, which
     /// sizes the shared workspace). `weights`: names the single-stream engine binds as weights.
@@ -435,19 +561,8 @@ impl LanePlan {
         // recipes compiled in the process); the engine's other recipes still load from the cache
         let off = RecipeCache::disabled();
         let cache = if fresh { &off } else { cache };
-        let widest = family.graph(spec, lmax, &(vec![family.rows().1; n], max_chunks, sampler));
-        let mut act_specs = BTreeMap::new();
-        for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
-            if weights(&name)
-                || crate::engine::sampler::is_sampler_param(&name)
-                || family.bound(&name)
-                || is_step_io(&name)
-            {
-                continue;
-            }
-            act_specs.insert(name, bytes);
-        }
-        let io_bytes = crate::verified::ln_lane_io_bytes(io_names(n).len() as u64, IO_SCALAR);
+        let (act_specs, io_bytes) =
+            Self::collect_buffers(n, spec, lmax, max_chunks, &family, sampler, weights);
         // All slot shapes at one chunk (all buckets with `compile_all`), and the widest
         // step at the largest chunk count to size the workspace.
         let resident_keys = recipe_keys(&family, n, max_chunks, sampler, false);
@@ -954,6 +1069,10 @@ impl LaneRt {
         self.n
     }
 
+    pub fn per_lane_rope(&self) -> bool {
+        self.family.per_lane_rope()
+    }
+
     /// After the speculative runtime is finished: every lane's share of it (lane 0's is the
     /// runtime's own). Returns the context bound buffers of lanes `1..n`, which start as loaded.
     pub fn attach_spec(&mut self, sd: &spec::SpecRuntime) -> Vec<u64> {
@@ -988,7 +1107,11 @@ impl LaneRt {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
         }
+        let per_lane_rope = self.family.per_lane_rope();
         for (k, &v) in weights {
+            if per_lane_rope && matches!(k.as_str(), "rope_c" | "rope_s") {
+                continue;
+            }
             self.base.entry(k.clone()).or_insert(v);
         }
         if matches!(self.family, LaneFamily::Spec(_)) {
@@ -1068,6 +1191,9 @@ pub(super) fn allocate_lanes(
             prefix_slots,
             prefix_plan: prefix_cache::Plan::default(),
             prefix_images: Vec::new(),
+            rope_c: 0,
+            rope_s: 0,
+            rope_dirty: None,
             spec: None,
             spec_addr,
             host: None,
@@ -1335,7 +1461,7 @@ pub(super) fn fork_prompt(
 }
 
 /// Swaps the engine's own lane fields with `b`.
-fn swap_fields(eng: &mut Qwen3Engine, b: &mut LaneBufs) {
+fn swap_fields(eng: &mut Qwen3Engine, b: &mut LaneBufs, per_lane_rope: bool) {
     std::mem::swap(&mut eng.kv_addr, &mut b.kv_addr);
     std::mem::swap(&mut eng.gdn_state, &mut b.gdn_state);
     std::mem::swap(&mut eng.reset, &mut b.reset);
@@ -1343,6 +1469,17 @@ fn swap_fields(eng: &mut Qwen3Engine, b: &mut LaneBufs) {
     std::mem::swap(&mut eng.prefix_slots, &mut b.prefix_slots);
     std::mem::swap(&mut eng.prefix_plan, &mut b.prefix_plan);
     std::mem::swap(&mut eng.prefix_images, &mut b.prefix_images);
+    if per_lane_rope {
+        if let Some(rc) = eng.weights_addr.get_mut("rope_c") {
+            std::mem::swap(rc, &mut b.rope_c);
+        }
+        if let Some(rs) = eng.weights_addr.get_mut("rope_s") {
+            std::mem::swap(rs, &mut b.rope_s);
+        }
+        if let Some(v) = eng.vision.as_mut() {
+            std::mem::swap(v.rope_dirty_mut(), &mut b.rope_dirty);
+        }
+    }
     std::mem::swap(&mut eng.host, &mut b.host);
     if let (Some(sd), Some(sl)) = (eng.specdec.as_mut(), b.spec.as_mut()) {
         sd.swap_lane(sl);
@@ -1356,10 +1493,22 @@ pub(super) fn activate(eng: &mut Qwen3Engine, lane: usize) {
     };
     if rt.active != lane {
         let cur = rt.active;
+        let per_lane_rope = rt.per_lane_rope();
         // the active lane's data back into its entry, then the wanted lane's data out of its own
-        swap_fields(eng, &mut rt.bufs[cur]);
-        swap_fields(eng, &mut rt.bufs[lane]);
+        swap_fields(eng, &mut rt.bufs[cur], per_lane_rope);
+        swap_fields(eng, &mut rt.bufs[lane], per_lane_rope);
         rt.active = lane;
+        if per_lane_rope {
+            if let Some(&rc) = eng.weights_addr.get("rope_c") {
+                eng.step_base.insert("rope_c".to_string(), rc);
+            }
+            if let Some(&rs) = eng.weights_addr.get("rope_s") {
+                eng.step_base.insert("rope_s".to_string(), rs);
+            }
+            if let Some(sd) = eng.specdec.as_mut() {
+                sd.sync_rope(&eng.weights_addr);
+            }
+        }
     }
     eng.lanes = Some(rt);
 }
@@ -1370,7 +1519,7 @@ struct Run {
     params: Qwen3GenParams,
     cancel: Arc<AtomicBool>,
     out: Box<dyn FnMut(LaneOut) + Send>,
-    exclusive: bool,
+    vision_report: Option<crate::vision::VisionReport>,
     prompt_len: u64,
     budget: SequenceBudget,
     eos: Vec<i32>,
@@ -1461,15 +1610,21 @@ fn view(rt: &LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
         .collect()
 }
 
-/// What lane `lane` offers a request of `prompt` (routing).
-fn lane_reuse(eng: &Qwen3Engine, lane: usize, prompt: &[i32], params: &Qwen3GenParams) -> Offer {
+/// What lane `lane` offers a request of `(prompt, images)` (routing).
+fn lane_reuse(
+    eng: &Qwen3Engine,
+    lane: usize,
+    prompt: &[i32],
+    images: &[prefix_cache::ImageId],
+    params: &Qwen3GenParams,
+) -> Offer {
     let rt = eng.lanes.as_ref().expect("lanes");
     let (prefix, reset) = if rt.active == lane {
         (&eng.prefix, &eng.reset)
     } else {
         (&rt.bufs[lane].prefix, &rt.bufs[lane].reset)
     };
-    let p = prefix.peek(prompt, &[], params.cache_prompt, reset.zeroes_rows());
+    let p = prefix.peek(prompt, images, params.cache_prompt, reset.zeroes_rows());
     let held = prefix.held().0.len() as u64;
     Offer {
         resume: p.resume,
@@ -1478,14 +1633,14 @@ fn lane_reuse(eng: &Qwen3Engine, lane: usize, prompt: &[i32], params: &Qwen3GenP
     }
 }
 
-fn done_event(report: Result<Qwen3GenReport, String>, eng: &Qwen3Engine, images: bool) -> LaneOut {
+fn done_event(
+    report: Result<Qwen3GenReport, String>,
+    eng: &Qwen3Engine,
+    vision: Option<crate::vision::VisionReport>,
+) -> LaneOut {
     LaneOut::Done(Box::new(LaneDone {
         report,
-        vision: if images {
-            eng.last_vision_report().cloned()
-        } else {
-            None
-        },
+        vision,
         prefix: eng.prefix_stats(),
         host_tier: None,
     }))
@@ -1494,7 +1649,7 @@ fn done_event(report: Result<Qwen3GenReport, String>, eng: &Qwen3Engine, images:
 /// Admits `job` into the free lane `lane` and runs its prefill. `Ok(None)`: the request already
 /// ended (its `Done` is sent).
 fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
-    let exclusive = job.exclusive();
+    let has_images = job.has_images();
     let LaneJob {
         id,
         prompt,
@@ -1506,17 +1661,20 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     } = job;
     activate(eng, lane);
     out(LaneOut::Started { lane });
-    let fail = |eng: &mut Qwen3Engine, out: &mut Box<dyn FnMut(LaneOut) + Send>, e: String| {
+    let fail = |eng: &mut Qwen3Engine,
+                out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                e: String,
+                vision: Option<crate::vision::VisionReport>| {
         let res: Result<Qwen3GenReport, String> = Err(e);
         request_reset::end_request(eng, prompt.len() as u64, &res);
         eng.prefix.request_end(false, 0);
-        out(done_event(res, eng, exclusive));
+        out(done_event(res, eng, vision));
     };
     if prompt.is_empty() {
         out(done_event(
             Err("prompt must contain at least 1 token".into()),
             eng,
-            false,
+            None,
         ));
         return Ok(None);
     }
@@ -1527,7 +1685,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
                 out(done_event(
                     Err(format!("SequenceBudget rejected prompt/max_new: {e:?}")),
                     eng,
-                    false,
+                    None,
                 ));
                 return Ok(None);
             }
@@ -1538,7 +1696,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         out(done_event(
             Err("a sampled request in a lane needs the on-card sampler, which this model or kernel directory lacks".into()),
             eng,
-            false,
+            None,
         ));
         return Ok(None);
     }
@@ -1547,7 +1705,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         out(done_event(
             Err("sampling penalties, logit_bias and structured output are not applied in a lane: serve the model without --parallel to use them".into()),
             eng,
-            false,
+            None,
         ));
         return Ok(None);
     }
@@ -1557,21 +1715,25 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             eos.push(tok);
         }
     }
+    if audio.is_some_and(|clips| !clips.is_empty()) {
+        out(done_event(
+            Err("this model has no audio input".into()),
+            eng,
+            None,
+        ));
+        return Ok(None);
+    }
     if let Some(im) = images.filter(|v| !v.is_empty()) {
         if let Err(e) = eng.set_request_images(im) {
-            out(done_event(Err(e), eng, false));
+            out(done_event(Err(e), eng, None));
             return Ok(None);
         }
-    }
-    if audio.is_some_and(|clips| !clips.is_empty()) {
-        out(done_event(Err("this model has no audio input".into()), eng, false));
-        return Ok(None);
     }
     // the lane's sampler parameters, read by its slot of a sampled step
     if sampled {
         if eng.dev.is_undrained() || eng.stage_io.len() < 96 {
             let msg = "qwen3 lanes: device or staging buffer unavailable after an unconfirmed drain".to_string();
-            fail(eng, &mut out, msg.clone());
+            fail(eng, &mut out, msg.clone(), None);
             return Err(msg);
         }
         let d = samp_rt::dev_params(&params, eng.spec.vocab);
@@ -1597,7 +1759,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
                 Err(se) => format!("{msg}; stream drain failed ({se})"),
                 Ok(()) => msg,
             };
-            fail(eng, &mut out, full.clone());
+            fail(eng, &mut out, full.clone(), None);
             return Err(full);
         }
     }
@@ -1618,12 +1780,15 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     // (a one-row prompt runs as the single-stream step, bound to this lane)
     let pre = eng.run_prefill(&prompt, &params, &mut budget, &is_cancelled, false);
     eng.release_vision_embeddings();
+    let vision_report = has_images
+        .then(|| eng.last_vision_report().cloned())
+        .flatten();
     let mut run = Run {
         id,
         params,
         cancel: Arc::clone(&cancel),
         out,
-        exclusive,
+        vision_report,
         prompt_len: prompt.len() as u64,
         budget,
         eos,
@@ -1665,7 +1830,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             if undrained {
                 eng.preserve_resources_for_teardown();
             }
-            fail(eng, &mut run.out, msg.clone());
+            fail(eng, &mut run.out, msg.clone(), run.vision_report.take());
             return Err(msg);
         }
         Ok(Prefilled::Cancelled(rep)) => {
@@ -1687,7 +1852,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             if undrained {
                 eng.preserve_resources_for_teardown();
             }
-            fail(eng, &mut run.out, msg.clone());
+            fail(eng, &mut run.out, msg.clone(), run.vision_report.take());
             return Err(msg);
         }
         Ok(Prefilled::OneRow {
@@ -1826,7 +1991,7 @@ fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
     if live_alone(eng) {
         eng.live.end_request();
     }
-    let ev = done_event(res, eng, run.exclusive);
+    let ev = done_event(res, eng, run.vision_report.take());
     (run.out)(ev);
 }
 
@@ -1928,6 +2093,7 @@ fn prepare(
     }
     let rt = eng.lanes.as_ref().expect("lanes");
     let mut pool = rt.base.clone();
+    let per_lane_rope = rt.per_lane_rope();
     let spec_family = matches!(rt.family, LaneFamily::Spec(_));
     let replay = matches!(&rt.family, LaneFamily::Spec(g) if spec::replay::enabled(&g.hashes));
     for (j, (&lane, &p)) in lanes.iter().zip(parities).enumerate() {
@@ -1936,6 +2102,15 @@ fn prepare(
         let q = crate::verified::ln_lane_parity_next(p as u64) as usize;
         pool.insert(format!("{sp}samp_f"), rt.samp_bufs[lane].0);
         pool.insert(format!("{sp}samp_i"), rt.samp_bufs[lane].1);
+        if per_lane_rope {
+            let (rc, rs) = if rt.active == lane {
+                (eng.weights_addr["rope_c"], eng.weights_addr["rope_s"])
+            } else {
+                (rt.bufs[lane].rope_c, rt.bufs[lane].rope_s)
+            };
+            pool.insert(format!("{sp}rope_c"), rc);
+            pool.insert(format!("{sp}rope_s"), rs);
+        }
         let (kv, gdn) = if rt.active == lane {
             (&eng.kv_addr, &eng.gdn_state)
         } else {
@@ -2542,7 +2717,7 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
                 eng.prefix.request_end(false, 0);
                 let reused = eng.prefix_plan.resume;
                 let _ = host_tier::end_request(eng, &r, reused, 0);
-                let ev = done_event(r, eng, run.exclusive);
+                let ev = done_event(r, eng, run.vision_report.take());
                 (run.out)(ev);
             }
         }
@@ -2599,10 +2774,15 @@ fn serve_loop(
             }
             let Some(job) = feed.take() else { break };
             let lane = {
+                let req_images = eng.prompt_image_ids(
+                    &job.prompt,
+                    job.images.as_deref().unwrap_or(&[]),
+                );
                 let rt = eng.lanes.as_ref().expect("lanes");
                 let prompt = job.prompt.clone();
                 let params = job.params.clone();
-                rt.table.route(|i| lane_reuse(eng, i, &prompt, &params))
+                rt.table
+                    .route(|i| lane_reuse(eng, i, &prompt, &req_images, &params))
             };
             let Some(lane) = lane else {
                 return Err("internal: the lane gate admitted a request with no free lane".into());
@@ -3218,7 +3398,10 @@ mod tests {
                 weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
             }
             let widest = build_batched_step_graph(&spec, max_ctx, max_chunks, n_lanes as u64, &[], true);
-            let family = LaneFamily::K0 { hashes: Vec::new() };
+            let family = LaneFamily::K0 {
+                hashes: Vec::new(),
+                per_lane_rope: false,
+            };
             let mut lane_act_specs = BTreeMap::new();
             for (name, _dt, _dims, bytes) in widest.persistent_tensor_specs() {
                 if weight_specs.contains_key(&name)
@@ -3256,6 +3439,29 @@ mod tests {
                 "{label}: MemReport total ({}) != planned_total ({planned_total})",
                 r.total_bytes()
             );
+        }
+    }
+
+    #[test]
+    fn batched_step_with_per_lane_rope_binds_slot_rope_tables() {
+        let spec = qwen38_27b_spec();
+        let g = build_batched_step_graph_with_rope(&spec, 16384, 2, 3, &[], false, true);
+        let specs = g.persistent_tensor_specs();
+        let dims = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.2.clone());
+        assert!(dims("rope_c").is_none(), "shared rope_c must not be present");
+        assert!(dims("rope_s").is_none(), "shared rope_s must not be present");
+        let views = g.node_io_views();
+        for j in 0..3usize {
+            assert_eq!(dims(&format!("s{j}_rope_c")), Some(vec![128, 16384]));
+            assert_eq!(dims(&format!("s{j}_rope_s")), Some(vec![128, 16384]));
+            assert_eq!(slot_bound(&format!("s{j}_rope_c")), Some((j, "rope_c")));
+            assert_eq!(slot_bound(&format!("s{j}_rope_s")), Some((j, "rope_s")));
+            let prep = views
+                .iter()
+                .find(|n| n.name == format!("s{j}_L3_attn_prep"))
+                .expect("slot attn prep node");
+            assert!(prep.inputs.iter().any(|t| t.name == format!("s{j}_rope_c")));
+            assert!(prep.inputs.iter().any(|t| t.name == format!("s{j}_rope_s")));
         }
     }
 }

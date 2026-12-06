@@ -4364,7 +4364,7 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
             return;
         };
         state.publish_engine_event();
-        let mut feed = state.lanes.feed(idx);
+        let mut feed = state.lanes.feed(idx, engine.vision_shares_decode_rope());
         let st = &state;
         let mut last_busy = crate::core::lanes::session_active(0);
         feed.on_lanes = Some(Box::new(move |busy| {
