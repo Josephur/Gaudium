@@ -1,0 +1,71 @@
+# Built-in profiling: the live record's `profile` block
+
+The engine writes a live-stats record while it serves (`gaudium/src/live_report.rs`; the record's
+fields and the card-sharing side are in [card-sharing.md](card-sharing.md)). Its optional
+`profile` object is the level-0 profiler of `gaudium/src/live_profile.rs`: always on, host-only,
+no device calls. It has two parts, a decode window and the current request's prefill entry.
+
+All HBM figures are an **engine model, not a hardware counter**: every node of a recipe's graph
+description is charged the bytes of the persistent tensors it reads and writes (`Traffic`),
+split by data kind (`weights`, `kv`, `state`, `act`), and divided by host-clock time. GB are
+1e9 bytes. `peak_gbps` is the Gaudi 2 HBM2E specification, 2450 GB/s (vendor white paper and
+architecture page, tier B), and is only a scale.
+
+## Decode
+
+Over the launches of about the last second:
+
+```json
+"profile": {"level": 0, "phase": "decode", "window_steps": 31, "step_ms": 7.69,
+  "dev_ms": 7.6, "busy_pct": 98.8, "idle_pct": 1.2, "gap_ms_mean": 0.05, "gap_ms_max": 0.2,
+  "gap_hist": [10, 20, 1, 0, 0], "host": {"enqueue_us": 40, "launch_us": 30, "wait_ms": 7.5},
+  "hbm": {"gbps": 1300.5, "gb_per_step": 10.0, "gbps_busy": 1316.2, "weights_gbps": 1250.0,
+          "kv_gbps": 30.1, "state_gbps": 15.2, "act_gbps": 5.2, "peak_gbps": 2450},
+  "tflops": 1.2, "split_ms": {"verify": 6.1, "drafts": 0.9, "readout": 0.6, "other": 0.0},
+  "split_basis": "...", "timing_basis": "...",
+  "prefill": { ... }}
+```
+
+A decode loop that keeps several launches in flight leaves out the device timing (`dev_ms`,
+`busy_pct`, gaps, `host`, `gbps_busy`); `timing_basis` and `split_basis` say which basis applies.
+
+## Prefill
+
+From the first finished prefill tile on (and kept through decode), the `prefill` entry:
+
+```json
+"prefill": {"ms": 41200.0, "gb": 58000.0, "gbps": 1407.8, "tflops": 9.1, "launches": 40000,
+  "weights_gbps": 1340.2, "kv_gbps": 60.3, "state_gbps": 4.1, "act_gbps": 3.2,
+  "hbm": {"gbps": 1395.0, "window_ms": 1012.4, "tiles": 23, "weights_gbps": 1330.0,
+          "kv_gbps": 58.0, "state_gbps": 4.0, "act_gbps": 3.0, "tflops": 9.0, "peak_gbps": 2450}}
+```
+
+| field | meaning |
+|---|---|
+| `ms` | time since the request began while prefilling; the time to first token afterwards |
+| `gb`, `launches` | modelled bytes and launches of every prefill tile so far |
+| `gbps`, `tflops` | running average: `gb` / `ms` (includes the time before the first tile) |
+| `weights_gbps` ... `act_gbps` | the running average by data kind (sums to `gbps`) |
+| `hbm` | the tiles that finished in about the last second: `gbps` and the per-kind rates over `window_ms`, from the newest tile mark at or before one second back to the newest tile; with tiles longer than a second, the last tile alone. `tiles` = tiles in the window |
+
+An engine family reports a tile's bytes with `LiveReporter::prefill_tile` once the tile has
+synchronised; one that only calls `prefill_progress` has no `prefill` entry while prefilling.
+
+## What the byte model charges
+
+- Weights: each launch reads the matrices it multiplies once. A routed mixture-of-experts stack
+  is charged for the expected share of experts that `rows` rows touch,
+  `1 - (1 - k / E)^rows` for `k` of `E` experts per row (exact for one row; rows of a real
+  prompt share experts more than uniform routing, so this is an upper estimate).
+- Attention caches: a cache update writes the pass's rows; a cache read is charged in full over
+  the chunks the recipe was built for. A prefill tile is charged at the chunk count its recipe
+  actually ran with (the context filled so far), never the configured maximum context.
+- A custom gather kernel (`gaudium_*gather*`, e.g. the sparse attention's block gather) reads at
+  most as many cache bytes as it writes into its largest output: it copies the selected rows.
+- RoPE tables are charged for the pass's rows, recurrent state one slot per read, checkpoint
+  rings one slot per row; compiler intermediates (workspace) are not counted.
+
+A modelled rate above `peak_gbps` is a model error, not a measurement: the model then counts
+bytes the recipe does not move. Before the fixes above, a Qwen4 prefill past the chunked
+attention limit charged every 64-row tile the whole cache of the maximum context (10 layers x
+2.1 GB at a 1M context) and every expert of the stack, and so reported 2.56-2.59 TB/s.

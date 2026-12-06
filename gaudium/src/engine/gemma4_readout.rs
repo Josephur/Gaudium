@@ -1,4 +1,4 @@
-//! Byte model of the Gemma 4 decode step for the live record's `profile` block.
+//! Byte model of the Gemma 4 decode step and prefill tiles for the live record's `profile` block.
 //!
 //! A child module of `engine::gemma4`, so it reads that module's private name rules. Host-only
 //! bookkeeping: the step's graph description is rebuilt with the builder its recipe was compiled
@@ -19,6 +19,46 @@ pub(super) fn decode_step(d: &G4Dims, lmax: u64, bucket: u64) -> Traffic {
         },
         &is_weight_name,
     )
+}
+
+/// Positions one attention state tensor of a layer recipe holds (`{dh, positions, kv heads}`):
+/// a sliding ring holds the window, a global cache the tile's chunks.
+fn positions(_name: &str, dims: &[u64]) -> Option<u64> {
+    (dims.len() == 3).then(|| dims[1]).filter(|&p| p > 0)
+}
+
+/// Launches of one text prefill tile: the embedding and one launch per layer.
+pub(super) fn prefill_tile_launches(d: &G4Dims) -> u64 {
+    1 + d.n_layers as u64
+}
+
+/// Key of a text prefill tile of `t` rows whose global layers read `nch` chunks.
+pub(super) fn tile_key(t: u64, nch: u64) -> u64 {
+    (nch << 24) | t
+}
+
+/// All launches of one text prefill tile of `t` rows whose global layers read `nch` chunks
+/// ([`prefill_tile_launches`]): the embedding gather and each layer's recipe of its kind.
+pub(super) fn prefill_tile(d: &G4Dims, lmax: u64, t: u64, nch: u64) -> Traffic {
+    let rules = TrafficRules {
+        rows: t,
+        kv_positions: G4_CHUNK * nch,
+        experts_per_row: 0,
+    };
+    let of = |gb: &GraphBuilder| {
+        Traffic::from_graph_positions(
+            gb,
+            rules,
+            &|n| crate::live_profile::kind_of(n, is_weight_name(n)),
+            &positions,
+        )
+    };
+    let mut total = of(&build_embed_graph(d, t, &[]));
+    for k in d.kinds() {
+        let n = (0..d.n_layers).filter(|&l| d.kind(l) == k).count() as f64;
+        total.add(&of(&build_layer_graph(d, k, t, lmax, nch, &[])), n);
+    }
+    total
 }
 
 #[cfg(test)]
@@ -87,5 +127,28 @@ mod tests {
         let tr2 = decode_step(&d, 8192, 2);
         assert!(tr2.by_kind(Kind::Kv as usize) > tr.by_kind(Kind::Kv as usize));
         assert!((tr2.by_kind(Kind::Weight as usize) - w).abs() < 1.0);
+    }
+
+    /// A prefill tile reads the layer weights once for all its rows, writes its rows' keys and
+    /// values, and reads the global caches over the chunks it fills.
+    #[test]
+    fn a_prefill_tile_reads_the_weights_once_and_the_caches_it_fills() {
+        let d = G4Dims::from_spec(&b31(), 256, G4NormMode::Tile).unwrap();
+        let step = decode_step(&d, 8192, 1);
+        let tile = prefill_tile(&d, 8192, 256, 1);
+        let w_step = step.by_kind(Kind::Weight as usize)
+            - step.bytes[Phase::Readout as usize][Kind::Weight as usize];
+        let w_tile = tile.by_kind(Kind::Weight as usize);
+        // the step reads the same layer weights; the tile's embedding gather reads only its rows
+        assert!((w_tile / w_step - 1.0).abs() < 0.05, "tile {w_tile} step {w_step}");
+        assert!(tile.by_kind(Kind::Kv as usize) > 0.0);
+        assert_eq!(tile.by_kind(Kind::State as usize), 0.0);
+        assert!(tile.by_kind(Kind::Act as usize) > 0.0);
+        let tile2 = prefill_tile(&d, 8192, 256, 2);
+        assert!(tile2.by_kind(Kind::Kv as usize) > tile.by_kind(Kind::Kv as usize));
+        assert!((tile2.by_kind(Kind::Weight as usize) - w_tile).abs() < 1.0);
+        assert_eq!(prefill_tile_launches(&d), 61);
+        assert_ne!(tile_key(256, 1), tile_key(256, 2));
+        assert_ne!(tile_key(256, 1), tile_key(128, 1));
     }
 }
