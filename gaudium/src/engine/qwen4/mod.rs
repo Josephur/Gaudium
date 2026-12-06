@@ -2156,6 +2156,60 @@ fn launch_verdict(
     )))
 }
 
+/// A prompt's prefill between two tiles: the tiles it runs, and what a tile hands the next one
+/// (rows done, state parity, the buffer holding the last tile's output rows).
+pub(super) struct PrefillRun {
+    prompt_len: usize,
+    /// The tiles of the prompt, widest first.
+    tiles: Vec<u64>,
+    /// Tiles launched so far.
+    next: usize,
+    drafter: bool,
+    is_mtp: bool,
+    is_dflash2: bool,
+    taps: Vec<(usize, u64)>,
+    r_bufs: [u64; 2],
+    rw: u64,
+    parity: bool,
+    pos: usize,
+    compile_ms: f64,
+    launches: u64,
+    ple_ms: f64,
+    h2d_ms: f64,
+    launch_ms: f64,
+    sync_ms: f64,
+    last: (u64, u64),
+    tiles_done: Vec<(u64, u64)>,
+    ple_bufs: Vec<Vec<u8>>,
+}
+
+impl PrefillRun {
+    /// Tiles launched so far.
+    pub(super) fn tiles_run(&self) -> u64 {
+        self.next as u64
+    }
+
+    /// Tiles of the whole prompt.
+    pub(super) fn tiles_total(&self) -> u64 {
+        self.tiles.len() as u64
+    }
+
+    /// Tiles not launched yet.
+    pub(super) fn tiles_left(&self) -> u64 {
+        self.tiles_total() - self.tiles_run()
+    }
+
+    /// The recurrent-state parity after the tiles launched so far.
+    pub(super) fn parity(&self) -> bool {
+        self.parity
+    }
+
+    /// Lazy recipe compile time inside the tiles launched so far, in ms.
+    pub(super) fn compile_ms(&self) -> f64 {
+        self.compile_ms
+    }
+}
+
 impl Qwen4Engine {
     /// Loads a Qwen4-MoE checkpoint onto the card.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
@@ -3794,18 +3848,12 @@ impl Qwen4Engine {
         res
     }
 
-    fn prefill_inner(
-        &mut self,
-        prompt: &[i32],
-        ctx: &mut Option<PleContext>,
-        cancel: Option<&AtomicBool>,
-        drafter: bool,
-        vis_layout: Option<&crate::vision::PromptLayout>,
-    ) -> Result<(bool, f64, u64, bool, u64), String> {
-        let tiles = decompose_prefill_tiles(prompt.len() as u64, self.prefill_tile)?;
+    /// Starts a prefill of `prompt_len` rows (with the drafter's passes when `drafter`): the
+    /// tiles it will run and what a tile hands the next. Nothing is launched.
+    pub(super) fn prefill_begin(&self, prompt_len: usize, drafter: bool) -> Result<PrefillRun, String> {
+        let tiles = decompose_prefill_tiles(prompt_len as u64, self.prefill_tile)?;
         let rw = hc_stream_width(&self.spec);
         let r_bufs = [self.addrs.scratch("R_in")?, self.addrs.scratch("R_out")?];
-        let n_layers = self.spec.n_layers as usize;
         let is_mtp = drafter && self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx);
         let is_dflash2 = drafter && self.spec_rt.as_ref().is_some_and(Q4Spec::is_dflash2);
         // `(tapped layer, tap buffer)` of the DFlash2 drafter's context
@@ -3818,315 +3866,409 @@ impl Qwen4Engine {
                 }
             }
         }
-        let (mut parity, mut pos, mut compile_ms, mut launches) = (false, 0usize, 0.0f64, 0u64);
-        let (mut ple_ms, mut h2d_ms, mut launch_ms, mut sync_ms) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut last = (r_bufs[0], 1u64);
-        // `(rows, active cache chunks)` of every tile launched so far
-        let mut tiles_done: Vec<(u64, u64)> = Vec::with_capacity(tiles.len());
-        let mut ple_bufs: Vec<Vec<u8>> = match &self.ple {
+        let ple_bufs: Vec<Vec<u8>> = match &self.ple {
             Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
             None => Vec::new(),
         };
-        for &t in &tiles {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                self.sync()?;
-                return Ok((parity, compile_ms, launches, true, 0));
-            }
-            let nch_run =
-                crate::verified::q4_qsa_active_chunks(pos as u64 + t, KV_CHUNK, self.nch);
-            let need_compile = !self
-                .tiles
-                .get(&t)
-                .is_some_and(|tr| tr.qsa.contains_key(&nch_run));
-            if need_compile && !tiles_done.is_empty() {
-                // Drain in-flight work before a lazy compile so device execution is never hidden
-                // inside compile_ms.
-                let t_sync = Instant::now();
-                self.sync()?;
-                sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
-            }
-            compile_ms += self.ensure_tile(t, nch_run)?;
-            let slice = &prompt[pos..pos + t as usize];
-            // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
-            // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
-            let t_ple = Instant::now();
-            if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-                let nbytes = slice.len() * p.dim * 2;
-                for ((_, table), dst) in p.tables.iter().zip(&mut ple_bufs) {
-                    dst.resize(nbytes, 0);
-                    table.lookup_bf16_bytes(c, slice, dst)?;
-                }
-                c.advance(slice);
-            }
-            ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
-            // the previous tile's launches read these buffers
+        Ok(PrefillRun {
+            prompt_len,
+            next: 0,
+            drafter,
+            is_mtp,
+            is_dflash2,
+            taps,
+            r_bufs,
+            rw,
+            parity: false,
+            pos: 0,
+            compile_ms: 0.0,
+            launches: 0,
+            ple_ms: 0.0,
+            h2d_ms: 0.0,
+            launch_ms: 0.0,
+            sync_ms: 0.0,
+            last: (r_bufs[0], 1),
+            // `(rows, active cache chunks)` of every tile launched so far
+            tiles_done: Vec::with_capacity(tiles.len()),
+            ple_bufs,
+            tiles,
+        })
+    }
+
+    /// Launches the next tile of `st` (the caller checked that one is left): its host inputs are
+    /// read while the tile before it runs, then that tile is drained and this one launched. The
+    /// tile is left in flight: nothing else may use the card before `sync` or the next call.
+    pub(super) fn prefill_tile(
+        &mut self,
+        st: &mut PrefillRun,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        vis_layout: Option<&crate::vision::PromptLayout>,
+    ) -> Result<(), String> {
+        let t = st.tiles[st.next];
+        let n_layers = self.spec.n_layers as usize;
+        let nch_run =
+            crate::verified::q4_qsa_active_chunks(st.pos as u64 + t, KV_CHUNK, self.nch);
+        let need_compile = !self
+            .tiles
+            .get(&t)
+            .is_some_and(|tr| tr.qsa.contains_key(&nch_run));
+        if need_compile && !st.tiles_done.is_empty() {
+            // Drain in-flight work before a lazy compile so device execution is never hidden
+            // inside compile_ms.
             let t_sync = Instant::now();
             self.sync()?;
-            sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
-            if let Some(&(pt, pn)) = tiles_done.last() {
-                self.report_tile(pos as u64, pt, pn, drafter);
-            }
-            tiles_done.push((t, nch_run));
-            let ctx_cur = [pos as i32];
-            let mtp_ids: Vec<i32> = if is_mtp {
-                (0..t as usize)
-                    .map(|i| prompt.get(pos + i + 1).copied().unwrap_or(0))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let mut extra: Vec<(&[i32], u64)> = Vec::new();
-            if drafter {
-                extra.push((&ctx_cur[..], self.addrs.scratch("ctx_cursor")?));
-            }
-            if is_mtp {
-                extra.push((&mtp_ids[..], self.addrs.scratch("mtp_ctx_ids")?));
-            }
-            h2d_ms += self.upload_step_inputs_prefetched(slice, pos as u64, &extra, &ple_bufs)?;
-            let t_l = Instant::now();
-
-            let pi = usize::from(parity);
-            let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
-            let mut cur = 0usize;
-            if let Some(p) = self.prof.as_mut() {
-                p.before_launch(&self.dev, launches, true)?;
-            }
-            {
-                let tr = &self.tiles[&t];
-                let prep = tr
-                    .prep
-                    .get(&active_lane)
-                    .expect("tile prepared for active lane");
-                tr.embed
-                    .launch_prepared(&self.dev, &prep.embed[pi])
-                    .map_err(|e| format!("launch {}: {e}", tr.embed.name))?;
-            }
-            launches += 1;
-            if let Some(layout) = vis_layout {
-                let x0_addr = self.addrs.scratch("x0")?;
-                self.vision_splice_tile(layout, pos, t as usize, x0_addr)?;
-            }
-            if let Some(p) = self.prof.as_mut() {
-                p.before_launch(&self.dev, launches, true)?;
-            }
-            {
-                let tr = &self.tiles[&t];
-                let prep = tr
-                    .prep
-                    .get(&active_lane)
-                    .expect("tile prepared for active lane");
-                tr.hc_expand
-                    .launch_prepared(&self.dev, &prep.hc_expand[pi])
-                    .map_err(|e| format!("launch {}: {e}", tr.hc_expand.name))?;
-            }
-            launches += 1;
-            for l in 0..n_layers {
-                if self.ple_layers.contains(&l) {
-                    if let Some(p) = self.prof.as_mut() {
-                        p.before_launch(&self.dev, launches, true)?;
-                    }
-                    let tr = &self.tiles[&t];
-                    let r = tr.ple.as_ref().ok_or("qwen4: PLE recipe missing")?;
-                    let pl = &tr
-                        .prep
-                        .get(&active_lane)
-                        .expect("tile prepared for active lane")
-                        .ple[&(l, pi, cur)];
-                    r.launch_prepared(&self.dev, pl)
-                        .map_err(|e| format!("launch {}: {e}", r.name))?;
-                    cur = 1 - cur;
-                    launches += 1;
-                }
-                if let Some(p) = self.prof.as_mut() {
-                    p.before_launch(&self.dev, launches, true)?;
-                }
-                let tr = &self.tiles[&t];
-                let prep = tr
-                    .prep
-                    .get(&active_lane)
-                    .expect("tile prepared for active lane");
-                if self.spec.is_full_attention_layer(l) {
-                    let r = &tr.qsa[&nch_run];
-                    let pl = &prep.qsa[&(nch_run, l, pi, cur)];
-                    r.launch_prepared(&self.dev, pl)
-                        .map_err(|e| format!("launch {}: {e}", r.name))?;
-                } else {
-                    let pl = &prep.gdn[&(l, pi, cur)];
-                    tr.gdn
-                        .launch_prepared(&self.dev, pl)
-                        .map_err(|e| format!("launch {}: {e}", tr.gdn.name))?;
-                }
-                cur = 1 - cur;
-                launches += 1;
-                if self.calib.is_some() {
-                    self.sync()?;
-                    let cal = self.calib.as_mut().expect("checked above");
-                    let core = if self.spec.is_full_attention_layer(l) {
-                        self.spec.n_heads * self.spec.head_dim
-                    } else {
-                        self.spec.gdn_v_heads * self.spec.gdn_v_dim
-                    };
-                    let down_site = crate::engine::moe::down_site(&self.spec);
-                    let down_dim = crate::engine::moe::device_inter(&self.spec);
-                    for (buf, site, feat) in [
-                        ("L_h", "h", self.spec.hidden),
-                        ("L_core", "core", core),
-                        ("L_h2", "h2", self.spec.hidden),
-                        (if down_site == "ms" { "L_ms" } else { "L_m" }, down_site, down_dim),
-                    ] {
-                        let addr = self.addrs.scratch(buf)?;
-                        cal.observe(&self.dev, &format!("L{l}_{site}"), addr, feat, t)?;
-                    }
-                    if crate::verified::q4_moe_is_amax(crate::verified::q4_routed_moe_mode(
-                        self.spec.moe_routed,
-                        self.spec.fp8_weights,
-                        true,
-                        true,
-                    )) {
-                        let amax_addr = self.addrs.scratch("L_eamax")?;
-                        cal.observe_expert_amax(
-                            &self.dev,
-                            l,
-                            self.spec.n_experts as usize,
-                            amax_addr,
-                        )?;
-                    }
-                }
-                if let Some(&(_, tap)) = taps.iter().find(|(tl, _)| *tl == l) {
-                    if let Some(p) = self.prof.as_mut() {
-                        p.before_launch(&self.dev, launches, true)?;
-                    }
-                    let tr = &self.tiles[&t];
-                    let r = tr.tap.as_ref().ok_or("qwen4: drafter tap recipe missing")?;
-                    let m = self.addrs.layer_bindings(
-                        r,
-                        l,
-                        parity,
-                        &[("R_in", r_bufs[cur]), ("tap_out", tap)],
-                    )?;
-                    self.launch(r, &m)?;
-                    launches += 1;
-                }
-            }
-            if is_dflash2 {
-                if let Some(p) = self.prof.as_mut() {
-                    p.before_launch(&self.dev, launches, true)?;
-                }
-                let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
-                if let Q4Drafter::DFlash2 { dflash2: d, .. } = &mut sr.drafter {
-                    d.launch_ctx(
-                        &self.dev,
-                        &self.spec,
-                        &self.cache,
-                        &self.driver_version,
-                        &self.elf_hashes,
-                        self.lmax,
-                        pos as u64,
-                        t,
-                        None,
-                    )?;
-                    launches += 1;
-                }
-            }
-            if is_mtp {
-                let has_img = vis_layout.is_some_and(|layout| {
-                    layout
-                        .overlaps_shifted(pos, pos + t as usize, 1)
-                        .next()
-                        .is_some()
-                });
-                if has_img {
-                    let layout = vis_layout.expect("checked above");
-                    let x0_addr = self.addrs.scratch("x0")?;
-                    let mtp_ids_addr = self.addrs.scratch("mtp_ctx_ids")?;
-                    if let Some(p) = self.prof.as_mut() {
-                        p.before_launch(&self.dev, launches, true)?;
-                    }
-                    {
-                        let tr = &self.tiles[&t];
-                        let em = self.addrs.layer_bindings(
-                            &tr.embed,
-                            0,
-                            parity,
-                            &[("ids", mtp_ids_addr)],
-                        )?;
-                        self.launch(&tr.embed, &em)?;
-                    }
-                    launches += 1;
-                    let rows =
-                        self.vision_splice_tile_shifted(layout, pos, t as usize, 1, x0_addr)?;
-                    if self.verbose {
-                        eprintln!(
-                            "[gaudium] qwen4 mtp: prefill tile at row {pos} ({t} rows): {rows} rows embed image tokens (image form of the context pass)"
-                        );
-                    }
-                    if let Some(p) = self.prof.as_mut() {
-                        p.before_launch(&self.dev, launches, true)?;
-                    }
-                    let tr = &self.tiles[&t];
-                    let r = tr
-                        .mtp_ctxi
-                        .as_ref()
-                        .ok_or("qwen4: image MTP context recipe missing")?;
-                    let m = self
-                        .addrs
-                        .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
-                    self.launch(r, &m)?;
-                    launches += 1;
-                } else {
-                    if let Some(p) = self.prof.as_mut() {
-                        p.before_launch(&self.dev, launches, true)?;
-                    }
-                    let tr = &self.tiles[&t];
-                    let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
-                    let m = self
-                        .addrs
-                        .layer_bindings(r, 0, parity, &[("R_in", r_bufs[cur])])?;
-                    self.launch(r, &m)?;
-                    launches += 1;
-                }
-            }
-            launch_ms += t_l.elapsed().as_secs_f64() * 1000.0;
-            last = (r_bufs[cur], t);
-            if let Some(cal) = self.calib.as_mut() {
-                cal.add_rows(t);
-            }
-            parity = crate::verified::q4_next_parity(parity);
-            pos += t as usize;
+            st.sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
         }
+        st.compile_ms += self.ensure_tile(t, nch_run)?;
+        let slice = &prompt[st.pos..st.pos + t as usize];
+        // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
+        // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
+        let t_ple = Instant::now();
+        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
+            let nbytes = slice.len() * p.dim * 2;
+            for ((_, table), dst) in p.tables.iter().zip(&mut st.ple_bufs) {
+                dst.resize(nbytes, 0);
+                table.lookup_bf16_bytes(c, slice, dst)?;
+            }
+            c.advance(slice);
+        }
+        st.ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
+        // the previous tile's launches read these buffers
+        let t_sync = Instant::now();
+        self.sync()?;
+        st.sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
+        if let Some(&(pt, pn)) = st.tiles_done.last() {
+            self.report_tile(st.pos as u64, pt, pn, st.drafter);
+        }
+        st.tiles_done.push((t, nch_run));
+        let ctx_cur = [st.pos as i32];
+        let mtp_ids: Vec<i32> = if st.is_mtp {
+            (0..t as usize)
+                .map(|i| prompt.get(st.pos + i + 1).copied().unwrap_or(0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut extra: Vec<(&[i32], u64)> = Vec::new();
+        if st.drafter {
+            extra.push((&ctx_cur[..], self.addrs.scratch("ctx_cursor")?));
+        }
+        if st.is_mtp {
+            extra.push((&mtp_ids[..], self.addrs.scratch("mtp_ctx_ids")?));
+        }
+        st.h2d_ms += self.upload_step_inputs_prefetched(slice, st.pos as u64, &extra, &st.ple_bufs)?;
+        let t_l = Instant::now();
+
+        let pi = usize::from(st.parity);
+        let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
+        let mut cur = 0usize;
+        if let Some(p) = self.prof.as_mut() {
+            p.before_launch(&self.dev, st.launches, true)?;
+        }
+        {
+            let tr = &self.tiles[&t];
+            let prep = tr
+                .prep
+                .get(&active_lane)
+                .expect("tile prepared for active lane");
+            tr.embed
+                .launch_prepared(&self.dev, &prep.embed[pi])
+                .map_err(|e| format!("launch {}: {e}", tr.embed.name))?;
+        }
+        st.launches += 1;
+        if let Some(layout) = vis_layout {
+            let x0_addr = self.addrs.scratch("x0")?;
+            self.vision_splice_tile(layout, st.pos, t as usize, x0_addr)?;
+        }
+        if let Some(p) = self.prof.as_mut() {
+            p.before_launch(&self.dev, st.launches, true)?;
+        }
+        {
+            let tr = &self.tiles[&t];
+            let prep = tr
+                .prep
+                .get(&active_lane)
+                .expect("tile prepared for active lane");
+            tr.hc_expand
+                .launch_prepared(&self.dev, &prep.hc_expand[pi])
+                .map_err(|e| format!("launch {}: {e}", tr.hc_expand.name))?;
+        }
+        st.launches += 1;
+        for l in 0..n_layers {
+            if self.ple_layers.contains(&l) {
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, st.launches, true)?;
+                }
+                let tr = &self.tiles[&t];
+                let r = tr.ple.as_ref().ok_or("qwen4: PLE recipe missing")?;
+                let pl = &tr
+                    .prep
+                    .get(&active_lane)
+                    .expect("tile prepared for active lane")
+                    .ple[&(l, pi, cur)];
+                r.launch_prepared(&self.dev, pl)
+                    .map_err(|e| format!("launch {}: {e}", r.name))?;
+                cur = 1 - cur;
+                st.launches += 1;
+            }
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, st.launches, true)?;
+            }
+            let tr = &self.tiles[&t];
+            let prep = tr
+                .prep
+                .get(&active_lane)
+                .expect("tile prepared for active lane");
+            if self.spec.is_full_attention_layer(l) {
+                let r = &tr.qsa[&nch_run];
+                let pl = &prep.qsa[&(nch_run, l, pi, cur)];
+                r.launch_prepared(&self.dev, pl)
+                    .map_err(|e| format!("launch {}: {e}", r.name))?;
+            } else {
+                let pl = &prep.gdn[&(l, pi, cur)];
+                tr.gdn
+                    .launch_prepared(&self.dev, pl)
+                    .map_err(|e| format!("launch {}: {e}", tr.gdn.name))?;
+            }
+            cur = 1 - cur;
+            st.launches += 1;
+            if self.calib.is_some() {
+                self.sync()?;
+                let cal = self.calib.as_mut().expect("checked above");
+                let core = if self.spec.is_full_attention_layer(l) {
+                    self.spec.n_heads * self.spec.head_dim
+                } else {
+                    self.spec.gdn_v_heads * self.spec.gdn_v_dim
+                };
+                let down_site = crate::engine::moe::down_site(&self.spec);
+                let down_dim = crate::engine::moe::device_inter(&self.spec);
+                for (buf, site, feat) in [
+                    ("L_h", "h", self.spec.hidden),
+                    ("L_core", "core", core),
+                    ("L_h2", "h2", self.spec.hidden),
+                    (if down_site == "ms" { "L_ms" } else { "L_m" }, down_site, down_dim),
+                ] {
+                    let addr = self.addrs.scratch(buf)?;
+                    cal.observe(&self.dev, &format!("L{l}_{site}"), addr, feat, t)?;
+                }
+                if crate::verified::q4_moe_is_amax(crate::verified::q4_routed_moe_mode(
+                    self.spec.moe_routed,
+                    self.spec.fp8_weights,
+                    true,
+                    true,
+                )) {
+                    let amax_addr = self.addrs.scratch("L_eamax")?;
+                    cal.observe_expert_amax(
+                        &self.dev,
+                        l,
+                        self.spec.n_experts as usize,
+                        amax_addr,
+                    )?;
+                }
+            }
+            if let Some(&(_, tap)) = st.taps.iter().find(|(tl, _)| *tl == l) {
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, st.launches, true)?;
+                }
+                let tr = &self.tiles[&t];
+                let r = tr.tap.as_ref().ok_or("qwen4: drafter tap recipe missing")?;
+                let m = self.addrs.layer_bindings(
+                    r,
+                    l,
+                    st.parity,
+                    &[("R_in", st.r_bufs[cur]), ("tap_out", tap)],
+                )?;
+                self.launch(r, &m)?;
+                st.launches += 1;
+            }
+        }
+        if st.is_dflash2 {
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, st.launches, true)?;
+            }
+            let sr = self.spec_rt.as_mut().ok_or("qwen4: no drafter loaded")?;
+            if let Q4Drafter::DFlash2 { dflash2: d, .. } = &mut sr.drafter {
+                d.launch_ctx(
+                    &self.dev,
+                    &self.spec,
+                    &self.cache,
+                    &self.driver_version,
+                    &self.elf_hashes,
+                    self.lmax,
+                    st.pos as u64,
+                    t,
+                    None,
+                )?;
+                st.launches += 1;
+            }
+        }
+        if st.is_mtp {
+            let has_img = vis_layout.is_some_and(|layout| {
+                layout
+                    .overlaps_shifted(st.pos, st.pos + t as usize, 1)
+                    .next()
+                    .is_some()
+            });
+            if has_img {
+                let layout = vis_layout.expect("checked above");
+                let x0_addr = self.addrs.scratch("x0")?;
+                let mtp_ids_addr = self.addrs.scratch("mtp_ctx_ids")?;
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, st.launches, true)?;
+                }
+                {
+                    let tr = &self.tiles[&t];
+                    let em = self.addrs.layer_bindings(
+                        &tr.embed,
+                        0,
+                        st.parity,
+                        &[("ids", mtp_ids_addr)],
+                    )?;
+                    self.launch(&tr.embed, &em)?;
+                }
+                st.launches += 1;
+                let rows =
+                    self.vision_splice_tile_shifted(layout, st.pos, t as usize, 1, x0_addr)?;
+                if self.verbose {
+                    eprintln!(
+                        "[gaudium] qwen4 mtp: prefill tile at row {} ({t} rows): {rows} rows embed image tokens (image form of the context pass)",
+                            st.pos
+                    );
+                }
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, st.launches, true)?;
+                }
+                let tr = &self.tiles[&t];
+                let r = tr
+                    .mtp_ctxi
+                    .as_ref()
+                    .ok_or("qwen4: image MTP context recipe missing")?;
+                let m = self
+                    .addrs
+                    .layer_bindings(r, 0, st.parity, &[("R_in", st.r_bufs[cur])])?;
+                self.launch(r, &m)?;
+                st.launches += 1;
+            } else {
+                if let Some(p) = self.prof.as_mut() {
+                    p.before_launch(&self.dev, st.launches, true)?;
+                }
+                let tr = &self.tiles[&t];
+                let r = tr.mtp_ctx.as_ref().ok_or("qwen4: MTP context recipe missing")?;
+                let m = self
+                    .addrs
+                    .layer_bindings(r, 0, st.parity, &[("R_in", st.r_bufs[cur])])?;
+                self.launch(r, &m)?;
+                st.launches += 1;
+            }
+        }
+        st.launch_ms += t_l.elapsed().as_secs_f64() * 1000.0;
+        st.last = (st.r_bufs[cur], t);
+        if let Some(cal) = self.calib.as_mut() {
+            cal.add_rows(t);
+        }
+        st.parity = crate::verified::q4_next_parity(st.parity);
+        st.pos += t as usize;
+        st.next += 1;
+        Ok(())
+    }
+
+    /// After the last tile of `st`: the readout of the last prompt row, drained. Returns the
+    /// address of that row's hidden state (`R_last`).
+    pub(super) fn prefill_readout(&mut self, st: &mut PrefillRun) -> Result<u64, String> {
         // the readout of the last prompt row
         if let Some(p) = self.prof.as_mut() {
-            p.before_launch(&self.dev, launches, true)?;
+            p.before_launch(&self.dev, st.launches, true)?;
         }
-        let r_last = last.0 + crate::verified::q4_last_row_off(last.1, rw * 2);
+        let r_last = st.last.0 + crate::verified::q4_last_row_off(st.last.1, st.rw * 2);
         let m = self
             .addrs
-            .layer_bindings(&self.head_t1, 0, parity, &[("R_last", r_last)])?;
+            .layer_bindings(&self.head_t1, 0, st.parity, &[("R_last", r_last)])?;
         self.launch(&self.head_t1, &m)?;
         let t_sync_end = Instant::now();
         self.sync()?;
-        sync_ms += t_sync_end.elapsed().as_secs_f64() * 1000.0;
-        launches += 1;
+        st.sync_ms += t_sync_end.elapsed().as_secs_f64() * 1000.0;
+        st.launches += 1;
         if self.verbose {
             eprintln!(
                 "[gaudium] qwen4 prefill breakdown ({} tok, {} tiles, {} launches): ple={:.1} ms h2d={:.1} ms launch={:.1} ms sync={:.1} ms compile={:.1} ms",
-                prompt.len(),
-                tiles.len(),
-                launches,
-                ple_ms,
-                h2d_ms,
-                launch_ms,
-                sync_ms,
-                compile_ms,
+                st.prompt_len,
+                st.tiles.len(),
+                st.launches,
+                st.ple_ms,
+                st.h2d_ms,
+                st.launch_ms,
+                st.sync_ms,
+                st.compile_ms,
             );
         }
         if let Some(p) = self.prof.as_mut() {
-            p.end_phase(&self.dev, launches, true)?;
+            p.end_phase(&self.dev, st.launches, true)?;
         }
-        if let Some(&(pt, pn)) = tiles_done.last() {
-            self.report_tile(pos as u64, pt, pn, drafter);
+        if let Some(&(pt, pn)) = st.tiles_done.last() {
+            self.report_tile(st.pos as u64, pt, pn, st.drafter);
         }
-        Ok((parity, compile_ms, launches, false, r_last))
+        Ok(r_last)
+    }
+
+    /// One slice of a resumable prefill: the next tile of `st`, and with `last` (the tile is the
+    /// prompt's last) the readout of its last row, whose `R_last` address is returned.
+    /// Drains streams before returning an error so shared prefill buffers are never overwritten.
+    pub(super) fn prefill_slice(
+        &mut self,
+        st: &mut PrefillRun,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        vis_layout: Option<&crate::vision::PromptLayout>,
+        last: bool,
+    ) -> Result<Option<u64>, String> {
+        let res = self.prefill_tile(st, prompt, ctx, vis_layout).and_then(|()| {
+            if last {
+                self.prefill_readout(st).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        if let Err(ref e) = res {
+            self.clear_vision_request();
+            if let Err(drain_err) = self.record_drain(e, self.dev.sync_all()) {
+                return Err(drain_err);
+            }
+        }
+        res
+    }
+
+    /// Drains the prefill tile in flight (before another lane's work, or when the request was
+    /// cancelled between two tiles). An error is recorded as `prefill_slice` records one.
+    pub(super) fn prefill_drain(&mut self) -> Result<(), String> {
+        let res = self.sync();
+        if let Err(ref e) = res {
+            self.clear_vision_request();
+            if let Err(drain_err) = self.record_drain(e, self.dev.sync_all()) {
+                return Err(drain_err);
+            }
+        }
+        res
+    }
+
+    fn prefill_inner(
+        &mut self,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        cancel: Option<&AtomicBool>,
+        drafter: bool,
+        vis_layout: Option<&crate::vision::PromptLayout>,
+    ) -> Result<(bool, f64, u64, bool, u64), String> {
+        let mut st = self.prefill_begin(prompt.len(), drafter)?;
+        while st.tiles_left() > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.sync()?;
+                return Ok((st.parity, st.compile_ms, st.launches, true, 0));
+            }
+            self.prefill_tile(&mut st, prompt, ctx, vis_layout)?;
+        }
+        let r_last = self.prefill_readout(&mut st)?;
+        Ok((st.parity, st.compile_ms, st.launches, false, r_last))
     }
 
     /// The live record's prefill progress: `done` prompt rows are in, the last of them by a tile

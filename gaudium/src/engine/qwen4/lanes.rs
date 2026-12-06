@@ -19,8 +19,9 @@ use std::time::Instant;
 
 use crate::core::budget::SequenceBudget;
 use crate::core::lanes::{
-    batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneTable,
+    batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneSched, LaneTable,
 };
+use crate::verified::LaneTurn;
 use crate::engine::qwen3::lanes_rt::slot_pfx;
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::DSpineLane;
@@ -1323,10 +1324,10 @@ fn report_steps(runs: &mut [Option<Run>]) {
     }
 }
 
-fn view(rt: &Q4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
+fn view(rt: &Q4LaneRt, runs: &[Option<Run>], pre: &[Option<Prefilling>]) -> Vec<LaneView> {
     (0..rt.n)
-        .map(|i| match &runs[i] {
-            Some(r) => LaneView {
+        .map(|i| match (&runs[i], &pre[i]) {
+            (Some(r), _) => LaneView {
                 state: rt.table.state_name(i),
                 job: Some(r.id),
                 prompt_tokens: r.prompt_len,
@@ -1334,7 +1335,15 @@ fn view(rt: &Q4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
                 reused: 0,
                 busy: rt.table.is_busy(i),
             },
-            None => LaneView {
+            // a lane whose prompt is being prefilled
+            (None, Some(p)) => LaneView {
+                state: rt.table.state_name(i),
+                job: Some(p.id),
+                prompt_tokens: p.prompt.len() as u64,
+                busy: rt.table.is_busy(i),
+                ..LaneView::default()
+            },
+            (None, None) => LaneView {
                 state: rt.table.state_name(i),
                 busy: rt.table.is_busy(i),
                 ..LaneView::default()
@@ -1410,11 +1419,11 @@ fn check_unpoisoned(drain_failed: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn fail_start_with_drain(
+fn fail_start_with_drain<T>(
     drain_failed: &mut bool,
     err: &str,
     sync_res: Result<(), String>,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<T>, String> {
     *drain_failed = crate::core::qwen4::drain_poison_next(*drain_failed, sync_res.is_ok());
     if let Err(se) = sync_res {
         return Err(format!("qwen4 lanes: stream drain failed after error ({err}): {se}"));
@@ -1423,12 +1432,12 @@ fn fail_start_with_drain(
     Ok(None)
 }
 
-fn fail_host_start(
+fn fail_host_start<T>(
     eng: &mut Qwen4Engine,
     exclusive: bool,
     out: &mut dyn FnMut(LaneOut),
     err: String,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<T>, String> {
     if live_alone(eng) {
         eng.live.end_request_with("error");
     }
@@ -1436,12 +1445,12 @@ fn fail_host_start(
     Ok(None)
 }
 
-fn fail_device_start(
+fn fail_device_start<T>(
     eng: &mut Qwen4Engine,
     exclusive: bool,
     out: &mut dyn FnMut(LaneOut),
     err: String,
-) -> Result<Option<Run>, String> {
+) -> Result<Option<T>, String> {
     let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
     // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
     // observe an unpoisoned engine.
@@ -1458,7 +1467,46 @@ fn fail_device_start(
     res
 }
 
-fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
+/// A lane's request while its prompt is prefilled, tile by tile (the lane is in its prefill
+/// state): what `begin_lane` checked and set up, and where the prefill stands.
+struct Prefilling {
+    id: u64,
+    prompt: Vec<i32>,
+    params: GenParams,
+    cancel: Arc<AtomicBool>,
+    out: Box<dyn FnMut(LaneOut) + Send>,
+    exclusive: bool,
+    budget: SequenceBudget,
+    sampled: bool,
+    use_spec: bool,
+    ple_ctx: Option<PleContext>,
+    t_start: Instant,
+    vis_layout: Option<crate::vision::PromptLayout>,
+    vis_compile_ms: f64,
+    /// The request began the live record (it entered an idle engine).
+    live_owner: bool,
+    /// The tiles of the prompt (`None`: the request was cancelled while its images were
+    /// encoded, no tile runs).
+    st: Option<super::PrefillRun>,
+}
+
+/// How a prefill slice left its lane.
+enum Slice {
+    /// Tiles are left; the one just launched is in flight.
+    More,
+    /// The prompt is in and its last row read out (`r_last`), or the request was `cancelled`
+    /// before that. Nothing is in flight.
+    Ready { cancelled: bool, r_last: u64 },
+}
+
+/// Admits `job` into the free lane `lane`: checks it, writes its sampler parameters, resets the
+/// lane's state and encodes its images. No prompt tile runs yet. `Ok(None)`: the request already
+/// ended (its `Done` is sent).
+fn begin_lane(
+    eng: &mut Qwen4Engine,
+    lane: usize,
+    job: LaneJob,
+) -> Result<Option<Prefilling>, String> {
     let exclusive = job.exclusive(true);
     let LaneJob {
         id,
@@ -1587,7 +1635,10 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
     }
 
     let label = eng.method_label(use_spec, &params);
-    if live_alone(eng) {
+    // the live record follows the lane session: the request that enters an idle engine begins
+    // it, and reports its own first token even when another lane was admitted meanwhile
+    let live_owner = live_alone(eng);
+    if live_owner {
         eng.live.begin_request(prompt.len() as u64, &label, "");
         eng.live.prefill_progress(0);
     }
@@ -1595,7 +1646,7 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
     if let Err(e) = eng.reset_state() {
         return fail_device_start(eng, exclusive, &mut out, e);
     }
-    let mut ple_ctx = eng.ple.as_ref().map(|p| PleContext::new(&p.cfg));
+    let ple_ctx = eng.ple.as_ref().map(|p| PleContext::new(&p.cfg));
     let t_start = Instant::now();
     let is_cancelled = || cancel.load(Ordering::Relaxed);
     let (vis_layout, vis_compile_ms, vis_cancelled) = match eng.vision_begin_request(
@@ -1607,23 +1658,93 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
         Ok(v) => v,
         Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
     };
-    let (parity_bool, tile_compile_ms, _launches, cancelled, r_last) = if vis_cancelled {
+    let st = if vis_cancelled {
         eng.clear_vision_request();
-        (false, 0.0, 0, true, 0)
+        None
     } else {
-        let pre_res = eng.prefill(
-            &prompt,
-            &mut ple_ctx,
-            Some(cancel.as_ref()),
-            use_spec,
-            vis_layout.as_ref(),
-        );
-        eng.release_vision_embeddings();
-        match pre_res {
-            Ok(p) => p,
+        match eng.prefill_begin(prompt.len(), use_spec) {
+            Ok(st) => Some(st),
             Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
         }
     };
+    Ok(Some(Prefilling {
+        id,
+        prompt,
+        params,
+        cancel,
+        out,
+        exclusive,
+        budget,
+        sampled,
+        use_spec,
+        ple_ctx,
+        t_start,
+        vis_layout,
+        vis_compile_ms,
+        live_owner,
+        st,
+    }))
+}
+
+/// Runs lane `lane`'s next prefill slice: one tile, and after the prompt's last tile the readout
+/// of its last row in the same slice (they share scratch buffers no other lane may touch in
+/// between). A request cancelled since the slice before runs no tile.
+fn prefill_slice(eng: &mut Qwen4Engine, lane: usize, p: &mut Prefilling) -> Result<Slice, String> {
+    activate(eng, lane);
+    let Some(st) = p.st.as_mut() else {
+        return Ok(Slice::Ready {
+            cancelled: true,
+            r_last: 0,
+        });
+    };
+    if p.cancel.load(Ordering::Relaxed) {
+        eng.prefill_drain()?;
+        return Ok(Slice::Ready {
+            cancelled: true,
+            r_last: 0,
+        });
+    }
+    let last = crate::core::lanes::slice_last(st.tiles_run(), st.tiles_total());
+    match eng.prefill_slice(st, &p.prompt, &mut p.ple_ctx, p.vis_layout.as_ref(), last)? {
+        Some(r_last) => Ok(Slice::Ready {
+            cancelled: false,
+            r_last,
+        }),
+        None => Ok(Slice::More),
+    }
+}
+
+/// After lane `lane`'s last prefill slice: its first token and, for a speculative lane, its first
+/// block of drafts. The lane is the active one, and nothing ran on the card since the readout.
+/// `Ok(None)`: the request already ended (its `Done` is sent).
+fn finish_prefill(
+    eng: &mut Qwen4Engine,
+    lane: usize,
+    p: Prefilling,
+    cancelled: bool,
+    r_last: u64,
+) -> Result<Option<Run>, String> {
+    let Prefilling {
+        id,
+        prompt,
+        params,
+        cancel,
+        out,
+        exclusive,
+        budget,
+        sampled,
+        use_spec,
+        ple_ctx,
+        t_start,
+        vis_layout: _,
+        vis_compile_ms,
+        live_owner,
+        st,
+    } = p;
+    eng.release_vision_embeddings();
+    let (parity_bool, tile_compile_ms) = st
+        .as_ref()
+        .map_or((false, 0.0), |st| (st.parity(), st.compile_ms()));
 
     let mut eos = eng.spec.eos_token_ids.clone();
     for &t in &params.extra_eos_ids {
@@ -1692,7 +1813,7 @@ fn start_lane(eng: &mut Qwen4Engine, lane: usize, job: LaneJob) -> Result<Option
             run.ttft_ms = ttft_ms;
             run.prefill_tok_s = run.prompt_len as f64 / (pf_ms / 1000.0);
             run.t_decode = Some(Instant::now());
-            if live_alone(eng) {
+            if live_owner || live_alone(eng) {
                 eng.live.first_token(Some(ttft_ms), 1);
             }
             run.emit(first);
@@ -2765,17 +2886,119 @@ fn spec_group_step(
     Ok(())
 }
 
-fn publish(eng: &Qwen4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
-    let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+fn publish(
+    eng: &Qwen4Engine,
+    feed: &mut dyn LaneFeed,
+    runs: &[Option<Run>],
+    pre: &[Option<Prefilling>],
+) {
+    let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
     feed.lanes(&v);
 }
 
+/// Microseconds since `t0` (the lane schedule's time unit).
+fn micros_since(t0: Instant) -> u64 {
+    u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Drains the prefill tile in flight unless the next piece of work is the next tile of its own
+/// lane (`next`), and charges the slice's time to the schedule (`slice_t0`: when it began).
+fn settle(
+    eng: &mut Qwen4Engine,
+    sched: &mut LaneSched,
+    slice_t0: &mut Option<Instant>,
+    next: Option<usize>,
+    pre: &[Option<Prefilling>],
+) -> Result<(), String> {
+    if !sched.must_drain(next) {
+        return Ok(());
+    }
+    eng.prefill_drain()?;
+    let us = slice_t0.take().map_or(0, micros_since);
+    let decoding = eng.lanes.as_ref().expect("lanes").table.batch().len() as u64;
+    let prefilling = pre.iter().flatten().count() as u64;
+    sched.slice_drained(us, decoding, prefilling);
+    Ok(())
+}
+
+/// One prefill slice of lane `lane`: its next tile, and after the prompt's last tile its first
+/// token (the lane decodes from then on).
+fn prefill_turn(
+    eng: &mut Qwen4Engine,
+    feed: &mut dyn LaneFeed,
+    runs: &mut [Option<Run>],
+    pre: &mut [Option<Prefilling>],
+    sched: &mut LaneSched,
+    slice_t0: &mut Option<Instant>,
+    lane: usize,
+) -> Result<(), String> {
+    let mut p = pre[lane]
+        .take()
+        .ok_or("internal: a prefill turn for a lane that does not prefill")?;
+    let t0 = Instant::now();
+    let counts = |eng: &Qwen4Engine, pre: &[Option<Prefilling>]| {
+        (
+            eng.lanes.as_ref().expect("lanes").table.batch().len() as u64,
+            pre.iter().flatten().count() as u64,
+        )
+    };
+    let started = match prefill_slice(eng, lane, &mut p) {
+        Ok(Slice::More) => {
+            pre[lane] = Some(p);
+            *slice_t0 = Some(t0);
+            sched.slice_launched(lane);
+            return Ok(());
+        }
+        Ok(Slice::Ready { cancelled, r_last }) => {
+            let (decoding, prefilling) = counts(eng, pre);
+            let started = finish_prefill(eng, lane, p, cancelled, r_last);
+            // (the readout and the first token were read back: nothing is in flight)
+            *slice_t0 = None;
+            sched.slice_ended(lane, micros_since(t0), decoding, prefilling);
+            started?
+        }
+        Err(e) => {
+            // (the engine drained the streams and recorded the failure)
+            let (decoding, prefilling) = counts(eng, pre);
+            *slice_t0 = None;
+            sched.slice_ended(lane, micros_since(t0), decoding, prefilling);
+            fail_device_start(eng, p.exclusive, &mut p.out, e)?
+        }
+    };
+    let t = &mut eng.lanes.as_mut().expect("lanes").table;
+    match started {
+        None => {
+            t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
+            t.release(lane).map_err(|e| format!("lanes: {e}"))?;
+        }
+        Some(run) => {
+            if run.done() {
+                t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
+            } else {
+                t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
+            }
+            runs[lane] = Some(run);
+        }
+    }
+    publish(eng, feed, runs, pre);
+    Ok(())
+}
+
+/// The lane loop. A request enters a free lane without running its prompt; from then on every
+/// pass gives the card to one piece of work, as `LaneSched` (the verified `lt_turn`) says: one
+/// prefill slice of one lane, or one decode step of every decoding lane. A decoding lane so keeps
+/// stepping while another lane's long prompt is prefilled, and two prompts share the card slice
+/// by slice.
 fn serve_loop(
     eng: &mut Qwen4Engine,
     feed: &mut dyn LaneFeed,
     runs: &mut [Option<Run>],
+    pre: &mut [Option<Prefilling>],
 ) -> Result<(), String> {
     let mut ahead: Option<LaneLaunch> = None;
+    let mut sched = LaneSched::new(runs.len());
+    // when the prefill slice whose tile is in flight began
+    let mut slice_t0: Option<Instant> = None;
     loop {
         eng.check_unpoisoned()?;
         let mut waiting = false;
@@ -2805,6 +3028,8 @@ fn serve_loop(
             }
             eng.check_unpoisoned()?;
             let Some(job) = feed.take() else { break };
+            // a tile in flight is drained before a new request touches the card
+            settle(eng, &mut sched, &mut slice_t0, None, pre)?;
             let lane = eng
                 .lanes
                 .as_ref()
@@ -2818,25 +3043,17 @@ fn serve_loop(
                 .table
                 .admit(lane, exclusive)
                 .map_err(|e| format!("lanes: {e}"))?;
-            publish(eng, feed, runs);
-            match start_lane(eng, lane, job)? {
+            publish(eng, feed, runs, pre);
+            match begin_lane(eng, lane, job)? {
                 None => {
                     let t = &mut eng.lanes.as_mut().expect("lanes").table;
                     t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
                     t.release(lane).map_err(|e| format!("lanes: {e}"))?;
                 }
-                Some(run) => {
-                    let done = run.done();
-                    runs[lane] = Some(run);
-                    let t = &mut eng.lanes.as_mut().expect("lanes").table;
-                    if done {
-                        t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
-                    } else {
-                        t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
-                    }
-                }
+                // (its prompt runs slice by slice from the next pass on)
+                Some(p) => pre[lane] = Some(p),
             }
-            publish(eng, feed, runs);
+            publish(eng, feed, runs, pre);
         }
 
         eng.check_unpoisoned()?;
@@ -2859,49 +3076,74 @@ fn serve_loop(
         }
 
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
-        // Partition active decoding lanes by execution kind:
-        // 1) speculative greedy lanes (`use_spec = true, sampled = false`)
-        // 2) non-speculative greedy lanes (`use_spec = false, sampled = false`)
-        // 3) non-speculative sampled lanes (`use_spec = false, sampled = true`)
-        for (use_spec, sampled) in [(true, false), (false, false), (false, true)] {
-            let group: Vec<usize> = batch
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    runs[l].as_ref().is_some_and(|r| {
-                        r.use_spec == use_spec && r.sampled == sampled && !r.done()
-                    })
-                })
-                .collect();
-            if group.is_empty() {
-                continue;
+        let prefilling: Vec<usize> = (0..pre.len()).filter(|&l| pre[l].is_some()).collect();
+        let next_prefill = sched.next_prefill(prefilling.iter().copied());
+        let turn = sched.turn(!prefilling.is_empty(), !batch.is_empty(), ahead.is_some());
+        // A tile in flight is drained now unless this turn is the next tile of its own lane.
+        // (Draining only raises the decode time owed from its floor, so the turn stands.)
+        let own_tile = match turn {
+            LaneTurn::LtPrefill => next_prefill,
+            LaneTurn::LtDecode | LaneTurn::LtIdle => None,
+        };
+        settle(eng, &mut sched, &mut slice_t0, own_tile, pre)?;
+
+        match turn {
+            LaneTurn::LtIdle => {}
+            LaneTurn::LtPrefill => {
+                let lane = next_prefill
+                    .ok_or("internal: a prefill turn with no prefilling lane")?;
+                prefill_turn(eng, feed, runs, pre, &mut sched, &mut slice_t0, lane)?;
             }
-            if use_spec {
-                let one_group = batch.len() == group.len();
-                spec_group_step(eng, runs, &group, waiting, one_group, &mut ahead)?;
-                eng.live.step(group.len() as u64, 0, 0);
-                report_steps(runs);
-            } else {
-                let toks = step_k0(eng, &group, runs, sampled)?;
-                for (&lane, tok) in group.iter().zip(toks) {
-                    let run = runs[lane].as_mut().expect("decoding lane");
-                    run.advance(1, 1);
-                    run.observe_cancel();
-                    if !run.done() {
-                        run.emit(tok);
+            LaneTurn::LtDecode => {
+                let t_step = Instant::now();
+                // no step is queued ahead while a lane prefills: its next tile waits for it
+                let hold = crate::core::lanes::ahead_held(waiting, !prefilling.is_empty());
+                // Partition active decoding lanes by execution kind:
+                // 1) speculative greedy lanes (`use_spec = true, sampled = false`)
+                // 2) non-speculative greedy lanes (`use_spec = false, sampled = false`)
+                // 3) non-speculative sampled lanes (`use_spec = false, sampled = true`)
+                for (use_spec, sampled) in [(true, false), (false, false), (false, true)] {
+                    let group: Vec<usize> = batch
+                        .iter()
+                        .copied()
+                        .filter(|&l| {
+                            runs[l].as_ref().is_some_and(|r| {
+                                r.use_spec == use_spec && r.sampled == sampled && !r.done()
+                            })
+                        })
+                        .collect();
+                    if group.is_empty() {
+                        continue;
                     }
-                    if run.done() {
-                        eng.lanes
-                            .as_mut()
-                            .expect("lanes")
-                            .table
-                            .finish(lane)
-                            .map_err(|e| format!("lanes: {e}"))?;
+                    if use_spec {
+                        let one_group = batch.len() == group.len();
+                        spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
+                        eng.live.step(group.len() as u64, 0, 0);
+                        report_steps(runs);
+                    } else {
+                        let toks = step_k0(eng, &group, runs, sampled)?;
+                        for (&lane, tok) in group.iter().zip(toks) {
+                            let run = runs[lane].as_mut().expect("decoding lane");
+                            run.advance(1, 1);
+                            run.observe_cancel();
+                            if !run.done() {
+                                run.emit(tok);
+                            }
+                            if run.done() {
+                                eng.lanes
+                                    .as_mut()
+                                    .expect("lanes")
+                                    .table
+                                    .finish(lane)
+                                    .map_err(|e| format!("lanes: {e}"))?;
+                            }
+                        }
+                        eng.live.step(group.len() as u64, 0, 0);
+                        step_parities(runs, &group);
+                        report_steps(runs);
                     }
                 }
-                eng.live.step(group.len() as u64, 0, 0);
-                step_parities(runs, &group);
-                report_steps(runs);
+                sched.step_ended(micros_since(t_step));
             }
         }
 
@@ -2917,8 +3159,8 @@ fn serve_loop(
                 .release(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
-        if !drained.is_empty() || !batch.is_empty() {
-            publish(eng, feed, runs);
+        if !drained.is_empty() || (!batch.is_empty() && matches!(turn, LaneTurn::LtDecode)) {
+            publish(eng, feed, runs, pre);
         }
     }
 }
@@ -2928,6 +3170,7 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
     eng.check_unpoisoned()?;
     let n = eng.lanes.as_ref().expect("lanes").n;
     let mut runs: Vec<Option<Run>> = (0..n).map(|_| None).collect();
+    let mut pre: Vec<Option<Prefilling>> = (0..n).map(|_| None).collect();
     let clear_table = |eng: &mut Qwen4Engine| {
         let rt = eng.lanes.as_mut().expect("lanes");
         if let Err(le) = rt.table.fail_all() {
@@ -2936,7 +3179,7 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
         }
     };
     let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve_loop(eng, feed, &mut runs)
+        serve_loop(eng, feed, &mut runs, &mut pre)
     }));
     let mut res = match loop_res {
         Ok(r) => r,
@@ -2947,6 +3190,9 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
                 eng.preserve_resources_for_teardown();
             }
             runs.iter_mut().for_each(|slot| {
+                let _ = slot.take();
+            });
+            pre.iter_mut().for_each(|slot| {
                 let _ = slot.take();
             });
             clear_table(eng);
@@ -2964,7 +3210,8 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
         // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
         // observe an unpoisoned engine.
         eng.drain_failed = eng.is_poisoned();
-        let drain_err = fail_start_with_drain(&mut eng.drain_failed, e, sync_res).err();
+        let drain_err =
+            fail_start_with_drain::<Run>(&mut eng.drain_failed, e, sync_res).err();
         if eng.drain_failed {
             eng.preserve_resources_for_teardown();
         }
@@ -2980,7 +3227,15 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
                 (run.out)(ev);
             }
         }
-        let v = view(eng.lanes.as_ref().expect("lanes"), &runs);
+        // the requests whose prompts were still being prefilled end with the same error
+        for (lane, slot) in pre.iter_mut().enumerate() {
+            if let Some(mut p) = slot.take() {
+                activate(eng, lane);
+                let ev = done_event(Err(err_msg.clone()), eng, p.exclusive);
+                (p.out)(ev);
+            }
+        }
+        let v = view(eng.lanes.as_ref().expect("lanes"), &runs, &pre);
         feed.lanes(&v);
     }
     activate(eng, 0);
@@ -4313,11 +4568,11 @@ mod tests {
         // P1: sticky stream-drain poison refuses subsequent starts and lane admission.
         let mut drain_failed = false;
         assert!(check_unpoisoned(drain_failed).is_ok());
-        assert!(fail_start_with_drain(&mut drain_failed, "prefill error", Ok(()))
+        assert!(fail_start_with_drain::<Run>(&mut drain_failed, "prefill error", Ok(()))
             .unwrap()
             .is_none());
         assert!(!drain_failed);
-        let Err(err) = fail_start_with_drain(
+        let Err(err) = fail_start_with_drain::<Run>(
             &mut drain_failed,
             "sampler H2D error",
             Err("synStreamSynchronize failed".into()),
@@ -4329,14 +4584,14 @@ mod tests {
         assert!(check_unpoisoned(drain_failed).is_err());
         // Sticky: even if a retry drain succeeds later, fail_start_with_drain keeps poison set
         // AND surfaces an error rather than returning Ok(None) into serve_loop.
-        assert!(fail_start_with_drain(&mut drain_failed, "another error", Ok(())).is_err());
+        assert!(fail_start_with_drain::<Run>(&mut drain_failed, "another error", Ok(())).is_err());
         assert!(drain_failed);
 
         // Sticky `dev.is_undrained()` (e.g. a failed sampler H2D sync on `stage_io`) also forces
         // poison even when a retry `sync_all()` later returns `Ok(())`.
         let mut dev_carried = crate::core::qwen4::drain_poison_next(false, !true);
         assert!(dev_carried);
-        assert!(fail_start_with_drain(&mut dev_carried, "sampler H2D sync failed", Ok(())).is_err());
+        assert!(fail_start_with_drain::<Run>(&mut dev_carried, "sampler H2D sync failed", Ok(())).is_err());
         assert!(dev_carried);
 
         // P2: `--no-cache` or unverified cache entry retains nonresident recipe in `eager`,
@@ -4528,7 +4783,7 @@ mod tests {
         let mut drain_failed = false;
         let seen_poison = std::cell::Cell::new(false);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let drain_res = fail_start_with_drain(&mut drain_failed, "prefill error", Err("sync fail".into()));
+            let drain_res = fail_start_with_drain::<Run>(&mut drain_failed, "prefill error", Err("sync fail".into()));
             seen_poison.set(drain_failed);
             assert!(drain_res.is_err());
             panic!("caller callback unwind");

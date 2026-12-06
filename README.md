@@ -43,6 +43,10 @@ What the engine does today:
   (text and images, without a drafter or with `--draft-model <id>=mtp`), for now. Multi-lane
   loads also serve per-request sampling penalties, `logit_bias`, structured output / grammars,
   and per-token `logprobs` alongside speculative lanes on plain requests.
+  On Qwen4 models a long prompt is prefilled tile by tile beside the other lanes: a lane that
+  decodes keeps stepping (every busy lane gets the same share of the card), and two long
+  prompts share the card tile by tile, so the second one's first token does not wait for the
+  whole first prefill.
 - Several choices per chat completion (`n`, up to `--max-choices`): a greedy request runs once
   and returns that stream as every choice; sampled choice `i` runs with seed + i and equals the
   request sent alone with that seed. With lanes the choices run beside each other and the
