@@ -137,6 +137,30 @@ def lt_ahead_held(waiting: Bool, prefilling: Bool) -> Bool:
 # 5. Laws
 # ============================================================================
 
+# promise: in the laws of this file, an idle turn means `LtIdle{}`.
+# catches: lt_is_idle always `False{}` (every law stated through it would hold for any lt_turn)
+law lt_is_idle_names_idle:
+  {lt_is_idle(LtIdle{}) == True{} : Bool}
+
+def lt_is_idle_names_idle():
+  {==}
+
+# promise: in the laws of this file, a prefill turn means `LtPrefill{}`.
+# catches: lt_is_prefill always `False{}` (every law stated through it would hold for any lt_turn)
+law lt_is_prefill_names_prefill:
+  {lt_is_prefill(LtPrefill{}) == True{} : Bool}
+
+def lt_is_prefill_names_prefill():
+  {==}
+
+# promise: in the laws of this file, a decode turn means `LtDecode{}`.
+# catches: lt_is_decode always `False{}` (every law stated through it would hold for any lt_turn)
+law lt_is_decode_names_decode:
+  {lt_is_decode(LtDecode{}) == True{} : Bool}
+
+def lt_is_decode_names_decode():
+  {==}
+
 # promise: a prefill slice is only run when a lane has prompt tiles left.
 # catches: lt_turn's `False{} True{}` and `True{} False{}` arms swapped (a prefill turn with only decoding lanes)
 law lt_turn_prefill_needs_lane:
@@ -332,6 +356,37 @@ law lt_owed_step_charges_its_time:
 
 def lt_owed_step_charges_its_time(o, s):
   lt_le_sub_add(o, Nat.max(1n, s))
+
+def lt_sub_add_le_max(+o: Nat, +s: Nat) -> {Nat.is_le(Nat.add(Nat.sub(o, s), s), Nat.max(o, s)) == True{} : Bool}:
+  match o s:
+    case 0n 0n:
+      {==}
+    case 0n 1n+sp:
+      L.nat_le_refl(1n+sp)
+    case 1n+op 0n:
+      %Equal.sym(Nat, Nat.add(op, 0n), op, L.nat_add_zero_r(op)) : {Nat.is_le(_, op) == True{} : Bool}
+      L.nat_le_refl(op)
+    case 1n+op 1n+sp:
+      %Equal.sym(Nat, Nat.add(Nat.sub(op, sp), 1n+sp), 1n+Nat.add(Nat.sub(op, sp), sp), L.nat_add_succ_r(Nat.sub(op, sp), sp)) : {Nat.is_le(_, Nat.max(1n+op, 1n+sp)) == True{} : Bool}
+      lt_sub_add_le_max(op, sp)
+
+def lt_sub_one_le_max(+o: Nat) -> {Nat.is_le(Nat.add(Nat.sub(o, 1n), 0n), Nat.max(o, 0n)) == True{} : Bool}:
+  %Equal.sym(Nat, Nat.add(Nat.sub(o, 1n), 0n), Nat.sub(o, 1n), L.nat_add_zero_r(Nat.sub(o, 1n))) : {Nat.is_le(_, Nat.max(o, 0n)) == True{} : Bool}
+  L.nat_le_trans(Nat.sub(o, 1n), o, Nat.max(o, 0n), G.g_nat_sub_le_self(o, 1n), L.nat_max_ge_l(o, 0n))
+
+# promise: a decode step pays all the time it took, so a prefilling lane gets its next slice after no more decode time than is owed (and one step).
+# catches: every step pays one unit whatever it took (`Nat.sub(owed, 1n)`: the debt lasts as many steps as it has units)
+law lt_owed_step_pays_its_time:
+  for +o: Nat
+  for +s: Nat
+  {Nat.is_le(Nat.add(lt_owed_after_step(o, s), s), Nat.max(o, s)) == True{} : Bool}
+
+def lt_owed_step_pays_its_time(o, s):
+  match s:
+    case 0n:
+      lt_sub_one_le_max(o)
+    case 1n+sp:
+      lt_sub_add_le_max(o, 1n+sp)
 
 # promise: of two prefilling lanes, never each goes before the other.
 # catches: the order made non-strict (`Nat.is_lt` replaced by `Nat.is_le`)
