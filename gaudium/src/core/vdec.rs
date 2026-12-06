@@ -358,9 +358,23 @@ mod tests {
             ),
             VdecRoute::VdecCpuFallback
         );
+        // Auto mode keeps baseline JPEG on CPU for Section 7 bit-exactness; explicit Gaudi2
+        // mode opts baseline JPEG into VDEC.
         assert_eq!(
             route_decode(
                 VdecMode::VdecModeAuto,
+                0x1ff,
+                true,
+                VdecCodec::VdecCodecJpegBaseline,
+                1920,
+                1080,
+                jpg_bounds
+            ),
+            VdecRoute::VdecCpuFallback
+        );
+        assert_eq!(
+            route_decode(
+                VdecMode::VdecModeGaudi2,
                 0x1ff,
                 true,
                 VdecCodec::VdecCodecJpegBaseline,
