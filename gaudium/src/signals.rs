@@ -111,9 +111,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reassert_without_install_is_noop_and_flag_starts_clear() {
-        reassert();
-        assert!(!term_flag().load(Ordering::Relaxed) || term_requested());
+    fn the_stop_flag_engines_watch_is_the_one_the_handler_sets() {
+        // `main` hands `term_flag()` to cancellable generation, `on_term_signal` writes
+        // `TERM_FLAG` and `term_requested` reads it: all three must be the same atomic (the test
+        // never sets it, other tests in this process read it)
+        assert!(std::ptr::eq(term_flag(), &TERM_FLAG));
     }
 
     extern "C" fn foreign_handler(_sig: i32) {}
