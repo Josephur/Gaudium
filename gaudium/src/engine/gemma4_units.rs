@@ -387,7 +387,15 @@ impl Gemma4Engine {
                 }
                 self.sync_compute("prefill tile")?;
                 out_addr = self.prefill_io(n_layers - 1).1;
-                self.live.prefill_progress(tl.end());
+                // (the embedding stage of a tile with image rows also gathers its features: the
+                // text model leaves that small read out)
+                let (d, lmax, t) = (&self.dims, self.max_ctx, tl.t);
+                self.live.prefill_tile(
+                    tl.end(),
+                    super::readout::prefill_tile_launches(d),
+                    super::readout::tile_key(t, nch),
+                    || super::readout::prefill_tile(d, lmax, t, nch),
+                );
                 i = next;
                 continue;
             }

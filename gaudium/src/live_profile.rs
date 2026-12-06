@@ -10,7 +10,8 @@
 //! - [`StepTimeline`]: a rolling ~1 s window of decode launches timed on the host clock, turned
 //!   into the `profile` JSON object (step time, launch-outstanding time, idle gap between
 //!   launches, host split, modelled HBM GB/s by kind, modelled step split by phase) and the
-//!   current request's prefill entry.
+//!   current request's prefill entry (running average and a ~1 s window of prefill tiles, both
+//!   split by data kind).
 //!
 //! Timing basis: this engine synchronises every decode launch, so all times are host-clock
 //! intervals around the launch. `dev_ms` is the time from entering the launch call until the
@@ -69,9 +70,8 @@ pub struct TrafficRules {
     /// `0` charges a cache write at the tensor's full size.
     pub kv_positions: u64,
     /// Routed mixture-of-experts graphs: experts one row selects. A stacked expert tensor
-    /// (`..EW12` / `..EW3`, expert axis last) is then charged for at most `rows x experts_per_row`
-    /// of its experts (an upper bound: rows may share experts). `0`: stacked tensors are charged
-    /// in full.
+    /// (`..EW12` / `..EW3`, expert axis last) is then charged for the experts `rows` rows are
+    /// expected to touch ([`expected_expert_share`]). `0`: stacked tensors are charged in full.
     pub experts_per_row: u64,
 }
 
@@ -85,6 +85,19 @@ pub struct Traffic {
     /// GEMM FLOPs per launch by phase.
     pub flops: [f64; 4],
     pub nodes: u64,
+}
+
+/// Share of a stack of `experts` experts that `rows` rows, each selecting `per_row` of them, are
+/// expected to read: `1 - (1 - per_row / experts)^rows`, the expected number of distinct experts
+/// under uniform routing over the stack size. Exact for one row (`per_row / experts`), never above
+/// `rows x per_row / experts` or `1`. Real routing is skewed (rows of one prompt share experts),
+/// so this is still an upper estimate of the experts a tile reads.
+pub fn expected_expert_share(rows: f64, per_row: f64, experts: f64) -> f64 {
+    if experts <= 0.0 || per_row >= experts {
+        return 1.0;
+    }
+    let p = (per_row / experts).max(0.0);
+    (1.0 - (1.0 - p).powf(rows.max(0.0))).min(rows * p).min(1.0)
 }
 
 fn has_layer_prefix(name: &str, c: char) -> bool {
@@ -159,6 +172,8 @@ impl Traffic {
     /// table is read for the pass's rows; a slotted state ring is read one slot at a time and a
     /// checkpoint ring is written one slot per row; an attention cache update writes the pass's
     /// rows (a cache read is charged in full, because a decode step reads the whole bucket); a
+    /// custom TPC gather kernel (`gaudium_*gather*`, e.g. a sparse attention's block gather) reads
+    /// at most as many bytes of an attention cache as it writes into its largest output; a
     /// custom TPC kernel reading a weight table above 64 MiB is charged 16 MiB (it indexes rows);
     /// workspace intermediates are not counted.
     pub fn from_graph(
@@ -200,7 +215,9 @@ impl Traffic {
             let ph = phase_of(node.name, node.guid) as usize;
             let gather = node.guid.starts_with("gather");
             let custom_kernel = node.guid.starts_with("gaudium_");
+            let custom_gather = custom_kernel && node.guid.contains("gather");
             let out0 = node.outputs.first().map_or(0, |t| t.bytes) as f64;
+            let out_max = node.outputs.iter().map(|t| t.bytes).max().unwrap_or(0) as f64;
             let mut seen: Vec<usize> = Vec::with_capacity(node.inputs.len() + node.outputs.len());
             for (i, t) in node.inputs.iter().enumerate() {
                 if !t.persistent || seen.contains(&t.id) {
@@ -225,7 +242,7 @@ impl Traffic {
                 } else if t.name.contains("rope") {
                     by = by * rows.min(last) / last;
                 } else if is_routed_expert {
-                    by = by * (rows * rules.experts_per_row as f64).min(last) / last;
+                    by *= expected_expert_share(rows, rules.experts_per_row as f64, last);
                     expert_scaled = true;
                 } else if (t.name.ends_with("S_in") || t.name.ends_with("cs_in"))
                     && t.dims.len() >= 3
@@ -234,6 +251,10 @@ impl Traffic {
                     by /= last;
                 }
                 let kind = kind_fn(t.name);
+                if custom_gather && kind == Kind::Kv {
+                    // the kernel copies the selected cache rows into its output, nothing more
+                    by = by.min(out_max);
+                }
                 if !expert_scaled && kind == Kind::Weight && custom_kernel && by > INDEXED_TABLE_MIN {
                     // a TPC kernel indexes a large table (candidate rows, codes, scores): it
                     // does not stream it the way a GEMM streams a weight matrix
@@ -356,6 +377,13 @@ fn jnum(v: f64, prec: usize) -> String {
     }
 }
 
+/// Span of the prefill window: the rate is taken over the tiles that finished in about the last
+/// second (at least the last tile, however long it took).
+const PF_WINDOW_S: f64 = 1.0;
+
+/// Running totals of the prefill at one host time: `(t_s, bytes by kind, flops)`.
+type PfMark = (f64, [f64; 4], f64);
+
 /// Rolling window of decode launches plus the request's prefill totals.
 #[derive(Debug, Default)]
 pub struct StepTimeline {
@@ -365,6 +393,11 @@ pub struct StepTimeline {
     pf_bytes: f64,
     pf_flops: f64,
     pf_launches: u64,
+    /// Prefill bytes by data kind so far.
+    pf_kind: [f64; 4],
+    /// Running totals at each finished prefill tile, oldest first; the first is the reference
+    /// mark at or before `PF_WINDOW_S` before the newest.
+    pf_marks: VecDeque<PfMark>,
     last_emit_s: Option<f64>,
     block: String,
 }
@@ -378,11 +411,23 @@ impl StepTimeline {
         self.steps
     }
 
-    /// Adds `launches` prefill launches moving `traffic` in total.
-    pub fn prefill_launches(&mut self, traffic: &Traffic, launches: u64) {
+    /// Adds `launches` prefill launches moving `traffic` in total, finished at host time `t_s`
+    /// (seconds on the reporter's clock). `t0_s` is when the request's prefill began: the window
+    /// measures its first tile from there.
+    pub fn prefill_launches(&mut self, traffic: &Traffic, launches: u64, t_s: f64, t0_s: f64) {
+        if self.pf_marks.is_empty() {
+            self.pf_marks.push_back((t0_s.min(t_s), [0.0; 4], 0.0));
+        }
         self.pf_bytes += traffic.total();
         self.pf_flops += traffic.total_flops();
         self.pf_launches += launches;
+        for (k, slot) in self.pf_kind.iter_mut().enumerate() {
+            *slot += traffic.by_kind(k);
+        }
+        self.pf_marks.push_back((t_s, self.pf_kind, self.pf_flops));
+        while self.pf_marks.len() > 2 && self.pf_marks[1].0 <= t_s - PF_WINDOW_S {
+            self.pf_marks.pop_front();
+        }
     }
 
     /// Updates the running prefill entry: `ms` since the request began.
@@ -552,13 +597,45 @@ impl StepTimeline {
         if self.pf_ms > 0.0 {
             let s = self.pf_ms / 1e3;
             j.push_str(&format!(
-                ",\"prefill\":{{\"ms\":{},\"gb\":{},\"gbps\":{},\"tflops\":{},\"launches\":{}}}",
+                ",\"prefill\":{{\"ms\":{},\"gb\":{},\"gbps\":{},\"tflops\":{},\"launches\":{}",
                 jnum(self.pf_ms, 1),
                 jnum(self.pf_bytes / 1e9, 3),
                 jnum(self.pf_bytes / s / 1e9, 1),
                 jnum(self.pf_flops / s / 1e12, 2),
                 self.pf_launches,
             ));
+            if self.pf_bytes > 0.0 {
+                // running average by data kind (sums to `gbps`)
+                for (k, name) in KIND_NAMES.iter().enumerate() {
+                    j.push_str(&format!(
+                        ",\"{name}_gbps\":{}",
+                        jnum(self.pf_kind[k] / s / 1e9, 1)
+                    ));
+                }
+            }
+            if let (Some(a), Some(b)) = (self.pf_marks.front(), self.pf_marks.back()) {
+                let dt = b.0 - a.0;
+                if self.pf_marks.len() >= 2 && dt > 0.0 {
+                    // the tiles that finished in about the last second
+                    let kb: [f64; 4] = std::array::from_fn(|k| b.1[k] - a.1[k]);
+                    let tot: f64 = kb.iter().sum();
+                    j.push_str(&format!(
+                        ",\"hbm\":{{\"gbps\":{},\"window_ms\":{},\"tiles\":{}",
+                        jnum(tot / dt / 1e9, 1),
+                        jnum(dt * 1e3, 1),
+                        self.pf_marks.len() - 1,
+                    ));
+                    for (k, name) in KIND_NAMES.iter().enumerate() {
+                        j.push_str(&format!(",\"{name}_gbps\":{}", jnum(kb[k] / dt / 1e9, 1)));
+                    }
+                    j.push_str(&format!(
+                        ",\"tflops\":{},\"peak_gbps\":{}}}",
+                        jnum((b.2 - a.2) / dt / 1e12, 2),
+                        jnum(HBM_PEAK_GBPS, 0)
+                    ));
+                }
+            }
+            j.push('}');
         }
         j.push('}');
         self.block = j;
@@ -670,7 +747,7 @@ mod tests {
         let mut tl = StepTimeline::default();
         let mut pf = Traffic::default();
         pf.add(&tr, 10.0);
-        tl.prefill_launches(&pf, 10);
+        tl.prefill_launches(&pf, 10, 9.8, 9.6);
         tl.prefill_done(200.0);
         for i in 0..20u32 {
             tl.add(StepSample {
@@ -801,7 +878,94 @@ mod tests {
             |r: TrafficRules| Traffic::from_graph(&gb, r, &|_| true).by_kind(Kind::Weight as usize);
         assert_eq!(w(rules(1, 0)), full);
         assert_eq!(w(rules(1, 4)), full / 4.0, "4 of 16 experts for one row");
-        assert_eq!(w(rules(8, 4)), full, "never more than the stack");
+        // 8 rows x 4 of 16: 1 - (3/4)^8 of the stack expected, never more than the stack
+        let eight = w(rules(8, 4));
+        assert!((eight / full - (1.0 - 0.75f64.powi(8))).abs() < 1e-9, "{eight}");
+        assert!(w(rules(64, 4)) <= full);
+        // the expected share grows with the rows, stays within rows x per-row, and reaches 1
+        // only when a row selects them all
+        let mut prev = 0.0;
+        for rows in [1.0, 2.0, 7.0, 64.0, 2048.0] {
+            let s = expected_expert_share(rows, 8.0, 256.0);
+            assert!(s > prev && s <= (rows * 8.0 / 256.0).min(1.0) + 1e-12, "{rows}: {s}");
+            prev = s;
+        }
+        assert_eq!(expected_expert_share(3.0, 16.0, 16.0), 1.0);
+    }
+
+    #[test]
+    fn a_custom_gather_reads_only_the_cache_rows_it_copies() {
+        let mut gb = GraphBuilder::new("g_gather");
+        // a 64-chunk cache, of which the kernel gathers 2 x 128 positions per row for 4 rows
+        let k = gb.add_persistent_tensor("L_kcache", SynDataType::Bf16, &[256, 4096, 64]);
+        let v = gb.add_persistent_tensor("L_vcache", SynDataType::Bf16, &[256, 4096, 64]);
+        let sel = gb.add_persistent_tensor("L_qbm", SynDataType::Int32, &[64, 4]);
+        let kg = gb.add_intermediate("L_kg", SynDataType::Bf16, &[256, 256, 4]);
+        let vg = gb.add_intermediate("L_vg", SynDataType::Bf16, &[256, 256, 4]);
+        gb.add_node("gaudium_qsa_gather", "L_qsa_gather", &[k, v, sel], &[kg, vg], &[]);
+        let r = TrafficRules {
+            rows: 4,
+            kv_positions: 4096 * 64,
+            experts_per_row: 0,
+        };
+        let tr = Traffic::from_graph(&gb, r, &|_| false);
+        assert_eq!(tr.by_kind(Kind::Kv as usize), 2.0 * (256 * 256 * 4 * 2) as f64);
+        // a cache smaller than the gather's output is charged at its own size
+        let mut small = GraphBuilder::new("g_gather_small");
+        let k = small.add_persistent_tensor("L_kcache", SynDataType::Bf16, &[256, 64, 1]);
+        let kg = small.add_intermediate("L_kg", SynDataType::Bf16, &[256, 256, 4]);
+        small.add_node("gaudium_qsa_gather", "L_qsa_gather", &[k], &[kg], &[]);
+        let tr = Traffic::from_graph(&small, r, &|_| false);
+        assert_eq!(tr.by_kind(Kind::Kv as usize), (256 * 64 * 2) as f64);
+    }
+
+    fn kind_traffic(w: f64, kv: f64) -> Traffic {
+        let mut tr = Traffic::default();
+        tr.bytes[Phase::Verify as usize][Kind::Weight as usize] = w;
+        tr.bytes[Phase::Verify as usize][Kind::Kv as usize] = kv;
+        tr.read = w + kv;
+        tr
+    }
+
+    #[test]
+    fn prefill_entry_reports_a_one_second_window_and_the_running_average_by_kind() {
+        let mut tl = StepTimeline::default();
+        // request at t = 10 s; tiles of 60 GB weights + 2 GB KV every 50 ms from 10.1 s
+        let tile = kind_traffic(60e9, 2e9);
+        let mut t = 10.1;
+        for _ in 0..40 {
+            tl.prefill_launches(&tile, 43, t, 10.0);
+            t += 0.05;
+        }
+        let now = t - 0.05;
+        tl.prefill_running((now - 10.0) * 1e3);
+        let v = json::parse_json(tl.block(now, "prefill")).unwrap();
+        let p = v.get("prefill").unwrap();
+        let f = |o: &json::JsonValue, k: &str| o.get(k).and_then(|x| x.as_f64()).unwrap();
+        // the running average includes the first 100 ms before the first tile
+        let avg = 40.0 * 62.0 / (now - 10.0);
+        assert!((f(p, "gbps") - avg).abs() < 0.1, "{} vs {avg}", f(p, "gbps"));
+        let kinds: f64 = KIND_NAMES.iter().map(|k| f(p, &format!("{k}_gbps"))).sum();
+        assert!((kinds - f(p, "gbps")).abs() < 0.3);
+        // the window: the tiles of about the last second, at 62 GB / 50 ms
+        let h = p.get("hbm").unwrap();
+        assert!((f(h, "gbps") - 1240.0).abs() < 0.1, "{}", f(h, "gbps"));
+        assert!((f(h, "weights_gbps") - 1200.0).abs() < 0.1);
+        assert!((f(h, "kv_gbps") - 40.0).abs() < 0.1);
+        assert_eq!(f(h, "state_gbps"), 0.0);
+        let w = f(h, "window_ms");
+        assert!((1000.0..1100.0).contains(&w), "window {w} ms");
+        assert_eq!(f(h, "peak_gbps"), HBM_PEAK_GBPS);
+        // a tile longer than the window: the rate is that tile's alone
+        let mut slow = StepTimeline::default();
+        slow.prefill_launches(&tile, 43, 3.0, 0.0);
+        slow.prefill_launches(&kind_traffic(30e9, 0.0), 43, 13.0, 0.0);
+        slow.prefill_running(13e3);
+        let v = json::parse_json(slow.block(13.0, "prefill")).unwrap();
+        let h = v.get("prefill").unwrap().get("hbm").unwrap();
+        assert!((f(h, "gbps") - 3.0).abs() < 1e-9);
+        assert!((f(h, "window_ms") - 10_000.0).abs() < 1e-6);
+        assert_eq!(f(h, "tiles"), 1.0);
     }
 
     #[test]

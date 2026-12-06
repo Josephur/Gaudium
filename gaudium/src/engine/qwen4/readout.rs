@@ -17,9 +17,12 @@ use crate::live_profile::{Kind, Traffic, TrafficRules};
 use crate::model_spec::ModelSpec;
 use crate::synapse::graph::GraphBuilder;
 
-/// The data kind of a tensor, by where the engine plans it.
+/// The data kind of a tensor, by where the engine plans it. The per-layer prefill recipes name a
+/// layer's tensors generically (`L_<suffix>`, bound to every layer): they are classed as layer
+/// 0's tensor of the same suffix.
 fn kind(name: &str) -> Kind {
-    match classify(name) {
+    let generic = name.strip_prefix("L_").map(|sfx| format!("L0_{sfx}"));
+    match classify(generic.as_deref().unwrap_or(name)) {
         BufKind::Weight => Kind::Weight,
         BufKind::Kv => Kind::Kv,
         BufKind::Pair { .. } | BufKind::Ckpt => Kind::State,
@@ -48,9 +51,10 @@ pub(super) fn step_key(rows: u64, speculative: bool) -> u64 {
     (rows << 1) | u64::from(speculative)
 }
 
-/// Key of a prefill tile of `t` rows, with or without the drafter's taps and context pass.
-pub(super) fn tile_key(t: u64, drafter: bool) -> u64 {
-    (t << 1) | u64::from(drafter)
+/// Key of a prefill tile of `t` rows whose attention runs over `nch` cache chunks, with or
+/// without the drafter's taps and context pass.
+pub(super) fn tile_key(t: u64, nch: u64, drafter: bool) -> u64 {
+    (nch << 24) | (t << 1) | u64::from(drafter)
 }
 
 /// One `K = 0` decode launch.
