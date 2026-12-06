@@ -199,7 +199,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
           </select></label>`
           : methods.length === 1 || defaultMethodName ? html`<span class="badge" title="The only speculative method this model's engine runs">${methodInfo(methods[0] || defaultMethodName).label}</span>` : null}
         ${methodPlan ? html`<span class="greedy-chip" title=${methodPlan.kind === 'greedy'
-          ? `${methodInfo(methodPlan.method).label} is greedy-only: these requests run it at temperature 0 (greedy). Set a temperature to sample (then on ${methodInfo(methodPlan.used || 'adaptive').label}), or pick MTP adaptive.`
+          ? `${methodInfo(methodPlan.method).label} is greedy-only: these requests run it at temperature 0 (greedy). Set a positive temperature to use the engine’s sampled method.`
           : `${methodInfo(methodPlan.method).label} is greedy-only and the temperature is set to ${settings.temperature}: these requests sample with ${methodInfo(methodPlan.used).label} instead. Clear the temperature (or set 0) to run ${methodInfo(methodPlan.method).label}.`}>${methodPlan.kind === 'greedy' ? 'greedy' : `sampled: ${methodInfo(methodPlan.used).label}`}</span>` : null}
         ${toolCount ? html`<span class="badge" title="Tools offered to the model"><${Icon} name="tool" />${toolCount}</span>` : null}
         <span class="grow"></span>

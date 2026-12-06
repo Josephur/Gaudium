@@ -16,7 +16,8 @@ import { McpClient, toOpenAiTools, mcpToolEnabled, BUILTIN, isNetworkError, conn
 import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, forkAssistant, titleFrom, toApiMessages, uid,
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, SUMMARY_PREFILL } from './lib/tree.js';
 import { forkPrefixForToken } from './lib/xray.js';
-import { finalStats, methodInfo, greedyOnly, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
+import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
+import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit } from './lib/model.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
@@ -167,43 +168,36 @@ function bump() { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; 
 function predictedGreedy(snap) {
   const p = S().props; const def = p && p.default_generation_settings && p.default_generation_settings.params;
   const t = snap.temperature === '' || snap.temperature == null ? (def ? def.temperature : 1) : Number(snap.temperature);
-  return !(t > 0);
+  return t <= 0;
 }
 // the engine's methods and precision: from its live state (they exist once it has started), else from the hello
 function engineInfo() {
   const s = S(); const i = (s.engine && s.engine.info) || {}; const h = s.hello || {}; const hm = h.methods || {};
-  return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', loaded: i.methods || hm.loaded || '', precision: i.precision || h.precision || '' };
+  return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', greedyOnly: i.greedy_only ?? hm.greedy_only, precision: i.precision || h.precision || '' };
 }
 // The methods the loaded engine runs, or null while it has not said. A saved method the engine does not run (picked on
 // another model: DSpine on the 27B, then Flash-Next loaded) is treated as unset, so it is never listed or sent; the saved
 // choice itself stays, and comes back when a model that runs it is loaded.
-function loadedMethods() {
-  const l = engineInfo().loaded;
-  return l ? [...new Set(String(l).replace(/\(.*?\)/g, '').split(/[\s,/]+/).filter(Boolean))] : null;
+function loadedMethods(settings) {
+  return advertisedMethods(engineInfo(), predictedGreedy(settings));
 }
 function effSettings(s) {
   if (!s) return s;
   const effort = effortFor(s.effort, effortLevels(S().props));   // only a level the model's template has
   if (effort !== s.effort) s = { ...s, effort };
   if (!s.method || s.method === 'default') return s;
-  const l = loadedMethods();
-  return l && !l.includes(s.method) ? { ...s, method: 'default' } : s;
+  const l = loadedMethods(s);
+  return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
 }
 // A greedy-only method picked while the request would sample (docs/ui.md 3.1). The engine refuses that, so:
-// - temperature left empty (the server's default, T 1.0): picking the method is the choice, the request runs it greedy
+// - temperature left empty: picking the method is the choice, the request runs it greedy
 //   (temperature 0), with a "greedy" chip;
-// - an explicit temperature > 0: sampling is the choice, the server runs the sampled default instead
-//   (gaudium.method_fallback), with a "sampled: MTP adaptive" chip.
+// - an explicit temperature > 0: sampling is the choice, the UI sends the sampled default instead, with a chip naming the sampled method.
 // The readout says which, from the send on. null: nothing to say.
 function methodPlan(s) {
   s = effSettings(s);
-  if (!s || !s.method || s.method === 'default') return null;
-  const h = S().hello; const list = h && h.methods && h.methods.greedy_only;
-  if (!greedyOnly(s.method, list) || predictedGreedy(s)) return null;
-  if (s.temperature === '' || s.temperature == null) return { kind: 'greedy', method: s.method };
-  return { kind: 'fallback', method: s.method, used: engineInfo().sampled || 'adaptive' };
+  return methodPlanFor(s, engineInfo(), predictedGreedy(s));
 }
-const forcedGreedy = (s) => { const p = methodPlan(s); return !!(p && p.kind === 'greedy'); };
 // the settings a request is built from: temperature 0 when the plan is greedy
 // (interactive interfaces are declared only to a server that offers them: it refuses the declaration otherwise)
 const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabled);
@@ -215,7 +209,7 @@ function sendSettings() {
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
-  return forcedGreedy(s) ? { ...s, temperature: 0 } : s;
+  return requestMethodSettings(s, methodPlan(s));
 }
 function defaultMethod(snap) {
   const e = engineInfo(); const g = snap && snap.greedy != null ? snap.greedy : predictedGreedy(snap || {});
@@ -227,6 +221,7 @@ function requestSnapshot() {
   const plan = methodPlan(s);
   if (plan) snap.methodPlan = plan;
   if (plan && plan.kind === 'greedy') { snap.forcedGreedy = true; snap.temperature = 0; }
+  if (plan && plan.kind === 'fallback') snap.method = plan.used;
   snap.greedy = predictedGreedy(snap);
   return snap;
 }
@@ -798,13 +793,8 @@ export function App() {
   const desc = useMemo(() => modelDesc(s.hello, s.engine), [s.hello, s.engine && s.engine.info]);
   setDfName(dfFamilyName(desc));   // the df family's name in every method label below (DFlash or DFlash2: the drafter this engine loaded)
   const precision = precisionShort(desc, ei.precision);
-  // only what the loaded engine runs; before it reports, the saved choice stays listed so the picker keeps its value
-  const methods = useMemo(() => {
-    const l = loadedMethods();
-    if (l) return l;
-    return s.settings.method && s.settings.method !== 'default' ? [s.settings.method] : [];
-  }, [ei.loaded, s.settings.method]);
-  const effSet = useMemo(() => effSettings(s.settings), [s.settings, ei.loaded, s.props]);
+  const methods = loadedMethods(s.settings) || [];
+  const effSet = effSettings(s.settings);
   const efforts = useMemo(() => effortLevels(s.props), [s.props]);
   const vision = !s.props || !s.props.modalities || s.props.modalities.vision !== false;
   const audio = !!(s.props && s.props.modalities && s.props.modalities.audio);   // only when the server advertises audio support
@@ -880,7 +870,7 @@ export function App() {
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
       <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
-        greedyOnlyList=${(s.hello && s.hello.methods && s.hello.methods.greedy_only) || null} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
+        greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
       </div>
@@ -896,7 +886,7 @@ export function App() {
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
         greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}
-        greedyOnlyList=${(s.hello && s.hello.methods && s.hello.methods.greedy_only) || null}
+        greedyOnlyList=${ei.greedyOnly}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}

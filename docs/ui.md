@@ -34,16 +34,14 @@ Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ 
 
 ### 3.1 The speculative method
 
-The method picker lists the methods the loaded engine runs (`hello.methods`, `server.md` 7.4) and sends the
-choice as `gaudium_method`. Some methods run greedy only (`methods.greedy_only`); picking one while the
-request would sample:
+The method picker uses the greedy and sampled method IDs from `hello.methods` (see `server.md` 7.4).
+Each ID is sent intact as `gaudium_method`, including any commas in its draft-width list.
+At temperature 0 only the greedy method is available. Picking a greedy-only method while the request would sample:
 
 - with the temperature left empty (the server's default is to sample): the request is sent at
   temperature 0 and a `greedy` chip says so;
-- with a temperature above 0 set by hand: the request still names the greedy-only method, and the
-  server refuses it with a 400 (the method is not available for a sampled request). The
-  `sampled: <method>` chip shown in that case names the method a sampled request runs; pick
-  `default` in the method picker to sample with it.
+- with a temperature above 0 set by hand: the request uses the engine’s sampled method. The
+  `sampled: <method>` chip names it. Set the temperature to 0 to run the selected greedy method.
 
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
