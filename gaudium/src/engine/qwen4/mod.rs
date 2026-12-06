@@ -6339,6 +6339,34 @@ mod tests {
         }
     }
 
+    /// The masked prefill softmax skips the mask for the very rows the block selection writes
+    /// none for: a row just past the budget (the budget's blocks and a tail) is dense for both.
+    /// With the softmax's limit at the budget those rows read mask words nobody wrote.
+    #[test]
+    fn chunked_prefill_softmax_is_dense_where_the_selection_writes_no_mask() {
+        let spec = spec_35b();
+        let q4 = spec.qwen4.as_ref().unwrap();
+        let (budget, ratio) = (q4.indexer_budget, q4.indexer_compress_ratio);
+        let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        for nch in [1u64, 2, 4] {
+            let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, nch * KV_CHUNK, nch, false, &[]);
+            let sel = g.node_params("L_qsa_select").expect("the block selection node");
+            let nblk = u64::from(word(sel, 2));
+            assert_eq!(nblk, crate::core::qwen4::qsa_partition(budget, ratio).0);
+            for c in 0..nch {
+                let soft = g
+                    .node_params(&format!("L_c{c}_qsa_soft"))
+                    .unwrap_or_else(|| panic!("the softmax node of chunk {c}"));
+                let qfull = u64::from(word(soft, 6));
+                // every visible length up to past the budget: no mask read where none is written
+                for n in 0..=budget + 4 * ratio {
+                    let mask_written = crate::core::qwen4::qsa_partition(n, ratio).0 > nblk;
+                    assert_eq!(n > qfull, mask_written, "C={nch} chunk {c}: a row that sees {n} positions");
+                }
+            }
+        }
+    }
+
     #[test]
     fn resolve_q4_precision_enforces_verified_policy() {
         let nanos = std::time::SystemTime::now()

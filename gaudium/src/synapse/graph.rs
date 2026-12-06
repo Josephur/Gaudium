@@ -479,6 +479,12 @@ impl GraphBuilder {
             .sum()
     }
 
+    /// The parameter bytes of node `name` (tests of what a graph hands a kernel).
+    #[cfg(test)]
+    pub fn node_params(&self, name: &str) -> Option<&[u8]> {
+        self.nodes.iter().find(|n| n.name == name).map(|n| n.params.as_slice())
+    }
+
     /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
     /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
     pub fn node_io_views(&self) -> Vec<NodeIoView<'_>> {

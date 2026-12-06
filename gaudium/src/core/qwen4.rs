@@ -14,7 +14,8 @@ use crate::verified::{
     q4_mtp_slack_rows, q4_pin_k_admitted, q4_ple_advance, q4_ple_batch_bytes, q4_ple_bounds_ok,
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
-    q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dims_valid, q4_qsa_gather_slots,
+    q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
+    q4_qsa_dims_valid, q4_qsa_gather_slots,
     q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
@@ -101,6 +102,13 @@ pub fn qsa_partition(valid_tokens: u64, compress_ratio: u64) -> (u64, u64) {
         q4_qsa_complete_groups(valid_tokens, compress_ratio),
         q4_qsa_tail_len(valid_tokens, compress_ratio),
     )
+}
+
+/// The most positions a query row may see and still run dense in the masked prefill softmax
+/// (its `qfull`): the rows for which the block selection writes no mask, those whose complete
+/// blocks all fit the budget's.
+pub fn qsa_dense_limit(budget: u64, compress_ratio: u64) -> u64 {
+    q4_qsa_dense_limit(budget, compress_ratio)
 }
 
 /// Returns `true` iff the visible causal prefix exceeds the QSA token budget and requires sparse pruning.
@@ -452,6 +460,23 @@ mod tests {
         assert_eq!(active_ctx_rows(12, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 32_768), 32_768);
         assert_eq!(active_ctx_rows(u64::MAX, 4096, 0), 1);
+    }
+
+    #[test]
+    fn qsa_dense_limit_is_the_selection_kernels_rule() {
+        // today's model: a budget of 2048 positions in blocks of 4
+        assert_eq!(qsa_dense_limit(2048, 4), 2051);
+        // `gaudium_qsa_select` writes no mask for a row that sees `n` positions iff its complete
+        // blocks fit the budget's (`nb <= nblk`); the softmax reads a mask iff `n > qfull`
+        for (budget, ratio) in [(2048u64, 4u64), (2048, 1), (8, 4), (4, 4), (12, 3), (4096, 8)] {
+            let nblk = qsa_partition(budget, ratio).0;
+            let limit = qsa_dense_limit(budget, ratio);
+            assert!(limit >= budget);
+            for n in 0..=budget + 4 * ratio {
+                let no_mask_written = qsa_partition(n, ratio).0 <= nblk;
+                assert_eq!(n <= limit, no_mask_written, "budget {budget} ratio {ratio} n {n}");
+            }
+        }
     }
 
     #[test]
