@@ -15,7 +15,8 @@ use crate::verified::{
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
-    q4_qsa_dims_valid, q4_qsa_gather_row_bytes, q4_qsa_gather_slots, q4_qsa_gather_subtile,
+    q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
+    q4_qsa_gather_span, q4_qsa_gather_subtile,
     q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
@@ -79,8 +80,8 @@ pub fn qsa_gather_slots_checked(nblk: u64) -> Option<u64> {
     q4_qsa_gather_slots(nblk)
 }
 
-/// Verified conservative per-row byte footprint of one gathered-QSA sub-tile across all twelve
-/// ABI-fixed intermediate tensors (`None` on `u64` overflow).
+/// Verified conservative per-row byte footprint of one gathered-QSA sub-tile: the twelve kernel
+/// intermediates reused per sub-tile (`None` on `u64` overflow).
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_gather_row_bytes_checked(
     dh: u64,
@@ -99,6 +100,19 @@ pub fn qsa_gather_row_bytes_checked(
 /// intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte workspace budget.
 pub fn qsa_gather_subtile(t: u64, row_bytes: u64, ws_budget: u64) -> u64 {
     q4_qsa_gather_subtile(t, row_bytes, ws_budget)
+}
+
+/// Verified per-row bytes a gathered-QSA graph sizes its sub-tiles from: its own `row_bytes`,
+/// raised to `plan_row_bytes` of the graph the sealed shared workspace was planned with, so a
+/// narrower active-context bucket never takes wider sub-tiles than the planned graph.
+pub fn qsa_gather_plan_row_bytes(row_bytes: u64, plan_row_bytes: u64) -> u64 {
+    q4_qsa_gather_plan_row_bytes(row_bytes, plan_row_bytes)
+}
+
+/// Verified rows of the gathered-QSA sub-tile starting at row `off` of a `t`-row tile cut into
+/// sub-tiles of at most `sub` rows (spans start at 0 and partition `[0, t)`).
+pub fn qsa_gather_span(t: u64, sub: u64, off: u64) -> u64 {
+    q4_qsa_gather_span(t, sub, off)
 }
 
 /// Validates Qwen Sparse Attention (QSA) indexer dimensions.
