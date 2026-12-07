@@ -6166,6 +6166,36 @@ bda193789ce4a897  vs_untraced_fork_fails  law vs_untraced_fork_fails : for b : B
 # promise vs_valid_row_passes: a row whose identity, semantic, after-image, and process-exit checks all passed receives a passing verdict.
 39607fb278eec494  vs_valid_suite_passes  law vs_valid_suite_passes : for + n_m1 : Nat { vs_suite_ok ( 1n + n_m1 , 1n + n_m1 , True { } ) == True { } : Bool }
 # promise vs_valid_suite_passes: a non-empty suite in which every selected row ran and passed receives a passing verdict.
+f5434bb06737cf22  wait_busy_spins_at_start  law wait_busy_spins_at_start : for + more : Nat { wait_after_poll ( PollBusy { } , 0n , 1n + more ) == WaitAgain { } : WaitNext }
+# promise wait_busy_spins_at_start: A busy poll at the start of a wait that has a budget polls again.
+272b5eac3bde8ee4  wait_fault_blocks  law wait_fault_blocks : for + spent : Nat for + budget : Nat { wait_after_poll ( PollFault { } , spent , budget ) == WaitBlock { } : WaitNext }
+# promise wait_fault_blocks: A query that fails ends the spin, and the blocking wait reports the device.
+# harm wait_fault_blocks: a failing query would be called again and again while the device's failure waits to be reported.
+bf58057b82f992c1  wait_polls_needs_query  law wait_polls_needs_query : for + budget : Nat for undrained : Bool { wait_polls ( budget , False { } , undrained ) == False { } : Bool }
+# promise wait_polls_needs_query: A wait never polls when the runtime lacks the query call.
+# harm wait_polls_needs_query: the shell would call a function the runtime does not have.
+f34ad8927b0d2321  wait_polls_never_undrained  law wait_polls_never_undrained : for + budget : Nat for can_query : Bool { wait_polls ( budget , can_query , True { } ) == False { } : Bool }
+# promise wait_polls_never_undrained: A wait of a device whose drain is unconfirmed never polls.
+# harm wait_polls_never_undrained: every later wait of a failed device would spin for its whole budget before the blocking wait reports the failure again.
+d446203f1f04876a  wait_polls_off_never  law wait_polls_off_never : for can_query : Bool for undrained : Bool { wait_polls ( 0n , can_query , undrained ) == False { } : Bool }
+# promise wait_polls_off_never: With a budget of zero no wait polls.
+# harm wait_polls_off_never: the default mode would no longer be the blocking wait alone.
+bf37d7d9d957c09c  wait_polls_when_free  law wait_polls_when_free : for + more : Nat { wait_polls ( 1n + more , True { } , False { } ) == True { } : Bool }
+# promise wait_polls_when_free: With a budget, the query call and a drained device, a wait polls.
+114baaef6f950bf0  wait_ready_blocks  law wait_ready_blocks : for + spent : Nat for + budget : Nat { wait_after_poll ( PollReady { } , spent , budget ) == WaitBlock { } : WaitNext }
+# promise wait_ready_blocks: A poll that says the work has finished ends the spin.
+# harm wait_ready_blocks: a finished step would be waited for until the end of the budget, later than the blocking wait alone.
+c19a961bd5bdb168  wait_spin_budget_capped  law wait_spin_budget_capped : for + asked : Nat { Nat.is_le ( wait_spin_budget ( asked ) , wait_spin_cap_us ( ) ) == True { } : Bool }
+# promise wait_spin_budget_capped: A wait never spins for longer than the cap, whatever budget was asked for.
+# harm wait_spin_budget_capped: a wait of a stalled device would burn a core for as long as the option says before the blocking wait can report the stall.
+caa7d45804a5e254  wait_spin_budget_kept_on  law wait_spin_budget_kept_on : for + more : Nat { Nat.is_eq ( wait_spin_budget ( 1n + more ) , 0n ) == False { } : Bool }
+# promise wait_spin_budget_kept_on: A budget that was asked for is never turned into no budget.
+99e697e766c3f8f0  wait_spin_budget_within_asked  law wait_spin_budget_within_asked : for + asked : Nat { Nat.is_le ( wait_spin_budget ( asked ) , asked ) == True { } : Bool }
+# promise wait_spin_budget_within_asked: A wait never spins for longer than was asked for, so a budget of zero stays zero.
+# harm wait_spin_budget_within_asked: the mode would spin with the option off or spin longer than the operator allowed.
+7f1c127b0aa3c03f  wait_spin_ends_at_budget  law wait_spin_ends_at_budget : for poll : WaitPoll for + budget : Nat for over : Nat { wait_after_poll ( poll , Nat.add ( budget , over ) , budget ) == WaitBlock { } : WaitNext }
+# promise wait_spin_ends_at_budget: A wait that has spun for its budget goes to the blocking wait, whatever the poll said.
+# harm wait_spin_ends_at_budget: a wait of a stalled or reset device would spin for ever, and the failure the blocking wait reports would never surface.
 ba31aa6c874875b7  wave_lag_follows_lead  law wave_lag_follows_lead : for m : Nat for h : Nat for + p : Nat { Nat.is_lt ( wave_step ( m , False { } , h , p ) , wave_step ( m , True { } , h , p ) ) == True { } : Bool }
 976317570747274f  wave_next_pair_follows  law wave_next_pair_follows : for m : Nat for h : Nat for + q : Nat { Nat.is_lt ( wave_step ( m , True { } , h , 1n + 1n + q ) , wave_step ( 1n + m , False { } , h , 1n + 1n + q ) ) == True { } : Bool }
 cad96b9f02ba842e  wave_off_runs_no_tile  law wave_off_runs_no_tile : for n : Nat { wave_tiles ( n , False { } ) == 0n : Nat }
