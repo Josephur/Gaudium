@@ -5111,9 +5111,42 @@ b4811ebe269a135d  q4_qsa_partition_conserved  law q4_qsa_partition_conserved : f
 80a46e9089a41b7b  q4_qsa_proj_dim_within  law q4_qsa_proj_dim_within : for + n : Nat for + k : Nat for + d : Nat { Nat.is_le ( q4_qsa_proj_dim ( n , k , d ) , Nat.mul ( Nat.add ( n , k ) , d ) ) == True { } : Bool }
 # promise q4_qsa_proj_dim_within: the QSA indexer projection width never exceeds (n_heads + kv_heads) * head_dim.
 # harm q4_qsa_proj_dim_within: a wider projection would no longer match the checkpoint's index_qk_proj shape and would waste HBM.
+ac1e8dce1bbea815  q4_qsa_qb_row_head  law q4_qsa_qb_row_head : for + tp : Nat for + off : Nat for + h : Nat for + r : Nat for hr : { Nat.is_lt ( Nat.add ( off , r ) , 1n + tp ) == True { } : Bool } { Nat.div ( q4_qsa_qb_row ( 1n + tp , off , h , r ) , 1n + tp ) == h : Nat }
+# promise q4_qsa_qb_row_head: a head-outer query block row is read back as the query head it was written for.
+# harm q4_qsa_qb_row_head: a sub-tile would attend with another head's query, silently changing every token after it.
+db94cff6c5305c4c  q4_qsa_qb_row_in_block  law q4_qsa_qb_row_in_block : for + gq : Nat for + t : Nat for + off : Nat for + h : Nat for + r : Nat for hh : { Nat.is_lt ( h , gq ) == True { } : Bool } for hr : { Nat.is_lt ( Nat.add ( off , r ) , t ) == True { } : Bool } { Nat.is_lt ( q4_qsa_qb_row ( t , off , h , r ) , q4_qsa_qb_rows ( gq , t ) ) == True { } : Bool }
+# promise q4_qsa_qb_row_in_block: every query head and row of a head-outer query block lands on a row inside the block.
+# harm q4_qsa_qb_row_in_block: a sub-tile query row past the block reads another layer's data or past the qb tensor.
+ec923000e0caeb0e  q4_qsa_qb_row_in_head  law q4_qsa_qb_row_in_head : for + tp : Nat for + off : Nat for + h : Nat for + r : Nat for hr : { Nat.is_lt ( Nat.add ( off , r ) , 1n + tp ) == True { } : Bool } { Nat.mod ( q4_qsa_qb_row ( 1n + tp , off , h , r ) , 1n + tp ) == Nat.add ( off , r ) : Nat }
+# promise q4_qsa_qb_row_in_head: a head-outer query block row is read back as the tile row it was written for.
+# harm q4_qsa_qb_row_in_head: a sub-tile would attend with another token's query, silently changing the output.
+1b9676ee18f1143b  q4_qsa_qb_row_onto  law q4_qsa_qb_row_onto : for + tp : Nat for + j : Nat { q4_qsa_qb_row ( 1n + tp , 0n , Nat.div ( j , 1n + tp ) , Nat.mod ( j , 1n + tp ) ) == j : Nat }
+# promise q4_qsa_qb_row_onto: every row of a head-outer query block is the row of some query head and tile row.
+# harm q4_qsa_qb_row_onto: a block row no head and row maps to is a sub-tile query never copied from its parent.
+871151ef8ea8c91a  q4_qsa_qb_rows_tight  law q4_qsa_qb_rows_tight : for + gq : Nat for + tp : Nat for + j : Nat for hj : { Nat.is_lt ( j , q4_qsa_qb_rows ( gq , 1n + tp ) ) == True { } : Bool } { Nat.is_lt ( Nat.div ( j , 1n + tp ) , gq ) == True { } : Bool }
+# promise q4_qsa_qb_rows_tight: every row of a head-outer query block belongs to one of its query heads.
+# harm q4_qsa_qb_rows_tight: rows past the last head make the sub-tile block larger than its parent's share, so the view reshape mismatches.
+9e6b64771cada0e6  q4_qsa_qb_view_part_row  law q4_qsa_qb_view_part_row : for + gq : Nat for + w : Nat for + h : Nat for + r : Nat { q4_dense_row ( q4_qsa_qb_view_inner ( gq , w ) , r , h ) == q4_qsa_qb_row ( w , 0n , h , r ) : Nat }
+# promise q4_qsa_qb_view_part_row: a sub-tile span's query part, viewed back as a head-outer block of its own rows, holds each head and span row at the row the sub-tile kernels read.
+# harm q4_qsa_qb_view_part_row: a part whose merged rows are not head-outer over the span hands qsa_gather another head's or row's query.
+336848ac3b417896  q4_qsa_qb_view_row  law q4_qsa_qb_view_row : for + gq : Nat for + t : Nat for + off : Nat for + h : Nat for + r : Nat { q4_dense_row ( q4_qsa_qb_view_inner ( gq , t ) , Nat.add ( off , r ) , h ) == q4_qsa_qb_row ( t , off , h , r ) : Nat }
+# promise q4_qsa_qb_view_row: the parent query view's (tile row, head) element is the head-outer qb row of that head and tile row.
+# harm q4_qsa_qb_view_row: a view with its axes swapped splits qb across heads instead of tile rows, so a sub-tile attends with other tokens' queries.
+5f93bc54cdf01676  q4_qsa_qb_view_size  law q4_qsa_qb_view_size : for + gq : Nat for + t : Nat { Nat.mul ( q4_qsa_qb_view_inner ( gq , t ) , q4_qsa_qb_view_outer ( gq , t ) ) == q4_qsa_qb_rows ( gq , t ) : Nat }
+# promise q4_qsa_qb_view_size: the 4-D query view holds exactly the rows of the head-outer block it reshapes.
+# harm q4_qsa_qb_view_size: a view with more or fewer rows than the block is a reshape Synapse refuses or one that reads past qb.
 3e50269626d3d86f  q4_qsa_rotary_overflow_rejected  law q4_qsa_rotary_overflow_rejected : for + nh : Nat for + nkv : Nat for + hd : Nat for + extra : Nat for + b : Nat for + cr : Nat { q4_qsa_dims_valid ( nh , nkv , hd , Nat.add ( hd , 1n + extra ) , b , cr ) == False { } : Bool }
 # promise q4_qsa_rotary_overflow_rejected: QSA configs where rotary_dim exceeds indexer head_dim are always rejected.
 # harm q4_qsa_rotary_overflow_rejected: applying partial RoPE wider than the indexer head would read and write past the head buffer.
+dc012654225d7af9  q4_qsa_span_cols_contiguous  law q4_qsa_span_cols_contiguous : for + n : Nat for + off : Nat for + w : Nat { Nat.add ( q4_qsa_span_cols ( n , off ) , q4_qsa_span_cols ( n , w ) ) == q4_qsa_span_cols ( n , Nat.add ( off , w ) ) : Nat }
+# promise q4_qsa_span_cols_contiguous: the columns before a row-outer span plus its own columns end exactly where the next span starts.
+# harm q4_qsa_span_cols_contiguous: a gap or overlap between split parts hands a sub-tile another row's indexer queries or gate.
+edc995cc1243d82d  q4_qsa_span_cols_in_tile  law q4_qsa_span_cols_in_tile : for + n : Nat for + t : Nat for + off : Nat for + w : Nat for hs : { Nat.is_le ( Nat.add ( off , w ) , t ) == True { } : Bool } { Nat.is_le ( Nat.add ( q4_qsa_span_cols ( n , off ) , q4_qsa_span_cols ( n , w ) ) , q4_qsa_span_cols ( n , t ) ) == True { } : Bool }
+# promise q4_qsa_span_cols_in_tile: a row-outer span that ends inside the tile ends inside the tile's columns.
+# harm q4_qsa_span_cols_in_tile: a split part past the parent's columns reads past qi or qg.
+00130201850fb5e4  q4_qsa_span_cols_row  law q4_qsa_span_cols_row : for + n : Nat { q4_qsa_span_cols ( n , 1n ) == n : Nat }
+# promise q4_qsa_span_cols_row: one row of a row-outer tensor is exactly its per-row columns.
+# harm q4_qsa_span_cols_row: a part width that is not n columns per row splits qi across indexer heads of different rows.
 725a1a3fda620eeb  q4_qsa_sparse_above_budget  law q4_qsa_sparse_above_budget : for + b : Nat for + extra : Nat { q4_qsa_use_sparse ( Nat.add ( b , 1n + extra ) , b ) == True { } : Bool }
 # promise q4_qsa_sparse_above_budget: QSA enables sparse selection as soon as the visible prefix exceeds the token budget.
 # harm q4_qsa_sparse_above_budget: failing to switch to sparse mode past budget would degrade long-context attention to O(N) and diverge from Qwen4.
