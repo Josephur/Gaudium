@@ -129,8 +129,8 @@ fn print_usage() {
          \x20                       names them. Opt-in (default: the layer starts and the environment\n\
          \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
          \x20                       rows) inherit the setting\n\
-         \x20 --busy-wait <us>      Opt-in (default: 0, off). Every wait for the card first polls\n\
-         \x20                       the runtime's query call, which reads the completion counter\n\
+         \x20 --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step\n\
+         \x20                       first poll the runtime's query call, which reads the counter\n\
          \x20                       the driver maps into the process and never sleeps, for up to\n\
          \x20                       <us> microseconds (at most 250000), then calls the blocking wait\n\
          \x20                       as without the option. The blocking wait returns at once when\n\
@@ -145,7 +145,9 @@ fn print_usage() {
          \x20                       option makes decode slower. Measured with that: 0.4 to 1.3 %\n\
          \x20                       more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain\n\
          \x20                       K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and\n\
-         \x20                       speculative loops (docs/measurements/busy-wait/)\n\
+         \x20                       speculative loops (docs/measurements/busy-wait/). Teardown\n\
+         \x20                       drains, transfer-ring drops and MoE expert-slot waits always\n\
+         \x20                       block\n\
          \x20 --flight-recorder <file>\n\
          \x20                       Diagnostic, opt-in (default: off). While the card is open, one\n\
          \x20                       engine thread maps the compute sync manager's objects read-only\n\

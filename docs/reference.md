@@ -100,8 +100,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
-  --busy-wait <us>      Opt-in (default: 0, off). Every wait for the card first polls
-                        the runtime's query call, which reads the completion counter
+  --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
+                        first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
                         <us> microseconds (at most 250000), then calls the blocking wait
                         as without the option. The blocking wait returns at once when
@@ -116,7 +116,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         option makes decode slower. Measured with that: 0.4 to 1.3 %
                         more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain
                         K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and
-                        speculative loops (docs/measurements/busy-wait/)
+                        speculative loops (docs/measurements/busy-wait/). Teardown
+                        drains, transfer-ring drops and MoE expert-slot waits always
+                        block
   --flight-recorder <file>
                         Diagnostic, opt-in (default: off). While the card is open, one
                         engine thread maps the compute sync manager's objects read-only
