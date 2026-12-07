@@ -1,0 +1,32 @@
+run,model,path,streams,sampling,method,runtime_log,busy_wait_us,blocking_tok_s,busy_wait_tok_s,delta_pct,blocking_cores,busy_wait_cores,tokens,streams_compared,tokens_compared
+pilot,Qwen3.8-27B FP8,enqueue-ahead K=0,1,greedy,K=0 FP8 greedy,default,50000,67.7,67.64,-0.09,0.04,1.0,equal,3,768
+pilot,Qwen3.8-27B FP8,enqueue-ahead K=0,1,sampled,K=0 FP8 T=0.80,default,50000,66.57,66.45,-0.19,0.04,1.0,equal,3,768
+pilot,Qwen3.8-27B FP8,plain K=0 loop,1,greedy,K=0 FP8 greedy,default,50000,66.16,65.82,-0.51,0.04,1.0,equal,3,768
+pilot,Qwen3.8-27B FP8,plain K=0 loop,1,sampled,K=0 FP8 T=0.80,default,50000,65.48,64.72,-1.15,0.04,1.0,equal,3,768
+full,Gemma 4 31B FP8,K=0,1,greedy,K=0 FP8 greedy,default,50000,52.28,52.09,-0.37,0.04,1.0,equal,3,768
+full,Inkling 2 Mini BF16,K=0, routed MoE,1,greedy,K=0 BF16 greedy,default,50000,88.54,87.75,-0.9,0.06,0.91,equal,3,768
+full,Qwen3.8-27B FP8,DSpine, 2 lanes,1,greedy,dspine K=7/15 FP8 greedy,default,50000,107.27,107.28,0.01,0.04,0.99,equal,3,768
+full,Qwen3.8-27B FP8,DSpine, 2 lanes,2,greedy,dspine K=7/15 FP8 greedy,default,50000,203.45,203.62,0.08,0.05,1.0,equal,6,1536
+full,Qwen3.8-27B FP8,DSpine, 2 lanes,2,sampled,dspine K=7/15 FP8 T=0.80,default,50000,174.34,174.34,-0.0,0.05,1.0,equal,6,1536
+full,Qwen3.8-27B FP8,plain K=0 loop,1,greedy,K=0 FP8 greedy,default,2000,66.07,66.14,0.1,0.04,0.18,equal,3,768
+full,Qwen3.8-27B FP8,plain K=0 loop,1,sampled,K=0 FP8 T=0.80,default,2000,65.48,65.36,-0.18,0.04,0.18,equal,3,768
+full,Qwen3.8-27B FP8,DSpine, 1 lane,1,greedy,dspine K=15;7 FP8 greedy,default,50000,107.77,107.7,-0.06,0.04,1.0,equal,3,768
+full,Qwen3.8-27B FP8,DSpine, 1 lane,1,sampled,dspine K=15;7 FP8 T=0.80,default,50000,100.78,100.69,-0.09,0.04,1.0,equal,3,768
+full2,Qwen4-35B-A3B BF16,K=0, routed MoE,1,greedy,K=0 BF16 greedy,default,50000,147.5,146.07,-0.97,0.1,1.0,equal,3,768
+full2,Qwen4-35B-A3B BF16,K=0, routed MoE,1,sampled,K=0 BF16 T=0.80,default,50000,132.9,133.16,0.2,0.1,1.0,equal,3,768
+full2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,1,greedy,dflash2 K=1;3;7 BF16 greedy,default,50000,148.89,147.93,-0.64,0.06,1.0,equal,3,768
+full2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,1,sampled,K=0 BF16 T=0.80,default,50000,146.61,145.32,-0.88,0.06,1.0,equal,3,768
+full2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,2,greedy,dflash2 K=1;3;7 BF16 greedy,default,50000,235.18,234.48,-0.3,0.06,1.0,equal,6,1536
+quiet,Qwen3.8-27B FP8,enqueue-ahead K=0,1,greedy,K=0 FP8 greedy,quiet,50000,67.7,67.69,-0.01,0.04,1.0,equal,3,768
+quiet,Qwen3.8-27B FP8,enqueue-ahead K=0,1,sampled,K=0 FP8 T=0.80,quiet,50000,66.58,66.62,0.06,0.04,1.0,equal,3,768
+quiet,Qwen3.8-27B FP8,plain K=0 loop,1,greedy,K=0 FP8 greedy,quiet,50000,66.18,66.41,0.34,0.04,1.0,equal,3,768
+quiet,Qwen3.8-27B FP8,plain K=0 loop,1,sampled,K=0 FP8 T=0.80,quiet,50000,65.47,65.69,0.34,0.04,1.0,equal,3,768
+quiet,Qwen4-35B-A3B BF16,K=0, routed MoE,1,greedy,K=0 BF16 greedy,quiet,50000,147.38,148.03,0.44,0.1,1.0,equal,3,768
+quiet,Qwen4-35B-A3B BF16,K=0, routed MoE,1,sampled,K=0 BF16 T=0.80,quiet,50000,132.8,134.59,1.35,0.1,1.0,equal,3,768
+quiet2,Qwen3.8-27B FP8,DSpine, 1 lane,1,greedy,dspine K=15;7 FP8 greedy,quiet,50000,107.77,107.77,-0.0,0.04,1.0,equal,3,768
+quiet2,Qwen3.8-27B FP8,DSpine, 1 lane,1,sampled,dspine K=15;7 FP8 T=0.80,quiet,50000,100.77,100.78,0.01,0.04,1.0,equal,3,768
+quiet2,Qwen4-35B-A3B BF16,K=0, routed MoE,1,greedy,K=0 BF16 greedy,quiet,50000,147.47,148.02,0.37,0.1,1.0,equal,3,768
+quiet2,Qwen4-35B-A3B BF16,K=0, routed MoE,1,sampled,K=0 BF16 T=0.80,quiet,50000,132.86,134.61,1.31,0.1,1.0,equal,3,768
+quiet2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,1,greedy,dflash2 K=1;3;7 BF16 greedy,quiet,50000,148.94,149.78,0.56,0.06,1.0,equal,3,768
+quiet2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,1,sampled,K=0 BF16 T=0.80,quiet,50000,146.48,147.19,0.48,0.06,1.0,equal,3,768
+quiet2,Qwen4-35B-A3B BF16,DFlash2, 2 lanes,2,greedy,dflash2 K=1;3;7 BF16 greedy,quiet,50000,235.16,236.77,0.68,0.06,1.0,equal,6,1536

@@ -1,0 +1,9 @@
+label,concurrency,mode,lt_0.05ms,lt_0.1ms,lt_0.2ms,lt_0.5ms,lt_1ms,lt_2ms,lt_5ms,ge_5ms
+q38-plain-off,1,greedy,0,0,0,499,266,0,0,0
+q38-plain-off,1,sampled,0,0,0,726,38,1,0,0
+q38-plain-on,1,greedy,0,0,0,738,21,0,0,6
+q38-plain-on,1,sampled,0,0,0,723,34,0,0,8
+q38-ahead-off,1,greedy,30,103,281,349,2,0,0,0
+q38-ahead-off,1,sampled,95,158,188,289,32,0,0,3
+q38-ahead-on,1,greedy,81,0,334,346,3,0,0,1
+q38-ahead-on,1,sampled,81,164,161,337,15,1,2,4

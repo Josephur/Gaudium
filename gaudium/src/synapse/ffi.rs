@@ -317,12 +317,19 @@ pub struct SynapseApi {
         unsafe extern "C" fn(*mut SynStreamHandle, SynDeviceId, u32) -> SynStatus,
     pub syn_stream_destroy: unsafe extern "C" fn(SynStreamHandle) -> SynStatus,
     pub syn_stream_synchronize: unsafe extern "C" fn(SynStreamHandle) -> SynStatus,
+    /// `synStreamQuery`: `synSuccess` when nothing is pending on the stream, `synBusy` when
+    /// something is; it never sleeps (`None` when the runtime lacks it). Polled before the
+    /// blocking wait under `--busy-wait` (`synapse/wait_poll.rs`).
+    pub syn_stream_query: Option<unsafe extern "C" fn(SynStreamHandle) -> SynStatus>,
     pub syn_stream_wait_event:
         unsafe extern "C" fn(SynStreamHandle, SynEventHandle, u32) -> SynStatus,
     pub syn_event_create: unsafe extern "C" fn(*mut SynEventHandle, SynDeviceId, u32) -> SynStatus,
     pub syn_event_destroy: unsafe extern "C" fn(SynEventHandle) -> SynStatus,
     pub syn_event_record: unsafe extern "C" fn(SynEventHandle, SynStreamHandle) -> SynStatus,
     pub syn_event_synchronize: unsafe extern "C" fn(SynEventHandle) -> SynStatus,
+    /// `synEventQuery`: `synSuccess` when the work the event recorded has finished, `synBusy`
+    /// when it has not; it never sleeps (`None` when the runtime lacks it).
+    pub syn_event_query: Option<unsafe extern "C" fn(SynEventHandle) -> SynStatus>,
     pub syn_event_elapsed_time:
         unsafe extern "C" fn(*mut u64, SynEventHandle, SynEventHandle) -> SynStatus,
     pub syn_mem_copy_async: unsafe extern "C" fn(SynStreamHandle, u64, u64, u64, u32) -> SynStatus,
@@ -511,11 +518,13 @@ impl SynapseApi {
                 syn_stream_create_generic: load_sym(handle, "synStreamCreateGeneric")?,
                 syn_stream_destroy: load_sym(handle, "synStreamDestroy")?,
                 syn_stream_synchronize: load_sym(handle, "synStreamSynchronize")?,
+                syn_stream_query: load_sym(handle, "synStreamQuery").ok(),
                 syn_stream_wait_event: load_sym(handle, "synStreamWaitEvent")?,
                 syn_event_create: load_sym(handle, "synEventCreate")?,
                 syn_event_destroy: load_sym(handle, "synEventDestroy")?,
                 syn_event_record: load_sym(handle, "synEventRecord")?,
                 syn_event_synchronize: load_sym(handle, "synEventSynchronize")?,
+                syn_event_query: load_sym(handle, "synEventQuery").ok(),
                 syn_event_elapsed_time: load_sym(handle, "synEventElapsedTime")?,
                 syn_mem_copy_async: load_sym(handle, "synMemCopyAsync")?,
                 syn_memset_d32_async: load_sym(handle, "synMemsetD32Async")?,

@@ -129,6 +129,23 @@ fn print_usage() {
          \x20                       names them. Opt-in (default: the layer starts and the environment\n\
          \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
          \x20                       rows) inherit the setting\n\
+         \x20 --busy-wait <us>      Opt-in (default: 0, off). Every wait for the card first polls\n\
+         \x20                       the runtime's query call, which reads the completion counter\n\
+         \x20                       the driver maps into the process and never sleeps, for up to\n\
+         \x20                       <us> microseconds (at most 250000), then calls the blocking wait\n\
+         \x20                       as without the option. The blocking wait returns at once when\n\
+         \x20                       the work has finished and alone reports a stalled, failed or\n\
+         \x20                       reset device; tokens stay as they are. The waiting thread keeps\n\
+         \x20                       one host core busy while it polls, and a budget shorter than a\n\
+         \x20                       decode step gains nothing. The runtime writes two error lines\n\
+         \x20                       to its own log for every poll that finds the work unfinished:\n\
+         \x20                       start the engine with LOG_LEVEL_SYN_API=5 and\n\
+         \x20                       LOG_LEVEL_SYN_STREAM=5 in its environment (the runtime then\n\
+         \x20                       logs only critical lines of these two components), or the\n\
+         \x20                       option makes decode slower. Measured with that: 0.4 to 1.3 %\n\
+         \x20                       more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain\n\
+         \x20                       K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and\n\
+         \x20                       speculative loops (docs/measurements/busy-wait/)\n\
          \x20 --flight-recorder <file>\n\
          \x20                       Diagnostic, opt-in (default: off). While the card is open, one\n\
          \x20                       engine thread maps the compute sync manager's objects read-only\n\
@@ -4436,6 +4453,7 @@ fn main() {
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let mut comm_layer_off = false;
     let mut placement_dir = None;
+    let mut busy_wait = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
@@ -4457,6 +4475,17 @@ fn main() {
         match breaker.take_one(&mut args) {
             Ok(true) => continue,
             Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match gaudium::synapse::wait_poll::take_flag(&mut args) {
+            Ok(Some(us)) => {
+                busy_wait = Some(us);
+                continue;
+            }
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -4527,6 +4556,10 @@ fn main() {
     }
     if let Some(cfg) = flight {
         gaudium::synapse::flight_recorder::configure(cfg);
+    }
+    if let Some(asked) = busy_wait {
+        let budget = gaudium::synapse::wait_poll::configure(asked);
+        eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
     }
     if let Some(dir) = placement_dir {
         // before any mode loads the runtime library, while the process is single-threaded

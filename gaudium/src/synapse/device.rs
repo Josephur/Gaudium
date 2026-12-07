@@ -15,8 +15,8 @@ use crate::core::hbm::{check_hbm_fit, usable_hbm_bytes, HbmLedgerGuard};
 use crate::core::lifecycle::DeviceGuard;
 use crate::core::shapes::align_up_safe;
 use crate::synapse::ffi::{
-    syn_check, SynDeviceId, SynDeviceType, SynDmaDir, SynEventHandle, SynStreamHandle, SynapseApi,
-    SynapseError, SYN_SUCCESS,
+    syn_check, SynDeviceId, SynDeviceType, SynDmaDir, SynEventHandle, SynStatus, SynStreamHandle,
+    SynapseApi, SynapseError, SYN_SUCCESS,
 };
 use crate::verified::{DevEvent, HbmCat};
 
@@ -609,10 +609,19 @@ impl HpuDevice {
     /// # Safety
     /// `stream` must be a live stream handle belonging to this `HpuDevice`.
     pub unsafe fn sync_stream(&self, stream: SynStreamHandle) -> Result<(), SynapseError> {
-        // SAFETY: Caller supplies a valid stream owned by this device.
-        let res = syn_check("synStreamSynchronize", unsafe {
-            (self.api.syn_stream_synchronize)(stream)
+        // `--busy-wait`: the query call is polled first; the blocking call follows in every
+        // case and its status is the wait's
+        let query = self.api.syn_stream_query.map(|q| {
+            // SAFETY: the caller's stream, as for the blocking call below.
+            move || unsafe { q(stream) }
         });
+        let st = super::wait_poll::wait(
+            self.is_undrained(),
+            query.as_ref().map(|q| q as &dyn Fn() -> SynStatus),
+            // SAFETY: Caller supplies a valid stream owned by this device.
+            || unsafe { (self.api.syn_stream_synchronize)(stream) },
+        );
+        let res = syn_check("synStreamSynchronize", st);
         if res.is_err() {
             self.mark_undrained();
         }
@@ -1283,6 +1292,10 @@ impl Drop for HpuDevice {
     fn drop(&mut self) {
         // CRITICAL: Drain EVERY stream before freeing HBM or destroying streams/device!
         let drained = self.drain_all();
+        // `--busy-wait`: what the waits of this process did so far
+        if let Some(line) = super::wait_poll::summary() {
+            eprintln!("{line}");
+        }
         // nothing is queued: the recorder's read-only mapping goes before anything is freed and
         // before the device is released
         if let Some(f) = self.flight.take() {
@@ -1584,9 +1597,19 @@ impl DeviceEvent {
     }
 
     pub fn synchronize(&self) -> Result<(), SynapseError> {
-        syn_check("synEventSynchronize", unsafe {
-            (self.api.syn_event_synchronize)(self.handle)
-        })
+        // `--busy-wait`: as in `HpuDevice::sync_stream`
+        let handle = self.handle;
+        let query = self.api.syn_event_query.map(|q| {
+            // SAFETY: the event's own live handle, as for the blocking call below.
+            move || unsafe { q(handle) }
+        });
+        let st = super::wait_poll::wait(
+            self.dev_undrained.load(Ordering::Acquire),
+            query.as_ref().map(|q| q as &dyn Fn() -> SynStatus),
+            // SAFETY: the event's own live handle.
+            || unsafe { (self.api.syn_event_synchronize)(handle) },
+        );
+        syn_check("synEventSynchronize", st)
     }
 
     pub fn elapsed_ns(start: &Self, end: &Self) -> Result<u64, SynapseError> {
@@ -1634,6 +1657,12 @@ pub(crate) mod tests {
         pub recipe_destroys: usize,
         pub launch_calls: usize,
         pub fail_launch_on_call: Option<(usize, SynStatus)>,
+        /// The streams `synStreamQuery` was called for, in order ([`mock_api_with_query`]).
+        pub queried_streams: Vec<usize>,
+        pub event_queries: usize,
+        pub event_syncs: usize,
+        /// What the query calls return (`None`: `synSuccess`).
+        pub query_status: Option<SynStatus>,
     }
 
     thread_local! {
@@ -1734,7 +1763,25 @@ pub(crate) mod tests {
         SYN_SUCCESS
     }
     unsafe extern "C" fn stub_ev_sync(_: SynEventHandle) -> SynStatus {
-        MOCK.with(|m| m.borrow().fail_event_sync.unwrap_or(SYN_SUCCESS))
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.event_syncs += 1;
+            st.fail_event_sync.unwrap_or(SYN_SUCCESS)
+        })
+    }
+    unsafe extern "C" fn stub_stream_query(s: SynStreamHandle) -> SynStatus {
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.queried_streams.push(s as usize);
+            st.query_status.unwrap_or(SYN_SUCCESS)
+        })
+    }
+    unsafe extern "C" fn stub_ev_query(_: SynEventHandle) -> SynStatus {
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.event_queries += 1;
+            st.query_status.unwrap_or(SYN_SUCCESS)
+        })
     }
     unsafe extern "C" fn stub_ev_elapsed(_: *mut u64, _: SynEventHandle, _: SynEventHandle) -> SynStatus {
         SYN_SUCCESS
@@ -1898,6 +1945,16 @@ pub(crate) mod tests {
     }
     unsafe extern "C" fn stub_cfg_get(_: *const c_char, _: *mut c_char, _: u64) -> SynStatus {
         SYN_SUCCESS
+    }
+
+    /// [`mock_api`] is a runtime without the query calls (`None`, the zeroed fields); this one
+    /// has them, for the `--busy-wait` tests.
+    pub(crate) fn mock_api_with_query() -> Arc<SynapseApi> {
+        let mut api = mock_api();
+        let a = Arc::get_mut(&mut api).expect("a fresh mock");
+        a.syn_stream_query = Some(stub_stream_query);
+        a.syn_event_query = Some(stub_ev_query);
+        api
     }
 
     pub(crate) fn mock_api() -> Arc<SynapseApi> {
@@ -2065,6 +2122,104 @@ pub(crate) mod tests {
             // Clear injected failure so `Drop` takes the clean path here.
             st.fail_stream_sync.clear();
         });
+        drop(dev);
+    }
+
+    /// `--busy-wait`: the blocking wait is called once per wait whatever the spin saw, and its
+    /// status is the wait's, so a failed device is reported and poisoned as without the option.
+    #[test]
+    fn busy_wait_keeps_the_blocking_wait_and_its_errors() {
+        // the budget is process-wide; a runtime without the query calls (every other test's
+        // `mock_api`) never polls, so setting it here changes no other test
+        crate::synapse::wait_poll::configure(2_000);
+
+        // 1. the work has finished at the first poll: one query, then the blocking call
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let api = mock_api_with_query();
+        let dev = mock_device(Arc::clone(&api), 0);
+        unsafe { dev.sync_stream(dev.compute_stream()) }.unwrap();
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.queried_streams, vec![1]);
+            assert_eq!(st.synced_streams, vec![1]);
+        });
+
+        // 2. a device that never finishes: the spin ends at the budget and the blocking call's
+        // failure is the wait's, with its own operation name and code
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            *st = MockLog::default();
+            st.query_status = Some(SYN_BUSY);
+            st.fail_stream_sync = vec![(1, 17)];
+        });
+        let t0 = std::time::Instant::now();
+        let err = unsafe { dev.sync_stream(dev.compute_stream()) }.unwrap_err();
+        assert!(t0.elapsed() >= std::time::Duration::from_micros(2_000));
+        assert_eq!(
+            err,
+            SynapseError::Status {
+                op: "synStreamSynchronize",
+                code: 17
+            }
+        );
+        assert!(dev.is_undrained());
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert!(st.queried_streams.len() > 1);
+            assert_eq!(st.synced_streams, vec![1]);
+        });
+
+        // 3. the device is now undrained: later waits block without a poll
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            st.queried_streams.clear();
+            st.synced_streams.clear();
+        });
+        assert!(unsafe { dev.sync_stream(dev.compute_stream()) }.is_err());
+        let ev = dev.create_event(false).unwrap();
+        ev.synchronize().unwrap();
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert!(st.queried_streams.is_empty());
+            assert_eq!(st.event_queries, 0);
+            assert_eq!(st.synced_streams, vec![1]);
+            assert_eq!(st.event_syncs, 1);
+        });
+        drop(ev);
+        drop(dev);
+
+        // 4. an event wait: a failing query is called once, and the blocking call's failure
+        // is the wait's
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            *st = MockLog::default();
+            st.query_status = Some(17);
+            st.fail_event_sync = Some(SYN_FAIL);
+        });
+        let dev = mock_device(Arc::clone(&api), 0);
+        let ev = dev.create_event(false).unwrap();
+        assert_eq!(
+            ev.synchronize().unwrap_err(),
+            SynapseError::Status {
+                op: "synEventSynchronize",
+                code: SYN_FAIL
+            }
+        );
+        MOCK.with(|m| {
+            let mut st = m.borrow_mut();
+            assert_eq!(st.event_queries, 1);
+            assert_eq!(st.event_syncs, 1);
+            st.fail_event_sync = None;
+            st.query_status = None;
+        });
+        // a finished event: one query, one blocking call
+        ev.synchronize().unwrap();
+        MOCK.with(|m| {
+            let st = m.borrow();
+            assert_eq!(st.event_queries, 2);
+            assert_eq!(st.event_syncs, 2);
+        });
+        drop(ev);
         drop(dev);
     }
 
