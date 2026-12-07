@@ -1091,10 +1091,15 @@ Generate options:
   --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a
                         1-row native MTP head alongside DFlash2 and verify wide when MTP
                         agrees with DFlash2's first draft, narrow when it disagrees
-  --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:
-                        the next step is queued while the current one runs, its token
-                        fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same
-                        recipes and tokens as 0, without the host round trip per token)
+  --k0-pipeline <0|1>   K=0 requests whose tokens the card picks (greedy, or sampled
+                        with the on-card sampler) decode enqueue-ahead: the next step
+                        is queued while the current one runs, its token fed back on
+                        the card (default 1, or GAUDIUM_K0_PIPELINE; same recipes and
+                        tokens as 0, without the host round trip per token)
+  --k0-hold <n>         Tokens a sampled or MoE request of that loop produces before a
+                        step is queued behind another (default 64, or GAUDIUM_K0_HOLD):
+                        a shorter answer ends with no queued step to wait for. Greedy
+                        requests of the dense models queue ahead from their first step
   --gdn-verify <m>      Gated DeltaNet state across the verify rows of a speculative
                         step (dspine / dflash2 / mtp chains; or GAUDIUM_GDN_VERIFY):
                         checkpoint (default: one state checkpoint per row) or replay

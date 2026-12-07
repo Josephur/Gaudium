@@ -1941,6 +1941,9 @@ pub struct Qwen3Engine {
     /// the same bindings, with the tapped tensors' third and fourth buffers
     step_fb_launches_b: HashMap<u64, [PreparedLaunch; 2]>,
     step_k0_pipeline: bool,
+    /// Tokens a sampled or MoE request produces before a step is enqueued behind another
+    /// (`StepOpts::k0_hold`).
+    step_k0_hold: u64,
     step_tap_names: Vec<String>,
     step_cursor_b: u64,
     /// Every address a single-row decode step binds but the caches and states (the weights, the
@@ -3619,7 +3622,7 @@ impl Qwen3Engine {
         }
 
         if let Some(s) = samp.as_mut() {
-            s.finish(&dev, &base_step_addrs, &gdn_state)?;
+            s.finish(&dev, &base_step_addrs, &gdn_state, cfg.step.k0_pipeline)?;
         }
 
         let step_ids = *step_act_addr.get("ids").ok_or("missing step 'ids'")?;
@@ -3721,6 +3724,7 @@ impl Qwen3Engine {
             step_fb_launches,
             step_fb_launches_b,
             step_k0_pipeline: cfg.step.k0_pipeline,
+            step_k0_hold: cfg.step.k0_hold,
             step_tap_names: tap_names,
             step_cursor_b,
             step_base: base_step_addrs,
@@ -5339,10 +5343,10 @@ impl Qwen3Engine {
         let t_decode = Instant::now();
         let mut cur_tok = first_tok;
         let mut decode_steps = 0usize;
-        // [step] greedy requests decode enqueue-ahead (same recipes, token fed back on the card)
+        // [step] requests whose tokens the card picks decode enqueue-ahead (same recipes, token
+        // fed back on the card)
         let mut piped_ms: Option<f64> = None;
-        if !samp_on
-            && k0pipe::usable(self, params)
+        if k0pipe::usable(self, params, samp_on)
             && crate::circuit_breaker::fast_paths_kept()
             // (the token is fed back on the card, without the penalties)
             && crate::verified::pen_path_allowed(penalised, false)
@@ -5361,6 +5365,7 @@ impl Qwen3Engine {
                 &mut generated,
                 gdn_parity,
                 first_tok,
+                samp_on,
             )?;
             decode_steps = out.steps;
             stopped_by_eos = out.eos;

@@ -17,6 +17,10 @@ use crate::sampler::DevSampleParams;
 struct SampStep {
     recipe: CompiledRecipe,
     launches: [PreparedLaunch; 2],
+    /// The same step with the enqueue-ahead bindings (`engine/qwen3_k0pipe.rs`): parity 1 reads
+    /// its token from the buffer parity 0 writes, writes the one parity 0 reads, and takes its
+    /// cursor from the second cursor buffer. `None`: the engine's switch for that loop is off.
+    ahead: Option<[PreparedLaunch; 2]>,
 }
 
 /// Sampler recipes and request state of a loaded engine.
@@ -28,6 +32,8 @@ pub(super) struct SampRt {
     steps: HashMap<u64, SampStep>,
     /// Every address a sampled step may bind (weights, KV, the step's activation buffers).
     pool: BTreeMap<String, u64>,
+    /// Prepare the enqueue-ahead bindings of every step (`StepOpts::k0_pipeline`).
+    ahead: bool,
     max_ws: u64,
     /// Device parameters of the running request (what `samp_f` / `samp_i` hold).
     pub dev: DevSampleParams,
@@ -122,6 +128,7 @@ impl SampRt {
             pending,
             steps: HashMap::new(),
             pool: BTreeMap::new(),
+            ahead: false,
             max_ws,
             dev: DevSampleParams::default(),
             check_rows: 0,
@@ -165,7 +172,7 @@ impl SampRt {
         recipe
             .bind_shared_workspace(dev)
             .map_err(|e| format!("bind {} ws: {e}", recipe.name))?;
-        let prep = |parity: usize| -> Result<PreparedLaunch, String> {
+        let prep = |parity: usize, ahead: bool| -> Result<PreparedLaunch, String> {
             let mut pool = self.pool.clone();
             for (&l, st) in gdn_state {
                 pool.insert(format!("L{l}_S_in"), st.s[parity]);
@@ -173,25 +180,56 @@ impl SampRt {
                 pool.insert(format!("L{l}_cs_in"), st.cs[parity]);
                 pool.insert(format!("L{l}_cs_out"), st.cs[1 - parity]);
             }
+            if ahead && parity == 1 {
+                let addr = |name: &str| {
+                    self.pool
+                        .get(name)
+                        .copied()
+                        .ok_or_else(|| format!("{}: no step buffer '{name}'", recipe.name))
+                };
+                let (ids, tokens, cursor_b) = (addr("ids")?, addr("tokens")?, addr("cursor_b")?);
+                pool.insert("ids".to_string(), tokens);
+                pool.insert("tokens".to_string(), ids);
+                pool.insert("cursor".to_string(), cursor_b);
+            }
             let exact = select_exact_bindings(&recipe, &pool)?;
-            recipe
-                .prepare_launch(&exact)
-                .map_err(|e| format!("prepare {} (parity {parity}): {e}", recipe.name))
+            recipe.prepare_launch(&exact).map_err(|e| {
+                format!(
+                    "prepare {}{} (parity {parity}): {e}",
+                    recipe.name,
+                    if ahead { " enqueue-ahead" } else { "" }
+                )
+            })
         };
-        let launches = [prep(0)?, prep(1)?];
-        self.steps.insert(nch, SampStep { recipe, launches });
+        let launches = [prep(0, false)?, prep(1, false)?];
+        let ahead = if self.ahead {
+            Some([prep(0, true)?, prep(1, true)?])
+        } else {
+            None
+        };
+        self.steps.insert(
+            nch,
+            SampStep {
+                recipe,
+                launches,
+                ahead,
+            },
+        );
         Ok(())
     }
 
     /// After the seal: binds the workspaces and pre-validates the launches of the eager steps.
     /// `pool` = every address a decode step may bind, the sampler parameter tensors included.
+    /// `ahead`: also prepare every step's enqueue-ahead bindings.
     pub fn finish(
         &mut self,
         dev: &HpuDevice,
         pool: &BTreeMap<String, u64>,
         gdn_state: &BTreeMap<usize, GdnLayerState>,
+        ahead: bool,
     ) -> Result<(), String> {
         self.pool = pool.clone();
+        self.ahead = ahead;
         self.head
             .bind_shared_workspace(dev)
             .map_err(|e| format!("bind sampled head_T1 ws: {e}"))?;
@@ -277,6 +315,19 @@ pub(super) fn launch_step(eng: &Qwen3Engine, nch: u64, parity: usize) -> Result<
     let step = &eng.samp.as_ref().expect("on-card sampler").steps[&nch];
     step.recipe
         .launch_prepared(&eng.dev, &step.launches[parity])
+        .map_err(|e| format!("launch sampled decode step (chunks={nch}): {e}"))
+}
+
+/// Launches the sampled decode step of `nch` chunks with its enqueue-ahead bindings: a step of
+/// parity `parity` reads the token its predecessor (of the other parity) sampled, on the card.
+pub(super) fn launch_step_ahead(eng: &Qwen3Engine, nch: u64, parity: usize) -> Result<(), String> {
+    let step = &eng.samp.as_ref().expect("on-card sampler").steps[&nch];
+    let launches = step
+        .ahead
+        .as_ref()
+        .ok_or("the sampled decode step has no enqueue-ahead bindings")?;
+    step.recipe
+        .launch_prepared(&eng.dev, &launches[parity])
         .map_err(|e| format!("launch sampled decode step (chunks={nch}): {e}"))
 }
 

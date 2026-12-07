@@ -1120,10 +1120,15 @@ fn print_usage() {
          \x20 --mtp-gate            Opt-in Qwen4-MoE DFlash2 gate (or GAUDIUM_MTP_GATE=1): run a\n\
          \x20                       1-row native MTP head alongside DFlash2 and verify wide when MTP\n\
          \x20                       agrees with DFlash2's first draft, narrow when it disagrees\n\
-         \x20 --k0-pipeline <0|1>   Greedy K=0 requests of the dense models decode enqueue-ahead:\n\
-         \x20                       the next step is queued while the current one runs, its token\n\
-         \x20                       fed back on the card (default 1, or GAUDIUM_K0_PIPELINE; same\n\
-         \x20                       recipes and tokens as 0, without the host round trip per token)\n\
+         \x20 --k0-pipeline <0|1>   K=0 requests whose tokens the card picks (greedy, or sampled\n\
+         \x20                       with the on-card sampler) decode enqueue-ahead: the next step\n\
+         \x20                       is queued while the current one runs, its token fed back on\n\
+         \x20                       the card (default 1, or GAUDIUM_K0_PIPELINE; same recipes and\n\
+         \x20                       tokens as 0, without the host round trip per token)\n\
+         \x20 --k0-hold <n>         Tokens a sampled or MoE request of that loop produces before a\n\
+         \x20                       step is queued behind another (default 64, or GAUDIUM_K0_HOLD):\n\
+         \x20                       a shorter answer ends with no queued step to wait for. Greedy\n\
+         \x20                       requests of the dense models queue ahead from their first step\n\
          \x20 --gdn-verify <m>      Gated DeltaNet state across the verify rows of a speculative\n\
          \x20                       step (dspine / dflash2 / mtp chains; or GAUDIUM_GDN_VERIFY):\n\
          \x20                       checkpoint (default: one state checkpoint per row) or replay\n\
@@ -1606,6 +1611,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut draft_fp8_calibrate: Option<PathBuf> = None;
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
     let mut k0_pipeline: Option<bool> = None;
+    let mut k0_hold: Option<u64> = None;
     let mut gdn_fast_rows: Option<bool> = None;
     let mut mtp_gate = false;
     let mut draft_ring: Option<bool> = None;
@@ -1951,6 +1957,13 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     "--k0-pipeline",
                 )?)
             }
+            "--k0-hold" => {
+                k0_hold = Some(
+                    next_val(&mut i, "--k0-hold")?
+                        .parse()
+                        .map_err(|_| "invalid --k0-hold (a number of tokens)".to_string())?,
+                )
+            }
             "--gdn-verify" => {
                 let v = next_val(&mut i, "--gdn-verify")?;
                 gdn_verify = Some(
@@ -2285,6 +2298,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
     if let Some(v) = k0_pipeline {
         cfg.step.k0_pipeline = v;
+    }
+    if let Some(v) = k0_hold {
+        cfg.step.k0_hold = v;
     }
     if gdn_fast_rows.is_some() {
         cfg.step.gdn_fast_rows = gdn_fast_rows;
