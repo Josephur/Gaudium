@@ -49,9 +49,8 @@ it never sends SIGKILL, and if the engine is still running 300 s later the gate 
 `tools/gate/lm_head_fp8.json` holds, in the same row format, the exactness rows of
 `--lm-head fp8` / `fp8-amax` ([lm-head-fp8.md](lm-head-fp8.md)): DSpine, the MTP chain and
 DFlash2 on Qwen3.8-27B, DFlash2 and the MTP chain on the routed Qwen3.6 MoE, and lanes. It is
-not part of the standing gate: run it with `--config tools/gate/lm_head_fp8.json`. Its golden
-keys have no committed stream, so its first run takes `--write-golden`, which still fails a run
-that is not identical to its own K=0 reference.
+not part of the standing gate: run it with `--config tools/gate/lm_head_fp8.json`. The sweep checks against its committed
+FP8-head golden streams and against the `K=0` reference of every run.
 
 ## Golden streams
 

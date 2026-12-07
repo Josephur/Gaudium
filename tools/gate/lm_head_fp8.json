@@ -1,5 +1,5 @@
 {
- "about": "Exactness sweep of the opt-in FP8 readout matrix (--lm-head fp8 / fp8-amax, issue #291), in the gate's row format: tools/gate/gate.py --config tools/gate/lm_head_fp8.json (docs/gate.md). Every speculative method must be token-identical to the K=0 run of the same FP8 readout, on a dense and a mixture-of-experts model. No golden stream of these keys is committed: the first card run takes --write-golden, which writes a stream only from a run identical to its K=0 reference.",
+ "about": "Exactness sweep of the opt-in FP8 readout matrix (--lm-head fp8 / fp8-amax, issue #291), in the gate's row format: tools/gate/gate.py --config tools/gate/lm_head_fp8.json (docs/gate.md). Every speculative method must be token-identical to the K=0 run of the same FP8 readout, on a dense and a mixture-of-experts model. These rows use their own committed golden streams, captured on one Gaudi 2 from runs identical to K=0.",
  "args": [
   "--chat",
   "--no-think",
