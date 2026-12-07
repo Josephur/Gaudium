@@ -135,10 +135,19 @@ pub struct StepOpts {
     /// wide when MTP agrees with DFlash2's first draft, narrow when it disagrees (`--mtp-gate` or
     /// `GAUDIUM_MTP_GATE=1`).
     pub mtp_gate: bool,
-    /// Greedy `K = 0` requests of the dense models decode enqueue-ahead: the next step is queued
-    /// while the current one runs, its token fed back on the card (same recipes, same tokens).
+    /// `K = 0` requests whose tokens the card picks (greedy, or sampled with the on-card sampler)
+    /// decode enqueue-ahead: the next step is queued while the current one runs, its token fed
+    /// back on the card (same recipes, same tokens).
     pub k0_pipeline: bool,
+    /// Tokens a sampled or MoE request of that loop produces before a step is enqueued behind
+    /// another: an answer shorter than this ends with nothing queued behind its last step.
+    pub k0_hold: u64,
 }
+
+/// `StepOpts::k0_hold` when nothing names one. A step enqueued behind the end of an answer costs
+/// about one step, and a step enqueued ahead saves about 0.3 ms: the hold keeps answers of a
+/// few dozen tokens, which that saving cannot pay for, as they were.
+pub const DEFAULT_K0_HOLD: u64 = 64;
 
 impl Default for StepOpts {
     fn default() -> Self {
@@ -170,6 +179,7 @@ impl Default for StepOpts {
             gdn_fast_rows: None,
             mtp_gate: false,
             k0_pipeline: true,
+            k0_hold: DEFAULT_K0_HOLD,
         }
     }
 }
@@ -276,7 +286,8 @@ impl StepOpts {
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
     /// `GAUDIUM_DRAFT_FP8` (0 / 1), `GAUDIUM_DRAFT_FP8_ACT` (table path), `GAUDIUM_DRAFT_RING`
     /// (0 / 1), `GAUDIUM_GDN_VERIFY` (`checkpoint` / `replay` / `mme`), `GAUDIUM_GDN_FAST_ROWS`
-    /// (0 / 1), `GAUDIUM_K0_PIPELINE` (0 / 1). A value that does not parse is ignored.
+    /// (0 / 1), `GAUDIUM_K0_PIPELINE` (0 / 1), `GAUDIUM_K0_HOLD` (tokens). A value that does not
+    /// parse is ignored.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let switch = |k: &str| {
@@ -324,6 +335,9 @@ impl StepOpts {
             }),
             mtp_gate: switch("GAUDIUM_MTP_GATE").unwrap_or(false),
             k0_pipeline: var("GAUDIUM_K0_PIPELINE").is_none_or(|v| v.trim() != "0"),
+            k0_hold: var("GAUDIUM_K0_HOLD")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(DEFAULT_K0_HOLD),
         }
     }
 
