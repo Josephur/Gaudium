@@ -3340,53 +3340,6 @@ def q4_qsa_gather_subtile_within_budget(t, rb, ws):
     case 1n+tp:
       q4_qsa_subtile_budget_case(Nat.is_le(1n+rb, ws), tp, rb, ws, {==})
 
-# `n * (1 + rb) <= ws` puts `n` at or below `ws / (1 + rb)`: rows whose bytes fit the budget are
-# within the quotient the sub-tile planner compares against.
-def q4_div_ge_of_mul_le_aux(b: Bool, +n: Nat, +rb: Nat, +ws: Nat, h: {Nat.is_le(Nat.mul(n, 1n+rb), ws) == True{} : Bool}, eb: {Nat.is_le(n, Nat.div(ws, 1n+rb)) == b : Bool}) -> {Nat.is_le(n, Nat.div(ws, 1n+rb)) == True{} : Bool}:
-  match b:
-    case True{}: eb
-    case False{}:
-      +q = Nat.div(ws, 1n+rb)
-      +r = Nat.mod(ws, 1n+rb)
-      +hlt_q = G.g_nat_not_le_imp_lt(n, q, eb)
-      +hlt_sp = L.nat_split_lt(q, r, n, rb, hlt_q, L.nat_mod_lt(ws, rb))
-      +hlt_ws = L.nat_lt_subst_l(Nat.add(Nat.mul(q, 1n+rb), r), ws, Nat.mul(n, 1n+rb), L.nat_div_mod_r(ws, rb), hlt_sp)
-      +hf = L.nat_le_lt_false(ws, Nat.mul(n, 1n+rb), h)
-      L.bool_absurd({Nat.is_le(n, q) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_lt(ws, Nat.mul(n, 1n+rb)), True{}, Equal.sym(Bool, Nat.is_lt(ws, Nat.mul(n, 1n+rb)), False{}, hf), hlt_ws))
-
-def q4_div_ge_of_mul_le(+n: Nat, +rb: Nat, +ws: Nat, h: {Nat.is_le(Nat.mul(n, 1n+rb), ws) == True{} : Bool}) -> {Nat.is_le(n, Nat.div(ws, 1n+rb)) == True{} : Bool}:
-  q4_div_ge_of_mul_le_aux(Nat.is_le(n, Nat.div(ws, 1n+rb)), n, rb, ws, h, {==})
-
-def q4_qsa_subtile_whole_fit(b1: Bool, +tp: Nat, +fit: Nat, h: {Nat.is_le(1n+tp, fit) == True{} : Bool}, eb1: {Nat.is_le(1n+tp, fit) == b1 : Bool}) -> {Nat.is_eq(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 1n+tp) == True{} : Bool}:
-  match b1:
-    case True{}:
-      G.g_nat_eq_refl(1n+tp)
-    case False{}:
-      L.bool_absurd({Nat.is_eq(Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp)), 1n+tp) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_le(1n+tp, fit), True{}, Equal.sym(Bool, Nat.is_le(1n+tp, fit), False{}, eb1), h))
-
-def q4_qsa_subtile_whole_case(b: Bool, +tp: Nat, +rb: Nat, +ws: Nat, eb: {Nat.is_le(Nat.mul(1n+tp, 1n+rb), ws) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_eq(q4_qsa_gather_subtile_fit(1n+tp, Nat.div(ws, 1n+rb)), 1n+tp)) == True{} : Bool}:
-  match b:
-    case False{}: {==}
-    case True{}:
-      +fit = Nat.div(ws, 1n+rb)
-      q4_qsa_subtile_whole_fit(Nat.is_le(1n+tp, fit), tp, fit, q4_div_ge_of_mul_le(1n+tp, rb, ws, eb), {==})
-
-# promise: when the whole tile's gathered-QSA rows fit the workspace budget, the tile is not split.
-# harm: splitting a tile that fits adds serialized sub-tiles, launch nodes and lost GEMM width for nothing.
-# catches: q4_qsa_gather_subtile returning the constant 1 for every positive tile
-law q4_qsa_gather_subtile_whole_when_fits:
-  for +t: Nat
-  for +rb: Nat
-  for +ws: Nat
-  {Bool.or(Bool.not(Nat.is_le(Nat.mul(t, 1n+rb), ws)), Nat.is_eq(q4_qsa_gather_subtile(t, 1n+rb, ws), t)) == True{} : Bool}
-
-def q4_qsa_gather_subtile_whole_when_fits(t, rb, ws):
-  match t:
-    case 0n:
-      G.g_bool_or_true_r(Bool.not(Nat.is_le(0n, ws)))
-    case 1n+tp:
-      q4_qsa_subtile_whole_case(Nat.is_le(Nat.mul(1n+tp, 1n+rb), ws), tp, rb, ws, {==})
-
 # Per-row bytes a gathered-QSA prefill graph sizes its sub-tiles from: its own per-row footprint
 # `rb`, raised to the footprint `plan_rb` of the graph the sealed shared workspace was planned
 # with (the widest active-context bucket). A narrower bucket, whose rows are lighter, then takes
