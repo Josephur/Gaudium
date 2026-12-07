@@ -5693,6 +5693,34 @@ a7ddf0cb7323bd51  slot_unbound_never_quiesces  law slot_unbound_never_quiesces :
 # promise spec_disabled_allows_pipeline: Disabling deferral leaves the caller's normal scheduling permission intact.
 2aa900ad92ea7249  spec_empty_can_submit  law spec_empty_can_submit : for defer : Bool { spec_submit_ready ( defer , False { } ) == True { } : Bool }
 # promise spec_empty_can_submit: An empty flight queue can make progress under either submission mode.
+1eaef954bdfba7c2  step_ahead_free_request_runs  law step_ahead_free_request_runs : for enabled : Bool { step_ahead_allowed ( enabled , True { } , False { } ) == enabled : Bool }
+# promise step_ahead_free_request_runs: For a card-fed request without a host turn the switch alone decides.
+15a306b0ba0ea605  step_ahead_hold_single  law step_ahead_hold_single : for + in_flight : Nat for + remaining : Nat for + collected : Nat for + short : Nat for + buffers : Nat { step_ahead_may_launch ( 1n + in_flight , remaining , collected , Nat.add ( collected , 1n + short ) , buffers ) == False { } : Bool }
+# promise step_ahead_hold_single: Until a request has produced its hold of tokens, no step is enqueued behind another.
+# harm step_ahead_hold_single: an answer shorter than the hold would end with a step still queued, and wait for it.
+c2eedd12e2e46f05  step_ahead_idle_launches  law step_ahead_idle_launches : for + remaining : Nat for + collected : Nat for + hold : Nat for + buffers : Nat { step_ahead_may_launch ( 0n , 1n + remaining , collected , hold , 1n + buffers ) == True { } : Bool }
+# promise step_ahead_idle_launches: With nothing in flight, a token left in the budget and a token buffer, a step may be enqueued.
+dc85736fb021d94f  step_ahead_launch_inside_budget  law step_ahead_launch_inside_budget : for + in_flight : Nat for + remaining : Nat for + collected : Nat for + hold : Nat for + buffers : Nat { Bool.and ( step_ahead_may_launch ( in_flight , remaining , collected , hold , buffers ) , Nat.is_le ( remaining , in_flight ) ) == False { } : Bool }
+# promise step_ahead_launch_inside_budget: A step is never enqueued for a token the request's budget does not allow.
+# harm step_ahead_launch_inside_budget: it would write a cache row past the tokens the request was admitted for.
+9d237eefb8c88934  step_ahead_launch_inside_buffers  law step_ahead_launch_inside_buffers : for + in_flight : Nat for + remaining : Nat for + collected : Nat for + hold : Nat for + buffers : Nat { Bool.and ( step_ahead_may_launch ( in_flight , remaining , collected , hold , buffers ) , Nat.is_le ( buffers , in_flight ) ) == False { } : Bool }
+# promise step_ahead_launch_inside_buffers: A step is never enqueued while as many steps are in flight as the step has token buffers.
+# harm step_ahead_launch_inside_buffers: it would overwrite a token the host has not read yet.
+26fc589c96161ea5  step_ahead_needs_card_feed  law step_ahead_needs_card_feed : for enabled : Bool for host_turn : Bool { step_ahead_allowed ( enabled , False { } , host_turn ) == False { } : Bool }
+# promise step_ahead_needs_card_feed: A request that is not card-fed never decodes enqueue-ahead.
+# harm step_ahead_needs_card_feed: a token the host picks would not reach the step that is already queued.
+2e5a6a7c7be6032e  step_ahead_needs_switch  law step_ahead_needs_switch : for card_feeds : Bool for host_turn : Bool { step_ahead_allowed ( False { } , card_feeds , host_turn ) == False { } : Bool }
+# promise step_ahead_needs_switch: With the engine's switch off no request decodes enqueue-ahead.
+5416ea5c06bb5ef9  step_ahead_refuses_host_turn  law step_ahead_refuses_host_turn : for enabled : Bool for card_feeds : Bool { step_ahead_allowed ( enabled , card_feeds , True { } ) == False { } : Bool }
+# promise step_ahead_refuses_host_turn: A request with a host turn never decodes enqueue-ahead.
+# harm step_ahead_refuses_host_turn: its stream would differ from the plain loop's.
+c1dc4ed2e80f9a05  step_card_feeds_greedy  law step_card_feeds_greedy : for card_sampler : Bool { step_card_feeds ( False { } , card_sampler ) == True { } : Bool }
+# promise step_card_feeds_greedy: A greedy request is card-fed with or without the on-card sampler.
+2abbaea8ffc1c336  step_card_feeds_needs_sampler  law step_card_feeds_needs_sampler : for sampled : Bool { Bool.and ( step_card_feeds ( sampled , False { } ) , sampled ) == False { } : Bool }
+# promise step_card_feeds_needs_sampler: A sampled request that the on-card sampler does not serve is never called card-fed.
+# harm step_card_feeds_needs_sampler: its next step would continue from the card's argmax instead of the token the host sampled.
+ed9e15e74383b239  step_card_feeds_sampler_serves  law step_card_feeds_sampler_serves : for sampled : Bool { step_card_feeds ( sampled , True { } ) == True { } : Bool }
+# promise step_card_feeds_sampler_serves: A request the on-card sampler serves is card-fed, sampled or not.
 3bdf9d158149fd0e  step_eager_above_top_refused  law step_eager_above_top_refused : for + top : Nat for + extra : Nat for ca : Bool for sa : Bool { step_chunk_eager ( Nat.add ( top , 1n + extra ) , top , ca , sa ) == False { } : Bool }
 # promise step_eager_above_top_refused: No chunk count past top_chunks is ever eagerly selected.
 66cc80eb56f993d4  step_eager_compile_all_covers_range  law step_eager_compile_all_covers_range : for + k : Nat for + extra : Nat for sa : Bool { step_chunk_eager ( 1n + k , Nat.add ( 1n + k , extra ) , True { } , sa ) == True { } : Bool }
@@ -5703,6 +5731,16 @@ e788677de17fa3c1  step_eager_includes_top  law step_eager_includes_top : for + r
 # promise step_eager_includes_top: Every non-empty chunk range eagerly selects its top chunk for HBM workspace and layout planning.
 008c5a0f7f022770  step_eager_zero_refused  law step_eager_zero_refused : for + top : Nat for ca : Bool for sa : Bool { step_chunk_eager ( 0n , top , ca , sa ) == False { } : Bool }
 # promise step_eager_zero_refused: Chunk count 0 is never eagerly selected.
+8975f87744367c91  step_host_turn_forced  law step_host_turn_forced : for plain : Bool for recheck : Bool for gates : Bool { step_host_turn ( True { } , plain , recheck , gates ) == True { } : Bool }
+# promise step_host_turn_forced: Teacher forcing is a host turn, whatever else the request asks for.
+# harm step_host_turn_forced: a step enqueued ahead would continue from the token the card picked, not the forced one.
+65bc50871a48f022  step_host_turn_free  law step_host_turn_free : for forced : Bool { step_host_turn ( forced , False { } , False { } , False { } ) == forced : Bool }
+# promise step_host_turn_free: With nothing else asked for, teacher forcing alone decides whether the host has a turn.
+d1ba2d4d98069f22  step_host_turn_plain  law step_host_turn_plain : for forced : Bool for recheck : Bool for gates : Bool { step_host_turn ( forced , True { } , recheck , gates ) == True { } : Bool }
+# promise step_host_turn_plain: A request that asks for the plain loop has a host turn.
+80369468b8d2ef7b  step_host_turn_recheck  law step_host_turn_recheck : for forced : Bool for plain : Bool for gates : Bool { step_host_turn ( forced , plain , True { } , gates ) == True { } : Bool }
+# promise step_host_turn_recheck: A request whose rows the host samples again has a host turn.
+# harm step_host_turn_recheck: the step enqueued behind a row overwrites its logits before the host reads them.
 d2f1459314d3bf87  stop_length_is_max_tokens  law stop_length_is_max_tokens : for c : Bool { stop_reason ( GeLength { } , c ) == SrMaxTokens { } : StopReason }
 e06afa1753839470  stop_sequence_needs_stop_string  law stop_sequence_needs_stop_string : for + e : GenEnd for c : Bool { Bool.or ( Bool.not ( sr_is_stop_sequence ( stop_reason ( e , c ) ) ) , ge_is_stop_string ( e ) ) == True { } : Bool }
 02fd1bd807dd2f14  stop_tool_use_needs_calls  law stop_tool_use_needs_calls : for e : GenEnd { sr_is_tool_use ( stop_reason ( e , False { } ) ) == False { } : Bool }

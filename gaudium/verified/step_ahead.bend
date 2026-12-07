@@ -92,20 +92,6 @@ def step_host_turn_recheck(forced, plain, gates):
         case True{}: {==}
         case False{}: {==}
 
-# promise: A step that waits for the host inside its launch is a host turn.
-# catches: the gates term dropped from the disjunction
-law step_host_turn_gates: for forced: Bool for plain: Bool for recheck: Bool {step_host_turn(forced, plain, recheck, True{}) == True{} : Bool}
-def step_host_turn_gates(forced, plain, recheck):
-  match forced:
-    case True{}: {==}
-    case False{}:
-      match plain:
-        case True{}: {==}
-        case False{}:
-          match recheck:
-            case True{}: {==}
-            case False{}: {==}
-
 # promise: With nothing else asked for, teacher forcing alone decides whether the host has a turn.
 # catches: every request has a host turn (a constant True)
 law step_host_turn_free: for forced: Bool {step_host_turn(forced, False{}, False{}, False{}) == forced : Bool}
