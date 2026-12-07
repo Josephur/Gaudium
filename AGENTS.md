@@ -194,11 +194,13 @@ The procedure is in `.claude/skills/verified-first/SKILL.md`, steps 9 to 11: the
 
 When card testing is complete, leave the server running for the user with this configuration (site-specific service names, model paths and run helpers are in `AGENTS.local.md`):
 
-- **Model:** Qwen 3.8 27B (FP8 weights, the resident default).
-- **Speculative decoding:** DSpine with adaptive draft widths (`--draft-model <id=dir>` with a DSpine drafter; keep the adaptive `--draft-k` default).
-- **Vision:** on (the vision-language checkpoint, with its vision tower loaded).
-- **Context:** 256K (`--max-ctx 262144`, or `--model-ctx <id>=262144`).
-- **MCP proxy:** on.
+- **Model:** Qwen4-35B-A3B (BF16 weights), listed first so that it is the resident default.
+- **Speculative decoding:** DFlash2 (`--draft-model <id=dir>` with a DFlash2 drafter), with the MTP gate off (no `--mtp-gate`; `GAUDIUM_MTP_GATE=0` for the server).
+- **Lanes:** 2 (`--parallel 2`).
+- **Vision:** on, with the vision tower on the host (`--model-vision <id>=host:4096`), so that it takes no HBM.
+- **Context:** 253,952 for each lane (`--model-ctx <id>=253952`).
+- **Also listed:** Qwen 3.8 27B (FP8 weights, DSpine drafter with the adaptive `--draft-k` default), the earlier default, stays selectable.
+- **MCP proxy:** on (`--mcp-proxy`).
 - **A2UI:** on (`--a2ui`).
 
 Before ending the session, confirm that the server is up and answers a request from the Web UI. If one of these features cannot be turned on yet, say which one in the hand-off rather than leaving a different configuration silently.
