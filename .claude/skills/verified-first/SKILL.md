@@ -1,13 +1,14 @@
 ---
 name: verified-first
-description: Gaudium's verified-first workflow. Load it before you change a decision in gaudium/src/ or gaudium/verified/ (a state machine, a policy or permission check, a selection rule, a counter or accounting, or index, offset and bounds arithmetic), to list the decisions, write them in Bend with laws worth having, read the build's verdict, and write the hand-off.
+description: Gaudium's verified-first workflow. Load it before you change a decision in gaudium/src/ or gaudium/verified/ (a state machine, a policy or permission check, a selection rule, a counter or accounting, or index, offset and bounds arithmetic), to list the decisions, write them in Bend with laws worth having, read the build's verdict, and write the hand-off. Load it also before you review or seal new laws, for the author's check, the independent review's checklist and the sealing steps.
 ---
 
 # Verified first: laws worth having
 
 `AGENTS.md` sections 3a and 5 are the rules; this skill is the order to apply them in while you
-make the change. Read `BEND_GUIDE.md` before writing Bend. Run every command below from
-`gaudium/`.
+make the change. It also holds the procedure that section 5 points to: the author's check, the
+independent review and sealing (steps 9 to 11). Read `BEND_GUIDE.md` before writing Bend. Run
+every command below from `gaudium/`.
 
 ## 1. When it applies
 
@@ -81,7 +82,7 @@ run `cargo check`, and see `E_LAW_FALSE` with a concrete input. Undo the scratch
 | `[E_LAW_VACUOUS]` | the new law catches none of the build's mutants | Strengthen the law. |
 | `[E_LAW_LOCK_TAMPERED]` | a sealed law changed | Undo that change. |
 | `[E_LAW_UNCHECKED]` | the checker can't evaluate the new law | Rewrite it in a supported form, or add `# unchecked: <why>`. |
-| `[E_MUTANT_BUILD]` | a mutant didn't compile | A RustyBends bug (step 11), not a weak law. |
+| `[E_MUTANT_BUILD]` | a mutant didn't compile | A RustyBends bug (step 13), not a weak law. |
 
 `RUSTY_BENDS_MUTATE=report cargo check` lists every mutant of every law as `caught` or
 `survived`. A survivor that breaks the law's promise is a wrong body the law still allows:
@@ -114,19 +115,67 @@ Other listings worth running before review:
 Name what stays unproved and why: FFI, Synapse stream ordering, threads, byte and text formats.
 Give each of those Rust tests, and say so in the hand-off.
 
-## 9. Review and seal
+## 9. Check your own laws before review
 
-Per section 5: check each new law yourself first (it belongs in Bend, states a bound, names the
-function the shell calls, bounds both sides, and its `# catches:` body fails). Then one
-independent review, by a second agent that did not write the laws, on the most capable model
-available at high reasoning effort or above. It runs on the first push, before any automated
-reviewer (such as Codex) is asked to look at the pull request. Laws added or changed later get a
-re-review of those laws only, and sealing waits for the final code. The reviewer writes a verdict
-per law in the pull request. Seal the laws that pass with `RUSTY_BENDS_UPDATE_LAWS=<law>,<law>`,
-naming exactly those, and check that the lock's diff only adds their lines. `BEND_VERDICT=require
-cargo check` must pass on the branch.
+Take each new law through this list before you ask for review:
 
-## 10. The hand-off
+- it belongs in Bend (step 1) and states a bound, not a pinned value (step 4);
+- it names the function the Rust shell calls, and bounds both sides where there are two;
+- its `# catches:` body fails with `E_LAW_FALSE` (step 6).
+
+Run the coverage listing of step 7. A law marked `rust=uncalled` or `rust=tests-only` names only
+functions the shell does not run. Still confirm that the Rust wrapper is live in production.
+
+Then answer "what wrong body still passes?". Try at least: a sum replaced by a max, a dropped
+term or condition, an off-by-one, a constant result, and an unaligned value where alignment
+matters. The law's survivors in `RUSTY_BENDS_MUTATE=report cargo check` are further candidates. A
+survivor that breaks the promise calls for a stronger law before the review.
+
+## 10. The independent review
+
+New laws are sealed after one independent review, not by asking the user. `AGENTS.md` section 5
+holds the rules that bind this step and the next; the procedure is here. If you are the reviewer,
+this step is your checklist.
+
+- **Who.** A second agent, never the session that wrote the laws, on the most capable model
+  available to it at high reasoning effort or above. It works from the `.bend` sources and the
+  Rust call sites, not from the author's summary.
+- **When.** Right after the author's check, on the first push, and before anyone asks an
+  automated reviewer (such as Codex) to look at the pull request. Law findings are then fixed
+  before automated review starts, and one automated pass covers the code and the corrected laws
+  together. Laws added or changed after that review, whether from automated findings or from
+  other fixes, get a re-review of those laws only, before they are sealed.
+- **What it checks, law by law.**
+  - The law states a bound or a safety property, and fixes no default, tuning constant,
+    threshold or exact formula.
+  - It is not vacuous: it constrains the function it names, and that function is the one the
+    Rust shell calls (no Rust condition restates it).
+  - Its proof is checked by `BEND_VERDICT=require cargo check`. The build cache records whether
+    the verdict ran, so a pass under `require` means it ran on these sources.
+  - The reviewer reads the law's survivors in `RUSTY_BENDS_MUTATE=report cargo check`, tries the
+    `# catches:` body and its own "what wrong body still passes?" candidates, and reports each
+    survivor that breaks the promise.
+  - It names the legitimate future change the law would forbid, or says that there is none.
+- **The verdict.** The reviewer writes one for each law in the pull request.
+
+## 11. Seal
+
+Sealing waits for the final code.
+
+- Run `cargo check` without `RUSTY_BENDS_UPDATE_LAWS` first, to confirm that no locked law
+  changed.
+- Seal the laws that passed, on the pull request's branch, with
+  `RUSTY_BENDS_UPDATE_LAWS=<law>,<law>...`, naming exactly those laws. The build prints
+  `RustyBends lock: sealed law '<law>'` for each and no other lock line, and the lock's diff must
+  only add those laws' lines. Never seal with `RUSTY_BENDS_UPDATE_LAWS=1`.
+- A corrected law gets a re-review of that law only, not of the whole change.
+- A law the reviewer doubts and that is not corrected is left out of the list and stays unsealed,
+  with the reason stated. It is never sealed to get the change merged.
+- `BEND_VERDICT=require cargo check` must pass on the branch.
+- The user is still asked before any law that is already locked is touched, and still approves
+  the merge.
+
+## 12. The hand-off
 
 The pull request description lists:
 
@@ -138,7 +187,7 @@ The pull request description lists:
   "none";
 - whether `rusty-bends.lock` changed, with the review verdict for every law it seals.
 
-## 11. Problems in RustyBends
+## 13. Problems in RustyBends
 
 A bug, a missing primitive or an emitter limitation in RustyBends is filed with
 `gh issue create -R Josephur/RustyBends`, with a standalone reproducer whose names are neutral,
