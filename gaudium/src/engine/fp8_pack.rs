@@ -9,6 +9,7 @@
 //! | `L<l>_<W>_scale` | those scales, f32 `{N}` |
 //! | `L<l>_<W>` of a BF16 graph, block-FP8 checkpoint | the checkpoint dequantised: `bf16(code * block scale)` |
 //! | `L<l>_<site>_cs` / `_sa` | the site's static activation cast scale `2^k` / `2^-k`, f32 `{1}` |
+//! | `W_lm8`, `W_lm8_scale`, `lm_head_cs` / `_sa` | the opt-in FP8 readout matrix (`engine/lm_head.rs`): codes `{H, V}`, one scale per vocabulary row, the cast scale of the final-norm rows |
 //! | `L<l>_W_router`, `L<l>_W_sgate` | MoE router `[NE, H]` and shared-expert gate `[1, H]`, BF16 |
 //! | MoE `L<l>_W_gate` / `W_up` / `W_down` | the wide MLP assembled from the per-expert tensors |
 //!
@@ -191,6 +192,33 @@ impl MatPlan<'_> {
                 }
                 ok
             }
+        }
+    }
+}
+
+/// The scale of one output channel (a device row) from its largest magnitude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowScale {
+    /// The smallest power of two that puts the row on the grid: the dequantising multiply is
+    /// exact.
+    Pow2,
+    /// The row's `amax / 240`: its largest weight sits on the grid's top code.
+    Amax,
+}
+
+impl RowScale {
+    fn of(self, amax: f32) -> f32 {
+        // (an all-zero row keeps scale 1)
+        if amax <= 0.0 || amax.is_nan() {
+            return 1.0;
+        }
+        let q = amax / FP8_MAX;
+        match self {
+            Self::Pow2 => pow2_ceil(q),
+            // (and so does a row whose quotient is not a normal number: its reciprocal would
+            // not be finite)
+            Self::Amax if q.is_normal() => q,
+            Self::Amax => 1.0,
         }
     }
 }
@@ -800,7 +828,12 @@ impl<'a> ExtPacker<'a> {
     }
 
     /// Per-output-channel requantisation of a planned matrix: `(codes [n * k], scales [n])`.
-    fn quantise(&self, name: &str, plan: &MatPlan<'_>) -> Result<(Vec<u8>, Vec<f32>), String> {
+    fn quantise(
+        &self,
+        name: &str,
+        plan: &MatPlan<'_>,
+        rule: RowScale,
+    ) -> Result<(Vec<u8>, Vec<f32>), String> {
         let (n, k) = (plan.n, plan.k);
         let mut w8 = vec![0u8; n * k];
         let mut scale = vec![1.0f32; n];
@@ -811,11 +844,7 @@ impl<'a> ExtPacker<'a> {
             for &v in scratch.iter() {
                 amax = amax.max(v.abs());
             }
-            let s = if amax > 0.0 {
-                pow2_ceil(amax / FP8_MAX)
-            } else {
-                1.0
-            };
+            let s = rule.of(amax);
             let inv = 1.0 / s;
             for (d, &v) in dst.iter_mut().zip(scratch.iter()) {
                 *d = e4m3_rne(v * inv);
@@ -926,6 +955,17 @@ impl<'a> ExtPacker<'a> {
         name: &str,
         plan: &MatPlan<'_>,
     ) -> Result<(Cow<'a, [u8]>, Vec<f32>), String> {
+        self.fp8_matrix_as(name, plan, RowScale::Pow2)
+    }
+
+    /// [`Self::fp8_matrix`] with the rows' scale rule given (`name` is then also the cache entry
+    /// of that rule's codes).
+    fn fp8_matrix_as(
+        &'a self,
+        name: &str,
+        plan: &MatPlan<'_>,
+        rule: RowScale,
+    ) -> Result<(Cow<'a, [u8]>, Vec<f32>), String> {
         // cache entry name: the routed form's shared-only MLP matrices have their own entries
         let shared_only = self.spec.moe_routed
             && ["_W_gate", "_W_up", "_W_down"]
@@ -963,7 +1003,7 @@ impl<'a> ExtPacker<'a> {
                 Err(e) => return Err(format!("read FP8 cache entry {name}: {e}")),
             }
         }
-        let (w8, scale) = self.quantise(name, plan)?;
+        let (w8, scale) = self.quantise(name, plan, rule)?;
         if let Some(dir) = &self.cache_dir {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache entry {name} in {}: {e}", dir.display()))?;
@@ -976,9 +1016,100 @@ impl<'a> ExtPacker<'a> {
         Ok((Cow::Owned(w8), scale))
     }
 
+    /// The checkpoint's `lm_head` `[V, H]` as one planned matrix: device row `v` is the weights of
+    /// vocabulary row `v`.
+    fn lm_head_plan(&self) -> Result<MatPlan<'a>, String> {
+        let (v, h) = (self.spec.vocab, self.spec.hidden);
+        let s = self.src("lm_head.weight", v, h)?;
+        Ok(MatPlan {
+            n: v as usize,
+            k: h as usize,
+            layout: Layout::Rows {
+                srcs: vec![s],
+                map: (0..v as u32).map(|i| (0, i)).collect(),
+            },
+        })
+    }
+
+    /// The readout's activation cast scale, from the checkpoint's final norm weight
+    /// (`engine/lm_head.rs`: the norm bounds its own output, so no table entry is read).
+    fn lm_head_cast(&self) -> Result<ActScale, String> {
+        let full = format!("{}norm.weight", self.spec.text_prefix);
+        let t = self
+            .store
+            .get(&full)
+            .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
+        if t.shape != [self.spec.hidden] {
+            return Err(format!(
+                "weight '{full}' has shape {:?}, expected [{}]",
+                t.shape, self.spec.hidden
+            ));
+        }
+        let bytes = self
+            .store
+            .tensor_data(&full)
+            .map_err(|e| format!("read '{full}': {e}"))?;
+        let w: Vec<f32> = match t.dtype.as_str() {
+            "BF16" => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
+                .collect(),
+            "F32" => bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+            other => {
+                return Err(format!("weight '{full}' has dtype {other}, expected BF16 or F32"));
+            }
+        };
+        crate::engine::lm_head::cast_scale(&w, self.spec.norm_plus1)
+    }
+
+    /// The FP8 readout's device tensors (`engine/lm_head.rs`): the codes of the `lm_head`, their
+    /// row scales, and the cast scale pair of the final-norm rows.
+    fn pack_lm_head(&'a self, name: &str) -> Result<Cow<'a, [u8]>, String> {
+        use crate::engine::lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE};
+        // the row-scale rule of the load, and the cache entry of its codes
+        let (rule, entry) = match self.spec.lm_head {
+            LmHeadPrecision::Fp8 => (RowScale::Pow2, FP8_NAME.to_owned()),
+            LmHeadPrecision::Fp8Amax => (RowScale::Amax, format!("{FP8_NAME}_amax")),
+            LmHeadPrecision::Bf16 => {
+                return Err(format!("'{name}': this load keeps the BF16 readout matrix"));
+            }
+        };
+        let to_bytes = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        match name {
+            FP8_NAME => {
+                let plan = self.lm_head_plan()?;
+                let (w8, sc) = self.fp8_matrix_as(&entry, &plan, rule)?;
+                *self.memo.borrow_mut() = Some((FP8_NAME.to_owned(), sc));
+                Ok(w8)
+            }
+            FP8_SCALE => {
+                // memoised by the codes' request, which the upload makes just before this one
+                if let Some((mname, sc)) = self.memo.borrow().as_ref() {
+                    if mname == FP8_NAME {
+                        return Ok(Cow::Owned(to_bytes(sc)));
+                    }
+                }
+                let plan = self.lm_head_plan()?;
+                let (_, sc) = self.fp8_matrix_as(&entry, &plan, rule)?;
+                Ok(Cow::Owned(to_bytes(&sc)))
+            }
+            CAST_CS => Ok(Cow::Owned(self.lm_head_cast()?.cs().to_le_bytes().to_vec())),
+            CAST_SA => Ok(Cow::Owned(self.lm_head_cast()?.sa().to_le_bytes().to_vec())),
+            other => Err(format!("'{other}' is not a tensor of the FP8 readout")),
+        }
+    }
+
     /// Packs device tensor `name` when it is one of this extension's (module docs); `None` hands
     /// the name to the BF16 packer. `chunked_attn`: the BF16 packer's `W_v` lane-order switch.
     pub fn pack(&'a self, name: &str, chunked_attn: bool) -> Option<Result<Cow<'a, [u8]>, String>> {
+        if crate::engine::lm_head::is_fp8_tensor(name) {
+            let t0 = std::time::Instant::now();
+            let res = self.pack_lm_head(name);
+            self.stats.borrow_mut().pack_seconds += t0.elapsed().as_secs_f64();
+            return Some(res);
+        }
         let (layer, suffix) = match split_layer_name(name) {
             Some((Some(l), s)) => (l, s),
             _ => return None,
@@ -1202,6 +1333,8 @@ pub(crate) fn resolve_precision(
         );
     }
     spec.fp8_weights = fp8;
+    // the readout matrix's precision follows from the trunk's (a refusal costs no card time)
+    crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
     if cfg.moe_routed && !spec.is_moe() {
         return Err("the routed MoE form needs a mixture-of-experts model".into());
     }
@@ -1905,5 +2038,133 @@ mod tests {
         assert_eq!(p2.pack("L0_EW3_scale", true).unwrap().unwrap().as_ref(), s3.as_ref());
         assert_eq!(p2.stats().fp8_from_cache, 2);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    /// The opt-in FP8 readout matrix: codes in the checkpoint's row order, one scale per
+    /// vocabulary row under either rule, the cast scale from the final norm's weight, and a
+    /// cache entry per rule.
+    #[test]
+    fn lm_head_packs_codes_row_scales_and_the_norm_cast() {
+        use crate::engine::lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE};
+        let mut spec = tiny_moe_spec();
+        spec.fp8_weights = true;
+        let (v, h) = (spec.vocab as usize, spec.hidden as usize);
+        // row r spans [-m, m] with m = (r % 7 + 1) * 0.37; row 5 is all zero
+        let w: Vec<f32> = (0..v * h)
+            .map(|i| {
+                let (r, c) = (i / h, i % h);
+                if r == 5 {
+                    return 0.0;
+                }
+                let x = (c as f32 - 63.5) / 63.5 * (r % 7 + 1) as f32 * 0.37;
+                bf16_to_f32(f32_to_bf16_rne(x))
+            })
+            .collect();
+        let wb: Vec<u8> = w.iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
+        // final norm: weights 0.5 and one 1.5
+        let mut nw = vec![0.5f32; h];
+        nw[9] = 1.5;
+        let nb: Vec<u8> = nw.iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
+        let store = write_store(
+            "lmhead",
+            &[
+                ("lm_head.weight".to_string(), "BF16", vec![v as u64, h as u64], wb),
+                (format!("{}norm.weight", spec.text_prefix), "BF16", vec![h as u64], nb),
+            ],
+        );
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+        };
+        let amax = |r: usize| w[r * h..(r + 1) * h].iter().fold(0.0f32, |a, x| a.max(x.abs()));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let cache = std::env::temp_dir().join(format!("gaudium_lmhead_cache_{nanos}"));
+
+        // the BF16 head: no FP8 readout tensor is packed
+        let p = ExtPacker::new(&store, &spec, BTreeMap::new(), None);
+        assert!(p.pack(FP8_NAME, true).unwrap().is_err());
+
+        let mut by_rule = Vec::new();
+        for (prec, entry) in [
+            (LmHeadPrecision::Fp8, "W_lm8"),
+            (LmHeadPrecision::Fp8Amax, "W_lm8_amax"),
+        ] {
+            let mut s = spec.clone();
+            s.lm_head = prec;
+            let p = ExtPacker::new(&store, &s, BTreeMap::new(), Some(cache.clone()));
+            let codes = p.pack(FP8_NAME, true).unwrap().unwrap().into_owned();
+            let scales = f32s(&p.pack(FP8_SCALE, true).unwrap().unwrap());
+            assert_eq!((codes.len(), scales.len()), (v * h, v), "{entry}");
+            assert_eq!(p.stats().fp8_from_cache, 0);
+            for r in 0..v {
+                let (a, sc) = (amax(r), scales[r]);
+                let row = &codes[r * h..(r + 1) * h];
+                let top = row.iter().map(|&c| e4m3_to_f32(c).abs()).fold(0.0f32, f32::max);
+                if a == 0.0 {
+                    assert_eq!(sc, 1.0, "{entry} row {r}");
+                    assert!(row.iter().all(|&c| c & 0x7F == 0), "{entry} row {r}");
+                    continue;
+                }
+                match prec {
+                    // the smallest power of two that puts the row on the grid
+                    LmHeadPrecision::Fp8 => {
+                        assert_eq!(sc.to_bits() & 0x007F_FFFF, 0, "{entry} row {r}: {sc}");
+                        assert!(a / sc <= FP8_MAX && a / sc > FP8_MAX / 2.0, "{entry} row {r}");
+                    }
+                    // the row's largest weight on the top code
+                    _ => {
+                        assert_eq!(sc, a / FP8_MAX, "{entry} row {r}");
+                        assert_eq!(top, FP8_MAX, "{entry} row {r}");
+                    }
+                }
+                // the checkpoint's row order: every code decodes to its own weight, to the
+                // grid's 3 mantissa bits (or its subnormal step)
+                for c in (0..h).step_by(13) {
+                    let (x, y) = (w[r * h + c], e4m3_to_f32(row[c]) * sc);
+                    assert!(
+                        (x - y).abs() <= x.abs() / 16.0 + sc / 1024.0,
+                        "{entry} row {r} col {c}: {x} vs {y}"
+                    );
+                }
+            }
+            // the cast scale: sqrt(128) * (1 + 1.5) = 28.3 -> 2^3
+            let cs = f32s(&p.pack(CAST_CS, true).unwrap().unwrap());
+            let sa = f32s(&p.pack(CAST_SA, true).unwrap().unwrap());
+            assert!(s.norm_plus1);
+            assert_eq!((cs, sa), (vec![8.0], vec![0.125]), "{entry}");
+            // its own cache entry, read back byte-identical; the scales alone come from it too
+            assert!(cache.join(format!("{entry}.w8")).exists(), "{entry}");
+            let p2 = ExtPacker::new(&store, &s, BTreeMap::new(), Some(cache.clone()));
+            assert_eq!(f32s(&p2.pack(FP8_SCALE, true).unwrap().unwrap()), scales, "{entry}");
+            assert_eq!(p2.pack(FP8_NAME, true).unwrap().unwrap().as_ref(), &codes[..], "{entry}");
+            assert_eq!(p2.stats().fp8_from_cache, 2, "{entry}");
+            by_rule.push((codes, scales));
+        }
+        // two rules, two sets of codes
+        assert_ne!(by_rule[0].0, by_rule[1].0);
+        assert_ne!(by_rule[0].1, by_rule[1].1);
+        // a checkpoint without the norm's weight has no cast scale
+        let mut s = spec.clone();
+        s.lm_head = LmHeadPrecision::Fp8;
+        s.text_prefix = "absent.".into();
+        let p = ExtPacker::new(&store, &s, BTreeMap::new(), None);
+        assert!(p.pack(CAST_CS, true).unwrap().unwrap_err().contains("absent.norm.weight"));
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn row_scale_rules() {
+        // the power-of-two rule is the trunk's: the smallest 2^e with amax / 2^e on the grid
+        assert_eq!(RowScale::Pow2.of(240.0), 1.0);
+        assert_eq!(RowScale::Pow2.of(241.0), 2.0);
+        assert_eq!(RowScale::Pow2.of(0.37), 1.0 / 512.0);
+        assert_eq!(RowScale::Amax.of(240.0), 1.0);
+        assert_eq!(RowScale::Amax.of(0.37), 0.37 / 240.0);
+        for rule in [RowScale::Pow2, RowScale::Amax] {
+            assert_eq!(rule.of(0.0), 1.0);
+            assert_eq!(rule.of(f32::NAN), 1.0);
+        }
+        // a quotient that is not a normal number has no usable reciprocal
+        assert_eq!(RowScale::Amax.of(1e-40), 1.0);
+        assert_eq!(RowScale::Amax.of(f32::INFINITY), 1.0);
     }
 }

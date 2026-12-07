@@ -8,8 +8,9 @@ run, and this suite checks how far a precision's K=0 run moves from the BF16 one
 ## What it measures
 
 Every variant of `tools/quality/variants.json` (Qwen3.8-27B: `bf16`, the reference, and `fp8`;
-`--full` adds `bf16-kv8` and `fp8-kv8`) runs the same inputs at K = 0, greedy, in three engine
-processes:
+`--full` adds `bf16-kv8`, `fp8-kv8`, and the opt-in FP8 readout matrix on FP8 weights under both
+row-scale rules, `fp8-lm8` (`--lm-head fp8`) and `fp8-lm8-amax` (`--lm-head fp8-amax`)) runs the
+same inputs at K = 0, greedy, in three engine processes:
 
 | Process | Input | Scores |
 |---|---|---|

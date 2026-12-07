@@ -54,6 +54,10 @@ gaudium --vision-suite gaudium/tests/vision_suite/suite.json --models <models di
         --kernels <kernel build dir> --cache-dir <recipe cache> --out <dir>
 ```
 
+`gaudium/tests/vision_suite/lm_head_fp8.json` is a second suite file with the same cases, for the
+opt-in FP8 readout matrix ([lm-head-fp8.md](lm-head-fp8.md)); it is run the same way and is
+not part of the gate's vision rows.
+
 It prints one line per row (identity runs passed, answers right, after-request, draft acceptance,
 tokens per launch, time) followed by every failure, and writes `report.json` and each row's
 command line, prompts and logs under `--out`. The exit status is 0 only when every row passed.

@@ -2645,6 +2645,39 @@ c75fc9469c7e0235  lb_underflow_addr_invalid  law lb_underflow_addr_invalid : for
 72939e08483e2782  live_write_forced_not_deferred  law live_write_forced_not_deferred : for has_writer : Bool { lw_is_defer ( live_write_route ( has_writer , True { } ) ) == False { } : Bool }
 2e68cb9c0d45b0de  live_write_no_writer_no_defer  law live_write_no_writer_no_defer : for force : Bool { lw_is_defer ( live_write_route ( False { } , force ) ) == False { } : Bool }
 37c4cba4beb87a11  live_write_off_the_caller  law live_write_off_the_caller : for force : Bool { lw_is_inline ( live_write_route ( True { } , force ) ) == False { } : Bool }
+42ba9ae822baf7be  lm_head_bf16_load_binds_no_codes  law lm_head_bf16_load_binds_no_codes : for m : Bool { lm_head_set_ok ( False { } , m , True { } ) == False { } : Bool }
+# promise lm_head_bf16_load_binds_no_codes: a load that keeps the BF16 readout matrix is refused when one of its recipes binds FP8 codes.
+# harm lm_head_bf16_load_binds_no_codes: a default load would read out through FP8 codes in one recipe and through the BF16 matrix in another.
+33726f65a1193e62  lm_head_consistent_sets_pass  law lm_head_consistent_sets_pass : for m : Bool { Bool.and ( lm_head_set_ok ( True { } , False { } , True { } ) , lm_head_set_ok ( False { } , m , False { } ) ) == True { } : Bool }
+# promise lm_head_consistent_sets_pass: the sets a correct load produces are accepted: the codes alone under the FP8 plan, and no codes under the BF16 plan with or without a BF16 matrix (a tied model has none).
+# harm lm_head_consistent_sets_pass: a check that refuses everything would pass the three laws above and no model could load.
+22b33205e8885cd3  lm_head_fp8_load_binds_codes  law lm_head_fp8_load_binds_codes : for m : Bool { lm_head_set_ok ( True { } , m , False { } ) == False { } : Bool }
+# promise lm_head_fp8_load_binds_codes: a load that runs the FP8 readout matrix is refused when none of its recipes binds the codes.
+# harm lm_head_fp8_load_binds_codes: the plan and the log would report an FP8 readout while every recipe reads something else.
+bd677e0330faca05  lm_head_fp8_load_binds_no_bf16_matrix  law lm_head_fp8_load_binds_no_bf16_matrix : for c : Bool { lm_head_set_ok ( True { } , True { } , c ) == False { } : Bool }
+# promise lm_head_fp8_load_binds_no_bf16_matrix: a load that runs the FP8 readout matrix is refused when one of its recipes still binds the BF16 matrix.
+# harm lm_head_fp8_load_binds_no_bf16_matrix: a target readout using W_lm would score with different weights from the FP8 K=0 readout.
+7943193176774035  lm_head_refusal_never_runs  law lm_head_refusal_never_runs : for p : LmHeadPlan { Bool.and ( lm_head_refused ( p ) , lm_head_is_fp8 ( p ) ) == False { } : Bool }
+# promise lm_head_refusal_never_runs: a refused load never also runs the FP8 readout matrix.
+# harm lm_head_refusal_never_runs: the engine would report a refusal and build FP8 readout graphs for the same load.
+e2dd9db29d773ae9  lm_head_request_can_run  law lm_head_request_can_run : for u : Unit { Bool.and ( lm_head_is_fp8 ( lm_head_plan ( True { } , False { } , True { } , True { } ) ) , Bool.not ( lm_head_refused ( lm_head_plan ( True { } , False { } , True { } , True { } ) ) ) ) == True { } : Bool }
+# promise lm_head_request_can_run: a request on an untied model of a supported family with an FP8 trunk runs the FP8 readout matrix and is not refused.
+# harm lm_head_request_can_run: a decision that refuses everything would pass every safety law above and the opt-in could never run.
+f15d7773932bbb31  lm_head_request_never_dropped  law lm_head_request_never_dropped : for + t : Bool for + f : Bool for + k : Bool { Bool.or ( lm_head_is_fp8 ( lm_head_plan ( True { } , t , f , k ) ) , lm_head_refused ( lm_head_plan ( True { } , t , f , k ) ) ) == True { } : Bool }
+# promise lm_head_request_never_dropped: a load that asks for the FP8 readout matrix either runs it or is refused, never run with the BF16 one in silence.
+# harm lm_head_request_never_dropped: a benchmark of the FP8 readout would measure the BF16 one and report its numbers as FP8.
+340f12a8c09713d9  lm_head_tied_never_fp8  law lm_head_tied_never_fp8 : for + r : Bool for + f : Bool for + k : Bool { lm_head_is_fp8 ( lm_head_plan ( r , True { } , f , k ) ) == False { } : Bool }
+# promise lm_head_tied_never_fp8: a model whose embedding table is its readout matrix never has that matrix replaced by FP8 codes.
+# harm lm_head_tied_never_fp8: the token lookup would gather FP8 codes as BF16 rows and every hidden state would be garbage.
+3a12be6941bb9ce3  lm_head_unrequested_is_bf16  law lm_head_unrequested_is_bf16 : for t : Bool for f : Bool for k : Bool { lm_head_plan ( False { } , t , f , k ) == LmHeadBf16 { } : LmHeadPlan }
+# promise lm_head_unrequested_is_bf16: a load that does not ask for the FP8 readout matrix keeps the BF16 one, whatever the model and the trunk's precision are.
+# harm lm_head_unrequested_is_bf16: an FP8 trunk would change the readout's numerics without being asked, and the default BF16 head would be gone.
+150d3f639955ad12  lm_head_unrequested_not_refused  law lm_head_unrequested_not_refused : for t : Bool for f : Bool for k : Bool { lm_head_refused ( lm_head_plan ( False { } , t , f , k ) ) == False { } : Bool }
+# promise lm_head_unrequested_not_refused: a load that does not ask for the FP8 readout matrix is never refused by the readout decision.
+# harm lm_head_unrequested_not_refused: a default load could stop at readout selection even though its BF16 matrix is available.
+d3ba2cf919e73c28  lm_head_unsupported_family_never_fp8  law lm_head_unsupported_family_never_fp8 : for + r : Bool for + t : Bool for + k : Bool { lm_head_is_fp8 ( lm_head_plan ( r , t , False { } , k ) ) == False { } : Bool }
+# promise lm_head_unsupported_family_never_fp8: an engine family that does not build the FP8 readout never plans one.
+# harm lm_head_unsupported_family_never_fp8: the plan would name FP8 codes that no recipe of that family reads, while its graphs still bind the BF16 matrix.
 08929c37d3de1cf5  ln_admit_stamp_latest  law ln_admit_stamp_latest : for + c : Nat for + s : Nat { Bool.or ( Nat.is_gt ( s , c ) , Nat.is_gt ( ln_admit_clock ( c ) , s ) ) == True { } : Bool }
 # promise ln_admit_stamp_latest: a lane admitted now is stamped later than every lane stamped before, so routing reads it as the most recently used.
 b0815bca45eb3881  ln_admit_takes_lane  law ln_admit_takes_lane : { ln_is_free ( ln_step ( LnFree { } , EvLnAdmit { } ) ) == False { } : Bool }

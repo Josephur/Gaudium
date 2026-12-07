@@ -268,6 +268,8 @@ pub struct ModelRunOptions {
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
+    /// Readout-matrix precision (`--lm-head`): `None` keeps the BF16 head.
+    pub lm_head: Option<crate::engine::lm_head::LmHeadPrecision>,
     /// Speculative decoding with the model's own MTP head (no drafter checkpoint).
     pub own_mtp: bool,
     /// Mixture-of-experts execution form (`--moe-form`): `None` defaults to `auto`.
@@ -306,6 +308,7 @@ impl Default for ModelRunOptions {
         Self {
             draft_model: None,
             precision: None,
+            lm_head: None,
             own_mtp: false,
             moe_form: None,
             moe_cache_mb: 0,
@@ -641,24 +644,42 @@ impl AppState {
             }
         }
         let m = &self.models[idx];
+        // the configured precision, else the engine's automatic one: FP8 graphs for a
+        // block-FP8 checkpoint
+        let fp8_weights = {
+            use crate::engine::fp8_graph::WeightPrecision as P;
+            let configured = self
+                .cfg
+                .per_model
+                .iter()
+                .find(|(id, _)| *id == m.id)
+                .and_then(|(_, o)| o.precision);
+            match configured {
+                Some(P::Fp8) => true,
+                Some(P::Bf16) => false,
+                _ => m.spec.fp8_quantized,
+            }
+        };
+        // the readout matrix the load will settle on (a request it refuses never loads)
+        let lm_head = {
+            let req = self
+                .cfg
+                .per_model
+                .iter()
+                .find(|(id, _)| *id == m.id)
+                .and_then(|(_, o)| o.lm_head)
+                .unwrap_or_default();
+            let mut s = m.spec.clone();
+            s.fp8_weights = fp8_weights;
+            match crate::engine::lm_head::resolve(req, &mut s, false) {
+                Ok(()) => s.lm_head,
+                Err(_) => Default::default(),
+            }
+        };
         RunFacts {
             from_engine: false,
-            // the configured precision, else the engine's automatic one: FP8 graphs for a
-            // block-FP8 checkpoint
-            fp8_weights: {
-                use crate::engine::fp8_graph::WeightPrecision as P;
-                let configured = self
-                    .cfg
-                    .per_model
-                    .iter()
-                    .find(|(id, _)| *id == m.id)
-                    .and_then(|(_, o)| o.precision);
-                match configured {
-                    Some(P::Fp8) => true,
-                    Some(P::Bf16) => false,
-                    _ => m.spec.fp8_quantized,
-                }
-            },
+            fp8_weights,
+            lm_head,
             moe_routed: planned_moe_routed(
                 &m.spec,
                 self.cfg
@@ -711,7 +732,7 @@ impl AppState {
             facts.fp8_weights,
             facts.moe_routed,
             crate::verified::kv_is_fp8(facts.kv_dtype),
-            format!("{:?}", facts.moe_slots),
+            format!("{:?} {:?}", facts.moe_slots, facts.lm_head),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -1446,6 +1467,7 @@ impl AppState {
         let facts = RunFacts {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
+            lm_head: eng.spec().lm_head,
             moe_routed: eng.spec().moe_routed,
             moe_slots: eng.spec().moe_slots,
             kv_dtype: eng.spec().kv_dtype,
@@ -2287,6 +2309,9 @@ fn engine_config_of(
         qcfg.kv_scales = opts.kv_scales.clone();
         if let Some(p) = opts.precision {
             qcfg.precision = p;
+        }
+        if let Some(p) = opts.lm_head {
+            qcfg.lm_head = p;
         }
     }
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {

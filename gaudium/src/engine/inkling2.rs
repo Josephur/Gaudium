@@ -2516,6 +2516,8 @@ impl Inkling2Engine {
             }
         };
         spec.moe_routed = routed;
+        // (this engine builds no FP8 readout: a request for one is refused here, not ignored)
+        crate::engine::lm_head::resolve(cfg.lm_head, &mut spec, cfg.verbose)?;
         let store;
         let st_source;
         let gg_source;

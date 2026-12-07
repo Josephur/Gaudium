@@ -159,6 +159,8 @@ pub fn reclassify(
 // Graph passes
 // ============================================================================
 
+/// The BF16 readout matrix as the packer names it (the checkpoint's `lm_head`, or the tied
+/// embedding table): the host source of a draft vocabulary's rows, whatever the device holds.
 fn lm_weight(spec: &ModelSpec) -> &'static str {
     if spec.tie_word_embeddings {
         "embed_table"
@@ -167,15 +169,23 @@ fn lm_weight(spec: &ModelSpec) -> &'static str {
     }
 }
 
-/// The readout of MTP rows: `(weight name, rows)`. `nvd > 0` reads only `nvd` rows of the
+/// Appends the readout of MTP rows `hn {H, T}`. `nvd > 0` reads only `nvd` rows of the
 /// `lm_head` (a copy, `mtp_W_lmd`, of the rows [`draft_vocab_ids`]): drafts are guesses, so a
 /// token outside the subset only costs an acceptance. Readout indices map back to token ids
-/// through the table `mtp_dv_ids` ([`dv_map`]).
-fn draft_head(spec: &ModelSpec, nvd: u64) -> (&'static str, u64) {
+/// through the table `mtp_dv_ids` ([`dv_map`]). `nvd == 0` reads every row of the load's own
+/// readout matrix (`engine/lm_head.rs`: its FP8 codes when the head runs FP8).
+fn add_draft_readout(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    hn: TensorId,
+    nvd: u64,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
     if nvd > 0 {
-        ("mtp_W_lmd", nvd)
+        add_linear_bf16(gb, hn, "mtp_W_lmd", spec.hidden, nvd, t, y_name)
     } else {
-        (lm_weight(spec), spec.vocab)
+        crate::engine::lm_head::add_lm_head(gb, spec, hn, t, y_name, true)
     }
 }
 
@@ -302,8 +312,7 @@ fn append_inplace_rows(
         Some(("mtp_w_norm", "M_hfin")),
     );
     let hn = hn.expect("fused MTP norm");
-    let (lm_w, lm_rows) = draft_head(spec, nvd);
-    let logits = add_linear_bf16(gb, hn, lm_w, hid, lm_rows, t, "M_logits");
+    let logits = add_draft_readout(gb, spec, hn, nvd, t, "M_logits");
     let tok = append_argmax(gb, logits, "M_tok", t, nvd);
     (out, tok, logits)
 }
@@ -484,8 +493,7 @@ fn append_draft_pass(
 
     let (out, hn) = append_draft_mlp(gb, spec, ap, x, attn, 1);
 
-    let (lm_w, lm_rows) = draft_head(spec, nvd);
-    let logits = add_linear_bf16(gb, hn, lm_w, hid, lm_rows, 1, &n("logits"));
+    let logits = add_draft_readout(gb, spec, hn, nvd, 1, &n("logits"));
     let tok = append_argmax(gb, logits, &n("tok"), 1, nvd);
     DraftOut {
         out,
@@ -638,8 +646,7 @@ pub fn append_step_drafter_slots(
         Some(("mtp_w_norm", "M_hfin")),
     );
     let readout = |gb: &mut GraphBuilder, hn: TensorId, ap: &str| {
-        let (lm_w, lm_rows) = draft_head(spec, nvd);
-        let logits = add_linear_bf16(gb, hn, lm_w, hid, lm_rows, b, &format!("{ap}logits"));
+        let logits = add_draft_readout(gb, spec, hn, nvd, b, &format!("{ap}logits"));
         let tok = append_argmax(gb, logits, &format!("{ap}tok"), b, nvd);
         let flat = gb.add_intermediate(format!("{ap}draft_ids"), SynDataType::Int32, &[b]);
         gb.op_reshape(format!("{ap}draft_ids_rs"), tok, flat);

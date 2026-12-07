@@ -531,6 +531,10 @@ Serve options:
   --precision <id=p>    Weight precision of model <id>: auto (default), bf16 or fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act)
+  --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
+                        fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family model
+                        with FP8 weights: half the matrix's bytes; its K=0 stream is its
+                        own and the reference of its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
@@ -1154,6 +1158,16 @@ Generate options:
                         type, decoded first; needs the model's table from --fp8-calibrate.
                         FP8 is a precision of its own: its K=0 stream is not the BF16 one).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
+  --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
+                        fp8_143 codes with one power-of-two scale per vocabulary row, read
+                        by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
+                        fp8-amax (the same, each row scaled by its own amax / 240). For an
+                        untied dense or mixture-of-experts Qwen3-family model running FP8
+                        weights; any other load is refused with the reason. The cast scale
+                        of the final-norm rows is derived from the norm's weight (no
+                        calibration). A precision of its own: its K=0 stream is not the
+                        BF16 head's, and it is the reference of its speculation. A DSpine
+                        drafter keeps a BF16 copy of the matrix for its base scores
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)

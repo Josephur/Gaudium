@@ -253,12 +253,7 @@ pub fn build_batched_step_graph_with_rope(
         h_pre = next;
     }
     let h_final = h_pre.expect("fused final norm produced by last layer");
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, b, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, b]);
     if sampled {
         let cols = split_cols(&mut gb, logits, SynDataType::Bf16, spec.vocab, b, "logits");

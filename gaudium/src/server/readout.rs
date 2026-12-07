@@ -59,6 +59,8 @@ pub(super) struct RunFacts {
     pub from_engine: bool,
     /// The projection / MLP matrices run as FP8.
     pub fp8_weights: bool,
+    /// The readout matrix's precision (`--lm-head`; BF16 unless asked for).
+    pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     pub moe_routed: bool,
     /// [moe] Where the loaded engine keeps its routed experts (`--moe-cache-mb`; the default when
     /// the model is not resident: every expert on the card).
@@ -77,6 +79,7 @@ pub(super) struct RunFacts {
 pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     let mut s = spec.clone();
     s.fp8_weights = facts.fp8_weights;
+    s.lm_head = facts.lm_head;
     s.moe_routed = facts.moe_routed;
     s.moe_slots = facts.moe_slots;
     s.kv_dtype = facts.kv_dtype;
@@ -227,6 +230,11 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     let matrix = dt.and_then(|d| d.matrix).map(dtype_label);
     let head = dt.and_then(|d| d.head).map(dtype_label);
     let mut weights = match (matrix, head) {
+        // the opt-in FP8 readout matrix: the embedding table stays BF16
+        (Some(m), Some(h)) if facts.lm_head.is_fp8() && h == "FP8" => format!(
+            "{m} matrices, FP8 readout (--lm-head {}), BF16 embedding",
+            facts.lm_head.name()
+        ),
         (Some(m), Some(h)) if m != h => format!("{m} matrices, {h} embedding and readout"),
         (Some(m), _) => m.to_string(),
         // a family whose graphs are not described here: the engine's run flag is all we know
@@ -736,6 +744,7 @@ mod tests {
         let facts = RunFacts {
             from_engine: true,
             fp8_weights: true,
+            lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
@@ -789,6 +798,7 @@ mod tests {
         let planned = RunFacts {
             from_engine: false,
             fp8_weights: false,
+            lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
@@ -829,6 +839,18 @@ mod tests {
         .unwrap();
         let p8 = v8.get("precision").unwrap();
         assert_eq!(p8.get("kv").and_then(|x| x.as_str()), Some("FP8"));
+        // the opt-in FP8 readout matrix is named with its row-scale rule
+        let lm8 = RunFacts {
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8Amax,
+            ..facts.clone()
+        };
+        let dtl = crate::engine::qwen3_traffic::step_dtypes(&run_spec(&spec, &lm8)).unwrap();
+        assert_eq!(dtl.head, Some(SynDataType::Fp8_143));
+        let vl = json::parse_json(&model_desc_json("m", "ckpt", &spec, 4096, &lm8, Some(&dtl))).unwrap();
+        assert_eq!(
+            vl.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
+            Some("FP8 matrices, FP8 readout (--lm-head fp8-amax), BF16 embedding")
+        );
         assert_eq!(
             p8.get("weights").and_then(|x| x.as_str()),
             p.get("weights").and_then(|x| x.as_str())

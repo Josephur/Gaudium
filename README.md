@@ -27,6 +27,9 @@ What the engine does today:
   time: a context that does not fit is refused at start with the exact shortfall.
 - An FP8 K/V cache for the Qwen3.5 / 3.8 hybrids (`--kv-cache fp8`, scale tables from
   `--kv-calibrate`): half the K/V bytes per position, so a longer context fits.
+- An opt-in FP8 readout matrix for the untied Qwen3-family models running FP8 weights
+  (`--lm-head fp8`, off by default and not yet measured on the card:
+  [`docs/lm-head-fp8.md`](docs/lm-head-fp8.md)).
 - Prefix reuse between consecutive Qwen requests, and from host memory when the card no longer
   holds a conversation (another conversation or model in between, the idle release of the
   card): `--cache-ram`.

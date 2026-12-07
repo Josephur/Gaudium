@@ -107,6 +107,9 @@ pub struct Qwen3Config {
     pub fp8_cache: Option<PathBuf>,
     /// [moe/fp8] Calibration load: BF16 graphs, every prefill records the GEMM input sites.
     pub fp8_calibrate: bool,
+    /// Device precision of the readout matrix (`--lm-head`, `engine/lm_head.rs`): BF16 (default)
+    /// or the opt-in FP8 codes.
+    pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     /// [moe] Requested MoE execution form (`--moe-form`: `auto`, `dense`, `routed`).
     pub moe_form: crate::verified::IkMoeForm,
     /// [moe] Routed MoE form: stacked BF16 experts read through the vendor expert-select node
@@ -179,6 +182,7 @@ impl Qwen3Config {
             fp8_act: None,
             fp8_cache: None,
             fp8_calibrate: false,
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_form: crate::verified::IkMoeForm::IkMoeAuto,
             moe_routed: false,
             moe_cache_mb: 0,
@@ -1699,12 +1703,7 @@ fn build_head_t1_graph_as(spec: &ModelSpec, sampled: Option<&[(String, String)]>
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, 1]);
     let h_final = add_rmsnorm(&mut gb, spec, x_in, "w_final", "h_final", 1);
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, spec.hidden, spec.vocab, 1, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, 1, "logits", true);
     if sampled.is_some() {
         let pos0 =
             gb.add_persistent_tensor(crate::engine::sampler::SAMP_POS0, SynDataType::Int32, &[1]);
@@ -1854,12 +1853,7 @@ fn build_decode_step_graph_as(
     }
 
     let h_final = h_pre.expect("fused final norm produced by last layer");
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, spec.hidden, spec.vocab, 1, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, 1, "logits", true);
     if sampled {
         let at = crate::engine::sampler::SamplerAt {
             base: cursor,
@@ -2284,6 +2278,13 @@ impl Qwen3Engine {
             super_tile,
             tap_want.as_ref(),
         )?;
+        // the readout matrices this load's recipes bind: the K=0 readout and steps here, the
+        // verify steps, the drafter and the lanes below; checked before the memory plan
+        let mut bound_head = crate::engine::lm_head::BoundHead::default();
+        bound_head.note_graph(&head_gb);
+        for (_, g) in &step_gbs {
+            bound_head.note_graph(g);
+        }
         let Qwen3BaseSpecs {
             weight_specs,
             kv_specs,
@@ -2416,6 +2417,7 @@ impl Qwen3Engine {
             None => None,
         };
         if let Some(sd) = &specdec {
+            bound_head.merge(sd.bound_head());
             max_ws = max_ws.max(sd.max_ws());
             if plan_only {
                 for nch in (1..=max_chunks).filter(|&nch| sd.needs_draft_graph(nch)) {
@@ -2453,6 +2455,7 @@ impl Qwen3Engine {
                     .into(),
             );
         }
+        let lane_head = std::cell::Cell::new(crate::engine::lm_head::BoundHead::default());
         let lane_plan = if n_lanes > 1 {
             let (family, sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
@@ -2478,6 +2481,9 @@ impl Qwen3Engine {
                 sampler,
                 k0,
                 &|name| {
+                    let mut b = lane_head.get();
+                    b.note(name);
+                    lane_head.set(b);
                     weight_specs.contains_key(name)
                         || is_weight_or_table(name)
                         || specdec.as_ref().is_some_and(|sd| sd.is_weight(name))
@@ -2494,6 +2500,10 @@ impl Qwen3Engine {
         } else {
             None
         };
+        // one readout matrix per load: a recipe that binds another one than the K=0 readout
+        // would not produce K=0's tokens (the verified `lm_head_set_ok`)
+        bound_head.merge(lane_head.get());
+        bound_head.check(&spec)?;
         let recipes_s = t_comp.elapsed().as_secs_f64();
         if cfg.verbose || plan_only {
             eprintln!(
@@ -5137,12 +5147,9 @@ impl Qwen3Engine {
             if let Some(&ones) = self.weights_addr.get("norm_ones") {
                 hpool.insert("norm_ones".to_string(), ones);
             }
-            let lm_w = if self.spec.tie_word_embeddings {
-                "embed_table"
-            } else {
-                "W_lm"
-            };
-            hpool.insert(lm_w.to_string(), self.weights_addr[lm_w]);
+            for &lm_w in crate::engine::lm_head::device_tensors(&self.spec) {
+                hpool.insert(lm_w.to_string(), self.weights_addr[lm_w]);
+            }
             if samp_on {
                 for (name, _) in crate::engine::sampler::sampler_param_specs() {
                     hpool.insert(name.to_string(), self.weights_addr[name]);
@@ -6316,7 +6323,8 @@ pub(crate) fn is_weight_or_table(name: &str) -> bool {
             | "rope_s"
             | "zero_slot"
             | crate::engine::moe::GATE_CTL
-    ) {
+    ) || crate::engine::lm_head::is_fp8_tensor(name)
+    {
         return true;
     }
     if let Some(rest) = name.strip_prefix('L') {

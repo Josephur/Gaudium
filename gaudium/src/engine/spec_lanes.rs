@@ -268,12 +268,7 @@ pub fn build_batched_spec_step_graph_with_rope(
     }
 
     let h_final = h_pre.expect("fused final norm produced by last layer");
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, rows, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, rows, "logits", true);
     // per slot: its verify tokens
     let tokens: Vec<TensorId> = if sampled {
         let cols = split_groups(&mut gb, logits, SynDataType::Bf16, spec.vocab, ts, "logits");
