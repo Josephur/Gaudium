@@ -3601,7 +3601,7 @@ def q4_qsa_span_cols_row(n):
 
 # promise: the parent query view's (tile row, head) element is the head-outer qb row of that head and tile row.
 # harm: a view with its axes swapped splits qb across heads instead of tile rows, so a sub-tile attends with other tokens' queries.
-# catches: q4_qsa_qb_view_inner / _outer swapped (the view written {dh, gq, t, nkv} and split on axis 2)
+# catches: q4_qsa_qb_view_inner and q4_qsa_qb_view_outer returning swapped extents (gq as the inner extent, t as the outer)
 law q4_qsa_qb_view_row:
   for +gq: Nat
   for +t: Nat
