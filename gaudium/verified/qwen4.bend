@@ -3173,3 +3173,539 @@ law q4_stage_io_within:
 def q4_stage_io_within(rows, pl, rb, sp, al, fl):
   %Equal.sym(Nat, Nat.mul(Nat.add(sp, pl), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_mul_add_dist_r(sp, pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))) : {Nat.is_le(Nat.add(fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)))), Nat.add(fl, _)) == True{} : Bool}
   L.nat_add_le_mono(fl, fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al))), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_le_refl(fl), L.nat_add_le_mono(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), L.nat_mul_le_mono_l(sp, Nat.add(Nat.mul(rows, 4n), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le(rows, 4n, rb, al)), L.nat_mul_le_mono_l(pl, Nat.add(Nat.mul(rows, rb), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le_r(rows, 4n, rb, al))))
+
+# ============================================================================
+# Gathered-QSA per-row intermediate footprint and serialized sub-tile planner
+# ============================================================================
+
+# Conservative per-row byte footprint of one gathered-QSA sub-tile: the twelve kernel
+# intermediates reused per sub-tile (shapes and dtypes fixed by the TPC kernel ABI in
+# `gdn_glue.cpp`). It does not count the per-span split / reshape parts of `qb`, `qi`, `qg` or the
+# per-span `gs{s}_core` outputs, which live beside the sub-tiles for the whole layer:
+# - indexer scores/masks: `isc` f32 {nb, inh*m} + `iss` f32 {nb, m} + `qsel` i32 {64, nw, m} + `qbm` i32 {64, nbw, m}
+# - gathered KV: `kg` + `vg` bf16 {dh, g_slots, nkv*m}
+# - attention scores/P/query/output/stats: `scores` f32 + `P` bf16 {g_slots, gq, nkv*m},
+#   `q2` bf16 + `ao_part`/`ao` f32 {dh, gq, nkv*m}, `stats` f32 {64, 2, gq, nkv*m}.
+# rusty-bends: total
+def q4_qsa_gather_row_bytes(+dh: Nat, +g_slots: Nat, +gq: Nat, +nkv: Nat, +nb: Nat, +inh: Nat, +nw: Nat, +nbw: Nat) -> Nat:
+  Nat.add(
+    Nat.add(Nat.mul(4n, Nat.mul(nb, Nat.add(inh, 1n))), Nat.mul(256n, Nat.add(nw, nbw))),
+    Nat.add(
+      Nat.mul(4n, Nat.mul(dh, Nat.mul(g_slots, nkv))),
+      Nat.mul(Nat.add(Nat.mul(6n, g_slots), Nat.add(Nat.mul(10n, dh), 512n)), Nat.mul(gq, nkv))
+    )
+  )
+
+# promise: the per-row gathered-QSA footprint covers all twelve ABI-fixed intermediate tensors (indexer scores and bitmaps, gathered K/V, attention scores/P, query/output, and softmax stats).
+# harm: under-sizing the per-row footprint lets the sub-tile planner pick a sub-tile wider than the shared workspace budget.
+# catches: replacing the sum of indexer and gathered-KV/attention bytes with Nat.max (or dropping the gathered-KV term) in q4_qsa_gather_row_bytes
+law q4_qsa_gather_row_bytes_covers:
+  for +dh: Nat
+  for +g_slots: Nat
+  for +gq: Nat
+  for +nkv: Nat
+  for +nb: Nat
+  for +inh: Nat
+  for +nw: Nat
+  for +nbw: Nat
+  {Nat.is_le(
+    Nat.add(
+      Nat.add(Nat.mul(4n, Nat.mul(nb, Nat.add(inh, 1n))), Nat.mul(256n, Nat.add(nw, nbw))),
+      Nat.add(
+        Nat.mul(4n, Nat.mul(dh, Nat.mul(g_slots, nkv))),
+        Nat.mul(Nat.add(Nat.mul(6n, g_slots), Nat.add(Nat.mul(10n, dh), 512n)), Nat.mul(gq, nkv))
+      )
+    ),
+    q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw)
+  ) == True{} : Bool}
+
+def q4_qsa_gather_row_bytes_covers(dh, g_slots, gq, nkv, nb, inh, nw, nbw):
+  L.nat_le_refl(q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw))
+
+def q4_qsa_gather_subtile_fit(+t: Nat, +fit: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_le(t, fit), t, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, t)))
+
+# Planned row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
+# gathered-QSA intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte budget:
+# keeps `t` intact when all rows fit (zero split overhead on decode/verify/narrow tiles), else
+# chooses the widest ladder rung fitting `ws_budget / row_bytes` (at least `1n` for progress).
+def q4_qsa_gather_subtile(+t: Nat, +row_bytes: Nat, +ws_budget: Nat) -> Nat:
+  match t:
+    case 0n: 0n
+    case 1n+tp:
+      match row_bytes:
+        case 0n: 1n+tp
+        case 1n+rb:
+          q4_qsa_gather_subtile_fit(1n+tp, Nat.div(ws_budget, 1n+rb))
+
+def q4_qsa_subtile_fit_le_t(b1: Bool, +tp: Nat, +fit: Nat) -> {Nat.is_le(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 1n+tp) == True{} : Bool}:
+  match b1:
+    case True{}:
+      L.nat_le_refl(1n+tp)
+    case False{}:
+      match fit:
+        case 0n:
+          L.nat_le_zero(tp)
+        case 1n+fp:
+          q4_tile_take_le_cap(1n+fp, 1n+tp)
+
+# promise: a gathered-QSA sub-tile never carries more rows than the outer tile.
+# harm: a sub-tile wider than the tile would slice past qb, qi, and qg and write past core.
+# catches: returning fit without clamping to t in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_le_tile:
+  for +t: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Nat.is_le(q4_qsa_gather_subtile(t, rb, ws), t) == True{} : Bool}
+
+def q4_qsa_gather_subtile_le_tile(t, rb, ws):
+  match t:
+    case 0n: {==}
+    case 1n+tp:
+      match rb:
+        case 0n:
+          L.nat_le_refl(1n+tp)
+        case 1n+rbp:
+          +fit = Nat.div(ws, 1n+rbp)
+          q4_qsa_subtile_fit_le_t(Nat.is_le(1n+tp, fit), tp, fit)
+
+def q4_qsa_subtile_fit_pos(b1: Bool, +tp: Nat, +fit: Nat) -> {Nat.is_gt(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 0n) == True{} : Bool}:
+  match b1:
+    case True{}: {==}
+    case False{}:
+      match fit:
+        case 0n: {==}
+        case 1n+fp:
+          q4_tile_take_progress(fp, tp)
+
+# promise: for any positive tile width, the gathered-QSA sub-tile width is at least one row.
+# harm: a zero-row sub-tile would loop forever in graph construction or create invalid zero-size tensors.
+# catches: returning fit directly when ws_budget < row_bytes (fit == 0n) in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_progress:
+  for +tp: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Nat.is_gt(q4_qsa_gather_subtile(1n+tp, rb, ws), 0n) == True{} : Bool}
+
+def q4_qsa_gather_subtile_progress(tp, rb, ws):
+  match rb:
+    case 0n: {==}
+    case 1n+rbp:
+      +fit = Nat.div(ws, 1n+rbp)
+      q4_qsa_subtile_fit_pos(Nat.is_le(1n+tp, fit), tp, fit)
+
+def q4_qsa_subtile_mul_le_ws(+n: Nat, +rb: Nat, +ws: Nat, hn: {Nat.is_le(n, Nat.div(ws, 1n+rb)) == True{} : Bool}) -> {Nat.is_le(Nat.mul(n, 1n+rb), ws) == True{} : Bool}:
+  L.nat_le_trans(
+    Nat.mul(n, 1n+rb),
+    Nat.mul(Nat.div(ws, 1n+rb), 1n+rb),
+    ws,
+    L.nat_mul_le_mono_r(n, Nat.div(ws, 1n+rb), 1n+rb, hn),
+    L.nat_align_down_le(ws, rb)
+  )
+
+def q4_qsa_subtile_fit_budget(b1: Bool, +tp: Nat, +rb: Nat, +ws: Nat, +fit: Nat, ef: {fit == Nat.div(ws, 1n+rb) : Nat}, eb1: {Nat.is_le(1n+tp, fit) == b1 : Bool}, hone: {Nat.is_le(1n+rb, ws) == True{} : Bool}) -> {Nat.is_le(Nat.mul(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 1n+rb), ws) == True{} : Bool}:
+  match b1:
+    case True{}:
+      q4_qsa_subtile_mul_le_ws(1n+tp, rb, ws, L.nat_le_subst_r(1n+tp, fit, Nat.div(ws, 1n+rb), ef, eb1))
+    case False{}:
+      match fit:
+        case 0n:
+          %Equal.sym(Nat, Nat.add(1n+rb, 0n), 1n+rb, L.nat_add_zero_r(1n+rb)) : {Nat.is_le(_, ws) == True{} : Bool}
+          hone
+        case 1n+fp:
+          +hle = L.nat_le_subst_r(q4_tile_take(1n+fp, 1n+tp), 1n+fp, Nat.div(ws, 1n+rb), ef, q4_tile_take_le_left(1n+fp, 1n+tp))
+          q4_qsa_subtile_mul_le_ws(q4_tile_take(1n+fp, 1n+tp), rb, ws, hle)
+
+def q4_qsa_subtile_budget_case(b: Bool, +tp: Nat, +rb: Nat, +ws: Nat, eb: {Nat.is_le(1n+rb, ws) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_le(Nat.mul(q4_qsa_gather_subtile_fit(1n+tp, Nat.div(ws, 1n+rb)), 1n+rb), ws)) == True{} : Bool}:
+  match b:
+    case False{}: {==}
+    case True{}:
+      +fit = Nat.div(ws, 1n+rb)
+      q4_qsa_subtile_fit_budget(Nat.is_le(1n+tp, fit), tp, rb, ws, fit, {==}, {==}, eb)
+
+# promise: whenever at least one row fits in ws_budget, the sub-tile's per-row workspace footprint never exceeds ws_budget.
+# harm: a sub-tile exceeding ws_budget would blow past the planned shared workspace and fail recipe binding at runtime.
+# catches: returning t unconditionally (ignoring ws_budget) in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_within_budget:
+  for +t: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Bool.or(Bool.not(Nat.is_le(1n+rb, ws)), Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, 1n+rb, ws), 1n+rb), ws)) == True{} : Bool}
+
+def q4_qsa_gather_subtile_within_budget(t, rb, ws):
+  match t:
+    case 0n:
+      %Equal.sym(Bool, Nat.is_le(0n, ws), True{}, L.nat_le_zero(ws)) : {Bool.or(Bool.not(Nat.is_le(1n+rb, ws)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(Nat.is_le(1n+rb, ws)))
+    case 1n+tp:
+      q4_qsa_subtile_budget_case(Nat.is_le(1n+rb, ws), tp, rb, ws, {==})
+
+# Per-row bytes a gathered-QSA prefill graph sizes its sub-tiles from: its own per-row footprint
+# `rb`, raised to the footprint `plan_rb` of the graph the sealed shared workspace was planned
+# with (the widest active-context bucket). A narrower bucket, whose rows are lighter, then takes
+# sub-tiles no wider than the planned graph's, so a recipe compiled lazily after the workspace is
+# sealed never needs more gathered-QSA workspace than the plan holds.
+def q4_qsa_gather_plan_row_bytes(+rb: Nat, +plan_rb: Nat) -> Nat:
+  Nat.max(rb, plan_rb)
+
+# `max(a, b) == b` whenever `a <= b`.
+def q4_nat_max_of_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.max(a, b) == b : Nat}:
+  match a b:
+    case 0n _:
+      {==}
+    case 1n+ap 0n:
+      L.bool_absurd({Nat.max(1n+ap, 0n) == 0n : Nat}, h)
+    case 1n+ap 1n+bp:
+      %Equal.sym(Nat, Nat.max(ap, bp), bp, q4_nat_max_of_le(ap, bp, h)) : {1n+_ == 1n+bp : Nat}
+      {==}
+
+# promise: a gathered-QSA graph never sizes its sub-tiles from fewer bytes per row than its own intermediates take.
+# harm: sizing from lighter rows than the graph's own picks sub-tiles whose intermediates exceed the workspace budget.
+# catches: q4_qsa_gather_plan_row_bytes returning plan_rb alone (the bucket's own heavier rows ignored)
+law q4_qsa_gather_plan_row_bytes_covers:
+  for +rb: Nat
+  for +prb: Nat
+  {Nat.is_le(rb, q4_qsa_gather_plan_row_bytes(rb, prb)) == True{} : Bool}
+
+def q4_qsa_gather_plan_row_bytes_covers(rb, prb):
+  L.nat_max_ge_l(rb, prb)
+
+def q4_qsa_bucket_plan_case(b: Bool, +t: Nat, +rb: Nat, +prb: Nat, +ws: Nat, +eb: {Nat.is_le(rb, prb) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, q4_qsa_gather_plan_row_bytes(rb, prb), ws), rb), Nat.mul(q4_qsa_gather_subtile(t, q4_qsa_gather_plan_row_bytes(prb, prb), ws), prb))) == True{} : Bool}:
+  match b:
+    case False{}: {==}
+    case True{}:
+      %Equal.sym(Nat, Nat.max(rb, prb), prb, q4_nat_max_of_le(rb, prb, eb)) : {Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, _, ws), rb), Nat.mul(q4_qsa_gather_subtile(t, Nat.max(prb, prb), ws), prb)) == True{} : Bool}
+      %Equal.sym(Nat, Nat.max(prb, prb), prb, q4_nat_max_of_le(prb, prb, L.nat_le_refl(prb))) : {Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, prb, ws), rb), Nat.mul(q4_qsa_gather_subtile(t, _, ws), prb)) == True{} : Bool}
+      L.nat_mul_le_mono_l(q4_qsa_gather_subtile(t, prb, ws), rb, prb, eb)
+
+# promise: a gathered-QSA bucket whose rows are no heavier than the planned graph's never takes a larger sub-tile footprint than the planned graph.
+# harm: a lazily compiled narrower bucket with wider sub-tiles needs more workspace than the sealed pool and is refused mid-request.
+# catches: q4_qsa_gather_plan_row_bytes returning rb alone (each bucket sized from its own lighter rows)
+law q4_qsa_gather_bucket_within_plan:
+  for +t: Nat
+  for +rb: Nat
+  for +prb: Nat
+  for +ws: Nat
+  {Bool.or(Bool.not(Nat.is_le(rb, prb)), Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, q4_qsa_gather_plan_row_bytes(rb, prb), ws), rb), Nat.mul(q4_qsa_gather_subtile(t, q4_qsa_gather_plan_row_bytes(prb, prb), ws), prb))) == True{} : Bool}
+
+def q4_qsa_gather_bucket_within_plan(t, rb, prb, ws):
+  q4_qsa_bucket_plan_case(Nat.is_le(rb, prb), t, rb, prb, ws, {==})
+
+# Rows of the serialized gathered-QSA sub-tile that starts at row `off` of a tile of `t` rows cut
+# into sub-tiles of at most `sub` rows: `sub`, or the rows left when fewer remain. The sub-tiles
+# start at row 0 and each next one starts where the last ended, until row `t`.
+def q4_qsa_gather_span(+t: Nat, +sub: Nat, +off: Nat) -> Nat:
+  Nat.min(sub, Nat.sub(t, off))
+
+# promise: a gathered-QSA sub-tile span never carries more rows than the planned sub-tile width.
+# harm: a wider span needs more gathered-QSA workspace than the sub-tile plan sized.
+# catches: q4_qsa_gather_span returning the rows left (t - off) without the sub-tile cap
+law q4_qsa_gather_span_le_sub:
+  for +t: Nat
+  for +s: Nat
+  for +off: Nat
+  {Nat.is_le(q4_qsa_gather_span(t, s, off), s) == True{} : Bool}
+
+def q4_qsa_gather_span_le_sub(t, s, off):
+  L.nat_min_le_l(s, Nat.sub(t, off))
+
+# promise: a gathered-QSA sub-tile span that starts inside the tile ends inside the tile.
+# harm: a span past the tile's last row splits qb, qi and qg past their end and writes core past its rows.
+# catches: q4_qsa_gather_span returning the sub-tile width without the clamp to the rows left
+law q4_qsa_gather_span_in_tile:
+  for +t: Nat
+  for +s: Nat
+  for +off: Nat
+  {Bool.or(Bool.not(Nat.is_le(off, t)), Nat.is_le(Nat.add(off, q4_qsa_gather_span(t, s, off)), t)) == True{} : Bool}
+
+def q4_qsa_gather_span_in_tile(t, s, off):
+  match t off:
+    case 0n 0n:
+      L.nat_min_le_r(s, 0n)
+    case 0n 1n+op:
+      {==}
+    case 1n+tp 0n:
+      L.nat_min_le_r(s, 1n+tp)
+    case 1n+tp 1n+op:
+      q4_qsa_gather_span_in_tile(tp, s, op)
+
+# promise: while rows of the tile are left, the next gathered-QSA sub-tile span takes at least one row, so the split ends.
+# harm: a zero-row span loops forever building the graph or emits zero-size tensors.
+# catches: q4_qsa_gather_span off by one in the rows left (t - off - 1)
+law q4_qsa_gather_span_progress:
+  for +t: Nat
+  for +sp: Nat
+  for +off: Nat
+  {Bool.or(Bool.not(Nat.is_lt(off, t)), Nat.is_gt(q4_qsa_gather_span(t, 1n+sp, off), 0n)) == True{} : Bool}
+
+def q4_qsa_gather_span_progress(t, sp, off):
+  match t off:
+    case 0n 0n:
+      {==}
+    case 0n 1n+op:
+      {==}
+    case 1n+tp 0n:
+      {==}
+    case 1n+tp 1n+op:
+      q4_qsa_gather_span_progress(tp, sp, op)
+
+# ---------------------------------------------------------------------------------------------
+# Gathered-QSA sub-tile query layouts. A sub-tile span of `w` rows starting at row `off` of a
+# `t`-row tile takes its queries from three tensors, whose dim-1 orders are fixed by the kernels:
+# - `qb {dh, gq*t, nkv}` (attn_prep, read by qsa_gather) is head-outer: row `h*t + r` holds query
+#   head `h` of tile row `r`. The shell views it as `{dh, t, gq, nkv}`, splits the `t` axis into
+#   `{dh, w, gq, nkv}` parts and views each as `{dh, gq*w, nkv}`, so sub-tile row `h*w + r'`
+#   is parent row `h*t + off + r'` (both are `q4_qsa_qb_row`, the sub-tile's with `off = 0n`).
+# - `qi {id, inh*t}` (qsa_prep, read through the indexer GEMM and qsa_score) is row-outer:
+#   column `inh*r + i` holds indexer head `i` of tile row `r`; `qg {qg_dim, t}` is row-outer
+#   with one column per row. A span is the contiguous columns `[n*off, n*(off+w))`, split on
+#   dim 1 with part widths `q4_qsa_span_cols(n, w)`.
+# ---------------------------------------------------------------------------------------------
+
+# Dim-1 row of query head `h`, tile row `off + r`, in a head-outer query block of `t` rows per head.
+def q4_qsa_qb_row(+t: Nat, +off: Nat, +h: Nat, +r: Nat) -> Nat:
+  Nat.add(Nat.mul(h, t), Nat.add(off, r))
+
+# Dim-1 rows of a head-outer query block of `gq` heads by `t` rows per head.
+def q4_qsa_qb_rows(+gq: Nat, +t: Nat) -> Nat:
+  Nat.mul(gq, t)
+
+# Rows of the 4-D view `{dh, inner, outer, nkv}` the shell gives a head-outer query block of `gq`
+# heads by `t` rows per head, so a sub-tile span is a split of the `inner` axis (axis 1): the
+# `inner` extent (tile rows) and the `outer` extent (query heads).
+def q4_qsa_qb_view_inner(+gq: Nat, +t: Nat) -> Nat:
+  t
+
+def q4_qsa_qb_view_outer(+gq: Nat, +t: Nat) -> Nat:
+  gq
+
+# Reference: Synapse's dense layout (dim 0 fastest) puts index `a` of an axis of extent
+# `d_inner` and index `b` of the next axis at merged index `a + d_inner*b`, which is the row a
+# reshape of `{.., d_inner, d_outer, ..}` to `{.., d_inner*d_outer, ..}` reads.
+def q4_dense_row(+d_inner: Nat, +a: Nat, +b: Nat) -> Nat:
+  Nat.add(a, Nat.mul(d_inner, b))
+
+# Dim-1 columns of `w` rows of a row-outer tensor holding `n` columns per row; the span starting
+# at row `off` starts at column `q4_qsa_span_cols(n, off)`.
+def q4_qsa_span_cols(+n: Nat, +w: Nat) -> Nat:
+  Nat.mul(w, n)
+
+# promise: every query head and row of a head-outer query block lands on a row inside the block.
+# harm: a sub-tile query row past the block reads another layer's data or past the qb tensor.
+# catches: q4_qsa_qb_row with head and row swapped (row-outer (off + r)*t + h instead of head-outer h*t + off + r)
+law q4_qsa_qb_row_in_block:
+  for +gq: Nat
+  for +t: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hh: {Nat.is_lt(h, gq) == True{} : Bool}
+  for hr: {Nat.is_lt(Nat.add(off, r), t) == True{} : Bool}
+  {Nat.is_lt(q4_qsa_qb_row(t, off, h, r), q4_qsa_qb_rows(gq, t)) == True{} : Bool}
+
+def q4_qsa_qb_row_in_block(gq, t, off, h, r, hh, hr):
+  match t:
+    case 0n:
+      G.g_nat_lt_zero_absurd({Nat.is_lt(q4_qsa_qb_row(0n, off, h, r), q4_qsa_qb_rows(gq, 0n)) == True{} : Bool}, Nat.add(off, r), hr)
+    case 1n+tp:
+      L.nat_split_lt(h, Nat.add(off, r), gq, tp, hh, hr)
+
+# promise: a head-outer query block row is read back as the query head it was written for.
+# harm: a sub-tile would attend with another head's query, silently changing every token after it.
+# catches: q4_qsa_qb_row dropping the head term (off + r only)
+law q4_qsa_qb_row_head:
+  for +tp: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hr: {Nat.is_lt(Nat.add(off, r), 1n+tp) == True{} : Bool}
+  {Nat.div(q4_qsa_qb_row(1n+tp, off, h, r), 1n+tp) == h : Nat}
+
+def q4_qsa_qb_row_head(tp, off, h, r, hr):
+  L.nat_div_split(h, Nat.add(off, r), tp, hr)
+
+# promise: a head-outer query block row is read back as the tile row it was written for.
+# harm: a sub-tile would attend with another token's query, silently changing the output.
+# catches: q4_qsa_qb_row dropping the span offset off (every sub-tile reads span 0's rows)
+law q4_qsa_qb_row_in_head:
+  for +tp: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hr: {Nat.is_lt(Nat.add(off, r), 1n+tp) == True{} : Bool}
+  {Nat.mod(q4_qsa_qb_row(1n+tp, off, h, r), 1n+tp) == Nat.add(off, r) : Nat}
+
+def q4_qsa_qb_row_in_head(tp, off, h, r, hr):
+  L.nat_mod_split(h, Nat.add(off, r), tp, hr)
+
+# promise: every row of a head-outer query block is the row of some query head and tile row.
+# harm: a block row no head and row maps to is a sub-tile query never copied from its parent.
+# catches: q4_qsa_qb_row with head and row swapped (r*t + h)
+law q4_qsa_qb_row_onto:
+  for +tp: Nat
+  for +j: Nat
+  {q4_qsa_qb_row(1n+tp, 0n, Nat.div(j, 1n+tp), Nat.mod(j, 1n+tp)) == j : Nat}
+
+def q4_qsa_qb_row_onto(tp, j):
+  L.nat_div_mod_r(j, tp)
+
+# promise: every row of a head-outer query block belongs to one of its query heads.
+# harm: rows past the last head make the sub-tile block larger than its parent's share, so the view reshape mismatches.
+# catches: q4_qsa_qb_rows counting one head too many (Nat.mul(Nat.add(gq, 1n), t))
+law q4_qsa_qb_rows_tight:
+  for +gq: Nat
+  for +tp: Nat
+  for +j: Nat
+  for hj: {Nat.is_lt(j, q4_qsa_qb_rows(gq, 1n+tp)) == True{} : Bool}
+  {Nat.is_lt(Nat.div(j, 1n+tp), gq) == True{} : Bool}
+
+def q4_qsa_qb_rows_tight(gq, tp, j, hj):
+  L.nat_div_lt_of_lt_mul(j, gq, tp, hj)
+
+# promise: the columns before a row-outer span plus its own columns end exactly where the next span starts.
+# harm: a gap or overlap between split parts hands a sub-tile another row's indexer queries or gate.
+# catches: q4_qsa_span_cols with a one-column pad per span (Nat.add(Nat.mul(w, n), 1n))
+law q4_qsa_span_cols_contiguous:
+  for +n: Nat
+  for +off: Nat
+  for +w: Nat
+  {Nat.add(q4_qsa_span_cols(n, off), q4_qsa_span_cols(n, w)) == q4_qsa_span_cols(n, Nat.add(off, w)) : Nat}
+
+def q4_qsa_span_cols_contiguous(n, off, w):
+  Equal.sym(Nat, Nat.mul(Nat.add(off, w), n), Nat.add(Nat.mul(off, n), Nat.mul(w, n)), L.nat_mul_add_dist_r(off, w, n))
+
+# promise: a row-outer span that ends inside the tile ends inside the tile's columns.
+# harm: a split part past the parent's columns reads past qi or qg.
+# catches: q4_qsa_span_cols counting one row too many (Nat.mul(Nat.add(w, 1n), n))
+law q4_qsa_span_cols_in_tile:
+  for +n: Nat
+  for +t: Nat
+  for +off: Nat
+  for +w: Nat
+  for hs: {Nat.is_le(Nat.add(off, w), t) == True{} : Bool}
+  {Nat.is_le(Nat.add(q4_qsa_span_cols(n, off), q4_qsa_span_cols(n, w)), q4_qsa_span_cols(n, t)) == True{} : Bool}
+
+def q4_qsa_span_cols_in_tile(n, t, off, w, hs):
+  %L.nat_mul_add_dist_r(off, w, n) : {Nat.is_le(_, Nat.mul(t, n)) == True{} : Bool}
+  L.nat_mul_le_mono_r(Nat.add(off, w), t, n, hs)
+
+# promise: one row of a row-outer tensor is exactly its per-row columns.
+# harm: a part width that is not n columns per row splits qi across indexer heads of different rows.
+# catches: q4_qsa_span_cols returning w (one column per row, the indexer heads dropped)
+law q4_qsa_span_cols_row:
+  for +n: Nat
+  {q4_qsa_span_cols(n, 1n) == n : Nat}
+
+def q4_qsa_span_cols_row(n):
+  L.nat_add_zero_r(n)
+
+# promise: the parent query view's (tile row, head) element is the head-outer qb row of that head and tile row.
+# harm: a view with its axes swapped splits qb across heads instead of tile rows, so a sub-tile attends with other tokens' queries.
+# catches: q4_qsa_qb_view_inner and q4_qsa_qb_view_outer returning swapped extents (gq as the inner extent, t as the outer)
+law q4_qsa_qb_view_row:
+  for +gq: Nat
+  for +t: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  {q4_dense_row(q4_qsa_qb_view_inner(gq, t), Nat.add(off, r), h) == q4_qsa_qb_row(t, off, h, r) : Nat}
+
+def q4_qsa_qb_view_row(gq, t, off, h, r):
+  %L.nat_mul_comm(t, h) : {Nat.add(Nat.add(off, r), Nat.mul(t, h)) == Nat.add(_, Nat.add(off, r)) : Nat}
+  L.nat_add_comm(Nat.add(off, r), Nat.mul(t, h))
+
+# promise: a sub-tile span's query part, viewed back as a head-outer block of its own rows, holds each head and span row at the row the sub-tile kernels read.
+# harm: a part whose merged rows are not head-outer over the span hands qsa_gather another head's or row's query.
+# catches: q4_qsa_qb_view_inner returning the whole block's rows (Nat.mul(gq, t): a contiguous dim-1 split of the 3-D qb)
+law q4_qsa_qb_view_part_row:
+  for +gq: Nat
+  for +w: Nat
+  for +h: Nat
+  for +r: Nat
+  {q4_dense_row(q4_qsa_qb_view_inner(gq, w), r, h) == q4_qsa_qb_row(w, 0n, h, r) : Nat}
+
+def q4_qsa_qb_view_part_row(gq, w, h, r):
+  %L.nat_mul_comm(w, h) : {Nat.add(r, Nat.mul(w, h)) == Nat.add(_, r) : Nat}
+  L.nat_add_comm(r, Nat.mul(w, h))
+
+# promise: the 4-D query view holds exactly the rows of the head-outer block it reshapes.
+# harm: a view with more or fewer rows than the block is a reshape Synapse refuses or one that reads past qb.
+# catches: q4_qsa_qb_view_outer returning t (the query heads dropped from the view)
+law q4_qsa_qb_view_size:
+  for +gq: Nat
+  for +t: Nat
+  {Nat.mul(q4_qsa_qb_view_inner(gq, t), q4_qsa_qb_view_outer(gq, t)) == q4_qsa_qb_rows(gq, t) : Nat}
+
+def q4_qsa_qb_view_size(gq, t):
+  L.nat_mul_comm(t, gq)
+
+# ---------------------------------------------------------------------------------------------
+# Gathered-QSA sub-tile cursor offset. Row `r` of a pass with cursor offset `coff` sits at KV
+# position `cursor + coff + r`, and the kernels read `coff` as an `i32`. The shell encodes it as
+# the Nat `enc = coff + 2^31` (so `i32::MIN` is `0n` and `i32::MAX` is `lim = 2^32 - 1`) and
+# decodes the result the same way; the bias cancels in every position, so positions compare
+# directly in the encoding.
+# ---------------------------------------------------------------------------------------------
+
+# Encoded cursor offset of the sub-tile span starting `off` rows into its pass.
+def q4_qsa_sub_coff(+enc: Nat, +off: Nat) -> Nat:
+  Nat.add(enc, off)
+
+# Whether the span's encoded cursor offset stays at or below `lim` (the encoded `i32::MAX`),
+# written so that it cannot overflow.
+def q4_qsa_coff_fits(+enc: Nat, +off: Nat, +lim: Nat) -> Bool:
+  Bool.and(Nat.is_le(enc, lim), Nat.is_le(off, Nat.sub(lim, enc)))
+
+# promise: every row of a gathered-QSA sub-tile reads and writes the KV position its row has in the whole pass.
+# harm: a shifted sub-tile selects, gathers and masks another token's KV window, silently changing the output.
+# catches: q4_qsa_sub_coff dropping the span offset (returning enc: every sub-tile at the pass's first rows)
+law q4_qsa_sub_coff_keeps_position:
+  for +enc: Nat
+  for +off: Nat
+  for +r: Nat
+  {Nat.add(q4_qsa_sub_coff(enc, off), r) == Nat.add(enc, Nat.add(off, r)) : Nat}
+
+def q4_qsa_sub_coff_keeps_position(enc, off, r):
+  L.nat_add_assoc(enc, off, r)
+
+# promise: an accepted sub-tile cursor offset stays inside the kernel's i32 range.
+# harm: an offset past i32::MAX wraps in the kernel to a negative position and reads before the cache.
+# catches: q4_qsa_coff_fits checking only the span offset against the limit (Nat.is_le(off, lim))
+law q4_qsa_coff_fits_in_range:
+  for +enc: Nat
+  for +off: Nat
+  for +lim: Nat
+  for ok: {q4_qsa_coff_fits(enc, off, lim) == True{} : Bool}
+  {Nat.is_le(q4_qsa_sub_coff(enc, off), lim) == True{} : Bool}
+
+def q4_qsa_coff_fits_in_range(enc, off, lim, ok):
+  match enc lim:
+    case 0n 0n:
+      ok
+    case 0n 1n+lp:
+      ok
+    case 1n+ep 0n:
+      L.bool_absurd({Nat.is_le(q4_qsa_sub_coff(1n+ep, off), 0n) == True{} : Bool}, ok)
+    case 1n+ep 1n+lp:
+      q4_qsa_coff_fits_in_range(ep, off, lp, ok)
+
+# promise: a sub-tile cursor offset inside the kernel's i32 range is never refused.
+# harm: refusing a valid offset fails the prefill graph build for a prompt the engine can serve.
+# catches: q4_qsa_coff_fits off by one at the limit (Nat.is_lt(off, Nat.sub(lim, enc)))
+law q4_qsa_coff_in_range_fits:
+  for +enc: Nat
+  for +off: Nat
+  for +lim: Nat
+  for hin: {Nat.is_le(q4_qsa_sub_coff(enc, off), lim) == True{} : Bool}
+  {q4_qsa_coff_fits(enc, off, lim) == True{} : Bool}
+
+def q4_qsa_coff_in_range_fits(enc, off, lim, hin):
+  match enc lim:
+    case 0n 0n:
+      hin
+    case 0n 1n+lp:
+      hin
+    case 1n+ep 0n:
+      L.bool_absurd({q4_qsa_coff_fits(1n+ep, off, 0n) == True{} : Bool}, hin)
+    case 1n+ep 1n+lp:
+      q4_qsa_coff_in_range_fits(ep, off, lp, hin)

@@ -70,9 +70,10 @@ pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 use graphs::{
     build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
     build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_with,
-    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_with, hc_stream_width,
+    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_planned,
+    build_q4_prefill_qsa_layer_graph_with, hc_stream_width, q4_active_ctx,
     qwen4_required_elfs_for, validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS,
-    Q4_QSA_CHUNKED_MAX_CHUNKS, Q4_QSA_GATHER_TILE, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
+    Q4_QSA_CHUNKED_MAX_CHUNKS, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
 };
 use crate::engine::qwen3::spec::replay as spec_replay;
 use crate::engine::step_opts::GdnVerify;
@@ -109,8 +110,10 @@ pub(super) fn mib(b: u64) -> f64 {
 }
 
 /// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
-/// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and at most
-/// `Q4_QSA_GATHER_TILE` past it so gathered-QSA workspace stays bounded.
+/// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and up to
+/// `max_tile` rows past it as well — outer tiles stay wide so MoE, GDN, PLE, and dense
+/// projections keep full-tile amortization while gathered-QSA layers subdivide only their
+/// sparse-attention core internally via `verified::q4_qsa_gather_subtile`.
 pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String> {
     let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
     let mut out = Vec::new();
@@ -122,7 +125,7 @@ pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String
             left,
             max_tile,
             chunked_limit,
-            Q4_QSA_GATHER_TILE,
+            max_tile,
         );
         if t == 0 {
             return Err(format!("qwen4: a prefill tile of {max_tile} rows takes no row"));
@@ -1111,8 +1114,14 @@ impl TileGraphs {
             ple: has_ple.then(|| build_q4_prefill_ple_graph(spec, t, elf_hashes)),
             gdn: build_q4_prefill_gdn_layer_graph_with(spec, t, keep_cal, elf_hashes),
             qsa_nch,
-            qsa: build_q4_prefill_qsa_layer_graph_with(
-                spec, t, qsa_lmax, qsa_nch, keep_cal, elf_hashes,
+            qsa: build_q4_prefill_qsa_layer_graph_planned(
+                spec,
+                t,
+                qsa_lmax,
+                qsa_nch,
+                q4_active_ctx(nch, lmax),
+                keep_cal,
+                elf_hashes,
             ),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
             mtp_ctx: mtp_ctx.then(|| mtp::build_q4_mtp_ctx_graph(spec, t, lmax, nch, elf_hashes)),
@@ -2508,9 +2517,22 @@ impl Qwen4Engine {
             &elf_hashes,
         )?;
         if let Some(Some(card_bytes)) = launch {
+            let g_qsa_max = (nch > Q4_QSA_CHUNKED_MAX_CHUNKS).then(|| {
+                build_q4_prefill_qsa_layer_graph_with(
+                    &spec,
+                    prefill_tile,
+                    lmax,
+                    nch,
+                    keep_cal,
+                    &elf_hashes,
+                )
+            });
             let ws_cached = cached_workspace_bytes(
                 cfg,
-                [&head_g, &step_g].into_iter().chain(tile_g.graphs()),
+                [&head_g, &step_g]
+                    .into_iter()
+                    .chain(tile_g.graphs())
+                    .chain(g_qsa_max.as_ref()),
             );
             return launch_verdict(
                 &plan,
@@ -2587,16 +2609,31 @@ impl Qwen4Engine {
         let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
         drop(tile_g);
         if !full_tile.qsa.contains_key(&1) {
-            let g_c1 = build_q4_prefill_qsa_layer_graph_with(
+            let g_c1 = build_q4_prefill_qsa_layer_graph_planned(
                 &spec,
                 prefill_tile,
                 KV_CHUNK,
                 1,
+                q4_active_ctx(nch, lmax),
                 keep_cal,
                 &elf_hashes,
             );
             let r_c1 = compile(&g_c1, "full-attention layer C1")?;
             full_tile.qsa.insert(1, r_c1);
+        }
+        if !full_tile.qsa.contains_key(&nch) {
+            // Compile the widest gathered-QSA bucket eagerly so `max_ws` sizes the sealed shared
+            // workspace for long prompts (> Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK) up front.
+            let g_cmax = build_q4_prefill_qsa_layer_graph_with(
+                &spec,
+                prefill_tile,
+                lmax,
+                nch,
+                keep_cal,
+                &elf_hashes,
+            );
+            let r_cmax = compile(&g_cmax, &format!("full-attention layer C{nch}"))?;
+            full_tile.qsa.insert(nch, r_cmax);
         }
         let mut max_ws = head_t1
             .ws_size
@@ -2653,6 +2690,24 @@ impl Qwen4Engine {
             }
         }
         if plan_only {
+            // Warm the remaining active-chunk buckets of the primary prefill tile so long prompts
+            // hit the recipe cache across every `q4_qsa_bucket` rung (1, 2, 4, 8, nch).
+            for bkt in [2u64, 8u64] {
+                if bkt <= nch && !full_tile.qsa.contains_key(&bkt) {
+                    // sub-tiles sized from the planned C = nch graph, as `ensure_qsa_bucket` builds it
+                    let gb = build_q4_prefill_qsa_layer_graph_planned(
+                        &spec,
+                        prefill_tile,
+                        bkt * KV_CHUNK,
+                        bkt,
+                        q4_active_ctx(nch, lmax),
+                        keep_cal,
+                        &elf_hashes,
+                    );
+                    let r = compile(&gb, &format!("full-attention layer C{bkt}"))?;
+                    max_ws = max_ws.max(r.ws_size);
+                }
+            }
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
             let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
@@ -3465,11 +3520,14 @@ impl Qwen4Engine {
         if !have {
             let t0 = Instant::now();
             let qsa_lmax = nch_run * KV_CHUNK;
-            let gb = build_q4_prefill_qsa_layer_graph_with(
+            // Gathered-QSA sub-tiles are sized from the C = nch graph the sealed workspace was
+            // planned with, so this lazily compiled bucket never needs wider sub-tiles.
+            let gb = build_q4_prefill_qsa_layer_graph_planned(
                 &self.spec,
                 t,
                 qsa_lmax,
                 nch_run,
+                q4_active_ctx(self.nch, self.lmax),
                 self.calib.is_some(),
                 &self.elf_hashes,
             );
@@ -6349,7 +6407,8 @@ mod tests {
         let (budget, ratio) = (q4.indexer_budget, q4.indexer_compress_ratio);
         let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
         for nch in [1u64, 2, 4] {
-            let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, nch * KV_CHUNK, nch, false, &[]);
+            let lmax = nch * KV_CHUNK;
+        let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, lmax, nch, false, &[]);
             let sel = g.node_params("L_qsa_select").expect("the block selection node");
             let nblk = u64::from(word(sel, 2));
             assert_eq!(nblk, crate::core::qwen4::qsa_partition(budget, ratio).0);
@@ -6439,5 +6498,381 @@ mod tests {
         let packer = mtp::Q4MtpPacker::new(&store, &spec, 16_384);
         assert!(!packer.mtp_spec.fp8_weights);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pins today's gathered-QSA per-row byte sizing and sub-tile tuning (`Q4_QSA_GATHER_WS_BUDGET`
+    /// = 1.5 GiB) for Qwen4-35B-A3B across active context buckets, and checks that outer prefill
+    /// tiles past 16,384 stay at `max_tile` (no 64-row cliff) while never straddling the
+    /// chunked-QSA boundary.
+    #[test]
+    fn qsa_gather_subtile_pins_current_tuning_and_keeps_wide_outer_tiles() {
+        let spec = spec_35b();
+        let q4 = spec.qwen4.as_ref().unwrap();
+        let gq = crate::core::qwen4::attn_group(spec.n_heads, spec.n_kv_heads);
+        let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
+        let g_slots = crate::core::qwen4::qsa_gather_slots_checked(nblk).unwrap();
+        assert_eq!(g_slots, 2176);
+
+        let rb_at = |nch: u64| {
+            let act_ctx = nch * KV_CHUNK;
+            let nb = crate::core::qwen4::qsa_partition(act_ctx, q4.indexer_compress_ratio).0;
+            crate::core::qwen4::qsa_gather_row_bytes_checked(
+                spec.head_dim,
+                g_slots,
+                gq,
+                spec.n_kv_heads,
+                nb,
+                q4.indexer_n_heads,
+                act_ctx.div_ceil(2048),
+                nb.div_ceil(2048),
+            )
+            .unwrap()
+        };
+
+        let rb_c8 = rb_at(8);
+        let rb_c62 = rb_at(62);
+        let rb_c128 = rb_at(128);
+        assert_eq!(rb_c8, 4_883_456);
+        assert_eq!(rb_c62, 6_023_936);
+        assert_eq!(rb_c128, 7_417_856);
+
+        // Today's 1.5 GiB sub-tile budget: 256-row sub-tiles up through 253,952 ctx (8 sub-tiles
+        // per T=2048 outer tile), stepping down to 128 at 512K ctx, and unsplit for decode/narrow.
+        let budget = graphs::Q4_QSA_GATHER_WS_BUDGET;
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(2048, rb_c8, budget), 256);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(2048, rb_c62, budget), 256);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(1024, rb_c62, budget), 256);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(512, rb_c62, budget), 256);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(256, rb_c62, budget), 256);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(64, rb_c62, budget), 64);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(1, rb_c62, budget), 1);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(2048, rb_c128, budget), 128);
+
+        // Long prompts stay on 2048-row outer tiles past the 16,384 chunked-QSA boundary.
+        let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
+        for (n, want_tiles) in [(8_151u64, 13usize), (64_954, 39), (128_777, 67), (247_579, 128)] {
+            let tiles = decompose_prefill_tiles(n, Q4_MAX_PREFILL_TILE).unwrap();
+            assert_eq!(tiles.iter().sum::<u64>(), n);
+            assert_eq!(tiles.len(), want_tiles, "n={n}: {tiles:?}");
+            let mut pos = 0u64;
+            for &t in &tiles {
+                assert!(Q4_TILE_LADDER.contains(&t) && t <= Q4_MAX_PREFILL_TILE);
+                if pos < chunked_limit {
+                    assert!(pos + t <= chunked_limit, "tile straddled chunked_limit at pos={pos}, t={t}");
+                }
+                pos += t;
+            }
+            if n >= chunked_limit + Q4_MAX_PREFILL_TILE {
+                assert!(
+                    tiles.iter().skip(8).any(|&t| t == Q4_MAX_PREFILL_TILE),
+                    "past 16K must stay on full 2048-row tiles: {tiles:?}"
+                );
+            }
+        }
+    }
+
+    /// A wide gathered-QSA prefill layer (`T = 2048, C = 62`) subdivides only its gathered-QSA
+    /// core into serialized 256-row sub-tiles with matching `coff` offsets, keeps outer
+    /// projections / prep / MoE at full `T = 2048`, adds zero persistent buffers, and leaves
+    /// narrow/decode graphs unsplit.
+    #[test]
+    fn gathered_qsa_prefill_graph_subdivides_and_serializes_subtiles() {
+        let spec = spec_35b();
+        let nch = 62u64;
+        let lmax = nch * KV_CHUNK;
+        let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+
+        for keep_cal in [false, true] {
+            let g = graphs::build_q4_prefill_qsa_layer_graph_with(
+                &spec, 2048, lmax, nch, keep_cal, &[],
+            );
+            let deps = g.dep_pairs();
+            for s in 0..8usize {
+                let want_coff = (s * 256) as u32;
+                let sc = g
+                    .node_params(&format!("L_gs{s}_qsa_score"))
+                    .unwrap_or_else(|| panic!("missing L_gs{s}_qsa_score"));
+                let sel = g
+                    .node_params(&format!("L_gs{s}_qsa_select"))
+                    .unwrap_or_else(|| panic!("missing L_gs{s}_qsa_select"));
+                let gath = g
+                    .node_params(&format!("L_gs{s}_qsa_gather"))
+                    .unwrap_or_else(|| panic!("missing L_gs{s}_qsa_gather"));
+                let soft = g
+                    .node_params(&format!("L_gs{s}_qsa_soft"))
+                    .unwrap_or_else(|| panic!("missing L_gs{s}_qsa_soft"));
+                let out = g
+                    .node_params(&format!("L_gs{s}_qsa_out"))
+                    .unwrap_or_else(|| panic!("missing L_gs{s}_qsa_out"));
+                assert_eq!(word(sc, 0), want_coff);
+                assert_eq!(word(sel, 0), want_coff);
+                assert_eq!(word(gath, 0), want_coff);
+                assert_eq!(word(soft, 0), 256);
+                assert_eq!(word(soft, 1), want_coff);
+                assert_eq!(word(out, 0), 256);
+                assert_eq!(word(out, 1), want_coff);
+                if s > 0 {
+                    let prev = format!("L_gs{}_attn_post", s - 1);
+                    let cur = format!("L_gs{s}_qsa_dot");
+                    assert!(
+                        deps.contains(&(prev.as_str(), cur.as_str())),
+                        "missing serialization edge {prev} -> {cur}"
+                    );
+                }
+            }
+            assert!(g.node_params("L_gs8_qsa_dot").is_none());
+            // Outer prep and concat exist once over full T = 2048; `L_core` stays persistent iff keep_cal.
+            assert!(g.node_params("L_attn_prep").is_some());
+            assert!(g.node_params("L_qsa_prep").is_some());
+            assert!(g.node_params("L_gs_core_cat").is_some());
+            assert_eq!(g.find_persistent_tensor("L_core").is_some(), keep_cal);
+            // Persistent tensors of the gathered-QSA T=2048 C=62 graph match the C=4 chunked graph
+            // (same names; only kcache/vcache/ikcache/ibcache/rope sizes scale with C, already
+            // planned by decode_step at full `nch`).
+            let g_c4 = graphs::build_q4_prefill_qsa_layer_graph_with(
+                &spec,
+                2048,
+                4 * KV_CHUNK,
+                4,
+                keep_cal,
+                &[],
+            );
+            let p_c62: BTreeSet<String> = g.persistent_tensor_specs().into_iter().map(|s| s.0).collect();
+            let p_c4: BTreeSet<String> = g_c4.persistent_tensor_specs().into_iter().map(|s| s.0).collect();
+            assert_eq!(p_c62, p_c4, "subdivided gathered QSA must not add persistent tensors");
+        }
+
+        // Narrow tiles (T <= 256) and decode (T = 1) remain unsplit (zero gs0_ nodes).
+        for t in [1u64, 64, 256] {
+            let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, t, lmax, nch, false, &[]);
+            assert!(g.node_params("L_qsa_gather").is_some(), "T={t} should stay unsplit");
+            assert!(g.node_params("L_gs0_qsa_gather").is_none(), "T={t} must not split");
+            assert!(g.dep_pairs().is_empty(), "unsplit T={t} should have no sub-tile deps");
+        }
+    }
+
+    /// The verified gathered-QSA sub-tile query layouts (`q4_qsa_qb_row`, `q4_qsa_qb_rows`,
+    /// `q4_qsa_span_cols`) over the real spans (`graphs::qsa_gather_spans`): every head and row
+    /// of every span maps to its own parent `qb` row, so the parent rows are enumerated exactly
+    /// once, each span's rows fill its part exactly once, the row-outer `qi` / `qg` spans tile
+    /// their parents' columns, and the built graph's parts carry those extents.
+    #[test]
+    fn qsa_gather_subtile_query_layout_enumerates_each_parent_row_once() {
+        use crate::core::qwen4::{qsa_qb_row, qsa_qb_rows, qsa_span_cols};
+        let cases: [(u64, u64, u64, u64); 5] =
+            [(4, 4, 2048, 256), (8, 4, 2048, 128), (3, 2, 37, 8), (2, 4, 9, 9), (5, 1, 64, 1)];
+        for (gq, inh, t, sub_t) in cases {
+            let spans = graphs::qsa_gather_spans(t, sub_t);
+            assert_eq!(spans.iter().map(|s| s.1).sum::<u64>(), t);
+            let mut parent_seen = vec![0u32; qsa_qb_rows(gq, t) as usize];
+            let mut col = 0u64;
+            let mut gcol = 0u64;
+            let mut row = 0u64;
+            for &(off, w) in &spans {
+                assert_eq!(off, row, "spans must be contiguous");
+                assert!(w >= 1 && w <= sub_t);
+                let mut sub_seen = vec![0u32; qsa_qb_rows(gq, w) as usize];
+                for h in 0..gq {
+                    for r in 0..w {
+                        let sub = qsa_qb_row(w, 0, h, r);
+                        let parent = qsa_qb_row(t, off, h, r);
+                        assert_eq!((sub / w, sub % w), (h, r));
+                        assert_eq!((parent / t, parent % t), (h, off + r));
+                        sub_seen[sub as usize] += 1;
+                        parent_seen[parent as usize] += 1;
+                    }
+                }
+                assert!(sub_seen.iter().all(|&c| c == 1), "gq={gq} t={t} off={off} w={w}");
+                // Row-outer `qi` (column `inh*r + i`) and `qg` (column `r`): the span is the
+                // contiguous range starting where the previous one ended.
+                assert_eq!(qsa_span_cols(inh, off), col);
+                assert_eq!(qsa_span_cols(1, off), gcol);
+                for r in 0..w {
+                    for i in 0..inh {
+                        let c = inh * (off + r) + i;
+                        assert!(c >= col && c < col + qsa_span_cols(inh, w));
+                        assert_eq!(c - col, inh * r + i);
+                    }
+                }
+                col += qsa_span_cols(inh, w);
+                gcol += qsa_span_cols(1, w);
+                row += w;
+            }
+            assert!(parent_seen.iter().all(|&c| c == 1), "gq={gq} t={t} sub_t={sub_t}");
+            assert_eq!(col, qsa_span_cols(inh, t));
+            assert_eq!(gcol, t);
+        }
+
+        // The built T = 2048, C = 62 graph splits its queries with exactly these part extents.
+        let spec = spec_35b();
+        let q4 = spec.qwen4.as_ref().unwrap();
+        let gq = crate::core::qwen4::attn_group(spec.n_heads, spec.n_kv_heads);
+        let nch = 62u64;
+        let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, nch * KV_CHUNK, nch, false, &[]);
+        let mut dims: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for node in g.node_io_views() {
+            for t in node.inputs.iter().chain(&node.outputs) {
+                dims.insert(t.name.to_string(), t.dims.to_vec());
+            }
+        }
+        let (dh, nkv, id, inh) =
+            (spec.head_dim, spec.n_kv_heads, q4.indexer_head_dim, q4.indexer_n_heads);
+        assert_eq!(dims["L_qb"], vec![dh, qsa_qb_rows(gq, 2048), nkv]);
+        assert_eq!(dims["L_qi"], vec![id, qsa_span_cols(inh, 2048)]);
+        let spans = graphs::qsa_gather_spans(2048, 256);
+        assert_eq!(spans.len(), 8);
+        for (s, &(_, w)) in spans.iter().enumerate() {
+            assert_eq!(dims[&format!("L_gs{s}_qb")], vec![dh, qsa_qb_rows(gq, w), nkv]);
+            assert_eq!(dims[&format!("L_gs{s}_qb4")], vec![dh, w, gq, nkv]);
+            assert_eq!(dims[&format!("L_gs{s}_qi")], vec![id, qsa_span_cols(inh, w)]);
+            assert_eq!(dims[&format!("L_gs{s}_qg")], vec![spec.qg_dim(), qsa_span_cols(1, w)]);
+        }
+    }
+
+    /// Bytes of the twelve gathered-QSA kernel intermediates that one sub-tile (tensor prefix
+    /// `pfx`) writes, read from the built graph's tensors.
+    fn qsa_subtile_intermediate_bytes(g: &GraphBuilder, pfx: &str) -> u64 {
+        const NAMES: [&str; 12] = [
+            "isc", "iss", "qsel", "qbm", "q2", "kg", "vg", "scores", "P", "stats", "ao_part", "ao",
+        ];
+        let want: BTreeSet<String> = NAMES.iter().map(|n| format!("{pfx}{n}")).collect();
+        let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+        for node in g.node_io_views() {
+            for t in node.inputs.iter().chain(&node.outputs) {
+                if want.contains(t.name) {
+                    assert!(!t.persistent, "{} must be an intermediate", t.name);
+                    seen.insert(t.name.to_string(), t.bytes);
+                }
+            }
+        }
+        assert_eq!(seen.len(), NAMES.len(), "{pfx}: found {:?}", seen.keys());
+        seen.values().sum()
+    }
+
+    /// Rows of each gathered-QSA sub-tile of a built prefill graph (from `L_gs{s}_q2`), in order.
+    fn qsa_subtile_rows(g: &GraphBuilder, nkv: u64) -> Vec<u64> {
+        let mut rows = Vec::new();
+        for node in g.node_io_views() {
+            for t in &node.outputs {
+                if let Some(rest) = t.name.strip_prefix("L_gs") {
+                    if rest.ends_with("_q2") && rest[..rest.len() - 3].parse::<usize>().is_ok() {
+                        rows.push(t.dims[2] / nkv);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// The verified per-row footprint (`q4_qsa_gather_row_bytes`) covers the twelve intermediates
+    /// a sub-tile of the real built graph writes, split or unsplit, at several contexts.
+    #[test]
+    fn qsa_gather_row_bytes_cover_the_built_subtile_tensors() {
+        let spec = spec_35b();
+        for (t, nch) in [(2048u64, 62u64), (2048, 128), (2048, 8), (64, 62), (8, 62), (1, 128)] {
+            let lmax = nch * KV_CHUNK;
+            let act = graphs::q4_active_ctx(nch, lmax);
+            let rb = graphs::qsa_gather_row_bytes_at(&spec, act);
+            let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, t, lmax, nch, false, &[]);
+            let rows = qsa_subtile_rows(&g, spec.n_kv_heads);
+            if rows.is_empty() {
+                let bytes = qsa_subtile_intermediate_bytes(&g, "L_");
+                assert!(bytes <= rb * t, "T={t} C={nch}: {bytes} > {rb} * {t}");
+            } else {
+                assert_eq!(rows.iter().sum::<u64>(), t);
+                for (s, &w) in rows.iter().enumerate() {
+                    let bytes = qsa_subtile_intermediate_bytes(&g, &format!("L_gs{s}_"));
+                    assert!(bytes <= rb * w, "T={t} C={nch} s={s}: {bytes} > {rb} * {w}");
+                }
+            }
+        }
+    }
+
+    /// At 524,288 context (`nch = 128`), every gathered-QSA bucket a long prompt passes through
+    /// sizes its sub-tiles from the planned `C = nch` graph: no bucket's sub-tile is wider, and no
+    /// bucket's sub-tile intermediates take more bytes, than the planned graph's, so a bucket
+    /// compiled lazily after the shared workspace is sealed fits it.
+    #[test]
+    fn qsa_gather_buckets_never_outgrow_the_planned_subtile_at_512k() {
+        let spec = spec_35b();
+        let lmax = 524_288u64;
+        let nch = lmax / KV_CHUNK;
+        assert_eq!(nch, 128);
+        let plan_ctx = graphs::q4_active_ctx(nch, lmax);
+        let budget = graphs::Q4_QSA_GATHER_WS_BUDGET;
+
+        // Today's numbers: the planned graph takes 128-row sub-tiles; a C = 8 bucket sized from
+        // its own lighter rows would take 256-row ones (the case this guards against).
+        let rb_plan = graphs::qsa_gather_row_bytes_at(&spec, plan_ctx);
+        let rb_c8 = graphs::qsa_gather_row_bytes_at(&spec, 8 * KV_CHUNK);
+        assert_eq!(crate::core::qwen4::qsa_gather_subtile(2048, rb_c8, budget), 256);
+        let sub_plan = graphs::qsa_gather_subtile_rows(&spec, 2048, plan_ctx, plan_ctx);
+        assert_eq!(sub_plan, 128);
+
+        let g_plan = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, lmax, nch, false, &[]);
+        let plan_rows = qsa_subtile_rows(&g_plan, spec.n_kv_heads);
+        assert_eq!(plan_rows, vec![128; 16]);
+        let plan_bytes = qsa_subtile_intermediate_bytes(&g_plan, "L_gs0_");
+
+        // Every gathered bucket width (the `q4_qsa_bucket` rungs past the chunked limit are 8 and
+        // nch; the rest are checked through the verified sizing alone).
+        for c in (Q4_QSA_CHUNKED_MAX_CHUNKS + 1)..=nch {
+            let act = graphs::q4_active_ctx(c, c * KV_CHUNK);
+            assert!(graphs::qsa_gather_row_bytes_at(&spec, act) <= rb_plan, "C={c}");
+            for &t in Q4_TILE_LADDER {
+                let sub_c = graphs::qsa_gather_subtile_rows(&spec, t, act, plan_ctx);
+                let sub_p = graphs::qsa_gather_subtile_rows(&spec, t, plan_ctx, plan_ctx);
+                assert!(sub_c <= sub_p, "T={t} C={c}: sub-tile {sub_c} > planned {sub_p}");
+            }
+        }
+        for c in [8u64, 16, 64, nch] {
+            let g = graphs::build_q4_prefill_qsa_layer_graph_planned(
+                &spec,
+                2048,
+                c * KV_CHUNK,
+                c,
+                plan_ctx,
+                false,
+                &[],
+            );
+            let rows = qsa_subtile_rows(&g, spec.n_kv_heads);
+            assert_eq!(rows.iter().sum::<u64>(), 2048, "C={c}");
+            assert!(rows.iter().all(|&w| w <= sub_plan), "C={c}: {rows:?}");
+            for s in 0..rows.len() {
+                let bytes = qsa_subtile_intermediate_bytes(&g, &format!("L_gs{s}_"));
+                assert!(bytes <= plan_bytes, "C={c} s={s}: {bytes} > planned {plan_bytes}");
+            }
+        }
+    }
+
+    /// Sub-tile spans partition the tile (`verified::q4_qsa_gather_span`), and the shifted cursor
+    /// offset is refused rather than wrapped past the kernel's `i32` range.
+    #[test]
+    fn qsa_gather_spans_partition_and_coff_never_wraps() {
+        for (t, sub) in [(2048u64, 256u64), (2048, 128), (1000, 256), (7, 3), (1, 1), (5, 8)] {
+            let mut off = 0u64;
+            let mut n = 0u64;
+            while off < t {
+                let w = crate::core::qwen4::qsa_gather_span(t, sub, off);
+                assert!(w >= 1 && w <= sub && off + w <= t, "t={t} sub={sub} off={off} w={w}");
+                off += w;
+                n += 1;
+            }
+            assert_eq!(off, t);
+            assert_eq!(n, t.div_ceil(sub));
+        }
+        assert_eq!(graphs::qsa_shift_coff(0, 256), Ok(256));
+        // `-1` (the accepted row of an MTP catch-up) moved 256 rows later is row 255.
+        assert_eq!(graphs::qsa_shift_coff(u32::MAX, 256), Ok(255));
+        assert!(graphs::qsa_shift_coff(i32::MAX as u32, 1).is_err());
+        assert!(graphs::qsa_shift_coff(0, u64::from(u32::MAX)).is_err());
+        // The range edges of the verified shift: i32::MAX is reachable, one past it is refused,
+        // and i32::MIN moves up without wrapping.
+        assert_eq!(graphs::qsa_shift_coff(i32::MAX as u32 - 5, 5), Ok(i32::MAX as u32));
+        assert!(graphs::qsa_shift_coff(i32::MAX as u32 - 5, 6).is_err());
+        assert_eq!(graphs::qsa_shift_coff(i32::MIN as u32, 1), Ok((i32::MIN + 1) as u32));
+        assert_eq!(graphs::qsa_shift_coff(i32::MIN as u32, u64::from(u32::MAX)), Ok(i32::MAX as u32));
+        assert!(graphs::qsa_shift_coff(i32::MIN as u32, 1 << 32).is_err());
+        assert!(graphs::qsa_shift_coff(0, u64::MAX).is_err());
     }
 }

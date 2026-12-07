@@ -17,7 +17,11 @@
 //! - **DFlash2**: captures 4-stream mean taps after `dc.taps` layers and appends
 //!   `dflash2::append_step_drafter` onto the monolithic verify step graph.
 
-use crate::core::qwen4::{qsa_gather_slots_checked, validate_q4_hc, validate_q4_ple_layer_id};
+use crate::core::qwen4::{
+    qsa_gather_plan_row_bytes, qsa_gather_row_bytes_checked, qsa_gather_slots_checked,
+    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols, qsa_sub_coff,
+    validate_q4_hc, validate_q4_ple_layer_id,
+};
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
@@ -27,7 +31,7 @@ use crate::engine::qwen3::spec::replay as spec_replay;
 use crate::engine::sampler::{append_sampler_as, SamplerAt, SAMPLER_ELFS};
 use crate::model_spec::ModelSpec;
 use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::synapse::graph::{GraphBuilder, NodeId, TensorId};
 use crate::synapse::ops::u32_params;
 
 /// Tokens per QSA index block the QSA kernels are built for (`gaudium_qsa_prep`,
@@ -50,10 +54,17 @@ pub const HC_NORM_EPS: f64 = 1e-6;
 /// Chunk width (rows) of the MME GDN prefill recurrence.
 pub const Q4_GDN_CHUNK: u64 = crate::engine::qwen3::prefill::GDN_CHUNK;
 /// Maximum active KV chunks (× 4096 tokens = 16,384) handled by chunked masked QSA prefill
-/// before falling back to gathered sparse QSA.
+/// before switching to gathered sparse QSA.
 pub const Q4_QSA_CHUNKED_MAX_CHUNKS: u64 = 4;
-/// Maximum tile width for the gathered-QSA prefill fallback past `Q4_QSA_CHUNKED_MAX_CHUNKS`.
-pub const Q4_QSA_GATHER_TILE: u64 = 64;
+/// Per-sub-tile intermediate workspace budget (bytes) for serialized gathered-QSA prefill
+/// sub-tiles (`verified::q4_qsa_gather_subtile`). At 1.5 GiB, Qwen4-35B-A3B at 253,952 ctx
+/// (`~5.75 MiB/row` conservative sum across the twelve kernel intermediates reused per sub-tile)
+/// runs 8 serialized 256-row sub-tiles inside a 2,048-row outer tile (~1.44 GiB of those
+/// intermediates), while decode (`T = 1`), speculative verify (`T <= 8`), and narrow tiles
+/// (`T <= 256`) remain unsplit. The budget bounds only those intermediates, not the recipe's whole
+/// workspace: on the card the compiled `g_q4_pf_qsa_T2048_C62` recipe needed 2,954.09 MiB of
+/// workspace, and the sealed shared workspace grew from 2.35 GiB to 2.88 GiB at that context.
+pub const Q4_QSA_GATHER_WS_BUDGET: u64 = 1536 * 1024 * 1024;
 
 /// History rows of the PLE conv state for the kernel's geometry (`verified::q4_ple_conv_state_len`).
 pub fn ple_state_rows() -> u64 {
@@ -180,6 +191,53 @@ pub fn qwen4_required_elfs_for(
 /// `lmax / 4`.
 pub(super) fn q4_active_ctx(nch: u64, lmax: u64) -> u64 {
     crate::core::qwen4::active_ctx_rows(nch, KV_CHUNK, lmax)
+}
+
+/// Verified per-row gathered-QSA footprint (`verified::q4_qsa_gather_row_bytes`) of a graph whose
+/// active context is `ctx` rows.
+pub(super) fn qsa_gather_row_bytes_at(spec: &ModelSpec, ctx: u64) -> u64 {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let nkv = spec.n_kv_heads;
+    let gq = crate::core::qwen4::attn_group(spec.n_heads, nkv);
+    let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
+    let g_slots = qsa_gather_slots_checked(nblk).expect("QSA gather slots overflow");
+    let nb = crate::core::qwen4::qsa_partition(ctx, q4.indexer_compress_ratio).0;
+    qsa_gather_row_bytes_checked(
+        spec.head_dim,
+        g_slots,
+        gq,
+        nkv,
+        nb,
+        q4.indexer_n_heads,
+        ctx.div_ceil(2048),
+        nb.div_ceil(2048),
+    )
+    .expect("QSA gather row bytes overflow")
+}
+
+/// Rows per serialized gathered-QSA sub-tile of a `t`-row tile whose active context is `ctx`, in a
+/// build whose shared workspace was planned with the gathered-QSA graph at `plan_ctx`
+/// (`verified::q4_qsa_gather_plan_row_bytes` then `verified::q4_qsa_gather_subtile`).
+pub(super) fn qsa_gather_subtile_rows(spec: &ModelSpec, t: u64, ctx: u64, plan_ctx: u64) -> u64 {
+    let rb = qsa_gather_plan_row_bytes(
+        qsa_gather_row_bytes_at(spec, ctx),
+        qsa_gather_row_bytes_at(spec, plan_ctx),
+    );
+    qsa_gather_subtile(t, rb, Q4_QSA_GATHER_WS_BUDGET)
+}
+
+/// `coff` (an `i32` bit-cast to `u32`, as the QSA kernels read it) moved `rows` rows later, or an
+/// error when the result leaves the `i32` range instead of wrapping. The shift and the range
+/// check are `verified::q4_qsa_sub_coff` / `q4_qsa_coff_fits` over the Nat encoding
+/// `coff + 2^31` (`i32::MIN` -> 0, `i32::MAX` -> `u32::MAX`); this only encodes and decodes.
+pub(super) fn qsa_shift_coff(coff: u32, rows: u64) -> Result<u32, String> {
+    const BIAS: i64 = 1 << 31;
+    let enc = (i64::from(coff as i32) + BIAS) as u64;
+    qsa_sub_coff(enc, rows, u64::from(u32::MAX))
+        .map(|v| (v as i64 - BIAS) as i32 as u32)
+        .ok_or_else(|| {
+            format!("qwen4: QSA cursor offset {} + {rows} rows leaves the kernel's i32 range", coff as i32)
+        })
 }
 
 /// One slot (lane) inside a batched Qwen4 decode or speculative verify step.
@@ -1140,7 +1198,10 @@ pub fn append_q4_qsa_sublayer(
         rp_first: None,
         ns: 1,
     }];
-    append_q4_qsa_slots_cal(gb, spec, x, &one, rope_c, rope_s, wpfx, spfx, nch, lmax, false, false)
+    let plan_ctx = q4_active_ctx(nch, lmax);
+    append_q4_qsa_slots_cal(
+        gb, spec, x, &one, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false,
+    )
 }
 
 /// Multi-slot Qwen Sparse Attention (QSA) sublayer: runs `W_qg`, `W_k`, `W_v`, `W_iqk`, and `W_o`
@@ -1159,7 +1220,10 @@ pub fn append_q4_qsa_slots(
     nch: u64,
     lmax: u64,
 ) -> TensorId {
-    append_q4_qsa_slots_cal(gb, spec, x, slots, rope_c, rope_s, wpfx, spfx, nch, lmax, false, false)
+    let plan_ctx = q4_active_ctx(nch, lmax);
+    append_q4_qsa_slots_cal(
+        gb, spec, x, slots, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1174,6 +1238,7 @@ fn append_q4_qsa_slots_cal(
     spfx: &str,
     nch: u64,
     lmax: u64,
+    plan_ctx: u64,
     chunked_qsa: bool,
     keep_cal: bool,
 ) -> TensorId {
@@ -1267,7 +1332,8 @@ fn append_q4_qsa_slots_cal(
         let st = sl.t;
 
         // 2. Attention prep with compact Q (`qb` has nch = 1 while kcache/vcache hold nch chunks)
-        let qb = gb.add_intermediate(format!("{ssp}qb"), SynDataType::Bf16, &[dh, gq * st, nkv]);
+        let qb_rows = qsa_qb_rows(gq, st);
+        let qb = gb.add_intermediate(format!("{ssp}qb"), SynDataType::Bf16, &[dh, qb_rows, nkv]);
         let kcache = gb.add_persistent_tensor(
             format!("{ssp}kcache"),
             SynDataType::Bf16,
@@ -1289,11 +1355,8 @@ fn append_q4_qsa_slots_cal(
         );
 
         // 3. QSA indexer prep sized to active chunks `act_ctx`
-        let qi = gb.add_intermediate(
-            format!("{ssp}qi"),
-            SynDataType::Bf16,
-            &[id, q4.indexer_n_heads * st],
-        );
+        let qi_cols = qsa_span_cols(q4.indexer_n_heads, st);
+        let qi = gb.add_intermediate(format!("{ssp}qi"), SynDataType::Bf16, &[id, qi_cols]);
         let ikcache =
             gb.add_persistent_tensor(format!("{ssp}ikcache"), SynDataType::Bf16, &[id, act_ctx]);
         let ibcache =
@@ -1330,7 +1393,7 @@ fn append_q4_qsa_slots_cal(
         }
         cores.push(append_q4_qsa_core_pre_wo_cal(
             gb, spec, qb, qi, qgs[j], kcache, vcache, ibcache, sl.cursor, 0, &ssp, st, nch, lmax,
-            keep_cal,
+            plan_ctx, keep_cal,
         ));
     }
 
@@ -1392,7 +1455,7 @@ fn append_q4_qsa_chunked_core_cal(
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
     let gq = crate::core::qwen4::attn_group(nh, nkv);
-    let r = gq * t;
+    let r = qsa_qb_rows(gq, t);
     let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
     let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let nw = lmax.div_ceil(2048);
@@ -1541,6 +1604,20 @@ fn append_q4_qsa_chunked_core_cal(
     )
 }
 
+/// `(off, w)` of each serialized gathered-QSA sub-tile span of a `t`-row tile cut into sub-tiles
+/// of at most `sub_t` rows (`verified::q4_qsa_gather_span`: each span takes at least one row, at
+/// most `sub_t`, and ends inside the tile, so the spans partition `[0, t)`).
+pub(super) fn qsa_gather_spans(t: u64, sub_t: u64) -> Vec<(u64, u64)> {
+    let mut spans = Vec::new();
+    let mut off = 0u64;
+    while off < t {
+        let w = qsa_gather_span(t, sub_t, off);
+        spans.push((off, w));
+        off += w;
+    }
+    spans
+}
+
 /// Gathered QSA sparse attention core starting from prepped queries (`qb`, `qi`), output gate
 /// (`qg`), and caches (`kcache`, `vcache`, `ibcache`) at `cursor + coff` (`coff` is signed `i32`
 /// bit-cast to `u32`, e.g. `0` for in-place passes or `u32::MAX` (`-1`) for the accepted row of
@@ -1562,8 +1639,10 @@ pub(super) fn append_q4_qsa_core_pre_wo(
     nch: u64,
     lmax: u64,
 ) -> TensorId {
+    let plan_ctx = q4_active_ctx(nch, lmax);
     append_q4_qsa_core_pre_wo_cal(
-        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax, false,
+        gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax, plan_ctx,
+        false,
     )
 }
 
@@ -1583,6 +1662,7 @@ fn append_q4_qsa_core_pre_wo_cal(
     t: u64,
     nch: u64,
     lmax: u64,
+    plan_ctx: u64,
     keep_cal: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -1596,6 +1676,147 @@ fn append_q4_qsa_core_pre_wo_cal(
     let nb = crate::core::qwen4::qsa_partition(act_ctx, q4.indexer_compress_ratio).0;
     let nw = act_ctx.div_ceil(2048);
     let nbw = nb.div_ceil(2048);
+    let sub_t = qsa_gather_subtile_rows(spec, t, act_ctx, plan_ctx);
+    if sub_t >= t {
+        return append_q4_qsa_core_block(
+            gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nblk, g_slots,
+            nb, nw, nbw, keep_cal, None,
+        )
+        .0;
+    }
+
+    // Subdivide only the gathered-QSA core into serialized sub-tiles of at most `sub_t` rows so
+    // the outer tile (MoE, GDN, PLE, Q/K/V/O projections) stays wide while Synapse reuses one
+    // sub-tile's gather/indexer workspace across all sub-tiles via control dependencies.
+    let spans = qsa_gather_spans(t, sub_t);
+    let id = q4.indexer_head_dim;
+    let inh = q4.indexer_n_heads;
+    let qg_dim = spec.qg_dim();
+
+    let qi_parts: Vec<TensorId> = spans
+        .iter()
+        .enumerate()
+        .map(|(s, &(_, w))| {
+            // `qi` is row-outer (column `inh*r + i`): the span is a contiguous column range.
+            let cols = qsa_span_cols(inh, w);
+            gb.add_intermediate(format!("{spfx}gs{s}_qi"), SynDataType::Bf16, &[id, cols])
+        })
+        .collect();
+    gb.op_split(format!("{spfx}gs_qi_sp"), qi, &qi_parts, 1);
+
+    let qg_parts: Vec<TensorId> = spans
+        .iter()
+        .enumerate()
+        .map(|(s, &(_, w))| {
+            let cols = qsa_span_cols(1, w);
+            gb.add_intermediate(format!("{spfx}gs{s}_qg"), SynDataType::Bf16, &[qg_dim, cols])
+        })
+        .collect();
+    gb.op_split(format!("{spfx}gs_qg_sp"), qg, &qg_parts, 1);
+
+    // `qb {dh, gq*t, nkv}` is head-outer (`verified::q4_qsa_qb_row`: row `h*t + r`). The
+    // verified view `{dh, inner, outer, nkv}` (`q4_qsa_qb_view_*`) puts the tile rows on axis 1,
+    // so splitting that axis and viewing each `{dh, w-inner, outer, nkv}` part as
+    // `{dh, gq*w, nkv}` puts parent row `qsa_qb_row(t, off, h, r)` at sub-tile row
+    // `qsa_qb_row(w, 0, h, r)` (`q4_qsa_qb_view_row`, `q4_qsa_qb_view_part_row`); a contiguous
+    // dim-1 split of the 3-D block would mix heads.
+    const QB_VIEW_ROW_AXIS: u32 = 1;
+    let (inner, outer) = qsa_qb_view(gq, t);
+    let qb4 =
+        gb.add_intermediate(format!("{spfx}gs_qb4"), SynDataType::Bf16, &[dh, inner, outer, nkv]);
+    gb.op_reshape(format!("{spfx}gs_qb_r4"), qb, qb4);
+    let qb4_parts: Vec<TensorId> = spans
+        .iter()
+        .enumerate()
+        .map(|(s, &(_, w))| {
+            let (inner, outer) = qsa_qb_view(gq, w);
+            gb.add_intermediate(
+                format!("{spfx}gs{s}_qb4"),
+                SynDataType::Bf16,
+                &[dh, inner, outer, nkv],
+            )
+        })
+        .collect();
+    gb.op_split(format!("{spfx}gs_qb_sp"), qb4, &qb4_parts, QB_VIEW_ROW_AXIS);
+    let qb_parts: Vec<TensorId> = spans
+        .iter()
+        .enumerate()
+        .zip(&qb4_parts)
+        .map(|((s, &(_, w)), &p4)| {
+            let rows = qsa_qb_rows(gq, w);
+            let p3 =
+                gb.add_intermediate(format!("{spfx}gs{s}_qb"), SynDataType::Bf16, &[dh, rows, nkv]);
+            gb.op_reshape(format!("{spfx}gs{s}_qb_r3"), p4, p3);
+            p3
+        })
+        .collect();
+
+    let mut core_parts = Vec::with_capacity(spans.len());
+    let mut prev_end = None;
+    for (s, &(row_off, w)) in spans.iter().enumerate() {
+        let sub_spfx = format!("{spfx}gs{s}_");
+        let sub_coff = qsa_shift_coff(coff, row_off).unwrap_or_else(|e| panic!("{e}"));
+        let (core_s, end_node) = append_q4_qsa_core_block(
+            gb,
+            spec,
+            qb_parts[s],
+            qi_parts[s],
+            qg_parts[s],
+            kcache,
+            vcache,
+            ibcache,
+            cursor,
+            sub_coff,
+            &sub_spfx,
+            w,
+            nblk,
+            g_slots,
+            nb,
+            nw,
+            nbw,
+            false,
+            prev_end,
+        );
+        prev_end = Some(end_node);
+        core_parts.push(core_s);
+    }
+
+    let core = if keep_cal {
+        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    } else {
+        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    };
+    gb.op_concat(format!("{spfx}gs_core_cat"), &core_parts, core, 1);
+    core
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_qsa_core_block(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qb: TensorId,
+    qi: TensorId,
+    qg: TensorId,
+    kcache: TensorId,
+    vcache: TensorId,
+    ibcache: TensorId,
+    cursor: TensorId,
+    coff: u32,
+    spfx: &str,
+    t: u64,
+    nblk: u64,
+    g_slots: u64,
+    nb: u64,
+    nw: u64,
+    nbw: u64,
+    keep_cal: bool,
+    prev_end: Option<NodeId>,
+) -> (TensorId, NodeId) {
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let nh = spec.n_heads;
+    let nkv = spec.n_kv_heads;
+    let dh = spec.head_dim;
+    let gq = crate::core::qwen4::attn_group(nh, nkv);
     let bt = nkv * t;
 
     // 4. Indexer block scores: isc {NB, 4T} = qi {128, 4T} @ ibcache^T {NB, 128}
@@ -1604,7 +1825,12 @@ fn append_q4_qsa_core_pre_wo_cal(
         SynDataType::Float,
         &[nb, q4.indexer_n_heads * t],
     );
-    gb.op_gemm(format!("{spfx}qsa_dot"), qi, ibcache, isc, false, true);
+    let dot_node = gb.op_gemm(format!("{spfx}qsa_dot"), qi, ibcache, isc, false, true);
+    if let Some(prev) = prev_end {
+        // Serialize sub-tiles so Synapse reuses one sub-tile's gather/indexer workspace across all
+        // sub-tiles; placed between real compute nodes (attn_post -> qsa_dot).
+        gb.add_dependency(prev, dot_node);
+    }
 
     // 5. ReLU-sum across 4 indexer heads -> iss {NB, T}
     let iss = gb.add_intermediate(format!("{spfx}iss"), SynDataType::Float, &[nb, t]);
@@ -1682,14 +1908,14 @@ fn append_q4_qsa_core_pre_wo_cal(
     } else {
         gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
     };
-    gb.add_node(
+    let post_node = gb.add_node(
         "gaudium_attn_post_f32",
         format!("{spfx}attn_post"),
         &[ao, qg],
         &[core],
         &[],
     );
-    core
+    (core, post_node)
 }
 
 /// [`append_q4_qsa_core_pre_wo`] followed by `W_o` -> `attn {H, t}`.
@@ -1747,6 +1973,7 @@ fn append_q4_decoder_layer(
     t: u64,
     nch: u64,
     lmax: u64,
+    plan_ctx: u64,
     ns: u64,
     write_ckpt: bool,
     gdn_fast: bool,
@@ -1778,6 +2005,7 @@ fn append_q4_decoder_layer(
         out_persistent,
         nch,
         lmax,
+        plan_ctx,
         write_ckpt,
         gdn_fast,
         routed_group,
@@ -1805,6 +2033,7 @@ fn append_q4_decoder_slots(
     out_persistent: bool,
     nch: u64,
     lmax: u64,
+    plan_ctx: u64,
     write_ckpt: bool,
     gdn_fast: bool,
     routed_group: u64,
@@ -1861,6 +2090,7 @@ fn append_q4_decoder_slots(
             spfx,
             nch,
             lmax,
+            plan_ctx,
             chunked_qsa,
             keep_cal,
         )
@@ -2115,6 +2345,7 @@ pub fn build_q4_prefill_gdn_layer_graph_with(
         t,
         1,
         KV_CHUNK,
+        q4_active_ctx(1, KV_CHUNK),
         1,
         false,
         false,
@@ -2136,12 +2367,31 @@ pub fn build_q4_prefill_qsa_layer_graph(
     build_q4_prefill_qsa_layer_graph_with(spec, t, lmax, nch, false, elf_hashes)
 }
 
-/// [`build_q4_prefill_qsa_layer_graph`] with optional FP8 calibration site persistence (`keep_cal`).
+/// [`build_q4_prefill_qsa_layer_graph`] with optional FP8 calibration site persistence (`keep_cal`),
+/// for the graph the shared workspace is planned with (its own active context is the plan's).
 pub fn build_q4_prefill_qsa_layer_graph_with(
     spec: &ModelSpec,
     t: u64,
     lmax: u64,
     nch: u64,
+    keep_cal: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let plan_ctx = q4_active_ctx(nch, lmax);
+    build_q4_prefill_qsa_layer_graph_planned(spec, t, lmax, nch, plan_ctx, keep_cal, elf_hashes)
+}
+
+/// [`build_q4_prefill_qsa_layer_graph_with`] for an active-chunk bucket of a build whose sealed
+/// shared workspace was planned with the gathered-QSA graph at active context `plan_ctx`
+/// (`q4_active_ctx(nch, lmax)` of the engine): a gathered-QSA core sizes its sub-tiles from at
+/// least the planned graph's per-row bytes (`verified::q4_qsa_gather_plan_row_bytes`), so a
+/// bucket compiled after sealing never needs wider sub-tiles than the planned graph.
+pub fn build_q4_prefill_qsa_layer_graph_planned(
+    spec: &ModelSpec,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    plan_ctx: u64,
     keep_cal: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
@@ -2183,6 +2433,7 @@ pub fn build_q4_prefill_qsa_layer_graph_with(
         t,
         nch,
         lmax,
+        plan_ctx,
         1,
         false,
         false,
@@ -2318,6 +2569,7 @@ fn append_q4_decoder_trunk_slots(
             false,
             nch,
             lmax,
+            q4_active_ctx(nch, lmax),
             write_ckpt,
             gdn_fast,
             MOE_GROUP_ROWS,

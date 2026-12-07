@@ -67,5 +67,6 @@ synchronised; one that only calls `prefill_progress` has no `prefill` entry whil
 
 A modelled rate above `peak_gbps` is a model error, not a measurement: the model then counts
 bytes the recipe does not move. Before the fixes above, a Qwen4 prefill past the chunked
-attention limit charged every 64-row tile the whole cache of the maximum context (10 layers x
-2.1 GB at a 1M context) and every expert of the stack, and so reported 2.56-2.59 TB/s.
+attention limit charged every 64-row tile (the width such tiles had then) the whole cache of
+the maximum context (10 layers x 2.1 GB at a 1M context) and every expert of the stack, and so
+reported 2.56-2.59 TB/s.

@@ -15,8 +15,11 @@ use crate::verified::{
     q4_ple_conv_state_len, q4_ple_dims_valid, q4_ple_in_shard, q4_ple_layer_id_valid,
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
-    q4_qsa_dims_valid, q4_qsa_gather_slots,
-    q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
+    q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
+    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows,
+    q4_qsa_qb_view_inner, q4_qsa_qb_view_outer, q4_qsa_span_cols, q4_qsa_coff_fits,
+    q4_qsa_proj_dim, q4_qsa_sub_coff, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok,
+    q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
 
@@ -77,6 +80,76 @@ pub fn validate_q4_ple_layer_id(ple_id: u64, n_layers: u64) -> Result<usize, Str
 /// Verified QSA gather buffer slot count (`align_up(4 * nblk + 4, 128)`).
 pub fn qsa_gather_slots_checked(nblk: u64) -> Option<u64> {
     q4_qsa_gather_slots(nblk)
+}
+
+/// Verified conservative per-row byte footprint of one gathered-QSA sub-tile: the twelve kernel
+/// intermediates reused per sub-tile (`None` on `u64` overflow).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_gather_row_bytes_checked(
+    dh: u64,
+    g_slots: u64,
+    gq: u64,
+    nkv: u64,
+    nb: u64,
+    inh: u64,
+    nw: u64,
+    nbw: u64,
+) -> Option<u64> {
+    q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw)
+}
+
+/// Verified row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
+/// intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte workspace budget.
+pub fn qsa_gather_subtile(t: u64, row_bytes: u64, ws_budget: u64) -> u64 {
+    q4_qsa_gather_subtile(t, row_bytes, ws_budget)
+}
+
+/// Verified per-row bytes a gathered-QSA graph sizes its sub-tiles from: its own `row_bytes`,
+/// raised to `plan_row_bytes` of the graph the sealed shared workspace was planned with, so a
+/// narrower active-context bucket never takes wider sub-tiles than the planned graph.
+pub fn qsa_gather_plan_row_bytes(row_bytes: u64, plan_row_bytes: u64) -> u64 {
+    q4_qsa_gather_plan_row_bytes(row_bytes, plan_row_bytes)
+}
+
+/// Verified rows of the gathered-QSA sub-tile starting at row `off` of a `t`-row tile cut into
+/// sub-tiles of at most `sub` rows (spans start at 0 and partition `[0, t)`).
+pub fn qsa_gather_span(t: u64, sub: u64, off: u64) -> u64 {
+    q4_qsa_gather_span(t, sub, off)
+}
+
+/// Verified dim-1 row of query head `h`, tile row `off + r`, in a head-outer QSA query block
+/// (`qb {dh, gq*t, nkv}`, row `h*t + r`) of `t` rows per head. A gathered-QSA sub-tile span of
+/// `w` rows at `off` holds parent row `qsa_qb_row(t, off, h, r)` at its own row
+/// `qsa_qb_row(w, 0, h, r)`.
+pub fn qsa_qb_row(t: u64, off: u64, h: u64, r: u64) -> u64 {
+    q4_qsa_qb_row(t, off, h, r)
+}
+
+/// Verified dim-1 rows of a head-outer QSA query block of `gq` heads by `t` rows per head.
+pub fn qsa_qb_rows(gq: u64, t: u64) -> u64 {
+    q4_qsa_qb_rows(gq, t)
+}
+
+/// Verified extents `(inner, outer)` of the 4-D view `{dh, inner, outer, nkv}` of a head-outer
+/// QSA query block of `gq` heads by `t` rows per head: `inner` holds the tile rows (the axis a
+/// sub-tile split cuts, axis 1) and `outer` the query heads.
+pub fn qsa_qb_view(gq: u64, t: u64) -> (u64, u64) {
+    (q4_qsa_qb_view_inner(gq, t), q4_qsa_qb_view_outer(gq, t))
+}
+
+/// Verified dim-1 columns of `w` rows of a row-outer tensor with `n` columns per row (`qi`:
+/// `n` = indexer heads; `qg`: `n` = 1). The span starting at row `off` starts at column
+/// `qsa_span_cols(n, off)`, so consecutive spans tile the tensor without gap or overlap.
+pub fn qsa_span_cols(n: u64, w: u64) -> u64 {
+    q4_qsa_span_cols(n, w)
+}
+
+/// Verified encoded cursor offset of the gathered-QSA sub-tile span starting `off` rows into a
+/// pass whose encoded offset is `enc` (`verified::q4_qsa_sub_coff`: every sub-tile row keeps its
+/// pass position), or `None` when it would pass `lim`, the encoded top of the kernel's range
+/// (`verified::q4_qsa_coff_fits`). The caller owns the encoding (an `i32` biased by `2^31`).
+pub fn qsa_sub_coff(enc: u64, off: u64, lim: u64) -> Option<u64> {
+    q4_qsa_coff_fits(enc, off, lim).then(|| q4_qsa_sub_coff(enc, off))
 }
 
 /// Validates Qwen Sparse Attention (QSA) indexer dimensions.
