@@ -16,9 +16,10 @@ use crate::verified::{
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
     q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
-    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows, q4_qsa_qb_view_inner, q4_qsa_qb_view_outer,
-    q4_qsa_span_cols,
-    q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
+    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows,
+    q4_qsa_qb_view_inner, q4_qsa_qb_view_outer, q4_qsa_span_cols, q4_qsa_coff_fits,
+    q4_qsa_proj_dim, q4_qsa_sub_coff, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok,
+    q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
 
@@ -141,6 +142,14 @@ pub fn qsa_qb_view(gq: u64, t: u64) -> (u64, u64) {
 /// `qsa_span_cols(n, off)`, so consecutive spans tile the tensor without gap or overlap.
 pub fn qsa_span_cols(n: u64, w: u64) -> u64 {
     q4_qsa_span_cols(n, w)
+}
+
+/// Verified encoded cursor offset of the gathered-QSA sub-tile span starting `off` rows into a
+/// pass whose encoded offset is `enc` (`verified::q4_qsa_sub_coff`: every sub-tile row keeps its
+/// pass position), or `None` when it would pass `lim`, the encoded top of the kernel's range
+/// (`verified::q4_qsa_coff_fits`). The caller owns the encoding (an `i32` biased by `2^31`).
+pub fn qsa_sub_coff(enc: u64, off: u64, lim: u64) -> Option<u64> {
+    q4_qsa_coff_fits(enc, off, lim).then(|| q4_qsa_sub_coff(enc, off))
 }
 
 /// Validates Qwen Sparse Attention (QSA) indexer dimensions.

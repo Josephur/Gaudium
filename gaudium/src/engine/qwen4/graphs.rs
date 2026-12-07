@@ -19,7 +19,7 @@
 
 use crate::core::qwen4::{
     qsa_gather_plan_row_bytes, qsa_gather_row_bytes_checked, qsa_gather_slots_checked,
-    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols,
+    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols, qsa_sub_coff,
     validate_q4_hc, validate_q4_ple_layer_id,
 };
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
@@ -227,12 +227,14 @@ pub(super) fn qsa_gather_subtile_rows(spec: &ModelSpec, t: u64, ctx: u64, plan_c
 }
 
 /// `coff` (an `i32` bit-cast to `u32`, as the QSA kernels read it) moved `rows` rows later, or an
-/// error when the result leaves the `i32` range instead of wrapping.
+/// error when the result leaves the `i32` range instead of wrapping. The shift and the range
+/// check are `verified::q4_qsa_sub_coff` / `q4_qsa_coff_fits` over the Nat encoding
+/// `coff + 2^31` (`i32::MIN` -> 0, `i32::MAX` -> `u32::MAX`); this only encodes and decodes.
 pub(super) fn qsa_shift_coff(coff: u32, rows: u64) -> Result<u32, String> {
-    i32::try_from(rows)
-        .ok()
-        .and_then(|r| (coff as i32).checked_add(r))
-        .map(|v| v as u32)
+    const BIAS: i64 = 1 << 31;
+    let enc = (i64::from(coff as i32) + BIAS) as u64;
+    qsa_sub_coff(enc, rows, u64::from(u32::MAX))
+        .map(|v| (v as i64 - BIAS) as i32 as u32)
         .ok_or_else(|| {
             format!("qwen4: QSA cursor offset {} + {rows} rows leaves the kernel's i32 range", coff as i32)
         })

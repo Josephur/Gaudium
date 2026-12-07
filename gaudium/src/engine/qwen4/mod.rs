@@ -6866,5 +6866,13 @@ mod tests {
         assert_eq!(graphs::qsa_shift_coff(u32::MAX, 256), Ok(255));
         assert!(graphs::qsa_shift_coff(i32::MAX as u32, 1).is_err());
         assert!(graphs::qsa_shift_coff(0, u64::from(u32::MAX)).is_err());
+        // The range edges of the verified shift: i32::MAX is reachable, one past it is refused,
+        // and i32::MIN moves up without wrapping.
+        assert_eq!(graphs::qsa_shift_coff(i32::MAX as u32 - 5, 5), Ok(i32::MAX as u32));
+        assert!(graphs::qsa_shift_coff(i32::MAX as u32 - 5, 6).is_err());
+        assert_eq!(graphs::qsa_shift_coff(i32::MIN as u32, 1), Ok((i32::MIN + 1) as u32));
+        assert_eq!(graphs::qsa_shift_coff(i32::MIN as u32, u64::from(u32::MAX)), Ok(i32::MAX as u32));
+        assert!(graphs::qsa_shift_coff(i32::MIN as u32, 1 << 32).is_err());
+        assert!(graphs::qsa_shift_coff(0, u64::MAX).is_err());
     }
 }

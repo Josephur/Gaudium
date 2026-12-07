@@ -3638,3 +3638,74 @@ law q4_qsa_qb_view_size:
 
 def q4_qsa_qb_view_size(gq, t):
   L.nat_mul_comm(t, gq)
+
+# ---------------------------------------------------------------------------------------------
+# Gathered-QSA sub-tile cursor offset. Row `r` of a pass with cursor offset `coff` sits at KV
+# position `cursor + coff + r`, and the kernels read `coff` as an `i32`. The shell encodes it as
+# the Nat `enc = coff + 2^31` (so `i32::MIN` is `0n` and `i32::MAX` is `lim = 2^32 - 1`) and
+# decodes the result the same way; the bias cancels in every position, so positions compare
+# directly in the encoding.
+# ---------------------------------------------------------------------------------------------
+
+# Encoded cursor offset of the sub-tile span starting `off` rows into its pass.
+def q4_qsa_sub_coff(+enc: Nat, +off: Nat) -> Nat:
+  Nat.add(enc, off)
+
+# Whether the span's encoded cursor offset stays at or below `lim` (the encoded `i32::MAX`),
+# written so that it cannot overflow.
+def q4_qsa_coff_fits(+enc: Nat, +off: Nat, +lim: Nat) -> Bool:
+  Bool.and(Nat.is_le(enc, lim), Nat.is_le(off, Nat.sub(lim, enc)))
+
+# promise: every row of a gathered-QSA sub-tile reads and writes the KV position its row has in the whole pass.
+# harm: a shifted sub-tile selects, gathers and masks another token's KV window, silently changing the output.
+# catches: q4_qsa_sub_coff dropping the span offset (returning enc: every sub-tile at the pass's first rows)
+law q4_qsa_sub_coff_keeps_position:
+  for +enc: Nat
+  for +off: Nat
+  for +r: Nat
+  {Nat.add(q4_qsa_sub_coff(enc, off), r) == Nat.add(enc, Nat.add(off, r)) : Nat}
+
+def q4_qsa_sub_coff_keeps_position(enc, off, r):
+  L.nat_add_assoc(enc, off, r)
+
+# promise: an accepted sub-tile cursor offset stays inside the kernel's i32 range.
+# harm: an offset past i32::MAX wraps in the kernel to a negative position and reads before the cache.
+# catches: q4_qsa_coff_fits checking only the span offset against the limit (Nat.is_le(off, lim))
+law q4_qsa_coff_fits_in_range:
+  for +enc: Nat
+  for +off: Nat
+  for +lim: Nat
+  for ok: {q4_qsa_coff_fits(enc, off, lim) == True{} : Bool}
+  {Nat.is_le(q4_qsa_sub_coff(enc, off), lim) == True{} : Bool}
+
+def q4_qsa_coff_fits_in_range(enc, off, lim, ok):
+  match enc lim:
+    case 0n 0n:
+      ok
+    case 0n 1n+lp:
+      ok
+    case 1n+ep 0n:
+      L.bool_absurd({Nat.is_le(q4_qsa_sub_coff(1n+ep, off), 0n) == True{} : Bool}, ok)
+    case 1n+ep 1n+lp:
+      q4_qsa_coff_fits_in_range(ep, off, lp, ok)
+
+# promise: a sub-tile cursor offset inside the kernel's i32 range is never refused.
+# harm: refusing a valid offset fails the prefill graph build for a prompt the engine can serve.
+# catches: q4_qsa_coff_fits off by one at the limit (Nat.is_lt(off, Nat.sub(lim, enc)))
+law q4_qsa_coff_in_range_fits:
+  for +enc: Nat
+  for +off: Nat
+  for +lim: Nat
+  for hin: {Nat.is_le(q4_qsa_sub_coff(enc, off), lim) == True{} : Bool}
+  {q4_qsa_coff_fits(enc, off, lim) == True{} : Bool}
+
+def q4_qsa_coff_in_range_fits(enc, off, lim, hin):
+  match enc lim:
+    case 0n 0n:
+      hin
+    case 0n 1n+lp:
+      hin
+    case 1n+ep 0n:
+      L.bool_absurd({q4_qsa_coff_fits(1n+ep, off, 0n) == True{} : Bool}, hin)
+    case 1n+ep 1n+lp:
+      q4_qsa_coff_in_range_fits(ep, off, lp, hin)
