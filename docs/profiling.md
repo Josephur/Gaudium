@@ -29,6 +29,34 @@ Over the launches of about the last second:
 A decode loop that keeps several launches in flight leaves out the device timing (`dev_ms`,
 `busy_pct`, gaps, `host`, `gbps_busy`); `timing_basis` and `split_basis` say which basis applies.
 
+## The output handlers (`--verbose`)
+
+The gap above includes what the server does with each token before the engine launches again.
+Two handlers share that work, and whichever completes a launch's tokens writes the chunk to the
+client:
+
+- the **token callback** decodes the token's bytes, feeds the reply parser and applies the
+  thinking budget;
+- the **launch feed** receives one event per launch (the tokens it accepted) and updates the
+  live record. A decode loop that accepts several tokens per launch writes its chunk here.
+
+A server started with `--verbose` logs how long each took, once per request:
+
+```
+[server] request 1 (chatcmpl-gaudium-1): token callback on the engine thread: 256 calls, mean 5.0 us,
+  max 60.2 us, total 1.274 ms, calls by duration [<10us, <100us, <1ms, <10ms, >=10ms] = [245, 11, 0, 0, 0]
+[server] request 1 (chatcmpl-gaudium-1): launch feed on the engine thread: 160 calls, mean 17.0 us,
+  max 41.4 us, total 2.718 ms, calls by duration [<10us, <100us, <1ms, <10ms, >=10ms] = [3, 157, 0, 0, 0]
+```
+
+The example is a speculative request (256 tokens in 160 launches), whose chunks the launch feed
+writes. `engine thread` is a request the engine serves alone: the handlers run between two launches (or,
+in a decode loop that enqueues ahead, while the next launch runs). `request thread (lane)` is a
+request served in a lane (`--parallel`): its tokens cross a channel and the handlers run on the
+request's own thread, outside the engine's loop. The times are reported only.
+[docs/measurements/host-gap](measurements/host-gap/README.md) records them, with the host gap
+and the card's own view of the gap between launches, for every decode path.
+
 ## Prefill
 
 From the first finished prefill tile on (and kept through decode), the `prefill` entry:
