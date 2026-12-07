@@ -3173,3 +3173,303 @@ law q4_stage_io_within:
 def q4_stage_io_within(rows, pl, rb, sp, al, fl):
   %Equal.sym(Nat, Nat.mul(Nat.add(sp, pl), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_mul_add_dist_r(sp, pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))) : {Nat.is_le(Nat.add(fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)))), Nat.add(fl, _)) == True{} : Bool}
   L.nat_add_le_mono(fl, fl, Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al))), Nat.add(Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al))), L.nat_le_refl(fl), L.nat_add_le_mono(Nat.mul(sp, Nat.add(Nat.mul(rows, 4n), al)), Nat.mul(sp, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, rb), al)), Nat.mul(pl, Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al)), L.nat_mul_le_mono_l(sp, Nat.add(Nat.mul(rows, 4n), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le(rows, 4n, rb, al)), L.nat_mul_le_mono_l(pl, Nat.add(Nat.mul(rows, rb), al), Nat.add(Nat.mul(rows, Nat.add(4n, rb)), al), q4_stage_io_row_le_r(rows, 4n, rb, al))))
+
+# ============================================================================
+# Gathered-QSA per-row intermediate footprint and serialized sub-tile planner
+# ============================================================================
+
+# Conservative per-row byte footprint of one gathered-QSA sub-tile across all twelve per-sub-tile
+# intermediate tensors (shapes and dtypes fixed by the TPC kernel ABI in `gdn_glue.cpp`):
+# - indexer scores/masks: `isc` f32 {nb, inh*m} + `iss` f32 {nb, m} + `qsel` i32 {64, nw, m} + `qbm` i32 {64, nbw, m}
+# - gathered KV: `kg` + `vg` bf16 {dh, g_slots, nkv*m}
+# - attention scores/P/query/output/stats: `scores` f32 + `P` bf16 {g_slots, gq, nkv*m},
+#   `q2` bf16 + `ao_part`/`ao` f32 {dh, gq, nkv*m}, `stats` f32 {64, 2, gq, nkv*m}.
+# rusty-bends: total
+def q4_qsa_gather_row_bytes(+dh: Nat, +g_slots: Nat, +gq: Nat, +nkv: Nat, +nb: Nat, +inh: Nat, +nw: Nat, +nbw: Nat) -> Nat:
+  Nat.add(
+    Nat.add(Nat.mul(4n, Nat.mul(nb, Nat.add(inh, 1n))), Nat.mul(256n, Nat.add(nw, nbw))),
+    Nat.add(
+      Nat.mul(4n, Nat.mul(dh, Nat.mul(g_slots, nkv))),
+      Nat.mul(Nat.add(Nat.mul(6n, g_slots), Nat.add(Nat.mul(10n, dh), 512n)), Nat.mul(gq, nkv))
+    )
+  )
+
+# promise: the per-row gathered-QSA footprint covers all twelve ABI-fixed intermediate tensors (indexer scores and bitmaps, gathered K/V, attention scores/P, query/output, and softmax stats).
+# harm: under-sizing the per-row footprint lets the sub-tile planner pick a sub-tile wider than the shared workspace budget.
+# catches: replacing the sum of indexer and gathered-KV/attention bytes with Nat.max (or dropping the gathered-KV term) in q4_qsa_gather_row_bytes
+law q4_qsa_gather_row_bytes_covers:
+  for +dh: Nat
+  for +g_slots: Nat
+  for +gq: Nat
+  for +nkv: Nat
+  for +nb: Nat
+  for +inh: Nat
+  for +nw: Nat
+  for +nbw: Nat
+  {Nat.is_le(
+    Nat.add(
+      Nat.add(Nat.mul(4n, Nat.mul(nb, Nat.add(inh, 1n))), Nat.mul(256n, Nat.add(nw, nbw))),
+      Nat.add(
+        Nat.mul(4n, Nat.mul(dh, Nat.mul(g_slots, nkv))),
+        Nat.mul(Nat.add(Nat.mul(6n, g_slots), Nat.add(Nat.mul(10n, dh), 512n)), Nat.mul(gq, nkv))
+      )
+    ),
+    q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw)
+  ) == True{} : Bool}
+
+def q4_qsa_gather_row_bytes_covers(dh, g_slots, gq, nkv, nb, inh, nw, nbw):
+  L.nat_le_refl(q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw))
+
+# promise: the per-row gathered-QSA footprint never exceeds the exact sum of the twelve ABI-fixed intermediate tensors.
+# harm: over-charging per-row bytes forces unnecessarily narrow sub-tiles and inflates graph node count and compile time.
+# catches: doubling the gathered K/V term or adding extra per-row bytes in q4_qsa_gather_row_bytes
+law q4_qsa_gather_row_bytes_within:
+  for +dh: Nat
+  for +g_slots: Nat
+  for +gq: Nat
+  for +nkv: Nat
+  for +nb: Nat
+  for +inh: Nat
+  for +nw: Nat
+  for +nbw: Nat
+  {Nat.is_le(
+    q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw),
+    Nat.add(
+      Nat.add(Nat.mul(4n, Nat.mul(nb, Nat.add(inh, 1n))), Nat.mul(256n, Nat.add(nw, nbw))),
+      Nat.add(
+        Nat.mul(4n, Nat.mul(dh, Nat.mul(g_slots, nkv))),
+        Nat.mul(Nat.add(Nat.mul(6n, g_slots), Nat.add(Nat.mul(10n, dh), 512n)), Nat.mul(gq, nkv))
+      )
+    )
+  ) == True{} : Bool}
+
+def q4_qsa_gather_row_bytes_within(dh, g_slots, gq, nkv, nb, inh, nw, nbw):
+  L.nat_le_refl(q4_qsa_gather_row_bytes(dh, g_slots, gq, nkv, nb, inh, nw, nbw))
+
+def q4_qsa_gather_subtile_fit(+t: Nat, +fit: Nat) -> Nat:
+  Bool.pick(Nat, Nat.is_le(t, fit), t, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, t)))
+
+# Planned row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
+# gathered-QSA intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte budget:
+# keeps `t` intact when all rows fit (zero split overhead on decode/verify/narrow tiles), else
+# chooses the widest ladder rung fitting `ws_budget / row_bytes` (at least `1n` for progress).
+def q4_qsa_gather_subtile(+t: Nat, +row_bytes: Nat, +ws_budget: Nat) -> Nat:
+  match t:
+    case 0n: 0n
+    case 1n+tp:
+      match row_bytes:
+        case 0n: 1n+tp
+        case 1n+rb:
+          q4_qsa_gather_subtile_fit(1n+tp, Nat.div(ws_budget, 1n+rb))
+
+def q4_qsa_subtile_fit_le_t(b1: Bool, +tp: Nat, +fit: Nat) -> {Nat.is_le(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 1n+tp) == True{} : Bool}:
+  match b1:
+    case True{}:
+      L.nat_le_refl(1n+tp)
+    case False{}:
+      match fit:
+        case 0n:
+          L.nat_le_zero(tp)
+        case 1n+fp:
+          q4_tile_take_le_cap(1n+fp, 1n+tp)
+
+# promise: a gathered-QSA sub-tile never carries more rows than the outer tile.
+# harm: a sub-tile wider than the tile would slice past qb, qi, and qg and write past core.
+# catches: returning fit without clamping to t in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_le_tile:
+  for +t: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Nat.is_le(q4_qsa_gather_subtile(t, rb, ws), t) == True{} : Bool}
+
+def q4_qsa_gather_subtile_le_tile(t, rb, ws):
+  match t:
+    case 0n: {==}
+    case 1n+tp:
+      match rb:
+        case 0n:
+          L.nat_le_refl(1n+tp)
+        case 1n+rbp:
+          +fit = Nat.div(ws, 1n+rbp)
+          q4_qsa_subtile_fit_le_t(Nat.is_le(1n+tp, fit), tp, fit)
+
+def q4_qsa_subtile_fit_pos(b1: Bool, +tp: Nat, +fit: Nat) -> {Nat.is_gt(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 0n) == True{} : Bool}:
+  match b1:
+    case True{}: {==}
+    case False{}:
+      match fit:
+        case 0n: {==}
+        case 1n+fp:
+          q4_tile_take_progress(fp, tp)
+
+# promise: for any positive tile width, the gathered-QSA sub-tile width is at least one row.
+# harm: a zero-row sub-tile would loop forever in graph construction or create invalid zero-size tensors.
+# catches: returning fit directly when ws_budget < row_bytes (fit == 0n) in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_progress:
+  for +tp: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Nat.is_gt(q4_qsa_gather_subtile(1n+tp, rb, ws), 0n) == True{} : Bool}
+
+def q4_qsa_gather_subtile_progress(tp, rb, ws):
+  match rb:
+    case 0n: {==}
+    case 1n+rbp:
+      +fit = Nat.div(ws, 1n+rbp)
+      q4_qsa_subtile_fit_pos(Nat.is_le(1n+tp, fit), tp, fit)
+
+def q4_qsa_subtile_mul_le_ws(+n: Nat, +rb: Nat, +ws: Nat, hn: {Nat.is_le(n, Nat.div(ws, 1n+rb)) == True{} : Bool}) -> {Nat.is_le(Nat.mul(n, 1n+rb), ws) == True{} : Bool}:
+  L.nat_le_trans(
+    Nat.mul(n, 1n+rb),
+    Nat.mul(Nat.div(ws, 1n+rb), 1n+rb),
+    ws,
+    L.nat_mul_le_mono_r(n, Nat.div(ws, 1n+rb), 1n+rb, hn),
+    L.nat_align_down_le(ws, rb)
+  )
+
+def q4_qsa_subtile_fit_budget(b1: Bool, +tp: Nat, +rb: Nat, +ws: Nat, +fit: Nat, ef: {fit == Nat.div(ws, 1n+rb) : Nat}, eb1: {Nat.is_le(1n+tp, fit) == b1 : Bool}, hone: {Nat.is_le(1n+rb, ws) == True{} : Bool}) -> {Nat.is_le(Nat.mul(Bool.pick(Nat, b1, 1n+tp, Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, 1n+tp))), 1n+rb), ws) == True{} : Bool}:
+  match b1:
+    case True{}:
+      q4_qsa_subtile_mul_le_ws(1n+tp, rb, ws, L.nat_le_subst_r(1n+tp, fit, Nat.div(ws, 1n+rb), ef, eb1))
+    case False{}:
+      match fit:
+        case 0n:
+          %Equal.sym(Nat, Nat.add(1n+rb, 0n), 1n+rb, L.nat_add_zero_r(1n+rb)) : {Nat.is_le(_, ws) == True{} : Bool}
+          hone
+        case 1n+fp:
+          +hle = L.nat_le_subst_r(q4_tile_take(1n+fp, 1n+tp), 1n+fp, Nat.div(ws, 1n+rb), ef, q4_tile_take_le_left(1n+fp, 1n+tp))
+          q4_qsa_subtile_mul_le_ws(q4_tile_take(1n+fp, 1n+tp), rb, ws, hle)
+
+def q4_qsa_subtile_budget_case(b: Bool, +tp: Nat, +rb: Nat, +ws: Nat, eb: {Nat.is_le(1n+rb, ws) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_le(Nat.mul(q4_qsa_gather_subtile_fit(1n+tp, Nat.div(ws, 1n+rb)), 1n+rb), ws)) == True{} : Bool}:
+  match b:
+    case False{}: {==}
+    case True{}:
+      +fit = Nat.div(ws, 1n+rb)
+      q4_qsa_subtile_fit_budget(Nat.is_le(1n+tp, fit), tp, rb, ws, fit, {==}, {==}, eb)
+
+# promise: whenever at least one row fits in ws_budget, the sub-tile's per-row workspace footprint never exceeds ws_budget.
+# harm: a sub-tile exceeding ws_budget would blow past the planned shared workspace and fail recipe binding at runtime.
+# catches: returning t unconditionally (ignoring ws_budget) in q4_qsa_gather_subtile_fit
+law q4_qsa_gather_subtile_within_budget:
+  for +t: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Bool.or(Bool.not(Nat.is_le(1n+rb, ws)), Nat.is_le(Nat.mul(q4_qsa_gather_subtile(t, 1n+rb, ws), 1n+rb), ws)) == True{} : Bool}
+
+def q4_qsa_gather_subtile_within_budget(t, rb, ws):
+  match t:
+    case 0n:
+      %Equal.sym(Bool, Nat.is_le(0n, ws), True{}, L.nat_le_zero(ws)) : {Bool.or(Bool.not(Nat.is_le(1n+rb, ws)), _) == True{} : Bool}
+      G.g_bool_or_true_r(Bool.not(Nat.is_le(1n+rb, ws)))
+    case 1n+tp:
+      q4_qsa_subtile_budget_case(Nat.is_le(1n+rb, ws), tp, rb, ws, {==})
+
+def q4_div_ge_four_aux(b: Bool, +rb: Nat, +ws: Nat, h4: {Nat.is_le(Nat.mul(4n, 1n+rb), ws) == True{} : Bool}, eb: {Nat.is_le(4n, Nat.div(ws, 1n+rb)) == b : Bool}) -> {Nat.is_le(4n, Nat.div(ws, 1n+rb)) == True{} : Bool}:
+  match b:
+    case True{}: eb
+    case False{}:
+      +q = Nat.div(ws, 1n+rb)
+      +r = Nat.mod(ws, 1n+rb)
+      +hlt_q = G.g_nat_not_le_imp_lt(4n, q, eb)
+      +hlt_sp = L.nat_split_lt(q, r, 4n, rb, hlt_q, L.nat_mod_lt(ws, rb))
+      +hlt_ws = L.nat_lt_subst_l(Nat.add(Nat.mul(q, 1n+rb), r), ws, Nat.mul(4n, 1n+rb), L.nat_div_mod_r(ws, rb), hlt_sp)
+      +hf = L.nat_le_lt_false(ws, Nat.mul(4n, 1n+rb), h4)
+      L.bool_absurd({Nat.is_le(4n, q) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_lt(ws, Nat.mul(4n, 1n+rb)), True{}, Equal.sym(Bool, Nat.is_lt(ws, Nat.mul(4n, 1n+rb)), False{}, hf), hlt_ws))
+
+def q4_div_ge_four(+rb: Nat, +ws: Nat, h4: {Nat.is_le(Nat.mul(4n, 1n+rb), ws) == True{} : Bool}) -> {Nat.is_le(4n, Nat.div(ws, 1n+rb)) == True{} : Bool}:
+  q4_div_ge_four_aux(Nat.is_le(4n, Nat.div(ws, 1n+rb)), rb, ws, h4, {==})
+
+def q4_pick_gt_zero(b: Bool, +a: Nat, +c: Nat, ha: {Nat.is_gt(a, 0n) == True{} : Bool}, hc: {Nat.is_gt(c, 0n) == True{} : Bool}) -> {Nat.is_gt(Bool.pick(Nat, b, a, c), 0n) == True{} : Bool}:
+  match b:
+    case True{}: ha
+    case False{}: hc
+
+def q4_ge_zero_pick_gt_zero(+m: Nat) -> {Nat.is_gt(Bool.pick(Nat, Nat.is_ge(m, 0n), 3n, 0n), 0n) == True{} : Bool}:
+  match m:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def q4_ladder_pred_ge_four_gt_one(+m: Nat) -> {Nat.is_gt(Nat.add(1n, q4_ladder_pred(Nat.add(4n, m))), 1n) == True{} : Bool}:
+  +n = Nat.add(4n, m)
+  q4_pick_gt_zero(Nat.is_ge(n, 2048n), 2047n,
+    Bool.pick(Nat, Nat.is_ge(n, 1024n), 1023n, Bool.pick(Nat, Nat.is_ge(n, 512n), 511n, Bool.pick(Nat, Nat.is_ge(n, 256n), 255n, Bool.pick(Nat, Nat.is_ge(n, 128n), 127n, Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n))))))))),
+    {==},
+    q4_pick_gt_zero(Nat.is_ge(n, 1024n), 1023n,
+      Bool.pick(Nat, Nat.is_ge(n, 512n), 511n, Bool.pick(Nat, Nat.is_ge(n, 256n), 255n, Bool.pick(Nat, Nat.is_ge(n, 128n), 127n, Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))))))),
+      {==},
+      q4_pick_gt_zero(Nat.is_ge(n, 512n), 511n,
+        Bool.pick(Nat, Nat.is_ge(n, 256n), 255n, Bool.pick(Nat, Nat.is_ge(n, 128n), 127n, Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n))))))),
+        {==},
+        q4_pick_gt_zero(Nat.is_ge(n, 256n), 255n,
+          Bool.pick(Nat, Nat.is_ge(n, 128n), 127n, Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))))),
+          {==},
+          q4_pick_gt_zero(Nat.is_ge(n, 128n), 127n,
+            Bool.pick(Nat, Nat.is_ge(n, 64n), 63n, Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n))))),
+            {==},
+            q4_pick_gt_zero(Nat.is_ge(n, 64n), 63n,
+              Bool.pick(Nat, Nat.is_ge(n, 32n), 31n, Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)))),
+              {==},
+              q4_pick_gt_zero(Nat.is_ge(n, 32n), 31n,
+                Bool.pick(Nat, Nat.is_ge(n, 16n), 15n, Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n))),
+                {==},
+                q4_pick_gt_zero(Nat.is_ge(n, 16n), 15n,
+                  Bool.pick(Nat, Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n)),
+                  {==},
+                  q4_pick_gt_zero(Nat.is_ge(n, 8n), 7n, Bool.pick(Nat, Nat.is_ge(n, 4n), 3n, 0n), {==}, q4_ge_zero_pick_gt_zero(m))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+def q4_nat_min_gt_one(+a: Nat, +b: Nat, ha: {Nat.is_gt(a, 1n) == True{} : Bool}, hb: {Nat.is_gt(b, 1n) == True{} : Bool}) -> {Nat.is_gt(Nat.min(a, b), 1n) == True{} : Bool}:
+  match a b:
+    case 0n _:
+      L.bool_absurd({Nat.is_gt(0n, 1n) == True{} : Bool}, ha)
+    case 1n+0n _:
+      L.bool_absurd({Nat.is_gt(Nat.min(1n, b), 1n) == True{} : Bool}, ha)
+    case 1n+1n+ap 0n:
+      L.bool_absurd({Nat.is_gt(0n, 1n) == True{} : Bool}, hb)
+    case 1n+1n+ap 1n+0n:
+      L.bool_absurd({Nat.is_gt(1n, 1n) == True{} : Bool}, hb)
+    case 1n+1n+ap 1n+1n+bp:
+      {==}
+
+def q4_qsa_subtile_batches_fit(b1: Bool, +tp: Nat, +fit: Nat, hf4: {Nat.is_le(4n, fit) == True{} : Bool}) -> {Nat.is_gt(Bool.pick(Nat, b1, Nat.add(4n, tp), Bool.pick(Nat, Nat.is_eq(fit, 0n), 1n, q4_tile_take(fit, Nat.add(4n, tp)))), 1n) == True{} : Bool}:
+  match b1:
+    case True{}: {==}
+    case False{}:
+      match fit:
+        case 0n:
+          L.bool_absurd({Nat.is_gt(1n, 1n) == True{} : Bool}, hf4)
+        case 1n+0n:
+          L.bool_absurd({Nat.is_gt(q4_tile_take(1n, Nat.add(4n, tp)), 1n) == True{} : Bool}, hf4)
+        case 1n+1n+0n:
+          L.bool_absurd({Nat.is_gt(q4_tile_take(2n, Nat.add(4n, tp)), 1n) == True{} : Bool}, hf4)
+        case 1n+1n+1n+0n:
+          L.bool_absurd({Nat.is_gt(q4_tile_take(3n, Nat.add(4n, tp)), 1n) == True{} : Bool}, hf4)
+        case 1n+1n+1n+1n+fp:
+          +m = Nat.min(fp, tp)
+          q4_nat_min_gt_one(Nat.add(4n, m), Nat.add(1n, q4_ladder_pred(Nat.add(4n, m))), {==}, q4_ladder_pred_ge_four_gt_one(m))
+
+def q4_qsa_subtile_batches_case(b: Bool, +tp: Nat, +rb: Nat, +ws: Nat, eb: {Nat.is_le(Nat.mul(4n, 1n+rb), ws) == b : Bool}) -> {Bool.or(Bool.not(b), Nat.is_gt(q4_qsa_gather_subtile_fit(Nat.add(4n, tp), Nat.div(ws, 1n+rb)), 1n)) == True{} : Bool}:
+  match b:
+    case False{}: {==}
+    case True{}:
+      +fit = Nat.div(ws, 1n+rb)
+      q4_qsa_subtile_batches_fit(Nat.is_le(Nat.add(4n, tp), fit), tp, fit, q4_div_ge_four(rb, ws, eb))
+
+# promise: when at least four rows are requested and at least four rows fit in ws_budget, the sub-tile carries more than one row.
+# harm: collapsing every tile to single-row sub-tiles would emit thousands of nodes and starve MME GEMMs.
+# catches: returning constant 1n for every positive tile in q4_qsa_gather_subtile
+law q4_qsa_gather_subtile_batches_when_budget_allows:
+  for +tp: Nat
+  for +rb: Nat
+  for +ws: Nat
+  {Bool.or(Bool.not(Nat.is_le(Nat.mul(4n, 1n+rb), ws)), Nat.is_gt(q4_qsa_gather_subtile(Nat.add(4n, tp), 1n+rb, ws), 1n)) == True{} : Bool}
+
+def q4_qsa_gather_subtile_batches_when_budget_allows(tp, rb, ws):
+  q4_qsa_subtile_batches_case(Nat.is_le(Nat.mul(4n, 1n+rb), ws), tp, rb, ws, {==})
