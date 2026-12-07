@@ -3470,6 +3470,21 @@ def q4_qsa_qb_row(+t: Nat, +off: Nat, +h: Nat, +r: Nat) -> Nat:
 def q4_qsa_qb_rows(+gq: Nat, +t: Nat) -> Nat:
   Nat.mul(gq, t)
 
+# Rows of the 4-D view `{dh, inner, outer, nkv}` the shell gives a head-outer query block of `gq`
+# heads by `t` rows per head, so a sub-tile span is a split of the `inner` axis (axis 1): the
+# `inner` extent (tile rows) and the `outer` extent (query heads).
+def q4_qsa_qb_view_inner(+gq: Nat, +t: Nat) -> Nat:
+  t
+
+def q4_qsa_qb_view_outer(+gq: Nat, +t: Nat) -> Nat:
+  gq
+
+# Reference: Synapse's dense layout (dim 0 fastest) puts index `a` of an axis of extent
+# `d_inner` and index `b` of the next axis at merged index `a + d_inner*b`, which is the row a
+# reshape of `{.., d_inner, d_outer, ..}` to `{.., d_inner*d_outer, ..}` reads.
+def q4_dense_row(+d_inner: Nat, +a: Nat, +b: Nat) -> Nat:
+  Nat.add(a, Nat.mul(d_inner, b))
+
 # Dim-1 columns of `w` rows of a row-outer tensor holding `n` columns per row; the span starting
 # at row `off` starts at column `q4_qsa_span_cols(n, off)`.
 def q4_qsa_span_cols(+n: Nat, +w: Nat) -> Nat:
@@ -3583,3 +3598,43 @@ law q4_qsa_span_cols_row:
 
 def q4_qsa_span_cols_row(n):
   L.nat_add_zero_r(n)
+
+# promise: the parent query view's (tile row, head) element is the head-outer qb row of that head and tile row.
+# harm: a view with its axes swapped splits qb across heads instead of tile rows, so a sub-tile attends with other tokens' queries.
+# catches: q4_qsa_qb_view_inner / _outer swapped (the view written {dh, gq, t, nkv} and split on axis 2)
+law q4_qsa_qb_view_row:
+  for +gq: Nat
+  for +t: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  {q4_dense_row(q4_qsa_qb_view_inner(gq, t), Nat.add(off, r), h) == q4_qsa_qb_row(t, off, h, r) : Nat}
+
+def q4_qsa_qb_view_row(gq, t, off, h, r):
+  %L.nat_mul_comm(t, h) : {Nat.add(Nat.add(off, r), Nat.mul(t, h)) == Nat.add(_, Nat.add(off, r)) : Nat}
+  L.nat_add_comm(Nat.add(off, r), Nat.mul(t, h))
+
+# promise: a sub-tile span's query part, viewed back as a head-outer block of its own rows, holds each head and span row at the row the sub-tile kernels read.
+# harm: a part whose merged rows are not head-outer over the span hands qsa_gather another head's or row's query.
+# catches: q4_qsa_qb_view_inner returning the whole block's rows (Nat.mul(gq, t): a contiguous dim-1 split of the 3-D qb)
+law q4_qsa_qb_view_part_row:
+  for +gq: Nat
+  for +w: Nat
+  for +h: Nat
+  for +r: Nat
+  {q4_dense_row(q4_qsa_qb_view_inner(gq, w), r, h) == q4_qsa_qb_row(w, 0n, h, r) : Nat}
+
+def q4_qsa_qb_view_part_row(gq, w, h, r):
+  %L.nat_mul_comm(w, h) : {Nat.add(r, Nat.mul(w, h)) == Nat.add(_, r) : Nat}
+  L.nat_add_comm(r, Nat.mul(w, h))
+
+# promise: the 4-D query view holds exactly the rows of the head-outer block it reshapes.
+# harm: a view with more or fewer rows than the block is a reshape Synapse refuses or one that reads past qb.
+# catches: q4_qsa_qb_view_outer returning t (the query heads dropped from the view)
+law q4_qsa_qb_view_size:
+  for +gq: Nat
+  for +t: Nat
+  {Nat.mul(q4_qsa_qb_view_inner(gq, t), q4_qsa_qb_view_outer(gq, t)) == q4_qsa_qb_rows(gq, t) : Nat}
+
+def q4_qsa_qb_view_size(gq, t):
+  L.nat_mul_comm(t, gq)

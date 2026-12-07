@@ -16,7 +16,8 @@ use crate::verified::{
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
     q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
-    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows, q4_qsa_span_cols,
+    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows, q4_qsa_qb_view_inner, q4_qsa_qb_view_outer,
+    q4_qsa_span_cols,
     q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
@@ -126,6 +127,13 @@ pub fn qsa_qb_row(t: u64, off: u64, h: u64, r: u64) -> u64 {
 /// Verified dim-1 rows of a head-outer QSA query block of `gq` heads by `t` rows per head.
 pub fn qsa_qb_rows(gq: u64, t: u64) -> u64 {
     q4_qsa_qb_rows(gq, t)
+}
+
+/// Verified extents `(inner, outer)` of the 4-D view `{dh, inner, outer, nkv}` of a head-outer
+/// QSA query block of `gq` heads by `t` rows per head: `inner` holds the tile rows (the axis a
+/// sub-tile split cuts, axis 1) and `outer` the query heads.
+pub fn qsa_qb_view(gq: u64, t: u64) -> (u64, u64) {
+    (q4_qsa_qb_view_inner(gq, t), q4_qsa_qb_view_outer(gq, t))
 }
 
 /// Verified dim-1 columns of `w` rows of a row-outer tensor with `n` columns per row (`qi`:

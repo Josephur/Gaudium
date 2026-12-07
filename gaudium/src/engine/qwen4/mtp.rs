@@ -36,8 +36,8 @@ use super::graphs::{
 };
 use super::packer::{is_q4_weight_or_table, Qwen4Packer};
 use crate::core::qwen4::{
-    q4_mtp_slack_rows_checked, validate_q4_mtp_draft_vocab, validate_q4_mtp_drafts,
-    validate_q4_mtp_layers,
+    q4_mtp_slack_rows_checked, qsa_qb_rows, qsa_span_cols, validate_q4_mtp_draft_vocab,
+    validate_q4_mtp_drafts, validate_q4_mtp_layers,
 };
 use crate::engine::fp8_pack::ExtPacker;
 use crate::engine::moe::{append_moe_sublayer, MOE_GROUP_ROWS};
@@ -521,7 +521,8 @@ fn append_q4_mtp_qsa_prep_projected(
 
     let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", SynDataType::Float, &[dh]);
     let kn_w = gb.get_or_add_persistent_tensor("M_kn_w", SynDataType::Float, &[dh]);
-    let qb = gb.add_intermediate(format!("{spfx}qb"), SynDataType::Bf16, &[dh, gq * t, nkv]);
+    let qb_rows = qsa_qb_rows(gq, t);
+    let qb = gb.add_intermediate(format!("{spfx}qb"), SynDataType::Bf16, &[dh, qb_rows, nkv]);
     let kcache = gb.add_persistent_tensor(
         format!("{cache_pfx}M_kcache"),
         SynDataType::Bf16,
@@ -548,7 +549,7 @@ fn append_q4_mtp_qsa_prep_projected(
     let qi = gb.add_intermediate(
         format!("{spfx}qi"),
         SynDataType::Bf16,
-        &[id, q4.indexer_n_heads * t],
+        &[id, qsa_span_cols(q4.indexer_n_heads, t)],
     );
     let ikcache = gb.add_persistent_tensor(
         format!("{cache_pfx}M_ikcache"),

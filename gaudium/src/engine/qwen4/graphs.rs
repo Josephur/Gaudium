@@ -19,8 +19,8 @@
 
 use crate::core::qwen4::{
     qsa_gather_plan_row_bytes, qsa_gather_row_bytes_checked, qsa_gather_slots_checked,
-    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_span_cols, validate_q4_hc,
-    validate_q4_ple_layer_id,
+    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_qb_view, qsa_span_cols,
+    validate_q4_hc, validate_q4_ple_layer_id,
 };
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
@@ -1453,7 +1453,7 @@ fn append_q4_qsa_chunked_core_cal(
     let nkv = spec.n_kv_heads;
     let dh = spec.head_dim;
     let gq = crate::core::qwen4::attn_group(nh, nkv);
-    let r = gq * t;
+    let r = qsa_qb_rows(gq, t);
     let nblk = crate::core::qwen4::qsa_partition(q4.indexer_budget, q4.indexer_compress_ratio).0;
     let nb = crate::core::qwen4::qsa_partition(lmax, q4.indexer_compress_ratio).0;
     let nw = lmax.div_ceil(2048);
@@ -1712,20 +1712,30 @@ fn append_q4_qsa_core_pre_wo_cal(
         .collect();
     gb.op_split(format!("{spfx}gs_qg_sp"), qg, &qg_parts, 1);
 
-    // `qb {dh, gq*t, nkv}` is head-outer (`verified::q4_qsa_qb_row`: row `h*t + r`), matching
-    // 4-D `{dh, t, gq, nkv}`. Splitting the `t` axis and viewing each `{dh, w, gq, nkv}` part as
+    // `qb {dh, gq*t, nkv}` is head-outer (`verified::q4_qsa_qb_row`: row `h*t + r`). The
+    // verified view `{dh, inner, outer, nkv}` (`q4_qsa_qb_view_*`) puts the tile rows on axis 1,
+    // so splitting that axis and viewing each `{dh, w-inner, outer, nkv}` part as
     // `{dh, gq*w, nkv}` puts parent row `qsa_qb_row(t, off, h, r)` at sub-tile row
-    // `qsa_qb_row(w, 0, h, r)`; a contiguous dim-1 split of the 3-D block would mix heads.
-    let qb4 = gb.add_intermediate(format!("{spfx}gs_qb4"), SynDataType::Bf16, &[dh, t, gq, nkv]);
+    // `qsa_qb_row(w, 0, h, r)` (`q4_qsa_qb_view_row`, `q4_qsa_qb_view_part_row`); a contiguous
+    // dim-1 split of the 3-D block would mix heads.
+    const QB_VIEW_ROW_AXIS: u32 = 1;
+    let (inner, outer) = qsa_qb_view(gq, t);
+    let qb4 =
+        gb.add_intermediate(format!("{spfx}gs_qb4"), SynDataType::Bf16, &[dh, inner, outer, nkv]);
     gb.op_reshape(format!("{spfx}gs_qb_r4"), qb, qb4);
     let qb4_parts: Vec<TensorId> = spans
         .iter()
         .enumerate()
         .map(|(s, &(_, w))| {
-            gb.add_intermediate(format!("{spfx}gs{s}_qb4"), SynDataType::Bf16, &[dh, w, gq, nkv])
+            let (inner, outer) = qsa_qb_view(gq, w);
+            gb.add_intermediate(
+                format!("{spfx}gs{s}_qb4"),
+                SynDataType::Bf16,
+                &[dh, inner, outer, nkv],
+            )
         })
         .collect();
-    gb.op_split(format!("{spfx}gs_qb_sp"), qb4, &qb4_parts, 1);
+    gb.op_split(format!("{spfx}gs_qb_sp"), qb4, &qb4_parts, QB_VIEW_ROW_AXIS);
     let qb_parts: Vec<TensorId> = spans
         .iter()
         .enumerate()
