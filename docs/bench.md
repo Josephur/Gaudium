@@ -32,6 +32,9 @@ standard library.
 turns the thinking block off). `--prompts <file>` takes another file of the same shape and
 `--only code,list` a subset.
 
+The [Qwen4 native-context retrieval measurement](measurements/qwen4-needle-317/README.md)
+records the million-token needle grid and its reproduction commands.
+
 ## Driving a server
 
 ```bash
