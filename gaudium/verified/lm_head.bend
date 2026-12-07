@@ -70,6 +70,18 @@ law lm_head_unrequested_is_bf16:
 def lm_head_unrequested_is_bf16(t, f, k):
   {==}
 
+# promise: a load that does not ask for the FP8 readout matrix is never refused by the readout decision.
+# harm: a default load could stop at readout selection even though its BF16 matrix is available.
+# catches: lm_head_refused returning True{} for LmHeadBf16{}
+law lm_head_unrequested_not_refused:
+  for t: Bool
+  for f: Bool
+  for k: Bool
+  {lm_head_refused(lm_head_plan(False{}, t, f, k)) == False{} : Bool}
+
+def lm_head_unrequested_not_refused(t, f, k):
+  {==}
+
 # promise: a model whose embedding table is its readout matrix never has that matrix replaced by FP8 codes.
 # harm: the token lookup would gather FP8 codes as BF16 rows and every hidden state would be garbage.
 # catches: the tied case dropped (a tied request falling through to the family and trunk checks)
@@ -170,7 +182,7 @@ def lm_head_set_ok(fp8: Bool, bf16_matrix: Bool, codes: Bool) -> Bool:
       Bool.not(codes)
 
 # promise: a load that runs the FP8 readout matrix is refused when one of its recipes still binds the BF16 matrix.
-# harm: that recipe (a verify step or a drafter) would read another matrix than the K=0 readout, so its tokens are not K=0's, and both copies would take HBM.
+# harm: a target readout using W_lm would score with different weights from the FP8 K=0 readout.
 # catches: the FP8 arm checking only the codes (Bool.not(bf16_matrix) dropped)
 law lm_head_fp8_load_binds_no_bf16_matrix:
   for c: Bool
