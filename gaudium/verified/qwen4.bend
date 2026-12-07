@@ -3448,3 +3448,138 @@ def q4_qsa_gather_span_progress(t, sp, off):
       {==}
     case 1n+tp 1n+op:
       q4_qsa_gather_span_progress(tp, sp, op)
+
+# ---------------------------------------------------------------------------------------------
+# Gathered-QSA sub-tile query layouts. A sub-tile span of `w` rows starting at row `off` of a
+# `t`-row tile takes its queries from three tensors, whose dim-1 orders are fixed by the kernels:
+# - `qb {dh, gq*t, nkv}` (attn_prep, read by qsa_gather) is head-outer: row `h*t + r` holds query
+#   head `h` of tile row `r`. The shell views it as `{dh, t, gq, nkv}`, splits the `t` axis into
+#   `{dh, w, gq, nkv}` parts and views each as `{dh, gq*w, nkv}`, so sub-tile row `h*w + r'`
+#   is parent row `h*t + off + r'` (both are `q4_qsa_qb_row`, the sub-tile's with `off = 0n`).
+# - `qi {id, inh*t}` (qsa_prep, read through the indexer GEMM and qsa_score) is row-outer:
+#   column `inh*r + i` holds indexer head `i` of tile row `r`; `qg {qg_dim, t}` is row-outer
+#   with one column per row. A span is the contiguous columns `[n*off, n*(off+w))`, split on
+#   dim 1 with part widths `q4_qsa_span_cols(n, w)`.
+# ---------------------------------------------------------------------------------------------
+
+# Dim-1 row of query head `h`, tile row `off + r`, in a head-outer query block of `t` rows per head.
+def q4_qsa_qb_row(+t: Nat, +off: Nat, +h: Nat, +r: Nat) -> Nat:
+  Nat.add(Nat.mul(h, t), Nat.add(off, r))
+
+# Dim-1 rows of a head-outer query block of `gq` heads by `t` rows per head.
+def q4_qsa_qb_rows(+gq: Nat, +t: Nat) -> Nat:
+  Nat.mul(gq, t)
+
+# Dim-1 columns of `w` rows of a row-outer tensor holding `n` columns per row; the span starting
+# at row `off` starts at column `q4_qsa_span_cols(n, off)`.
+def q4_qsa_span_cols(+n: Nat, +w: Nat) -> Nat:
+  Nat.mul(w, n)
+
+# promise: every query head and row of a head-outer query block lands on a row inside the block.
+# harm: a sub-tile query row past the block reads another layer's data or past the qb tensor.
+# catches: q4_qsa_qb_row with head and row swapped (row-outer (off + r)*t + h instead of head-outer h*t + off + r)
+law q4_qsa_qb_row_in_block:
+  for +gq: Nat
+  for +t: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hh: {Nat.is_lt(h, gq) == True{} : Bool}
+  for hr: {Nat.is_lt(Nat.add(off, r), t) == True{} : Bool}
+  {Nat.is_lt(q4_qsa_qb_row(t, off, h, r), q4_qsa_qb_rows(gq, t)) == True{} : Bool}
+
+def q4_qsa_qb_row_in_block(gq, t, off, h, r, hh, hr):
+  match t:
+    case 0n:
+      G.g_nat_lt_zero_absurd({Nat.is_lt(q4_qsa_qb_row(0n, off, h, r), q4_qsa_qb_rows(gq, 0n)) == True{} : Bool}, Nat.add(off, r), hr)
+    case 1n+tp:
+      L.nat_split_lt(h, Nat.add(off, r), gq, tp, hh, hr)
+
+# promise: a head-outer query block row is read back as the query head it was written for.
+# harm: a sub-tile would attend with another head's query, silently changing every token after it.
+# catches: q4_qsa_qb_row dropping the head term (off + r only)
+law q4_qsa_qb_row_head:
+  for +tp: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hr: {Nat.is_lt(Nat.add(off, r), 1n+tp) == True{} : Bool}
+  {Nat.div(q4_qsa_qb_row(1n+tp, off, h, r), 1n+tp) == h : Nat}
+
+def q4_qsa_qb_row_head(tp, off, h, r, hr):
+  L.nat_div_split(h, Nat.add(off, r), tp, hr)
+
+# promise: a head-outer query block row is read back as the tile row it was written for.
+# harm: a sub-tile would attend with another token's query, silently changing the output.
+# catches: q4_qsa_qb_row dropping the span offset off (every sub-tile reads span 0's rows)
+law q4_qsa_qb_row_in_head:
+  for +tp: Nat
+  for +off: Nat
+  for +h: Nat
+  for +r: Nat
+  for hr: {Nat.is_lt(Nat.add(off, r), 1n+tp) == True{} : Bool}
+  {Nat.mod(q4_qsa_qb_row(1n+tp, off, h, r), 1n+tp) == Nat.add(off, r) : Nat}
+
+def q4_qsa_qb_row_in_head(tp, off, h, r, hr):
+  L.nat_mod_split(h, Nat.add(off, r), tp, hr)
+
+# promise: every row of a head-outer query block is the row of some query head and tile row.
+# harm: a block row no head and row maps to is a sub-tile query never copied from its parent.
+# catches: q4_qsa_qb_row with head and row swapped (r*t + h)
+law q4_qsa_qb_row_onto:
+  for +tp: Nat
+  for +j: Nat
+  {q4_qsa_qb_row(1n+tp, 0n, Nat.div(j, 1n+tp), Nat.mod(j, 1n+tp)) == j : Nat}
+
+def q4_qsa_qb_row_onto(tp, j):
+  L.nat_div_mod_r(j, tp)
+
+# promise: every row of a head-outer query block belongs to one of its query heads.
+# harm: rows past the last head make the sub-tile block larger than its parent's share, so the view reshape mismatches.
+# catches: q4_qsa_qb_rows counting one head too many (Nat.mul(Nat.add(gq, 1n), t))
+law q4_qsa_qb_rows_tight:
+  for +gq: Nat
+  for +tp: Nat
+  for +j: Nat
+  for hj: {Nat.is_lt(j, q4_qsa_qb_rows(gq, 1n+tp)) == True{} : Bool}
+  {Nat.is_lt(Nat.div(j, 1n+tp), gq) == True{} : Bool}
+
+def q4_qsa_qb_rows_tight(gq, tp, j, hj):
+  L.nat_div_lt_of_lt_mul(j, gq, tp, hj)
+
+# promise: the columns before a row-outer span plus its own columns end exactly where the next span starts.
+# harm: a gap or overlap between split parts hands a sub-tile another row's indexer queries or gate.
+# catches: q4_qsa_span_cols with a one-column pad per span (Nat.add(Nat.mul(w, n), 1n))
+law q4_qsa_span_cols_contiguous:
+  for +n: Nat
+  for +off: Nat
+  for +w: Nat
+  {Nat.add(q4_qsa_span_cols(n, off), q4_qsa_span_cols(n, w)) == q4_qsa_span_cols(n, Nat.add(off, w)) : Nat}
+
+def q4_qsa_span_cols_contiguous(n, off, w):
+  Equal.sym(Nat, Nat.mul(Nat.add(off, w), n), Nat.add(Nat.mul(off, n), Nat.mul(w, n)), L.nat_mul_add_dist_r(off, w, n))
+
+# promise: a row-outer span that ends inside the tile ends inside the tile's columns.
+# harm: a split part past the parent's columns reads past qi or qg.
+# catches: q4_qsa_span_cols counting one row too many (Nat.mul(Nat.add(w, 1n), n))
+law q4_qsa_span_cols_in_tile:
+  for +n: Nat
+  for +t: Nat
+  for +off: Nat
+  for +w: Nat
+  for hs: {Nat.is_le(Nat.add(off, w), t) == True{} : Bool}
+  {Nat.is_le(Nat.add(q4_qsa_span_cols(n, off), q4_qsa_span_cols(n, w)), q4_qsa_span_cols(n, t)) == True{} : Bool}
+
+def q4_qsa_span_cols_in_tile(n, t, off, w, hs):
+  %L.nat_mul_add_dist_r(off, w, n) : {Nat.is_le(_, Nat.mul(t, n)) == True{} : Bool}
+  L.nat_mul_le_mono_r(Nat.add(off, w), t, n, hs)
+
+# promise: one row of a row-outer tensor is exactly its per-row columns.
+# harm: a part width that is not n columns per row splits qi across indexer heads of different rows.
+# catches: q4_qsa_span_cols returning w (one column per row, the indexer heads dropped)
+law q4_qsa_span_cols_row:
+  for +n: Nat
+  {q4_qsa_span_cols(n, 1n) == n : Nat}
+
+def q4_qsa_span_cols_row(n):
+  L.nat_add_zero_r(n)

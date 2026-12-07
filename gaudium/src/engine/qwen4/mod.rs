@@ -6407,7 +6407,8 @@ mod tests {
         let (budget, ratio) = (q4.indexer_budget, q4.indexer_compress_ratio);
         let word = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
         for nch in [1u64, 2, 4] {
-            let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, nch * KV_CHUNK, nch, false, &[]);
+            let lmax = nch * KV_CHUNK;
+        let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, lmax, nch, false, &[]);
             let sel = g.node_params("L_qsa_select").expect("the block selection node");
             let nblk = u64::from(word(sel, 2));
             assert_eq!(nblk, crate::core::qwen4::qsa_partition(budget, ratio).0);
@@ -6647,6 +6648,84 @@ mod tests {
             assert!(g.node_params("L_qsa_gather").is_some(), "T={t} should stay unsplit");
             assert!(g.node_params("L_gs0_qsa_gather").is_none(), "T={t} must not split");
             assert!(g.dep_pairs().is_empty(), "unsplit T={t} should have no sub-tile deps");
+        }
+    }
+
+    /// The verified gathered-QSA sub-tile query layouts (`q4_qsa_qb_row`, `q4_qsa_qb_rows`,
+    /// `q4_qsa_span_cols`) over the real spans (`graphs::qsa_gather_spans`): every head and row
+    /// of every span maps to its own parent `qb` row, so the parent rows are enumerated exactly
+    /// once, each span's rows fill its part exactly once, the row-outer `qi` / `qg` spans tile
+    /// their parents' columns, and the built graph's parts carry those extents.
+    #[test]
+    fn qsa_gather_subtile_query_layout_enumerates_each_parent_row_once() {
+        use crate::core::qwen4::{qsa_qb_row, qsa_qb_rows, qsa_span_cols};
+        let cases: [(u64, u64, u64, u64); 5] =
+            [(4, 4, 2048, 256), (8, 4, 2048, 128), (3, 2, 37, 8), (2, 4, 9, 9), (5, 1, 64, 1)];
+        for (gq, inh, t, sub_t) in cases {
+            let spans = graphs::qsa_gather_spans(t, sub_t);
+            assert_eq!(spans.iter().map(|s| s.1).sum::<u64>(), t);
+            let mut parent_seen = vec![0u32; qsa_qb_rows(gq, t) as usize];
+            let mut col = 0u64;
+            let mut gcol = 0u64;
+            let mut row = 0u64;
+            for &(off, w) in &spans {
+                assert_eq!(off, row, "spans must be contiguous");
+                assert!(w >= 1 && w <= sub_t);
+                let mut sub_seen = vec![0u32; qsa_qb_rows(gq, w) as usize];
+                for h in 0..gq {
+                    for r in 0..w {
+                        let sub = qsa_qb_row(w, 0, h, r);
+                        let parent = qsa_qb_row(t, off, h, r);
+                        assert_eq!((sub / w, sub % w), (h, r));
+                        assert_eq!((parent / t, parent % t), (h, off + r));
+                        sub_seen[sub as usize] += 1;
+                        parent_seen[parent as usize] += 1;
+                    }
+                }
+                assert!(sub_seen.iter().all(|&c| c == 1), "gq={gq} t={t} off={off} w={w}");
+                // Row-outer `qi` (column `inh*r + i`) and `qg` (column `r`): the span is the
+                // contiguous range starting where the previous one ended.
+                assert_eq!(qsa_span_cols(inh, off), col);
+                assert_eq!(qsa_span_cols(1, off), gcol);
+                for r in 0..w {
+                    for i in 0..inh {
+                        let c = inh * (off + r) + i;
+                        assert!(c >= col && c < col + qsa_span_cols(inh, w));
+                        assert_eq!(c - col, inh * r + i);
+                    }
+                }
+                col += qsa_span_cols(inh, w);
+                gcol += qsa_span_cols(1, w);
+                row += w;
+            }
+            assert!(parent_seen.iter().all(|&c| c == 1), "gq={gq} t={t} sub_t={sub_t}");
+            assert_eq!(col, qsa_span_cols(inh, t));
+            assert_eq!(gcol, t);
+        }
+
+        // The built T = 2048, C = 62 graph splits its queries with exactly these part extents.
+        let spec = spec_35b();
+        let q4 = spec.qwen4.as_ref().unwrap();
+        let gq = crate::core::qwen4::attn_group(spec.n_heads, spec.n_kv_heads);
+        let nch = 62u64;
+        let g = graphs::build_q4_prefill_qsa_layer_graph_with(&spec, 2048, nch * KV_CHUNK, nch, false, &[]);
+        let mut dims: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for node in g.node_io_views() {
+            for t in node.inputs.iter().chain(&node.outputs) {
+                dims.insert(t.name.to_string(), t.dims.to_vec());
+            }
+        }
+        let (dh, nkv, id, inh) =
+            (spec.head_dim, spec.n_kv_heads, q4.indexer_head_dim, q4.indexer_n_heads);
+        assert_eq!(dims["L_qb"], vec![dh, qsa_qb_rows(gq, 2048), nkv]);
+        assert_eq!(dims["L_qi"], vec![id, qsa_span_cols(inh, 2048)]);
+        let spans = graphs::qsa_gather_spans(2048, 256);
+        assert_eq!(spans.len(), 8);
+        for (s, &(_, w)) in spans.iter().enumerate() {
+            assert_eq!(dims[&format!("L_gs{s}_qb")], vec![dh, qsa_qb_rows(gq, w), nkv]);
+            assert_eq!(dims[&format!("L_gs{s}_qb4")], vec![dh, w, gq, nkv]);
+            assert_eq!(dims[&format!("L_gs{s}_qi")], vec![id, qsa_span_cols(inh, w)]);
+            assert_eq!(dims[&format!("L_gs{s}_qg")], vec![spec.qg_dim(), qsa_span_cols(1, w)]);
         }
     }
 

@@ -16,7 +16,7 @@ use crate::verified::{
     q4_ple_layer_idx, q4_ple_prefix_add, q4_ple_shard_of, q4_ple_slot_off,
     q4_ple_stage_fits, q4_ple_stage_next_off, q4_qsa_complete_groups, q4_qsa_dense_limit,
     q4_qsa_dims_valid, q4_qsa_gather_plan_row_bytes, q4_qsa_gather_row_bytes, q4_qsa_gather_slots,
-    q4_qsa_gather_span, q4_qsa_gather_subtile,
+    q4_qsa_gather_span, q4_qsa_gather_subtile, q4_qsa_qb_row, q4_qsa_qb_rows, q4_qsa_span_cols,
     q4_qsa_proj_dim, q4_qsa_tail_len, q4_qsa_use_sparse, q4_queue_ahead_ok, q4_vision_rope_hi,
     LaneDrafter, List as VerifiedList,
 };
@@ -113,6 +113,26 @@ pub fn qsa_gather_plan_row_bytes(row_bytes: u64, plan_row_bytes: u64) -> u64 {
 /// sub-tiles of at most `sub` rows (spans start at 0 and partition `[0, t)`).
 pub fn qsa_gather_span(t: u64, sub: u64, off: u64) -> u64 {
     q4_qsa_gather_span(t, sub, off)
+}
+
+/// Verified dim-1 row of query head `h`, tile row `off + r`, in a head-outer QSA query block
+/// (`qb {dh, gq*t, nkv}`, row `h*t + r`) of `t` rows per head. A gathered-QSA sub-tile span of
+/// `w` rows at `off` holds parent row `qsa_qb_row(t, off, h, r)` at its own row
+/// `qsa_qb_row(w, 0, h, r)`.
+pub fn qsa_qb_row(t: u64, off: u64, h: u64, r: u64) -> u64 {
+    q4_qsa_qb_row(t, off, h, r)
+}
+
+/// Verified dim-1 rows of a head-outer QSA query block of `gq` heads by `t` rows per head.
+pub fn qsa_qb_rows(gq: u64, t: u64) -> u64 {
+    q4_qsa_qb_rows(gq, t)
+}
+
+/// Verified dim-1 columns of `w` rows of a row-outer tensor with `n` columns per row (`qi`:
+/// `n` = indexer heads; `qg`: `n` = 1). The span starting at row `off` starts at column
+/// `qsa_span_cols(n, off)`, so consecutive spans tile the tensor without gap or overlap.
+pub fn qsa_span_cols(n: u64, w: u64) -> u64 {
+    q4_qsa_span_cols(n, w)
 }
 
 /// Validates Qwen Sparse Attention (QSA) indexer dimensions.

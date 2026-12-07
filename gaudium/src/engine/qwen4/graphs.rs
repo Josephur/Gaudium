@@ -19,7 +19,8 @@
 
 use crate::core::qwen4::{
     qsa_gather_plan_row_bytes, qsa_gather_row_bytes_checked, qsa_gather_slots_checked,
-    qsa_gather_span, qsa_gather_subtile, validate_q4_hc, validate_q4_ple_layer_id,
+    qsa_gather_span, qsa_gather_subtile, qsa_qb_rows, qsa_span_cols, validate_q4_hc,
+    validate_q4_ple_layer_id,
 };
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
@@ -1329,7 +1330,8 @@ fn append_q4_qsa_slots_cal(
         let st = sl.t;
 
         // 2. Attention prep with compact Q (`qb` has nch = 1 while kcache/vcache hold nch chunks)
-        let qb = gb.add_intermediate(format!("{ssp}qb"), SynDataType::Bf16, &[dh, gq * st, nkv]);
+        let qb_rows = qsa_qb_rows(gq, st);
+        let qb = gb.add_intermediate(format!("{ssp}qb"), SynDataType::Bf16, &[dh, qb_rows, nkv]);
         let kcache = gb.add_persistent_tensor(
             format!("{ssp}kcache"),
             SynDataType::Bf16,
@@ -1351,11 +1353,8 @@ fn append_q4_qsa_slots_cal(
         );
 
         // 3. QSA indexer prep sized to active chunks `act_ctx`
-        let qi = gb.add_intermediate(
-            format!("{ssp}qi"),
-            SynDataType::Bf16,
-            &[id, q4.indexer_n_heads * st],
-        );
+        let qi_cols = qsa_span_cols(q4.indexer_n_heads, st);
+        let qi = gb.add_intermediate(format!("{ssp}qi"), SynDataType::Bf16, &[id, qi_cols]);
         let ikcache =
             gb.add_persistent_tensor(format!("{ssp}ikcache"), SynDataType::Bf16, &[id, act_ctx]);
         let ibcache =
@@ -1603,6 +1602,20 @@ fn append_q4_qsa_chunked_core_cal(
     )
 }
 
+/// `(off, w)` of each serialized gathered-QSA sub-tile span of a `t`-row tile cut into sub-tiles
+/// of at most `sub_t` rows (`verified::q4_qsa_gather_span`: each span takes at least one row, at
+/// most `sub_t`, and ends inside the tile, so the spans partition `[0, t)`).
+pub(super) fn qsa_gather_spans(t: u64, sub_t: u64) -> Vec<(u64, u64)> {
+    let mut spans = Vec::new();
+    let mut off = 0u64;
+    while off < t {
+        let w = qsa_gather_span(t, sub_t, off);
+        spans.push((off, w));
+        off += w;
+    }
+    spans
+}
+
 /// Gathered QSA sparse attention core starting from prepped queries (`qb`, `qi`), output gate
 /// (`qg`), and caches (`kcache`, `vcache`, `ibcache`) at `cursor + coff` (`coff` is signed `i32`
 /// bit-cast to `u32`, e.g. `0` for in-place passes or `u32::MAX` (`-1`) for the accepted row of
@@ -1673,15 +1686,7 @@ fn append_q4_qsa_core_pre_wo_cal(
     // Subdivide only the gathered-QSA core into serialized sub-tiles of at most `sub_t` rows so
     // the outer tile (MoE, GDN, PLE, Q/K/V/O projections) stays wide while Synapse reuses one
     // sub-tile's gather/indexer workspace across all sub-tiles via control dependencies.
-    // `verified::q4_qsa_gather_span`: each span takes at least one row, at most `sub_t`, and ends
-    // inside the tile, so the spans partition `[0, t)`.
-    let mut spans: Vec<(u64, u64)> = Vec::new();
-    let mut off = 0u64;
-    while off < t {
-        let w = qsa_gather_span(t, sub_t, off);
-        spans.push((off, w));
-        off += w;
-    }
+    let spans = qsa_gather_spans(t, sub_t);
     let id = q4.indexer_head_dim;
     let inh = q4.indexer_n_heads;
     let qg_dim = spec.qg_dim();
@@ -1690,7 +1695,9 @@ fn append_q4_qsa_core_pre_wo_cal(
         .iter()
         .enumerate()
         .map(|(s, &(_, w))| {
-            gb.add_intermediate(format!("{spfx}gs{s}_qi"), SynDataType::Bf16, &[id, inh * w])
+            // `qi` is row-outer (column `inh*r + i`): the span is a contiguous column range.
+            let cols = qsa_span_cols(inh, w);
+            gb.add_intermediate(format!("{spfx}gs{s}_qi"), SynDataType::Bf16, &[id, cols])
         })
         .collect();
     gb.op_split(format!("{spfx}gs_qi_sp"), qi, &qi_parts, 1);
@@ -1699,12 +1706,16 @@ fn append_q4_qsa_core_pre_wo_cal(
         .iter()
         .enumerate()
         .map(|(s, &(_, w))| {
-            gb.add_intermediate(format!("{spfx}gs{s}_qg"), SynDataType::Bf16, &[qg_dim, w])
+            let cols = qsa_span_cols(1, w);
+            gb.add_intermediate(format!("{spfx}gs{s}_qg"), SynDataType::Bf16, &[qg_dim, cols])
         })
         .collect();
     gb.op_split(format!("{spfx}gs_qg_sp"), qg, &qg_parts, 1);
 
-    // `qb {dh, gq*t, nkv}` stores row `h*t + r` in dim 1, matching 4-D `{dh, t, gq, nkv}`.
+    // `qb {dh, gq*t, nkv}` is head-outer (`verified::q4_qsa_qb_row`: row `h*t + r`), matching
+    // 4-D `{dh, t, gq, nkv}`. Splitting the `t` axis and viewing each `{dh, w, gq, nkv}` part as
+    // `{dh, gq*w, nkv}` puts parent row `qsa_qb_row(t, off, h, r)` at sub-tile row
+    // `qsa_qb_row(w, 0, h, r)`; a contiguous dim-1 split of the 3-D block would mix heads.
     let qb4 = gb.add_intermediate(format!("{spfx}gs_qb4"), SynDataType::Bf16, &[dh, t, gq, nkv]);
     gb.op_reshape(format!("{spfx}gs_qb_r4"), qb, qb4);
     let qb4_parts: Vec<TensorId> = spans
@@ -1720,11 +1731,9 @@ fn append_q4_qsa_core_pre_wo_cal(
         .enumerate()
         .zip(&qb4_parts)
         .map(|((s, &(_, w)), &p4)| {
-            let p3 = gb.add_intermediate(
-                format!("{spfx}gs{s}_qb"),
-                SynDataType::Bf16,
-                &[dh, gq * w, nkv],
-            );
+            let rows = qsa_qb_rows(gq, w);
+            let p3 =
+                gb.add_intermediate(format!("{spfx}gs{s}_qb"), SynDataType::Bf16, &[dh, rows, nkv]);
             gb.op_reshape(format!("{spfx}gs{s}_qb_r3"), p4, p3);
             p3
         })
