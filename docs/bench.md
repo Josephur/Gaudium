@@ -93,7 +93,7 @@ process that holds the device.
 |---|---|
 | `schema`, `date`, `system`, `variant`, `label`, `notes` | record version, UTC time, `gaudium`, `server` or `generate`, the name given with `--label`, `--note` |
 | `model`, `n_ctx` | the served model id (or the model directory's name) and the context it was loaded for |
-| `precision`, `kv_cache_precision`, `state_precision`, `draft_precision` | as the server's model description states them (generate mode: the weight precision the engine prints with `--verbose`, else the `--precision` option, and the `--kv-cache` option; the state and drafter precision are not recorded) |
+| `precision`, `kv_cache_precision`, `state_precision`, `draft_precision` | as the server's model description states them (generate mode: the weight precision the engine prints with `--verbose`, else the `--precision` option, followed by `(lm-head <p>)` when `--lm-head` asks for an FP8 readout matrix, and the `--kv-cache` option; the state and drafter precision are not recorded) |
 | `drafters` / `drafter`, `draft_model`, `draft_k` | the drafters, drafter checkpoint and widths the model description states (server), or the `--spec` / `--draft-model` / `--draft-k` options (generate) |
 | `requested_method`, `method` | the `gaudium_method` asked for, and the method label the engine reports |
 | `prompt_name`, `prompt_type`, `think`, `max_tokens` | the prompt and how it was asked |

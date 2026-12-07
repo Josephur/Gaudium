@@ -265,6 +265,13 @@ class GenerateMode(unittest.TestCase):
             self.assertEqual(r["decode_tok_s"], 100.0)
             self.assertTrue(r["agreement"]["identical"])
             self.assertNotIn("/very/local", json.dumps(recs))
+            self.assertEqual(r["precision"], "auto")
+            # an FP8 readout matrix is recorded in the precision, so its rows are never compared as the BF16 head's
+            lm8 = os.path.join(tmp, "lm8.jsonl")
+            rc, _, se = run(["generate", "--gaudium", eng, "--only", "code,list", "--repeats", "2", "--out", lm8, "--",
+                             "--model", "m", "--precision", "fp8", "--lm-head", "fp8-amax"])
+            self.assertEqual(rc, 0, se)
+            self.assertEqual(read_jsonl(lm8)[0]["precision"], "fp8 (lm-head fp8-amax)")
             with open(os.path.join(tmp, "args")) as f:
                 args = f.read()
             self.assertIn("--generate --chat --max-new 256 --dump-tokens --prompt-file", args)

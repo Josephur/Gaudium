@@ -607,6 +607,24 @@ fn drafter_layer_suffix(name: &str) -> Option<&str> {
     Some(&rest[sep + 1..])
 }
 
+/// The drafter's own BF16 copy of the `lm_head`, bound only when the target's readout runs FP8
+/// codes (`engine/lm_head.rs`): the serial tail's base scores (`gaudium_ds_base`) and the plain
+/// full-vocabulary block readout read BF16 rows, and no recipe of such a load may bind the
+/// target's BF16 matrix.
+pub const DS_LM: &str = "ds_W_lm";
+
+/// The BF16 `lm_head` rows `{H, V}` the drafter reads on the device: the target's own matrix
+/// (the tied embedding table, or `W_lm`), or [`DS_LM`] when the target's readout runs FP8.
+fn bf16_lm_name(spec: &ModelSpec) -> &'static str {
+    if spec.tie_word_embeddings {
+        "embed_table"
+    } else if spec.lm_head.is_fp8() {
+        DS_LM
+    } else {
+        "W_lm"
+    }
+}
+
 pub fn is_drafter_weight(name: &str) -> bool {
     if matches!(
         name,
@@ -1438,11 +1456,7 @@ pub fn append_block_pass_slots(
     let st = stash.expect("at least one drafter layer");
     let hf = x_in; // norm(written stream of the last layer): the final hidden rows
 
-    let lm_name = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
+    let lm_name = bf16_lm_name(spec);
     // Candidates come from the draft vocabulary when one is set: the readout streams `nvd`
     // rows of the `lm_head` instead of all of it, and the top-16 row indices map back to token
     // ids through `ds_dv_ids`. The serial tables (base, TG, TSV) are indexed by token id either
@@ -2484,6 +2498,8 @@ impl DSpine {
                         .ok_or("dspine: scales of ds_W_lmd_f8 not built")?;
                     Cow::Owned(sc.iter().flat_map(|x| x.to_le_bytes()).collect())
                 }
+                // the drafter's own BF16 `lm_head` beside a target readout that runs FP8 codes
+                DS_LM => packer.pack_weight("W_lm")?,
                 n => match drafter_layer_suffix(n).and_then(fp8_matrix_of) {
                     Some((_, true)) => {
                         let base = &n[..n.len() - 1];

@@ -152,25 +152,30 @@ pub(crate) fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u
     let site = raw_name;
     let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
     let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
-    let xq_name = format!("{site}_xq");
-    let xq = match gb.find_tensor(&xq_name) {
-        Some(id) => id,
-        None => {
-            let xq = gb.add_intermediate(xq_name, SynDataType::Fp8_143, &[k, t]);
-            let cp = ConvertToFp8Params {
-                round_mode: CAST_ROUND_HALF_NE,
-            };
-            gb.add_node(
-                "convert_to_fp8_bf16",
-                format!("{site}_cast"),
-                &[x, cs],
-                &[xq],
-                as_param_bytes(&cp),
-            );
-            xq
-        }
-    };
+    let xq = cast_to_fp8(gb, x, cs, &format!("{site}_xq"), &format!("{site}_cast"), k, t);
     (xq, sa)
+}
+
+/// The `fp8_143` cast `xq_name {K, T}` of the BF16 tensor `x {K, T}` with the cast scale `cs {1}`
+/// (round half to even), created once per `xq_name`: a second reader of the same cast shares it.
+pub(crate) fn cast_to_fp8(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    cs: TensorId,
+    xq_name: &str,
+    node_name: &str,
+    k: u64,
+    t: u64,
+) -> TensorId {
+    if let Some(id) = gb.find_tensor(xq_name) {
+        return id;
+    }
+    let xq = gb.add_intermediate(xq_name, SynDataType::Fp8_143, &[k, t]);
+    let cp = ConvertToFp8Params {
+        round_mode: CAST_ROUND_HALF_NE,
+    };
+    gb.add_node("convert_to_fp8_bf16", node_name, &[x, cs], &[xq], as_param_bytes(&cp));
+    xq
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,8 +190,26 @@ fn add_linear_fp8_as(
     y_persistent: bool,
 ) -> TensorId {
     let (xq, sa) = resolve_fp8_input(gb, x, k, t);
+    fp8_gemm(gb, xq, sa, w_name, &format!("{w_name}_scale"), k, n, t, y_name, y_persistent)
+}
+
+/// Appends `y {N, T} = (xq {K, T} . W8 {K, N}^T) * sa * sb[n]`: the `fp8_gemm_bf16` node over the
+/// cast input `xq`, the FP8 codes `w_name` and their per-output-channel scales `sb_name {N}`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fp8_gemm(
+    gb: &mut GraphBuilder,
+    xq: TensorId,
+    sa: TensorId,
+    w_name: &str,
+    sb_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    y_persistent: bool,
+) -> TensorId {
     let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Fp8_143, &[k, n]);
-    let sb = gb.get_or_add_persistent_tensor(format!("{w_name}_scale"), SynDataType::Float, &[n]);
+    let sb = gb.get_or_add_persistent_tensor(sb_name, SynDataType::Float, &[n]);
     let y = if y_persistent {
         gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
     } else {

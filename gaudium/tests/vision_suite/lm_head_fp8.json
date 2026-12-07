@@ -1,0 +1,208 @@
+{
+ "about": "Vision sweep of the opt-in FP8 readout matrix (--lm-head, issue #291), in the vision suite's format (docs/vision-suite.md): gaudium --vision-suite gaudium/tests/vision_suite/lm_head_fp8.json. The cases and images are suite.json's; each model x method row answers them under the FP8 readout and is checked against its own K=0 reference.",
+ "args": [
+  "--chat",
+  "--no-think",
+  "--max-new",
+  "48"
+ ],
+ "samplings": [
+  "0",
+  "0.7:20:0.95:0:7"
+ ],
+ "text": {
+  "prompt": "What is the capital of France? Answer in one short sentence.",
+  "expect": [
+   [
+    "paris"
+   ]
+  ]
+ },
+ "cases": [
+  {
+   "name": "shapes",
+   "images": [
+    "shapes.png"
+   ],
+   "prompt": "What shapes are in this picture, and what colour is each? Answer in one sentence.",
+   "expect": [
+    [
+     "red"
+    ],
+    [
+     "blue"
+    ],
+    [
+     "square",
+     "rectangle"
+    ],
+    [
+     "circle"
+    ]
+   ]
+  },
+  {
+   "name": "number",
+   "images": [
+    "number.png"
+   ],
+   "prompt": "What number is written in this picture? Answer with the number only.",
+   "expect": [
+    [
+     "4271",
+     "4,271"
+    ]
+   ]
+  },
+  {
+   "name": "two-images",
+   "images": [
+    "shapes.png",
+    "number.png"
+   ],
+   "prompt": "What colour is the circle in the first picture, and what number is written in the second? Answer in one sentence.",
+   "expect": [
+    [
+     "blue"
+    ],
+    [
+     "4271",
+     "4,271"
+    ]
+   ]
+  }
+ ],
+ "models": [
+  {
+   "name": "qwen3.8-27b-fp8-lm8",
+   "model": "Qwen3.8-27B",
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8"
+   ],
+   "methods": [
+    {
+     "name": "k0",
+     "args": []
+    },
+    {
+     "name": "dspine",
+     "args": [
+      "--spec",
+      "dspine",
+      "--draft-model",
+      "{models}/Qwen3.8-27B-DSpine-b16",
+      "--draft-k",
+      "7,15"
+     ]
+    },
+    {
+     "name": "dflash2",
+     "args": [
+      "--spec",
+      "dflash2",
+      "--draft-model",
+      "{models}/Qwen3.8-27B-DFlash2"
+     ]
+    },
+    {
+     "name": "mtp-chain",
+     "args": [
+      "--spec",
+      "mtp",
+      "--draft-k",
+      "4"
+     ]
+    },
+    {
+     "name": "mtp-tree",
+     "args": [
+      "--spec",
+      "mtp",
+      "--tree",
+      "4:1-2@2"
+     ],
+     "opt_in_forks": true
+    }
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8-amax",
+   "model": "Qwen3.8-27B",
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8-amax"
+   ],
+   "methods": [
+    {
+     "name": "k0",
+     "args": []
+    },
+    {
+     "name": "dspine",
+     "args": [
+      "--spec",
+      "dspine",
+      "--draft-model",
+      "{models}/Qwen3.8-27B-DSpine-b16",
+      "--draft-k",
+      "7,15"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "qwen3.6-35b-a3b-fp8-lm8",
+   "model": "Qwen3.6-35B-A3B-FP8",
+   "args": [
+    "--precision",
+    "fp8",
+    "--moe-form",
+    "routed",
+    "--fp8-act",
+    "{models}/Qwen3.6-35B-A3B-FP8-gaudium-pc/act_scales_lc_v2.txt",
+    "--lm-head",
+    "fp8"
+   ],
+   "images": {
+    "number.png": "number-960.png"
+   },
+   "methods": [
+    {
+     "name": "k0",
+     "args": []
+    },
+    {
+     "name": "dflash2",
+     "args": [
+      "--spec",
+      "dflash2",
+      "--draft-model",
+      "{models}/Qwen3.6-35B-A3B-DFlash2"
+     ]
+    },
+    {
+     "name": "mtp-chain",
+     "args": [
+      "--spec",
+      "mtp",
+      "--draft-k",
+      "3"
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -551,6 +551,9 @@ def run_generate(args, engine_args):
         return 1
     out = Writer(args.out)
     diverged = 0
+    # an opt-in FP8 readout matrix is a precision of its own: its rows never merge with the BF16 head's
+    lm_head = generate_value(engine_args, "--lm-head", "bf16")
+    lm_head = "" if lm_head == "bf16" else f" (lm-head {lm_head})"
     try:
         for (p, rep), r in zip(plan, reqs):
             if rep == 0:
@@ -558,7 +561,7 @@ def run_generate(args, engine_args):
             rec = base_record(args, "generate")
             rec.update({
                 "model": os.path.basename(os.path.normpath(generate_value(engine_args, "--model", "") or "")) or None,
-                "precision": printed.group(1) if printed else generate_value(engine_args, "--precision", "auto"),
+                "precision": (printed.group(1) if printed else generate_value(engine_args, "--precision", "auto")) + lm_head,
                 "kv_cache_precision": generate_value(engine_args, "--kv-cache", "bf16"),
                 "drafter": generate_value(engine_args, "--spec"),
                 "draft_model": os.path.basename(os.path.normpath(generate_value(engine_args, "--draft-model", "") or "")) or None,

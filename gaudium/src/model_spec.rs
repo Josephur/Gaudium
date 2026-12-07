@@ -191,6 +191,9 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
+    /// Run precision of the readout matrix chosen at load (not a checkpoint property): BF16, or
+    /// the opt-in `fp8_143` codes (`engine/lm_head.rs`).
+    pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     /// [moe] Run form chosen at load: the routed experts run through the vendor expert-select
     /// node on stacked BF16 expert tensors instead of the dense-masked wide MLP (`engine/moe.rs`).
     pub moe_routed: bool,
@@ -735,6 +738,7 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,

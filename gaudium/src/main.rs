@@ -560,6 +560,10 @@ fn print_usage() {
          \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16 or fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
          \x20                       its activation-scale table with --fp8-act)\n\
+         \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
+         \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family model\n\
+         \x20                       with FP8 weights: half the matrix's bytes; its K=0 stream is its\n\
+         \x20                       own and the reference of its drafter; see --lm-head under generate)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
@@ -1183,6 +1187,16 @@ fn print_usage() {
          \x20                       type, decoded first; needs the model's table from --fp8-calibrate.\n\
          \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
+         \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
+         \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
+         \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
+         \x20                       fp8-amax (the same, each row scaled by its own amax / 240). For an\n\
+         \x20                       untied dense or mixture-of-experts Qwen3-family model running FP8\n\
+         \x20                       weights; any other load is refused with the reason. The cast scale\n\
+         \x20                       of the final-norm rows is derived from the norm's weight (no\n\
+         \x20                       calibration). A precision of its own: its K=0 stream is not the\n\
+         \x20                       BF16 head's, and it is the reference of its speculation. A DSpine\n\
+         \x20                       drafter keeps a BF16 copy of the matrix for its base scores\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
@@ -1580,6 +1594,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut dump_tokens = false;
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
+    let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
     let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
@@ -2028,6 +2043,11 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 precision = WeightPrecision::parse(&s)
                     .ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
             }
+            "--lm-head" => {
+                let s = next_val(&mut i, "--lm-head")?;
+                lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
+                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
+            }
             "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
             "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
             "--kv-cache" => {
@@ -2289,6 +2309,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
     cfg.precision = precision;
+    cfg.lm_head = lm_head;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;
@@ -3825,6 +3846,17 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
                         format!("--precision expects <model id>=auto|bf16|fp8, got '{raw}'")
                     })?);
+            }
+            "--lm-head" => {
+                let raw = next_val(&mut i, "--lm-head")?;
+                let (opts, p) = model_opt(&mut per_model, &raw, "--lm-head")?;
+                opts.lm_head = Some(
+                    p.to_str()
+                        .and_then(gaudium::engine::lm_head::LmHeadPrecision::parse)
+                        .ok_or_else(|| {
+                            format!("--lm-head expects <model id>=bf16|fp8|fp8-amax, got '{raw}'")
+                        })?,
+                );
             }
             "--model-ctx" => {
                 let raw = next_val(&mut i, "--model-ctx")?;

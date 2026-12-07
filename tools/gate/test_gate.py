@@ -280,20 +280,27 @@ class GateTests(unittest.TestCase):
 class ShippedConfig(unittest.TestCase):
     def test_the_tracked_files_are_consistent(self):
         here = os.path.dirname(os.path.abspath(__file__))
-        cfg = load_json((os.path.join(here, "gate.json")))
-        names = {p["name"] for p in cfg["prompts"]}
-        rows = cfg["rows"]
-        self.assertEqual(len({r["name"] for r in rows}), len(rows), "row names are unique")
-        self.assertTrue(any(r.get("quick") for r in rows))
-        for r in rows:
-            self.assertIn(r["kind"], ("generate", "vision", "lanes"))
-            if r["kind"] == "generate":
-                self.assertTrue(set(r.get("prompts", names)) <= names, r["name"])
-                self.assertIn("golden", r)
-                for a in r["args"]:
-                    self.assertFalse(a.startswith("/"), f"{r['name']}: a site path in a tracked row ({a}); use {{models}}")
-        self.assertIn("--compare-k0", cfg["args"])
-        self.assertIn("--dump-tokens", cfg["args"])
+        # the standing gate, and the sweep of the opt-in FP8 readout matrix in the same format
+        for name in ("gate.json", "lm_head_fp8.json"):
+            cfg = load_json((os.path.join(here, name)))
+            names = {p["name"] for p in cfg["prompts"]}
+            rows = cfg["rows"]
+            self.assertEqual(len({r["name"] for r in rows}), len(rows), "row names are unique")
+            self.assertTrue(any(r.get("quick") for r in rows))
+            for r in rows:
+                self.assertIn(r["kind"], ("generate", "vision", "lanes"))
+                if r["kind"] == "generate":
+                    self.assertTrue(set(r.get("prompts", names)) <= names, r["name"])
+                    self.assertIn("golden", r)
+                    for a in r["args"]:
+                        self.assertFalse(a.startswith("/"), f"{r['name']}: a site path in a tracked row ({a}); use {{models}}")
+            self.assertIn("--compare-k0", cfg["args"])
+            self.assertIn("--dump-tokens", cfg["args"])
+        sweep = load_json((os.path.join(here, "lm_head_fp8.json")))
+        self.assertEqual(sweep["prompts"], load_json((os.path.join(here, "gate.json")))["prompts"], "the sweep runs the gate's prompts")
+        for r in sweep["rows"]:
+            self.assertIn("--lm-head", r.get("args", []) + r.get("serve_args", []), r["name"])
+            self.assertIn("lm8", r.get("golden", "lm8"), f"{r['name']}: an FP8 readout stream under a BF16 readout's golden key")
         ties = load_json((os.path.join(here, "known_ties.json")))["ties"]
         for t in ties:
             self.assertTrue({"row", "prompt", "sampling", "index", "note"} <= set(t), t)

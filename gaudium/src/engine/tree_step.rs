@@ -471,12 +471,7 @@ pub fn build_step_graph(
         h_pre = next_hid;
     }
     let h_final = h_pre.expect("fused final norm produced by last layer");
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, t, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, t, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
 

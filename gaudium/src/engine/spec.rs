@@ -1071,12 +1071,7 @@ pub fn build_spec_step_graph_as(
     }
 
     let h_final = h_pre.expect("fused final norm produced by last layer");
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, spec.hidden, spec.vocab, t, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, t, "logits", true);
     let tokens = if sampled {
         let at = crate::engine::sampler::SamplerAt {
             base: cursor,
@@ -1228,6 +1223,9 @@ pub struct SpecRuntime {
     /// [lanes] Kernels only the batched steps use (beside `elf_hashes`).
     lane_elf_hashes: Vec<(String, String)>,
     weight_specs: BTreeMap<String, u64>,
+    /// The readout matrices the verify steps' and the drafter's recipes bind
+    /// (`engine/lm_head.rs`): checked by the engine against the load's readout precision.
+    bound_head: crate::engine::lm_head::BoundHead,
     kv_specs: BTreeMap<String, u64>,
     act_specs: BTreeMap<String, u64>,
     /// [share] Step buffers that live in the prefill scratch region instead of the step arena
@@ -1473,6 +1471,11 @@ impl SpecRuntime {
     /// [lanes] Names the runtime binds as weights or tables (never a lane's).
     pub(super) fn is_weight(&self, name: &str) -> bool {
         self.weight_specs.contains_key(name)
+    }
+
+    /// The readout matrices this runtime's recipes bind (`engine/lm_head.rs`).
+    pub(super) fn bound_head(&self) -> crate::engine::lm_head::BoundHead {
+        self.bound_head
     }
 
     /// [lanes] The runtime's weights and tables (drafter weights, the step tables), which every
@@ -2253,6 +2256,7 @@ impl SpecRuntime {
             samp_elf_hashes,
             lane_elf_hashes,
             weight_specs: BTreeMap::new(),
+            bound_head: crate::engine::lm_head::BoundHead::default(),
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
             shared_specs: BTreeMap::new(),
@@ -2633,6 +2637,7 @@ impl SpecRuntime {
     /// names are skipped.
     fn absorb_specs(&mut self, gb: &GraphBuilder) {
         for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
+            self.bound_head.note(&name);
             if is_parity_tensor(&name)
                 || is_weight_or_table(&name)
                 || crate::engine::sampler::is_sampler_param(&name)

@@ -75,11 +75,7 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
     let gb = build_decode_step_graph(spec, KV_CHUNK, 1, &[]);
     let specs = gb.persistent_tensor_specs();
     let find = |pred: &dyn Fn(&str) -> bool| specs.iter().find(|t| pred(&t.0)).map(|t| t.1);
-    let lm = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
+    let lm = crate::engine::lm_head::weight_name(spec);
     let is_mlp = |n: &str| {
         n.starts_with('L')
             && ["_W_gate", "_W_up", "_W_down", "_EW12", "_EW3", "_EQ12", "_EQ3", "_ES12", "_ES3", "_HW12", "_HW3"]

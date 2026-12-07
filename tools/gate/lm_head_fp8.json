@@ -1,0 +1,295 @@
+{
+ "about": "Exactness sweep of the opt-in FP8 readout matrix (--lm-head fp8 / fp8-amax, issue #291), in the gate's row format: tools/gate/gate.py --config tools/gate/lm_head_fp8.json (docs/gate.md). Every speculative method must be token-identical to the K=0 run of the same FP8 readout, on a dense and a mixture-of-experts model. No golden stream of these keys is committed: the first card run takes --write-golden, which writes a stream only from a run identical to its K=0 reference.",
+ "args": [
+  "--chat",
+  "--no-think",
+  "--max-new",
+  "64",
+  "--dump-tokens",
+  "--compare-k0"
+ ],
+ "samplings": [
+  "0",
+  "0.7:20:0.95:0:7"
+ ],
+ "prompts": [
+  {
+   "name": "capital",
+   "prompt": "What is the capital of France? Answer in one short sentence."
+  },
+  {
+   "name": "code",
+   "prompt": "Write a Python function that parses an ISO 8601 date string and returns the number of days until that date, with input validation and a docstring."
+  },
+  {
+   "name": "code-more",
+   "prompt": "Write a Python function that parses an ISO 8601 date string and returns the number of days until that date, with input validation and a docstring. Then show three example calls."
+  },
+  {
+   "name": "list",
+   "prompt": "Give a numbered list of ten practical tips for reducing the latency of a large language model inference server, with one sentence of justification each."
+  },
+  {
+   "name": "long-6k",
+   "synthetic_words": 5200,
+   "seed": 11,
+   "tail": "Which goods appear most often in the record above? Answer in two sentences."
+  }
+ ],
+ "rows": [
+  {
+   "name": "qwen3.8-27b-fp8-lm8/dspine",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8",
+   "prompts": [
+    "capital",
+    "code",
+    "code-more",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15",
+    "--prefix-cache",
+    "8"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8/dspine-2chunks",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8",
+   "prompts": [
+    "long-6k"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15",
+    "--max-ctx",
+    "12288"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8/mtp-chain",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "mtp",
+    "--draft-k",
+    "4"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8/dflash2",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/Qwen3.8-27B-DFlash2"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "dflash2",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DFlash2"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8-amax/dspine",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8-amax",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8-amax",
+    "--spec",
+    "dspine",
+    "--draft-model",
+    "{models}/Qwen3.8-27B-DSpine-b16",
+    "--draft-k",
+    "7,15"
+   ]
+  },
+  {
+   "name": "qwen3.8-27b-fp8-lm8-amax/mtp-chain",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.8-27B",
+   "golden": "qwen3.8-27b-fp8-lm8-amax",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--fp8-act",
+    "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+    "--fp8-cache",
+    "{models}/Qwen3.8-27B-gaudium-pc",
+    "--lm-head",
+    "fp8-amax",
+    "--spec",
+    "mtp",
+    "--draft-k",
+    "4"
+   ]
+  },
+  {
+   "name": "qwen3.6-35b-a3b-fp8-lm8/dflash2",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.6-35B-A3B-FP8",
+   "golden": "qwen3.6-35b-a3b-fp8-lm8",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/Qwen3.6-35B-A3B-FP8",
+    "{models}/Qwen3.6-35B-A3B-DFlash2"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--moe-form",
+    "routed",
+    "--fp8-act",
+    "{models}/Qwen3.6-35B-A3B-FP8-gaudium-pc/act_scales_lc_v2.txt",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "dflash2",
+    "--draft-model",
+    "{models}/Qwen3.6-35B-A3B-DFlash2"
+   ]
+  },
+  {
+   "name": "qwen3.6-35b-a3b-fp8-lm8/mtp-chain",
+   "quick": true,
+   "kind": "generate",
+   "model": "Qwen3.6-35B-A3B-FP8",
+   "golden": "qwen3.6-35b-a3b-fp8-lm8",
+   "prompts": [
+    "capital",
+    "code",
+    "list"
+   ],
+   "requires": [
+    "{models}/Qwen3.6-35B-A3B-FP8"
+   ],
+   "args": [
+    "--precision",
+    "fp8",
+    "--moe-form",
+    "routed",
+    "--fp8-act",
+    "{models}/Qwen3.6-35B-A3B-FP8-gaudium-pc/act_scales_lc_v2.txt",
+    "--lm-head",
+    "fp8",
+    "--spec",
+    "mtp",
+    "--draft-k",
+    "3"
+   ]
+  },
+  {
+   "name": "lanes/qwen3.8-27b-fp8-lm8-dspine",
+   "quick": true,
+   "kind": "lanes",
+   "model": "Qwen3.8-27B-FP8",
+   "requires": [
+    "{models}/Qwen3.8-27B-FP8"
+   ],
+   "serve_args": [
+    "--parallel",
+    "4",
+    "--max-ctx",
+    "8192",
+    "--lm-head",
+    "Qwen3.8-27B-FP8=fp8",
+    "--draft-model",
+    "Qwen3.8-27B-FP8={models}/Qwen3.8-27B-DSpine-b16"
+   ],
+   "check_args": [
+    "--prompts",
+    "8",
+    "--max-tokens",
+    "128",
+    "--concurrency",
+    "2,4"
+   ]
+  }
+ ]
+}

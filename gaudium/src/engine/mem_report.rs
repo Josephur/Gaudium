@@ -471,6 +471,8 @@ pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
     match name {
         "embed_table" => Some("embedding"),
         "W_lm" => Some("lm-head"),
+        // the opt-in FP8 readout: its codes, row scales and cast scales (`engine/lm_head.rs`)
+        n if crate::engine::lm_head::is_fp8_tensor(n) => Some("lm-head"),
         "rope_c" | "rope_s" => Some("rope"),
         "w_final" | "norm_ones" | "zero_slot" | "fp8_one" | "moe_gate_ctl" => Some("tables"),
         "moe_gate_region" | "moe_src_all" | "MS_EW12" | "MS_EW3" | "MS_EQ12" | "MS_EQ3" => {
@@ -948,6 +950,12 @@ mod tests {
     fn trunk_weight_names_map_to_parts() {
         assert_eq!(trunk_weight_part("embed_table"), "embedding");
         assert_eq!(trunk_weight_part("W_lm"), "lm-head");
+        // the FP8 readout's tensors are the head's part too; the drafter's BF16 copy is the
+        // drafter's
+        for n in ["W_lm8", "W_lm8_scale", "lm_head_cs", "lm_head_sa"] {
+            assert_eq!(trunk_weight_part(n), "lm-head", "{n}");
+        }
+        assert_eq!(spec_act_part(crate::engine::qwen3::spec::dspine::DS_LM), "drafter");
         assert_eq!(trunk_weight_part("rope_s"), "rope");
         assert_eq!(trunk_weight_part("L12_W_up"), "target-mlp");
         assert_eq!(trunk_weight_part("L3_W_qg"), "target-attn");

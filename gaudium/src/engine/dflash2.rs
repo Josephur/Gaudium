@@ -875,11 +875,6 @@ pub fn append_block_pass_slots(
     }
     let hf = d_rmsnorm(gb, x, "df_w_final", "blk_hf", hid, t);
 
-    let lm_name = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
     // Candidates come from the draft vocabulary when one is set (`nvd` rows of the `lm_head`;
     // the top-16 row indices map back to token ids through `df_dv_ids`); the selector tables
     // are indexed by token id either way. A token outside the subset can only cost an acceptance.
@@ -887,7 +882,8 @@ pub fn append_block_pass_slots(
     let logits = if dv {
         add_linear_bf16_interm(gb, hf, DV_HEAD, hid, dc.nvd, t, "blk_logits")
     } else {
-        add_linear_bf16_interm(gb, hf, lm_name, hid, vocab, t, "blk_logits")
+        // every row: the load's own readout matrix (its FP8 codes when the head runs FP8)
+        crate::engine::lm_head::add_lm_head(gb, spec, hf, t, "blk_logits", false)
     };
     let pv = gb.add_intermediate("blk_pv", SynDataType::Float, &[64, TOPK_CH, t]);
     let pi = gb.add_intermediate("blk_pi", SynDataType::Int32, &[64, TOPK_CH, t]);

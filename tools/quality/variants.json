@@ -7,7 +7,11 @@
                            "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc"]},
   {"name": "bf16-kv8", "full": true, "args": ["--precision", "bf16", "--kv-cache", "fp8"]},
   {"name": "fp8-kv8", "full": true, "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
-                                              "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc", "--kv-cache", "fp8"]}
+                                              "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc", "--kv-cache", "fp8"]},
+  {"name": "fp8-lm8", "full": true, "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+                                              "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc", "--lm-head", "fp8"]},
+  {"name": "fp8-lm8-amax", "full": true, "args": ["--precision", "fp8", "--fp8-act", "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
+                                                   "--fp8-cache", "{models}/Qwen3.8-27B-gaudium-pc", "--lm-head", "fp8-amax"]}
  ],
  "agreement_prompt": "Explain, in about two hundred words, why a bridge that charged its toll in salt rather than coin might have mattered to the villages around it.",
  "texts": ["prose.txt", "code.rs"],

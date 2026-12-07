@@ -1999,6 +1999,8 @@ fn resolve_q4_precision(
     }
     let fp8 = q4_is_fp8_run(decision);
     spec.fp8_weights = fp8;
+    // (this engine builds no FP8 readout: a request for one is refused here, not ignored)
+    crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
     if !fp8 {
         if cfg.verbose {
             eprintln!(
