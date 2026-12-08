@@ -41,7 +41,7 @@ import flight_recorder as fr  # noqa: E402
 
 # device gap histogram: upper bounds in milliseconds (the last bin is open)
 GAP_BINS_MS = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0]
-HANDLER = re.compile(r"request (\d+) \(.*?\): (token callback|launch feed) on the (.+?): (\d+) calls, "
+HANDLER = re.compile(r"request (\d+) \((.*?)\): (token callback|launch feed) on the (.+?): (\d+) calls, "
                      r"mean ([\d.]+) us, max ([\d.]+) us, total ([\d.]+) ms")
 
 
@@ -57,8 +57,9 @@ def pct(xs, p):
 
 def callbacks(path):
     """The output-handler lines of a server log, one entry per request in the order the requests
-    ended: {"thread", "calls", "total_ms", "max_us"} of the token callback, and "feed_calls",
-    "feed_total_ms", "feed_max_us" of the launch feed when the log has that line."""
+    ended: {"id", "thread", "calls", "total_ms", "max_us"} of the token callback ("id" = the
+    request's id, as its client read it in the stream), and "feed_calls", "feed_total_ms",
+    "feed_max_us" of the launch feed when the log has that line."""
     out = collections.OrderedDict()
     if os.path.exists(path):
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -66,12 +67,31 @@ def callbacks(path):
                 m = HANDLER.search(line)
                 if not m:
                     continue
-                e = out.setdefault(m.group(1), {"thread": m.group(3), "calls": 0, "total_ms": 0.0, "max_us": 0.0})
-                pre = "" if m.group(2) == "token callback" else "feed_"
-                e[pre + "calls"] = int(m.group(4))
-                e[pre + "max_us"] = float(m.group(6))
-                e[pre + "total_ms"] = float(m.group(7))
+                e = out.setdefault(m.group(1), {"id": m.group(2), "thread": m.group(4), "calls": 0,
+                                                "total_ms": 0.0, "max_us": 0.0})
+                pre = "" if m.group(3) == "token callback" else "feed_"
+                e[pre + "calls"] = int(m.group(5))
+                e[pre + "max_us"] = float(m.group(7))
+                e[pre + "total_ms"] = float(m.group(8))
     return [e for e in out.values() if e["calls"]]
+
+
+def attach_callbacks(rows, cbs):
+    """Gives each of one server's records its handler times (`callback`), or None.
+
+    A record that names its request (`request_id`) takes the log entry of that request, so a
+    request that failed after its handlers were logged cannot shift the entries of the requests
+    after it. A failed record never gets handler times. Records written before the id was kept
+    fall back to order: the n-th request without an error is the n-th entry of the log (the
+    requests of a round end together: they are taken as a group)."""
+    if any(r.get("request_id") for r in rows):
+        by_id = {e["id"]: e for e in cbs}
+        for r in rows:
+            r["callback"] = by_id.get(r.get("request_id")) if "error" not in r else None
+        return
+    cb_iter = iter(cbs)
+    for r in rows:
+        r["callback"] = next(cb_iter, None) if "error" not in r else None
 
 
 def recorder(path):
@@ -116,14 +136,10 @@ def main(argv):
         return label
 
     servers = {label: server_of(label) for label in labels}
-    # the n-th request a server finished is the n-th callback line of its log (the requests of a
-    # round end together: they are taken as a group)
     recorders = {}
     for stem in dict.fromkeys(servers.values()):
-        cb_iter = iter(callbacks(os.path.join(run, stem + ".server.log")))
-        for r in rows:
-            if servers[r["label"]] == stem:
-                r["callback"] = next(cb_iter, None) if "error" not in r else None
+        attach_callbacks([r for r in rows if servers[r["label"]] == stem],
+                         callbacks(os.path.join(run, stem + ".server.log")))
         recorders[stem] = recorder(os.path.join(run, stem + ".fr.bin"))
     summary, gap_rows = [], []
     for label in labels:

@@ -44,7 +44,7 @@ def stream(base, model, prompt, mode, seed, limit, out, slot):
     start = time.monotonic_ns()
     wall0 = time.time_ns()
     first = last = None
-    details = timings = reason = None
+    details = timings = reason = rid = None
     chunks = 0
     try:
         with urllib.request.urlopen(req, timeout=600) as resp:
@@ -52,9 +52,11 @@ def stream(base, model, prompt, mode, seed, limit, out, slot):
                 if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
                     continue
                 ev = json.loads(line[6:])
+                # the request's id: the server's log names its lines by it
+                rid = rid or ev.get("id")
                 if ev.get("error") is not None:
                     # a generation that failed after the stream started
-                    out[slot] = {"error": f"stream error: {json.dumps(ev['error'])}"}
+                    out[slot] = {"error": f"stream error: {json.dumps(ev['error'])}", "request_id": rid}
                     return
                 for ch in ev.get("choices", []):
                     d = ch.get("delta", {})
@@ -66,18 +68,19 @@ def stream(base, model, prompt, mode, seed, limit, out, slot):
                 details = ev.get("gaudium") or details
                 timings = ev.get("timings") or timings
     except Exception as e:  # noqa: BLE001 (recorded, the round goes on)
-        out[slot] = {"error": repr(e)}
+        out[slot] = {"error": repr(e), "request_id": rid}
         return
     end = time.monotonic_ns()
     if reason is None or timings is None:
         # a stream cut short: nothing to measure
         out[slot] = {"error": f"stream ended without its completion (finish_reason {reason!r}, "
-                              f"timings {'present' if timings else 'missing'}, {chunks} chunks)"}
+                              f"timings {'present' if timings else 'missing'}, {chunks} chunks)",
+                     "request_id": rid}
         return
     n = (timings or {}).get("predicted_n", 0)
     span_s = (last - first) / 1e9 if first and last and last > first else 0.0
     out[slot] = {
-        "prompt": prompt, "mode": mode, "seed": seed, "finish_reason": reason,
+        "prompt": prompt, "mode": mode, "seed": seed, "finish_reason": reason, "request_id": rid,
         "client_ttft_ms": (first - start) / 1e6 if first else None,
         "client_decode_s": span_s, "client_chunks": chunks,
         "client_decode_tok_s": (n - 1) / span_s if n > 1 and span_s > 0 else None,
