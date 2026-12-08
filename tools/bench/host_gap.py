@@ -136,7 +136,10 @@ def main():
                 wall_s = (time.monotonic_ns() - t0) / 1e9
                 prof = profile(base)
                 for i, r in enumerate(res):
-                    r = dict(r or {"error": "no result"}, label=args.label, concurrency=args.concurrency,
+                    # (a failed request's record names its mode, prompt and seed too: the report
+                    # groups by them)
+                    r = dict(r or {"error": "no result"}, mode=mode, prompt=prompts[i], seed=args.seed + i,
+                             label=args.label, concurrency=args.concurrency,
                              short=args.short, repeat=rep, warmup=rep == 0, stream=i, round_wall_s=wall_s, profile=prof)
                     failed |= "error" in r
                     f.write(json.dumps(r) + "\n")
