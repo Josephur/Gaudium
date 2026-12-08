@@ -104,6 +104,11 @@ def pk_must_park(rows_zeroed: Bool, +cap_rows: Nat, +park_rows: Nat, parked: Boo
 def pk_may_plan(+lanes: Nat, +kept_positions: Nat) -> Bool:
   Bool.and(Nat.is_le(lanes, 1n), Nat.is_lt(0n, kept_positions))
 
+# May a load plan a single-width parking arena? Requires `pk_may_plan(lanes, kept_positions)`
+# and a uniform K/V row width across all cache buffers (`uniform_rows == True{}`).
+def pk_may_plan_layout(+lanes: Nat, +kept_positions: Nat, uniform_rows: Bool) -> Bool:
+  Bool.and(pk_may_plan(lanes, kept_positions), uniform_rows)
+
 # Does the prompt being parked start with every row a slot's entry holds (`entry_tiles` whole
 # tiles), `shared_rows` being the rows the two prompts share? Then the slot is the same
 # conversation, further on.
@@ -1247,3 +1252,33 @@ def pk_dropped_never_readable(l):
       {==}
     case PkReading{}:
       {==}
+
+def pk_and_not_l(+a: Bool, +b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) == False{} : Bool}:
+  match a:
+    case True{}:
+      G.g_bool_and_false_r(b)
+    case False{}:
+      {==}
+
+# promise: a load whose K/V caches do not share a uniform row width never plans a single-width parking arena.
+# harm: parking a multi-width cache (such as k8v4) under one row width would copy past the narrower V or scale buffers.
+# catches: pk_may_plan_layout ignores uniform_rows and returns pk_may_plan(lanes, kept_positions)
+law pk_plan_needs_uniform_rows:
+  for +l: Nat
+  for +k: Nat
+  {pk_may_plan_layout(l, k, False{}) == False{} : Bool}
+
+def pk_plan_needs_uniform_rows(l, k):
+  G.g_bool_and_false_r(pk_may_plan(l, k))
+
+# promise: a single-width parking plan is never allowed when the base lane and kept-position plan rule refuses it.
+# harm: parking could be planned on multi-lane engines or with zero kept positions.
+# catches: pk_may_plan_layout returns uniform_rows without checking pk_may_plan
+law pk_plan_layout_needs_base:
+  for +l: Nat
+  for +k: Nat
+  for +u: Bool
+  {Bool.and(pk_may_plan_layout(l, k, u), Bool.not(pk_may_plan(l, k))) == False{} : Bool}
+
+def pk_plan_layout_needs_base(l, k, u):
+  pk_and_not_l(pk_may_plan(l, k), u)

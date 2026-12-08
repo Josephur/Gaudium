@@ -2884,12 +2884,6 @@ impl Qwen3Engine {
         // own. It takes what the plan above leaves, up to the size asked for, down to nothing.
         let park_plan: Option<park_tier::ParkPlan> = match crate::prefix_park::config() {
             None => None,
-            Some(_) if crate::verified::kv_is_k8v4(kv8::trunk_dtype(&spec)) => {
-                eprintln!(
-                    "[gaudium] prefix park: off (asymmetric k8v4 K/V caches do not share a single row width)"
-                );
-                None
-            }
             Some(_) if specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) => {
                 eprintln!(
                     "[gaudium] prefix park: off (a copy of a prompt's rows leaves this drafter's context behind)"
@@ -2905,6 +2899,9 @@ impl Qwen3Engine {
                         row_bytes: crate::core::kv_cache::row_bytes(
                             1,
                             spec.head_dim,
+                            kv8::trunk_dtype(&spec),
+                        ),
+                        uniform_rows: crate::core::kv_cache::has_uniform_row_layout(
                             kv8::trunk_dtype(&spec),
                         ),
                         tile: prefill_tile,
@@ -5998,7 +5995,6 @@ impl Qwen3BasePlan {
             vshadow_bytes,
             planned_total,
             act_bytes,
-            usable,
         })
     }
 }
@@ -6016,7 +6012,6 @@ struct Qwen3HbmPlan {
     vshadow_bytes: u64,
     planned_total: u64,
     act_bytes: u64,
-    usable: u64,
 }
 
 impl Qwen3HbmPlan {
@@ -6208,53 +6203,15 @@ impl Qwen3HbmPlan {
             r.add_vision_tower(v);
         }
         let trunk_kv = kv8::trunk_dtype(spec);
-        let n_attn = spec.n_full_attention_layers() as u64;
-        let k_lane = n_attn
-            .saturating_mul(max_ctx)
-            .saturating_mul(crate::core::kv_cache::k_row_bytes(
-                spec.n_kv_heads,
-                spec.head_dim,
-                trunk_kv,
-            ));
-        let v_code_lane = n_attn
-            .saturating_mul(max_ctx)
-            .saturating_mul(crate::core::kv_cache::v_code_row_bytes(
-                spec.n_kv_heads,
-                spec.head_dim,
-                trunk_kv,
-            ));
-        let v_scale_lane = n_attn
-            .saturating_mul(max_ctx)
-            .saturating_mul(crate::core::kv_cache::v_scale_row_bytes(
-                spec.n_kv_heads,
-                spec.head_dim,
-                trunk_kv,
-            ));
-        let kv_lane_b = crate::core::hbm::kv_page_bytes(k_lane, v_code_lane, v_scale_lane);
-        let fit_lanes = if self.usable > 0 && kv_lane_b > 0 {
-            let fixed_non_kv = self
-                .planned_total
-                .saturating_sub(kv_lane_b.saturating_mul(lanes_u));
-            Some(crate::core::hbm::max_kv_lanes_fit(
-                fixed_non_kv,
-                0,
-                kv_lane_b,
-                self.usable,
-            ))
-        } else {
-            None
-        };
-        let kv_pair_b = crate::core::kv_cache::pair_row_bytes(1, spec.head_dim, trunk_kv);
+        let kv_pair_b = crate::core::kv_cache::k_row_bytes(1, spec.head_dim, trunk_kv)
+            .saturating_add(crate::core::kv_cache::v_code_row_bytes(1, spec.head_dim, trunk_kv))
+            .saturating_add(crate::core::kv_cache::v_scale_row_bytes(1, spec.head_dim, trunk_kv));
         r.set_source(
             "target",
             format!(
-                "{model_name}, {} weights, {} K/V ({kv_pair_b} B/pos/head, {:.2} GiB KV/lane{})",
+                "{model_name}, {} weights, {} K/V ({kv_pair_b} B/pos/head)",
                 if spec.fp8_weights { "FP8" } else { "BF16" },
                 crate::core::kv_cache::kv_dtype_name(trunk_kv).to_ascii_uppercase(),
-                kv_lane_b as f64 / (1u64 << 30) as f64,
-                fit_lanes
-                    .map(|n| format!(", up to {n} lanes fit at {max_ctx} ctx"))
-                    .unwrap_or_default()
             ),
         );
         r.set_source(

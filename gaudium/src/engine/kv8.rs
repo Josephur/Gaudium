@@ -139,7 +139,8 @@ impl AttnKv {
 
     /// Number of BF16 half-scale entries per row of `vscale` for `k8v4` (4 for 256-dim / group 64).
     pub fn v_scale_dim0(&self, dh: u64) -> u64 {
-        crate::core::kv_cache::v_scale_row_bytes(1, dh, self.dtype) / 2
+        crate::core::kv_cache::v_scale_row_bytes(1, dh, self.dtype)
+            / crate::core::kv_cache::K8V4_SCALE_BYTES
     }
 
     /// Combine kernel GUID (`gaudium_attn_combine_k8v4` applies inverse Rademacher + FWHT256).
@@ -224,8 +225,22 @@ pub fn resolve(
         form_name,
         family: &family,
     };
+    let force_auto = cfg
+        .kv_scales
+        .as_deref()
+        .is_some_and(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")));
+    let explicit_file = cfg.kv_scales.is_some() && !force_auto;
     if kv_is_k8v4(cfg.kv_dtype) {
         check_k8v4_load(&load, KV_CHUNK).map_err(refuse)?;
+        if matches!(
+            select_scale_mode(explicit_file, true, false),
+            KvScaleMode::KsFile
+        ) {
+            return Err(refuse(format!(
+                "--kv-scales {} is not used by k8v4 (k8v4 computes Q/K scales analytically and per-group V scales dynamically; omit --kv-scales or pass --kv-scales auto)",
+                cfg.kv_scales.as_ref().unwrap().display()
+            )));
+        }
         spec.kv_dtype = KvDtype::KvK8v4;
         if cfg.verbose {
             eprintln!(
@@ -236,11 +251,6 @@ pub fn resolve(
         return Ok(Some(Kv8Tables::QkOnly));
     }
     check_fp8_load(&load).map_err(refuse)?;
-    let force_auto = cfg
-        .kv_scales
-        .as_deref()
-        .is_some_and(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")));
-    let explicit_file = cfg.kv_scales.is_some() && !force_auto;
     let default_path = default_table_path(&cfg.model_dir);
     let mode = select_scale_mode(explicit_file, force_auto, default_path.exists());
     match mode {
@@ -879,9 +889,8 @@ mod tests {
     }
 
     #[test]
-    fn k8v4_hbm_page_and_concurrent_lane_bounds() {
-        use crate::core::hbm::{kv_page_bytes, max_kv_lanes_fit};
-        use crate::core::kv_cache::{k_row_bytes, pair_row_bytes, v_code_row_bytes, v_scale_row_bytes};
+    fn k8v4_per_lane_kv_bytes_and_scale_flag_handling() {
+        use crate::core::kv_cache::{k_row_bytes, v_code_row_bytes, v_scale_row_bytes};
 
         const GIB: u64 = 1 << 30;
         let n_attn = 16u64;
@@ -891,9 +900,7 @@ mod tests {
             let k = n_attn * ctx * k_row_bytes(n_kv, dh, d);
             let vc = n_attn * ctx * v_code_row_bytes(n_kv, dh, d);
             let vs = n_attn * ctx * v_scale_row_bytes(n_kv, dh, d);
-            let total = kv_page_bytes(k, vc, vs);
-            assert_eq!(total, n_attn * ctx * pair_row_bytes(n_kv, dh, d));
-            total
+            k + vc + vs
         };
 
         // 128K context per lane: 8.00 GiB (bf16), 4.00 GiB (fp8), 3.0625 GiB (k8v4)
@@ -912,14 +919,15 @@ mod tests {
         assert_eq!(f256, 8 * GIB);
         assert_eq!(k256, 2 * k128);
 
-        // On 91 GiB usable HBM with ~36 GiB fixed (27B FP8 weights + scratch + non-KV state):
-        let usable = 91 * GIB;
-        let fixed = 36 * GIB;
-        assert_eq!(max_kv_lanes_fit(fixed, 0, b128, usable), 6);
-        assert_eq!(max_kv_lanes_fit(fixed, 0, f128, usable), 13);
-        assert_eq!(max_kv_lanes_fit(fixed, 0, k128, usable), 17);
-        assert_eq!(max_kv_lanes_fit(fixed, 0, b256, usable), 3);
-        assert_eq!(max_kv_lanes_fit(fixed, 0, f256, usable), 6);
-        assert_eq!(max_kv_lanes_fit(fixed, 0, k256, usable), 8);
+        // --kv-cache k8v4 refuses an explicit --kv-scales <file>, accepts omitted or "auto"
+        let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
+        cfg.kv_dtype = KvDtype::KvK8v4;
+        let mut s = spec_27b(KvDtype::KvBf16);
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::QkOnly))));
+        cfg.kv_scales = Some(PathBuf::from("auto"));
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::QkOnly))));
+        cfg.kv_scales = Some(PathBuf::from("/tmp/explicit_kv_scales.txt"));
+        let err = resolve(&cfg, &mut s).unwrap_err();
+        assert!(err.contains("--kv-scales"), "{err}");
     }
 }

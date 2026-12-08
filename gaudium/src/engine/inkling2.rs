@@ -2541,9 +2541,7 @@ impl Inkling2Engine {
         } else {
             Vec::new()
         };
-        if crate::verified::kv_is_k8v4(cfg.kv_dtype) {
-            return Err("--kv-cache k8v4 is not supported on Inkling 2 (use bf16 or fp8)".into());
-        }
+        crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
         let kv_fp8 = crate::verified::kv_is_fp8(cfg.kv_dtype);
         if cfg.kv_calibrate {
             return Err(

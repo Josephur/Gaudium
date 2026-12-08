@@ -1490,6 +1490,7 @@ pub(super) fn rows_layouts(
     if !crate::verified::kv_is_k8v4(kv_dt) {
         return Ok(vec![rows_layout(eng, kv_addr)?]);
     }
+    crate::core::kv_cache::check_k8v4_pack(eng.spec.head_dim, KV_CHUNK)?;
     let block = crate::verified::kv_vperm_rows(kv_dt);
     let specs: [(&str, u64); 3] = [
         (

@@ -41,10 +41,10 @@ use std::path::{Path, PathBuf};
 
 pub use crate::verified::{Kv8Refusal, KvDecode, KvDtype, KvScaleMode};
 use crate::verified::{
-    kv8_fit, kv8_load_check, kv8_min4, kv8_shape_ok, kv8_table_heads_ok, kv_elem_bytes, kv_is_fp8,
-    kv_is_k8v4, kv_k8v4_load_check, kv_k8v4_pack_ok, kv_k_row_bytes, kv_pair_row_bytes,
-    kv_row_bytes, kv_scale_mode_select, kv_setting_taken, kv_uses_fp8_qk, kv_v_code_row_bytes,
-    kv_v_scale_row_bytes, kv_v_total_row_bytes, kv_vperm_rows,
+    kv8_fit, kv8_load_check, kv8_min4, kv8_shape_ok, kv8_table_heads_ok, kv_elem_bytes,
+    kv_engine_setting_taken, kv_is_fp8, kv_is_k8v4, kv_k8v4_load_check, kv_k8v4_pack_ok,
+    kv_k_row_bytes, kv_row_bytes, kv_scale_mode_select, kv_setting_taken, kv_uniform_row_layout,
+    kv_uses_fp8_qk, kv_v_code_row_bytes, kv_v_scale_row_bytes, kv_vperm_rows,
 };
 const _: () = assert!(KV8_ROW == 256, "the attention scale below assumes 256-channel rows");
 
@@ -130,17 +130,14 @@ pub fn v_scale_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
     kv_v_scale_row_bytes(heads, head_dim, K8V4_GROUP_SIZE, K8V4_SCALE_BYTES, d)
 }
 
-/// Total V bytes (codes + scales) of one position of one layer (`kv_v_total_row_bytes`).
-pub fn v_total_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
-    kv_v_total_row_bytes(heads, head_dim, K8V4_GROUP_SIZE, K8V4_SCALE_BYTES, d)
+/// Whether every K/V cache buffer of dtype `d` shares a single uniform row width
+/// (`kv_uniform_row_layout`), required by single-width layouts such as prefix parking.
+pub fn has_uniform_row_layout(d: KvDtype) -> bool {
+    kv_uniform_row_layout(d)
 }
 
-/// Total K + V bytes (K + V codes + V scales) of one position of one layer (`kv_pair_row_bytes`).
-pub fn pair_row_bytes(heads: u64, head_dim: u64, d: KvDtype) -> u64 {
-    kv_pair_row_bytes(heads, head_dim, K8V4_GROUP_SIZE, K8V4_SCALE_BYTES, d)
-}
-
-/// Selects whether `--kv-cache fp8` reads a calibration file or computes analytical V bounds.
+/// Selects whether `--kv-cache fp8` (or explicit-file refusal on `k8v4`) uses a calibration file
+/// or computes analytical bounds.
 pub fn select_scale_mode(
     explicit_file: bool,
     force_auto: bool,
@@ -195,6 +192,29 @@ pub fn check_k8v4_load(l: &Kv8Load, chunk_rows: u64) -> Result<(), String> {
             "k8v4 K/V has not been validated with {}: run it with --kv-cache bf16, or with K=0 / chain drafter",
             l.form_name
         )),
+    }
+}
+
+/// An engine whose graphs lack FP8 or `k8v4` attention kernels refuses the unsupported K/V
+/// setting (`kv_engine_setting_taken`) instead of running BF16 caches under it.
+pub fn check_engine_setting_taken(
+    fp8_attention: bool,
+    k8v4_attention: bool,
+    d: KvDtype,
+    engine: &str,
+) -> Result<(), String> {
+    if kv_engine_setting_taken(fp8_attention, k8v4_attention, d) {
+        Ok(())
+    } else if !fp8_attention {
+        Err(format!(
+            "--kv-cache {}: the {engine} engine has no FP8 K/V (dense Qwen3.5 / 3.8 hybrids only)",
+            kv_dtype_name(d)
+        ))
+    } else {
+        Err(format!(
+            "--kv-cache {} is not supported on {engine} (use bf16 or fp8)",
+            kv_dtype_name(d)
+        ))
     }
 }
 
@@ -578,23 +598,41 @@ mod tests {
         assert_eq!(k_row_bytes(4, 256, KvDtype::KvK8v4), 1024);
         assert_eq!(v_code_row_bytes(4, 256, KvDtype::KvK8v4), 512);
         assert_eq!(v_scale_row_bytes(4, 256, KvDtype::KvK8v4), 32);
-        assert_eq!(v_total_row_bytes(4, 256, KvDtype::KvK8v4), 544);
-        assert_eq!(pair_row_bytes(4, 256, KvDtype::KvBf16), 4096);
-        assert_eq!(pair_row_bytes(4, 256, KvDtype::KvFp8), 2048);
-        assert_eq!(pair_row_bytes(4, 256, KvDtype::KvK8v4), 1568);
+        assert_eq!(
+            k_row_bytes(4, 256, KvDtype::KvK8v4)
+                + v_code_row_bytes(4, 256, KvDtype::KvK8v4)
+                + v_scale_row_bytes(4, 256, KvDtype::KvK8v4),
+            1568
+        );
+        assert!(has_uniform_row_layout(KvDtype::KvBf16));
+        assert!(has_uniform_row_layout(KvDtype::KvFp8));
+        assert!(!has_uniform_row_layout(KvDtype::KvK8v4));
+        // Today's scale-mode policy & defaults (explicit rules verified in Bend; defaults pinned here)
         assert_eq!(select_scale_mode(true, true, false), KvScaleMode::KsFile);
+        assert_eq!(select_scale_mode(true, false, false), KvScaleMode::KsFile);
         assert_eq!(select_scale_mode(false, true, true), KvScaleMode::KsAnalytical);
         assert_eq!(select_scale_mode(false, false, false), KvScaleMode::KsAnalytical);
         assert_eq!(select_scale_mode(false, false, true), KvScaleMode::KsFile);
-        assert!(check_k8v4_pack(256, 4096).is_ok());
-        assert!(check_k8v4_pack(255, 4096).is_err());
-        assert!(check_k8v4_pack(256, 4000).is_err());
+        // Today's k8v4 acceptance at kernel geometry (256 / 64 / 4096 / 128) and decode/family policies
+        assert!(crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4096, 128));
+        assert!(!crate::verified::kv_k8v4_pack_ok(255, K8V4_GROUP_SIZE, 4096, 128));
+        assert!(!crate::verified::kv_k8v4_pack_ok(256, 60, 4096, 128));
+        assert!(!crate::verified::kv_k8v4_pack_ok(256, K8V4_GROUP_SIZE, 4000, 128));
         assert!(check_k8v4_load(&load_27b(KvDecode::KdPlain), 4096).is_ok());
         assert!(check_k8v4_load(&load_27b(KvDecode::KdChain), 4096).is_ok());
         assert!(check_k8v4_load(&load_27b(KvDecode::KdTree), 4096).is_err());
+        assert!(check_k8v4_load(&load_27b(KvDecode::KdOther), 4096).is_err());
+        assert!(check_k8v4_load(&Kv8Load { moe: true, ..load_27b(KvDecode::KdPlain) }, 4096).is_err());
+        assert!(check_k8v4_load(&Kv8Load { n_linear: 0, ..load_27b(KvDecode::KdPlain) }, 4096).is_err());
         assert!(check_k8v4_load(&load_27b(KvDecode::KdPlain), 4000).is_err());
         assert!(check_setting_taken(false, KvDtype::KvK8v4, "Gemma 4").is_err());
         assert!(check_setting_taken(true, KvDtype::KvK8v4, "Qwen3.5").is_ok());
+        assert!(check_engine_setting_taken(false, false, KvDtype::KvBf16, "Gemma 4").is_ok());
+        assert!(check_engine_setting_taken(false, false, KvDtype::KvFp8, "Gemma 4").is_err());
+        assert!(check_engine_setting_taken(false, false, KvDtype::KvK8v4, "Gemma 4").is_err());
+        assert!(check_engine_setting_taken(true, false, KvDtype::KvFp8, "Inkling 2").is_ok());
+        assert!(check_engine_setting_taken(true, false, KvDtype::KvK8v4, "Inkling 2").is_err());
+        assert!(check_engine_setting_taken(true, true, KvDtype::KvK8v4, "Qwen3.5").is_ok());
     }
 
     #[test]

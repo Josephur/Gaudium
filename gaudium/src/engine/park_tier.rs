@@ -32,7 +32,8 @@ use super::*;
 use crate::prefix_park::{Config, CopyPath};
 use crate::verified::{
     hc_piece_len, hc_ring_floor, hc_save_ok, pc_boundary, pc_grant_checked, pc_request_may_reuse,
-    pk_is_free, pk_kv_bytes, pk_may_plan, pk_may_read, pk_must_park, pk_park_pick, pk_piece_off, pk_piece_ok,
+    pk_is_free, pk_kv_bytes, pk_may_plan_layout, pk_may_read, pk_must_park,
+    pk_park_pick, pk_piece_off, pk_piece_ok,
     pk_restore_from,
     pk_restore_pick, pk_ring_off, pk_ring_use, pk_save_first, pk_slot_better, pk_slot_bytes,
     pk_slot_may_take,
@@ -75,6 +76,7 @@ pub struct ParkGeometry {
     pub caches: u64,
     pub heads: u64,
     pub row_bytes: u64,
+    pub uniform_rows: bool,
     pub tile: u64,
     pub state_bytes: u64,
     pub ring_bytes: u64,
@@ -91,10 +93,14 @@ pub fn plan(
     base_planned: u64,
     usable: Option<u64>,
 ) -> Result<ParkPlan, String> {
-    if !pk_may_plan(lanes, kept_positions) {
-        return Err(format!(
-            "an engine with {lanes} lane(s) that keeps {kept_positions} position(s): parking is for one lane with prefix reuse on"
-        ));
+    if !pk_may_plan_layout(lanes, kept_positions, g.uniform_rows) {
+        return Err(if !g.uniform_rows {
+            "asymmetric K/V caches do not share a single row width".into()
+        } else {
+            format!(
+                "an engine with {lanes} lane(s) that keeps {kept_positions} position(s): parking is for one lane with prefix reuse on"
+            )
+        });
     }
     if g.tile == 0 || g.caches == 0 || g.heads == 0 || g.row_bytes == 0 {
         return Err("this engine has no K/V rows to park".into());
@@ -812,6 +818,7 @@ fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verified::pk_may_plan;
 
     fn geometry() -> ParkGeometry {
         // 32 caches of 4 heads, 512-byte rows, tiles of 512 rows, as the served model's trunk
@@ -819,6 +826,7 @@ mod tests {
             caches: 32,
             heads: 4,
             row_bytes: 512,
+            uniform_rows: true,
             tile: 512,
             state_bytes: 156_893_184,
             ring_bytes: 183_500_800,
@@ -853,9 +861,10 @@ mod tests {
         assert!(e.contains("fits beside"), "{e}");
         // a plan already over the card
         assert!(plan(&cfg(2.5, 4096), &g, 1, 8, base, Some(base - 1)).is_err());
-        // several lanes, or no kept position: nothing is planned
+        // several lanes, no kept position, or non-uniform K/V row layout: nothing is planned
         assert!(plan(&cfg(2.5, 4096), &g, 2, 8, 0, None).is_err());
         assert!(plan(&cfg(2.5, 4096), &g, 1, 0, 0, None).is_err());
+        assert!(plan(&cfg(2.5, 4096), &ParkGeometry { uniform_rows: false, ..g }, 1, 8, 0, None).is_err());
         // a size that holds no slot, and a slot of less than a tile
         assert!(plan(&cfg(0.1, 4096), &g, 1, 8, 0, None).is_err());
         assert!(plan(&cfg(2.5, 256), &g, 1, 8, 0, None).is_err());
@@ -935,10 +944,13 @@ mod tests {
         assert!(pk_ring_use(true, 100, 512));
         assert!(!pk_ring_use(true, 512, 512));
         assert!(!pk_ring_use(false, 0, 512));
-        // parking is planned for one lane that keeps a position
+        // parking is planned for one lane that keeps a position and uses uniform K/V row widths
         assert!(pk_may_plan(1, 8));
         assert!(!pk_may_plan(2, 8));
         assert!(!pk_may_plan(1, 0));
+        assert!(pk_may_plan_layout(1, 8, true));
+        assert!(!pk_may_plan_layout(1, 8, false));
+        assert!(!pk_may_plan_layout(2, 8, true));
         // a save into the same conversation's slot copies only the new tiles
         assert_eq!(pk_save_first(true, 3 * 512 + 40, 3, 512, 5), 3);
         assert_eq!(pk_save_first(true, 3 * 512 + 40, 3, 512, 2), 0);
