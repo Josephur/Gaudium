@@ -2561,6 +2561,8 @@ cbf3b034df5d5d27  kv8_table_covers_heads  law kv8_table_covers_heads : for + a :
 # harm kv_batches_apart: the read-back would fold one head's or one chunk's bytes into another's maxima, measure the wrong batch without a sign, and a V multiplier could clip
 c04127c7a116bcf9  kv_bf16_always_taken  law kv_bf16_always_taken : for + fp8_att : Bool { kv_setting_taken ( fp8_att , KvBf16 { } ) == True { } : Bool }
 # promise kv_bf16_always_taken: BF16 K/V caches are always accepted by every engine regardless of FP8 attention support
+371ef681633d6ec5  kv_bf16_has_uniform_rows  law kv_bf16_has_uniform_rows : { kv_uniform_row_layout ( KvBf16 { } ) == True { } : Bool }
+# promise kv_bf16_has_uniform_rows: the symmetric BF16 cache dtype has a uniform row layout.
 f5cd20a46e2dd85b  kv_bf16_load_stays_bf16  law kv_bf16_load_stays_bf16 : for t : Bool { kv_layer_dtype ( t , KvBf16 { } ) == KvBf16 { } : KvDtype }
 # promise kv_bf16_load_stays_bf16: a load configured for BF16 K/V never gets an FP8 cache
 # harm kv_bf16_load_stays_bf16: a cache would be FP8 without a scale table made for it
@@ -2627,6 +2629,8 @@ bf4694b1d50e0c01  kv_k8v4_v_scale_covers_groups  law kv_k8v4_v_scale_covers_grou
 # promise kv_k8v4_v_scale_covers_groups: for any head width divisible by group_size, k8v4 V scale row bytes equal heads * groups * scale_bytes
 760252fc453b7e64  kv_k_row_matches_elem_bytes  law kv_k_row_matches_elem_bytes : for + h : Nat for + w : Nat for + d : KvDtype { kv_k_row_bytes ( h , w , d ) == kv_row_bytes ( h , w , d ) : Nat }
 # promise kv_k_row_matches_elem_bytes: K cache row bytes match kv_row_bytes across every KvDtype (2 B/elem BF16, 1 B/elem FP8 and k8v4)
+06edb0e9c70d88f3  kv_load_taken_recognizes_success  law kv_load_taken_recognizes_success : { kv8_load_taken ( KrNone { } ) == True { } : Bool }
+# promise kv_load_taken_recognizes_success: the admission predicate used by the refusal laws recognizes the result the Rust loader accepts.
 eb581db27a9b1619  kv_piece_fits_stage  law kv_piece_fits_stage : for + done : Nat for + len : Nat for + piece : Nat { Nat.is_le ( kv_piece_len ( done , len , piece ) , piece ) == True { } : Bool }
 # promise kv_piece_fits_stage: a copy of the read-back never takes more bytes than the staging buffer holds
 # harm kv_piece_fits_stage: the device-to-host copy would overrun the pinned staging buffer, or be refused and fail the calibration
@@ -4500,6 +4504,8 @@ ddb4a953d6d57bcd  pk_slot_tie_evicts_in_order  law pk_slot_tie_evicts_in_order :
 9862c7a4c0b9a0f3  pk_state_inside  law pk_state_inside : for r : Nat for c : Nat for p : Nat for s : Nat for g : Nat { Nat.is_le ( Nat.add ( pk_state_off ( r , c , p ) , s ) , pk_slot_bytes ( r , c , p , s , g ) ) == True { } : Bool }
 # promise pk_state_inside: the recurrent state of a slot never has a byte past the end of the slot.
 # harm pk_state_inside: the state copy would overwrite the next slot's rows, which a later restore reads as K/V.
+ed56e6a308c4cfce  pk_uniform_one_lane_may_plan  law pk_uniform_one_lane_may_plan : for + k : Nat { pk_may_plan_layout ( 1n , 1n + k , True { } ) == True { } : Bool }
+# promise pk_uniform_one_lane_may_plan: an engine with one lane, uniform cache rows, and at least one kept position may plan a single-width parking arena.
 776f2101235b2d74  pk_unreadable_never_restored  law pk_unreadable_never_restored : for + b : Nat for + o : Nat for + e : Nat { pk_restore_pick ( False { } , b , o , e ) == False { } : Bool }
 # promise pk_unreadable_never_restored: a request is never restored from an entry that cannot be read.
 # harm pk_unreadable_never_restored: rows of a copy that failed or is in the middle of a write would be taken for a prompt's K/V rows.
