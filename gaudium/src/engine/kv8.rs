@@ -16,11 +16,13 @@
 
 use super::*;
 use crate::core::kv_cache::{
-    check_fp8_load, check_table_heads, default_table_path, kv_dtype_name, Kv8Layer, Kv8Load,
-    KvCalibration, KvDecode, KV8_TABLE_LEN,
+    check_fp8_load, check_k8v4_load, check_table_heads, default_table_path, kv_dtype_name,
+    select_scale_mode, uses_fp8_qk, Kv8Layer, Kv8Load, KvCalibration, KvDecode, KvScaleMode,
+    KV8_TABLE_LEN,
 };
 use crate::verified::{
-    kv_batch_off, kv_is_fp8, kv_layer_dtype, kv_piece_len, kv_range_inside, KvDtype,
+    kv_batch_off, kv_is_fp8, kv_is_k8v4, kv_layer_dtype, kv_piece_len, kv_range_inside,
+    kv_uses_fp8_qk, KvDtype,
 };
 
 /// Layer suffix of a scale table: `L<l>_kv8` (the prefill's generic `L_kv8`).
@@ -32,6 +34,17 @@ pub const KV8_ELFS: &[&str] = &["GAUDIUM_APREP8_ELF", "GAUDIUM_ASOFTC8_ELF"];
 pub const KV8_PREFILL_ELFS: &[&str] = &["GAUDIUM_ASOFTCX8_ELF"];
 /// The draft-tree verify's builds.
 pub const KV8_TREE_ELFS: &[&str] = &["GAUDIUM_APREPT8_ELF", "GAUDIUM_ASOFTCT8_ELF"];
+/// Kernel ELFs every Walsh-Hadamard `k8v4` load uses beyond the BF16 set (decode & chain verify).
+pub const K8V4_ELFS: &[&str] = &[
+    "GAUDIUM_AV4DQ_ELF",
+    "GAUDIUM_APREP_K8V4_ELF",
+    "GAUDIUM_ASOFTC_K8V4_ELF",
+    "GAUDIUM_ASOFTCX_K8V4_ELF",
+    "GAUDIUM_ACOMB_K8V4_ELF",
+    "GAUDIUM_ACOMBX_K8V4_ELF",
+];
+/// The prefill tiles' paired-row combine build for `k8v4`.
+pub const K8V4_PREFILL_ELFS: &[&str] = &["GAUDIUM_ASOFTCX_K8V4_ELF", "GAUDIUM_ACOMB_PAIR_K8V4_ELF"];
 
 pub fn is_kv8_suffix(suffix: &str) -> bool {
     suffix == KV8_SUFFIX
@@ -59,9 +72,15 @@ pub fn trunk_dtype(spec: &ModelSpec) -> KvDtype {
 /// The cache dtype of one attention layer and the tensors its graph needs for it.
 #[derive(Debug, Clone, Copy)]
 pub struct AttnKv {
-    /// Element type of the q block, the K / V caches and P.
+    /// Verified cache dtype (`KvBf16`, `KvFp8`, or `KvK8v4`).
+    pub dtype: KvDtype,
+    /// Element type of the q block and the K cache (`fp8_143` for `fp8` and `k8v4`, else `bf16`).
     pub dt: SynDataType,
-    /// The layer's scale table (FP8 only): the last input of `attn_prep` and of the softmax.
+    /// Element type of the V cache (`u8` packed nibbles for `k8v4`, `fp8_143` for `fp8`, else `bf16`).
+    pub v_dt: SynDataType,
+    /// Element type of softmax probabilities `P` (`fp8_143` for `fp8`, `bf16` for `bf16` and `k8v4`).
+    pub p_dt: SynDataType,
+    /// The layer's scale table (`fp8` and `k8v4`): the last input of `attn_prep` and of the softmax.
     pub kv8: Option<TensorId>,
 }
 
@@ -69,25 +88,71 @@ impl AttnKv {
     /// The attention layer of prefix `lpfx` in `spec`'s graphs.
     pub fn of(gb: &mut GraphBuilder, spec: &ModelSpec, lpfx: &str) -> Self {
         let d = cache_dtype(spec, lpfx);
-        if kv_is_fp8(d) {
-            let t = gb.get_or_add_persistent_tensor(
+        let kv8 = if kv_uses_fp8_qk(d) {
+            Some(gb.get_or_add_persistent_tensor(
                 format!("{lpfx}{KV8_SUFFIX}"),
                 SynDataType::Float,
                 &[KV8_TABLE_LEN],
-            );
+            ))
+        } else {
+            None
+        };
+        if kv_is_k8v4(d) {
             Self {
+                dtype: d,
                 dt: SynDataType::Fp8_143,
-                kv8: Some(t),
+                v_dt: SynDataType::Uint8,
+                p_dt: SynDataType::Bf16,
+                kv8,
+            }
+        } else if kv_is_fp8(d) {
+            Self {
+                dtype: d,
+                dt: SynDataType::Fp8_143,
+                v_dt: SynDataType::Fp8_143,
+                p_dt: SynDataType::Fp8_143,
+                kv8,
             }
         } else {
             Self {
+                dtype: d,
                 dt: SynDataType::Bf16,
+                v_dt: SynDataType::Bf16,
+                p_dt: SynDataType::Bf16,
                 kv8: None,
             }
         }
     }
 
-    /// `ins` with the scale table appended (FP8 layers).
+    pub fn is_k8v4(&self) -> bool {
+        kv_is_k8v4(self.dtype)
+    }
+
+    /// Inner dimension of `vcache`: packed nibbles (`dh / 2`) for `k8v4`, else `dh`.
+    pub fn v_dim0(&self, dh: u64) -> u64 {
+        if self.is_k8v4() {
+            crate::verified::kv_v_code_row_bytes(1, dh, self.dtype)
+        } else {
+            dh
+        }
+    }
+
+    /// Number of BF16 half-scale entries per row of `vscale` for `k8v4` (4 for 256-dim / group 64).
+    pub fn v_scale_dim0(&self, dh: u64) -> u64 {
+        crate::core::kv_cache::v_scale_row_bytes(1, dh, self.dtype)
+            / crate::core::kv_cache::K8V4_SCALE_BYTES
+    }
+
+    /// Combine kernel GUID (`gaudium_attn_combine_k8v4` applies inverse Rademacher + FWHT256).
+    pub fn combine_guid(&self, default_guid: &'static str) -> &'static str {
+        if self.is_k8v4() {
+            "gaudium_attn_combine_k8v4"
+        } else {
+            default_guid
+        }
+    }
+
+    /// `ins` with the scale table appended (FP8 and `k8v4` layers).
     pub fn inputs(&self, ins: &[TensorId]) -> Vec<TensorId> {
         let mut v = ins.to_vec();
         v.extend(self.kv8);
@@ -109,20 +174,43 @@ pub fn decode_form(sc: Option<&spec::SpecConfig>) -> (KvDecode, &'static str) {
     }
 }
 
+/// Source of per-layer FP8 Q/K/V scale tables (`L<l>_kv8`) for a compressed-KV load.
+#[derive(Debug, Clone)]
+pub enum Kv8Tables {
+    /// Calibrated per-head V maxima loaded from a `kv_scales.txt` file.
+    Calibrated { cal: KvCalibration, path: PathBuf },
+    /// Calibration-free analytical Cauchy-Schwarz V bounds derived from `(w_in, W_v)`.
+    Analytical,
+    /// Calibration-free Q/K-only tables for `k8v4` (V uses dynamic per-64-group BF16 scales).
+    QkOnly,
+}
+
+impl Kv8Tables {
+    /// Stable identity string for the host-RAM prefix tier.
+    pub fn id(&self) -> String {
+        match self {
+            Self::Calibrated { cal, .. } => cal.id(),
+            Self::Analytical => "analytical-cs".to_string(),
+            Self::QkOnly => "k8v4-wh256-g64".to_string(),
+        }
+    }
+}
+
 /// Settles the trunk's K/V dtype of a load into `spec.kv_dtype` (before any graph is built) and
-/// returns the calibration its FP8 scale tables are made from, with the file it came from.
+/// returns the scale-table source its FP8 Q/K(/V) tables are built from.
 pub fn resolve(
     cfg: &Qwen3Config,
     spec: &mut ModelSpec,
-) -> Result<Option<(KvCalibration, PathBuf)>, String> {
+) -> Result<Option<Kv8Tables>, String> {
     spec.kv_dtype = KvDtype::KvBf16;
-    if !kv_is_fp8(cfg.kv_dtype) {
+    if !uses_fp8_qk(cfg.kv_dtype) {
         return Ok(None);
     }
-    let refuse = |why: String| format!("--kv-cache fp8: {why}");
+    let name = kv_dtype_name(cfg.kv_dtype);
+    let refuse = |why: String| format!("--kv-cache {name}: {why}");
     let (form, form_name) = decode_form(cfg.spec.as_ref());
     let family = format!("{:?}", spec.family);
-    check_fp8_load(&Kv8Load {
+    let load = Kv8Load {
         kv_calibrate: cfg.kv_calibrate,
         // the trunk's activation calibration. The drafter's (`--draft-fp8-calibrate`) is not a
         // calibration load here: it reads back only the drafter's own BF16 buffers, the table it
@@ -136,40 +224,88 @@ pub fn resolve(
         form,
         form_name,
         family: &family,
-    })
-    .map_err(refuse)?;
-    let path = cfg
+    };
+    let force_auto = cfg
         .kv_scales
-        .clone()
-        .unwrap_or_else(|| default_table_path(&cfg.model_dir));
-    if !path.exists() {
-        return Err(refuse(format!(
-            "no K/V scale table at {} (create it with `gaudium --kv-calibrate --model {}`, or name one with --kv-scales)",
-            path.display(),
-            cfg.model_dir.display()
-        )));
+        .as_deref()
+        .is_some_and(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case("auto")));
+    let explicit_file = cfg.kv_scales.is_some() && !force_auto;
+    if kv_is_k8v4(cfg.kv_dtype) {
+        check_k8v4_load(&load, KV_CHUNK).map_err(refuse)?;
+        if matches!(
+            select_scale_mode(explicit_file, true, false),
+            KvScaleMode::KsFile
+        ) {
+            return Err(refuse(format!(
+                "--kv-scales {} is not used by k8v4 (k8v4 computes Q/K scales analytically and per-group V scales dynamically; omit --kv-scales or pass --kv-scales auto)",
+                cfg.kv_scales.as_ref().unwrap().display()
+            )));
+        }
+        spec.kv_dtype = KvDtype::KvK8v4;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] K/V cache: {} (calibration-free FP8-K + Walsh-Hadamard INT4-V)",
+                kv_dtype_name(spec.kv_dtype)
+            );
+        }
+        return Ok(Some(Kv8Tables::QkOnly));
     }
-    let cal = KvCalibration::load(&path)?;
-    for l in (0..spec.n_layers as usize).filter(|&l| spec.is_full_attention_layer(l)) {
-        let a = cal.layers.get(&l).ok_or_else(|| {
-            refuse(format!(
-                "the K/V scale table {} has no layer {l} (made for another model?)",
-                path.display()
-            ))
-        })?;
-        check_table_heads(a.v.len(), spec.n_kv_heads).map_err(|e| {
-            refuse(format!("the K/V scale table {}, layer {l}: {e}", path.display()))
-        })?;
+    check_fp8_load(&load).map_err(refuse)?;
+    let default_path = default_table_path(&cfg.model_dir);
+    let mode = select_scale_mode(explicit_file, force_auto, default_path.exists());
+    match mode {
+        KvScaleMode::KsFile => {
+            let path = if explicit_file {
+                cfg.kv_scales.clone().unwrap()
+            } else {
+                default_path
+            };
+            if !path.exists() {
+                return Err(refuse(format!(
+                    "no K/V scale table at {} (create it with `gaudium --kv-calibrate --model {}`, or pass `--kv-scales auto` for calibration-free analytical bounds)",
+                    path.display(),
+                    cfg.model_dir.display()
+                )));
+            }
+            let cal = KvCalibration::load(&path)?;
+            for l in (0..spec.n_layers as usize).filter(|&l| spec.is_full_attention_layer(l)) {
+                let a = cal.layers.get(&l).ok_or_else(|| {
+                    refuse(format!(
+                        "the K/V scale table {} has no layer {l} (made for another model?)",
+                        path.display()
+                    ))
+                })?;
+                check_table_heads(a.v.len(), spec.n_kv_heads).map_err(|e| {
+                    refuse(format!("the K/V scale table {}, layer {l}: {e}", path.display()))
+                })?;
+            }
+            spec.kv_dtype = KvDtype::KvFp8;
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] K/V cache: {} (scale table {})",
+                    kv_dtype_name(spec.kv_dtype),
+                    path.display()
+                );
+            }
+            Ok(Some(Kv8Tables::Calibrated { cal, path }))
+        }
+        KvScaleMode::KsAnalytical => {
+            spec.kv_dtype = KvDtype::KvFp8;
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] K/V cache: {} (calibration-free analytical Cauchy-Schwarz V bounds)",
+                    kv_dtype_name(spec.kv_dtype)
+                );
+            }
+            Ok(Some(Kv8Tables::Analytical))
+        }
     }
-    spec.kv_dtype = KvDtype::KvFp8;
-    if cfg.verbose {
-        eprintln!(
-            "[gaudium] K/V cache: {} (scale table {})",
-            kv_dtype_name(spec.kv_dtype),
-            path.display()
-        );
-    }
-    Ok(Some((cal, path)))
+}
+
+fn max_abs_f32_bytes(b: &[u8]) -> f32 {
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
+        .fold(0.0f32, f32::max)
 }
 
 /// The device bytes of layer `l`'s scale table (`L<l>_kv8`), from the layer's norm weights
@@ -181,18 +317,146 @@ pub fn table_bytes(
     qn_w: &[u8],
     kn_w: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let max_abs = |b: &[u8]| {
-        b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs())
-            .fold(0.0f32, f32::max)
-    };
     let a = cal
         .layers
         .get(&l)
         .ok_or_else(|| format!("K/V scale table: no layer {l}"))?;
-    let layer = Kv8Layer::new(max_abs(qn_w), max_abs(kn_w), &a.v, spec.head_dim)
-        .map_err(|e| format!("K/V scale table, layer {l}: {e}"))?;
+    let layer = Kv8Layer::new(
+        max_abs_f32_bytes(qn_w),
+        max_abs_f32_bytes(kn_w),
+        &a.v,
+        spec.head_dim,
+    )
+    .map_err(|e| format!("K/V scale table, layer {l}: {e}"))?;
     Ok(layer.table_bytes())
+}
+
+/// Device bytes of layer `l`'s scale table from calibration-free analytical per-head V bounds.
+pub fn table_bytes_from_bounds(
+    spec: &ModelSpec,
+    l: usize,
+    qn_w: &[u8],
+    kn_w: &[u8],
+    v_bounds: &[f32],
+) -> Result<Vec<u8>, String> {
+    let layer = Kv8Layer::new(
+        max_abs_f32_bytes(qn_w),
+        max_abs_f32_bytes(kn_w),
+        v_bounds,
+        spec.head_dim,
+    )
+    .map_err(|e| format!("K/V analytical scale table, layer {l}: {e}"))?;
+    Ok(layer.table_bytes())
+}
+
+/// Device bytes of layer `l`'s Q/K-only scale table for `k8v4` (no V calibration required).
+pub fn table_bytes_qk_only(
+    spec: &ModelSpec,
+    l: usize,
+    qn_w: &[u8],
+    kn_w: &[u8],
+) -> Result<Vec<u8>, String> {
+    let layer = Kv8Layer::new_qk_only(
+        max_abs_f32_bytes(qn_w),
+        max_abs_f32_bytes(kn_w),
+        spec.n_kv_heads,
+        spec.head_dim,
+    )
+    .map_err(|e| format!("K/V k8v4 Q/K scale table, layer {l}: {e}"))?;
+    Ok(layer.table_bytes())
+}
+
+/// Deterministic Cauchy-Schwarz per-head upper bound on `|V| = |W_v * (RMSNorm(x) * w_in)|` for a
+/// BF16 `v_proj.weight` matrix `[n_kv_heads * head_dim, hidden_size]`:
+/// `|V_i| <= sqrt(H) * ||W_v[i, :] * w_in||_2`.
+pub fn analytical_v_bounds_bf16(
+    w_in: &[f32],
+    w_v_bf16: &[u8],
+    n_kv_heads: u64,
+    head_dim: u64,
+) -> Result<Vec<f32>, String> {
+    let h = w_in.len();
+    let nkv = n_kv_heads as usize;
+    let dh = head_dim as usize;
+    let expected = nkv * dh * h * 2;
+    if w_v_bf16.len() != expected {
+        return Err(format!(
+            "analytical V bound: W_v BF16 has {} bytes, expected {expected}",
+            w_v_bf16.len()
+        ));
+    }
+    let root_h = (h as f64).sqrt();
+    let mut out = vec![0.0f32; nkv];
+    for (g, slot) in out.iter_mut().enumerate() {
+        let mut head_max = 0.0f64;
+        for c in 0..dh {
+            let row = g * dh + c;
+            let row_bytes = &w_v_bf16[row * h * 2..(row + 1) * h * 2];
+            let mut sum_sq = 0.0f64;
+            for (j, chunk) in row_bytes.chunks_exact(2).enumerate() {
+                let wv = crate::fp8::bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])) as f64;
+                let prod = wv * (w_in[j] as f64);
+                sum_sq += prod * prod;
+            }
+            head_max = head_max.max(sum_sq.sqrt() * root_h);
+        }
+        *slot = head_max as f32;
+    }
+    Ok(out)
+}
+
+/// Deterministic Cauchy-Schwarz per-head upper bound on `|V|` for a block-FP8 (`F8_E4M3`)
+/// `v_proj.weight` with block scale tensor `scales` of shape `[ceil(rows/br), ceil(cols/bc)]`.
+pub fn analytical_v_bounds_block_fp8(
+    w_in: &[f32],
+    w_v_fp8: &[u8],
+    scales: &[f32],
+    n_kv_heads: u64,
+    head_dim: u64,
+    block_rows: usize,
+    block_cols: usize,
+) -> Result<Vec<f32>, String> {
+    let h = w_in.len();
+    let nkv = n_kv_heads as usize;
+    let dh = head_dim as usize;
+    let rows = nkv * dh;
+    if w_v_fp8.len() != rows * h {
+        return Err(format!(
+            "analytical V bound: W_v FP8 has {} bytes, expected {}",
+            w_v_fp8.len(),
+            rows * h
+        ));
+    }
+    let sb_r = rows.div_ceil(block_rows);
+    let sb_c = h.div_ceil(block_cols);
+    if scales.len() != sb_r * sb_c {
+        return Err(format!(
+            "analytical V bound: W_v scales has {} entries, expected {}x{}",
+            scales.len(),
+            sb_r,
+            sb_c
+        ));
+    }
+    let root_h = (h as f64).sqrt();
+    let mut out = vec![0.0f32; nkv];
+    for (g, slot) in out.iter_mut().enumerate() {
+        let mut head_max = 0.0f64;
+        for c in 0..dh {
+            let row = g * dh + c;
+            let br = row / block_rows;
+            let row_codes = &w_v_fp8[row * h..(row + 1) * h];
+            let mut sum_sq = 0.0f64;
+            for (j, &code) in row_codes.iter().enumerate() {
+                let sc = scales[br * sb_c + j / block_cols] as f64;
+                let wv = (crate::fp8::e4m3_to_f32(code) as f64) * sc;
+                let prod = wv * (w_in[j] as f64);
+                sum_sq += prod * prod;
+            }
+            head_max = head_max.max(sum_sq.sqrt() * root_h);
+        }
+        *slot = head_max as f32;
+    }
+    Ok(out)
 }
 
 /// Largest |x| of a run of BF16 values.
@@ -217,9 +481,9 @@ impl Qwen3Engine {
 
     fn kv_measure_into(&mut self, cal: &mut KvCalibration, rows: u64) -> Result<(), String> {
         let nkv = self.spec.n_kv_heads as usize;
-        // a calibration load reads BF16 caches (`resolve` refuses FP8 K/V on one)
+        // a calibration load reads BF16 caches (`resolve` refuses compressed K/V on one)
         let dt = trunk_dtype(&self.spec);
-        if kv_is_fp8(dt) {
+        if kv_uses_fp8_qk(dt) {
             return Err("the K/V read-back measures BF16 caches only".into());
         }
         // one {head_dim, C} batch of one kv head
@@ -499,5 +763,171 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn k8v4_graphs_carry_asymmetric_v_and_v4dq_and_combine_k8v4() {
+        let (b, f, k4) = (
+            spec_27b(KvDtype::KvBf16),
+            spec_27b(KvDtype::KvFp8),
+            spec_27b(KvDtype::KvK8v4),
+        );
+        // Both single-group (8192 = 2 chunks) and multi-group (32768 = 8 chunks) decode & verify
+        for (ctx, nch) in [(8192u64, 2u64), (32768u64, 8u64)] {
+            for (gb16, gb8, gbk4) in [
+                (
+                    build_decode_step_graph(&b, ctx, nch, &[]),
+                    build_decode_step_graph(&f, ctx, nch, &[]),
+                    build_decode_step_graph(&k4, ctx, nch, &[]),
+                ),
+                (
+                    spec::build_spec_step_graph(&b, ctx, nch, 8, 8, None, &[]),
+                    spec::build_spec_step_graph(&f, ctx, nch, 8, 8, None, &[]),
+                    spec::build_spec_step_graph(&k4, ctx, nch, 8, 8, None, &[]),
+                ),
+            ] {
+                let batch = 4 * nch;
+                let (kdt, kdims, kbytes) = tensor(&gbk4, "L3_kcache").unwrap();
+                assert_eq!((kdt, kdims), (SynDataType::Fp8_143, vec![256, KV_CHUNK, batch]));
+                let (vdt, vdims, vbytes) = tensor(&gbk4, "L3_vcache").unwrap();
+                assert_eq!((vdt, vdims), (SynDataType::Uint8, vec![128, KV_CHUNK, batch]));
+                let (sdt, sdims, sbytes) = tensor(&gbk4, "L3_vscale").unwrap();
+                assert_eq!((sdt, sdims), (SynDataType::Bf16, vec![4, KV_CHUNK, batch]));
+                assert_eq!(kbytes * 2, tensor(&gb16, "L3_kcache").unwrap().2);
+                assert_eq!(vbytes * 4, tensor(&gb16, "L3_vcache").unwrap().2);
+                // 392 B/pos/head vs 512 fp8 / 1024 bf16
+                let total_k4 = kbytes + vbytes + sbytes;
+                let total_f8 = tensor(&gb8, "L3_kcache").unwrap().2
+                    + tensor(&gb8, "L3_vcache").unwrap().2;
+                assert_eq!(total_k4 * 512, total_f8 * 392);
+                assert!(tensor(&gbk4, "L3_kv8").is_some());
+                assert!(is_kv_tensor("L3_vscale"));
+                let views = gbk4.node_io_views();
+                assert!(views.iter().any(|n| n.guid == "gaudium_attn_v4dq"));
+                assert!(views.iter().any(|n| n.guid == "gaudium_attn_combine_k8v4"));
+                assert!(views
+                    .iter()
+                    .filter(|n| n.guid == "gaudium_attn_prep" && n.name == "L3_attn_prep")
+                    .all(|n| n.outputs.len() == 4 && n.inputs.len() == 9));
+                // P stays BF16 so PV GEMM runs in BF16 after v4dq
+                for n in views.iter().filter(|n| n.guid == "gaudium_attn_softmax_chunk") {
+                    assert!(n.inputs.last().is_some_and(|t| t.name.ends_with("_kv8")));
+                }
+                assert_ne!(gbk4.fingerprint("d"), gb8.fingerprint("d"));
+            }
+        }
+        // Prefill tiles (plain and chunk-grouped fast-exp)
+        let form = TileForm::resolve(&PrefillOpts::default(), &k4);
+        assert_eq!(form.s16, 0);
+        assert_eq!(form.tile_candidates(&k4), &[256]);
+        assert!(form.extra_elfs(&k4).contains(&"GAUDIUM_ACOMB_PAIR_K8V4_ELF"));
+        for tf in [TileForm::PLAIN, form] {
+            let att = build_attn_tile_graph(&k4, 256, 262144, 64, &tf, &[], &[]);
+            assert_eq!(tensor(&att, "L_kcache").unwrap().0, SynDataType::Fp8_143);
+            assert_eq!(tensor(&att, "L_vcache").unwrap().0, SynDataType::Uint8);
+            assert_eq!(tensor(&att, "L_vscale").unwrap().0, SynDataType::Bf16);
+            assert!(att.node_io_views().iter().any(|n| n.guid == "gaudium_attn_v4dq"));
+            assert!(att
+                .node_io_views()
+                .iter()
+                .any(|n| n.guid == "gaudium_attn_combine_k8v4"));
+        }
+        // k8v4 shares BF16 W_v lane256 order and 128-row VPERM block
+        assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvK8v4), 128);
+        for c in 0..256u64 {
+            assert_eq!(
+                crate::verified::kv_wv_row(c, 256, KvDtype::KvK8v4),
+                crate::verified::kv_wv_row(c, 256, KvDtype::KvBf16)
+            );
+        }
+    }
+
+    #[test]
+    fn analytical_cauchy_schwarz_v_bounds_and_qk_only_tables() {
+        // 2 heads x head_dim=2, hid=4: check exact Cauchy-Schwarz bound sqrt(H) * ||W_v * w_in||_2
+        let hid = 4usize;
+        let dh = 2usize;
+        let nkv = 2usize;
+        let w_in: Vec<f32> = vec![1.0, 2.0, 0.5, 0.0];
+        let to_bf16 = |xs: &[f32]| -> Vec<u8> {
+            xs.iter()
+                .flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        // Row 0 (head 0): [3, 0, 0, 0] -> w_in*row = [3, 0, 0, 0], norm=3, *sqrt(4)=6
+        // Row 1 (head 0): [0, 4, 0, 0] -> w_in*row = [0, 8, 0, 0], norm=8, *sqrt(4)=16 -> head 0 = 16
+        // Row 2 (head 1): [0, 0, 4, 0] -> w_in*row = [0, 0, 2, 0], norm=2, *sqrt(4)=4
+        // Row 3 (head 1): [0, 0, 0, 10] -> w_in*row = [0, 0, 0, 0], norm=0 -> head 1 = 4
+        let wv_bf16 = to_bf16(&[
+            3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 10.0,
+        ]);
+        let bounds = analytical_v_bounds_bf16(&w_in, &wv_bf16, nkv as u64, dh as u64).unwrap();
+        assert_eq!(bounds.len(), 2);
+        assert!((bounds[0] - 16.0).abs() < 1e-4, "got {}", bounds[0]);
+        assert!((bounds[1] - 4.0).abs() < 1e-4, "got {}", bounds[1]);
+
+        // Q/K-only table for k8v4: V & P multipliers must be 1.0, Q/K multipliers finite & positive
+        let s = spec_27b(KvDtype::KvK8v4);
+        let ones: Vec<u8> = vec![1.0f32; 256]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tb = table_bytes_qk_only(&s, 3, &ones, &ones).unwrap();
+        assert_eq!(tb.len(), (KV8_TABLE_LEN * 4) as usize);
+        let vals: Vec<f32> = tb
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for g in 0..4 {
+            assert!(vals[g] > 0.0 && vals[g].is_finite());
+            assert!(vals[4 + g] > 0.0 && vals[4 + g].is_finite());
+            assert_eq!(vals[8 + g], 1.0);
+            assert_eq!(vals[12 + g], 1.0);
+        }
+        assert!(vals[16] > 0.0 && vals[16].is_finite());
+        assert_eq!(vals[17], 1.0);
+    }
+
+    #[test]
+    fn k8v4_per_lane_kv_bytes_and_scale_flag_handling() {
+        use crate::core::kv_cache::{k_row_bytes, v_code_row_bytes, v_scale_row_bytes};
+
+        const GIB: u64 = 1 << 30;
+        let n_attn = 16u64;
+        let n_kv = 4u64;
+        let dh = 256u64;
+        let lane_bytes = |ctx: u64, d: KvDtype| -> u64 {
+            let k = n_attn * ctx * k_row_bytes(n_kv, dh, d);
+            let vc = n_attn * ctx * v_code_row_bytes(n_kv, dh, d);
+            let vs = n_attn * ctx * v_scale_row_bytes(n_kv, dh, d);
+            k + vc + vs
+        };
+
+        // 128K context per lane: 8.00 GiB (bf16), 4.00 GiB (fp8), 3.0625 GiB (k8v4)
+        let b128 = lane_bytes(131_072, KvDtype::KvBf16);
+        let f128 = lane_bytes(131_072, KvDtype::KvFp8);
+        let k128 = lane_bytes(131_072, KvDtype::KvK8v4);
+        assert_eq!(b128, 8 * GIB);
+        assert_eq!(f128, 4 * GIB);
+        assert_eq!(k128 * 512, f128 * 392);
+
+        // 256K context per lane: 16.00 GiB (bf16), 8.00 GiB (fp8), 6.125 GiB (k8v4)
+        let b256 = lane_bytes(262_144, KvDtype::KvBf16);
+        let f256 = lane_bytes(262_144, KvDtype::KvFp8);
+        let k256 = lane_bytes(262_144, KvDtype::KvK8v4);
+        assert_eq!(b256, 16 * GIB);
+        assert_eq!(f256, 8 * GIB);
+        assert_eq!(k256, 2 * k128);
+
+        // --kv-cache k8v4 refuses an explicit --kv-scales <file>, accepts omitted or "auto"
+        let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
+        cfg.kv_dtype = KvDtype::KvK8v4;
+        let mut s = spec_27b(KvDtype::KvBf16);
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::QkOnly))));
+        cfg.kv_scales = Some(PathBuf::from("auto"));
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::QkOnly))));
+        cfg.kv_scales = Some(PathBuf::from("/tmp/explicit_kv_scales.txt"));
+        let err = resolve(&cfg, &mut s).unwrap_err();
+        assert!(err.contains("--kv-scales"), "{err}");
     }
 }

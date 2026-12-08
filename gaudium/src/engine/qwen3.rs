@@ -1207,14 +1207,19 @@ pub(crate) fn append_attn_core_slots(
     // [kv8] the cache dtype of this layer (q block, caches and P) and its scale table (the
     // layer's, shared by every slot)
     let kv = kv8::AttnKv::of(gb, spec, wpfx);
-    let mut st: Vec<(TensorId, TensorId, TensorId)> = Vec::with_capacity(slots.len());
+    let g_acomb = kv.combine_guid(g_acomb);
+    let mut st: Vec<(TensorId, TensorId, TensorId, Option<TensorId>)> =
+        Vec::with_capacity(slots.len());
     for sl in slots {
         let (spfx, r) = (&sl.spfx, gq * sl.t);
         let qb = gb.add_persistent_tensor(format!("{spfx}qb"), kv.dt, &[dh, r, b]);
         let kcache =
             gb.add_persistent_tensor(format!("{spfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
-        let vcache =
-            gb.add_persistent_tensor(format!("{spfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
+        let vcache = gb.add_persistent_tensor(
+            format!("{spfx}vcache"),
+            kv.v_dt,
+            &[kv.v_dim0(dh), KV_CHUNK, b],
+        );
         // The prep kernel writes the rows of this step; the earlier rows are the context. The
         // graph compiler takes the buffer of a persistent tensor a node writes as free until
         // that node runs, and would place the scores and probabilities of an earlier layer
@@ -1222,15 +1227,30 @@ pub(crate) fn append_attn_core_slots(
         // compiles with that reuse off (`gc_reuse_off`).
         gb.mark_kept(kcache);
         gb.mark_kept(vcache);
+        let vscale = if kv.is_k8v4() {
+            let vs = gb.add_persistent_tensor(
+                format!("{spfx}vscale"),
+                SynDataType::Bf16,
+                &[kv.v_scale_dim0(dh), KV_CHUNK, b],
+            );
+            gb.mark_kept(vs);
+            Some(vs)
+        } else {
+            None
+        };
         let prep_params = u32_params(&[0u32]); // coff = 0
+        let mut prep_outs = vec![qb, kcache, vcache];
+        if let Some(vs) = vscale {
+            prep_outs.push(vs);
+        }
         gb.add_node(
             g_aprep,
             format!("{spfx}attn_prep"),
             &kv.inputs(&[sl.qg, sl.k, sl.v, qn_w, kn_w, sl.rope_c, sl.rope_s, sl.cursor]),
-            &[qb, kcache, vcache],
+            &prep_outs,
             &prep_params,
         );
-        st.push((qb, kcache, vcache));
+        st.push((qb, kcache, vcache, vscale));
     }
 
     // Split long contexts into chunk groups so MME (qk/pv) of one group overlaps TPC (softmax)
@@ -1245,7 +1265,7 @@ pub(crate) fn append_attn_core_slots(
         SynDataType::Float
     };
     let mut q_src_s: Vec<TensorId> = Vec::with_capacity(slots.len());
-    for (sl, &(qb, _, _)) in slots.iter().zip(&st) {
+    for (sl, &(qb, _, _, _)) in slots.iter().zip(&st) {
         if s16 {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
             let qs = gb.add_intermediate(format!("{spfx}qs16"), SynDataType::Bf16, &[dh, r, b]);
@@ -1266,7 +1286,7 @@ pub(crate) fn append_attn_core_slots(
     let mut cores = Vec::with_capacity(slots.len());
     if gsz.len() <= 1 {
         let mut scores_s = Vec::with_capacity(slots.len());
-        for ((sl, &qsrc), &(_, kcache, _)) in slots.iter().zip(&q_src_s).zip(&st) {
+        for ((sl, &qsrc), &(_, kcache, _, _)) in slots.iter().zip(&q_src_s).zip(&st) {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
             let scores = gb.add_intermediate(format!("{spfx}scores"), sdt, &[KV_CHUNK, r, b]);
             gb.op_batch_gemm(format!("{spfx}qk"), qsrc, kcache, scores, false, true);
@@ -1276,7 +1296,7 @@ pub(crate) fn append_attn_core_slots(
         let mut pm_s = Vec::with_capacity(slots.len());
         for (sl, &scores) in slots.iter().zip(&scores_s) {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
-            let pm = gb.add_intermediate(format!("{spfx}P"), kv.dt, &[KV_CHUNK, r, b]);
+            let pm = gb.add_intermediate(format!("{spfx}P"), kv.p_dt, &[KV_CHUNK, r, b]);
             let stats =
                 gb.add_intermediate(format!("{spfx}stats"), SynDataType::Float, &[64, 2, r, b]);
             if s16 {
@@ -1302,11 +1322,25 @@ pub(crate) fn append_attn_core_slots(
         }
 
         let mut part_s = Vec::with_capacity(slots.len());
-        for ((sl, &(_, _, vcache)), &(pm, _)) in slots.iter().zip(&st).zip(&pm_s) {
+        for ((sl, &(_, _, vcache, vscale)), &(pm, _)) in slots.iter().zip(&st).zip(&pm_s) {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
+            let v_for_pv = if let Some(vs) = vscale {
+                let vtmp =
+                    gb.add_intermediate(format!("{spfx}v4dq"), SynDataType::Bf16, &[dh, KV_CHUNK, b]);
+                gb.add_node(
+                    "gaudium_attn_v4dq",
+                    format!("{spfx}v4dq"),
+                    &[vcache, vs],
+                    &[vtmp],
+                    &[],
+                );
+                vtmp
+            } else {
+                vcache
+            };
             let ao_part =
                 gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
-            gb.op_batch_gemm(format!("{spfx}pv"), pm, vcache, ao_part, false, false);
+            gb.op_batch_gemm(format!("{spfx}pv"), pm, v_for_pv, ao_part, false, false);
             part_s.push(ao_part);
         }
 
@@ -1362,7 +1396,7 @@ pub(crate) fn append_attn_core_slots(
         }
     } else {
         let mut ao_s = Vec::with_capacity(slots.len());
-        for ((sl, &qsrc), &(_, kcache, vcache)) in slots.iter().zip(&q_src_s).zip(&st) {
+        for ((sl, &qsrc), &(_, kcache, vcache, vscale)) in slots.iter().zip(&q_src_s).zip(&st) {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
             let qv = prefill::group_views(gb, qsrc, &format!("{spfx}qb"), kv.dt, dh, r, nkv, &gsz);
             let kvw = prefill::group_views(
@@ -1379,12 +1413,24 @@ pub(crate) fn append_attn_core_slots(
                 gb,
                 vcache,
                 &format!("{spfx}vc"),
-                kv.dt,
-                dh,
+                kv.v_dt,
+                kv.v_dim0(dh),
                 KV_CHUNK,
                 nkv,
                 &gsz,
             );
+            let vsv = vscale.map(|vs| {
+                prefill::group_views(
+                    gb,
+                    vs,
+                    &format!("{spfx}vs"),
+                    SynDataType::Bf16,
+                    kv.v_scale_dim0(dh),
+                    KV_CHUNK,
+                    nkv,
+                    &gsz,
+                )
+            });
             let mut aops = Vec::with_capacity(gsz.len());
             let mut sts = Vec::with_capacity(gsz.len());
             for (g, &n) in gsz.iter().enumerate() {
@@ -1400,7 +1446,7 @@ pub(crate) fn append_attn_core_slots(
                     .expect("attn_group_token_base exceeds u32::MAX");
                 let sc = gb.add_intermediate(format!("{gp}scores"), sdt, &[KV_CHUNK, r, bg]);
                 gb.op_batch_gemm(format!("{gp}qk"), qv[g], kvw[g], sc, false, true);
-                let pg = gb.add_intermediate(format!("{gp}P"), kv.dt, &[KV_CHUNK, r, bg]);
+                let pg = gb.add_intermediate(format!("{gp}P"), kv.p_dt, &[KV_CHUNK, r, bg]);
                 let stg = gb.add_intermediate(
                     format!("{gp}stats"),
                     SynDataType::Float,
@@ -1425,12 +1471,29 @@ pub(crate) fn append_attn_core_slots(
                         &sm_params,
                     );
                 }
+                let v_for_pv = if let Some(ref sv) = vsv {
+                    let vtmp = gb.add_intermediate(
+                        format!("{gp}v4dq"),
+                        SynDataType::Bf16,
+                        &[dh, KV_CHUNK, bg],
+                    );
+                    gb.add_node(
+                        "gaudium_attn_v4dq",
+                        format!("{gp}v4dq"),
+                        &[vv[g], sv[g]],
+                        &[vtmp],
+                        &[],
+                    );
+                    vtmp
+                } else {
+                    vv[g]
+                };
                 let ag = gb.add_intermediate(
                     format!("{gp}ao_part"),
                     SynDataType::Float,
                     &[dh, r, bg],
                 );
-                gb.op_batch_gemm(format!("{gp}pv"), pg, vv[g], ag, false, false);
+                gb.op_batch_gemm(format!("{gp}pv"), pg, v_for_pv, ag, false, false);
                 aops.push(ag);
                 sts.push(stg);
             }
@@ -2152,8 +2215,11 @@ impl Qwen3Engine {
 
         // 2. Configure TPC-C kernel ELFs & Synapse GC glue BEFORE opening SynapseAI
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        if crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(&spec)) {
+        let kv_dt = crate::engine::qwen3::kv8::trunk_dtype(&spec);
+        if crate::verified::kv_is_fp8(kv_dt) {
             required_elfs.extend_from_slice(kv8::KV8_ELFS); // [kv8]
+        } else if crate::verified::kv_is_k8v4(kv_dt) {
+            required_elfs.extend_from_slice(kv8::K8V4_ELFS);
         }
         let elf_hashes = kenv.fingerprint_hashes(&required_elfs)?;
         // [prefill] the tile forms of this model; `prefill_tile` is the widest candidate until
@@ -2835,6 +2901,9 @@ impl Qwen3Engine {
                             spec.head_dim,
                             kv8::trunk_dtype(&spec),
                         ),
+                        uniform_rows: crate::core::kv_cache::has_uniform_row_layout(
+                            kv8::trunk_dtype(&spec),
+                        ),
                         tile: prefill_tile,
                         state_bytes: n_lin * (s_one_bytes + cs_one_bytes),
                         ring_bytes: match specdec.as_ref() {
@@ -3279,7 +3348,7 @@ impl Qwen3Engine {
         );
         let mut packer = WeightPacker::new(&store, &spec);
         packer.ext = Some(&ext_packer);
-        packer.kv8 = kv8_cal.as_ref().map(|(c, _)| c); // [kv8] the layers' scale tables
+        packer.kv8 = kv8_cal.as_ref(); // [kv8] the layers' scale tables
 
         // [moe] the slot cache: host store and books (its copies start after the upload)
         let mut moe_slots = match moe_plan {
@@ -3774,7 +3843,7 @@ impl Qwen3Engine {
                 .then(crate::core::kv_cache::KvCalibration::default),
             kv8_id: kv8_cal
                 .as_ref()
-                .map_or_else(|| "none".to_string(), |(c, _)| c.id()),
+                .map_or_else(|| "none".to_string(), |t| t.id()),
             prof: prof.map(prof_rt::ProfRt::new),
             lanes: lane_rt,
             pen: crate::sampler_penalty::PenaltyState::default(),
@@ -4969,6 +5038,9 @@ impl Qwen3Engine {
                             "L_vcache".to_string(),
                             self.kv_addr[&format!("L{l}_vcache")].0,
                         );
+                        if let Some(&(a, _)) = self.kv_addr.get(&format!("L{l}_vscale")) {
+                            apool.insert("L_vscale".to_string(), a);
+                        }
                         // [moe/fp8 hook] router, FP8 weight scales, site cast scales of layer l
                         crate::engine::moe::bind_ext_layer_weights(
                             &self.weights_addr,
@@ -6130,16 +6202,16 @@ impl Qwen3HbmPlan {
         if let Some(v) = vision {
             r.add_vision_tower(v);
         }
+        let trunk_kv = kv8::trunk_dtype(spec);
+        let kv_pair_b = crate::core::kv_cache::k_row_bytes(1, spec.head_dim, trunk_kv)
+            .saturating_add(crate::core::kv_cache::v_code_row_bytes(1, spec.head_dim, trunk_kv))
+            .saturating_add(crate::core::kv_cache::v_scale_row_bytes(1, spec.head_dim, trunk_kv));
         r.set_source(
             "target",
             format!(
-                "{model_name}, {} weights, {} K/V",
+                "{model_name}, {} weights, {} K/V ({kv_pair_b} B/pos/head)",
                 if spec.fp8_weights { "FP8" } else { "BF16" },
-                if crate::verified::kv_is_fp8(kv8::trunk_dtype(spec)) {
-                    "FP8"
-                } else {
-                    "BF16"
-                }
+                crate::core::kv_cache::kv_dtype_name(trunk_kv).to_ascii_uppercase(),
             ),
         );
         r.set_source(
@@ -6302,7 +6374,7 @@ fn hbm_plan_report_with(
 }
 
 fn is_kv_tensor(name: &str) -> bool {
-    name.ends_with("_kcache") || name.ends_with("_vcache")
+    name.ends_with("_kcache") || name.ends_with("_vcache") || name.ends_with("_vscale")
 }
 
 fn is_gdn_state_tensor(name: &str) -> bool {

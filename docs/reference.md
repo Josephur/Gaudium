@@ -599,12 +599,15 @@ Serve options:
                         HBM within remaining margin; default: 0,1)
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
-  --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per
-                        position, so a longer context fits; its K=0 stream is its own and
-                        the reference of its drafter; dense Qwen3.5 / 3.8 hybrids, K=0 or
-                        DSpine; needs the scale table from --kv-calibrate)
-  --kv-scales <id=file> K/V calibration of model <id> (default:
-                        <model_dir>-gaudium-pc/kv_scales.txt)
+  --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
+                        position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
+                        INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8
+                        hybrids, K=0 or DSpine; its K=0 stream is the reference of its
+                        drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present
+                        or falls back to analytical Cauchy-Schwarz bounds
+  --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
+                        analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
+                        if present, else analytical)
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
                         Only the Web UI's files, GET /health and OPTIONS go without it
   --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that
@@ -1171,13 +1174,14 @@ Generate options:
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
-  --kv-cache <d>        K/V cache: bf16 (default) or fp8 (FP8 q / K / V / P in the trunk's
-                        attention, half the K/V bytes; a precision of its own: its K=0
-                        stream is the reference of FP8-K/V speculation. Dense Qwen3.5 / 3.8
-                        hybrids, K=0 or DSpine; needs the table from --kv-calibrate;
-                        its prefill runs 256-row tiles)
-  --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:
-                        <model_dir>-gaudium-pc/kv_scales.txt)
+  --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
+                        bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
+                        packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense
+                        Qwen3.5 / 3.8 hybrids, K=0 or DSpine; its K=0 stream is the
+                        reference of its speculation; prefill runs 256-row tiles
+  --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
+                        calibration-free analytical Cauchy-Schwarz V bounds (default:
+                        <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
   --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and
                         Qwen4-MoE when the geometry fits, else dense), dense (one
                         masked wide MLP per layer) or routed (only the selected experts

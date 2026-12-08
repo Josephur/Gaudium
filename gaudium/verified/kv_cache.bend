@@ -123,13 +123,17 @@ def kc_fit_le(+a: Nat, +u: Nat, +c: Nat) -> {Bool.or(Nat.is_lt(u, a), Nat.is_le(
 type KvDtype is Data:
   KvBf16{}
   KvFp8{}
+  KvK8v4{}
 
-# Bytes of one cache element.
+# Bytes of one K cache element (for symmetric dtypes, also one V element; for asymmetric
+# `KvK8v4{}`, use `kv_k_row_bytes` / `kv_v_code_row_bytes` / `kv_v_scale_row_bytes`).
 def kv_elem_bytes(d: KvDtype) -> Nat:
   match d:
     case KvBf16{}:
       2n
     case KvFp8{}:
+      1n
+    case KvK8v4{}:
       1n
 
 def kv_is_fp8(d: KvDtype) -> Bool:
@@ -138,10 +142,64 @@ def kv_is_fp8(d: KvDtype) -> Bool:
       False{}
     case KvFp8{}:
       True{}
+    case KvK8v4{}:
+      False{}
 
-# Bytes of one position of one layer's K (or V) cache: `heads` rows of `width` elements.
+def kv_is_k8v4(d: KvDtype) -> Bool:
+  match d:
+    case KvBf16{}:
+      False{}
+    case KvFp8{}:
+      False{}
+    case KvK8v4{}:
+      True{}
+
+# Whether the attention layer runs FP8 Q/K GEMMs and carries a per-layer Q/K scale table.
+def kv_uses_fp8_qk(d: KvDtype) -> Bool:
+  match d:
+    case KvBf16{}:
+      False{}
+    case KvFp8{}:
+      True{}
+    case KvK8v4{}:
+      True{}
+
+# Bytes of one position of one layer's K (or symmetric V) cache: `heads` rows of `width` elements.
 def kv_row_bytes(+heads: Nat, +width: Nat, d: KvDtype) -> Nat:
   Nat.mul(Nat.mul(heads, width), kv_elem_bytes(d))
+
+# Asymmetric per-position cache bytes: K cache row, V code row, V scale row, V total, and K+V pair.
+def kv_k_row_bytes(+heads: Nat, +width: Nat, d: KvDtype) -> Nat:
+  match d:
+    case KvBf16{}:
+      Nat.mul(Nat.mul(heads, width), 2n)
+    case KvFp8{}:
+      Nat.mul(heads, width)
+    case KvK8v4{}:
+      Nat.mul(heads, width)
+
+def kv_v_code_row_bytes(+heads: Nat, +width: Nat, d: KvDtype) -> Nat:
+  match d:
+    case KvBf16{}:
+      Nat.mul(Nat.mul(heads, width), 2n)
+    case KvFp8{}:
+      Nat.mul(heads, width)
+    case KvK8v4{}:
+      Nat.mul(heads, Nat.div(width, 2n))
+
+def kv_v_scale_row_bytes(+heads: Nat, +width: Nat, +group_size: Nat, +scale_bytes: Nat, d: KvDtype) -> Nat:
+  match d:
+    case KvBf16{}:
+      0n
+    case KvFp8{}:
+      0n
+    case KvK8v4{}:
+      Nat.mul(Nat.mul(heads, Nat.div(width, group_size)), scale_bytes)
+
+# Whether every K/V cache buffer of dtype `d` shares one uniform row width (so a single-width
+# layout such as prefix parking can cover every buffer safely).
+def kv_uniform_row_layout(d: KvDtype) -> Bool:
+  Bool.not(kv_is_k8v4(d))
 
 # The dtype of one attention cache. Only a cache whose graphs have the FP8 attention kernels and
 # a scale table (`fp8_reader`: today the trunk's) takes the configured dtype; every other one (an
@@ -153,56 +211,67 @@ def kv_layer_dtype(fp8_reader: Bool, cfg: KvDtype) -> KvDtype:
     case False{}:
       KvBf16{}
 
-# Whether an engine takes a load's K/V setting: BF16 always, FP8 only an engine whose graphs have
-# the FP8 attention kernels and scale tables (`fp8_attention`: today the Qwen3.5 / 3.8 engine's).
-# Any other engine refuses an FP8 setting instead of running BF16 caches under it.
+# Whether an engine takes a load's K/V setting: BF16 always, FP8 / k8v4 only an engine whose graphs
+# have the FP8 attention kernels and scale tables (`fp8_attention`: today the Qwen3.5 / 3.8 engine's).
+# Any other engine refuses a compressed KV setting instead of running BF16 caches under it.
 def kv_setting_taken(fp8_attention: Bool, cfg: KvDtype) -> Bool:
   match fp8_attention:
     case True{}:
       True{}
     case False{}:
-      Bool.not(kv_is_fp8(cfg))
+      Bool.not(kv_uses_fp8_qk(cfg))
 
-# Rows of the blocks a cache's V rows are permuted in: the BF16 caches inside 128-row blocks (the
-# softmax's interleaving BF16 conversion of P), the FP8 caches inside 256-row blocks (one FP8
-# vector of P per 256 positions). A copy of whole rows ranges (the host-RAM tier) moves whole
-# blocks, or V rows of neighbouring ranges mix.
+# Whether an engine with `fp8_attention` and `k8v4_attention` kernel capabilities accepts `cfg`.
+# Distinguishes engines with FP8 KV only (e.g. Inkling 2) from engines with k8v4 kernels as well.
+def kv_engine_setting_taken(fp8_attention: Bool, k8v4_attention: Bool, +cfg: KvDtype) -> Bool:
+  Bool.and(kv_setting_taken(fp8_attention, cfg), Bool.or(Bool.not(kv_is_k8v4(cfg)), k8v4_attention))
+
+# Rows of the blocks a cache's V rows are permuted in: BF16 and k8v4 (BF16 P softmax) inside
+# 128-row blocks, FP8 inside 256-row blocks (one FP8 vector of P per 256 positions). A copy of
+# whole row ranges (the host-RAM tier) moves whole blocks, or V rows of neighbouring ranges mix.
 def kv_vperm_rows(d: KvDtype) -> Nat:
   match d:
     case KvBf16{}:
       128n
     case KvFp8{}:
       256n
+    case KvK8v4{}:
+      128n
 
 # Reference, written plainly from the kernels and not tuned: the rows of one block of the attention
-# kernels' V-row permutation. `VPERM` (every BF16 kernel that writes or reads V) keeps a row inside
-# its 128-row block, `VPERM8` (`attn_prep_gaudi2.c`, `kv_commit_gaudi2.c`) inside its 256-row block.
-# Only a kernel change moves these numbers.
+# kernels' V-row permutation. `VPERM` (every BF16-P kernel that writes or reads V, including k8v4)
+# keeps a row inside its 128-row block, `VPERM8` (`attn_prep_gaudi2.c`, `kv_commit_gaudi2.c`)
+# inside its 256-row block. Only a kernel change moves these numbers.
 def kv_kernel_vperm_block(d: KvDtype) -> Nat:
   match d:
     case KvBf16{}:
       128n
     case KvFp8{}:
       256n
+    case KvK8v4{}:
+      128n
 
 # Whether a prefill tile whose form asks for the half-width core (`asked`: BF16 scores and the
 # core's own V relayout of a BF16 cache) builds it on a cache of dtype `d`. The core reads BF16
-# caches only, so a tile on an FP8 cache builds the full-width core instead.
+# caches only, so a tile on an FP8 or k8v4 cache builds the full-width core instead.
 def kv_half_core_taken(asked: Bool, d: KvDtype) -> Bool:
   match d:
     case KvBf16{}:
       asked
     case KvFp8{}:
       False{}
+    case KvK8v4{}:
+      False{}
 
 # The rows a prefill tile asked for with `rows` rows (an explicit width or a candidate) takes on a
-# trunk cache of dtype `d`: a BF16 cache as asked, an FP8 cache at most `fp8_max` rows (the widest
-# FP8 attention tile measured correct on the card, a parameter of the rule).
+# trunk cache of dtype `d`: a BF16 cache as asked, a compressed cache at most `fp8_max` rows.
 def kv_tile_rows(+rows: Nat, d: KvDtype, +fp8_max: Nat) -> Nat:
   match d:
     case KvBf16{}:
       rows
     case KvFp8{}:
+      Nat.min(rows, fp8_max)
+    case KvK8v4{}:
       Nat.min(rows, fp8_max)
 
 # ============================================================================
@@ -305,6 +374,79 @@ def kv8_refusal(calibrating: Bool, family: Bool, shape: Bool, decode: Bool) -> K
 # decode form it serves (`kv8_decode_ok`) decide.
 def kv8_load_check(kv_cal: Bool, act_cal: Bool, moe: Bool, +n_linear: Nat, +head_dim: Nat, +nkv: Nat, +row: Nat, +slots: Nat, f: KvDecode) -> Kv8Refusal:
   kv8_refusal(Bool.or(kv_cal, act_cal), kv8_family_ok(moe, n_linear), kv8_shape_ok(head_dim, nkv, row, slots), kv8_decode_ok(f))
+
+# Structural packing & alignment check for `k8v4` (packed 4-bit V codes + per-group V scales +
+# chunk-major VPERM blocks): even head_dim, exact scale-group partition, and chunk_rows a positive
+# multiple of vperm_block.
+def kv_k8v4_pack_ok(+head_dim: Nat, +group_size: Nat, +chunk_rows: Nat, +vperm_block: Nat) -> Bool:
+  Bool.and(
+    Bool.and(Nat.is_gt(head_dim, 0n), Nat.is_eq(Nat.mod(head_dim, 2n), 0n)),
+    Bool.and(
+      Bool.and(Nat.is_gt(group_size, 0n), Nat.is_eq(Nat.mod(head_dim, group_size), 0n)),
+      Bool.and(
+        Bool.and(Nat.is_gt(vperm_block, 0n), Nat.is_gt(chunk_rows, 0n)),
+        Nat.is_eq(Nat.mod(chunk_rows, vperm_block), 0n)
+      )
+    )
+  )
+
+# Decode forms supported by `k8v4`: plain K=0 decode (including parallel lanes) and validated
+# chain verify (DSpine, oracle chain). Draft-tree verify, DFlash2, MTP, and assistant drafters
+# (mapped to `KdTree` / `KdOther` by `decode_form`) are refused cleanly with `KrDecode`.
+def kv_k8v4_decode_ok(f: KvDecode) -> Bool:
+  match f:
+    case KdPlain{}:
+      True{}
+    case KdChain{}:
+      True{}
+    case KdTree{}:
+      False{}
+    case KdOther{}:
+      False{}
+
+# Load gate for `k8v4`: refuses calibration loads, unsupported families, invalid head/pack shapes,
+# and unvalidated decode forms.
+def kv_k8v4_load_check(
+  kv_cal: Bool,
+  act_cal: Bool,
+  moe: Bool,
+  +n_linear: Nat,
+  +head_dim: Nat,
+  +nkv: Nat,
+  +row: Nat,
+  +slots: Nat,
+  +group_size: Nat,
+  +chunk_rows: Nat,
+  +vperm_block: Nat,
+  f: KvDecode
+) -> Kv8Refusal:
+  kv8_refusal(
+    Bool.or(kv_cal, act_cal),
+    kv8_family_ok(moe, n_linear),
+    Bool.and(kv8_shape_ok(head_dim, nkv, row, slots), kv_k8v4_pack_ok(head_dim, group_size, chunk_rows, vperm_block)),
+    kv_k8v4_decode_ok(f)
+  )
+
+# Source of V scale bounds for FP8 KV (`--kv-cache fp8`): an explicit or present calibration file,
+# or deterministic calibration-free analytical Cauchy-Schwarz bounds from the model weights.
+type KvScaleMode is Data:
+  KsFile{}
+  KsAnalytical{}
+
+def kv_scale_mode_select(explicit_file: Bool, force_auto: Bool, default_exists: Bool) -> KvScaleMode:
+  match explicit_file:
+    case True{}:
+      KsFile{}
+    case False{}:
+      match force_auto:
+        case True{}:
+          KsAnalytical{}
+        case False{}:
+          match default_exists:
+            case True{}:
+              KsFile{}
+            case False{}:
+              KsAnalytical{}
 
 # The load takes FP8 K/V.
 def kv8_load_taken(r: Kv8Refusal) -> Bool:
@@ -468,6 +610,8 @@ def kv_wv_row_if(+c: Nat, narrow: Bool, d: KvDtype) -> Nat:
       T.lane256(c)
     case False{} KvFp8{}:
       T.kv8_vpos(T.lane256(c))
+    case False{} KvK8v4{}:
+      T.lane256(c)
 
 def kv_wv_row(+c: Nat, +head_dim: Nat, d: KvDtype) -> Nat:
   kv_wv_row_if(c, Nat.is_eq(head_dim, 128n), d)
@@ -486,6 +630,7 @@ def kv_elem_nonzero(d):
   match d:
     case KvBf16{}: {==}
     case KvFp8{}: {==}
+    case KvK8v4{}: {==}
 
 # promise: an FP8 cache position never takes more bytes than the same position in BF16
 # harm: the host-RAM tier would hold FP8 entries larger than the BF16 ones they replace
@@ -619,6 +764,7 @@ def kv_half_core_only_asked(d):
   match d:
     case KvBf16{}: {==}
     case KvFp8{}: {==}
+    case KvK8v4{}: {==}
 
 # promise: a prefill tile on an FP8 cache never has more rows than the widest FP8 tile measured correct
 # harm: a wider FP8 attention tile, measured to give NaN rows past one cache chunk, would prefill wrong K/V and hidden states
@@ -644,6 +790,8 @@ def kv_tile_rows_not_wider(t, d, m):
       L.nat_le_refl(t)
     case KvFp8{}:
       kc_min_le_l(t, m)
+    case KvK8v4{}:
+      kc_min_le_l(t, m)
 
 # promise: a prefill tile asked for with at least one row keeps at least one row on either cache dtype, whenever the FP8 bound allows one
 # harm: a tile of zero rows would never advance through the prompt, and its prefill would hang or compile an empty graph
@@ -657,6 +805,7 @@ def kv_tile_rows_nonzero(t, d, m):
   match d:
     case KvBf16{}: {==}
     case KvFp8{}: {==}
+    case KvK8v4{}: {==}
 
 # promise: a calibration load, of the K/V maxima or of the activation scales, never takes FP8 K/V
 # harm: a calibration would measure through the FP8 attention, the K/V maxima already clipped by the multipliers they are meant to choose
@@ -1035,6 +1184,8 @@ def kv_wv_row_in_head_256(c, d, ok):
       kc_lane256_lt(c, ok)
     case KvFp8{}:
       kc_vpos_lt(T.lane256(c), kc_lane256_lt(c, ok))
+    case KvK8v4{}:
+      kc_lane256_lt(c, ok)
 
 # promise: every channel of a 128-channel head lands on a row of that head in its V projection
 # harm: a V channel would be packed outside its head, over another head's rows or past the weight
@@ -1049,6 +1200,8 @@ def kv_wv_row_in_head_128(c, d, ok):
     case KvBf16{}:
       kc_lane128_lt(c)
     case KvFp8{}:
+      kc_lane128_lt(c)
+    case KvK8v4{}:
       kc_lane128_lt(c)
 
 # promise: two channels of a 256-channel head never land on the same row of its V projection
@@ -1068,6 +1221,8 @@ def kv_wv_rows_distinct_256(a, b, d, ha, hb, e):
       kc_lane256_inj(a, b, e)
     case KvFp8{}:
       kc_lane256_inj(a, b, kc_vpos_inj(T.lane256(a), T.lane256(b), e))
+    case KvK8v4{}:
+      kc_lane256_inj(a, b, e)
 
 # promise: two channels of a 128-channel head never land on the same row of its V projection
 # harm: one V channel would overwrite another in the packed weight, and the attention output would lose it
@@ -1085,6 +1240,8 @@ def kv_wv_rows_distinct_128(a, b, d, ha, hb, e):
     case KvBf16{}:
       kc_lane128_distinct(a, b, ha, hb, e)
     case KvFp8{}:
+      kc_lane128_distinct(a, b, ha, hb, e)
+    case KvK8v4{}:
       kc_lane128_distinct(a, b, ha, hb, e)
 
 # ============================================================================
@@ -1330,6 +1487,7 @@ def kv_vperm_rows_positive(d):
   match d:
     case KvBf16{}: {==}
     case KvFp8{}: {==}
+    case KvK8v4{}: {==}
 
 # The host-RAM tier copies whole `kv_vperm_rows(d)` row blocks (`RowLayout::with_block`), so a
 # block must hold whole kernel permutation blocks, or one kernel block's permuted V rows are split
@@ -1344,3 +1502,561 @@ def kv_vperm_rows_whole_kernel_blocks(d):
   match d:
     case KvBf16{}: {==}
     case KvFp8{}: {==}
+    case KvK8v4{}: {==}
+
+# ============================================================================
+# 10. Asymmetric k8v4 sizing, packing alignment, capabilities, and scale selection
+# ============================================================================
+
+# Helper lemmas for k8v4 laws (erased before Rust codegen).
+
+def kc_le_mul2(+q: Nat) -> {Nat.is_le(q, Nat.mul(q, 2n)) == True{} : Bool}:
+  %L.nat_mul_comm(2n, q) : {Nat.is_le(q, _) == True{} : Bool}
+  L.nat_add_le_r(q, Nat.add(q, 0n))
+
+def kc_div2_le(+w: Nat) -> {Nat.is_le(Nat.div(w, 2n), w) == True{} : Bool}:
+  L.nat_le_trans(Nat.div(w, 2n), Nat.mul(Nat.div(w, 2n), 2n), w, kc_le_mul2(Nat.div(w, 2n)), L.nat_align_down_le(w, 1n))
+
+def kc_mod_nz_false(+a: Nat, +r: Nat, +b: Nat, h: {Nat.mod(a, b) == 1n+r : Nat}) -> {Nat.is_eq(Nat.mod(a, b), 0n) == False{} : Bool}:
+  %Equal.sym(Nat, Nat.mod(a, b), 1n+r, h) : {Nat.is_eq(_, 0n) == False{} : Bool}
+  {==}
+
+def kc_and_l_false(+a: Bool, +b: Bool, h: {a == False{} : Bool}) -> {Bool.and(a, b) == False{} : Bool}:
+  match a:
+    case True{}:
+      L.bool_absurd_tf({Bool.and(True{}, b) == False{} : Bool}, h)
+    case False{}:
+      {==}
+
+def kc_and_r_false(+a: Bool, +b: Bool, h: {b == False{} : Bool}) -> {Bool.and(a, b) == False{} : Bool}:
+  match a:
+    case True{}:
+      h
+    case False{}:
+      {==}
+
+def kc_gate_shape_l(+c: Bool, +fa: Bool, +sh1: Bool, +sh2: Bool, +dc: Bool) -> {Bool.and(kv8_load_taken(kv8_refusal(c, fa, Bool.and(sh1, sh2), dc)), Bool.not(sh1)) == False{} : Bool}:
+  match sh1:
+    case True{}:
+      kc_and_false_r(kv8_load_taken(kv8_refusal(c, fa, Bool.and(True{}, sh2), dc)))
+    case False{}:
+      kc_gate_shape(c, fa, False{}, dc)
+
+def kc_gate_shape_r(+c: Bool, +fa: Bool, +sh1: Bool, +sh2: Bool, +dc: Bool) -> {Bool.and(kv8_load_taken(kv8_refusal(c, fa, Bool.and(sh1, sh2), dc)), Bool.not(sh2)) == False{} : Bool}:
+  match sh2:
+    case True{}:
+      kc_and_false_r(kv8_load_taken(kv8_refusal(c, fa, Bool.and(sh1, True{}), dc)))
+    case False{}:
+      %Equal.sym(Bool, Bool.and(sh1, False{}), False{}, kc_and_false_r(sh1)) : {Bool.and(kv8_load_taken(kv8_refusal(c, fa, _, dc)), True{}) == False{} : Bool}
+      kc_gate_shape(c, fa, False{}, dc)
+
+def kc_eq_true_of_eq(+a: Nat, +b: Nat, h: {a == b : Nat}) -> {Nat.is_eq(a, b) == True{} : Bool}:
+  %Equal.sym(Nat, a, b, h) : {Nat.is_eq(_, b) == True{} : Bool}
+  G.g_nat_eq_refl(b)
+
+def kc_not_eq_refl(+x: Nat) -> {Bool.not(Nat.is_eq(x, x)) == False{} : Bool}:
+  %Equal.sym(Bool, Nat.is_eq(x, x), True{}, G.g_nat_eq_refl(x)) : {Bool.not(_) == False{} : Bool}
+  {==}
+
+# promise: an engine without FP8 attention kernels takes no cache dtype that requires FP8 Q/K
+# catches: kv_setting_taken accepts KvK8v4 when fp8_attention is False
+law kv_setting_needs_fp8_attention:
+  for +d: KvDtype
+  {Bool.and(kv_setting_taken(False{}, d), kv_uses_fp8_qk(d)) == False{} : Bool}
+
+def kv_setting_needs_fp8_attention(d):
+  match d:
+    case KvBf16{}: {==}
+    case KvFp8{}: {==}
+    case KvK8v4{}: {==}
+
+# promise: an engine without k8v4 kernels never takes a k8v4 K/V setting even when it supports FP8 attention
+# catches: kv_engine_setting_taken ignores k8v4_attention and returns kv_setting_taken(fp8_attention, cfg)
+law kv_engine_refuses_k8v4_without_k8v4_kernels:
+  for +fp8: Bool
+  {kv_engine_setting_taken(fp8, False{}, KvK8v4{}) == False{} : Bool}
+
+def kv_engine_refuses_k8v4_without_k8v4_kernels(fp8):
+  match fp8:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: an engine without FP8 attention kernels never takes any FP8-Q/K cache dtype even if k8v4_attention is True
+# catches: kv_engine_setting_taken accepts KvK8v4 or KvFp8 when fp8_attention is False
+law kv_engine_refuses_fp8_qk_without_fp8_kernels:
+  for +k8v4: Bool
+  for +d: KvDtype
+  {Bool.and(kv_engine_setting_taken(False{}, k8v4, d), kv_uses_fp8_qk(d)) == False{} : Bool}
+
+def kv_engine_refuses_fp8_qk_without_fp8_kernels(k8v4, d):
+  match d:
+    case KvBf16{}: {==}
+    case KvFp8{}: {==}
+    case KvK8v4{}: {==}
+
+# promise: every engine accepts BF16 K/V regardless of its FP8 or k8v4 kernel capabilities
+# catches: kv_engine_setting_taken rejects KvBf16 when k8v4_attention is False
+law kv_engine_always_accepts_bf16:
+  for +fp8: Bool
+  for +k8v4: Bool
+  {kv_engine_setting_taken(fp8, k8v4, KvBf16{}) == True{} : Bool}
+
+def kv_engine_always_accepts_bf16(fp8, k8v4):
+  match fp8:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: any cache dtype classified as k8v4 uses FP8 Q/K and is disjoint from symmetric FP8 K/V
+# catches: kv_is_k8v4 returns True for KvBf16 or KvFp8
+law kv_k8v4_is_fp8_qk_not_fp8_v:
+  for +d: KvDtype
+  {Bool.and(kv_is_k8v4(d), Bool.or(Bool.not(kv_uses_fp8_qk(d)), kv_is_fp8(d))) == False{} : Bool}
+
+def kv_k8v4_is_fp8_qk_not_fp8_v(d):
+  match d:
+    case KvBf16{}: {==}
+    case KvFp8{}: {==}
+    case KvK8v4{}: {==}
+
+# promise: any cache dtype classified as symmetric FP8 uses FP8 Q/K and has a uniform row layout
+# catches: kv_is_fp8 returns True for KvBf16 or KvK8v4
+law kv_fp8_is_uniform_fp8_qk:
+  for +d: KvDtype
+  {Bool.and(kv_is_fp8(d), Bool.or(Bool.not(kv_uses_fp8_qk(d)), Bool.not(kv_uniform_row_layout(d)))) == False{} : Bool}
+
+def kv_fp8_is_uniform_fp8_qk(d):
+  match d:
+    case KvBf16{}: {==}
+    case KvFp8{}: {==}
+    case KvK8v4{}: {==}
+
+# promise: the symmetric FP8 cache dtype is always classified as symmetric FP8
+# catches: kv_is_fp8 returns False for KvFp8
+law kv_fp8_dtype_classified:
+  {kv_is_fp8(KvFp8{}) == True{} : Bool}
+
+def kv_fp8_dtype_classified():
+  {==}
+
+# promise: the half-width BF16 prefill core is never built on a k8v4 cache
+# catches: kv_half_core_taken returns asked instead of False for KvK8v4
+law kv_half_core_never_k8v4:
+  for a: Bool
+  {kv_half_core_taken(a, KvK8v4{}) == False{} : Bool}
+
+def kv_half_core_never_k8v4(a):
+  {==}
+
+# promise: a prefill tile on a k8v4 cache never exceeds the compressed-cache tile limit
+# catches: kv_tile_rows returns rows unclamped for KvK8v4
+law kv_tile_rows_k8v4_within:
+  for +t: Nat
+  for +m: Nat
+  {Nat.is_le(kv_tile_rows(t, KvK8v4{}, m), m) == True{} : Bool}
+
+def kv_tile_rows_k8v4_within(t, m):
+  kc_min_le_r(t, m)
+
+# promise: K cache row bytes match kv_row_bytes across every KvDtype (2 B/elem BF16, 1 B/elem FP8 and k8v4)
+# catches: kv_k_row_bytes swaps KvBf16 and KvFp8 or returns wrong width for KvK8v4
+law kv_k_row_matches_elem_bytes:
+  for +h: Nat
+  for +w: Nat
+  for +d: KvDtype
+  {kv_k_row_bytes(h, w, d) == kv_row_bytes(h, w, d) : Nat}
+
+def kv_k_row_matches_elem_bytes(h, w, d):
+  match d:
+    case KvBf16{}:
+      {==}
+    case KvFp8{}:
+      Equal.sym(Nat, Nat.mul(Nat.mul(h, w), 1n), Nat.mul(h, w), L.nat_mul_one_r(Nat.mul(h, w)))
+    case KvK8v4{}:
+      Equal.sym(Nat, Nat.mul(Nat.mul(h, w), 1n), Nat.mul(h, w), L.nat_mul_one_r(Nat.mul(h, w)))
+
+# promise: packed INT4 V code bytes per row never exceed FP8 V row bytes
+# catches: kv_v_code_row_bytes uses BF16 width (2 bytes/elem) instead of width / 2 for KvK8v4
+law kv_k8v4_v_code_le_fp8:
+  for +h: Nat
+  for +w: Nat
+  {Nat.is_le(kv_v_code_row_bytes(h, w, KvK8v4{}), kv_v_code_row_bytes(h, w, KvFp8{})) == True{} : Bool}
+
+def kv_k8v4_v_code_le_fp8(h, w):
+  L.nat_mul_le_mono_l(h, Nat.div(w, 2n), w, kc_div2_le(w))
+
+# promise: for any even head width, two 4-bit nibbles per byte in k8v4 cover every V channel exactly
+# catches: kv_v_code_row_bytes divides width by 4 instead of 2 for KvK8v4
+law kv_k8v4_v_code_covers_even_pairs:
+  for +h: Nat
+  for +p: Nat
+  {Nat.mul(2n, kv_v_code_row_bytes(h, Nat.mul(p, 2n), KvK8v4{})) == Nat.mul(h, Nat.mul(p, 2n)) : Nat}
+
+def kv_k8v4_v_code_covers_even_pairs(h, p):
+  %Equal.sym(Nat, Nat.div(Nat.mul(p, 2n), 2n), p, L.nat_div_mul(p, 1n)) : {Nat.mul(2n, Nat.mul(h, _)) == Nat.mul(h, Nat.mul(p, 2n)) : Nat}
+  %L.nat_mul_comm(Nat.mul(h, p), 2n) : {_ == Nat.mul(h, Nat.mul(p, 2n)) : Nat}
+  L.nat_mul_assoc(h, p, 2n)
+
+# promise: for any head width divisible by group_size, k8v4 V scale row bytes equal heads * groups * scale_bytes
+# catches: kv_v_scale_row_bytes returns 0 or uses Nat.mod instead of Nat.div for KvK8v4
+law kv_k8v4_v_scale_covers_groups:
+  for +h: Nat
+  for +k: Nat
+  for +gp: Nat
+  for +s: Nat
+  {kv_v_scale_row_bytes(h, Nat.mul(k, 1n+gp), 1n+gp, s, KvK8v4{}) == Nat.mul(h, Nat.mul(k, s)) : Nat}
+
+def kv_k8v4_v_scale_covers_groups(h, k, gp, s):
+  %Equal.sym(Nat, Nat.div(Nat.mul(k, 1n+gp), 1n+gp), k, L.nat_div_mul(k, gp)) : {Nat.mul(Nat.mul(h, _), s) == Nat.mul(h, Nat.mul(k, s)) : Nat}
+  L.nat_mul_assoc(h, k, s)
+
+# promise: the symmetric BF16 cache dtype has a uniform row layout.
+# catches: kv_uniform_row_layout returns False{} for KvBf16{}
+law kv_bf16_has_uniform_rows:
+  {kv_uniform_row_layout(KvBf16{}) == True{} : Bool}
+
+def kv_bf16_has_uniform_rows():
+  {==}
+
+# promise: any cache dtype classified as uniform-row-layout has equal K and V-code row widths and zero V scale bytes
+# catches: kv_uniform_row_layout returns True for KvK8v4
+law kv_uniform_layout_matches_widths:
+  for +h: Nat
+  for +w: Nat
+  for +g: Nat
+  for +s: Nat
+  for +d: KvDtype
+  {Bool.and(kv_uniform_row_layout(d), Bool.or(Bool.not(Nat.is_eq(kv_k_row_bytes(h, w, d), kv_v_code_row_bytes(h, w, d))), Nat.is_gt(kv_v_scale_row_bytes(h, w, g, s, d), 0n))) == False{} : Bool}
+
+def kv_uniform_layout_matches_widths(h, w, g, s, d):
+  match d:
+    case KvBf16{}:
+      %Equal.sym(Bool, Bool.not(Nat.is_eq(Nat.mul(Nat.mul(h, w), 2n), Nat.mul(Nat.mul(h, w), 2n))), False{}, kc_not_eq_refl(Nat.mul(Nat.mul(h, w), 2n))) : {Bool.or(_, False{}) == False{} : Bool}
+      {==}
+    case KvFp8{}:
+      %Equal.sym(Bool, Bool.not(Nat.is_eq(Nat.mul(h, w), Nat.mul(h, w))), False{}, kc_not_eq_refl(Nat.mul(h, w))) : {Bool.or(_, False{}) == False{} : Bool}
+      {==}
+    case KvK8v4{}:
+      {==}
+
+# promise: k8v4 packing rejects any odd head_dim so 4-bit nibble pairs never truncate a channel
+# catches: kv_k8v4_pack_ok omits the even head_dim check
+law kv_k8v4_pack_rejects_odd_head_dim:
+  for +k: Nat
+  for +gs: Nat
+  for +c: Nat
+  for +vb: Nat
+  {kv_k8v4_pack_ok(Nat.add(Nat.mul(k, 2n), 1n), gs, c, vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_odd_head_dim(k, gs, c, vb):
+  +hm = L.nat_mod_split(k, 1n, 1n, {==})
+  +hf = kc_mod_nz_false(Nat.add(Nat.mul(k, 2n), 1n), 0n, 2n, hm)
+  kc_and_l_false(
+    Bool.and(Nat.is_gt(Nat.add(Nat.mul(k, 2n), 1n), 0n), Nat.is_eq(Nat.mod(Nat.add(Nat.mul(k, 2n), 1n), 2n), 0n)),
+    Bool.and(
+      Bool.and(Nat.is_gt(gs, 0n), Nat.is_eq(Nat.mod(Nat.add(Nat.mul(k, 2n), 1n), gs), 0n)),
+      Bool.and(Bool.and(Nat.is_gt(vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, vb), 0n))
+    ),
+    kc_and_r_false(Nat.is_gt(Nat.add(Nat.mul(k, 2n), 1n), 0n), Nat.is_eq(Nat.mod(Nat.add(Nat.mul(k, 2n), 1n), 2n), 0n), hf)
+  )
+
+# promise: k8v4 packing rejects a zero scale-group size so scale partitioning never divides by zero
+# catches: kv_k8v4_pack_ok omits both group_size checks (positivity and divisibility)
+law kv_k8v4_pack_rejects_zero_group:
+  for +hd: Nat
+  for +c: Nat
+  for +vb: Nat
+  {kv_k8v4_pack_ok(hd, 0n, c, vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_zero_group(hd, c, vb):
+  kc_and_r_false(
+    Bool.and(Nat.is_gt(hd, 0n), Nat.is_eq(Nat.mod(hd, 2n), 0n)),
+    Bool.and(
+      Bool.and(False{}, Nat.is_eq(Nat.mod(hd, 0n), 0n)),
+      Bool.and(Bool.and(Nat.is_gt(vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, vb), 0n))
+    ),
+    {==}
+  )
+
+# promise: k8v4 packing rejects any head_dim not divisible by group_size so per-group V scales never truncate a partial group
+# catches: kv_k8v4_pack_ok drops the Nat.mod(head_dim, group_size) == 0 check
+law kv_k8v4_pack_rejects_partial_group:
+  for +q: Nat
+  for +r: Nat
+  for +gp: Nat
+  for +c: Nat
+  for +vb: Nat
+  for hlt: {Nat.is_lt(1n+r, 1n+1n+gp) == True{} : Bool}
+  {kv_k8v4_pack_ok(Nat.add(Nat.mul(q, 1n+1n+gp), 1n+r), 1n+1n+gp, c, vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_partial_group(q, r, gp, c, vb, hlt):
+  +hd = Nat.add(Nat.mul(q, 1n+1n+gp), 1n+r)
+  +hm = L.nat_mod_split(q, 1n+r, 1n+gp, hlt)
+  +hf = kc_mod_nz_false(hd, r, 1n+1n+gp, hm)
+  +hg0 = kc_and_r_false(Nat.is_gt(1n+1n+gp, 0n), Nat.is_eq(Nat.mod(hd, 1n+1n+gp), 0n), hf)
+  +hg = kc_and_l_false(Bool.and(Nat.is_gt(1n+1n+gp, 0n), Nat.is_eq(Nat.mod(hd, 1n+1n+gp), 0n)), Bool.and(Bool.and(Nat.is_gt(vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, vb), 0n)), hg0)
+  kc_and_r_false(Bool.and(Nat.is_gt(hd, 0n), Nat.is_eq(Nat.mod(hd, 2n), 0n)), Bool.and(Bool.and(Nat.is_gt(1n+1n+gp, 0n), Nat.is_eq(Nat.mod(hd, 1n+1n+gp), 0n)), Bool.and(Bool.and(Nat.is_gt(vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, vb), 0n))), hg)
+
+# promise: k8v4 packing rejects any chunk row count not divisible by the VPERM block size
+# catches: kv_k8v4_pack_ok omits the chunk_rows % vperm_block == 0 check
+law kv_k8v4_pack_rejects_unaligned_chunk:
+  for +hd: Nat
+  for +gs: Nat
+  for +q: Nat
+  for +r: Nat
+  for +vb: Nat
+  for hlt: {Nat.is_lt(1n+r, 1n+1n+vb) == True{} : Bool}
+  {kv_k8v4_pack_ok(hd, gs, Nat.add(Nat.mul(q, 1n+1n+vb), 1n+r), 1n+1n+vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_unaligned_chunk(hd, gs, q, r, vb, hlt):
+  +c = Nat.add(Nat.mul(q, 1n+1n+vb), 1n+r)
+  +hm = L.nat_mod_split(q, 1n+r, 1n+vb, hlt)
+  +hf = kc_mod_nz_false(c, r, 1n+1n+vb, hm)
+  +hc = kc_and_r_false(Bool.and(Nat.is_gt(1n+1n+vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, 1n+1n+vb), 0n), hf)
+  +hg = kc_and_r_false(Bool.and(Nat.is_gt(gs, 0n), Nat.is_eq(Nat.mod(hd, gs), 0n)), Bool.and(Bool.and(Nat.is_gt(1n+1n+vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, 1n+1n+vb), 0n)), hc)
+  kc_and_r_false(Bool.and(Nat.is_gt(hd, 0n), Nat.is_eq(Nat.mod(hd, 2n), 0n)), Bool.and(Bool.and(Nat.is_gt(gs, 0n), Nat.is_eq(Nat.mod(hd, gs), 0n)), Bool.and(Bool.and(Nat.is_gt(1n+1n+vb, 0n), Nat.is_gt(c, 0n)), Nat.is_eq(Nat.mod(c, 1n+1n+vb), 0n))), hg)
+
+# promise: k8v4 packing rejects a zero head dimension
+# catches: kv_k8v4_pack_ok replaces Nat.is_gt(head_dim, 0n) with Nat.is_ge
+law kv_k8v4_pack_rejects_zero_head_dim:
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  {kv_k8v4_pack_ok(0n, gs, ch, vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_zero_head_dim(gs, ch, vb):
+  {==}
+
+# promise: k8v4 packing rejects a zero chunk row count
+# catches: kv_k8v4_pack_ok replaces Nat.is_gt(chunk_rows, 0n) with Nat.is_ge
+law kv_k8v4_pack_rejects_zero_chunk:
+  for +hd: Nat
+  for +gs: Nat
+  for +vb: Nat
+  {kv_k8v4_pack_ok(hd, gs, 0n, vb) == False{} : Bool}
+
+def kv_k8v4_pack_rejects_zero_chunk(hd, gs, vb):
+  +h0 = kc_and_r_false(Nat.is_gt(vb, 0n), False{}, {==})
+  +hc = kc_and_l_false(Bool.and(Nat.is_gt(vb, 0n), False{}), Nat.is_eq(Nat.mod(0n, vb), 0n), h0)
+  +hg = kc_and_r_false(Bool.and(Nat.is_gt(gs, 0n), Nat.is_eq(Nat.mod(hd, gs), 0n)), Bool.and(Bool.and(Nat.is_gt(vb, 0n), False{}), Nat.is_eq(Nat.mod(0n, vb), 0n)), hc)
+  kc_and_r_false(Bool.and(Nat.is_gt(hd, 0n), Nat.is_eq(Nat.mod(hd, 2n), 0n)), Bool.and(Bool.and(Nat.is_gt(gs, 0n), Nat.is_eq(Nat.mod(hd, gs), 0n)), Bool.and(Bool.and(Nat.is_gt(vb, 0n), False{}), Nat.is_eq(Nat.mod(0n, vb), 0n))), hg)
+
+# promise: k8v4 accepts no decode form that FP8 K/V refuses
+# catches: kv_k8v4_decode_ok returns True for KdOther
+law kv_k8v4_decode_within_fp8:
+  for +f: KvDecode
+  {Bool.and(kv_k8v4_decode_ok(f), Bool.not(kv8_decode_ok(f))) == False{} : Bool}
+
+def kv_k8v4_decode_within_fp8(f):
+  match f:
+    case KdPlain{}: {==}
+    case KdChain{}: {==}
+    case KdTree{}: {==}
+    case KdOther{}: {==}
+
+def kc_refusal_shape_false(+c: Bool, +fa: Bool, +dc: Bool) -> {kv8_load_taken(kv8_refusal(c, fa, False{}, dc)) == False{} : Bool}:
+  match c:
+    case True{}: {==}
+    case False{}:
+      match fa:
+        case False{}: {==}
+        case True{}: {==}
+
+def kc_gate_shape_excl(+c: Bool, +fa: Bool, +sh: Bool, +dc: Bool, +b: Bool, h: {Bool.and(sh, b) == False{} : Bool}) -> {Bool.and(kv8_load_taken(kv8_refusal(c, fa, sh, dc)), b) == False{} : Bool}:
+  match sh:
+    case False{}:
+      %Equal.sym(Bool, kv8_load_taken(kv8_refusal(c, fa, False{}, dc)), False{}, kc_refusal_shape_false(c, fa, dc)) : {Bool.and(_, b) == False{} : Bool}
+      {==}
+    case True{}:
+      %Equal.sym(Bool, b, False{}, h) : {Bool.and(kv8_load_taken(kv8_refusal(c, fa, True{}, dc)), _) == False{} : Bool}
+      kc_and_false_r(kv8_load_taken(kv8_refusal(c, fa, True{}, dc)))
+
+def kc_lt_zero_false(+x: Nat) -> {Nat.is_lt(x, 0n) == False{} : Bool}:
+  match x:
+    case 0n: {==}
+    case 1n+_: {==}
+
+def kc_narrow_w_or_r(+w: Nat, +k: Nat, +r: Nat, +s: Nat, +gs: Nat, +ch: Nat, +vb: Nat) -> {Bool.and(Bool.and(kv8_shape_ok(w, k, r, s), kv_k8v4_pack_ok(w, gs, ch, vb)), Bool.or(Nat.is_lt(w, 2n), Nat.is_lt(r, 2n))) == False{} : Bool}:
+  match w:
+    case 0n:
+      %Equal.sym(Bool, Bool.and(kv8_shape_ok(0n, k, r, s), False{}), False{}, kc_and_false_r(kv8_shape_ok(0n, k, r, s))) : {Bool.and(_, True{}) == False{} : Bool}
+      {==}
+    case 1n+wp:
+      match wp:
+        case 0n:
+          %Equal.sym(Bool, Bool.and(kv8_shape_ok(1n, k, r, s), False{}), False{}, kc_and_false_r(kv8_shape_ok(1n, k, r, s))) : {Bool.and(_, True{}) == False{} : Bool}
+          {==}
+        case 1n+wpp:
+          match r:
+            case 0n:
+              {==}
+            case 1n+rp:
+              match rp:
+                case 0n:
+                  {==}
+                case 1n+rpp:
+                  %Equal.sym(Bool, Nat.is_lt(wpp, 0n), False{}, kc_lt_zero_false(wpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), Bool.or(_, Nat.is_lt(rpp, 0n))) == False{} : Bool}
+                  %Equal.sym(Bool, Nat.is_lt(rpp, 0n), False{}, kc_lt_zero_false(rpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), _) == False{} : Bool}
+                  kc_and_false_r(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)))
+
+# promise: the admission predicate used by the refusal laws recognizes the result the Rust loader accepts.
+# catches: kv8_load_taken returns False{} for KrNone{}
+law kv_load_taken_recognizes_success:
+  {kv8_load_taken(KrNone{}) == True{} : Bool}
+
+def kv_load_taken_recognizes_success():
+  {==}
+
+# promise: the k8v4 load gate admits at least one load: a plain, non-calibrating dense hybrid at the kernel geometry.
+# catches: kv_k8v4_load_check always returns KrShape{}
+law kv_k8v4_load_can_run:
+  for u: Unit
+  {kv_k8v4_load_check(False{}, False{}, False{}, 48n, 256n, 4n, 256n, 4n, 64n, 4096n, 128n, KdPlain{}) == KrNone{} : Kv8Refusal}
+
+def kv_k8v4_load_can_run(u):
+  {==}
+
+# promise: a load that takes k8v4 always has head width and kernel row width of at least 2 channels (one nibble pair)
+# catches: kv_k8v4_load_check omits kv_k8v4_pack_ok (accepting zero head width when row is zero)
+law kv_k8v4_load_rejects_narrow_width:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +n: Nat
+  for +w: Nat
+  for +k: Nat
+  for +r: Nat
+  for +s: Nat
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, n, w, k, r, s, gs, ch, vb, f)), Bool.or(Nat.is_lt(w, 2n), Nat.is_lt(r, 2n))) == False{} : Bool}
+
+def kv_k8v4_load_rejects_narrow_width(kc, ac, m, n, w, k, r, s, gs, ch, vb, f):
+  kc_gate_shape_excl(
+    Bool.or(kc, ac),
+    kv8_family_ok(m, n),
+    Bool.and(kv8_shape_ok(w, k, r, s), kv_k8v4_pack_ok(w, gs, ch, vb)),
+    kv_k8v4_decode_ok(f),
+    Bool.or(Nat.is_lt(w, 2n), Nat.is_lt(r, 2n)),
+    kc_narrow_w_or_r(w, k, r, s, gs, ch, vb)
+  )
+
+# promise: a calibration load (K/V maxima or activation scales) never takes k8v4
+# catches: kv_k8v4_load_check ignores calibration flags and passes False to kv8_refusal
+law kv_k8v4_load_never_calibrating:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +n: Nat
+  for +wp: Nat
+  for +k: Nat
+  for +rp: Nat
+  for +s: Nat
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, n, 1n+1n+wp, k, 1n+1n+rp, s, gs, ch, vb, f)), Bool.or(kc, ac)) == False{} : Bool}
+
+def kv_k8v4_load_never_calibrating(kc, ac, m, n, wp, k, rp, s, gs, ch, vb, f):
+  kc_gate_calibrating(Bool.or(kc, ac), kv8_family_ok(m, n), Bool.and(kv8_shape_ok(1n+1n+wp, k, 1n+1n+rp, s), kv_k8v4_pack_ok(1n+1n+wp, gs, ch, vb)), kv_k8v4_decode_ok(f))
+
+# promise: a load that takes k8v4 always belongs to a family validated for FP8 Q/K
+# catches: kv_k8v4_load_check ignores kv8_family_ok and passes True to kv8_refusal
+law kv_k8v4_load_needs_family:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +n: Nat
+  for +wp: Nat
+  for +k: Nat
+  for +rp: Nat
+  for +s: Nat
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, n, 1n+1n+wp, k, 1n+1n+rp, s, gs, ch, vb, f)), Bool.not(kv8_family_ok(m, n))) == False{} : Bool}
+
+def kv_k8v4_load_needs_family(kc, ac, m, n, wp, k, rp, s, gs, ch, vb, f):
+  kc_gate_family(Bool.or(kc, ac), kv8_family_ok(m, n), Bool.and(kv8_shape_ok(1n+1n+wp, k, 1n+1n+rp, s), kv_k8v4_pack_ok(1n+1n+wp, gs, ch, vb)), kv_k8v4_decode_ok(f))
+
+# promise: a load that takes k8v4 always satisfies the kernel head-width and scale-slot bounds
+# catches: kv_k8v4_load_check omits kv8_shape_ok and checks only kv_k8v4_pack_ok
+law kv_k8v4_load_needs_shape:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +n: Nat
+  for +wp: Nat
+  for +k: Nat
+  for +rp: Nat
+  for +s: Nat
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, n, 1n+1n+wp, k, 1n+1n+rp, s, gs, ch, vb, f)), Bool.not(kv8_shape_ok(1n+1n+wp, k, 1n+1n+rp, s))) == False{} : Bool}
+
+def kv_k8v4_load_needs_shape(kc, ac, m, n, wp, k, rp, s, gs, ch, vb, f):
+  kc_gate_shape_l(Bool.or(kc, ac), kv8_family_ok(m, n), kv8_shape_ok(1n+1n+wp, k, 1n+1n+rp, s), kv_k8v4_pack_ok(1n+1n+wp, gs, ch, vb), kv_k8v4_decode_ok(f))
+
+# promise: a load that takes k8v4 always satisfies k8v4 nibble-pair, scale-group, and chunk-block alignment
+# catches: kv_k8v4_load_check omits kv_k8v4_pack_ok and checks only kv8_shape_ok
+law kv_k8v4_load_needs_pack:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +n: Nat
+  for +wp: Nat
+  for +k: Nat
+  for +rp: Nat
+  for +s: Nat
+  for +gs: Nat
+  for +ch: Nat
+  for +vb: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, n, 1n+1n+wp, k, 1n+1n+rp, s, gs, ch, vb, f)), Bool.not(kv_k8v4_pack_ok(1n+1n+wp, gs, ch, vb))) == False{} : Bool}
+
+def kv_k8v4_load_needs_pack(kc, ac, m, n, wp, k, rp, s, gs, ch, vb, f):
+  kc_gate_shape_r(Bool.or(kc, ac), kv8_family_ok(m, n), kv8_shape_ok(1n+1n+wp, k, 1n+1n+rp, s), kv_k8v4_pack_ok(1n+1n+wp, gs, ch, vb), kv_k8v4_decode_ok(f))
+
+# promise: a load that takes k8v4 always serves a decode form allowed for k8v4
+# catches: kv_k8v4_load_check ignores kv_k8v4_decode_ok and passes True to kv8_refusal
+law kv_k8v4_load_needs_decode:
+  for +kc: Bool
+  for +ac: Bool
+  for +m: Bool
+  for +np: Nat
+  for +wp: Nat
+  for +kp: Nat
+  for +rp: Nat
+  for +sp: Nat
+  for +gp: Nat
+  for +cp: Nat
+  for +vbp: Nat
+  for +f: KvDecode
+  {Bool.and(kv8_load_taken(kv_k8v4_load_check(kc, ac, m, 1n+np, 1n+1n+wp, 1n+kp, 1n+1n+rp, 1n+sp, 1n+gp, 1n+cp, 1n+vbp, f)), Bool.not(kv_k8v4_decode_ok(f))) == False{} : Bool}
+
+def kv_k8v4_load_needs_decode(kc, ac, m, np, wp, kp, rp, sp, gp, cp, vbp, f):
+  kc_gate_decode(Bool.or(kc, ac), kv8_family_ok(m, 1n+np), Bool.and(kv8_shape_ok(1n+1n+wp, 1n+kp, 1n+1n+rp, 1n+sp), kv_k8v4_pack_ok(1n+1n+wp, 1n+gp, 1n+cp, 1n+vbp)), kv_k8v4_decode_ok(f))
+
+# promise: an explicitly named KV scale file always selects file mode
+# catches: kv_scale_mode_select returns KsAnalytical when explicit_file is True
+law kv_scale_explicit_file_always_file:
+  for fa: Bool
+  for de: Bool
+  {kv_scale_mode_select(True{}, fa, de) == KsFile{} : KvScaleMode}
+
+def kv_scale_explicit_file_always_file(fa, de):
+  {==}
+
+# promise: requesting automatic calibration-free scales without an explicit file always selects analytical bounds
+# catches: kv_scale_mode_select returns KsFile when force_auto is True and default_exists is True
+law kv_scale_force_auto_selects_analytical:
+  for de: Bool
+  {kv_scale_mode_select(False{}, True{}, de) == KsAnalytical{} : KvScaleMode}
+
+def kv_scale_force_auto_selects_analytical(de):
+  {==}

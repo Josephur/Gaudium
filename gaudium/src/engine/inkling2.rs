@@ -2541,6 +2541,7 @@ impl Inkling2Engine {
         } else {
             Vec::new()
         };
+        crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
         let kv_fp8 = crate::verified::kv_is_fp8(cfg.kv_dtype);
         if cfg.kv_calibrate {
             return Err(

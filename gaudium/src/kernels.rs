@@ -65,6 +65,14 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ASOFTCX8_ELF", "attn_softmax_chunkx8_gaudi2.o"),
     ("GAUDIUM_ASOFTF8_ELF", "attn_softmax_fresh8_gaudi2.o"),
     ("GAUDIUM_KVCOMMIT8_ELF", "kv_commit8_gaudi2.o"),
+    // Walsh-Hadamard k8v4 (FP8-K + packed INT4-V) attention kernels (-DK8V4)
+    ("GAUDIUM_AV4DQ_ELF", "attn_v4dq_gaudi2.o"),
+    ("GAUDIUM_APREP_K8V4_ELF", "attn_prep_k8v4_gaudi2.o"),
+    ("GAUDIUM_ASOFTC_K8V4_ELF", "attn_softmax_chunk_k8v4_gaudi2.o"),
+    ("GAUDIUM_ASOFTCX_K8V4_ELF", "attn_softmax_chunkx_k8v4_gaudi2.o"),
+    ("GAUDIUM_ACOMB_K8V4_ELF", "attn_combine_k8v4_gaudi2.o"),
+    ("GAUDIUM_ACOMBX_K8V4_ELF", "attn_combinex_k8v4_gaudi2.o"),
+    ("GAUDIUM_ACOMB_PAIR_K8V4_ELF", "attn_combine_pair_k8v4_gaudi2.o"),
     // On-card Gumbel-max sampler kernels
     ("GAUDIUM_SBMAX_ELF", "samp_bmax_gaudi2.o"),
     ("GAUDIUM_SINIT_ELF", "samp_init_gaudi2.o"),
@@ -317,6 +325,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
             ("APREP8", "attn_prep8"),
             ("APREPF8", "attn_prepf8"),
             ("APREPT8", "attn_prept8"),
+            ("APREP_K8V4", "attn_prep_k8v4"),
             ("APOST", "attn_post"),
             ("APOSTF", "attn_post_f32"),
             ("ASOFT", "attn_softmax"),

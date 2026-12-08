@@ -822,13 +822,13 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
 
 /// Loads the engine matching the model family declared in `<model_dir>/config.json`.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
-    use crate::core::kv_cache::check_setting_taken;
+    use crate::core::kv_cache::check_engine_setting_taken;
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
         // a GGUF file names its family in its metadata
         let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
-            check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
+            check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
             crate::nic::options::untapped_engine("Inkling 2")?;
             crate::circuit_breaker::not_watched("the Inkling 2 engine");
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
@@ -852,7 +852,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
         ModelFamily::Qwen4Moe => {
-            check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
             crate::nic::options::untapped_engine("Qwen4-MoE")?;
             crate::circuit_breaker::not_watched("the Qwen4-MoE engine");
             Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
@@ -861,13 +861,13 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         // (these engines have no step taps: a feature asked for is off for them on a server of
         // several models, and says so; otherwise the load is refused, never served silently without it)
         ModelFamily::Gemma4 => {
-            check_setting_taken(false, cfg.kv_dtype, "Gemma 4")?;
+            check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
             crate::nic::options::untapped_engine("Gemma 4")?;
             crate::circuit_breaker::not_watched("the Gemma 4 engine");
             Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
         }
         ModelFamily::Inkling2 => {
-            check_setting_taken(true, cfg.kv_dtype, "Inkling 2")?;
+            check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
             crate::nic::options::untapped_engine("Inkling 2")?;
             crate::circuit_breaker::not_watched("the Inkling 2 engine");
             Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
@@ -924,14 +924,17 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
         }
         ModelFamily::Gemma4 => {
             // [kv8] these engines' graphs have no FP8 attention (as `load_engine`)
-            crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Gemma 4")?;
+            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
             gemma4::Gemma4Engine::build_cache(cfg, requests)
         }
         ModelFamily::Qwen4Moe => {
-            crate::core::kv_cache::check_setting_taken(false, cfg.kv_dtype, "Qwen4-MoE")?;
+            crate::core::kv_cache::check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
             qwen4::Qwen4Engine::build_cache(cfg)
         }
-        ModelFamily::Inkling2 => inkling2::Inkling2Engine::build_cache(cfg, requests),
+        ModelFamily::Inkling2 => {
+            crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
+            inkling2::Inkling2Engine::build_cache(cfg, requests)
+        }
         other => Err(format!(
             "--build-cache is not available for model family {other:?} yet"
         )),

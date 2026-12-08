@@ -1480,6 +1480,63 @@ pub(super) fn rows_layout(
     )
 }
 
+/// Per-buffer-kind row layouts of `kv_addr` for asymmetric KV caches (`k8v4` has separate K,
+/// packed V code, and V scale row sizes; BF16 and FP8 return a single layout).
+pub(super) fn rows_layouts(
+    eng: &Qwen3Engine,
+    kv_addr: &BTreeMap<String, (u64, u64)>,
+) -> Result<Vec<RowLayout>, String> {
+    let kv_dt = super::kv8::trunk_dtype(&eng.spec);
+    if !crate::verified::kv_is_k8v4(kv_dt) {
+        return Ok(vec![rows_layout(eng, kv_addr)?]);
+    }
+    crate::core::kv_cache::check_k8v4_pack(eng.spec.head_dim, KV_CHUNK)?;
+    let block = crate::verified::kv_vperm_rows(kv_dt);
+    let specs: [(&str, u64); 3] = [
+        (
+            "_kcache",
+            crate::core::kv_cache::k_row_bytes(1, eng.spec.head_dim, kv_dt),
+        ),
+        (
+            "_vcache",
+            crate::core::kv_cache::v_code_row_bytes(1, eng.spec.head_dim, kv_dt),
+        ),
+        (
+            "_vscale",
+            crate::core::kv_cache::v_scale_row_bytes(1, eng.spec.head_dim, kv_dt),
+        ),
+    ];
+    let mut out = Vec::with_capacity(3);
+    for (suffix, row_b) in specs {
+        let mut caches = Vec::new();
+        let mut cache_bytes = 0u64;
+        for (name, &(addr, bytes)) in kv_addr {
+            if name.ends_with(suffix) {
+                if caches.is_empty() {
+                    cache_bytes = bytes;
+                } else if bytes != cache_bytes {
+                    return Err(format!("its {suffix} caches differ in size"));
+                }
+                caches.push(addr);
+            }
+        }
+        if caches.is_empty() {
+            return Err(format!("missing {suffix} caches for k8v4 layout"));
+        }
+        out.push(RowLayout::with_block(
+            caches,
+            cache_bytes,
+            eng.max_chunks,
+            KV_CHUNK,
+            eng.spec.n_kv_heads,
+            row_b,
+            eng.prefill_tile,
+            block,
+        )?);
+    }
+    Ok(out)
+}
+
 /// The device ranges of one kept-position slot: the recurrent and conv state of every Gated
 /// DeltaNet layer, in layer order (`gdn_state` gives their sizes).
 pub(super) fn slot_ranges(

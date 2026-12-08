@@ -711,3 +711,26 @@ $(KDIR)/moe_idx_sum_gaudi2.o: $(TPC_SRC)/moe_idx_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSUM -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/df_attn_prep_g2q8_gaudi2.o $(KDIR)/df_post_g2q8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o \
   $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o
+# ---- Walsh-Hadamard k8v4 (FP8-K + packed INT4-V) KV cache kernels (issue #292)
+$(KDIR)/attn_v4dq_gaudi2.o: $(TPC_SRC)/attn_v4dq_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_prep_k8v4_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_prep_k8v4_g2q8_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -DATT_NKV=2 -DATT_GQ=8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_prep_k8v4_g2q12_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -DATT_NKV=2 -DATT_GQ=12 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax_chunk_k8v4_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax_chunkx_k8v4_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -DFASTEXP -DPIPE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_combine_k8v4_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_combinex_k8v4_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -DUNROLL -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_combine_pair_k8v4_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h $(TPC_SRC)/wh256.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DK8V4 -DUNROLL -DROW_PAIR -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/attn_v4dq_gaudi2.o $(KDIR)/attn_prep_k8v4_gaudi2.o \
+  $(KDIR)/attn_prep_k8v4_g2q8_gaudi2.o $(KDIR)/attn_prep_k8v4_g2q12_gaudi2.o \
+  $(KDIR)/attn_softmax_chunk_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunkx_k8v4_gaudi2.o \
+  $(KDIR)/attn_combine_k8v4_gaudi2.o $(KDIR)/attn_combinex_k8v4_gaudi2.o $(KDIR)/attn_combine_pair_k8v4_gaudi2.o

@@ -460,7 +460,7 @@ impl Insight {
         let launched = Arc::new(AtomicU64::new(0));
         let mut radar = None;
         if let Some((layer, tokens, cap)) = w.radar {
-            let fp8 = v::kv_is_fp8(kv_dtype);
+            let fp8 = v::kv_uses_fp8_qk(kv_dtype);
             let elem = crate::core::kv_cache::elem_bytes(kv_dtype) as usize;
             let nkv = spec.n_kv_heads as usize;
             let geo = RadarGeometry {
