@@ -52,6 +52,10 @@ def stream(base, model, prompt, mode, seed, limit, out, slot):
                 if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
                     continue
                 ev = json.loads(line[6:])
+                if ev.get("error") is not None:
+                    # a generation that failed after the stream started
+                    out[slot] = {"error": f"stream error: {json.dumps(ev['error'])}"}
+                    return
                 for ch in ev.get("choices", []):
                     d = ch.get("delta", {})
                     if d.get("content") or d.get("reasoning_content"):
@@ -65,6 +69,11 @@ def stream(base, model, prompt, mode, seed, limit, out, slot):
         out[slot] = {"error": repr(e)}
         return
     end = time.monotonic_ns()
+    if reason is None or timings is None:
+        # a stream cut short: nothing to measure
+        out[slot] = {"error": f"stream ended without its completion (finish_reason {reason!r}, "
+                              f"timings {'present' if timings else 'missing'}, {chunks} chunks)"}
+        return
     n = (timings or {}).get("predicted_n", 0)
     span_s = (last - first) / 1e9 if first and last and last > first else 0.0
     out[slot] = {
