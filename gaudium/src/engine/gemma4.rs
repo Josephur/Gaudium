@@ -483,6 +483,17 @@ impl G4Dims {
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
+/// May a greedy request take the enqueue-ahead loop? Decided by `verified/step_ahead.bend`
+/// (greedy is card-fed; teacher forcing, a plain-loop request or a host re-check is a host
+/// turn). Sampled requests sample on the host here, so they never take it.
+pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
+    crate::verified::step_ahead_allowed(
+        switch,
+        crate::verified::step_card_feeds(false, false),
+        crate::verified::step_host_turn(forced, plain, recheck, false),
+    )
+}
+
 pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
     let need = need.clamp(1, max_chunks);
     let mut p = 1u64;
@@ -1715,6 +1726,8 @@ impl G4Plan {
                 p.step_acts.insert(name, bytes);
             }
         }
+        // the enqueue-ahead step's second cursor (its first step reads `cursor`)
+        p.step_acts.insert("cursor_b".into(), 4);
         let mut graphs = vec![
             build_embed_graph(d, tile, &[]),
             build_final_graph(d, tile, &[]),
@@ -2137,6 +2150,11 @@ pub struct Gemma4Engine {
     // Recipes (must drop before `dev`)
     head: CompiledRecipe,
     step_recipes: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>, // bucket (chunks)
+    /// Enqueue-ahead bindings per bucket: parity 1 reads the token parity 0 wrote (and the
+    /// second cursor), so a step can be queued before its predecessor's token is read back.
+    step_fb: BTreeMap<u64, [PreparedLaunch; 2]>,
+    /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
+    step_k0_pipeline: bool,
     embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
     final_recipes: HashMap<u64, CompiledRecipe>,                   // T
     layer_recipes: HashMap<(G4LayerKind, u64, u64), CompiledRecipe>, // (kind, T, chunks; 0 sliding)
@@ -3219,6 +3237,8 @@ impl Gemma4Engine {
             elf_hashes,
             head,
             step_recipes: BTreeMap::new(),
+            step_fb: BTreeMap::new(),
+            step_k0_pipeline: cfg.step.k0_pipeline,
             embed_recipes: HashMap::new(),
             final_recipes: HashMap::new(),
             layer_recipes: pre_layers.into_iter().collect(),
@@ -3247,6 +3267,13 @@ impl Gemma4Engine {
             dev,
         };
         let prepared = engine.prepare_step(&step1)?;
+        engine.step_fb.insert(
+            1,
+            [
+                engine.prepare_step_parity(&step1, 0)?,
+                engine.prepare_step_parity(&step1, 1)?,
+            ],
+        );
         engine.step_recipes.insert(1, (step1, prepared));
         spec::finish(&mut engine)?;
         if let Some(mut rt) = lane_rt {
@@ -3484,6 +3511,16 @@ impl Gemma4Engine {
 
     /// Pre-validates the one binding list of a decode-step recipe.
     fn prepare_step(&self, r: &CompiledRecipe) -> Result<PreparedLaunch, String> {
+        self.prepare_step_parity(r, 0)
+    }
+
+    /// Parity `p` of a step recipe: parity 1 reads its token from the buffer parity 0 wrote
+    /// its token to (and the second cursor), so it can be enqueued before that token is read.
+    fn prepare_step_parity(
+        &self,
+        r: &CompiledRecipe,
+        parity: usize,
+    ) -> Result<PreparedLaunch, String> {
         let mut pool = BTreeMap::new();
         for (k, &v) in &self.weights_addr {
             pool.insert(k.clone(), v);
@@ -3493,6 +3530,20 @@ impl Gemma4Engine {
         }
         for (k, &v) in &self.step_act_addr {
             pool.insert(k.clone(), v);
+        }
+        if parity == 1 {
+            let ids = *self.step_act_addr.get("ids").ok_or("missing step 'ids'")?;
+            let tokens = *self
+                .step_act_addr
+                .get("tokens")
+                .ok_or("missing step 'tokens'")?;
+            let cursor_b = *self
+                .step_act_addr
+                .get("cursor_b")
+                .ok_or("missing step 'cursor_b'")?;
+            pool.insert("ids".into(), tokens);
+            pool.insert("tokens".into(), ids);
+            pool.insert("cursor".into(), cursor_b);
         }
         let exact = select_exact_bindings(r, &pool)?;
         r.prepare_launch(&exact)
@@ -3612,9 +3663,158 @@ impl Gemma4Engine {
         let gb = self.describe_decode_recipe(&super::DecodeRecipe::Plain(bucket))?;
         let r = self.compile(&gb, &format!("decode step ({bucket} chunks)"))?;
         let prepared = self.prepare_step(&r)?;
+        let ahead = [
+            self.prepare_step_parity(&r, 0)?,
+            self.prepare_step_parity(&r, 1)?,
+        ];
         self.step_recipes.insert(bucket, (r, prepared));
+        self.step_fb.insert(bucket, ahead);
         Ok(())
     }
+
+    /// Greedy enqueue-ahead decode: the next step is queued while the current one runs and
+    /// reads its token on the card (parity bindings). Whether a request may take this loop,
+    /// and when one more step may be queued, is `verified/step_ahead.bend` — the same laws
+    /// the Qwen loop uses. A step queued behind the one that ends the answer runs to its
+    /// end and its token is dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_ahead(
+        &mut self,
+        prompt_len: usize,
+        params: &GenParams,
+        budget: &mut SequenceBudget,
+        is_eos: &impl Fn(i32) -> bool,
+        is_cancelled: &impl Fn() -> bool,
+        on_token: &mut impl FnMut(i32),
+        generated: &mut Vec<i32>,
+        first_tok: i32,
+    ) -> Result<(usize, f64, bool, bool), String> {
+        let ids = *self.step_act_addr.get("ids").ok_or("missing step 'ids'")?;
+        let tokens = *self
+            .step_act_addr
+            .get("tokens")
+            .ok_or("missing step 'tokens'")?;
+        let cursor = *self
+            .step_act_addr
+            .get("cursor")
+            .ok_or("missing step 'cursor'")?;
+        let cursor_b = *self
+            .step_act_addr
+            .get("cursor_b")
+            .ok_or("missing step 'cursor_b'")?;
+        let tok_out = [tokens, ids];
+        let cur = [cursor, cursor_b];
+        // a bucket compiled on first use is not decode time
+        self.ensure_step(step_bucket(
+            (prompt_len as u64 + 1).div_ceil(G4_CHUNK),
+            self.max_chunks,
+        ))?;
+        let mk = |eng: &Self| {
+            eng.dev
+                .create_event(false)
+                .map_err(|e| format!("create step event: {e}"))
+        };
+        let mut events = [mk(self)?, mk(self)?];
+        {
+            let buf = self.stage_io.as_mut_slice();
+            buf[0..4].copy_from_slice(&first_tok.to_le_bytes());
+            buf[64..68].copy_from_slice(&(prompt_len as i32).to_le_bytes());
+            self.dev
+                .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 4, ids), (64, 4, cursor)])
+                .map_err(|e| format!("write first step inputs H2D: {e}"))?;
+        }
+        let t0 = Instant::now();
+        let mut compile_ms = 0.0f64;
+        let mut steps = 0usize;
+        let mut launched = 0usize;
+        let mut p = 0usize;
+        let mut eos = false;
+        let mut cancel = false;
+        // (parity, bucket) of each queued step, oldest first
+        let mut flights: std::collections::VecDeque<(usize, u64)> =
+            std::collections::VecDeque::new();
+        let res = (|| -> Result<(), String> {
+            loop {
+                while crate::verified::step_ahead_may_launch(
+                    flights.len() as u64,
+                    budget.remaining(),
+                    steps as u64,
+                    0,
+                    2,
+                ) {
+                    if is_cancelled() {
+                        cancel = true;
+                        break;
+                    }
+                    let cursor_val = (prompt_len + launched) as u64;
+                    let bucket = step_bucket((cursor_val + 1).div_ceil(G4_CHUNK), self.max_chunks);
+                    // a bucket compiled on first use is not decode time (as in the plain loop)
+                    let t_rec = Instant::now();
+                    self.ensure_step(bucket)?;
+                    compile_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+                    if launched > 0 {
+                        // the last step that read this cursor (two launches back) is collected
+                        self.write_i32_scalar(cur[p], cursor_val as i32)?;
+                    }
+                    let (recipe, _) = &self.step_recipes[&bucket];
+                    self.live.launch_begin_with(bucket, || {
+                        readout::decode_step(&self.dims, self.max_ctx, bucket)
+                    });
+                    recipe
+                        .launch_prepared(&self.dev, &self.step_fb[&bucket][p])
+                        .map_err(|e| {
+                            format!("launch decode step {launched} (cursor={cursor_val}): {e}")
+                        })?;
+                    self.live.launch_submitted();
+                    events[p]
+                        .record_compute(&self.dev)
+                        .map_err(|e| format!("record step event: {e}"))?;
+                    flights.push_back((p, bucket));
+                    p ^= 1;
+                    launched += 1;
+                }
+                let Some((fp, _bucket)) = flights.pop_front() else {
+                    break;
+                };
+                if cancel {
+                    flights.push_front((fp, _bucket));
+                    break;
+                }
+                events[fp]
+                    .synchronize()
+                    .map_err(|e| format!("wait decode step {steps}: {e}"))?;
+                let tok = self.read_i32_scalar(tok_out[fp])?;
+                steps += 1;
+                budget.record_emitted(1);
+                generated.push(tok);
+                self.live.step(1, 0, 0);
+                on_token(tok);
+                if params.stop_on_eos && is_eos(tok) {
+                    eos = true;
+                    break;
+                }
+                if budget.remaining() == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        // never return with a launch queued: a queued step runs to its end, token dropped
+        if !flights.is_empty() {
+            let drained = self.sync_compute("drain decode steps");
+            res.and(drained)?;
+        } else {
+            res?;
+        }
+        let _ = &mut events;
+        Ok((
+            steps,
+            (t0.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0),
+            eos,
+            cancel,
+        ))
+    }
+
 
     /// Compiles (or loads) a prefill recipe on first use.
     fn ensure_pf(&mut self, r: recipes::PfRecipe) -> Result<(), String> {
@@ -4161,6 +4361,56 @@ impl Gemma4Engine {
             });
         }
 
+        // ---- DECODE, enqueue-ahead: greedy steps the card picks itself, with no host turn
+        // between steps (`verified/step_ahead.bend`, the Qwen loop's laws) ----
+        let ahead = params.temperature == 0.0
+            && self.calib.is_none()
+            && !stopped_by_eos
+            && !stopped_by_cancel
+            && !generated.is_empty()
+            && budget.remaining() > 0
+            && greedy_step_ahead_allowed(
+                self.step_k0_pipeline,
+                params.force_tokens.is_some(),
+                params.k0_plain,
+                params.sample_check,
+            );
+        if ahead {
+            let (steps, decode_ms, eos_a, cancel_a) = self.decode_ahead(
+                prompt_ids.len(),
+                params,
+                budget,
+                is_eos,
+                is_cancelled,
+                on_token,
+                &mut generated,
+                first_tok,
+            )?;
+            return Ok(GenReport {
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens: generated,
+                ttft_ms,
+                prefill_tok_s,
+                decode_ms,
+                decode_tok_s: if steps > 0 {
+                    steps as f64 / (decode_ms / 1000.0).max(1e-9)
+                } else {
+                    0.0
+                },
+                ms_per_step: if steps > 0 {
+                    decode_ms / steps as f64
+                } else {
+                    0.0
+                },
+                stopped_by_eos: eos_a,
+                stopped_by_cancel: cancel_a,
+                launches: steps as u64,
+                tokens_per_launch: if steps > 0 { 1.0 } else { 0.0 },
+                method: format!("K=0 {} greedy", self.precision_label()),
+                ..GenReport::default()
+            });
+        }
+
         // ---- DECODE: one monolithic launch per token ----
         let step_ids = *self.step_act_addr.get("ids").ok_or("missing step 'ids'")?;
         let step_cursor = *self
@@ -4389,6 +4639,15 @@ pub(crate) mod tests {
         assert_eq!(d.kinds(), vec![G4LayerKind::Sliding, G4LayerKind::Global]);
         // a pass too wide for the ring kernel is refused with the numbers
         assert!(G4Dims::from_spec(&b, 4096, G4NormMode::Vendor).is_err());
+    }
+
+    #[test]
+    fn greedy_step_ahead_gate_follows_the_verified_laws() {
+        assert!(greedy_step_ahead_allowed(true, false, false, false));
+        assert!(!greedy_step_ahead_allowed(false, false, false, false));
+        assert!(!greedy_step_ahead_allowed(true, true, false, false));
+        assert!(!greedy_step_ahead_allowed(true, false, true, false));
+        assert!(!greedy_step_ahead_allowed(true, false, false, true));
     }
 
     #[test]
