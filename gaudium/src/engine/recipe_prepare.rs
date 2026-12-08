@@ -14,6 +14,7 @@ pub enum DecodeRecipe {
     QwenDraft(u64),
     GemmaVerify(u64, u64, u64),
     GemmaDraft(u64, u64),
+    GemmaSampledHead,
     GemmaLane {
         b: u64,
         t: u64,

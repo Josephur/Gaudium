@@ -189,6 +189,8 @@ pub(super) struct BuildCtx<'a> {
     pub max_chunks: u64,
     pub tile: u64,
     pub elf: &'a [(String, String)],
+    /// Sampler kernel fingerprints when the on-card sampler is available (`None`: host sampler).
+    pub samp_elf: Option<&'a [(String, String)]>,
     pub vision: Option<(&'a G4Vision, &'a VisLoad)>,
     pub specrt: Option<&'a spec::G4SpecRt>,
     pub lane_plan: Option<&'a lanes_rt::G4LanePlan>,
@@ -265,6 +267,15 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
     let buckets = step_buckets(c.max_chunks);
     for &b in &buckets {
         note(&compile(build_step_graph(d, c.max_ctx, b, c.elf), &format!("decode step ({b} chunks)"))?);
+    }
+    if let Some(self_elf) = c.samp_elf {
+        note(&compile(build_head_samp_graph(d, self_elf), "sampled head")?);
+        for &b in &buckets {
+            note(&compile(
+                build_step_samp_graph(d, c.max_ctx, b, self_elf),
+                &format!("sampled decode step ({b} chunks)"),
+            )?);
+        }
     }
     if let Some(rt) = c.specrt {
         let rows: Vec<u64> = rows.iter().copied().collect();

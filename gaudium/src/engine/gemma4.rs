@@ -483,15 +483,29 @@ impl G4Dims {
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
-/// May a greedy request take the enqueue-ahead loop? Decided by `verified/step_ahead.bend`
-/// (greedy is card-fed; teacher forcing, a plain-loop request or a host re-check is a host
-/// turn). Sampled requests sample on the host here, so they never take it.
-pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
+/// May a request take the enqueue-ahead `K = 0` loop? Decided by `verified/step_ahead.bend`:
+/// the card must pick each token itself (`step_card_feeds`: greedy, or sampled with the on-card
+/// sampler) and the host must have no turn between steps (`step_host_turn`: teacher forcing,
+/// explicit plain loop, or `sample_check`).
+pub fn step_ahead_allowed_for(
+    switch: bool,
+    sampled: bool,
+    card_sampler: bool,
+    forced: bool,
+    plain: bool,
+    recheck: bool,
+) -> bool {
     crate::verified::step_ahead_allowed(
         switch,
-        crate::verified::step_card_feeds(false, false),
+        crate::verified::step_card_feeds(sampled, card_sampler),
         crate::verified::step_host_turn(forced, plain, recheck, false),
     )
+}
+
+/// May a greedy request take the enqueue-ahead loop? Convenience wrapper over
+/// [`step_ahead_allowed_for`].
+pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
+    step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
 }
 
 pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
@@ -1275,6 +1289,23 @@ fn append_g4_head(
     (logits, tokens)
 }
 
+/// Appends the on-card sampled readout of `t` final-norm rows: tied lm_head GEMM, optional logit
+/// soft cap, and `engine::sampler` Gumbel-max at `base[0] + off + row` (`role = 0`).
+/// Returns `(logits, tokens)`.
+fn append_g4_head_samp(
+    gb: &mut GraphBuilder,
+    d: &G4Dims,
+    h_final: TensorId,
+    t: u64,
+    base: TensorId,
+    off: u32,
+) -> (TensorId, TensorId) {
+    let logits = append_g4_logits_as(gb, d, h_final, t, false);
+    let at = crate::engine::sampler::SamplerAt { base, off, role: 0 };
+    let tokens = crate::engine::sampler::append_sampler(gb, logits, d.vocab, t, &at, "tokens");
+    (logits, tokens)
+}
+
 fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
@@ -1424,6 +1455,21 @@ pub fn build_head_graph(d: &G4Dims, elf_hashes: &[(String, String)]) -> GraphBui
     gb
 }
 
+/// On-card sampled one-row readout `g_g4_shead_T1`: `h_in {hid, 1}` -> `logits`, `tokens`
+/// sampled at sequence index `samp_pos0[0]`.
+pub fn build_head_samp_graph(d: &G4Dims, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    let mut gb = GraphBuilder::new("g_g4_shead_T1");
+    record_elfs(&mut gb, elf_hashes);
+    let h_in = gb.add_persistent_tensor("h_in", SynDataType::Bf16, &[d.hid, 1]);
+    let pos0 = gb.get_or_add_persistent_tensor(
+        crate::engine::sampler::SAMP_POS0,
+        SynDataType::Int32,
+        &[1],
+    );
+    let _ = append_g4_head_samp(&mut gb, d, h_in, 1, pos0, 0);
+    gb
+}
+
 /// Monolithic decode step `g_g4_step_C{nch}` (one row): embedding, per-layer inputs, every layer,
 /// final norm, readout. `nch`: chunks of the global caches the step reads (its bucket).
 pub fn build_step_graph(
@@ -1437,6 +1483,22 @@ pub fn build_step_graph(
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
     let (h_final, _) = append_g4_trunk(&mut gb, d, ids, cursor, lmax, nch, 1);
     let _ = append_g4_head(&mut gb, d, h_final, 1);
+    gb
+}
+
+/// On-card sampled monolithic decode step `g_g4_sstep_C{nch}` (one row): identical trunk to
+/// [`build_step_graph`], with `engine::sampler` at `cursor[0]` in place of arg-max.
+pub fn build_step_samp_graph(
+    d: &G4Dims,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let mut gb = g4_graph(d, format!("g_g4_sstep_C{nch}"), elf_hashes);
+    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[1]);
+    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+    let (h_final, _) = append_g4_trunk(&mut gb, d, ids, cursor, lmax, nch, 1);
+    let _ = append_g4_head_samp(&mut gb, d, h_final, 1, cursor, 0);
     gb
 }
 
@@ -1728,6 +1790,12 @@ impl G4Plan {
         }
         // the enqueue-ahead step's second cursor (its first step reads `cursor`)
         p.step_acts.insert("cursor_b".into(), 4);
+        // on-card sampler parameter tensors (4 small scalars in the step activation arena)
+        if crate::engine::sampler::vocab_supported(d.vocab) {
+            for (name, bytes) in crate::engine::sampler::sampler_param_specs() {
+                p.step_acts.insert(name.to_string(), bytes);
+            }
+        }
         let mut graphs = vec![
             build_embed_graph(d, tile, &[]),
             build_final_graph(d, tile, &[]),
@@ -2146,15 +2214,27 @@ pub struct Gemma4Engine {
     driver_version: String,
     cache: RecipeCache,
     elf_hashes: Vec<(String, String)>,
+    /// On-card Gumbel-max sampler kernels are installed and `vocab` is 128-aligned.
+    samp_ready: bool,
+    /// Trunk kernels plus sampler kernels (fingerprints for `g_g4_shead_T1` / `g_g4_sstep_C*`).
+    samp_elf_hashes: Vec<(String, String)>,
 
     // Recipes (must drop before `dev`)
     head: CompiledRecipe,
+    head_samp: Option<CompiledRecipe>,
     step_recipes: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>, // bucket (chunks)
+    step_samp_recipes: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>, // bucket (chunks)
     /// Enqueue-ahead bindings per bucket: parity 1 reads the token parity 0 wrote (and the
     /// second cursor), so a step can be queued before its predecessor's token is read back.
     step_fb: BTreeMap<u64, [PreparedLaunch; 2]>,
+    step_samp_fb: BTreeMap<u64, [PreparedLaunch; 2]>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
     step_k0_pipeline: bool,
+    /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
+    step_k0_hold: u64,
+    /// `sample_check`: rows re-sampled on the host in the current request, and mismatches.
+    samp_check_rows: u64,
+    samp_check_bad: u64,
     embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
     final_recipes: HashMap<u64, CompiledRecipe>,                   // T
     layer_recipes: HashMap<(G4LayerKind, u64, u64), CompiledRecipe>, // (kind, T, chunks; 0 sliding)
@@ -2298,6 +2378,21 @@ impl Gemma4Engine {
         // Configure kernel ELFs and the graph-compiler glue BEFORE SynapseAI is loaded.
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
         let elf_hashes = kenv.fingerprint_hashes(GEMMA4_ELFS)?;
+        let samp_ready = crate::engine::sampler::vocab_supported(spec.vocab)
+            && crate::engine::sampler::SAMPLER_ELFS
+                .iter()
+                .all(|e| kenv.present_elfs.contains_key(*e));
+        let samp_elf_hashes = if samp_ready {
+            let mut h = elf_hashes.clone();
+            for (k, v) in kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)? {
+                if !h.iter().any(|(n, _)| *n == k) {
+                    h.push((k, v));
+                }
+            }
+            h
+        } else {
+            Vec::new()
+        };
         if let Some(sc) = spec_cfg.as_mut() {
             // the speculative graphs alone carry the extra kernels: the fingerprints of the
             // non-speculative recipes are the same with and without a drafter
@@ -2890,6 +2985,7 @@ impl Gemma4Engine {
                     max_chunks,
                     tile: prefill_tile,
                     elf: &elf_hashes,
+                    samp_elf: samp_ready.then_some(samp_elf_hashes.as_slice()),
                     vision: vision.as_ref().zip(vis_load.as_ref()),
                     specrt: specrt.as_ref(),
                     lane_plan: lane_plan.as_ref(),
@@ -3235,10 +3331,18 @@ impl Gemma4Engine {
             driver_version,
             cache,
             elf_hashes,
+            samp_ready,
+            samp_elf_hashes,
             head,
+            head_samp: None,
             step_recipes: BTreeMap::new(),
+            step_samp_recipes: BTreeMap::new(),
             step_fb: BTreeMap::new(),
+            step_samp_fb: BTreeMap::new(),
             step_k0_pipeline: cfg.step.k0_pipeline,
+            step_k0_hold: cfg.step.k0_hold,
+            samp_check_rows: 0,
+            samp_check_bad: 0,
             embed_recipes: HashMap::new(),
             final_recipes: HashMap::new(),
             layer_recipes: pre_layers.into_iter().collect(),
@@ -3275,6 +3379,13 @@ impl Gemma4Engine {
             ],
         );
         engine.step_recipes.insert(1, (step1, prepared));
+        if engine.samp_ready {
+            let rsel = *engine
+                .step_act_addr
+                .get(crate::engine::sampler::SAMP_RSEL)
+                .ok_or("missing step 'samp_rsel'")?;
+            engine.write_i32_scalar(rsel, 0)?;
+        }
         spec::finish(&mut engine)?;
         if let Some(mut rt) = lane_rt {
             rt.finish(&engine.dev, &engine.weights_addr, &engine.step_act_addr)?;
@@ -3575,9 +3686,15 @@ impl Gemma4Engine {
 
     pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         let mut jobs = Vec::new();
+        if self.samp_ready && self.head_samp.is_none() {
+            jobs.push(super::DecodeRecipe::GemmaSampledHead);
+        }
         for nch in recipes::step_buckets(self.max_chunks) {
             if !self.step_recipes.contains_key(&nch) {
                 jobs.push(super::DecodeRecipe::Plain(nch));
+            }
+            if self.samp_ready && !self.step_samp_recipes.contains_key(&nch) {
+                jobs.push(super::DecodeRecipe::Sampled(nch));
             }
             if let Some(rt) = &self.specrt {
                 jobs.extend(rt.decode_jobs(nch, nch == self.max_chunks));
@@ -3605,6 +3722,18 @@ impl Gemma4Engine {
         Ok(match *job {
             super::DecodeRecipe::Plain(nch) => {
                 build_step_graph(&self.dims, self.max_ctx, nch, &self.elf_hashes)
+            }
+            super::DecodeRecipe::Sampled(nch) => {
+                if !self.samp_ready {
+                    return Err("Gemma 4 on-card sampler unavailable".into());
+                }
+                build_step_samp_graph(&self.dims, self.max_ctx, nch, &self.samp_elf_hashes)
+            }
+            super::DecodeRecipe::GemmaSampledHead => {
+                if !self.samp_ready {
+                    return Err("Gemma 4 on-card sampler unavailable".into());
+                }
+                build_head_samp_graph(&self.dims, &self.samp_elf_hashes)
             }
             super::DecodeRecipe::Lane(ref rows, nch, sampled) => {
                 let rt = self
@@ -3656,7 +3785,33 @@ impl Gemma4Engine {
         })
     }
 
-    fn ensure_step(&mut self, bucket: u64) -> Result<(), String> {
+    fn ensure_head_samp(&mut self) -> Result<f64, String> {
+        if self.head_samp.is_some() {
+            return Ok(0.0);
+        }
+        let t0 = Instant::now();
+        let gb = self.describe_decode_recipe(&super::DecodeRecipe::GemmaSampledHead)?;
+        let r = self.compile(&gb, "sampled head")?;
+        self.head_samp = Some(r);
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn ensure_step_mode(&mut self, bucket: u64, sampled: bool) -> Result<(), String> {
+        if sampled && self.samp_ready {
+            if self.step_samp_recipes.contains_key(&bucket) {
+                return Ok(());
+            }
+            let gb = self.describe_decode_recipe(&super::DecodeRecipe::Sampled(bucket))?;
+            let r = self.compile(&gb, &format!("sampled decode step ({bucket} chunks)"))?;
+            let prepared = self.prepare_step(&r)?;
+            let ahead = [
+                self.prepare_step_parity(&r, 0)?,
+                self.prepare_step_parity(&r, 1)?,
+            ];
+            self.step_samp_recipes.insert(bucket, (r, prepared));
+            self.step_samp_fb.insert(bucket, ahead);
+            return Ok(());
+        }
         if self.step_recipes.contains_key(&bucket) {
             return Ok(());
         }
@@ -3672,11 +3827,13 @@ impl Gemma4Engine {
         Ok(())
     }
 
-    /// Greedy enqueue-ahead decode: the next step is queued while the current one runs and
-    /// reads its token on the card (parity bindings). Whether a request may take this loop,
-    /// and when one more step may be queued, is `verified/step_ahead.bend` — the same laws
-    /// the Qwen loop uses. A step queued behind the one that ends the answer runs to its
-    /// end and its token is dropped.
+    /// Enqueue-ahead `K = 0` decode (greedy, or sampled with the on-card sampler): the next step
+    /// is queued while the current one runs and reads its token on the card (parity bindings).
+    /// Whether a request may take this loop, and when one more step may be queued, is
+    /// `verified/step_ahead.bend` — the same laws the Qwen loop uses. Sampled requests wait for
+    /// `step_k0_hold` tokens (`--k0-hold`) before queuing a second step so short answers end
+    /// without draining an extra step. A step queued behind the one that ends the answer runs to
+    /// its end and its token is dropped.
     #[allow(clippy::too_many_arguments)]
     fn decode_ahead(
         &mut self,
@@ -3688,6 +3845,7 @@ impl Gemma4Engine {
         on_token: &mut impl FnMut(i32),
         generated: &mut Vec<i32>,
         first_tok: i32,
+        sampled: bool,
     ) -> Result<(usize, f64, bool, bool), String> {
         let ids = *self.step_act_addr.get("ids").ok_or("missing step 'ids'")?;
         let tokens = *self
@@ -3704,11 +3862,15 @@ impl Gemma4Engine {
             .ok_or("missing step 'cursor_b'")?;
         let tok_out = [tokens, ids];
         let cur = [cursor, cursor_b];
+        let hold = if sampled { self.step_k0_hold } else { 0 };
         // a bucket compiled on first use is not decode time
-        self.ensure_step(step_bucket(
-            (prompt_len as u64 + 1).div_ceil(G4_CHUNK),
-            self.max_chunks,
-        ))?;
+        self.ensure_step_mode(
+            step_bucket(
+                (prompt_len as u64 + 1).div_ceil(G4_CHUNK),
+                self.max_chunks,
+            ),
+            sampled,
+        )?;
         let mk = |eng: &Self| {
             eng.dev
                 .create_event(false)
@@ -3739,7 +3901,7 @@ impl Gemma4Engine {
                     flights.len() as u64,
                     budget.remaining(),
                     steps as u64,
-                    0,
+                    hold,
                     2,
                 ) {
                     if is_cancelled() {
@@ -3750,18 +3912,22 @@ impl Gemma4Engine {
                     let bucket = step_bucket((cursor_val + 1).div_ceil(G4_CHUNK), self.max_chunks);
                     // a bucket compiled on first use is not decode time (as in the plain loop)
                     let t_rec = Instant::now();
-                    self.ensure_step(bucket)?;
+                    self.ensure_step_mode(bucket, sampled)?;
                     compile_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
                     if launched > 0 {
                         // the last step that read this cursor (two launches back) is collected
                         self.write_i32_scalar(cur[p], cursor_val as i32)?;
                     }
-                    let (recipe, _) = &self.step_recipes[&bucket];
+                    let (recipe, prep) = if sampled {
+                        (&self.step_samp_recipes[&bucket].0, &self.step_samp_fb[&bucket][p])
+                    } else {
+                        (&self.step_recipes[&bucket].0, &self.step_fb[&bucket][p])
+                    };
                     self.live.launch_begin_with(bucket, || {
                         readout::decode_step(&self.dims, self.max_ctx, bucket)
                     });
                     recipe
-                        .launch_prepared(&self.dev, &self.step_fb[&bucket][p])
+                        .launch_prepared(&self.dev, prep)
                         .map_err(|e| {
                             format!("launch decode step {launched} (cursor={cursor_val}): {e}")
                         })?;
@@ -3938,6 +4104,48 @@ impl Gemma4Engine {
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn dev_sample_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
+        SampleParams {
+            temperature: params.temperature,
+            top_k: params.top_k,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            seed: params.seed,
+            coupled: true,
+            draft_trunc: true,
+        }
+        .to_dev(self.spec.vocab)
+    }
+
+    /// Uploads sampler parameters and the starting sequence index (`prompt_len - 1`) once per
+    /// sampled request before prefill readout.
+    fn begin_samp_request(&mut self, params: &GenParams, prompt_len: usize) -> Result<(), String> {
+        let d = self.dev_sample_params(params);
+        let af = *self
+            .step_act_addr
+            .get(crate::engine::sampler::SAMP_F)
+            .ok_or("missing step 'samp_f'")?;
+        let ai = *self
+            .step_act_addr
+            .get(crate::engine::sampler::SAMP_I)
+            .ok_or("missing step 'samp_i'")?;
+        let ap = *self
+            .step_act_addr
+            .get(crate::engine::sampler::SAMP_POS0)
+            .ok_or("missing step 'samp_pos0'")?;
+        let buf = self.stage_io.as_mut_slice();
+        for (i, v) in d.f.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in d.i.iter().enumerate() {
+            buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf[128..132].copy_from_slice(&((prompt_len.saturating_sub(1)) as i32).to_le_bytes());
+        self.dev
+            .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 32, af), (64, 32, ai), (128, 4, ap)])
+            .map_err(|e| format!("write sampler parameters H2D: {e}"))
+    }
+
     fn sample_from_logits(
         &mut self,
         logits_hbm: u64,
@@ -3954,16 +4162,7 @@ impl Gemma4Engine {
         for &ch in raw.as_chunks::<2>().0 {
             bf16.push(u16::from_le_bytes(ch));
         }
-        let sp = SampleParams {
-            temperature: params.temperature,
-            top_k: params.top_k,
-            top_p: params.top_p,
-            min_p: params.min_p,
-            seed: params.seed,
-            coupled: true,
-            draft_trunc: true,
-        };
-        let dev_sp = sp.to_dev(self.spec.vocab);
+        let dev_sp = self.dev_sample_params(params);
         Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
     }
 
@@ -4195,24 +4394,51 @@ impl Gemma4Engine {
                 .map_err(|e| format!("launch final norm T={last_tile}: {e}"))?;
         }
         let h_addr = self.pf_hfin + (last_tile - 1) * hid * 2;
+        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        if sampled_card {
+            self.begin_samp_request(params, prompt_ids.len())?;
+            recipe_ms += self.ensure_head_samp()?;
+        }
         {
             let mut pool = self.pf_scratch.clone();
             pool.insert("h_in".into(), h_addr);
             pool.insert("embed_table".into(), self.weights_addr["embed_table"]);
-            let bind = select_exact_bindings(&self.head, &pool)?;
-            self.head
-                .launch_checked(&self.dev, &bind)
-                .map_err(|e| format!("launch head: {e}"))?;
+            if sampled_card {
+                for (name, _) in crate::engine::sampler::sampler_param_specs() {
+                    pool.insert(name.to_string(), self.step_act_addr[name]);
+                }
+                let r = self.head_samp.as_ref().expect("head_samp prepared");
+                let bind = select_exact_bindings(r, &pool)?;
+                r.launch_checked(&self.dev, &bind)
+                    .map_err(|e| format!("launch sampled head: {e}"))?;
+            } else {
+                let bind = select_exact_bindings(&self.head, &pool)?;
+                self.head
+                    .launch_checked(&self.dev, &bind)
+                    .map_err(|e| format!("launch head: {e}"))?;
+            }
         }
         self.sync_compute("prefill readout")?;
-        let first_tok = if params.temperature > 0.0 {
+        let first_tok = if params.temperature > 0.0 && !sampled_card {
             self.sample_from_logits(
                 self.pf_scratch["logits"],
                 params,
                 (prompt_ids.len() - 1) as u32,
             )?
         } else {
-            self.read_i32_scalar(self.pf_scratch["tokens"])?
+            let tok = self.read_i32_scalar(self.pf_scratch["tokens"])?;
+            if sampled_card && params.sample_check {
+                let host = self.sample_from_logits(
+                    self.pf_scratch["logits"],
+                    params,
+                    (prompt_ids.len() - 1) as u32,
+                )?;
+                self.samp_check_rows += 1;
+                if host != tok {
+                    self.samp_check_bad += 1;
+                }
+            }
+            tok
         };
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_tok_s = (prompt_ids.len() as f64) / ((ttft_ms - recipe_ms).max(1e-6) / 1000.0);
@@ -4248,6 +4474,8 @@ impl Gemma4Engine {
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
         let mut stopped_by_eos = false;
         let mut stopped_by_cancel = false;
+        self.samp_check_rows = 0;
+        self.samp_check_bad = 0;
         let cancelled_report = |ttft_ms: f64| GenReport {
             prompt_tokens: prompt_ids.len(),
             generated_tokens: Vec::new(),
@@ -4361,16 +4589,19 @@ impl Gemma4Engine {
             });
         }
 
-        // ---- DECODE, enqueue-ahead: greedy steps the card picks itself, with no host turn
-        // between steps (`verified/step_ahead.bend`, the Qwen loop's laws) ----
-        let ahead = params.temperature == 0.0
-            && self.calib.is_none()
+        // ---- DECODE, enqueue-ahead: greedy or on-card sampled steps the card picks itself,
+        // with no host turn between steps (`verified/step_ahead.bend`, the Qwen loop's laws) ----
+        let sampled = params.temperature > 0.0;
+        let sampled_card = sampled && self.samp_ready;
+        let ahead = self.calib.is_none()
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
             && budget.remaining() > 0
-            && greedy_step_ahead_allowed(
+            && step_ahead_allowed_for(
                 self.step_k0_pipeline,
+                sampled,
+                self.samp_ready,
                 params.force_tokens.is_some(),
                 params.k0_plain,
                 params.sample_check,
@@ -4385,6 +4616,7 @@ impl Gemma4Engine {
                 on_token,
                 &mut generated,
                 first_tok,
+                sampled_card,
             )?;
             return Ok(GenReport {
                 prompt_tokens: prompt_ids.len(),
@@ -4406,7 +4638,13 @@ impl Gemma4Engine {
                 stopped_by_cancel: cancel_a,
                 launches: steps as u64,
                 tokens_per_launch: if steps > 0 { 1.0 } else { 0.0 },
-                method: format!("K=0 {} greedy", self.precision_label()),
+                method: if sampled {
+                    format!("K=0 {} T={:.2}", self.precision_label(), params.temperature)
+                } else {
+                    format!("K=0 {} greedy", self.precision_label())
+                },
+                sample_check_rows: self.samp_check_rows,
+                sample_check_mismatches: self.samp_check_bad,
                 ..GenReport::default()
             });
         }
@@ -4432,7 +4670,7 @@ impl Gemma4Engine {
             self.max_chunks,
         );
         if !stopped_by_eos && !stopped_by_cancel && budget.remaining() > 0 {
-            self.ensure_step(bucket)?;
+            self.ensure_step_mode(bucket, sampled_card)?;
         }
 
         let t_decode = Instant::now();
@@ -4448,7 +4686,7 @@ impl Gemma4Engine {
             let need = step_bucket((cursor_val + 1).div_ceil(G4_CHUNK), self.max_chunks);
             if need != bucket {
                 let t0 = Instant::now();
-                self.ensure_step(need)?;
+                self.ensure_step_mode(need, sampled_card)?;
                 compile_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 bucket = need;
             }
@@ -4463,7 +4701,11 @@ impl Gemma4Engine {
                 )
                 .map_err(|e| format!("write step inputs H2D: {e}"))?;
 
-            let (recipe, prepared) = &self.step_recipes[&bucket];
+            let (recipe, prepared) = if sampled_card {
+                &self.step_samp_recipes[&bucket]
+            } else {
+                &self.step_recipes[&bucket]
+            };
             // [readout hook] the launch mark, with the step's byte model
             self.live.launch_begin_with(bucket, || {
                 readout::decode_step(&self.dims, self.max_ctx, bucket)
@@ -4474,10 +4716,18 @@ impl Gemma4Engine {
             self.live.launch_submitted();
             self.sync_compute("decode step")?;
 
-            let next_tok = if params.temperature > 0.0 {
+            let next_tok = if sampled && !sampled_card {
                 self.sample_from_logits(step_logits, params, cursor_val as u32)?
             } else {
-                self.read_i32_scalar(step_tokens)?
+                let tok = self.read_i32_scalar(step_tokens)?;
+                if sampled_card && params.sample_check {
+                    let host = self.sample_from_logits(step_logits, params, cursor_val as u32)?;
+                    self.samp_check_rows += 1;
+                    if host != tok {
+                        self.samp_check_bad += 1;
+                    }
+                }
+                tok
             };
 
             decode_steps += 1;
@@ -4518,6 +4768,8 @@ impl Gemma4Engine {
             } else {
                 format!("K=0 {} greedy", self.precision_label())
             },
+            sample_check_rows: self.samp_check_rows,
+            sample_check_mismatches: self.samp_check_bad,
             ..GenReport::default()
         })
     }
@@ -4648,6 +4900,76 @@ pub(crate) mod tests {
         assert!(!greedy_step_ahead_allowed(true, true, false, false));
         assert!(!greedy_step_ahead_allowed(true, false, true, false));
         assert!(!greedy_step_ahead_allowed(true, false, false, true));
+    }
+
+    #[test]
+    fn sampled_step_ahead_gate_follows_the_verified_laws() {
+        // greedy: card-fed with or without the on-card sampler
+        assert!(step_ahead_allowed_for(true, false, false, false, false, false));
+        assert!(step_ahead_allowed_for(true, false, true, false, false, false));
+        // sampled: allowed iff the on-card sampler serves it and no host turn exists
+        assert!(step_ahead_allowed_for(true, true, true, false, false, false));
+        assert!(!step_ahead_allowed_for(true, true, false, false, false, false));
+        assert!(!step_ahead_allowed_for(false, true, true, false, false, false));
+        assert!(!step_ahead_allowed_for(true, true, true, true, false, false));
+        assert!(!step_ahead_allowed_for(true, true, true, false, true, false));
+        assert!(!step_ahead_allowed_for(true, true, true, false, false, true));
+    }
+
+    #[test]
+    fn sampled_head_and_step_graphs_match_plan_tensors() {
+        let s = e2b();
+        let d = G4Dims::from_spec(&s, 256, G4NormMode::Row).unwrap();
+        let p = G4Plan::build(&d, 4096, 1, 256, None, None, None);
+        // every sampler parameter tensor is planned in step_acts
+        for (name, _) in crate::engine::sampler::sampler_param_specs() {
+            assert!(p.step_acts.contains_key(name), "missing planned tensor {name}");
+        }
+        let head = build_head_samp_graph(&d, &[]);
+        let h_names: std::collections::BTreeSet<String> = head
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, _, _, _)| n)
+            .collect();
+        for name in [
+            "h_in",
+            "embed_table",
+            "logits",
+            "tokens",
+            crate::engine::sampler::SAMP_F,
+            crate::engine::sampler::SAMP_I,
+            crate::engine::sampler::SAMP_RSEL,
+            crate::engine::sampler::SAMP_POS0,
+        ] {
+            assert!(h_names.contains(name), "shead missing {name}");
+        }
+        let step = build_step_samp_graph(&d, 4096, 1, &[]);
+        let s_names: std::collections::BTreeSet<String> = step
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|(n, _, _, _)| n)
+            .collect();
+        for name in [
+            "ids",
+            "cursor",
+            "logits",
+            "tokens",
+            crate::engine::sampler::SAMP_F,
+            crate::engine::sampler::SAMP_I,
+            crate::engine::sampler::SAMP_RSEL,
+        ] {
+            assert!(s_names.contains(name), "sstep missing {name}");
+        }
+        // step uses `cursor` as SamplerAt.base, never `samp_pos0`
+        assert!(!s_names.contains(crate::engine::sampler::SAMP_POS0));
+        // every persistent tensor of sstep is accounted for in G4Plan
+        for (name, _, _, _) in step.persistent_tensor_specs() {
+            let planned = p.weights.contains_key(&name)
+                || p.kv.contains_key(&name)
+                || p.rings.contains_key(&name)
+                || p.step_acts.contains_key(&name);
+            assert!(planned, "sstep tensor '{name}' missing from G4Plan");
+        }
     }
 
     #[test]
