@@ -1260,6 +1260,15 @@ def pk_and_not_l(+a: Bool, +b: Bool) -> {Bool.and(Bool.and(a, b), Bool.not(a)) =
     case False{}:
       {==}
 
+# promise: an engine with one lane, uniform cache rows, and at least one kept position may plan a single-width parking arena.
+# catches: pk_may_plan_layout always returns False{}
+law pk_uniform_one_lane_may_plan:
+  for +k: Nat
+  {pk_may_plan_layout(1n, 1n+k, True{}) == True{} : Bool}
+
+def pk_uniform_one_lane_may_plan(k):
+  {==}
+
 # promise: a load whose K/V caches do not share a uniform row width never plans a single-width parking arena.
 # harm: parking a multi-width cache (such as k8v4) under one row width would copy past the narrower V or scale buffers.
 # catches: pk_may_plan_layout ignores uniform_rows and returns pk_may_plan(lanes, kept_positions)

@@ -1709,6 +1709,14 @@ def kv_k8v4_v_scale_covers_groups(h, k, gp, s):
   %Equal.sym(Nat, Nat.div(Nat.mul(k, 1n+gp), 1n+gp), k, L.nat_div_mul(k, gp)) : {Nat.mul(Nat.mul(h, _), s) == Nat.mul(h, Nat.mul(k, s)) : Nat}
   L.nat_mul_assoc(h, k, s)
 
+# promise: the symmetric BF16 cache dtype has a uniform row layout.
+# catches: kv_uniform_row_layout returns False{} for KvBf16{}
+law kv_bf16_has_uniform_rows:
+  {kv_uniform_row_layout(KvBf16{}) == True{} : Bool}
+
+def kv_bf16_has_uniform_rows():
+  {==}
+
 # promise: any cache dtype classified as uniform-row-layout has equal K and V-code row widths and zero V scale bytes
 # catches: kv_uniform_row_layout returns True for KvK8v4
 law kv_uniform_layout_matches_widths:
@@ -1889,6 +1897,14 @@ def kc_narrow_w_or_r(+w: Nat, +k: Nat, +r: Nat, +s: Nat, +gs: Nat, +ch: Nat, +vb
                   %Equal.sym(Bool, Nat.is_lt(wpp, 0n), False{}, kc_lt_zero_false(wpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), Bool.or(_, Nat.is_lt(rpp, 0n))) == False{} : Bool}
                   %Equal.sym(Bool, Nat.is_lt(rpp, 0n), False{}, kc_lt_zero_false(rpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), _) == False{} : Bool}
                   kc_and_false_r(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)))
+
+# promise: the admission predicate used by the refusal laws recognizes the result the Rust loader accepts.
+# catches: kv8_load_taken returns False{} for KrNone{}
+law kv_load_taken_recognizes_success:
+  {kv8_load_taken(KrNone{}) == True{} : Bool}
+
+def kv_load_taken_recognizes_success():
+  {==}
 
 # promise: the k8v4 load gate admits at least one load: a plain, non-calibrating dense hybrid at the kernel geometry.
 # catches: kv_k8v4_load_check always returns KrShape{}
