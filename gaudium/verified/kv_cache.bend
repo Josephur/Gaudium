@@ -1890,7 +1890,7 @@ def kc_narrow_w_or_r(+w: Nat, +k: Nat, +r: Nat, +s: Nat, +gs: Nat, +ch: Nat, +vb
                   %Equal.sym(Bool, Nat.is_lt(rpp, 0n), False{}, kc_lt_zero_false(rpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), _) == False{} : Bool}
                   kc_and_false_r(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)))
 
-# promise: the load gate admits a plain non-calibrating dense hybrid at the supported kernel geometry.
+# promise: the k8v4 load gate admits at least one load: a plain, non-calibrating dense hybrid at the kernel geometry.
 # catches: kv_k8v4_load_check always returns KrShape{}
 law kv_k8v4_load_can_run:
   for u: Unit
