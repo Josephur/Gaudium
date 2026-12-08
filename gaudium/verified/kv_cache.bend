@@ -1890,6 +1890,15 @@ def kc_narrow_w_or_r(+w: Nat, +k: Nat, +r: Nat, +s: Nat, +gs: Nat, +ch: Nat, +vb
                   %Equal.sym(Bool, Nat.is_lt(rpp, 0n), False{}, kc_lt_zero_false(rpp)) : {Bool.and(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)), _) == False{} : Bool}
                   kc_and_false_r(Bool.and(kv8_shape_ok(1n+1n+wpp, k, 1n+1n+rpp, s), kv_k8v4_pack_ok(1n+1n+wpp, gs, ch, vb)))
 
+# promise: the load gate admits a plain non-calibrating dense hybrid at the supported kernel geometry.
+# catches: kv_k8v4_load_check always returns KrShape{}
+law kv_k8v4_load_can_run:
+  for u: Unit
+  {kv_k8v4_load_check(False{}, False{}, False{}, 48n, 256n, 4n, 256n, 4n, 64n, 4096n, 128n, KdPlain{}) == KrNone{} : Kv8Refusal}
+
+def kv_k8v4_load_can_run(u):
+  {==}
+
 # promise: a load that takes k8v4 always has head width and kernel row width of at least 2 channels (one nibble pair)
 # catches: kv_k8v4_load_check omits kv_k8v4_pack_ok (accepting zero head width when row is zero)
 law kv_k8v4_load_rejects_narrow_width:
