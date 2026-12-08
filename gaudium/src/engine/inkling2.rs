@@ -484,15 +484,29 @@ impl IkKind {
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
-/// May a greedy request take the enqueue-ahead loop? Decided by `verified/step_ahead.bend`
-/// (greedy is card-fed; teacher forcing, a plain-loop request or a host re-check is a host
-/// turn). Sampled requests keep the plain loop in this slice.
-pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
+/// May a request take the enqueue-ahead `K = 0` loop? Decided by `verified/step_ahead.bend`:
+/// the card must pick each token itself (`step_card_feeds`: greedy, or sampled with the on-card
+/// sampler) and the host must have no turn between steps (`step_host_turn`: teacher forcing,
+/// explicit plain loop, or a host re-check).
+pub fn step_ahead_allowed_for(
+    switch: bool,
+    sampled: bool,
+    card_sampler: bool,
+    forced: bool,
+    plain: bool,
+    recheck: bool,
+) -> bool {
     crate::verified::step_ahead_allowed(
         switch,
-        crate::verified::step_card_feeds(false, false),
+        crate::verified::step_card_feeds(sampled, card_sampler),
         crate::verified::step_host_turn(forced, plain, recheck, false),
     )
+}
+
+/// May a greedy request take the enqueue-ahead loop? Convenience wrapper over
+/// [`step_ahead_allowed_for`].
+pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
+    step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
 }
 
 pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
@@ -2210,8 +2224,11 @@ pub struct Inkling2Engine {
     /// parity 0 wrote (and the second cursor), so a step can be queued before its
     /// predecessor's token is read back.
     step_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
+    step_samp_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
     step_k0_pipeline: bool,
+    /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
+    step_k0_hold: u64,
     embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
     final_recipes: HashMap<u64, CompiledRecipe>,                   // T
     app_recipes: HashMap<(IkKind, u64, u64), CompiledRecipe>,      // (kind, T, chunks; 0 sliding)
@@ -4015,7 +4032,9 @@ impl Inkling2Engine {
             step_recipes: BTreeMap::new(),
             step_samp_recipes: BTreeMap::new(),
             step_fb: BTreeMap::new(),
+            step_samp_fb: BTreeMap::new(),
             step_k0_pipeline: cfg.step.k0_pipeline,
+            step_k0_hold: cfg.step.k0_hold,
             embed_recipes: HashMap::new(),
             final_recipes: HashMap::new(),
             app_recipes: HashMap::new(),
@@ -4390,6 +4409,13 @@ impl Inkling2Engine {
                 &format!("sampled decode step ({rows} rows, {bucket} chunks)"),
             )?;
             let prepared = self.prepare_step(&r)?;
+            if rows == 1 {
+                let ahead = [
+                    self.prepare_step_parity(&r, 0)?,
+                    self.prepare_step_parity(&r, 1)?,
+                ];
+                self.step_samp_fb.insert((rows, bucket), ahead);
+            }
             self.step_samp_recipes.insert((rows, bucket), (r, prepared));
             return Ok(());
         }
@@ -4410,8 +4436,22 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    /// Builds the enqueue-ahead bindings of a one-row bucket whose plain launch exists.
-    fn ensure_step_fb(&mut self, bucket: u64) -> Result<(), String> {
+    /// Builds the enqueue-ahead bindings of a one-row bucket (greedy or on-card sampled).
+    fn ensure_step_fb_mode(&mut self, bucket: u64, sampled: bool) -> Result<(), String> {
+        if sampled {
+            if self.step_samp_fb.contains_key(&(1, bucket)) {
+                return Ok(());
+            }
+            self.ensure_step_mode(1, bucket, true)?;
+            if !self.step_samp_fb.contains_key(&(1, bucket)) {
+                let ahead = [
+                    self.prepare_step_parity(&self.step_samp_recipes[&(1, bucket)].0, 0)?,
+                    self.prepare_step_parity(&self.step_samp_recipes[&(1, bucket)].0, 1)?,
+                ];
+                self.step_samp_fb.insert((1, bucket), ahead);
+            }
+            return Ok(());
+        }
         if self.step_fb.contains_key(&(1, bucket)) {
             return Ok(());
         }
@@ -4426,12 +4466,14 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    /// Greedy enqueue-ahead decode: the next step is queued while the current one runs and
-    /// reads its token on the card (parity bindings). Whether a request may take this loop,
-    /// and when one more step may be queued, is `verified/step_ahead.bend` — the same laws
-    /// the Qwen and Gemma loops use. A step queued behind the one that ends the answer runs
-    /// to its end and its token is dropped; its row is still written, so prefix-reuse
-    /// accounting (`reuse.will_write`) happens at launch, not at collection.
+    /// Enqueue-ahead `K = 0` decode (greedy, or sampled with the on-card sampler): the next step
+    /// is queued while the current one runs and reads its token on the card (parity bindings).
+    /// Whether a request may take this loop, and when one more step may be queued, is
+    /// `verified/step_ahead.bend` — the same laws the Qwen and Gemma loops use. Sampled requests
+    /// wait for `step_k0_hold` tokens (`--k0-hold`) before queuing a second step so short answers
+    /// end without draining an extra step. A step queued behind the one that ends the answer runs
+    /// to its end and its token is dropped; its row is still written, so prefix-reuse accounting
+    /// (`reuse.will_write`) happens at launch, not at collection.
     #[allow(clippy::too_many_arguments)]
     fn decode_ahead(
         &mut self,
@@ -4443,6 +4485,7 @@ impl Inkling2Engine {
         on_token: &mut impl FnMut(i32),
         generated: &mut Vec<i32>,
         first_tok: i32,
+        sampled: bool,
     ) -> Result<(usize, f64, bool, bool), String> {
         let ids = self.step_act_addr["ids"].0;
         let tokens = self.step_act_addr["tokens"].0;
@@ -4450,11 +4493,15 @@ impl Inkling2Engine {
         let cursor_b = self.step_act_addr["cursor_b"].0;
         let tok_out = [tokens, ids];
         let cur = [cursor, cursor_b];
+        let hold = if sampled { self.step_k0_hold } else { 0 };
         // a bucket compiled on first use is not decode time
-        self.ensure_step_fb(step_bucket(
-            (prompt_len as u64 + 1).div_ceil(IK_CHUNK),
-            self.max_chunks,
-        ))?;
+        self.ensure_step_fb_mode(
+            step_bucket(
+                (prompt_len as u64 + 1).div_ceil(IK_CHUNK),
+                self.max_chunks,
+            ),
+            sampled,
+        )?;
         let mk = |eng: &Self| {
             eng.dev
                 .create_event(false)
@@ -4485,7 +4532,7 @@ impl Inkling2Engine {
                     flights.len() as u64,
                     budget.remaining(),
                     steps as u64,
-                    0,
+                    hold,
                     2,
                 ) {
                     if is_cancelled() {
@@ -4496,7 +4543,7 @@ impl Inkling2Engine {
                     let bucket = step_bucket((cursor_val + 1).div_ceil(IK_CHUNK), self.max_chunks);
                     // a bucket compiled on first use is not decode time (as in the plain loop)
                     let t_rec = Instant::now();
-                    self.ensure_step_fb(bucket)?;
+                    self.ensure_step_fb_mode(bucket, sampled)?;
                     compile_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
                     if launched > 0 {
                         // the last step that read this cursor (two launches back) is collected
@@ -4504,14 +4551,24 @@ impl Inkling2Engine {
                     }
                     // reuse: every launched row is written, collected or not
                     self.reuse.will_write(cursor_val + 1);
-                    let (recipe, _) = &self.step_recipes[&(1, bucket)];
+                    let (recipe, prep) = if sampled {
+                        (
+                            &self.step_samp_recipes[&(1, bucket)].0,
+                            &self.step_samp_fb[&(1, bucket)][p],
+                        )
+                    } else {
+                        (
+                            &self.step_recipes[&(1, bucket)].0,
+                            &self.step_fb[&(1, bucket)][p],
+                        )
+                    };
                     let (d, lmax) = (&self.dims, self.max_ctx);
                     self.live
                         .launch_begin_with(readout::step_key(1, bucket, None), || {
                             readout::verify(d, lmax, 1, bucket)
                         });
                     recipe
-                        .launch_prepared(&self.dev, &self.step_fb[&(1, bucket)][p])
+                        .launch_prepared(&self.dev, prep)
                         .map_err(|e| {
                             format!("launch decode step {launched} (cursor={cursor_val}): {e}")
                         })?;
@@ -5619,21 +5676,24 @@ impl Inkling2Engine {
             self.reuse.hold_before(prompt_ids.len());
         }
 
-        // ---- DECODE, enqueue-ahead: greedy steps the card picks itself, with no host turn
-        // between steps (`verified/step_ahead.bend`, the Qwen and Gemma loops' laws) ----
-        let ahead = params.temperature == 0.0
-            && self.lanes.is_none()
+        // ---- DECODE, enqueue-ahead: greedy or on-card sampled steps the card picks itself,
+        // with no host turn between steps (`verified/step_ahead.bend`, the Qwen and Gemma loops'
+        // laws) ----
+        let sampled = params.temperature > 0.0;
+        let ahead = self.lanes.is_none()
             && !self.step_prefill
             && self.cal.is_none()
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
             && budget.remaining() > 0
-            && greedy_step_ahead_allowed(
+            && step_ahead_allowed_for(
                 self.step_k0_pipeline,
+                sampled,
+                self.samp_ready,
                 params.force_tokens.is_some(),
                 params.k0_plain,
-                self.verify_check > 0,
+                self.verify_check > 0 || params.sample_check,
             );
         if ahead {
             let (steps, decode_ms, eos_a, cancel_a) = self.decode_ahead(
@@ -5645,6 +5705,7 @@ impl Inkling2Engine {
                 on_token,
                 &mut generated,
                 first_tok,
+                sampled_card,
             )?;
             return Ok(GenReport {
                 prompt_tokens: prompt_ids.len(),
@@ -5814,6 +5875,18 @@ mod tests {
         assert!(!greedy_step_ahead_allowed(true, true, false, false));
         assert!(!greedy_step_ahead_allowed(true, false, true, false));
         assert!(!greedy_step_ahead_allowed(true, false, false, true));
+    }
+
+    #[test]
+    fn sampled_step_ahead_gate_follows_the_verified_laws() {
+        assert!(step_ahead_allowed_for(true, false, false, false, false, false));
+        assert!(step_ahead_allowed_for(true, false, true, false, false, false));
+        assert!(step_ahead_allowed_for(true, true, true, false, false, false));
+        assert!(!step_ahead_allowed_for(true, true, false, false, false, false));
+        assert!(!step_ahead_allowed_for(false, true, true, false, false, false));
+        assert!(!step_ahead_allowed_for(true, true, true, true, false, false));
+        assert!(!step_ahead_allowed_for(true, true, true, false, true, false));
+        assert!(!step_ahead_allowed_for(true, true, true, false, false, true));
     }
 
     pub(super) fn mini() -> ModelSpec {
