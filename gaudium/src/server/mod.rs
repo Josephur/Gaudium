@@ -62,6 +62,7 @@ use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
 mod a2ui;
+mod callback_clock;
 mod card_queue;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
@@ -6467,7 +6468,11 @@ fn run_prompt(
     // and goes to the writers of its choices as an engine's own feed does.
     let lane_launches: RefCell<Vec<lane_launches::LaneLaunches>> =
         RefCell::new((0..runs).map(|_| lane_launches::LaneLaunches::default()).collect());
+    // how long the launch feed's writers took per event (`--verbose` reports it; nothing reads
+    // it): the engine's sink of a request the engine serves alone, `on_launch` of a lane's
+    let feed_clock = Arc::new(Mutex::new(callback_clock::CallbackClock::default()));
     let on_launch = |r: usize, ev: &LaneOut| {
+        let t0 = Instant::now();
         let launch = {
             let mut l = lane_launches.borrow_mut();
             match *ev {
@@ -6492,6 +6497,7 @@ fn run_prompt(
                 outs[c].lock().unwrap().on_event(&launch);
             }
         }
+        feed_clock.lock().unwrap().record(t0.elapsed());
     };
     let mut last_live_pub = Instant::now();
     let mut lane_done: Option<Box<LaneDone>> = None;
@@ -6505,8 +6511,10 @@ fn run_prompt(
     // each generation's characters of output text before its next token (a text completion's
     // `text_offset`)
     let mut lp_chars: Vec<u64> = vec![0; runs];
+    // how long the callback below took per token (`--verbose` reports it; nothing reads it)
+    let mut callback_clock = callback_clock::CallbackClock::default();
     let reports: Vec<Result<crate::engine::GenReport, String>> = {
-        let mut on_token = |r: usize, tok_id: i32| {
+        let mut token_out = |r: usize, tok_id: i32| {
             let g = &mut gens[r];
             // The token's log-probability entry: the engine pushed it on this generation's own
             // tap before the token. It is taken for every token handed over, kept or dropped, so
@@ -6622,6 +6630,11 @@ fn run_prompt(
                 }
             }
         };
+        let mut on_token = |r: usize, tok_id: i32| {
+            let t0 = Instant::now();
+            token_out(r, tok_id);
+            callback_clock.record(t0.elapsed());
+        };
         // One generation `r` on the engine, or in a lane (it joins the lane session here),
         // under the generation's current flag; a lane's end comes with it.
         let mut generate = |r: usize,
@@ -6640,10 +6653,13 @@ fn run_prompt(
                     if let Some(h) = &live {
                         let sink_outs: Vec<Arc<Mutex<StreamOut>>> =
                             gen_choices[r].iter().map(|&c| Arc::clone(&outs[c])).collect();
+                        let sink_clock = Arc::clone(&feed_clock);
                         h.set_launch_sink(Some(Box::new(move |ev| {
+                            let t0 = Instant::now();
                             for o in &sink_outs {
                                 o.lock().unwrap().on_event(ev);
                             }
+                            sink_clock.lock().unwrap().record(t0.elapsed());
                         })));
                     }
                     // The request's tower inputs go to the engine first; it runs the tower
@@ -6803,6 +6819,20 @@ fn run_prompt(
         }
         reports
     };
+    if state.cfg.verbose {
+        // a lane's tokens reach the callback through the lane's channel, on this thread
+        let thread = if engine.is_some() {
+            "engine thread"
+        } else {
+            "request thread (lane)"
+        };
+        if let Some(line) = callback_clock.line("token callback", thread) {
+            eprintln!("[server] request {req_num} ({req_id}): {line}");
+        }
+        if let Some(line) = feed_clock.lock().unwrap().line("launch feed", thread) {
+            eprintln!("[server] request {req_num} ({req_id}): {line}");
+        }
+    }
     if let Some(h) = &live {
         h.set_launch_sink(None);
     }
