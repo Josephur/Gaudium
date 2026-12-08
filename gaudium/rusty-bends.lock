@@ -2567,6 +2567,16 @@ f5cd20a46e2dd85b  kv_bf16_load_stays_bf16  law kv_bf16_load_stays_bf16 : for t :
 3ecec3b47c1c0b81  kv_elem_nonzero  law kv_elem_nonzero : for d : KvDtype { Nat.is_le ( 1n , kv_elem_bytes ( d ) ) == True { } : Bool }
 # promise kv_elem_nonzero: a cache element always takes at least one byte, so a cache row is never sized zero
 # harm kv_elem_nonzero: the host-RAM tier would lay out rows of zero bytes and copy nothing it needs
+0a55be5bb7298183  kv_engine_always_accepts_bf16  law kv_engine_always_accepts_bf16 : for + fp8 : Bool for + k8v4 : Bool { kv_engine_setting_taken ( fp8 , k8v4 , KvBf16 { } ) == True { } : Bool }
+# promise kv_engine_always_accepts_bf16: every engine accepts BF16 K/V regardless of its FP8 or k8v4 kernel capabilities
+0d27acb4fa896a94  kv_engine_refuses_fp8_qk_without_fp8_kernels  law kv_engine_refuses_fp8_qk_without_fp8_kernels : for + k8v4 : Bool for + d : KvDtype { Bool.and ( kv_engine_setting_taken ( False { } , k8v4 , d ) , kv_uses_fp8_qk ( d ) ) == False { } : Bool }
+# promise kv_engine_refuses_fp8_qk_without_fp8_kernels: an engine without FP8 attention kernels never takes any FP8-Q/K cache dtype even if k8v4_attention is True
+534e1f82ac6cf317  kv_engine_refuses_k8v4_without_k8v4_kernels  law kv_engine_refuses_k8v4_without_k8v4_kernels : for + fp8 : Bool { kv_engine_setting_taken ( fp8 , False { } , KvK8v4 { } ) == False { } : Bool }
+# promise kv_engine_refuses_k8v4_without_k8v4_kernels: an engine without k8v4 kernels never takes a k8v4 K/V setting even when it supports FP8 attention
+97451ef98150f9dd  kv_fp8_dtype_classified  law kv_fp8_dtype_classified : { kv_is_fp8 ( KvFp8 { } ) == True { } : Bool }
+# promise kv_fp8_dtype_classified: the symmetric FP8 cache dtype is always classified as symmetric FP8
+8c7a8bcc05022a51  kv_fp8_is_uniform_fp8_qk  law kv_fp8_is_uniform_fp8_qk : for + d : KvDtype { Bool.and ( kv_is_fp8 ( d ) , Bool.or ( Bool.not ( kv_uses_fp8_qk ( d ) ) , Bool.not ( kv_uniform_row_layout ( d ) ) ) ) == False { } : Bool }
+# promise kv_fp8_is_uniform_fp8_qk: any cache dtype classified as symmetric FP8 uses FP8 Q/K and has a uniform row layout
 922c10ab87fa63a1  kv_fp8_refused_without_fp8_attention  law kv_fp8_refused_without_fp8_attention : { kv_setting_taken ( False { } , KvFp8 { } ) == False { } : Bool }
 # promise kv_fp8_refused_without_fp8_attention: an engine without the FP8 attention kernels never takes an FP8 K/V setting
 # harm kv_fp8_refused_without_fp8_attention: a load asked for FP8 K/V would run, and report, BF16 caches without saying so
@@ -2576,9 +2586,45 @@ f5cd20a46e2dd85b  kv_bf16_load_stays_bf16  law kv_bf16_load_stays_bf16 : for t :
 86788f90f6a00099  kv_half_core_never_fp8  law kv_half_core_never_fp8 : for a : Bool { kv_half_core_taken ( a , KvFp8 { } ) == False { } : Bool }
 # promise kv_half_core_never_fp8: the half-width prefill core, which reads BF16 caches only, is never built on an FP8 cache
 # harm kv_half_core_never_fp8: its BF16 scores and V relayout would read FP8 bytes as BF16 values, and the prefill would write wrong K/V and hidden states
+17ddcdcd5669058b  kv_half_core_never_k8v4  law kv_half_core_never_k8v4 : for a : Bool { kv_half_core_taken ( a , KvK8v4 { } ) == False { } : Bool }
+# promise kv_half_core_never_k8v4: the half-width BF16 prefill core is never built on a k8v4 cache
 d5295993693309a4  kv_half_core_only_asked  law kv_half_core_only_asked : for d : KvDtype { kv_half_core_taken ( False { } , d ) == False { } : Bool }
 # promise kv_half_core_only_asked: a prefill tile builds the half-width core only when its form asks for it
 # harm kv_half_core_only_asked: a load whose form turned the core off would still build it
+f06a9ee09e2c3ce5  kv_k8v4_is_fp8_qk_not_fp8_v  law kv_k8v4_is_fp8_qk_not_fp8_v : for + d : KvDtype { Bool.and ( kv_is_k8v4 ( d ) , Bool.or ( Bool.not ( kv_uses_fp8_qk ( d ) ) , kv_is_fp8 ( d ) ) ) == False { } : Bool }
+# promise kv_k8v4_is_fp8_qk_not_fp8_v: any cache dtype classified as k8v4 uses FP8 Q/K and is disjoint from symmetric FP8 K/V
+906dd9092584570f  kv_k8v4_load_needs_decode  law kv_k8v4_load_needs_decode : for + kc : Bool for + ac : Bool for + m : Bool for + np : Nat for + wp : Nat for + kp : Nat for + rp : Nat for + sp : Nat for + gp : Nat for + cp : Nat for + vbp : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , 1n + np , 1n + 1n + wp , 1n + kp , 1n + 1n + rp , 1n + sp , 1n + gp , 1n + cp , 1n + vbp , f ) ) , Bool.not ( kv_k8v4_decode_ok ( f ) ) ) == False { } : Bool }
+# promise kv_k8v4_load_needs_decode: a load that takes k8v4 always serves a decode form allowed for k8v4
+a944509ca2d7e4ea  kv_k8v4_load_needs_family  law kv_k8v4_load_needs_family : for + kc : Bool for + ac : Bool for + m : Bool for + n : Nat for + wp : Nat for + k : Nat for + rp : Nat for + s : Nat for + gs : Nat for + ch : Nat for + vb : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , n , 1n + 1n + wp , k , 1n + 1n + rp , s , gs , ch , vb , f ) ) , Bool.not ( kv8_family_ok ( m , n ) ) ) == False { } : Bool }
+# promise kv_k8v4_load_needs_family: a load that takes k8v4 always belongs to a family validated for FP8 Q/K
+3ba514ee0db86e1b  kv_k8v4_load_needs_pack  law kv_k8v4_load_needs_pack : for + kc : Bool for + ac : Bool for + m : Bool for + n : Nat for + wp : Nat for + k : Nat for + rp : Nat for + s : Nat for + gs : Nat for + ch : Nat for + vb : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , n , 1n + 1n + wp , k , 1n + 1n + rp , s , gs , ch , vb , f ) ) , Bool.not ( kv_k8v4_pack_ok ( 1n + 1n + wp , gs , ch , vb ) ) ) == False { } : Bool }
+# promise kv_k8v4_load_needs_pack: a load that takes k8v4 always satisfies k8v4 nibble-pair, scale-group, and chunk-block alignment
+d6f2ec4afa31de34  kv_k8v4_load_needs_shape  law kv_k8v4_load_needs_shape : for + kc : Bool for + ac : Bool for + m : Bool for + n : Nat for + wp : Nat for + k : Nat for + rp : Nat for + s : Nat for + gs : Nat for + ch : Nat for + vb : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , n , 1n + 1n + wp , k , 1n + 1n + rp , s , gs , ch , vb , f ) ) , Bool.not ( kv8_shape_ok ( 1n + 1n + wp , k , 1n + 1n + rp , s ) ) ) == False { } : Bool }
+# promise kv_k8v4_load_needs_shape: a load that takes k8v4 always satisfies the kernel head-width and scale-slot bounds
+9e16b97c1ad0c4fe  kv_k8v4_load_never_calibrating  law kv_k8v4_load_never_calibrating : for + kc : Bool for + ac : Bool for + m : Bool for + n : Nat for + wp : Nat for + k : Nat for + rp : Nat for + s : Nat for + gs : Nat for + ch : Nat for + vb : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , n , 1n + 1n + wp , k , 1n + 1n + rp , s , gs , ch , vb , f ) ) , Bool.or ( kc , ac ) ) == False { } : Bool }
+# promise kv_k8v4_load_never_calibrating: a calibration load (K/V maxima or activation scales) never takes k8v4
+685ca988a181ecb3  kv_k8v4_load_rejects_narrow_width  law kv_k8v4_load_rejects_narrow_width : for + kc : Bool for + ac : Bool for + m : Bool for + n : Nat for + w : Nat for + k : Nat for + r : Nat for + s : Nat for + gs : Nat for + ch : Nat for + vb : Nat for + f : KvDecode { Bool.and ( kv8_load_taken ( kv_k8v4_load_check ( kc , ac , m , n , w , k , r , s , gs , ch , vb , f ) ) , Bool.or ( Nat.is_lt ( w , 2n ) , Nat.is_lt ( r , 2n ) ) ) == False { } : Bool }
+# promise kv_k8v4_load_rejects_narrow_width: a load that takes k8v4 always has head width and kernel row width of at least 2 channels (one nibble pair)
+bb16c2142f94fa11  kv_k8v4_pack_rejects_odd_head_dim  law kv_k8v4_pack_rejects_odd_head_dim : for + k : Nat for + gs : Nat for + c : Nat for + vb : Nat { kv_k8v4_pack_ok ( Nat.add ( Nat.mul ( k , 2n ) , 1n ) , gs , c , vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_odd_head_dim: k8v4 packing rejects any odd head_dim so 4-bit nibble pairs never truncate a channel
+0c6c3d87352c1dc9  kv_k8v4_pack_rejects_partial_group  law kv_k8v4_pack_rejects_partial_group : for + q : Nat for + r : Nat for + gp : Nat for + c : Nat for + vb : Nat for hlt : { Nat.is_lt ( 1n + r , 1n + 1n + gp ) == True { } : Bool } { kv_k8v4_pack_ok ( Nat.add ( Nat.mul ( q , 1n + 1n + gp ) , 1n + r ) , 1n + 1n + gp , c , vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_partial_group: k8v4 packing rejects any head_dim not divisible by group_size so per-group V scales never truncate a partial group
+b719f569df3d9415  kv_k8v4_pack_rejects_unaligned_chunk  law kv_k8v4_pack_rejects_unaligned_chunk : for + hd : Nat for + gs : Nat for + q : Nat for + r : Nat for + vb : Nat for hlt : { Nat.is_lt ( 1n + r , 1n + 1n + vb ) == True { } : Bool } { kv_k8v4_pack_ok ( hd , gs , Nat.add ( Nat.mul ( q , 1n + 1n + vb ) , 1n + r ) , 1n + 1n + vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_unaligned_chunk: k8v4 packing rejects any chunk row count not divisible by the VPERM block size
+882b4b128570784f  kv_k8v4_pack_rejects_zero_chunk  law kv_k8v4_pack_rejects_zero_chunk : for + hd : Nat for + gs : Nat for + vb : Nat { kv_k8v4_pack_ok ( hd , gs , 0n , vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_zero_chunk: k8v4 packing rejects a zero chunk row count
+657e59b05df8b731  kv_k8v4_pack_rejects_zero_group  law kv_k8v4_pack_rejects_zero_group : for + hd : Nat for + c : Nat for + vb : Nat { kv_k8v4_pack_ok ( hd , 0n , c , vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_zero_group: k8v4 packing rejects a zero scale-group size so scale partitioning never divides by zero
+f67c00de141d577b  kv_k8v4_pack_rejects_zero_head_dim  law kv_k8v4_pack_rejects_zero_head_dim : for + gs : Nat for + ch : Nat for + vb : Nat { kv_k8v4_pack_ok ( 0n , gs , ch , vb ) == False { } : Bool }
+# promise kv_k8v4_pack_rejects_zero_head_dim: k8v4 packing rejects a zero head dimension
+e5494878d4216fb6  kv_k8v4_v_code_covers_even_pairs  law kv_k8v4_v_code_covers_even_pairs : for + h : Nat for + p : Nat { Nat.mul ( 2n , kv_v_code_row_bytes ( h , Nat.mul ( p , 2n ) , KvK8v4 { } ) ) == Nat.mul ( h , Nat.mul ( p , 2n ) ) : Nat }
+# promise kv_k8v4_v_code_covers_even_pairs: for any even head width, two 4-bit nibbles per byte in k8v4 cover every V channel exactly
+01025a7a36514e2c  kv_k8v4_v_code_le_fp8  law kv_k8v4_v_code_le_fp8 : for + h : Nat for + w : Nat { Nat.is_le ( kv_v_code_row_bytes ( h , w , KvK8v4 { } ) , kv_v_code_row_bytes ( h , w , KvFp8 { } ) ) == True { } : Bool }
+# promise kv_k8v4_v_code_le_fp8: packed INT4 V code bytes per row never exceed FP8 V row bytes
+bf4694b1d50e0c01  kv_k8v4_v_scale_covers_groups  law kv_k8v4_v_scale_covers_groups : for + h : Nat for + k : Nat for + gp : Nat for + s : Nat { kv_v_scale_row_bytes ( h , Nat.mul ( k , 1n + gp ) , 1n + gp , s , KvK8v4 { } ) == Nat.mul ( h , Nat.mul ( k , s ) ) : Nat }
+# promise kv_k8v4_v_scale_covers_groups: for any head width divisible by group_size, k8v4 V scale row bytes equal heads * groups * scale_bytes
+760252fc453b7e64  kv_k_row_matches_elem_bytes  law kv_k_row_matches_elem_bytes : for + h : Nat for + w : Nat for + d : KvDtype { kv_k_row_bytes ( h , w , d ) == kv_row_bytes ( h , w , d ) : Nat }
+# promise kv_k_row_matches_elem_bytes: K cache row bytes match kv_row_bytes across every KvDtype (2 B/elem BF16, 1 B/elem FP8 and k8v4)
 eb581db27a9b1619  kv_piece_fits_stage  law kv_piece_fits_stage : for + done : Nat for + len : Nat for + piece : Nat { Nat.is_le ( kv_piece_len ( done , len , piece ) , piece ) == True { } : Bool }
 # promise kv_piece_fits_stage: a copy of the read-back never takes more bytes than the staging buffer holds
 # harm kv_piece_fits_stage: the device-to-host copy would overrun the pinned staging buffer, or be refused and fail the calibration
@@ -2591,18 +2637,28 @@ ca129145f53b70bf  kv_piece_within  law kv_piece_within : for + done : Nat for + 
 12898f9dfe9d246a  kv_range_inside_ends_inside  law kv_range_inside_ends_inside : for + o : Nat for + n : Nat for + b : Nat for ok : { kv_range_inside ( o , n , b ) == True { } : Bool } { Nat.is_le ( Nat.add ( o , n ) , b ) == True { } : Bool }
 # promise kv_range_inside_ends_inside: a range the read-back admits ends inside the cache allocation it reads
 # harm kv_range_inside_ends_inside: a device-to-host copy would read past the cache, from another buffer or an unmapped address
+00a2023e8cfb70e0  kv_scale_explicit_file_always_file  law kv_scale_explicit_file_always_file : for fa : Bool for de : Bool { kv_scale_mode_select ( True { } , fa , de ) == KsFile { } : KvScaleMode }
+# promise kv_scale_explicit_file_always_file: an explicitly named KV scale file always selects file mode
+3556a398eb013c44  kv_scale_force_auto_selects_analytical  law kv_scale_force_auto_selects_analytical : for de : Bool { kv_scale_mode_select ( False { } , True { } , de ) == KsAnalytical { } : KvScaleMode }
+# promise kv_scale_force_auto_selects_analytical: requesting automatic calibration-free scales without an explicit file always selects analytical bounds
+e6320ad9f9b07cf4  kv_setting_needs_fp8_attention  law kv_setting_needs_fp8_attention : for + d : KvDtype { Bool.and ( kv_setting_taken ( False { } , d ) , kv_uses_fp8_qk ( d ) ) == False { } : Bool }
+# promise kv_setting_needs_fp8_attention: an engine without FP8 attention kernels takes no cache dtype that requires FP8 Q/K
 afeb8bc174d22774  kv_side_cache_bf16  law kv_side_cache_bf16 : for d : KvDtype { kv_layer_dtype ( False { } , d ) == KvBf16 { } : KvDtype }
 # promise kv_side_cache_bf16: a cache whose graphs have no FP8 attention kernels and scale table is always BF16
 # harm kv_side_cache_bf16: a BF16 graph would read FP8 bytes as BF16 values
 0666259195f6e281  kv_tile_rows_fp8_within  law kv_tile_rows_fp8_within : for + t : Nat for + m : Nat { Nat.is_le ( kv_tile_rows ( t , KvFp8 { } , m ) , m ) == True { } : Bool }
 # promise kv_tile_rows_fp8_within: a prefill tile on an FP8 cache never has more rows than the widest FP8 tile measured correct
 # harm kv_tile_rows_fp8_within: a wider FP8 attention tile, measured to give NaN rows past one cache chunk, would prefill wrong K/V and hidden states
+60604961f100b3ff  kv_tile_rows_k8v4_within  law kv_tile_rows_k8v4_within : for + t : Nat for + m : Nat { Nat.is_le ( kv_tile_rows ( t , KvK8v4 { } , m ) , m ) == True { } : Bool }
+# promise kv_tile_rows_k8v4_within: a prefill tile on a k8v4 cache never exceeds the compressed-cache tile limit
 b482ee9e4bc6c7e1  kv_tile_rows_nonzero  law kv_tile_rows_nonzero : for + t : Nat for d : KvDtype for + m : Nat { Nat.is_lt ( 0n , kv_tile_rows ( 1n + t , d , 1n + m ) ) == True { } : Bool }
 # promise kv_tile_rows_nonzero: a prefill tile asked for with at least one row keeps at least one row on either cache dtype, whenever the FP8 bound allows one
 # harm kv_tile_rows_nonzero: a tile of zero rows would never advance through the prompt, and its prefill would hang or compile an empty graph
 3db2160775c84806  kv_tile_rows_not_wider  law kv_tile_rows_not_wider : for + t : Nat for d : KvDtype for + m : Nat { Nat.is_le ( kv_tile_rows ( t , d , m ) , t ) == True { } : Bool }
 # promise kv_tile_rows_not_wider: the cache dtype only ever narrows a prefill tile, never makes it wider than the tile asked for
 # harm kv_tile_rows_not_wider: a tile wider than every width asked for (an explicit width or a candidate, at most the engine's widest) would overrun buffers sized for those widths
+b9f4d1ac83bbf352  kv_uniform_layout_matches_widths  law kv_uniform_layout_matches_widths : for + h : Nat for + w : Nat for + g : Nat for + s : Nat for + d : KvDtype { Bool.and ( kv_uniform_row_layout ( d ) , Bool.or ( Bool.not ( Nat.is_eq ( kv_k_row_bytes ( h , w , d ) , kv_v_code_row_bytes ( h , w , d ) ) ) , Nat.is_gt ( kv_v_scale_row_bytes ( h , w , g , s , d ) , 0n ) ) ) == False { } : Bool }
+# promise kv_uniform_layout_matches_widths: any cache dtype classified as uniform-row-layout has equal K and V-code row widths and zero V scale bytes
 243b3ada89973f1d  kv_vperm_rows_positive  law kv_vperm_rows_positive : for + d : KvDtype { Nat.is_gt ( kv_vperm_rows ( d ) , 0n ) == True { } : Bool }
 # promise kv_vperm_rows_positive: kv_vperm_rows always returns a positive block size for every KV cache dtype
 59403fe649f8e8fc  kv_vperm_rows_whole_kernel_blocks  law kv_vperm_rows_whole_kernel_blocks : for + d : KvDtype { Nat.is_eq ( Nat.mod ( kv_vperm_rows ( d ) , kv_kernel_vperm_block ( d ) ) , 0n ) == True { } : Bool }
@@ -4370,6 +4426,12 @@ f88006718f00459b  pk_piece_run  law pk_piece_run : for + run : Nat for + t : Nat
 f860e06ee595a846  pk_piece_tile  law pk_piece_tile : for + run : Nat for + t : Nat for + cp : Nat for + pp : Nat { Bool.and ( Nat.is_lt ( t , 1n + cp ) , Nat.is_ne ( Nat.mod ( Nat.div ( pk_piece_off ( run , t , 1n + cp , 1n + pp ) , 1n + pp ) , 1n + cp ) , t ) ) == False { } : Bool }
 # promise pk_piece_tile: the offset of a piece in a slot names its tile: two tiles of one run never start at the same byte.
 # harm pk_piece_tile: a tile's rows written over another tile's would give a restored request the wrong positions' rows.
+a0de844177713d3a  pk_plan_layout_needs_base  law pk_plan_layout_needs_base : for + l : Nat for + k : Nat for + u : Bool { Bool.and ( pk_may_plan_layout ( l , k , u ) , Bool.not ( pk_may_plan ( l , k ) ) ) == False { } : Bool }
+# promise pk_plan_layout_needs_base: a single-width parking plan is never allowed when the base lane and kept-position plan rule refuses it.
+# harm pk_plan_layout_needs_base: parking could be planned on multi-lane engines or with zero kept positions.
+2a8f9b3db6c9660c  pk_plan_needs_uniform_rows  law pk_plan_needs_uniform_rows : for + l : Nat for + k : Nat { pk_may_plan_layout ( l , k , False { } ) == False { } : Bool }
+# promise pk_plan_needs_uniform_rows: a load whose K/V caches do not share a uniform row width never plans a single-width parking arena.
+# harm pk_plan_needs_uniform_rows: parking a multi-width cache (such as k8v4) under one row width would copy past the narrower V or scale buffers.
 eb505f21bb306db8  pk_reserved_slot_kept  law pk_reserved_slot_kept : for + x : Nat { pk_slot_may_take ( True { } ) == False { } : Bool }
 # promise pk_reserved_slot_kept: a save never takes the slot the request is about to be restored from.
 # harm pk_reserved_slot_kept: with every slot in use, the prompt that is being asked for would be evicted to park the one it replaces, and prefilled again.

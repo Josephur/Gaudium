@@ -1696,23 +1696,6 @@ def kv_k8v4_v_code_covers_even_pairs(h, p):
   %L.nat_mul_comm(Nat.mul(h, p), 2n) : {_ == Nat.mul(h, Nat.mul(p, 2n)) : Nat}
   L.nat_mul_assoc(h, p, 2n)
 
-# promise: every non-k8v4 cache dtype has V code row bytes equal to kv_row_bytes
-# catches: kv_v_code_row_bytes swaps KvBf16 and KvFp8
-law kv_v_code_matches_unless_k8v4:
-  for +h: Nat
-  for +w: Nat
-  for +d: KvDtype
-  {Bool.or(kv_is_k8v4(d), Nat.is_eq(kv_v_code_row_bytes(h, w, d), kv_row_bytes(h, w, d))) == True{} : Bool}
-
-def kv_v_code_matches_unless_k8v4(h, w, d):
-  match d:
-    case KvBf16{}:
-      G.g_nat_eq_refl(Nat.mul(Nat.mul(h, w), 2n))
-    case KvFp8{}:
-      kc_eq_true_of_eq(Nat.mul(h, w), Nat.mul(Nat.mul(h, w), 1n), Equal.sym(Nat, Nat.mul(Nat.mul(h, w), 1n), Nat.mul(h, w), L.nat_mul_one_r(Nat.mul(h, w))))
-    case KvK8v4{}:
-      {==}
-
 # promise: for any head width divisible by group_size, k8v4 V scale row bytes equal heads * groups * scale_bytes
 # catches: kv_v_scale_row_bytes returns 0 or uses Nat.mod instead of Nat.div for KvK8v4
 law kv_k8v4_v_scale_covers_groups:
@@ -1725,22 +1708,6 @@ law kv_k8v4_v_scale_covers_groups:
 def kv_k8v4_v_scale_covers_groups(h, k, gp, s):
   %Equal.sym(Nat, Nat.div(Nat.mul(k, 1n+gp), 1n+gp), k, L.nat_div_mul(k, gp)) : {Nat.mul(Nat.mul(h, _), s) == Nat.mul(h, Nat.mul(k, s)) : Nat}
   L.nat_mul_assoc(h, k, s)
-
-# promise: only a k8v4 cache carries per-row V scale bytes
-# catches: kv_v_scale_row_bytes charges V scale bytes to a non-k8v4 dtype
-law kv_v_scale_zero_unless_k8v4:
-  for +h: Nat
-  for +w: Nat
-  for +g: Nat
-  for +s: Nat
-  for +d: KvDtype
-  {Bool.or(kv_is_k8v4(d), Nat.is_eq(kv_v_scale_row_bytes(h, w, g, s, d), 0n)) == True{} : Bool}
-
-def kv_v_scale_zero_unless_k8v4(h, w, g, s, d):
-  match d:
-    case KvBf16{}: {==}
-    case KvFp8{}: {==}
-    case KvK8v4{}: {==}
 
 # promise: any cache dtype classified as uniform-row-layout has equal K and V-code row widths and zero V scale bytes
 # catches: kv_uniform_row_layout returns True for KvK8v4
@@ -2050,7 +2017,7 @@ law kv_k8v4_load_needs_decode:
 def kv_k8v4_load_needs_decode(kc, ac, m, np, wp, kp, rp, sp, gp, cp, vbp, f):
   kc_gate_decode(Bool.or(kc, ac), kv8_family_ok(m, 1n+np), Bool.and(kv8_shape_ok(1n+1n+wp, 1n+kp, 1n+1n+rp, 1n+sp), kv_k8v4_pack_ok(1n+1n+wp, 1n+gp, 1n+cp, 1n+vbp)), kv_k8v4_decode_ok(f))
 
-# promise: an explicitly named KV scale file is always loaded as a file and never silently replaced by analytical bounds
+# promise: an explicitly named KV scale file always selects file mode
 # catches: kv_scale_mode_select returns KsAnalytical when explicit_file is True
 law kv_scale_explicit_file_always_file:
   for fa: Bool
