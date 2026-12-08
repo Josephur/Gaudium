@@ -60,7 +60,7 @@ sim-run: $(KDIR)/gdn_relayout_gaudi2.o $(KDIR)/gdn_relayouts_gaudi2.o \
   $(KDIR)/moe_expand_gaudi2.o $(KDIR)/moe_expand2_gaudi2.o $(KDIR)/moe_expandd_gaudi2.o $(KDIR)/moe_hot_gaudi2.o $(KDIR)/moe_pack_ids_gaudi2.o $(KDIR)/attn_vappend8_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_vnat8_gaudi2.o $(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_combine_gaudi2.o $(KDIR)/attn_combinex_gaudi2.o $(KDIR)/attn_combine_pair_gaudi2.o \
   $(KDIR)/attn128_combine_gaudi2.o $(KDIR)/attn128_combinex_gaudi2.o $(KDIR)/attn128_combine_pair_gaudi2.o \
   $(KDIR)/attn_prep_gaudi2.o $(KDIR)/attn_prepq_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o $(KDIR)/sim_check $(KDIR)/zero_gaudi2.o $(KDIR)/add_norm_gaudi2.o $(KDIR)/add_normp_gaudi2.o $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/attn_post_f32_gaudi2.o $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/df_topk1_gaudi2.o $(KDIR)/df_topk2_gaudi2.o \
-  $(KDIR)/qsa_select_gaudi2.o $(KDIR)/qsa_selectb_gaudi2.o $(KDIR)/libgaudium_tpc.so
+  $(KDIR)/qsa_select_gaudi2.o $(KDIR)/qsa_selectb_gaudi2.o $(KDIR)/attn_v4dq_gaudi2.o $(KDIR)/attn_prep_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunk_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunkx_k8v4_gaudi2.o $(KDIR)/attn_combine_k8v4_gaudi2.o $(KDIR)/attn_combinex_k8v4_gaudi2.o $(KDIR)/attn_combine_pair_k8v4_gaudi2.o $(KDIR)/libgaudium_tpc.so
 	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 
 clean:

@@ -142,7 +142,7 @@ pub fn phase_of(node_name: &str, guid: &str) -> Phase {
 
 /// Default tensor-name rules for caches and recurrent state; `is_weight` decides the rest.
 pub fn kind_of(tensor_name: &str, is_weight: bool) -> Kind {
-    if ["kcache", "vcache", "kring", "vring"]
+    if ["kcache", "vcache", "vscale", "kring", "vring"]
         .iter()
         .any(|s| tensor_name.ends_with(s))
     {

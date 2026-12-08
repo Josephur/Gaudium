@@ -121,6 +121,8 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
     if (fmt) v_h8_st_tnsr((oc_), P, v_convert_f32_to_h8_all_b(_f, SW_RHNE | SW_CLIP_FP)); \
     else     v_f8_st_tnsr((oc_), P, v_convert_f32_to_f8_all_b(_f, SW_RHNE | SW_CLIP_FP)); } while (0)
 #define PZERO(row_, b_, j0_) for (int _j = (j0_); _j < C; _j += 256) { int5 _oc = {_j, (row_), (b_), 0, 0}; char256 _z = 0; v_i8_st_tnsr(_oc, P, _z); }
+#elif defined(K8V4)
+#define SQK(d) ((d) * sqk8)
 #else
 #define SQK(d) (d)
 #endif
@@ -159,6 +161,8 @@ static inline float64 tree_sel(float64 x, int64 col, int j, int hv, int N, int a
 
 #ifdef KV8
 #define STATS_ST(sc_, m_, s_) do { v_f32_st_tnsr((sc_), stats, (m_) * sqk8); (sc_)[1] = 1; v_f32_st_tnsr((sc_), stats, (s_) * sm8); } while (0)
+#elif defined(K8V4)
+#define STATS_ST(sc_, m_, s_) do { v_f32_st_tnsr((sc_), stats, (m_) * sqk8); (sc_)[1] = 1; v_f32_st_tnsr((sc_), stats, (s_)); } while (0)
 #else
 #define STATS_ST(sc_, m_, s_) do { v_f32_st_tnsr((sc_), stats, (m_)); (sc_)[1] = 1; v_f32_st_tnsr((sc_), stats, (s_)); } while (0)
 #endif
@@ -183,6 +187,10 @@ void main(tensor scores, tensor cursor, tensor qsel, tensor kv8, tensor P, tenso
 void main(tensor scores, tensor cursor, tensor qsel, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int pbase, int qfull)
 #elif defined(QSA)
 void main(tensor scores, tensor cursor, tensor qsel, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int qfull)
+#elif defined(K8V4) && defined(FASTEXP)
+void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int pbase)
+#elif defined(K8V4)
+void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode)
 #elif defined(KV8) && defined(TREE)
 void main(tensor scores, tensor cursor, tensor anc, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int fmt)
 #elif defined(KV8) && defined(FASTEXP)
@@ -214,6 +222,8 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
 #ifdef KV8
     int5 k16 = {16, 0, 0, 0, 0}; const float sqk8 = s_f32_ld_g(gen_addr(k16, kv8)); k16[0] = 17; const float sm8 = s_f32_ld_g(gen_addr(k16, kv8));
     int b8 = -1; float pm8 = 0.f;
+#elif defined(K8V4)
+    int5 k16 = {16, 0, 0, 0, 0}; const float sqk8 = s_f32_ld_g(gen_addr(k16, kv8));
 #endif
 
 #ifdef FASTEXP

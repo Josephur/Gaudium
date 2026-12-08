@@ -290,8 +290,11 @@ impl TileForm {
                 ]),
             }
         }
-        if self.fastexp && crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(&spec)) {
+        let kv_dt = crate::engine::qwen3::kv8::trunk_dtype(&spec);
+        if self.fastexp && crate::verified::kv_is_fp8(kv_dt) {
             v.extend_from_slice(super::kv8::KV8_PREFILL_ELFS); // [kv8]
+        } else if self.fastexp && crate::verified::kv_is_k8v4(kv_dt) {
+            v.extend_from_slice(super::kv8::K8V4_PREFILL_ELFS);
         }
         if self.fastexp {
             v.push("GAUDIUM_ASOFTCX_ELF");
@@ -515,6 +518,7 @@ fn append_attn_first_tile(
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lpfx}kn_w"), SynDataType::Float, &[dh]);
     // [kv8] the cache dtype of this layer (q block, caches and P) and its scale table
     let kv = super::kv8::AttnKv::of(gb, spec, lpfx);
+    let g_acomb = kv.combine_guid(g_acomb);
     // The scaled BF16-cache prep can reuse a window of query copies across groups.
     let s16 = crate::verified::kv_half_core_taken(form.s16 > 0, super::kv8::cache_dtype(spec, lpfx));
     let query = crate::verified::prefill_query_layout(nch, s16, form.groups);
@@ -522,16 +526,34 @@ fn append_attn_first_tile(
     let qb = gb.add_persistent_tensor(format!("{lpfx}qb"), kv.dt, &[dh, r, q_batches]);
     let kcache =
         gb.add_persistent_tensor(format!("{lpfx}kcache"), kv.dt, &[dh, KV_CHUNK, b]);
-    let vcache =
-        gb.add_persistent_tensor(format!("{lpfx}vcache"), kv.dt, &[dh, KV_CHUNK, b]);
+    let vcache = gb.add_persistent_tensor(
+        format!("{lpfx}vcache"),
+        kv.v_dt,
+        &[kv.v_dim0(dh), KV_CHUNK, b],
+    );
     // The prep writes the tile's rows; the earlier rows are context (GraphBuilder::mark_kept).
     gb.mark_kept(kcache);
     gb.mark_kept(vcache);
+    let vscale = if kv.is_k8v4() {
+        let vs = gb.add_persistent_tensor(
+            format!("{lpfx}vscale"),
+            SynDataType::Bf16,
+            &[kv.v_scale_dim0(dh), KV_CHUNK, b],
+        );
+        gb.mark_kept(vs);
+        Some(vs)
+    } else {
+        None
+    };
+    let mut prep_outs = vec![qb, kcache, vcache];
+    if let Some(vs) = vscale {
+        prep_outs.push(vs);
+    }
     gb.add_node(
         if s16 { "gaudium_attn_prepq" } else { g_aprep },
         format!("{lpfx}attn_prep"),
         &kv.inputs(&[qg, k, v, qn_w, kn_w, rope_c, rope_s, cursor]),
-        &[qb, kcache, vcache],
+        &prep_outs,
         &u32_params(&[0u32]),
     );
 
@@ -548,7 +570,7 @@ fn append_attn_first_tile(
             &[KV_CHUNK, r, b],
         );
         gb.op_batch_gemm(format!("{lpfx}qk"), qb, kcache, scores, false, true);
-        let pm = gb.add_persistent_tensor(format!("{lpfx}P"), kv.dt, &[KV_CHUNK, r, b]);
+        let pm = gb.add_persistent_tensor(format!("{lpfx}P"), kv.p_dt, &[KV_CHUNK, r, b]);
         let stats =
             gb.add_persistent_tensor(format!("{lpfx}stats"), SynDataType::Float, &[64, 2, r, b]);
         gb.add_node(
@@ -558,9 +580,23 @@ fn append_attn_first_tile(
             &[pm, stats],
             &u32_params(&[t as u32, nch as u32, 0, 0, 1]),
         );
+        let v_for_pv = if let Some(vs) = vscale {
+            let vtmp =
+                gb.add_intermediate(format!("{lpfx}v4dq"), SynDataType::Bf16, &[dh, KV_CHUNK, b]);
+            gb.add_node(
+                "gaudium_attn_v4dq",
+                format!("{lpfx}v4dq"),
+                &[vcache, vs],
+                &[vtmp],
+                &[],
+            );
+            vtmp
+        } else {
+            vcache
+        };
         let ao_part =
             gb.add_persistent_tensor(format!("{lpfx}ao_part"), SynDataType::Float, &[dh, r, b]);
-        gb.op_batch_gemm(format!("{lpfx}pv"), pm, vcache, ao_part, false, false);
+        gb.op_batch_gemm(format!("{lpfx}pv"), pm, v_for_pv, ao_part, false, false);
         gb.add_node(
             g_acomb,
             format!("{lpfx}combine"),
@@ -573,7 +609,7 @@ fn append_attn_first_tile(
         // key order of its P. Kept persistent (scratch) so no recipe's workspace grows with the
         // context.
         let p8 = s16 && form.s16 >= 2;
-        let (vsrc, vdt) = if p8 {
+        let (vsrc, vdt, vdim0) = if p8 {
             // Pack V directly in the FP8 probability matrix's key order. The
             // kernel preserves the BF16 half, unit-scale multiply and clipped cast.
             let packed = gb.add_persistent_tensor(
@@ -588,15 +624,15 @@ fn append_attn_first_tile(
                 &[packed],
                 &u32_params(&[nkv as u32]),
             );
-            (packed, SynDataType::Fp8_143)
+            (packed, SynDataType::Fp8_143, dh)
         } else if s16 {
             let packed = gb.add_persistent_tensor(
                 format!("{lpfx}vnat"), SynDataType::Bf16, &[dh, KV_CHUNK, b],
             );
             gb.add_node("gaudium_attn_vnat", format!("{lpfx}vnat"), &[vcache], &[packed], &u32_params(&[0]));
-            (packed, SynDataType::Bf16)
+            (packed, SynDataType::Bf16, dh)
         } else {
-            (vcache, kv.dt)
+            (vcache, kv.v_dt, kv.v_dim0(dh))
         };
         let sdt = if s16 {
             SynDataType::Bf16
@@ -606,7 +642,7 @@ fn append_attn_first_tile(
         let pdt = if p8 {
             SynDataType::Fp8_143
         } else {
-            kv.dt
+            kv.p_dt
         };
         let qv = match query {
             crate::verified::PrefillQueryLayout::ChunkQueries(_) => {
@@ -638,7 +674,19 @@ fn append_attn_first_tile(
             nkv,
             &gsz,
         );
-        let vv = group_views(gb, vsrc, &format!("{lpfx}vc"), vdt, dh, KV_CHUNK, nkv, &gsz);
+        let vv = group_views(gb, vsrc, &format!("{lpfx}vc"), vdt, vdim0, KV_CHUNK, nkv, &gsz);
+        let vsv = vscale.map(|vs| {
+            group_views(
+                gb,
+                vs,
+                &format!("{lpfx}vs"),
+                SynDataType::Bf16,
+                kv.v_scale_dim0(dh),
+                KV_CHUNK,
+                nkv,
+                &gsz,
+            )
+        });
         let mut aops = Vec::with_capacity(gsz.len());
         let mut sts = Vec::with_capacity(gsz.len());
         // Let concat place each group directly in the joined output. A single group
@@ -675,8 +723,25 @@ fn append_attn_first_tile(
                     &u32_params(&[t as u32, n as u32, 0, 0, 1, base]),
                 );
             }
+            let v_for_pv = if let Some(ref sv) = vsv {
+                let vtmp = gb.add_intermediate(
+                    format!("{gp}v4dq"),
+                    SynDataType::Bf16,
+                    &[dh, KV_CHUNK, bg],
+                );
+                gb.add_node(
+                    "gaudium_attn_v4dq",
+                    format!("{gp}v4dq"),
+                    &[vv[g], sv[g]],
+                    &[vtmp],
+                    &[],
+                );
+                vtmp
+            } else {
+                vv[g]
+            };
             let ag = group_output(gb, format!("{gp}ao_part"), SynDataType::Float, &[dh, r, bg]);
-            gb.op_batch_gemm(format!("{gp}pv"), pg, vv[g], ag, false, false);
+            gb.op_batch_gemm(format!("{gp}pv"), pg, v_for_pv, ag, false, false);
             aops.push(ag);
             sts.push(stg);
             c0 += n;
@@ -1647,6 +1712,7 @@ fn is_loop_bound(name: &str) -> bool {
             | "zero_slot"
             | "L_kcache"
             | "L_vcache"
+            | "L_vscale"
             | "L_S_in"
             | "L_S_out"
             | "L_cs_in"

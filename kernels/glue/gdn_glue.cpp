@@ -178,7 +178,8 @@ static const char* GUIDS[] = {"gaudium_gdn_f32", "gaudium_gdn_prep", "gaudium_gd
     "gaudium_moe_route", "gaudium_moe_act", "gaudium_moe_slot_gate", "gaudium_moe_expand", "gaudium_moe_expand2", "gaudium_moe_expandd", "gaudium_moe_pack_ids", "gaudium_moe_hot", MOE_W4_GUIDS, "gaudium_qsa_prep", "gaudium_qsa_commit", "gaudium_qsa_score", "gaudium_qsa_select", "gaudium_qsa_gather", "gaudium_qsa_sp_softmax", "gaudium_qsa_sp_out", "gaudium_attn128_prep", "gaudium_attn128_post", "gaudium_attn128_combine",
     "gaudium_hc_norm", "gaudium_hc_mix", "gaudium_hc_combine", "gaudium_hc_comb_norm", "gaudium_ple_gate", "gaudium_ple_conv", "gaudium_ple_sync",
     "gaudium_fused_add_norm_fp8", "gaudium_gdn_post_fp8", "gaudium_attn_post_f32_fp8",
-    "gaudium_moe_idx_gu", "gaudium_moe_idx_gu_fp8", "gaudium_moe_idx_dn", "gaudium_moe_idx_dn_fp8", "gaudium_moe_idx_sum"};   // qwen4_exp + fused FP8 decode + indexed TPC MoE
+    "gaudium_moe_idx_gu", "gaudium_moe_idx_gu_fp8", "gaudium_moe_idx_dn", "gaudium_moe_idx_dn_fp8", "gaudium_moe_idx_sum",
+    "gaudium_attn_v4dq", "gaudium_attn_combine_k8v4"};   // qwen4_exp + fused FP8 decode + indexed TPC MoE + k8v4 KV
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -384,6 +385,34 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         pattern(out->outputTensorAccessPattern[0], p->outputTensors[0], 0, 256);
         out->kernel.paramsNr = 2; out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = node_u32(p, 0);
         return put_elf_tag(out, "GAUDIUM_POSTD_FP8_ELF", gdn_tag(HKs, REPs));
+    }
+    if (g == "gaudium_attn_prep" && p->inputTensorNr == 9 && p->outputTensorNr == 4 &&
+        p->outputTensors[2].geometry.dataType == DATA_U8) {   // K8V4 build (+ kv8 f32 {32}; outputs qb fp8, kcache fp8, vcache u8, vscale bf16)
+        const TensorDataType in[9] = {DATA_BF16, DATA_BF16, DATA_BF16, DATA_F32, DATA_F32, DATA_F32, DATA_F32, DATA_I32, DATA_F32};
+        const TensorDataType ot[4] = {DATA_F8_143, DATA_F8_143, DATA_U8, DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& k8 = p->inputTensors[8];
+        if (k8.geometry.dims != 1 || k8.geometry.maxSizes[0] < 16) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint64_t T = p->inputTensors[0].geometry.maxSizes[1];
+        const uint64_t NHs = p->inputTensors[0].geometry.maxSizes[0] / 512, NKVs = p->inputTensors[1].geometry.maxSizes[0] / 256;
+        if (NHs == 0 || NKVs == 0 || NHs % NKVs || p->inputTensors[0].geometry.maxSizes[0] % 512 || p->inputTensors[1].geometry.maxSizes[0] % 256) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint64_t GQs = NHs / NKVs;
+        const Tensor& qb = p->outputTensors[0]; const Tensor& kc = p->outputTensors[1];
+        const Tensor& vc = p->outputTensors[2]; const Tensor& vs = p->outputTensors[3];
+        if (qb.geometry.dims != 3 || kc.geometry.dims != 3 || vc.geometry.dims != 3 || vs.geometry.dims != 3) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (qb.geometry.maxSizes[0] != 256 || qb.geometry.maxSizes[1] != GQs * T || qb.geometry.maxSizes[2] % NKVs) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        const uint64_t nch = qb.geometry.maxSizes[2] / NKVs, C = kc.geometry.maxSizes[1];
+        if (nch == 0 || C == 0 || C % 128) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (kc.geometry.maxSizes[0] != 256 || kc.geometry.maxSizes[2] != NKVs * nch) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (vc.geometry.maxSizes[0] != 128 || vc.geometry.maxSizes[1] != C || vc.geometry.maxSizes[2] != NKVs * nch) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (vs.geometry.maxSizes[0] != 4 || vs.geometry.maxSizes[1] != C || vs.geometry.maxSizes[2] != NKVs * nch) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = NHs + NKVs;
+        for (uint32_t i = 0; i < 9; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < 4; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        out->kernel.paramsNr = 4;
+        out->kernel.scalarParams[0] = (uint32_t)T; out->kernel.scalarParams[1] = node_u32(p, 0);
+        out->kernel.scalarParams[2] = (uint32_t)nch; out->kernel.scalarParams[3] = (uint32_t)C;
+        return put_elf_tag(out, "GAUDIUM_APREP_K8V4_ELF", att_tag(NKVs, GQs));
     }
     if (g == "gaudium_attn_prep" && (p->inputTensorNr == 9 || p->inputTensorNr == 11)) {   // KV8 builds (+ kv8 f32 {16} last)
         const bool tree = p->inputTensorNr == 11 && p->inputTensors[8].geometry.dataType == DATA_I32, fresh = p->inputTensorNr == 11 && !tree;
@@ -609,6 +638,32 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         if (!tree && node_u32(p, 4)) { out->kernel.paramsNr = 7; out->kernel.scalarParams[5] = node_u32(p, 5); out->kernel.scalarParams[6] = fmt; }   // FASTEXP: pbase (key position of the group's first chunk), then fmt
         return put_elf(out, tree ? "GAUDIUM_ASOFTCT8_ELF" : node_u32(p, 4) ? "GAUDIUM_ASOFTCX8_ELF" : "GAUDIUM_ASOFTC8_ELF");
     }
+    if (g == "gaudium_attn_softmax_chunk" && p->inputTensorNr == 3 && p->outputTensorNr == 2 &&
+        p->inputTensors[2].geometry.dataType == DATA_F32 && p->outputTensors[0].geometry.dataType == DATA_BF16) {   // K8V4 build: FP8 QK score scale + BF16 P
+        const TensorDataType in[3] = {DATA_F32, DATA_I32, DATA_F32}, ot[2] = {DATA_BF16, DATA_F32};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& S = p->inputTensors[0]; const Tensor& st = p->outputTensors[1]; const Tensor& k8 = p->inputTensors[2];
+        if (S.geometry.dims != 3 || k8.geometry.dims != 1 || k8.geometry.maxSizes[0] < 17) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        uint64_t C = S.geometry.maxSizes[0], R = S.geometry.maxSizes[1], B = S.geometry.maxSizes[2];
+        uint32_t T = node_u32(p, 0), nch = node_u32(p, 1);
+        if (T == 0 || R % T || nch == 0 || B % nch || C % 256) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (node_u32(p, 4) == 0 && C > 4096) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (st.geometry.dims != 4 || st.geometry.maxSizes[0] != 64 || st.geometry.maxSizes[1] != 2 || st.geometry.maxSizes[2] != R || st.geometry.maxSizes[3] != B) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        const bool flat = !node_u32(p, 4);
+        if (flat) { out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = R * B; }
+        else { out->indexSpaceRank = 2; out->indexSpaceGeometry[0] = R; out->indexSpaceGeometry[1] = B; }
+        for (uint32_t i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        for (uint32_t i = 0; i < 2; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
+        if (!flat) {
+            ap_dim(out->inputTensorAccessPattern[0], 1, 0, 1, 0, 0); ap_dim(out->inputTensorAccessPattern[0], 2, 1, 1, 0, 0);
+            ap_dim(out->outputTensorAccessPattern[0], 1, 0, 1, 0, 0); ap_dim(out->outputTensorAccessPattern[0], 2, 1, 1, 0, 0);
+            ap_dim(out->outputTensorAccessPattern[1], 2, 0, 1, 0, 0); ap_dim(out->outputTensorAccessPattern[1], 3, 1, 1, 0, 0);
+        }
+        out->kernel.paramsNr = 5; out->kernel.scalarParams[0] = T; out->kernel.scalarParams[1] = nch; out->kernel.scalarParams[2] = (uint32_t)C;
+        out->kernel.scalarParams[3] = node_u32(p, 2); out->kernel.scalarParams[4] = node_u32(p, 3);
+        if (node_u32(p, 4)) { out->kernel.paramsNr = 6; out->kernel.scalarParams[5] = node_u32(p, 5); }
+        return put_elf(out, node_u32(p, 4) ? "GAUDIUM_ASOFTCX_K8V4_ELF" : "GAUDIUM_ASOFTC_K8V4_ELF");
+    }
     if (g == "gaudium_attn_softmax_chunk") {   // scores f32 {C,R,B}, cursor i32 {1} [, anc i32 {T}: tree variant] -> P bf16 {C,R,B}, stats f32 {64,2,R,B}; params: T, nch, coff, mode
         const bool tree = p->inputTensorNr == 3;
         if (p->inputTensorNr != 2 && p->inputTensorNr != 3) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
@@ -721,9 +776,32 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = node_u32(p, 0);   // key order: 0 natural, 1 the FP8 P's byte order
         return put_elf(out, "GAUDIUM_AVNAT_ELF");
     }
-    if (g == "gaudium_attn_combine") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch [, combine mode]
-        const bool fresh = p->inputTensorNr == 4;
-        if (p->inputTensorNr != 2 && p->inputTensorNr != 4) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+    if (g == "gaudium_attn_v4dq") {   // vcache u8 {128, C, B}, vscale bf16 {4, C, B} -> v_out bf16 {256, C, B}
+        if (p->inputTensorNr != 2) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[2] = {DATA_U8, DATA_BF16}, ot[1] = {DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const Tensor& VC = p->inputTensors[0]; const Tensor& VS = p->inputTensors[1]; const Tensor& VO = p->outputTensors[0];
+        if (VC.geometry.dims != 3 || VS.geometry.dims != 3 || VO.geometry.dims != 3) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint64_t C = VC.geometry.maxSizes[1], B = VC.geometry.maxSizes[2];
+        if (VC.geometry.maxSizes[0] != 128 || C == 0 || C % 128 || B == 0) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (VS.geometry.maxSizes[0] != 4 || VS.geometry.maxSizes[1] != C || VS.geometry.maxSizes[2] != B) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (VO.geometry.maxSizes[0] != 256 || VO.geometry.maxSizes[1] != C || VO.geometry.maxSizes[2] != B) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 2; out->indexSpaceGeometry[0] = C / 128; out->indexSpaceGeometry[1] = B;
+        pattern(out->inputTensorAccessPattern[0], VC, -1);
+        pattern(out->inputTensorAccessPattern[1], VS, -1);
+        pattern(out->outputTensorAccessPattern[0], VO, -1);
+        ap_dim(out->inputTensorAccessPattern[0], 1, 0, 128, 0, 127); ap_dim(out->inputTensorAccessPattern[0], 2, 1, 1, 0, 0);
+        ap_dim(out->inputTensorAccessPattern[1], 0, 0, 128, 0, 127); ap_dim(out->inputTensorAccessPattern[1], 2, 1, 1, 0, 0);
+        ap_dim(out->outputTensorAccessPattern[0], 1, 0, 128, 0, 127); ap_dim(out->outputTensorAccessPattern[0], 2, 1, 1, 0, 0);
+        out->kernel.paramsNr = 0;
+        return put_elf(out, "GAUDIUM_AV4DQ_ELF");
+    }
+    if (g == "gaudium_attn_combine" || g == "gaudium_attn_combine_k8v4") {   // ao_part f32 {256,R,B}, stats f32 {64,2,R,B} [, ao_f {256,R,G}, stats_f {64,2,R,G}] -> ao f32 {256,R,G}; params: nch [, combine mode]
+        const bool k8v4 = (g == "gaudium_attn_combine_k8v4");
+        const bool fresh = !k8v4 && p->inputTensorNr == 4;
+        if (k8v4 && p->inputTensorNr != 2) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (!k8v4 && p->inputTensorNr != 2 && p->inputTensorNr != 4) { p->inputTensorNr = 2; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
         const TensorDataType in[4] = {DATA_F32, DATA_F32, DATA_F32, DATA_F32}, ot[1] = {DATA_F32};
         if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
@@ -740,6 +818,11 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         for (uint32_t i = 0; i < p->inputTensorNr; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], O, -1);
         out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = nch;
+        if (k8v4) {
+            if (node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_ACOMB_PAIR_K8V4_ELF");
+            if (node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_K8V4_ELF");
+            return put_elf(out, "GAUDIUM_ACOMB_K8V4_ELF");
+        }
         if (!fresh && node_u32(p, 1) == 2) return put_elf(out, "GAUDIUM_ACOMB_PAIR_ELF");
         if (!fresh && node_u32(p, 1)) return put_elf(out, "GAUDIUM_ACOMBX_ELF");
         return put_elf(out, fresh ? "GAUDIUM_ACOMBF_ELF" : "GAUDIUM_ACOMB_ELF");

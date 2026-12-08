@@ -27,6 +27,9 @@
 #else
 #define DEXP(x) EXPD(x)
 #endif
+#ifdef K8V4
+#include "wh256.h"
+#endif
 #ifdef FRESH
 void main(tensor ao_part, tensor stats, tensor ao_f, tensor stats_f, tensor ao, int nch)
 #else
@@ -37,6 +40,27 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
     const int5 isz = get_index_space_size();
     const int G = get_dim_size(ao, 2);
     const float NEG = -1e30f;
+#ifdef K8V4
+    WH_INIT_TABLES(WP1, WP2, WP4, WP8, WS1, WS2, WS4, WS8, WS16, WS32, WD0, WD1, WD2, WD3);
+    const uchar256 _wh_l8 = _wh_l16 & 7;
+    const uchar256 _wh_grp = _wh_l16 & 8;
+    const uchar256 PAT_GDEINT = wh_shuf_enc(_wh_grp | ((_wh_l8 & 3) << 1) | (_wh_l8 >> 2));
+    const uchar256 PAT_GINTER = wh_shuf_enc(_wh_grp | (_wh_l8 >> 1) | ((_wh_l8 & 1) << 2));
+    const int64 SEL_A = v_i32_and_b(v_i32_xor_b(v_i32_shr_b(_wh_ln, 2), v_i32_shr_b(_wh_ln, 3)), 1);
+#define K8V4_INV_STORE(row_, g_, v0_, v1_, v2_, v3_) do { \
+    float64 _r0, _r1, _r2, _r3, _w0, _w1, _w2, _w3; \
+    WH_DEINTERLEAVE_PAIR((v0_), (v1_), _r0, _r1, PAT_GDEINT, WP4, WP8, SEL_A); \
+    WH_DEINTERLEAVE_PAIR((v2_), (v3_), _r2, _r3, PAT_GDEINT, WP4, WP8, SEL_A); \
+    WH_INV256(_r0, _r1, _r2, _r3, WP1, WP2, WP4, WP8, WS1, WS2, WS4, WS8, WS16, WS32, WD0, WD1, WD2, WD3); \
+    WH_INTERLEAVE_PAIR(_r0, _r1, _w0, _w1, PAT_GINTER, WP4, WP8, SEL_A); \
+    WH_INTERLEAVE_PAIR(_r2, _r3, _w2, _w3, PAT_GINTER, WP4, WP8, SEL_A); \
+    int5 _oc = {0, (row_), (g_), 0, 0}; \
+    v_f32_st_tnsr(_oc, ao, _w0); _oc[0] = 64; \
+    v_f32_st_tnsr(_oc, ao, _w1); _oc[0] = 128; \
+    v_f32_st_tnsr(_oc, ao, _w2); _oc[0] = 192; \
+    v_f32_st_tnsr(_oc, ao, _w3); \
+} while (0)
+#endif
     for (int g = idx[1]; g < idx[1] + isz[1]; ++g) {
 #ifdef ROW_PAIR
         int row = idx[0];
@@ -76,11 +100,15 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 float64 inv = v_reciprocal_f32(sums[r]);
+#ifdef K8V4
+                K8V4_INV_STORE(row + r, g, partial[r][0] * inv, partial[r][1] * inv, partial[r][2] * inv, partial[r][3] * inv);
+#else
 #pragma unroll
                 for (int v = 0; v < ATT_DH / 64; ++v) {
                     int5 oc = {v * 64, row + r, g, 0, 0};
                     v_f32_st_tnsr(oc, ao, partial[r][v] * inv);
                 }
+#endif
             }
         }
         for (; row < end; ++row) {
@@ -129,6 +157,9 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             }
 #endif
             float64 inv = v_reciprocal_f32(S);
+#ifdef K8V4
+            K8V4_INV_STORE(row, g, o0 * inv, o1 * inv, o2 * inv, o3 * inv);
+#else
             int5 oc = {0, row, g, 0, 0};
             v_f32_st_tnsr(oc, ao, o0 * inv); oc[0] = 64;
             v_f32_st_tnsr(oc, ao, o1 * inv);
@@ -137,6 +168,7 @@ void main(tensor ao_part, tensor stats, tensor ao, int nch)
             v_f32_st_tnsr(oc, ao, o3 * inv);
 #else
             (void)o2; (void)o3;
+#endif
 #endif
         }
     }

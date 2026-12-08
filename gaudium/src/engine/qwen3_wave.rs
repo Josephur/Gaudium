@@ -115,6 +115,9 @@ fn bind_first(
                 .ok_or_else(|| format!("prefill wavefront: layer {l} has no {name}"))?;
             pool.insert(k.into(), a);
         }
+        if let Some(&(a, _)) = eng.kv_addr.get(&format!("L{l}_vscale")) {
+            pool.insert("L_vscale".into(), a);
+        }
     } else {
         // the state alternates between its two buffers from tile to tile, as in the
         // single-tile loop; a tile at a kept position reads or writes that position's slot

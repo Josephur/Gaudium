@@ -549,10 +549,10 @@ struct AppState {
     cancels: Mutex<HashMap<String, Arc<CancelEntry>>>,
     next_req_id: AtomicU64,
     hub: EventHub,
-    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, FP8 K/V, where
-    /// the routed experts are)`.
+    /// Data types of a model's step graph by `(model, fp8 weights, routed experts, KV cache dtype,
+    /// where the routed experts are)`.
     #[allow(clippy::type_complexity)]
-    dtypes: Mutex<HashMap<(usize, bool, bool, bool, String), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
+    dtypes: Mutex<HashMap<(usize, bool, bool, &'static str, String), Option<crate::engine::qwen3_traffic::StepDtypes>>>,
     /// Chat requests take turns on the card through this queue (model load + generation in one turn).
     turns: TurnQueue,
     /// The MCP proxy (off unless the server was started with `--mcp-proxy`).
@@ -731,7 +731,7 @@ impl AppState {
             idx,
             facts.fp8_weights,
             facts.moe_routed,
-            crate::verified::kv_is_fp8(facts.kv_dtype),
+            crate::core::kv_cache::kv_dtype_name(facts.kv_dtype),
             format!("{:?} {:?}", facts.moe_slots, facts.lm_head),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {

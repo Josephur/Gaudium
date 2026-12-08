@@ -1107,6 +1107,118 @@ static const Case CASES[] = {
       }},
     {"qsa_select", [](Glue& g) { return case_qsa_select(g, false); }},
     {"qsa_select_wide", [](Glue& g) { return case_qsa_select(g, true); }},
+    {"k8v4_roundtrip", [](Glue& g) -> std::string {
+         // End-to-end simulator check of the Walsh-Hadamard k8v4 kernel chain:
+         //   attn_prep (-DK8V4) -> attn_v4dq -> attn_softmax_chunk (-DK8V4) -> attn_combine (-DK8V4)
+         const uint64_t NH = 24, NKV = 4, GQ = 6, DH = 256, T = 2, C = 256, nch = 1;
+         Buf qg(DATA_BF16, {2 * DH * NH, T}), k(DATA_BF16, {DH * NKV, T}), v(DATA_BF16, {DH * NKV, T});
+         Buf qnw(DATA_F32, {DH}), knw(DATA_F32, {DH}), rc(DATA_F32, {128, 16}), rs(DATA_F32, {128, 16});
+         Buf cur(DATA_I32, {1}), kv8(DATA_F32, {32});
+         Buf qb(DATA_F8_143, {DH, GQ * T, NKV * nch});
+         Buf kc(DATA_F8_143, {DH, C, NKV * nch}), vc(DATA_U8, {128, C, NKV * nch}), vs(DATA_BF16, {4, C, NKV * nch});
+         std::mt19937 rng(292);
+         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+         for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < k.count(); ++i) k.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < v.count(); ++i) v.bf16()[i] = f32_to_bf16(rnd(2.0f));
+         // Inject strong channel outliers into V to verify Walsh-Hadamard spreading!
+         for (uint64_t h = 0; h < NKV; ++h) {
+             for (uint64_t t = 0; t < T; ++t) {
+                 v.bf16()[t * DH * NKV + h * DH + 3] = f32_to_bf16(35.0f);
+                 v.bf16()[t * DH * NKV + h * DH + 141] = f32_to_bf16(-28.0f);
+             }
+         }
+         for (size_t i = 0; i < DH; ++i) { qnw.f32()[i] = 1.0f; knw.f32()[i] = 1.0f; }
+         for (size_t i = 0; i < rc.count(); ++i) { rc.f32()[i] = 1.0f; rs.f32()[i] = 0.0f; }
+         *reinterpret_cast<int32_t*>(cur.bytes.data()) = 0;
+         for (int i = 0; i < 4; ++i) { kv8.f32()[i] = 2.0f; kv8.f32()[4 + i] = 4.0f; kv8.f32()[8 + i] = 1.0f; kv8.f32()[12 + i] = 1.0f; }
+         kv8.f32()[16] = 1.0f / (32.0f * 4.0f); kv8.f32()[17] = 1.0f;
+
+         std::string err = simulate(g, "gaudium_attn_prep",
+                                    {&qg, &k, &v, &qnw, &knw, &rc, &rs, &cur, &kv8},
+                                    {&qb, &kc, &vc, &vs}, {0u}, "GAUDIUM_APREP_K8V4_ELF");
+         if (!err.empty()) return "attn_prep k8v4: " + err;
+
+         // Dequantize vcache + vscale -> vout bf16 {256, C, NKV}
+         Buf vout(DATA_BF16, {DH, C, NKV * nch});
+         err = simulate(g, "gaudium_attn_v4dq", {&vc, &vs}, {&vout}, {}, "GAUDIUM_AV4DQ_ELF");
+         if (!err.empty()) return "attn_v4dq: " + err;
+
+         // Feed dequantized vout row VPERM(t) directly as ao_part (1 chunk, weight 1.0) into attn_combine_k8v4
+         // and verify that inverse Rademacher+FWHT256 recovers the original V vector!
+         auto vperm = [](uint64_t j) -> uint64_t {
+             uint64_t r = j & 127;
+             return (j & ~127ULL) + (r < 64 ? 2 * r : 2 * (r - 64) + 1);
+         };
+         Buf ao_part(DATA_F32, {DH, T, NKV}), stats(DATA_F32, {64, 2, T, NKV}), ao(DATA_F32, {DH, T, NKV});
+         for (uint64_t h = 0; h < NKV; ++h) {
+             for (uint64_t t = 0; t < T; ++t) {
+                 uint64_t vr = vperm(t);
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     ao_part.f32()[(h * T + t) * DH + c] = bf16_to_f32(vout.bf16()[(h * C + vr) * DH + c]);
+                 }
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     stats.f32()[((h * T + t) * 2 + 0) * 64 + l] = 0.0f;
+                     stats.f32()[((h * T + t) * 2 + 1) * 64 + l] = 1.0f;
+                 }
+             }
+         }
+         err = simulate(g, "gaudium_attn_combine_k8v4", {&ao_part, &stats}, {&ao}, {1u, 0u}, "GAUDIUM_ACOMB_K8V4_ELF");
+         if (!err.empty()) return "attn_combine_k8v4: " + err;
+         // Verify unrolled and row-paired prefill combine builds match plain bit-for-bit
+         Buf ao_u(DATA_F32, {DH, T, NKV}), ao_p(DATA_F32, {DH, T, NKV});
+         err = simulate(g, "gaudium_attn_combine_k8v4", {&ao_part, &stats}, {&ao_u}, {1u, 1u}, "GAUDIUM_ACOMBX_K8V4_ELF");
+         if (!err.empty()) return "attn_combinex_k8v4: " + err;
+         err = simulate(g, "gaudium_attn_combine_k8v4", {&ao_part, &stats}, {&ao_p}, {1u, 2u}, "GAUDIUM_ACOMB_PAIR_K8V4_ELF");
+         if (!err.empty()) return "attn_combine_pair_k8v4: " + err;
+         if (ao_u.bytes != ao.bytes) return "attn_combinex_k8v4 differs from plain";
+         if (ao_p.bytes != ao.bytes) return "attn_combine_pair_k8v4 differs from plain";
+
+         // Compute SQNR of reconstructed ao vs original input V across all heads and tokens
+         double sig = 0.0, noise = 0.0;
+         for (uint64_t h = 0; h < NKV; ++h) {
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     double want = bf16_to_f32(v.bf16()[t * DH * NKV + h * DH + c]);
+                     double got = ao.f32()[(h * T + t) * DH + c];
+                     sig += want * want;
+                     noise += (want - got) * (want - got);
+                 }
+             }
+         }
+         double sqnr = 10.0 * std::log10(sig / std::max(noise, 1e-30));
+         if (!(sqnr > 18.0)) {
+             char msg[128];
+             snprintf(msg, sizeof(msg), "k8v4 roundtrip SQNR too low: %.2f dB (want > 18 dB)", sqnr);
+             return msg;
+         }
+
+         // Also verify attn_softmax_chunk (-DK8V4, plain and FASTEXP) scales scores by kv8[16] and outputs BF16 P
+         Buf scores(DATA_F32, {C, GQ * T, NKV}), P(DATA_BF16, {C, GQ * T, NKV}), sm_st(DATA_F32, {64, 2, GQ * T, NKV});
+         for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = rnd(100.0f);
+         for (uint32_t fast : {0u, 1u}) {
+             std::vector<uint32_t> sp = fast ? std::vector<uint32_t>{uint32_t(T), 1u, 0u, 0u, 1u, 0u}
+                                             : std::vector<uint32_t>{uint32_t(T), 1u, 0u, 0u, 0u};
+             err = simulate(g, "gaudium_attn_softmax_chunk", {&scores, &cur, &kv8}, {&P, &sm_st}, sp,
+                            fast ? "GAUDIUM_ASOFTCX_K8V4_ELF" : "GAUDIUM_ASOFTC_K8V4_ELF");
+             if (!err.empty()) return std::string(fast ? "softmax_k8v4 fast: " : "softmax_k8v4 plain: ") + err;
+             // Check row t=0 (only col 0 valid): m = scores[0] * sqk8, s = 1.0, P[0] = 1.0
+             float m_got = sm_st.f32()[0];
+             float s_got = sm_st.f32()[64];
+             float m_want = scores.f32()[0] * kv8.f32()[16];
+             if (std::fabs(m_got - m_want) > 1e-4f || std::fabs(s_got - 1.0f) > 1e-4f ||
+                 std::fabs(bf16_to_f32(P.bf16()[0]) - 1.0f) > 1e-2f) {
+                 char msg[160];
+                 snprintf(msg, sizeof(msg), "softmax_k8v4 fast=%u mismatch: m=%g(want %g) s=%g P0=%g",
+                          fast, m_got, m_want, s_got, bf16_to_f32(P.bf16()[0]));
+                 return msg;
+             }
+         }
+         char note[64];
+         snprintf(note, sizeof(note), "SQNR=%.2f dB", sqnr);
+         g_note = note;
+         return std::string();
+     }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -1158,7 +1270,14 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"},
                              {"GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"},
                              {"GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"},
-                             {"GAUDIUM_QSASEL_ELF", "qsa_select_gaudi2.o"}, {"GAUDIUM_QSASELB_ELF", "qsa_selectb_gaudi2.o"}};
+                             {"GAUDIUM_QSASEL_ELF", "qsa_select_gaudi2.o"}, {"GAUDIUM_QSASELB_ELF", "qsa_selectb_gaudi2.o"},
+                             {"GAUDIUM_AV4DQ_ELF", "attn_v4dq_gaudi2.o"},
+                             {"GAUDIUM_APREP_K8V4_ELF", "attn_prep_k8v4_gaudi2.o"},
+                             {"GAUDIUM_ASOFTC_K8V4_ELF", "attn_softmax_chunk_k8v4_gaudi2.o"},
+                             {"GAUDIUM_ASOFTCX_K8V4_ELF", "attn_softmax_chunkx_k8v4_gaudi2.o"},
+                             {"GAUDIUM_ACOMB_K8V4_ELF", "attn_combine_k8v4_gaudi2.o"},
+                             {"GAUDIUM_ACOMBX_K8V4_ELF", "attn_combinex_k8v4_gaudi2.o"},
+                             {"GAUDIUM_ACOMB_PAIR_K8V4_ELF", "attn_combine_pair_k8v4_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;

@@ -628,12 +628,15 @@ fn print_usage() {
          \x20                       HBM within remaining margin; default: 0,1)\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
-         \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default) or fp8 (half the bytes per\n\
-         \x20                       position, so a longer context fits; its K=0 stream is its own and\n\
-         \x20                       the reference of its drafter; dense Qwen3.5 / 3.8 hybrids, K=0 or\n\
-         \x20                       DSpine; needs the scale table from --kv-calibrate)\n\
-         \x20 --kv-scales <id=file> K/V calibration of model <id> (default:\n\
-         \x20                       <model_dir>-gaudium-pc/kv_scales.txt)\n\
+         \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
+         \x20                       position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
+         \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
+         \x20                       hybrids, K=0 or DSpine; its K=0 stream is the reference of its\n\
+         \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
+         \x20                       or falls back to analytical Cauchy-Schwarz bounds\n\
+         \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
+         \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
+         \x20                       if present, else analytical)\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\
          \x20                       Only the Web UI's files, GET /health and OPTIONS go without it\n\
          \x20 --a2ui                Offer A2UI 1.0 interfaces (or GAUDIUM_A2UI=1): a chat request that\n\
@@ -1200,13 +1203,14 @@ fn print_usage() {
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
-         \x20 --kv-cache <d>        K/V cache: bf16 (default) or fp8 (FP8 q / K / V / P in the trunk's\n\
-         \x20                       attention, half the K/V bytes; a precision of its own: its K=0\n\
-         \x20                       stream is the reference of FP8-K/V speculation. Dense Qwen3.5 / 3.8\n\
-         \x20                       hybrids, K=0 or DSpine; needs the table from --kv-calibrate;\n\
-         \x20                       its prefill runs 256-row tiles)\n\
-         \x20 --kv-scales <file>    K/V calibration the FP8 scale tables are made from (default:\n\
-         \x20                       <model_dir>-gaudium-pc/kv_scales.txt)\n\
+         \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
+         \x20                       bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
+         \x20                       packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense\n\
+         \x20                       Qwen3.5 / 3.8 hybrids, K=0 or DSpine; its K=0 stream is the\n\
+         \x20                       reference of its speculation; prefill runs 256-row tiles\n\
+         \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
+         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
+         \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
          \x20 --moe-form <f>        MoE expert execution: auto (default: routed on Inkling 2 and\n\
          \x20                       Qwen4-MoE when the geometry fits, else dense), dense (one\n\
          \x20                       masked wide MLP per layer) or routed (only the selected experts\n\
@@ -2053,7 +2057,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--kv-cache" => {
                 let s = next_val(&mut i, "--kv-cache")?;
                 kv_dtype = gaudium::core::kv_cache::parse_kv_dtype(&s)
-                    .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, fp8)"))?;
+                    .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, fp8, k8v4)"))?;
             }
             "--kv-scales" => kv_scales = Some(PathBuf::from(next_val(&mut i, "--kv-scales")?)),
             "--moe-form" => {
@@ -3978,7 +3982,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     d.to_str()
                         .and_then(gaudium::core::kv_cache::parse_kv_dtype)
                         .ok_or_else(|| {
-                            format!("--kv-cache expects <model id>=bf16|fp8, got '{raw}'")
+                            format!("--kv-cache expects <model id>=bf16|fp8|k8v4, got '{raw}'")
                         })?,
                 );
             }

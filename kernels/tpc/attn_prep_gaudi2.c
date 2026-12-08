@@ -44,6 +44,24 @@
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 #define ROPE(x, C, S) ({ float64 _x = (x); float64 _sw = MOVDG_ALL(_x, 1, 0, 2, 3, _x); _x * (C) + _sw * (S); })
 #define VPERM(j) (((j) & ~127) + ((((j) & 127) < 64) ? 2 * ((j) & 127) : 2 * (((j) & 127) - 64) + 1))
+#ifdef K8V4
+#include "wh256.h"
+#define REDUCE_MAX64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
+    _r = MOVDG_ALL(_a, 1, 2, 3, 0, _a); _a = v_f32_max_b(_a, _r); _r = MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a = v_f32_max_b(_a, _r); \
+    _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P8, 0, _a)); _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P4, 0, _a)); \
+    _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P2, 0, _a)); _a = v_f32_max_b(_a, v_f32_shuffle_b(_a, P1, 0, _a)); _a; })
+#define ST8_K8V4(c_, t_, x0, x1, x2, x3) do { float256 _f; _f.v1 = (x0); _f.v2 = (x1); _f.v3 = (x2); _f.v4 = (x3); \
+    v_f8_st_tnsr((c_), t_, v_convert_f32_to_f8_all_b(_f, SW_RHNE | SW_CLIP_FP)); } while (0)
+#define KV8_LD(i_) ({ int5 _kc = {(i_), 0, 0, 0, 0}; s_f32_ld_g(gen_addr(_kc, kv8)); })
+// Pack 256 nibbles q0..q3 in [0..15] (4x float64) into 128 bytes [0..127] via Gaudi 2 store-pipe
+// SW_PACK | SW_PCK_8_TO_4 (exact hardware inverse of v_u8_ld_tnsr_b(SW_UNPACK | SW_UNPCK_4_TO_8)).
+#define ST4_K8V4(c_, t_, q0_, q1_, q2_, q3_) do { \
+    float256 _qf; _qf.v1 = (q0_); _qf.v2 = (q1_); _qf.v3 = (q2_); _qf.v4 = (q3_); \
+    char256 _qci = v_convert_f32_to_i8_all_b(_qf, SW_RHNE); \
+    uchar256 _qc = *(uchar256*)&_qci; \
+    v_u8_st_tnsr((c_), (t_), _qc, SW_PACK | SW_PCK_8_TO_4); \
+} while (0)
+#endif
 #ifdef KV8
 //  -DKV8 builds (GAUDIUM_KV=fp8|fp8e5): the caches, the fresh windows and the q blocks are FP8 (fmt 0 = fp8_143 E4M3,
 //  1 = fp8_152 E5M2; scalar after the others), so the QK / PV GEMMs run as fp8_gemm_f32 (the Gaudi 2 MME takes no bf16 x fp8 operand pair).
@@ -61,7 +79,10 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #define KV8_LD(i_) ({ int5 _kc = {(i_), 0, 0, 0, 0}; s_f32_ld_g(gen_addr(_kc, kv8)); })
 #endif
 
-#if defined(KV8) && defined(FRESH)
+#if defined(K8V4)
+void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor kv8,
+          tensor qb, tensor kcache, tensor vcache, tensor vscale, int T, int coff, int nch, int C)
+#elif defined(KV8) && defined(FRESH)
 void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor kf_in, tensor vf_in, tensor kv8,
           tensor qb, tensor qb_f, tensor kf_out, tensor vf_out, int T, int coff, int nch, int C, int sbase, int NF, int fmt)
 #elif defined(KV8) && defined(TREE)
@@ -86,6 +107,9 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
+#ifdef K8V4
+    WH_INIT_TABLES(WP1, WP2, WP4, WP8, WS1, WS2, WS4, WS8, WS16, WS32, WD0, WD1, WD2, WD3);
+#endif
     const float eps = 1e-6f, qscale = 0.0625f, inv_n = 1.0f / 256.0f;
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
@@ -211,7 +235,10 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
         const int h = is_q ? i : i - ATT_NH;
         int5 wc = {0, 0, 0, 0, 0};
         float64 wa1, wa2, wb1, wb2;
-#ifdef KV8
+#ifdef K8V4
+        const int g8 = is_q ? h / ATT_GQ : h;
+        const float qm8 = KV8_LD(g8), km8 = KV8_LD(4 + g8);
+#elif defined(KV8)
         const int g8 = is_q ? h / ATT_GQ : h;
         const float qm8 = KV8_LD(g8), km8 = KV8_LD(4 + g8), vm8 = KV8_LD(8 + g8);
 #endif
@@ -237,7 +264,52 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
             rc[0] = 64;
             float64 C2 = v_f32_ld_tnsr_b(rc, rope_c), S2 = v_f32_ld_tnsr_b(rc, rope_s);
             a.v1 = ROPE(a.v1, C1, S1); a.v2 = ROPE(a.v2, C2, S2);
-#ifdef KV8
+#ifdef K8V4
+            if (is_q) {
+                a.v1 = a.v1 * qm8; a.v2 = a.v2 * qm8; b.v1 = b.v1 * qm8; b.v2 = b.v2 * qm8;
+                for (int ch = 0; ch < nch; ++ch) {
+                    int5 oc = {0, (h % ATT_GQ) * T + t, ch * ATT_NKV + (h / ATT_GQ), 0, 0};
+                    ST8_K8V4(oc, qb, a.v1, a.v2, b.v1, b.v2);
+                }
+            } else {
+                int5 vc = {256 * h, t, 0, 0, 0};
+                float128 va = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(vc, v));
+                vc[0] = 256 * h + 128;
+                float128 vb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(vc, v));
+                a.v1 = a.v1 * km8; a.v2 = a.v2 * km8; b.v1 = b.v1 * km8; b.v2 = b.v2 * km8;
+
+                // Orthonormal Rademacher + 256-point Walsh-Hadamard transform of V in registers
+                float64 u0 = va.v1, u1 = va.v2, u2 = vb.v1, u3 = vb.v2;
+                WH_FWD256(u0, u1, u2, u3, WP1, WP2, WP4, WP8, WS1, WS2, WS4, WS8, WS16, WS32, WD0, WD1, WD2, WD3);
+
+                // Per-64-channel-group symmetric 16-level midpoint INT4 quantization:
+                //   half_scale = bf16(amax / 15.0);  q = clamp(nearbyint(u / (2*half_scale) + 7.5), 0, 15)
+                //   dequant = (2*q - 15) * half_scale
+                const int chk = kslot / C, pin = kslot - chk * C;
+                const int batch = chk * ATT_NKV + h;
+                const int vrow = VPERM(pin);
+                float64 u[4] = {u0, u1, u2, u3};
+                float64 qv[4];
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float64 am = REDUCE_MAX64(v_f32_abs_b(u[k]), P8, P4, P2, P1);
+                    float64 hs = am * (1.0f / 15.0f);
+                    float128 hsp; hsp.v1 = hs; hsp.v2 = hs;
+                    bfloat128 hsb = v_convert_f32_to_bf16_all_b(hsp, SW_RHNE);
+                    float64 hsr = v_convert_bf16_to_f32_all_b(hsb).v1;
+                    int5 sc = {k, vrow, batch, 0, 0};
+                    v_bf16_st_tnsr_partial(sc, vscale, hsb, 0, 0);
+                    float64 inv_step = v_f32_sel_grt_f32_b(hsr, 0.0f, v_reciprocal_f32(hsr + hsr), 0.0f);
+                    float64 q = v_f32_nearbyint_b(u[k] * inv_step + 7.5f, SW_RHNE, 0, 1, 0);
+                    qv[k] = v_f32_min_b(v_f32_max_b(q, 0.0f), 15.0f);
+                }
+                int5 kc = {0, pin, batch, 0, 0};
+                ST8_K8V4(kc, kcache, a.v1, a.v2, b.v1, b.v2);
+                int5 vo = {0, vrow, batch, 0, 0};
+                ST4_K8V4(vo, vcache, qv[0], qv[1], qv[2], qv[3]);
+            }
+            (void)qscale;
+#elif defined(KV8)
             if (is_q) {
                 a.v1 = a.v1 * qm8; a.v2 = a.v2 * qm8; b.v1 = b.v1 * qm8; b.v2 = b.v2 * qm8;
                 for (int ch = 0; ch < nch; ++ch) { int5 oc = {0, (h % ATT_GQ) * T + t, ch * ATT_NKV + (h / ATT_GQ), 0, 0}; ST8(oc, qb, a.v1, a.v2, b.v1, b.v2); }

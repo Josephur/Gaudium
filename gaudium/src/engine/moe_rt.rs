@@ -658,6 +658,9 @@ pub(super) fn run_super(
                     }
                     pool.insert("L_kcache".to_string(), eng.kv_addr[&format!("L{l}_kcache")].0);
                     pool.insert("L_vcache".to_string(), eng.kv_addr[&format!("L{l}_vcache")].0);
+                    if let Some(&(a, _)) = eng.kv_addr.get(&format!("L{l}_vscale")) {
+                        pool.insert("L_vscale".to_string(), a);
+                    }
                     &eng.attn_layer_recipes[&(tile, nch_of(t))]
                 } else {
                     let io = prefix_cache::state_io(

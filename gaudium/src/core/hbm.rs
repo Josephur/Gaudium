@@ -5,8 +5,8 @@
 
 use crate::verified::{
     hbm_check_fit, hbm_fit_ok, hbm_fit_reconstruct_lhs, hbm_fit_reconstruct_rhs,
-    hbm_grant_prefix_slots, hbm_ledger_add, hbm_ledger_empty, hbm_ledger_matches, hbm_ledger_total,
-    hbm_usable, HbmCat, HbmFit, HbmLedger,
+    hbm_grant_prefix_slots, hbm_kv_lanes_fit, hbm_kv_page_bytes, hbm_ledger_add, hbm_ledger_empty,
+    hbm_ledger_matches, hbm_ledger_total, hbm_usable, HbmCat, HbmFit, HbmLedger,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +89,22 @@ impl HbmLedgerGuard {
     ) -> bool {
         hbm_ledger_matches(self.ledger, weights, kv, checkpoints, scratch, other)
     }
+}
+
+/// Total bytes of an asymmetric KV page (`k_page + v_code_page + v_scale_page`).
+pub fn kv_page_bytes(k_page: u64, v_code_page: u64, v_scale_page: u64) -> u64 {
+    hbm_kv_page_bytes(k_page, v_code_page, v_scale_page)
+}
+
+/// Maximum concurrent lanes fitting inside `usable` HBM bytes given shared `fixed` bytes and
+/// per-lane `per_lane_non_kv + per_lane_kv` bytes.
+pub fn max_kv_lanes_fit(
+    fixed: u64,
+    per_lane_non_kv: u64,
+    per_lane_kv: u64,
+    usable: u64,
+) -> u64 {
+    hbm_kv_lanes_fit(fixed, per_lane_non_kv, per_lane_kv, usable)
 }
 
 /// Exposes raw verified `HbmFit` status check.

@@ -1531,8 +1531,8 @@ pub(super) fn fork_prompt(
         .get(src_slot)
         .map(|m| host_tier::slot_ranges(m, &b.gdn_state))
         .ok_or_else(|| format!("lane {j}: kept slot {src_slot} has no state buffers"))?;
-    let src_rows = host_tier::rows_layout(eng, &src_kv)?;
-    let dst_rows = host_tier::rows_layout(eng, &eng.kv_addr)?;
+    let src_layouts = host_tier::rows_layouts(eng, &src_kv)?;
+    let dst_layouts = host_tier::rows_layouts(eng, &eng.kv_addr)?;
     let ring_bytes: u64 = match eng.specdec.as_ref() {
         Some(sd) if sd.context_rows() > 0 => sd.cache_regions().iter().map(|&(_, n)| n).sum(),
         _ => 0,
@@ -1552,20 +1552,29 @@ pub(super) fn fork_prompt(
     let copied = (|| -> Result<u64, String> {
         // (source, destination, bytes) of every piece, each inside its cache (`tile_ranges`)
         let mut pieces: Vec<(u64, u64, u64)> = Vec::new();
-        for t in 0..tiles {
-            let (from, to) = (src_rows.tile_ranges(t)?, dst_rows.tile_ranges(t)?);
-            if from.len() != to.len() {
-                return Err(format!(
-                    "lane fork: tile {t} has {} source and {} destination ranges",
-                    from.len(),
-                    to.len()
-                ));
-            }
-            for (&(a, n), &(d, m)) in from.iter().zip(&to) {
-                if n != m {
-                    return Err(format!("lane fork: a K/V range of {n} bytes against {m}"));
+        if src_layouts.len() != dst_layouts.len() {
+            return Err(format!(
+                "lane fork: {} source and {} destination K/V layouts",
+                src_layouts.len(),
+                dst_layouts.len()
+            ));
+        }
+        for (src_rows, dst_rows) in src_layouts.iter().zip(&dst_layouts) {
+            for t in 0..tiles {
+                let (from, to) = (src_rows.tile_ranges(t)?, dst_rows.tile_ranges(t)?);
+                if from.len() != to.len() {
+                    return Err(format!(
+                        "lane fork: tile {t} has {} source and {} destination ranges",
+                        from.len(),
+                        to.len()
+                    ));
                 }
-                pieces.push((a, d, n));
+                for (&(a, n), &(d, m)) in from.iter().zip(&to) {
+                    if n != m {
+                        return Err(format!("lane fork: a K/V range of {n} bytes against {m}"));
+                    }
+                    pieces.push((a, d, n));
+                }
             }
         }
         if let Some(ds) = dst_slot {
