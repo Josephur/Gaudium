@@ -259,7 +259,9 @@ the request's sections carry.
 - `GET /gaudium/engine`: `available`, `mock` (true for a stand-in engine that never opens the card), `state`
   (`ready`, `parked`, `loading`, `stopping`, `failed`, ...), `detail`, `state_for_s`, `holder` (who holds
   the card), `waiting_jobs`, `idle_s`, the idle yield / release / park times, and `info` (the resident
-  model's run facts and `model_desc`). A server started with `--card-queue` (8.1) adds the states
+  model's run facts and `model_desc`), and `switching_to`: the model a switch is for, from the moment the
+  old model starts releasing the card until the new one is ready (null otherwise). The `hello` names
+  the model the card holds until the switch releases it, then the new one. A server started with `--card-queue` (8.1) adds the states
   `queued` (waiting for the card) and `stuck`, and the object `card_queue`.
 - `POST /gaudium/engine` with `{"action": ..., "model"?}`: `start` (also `unpark`, `load`) loads the
   model in the background; `park` (also `stop`) frees the card but keeps the server's own state;
@@ -296,7 +298,8 @@ waiter, and the queue reaps its lock once the device is free.
 
 `GET /gaudium/events` is a server-sent event stream of JSON objects, each with a `type`. On connect it
 sends `hello`, then `engine`, then the last `live` record if a request ran; after that every event as it
-happens, and a comment line after 10 s of silence.
+happens, and after 10 s of silence a named `ping` event (`event: ping`, `data: {}`): a reader that only
+handles unnamed events never sees it, and a client that listens for it can tell a quiet stream from a dead one.
 
 | `type` | When | Content |
 |---|---|---|

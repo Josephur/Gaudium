@@ -452,6 +452,9 @@ struct EngineSlot {
     waiting: Vec<u64>,
     switches: u64,
     last_switch_s: Option<f64>,
+    /// The model a switch is for, from the release of the old model until the new one is ready
+    /// or the switch ends (reported as `switching_to`; decides nothing).
+    switching_for: Option<usize>,
     last_warmup_s: Option<f64>,
     last_live_json: Option<String>,
     /// The newest `request` event (for `/gaudium/live`, which a polling client reads).
@@ -859,6 +862,9 @@ impl AppState {
         let switching_to = match s.lifecycle {
             Lifecycle::Loading(idx) if Some(idx) != s.resident_idx => {
                 Some(self.models[idx].id.clone())
+            }
+            Lifecycle::Stopping | Lifecycle::Parked | Lifecycle::Loading(_) => {
+                s.switching_for.map(|idx| self.models[idx].id.clone())
             }
             _ => None,
         };
@@ -1340,11 +1346,13 @@ impl AppState {
                 return Ok(());
             }
             if s.active_requests > 0 {
+                s.switching_for = None;
                 return Err("cannot switch resident model while a request is active".into());
             }
             need_drop_prev = s.engine.is_some();
             if need_drop_prev {
                 s.lifecycle = Lifecycle::Stopping;
+                s.switching_for = Some(target_idx);
                 s.detail = format!(
                     "releasing card before loading {}",
                     self.models[target_idx].id
@@ -1361,6 +1369,8 @@ impl AppState {
                 s.prefix = None;
                 s.host_tier = None;
                 drop(s);
+                // the old model's release can take seconds: clients see the switch start now
+                self.publish_engine_event();
                 self.finish_engine_drop(prev_eng, "model switch")?;
                 s = self.slot.lock().unwrap();
                 if !is_backend_card_released(s.lifecycle.as_backend_state()) {
@@ -1402,6 +1412,7 @@ impl AppState {
             }
             let mut s = self.slot.lock().unwrap();
             s.lifecycle = Lifecycle::Failed(e.clone());
+            s.switching_for = None;
             s.detail = format!("load refused: {e}");
             s.since = Instant::now();
             drop(s);
@@ -1489,6 +1500,7 @@ impl AppState {
         s.decode_recipes = jobs;
         s.resident_idx = Some(target_idx);
         s.lifecycle = Lifecycle::Ready(target_idx);
+        s.switching_for = None;
         s.detail = format!("{} ready ({:.1}s init)", m.id, dt);
         s.since = Instant::now();
         s.last_activity = Instant::now();
@@ -1519,6 +1531,7 @@ impl AppState {
         s.engine = None;
         s.facts = None;
         s.lifecycle = Lifecycle::Failed(e.clone());
+        s.switching_for = None;
         s.detail = format!("load failed: {e}");
         s.since = Instant::now();
         drop(s);
@@ -1536,6 +1549,7 @@ impl AppState {
             s.teardown_failed = Some(full.to_string());
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(full.to_string());
+            s.switching_for = None;
             s.detail = format!("card teardown failed: {full}");
             s.since = Instant::now();
             s.hbm_bytes = None;
@@ -1579,6 +1593,7 @@ impl AppState {
             let mut s = self.slot.lock().unwrap();
             s.engine = None;
             s.lifecycle = Lifecycle::Failed(why.clone());
+            s.switching_for = None;
             s.detail = format!("engine poisoned: {why}");
             s.since = Instant::now();
             s.hbm_bytes = None;
@@ -1678,6 +1693,7 @@ impl AppState {
         if let Some(err) = s.teardown_failed.clone() {
             s.admin_parked = true;
             s.lifecycle = Lifecycle::Failed(err.clone());
+            s.switching_for = None;
             s.detail = format!("card teardown failed: {err}");
             s.since = Instant::now();
             return Err(format!(
@@ -1712,6 +1728,7 @@ impl AppState {
             s = self.slot.lock().unwrap();
         }
         s.lifecycle = Lifecycle::Parked;
+        s.switching_for = None;
         if !is_backend_card_released(s.lifecycle.as_backend_state()) {
             return Err("verified card-release invariant failed after parking".into());
         }
@@ -2809,6 +2826,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             waiting: vec![0; n_models],
             switches: 0,
             last_switch_s: None,
+            switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
             last_request_json: None,
@@ -3587,6 +3605,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
     }
 }
 
+/// The live stream's keep-alive after 10 s of silence (section 9 of `docs/server.md`).
+const EVENTS_PING: &[u8] = b"event: ping\ndata: {}\n\n";
+
 fn handle_events_sse(state: &AppState, stream: &mut Conn) {
     if write_sse_headers(stream).is_err() {
         return;
@@ -3615,7 +3636,9 @@ fn handle_events_sse(state: &AppState, stream: &mut Conn) {
         }
         if evs.is_empty() {
             if quiet_since.elapsed() >= Duration::from_secs(10) {
-                if write_sse_chunk(stream, b":\n\n").is_err() {
+                // a named event: `onmessage` readers never see it, but a client can listen for it
+                // and reopen a stream that has gone quiet without an error (a dead connection)
+                if write_sse_chunk(stream, EVENTS_PING).is_err() {
                     break;
                 }
                 quiet_since = Instant::now();
@@ -3868,7 +3891,13 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
             {
                 let mut s = state.slot.lock().unwrap();
                 if s.active_requests == 0 {
-                    s.resident_idx = Some(idx);
+                    // a loaded model stays the resident one until the switch releases it: the
+                    // hello names the model the card holds, the engine event the switch's target
+                    if s.engine.is_none() {
+                        s.resident_idx = Some(idx);
+                    } else if s.resident_idx != Some(idx) {
+                        s.switching_for = Some(idx);
+                    }
                     s.admin_parked = false;
                 }
             }

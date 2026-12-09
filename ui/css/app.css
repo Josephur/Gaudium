@@ -322,6 +322,8 @@ a { color: var(--link); }
 .ro-foot .ro-note { color: var(--warn); }
 @media (min-width: 641px) { .select-chip select.method-pick { max-width: 280px; } }   /* phones keep 210 px: the row must not wrap the send button */
 .greedy-chip { display: inline-flex; align-items: center; height: 22px; align-self: center; font-size: var(--t-xs); padding: 0 8px; border-radius: 11px; background: var(--warn-bg); color: var(--warn); white-space: nowrap; flex: none; cursor: help; }
+.engine-chip { display: inline-flex; align-items: center; gap: 6px; height: 22px; align-self: center; font-size: var(--t-xs); padding: 0 8px; border-radius: 11px; background: var(--warn-bg); color: var(--warn); white-space: nowrap; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.engine-chip.bad { color: var(--bad); }
 .reuse { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); }
 
 /* the live readout: docked between the chat and the message box while a request is in flight (LiveDock), one fixed layout from

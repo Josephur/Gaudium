@@ -76,15 +76,22 @@ export async function streamChat(body, { signal, onUpdate, onOpen, initialSeg = 
 }
 
 // The Gaudium event stream (one EventSource; reconnects by itself; closed while the tab is hidden)
+// A stream that has gone quiet this long is taken for dead and reopened (the server sends at least a `ping` every 10 s,
+// docs/server.md 9): a connection lost to sleep, a network change or a proxy often ends without an error, and the page would
+// keep showing the state from before (another model's name after a switch).
+export const EVENTS_QUIET_MS = 25000;
 export function connectEvents(onEvent, onState) {
-  let es = null, closed = false, poll = null;
+  let es = null, closed = false, poll = null, heard = 0, watch = null;
   const open = () => {
     if (closed || es) return;
     if (apiKey) { startPolling(); return; }   // EventSource cannot send the key: poll /gaudium/live instead
     es = new EventSource('/gaudium/events');
-    es.onopen = () => onState && onState('open');
+    heard = Date.now();
+    es.onopen = () => { heard = Date.now(); onState && onState('open'); };
     es.onerror = () => { onState && onState('error'); if (es && es.readyState === 2) { es = null; setTimeout(open, 3000); } };
-    es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch { /* ignore */ } };
+    es.onmessage = (m) => { heard = Date.now(); try { onEvent(JSON.parse(m.data)); } catch { /* ignore */ } };
+    es.addEventListener('ping', () => { heard = Date.now(); });
+    if (!watch) watch = setInterval(() => { if (es && es.readyState !== 0 && Date.now() - heard > EVENTS_QUIET_MS) reopen(); }, 5000);
   };
   const startPolling = () => {
     if (poll) return;
@@ -93,9 +100,14 @@ export function connectEvents(onEvent, onState) {
     };
     tick(); poll = setInterval(tick, 1000);
   };
-  const close = () => { if (es) { es.close(); es = null; } if (poll) { clearInterval(poll); poll = null; } };
+  const close = () => { if (es) { es.close(); es = null; } if (poll) { clearInterval(poll); poll = null; } if (watch) { clearInterval(watch); watch = null; } };
+  const reopen = () => { close(); open(); };   // a new stream starts with the current hello and engine state
   const vis = () => { if (document.hidden) close(); else open(); };
   document.addEventListener('visibilitychange', vis);
+  // back from sleep or offline: the old connection is not trusted, the state is read again
+  const wake = () => { if (!closed && !document.hidden) reopen(); };
+  window.addEventListener('online', wake);
+  window.addEventListener('pageshow', (e) => { if (e.persisted) wake(); });
   open();
-  return { close() { closed = true; close(); document.removeEventListener('visibilitychange', vis); }, reopen() { close(); open(); } };
+  return { close() { closed = true; close(); document.removeEventListener('visibilitychange', vis); window.removeEventListener('online', wake); }, reopen };
 }
