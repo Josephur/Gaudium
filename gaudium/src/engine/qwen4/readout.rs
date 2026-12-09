@@ -46,6 +46,16 @@ fn traffic(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic 
     Traffic::from_graph_kinds(gb, rules(spec, rows, nch), &kind)
 }
 
+/// One launch of a batched lane step (`gb`: its graph description) whose slots run `slot_rows`
+/// rows each over `nch` cache chunks of their own lanes ([`Traffic::from_batched_graph`]). A
+/// slot's own tensors (`s{j}_<name>`) are of the kind of `<name>`.
+pub(super) fn lane_step(spec: &ModelSpec, gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
+    let r = rules(spec, 1, nch);
+    Traffic::from_batched_graph(gb, slot_rows, r.kv_positions, r.experts_per_row, &|name| {
+        kind(crate::live_profile::slot_local(name).unwrap_or(name))
+    })
+}
+
 /// Key of a decode launch of `rows` rows: the `K = 0` step or a speculative step's width.
 pub(super) fn step_key(rows: u64, speculative: bool) -> u64 {
     (rows << 1) | u64::from(speculative)
@@ -128,4 +138,53 @@ pub(super) fn prefill_tile(
         total.add(&traffic(spec, &gb, t, nch), 1.0);
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::graphs::{
+        build_q4_batched_decode_step_graph_with, build_q4_spec_dflash2_step_graph_slots,
+    };
+    use super::super::tests::{drafter_cfg, spec_35b};
+    use super::*;
+    use crate::live_profile::Phase;
+
+    #[test]
+    fn lane_step_byte_model_reads_the_weights_once_and_every_slots_caches_and_state() {
+        let spec = spec_35b();
+        let dc = drafter_cfg();
+        let lmax = 8 * KV_CHUNK;
+        let w = |t: &Traffic| t.by_kind(Kind::Weight as usize);
+        let kv = |t: &Traffic| t.by_kind(Kind::Kv as usize);
+        let st = |t: &Traffic| t.by_kind(Kind::State as usize);
+        let near = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * b.abs().max(1.0);
+        for nch in [1u64, 4] {
+            let solo = step(&spec, lmax, nch);
+            let k0 = |b: u64| {
+                let gb = build_q4_batched_decode_step_graph_with(&spec, lmax, nch, b, true, false, &[]);
+                lane_step(&spec, &gb, &vec![1; b as usize], nch)
+            };
+            let (one, two) = (k0(1), k0(2));
+            assert!(near(one.total(), solo.total(), 0.001), "{} vs {}", one.total(), solo.total());
+            // routed experts: two rows select more experts than one, never twice the weights
+            assert!(w(&two) > w(&one) && w(&two) < 1.5 * w(&one));
+            assert!(near(kv(&two), 2.0 * kv(&one), 0.001) && near(st(&two), 2.0 * st(&one), 0.001));
+            // a slot's nodes (`s{j}_...`) are charged to their phase, not to `other`
+            assert!(two.by_phase(Phase::Other as usize) < 0.01 * two.total());
+
+            let solo = spec_step(&spec, &dc, 8, lmax, nch);
+            let sp = |ws: &[u64]| {
+                let gb = build_q4_spec_dflash2_step_graph_slots(
+                    &spec, &dc, lmax, nch, ws, dc.block, true, false, &[],
+                );
+                lane_step(&spec, &gb, ws, nch)
+            };
+            let (one, two) = (sp(&[8]), sp(&[8, 8]));
+            assert!(near(one.total(), solo.total(), 0.001), "{} vs {}", one.total(), solo.total());
+            assert!(w(&two) > w(&one) && w(&two) < 2.0 * w(&one));
+            assert!(near(kv(&two), 2.0 * kv(&one), 0.01) && near(st(&two), 2.0 * st(&one), 0.01));
+            assert!(one.by_phase(Phase::Draft as usize) > 0.0);
+            assert!(two.by_phase(Phase::Other as usize) < 0.01 * two.total());
+        }
+    }
 }

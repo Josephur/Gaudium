@@ -105,8 +105,18 @@ fn has_layer_prefix(name: &str, c: char) -> bool {
     it.next() == Some(c) && it.next().is_some_and(|d| d.is_ascii_digit())
 }
 
-/// Default node-name rules: which phase of a step a node belongs to.
+/// The name a node or tensor of a batched lane step has in its slot (`s{j}_<name>`, the slot's
+/// own copy of a single-stream node or buffer): `<name>`; `None` for an unprefixed name.
+pub fn slot_local(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('s')?;
+    let sep = rest.find('_')?;
+    (sep > 0 && rest[..sep].bytes().all(|b| b.is_ascii_digit())).then(|| &rest[sep + 1..])
+}
+
+/// Default node-name rules: which phase of a step a node belongs to. A slot's node of a batched
+/// lane step (`s{j}_<name>`) is in the phase of `<name>`.
 pub fn phase_of(node_name: &str, guid: &str) -> Phase {
+    let node_name = slot_local(node_name).unwrap_or(node_name);
     if node_name.contains("logits")
         || guid.contains("argmax")
         || guid.contains("samp_")
@@ -295,6 +305,41 @@ impl Traffic {
                     let shared = a.dims.first().copied().unwrap_or(1) as f64;
                     tr.flops[ph] += 2.0 * out_elems * shared;
                 }
+            }
+        }
+        tr
+    }
+
+    /// [`Traffic::from_graph_kinds`] for one launch of a batched lane step whose slots run
+    /// `slot_rows` rows each, every slot over its own caches and states (`kv_positions` per cache
+    /// tensor, as in a single stream's step): a slot's own tensors (cache and checkpoint writes)
+    /// are charged for one slot's rows (the widest slot's), the shared weights for the rows of
+    /// every slot together (a routed expert stack is read for the experts all those rows are
+    /// expected to select; one shared RoPE table is read for all of them). The weights are
+    /// streamed once per launch whatever the number of slots: that is what a batched step saves.
+    pub fn from_batched_graph(
+        gb: &GraphBuilder,
+        slot_rows: &[u64],
+        kv_positions: u64,
+        experts_per_row: u64,
+        kind_fn: &dyn Fn(&str) -> Kind,
+    ) -> Self {
+        let widest = slot_rows.iter().copied().max().unwrap_or(1).max(1);
+        let all: u64 = slot_rows.iter().sum::<u64>().max(1);
+        let rules = |rows| TrafficRules {
+            rows,
+            kv_positions,
+            experts_per_row,
+        };
+        let mut tr = Self::from_graph_kinds(gb, rules(widest), kind_fn);
+        if all != widest {
+            // only the byte rules of weights depend on the rows of every slot
+            let wide = Self::from_graph_kinds(gb, rules(all), kind_fn);
+            let w = Kind::Weight as usize;
+            for p in 0..4 {
+                let extra = wide.bytes[p][w] - tr.bytes[p][w];
+                tr.bytes[p][w] = wide.bytes[p][w];
+                tr.read += extra;
             }
         }
         tr
@@ -724,6 +769,13 @@ mod tests {
         assert_eq!(phase_of("mtp_L0_gate_gemm", "gemm"), Phase::Draft);
         assert_eq!(phase_of("d3_qk", "batch_gemm"), Phase::Draft);
         assert_eq!(phase_of("copy_ids", "memcpy"), Phase::Other);
+        // a batched lane step's slot nodes take the phase of their single-stream name
+        assert_eq!(phase_of("s1_L12_qk", "batch_gemm"), Phase::Verify);
+        assert_eq!(phase_of("s0_df_attn", "gemm"), Phase::Draft);
+        assert_eq!(slot_local("s12_L0_kcache"), Some("L0_kcache"));
+        assert_eq!(slot_local("samp_f"), None);
+        assert_eq!(slot_local("s_x"), None);
+        assert_eq!(slot_local("sa1_x"), None);
         assert_eq!(kind_of("L3_vcache", false), Kind::Kv);
         assert_eq!(kind_of("L3_kring", false), Kind::Kv);
         assert_eq!(kind_of("L3_S_out", false), Kind::State);

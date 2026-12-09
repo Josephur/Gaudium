@@ -21,6 +21,15 @@ pub(super) fn decode_step(d: &G4Dims, lmax: u64, bucket: u64) -> Traffic {
     )
 }
 
+/// One launch of a batched lane step (`gb`: its graph description) whose slots run `slot_rows`
+/// rows each, their global caches over `nch` chunks of their own lanes
+/// ([`Traffic::from_batched_graph`]).
+pub(super) fn lane_step(gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
+    Traffic::from_batched_graph(gb, slot_rows, G4_CHUNK * nch, 0, &|n| {
+        crate::live_profile::kind_of(n, is_weight_name(n))
+    })
+}
+
 /// Positions one attention state tensor of a layer recipe holds (`{dh, positions, kv heads}`):
 /// a sliding ring holds the window, a global cache the tile's chunks.
 fn positions(_name: &str, dims: &[u64]) -> Option<u64> {
@@ -102,6 +111,26 @@ mod tests {
             types.join(", ")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_lane_step_reads_the_weights_once_and_every_slots_caches() {
+        use super::super::lanes_rt::build_batched_step_graph;
+        let d = G4Dims::from_spec(&b31(), 256, G4NormMode::Tile).unwrap();
+        let near = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * b.abs().max(1.0);
+        let (w, kv) = (Kind::Weight as usize, Kind::Kv as usize);
+        for nch in [1u64, 2] {
+            let solo = decode_step(&d, 8192, nch);
+            let lane = |b: u64| {
+                lane_step(&build_batched_step_graph(&d, 8192, nch, b, &[], false), &vec![1; b as usize], nch)
+            };
+            let (one, two) = (lane(1), lane(2));
+            assert!(near(one.by_kind(w), solo.by_kind(w), 0.01), "one slot reads the step's weights");
+            assert!(near(one.by_kind(kv), solo.by_kind(kv), 0.01));
+            assert!(near(two.by_kind(w), one.by_kind(w), 0.01), "weights once per launch");
+            assert!(near(two.by_kind(kv), 2.0 * one.by_kind(kv), 0.01));
+            assert!(two.by_phase(Phase::Other as usize) < 0.01 * two.total());
+        }
     }
 
     #[test]

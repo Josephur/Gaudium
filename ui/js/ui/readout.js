@@ -206,7 +206,7 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
     </div>` : null}
     <div class="ro-bars">
       <div class="ro-bar">
-        <div class="k"><span>HBM flow ${hbm ? html`<b>${fmtGBs(hbm.gbps)}</b>` : '–'}</span><span>${hbm ? `${Math.round((100 * hbm.gbps) / HBM_SPEC)}% of 2.45 TB/s · ${fmt1(hbm.gb_per_step)} GB/step` : (mode === 'live' ? 'waiting for the profile' : 'no profile recorded')}</span></div>
+        <div class="k" title="Modelled HBM traffic of the card's decode launches (docs/profiling.md). With several lanes busy it is the whole card's: every busy lane's steps together."><span>HBM flow ${hbm ? html`<b>${fmtGBs(hbm.gbps)}</b>` : '–'}</span><span>${hbm ? `${Math.round((100 * hbm.gbps) / HBM_SPEC)}% of 2.45 TB/s · ${fmt1(hbm.gb_per_step)} GB/step` : (mode === 'live' ? 'waiting for the profile' : 'no profile recorded')}</span></div>
         <div class="meter" title="dashed line: 2.24 TB/s, the best measured on this card"><div class="fill" style=${`width:${hbm ? Math.min(100, (100 * hbm.gbps) / HBM_SPEC) : 0}%`}></div><div class="tick" style=${`left:${(100 * HBM_BEST) / HBM_SPEC}%`}></div></div>
       </div>
       <div class="ro-bar">

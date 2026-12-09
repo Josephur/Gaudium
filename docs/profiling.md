@@ -29,6 +29,30 @@ Over the launches of about the last second:
 A decode loop that keeps several launches in flight leaves out the device timing (`dev_ms`,
 `busy_pct`, gaps, `host`, `gbps_busy`); `timing_basis` and `split_basis` say which basis applies.
 
+### Lanes (`--parallel`)
+
+With lanes, one batched launch runs a step of every busy lane, and the engine's one reporter sees
+every launch. The decode window then describes **the whole card**, not one request: `hbm.gbps` is
+the HBM flow of every busy lane's steps together, `gb_per_step` the bytes of one batched launch
+(the weights once, plus each busy lane's caches, state and activations), and `step_ms` the
+interval between batched launches. That is the meaning the Web UI readout's HBM flow and step
+split show for a reply served in a lane. With one lane busy, a batched launch reads what a
+single stream's step reads.
+
+A batched step's byte model is built from the graph description its recipe is compiled from
+(`LiveReporter::step_with` for a speculative step, which may be queued ahead; a marked launch,
+`launch_begin_with`, for a `K = 0` step, which also gives `dev_ms` and `busy_pct`). Per slot,
+its caches, state and checkpoint writes are charged as in a single stream's step; the weights
+once for all slots, a routed expert stack for the experts the rows of every slot are expected to
+select. Covered: Qwen3 / Qwen3.5 / Qwen3.8, Qwen4 and Gemma 4 lanes. Inkling 2 lanes report
+their steps without a byte model, so their decode window has no `hbm` or `split_ms`.
+
+The server reads the block through the lane session (a lane's engine runs on the session's
+thread) and puts it in every `live` event of a reply served in a lane, with that reply's own
+`job`. The counts of such an event (`gen_tokens`, `launches`, `ttft_ms`, ...) are the reply's
+own, from its lane events; the reporter's request rates mix the lanes and are not used, so its
+`decode_tok_s` fields are `null`.
+
 ## The output handlers (`--verbose`)
 
 The gap above includes what the server does with each token before the engine launches again.
