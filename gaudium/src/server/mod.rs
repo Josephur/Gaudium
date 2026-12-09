@@ -1962,7 +1962,8 @@ fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize {
 }
 
 fn planned_moe_routed(spec: &ModelSpec, form: crate::verified::IkMoeForm) -> bool {
-    let default_routed = matches!(spec.family, ModelFamily::Inkling2 | ModelFamily::Qwen4Moe);
+    let default_routed = matches!(spec.family, ModelFamily::Inkling2 | ModelFamily::Qwen4Moe)
+        || spec.autoround.is_some();
     let dims_ok = match spec.family {
         ModelFamily::Inkling2 => crate::engine::inkling2::inkling2_routed_ok(spec),
         ModelFamily::Qwen4Moe => crate::engine::moe::supported_shape(spec),

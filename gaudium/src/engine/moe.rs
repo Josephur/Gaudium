@@ -137,6 +137,7 @@ pub(crate) fn is_ext_layer_weight(suffix: &str) -> bool {
         suffix,
         "W_router" | "W_sgate" | "EW12" | "EW3" | "EW12_scale" | "EW3_scale" | "EW_int_sa"
             | "ESLOT" | "EGATE" | "EQ12" | "ES12" | "EQ3" | "ES3"
+            | "AQ12" | "AS12" | "AZ12" | "AQ3" | "AS3" | "AZ3"
             | "HW12" | "HW3" | "HSTATE"
     )
         || is_fp8_aux_suffix(suffix)
@@ -438,6 +439,188 @@ fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str,
     (c, s)
 }
 
+/// Persistent packed codes, BF16 group scales, and U8 zero-points of one mixed-precision
+/// AutoRound stacked expert matrix (`engine/moe_autoround.rs`).
+#[allow(clippy::too_many_arguments)]
+fn ar_packed_triplet(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    wpfx: &str,
+    codes: &str,
+    scales: &str,
+    zeros: &str,
+    d0: u64,
+    d1: u64,
+    mat: crate::engine::moe_autoround::ArMatSpec,
+) -> (TensorId, TensorId, TensorId) {
+    let ne = spec.n_experts;
+    let packed_d0 = crate::verified::ar_packed_row_bytes(d0, mat.bits)
+        .expect("autoround packed row bytes checked by ArPlan");
+    let ng = crate::verified::ar_groups_per_row(d0, mat.group_size);
+    let c = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}{codes}"),
+        SynDataType::Uint8,
+        &[packed_d0, d1, ne],
+    );
+    let s = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}{scales}"),
+        SynDataType::Bf16,
+        &[ng, d1, ne],
+    );
+    let z = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}{zeros}"),
+        SynDataType::Uint8,
+        &[ng, d1, ne],
+    );
+    (c, s, z)
+}
+
+/// Routed experts of one pass of an AutoRound mixed-bit layer (`engine/moe_autoround.rs`):
+/// numbers the unique experts selected by the `t` rows (`gaudium_moe_pack_ids`) and expands each
+/// once from its 2/3/4-bit packed codes, BF16 group scales, and U8 zero points into BF16 scratch
+/// matrices via `gaudium_moe_ar_expand`.
+#[allow(clippy::too_many_arguments)]
+fn append_ar_expand(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    (rid, cid): (TensorId, TensorId),
+    wpfx: &str,
+    apfx: &str,
+    t: u64,
+    mats: (crate::engine::moe_autoround::ArMatSpec, crate::engine::moe_autoround::ArMatSpec),
+) -> (TensorId, Vec<TensorId>) {
+    use crate::engine::moe_autoround::AR_KEYS;
+    use crate::engine::moe_pack::MAX_PASS_IDS;
+    let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
+    assert!(
+        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        "an AutoRound pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
+    );
+    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
+    let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
+    gb.add_node("gaudium_moe_pack_ids", format!("{apfx}xids"), &[rid, cid], &[sid, src, who], &[]);
+    let mut experts = Vec::new();
+    for (((key, codes, scales, zeros), (d0, d1)), mat) in AR_KEYS
+        .into_iter()
+        .zip([(hid, 2 * ef), (ef, hid)])
+        .zip([mats.0, mats.1])
+    {
+        let (c, s, z) = ar_packed_triplet(gb, spec, wpfx, codes, scales, zeros, d0, d1, mat);
+        let w = gb.add_intermediate(format!("{apfx}x{key}"), SynDataType::Bf16, &[d0, d1, u]);
+        gb.add_node(
+            "gaudium_moe_ar_expand",
+            format!("{apfx}x{key}_arexp"),
+            &[c, s, z, src, who],
+            &[w],
+            &u32_params(&[mat.bits as u32, mat.group_size as u32]),
+        );
+        experts.extend(views_of(gb, w, apfx, &format!("x{key}"), d0, d1, u));
+    }
+    (sid, experts)
+}
+
+/// Routed experts of one pass of an AutoRound mixed-bit layer with hot BF16 expert slots
+/// (`gaudium_moe_hot` -> `gaudium_moe_ar_expandd`).
+#[allow(clippy::too_many_arguments)]
+fn append_ar_hot(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    rid: TensorId,
+    wpfx: &str,
+    apfx: &str,
+    t: u64,
+    mats: (crate::engine::moe_autoround::ArMatSpec, crate::engine::moe_autoround::ArMatSpec),
+    s: u64,
+    hot_rows: u64,
+) -> (TensorId, Vec<TensorId>) {
+    use crate::engine::moe_autoround::AR_KEYS;
+    use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS};
+    let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
+    assert!(
+        crate::verified::ms_pass_ok(t, hot_rows),
+        "AutoRound hot experts of {t} rows: the slots hold passes of at most {hot_rows} rows"
+    );
+    assert!(
+        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        "an AutoRound hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
+    );
+    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let state =
+        gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
+    gb.mark_kept(state);
+    let sid = gb.add_intermediate(format!("{apfx}hsid"), SynDataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}hsrc"), SynDataType::Int32, &[u]);
+    let dst = gb.add_intermediate(format!("{apfx}hdst"), SynDataType::Int32, &[u]);
+    gb.add_node(
+        "gaudium_moe_hot",
+        format!("{apfx}hot"),
+        &[rid],
+        &[sid, src, dst, state],
+        &u32_params(&[s as u32]),
+    );
+    let mut experts = Vec::new();
+    for (((key, codes, scales, zeros), (d0, d1)), mat) in AR_KEYS
+        .into_iter()
+        .zip([(hid, 2 * ef), (ef, hid)])
+        .zip([mats.0, mats.1])
+    {
+        let (c, sc, z) = ar_packed_triplet(gb, spec, wpfx, codes, scales, zeros, d0, d1, mat);
+        let hkey = key.replace("EW", "HW");
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), SynDataType::Bf16, &[d0, d1, s]);
+        gb.mark_kept(w);
+        gb.add_node(
+            "gaudium_moe_ar_expandd",
+            format!("{apfx}h{key}_arexp"),
+            &[c, sc, z, src, dst],
+            &[w],
+            &u32_params(&[mat.bits as u32, mat.group_size as u32]),
+        );
+        experts.extend(views_of(gb, w, apfx, &format!("h{key}"), d0, d1, s));
+    }
+    (sid, experts)
+}
+
+/// Whole-layer prefill expansion of one mixed-precision AutoRound layer `(m12, m3)`: expands all
+/// `NE` experts from their 2/3/4-bit packed codes, BF16 group scales, and U8 zero points into the
+/// shared BF16 staging tensors `MS_EW12` and `MS_EW3`.
+pub fn build_expand_all_ar_graph(
+    spec: &ModelSpec,
+    mats: (crate::engine::moe_autoround::ArMatSpec, crate::engine::moe_autoround::ArMatSpec),
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    use crate::engine::moe_autoround::AR_KEYS;
+    use crate::engine::moe_pack::SRC_ALL;
+    let (m12, m3) = mats;
+    let ne = spec.n_experts;
+    let mut gb = GraphBuilder::new(format!(
+        "g_moe_arx_E{ne}_b{}g{}_b{}g{}",
+        m12.bits, m12.group_size, m3.bits, m3.group_size
+    ));
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
+    let (hid, ef) = (spec.hidden, spec.moe_intermediate);
+    let who = gb.add_persistent_tensor(SRC_ALL, SynDataType::Int32, &[ne]);
+    for (((key, codes, scales, zeros), (d0, d1)), mat) in AR_KEYS
+        .into_iter()
+        .zip([(hid, 2 * ef), (ef, hid)])
+        .zip([m12, m3])
+    {
+        let (c, s, z) = ar_packed_triplet(&mut gb, spec, "L_", codes, scales, zeros, d0, d1, mat);
+        let w = gb.add_persistent_tensor(format!("{STAGE_PFX}{key}"), SynDataType::Bf16, &[d0, d1, ne]);
+        gb.add_node(
+            "gaudium_moe_ar_expand",
+            format!("x{key}_arexp"),
+            &[c, s, z, who, who],
+            &[w],
+            &u32_params(&[mat.bits as u32, mat.group_size as u32]),
+        );
+    }
+    gb
+}
+
 /// The prefill's whole-layer expansion of a packed layer: every expert of the layer from its
 /// codes and scales into the staging tensors, which the layer's routed-experts recipe then reads
 /// as its stacked tensors. `slots`: the form of a layer of packed slots, whose codes are part in
@@ -500,8 +683,12 @@ fn append_routed_experts(
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
     let ms = spec.moe_slots;
-    // a packed layer's pass expands the experts its rows route to, each row group its own
-    let packed = trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
+    // a packed or AutoRound layer's pass expands the experts its rows route to, each row group its own
+    let ar_mats = trunk_layer(wpfx)
+        .and_then(|l| spec.autoround_plan.as_ref().and_then(|p| p.layer(l)));
+    let ar_hot = spec.autoround_plan.as_ref().map_or((0, 0), |p| (p.hot, p.hot_rows));
+    let packed = ar_mats.is_none()
+        && trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
     let layer_slots = trunk_layer(wpfx).map(|l| ms.layer_slots(l as u64, spec.n_layers, ne));
     let (sl, staged) = match (stage, ms.spill(ne)) {
         (true, Some((s, x))) => (s, x),
@@ -509,7 +696,7 @@ fn append_routed_experts(
         (false, _) => (layer_slots.unwrap_or(ne), 0),
     };
     // where each assignment's expert is: its slot, or its own place in a layer that holds all
-    let cid = if layer_slots.is_some_and(|s| s < ne) {
+    let cid = if ar_mats.is_none() && layer_slots.is_some_and(|s| s < ne) {
         append_slot_gate(gb, spec, rid, wpfx, apfx, t, sl)
     } else {
         rid
@@ -518,12 +705,16 @@ fn append_routed_experts(
     let mut rid = cid;
     let mut experts = Vec::new();
     // hot slots hold the experts of the whole pass: every row group reads them
-    let hot = packed && ms.hot > 0;
-    if hot {
+    let hot = (packed && ms.hot > 0) || (ar_mats.is_some() && ar_hot.0 > 0);
+    if let Some(mats) = ar_mats {
+        if ar_hot.0 > 0 {
+            (rid, experts) = append_ar_hot(gb, spec, who, wpfx, apfx, t, mats, ar_hot.0, ar_hot.1);
+        }
+    } else if hot {
         (rid, experts) = append_hot(gb, spec, who, wpfx, apfx, t);
     }
-    let packed = packed && !hot;
-    if !packed && !hot {
+    let per_group_expand = (packed || ar_mats.is_some()) && !hot;
+    if !per_group_expand && !hot {
         experts.extend(stacked_views(gb, wpfx, "EW12", hid, 2 * ef, sl));
         experts.extend(stacked_views(gb, STAGE_PFX, "EW12", hid, 2 * ef, staged));
         experts.extend(stacked_views(gb, wpfx, "EW3", ef, hid, sl));
@@ -531,14 +722,18 @@ fn append_routed_experts(
     }
     // one expert-select node over `rows` rows
     let node = |gb: &mut GraphBuilder, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
-        let (ids, own) = if packed {
-            append_expand(gb, spec, (who, ids), wpfx, pfx, rows, sl)
+        let (ids, own) = if per_group_expand {
+            if let Some(mats) = ar_mats {
+                append_ar_expand(gb, spec, (who, ids), wpfx, pfx, rows, mats)
+            } else {
+                append_expand(gb, spec, (who, ids), wpfx, pfx, rows, sl)
+            }
         } else {
             (ids, Vec::new())
         };
-        let ex = if packed { &own } else { &experts };
+        let ex = if per_group_expand { &own } else { &experts };
         let n_exp = (ex.len() / 2) as u64;
-        let chunk_size = if spec.family == ModelFamily::Qwen4Moe && !packed && !stage {
+        let chunk_size = if spec.family == ModelFamily::Qwen4Moe && !per_group_expand && !stage {
             crate::verified::q4_moe_chunk_size(
                 rows,
                 n_exp,
@@ -575,7 +770,7 @@ fn append_routed_experts(
     let hp = part(gb, "h", SynDataType::Bf16, hid);
     let ip = part(gb, "i", SynDataType::Int32, ek);
     // the expert ids beside the slot indices, where they differ
-    let ep = if packed && who != rid {
+    let ep = if per_group_expand && who != rid {
         let ep = part(gb, "e", SynDataType::Int32, ek);
         gb.op_split(format!("{apfx}mg_es"), who, &ep, 1);
         ep
@@ -1137,7 +1332,13 @@ pub(crate) fn append_moe_sublayer_with(
         let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
         let align = if fp8_routed { 256 } else { 128 };
         let all_resident = spec.moe_slots.spill(ne).is_none()
-            && !trunk_layer(wpfx).is_some_and(|l| crate::engine::moe_pack::is_packed(spec, l as u64));
+            && !trunk_layer(wpfx).is_some_and(|l| {
+                crate::engine::moe_pack::is_packed(spec, l as u64)
+                    || spec
+                        .autoround_plan
+                        .as_ref()
+                        .is_some_and(|p| p.layer(l).is_some())
+            });
         let use_tpc_idx = spec.family == ModelFamily::Qwen4Moe
             && crate::verified::q4_use_tpc_indexed_moe(
                 routed,
@@ -1886,5 +2087,132 @@ pub(crate) mod tests {
         assert_eq!(q4_moe_chunk_size(2048, 256, 65, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
         assert_eq!(q4_moe_chunk_size(32, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
         assert_eq!(q4_moe_chunk_size(2049, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 0);
+    }
+
+    #[test]
+    fn autoround_mixed_bit_decode_hot_and_prefill_expand_graphs() {
+        let cfg = r#"{
+          "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+          "model_type": "qwen3_5_moe",
+          "quantization_config": {
+            "quant_method": "auto-round",
+            "bits": 3,
+            "group_size": 64,
+            "sym": true,
+            "extra_config": {
+              "layers.0": {"bits": 4, "group_size": 64},
+              "layers.1.mlp.experts.gate_proj": {"bits": 2, "group_size": 32},
+              "layers.1.mlp.experts.up_proj": {"bits": 2, "group_size": 32},
+              "layers.3": {"bits": 16}
+            }
+          },
+          "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "rms_norm_eps": 1e-6,
+            "eos_token_id": 248044,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(cfg).unwrap();
+        assert!(!spec.fp8_quantized);
+        spec.moe_routed = true;
+        let plan = crate::engine::moe_autoround::ArPlan::build(&spec, 0, 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.ar_layer_count(), 3);
+        assert!(plan.layer(3).is_none());
+        spec.autoround_plan = Some(plan.clone());
+
+        let gb = build_decode_step_graph(&spec, 4096, 1, &[]);
+        let specs = gb.persistent_tensor_specs();
+        let get = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
+        // L0: 4-bit g64 -> EW12 packed_d0=1024, ng=32; EW3 packed_d0=256, ng=8
+        assert_eq!(get("L0_AQ12").unwrap().2, vec![1024, 1024, 256]);
+        assert_eq!(get("L0_AS12").unwrap().2, vec![32, 1024, 256]);
+        assert_eq!(get("L0_AZ12").unwrap().2, vec![32, 1024, 256]);
+        assert_eq!(get("L0_AQ3").unwrap().2, vec![256, 2048, 256]);
+        // L1: EW12 2-bit g32 -> packed_d0=512, ng=64; EW3 3-bit g64 -> packed_d0=192, ng=8
+        assert_eq!(get("L1_AQ12").unwrap().2, vec![512, 1024, 256]);
+        assert_eq!(get("L1_AS12").unwrap().2, vec![64, 1024, 256]);
+        assert_eq!(get("L1_AQ3").unwrap().2, vec![192, 2048, 256]);
+        assert_eq!(get("L1_AS3").unwrap().2, vec![8, 2048, 256]);
+        // L2: 3-bit g64 -> EW12 packed_d0=768, ng=32
+        assert_eq!(get("L2_AQ12").unwrap().2, vec![768, 1024, 256]);
+        // L3: BF16 fallback
+        assert_eq!(get("L3_EW12").unwrap().2, vec![2048, 1024, 256]);
+        assert!(get("L3_AQ12").is_none());
+
+        let views = gb.node_io_views();
+        assert_eq!(
+            views.iter().filter(|n| n.guid == "gaudium_moe_ar_expand").count(),
+            6
+        );
+        assert_eq!(
+            views.iter().filter(|n| n.guid == "gaudium_moe_pack_ids").count(),
+            3
+        );
+
+        // Hot-slot mode under a 6 GiB budget
+        let hot_plan = crate::engine::moe_autoround::ArPlan::build(&spec, 6u64 << 30, 1, true)
+            .unwrap()
+            .unwrap();
+        assert!(hot_plan.hot > 0);
+        spec.autoround_plan = Some(hot_plan.clone());
+        let hgb = build_decode_step_graph(&spec, 4096, 1, &[]);
+        let hviews = hgb.node_io_views();
+        assert_eq!(
+            hviews.iter().filter(|n| n.guid == "gaudium_moe_hot").count(),
+            3
+        );
+        assert_eq!(
+            hviews
+                .iter()
+                .filter(|n| n.guid == "gaudium_moe_ar_expandd")
+                .count(),
+            6
+        );
+        let hspecs = hgb.persistent_tensor_specs();
+        let hget = |n: &str| hspecs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(
+            hget("L1_HW12").unwrap().2,
+            vec![2048, 1024, hot_plan.hot]
+        );
+        assert_eq!(
+            hget("L1_HSTATE").unwrap().2,
+            vec![crate::engine::moe_pack::HOT_STATE_ELEMS]
+        );
+
+        // Prefill whole-layer expansion graph
+        let pair = plan.layer(1).unwrap();
+        let xa = build_expand_all_ar_graph(&spec, pair, &[]);
+        assert_eq!(xa.recipe_name(), "g_moe_arx_E256_b2g32_b3g64");
+        let xspecs = xa.persistent_tensor_specs();
+        let xget = |n: &str| xspecs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(xget("L_AQ12").unwrap().2, vec![512, 1024, 256]);
+        assert_eq!(xget("L_AQ3").unwrap().2, vec![192, 2048, 256]);
+        assert_eq!(xget("MS_EW12").unwrap().2, vec![2048, 1024, 256]);
+        assert_eq!(xget("MS_EW3").unwrap().2, vec![512, 2048, 256]);
+        assert_eq!(xget(crate::engine::moe_pack::SRC_ALL).unwrap().2, vec![256]);
+        let elf = [("GAUDIUM_MOEAR2EXP_ELF".to_string(), "beef".to_string())];
+        assert_ne!(
+            xa.fingerprint("drv"),
+            build_expand_all_ar_graph(&spec, pair, &elf).fingerprint("drv")
+        );
     }
 }

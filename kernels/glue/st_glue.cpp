@@ -74,7 +74,7 @@ extern "C" {
 uint64_t GetLibVersion() { return 78813002322618477ULL; }   // the interface version libgaudium_tpc.so reports
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
-static const char* GUIDS[] = {"gaudium_gdn_f32r", "gaudium_gdn_f32v", "gaudium_ds_ctxr", "gaudium_ds_softr", "gaudium_ds_gwalk", "gaudium_accept_tn", "gaudium_pld_scanx", "gaudium_pld_tailx"};
+static const char* GUIDS[] = {"gaudium_gdn_f32r", "gaudium_gdn_f32v", "gaudium_ds_ctxr", "gaudium_ds_softr", "gaudium_ds_gwalk", "gaudium_accept_tn", "gaudium_pld_scanx", "gaudium_pld_tailx", "gaudium_moe_ar_expand", "gaudium_moe_ar_expandd"};
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -261,6 +261,48 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.paramsNr = 4;
         for (int i = 0; i < 4; ++i) out->kernel.scalarParams[i] = node_u32(p, i);
         return put_elf(out, gate ? "GAUDIUM_PLDTAILXG_ELF" : "GAUDIUM_PLDTAILX_ELF");
+    }
+    if (g == "gaudium_moe_ar_expand" || g == "gaudium_moe_ar_expandd") {
+        // codes u8 {D0 * bits / 8, D1, S}, scales bf16 {D0 / G, D1, E}, zeros u8 {D0 / G, D1, E},
+        // src i32 {U}, who/dst i32 {U} -> W bf16 {D0, D1, U|slots}; node params: [bits, group_size]
+        const bool dst = (g == "gaudium_moe_ar_expandd");
+        if (p->inputTensorNr != 5) { p->inputTensorNr = 5; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[5] = {DATA_U8, DATA_BF16, DATA_U8, DATA_I32, DATA_I32}, ot[1] = {DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        const uint32_t bits = node_u32(p, 0), G = node_u32(p, 1);
+        if (bits != 2 && bits != 3 && bits != 4) return GLUE_FAILED;
+        if (G != 32 && G != 64 && G != 128) return GLUE_FAILED;
+        const Tensor& codes = p->inputTensors[0];
+        const Tensor& scales = p->inputTensors[1];
+        const Tensor& zeros = p->inputTensors[2];
+        const Tensor& src = p->inputTensors[3];
+        const Tensor& who = p->inputTensors[4];
+        const Tensor& W = p->outputTensors[0];
+        const uint64_t D0 = W.geometry.maxSizes[0], D1 = W.geometry.maxSizes[1], O = W.geometry.maxSizes[2];
+        const uint64_t S = codes.geometry.maxSizes[2], E = scales.geometry.maxSizes[2], U = src.geometry.maxSizes[0];
+        if (D0 == 0 || D0 % 512 != 0 || D0 > 4096 || D1 == 0 || D1 % 8 != 0 || S == 0 || E == 0 || U == 0 || O == 0)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (codes.geometry.dims != 3 || codes.geometry.maxSizes[0] != (D0 * bits) / 8 || codes.geometry.maxSizes[1] != D1)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (scales.geometry.dims != 3 || scales.geometry.maxSizes[0] != D0 / G || scales.geometry.maxSizes[1] != D1)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (zeros.geometry.dims != 3 || zeros.geometry.maxSizes[0] != D0 / G || zeros.geometry.maxSizes[1] != D1 || zeros.geometry.maxSizes[2] != E)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (who.geometry.maxSizes[0] != U)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (W.geometry.dims != 3 || (!dst && O != U))
+            return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        out->indexSpaceRank = 1;
+        out->indexSpaceGeometry[0] = D1 / 8;
+        for (uint32_t i = 0; i < 5; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
+        pattern(out->outputTensorAccessPattern[0], W, -1);
+        out->kernel.paramsNr = 1;
+        out->kernel.scalarParams[0] = G;
+        const char* elf = (bits == 2) ? (dst ? "GAUDIUM_MOEAR2EXPD_ELF" : "GAUDIUM_MOEAR2EXP_ELF")
+                        : (bits == 3) ? (dst ? "GAUDIUM_MOEAR3EXPD_ELF" : "GAUDIUM_MOEAR3EXP_ELF")
+                                      : (dst ? "GAUDIUM_MOEAR4EXPD_ELF" : "GAUDIUM_MOEAR4EXP_ELF");
+        return put_elf(out, elf);
     }
     return GLUE_NODE_NOT_FOUND;
 }

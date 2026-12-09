@@ -200,6 +200,12 @@ pub struct ModelSpec {
     /// [moe] Routed-expert slot cache chosen at load (`--moe-cache-mb`, `engine/moe_slots.rs`):
     /// the default (`MoeSlots::default()`) keeps every expert on the card.
     pub moe_slots: MoeSlots,
+    /// [moe] Mixed-precision AutoRound/GPTQ checkpoint configuration (`quantization_config`), if
+    /// present in `config.json` (`engine/moe_autoround.rs`).
+    pub autoround: Option<crate::engine::moe_autoround::AutoRoundConfig>,
+    /// [moe] Verified mixed-precision AutoRound HBM and hot-slot plan chosen at load
+    /// (`engine/moe_autoround.rs`). `None` for non-AutoRound checkpoints.
+    pub autoround_plan: Option<crate::engine::moe_autoround::ArPlan>,
     /// [kv8] Element type of the trunk's K/V caches, chosen at load (`--kv-cache`; not a
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
@@ -618,9 +624,12 @@ impl ModelSpec {
             .get("vision_config")
             .and_then(JsonValue::as_object)
             .is_some();
-        // (an Inkling 2 checkpoint declares its 4-bit / 8-bit expert matrices here; the engine
-        // decodes them to BF16, so it is not a block-FP8 checkpoint in this sense)
+        let autoround = crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&root)
+            .map_err(SpecError::Unsupported)?;
+        // (an Inkling 2 or AutoRound/GPTQ checkpoint declares its sub-byte / integer expert
+        // matrices here; those are not block-FP8 checkpoints in this sense)
         let fp8_quantized = family != ModelFamily::Inkling2
+            && autoround.is_none()
             && root
                 .get("quantization_config")
                 .and_then(JsonValue::as_object)
@@ -741,6 +750,8 @@ impl ModelSpec {
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
             moe_slots: MoeSlots::default(),
+            autoround,
+            autoround_plan: None,
             kv_dtype: crate::verified::KvDtype::KvBf16,
             gemma4,
             inkling2,

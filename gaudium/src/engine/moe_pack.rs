@@ -254,7 +254,8 @@ pub fn tier_batches(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool
     let cached = cache_mb > 0;
     let pack_ok = cached
         && tier == MoeCacheTier::Auto
-        && PackPlan::new(spec, cache_mb.saturating_mul(1 << 20)).is_ok();
+        && (spec.autoround.is_some()
+            || PackPlan::new(spec, cache_mb.saturating_mul(1 << 20)).is_ok());
     mp_cache_batches(cached, to_mp_tier(tier), pack_ok)
 }
 
