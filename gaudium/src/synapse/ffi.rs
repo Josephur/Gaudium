@@ -259,6 +259,7 @@ pub enum SynapseError {
     LibraryLoad(String),
     MissingSymbol(String),
     Status { op: &'static str, code: SynStatus },
+    StatusWithHint { op: &'static str, code: SynStatus, hint: String },
     Guard(String),
     InvalidArg(String),
 }
@@ -269,6 +270,9 @@ impl fmt::Display for SynapseError {
             Self::LibraryLoad(m) => write!(f, "libSynapse load error: {m}"),
             Self::MissingSymbol(s) => write!(f, "libSynapse missing symbol: {s}"),
             Self::Status { op, code } => write!(f, "Synapse {op} failed with synStatus {code}"),
+            Self::StatusWithHint { op, code, hint } => {
+                write!(f, "Synapse {op} failed with synStatus {code}: {hint}")
+            }
             Self::Guard(m) => write!(f, "Synapse safety guard violation: {m}"),
             Self::InvalidArg(m) => write!(f, "Synapse invalid argument: {m}"),
         }

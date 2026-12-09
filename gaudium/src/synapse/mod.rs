@@ -10,6 +10,7 @@ pub mod net_edma;
 pub mod ops;
 pub mod pin_watch;
 pub mod placement;
+pub mod preflight;
 pub mod profiler;
 pub mod recipe_cache;
 pub mod recipe_trim;

@@ -142,6 +142,14 @@ impl HpuDevice {
         api: Arc<SynapseApi>,
         teardown_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
     ) -> Result<Self, SynapseError> {
+        let preflight = super::preflight::run_startup_preflight();
+        if preflight.blocks_open() {
+            return Err(SynapseError::Guard(preflight.blocking_message()));
+        }
+        for warn in preflight.warning_lines() {
+            eprintln!("[preflight] WARN: {warn}");
+        }
+
         let teardown_slot = teardown_err.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         let mut guard = DeviceGuard::new();
         // SAFETY: First Synapse lifecycle call.
@@ -185,6 +193,15 @@ impl HpuDevice {
                 || syn_check("synDestroy", unsafe { (api.syn_destroy)() }),
                 &teardown_slot,
             );
+            let diag = super::preflight::run_acquire_failure_preflight();
+            if let Some(hint) = diag.acquire_failure_hint() {
+                eprintln!("[preflight] acquire failure diagnosis: {hint}");
+                return Err(SynapseError::StatusWithHint {
+                    op: "synDeviceAcquireByDeviceType(Gaudi2)",
+                    code: last_st,
+                    hint,
+                });
+            }
             return Err(SynapseError::Status {
                 op: "synDeviceAcquireByDeviceType(Gaudi2)",
                 code: last_st,

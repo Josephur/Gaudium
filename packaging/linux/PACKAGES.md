@@ -38,8 +38,30 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
 After an SDK upgrade, run `gaudium-build-kernels` again and clear the recipe cache
 (`sudo rm -rf /var/cache/gaudium/*`) before the next start.
 
-Only one process may open the card at a time: stop the service (`systemctl stop gaudium`)
-before running anything else on it. Removing the package stops and disables the service; it leaves `/var/lib/gaudium` and
+Only one process may open the card at a time: stop the service cleanly (`systemctl stop gaudium`)
+before running anything else on it. Never `kill -9` (`SIGKILL`) or `docker rm -f` an active
+card-holding process: interrupting `habanalabs` teardown can wedge a task in uninterruptible `D`
+state holding `/dev/accel/accel*` until reboot (`gaudium.service` sets `TimeoutStopSec=300` for
+clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-state holders).
+
+## Host prerequisites & tuning
+
+- **Linux kernel 6.8+:** boot with `iommu=pt` (alongside `intel_iommu=on` or `amd_iommu=on`) and
+  verify `/sys/class/accel/accel0/device/iommu_group/type` reports `identity`. Without passthrough,
+  Gaudi 2 host-resident PMMU page tables (`hl_mmu_hr_init`) can fail or corrupt memory under
+  translated `DMA`/`DMA-FQ` domains.
+- **`/dev/infiniband/uverbs*` vs `--no-comm-layer`:** SynapseAI initializes HCCL/IBV during
+  `synDeviceAcquire` by default. Ensure `/dev/infiniband/uverbs*` is present and accessible (and
+  passed into containers), or add `--no-comm-layer` in `/etc/gaudium/gaudium.env` for single-card
+  serving.
+- **Preflight and OS tuning:** run `gaudium --doctor` (or `gaudium --no-comm-layer --doctor`) to
+  verify IOMMU passthrough, `/dev/accel/accel*` holders, `uverbs*` permissions, and NIC
+  `pcs_link_toggles`. See `/usr/share/doc/gaudium/docs/host-tuning.md` for recommended production
+  settings (`vm.swappiness=1`, `vm.max_map_count`, `vm.nr_hugepages` / `vm.nr_overcommit_hugepages`,
+  THP `always` + `defer+madvise`, CPU governor `performance`, NVMe `none` scheduler / `read_ahead_kb`,
+  and TCP `fq`/`bbr`).
+
+Removing the package stops and disables the service; it leaves `/var/lib/gaudium` and
 `/var/cache/gaudium`, which the host made; remove them by hand if wanted.
 
 Without the service, run the engine by hand as the archive's `INSTALL.md` shows, with

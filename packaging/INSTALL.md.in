@@ -13,7 +13,7 @@ change, and this is not a stable release.
 | `bin/gaudium` | The engine and its HTTP server (one binary). |
 | `kernels/` | The **sources** of Gaudium's TPC kernels (`tpc/`) and graph-compiler glue libraries (`glue/`), with their `Makefile`. You compile them (below). |
 | `ui/` | The Web UI the server serves. |
-| `docs/` | The command-line and environment reference, and the notes on the MCP proxy and HTTPS. |
+| `docs/` | The command-line and environment reference, host OS setup/tuning notes (`host-tuning.md`), and the notes on the MCP proxy and HTTPS. |
 | `BUILD-INFO.txt` | The commit and the tool versions of this build. |
 | `SHA256SUMS` | The SHA-256 of every file above (`sha256sum -c SHA256SUMS`). |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md` | Gaudium's licence (MIT) and the notices of the third-party code that is included. |
@@ -38,6 +38,12 @@ change, and this is not a stable release.
   the packages come from [Intel's package repository](https://vault.habana.ai/).
 - `make` and `g++` to build the kernels.
 - Linux x86_64 with glibc @GLIBC_MIN@ or later (this build was made on @OS_NAME@).
+- **Linux kernel 6.8+:** boot with `iommu=pt` (`intel_iommu=on` or `amd_iommu=on`) so Gaudi 2's
+  host-resident PMMU page tables (`hl_mmu_hr_init`) use an `identity` IOMMU domain rather than a
+  translated `DMA`/`DMA-FQ` domain (see `docs/host-tuning.md`).
+- **Containers and RDMA verbs:** unless `--no-comm-layer` is passed, SynapseAI initializes
+  HCCL/RDMA verbs (`/dev/infiniband/uverbs*`) at `synDeviceAcquire` even for single-card runs.
+  Expose `/dev/infiniband` into containers (or pass `--no-comm-layer` for single-card inference).
 - A model checkpoint directory (see "Status" in `README.md` for the supported models).
 
 ## Install
@@ -59,6 +65,7 @@ Build the kernels again after installing another SDK release.
 bin/gaudium --version
 bin/gaudium --help                       # every flag and environment variable
 bin/gaudium                              # verified-core self-check (no card needed)
+bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 
 bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --ui-dir "$PWD/ui" \
@@ -85,6 +92,10 @@ kind of device (once per device). For a new name or address later, run it again 
 
 The engine loads `libSynapse.so` from `/usr/lib/habanalabs/` or the loader's search path
 (set `GAUDIUM_SYNAPSE_LIB` to use another file). Only one process may open the card at a time.
+Always stop Gaudium cleanly with `SIGTERM` (`Ctrl-C` / `systemctl stop`) rather than `SIGKILL`
+(`kill -9` / `docker rm -f`): force-killing during `habanalabs` teardown can wedge a process in
+uninterruptible `D` state holding `/dev/accel/accel*` until reboot. See `docs/host-tuning.md` for
+the full host sysctl, THP, CPU governor, NVMe, and TCP tuning checklist.
 
 The archive can be unpacked anywhere. The release also has `.deb`, `.rpm` and Arch packages of the
 same files, laid out for the system with a service unit (`/usr/share/doc/gaudium/PACKAGES.md`

@@ -70,6 +70,12 @@ fn print_usage() {
          \x20 gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json\n\
          \x20                                           (or a GGUF model's tokenizer metadata)\n\
          \x20 gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test\n\
+         \x20 gaudium --doctor                          Check Gaudi 2 host readiness without opening the\n\
+         \x20                                           card (kernel >= 6.8 iommu=pt, wedged D-state\n\
+         \x20                                           /dev/accel/accel* holders, /dev/infiniband/uverbs*\n\
+         \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
+         \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
+         \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
          \x20 gaudium --no-comm-layer --nic-firmware <image> --nic-selftest\n\
          \x20                                           Check the engine's firmware on the card's NIC\n\
          \x20                                           cores against the engine's own model of it, at\n\
@@ -4727,6 +4733,17 @@ fn main() {
                 eprintln!("APPLY TEMPLATE FAIL: {e}");
                 process::exit(1);
             }
+        }
+        return;
+    }
+    if args.len() == 2 && args[1] == "--doctor" {
+        let (report, tuning) = gaudium::synapse::preflight::run_doctor();
+        print!("{}", report.format_doctor(&tuning));
+        if report.blocks_open() {
+            process::exit(1);
+        }
+        if !report.is_clean() {
+            process::exit(2);
         }
         return;
     }

@@ -1983,6 +1983,87 @@ c6f5145e48e1bb00  hold_max_keeps_partial_tag  law hold_max_keeps_partial_tag : f
 # promise hold_max_keeps_partial_tag: hold_max keeps at least min(b, t) bytes when the tag has length 1+t
 ecd414a23b12f2c1  hold_max_le_buf  law hold_max_le_buf : for + b : Nat for t : Nat { Nat.is_le ( hold_max ( b , t ) , b ) == True { } : Bool }
 ae08a33bfac2b3cc  hold_max_lt_tag  law hold_max_lt_tag : for b : Nat for + t : Nat { Nat.is_lt ( hold_max ( b , 1n + t ) , 1n + t ) == True { } : Bool }
+62541deb209bd20a  hp_active_holder_warns_busy  law hp_active_holder_warns_busy : for + a : Nat { hp_accel_warns ( hp_accel_admit ( 0n , 1n + a ) ) == True { } : Bool }
+# promise hp_active_holder_warns_busy: a live non-D holder of /dev/accel/accel* is always reported as a busy warning
+# harm hp_active_holder_warns_busy: concurrent single-card openers would not receive a preflight warning naming the current holder
+fa272f9a01d311fa  hp_clear_holders_never_warns  law hp_clear_holders_never_warns : { Bool.or ( hp_accel_blocks ( hp_accel_admit ( 0n , 0n ) ) , hp_accel_warns ( hp_accel_admit ( 0n , 0n ) ) ) == False { } : Bool }
+# promise hp_clear_holders_never_warns: when zero other processes hold /dev/accel/accel*, preflight neither blocks nor warns busy
+# harm hp_clear_holders_never_warns: an idle card would report spurious busy warnings or refuse startup
+88476b6816d2b3c7  hp_dstate_always_blocks  law hp_dstate_always_blocks : for + d : Nat for + active : Nat { hp_accel_blocks ( hp_accel_admit ( 1n + d , active ) ) == True { } : Bool }
+# promise hp_dstate_always_blocks: any other process in uninterruptible D state holding /dev/accel/accel* always blocks opening the device
+# harm hp_dstate_always_blocks: opening a wedged card causes silent -EBUSY loops, hangs, or crashes both openers
+f85f4652d8d28279  hp_iommu_cmdline_pt_unknown_ok  law hp_iommu_cmdline_pt_unknown_ok : for + maj : Nat for + min : Nat for + req_maj : Nat for + req_min : Nat { hp_iommu_warns ( hp_iommu_check ( maj , min , req_maj , req_min , True { } , HpDomUnknown { } ) ) == False { } : Bool }
+# promise hp_iommu_cmdline_pt_unknown_ok: when sysfs IOMMU domain is unknown and /proc/cmdline enables iommu=pt, preflight never warns
+# harm hp_iommu_cmdline_pt_unknown_ok: containers without sysfs IOMMU group visibility that boot with iommu=pt would emit false warnings
+c0617eefb7409789  hp_iommu_identity_never_warns  law hp_iommu_identity_never_warns : for + maj : Nat for + min : Nat for + req_maj : Nat for + req_min : Nat for + cmdline_pt : Bool { hp_iommu_warns ( hp_iommu_check ( maj , min , req_maj , req_min , cmdline_pt , HpDomIdentity { } ) ) == False { } : Bool }
+# promise hp_iommu_identity_never_warns: a confirmed identity IOMMU domain never warns regardless of kernel version or cmdline flags
+# harm hp_iommu_identity_never_warns: properly configured passthrough hosts (including kernel-default passthrough) would emit false warnings
+e7805a48b9f50cfd  hp_iommu_missing_pt_warns_higher_major  law hp_iommu_missing_pt_warns_higher_major : for + req_maj : Nat for + req_min : Nat for + d : Nat for + minor : Nat { hp_iommu_warns ( hp_iommu_check ( Nat.add ( req_maj , 1n + d ) , minor , req_maj , req_min , False { } , HpDomUnknown { } ) ) == True { } : Bool }
+# promise hp_iommu_missing_pt_warns_higher_major: any kernel with a strictly higher major version than required still warns when sysfs domain is unknown and iommu=pt is absent
+# harm hp_iommu_missing_pt_warns_higher_major: kernel 7.0+ containers lacking sysfs IOMMU visibility would bypass the 6.8+ missing-iommu=pt warning
+2d83fed3475d63dc  hp_iommu_missing_pt_warns_same_major  law hp_iommu_missing_pt_warns_same_major : for + req_maj : Nat for + req_min : Nat for + d : Nat { hp_iommu_warns ( hp_iommu_check ( req_maj , Nat.add ( req_min , d ) , req_maj , req_min , False { } , HpDomUnknown { } ) ) == True { } : Bool }
+# promise hp_iommu_missing_pt_warns_same_major: on a kernel with the required major version and a minor at or above required, an unknown sysfs domain without iommu=pt on cmdline always warns
+# harm hp_iommu_missing_pt_warns_same_major: containers or hosts lacking sysfs IOMMU visibility would silently start without passthrough on kernel 6.8+
+306f3ef53c43fa72  hp_iommu_old_major_never_warns  law hp_iommu_old_major_never_warns : for + maj : Nat for + min : Nat for + d : Nat for + req_min : Nat for + cmdline_pt : Bool for + dom : HpIommuDomain { hp_iommu_warns ( hp_iommu_check ( maj , min , Nat.add ( maj , 1n + d ) , req_min , cmdline_pt , dom ) ) == False { } : Bool }
+# promise hp_iommu_old_major_never_warns: a kernel with a strictly lower major version than required never triggers the kernel-gated IOMMU warning
+# harm hp_iommu_old_major_never_warns: older LTS kernels below the requirement would emit spurious warnings
+c7cf54c4fb7a0d84  hp_iommu_old_minor_never_warns  law hp_iommu_old_minor_never_warns : for + req_maj : Nat for + min : Nat for + d : Nat for + cmdline_pt : Bool for + dom : HpIommuDomain { hp_iommu_warns ( hp_iommu_check ( req_maj , min , req_maj , Nat.add ( min , 1n + d ) , cmdline_pt , dom ) ) == False { } : Bool }
+# promise hp_iommu_old_minor_never_warns: a kernel with the required major version and a strictly lower minor version never triggers the kernel-gated IOMMU warning
+# harm hp_iommu_old_minor_never_warns: kernels such as 6.6 LTS would emit spurious 6.8+ warnings
+c0df0af60215b7ed  hp_iommu_translated_warns_higher_major  law hp_iommu_translated_warns_higher_major : for + req_maj : Nat for + req_min : Nat for + d : Nat for + minor : Nat for + cmdline_pt : Bool { hp_iommu_warns ( hp_iommu_check ( Nat.add ( req_maj , 1n + d ) , minor , req_maj , req_min , cmdline_pt , HpDomTranslated { } ) ) == True { } : Bool }
+# promise hp_iommu_translated_warns_higher_major: any kernel with a strictly higher major version than required still warns on a translated IOMMU domain regardless of minor version
+# harm hp_iommu_translated_warns_higher_major: kernel 7.0+ hosts would bypass the 6.8+ IOMMU check if minor version were compared independently of major version
+eb46e478f60ec298  hp_iommu_translated_warns_same_major  law hp_iommu_translated_warns_same_major : for + req_maj : Nat for + req_min : Nat for + d : Nat for + cmdline_pt : Bool { hp_iommu_warns ( hp_iommu_check ( req_maj , Nat.add ( req_min , d ) , req_maj , req_min , cmdline_pt , HpDomTranslated { } ) ) == True { } : Bool }
+# promise hp_iommu_translated_warns_same_major: on a kernel with the required major version and a minor at or above required, an active translated IOMMU domain always warns even if cmdline requests passthrough
+# harm hp_iommu_translated_warns_same_major: host-resident PMMU page tables on Gaudi 2 can corrupt memory or degrade H2D DMA when the active IOMMU domain is translated
+1b5130f038b2e638  hp_no_dstate_never_blocks  law hp_no_dstate_never_blocks : for + active : Nat { hp_accel_blocks ( hp_accel_admit ( 0n , active ) ) == False { } : Bool }
+# promise hp_no_dstate_never_blocks: when no process holds /dev/accel/accel* in D state, preflight never hard-blocks opening the device
+# harm hp_no_dstate_never_blocks: normal startup or transient handover between processes would be falsely rejected
+c8fbcf80b545dbdd  hp_overall_busy_never_passes  law hp_overall_busy_never_passes : for + iommu : HpIommuVerdict for + uverbs : HpUverbsVerdict for + pcs : HpPcsVerdict { hp_overall_passes ( hp_overall ( HpAccelBusy { } , iommu , uverbs , pcs ) ) == False { } : Bool }
+# promise hp_overall_busy_never_passes: a live busy accel holder prevents the overall preflight verdict from reporting Pass
+# harm hp_overall_busy_never_passes: running preflight while another process owns the card would report Pass instead of Warn
+c864eb3f6f6fd1db  hp_overall_clean_passes  law hp_overall_clean_passes : for + uverbs_ok : Bool for + pcs_skip : Bool for + pcs_no_ports : Bool { hp_overall_passes ( hp_overall ( HpAccelClear { } , HpIommuOk { } , Bool.pick ( HpUverbsVerdict , uverbs_ok , HpUverbsOk { } , HpUverbsNotNeeded { } ) , Bool.pick ( HpPcsVerdict , pcs_skip , HpPcsSkipped { } , Bool.pick ( HpPcsVerdict , pcs_no_ports , HpPcsNoPorts { } , HpPcsStable { } ) ) ) ) == True { } : Bool }
+# promise hp_overall_clean_passes: when all four preflight checks are clean (including HpPcsNoPorts and independent uverbs/PCS clean states), the overall verdict passes
+# harm hp_overall_clean_passes: healthy hosts (including default startup where PCS polling is skipped as HpPcsNoPorts) would report spurious warnings or blocks
+c18b2c5e3d6dde65  hp_overall_dstate_always_blocks  law hp_overall_dstate_always_blocks : for + iommu : HpIommuVerdict for + uverbs : HpUverbsVerdict for + pcs : HpPcsVerdict { hp_overall_blocks ( hp_overall ( HpAccelWedgedDState { } , iommu , uverbs , pcs ) ) == True { } : Bool }
+# promise hp_overall_dstate_always_blocks: a wedged D-state accel holder always makes the overall preflight verdict block regardless of other checks
+# harm hp_overall_dstate_always_blocks: clean IOMMU or uverbs checks could mask a wedged card and let device open proceed into a hang
+e3808ab37f5a40e8  hp_overall_iommu_warn_never_passes  law hp_overall_iommu_warn_never_passes : for + accel : HpAccelVerdict for + translated : Bool for + uverbs : HpUverbsVerdict for + pcs : HpPcsVerdict { hp_overall_passes ( hp_overall ( accel , Bool.pick ( HpIommuVerdict , translated , HpIommuWarnTranslated { } , HpIommuWarnMissingPt { } ) , uverbs , pcs ) ) == False { } : Bool }
+# promise hp_overall_iommu_warn_never_passes: an IOMMU warning prevents the overall preflight verdict from reporting Pass
+# harm hp_overall_iommu_warn_never_passes: hosts missing iommu=pt or running translated DMA domains on kernel 6.8+ would appear healthy
+486d7a1650785f83  hp_overall_no_dstate_never_blocks  law hp_overall_no_dstate_never_blocks : for + busy : Bool for + iommu : HpIommuVerdict for + uverbs : HpUverbsVerdict for + pcs : HpPcsVerdict { hp_overall_blocks ( hp_overall ( Bool.pick ( HpAccelVerdict , busy , HpAccelBusy { } , HpAccelClear { } ) , iommu , uverbs , pcs ) ) == False { } : Bool }
+# promise hp_overall_no_dstate_never_blocks: without a wedged D-state accel holder, warnings never escalate into a hard block
+# harm hp_overall_no_dstate_never_blocks: advisory IOMMU, uverbs, busy-holder, or PCS warnings would block hosts that can still open the device
+69fd30168f899927  hp_overall_pcs_warn_never_passes  law hp_overall_pcs_warn_never_passes : for + accel : HpAccelVerdict for + iommu : HpIommuVerdict for + uverbs : HpUverbsVerdict { hp_overall_passes ( hp_overall ( accel , iommu , uverbs , HpPcsFlapping { } ) ) == False { } : Bool }
+# promise hp_overall_pcs_warn_never_passes: a PCS link-flapping warning prevents the overall preflight verdict from reporting Pass
+# harm hp_overall_pcs_warn_never_passes: unstable scale-out NIC links would be hidden behind a passing overall preflight
+de0d90ce07c06f40  hp_overall_uverbs_issue_never_passes  law hp_overall_uverbs_issue_never_passes : for + accel : HpAccelVerdict for + iommu : HpIommuVerdict for + missing : Bool for + pcs : HpPcsVerdict { hp_overall_passes ( hp_overall ( accel , iommu , Bool.pick ( HpUverbsVerdict , missing , HpUverbsMissing { } , HpUverbsInaccessible { } ) , pcs ) ) == False { } : Bool }
+# promise hp_overall_uverbs_issue_never_passes: a uverbs attention verdict prevents the overall preflight verdict from reporting Pass
+# harm hp_overall_uverbs_issue_never_passes: containers missing /dev/infiniband/uverbs* with comm layer on would appear healthy
+486253b5a9ed75d4  hp_pcs_above_threshold_warns  law hp_pcs_above_threshold_warns : for + p : Nat for + thr : Nat for + excess : Nat { hp_pcs_warns ( hp_pcs_check ( False { } , 1n + p , Nat.add ( thr , 1n + excess ) , thr ) ) == True { } : Bool }
+# promise hp_pcs_above_threshold_warns: with the communication layer enabled and inspected ports present, a toggle count strictly above warn_threshold always warns
+# harm hp_pcs_above_threshold_warns: flapping scale-out NIC links would be missed before launching distributed workloads
+0a2c8df28306e06d  hp_pcs_no_comm_never_warns  law hp_pcs_no_comm_never_warns : for + ports : Nat for + toggles : Nat for + thr : Nat { hp_pcs_warns ( hp_pcs_check ( True { } , ports , toggles , thr ) ) == False { } : Bool }
+# promise hp_pcs_no_comm_never_warns: with --no-comm-layer active, PCS link toggle counters never trigger a warning
+# harm hp_pcs_no_comm_never_warns: single-card hosts with unattached NIC ports polling in the background would emit false warnings
+5b0d85c752f1fbae  hp_pcs_within_threshold_stable  law hp_pcs_within_threshold_stable : for + p : Nat for + toggles : Nat for + slack : Nat { hp_pcs_warns ( hp_pcs_check ( False { } , 1n + p , toggles , Nat.add ( toggles , slack ) ) ) == False { } : Bool }
+# promise hp_pcs_within_threshold_stable: with the communication layer enabled and inspected ports present, a toggle count at or below warn_threshold never warns
+# harm hp_pcs_within_threshold_stable: stable ports with zero (or allowed) toggles would trigger false flapping warnings
+192a25cc48981ff5  hp_pcs_zero_ports_never_warns  law hp_pcs_zero_ports_never_warns : for + comm_off : Bool for + toggles : Nat for + thr : Nat { hp_pcs_warns ( hp_pcs_check ( comm_off , 0n , toggles , thr ) ) == False { } : Bool }
+# promise hp_pcs_zero_ports_never_warns: when zero NIC ports were inspected, PCS health never warns of link flapping
+# harm hp_pcs_zero_ports_never_warns: hosts without hbl_* sysfs counters or startup runs that skip PCS polling would falsely warn
+6d3e9b1b5ac56b1d  hp_uverbs_accessible_ok  law hp_uverbs_accessible_ok : for + p : Nat for + a : Nat { hp_uverbs_needs_attention ( hp_uverbs_check ( False { } , 1n + p , 1n + a ) ) == False { } : Bool }
+# promise hp_uverbs_accessible_ok: with the communication layer enabled, at least one present and accessible uverbs node passes cleanly
+# harm hp_uverbs_accessible_ok: healthy scale-out or default-mode hosts would always report a uverbs problem
+1ef61846e4deebd8  hp_uverbs_inaccessible_flagged  law hp_uverbs_inaccessible_flagged : for + p : Nat { hp_uverbs_needs_attention ( hp_uverbs_check ( False { } , 1n + p , 0n ) ) == True { } : Bool }
+# promise hp_uverbs_inaccessible_flagged: with the communication layer enabled, present uverbs nodes that are all inaccessible always trigger an attention flag
+# harm hp_uverbs_inaccessible_flagged: permission or cgroup device-allowlist errors on /dev/infiniband/uverbs* would go undiagnosed
+0136ef4ddb631e2f  hp_uverbs_missing_flagged  law hp_uverbs_missing_flagged : for + accessible : Nat { hp_uverbs_needs_attention ( hp_uverbs_check ( False { } , 0n , accessible ) ) == True { } : Bool }
+# promise hp_uverbs_missing_flagged: with the communication layer enabled, zero uverbs nodes always triggers an attention flag
+# harm hp_uverbs_missing_flagged: containers missing /dev/infiniband/uverbs* would fail synDeviceAcquire without explaining why
+0a39ab3786a111e6  hp_uverbs_no_comm_never_flags  law hp_uverbs_no_comm_never_flags : for + present : Nat for + accessible : Nat { hp_uverbs_needs_attention ( hp_uverbs_check ( True { } , present , accessible ) ) == False { } : Bool }
+# promise hp_uverbs_no_comm_never_flags: with --no-comm-layer active, missing or inaccessible uverbs devices never trigger an attention flag
+# harm hp_uverbs_no_comm_never_flags: single-card containers using --no-comm-layer without /dev/infiniband would receive false warnings
 aca5cff341d0c466  ik_app_layer_in_model  law ik_app_layer_in_model : for + n : Nat for + ls : Nat for + le : Nat for + p : Nat for + b : Nat for + mx : Nat for + a : Nat { Bool.and ( ik_schedule_valid ( n , ls , le , p , b , mx ) , Bool.and ( Nat.is_lt ( a , ik_apps ( n , ls , le , p ) ) , Nat.is_le ( n , ik_app_layer ( a , ls , le , p ) ) ) ) == False { } : Bool }
 # promise ik_app_layer_in_model: on a schedule the guard accepts, every layer application runs the weights of a layer the model has.
 8eabdbe75a0c2324  ik_app_msgs_looped  law ik_app_msgs_looped : for + a : Nat for + ls : Nat for + le : Nat for + p : Nat { Bool.and ( ik_app_msgs ( a , ls , le , p ) , Bool.not ( ik_layer_looped ( ik_app_layer ( a , ls , le , p ) , ls , le ) ) ) == False { } : Bool }
