@@ -1544,6 +1544,15 @@ b80f055fe1639c04  ge_cancel_not_model_end  law ge_cancel_not_model_end : { ge_mo
 d24d9517559d3cc5  ge_length_not_model_end  law ge_length_not_model_end : { ge_model_ended ( GeLength { } ) == False { } : Bool }
 # promise ge_length_not_model_end: a generation cut by the length limit is never one the model ended
 # harm ge_length_not_model_end: the half-written call at the cut would be run as a whole one
+954839d4c2f8cf8f  ge_loop_cut_not_cancelled  law ge_loop_cut_not_cancelled : for ss : Bool for st : Bool for r : Bool for eos : Bool for c : Bool { ge_is_cancelled ( gen_end_guarded ( True { } , ss , st , r , eos , c ) ) == False { } : Bool }
+# promise ge_loop_cut_not_cancelled: a generation the repetition guard cut is never reported as cancelled by the client
+# harm ge_loop_cut_not_cancelled: the request's lifecycle would record a client cancel the client never sent, and the reply would lose its calls and its finish reason
+4980dc25e595d8fb  ge_loop_cut_not_model_end  law ge_loop_cut_not_model_end : for ss : Bool for st : Bool for r : Bool for eos : Bool for c : Bool { ge_model_ended ( gen_end_guarded ( True { } , ss , st , r , eos , c ) ) == False { } : Bool }
+# promise ge_loop_cut_not_model_end: a generation the repetition guard cut is never one the model ended, whatever the engine and the parser report
+# harm ge_loop_cut_not_model_end: a call the cut left half-written would be run as a whole one, and a speculative launch that held an end-of-sequence token after the cut would end the reply as complete where the K = 0 run reports the cut
+de4028e62b48be21  ge_loop_cut_not_stop_string  law ge_loop_cut_not_stop_string : for st : Bool for r : Bool for eos : Bool for c : Bool { ge_is_stop_string ( gen_end_guarded ( True { } , False { } , st , r , eos , c ) ) == False { } : Bool }
+# promise ge_loop_cut_not_stop_string: a generation the repetition guard cut, in which no stop string of the request matched, is never reported as ended by a stop string
+# harm ge_loop_cut_not_stop_string: the client would read a normal end of a reply that was cut, and the Messages API would name a stop sequence that never appeared in it
 95d1b0c1a056e85b  ge_repaired_cut_not_model_end  law ge_repaired_cut_not_model_end : for + ss : Bool for + st : Bool for + c : Bool { ge_model_ended ( gen_end_closed ( ss , st , True { } , False { } , c ) ) == False { } : Bool }
 # promise ge_repaired_cut_not_model_end: a generation cut by the length limit or a cancel inside a call the parser then closed is never one the model ended
 # harm ge_repaired_cut_not_model_end: the half-written call would be run as a whole one, on a remote tool server with arguments the model never finished
@@ -1557,6 +1566,9 @@ e77c6b6c9fea2607  ge_repaired_eos_model_end  law ge_repaired_eos_model_end : for
 # promise ge_stop_string_closed_wins: a generation one of the request's stop strings ended ends as the stop string, whatever the parser stopped or closed
 69ab07579e592380  ge_stop_string_not_model_end  law ge_stop_string_not_model_end : { ge_model_ended ( GeStopString { } ) == False { } : Bool }
 # promise ge_stop_string_not_model_end: a generation ended by one of the request's stop strings is never one the model ended
+8d4315b1ac360d24  ge_uncut_ends_unchanged  law ge_uncut_ends_unchanged : for ss : Bool for st : Bool for r : Bool for eos : Bool for c : Bool { gen_end_guarded ( False { } , ss , st , r , eos , c ) == gen_end_closed ( ss , st , r , eos , c ) : GenEnd }
+# promise ge_uncut_ends_unchanged: a generation the repetition guard did not cut ends exactly as it does without the guard
+# harm ge_uncut_ends_unchanged: every reply, or every reply of some kind, would be reported as cut by the guard
 2d28ce12fe40f3bd  ge_unstopped_ends_as_engine  law ge_unstopped_ends_as_engine : for + r : Bool for + eos : Bool for + c : Bool { gen_end_closed ( False { } , False { } , r , eos , c ) == gen_end ( False { } , False { } , eos , c ) : GenEnd }
 # promise ge_unstopped_ends_as_engine: a generation the parser did not stop (no stop string, no call limit) ends as the engine ended it, whatever the parser closed at the end
 # harm ge_unstopped_ends_as_engine: a plain length cut or cancel would count as the call limit, and its calls would run
@@ -2863,6 +2875,42 @@ c75fc9469c7e0235  lb_underflow_addr_invalid  law lb_underflow_addr_invalid : for
 # promise lb_valid_addr_accepted: any positive address >= offset_in_section (including offset == 0 and offset == addr) satisfies lb_addr_valid
 235598d4f46b4184  lb_zero_addr_invalid  law lb_zero_addr_invalid : for + off : Nat { lb_addr_valid ( 0n , off ) == False { } : Bool }
 # promise lb_zero_addr_invalid: a zero HBM address is always rejected
+9d54255a4341eba3  lg_at_need_trips  law lg_at_need_trips : for + np : Nat for k : Nat { lg_run_trips ( Nat.add ( 1n + np , k ) , 1n + np ) == True { } : Bool }
+# promise lg_at_need_trips: a run at or past a threshold that is not zero trips.
+# harm lg_at_need_trips: a loop that reached its threshold would go on: the guard would not end it.
+027e85aaa05ff734  lg_begin_not_cut  law lg_begin_not_cut : { lg_is_cut ( lg_begin ( ) ) == False { } : Bool }
+# promise lg_begin_not_cut: a guard that has been handed no token has not cut its reply.
+# harm lg_begin_not_cut: every token of every watched reply would be dropped: the server would answer nothing.
+d930f87854cbd12c  lg_below_need_never_trips  law lg_below_need_never_trips : for + run : Nat for k : Nat { lg_run_trips ( run , 1n + Nat.add ( run , k ) ) == False { } : Bool }
+# promise lg_below_need_never_trips: a run below its threshold never trips.
+# harm lg_below_need_never_trips: a reply would be cut before it repeated its period as often, and over as many tokens, as the threshold says.
+0d89aaaf88458466  lg_cut_absorbing  law lg_cut_absorbing : for t : Bool { lg_is_cut ( lg_step ( LgCut { } , t ) ) == True { } : Bool }
+# promise lg_cut_absorbing: a reply the guard cut stays cut, whatever tokens arrive after the cut.
+# harm lg_cut_absorbing: the rest of the launch that carried the tripping token would be written to the client again, and a wider draft would write more of it: the cut would depend on the decode method.
+9fd0a77faf598cdf  lg_ended_reply_not_read  law lg_ended_reply_not_read : for st : LgState { lg_reads ( st , True { } ) == False { } : Bool }
+# promise lg_ended_reply_not_read: the guard reads no token that arrives after the generation ended, whatever its state.
+# harm lg_ended_reply_not_read: a launch of several tokens that carried a stop string would trip the guard with tokens a one-token launch never delivers: the same reply would end at its stop string under K = 0 and as a cut under speculation.
+19f80cf35838552c  lg_no_trip_no_cut  law lg_no_trip_no_cut : { lg_is_cut ( lg_step ( LgWatch { } , False { } ) ) == False { } : Bool }
+# promise lg_no_trip_no_cut: a watched reply whose token trips no run is not cut.
+# harm lg_no_trip_no_cut: a reply that never repeated itself would end early.
+ddd20898cb3dadce  lg_run_match_counts_once  law lg_run_match_counts_once : for run : Nat { lg_run_step ( run , True { } ) == 1n + run : Nat }
+# promise lg_run_match_counts_once: a token that equals the token one period before it makes the run of that period exactly one longer.
+# harm lg_run_match_counts_once: a run that grew by more would cut a reply before it repeated as often as the threshold says; one that did not grow would never cut.
+9cc9065013a09d8f  lg_run_mismatch_resets  law lg_run_mismatch_resets : for run : Nat { lg_run_step ( run , False { } ) == 0n : Nat }
+# promise lg_run_mismatch_resets: a token that differs from the token one period before it ends the run of that period.
+# harm lg_run_mismatch_resets: matches scattered through an ordinary reply would add up to a threshold and cut it.
+ce32a13fb97ff17a  lg_running_reply_is_read  law lg_running_reply_is_read : { lg_reads ( lg_begin ( ) , False { } ) == True { } : Bool }
+# promise lg_running_reply_is_read: the guard reads the tokens of a reply that began and has not ended.
+# harm lg_running_reply_is_read: no token would count for a run, so no loop would ever be cut: the guard would do nothing.
+04e1b79a89025475  lg_trip_cuts  law lg_trip_cuts : { lg_is_cut ( lg_step ( LgWatch { } , True { } ) ) == True { } : Bool }
+# promise lg_trip_cuts: a watched reply is cut by the token that trips a run.
+# harm lg_trip_cuts: a looping reply would run on to its token limit: the guard would do nothing.
+dfc8fd62158d9f98  lg_unwatched_has_no_need  law lg_unwatched_has_no_need : for + repeats : Nat for + period : Nat for + span : Nat { Bool.or ( lg_watches ( repeats ) , Nat.is_eq ( cb_loop_need ( period , repeats , span ) , 0n ) ) == True { } : Bool }
+# promise lg_unwatched_has_no_need: a request the guard does not watch has no threshold at any period, so leaving its detector out cuts nothing the detector would have cut.
+# harm lg_unwatched_has_no_need: a request that asked for repeats would run unwatched, and its loop would go on to the token limit.
+c900ea091f898b90  lg_zero_need_never_trips  law lg_zero_need_never_trips : for run : Nat { lg_run_trips ( run , 0n ) == False { } : Bool }
+# promise lg_zero_need_never_trips: a threshold of zero (the guard is off for that period) never trips, whatever the run.
+# harm lg_zero_need_never_trips: a request that turned the guard off would be cut at its first token.
 72939e08483e2782  live_write_forced_not_deferred  law live_write_forced_not_deferred : for has_writer : Bool { lw_is_defer ( live_write_route ( has_writer , True { } ) ) == False { } : Bool }
 2e68cb9c0d45b0de  live_write_no_writer_no_defer  law live_write_no_writer_no_defer : for force : Bool { lw_is_defer ( live_write_route ( False { } , force ) ) == False { } : Bool }
 37c4cba4beb87a11  live_write_off_the_caller  law live_write_off_the_caller : for force : Bool { lw_is_inline ( live_write_route ( True { } , force ) ) == False { } : Bool }
