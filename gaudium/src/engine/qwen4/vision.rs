@@ -71,6 +71,7 @@ pub(super) fn plan_vision(
         SpecMethod::DSpine { .. } => "dspine",
         SpecMethod::Mtp { .. } => "mtp",
         SpecMethod::Assistant { .. } => "assistant",
+        SpecMethod::LayerSkip { .. } => "layerskip",
         SpecMethod::Oracle { .. } | SpecMethod::OracleTree { .. } => "oracle",
     });
     if !drafter_runs_with_vision(drafter_kind, spec.family) {

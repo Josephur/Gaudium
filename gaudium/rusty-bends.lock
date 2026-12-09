@@ -3210,6 +3210,20 @@ e5e59f0c1fc8a4c7  lp_top_count_le_req  law lp_top_count_le_req : for r : Nat for
 f0a3f600b5f7e441  lp_top_count_le_support  law lp_top_count_le_support : for r : Nat for s : Nat { Nat.is_le ( lp_top_count ( r , s ) , s ) == True { } : Bool }
 # promise lp_top_count_le_support: a token never reports more alternatives than the distribution it was drawn from holds
 # harm lp_top_count_le_support: tokens outside the sampled support are reported as alternatives of the draw
+83fb928f0fd184f0  ls_full_touches_one  law ls_full_touches_one : for is_full : Bool { Bool.or ( ls_layer_touches_kv ( LsFull { } , is_full ) , ls_layer_touches_gdn ( LsFull { } , is_full ) ) == True { } : Bool }
+# promise ls_full_touches_one: a full active layer always touches either KV cache or GDN state
+f10bd381d073e4c1  ls_gdn_buf_eq_refl  law ls_gdn_buf_eq_refl : for b : GdnBuf { ls_gdn_buf_eq ( b , b ) == True { } : Bool }
+# promise ls_gdn_buf_eq_refl: GDN buffer equality is reflexive on every buffer role
+8e2f83a27cf976a4  ls_gdn_first_reads_verified  law ls_gdn_first_reads_verified : for vp : Bool { ls_gdn_in_buf ( vp , 0n ) == ls_gdn_verified_buf ( vp ) : GdnBuf }
+# promise ls_gdn_first_reads_verified: the first draft pass always reads from the verified GDN checkpoint ring
+6534512097a22cdb  ls_gdn_matches_linear_attn  law ls_gdn_matches_linear_attn : for m : LayerSkipMode { ls_layer_touches_gdn ( m , False { } ) == ls_mode_runs_attn ( m ) : Bool }
+# promise ls_gdn_matches_linear_attn: a linear-attention layer touches GDN state if and only if its mode runs attention
+8d7209d71783132c  ls_gdn_never_clobbers_verified  law ls_gdn_never_clobbers_verified : for vp : Bool for d : Nat { ls_gdn_buf_eq ( ls_gdn_out_buf ( vp , d ) , ls_gdn_verified_buf ( vp ) ) == False { } : Bool }
+# promise ls_gdn_never_clobbers_verified: no draft pass ever writes to the verified GDN checkpoint ring
+d01ea9a517f045ad  ls_gdn_no_alias  law ls_gdn_no_alias : for vp : Bool for d : Nat { ls_gdn_buf_eq ( ls_gdn_in_buf ( vp , d ) , ls_gdn_out_buf ( vp , d ) ) == False { } : Bool }
+# promise ls_gdn_no_alias: no draft pass ever aliases its GDN input and output buffers
+dcf6039ac9106f68  ls_gdn_step_chains  law ls_gdn_step_chains : for vp : Bool for d : Nat { ls_gdn_in_buf ( vp , 1n + d ) == ls_gdn_out_buf ( vp , d ) : GdnBuf }
+# promise ls_gdn_step_chains: draft pass d + 1 always reads the exact GDN buffer that draft pass d wrote
 1d7a0b64d1763db8  ls_hello_byte_recognised  law ls_hello_byte_recognised : { ls_is_hello ( 22n ) == True { } : Bool }
 e0bc2b3a6b6233d4  ls_hello_never_plain  law ls_hello_never_plain : for + t : Bool { ls_proto_is_plain ( ls_proto ( True { } , t ) ) == False { } : Bool }
 bf93288fe2d92a34  ls_hsts_on_tls  law ls_hsts_on_tls : { ls_sends_hsts ( LsTls { } ) == True { } : Bool }
@@ -3217,6 +3231,26 @@ bf93288fe2d92a34  ls_hsts_on_tls  law ls_hsts_on_tls : { ls_sends_hsts ( LsTls {
 # harm ls_hsts_on_tls: a browser that once reached the server over HTTPS would go on trying plain HTTP first, where the first request can be read or redirected by anyone on the path
 6e23197734cafeff  ls_hsts_only_over_tls  law ls_hsts_only_over_tls : { Bool.or ( ls_sends_hsts ( LsPlain { } ) , ls_sends_hsts ( LsDrop { } ) ) == False { } : Bool }
 # promise ls_hsts_only_over_tls: Strict-Transport-Security is never sent on a connection that is not TLS
+d945bfbc6f7bb3b0  ls_kv_gdn_disjoint  law ls_kv_gdn_disjoint : for m : LayerSkipMode for is_full : Bool { Bool.and ( ls_layer_touches_kv ( m , is_full ) , ls_layer_touches_gdn ( m , is_full ) ) == False { } : Bool }
+# promise ls_kv_gdn_disjoint: no layer mode ever touches both the full-attention KV cache and GDN state
+da32fc54cd9bf28e  ls_kv_matches_full_attn  law ls_kv_matches_full_attn : for m : LayerSkipMode { ls_layer_touches_kv ( m , True { } ) == ls_mode_runs_attn ( m ) : Bool }
+# promise ls_kv_matches_full_attn: a full-attention layer touches the KV cache if and only if its mode runs attention
+6abe19c0fe945d0a  ls_mode_active_iff_subblock  law ls_mode_active_iff_subblock : for m : LayerSkipMode { ls_mode_active ( m ) == Bool.or ( ls_mode_runs_attn ( m ) , ls_mode_runs_mlp ( m ) ) : Bool }
+# promise ls_mode_active_iff_subblock: a layer mode is active if and only if it runs attention/GDN or MLP/MoE
+c1550377e8c062ad  ls_mode_of_runs_attn  law ls_mode_of_runs_attn : for a : Bool for b : Bool { ls_mode_runs_attn ( ls_mode_of ( a , b ) ) == a : Bool }
+# promise ls_mode_of_runs_attn: ls_mode_runs_attn recovers the attention flag passed to ls_mode_of
+4d33b7542041e42a  ls_mode_of_runs_mlp  law ls_mode_of_runs_mlp : for a : Bool for b : Bool { ls_mode_runs_mlp ( ls_mode_of ( a , b ) ) == b : Bool }
+# promise ls_mode_of_runs_mlp: ls_mode_runs_mlp recovers the MLP flag passed to ls_mode_of
+8d63e8d277846f13  ls_next_draft_k_fits_room  law ls_next_draft_k_fits_room : for verify_rows : Nat for extra : Nat for want_k : Nat for kmax : Nat { Nat.is_le ( Nat.add ( Nat.add ( verify_rows , ls_next_draft_k ( Nat.add ( verify_rows , 1n + extra ) , verify_rows , want_k , kmax ) ) , 1n ) , Nat.add ( verify_rows , 1n + extra ) ) == True { } : Bool }
+# promise ls_next_draft_k_fits_room: verify rows plus capped draft tokens plus the next verify anchor fit in room
+0f6e7aef5ccf7611  ls_next_draft_k_keeps_want  law ls_next_draft_k_keeps_want : for verify_rows : Nat for want_k : Nat for kmax_extra : Nat for room_extra : Nat { ls_next_draft_k ( Nat.add ( verify_rows , Nat.add ( 1n + want_k , room_extra ) ) , verify_rows , want_k , Nat.add ( want_k , kmax_extra ) ) == want_k : Nat }
+# promise ls_next_draft_k_keeps_want: whenever room covers verify_rows + want_k + 1 and want_k <= kmax, ls_next_draft_k keeps all want_k drafts
+4d94e6020d08b6f7  ls_next_draft_k_le_kmax  law ls_next_draft_k_le_kmax : for room : Nat for verify_rows : Nat for want_k : Nat for kmax : Nat { Nat.is_le ( ls_next_draft_k ( room , verify_rows , want_k , kmax ) , kmax ) == True { } : Bool }
+# promise ls_next_draft_k_le_kmax: the capped next draft count never exceeds the planned maximum draft width kmax
+c763223aae899453  ls_next_draft_k_le_want  law ls_next_draft_k_le_want : for room : Nat for verify_rows : Nat for want_k : Nat for kmax : Nat { Nat.is_le ( ls_next_draft_k ( room , verify_rows , want_k , kmax ) , want_k ) == True { } : Bool }
+# promise ls_next_draft_k_le_want: the capped next draft count never exceeds the requested draft width
+784c306880631471  ls_next_draft_k_none_without_room  law ls_next_draft_k_none_without_room : for room : Nat for d : Nat for want_k : Nat for kmax : Nat { ls_next_draft_k ( room , Nat.add ( room , d ) , want_k , kmax ) == 0n : Nat }
+# promise ls_next_draft_k_none_without_room: when room does not exceed verify_rows, ls_next_draft_k drafts zero tokens
 bc58a58ba0b50f25  ls_no_tls_without_listener  law ls_no_tls_without_listener : for + h : Bool { ls_proto_is_tls ( ls_proto ( h , False { } ) ) == False { } : Bool }
 0e3d8b9fbb5e8d26  ls_plain_allow_serves_all  law ls_plain_allow_serves_all : for + l : Bool { ls_plain_served ( ls_plain_act ( LsPlain { } , True { } , LsHttpAllow { } , l ) ) == True { } : Bool }
 # promise ls_plain_allow_serves_all: when plain HTTP is allowed beside TLS, every client is answered over plain HTTP
@@ -3230,6 +3264,22 @@ bc58a58ba0b50f25  ls_no_tls_without_listener  law ls_no_tls_without_listener : f
 # harm ls_plain_served_without_tls: with HTTPS asked for and not offered (no TLS library), every client would be sent to a port that does not speak TLS and could reach nothing
 945c84e15e2a366c  ls_plain_strict_redirects_all  law ls_plain_strict_redirects_all : for + l : Bool { ls_plain_served ( ls_plain_act ( LsPlain { } , True { } , LsHttpStrict { } , l ) ) == False { } : Bool }
 # promise ls_plain_strict_redirects_all: in strict mode no plain-HTTP request is answered while TLS is served, loopback clients included
+a6d25f936f0ded0a  ls_plan_accepts_reduced  law ls_plan_accepts_reduced : for extra : Nat { ls_plan_ok ( Nat.add ( 2n , extra ) , 1n , 1n , 1n ) == True { } : Bool }
+# promise ls_plan_accepts_reduced: keeping one active full layer in any model with at least two layers is accepted
+a29a1e9cde9d9bd9  ls_plan_rejects_empty  law ls_plan_rejects_empty : for n_layers : Nat for active_attn : Nat for active_mlp : Nat { ls_plan_ok ( n_layers , 0n , active_attn , active_mlp ) == False { } : Bool }
+# promise ls_plan_rejects_empty: a layer-skip plan with zero active layers is always refused
+0a40854e09ef40cd  ls_plan_rejects_excess_attn  law ls_plan_rejects_excess_attn : for n_layers : Nat for active_layers : Nat for d : Nat for active_mlp : Nat { ls_plan_ok ( n_layers , active_layers , Nat.add ( active_layers , 1n + d ) , active_mlp ) == False { } : Bool }
+# promise ls_plan_rejects_excess_attn: a layer-skip plan with more active attention layers than active layers is refused
+1d67a58242dc29f5  ls_plan_rejects_excess_mlp  law ls_plan_rejects_excess_mlp : for n_layers : Nat for active_layers : Nat for active_attn : Nat for d : Nat { ls_plan_ok ( n_layers , active_layers , active_attn , Nat.add ( active_layers , 1n + d ) ) == False { } : Bool }
+# promise ls_plan_rejects_excess_mlp: a layer-skip plan with more active MLP layers than active layers is refused
+20041ff21b88ff8a  ls_plan_rejects_full_unreduced  law ls_plan_rejects_full_unreduced : for n_layers : Nat { ls_plan_ok ( n_layers , n_layers , n_layers , n_layers ) == False { } : Bool }
+# promise ls_plan_rejects_full_unreduced: a layer-skip plan that skips neither attention nor MLP in any layer is refused
+ce8ef5bba6d3e374  ls_plan_rejects_overflow  law ls_plan_rejects_overflow : for n_layers : Nat for d : Nat for active_attn : Nat for active_mlp : Nat { ls_plan_ok ( n_layers , Nat.add ( n_layers , 1n + d ) , active_attn , active_mlp ) == False { } : Bool }
+# promise ls_plan_rejects_overflow: a layer-skip plan with more active layers than model layers is always refused
+275dc4ca8447e6e4  ls_plan_rejects_uncovered_active  law ls_plan_rejects_uncovered_active : for n_layers : Nat for k : Nat { ls_plan_ok ( n_layers , 1n + k , 0n , 0n ) == False { } : Bool }
+# promise ls_plan_rejects_uncovered_active: a layer-skip plan claiming active layers with zero attention and zero MLP is refused
+997efd552d4c7ea8  ls_skip_touches_nothing  law ls_skip_touches_nothing : for is_full : Bool { Bool.or ( ls_layer_touches_kv ( LsSkip { } , is_full ) , ls_layer_touches_gdn ( LsSkip { } , is_full ) ) == False { } : Bool }
+# promise ls_skip_touches_nothing: a skipped layer touches neither KV cache nor GDN state
 4cc1cd7957044300  ls_start_asked_never_silent  law ls_start_asked_never_silent : for + l : Bool for + f : Bool { Bool.or ( ls_start_serves_tls ( ls_start ( True { } , True { } , l , f ) ) , Bool.or ( ls_start_refuses ( ls_start ( True { } , True { } , l , f ) ) , ls_start_warns ( ls_start ( True { } , True { } , l , f ) ) ) ) == True { } : Bool }
 d7ddac32019087d5  ls_start_cert_alone_never_serves  law ls_start_cert_alone_never_serves : for l : Bool for f : Bool { ls_start_serves_tls ( ls_start ( True { } , False { } , l , f ) ) == False { } : Bool }
 0898c9a43b327758  ls_start_key_alone_never_serves  law ls_start_key_alone_never_serves : for l : Bool for f : Bool { ls_start_serves_tls ( ls_start ( False { } , True { } , l , f ) ) == False { } : Bool }

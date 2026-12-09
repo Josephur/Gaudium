@@ -60,6 +60,9 @@ pub mod readout;
 // --- lookup: prompt-lookup rows of the chain drafters, and the host's own search ---
 #[path = "spec_lookup.rs"]
 pub mod lookup;
+// --- layerskip: training-free layer-skip self-drafting (issue #293) ---
+#[path = "layer_skip.rs"]
+pub mod layer_skip;
 
 /// Most verify rows a step may carry (the decode builds of the DeltaNet kernels handle `T <= 32`).
 pub const SPEC_MAX_ROWS: u64 = 32;
@@ -103,6 +106,9 @@ pub enum SpecMethod {
     /// A Gemma 4 size's own drafter checkpoint (`-assistant`): a small decoder that attends the
     /// target's K / V state, run on the card inside the step recipe (`engine/gemma4_spec.rs`).
     Assistant { draft_model: PathBuf },
+    /// Training-free layer-skip self-drafting (`engine/layer_skip.rs`, issue #293): skips a
+    /// selected subset of target layers/sub-blocks during drafting using zero extra weight HBM.
+    LayerSkip { schedule: String },
 }
 
 impl SpecMethod {
@@ -135,6 +141,7 @@ impl SpecConfig {
             SpecMethod::Mtp { .. } => "mtp-tree",
             SpecMethod::OracleTree { .. } => "oracle-tree",
             SpecMethod::Assistant { .. } => "assistant",
+            SpecMethod::LayerSkip { .. } => "layerskip",
         }
     }
 }
@@ -1211,6 +1218,8 @@ pub struct SpecRuntime {
     drafter: Option<dspine::DSpine>,
     /// The DFlash2 drafter (`SpecMethod::DFlash2`); at most one device drafter is loaded.
     dflash2: Option<dflash2::DFlash2>,
+    /// Training-free layer-skip self-drafter (`SpecMethod::LayerSkip`, issue #293).
+    layer_skip: Option<layer_skip::LayerSkipRt>,
     steps: HashMap<(u64, u64), StepRecipe>,
     pending_steps: HashMap<(u64, u64), CompiledRecipe>,
     /// Step recipes of sampled requests (the on-card sampler in the verify); empty maps and
@@ -2085,9 +2094,13 @@ impl SpecRuntime {
             SpecMethod::OracleTree { .. } => None,
             SpecMethod::Assistant { .. } => {
                 return Err(
-                    "--spec assistant is the Gemma 4 family's drafter; this model family drafts with dspine, dflash2 or mtp"
+                    "--spec assistant is the Gemma 4 family's drafter; this model family drafts with dspine, dflash2, mtp or layerskip"
                         .into(),
                 )
+            }
+            SpecMethod::LayerSkip { .. } => {
+                extra.extend_from_slice(layer_skip::LAYER_SKIP_ELFS);
+                None
             }
         };
         let tree = tree_step::TreeRt::new(&cfg.method, spec)?;
@@ -2214,9 +2227,16 @@ impl SpecRuntime {
         let have_cwalk = kenv
             .present_elfs
             .contains_key(crate::engine::sampler::CWALK_ELF);
+        let is_layerskip = matches!(cfg.method, SpecMethod::LayerSkip { .. });
+        if is_layerskip && spec.n_linear_layers() > 0 && (gdn_replay || gdn_mme) {
+            return Err(
+                "--spec layerskip: needs checkpointed DeltaNet verify rows (not --gdn-verify replay / mme)"
+                    .into(),
+            );
+        }
         let sampled_steps = sampler_on
             && tree.is_none()
-            && (drafter.is_some() || df2.is_some() || mtp.is_some())
+            && (drafter.is_some() || df2.is_some() || mtp.is_some() || is_layerskip)
             && (!need_cwalk || have_cwalk);
         if verbose && sampler_on && need_cwalk && !have_cwalk {
             eprintln!(
@@ -2248,6 +2268,7 @@ impl SpecRuntime {
             elf_hashes,
             drafter: None,
             dflash2: None,
+            layer_skip: None,
             steps: HashMap::new(),
             pending_steps: HashMap::new(),
             ssteps: HashMap::new(),
@@ -2306,6 +2327,63 @@ impl SpecRuntime {
             eprintln!(
                 "[gaudium] spec: DeltaNet verify rows with vector-loaded gate scalars (gaudium_gdn_f32v)"
             );
+        }
+
+        let ls_schedule = match &cfg.method {
+            SpecMethod::LayerSkip { schedule } => Some(schedule.clone()),
+            _ => None,
+        };
+        let mut ls_rt: Option<layer_skip::LayerSkipRt> = if let Some(ref sched) = ls_schedule {
+            let (ls, ws) = layer_skip::LayerSkipRt::prepare(
+                spec,
+                sched,
+                t_max,
+                &rt.widths,
+                max_ctx,
+                max_chunks,
+                compile_all,
+                rt.sampled_steps,
+                &rt.elf_hashes,
+                &rt.samp_elf_hashes,
+                api,
+                cache,
+                driver_version,
+                verbose,
+            )?;
+            rt.max_ws = rt.max_ws.max(ws);
+            Some(ls)
+        } else {
+            None
+        };
+        rt.layer_skip = ls_rt.take();
+        if let Some(ref ls) = rt.layer_skip {
+            let ls_cfg = ls.cfg.clone();
+            let ls_blk = ls.blk;
+            let ls_ns = ls.ns;
+            let ls_hashes = rt.elf_hashes.clone();
+            let ls_shashes = rt.samp_elf_hashes.clone();
+            rt.absorb_specs(&layer_skip::build_d0_graph(
+                spec, &ls_cfg, max_ctx, max_chunks, ls_blk, ls_ns, &ls_hashes, false,
+            ));
+            if ls_blk > 2 {
+                rt.absorb_specs(&layer_skip::build_ds_graph(
+                    spec, &ls_cfg, max_ctx, max_chunks, &ls_hashes, false,
+                ));
+            }
+            if rt.sampled_steps {
+                rt.absorb_specs(&layer_skip::build_d0_graph(
+                    spec, &ls_cfg, max_ctx, max_chunks, ls_blk, ls_ns, &ls_shashes, true,
+                ));
+                if ls_blk > 2 {
+                    rt.absorb_specs(&layer_skip::build_ds_graph(
+                        spec, &ls_cfg, max_ctx, max_chunks, &ls_shashes, true,
+                    ));
+                }
+            }
+        }
+        if let Some(ls) = rt.layer_skip.take() {
+            ls.register_specs(spec, &mut rt.weight_specs, &mut rt.act_specs);
+            rt.layer_skip = Some(ls);
         }
 
         // Exact byte needs from the widest graphs (every dimension grows with T and nch).
@@ -2636,9 +2714,11 @@ impl SpecRuntime {
     /// owned by the engine (trunk weights, trunk KV, the DeltaNet rings) and the parity-bound
     /// names are skipped.
     fn absorb_specs(&mut self, gb: &GraphBuilder) {
+        let is_ls = self.layer_skip.is_some();
         for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
             self.bound_head.note(&name);
             if is_parity_tensor(&name)
+                || (is_ls && layer_skip::is_bound_tensor(&name))
                 || is_weight_or_table(&name)
                 || crate::engine::sampler::is_sampler_param(&name)
                 || (is_kv_tensor(&name) && name.starts_with('L'))
@@ -2774,6 +2854,9 @@ impl SpecRuntime {
         pool.insert("a_in".into(), self.addr[&format!("sp_a{p}")]);
         pool.insert("a_out".into(), self.addr[&format!("sp_a{q}")]);
         pool.insert("emitted".into(), self.addr[&format!("sp_emit{p}")]);
+        if self.layer_skip.is_some() {
+            pool.insert("tokens".into(), self.addr[&format!("sp_tok{q}")]);
+        }
         // prompt-lookup rows: the token history alternates like the other step state
         if let (Some(&hi), Some(&ho)) = (
             self.addr.get(&format!("sp_hist{p}")),
@@ -2944,6 +3027,10 @@ impl SpecRuntime {
 
         if let Some(vc) = self.vmconv.as_mut() {
             vc.finish(dev, gdn_state)?;
+        }
+        if let Some(mut ls) = self.layer_skip.take() {
+            ls.finish(dev, stage, weights_addr, kv_addr, gdn_state, &self.addr)?;
+            self.layer_skip = Some(ls);
         }
         let pending: Vec<((u64, u64), CompiledRecipe)> = self.pending_steps.drain().collect();
         let pools = self.step_pools(weights_addr, kv_addr, gdn_state);
@@ -3452,7 +3539,7 @@ pub(super) fn decode(
     let mut stopped_by_eos = false;
     let mut stopped_by_cancel = false;
 
-    let (widths, blk, addr_tokens, oracle) = {
+    let (widths, blk, addr_tokens, tok_addrs, is_ls, oracle) = {
         let rt = eng.specdec.as_mut().expect("spec runtime");
         let oracle = match &rt.cfg.method {
             SpecMethod::Oracle { requests } => {
@@ -3462,13 +3549,22 @@ pub(super) fn decode(
             }
             SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. } => None,
             SpecMethod::Mtp { .. } | SpecMethod::OracleTree { .. } => None,
-            SpecMethod::Assistant { .. } => None,
+            SpecMethod::Assistant { .. } | SpecMethod::LayerSkip { .. } => None,
         };
         rt.request_idx += 1;
+        let is_ls = rt.layer_skip.is_some();
+        let addr_tokens = rt.addr.get("tokens").copied().unwrap_or(0);
+        let tok_addrs = if is_ls {
+            [rt.addr["sp_tok0"], rt.addr["sp_tok1"]]
+        } else {
+            [addr_tokens, addr_tokens]
+        };
         (
             rt.widths.clone(),
             (rt.act_specs["sp_ids0"] / 4) as usize,
-            rt.addr["tokens"],
+            addr_tokens,
+            tok_addrs,
+            is_ls,
             oracle,
         )
     };
@@ -3530,7 +3626,9 @@ pub(super) fn decode(
             rt.addr[&format!("sp_ids{p}")],
         )
     };
-    let first_ids: Vec<i32> = if let Some(o) = &oracle {
+    let mut first_ids: Vec<i32> = if is_ls {
+        Vec::new()
+    } else if let Some(o) = &oracle {
         oracle_ids(o, generated)
     } else if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
         // --- mtptree: the MTP head's first block ---
@@ -3606,13 +3704,63 @@ pub(super) fn decode(
     } else {
         &[0]
     };
-    let mut first_writes: Vec<(u64, &[i32])> =
-        vec![(a_addr, a0), (cur_addr, &cur0), (ids_addr, &first_ids)];
-    if let Some(a) = cur0_addr {
-        first_writes.push((a, &cur0));
+    let mut ls_avail: u64 = 0;
+    if is_ls {
+        let tok0_arr = [first_tok];
+        write_i32s(
+            eng,
+            &[(a_addr, &[0]), (cur_addr, &cur0), (tok_addrs[p], &tok0_arr)],
+        )?;
+        let first_want = force_k.unwrap_or(kmax as u64);
+        let first_k = {
+            let rt = eng.specdec.as_ref().unwrap();
+            rt.layer_skip
+                .as_ref()
+                .unwrap()
+                .cap_next_k(eng.max_ctx.saturating_sub(cursor), 0, first_want)
+        };
+        let first_nch = (cursor + first_k).div_ceil(KV_CHUNK).clamp(1, max_chunks);
+        {
+            let Qwen3Engine {
+                specdec,
+                spec,
+                dev,
+                cache,
+                driver_version,
+                weights_addr,
+                kv_addr,
+                gdn_state,
+                ..
+            } = eng;
+            let rt = specdec.as_mut().unwrap();
+            let ls = rt.layer_skip.as_mut().unwrap();
+            ls.ensure_chunk(
+                spec,
+                sampled,
+                first_nch,
+                &rt.elf_hashes,
+                &rt.samp_elf_hashes,
+                dev,
+                cache,
+                driver_version,
+                weights_addr,
+                kv_addr,
+                gdn_state,
+                &rt.addr,
+            )?;
+            ls.enqueue_draft(dev, sampled, p, first_k, first_nch)?;
+        }
+        ls_avail = first_k;
+        first_ids = vec![first_tok; blk];
+    } else {
+        let mut first_writes: Vec<(u64, &[i32])> =
+            vec![(a_addr, a0), (cur_addr, &cur0), (ids_addr, &first_ids)];
+        if let Some(a) = cur0_addr {
+            first_writes.push((a, &cur0));
+        }
+        write_i32s(eng, &first_writes)?;
+        drop(first_writes);
     }
-    write_i32s(eng, &first_writes)?;
-    drop(first_writes);
     let mut cur_ids = first_ids;
 
     // A device drafter keeps every step input on the card, so the next step is enqueued while
@@ -3824,7 +3972,18 @@ pub(super) fn decode(
                 None => 0,
             };
             // `tk` = the step recipe's key: its rows, or an MTP step's rows and draft count
-            let (k, tk, drafts_next) = if is_mtp {
+            let (k, tk, drafts_next) = if is_ls {
+                let k = ls_avail.min(want);
+                let kd = eng
+                    .specdec
+                    .as_ref()
+                    .unwrap()
+                    .layer_skip
+                    .as_ref()
+                    .unwrap()
+                    .cap_next_k(room, k + 1, want);
+                (k, k + 1, kd)
+            } else if is_mtp {
                 // verify at most the chosen width of the drafted block (a narrower choice takes
                 // effect at once, a wider one a step later); `want == 0` near the end of the
                 // context is the 1-row fallback, which drafts nothing
@@ -3847,6 +4006,41 @@ pub(super) fn decode(
                 break;
             }
             tryd!(ensure_step_as(eng, sampled, tk, nch));
+            let ls_nch_d = if is_ls {
+                let nch_d = (cur_hi + t + drafts_next)
+                    .div_ceil(KV_CHUNK)
+                    .clamp(1, max_chunks);
+                let Qwen3Engine {
+                    specdec,
+                    spec,
+                    dev,
+                    cache,
+                    driver_version,
+                    weights_addr,
+                    kv_addr,
+                    gdn_state,
+                    ..
+                } = eng;
+                let rt = specdec.as_mut().unwrap();
+                let ls = rt.layer_skip.as_mut().unwrap();
+                tryd!(ls.ensure_chunk(
+                    spec,
+                    sampled,
+                    nch_d,
+                    &rt.elf_hashes,
+                    &rt.samp_elf_hashes,
+                    dev,
+                    cache,
+                    driver_version,
+                    weights_addr,
+                    kv_addr,
+                    gdn_state,
+                    &rt.addr,
+                ));
+                nch_d
+            } else {
+                0
+            };
             let t_launch = Instant::now();
             // [taps] counted before it is submitted; with two launches in flight the second
             // pair of four writes the tapped tensors' other two buffers
@@ -3870,6 +4064,9 @@ pub(super) fn decode(
                     .recipe
                     .launch_prepared(&eng.dev, prepared)
                     .map_err(|e| format!("launch spec step (cursor<={cur_hi}, T={t}): {e}")));
+                if let Some(ls) = rt.layer_skip.as_ref() {
+                    tryd!(ls.enqueue_draft(&eng.dev, sampled, p ^ 1, drafts_next, ls_nch_d));
+                }
             }
             if lp_rt::wanted(params) {
                 // the launch's verify rows, before the next launch overwrites them
@@ -3899,6 +4096,7 @@ pub(super) fn decode(
                 bmin: branch.as_ref().map_or(0, |b| b.now),
             });
             mtp_avail = drafts_next; // what the step just enqueued leaves for the next one
+            ls_avail = drafts_next;
             p ^= 1;
         }
         let Some(f) = flights.pop_front() else {
@@ -3950,7 +4148,8 @@ pub(super) fn decode(
             // debug: every verify row of this step against the host twin, on the card's logits
             // (row `i` at `cursor` samples sequence index `cursor + i + 1`), then the next
             // block's coupled walk (anchored on the bonus token at `cursor + n_emit`)
-            let tokens = tryd!(read_i32s(eng, addr_tokens, t as usize));
+            let tok_read_addr = if is_ls { tok_addrs[f.p ^ 1] } else { addr_tokens };
+            let tokens = tryd!(read_i32s(eng, tok_read_addr, t as usize));
             let row_bytes = eng.spec.vocab * 2;
             for (i, &tok) in tokens.iter().enumerate() {
                 tryd!(samp_rt::check_row(

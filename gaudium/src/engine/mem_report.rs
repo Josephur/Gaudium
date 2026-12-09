@@ -457,6 +457,7 @@ pub fn spec_act_part(name: &str) -> &'static str {
         || name.starts_with("df")
         || name.starts_with("mtp")
         || name.starts_with("as_")
+        || name.starts_with("ls_")
         || (name.starts_with('D') && name[1..].starts_with(|c: char| c.is_ascii_digit()));
     if drafter {
         "drafter"

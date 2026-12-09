@@ -167,6 +167,7 @@ pub fn decode_form(sc: Option<&spec::SpecConfig>) -> (KvDecode, &'static str) {
         Some(spec::SpecMethod::DSpine { .. }) => (KvDecode::KdChain, "the DSpine drafter"),
         Some(spec::SpecMethod::DFlash2 { .. }) => (KvDecode::KdChain, "the DFlash2 drafter"),
         Some(spec::SpecMethod::Oracle { .. }) => (KvDecode::KdChain, "oracle drafts"),
+        Some(spec::SpecMethod::LayerSkip { .. }) => (KvDecode::KdChain, "layer-skip self-drafting"),
         Some(spec::SpecMethod::OracleTree { .. }) => (KvDecode::KdTree, "a draft tree"),
         Some(spec::SpecMethod::Mtp { tree: Some(_), .. }) => (KvDecode::KdTree, "the MTP tree"),
         Some(spec::SpecMethod::Mtp { .. }) => (KvDecode::KdOther, "the MTP drafter"),
