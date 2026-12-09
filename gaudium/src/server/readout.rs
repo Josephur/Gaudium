@@ -165,7 +165,10 @@ pub(super) fn selectable_methods(drafter: Option<&DrafterFacts>, off_ok: bool) -
     if !out.contains(&sampled) {
         out.push(sampled);
     }
-    if drafter.is_some() && off_ok && !out.iter().any(|m| m == METHOD_OFF) {
+    // listed exactly where the server admits it (verified `spec_off_admitted`)
+    if crate::verified::spec_off_admitted(drafter.is_some(), off_ok, true)
+        && !out.iter().any(|m| m == METHOD_OFF)
+    {
         out.push(METHOD_OFF.to_string());
     }
     out
